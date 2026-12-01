@@ -49,6 +49,46 @@ reason = "chrono 0.4.45 unmaintained; 经 ocsp-stapler 0.4.9 传递引入（xray
 id = "RUSTSEC-2026-0620"
 reason = "curve25519-dalek 4.1.3 AVX-512 后端标量乘算术 bug: 仅 avx512 后端受影响, serial/fiat/simd(AVX2) 均不受影响; 本仓构建 flag 钉死 x86-64 baseline 且显式只开 sse4.1/sse4.2/popcnt（.cargo/config.toml, 无 avx512ifma/avx512vl, 非 target-cpu=native）⇒ 该后端不会被编入, 产物不可达; 工具链为 stable（非 advisory 判定表的 nightly+runtime 选择条件）; 上游修法 curve25519-dalek>=5.1.0 受 x25519-dalek ^2（xray-tls 直接依赖 + vendor/rustls 为红线区）阻断, semver-major 链 bd m9jrq 处置（deny.toml 同口径）"
 
+# 过渡豁免块（bd j9ehe，整块删除）：heapless 0.8.0 unsound 批 RUSTSEC-2026-0574…0582（2026-11-18 发布，
+# 修复版 0.9.4），经 smoltcp 0.12.0 传递引入。smoltcp 0.12 对 heapless 的全部用法仅 heapless::{Vec, LinearMap}，
+# 9 条受影响函数均不在此路径（0577 的 vec::IntoIter::drop 变体另需元素 Drop panic，而元素为 POD）。
+# 消解 = smoltcp 0.12→0.14 换代（xray-frame ipstack）；迁移落地后本块删除（deny.toml 同口径）。
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0574"
+reason = "heapless::sorted_linked_list::FindMutView::pop UAF; smoltcp 0.12 不用 sorted_linked_list; 过渡豁免, 消解见 bd j9ehe（deny.toml 同口径）"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0575"
+reason = "heapless::spsc::Spsc::peek 内存序; smoltcp 0.12 不用 spsc; 过渡豁免, 消解见 bd j9ehe（deny.toml 同口径）"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0576"
+reason = "heapless::index_map::IndexMap::truncate 不一致状态; smoltcp 0.12 不用 index_map; 过渡豁免, 消解见 bd j9ehe（deny.toml 同口径）"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0577"
+reason = "panicking Drop 导致 UB（deque/history_buf/index_map/vec::IntoIter::drop）; smoltcp 0.12 仅用 heapless::{Vec, LinearMap} 且元素为 IpCidr/Ipv6Address 等 POD, Drop 不会 panic; 过渡豁免, 消解见 bd j9ehe（deny.toml 同口径）"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0578"
+reason = "heapless::sorted_linked_list::SortedLinkedList::zeroize; smoltcp 0.12 不用 sorted_linked_list; 过渡豁免, 消解见 bd j9ehe（deny.toml 同口径）"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0579"
+reason = "heapless::Deque::try_from 满队列错误; smoltcp 0.12 不用 deque; 过渡豁免, 消解见 bd j9ehe（deny.toml 同口径）"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0580"
+reason = "heapless pool/arc_pool/box_pool/object_pool Treiber 栈竞态; smoltcp 0.12 不用 pool 族; 过渡豁免, 消解见 bd j9ehe（deny.toml 同口径）"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0581"
+reason = "heapless::deque::Deque::make_contiguous 不变量破坏; smoltcp 0.12 不用 deque; 过渡豁免, 消解见 bd j9ehe（deny.toml 同口径）"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0582"
+reason = "heapless::index_map::IndexMap::insert 在 u16::MAX 规模下不变量破坏; smoltcp 0.12 不用 index_map; 过渡豁免, 消解见 bd j9ehe（deny.toml 同口径）"
+
 # bd xwjxl（2026-11-08 → 2026-11-09 收口）：rustls 0.23.45 → 0.23.46 的 4 条
 # （RUSTSEC-2026-0346/0347/0348/0349）登记已在升级落地后删除 —— osv 复扫把这 4 条
 # 报为 "unused ignores" 即证锁定版本已不在受影响范围。
