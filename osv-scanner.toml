@@ -45,6 +45,10 @@ reason = "unsafe-libyaml 0.2.11 unmaintained (dtolnay 已停更); serde_yaml→y
 id = "RUSTSEC-2026-0543"
 reason = "chrono 0.4.45 unmaintained; 经 ocsp-stapler 0.4.9 传递引入（xray-tls 的 OCSP 装订客户端）; 上游 chronotope/chrono#1768 无修复版（替代 jiff/time）→ 纯登记豁免无 bump 路径; 待 ocsp-stapler 迁移后删除本条（deny.toml 同口径，bd lo08q，2026-11-17）"
 
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+reason = "curve25519-dalek 4.1.3 AVX-512 后端标量乘算术 bug: 仅 avx512 后端受影响, serial/fiat/simd(AVX2) 均不受影响; 本仓构建 flag 钉死 x86-64 baseline 且显式只开 sse4.1/sse4.2/popcnt（.cargo/config.toml, 无 avx512ifma/avx512vl, 非 target-cpu=native）⇒ 该后端不会被编入, 产物不可达; 工具链为 stable（非 advisory 判定表的 nightly+runtime 选择条件）; 上游修法 curve25519-dalek>=5.1.0 受 x25519-dalek ^2（xray-tls 直接依赖 + vendor/rustls 为红线区）阻断, semver-major 链 bd m9jrq 处置（deny.toml 同口径）"
+
 # bd xwjxl（2026-11-08 → 2026-11-09 收口）：rustls 0.23.45 → 0.23.46 的 4 条
 # （RUSTSEC-2026-0346/0347/0348/0349）登记已在升级落地后删除 —— osv 复扫把这 4 条
 # 报为 "unused ignores" 即证锁定版本已不在受影响范围。
