@@ -330,7 +330,10 @@ async fn handle_request(
             // §3.5.6 ①类：tunnel 任务归 handler 账本（弱引用句柄入集，B2 破环）。
             // 闸关即拒（200 已回，客户端读到断流而非挂住）；升级失败同口径——连接
             // 已随账本归零，tunnel 不再派发（fail-visible 留 debug）。
-            let spawned = scope.spawn(async move {
+            // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与
+            // 计数归持有件（R3/S7 共享件）；拒发 = 本次隧道不派发（响应仍 200
+            // 建立成功但无数据面——对端读 EOF）。
+            let _ = scope.spawn(async move {
                 let upgraded = match upgrade.await {
                     Ok(u) => u,
                     Err(e) => {
@@ -345,10 +348,6 @@ async fn handle_request(
                 );
                 let _ = dispatch.dispatch(&dest, link).await;
             });
-            // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与
-            // 计数归持有件（R3/S7 共享件）；拒发 = 本次隧道不派发（响应仍 200
-            // 建立成功但无数据面——对端读 EOF）。
-            let _ = spawned;
         },
         None => {
             // §3.5.6 ①类：mock relay 同归连接 scope。

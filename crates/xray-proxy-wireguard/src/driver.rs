@@ -164,12 +164,14 @@ impl DialedUdp {
         *self.conn.lock() = Some(Arc::clone(&cw));
         let d = Arc::clone(&self);
         let read_conn = Arc::clone(&cw);
-        // for_plugin/装配根 scope 均不 close——闸关态=装配 bug，fail-visible。
-        self.ctx
-            .spawn(async move {
-                d.read_loop(read, read_conn).await;
-            })
-            .expect("plugin ctx FxScope is never closed (assembly-owned)");
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：读 task 缺位 = 连接只写不读
+        // （槽里留死连接），拔槽后禁 panic。
+        if let Err(err) = self.ctx.spawn(async move {
+            d.read_loop(read, read_conn).await;
+        }) {
+            self.drop_conn(&cw);
+            return Err(format!("wireguard read task spawn rejected: {err}"));
+        }
         Ok(cw)
     }
 

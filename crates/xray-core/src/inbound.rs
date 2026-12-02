@@ -181,10 +181,11 @@ impl<T> SpawnAtShutdown<T>
 /// typed 准入拒绝的停机态归一（#744；R3/N8 分流件站点形态）。
 ///
 /// `AdmissionError::Closed` = 闸已关（设计内的停机正常返回，DEBUG）；
-/// `PendingFull` / `TrackedFull` = **容量触顶**（过载，非停机）⇒ WARN 留痕
-/// （禁把容量拒绝静默当闸关吞掉——那是可观测性缺口）；`NoRuntime` = 环境错误
-/// （spawn 不在 runtime 内，非过载非停机）⇒ **单列** ERROR——持有件分流件
-/// 已计数，此处是调用方侧的最终留痕（不该发生的路径，出现即编程错误）。
+/// `PendingFull` / `TrackedFull` = **容量触顶**（过载，非停机）⇒ 分流件
+/// `RejectCounts::record` 已落**限频 WARN + 独立分账计数**，站点侧只留 DEBUG
+/// （禁双写、禁按连接刷 WARN）；`NoRuntime` = 环境错误（spawn 不在 runtime 内，
+/// 非过载非停机）⇒ **单列** ERROR——持有件分流件已计数，此处是调用方侧的最
+/// 终留痕（不该发生的路径，出现即编程错误）。
 impl<T> SpawnAtShutdown<T>
     for Result<skeleton_infra::fx::Spawned<T>, skeleton_infra::fx::AdmissionError>
 {
@@ -198,7 +199,9 @@ impl<T> SpawnAtShutdown<T>
                 tracing::error!(what, error = %err, "arm scope spawn rejected (no runtime context); task not spawned");
             },
             Err(err) => {
-                tracing::warn!(what, error = %err, "arm scope admission rejected (capacity); task not spawned");
+                // 容量拒绝的限频 WARN + 分账计数归持有件（RejectCounts::record）；
+                // 站点侧只留 DEBUG（禁双写、禁按连接刷 WARN，bd 9ka5w）。
+                tracing::debug!(what, error = %err, "arm scope admission rejected (capacity); task not spawned");
             },
         }
     }
@@ -215,7 +218,9 @@ impl<T> SpawnAtShutdown<T>
                 None
             },
             Err(err) => {
-                tracing::warn!(what, error = %err, "arm scope admission rejected (capacity); task not spawned");
+                // 容量拒绝的限频 WARN + 分账计数归持有件（RejectCounts::record）；
+                // 站点侧只留 DEBUG（禁双写、禁按连接刷 WARN，bd 9ka5w）。
+                tracing::debug!(what, error = %err, "arm scope admission rejected (capacity); task not spawned");
                 None
             },
         }

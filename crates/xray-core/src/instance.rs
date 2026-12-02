@@ -69,8 +69,8 @@ pub struct Instance {
     shutdown_token: CancellationToken,
     /// inbound arm scope 登记表（bd a9xgp）：装配期经 `InboundRuntime` 注入
     /// 到每个 inbound arm 的 `PluginContext`，`spawn_inbound_serve` 登记；`close`
-    /// 在 token cancel 后**逆序显式 close**（广播父闸 → `ConnScope` 级联取消
-    /// 在途连接）。
+    /// 在 token cancel 后**逆序 `cancel_all_reverse`**（广播父闸 → `ConnScope`
+    /// 级联取消在途连接）。
     arm_scopes: Arc<xray_frame::ArmScopeRegistry>,
 }
 

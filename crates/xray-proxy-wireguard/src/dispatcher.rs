@@ -673,11 +673,11 @@ where
     let (relay_to_client, client_from_relay) = tokio::io::duplex(DUPLEX_BUF);
     let conn = WireguardConnection::new(client_from_relay, client_to_relay);
     let relay = make(relay_from_client, relay_to_client);
-    // for_plugin/装配根 scope 均不 close——闸关态=装配 bug，fail-visible。
+    // 拒发（闸关停机 / 容量触顶）typed 上抛：中继缺位 = 连接无数据面，禁 panic。
     ctx.spawn(async move {
         relay.run().await;
     })
-    .expect("plugin ctx FxScope is never closed (assembly-owned)");
+    .map_err(|err| format!("wireguard relay spawn rejected: {err}"))?;
     Ok(Box::new(conn))
 }
 

@@ -35,6 +35,11 @@
 //! （bring_up/listener/优雅停机）仍归 xray-cli e2e 与 `--features
 //! framework-assembly` 真机验证，CI 门另票 je3u3。
 
+//! S4/⑤ 台账行为级取证（布局内重复 tag ⇒ 框架路 `build()` 整链 Err；跨布局
+//! 同 tag 放行）由 `xray-frame/tests/p0b_scope_identity.rs` 的
+//! `a6_duplicate_tag_rejects_assembly_and_cross_layout_tag_passes` 覆盖；本文件
+//! 台账只做 ①–④ 的投影分类。
+
 use std::collections::BTreeSet;
 
 use xray_app_dispatcher::SimpleOhm;

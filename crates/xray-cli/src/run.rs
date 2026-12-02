@@ -28,6 +28,7 @@ use std::{
 };
 
 use clap::Args;
+use xray_frame::limits::DomainLimits;
 
 use crate::error::{CliError, Result};
 
@@ -178,6 +179,19 @@ const CONFIG_EXTENSIONS: &[&str] = &["json", "jsonc", "toml", "yaml", "yml"];
 const DEFAULT_CONFIG_FILES: &[&str] =
     &["config.json", "config.jsonc", "config.toml", "config.yaml", "config.yml"];
 
+/// 启动入口的 scope 上限校验（#744）：库侧原因 → CLI 干净错误行。
+///
+/// 独立成函数使 Err 通道可单测（fake 一个库侧 `Err`，不 set env——单测进程内
+/// 并行跑，改 env 会污染其他用例）。
+fn check_scope_limits(limits: std::result::Result<DomainLimits, String>) -> Result<DomainLimits> {
+    limits.map_err(|reason| {
+        CliError::InvalidConfig(format!(
+            "XRAY_FRAME_SCOPE_LIMITS 非法（期望 域.轴=正整数[,域.轴=正整数]；域 = \
+             arm/conn/component，轴 = max_concurrency/max_pending/max_tracked）：{reason}"
+        ))
+    })
+}
+
 /// 执行 `xray run` 命令。
 ///
 /// 切片2 完整启动链路：`load_first_config` → `Config::build` → `start_from_built`
@@ -191,12 +205,7 @@ pub async fn execute(args: RunArgs) -> Result<()> {
     // 退出**（非零退出码 + 一行错误，**无 panic 回溯**）。库侧 `domain_limits()`
     // 的 panic 只是**内部不变量守卫**（启动入口已校验；走到那里仍非法 = 调用方
     // 绕过了入口）。
-    let scope_limits = xray_frame::limits::DomainLimits::try_from_env().map_err(|reason| {
-        CliError::InvalidConfig(format!(
-            "XRAY_FRAME_SCOPE_LIMITS 非法（期望 域.轴=正整数[,域.轴=正整数]；域 = \
-             arm/conn/component，轴 = max_concurrency/max_pending/max_tracked）：{reason}"
-        ))
-    })?;
+    let scope_limits = check_scope_limits(xray_frame::limits::DomainLimits::try_from_env())?;
 
     // 注意:Go `xray run` 不向 stdout 打印版本信息(仅通过 log 系统)。
     // Rust 此前 print_version 到 stdout 会污染 V2RayN 等 GUI 客户端的
@@ -689,6 +698,20 @@ mod tests {
         // 无配置且工作目录无默认 → ConfigNotFound 或空回退
         // 实际行为取决于运行环境，仅验证不 panic
         let _ = tokio::runtime::Runtime::new().unwrap().block_on(execute(args));
+    }
+
+    /// F6（R5）：非法 `XRAY_FRAME_SCOPE_LIMITS` 必须走 CLI Err 通道拒起
+    /// （库侧 `Err` → `CliError::InvalidConfig`，文案点名变量；不启进程）。
+    #[test]
+    fn invalid_scope_limits_goes_through_cli_err_channel() {
+        let err = check_scope_limits(Err("值非法（期望正整数）: \"arm.max_tracked=0\"".into()))
+            .expect_err("非法上限必须拒起");
+        match err {
+            CliError::InvalidConfig(msg) => {
+                assert!(msg.contains("XRAY_FRAME_SCOPE_LIMITS"), "错误文案点名变量: {msg}");
+            },
+            other => panic!("应走 InvalidConfig（配置非法）通道: {other:?}"),
+        }
     }
 
     #[test]

@@ -112,7 +112,8 @@ impl crate::hub::TunnelAcceptor for HandlerAcceptor {
     fn add_tunnel(&self, conn: crate::hub::ServerConn) {
         let handler = Arc::clone(&self.handler);
         let scope = self.scope.clone();
-        let spawned = scope.clone().spawn(async move {
+        // 拒发分流与计数归持有件（闸关 DEBUG / 容量限频 WARN）；站点只消费 Err。
+        let _ = scope.clone().spawn(async move {
             let stream = match conn.accept().await {
                 Ok(s) => s,
                 Err(e) => {
@@ -170,9 +171,6 @@ impl crate::hub::TunnelAcceptor for HandlerAcceptor {
             };
             handler(stream);
         });
-        if spawned.is_err() {
-            crate::LOG.warn("masque: scope closed at shutdown, tunnel dropped");
-        }
     }
 }
 

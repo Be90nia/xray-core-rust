@@ -119,10 +119,25 @@ impl DomainLimits {
     /// 解析环境变量 `XRAY_FRAME_SCOPE_LIMITS`（同 [`Self::parse`] 规则；未设
     /// = 全不限）。启动入口（`xray run` / `xray run -test`）先行调用校验，
     /// 非法 ⇒ 干净错误行 + 非零退出（无 panic 回溯）。
+    ///
+    /// **fail-closed**：未设是预期缺失（全不限）；值不是合法 UTF-8 是意外错误
+    /// ⇒ `Err`（禁与缺失合并静默退化为不限——容量防护会无声失效）。
     pub fn try_from_env() -> Result<Self, String> {
-        match std::env::var("XRAY_FRAME_SCOPE_LIMITS") {
-            Err(_) => Ok(Self::unbounded()),
-            Ok(raw) => Self::parse(&raw),
+        Self::try_from_lookup(|name| match std::env::var(name) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(err) => Err(format!("{name} 值不是合法 UTF-8: {err}")),
+        })
+    }
+
+    /// [`Self::try_from_env`] 的可注入内核（单测覆盖「意外错误 ≠ 预期缺失」
+    /// 分支，免 set_var 并发竞态）。
+    fn try_from_lookup(
+        get: impl FnOnce(&str) -> Result<Option<String>, String>,
+    ) -> Result<Self, String> {
+        match get("XRAY_FRAME_SCOPE_LIMITS")? {
+            None => Ok(Self::unbounded()),
+            Some(raw) => Self::parse(&raw),
         }
     }
 
@@ -165,4 +180,35 @@ impl DomainLimits {
 pub fn domain_limits() -> &'static DomainLimits {
     static LIMITS: LazyLock<DomainLimits> = LazyLock::new(DomainLimits::from_env);
     &LIMITS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DomainLimits;
+
+    #[test]
+    fn absent_env_is_unbounded() {
+        let limits = DomainLimits::try_from_lookup(|_| Ok(None)).expect("未设 = 全不限");
+        assert_eq!(limits, DomainLimits::unbounded());
+    }
+
+    /// F2（R5）：值不是合法 UTF-8 属**意外错误**，禁与「未设」合并静默退化为
+    /// 不限（容量防护无声失效）。
+    #[test]
+    fn non_unicode_env_is_fail_closed() {
+        let err = DomainLimits::try_from_lookup(|name| {
+            Err(format!("{name} 值不是合法 UTF-8: not unicode"))
+        })
+        .expect_err("意外错误必须拒起");
+        assert!(err.contains("XRAY_FRAME_SCOPE_LIMITS"), "错误点名变量: {err}");
+        assert!(err.contains("UTF-8"), "错误点名原因: {err}");
+    }
+
+    /// 预期缺失与已知值的解析仍走 [`DomainLimits::parse`]（对照面）。
+    #[test]
+    fn present_value_is_parsed() {
+        let limits = DomainLimits::try_from_lookup(|_| Ok(Some("arm.max_tracked=7".into())))
+            .expect("合法值");
+        assert_eq!(limits.arm.tracked.map(|n| n.get()), Some(7));
+    }
 }
