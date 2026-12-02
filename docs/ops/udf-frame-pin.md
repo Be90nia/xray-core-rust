@@ -85,9 +85,12 @@
    cargo test -p xray-conf udf_rev_anchor        # 锚：HEAD == pin
    cargo test --workspace --all-targets
    cargo clippy --workspace --all-targets -- -D warnings
-   # fmt 必须逐 workspace 成员（CI 同款，stable 工具链）：`cargo fmt --all` 会把
-   # crates/udf-frame（workspace excluded 的 path 依赖）纳入格式化面 → 本仓
-   # rustfmt.toml 覆盖上游排版 → 恒红
+   # fmt 必须逐 workspace 成员（CI 同款）：`cargo fmt --all` 会把 crates/udf-frame
+   # （workspace excluded 的 path 依赖）纳入格式化面 → 本仓 rustfmt.toml 覆盖上游
+   # 排版 → 恒红。工具链用仓库 rust-toolchain.toml 钉的 nightly 即可——CI 各 job
+   # 虽写 `dtolnay/rust-toolchain@stable`，但目录里的 rust-toolchain.toml 优先级更高，
+   # CI 实际就用它（panic 栈路径 `toolchains/nightly-2026-05-28-*` 可证）；拿 stable
+   # 跑 clippy 反而会红在 stable ≥1.99 的 `Atomic::fetch_update` 弃用，不是 CI 门。
    for c in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name'); do
      cargo fmt -p "$c" -- --check
    done
@@ -99,10 +102,14 @@
    + 本流程文档的相应修订；PR 描述须列「上游变更 → 本仓消费点」对照表。Xray 自身
    required CI 全绿后合入（issue #68：「候选 pin 上游全绿 + 本仓全绿」双闸后才被接受）。
 
-   实例（2026-12-02）：pin `0d9a7cd` → `f1f282f0`。上游 `compose!` 的「省略 `lift`
-   则子件须 `Op = Infallible`」零效果闸收紧 ⇒ 本仓 `crates/xray-frame/src/state_loop.rs`
-   的审计分片组合改走上游 `discard_effects` 臂（语义等价：审计分片本就不产效果，
-   `reduce` 只写 `next.entries`）。
+   实例（2026-12-02）：pin `0d9a7cd` → 上游 main 头 `cda41594`（164 commit）。两处最小
+   消费者迁移，均在 `crates/xray-frame/src/state_loop.rs`：① 上游 `compose!` 的「省略
+   `lift` 则子件须 `Op = Infallible`」零效果闸收紧 ⇒ 审计分片组合改走上游
+   `discard_effects` 臂（语义等价：审计分片本就不产效果，`reduce` 只写
+   `next.entries`）；② 上游 `skeleton::JournalPort` 新增**必实现**的 `flush`（刻意无
+   默认实现）⇒ 测试替身 `BrokenJournal` 补 `flush`（显式表态进程内语义）。持久化语义
+   核对无变化（新旧 `JsonlJournal::append` 同为缓冲接受，持久点仍是 `flush` /
+   `persist_snapshot`）。PR：#750。
 
 ## CI summary 里在哪看
 
