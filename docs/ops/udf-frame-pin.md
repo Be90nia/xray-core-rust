@@ -48,6 +48,24 @@
    「含消费者修复」两个条件可能无交集 ⇒ 此时走**消费者迁移**（候选内含消费者
    修复）或等上游补 CI 记录，**不放宽绿点口径**。
 
+   **判红必须落在「闸」上**（2026-12-02 实例补充）：上游可能有**不进 push/PR 闸**的
+   workflow（如 `e929404f ci(perf): 跨平台矩阵 workflow（仅 workflow_dispatch，不进
+   push/PR 闸）`）。这类 workflow 的 job 出现 `cancelled` **不构成** push 闸红；反过来，
+   判红也要落在 push 闸的 job 上。实例：main 头 `cda41594` 的 28 条 check-run 里唯一
+   非 success 的是 `bench (macos-latest)`（cancelled，2026-12-01），它属上述矩阵
+   workflow；而该 commit 在 11-30 的 push 闸 macOS 臂
+   `fmt / test / bench / clippy (macos-latest)` 是 success ⇒ `cda41594` 的 push 闸全绿。
+   核法：`gh api repos/Be90nia/udf-frame/commits/<sha>/check-runs --jq
+   '.check_runs[] | "\(.name)\t\(.conclusion)\t\(.started_at)"'` 逐条看**同名 job 的多条
+   记录**（重跑会留多条），按 workflow 归属与时间戳判定。
+
+   **不要走中间站**（2026-12-02 实例补充）：上游每次 pin 升级都有**固定迁移成本**
+   （expect_idle / JournalPort::flush / dispatch_with_receipt 等 API 演进）⇒ 退到
+   「更早但也全绿」的中间点 = 把这笔成本**付两遍**。故候选优先取 **main 头**；只有
+   main 头的 **push 闸**本身红时才退到最后一个全绿点，且退到的那个点必须同时满足
+   「含消费者必需修复」。实例：main 头 `cda41594` push 闸全绿 ⇒ 候选即 main 头，
+   **不**退到中间绿点 `f1f282f0`。
+
 2. **换本地工作副本**：
 
    ```bash
