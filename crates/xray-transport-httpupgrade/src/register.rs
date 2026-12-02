@@ -416,6 +416,8 @@ async fn listen_unix_httpupgrade(
     server.trusted_x_forwarded_for = sockopt.trusted_x_forwarded_for;
     // 日志标识进块（supervise_accept_loop 另需 path 所有权）。
     let log_ident = path.clone();
+    // 启动期拒发的错误文案标签（`log_ident`/`path` 都会 move 进任务或监督壳）。
+    let spawn_label = path.clone();
     let gate = HandshakeGate::new(xray_transport::handshake_gate::effective_inflight_limit());
     // 握手任务托管口：stop 面 = transport 族关闸档（ADR-0004 §2.2 Q1，同 TCP 路径）。
     let scope = ComponentScope::new(format!("httpupgrade-unix-accept:{log_ident}"));
@@ -459,7 +461,7 @@ async fn listen_unix_httpupgrade(
         // 监听启动期 spawn（fresh scope 首批）：任何拒发 ⇒ 干净报错拒起（R3/F-2）。
         .map_err(|err| {
             io::Error::other(format!(
-                "httpupgrade-unix {log_ident}: accept loop spawn rejected: {err}"
+                "httpupgrade-unix {spawn_label}: accept loop spawn rejected: {err}"
             ))
         })?;
 
@@ -472,7 +474,7 @@ async fn listen_unix_httpupgrade(
         ))
         .map_err(|err| {
             io::Error::other(format!(
-                "httpupgrade-unix {log_ident}: supervise spawn rejected: {err}"
+                "httpupgrade-unix {spawn_label}: supervise spawn rejected: {err}"
             ))
         })?;
 

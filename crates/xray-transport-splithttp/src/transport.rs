@@ -396,6 +396,9 @@ pub async fn listen_unix_splithttp(
     // 恒等 manager 占位（unix 无 finalmask，入口已拒绝非空配置）。
     let tcpmask = Some(Arc::new(xray_transport::finalmask::TcpmaskManager::new(Vec::new())));
     let log_ident = path.clone();
+    // 启动期拒发的错误文案标签（`log_ident`/`path` 都会 move 进任务或监督壳，
+    // 两个 map_err 闭包执行时它们已不可借用）。
+    let spawn_label = path.clone();
     // 停机信号：`close()` 唤醒 ⇒ 泵退出并 drop unix listener（socket 释放）。
     let tcp_stop = Arc::new(tokio::sync::Notify::new());
     let tcp_stop_loop = Arc::clone(&tcp_stop);
@@ -423,7 +426,7 @@ pub async fn listen_unix_splithttp(
         // 监听启动期 spawn（fresh scope 首批）：任何拒发 ⇒ 干净报错拒起（R3/F-2）。
         .map_err(|err| {
             std::io::Error::other(format!(
-                "splithttp-unix {log_ident}: accept loop spawn rejected: {err}"
+                "splithttp-unix {spawn_label}: accept loop spawn rejected: {err}"
             ))
         })?;
     // 意外退出监控（同账）：panic 静默杀掉监听 ⇒ error! 留痕（accept_policy 铁律 3）。
@@ -435,7 +438,7 @@ pub async fn listen_unix_splithttp(
         ))
         .map_err(|err| {
             std::io::Error::other(format!(
-                "splithttp-unix {log_ident}: supervise spawn rejected: {err}"
+                "splithttp-unix {spawn_label}: supervise spawn rejected: {err}"
             ))
         })?;
     Ok(Box::new(SplithttpListener {
