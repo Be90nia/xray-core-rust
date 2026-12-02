@@ -425,13 +425,20 @@ pub async fn listen_masque(
                 let acceptor = Arc::clone(&acceptor);
                 let matcher = Arc::clone(&matcher);
                 let conn_scope = hub_scope_ref.clone();
+                // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）
+                // 与计数归持有件（ScopeRef → ComponentScope 共享分流件，R3/S7）；
+                // 拒发即握手任务不入账（连接随 stream/permit 释放，对端 EOF）。
                 let _ = hub_scope_ref.spawn(async move {
                     let _permit = permit; // 握手窗随任务体释放
                     serve_tls_conn(stream, peer, tls, matcher, gate, acceptor, conn_scope).await;
                 });
             }
         })
-        .expect("freshly created scope never closed");
+        // 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒ 干净
+        // 报错拒起（R3/F-2：禁 panic、禁半启动）。
+        .map_err(|err| {
+            io::Error::other(format!("masque hub {local}: accept loop spawn rejected: {err}"))
+        })?;
     // 意外退出监控（accept 循环 panic 静默死亡 = 端口仍绑不服务；splithttp 同款）。
     let _supervise = scope
         .spawn(xray_transport::accept_policy::supervise_accept_loop(
@@ -439,7 +446,9 @@ pub async fn listen_masque(
             local.to_string(),
             accept_task.join(),
         ))
-        .expect("freshly created scope never closed");
+        .map_err(|err| {
+            io::Error::other(format!("masque hub {local}: supervise spawn rejected: {err}"))
+        })?;
 
     LOG.info(format!("{local} listening TCP for MASQUE over HTTP/2"));
     Ok(Box::new(MasqueHubListener { local, stop, scope }))
@@ -556,6 +565,8 @@ async fn handle_request(
             Ok(Answer::Accept) => {
                 // 200 + Capsule-Protocol（Go connectip.Proxy.Proxy 响应头同值）；
                 // upgrade IO 异步转交 ServerConn::accept（§3.5.6 ①类：走 hub 账本）。
+                // 拒发分流与限频 WARN 归持有件（R3/S7 共享件）；拒发 = 本次
+                // upgrade 不转交（连接随 answer 通道 drop 断开）。
                 let _ = scope.spawn(async move {
                     match upgrade.await {
                         Ok(io) => {

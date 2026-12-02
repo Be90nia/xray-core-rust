@@ -15,19 +15,54 @@
 
 use std::sync::Arc;
 
-use skeleton::{
-    clock::SystemClock,
-    config::{ConfigError, StdEnv},
-};
+use skeleton::config::ConfigError;
 use std_ext::json::JsonMode;
 
 use crate::{
-    assembly::guarded_build,
-    context::{PluginContext, derive_fingerprint},
-    error::PluginError,
-    logging::LogFacade,
-    plugin::Plugin,
+    assembly::guarded_build, context::derive_fingerprint, error::PluginError, plugin::Plugin,
+    scope::ArmScope,
 };
+
+/// 配置条目所属布局（#746 namespace 分离）：同 protocol 跨 `outbounds[]` /
+/// `inbounds[]` **不串**（两个布局 = 两个命名空间）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConfigLayout {
+    /// `outbounds[]` 条目。
+    Outbound,
+    /// `inbounds[]` 条目。
+    Inbound,
+}
+
+impl ConfigLayout {
+    /// 配置数组键名（`outbounds` / `inbounds`）。
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Outbound => "outbounds",
+            Self::Inbound => "inbounds",
+        }
+    }
+}
+
+/// 精确配置条目身份（#746）。
+///
+/// 身份 = `(layout, original_index, protocol, tag)`：
+/// - `original_index`：**布局内原始序**（未去重、未排序）⇒ 无 tag 的重复条目 身份**互不相同**（idx
+///   不同）；**两次装配同一份配置 ⇒ 身份相同** （idx 来自配置内容，非装配期计数器）。
+/// - `tag`：条目声明的 tag（`None` = 未声明）。
+///
+/// 身份**不可变**且与「装配期」无关 ⇒ 同一份配置的两次装配给出同一身份。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConfigTarget {
+    /// 所属布局（命名空间）。
+    pub layout: ConfigLayout,
+    /// 布局内原始序。
+    pub original_index: usize,
+    /// 条目的 `protocol` 字段。
+    pub protocol: String,
+    /// 条目的 `tag` 字段（未声明 = `None`）。
+    pub tag: Option<String>,
+}
 
 /// per-plugin 配置段句柄：只能看到该插件自己的条目（段隔离由构造保证——
 /// 拿到 [`PluginConfig`] 就拿不到全局根）。
@@ -73,6 +108,177 @@ impl<'a> PluginConfig<'a> {
     }
 }
 
+/// 逐条目枚举结果（#746）：一条目一身份 + 一段。
+#[derive(Debug, Clone)]
+pub struct ConfigEntry {
+    /// 该条目的精确身份。
+    pub target: ConfigTarget,
+    /// 该条目的配置段本体。
+    pub section: serde_json::Value,
+}
+
+/// 逐条目**校验**（#746）：重复 tag 在**任何插件 build 之前**失败。
+///
+/// **查重范围 = 同一布局内**（`outbounds[]` 内自成一组、`inbounds[]` 内另成一
+/// 组）——两个布局是**两个命名空间**：**跨布局同 tag 放行**（Go
+/// `app/proxyman/{inbound,outbound}` 两管理器各查各的表，同语义）。
+///
+/// **Go parity（R5 更正：不是 Rust-only 加固）**：Go 两管理器登记 handler 时
+/// 同布局重复 tag 返回 `existing tag found`、`core/xray.go` 原样上抛 ⇒ **Go
+/// 启动即拒**；本仓生产主路入站登记查重 ✓、gRPC `add_outbound` 查重 ✓。
+/// 与 Go 的真实差异只在：生产主路**启动时的出站**重复 tag 走 `ohm.add` 的
+/// upsert（静默后者覆盖）——既有 parity 缺口（bd 2k2yd，不在本单）；框架路
+/// 此处与 Go 对齐（fail-visible 优先于静默接受歧义路由名）。
+///
+/// 返回 Err ⇒ 调用方**零 build**。
+pub fn validate_entry_tags(root: &serde_json::Value) -> Result<(), ConfigError> {
+    for layout in [ConfigLayout::Outbound, ConfigLayout::Inbound] {
+        let Some(items) = root.get(layout.key()).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut seen: Vec<&str> = Vec::new();
+        for item in items {
+            let Some(tag) = item.get("tag").and_then(|t| t.as_str()) else {
+                continue;
+            };
+            if seen.contains(&tag) {
+                return Err(ConfigError::Invalid {
+                    key: format!("{}[] tag={tag}", layout.key()),
+                    reason: "duplicate tag within the same layout namespace".to_owned(),
+                });
+            }
+            seen.push(tag);
+        }
+    }
+    Ok(())
+}
+
+/// 逐条目枚举（#746）：按 `outbounds[]` → `inbounds[]` **逐条目走一次**，
+/// 每条目产出**精确身份**（[`ConfigTarget`]）+ **自己那条**段。
+///
+/// - **重复 tag ⇒ Err**（[`validate_entry_tags`]）⇒ 失败发生在任何 build 之前。
+/// - 无 tag 的同 protocol 重复条目：身份靠 `original_index` 区分 ⇒ **互不相同**；
+///   身份全部字段来自配置内容 ⇒ **两次装配同一份配置 ⇒ 身份相同**（稳定）。
+/// - 跨布局同 protocol：身份含 `layout` ⇒ **不串**（namespace 分离）。
+/// - **畸形条目 ⇒ Err**（N4，fail-visible）：条目缺 `protocol`、`tag` 非字符串、
+///   布局键存在但非数组——本 API 无兼容包袱，静默略过与自身定位相悖 （生产主路 `xray-conf`
+///   在更早的解析层已拦截，本面是最后一道网）。
+pub fn config_entries(root: &serde_json::Value) -> Result<Vec<ConfigEntry>, ConfigError> {
+    validate_entry_tags(root)?;
+    let mut entries = Vec::new();
+    for layout in [ConfigLayout::Outbound, ConfigLayout::Inbound] {
+        match root.get(layout.key()) {
+            None => continue,
+            Some(v) if v.is_null() => continue,
+            Some(v) => {
+                let items = v.as_array().ok_or_else(|| ConfigError::Invalid {
+                    key: layout.key().to_owned(),
+                    reason: "must be a JSON array".to_owned(),
+                })?;
+                for (index, item) in items.iter().enumerate() {
+                    let proto = item.get("protocol").and_then(|p| p.as_str()).ok_or_else(|| {
+                        ConfigError::Invalid {
+                            key: format!("{}[{index}]", layout.key()),
+                            reason: "missing `protocol` (or not a string)".to_owned(),
+                        }
+                    })?;
+                    let tag = match item.get("tag") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(v) => Some(
+                            v.as_str()
+                                .ok_or_else(|| ConfigError::Invalid {
+                                    key: format!("{}[{index}].tag", layout.key()),
+                                    reason: "must be a string".to_owned(),
+                                })?
+                                .to_owned(),
+                        ),
+                    };
+                    entries.push(ConfigEntry {
+                        target: ConfigTarget {
+                            layout,
+                            original_index: index,
+                            protocol: proto.to_owned(),
+                            tag,
+                        },
+                        section: item.clone(),
+                    });
+                }
+            },
+        }
+    }
+    Ok(entries)
+}
+
+/// 逐条目 build 结果（#746）：一条目一插件实例。
+///
+/// **命名 = [`BuiltPluginEntry`]**（R7/S6：与 `xray_conf::BuiltEntry` 同名异义
+/// ——两 crate 同被 xray-cli 依赖，混淆面真实存在）。
+pub struct BuiltPluginEntry {
+    /// 该条目的精确身份。
+    pub target: ConfigTarget,
+    /// 该条目专属的插件实例（**每条目一份** ⇒ 同 protocol 多条目互不共享
+    /// 已 build 状态）。
+    pub plugin: Arc<dyn Plugin>,
+}
+
+/// 逐条目装配（#746）：**逐条目走一次**，每个条目用**专属 ctx**（段已绑定）
+/// build 一次——同 protocol 的多个条目各自拿到**自己那条**段（**不**按 protocol
+/// 名回扫 root）。
+///
+/// `recipe` = **ctx 配方的唯一来源**（装配根 [`crate::assembly::CtxRecipe`]）——
+/// 池 / 指纹 / 审计环 / scope / 配置根与生产装配**同源**（打回项 C8：禁第二份
+/// 手抄配方）。
+///
+/// `resolve` = 条目 → 插件实例的解析面（调用方决定哪个实例服务哪个条目；
+/// 同 protocol 多条目须给**不同实例**，否则一份实例被 build 两次 ⇒ 插件
+/// 自身的「只 build 一次」契约违例）。返回 `None` = 该条目不参与本链
+/// （双轨共存：未插件化协议跳过）。
+///
+/// **重复 tag ⇒ Err，且零 build**（[`validate_entry_tags`] 先跑）。
+///
+/// **一条畸形条目 ⇒ 全部候选插件回滚**：任一条目 build 失败 ⇒ 已 build 的
+/// 候选插件**全部丢弃**（不进返回值）⇒ 返回 `Err`（fail-visible，禁半发布）。
+///
+/// **已知限制（#746 余项，治理票 bd c3q5l）**：本件的「每条目一份插件实例」要求
+/// 调用方提供**不同实例**（同 protocol 多条目 ⇒ `resolve` 须给出不同实例）；而
+/// `PluginRegistry` 按**插件名唯一**（重名 = 装配门 `Duplicate`，L5 治理面）⇒ 生产
+/// 装配根**尚不能**为同 protocol 多条目各建一个插件实例。bd c3q5l（注册表实例键、
+/// state_loop ctx 表、依赖解析）落地后本路径才可作生产默认；在此之前，生产面
+/// 的逐条目隔离由**转换面**承担（`xray-cli` 的 `per_entry_convert` 族各转各的
+/// handler ⇒ 各走各的上游；读族级共享插件状态的族仍 fail-visible 拒绝）。
+pub fn build_plugins_per_entry(
+    recipe: &crate::assembly::CtxRecipe,
+    mut resolve: impl FnMut(&ConfigTarget) -> Option<Arc<dyn Plugin>>,
+) -> Result<Vec<BuiltPluginEntry>, PluginError> {
+    let entries = config_entries(recipe.config_root())?;
+    let mut built: Vec<BuiltPluginEntry> = Vec::new();
+    for entry in entries {
+        let Some(plugin) = resolve(&entry.target) else {
+            continue;
+        };
+        // N5（fail-visible）：同一实例被 resolve 给两个条目 = 二次 build 违约
+        //（插件自身的「只 build 一次」契约）——`Arc::ptr_eq` 一行拦截。
+        if built.iter().any(|b: &BuiltPluginEntry| Arc::ptr_eq(&b.plugin, &plugin)) {
+            return Err(PluginError::Other(
+                format!(
+                    "plugin {} resolved to a second config entry ({}[] #{}) — one instance must build once",
+                    plugin.name(),
+                    entry.target.layout.key(),
+                    entry.target.original_index
+                )
+                .into(),
+            ));
+        }
+        // ctx 段路由底座 = **本条目**（绑定即精确）；ctx 配方**取自装配根**
+        // （能力面齐全：池 / 指纹 / 审计环 / scope 与生产一致）。
+        let mut ctx = recipe.ctx(plugin.name()).bind_target(entry.target.clone(), entry.section);
+        // build 失败 ⇒ 已 build 的候选插件全部丢弃（回滚）⇒ 整链 Err。
+        guarded_build(&plugin, &mut ctx)?;
+        built.push(BuiltPluginEntry { target: entry.target, plugin });
+    }
+    Ok(built)
+}
+
 /// 配置驱动装配辅助（P3-2 演示面）：按 `outbounds[]/inbounds[]` 条目序遍历，
 /// `protocol` 命中注册链插件的逐个 `build(ctx)`（panic 装甲同装配管线），返回
 /// build 完成的插件名名单（配置序）。
@@ -81,42 +287,33 @@ impl<'a> PluginConfig<'a> {
 ///   收敛后未注册 = 装配门 `Err`）。
 /// - 注册链插件全程无条目 → 不 build、不报错（配置没配该协议 = 合法态； 「插件被 build 但缺段」的
 ///   fail-fast 在 `ctx.section()?`）。
-/// - ctx 构造配方与装配根同款（StdEnv/SystemClock/derive_fingerprint；build 期插件禁
+/// - ctx 配方走 [`crate::assembly::CtxRecipe`]（R7/S6：**禁第二份手抄配方**； 本路径无装配根共享面
+///   ⇒ 池不接线（取池 fail-visible）、审计环/scope 独享 一份；build 期插件禁
 ///   spawn——L1——故逐插件短命 scope 无残留）。
 pub fn build_plugins_from_config(
     config_root: &serde_json::Value,
     plugins: &[Arc<dyn Plugin>],
 ) -> Result<Vec<&'static str>, PluginError> {
+    let recipe = crate::assembly::CtxRecipe::new(
+        ArmScope::new(),
+        derive_fingerprint(None),
+        config_root.clone(),
+        Arc::new(crate::audit::AuditHandle::new(crate::audit::DEFAULT_AUDIT_RING_CAP)),
+        None,
+    );
     let mut built = Vec::new();
-    for layout in ["outbounds", "inbounds"] {
-        let Some(items) = config_root.get(layout).and_then(|v| v.as_array()) else {
+    for entry in config_entries(config_root)? {
+        let Some(plugin) = plugins.iter().find(|p| p.name() == entry.target.protocol) else {
             continue;
         };
-        for entry in items {
-            let Some(proto) = entry.get("protocol").and_then(|p| p.as_str()) else {
-                continue;
-            };
-            let Some(plugin) = plugins.iter().find(|p| p.name() == proto) else {
-                continue;
-            };
-            if built.contains(&plugin.name()) {
-                continue;
-            }
-            let mut ctx = PluginContext::new(
-                plugin.name(),
-                crate::scope::ArmScope::new(),
-                Arc::new(SystemClock),
-                derive_fingerprint(None),
-                Arc::new(StdEnv),
-                config_root.clone(),
-                LogFacade::new(plugin.name(), vec![]),
-                // 配置驱动 build 无装配根共享面 → 本次调用共享一份环
-                //（nn8os 2a：同一装配动作的事件落同一审计流）。
-                Arc::new(crate::audit::AuditHandle::new(crate::audit::DEFAULT_AUDIT_RING_CAP)),
-            );
-            guarded_build(plugin, &mut ctx)?;
-            built.push(plugin.name());
+        if built.contains(&plugin.name()) {
+            continue;
         }
+        // 逐条目绑定（#746）：ctx 绑到**那一条**段 ⇒ `ctx.section()` 直返它
+        //（未绑定 ctx 的 `section()` 是 fail-visible，见 `PluginContext::section`）。
+        let mut ctx = recipe.ctx(plugin.name()).bind_target(entry.target, entry.section);
+        guarded_build(plugin, &mut ctx)?;
+        built.push(plugin.name());
     }
     Ok(built)
 }
@@ -456,7 +653,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::plugin::{Lifecycle, PluginContract};
+    use crate::{
+        context::PluginContext,
+        plugin::{Lifecycle, PluginContract},
+    };
 
     /// 记录 build 期看到的段（段隔离断言锚）。seen 是 build 期运行时写入，
     /// 无声明期初始化值 → OnceLock（非 LazyLock）。

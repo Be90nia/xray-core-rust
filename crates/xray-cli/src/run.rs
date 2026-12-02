@@ -187,6 +187,17 @@ pub async fn execute(args: RunArgs) -> Result<()> {
         return dump_config(&args);
     }
 
+    // 启动入口先校验 scope 三轴上限配置（#744 fail-closed）：非法 ⇒ **干净报错
+    // 退出**（非零退出码 + 一行错误，**无 panic 回溯**）。库侧 `domain_limits()`
+    // 的 panic 只是**内部不变量守卫**（启动入口已校验；走到那里仍非法 = 调用方
+    // 绕过了入口）。
+    let scope_limits = xray_frame::limits::DomainLimits::try_from_env().map_err(|reason| {
+        CliError::InvalidConfig(format!(
+            "XRAY_FRAME_SCOPE_LIMITS 非法（期望 域.轴=正整数[,域.轴=正整数]；域 = \
+             arm/conn/component，轴 = max_concurrency/max_pending/max_tracked）：{reason}"
+        ))
+    })?;
+
     // 注意:Go `xray run` 不向 stdout 打印版本信息(仅通过 log 系统)。
     // Rust 此前 print_version 到 stdout 会污染 V2RayN 等 GUI 客户端的
     // 进程 stdout 解析/测速判定。版本信息由 `xray version` 子命令提供。
@@ -211,6 +222,23 @@ pub async fn execute(args: RunArgs) -> Result<()> {
     // tracing 日志与 Go loglevel 单一事实源对齐；未配 log 节时默认 warn，
     // 对齐 Go infra/conf/log.go 默认 Warning（此前固定 "info" 绕过 loglevel）。
     init_tracing(loglevel_directive(&config));
+    // R2（评审 B3）：arm 域当前**混账**——accept/serve 泵 + 每连接任务 + 插件
+    // 长驻任务（如 vmess 清理循环）同账，分账归 bd 34nb2。操作员设了并发闸时
+    // 值过小会被长驻任务饿死连接 ⇒ 启动期落一条 WARN 点名该约束（subscriber
+    // 已就绪，与 037f 同位——不静默丢）。
+    // 第 4 轮复验补：component 域同病——transport accept 泵 / supervise 长驻任务
+    // 与每连接握手任务同账，并发闸 = 1 时连接永久排队（无拒绝、无日志、客户端
+    // 超时）⇒ 同样启动期点名。
+    if scope_limits.arm.concurrency.is_some() {
+        tracing::warn!(
+            "arm.max_concurrency 已设置：arm 域当前混账（accept/serve 泵 + 每连接任务 + 插件长驻任务同账，分账归 bd 34nb2），值过小会被长驻任务饿死连接（有效并发 = N − 臂上长驻任务数）；建议不设或给足余量"
+        );
+    }
+    if scope_limits.component.concurrency.is_some() {
+        tracing::warn!(
+            "component.max_concurrency 已设置：component 域当前混账（transport accept 泵 / supervise 等长驻任务与每连接握手任务同账，分账归 bd 34nb2），值过小会使新连接永久排队（无拒绝日志、客户端超时）；建议不设或给足余量"
+        );
+    }
     // 票 037f：Go env 家族里 Rust 未实现的 flag（browser.dialer / tun.fd）被
     // 设置时启动期 warn 指名（subscriber 已就绪，不静默丢）。
     xray_common::platform::env::warn_unsupported_env_flags();

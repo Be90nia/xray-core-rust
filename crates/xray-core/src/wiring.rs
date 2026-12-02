@@ -506,18 +506,14 @@ impl MuxCarrierHandler {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         if is_mux_carrier(dest) {
             // §3.5.6 ①类：mux carrier 连接任务归本 inbound 的托管 scope，停机随 scope 取消。
-            let spawned = self.plugin_ctx.spawn(crate::inbound::handle_mux_inbound_link(
+            // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
+            // 归 ArmScope::spawn（xray-frame R3 共享件）；拒发 = link 随 drop 断开
+            //（持有件留痕，此处不再复述「scope closed」——容量拒绝不是停机）。
+            let _ = self.plugin_ctx.spawn(crate::inbound::handle_mux_inbound_link(
                 link,
                 Arc::clone(&self.inner),
                 access.as_ref().and_then(|a| a.allowed_network),
             ));
-            if spawned.is_err() {
-                // 停机闸已关：link 随 drop 断开，留可诊断日志（禁静默丢）。
-                tracing::warn!(
-                    tag = self.inner.tag(),
-                    "mux carrier: scope closed at shutdown, dropping link"
-                );
-            }
             return Box::pin(std::future::ready(()));
         }
         match access {

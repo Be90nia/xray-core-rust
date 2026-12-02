@@ -159,30 +159,24 @@ impl SessionMap {
         map.insert(session_id.to_string(), Arc::clone(&session));
         drop(map);
 
-        // spawn reap timer（§3.5.6 ①类：归 hub 托管口，listener close 关闸即不上新）
+        // spawn reap timer（§3.5.6 ①类：归 hub 托管口，listener close 关闸即不上新）。
+        // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数归
+        // 持有件（R3/S7 共享件）；拒发 = 本会话无 30s reap 兜底（GET 未到即会话
+        // 滞留至 hub 收口——容量 WARN 是唯一留痕）。
         let self_clone = Arc::clone(self);
         let sid = session_id.to_string();
         let session_clone = Arc::clone(&session);
-        if self
-            .scope
-            .spawn(async move {
-                tokio::select! {
-                    _ = session_clone.wait_fully_connected() => {
-                        // GET arrived, session lives as long as the GET connection.
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                        // 30s without GET → reap（对齐 Go hub.go:86-88：Delete + queue.Close）。
-                        self_clone.remove(&sid).await;
-                    }
+        let _ = self.scope.spawn(async move {
+            tokio::select! {
+                _ = session_clone.wait_fully_connected() => {
+                    // GET arrived, session lives as long as the GET connection.
                 }
-            })
-            .is_err()
-        {
-            crate::LOG.debug(format!(
-                "splithttp hub: scope closed at shutdown, session reap not armed — rejected {}",
-                self.scope.rejected_spawns()
-            ));
-        }
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                    // 30s without GET → reap（对齐 Go hub.go:86-88：Delete + queue.Close）。
+                    self_clone.remove(&sid).await;
+                }
+            }
+        });
 
         Ok(session)
     }

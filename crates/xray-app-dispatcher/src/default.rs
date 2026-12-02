@@ -1535,12 +1535,16 @@ impl DefaultDispatcher {
         });
         let fut = SKIP_DNS_RESOLVE.scope(skip_dns_resolve, fut);
 
-        // 停机窗内 scope 已关：拒发必须回错（否则连接静默挂住等对端超时）。
-        // ComponentScope 内部已记 warn，此处只负责把失败交给调用方。
-        self.scope
-            .spawn(fut)
-            .map(|_| ())
-            .map_err(|_| DispatcherError::Other("dispatcher shutting down".into()))
+        // 停机窗内 scope 已关 / 容量触顶：拒发必须回错（否则连接静默挂住等对端
+        // 超时）。分流留痕与计数归 ComponentScope::spawn（xray-frame R3 共享件），
+        // 此处把 typed 原因交给调用方（F-6：容量拒绝不得改写成「shutting down」
+        // ——那会让排障指向停机而非过载）。
+        self.scope.spawn(fut).map(|_| ()).map_err(|err| {
+            DispatcherError::Other(match err {
+                skeleton_infra::fx::AdmissionError::Closed => "dispatcher shutting down".into(),
+                other => format!("dispatcher spawn admission rejected: {other}"),
+            })
+        })
     }
 }
 

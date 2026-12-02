@@ -199,10 +199,12 @@ pub async fn serve_vmess(
         let history = Arc::clone(&history);
         let tls = tls.clone();
         let header = header.clone();
-        // 停机竞态（A1，audit 2026-11-15）：arm scope 闸已关 = 预期拒发（账本已计数
-        // `rejected_spawns`）⇒ debug 留痕、连接随 drop 关闭；旧 `.expect` 会在
-        // 「accept 已出连接 + 闸刚关」窗口炸掉整个 accept 循环。
-        let spawned = ctx.spawn(async move {
+        // 停机竞态（A1，audit 2026-11-15）：arm scope 闸已关 = 预期拒发；
+        // 旧 `.expect` 会在「accept 已出连接 + 闸刚关」窗口炸掉整个 accept 循环。
+        // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
+        // 归 ArmScope::spawn（xray-frame R3 共享件）；句柄即弃 = 拒发即丢本
+        // 连接（conn 随闭包 drop ⇒ 对端读 EOF）。
+        let _ = ctx.spawn(async move {
             let result = if let Some(acc) = tls {
                 match accept_stream_with_timeout(acc.accept(stream), TLS_HANDSHAKE_TIMEOUT).await {
                     Ok(tls_stream) => {
@@ -248,9 +250,6 @@ pub async fn serve_vmess(
                     .info(format!("vmess connection ended with error peer={peer} error={e}"));
             }
         });
-        if spawned.is_err() {
-            crate::VMESS_LOG.debug("arm scope closed at shutdown, dropping connection");
-        }
     }
 }
 

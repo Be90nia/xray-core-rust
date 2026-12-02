@@ -202,7 +202,7 @@ pub async fn listen(
     // accept 泵托管口（§3.5.6 ①）：stop 面 = transport 族关闸档（ADR-0004 §2.2 Q1）
     // ——`close()` 关 QUIC 栈（accept 收 None）+ 关闸拒新。
     let scope = xray_frame::scope::ComponentScope::new(format!("quic-accept:{local}"));
-    spawn_quic_accept(&scope, endpoint, gate, handler);
+    spawn_quic_accept(&scope, endpoint, gate, handler)?;
 
     Ok(Box::new(QuicListener { local, endpoint: listener_endpoint, scope }))
 }
@@ -247,7 +247,7 @@ fn spawn_quic_accept(
     endpoint: quinn::Endpoint,
     gate: Arc<HandshakeGate>,
     handler: ConnHandler,
-) {
+) -> io::Result<()> {
     scope
         .spawn(async move {
         loop {
@@ -289,7 +289,10 @@ fn spawn_quic_accept(
             });
         }
         })
-        .expect("freshly created scope never closed");
+        // 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒ 干净
+        // 报错拒起（R3/F-2：禁 panic、禁半启动）。
+        .map_err(|err| io::Error::other(format!("quic-accept accept loop spawn rejected: {err}")))?;
+    Ok(())
 }
 
 /// quinn (SendStream, RecvStream) + tokio DuplexStream 桥接的 Connection。
@@ -766,7 +769,8 @@ mod tests {
         let gate = HandshakeGate::new(1); // 容量 1：单名额可观测占用/释放
         // 账本必须在测试存活期内持有：accept 泵住在它里面。
         let scope = xray_frame::scope::ComponentScope::new("quic-accept:gate-test");
-        spawn_quic_accept(&scope, endpoint, Arc::clone(&gate), echo_handler());
+        spawn_quic_accept(&scope, endpoint, Arc::clone(&gate), echo_handler())
+            .expect("quic accept 泵启动（fresh scope 首拒必先拒起）");
 
         // 永挂验证器 + 完成信号（entered ⇒ 服务器已接纳该连接并回过飞行包）。
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();

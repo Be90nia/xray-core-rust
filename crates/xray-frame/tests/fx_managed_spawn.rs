@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use skeleton::{clock::SystemClock, config::MockEnv};
-use skeleton_infra::fx::{ScopeClosed, cancel_pair};
+use skeleton_infra::fx::{AdmissionError, cancel_pair};
 use xray_frame::{
     context::{PluginContext, derive_fingerprint},
     logging::LogFacade,
@@ -56,7 +56,7 @@ async fn close_broadcasts_and_cascades_to_child_scope() {
     let child = ConnScope::child_of(&fx);
     let observe = child.spawn(std::future::pending::<()>()).expect("子 scope 新建即 accepting");
 
-    fx.close();
+    fx.cancel();
     // 事件驱动级联（监视任务挂 watch `changed()`，无定时器）：纯让渡等监视任务
     // 跑一拍——无睡眠余量问题（CI timer 饿死面，bd P2-6 同款回避）。
     for _ in 0..200 {
@@ -81,18 +81,24 @@ async fn close_allows_in_flight_join_and_expect_body_idle_passes() {
     let fx = ArmScope::new();
     let ctx = ctx_with(Arc::clone(&fx));
     let spawned = ctx.spawn(async { "in-flight value" }).expect("scope accepting");
-    fx.close();
-    assert!(matches!(ctx.spawn(async {}), Err(ScopeClosed)), "闸关后新 spawn 必拒");
+    fx.cancel();
+    assert!(
+        matches!(ctx.spawn(async {}), Err(AdmissionError::Closed)),
+        "闸关后新 spawn 必拒（typed：闸关 = Closed）"
+    );
     assert_eq!(spawned.join().await, Ok("in-flight value"));
     fx.fx().expect_body_idle();
 }
 
-/// ④ 取消令牌可观察（按 udf 实测语义写，fx.rs 内测⑨同形，不臆造）：
-/// 取消源留装配根（测试即装配根），任务经托管口携带观察面判停——
-/// `cancelled()` 在 false→true 前不返回；close 只关 accepting 闸、不触发取消
-/// （fx.rs close 契约），`source.cancel()` 才是触发点。
+/// ④ 取消令牌可观察（#747 语义）：`PluginContext::token()` 返回 **arm 自有令牌**
+/// ——`ArmScope::cancel()` 后即 cancelled（取消权归 xray-frame：cancel 与
+/// `shutdown_timeout()` 共用同一条幂等转换：关闸 → 发取消信号 → 级联子 scope）。
+///
+/// 旧断言（「close 只关闸不触发取消」）是 #747 之前的语义，被本锚点取代：
+/// arm 级取消权归 xray-frame（udf 内建源旧形态只在停机/Drop 取消 ⇒ 观察不到
+/// arm 级 close）。
 #[tokio::test]
-async fn cancel_token_observable_and_close_does_not_cancel() {
+async fn cancel_token_observable_and_close_cancels_arm_token() {
     let (source, token) = cancel_pair();
     let fx = ArmScope::new();
     let ctx = ctx_with(Arc::clone(&fx));
@@ -104,9 +110,13 @@ async fn cancel_token_observable_and_close_does_not_cancel() {
         })
         .expect("scope accepting");
 
-    fx.close();
-    assert!(!ctx.token().is_cancelled(), "close 只关 accepting 闸，不触发取消");
+    fx.cancel();
+    assert!(
+        ctx.token().is_cancelled(),
+        "close 后 arm 自有令牌必 cancelled（#747：取消权归 xray-frame）"
+    );
 
+    // 外部源（与 arm 自有源无关）仍按自身取消面走。
     source.cancel();
     assert_eq!(observe.join().await, Ok(true));
 }

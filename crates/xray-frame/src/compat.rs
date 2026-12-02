@@ -29,7 +29,7 @@ use std::{
 };
 
 use skeleton::clock::{Clock, SystemClock};
-use skeleton_infra::fx::{FxScope, ScopeClosed, Spawned, TaskError};
+use skeleton_infra::fx::{AdmissionError, FxScope, ScopeClosed, Spawned, TaskError};
 
 use crate::logging::LogFacade;
 
@@ -274,6 +274,31 @@ fn warn_rejected<T>(log: &LogFacade, label: &str, spawned: &Result<Spawned<T>, S
     if spawned.is_err() {
         log.warn(format!("{label}: spawn rejected (scope closed)"));
     }
+}
+
+/// 托管 spawn 的**有界**收割版（#744）：同 [`spawn_reaping_ticked`] 的收割节流，
+/// 但走 udf **有界准入口** `try_spawn_tracked`——三轴上界触顶时回 **typed**
+/// [`AdmissionError`]（`PendingFull` / `TrackedFull`），**不**折成闸关
+/// （`Closed` 只表示准入闸已关）。
+///
+/// 无界档（`FxScope::new()` 默认）语义与旧口 `spawn_tracked` 等价：容量上界
+/// 未设 ⇒ 恒成功 ⇒ 唯一差异是错误面（`Closed` 取代 `ScopeClosed`）与
+/// `NoRuntime`（非 runtime 上下文 typed 取代 panic）。
+#[inline(always)]
+pub fn spawn_reaping_bounded<T>(
+    scope: &FxScope,
+    log: &LogFacade,
+    label: &str,
+    tick: Option<&AtomicUsize>,
+    fut: impl Future<Output = T> + Send + 'static,
+) -> Result<Spawned<T>, AdmissionError>
+where
+    T: Send + 'static,
+{
+    if tick.is_none_or(|t| t.fetch_add(1, Ordering::Relaxed) % REAP_EVERY == 0) {
+        reap_into(scope, log, label);
+    }
+    scope.try_spawn_tracked(fut)
 }
 
 /// 同 [`spawn_reaping`]，`tick` 由**该 scope 自持**（每 scope 一个计数）：`None`

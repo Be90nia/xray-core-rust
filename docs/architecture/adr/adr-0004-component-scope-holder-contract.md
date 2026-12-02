@@ -1,4 +1,4 @@
-# ADR-0004：组件自有 scope 持有件——统一持有者契约（close 只关闸 / drain 才 abort / Drop 不作保证）
+# ADR-0004：组件自有 scope 持有件——统一持有者契约（close_gate 只关闸 / cancel 发取消 / drain 才 abort / Drop 不作保证）
 
 - 状态：**Accepted**（PM 拍板 2026-11-09；六项裁决见 §3；本目录 README 索引补录并入 B3 文档批）
 - 日期：2026-11-09
@@ -85,19 +85,23 @@ Rust 侧现状相反的一半在更上一层：arm scope 停机排空**确实 ab
 |---|---|---|---|
 | **关闸档** | **transport 族**：splithttp / hysteria / websocket / httpupgrade / naive | 只 `close_gate()`：拒新连接，**不杀已建立连接**（在途按 Go 口径服务到 EOF） | Go 26.10.17 `listener.Close()` 一律不杀已建立连接（§背景 对拍基线 5 处） |
 | **排空档** | **arm / dispatcher / tun 族** | `drain(timeout)`：关闸 + abort 在途 + 等净；停机后 `in_flight == 0` | Rust 现行口径（bd a9xgp：`arm.arm_scope().shutdown_timeout`，`inbound.rs:3766`） |
+| **取消档**（2026-12-02 增补 · PM 拍板 · 设计 #747） | **arm / conn 族**（`ArmScope`） | `cancel()`：关闸 + **发协作取消信号**（自有取消源，`PluginContext::token()` 可观测）+ 级联子 `ConnScope`；**不** abort、**不**等净 | udf `FxScope::with_source`：取消权归 xray-frame，udf 停机/Drop 不代取消；arm 的排空入口 `shutdown_timeout` **内部先走本档**再 abort 等净 |
 
 ⇒ **同一进程内两种停机观感是刻意分层**（R2），非缺陷；须在 B3 文档批写明，避免下一轮审计又判成「不一致缺陷」。
 
 **过渡例外（PM 补裁 2026-11-09，实施中发现的 Q1 ↔ §2.4 张力）**：`transport-naive` 的 `InboundHandler::close`（`inbound.rs` 的 async close 面）**当前实现有显式 `drain(100ms)`**，其行行为属**排空**而非关闸——与上表「transport 族 = 关闸档」的目标态不一致。**B1 按 §2.4 #9 处置列执行：保留 drain、只改名 `shutdown_timeout`→`drain`、doc 写实现事实**（`close()` 显式排空为唯一「在途归零」口；Drop 不作中止保证）；**Q1 的关闸档是目标态，属线行为变更，须独立对拍票**（与 P1 同款纪律：不夹带在契约归一里）。B3 文档批须逐字写明「naive 现行为 = 排空档（过渡），目标态 = 关闸档（待对拍票）」，否则下次审计会把过渡态判成缺陷或把目标态当已实现。
 
-**Q2 close 是关闸还是排空（语义必须用不同名字表达）**——两个动词，**不可混用、不可同名**：
+**Q2 close 是关闸、取消还是排空（语义必须用不同名字表达）**——**三个动词，不可混用、不可同名**（2026-12-02 由两个增为三个，PM 拍板）：
 
 - `close_gate()`：**同步、幂等**；只关 accepting 闸（拒新 spawn，放行在途）；**不断在途**、不等净、不 abort。语义 = Go `listener.Close()`。
 - `drain(timeout)`：**异步三段**（关闸 → abort 在途 → 等净），返回 udf `ShutdownReport`（panic 载荷 + 未完成数）。**这是唯一能声称「在途归零」的口**。
+- `cancel()`（**取消档**，2026-12-02 增补）：**同步、幂等**；关闸 + **发协作取消信号** + 级联子 scope（`ArmScope` → 子 `ConnScope`）；**不** abort、**不**等净。适用 `ArmScope` 与 `ConnScope`（arm / conn 族）。`ArmScope` 的排空入口 `shutdown_timeout(d)` **内部先走本档**、再 abort 在途、等净 ⇒ **排空档 = 取消档 + 等净**，不是「优雅等任务跑完」。原 `ArmScope::close()` 与 `ConnScope::close()` 均改名 `cancel()`（干净切换）——`close` 一名**不用于任何 scope 持有件**，避免与 `close_gate` 一名两义。
 
 **Q3 Drop 允许做什么**——Drop 只允许释放**与任务存活无关**的资源（socket、QUIC endpoint、文件句柄）；**不得**被当作「在途任务终止」的实现手段。理由：`FxScope` 的 abort-on-drop 只在「最后一份 `Arc<FxScope>` 归零」时可达（`fx.rs:329`），而账本常被多持有者共享（listener / hub / accept 泵各持一份克隆）⇒ Drop-abort 是**时点不确定**的 best-effort；派 C 两处更是**恒不可达**。
 
 ⇒ **契约禁令**：任何 doc / 注释不得写「句柄丢弃即 abort 在途」「Drop 兜底 abort 在途」这类**依赖 Drop 的断言**。可写的事实性表述：「Drop 时 `FxScope` 若为最后一份强引用，则 JoinSet drop ⇒ abort 全组（udf 语义）」。
+
+**Q3 对取消档同样成立（2026-12-02 增补）**：取消档的契约保证**只来自显式 `cancel()`**（及排空档入口 `shutdown_timeout` 内部先走取消档）。`ArmScope` 的 `Drop` 发一次取消**仅为兜底的实现事实**——多持有者下 Drop 时点不确定，**不得**作为停机依赖，也**不得**有任何用例靠 Drop 拿到 cancelled 状态；且 `ConnScope` 持父 `Arc<ArmScope>` 作存活锚 ⇒ 父的 Drop 只在**全部子 scope 消失后**才可达 ⇒ 届时已无可取消对象。可写的事实性表述：「`ArmScope` drop 时对其自有取消源发一次取消；时点不确定，非契约」。
 
 **Q4 环禁令（派 C 的结构性根因）**——被托管任务**不得持有其所在账本的 owner 强引用**。可行形态只有两种：
 

@@ -96,7 +96,8 @@ impl TokioUpdater {
         let should_continue = Arc::clone(&self.should_continue);
         let update_func = Arc::clone(&self.update_func);
         // §3.5.6 ①类托管（bd fsdbw）：任务体只持所需状态副本（不持 `Arc<Self>` ⇒
-        // 无自引用环）。闸关（本账本无 close 调用 ⇒ 不可达）时复位 running，让下次
+        // 无自引用环）。拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime
+        // ERROR）与计数归持有件（R3/S7 共享件）；拒发时复位 running，让下次
         // `wake_up_arc` 重试而不是把 updater 卡死。
         if self
             .scope
@@ -126,10 +127,6 @@ impl TokioUpdater {
             .is_err()
         {
             self.running.store(false, Ordering::SeqCst);
-            tracing::warn!(
-                "kcp updater: scope closed, update tick rejected (rejected {})",
-                self.scope.rejected_spawns()
-            );
         }
     }
 }

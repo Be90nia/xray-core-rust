@@ -354,14 +354,20 @@ async fn listen_httpupgrade(
                     continue;
                 };
                 let ctx = Arc::clone(&ctx);
-                // scope 已关（停机中）：托管口自身已 warn 留痕，连接随 raw 释放。
+                // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）
+                // 与计数归持有件（ScopeRef → ComponentScope 共享分流件，R3/S7）；
+                // 拒发即连接随 raw 释放（对端 EOF）。
                 let _ = loop_scope.spawn(async move {
                     let _permit = permit;
                     run_handshake_task(raw, ctx).await;
                 });
             }
         })
-        .expect("freshly created scope never closed");
+        // 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒ 干净
+        // 报错拒起（R3/F-2：禁 panic、禁「进程活着、入站死了」的半启动）。
+        .map_err(|err| {
+            io::Error::other(format!("httpupgrade {local}: accept loop spawn rejected: {err}"))
+        })?;
 
     // 意外退出监控（同账）：循环只应经 close() 的停机信号退出；panic 会静默杀掉监听。
     scope
@@ -370,7 +376,9 @@ async fn listen_httpupgrade(
             local.to_string(),
             accept_task.join(),
         ))
-        .expect("freshly created scope never closed");
+        .map_err(|err| {
+            io::Error::other(format!("httpupgrade {local}: supervise spawn rejected: {err}"))
+        })?;
 
     Ok(Box::new(HttpUpgradeListener { local, stop, scope }) as Box<dyn TransportListener>)
 }
@@ -441,13 +449,19 @@ async fn listen_unix_httpupgrade(
                     continue;
                 };
                 let ctx = Arc::clone(&ctx);
+                // 拒发分流与限频 WARN 归持有件（R3/S7 共享件）；拒发即连接随 raw 释放。
                 let _ = loop_scope.spawn(async move {
                     let _permit = permit;
                     run_handshake_task(raw, ctx).await;
                 });
             }
         })
-        .expect("freshly created scope never closed");
+        // 监听启动期 spawn（fresh scope 首批）：任何拒发 ⇒ 干净报错拒起（R3/F-2）。
+        .map_err(|err| {
+            io::Error::other(format!(
+                "httpupgrade-unix {log_ident}: accept loop spawn rejected: {err}"
+            ))
+        })?;
 
     // 意外退出监控（同账）：panic 静默杀掉监听 ⇒ error! 留痕（accept_policy 铁律 3）。
     scope
@@ -456,7 +470,11 @@ async fn listen_unix_httpupgrade(
             path,
             accept_task.join(),
         ))
-        .expect("freshly created scope never closed");
+        .map_err(|err| {
+            io::Error::other(format!(
+                "httpupgrade-unix {log_ident}: supervise spawn rejected: {err}"
+            ))
+        })?;
 
     Ok(Box::new(HttpUpgradeListener { local, stop, scope }) as Box<dyn TransportListener>)
 }

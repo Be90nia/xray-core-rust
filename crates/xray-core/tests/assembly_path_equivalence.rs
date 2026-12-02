@@ -444,6 +444,82 @@ fn crate_ib(kind: &str, tag: &str) -> BuiltInbound {
     }
 }
 
+/// ③ 之「同 protocol 多条目」子项的**行为级取证**（#746 打回项 C14）。
+///
+/// 台账 ③ 原先把「同 protocol 只转首个」笼统记为框架路额外门，但**未对子项
+/// 取证** ⇒ 口径变更（per-entry 族逐条目放行）时台账不会红。本测试补该取证：
+///
+/// - **per-entry 族**（转换缝逐条目独立，如 `trojan`/`socks`/… core 单出站 构建族）：同 protocol
+///   **两个 outbound** ⇒ **两个都达桥**（各转各的 handler ⇒
+///   各走各的上游）——不再有「只转首个」差异。
+/// - **共享状态族**（转换缝读族级共享插件的已 build 状态，如 `vless`/`vmess` dial_fn 族）：同
+///   protocol 两个 outbound ⇒ **第二个被拒**，且 **reason 点名** （「shared plugin
+///   state」）——语义错必须 fail-visible，不得静默串状态。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_protocol_multiple_outbounds_are_isolated_per_family() {
+    // ── per-entry 族（trojan = core 单出站构建族）：两个条目都达桥。 ──
+    // 条目数据须是**可解析的** trojan 客户端配置（core 族转换缝读条目自身的
+    // `servers[0]` ⇒ 两个条目各自一份 ⇒ 各走各的上游）。
+    let trojan_entry = |tag: &str, port: u16| {
+        let mut e = ob("trojan", tag);
+        e.entry.data = serde_json::to_vec(&serde_json::json!({
+            "servers": [{ "address": "example.com", "port": port, "password": "pw" }]
+        }))
+        .expect("json");
+        e
+    };
+    let mut cfg = BuiltConfig::default();
+    cfg.outbounds.push(trojan_entry("trojan-a", 443));
+    cfg.outbounds.push(trojan_entry("trojan-b", 8443));
+    let root = serde_json::json!({
+        "outbounds": [
+            section("trojan", serde_json::json!({})),
+            section("trojan", serde_json::json!({})),
+        ]
+    });
+    let p = project_assembly(&cfg, root).await;
+    assert!(
+        p.bridge_tags.contains(&"trojan-a".to_string())
+            && p.bridge_tags.contains(&"trojan-b".to_string()),
+        "③ per-entry 族：同 protocol 两个 outbound 必须**都达桥**（各走各的上游）：桥={:?} 失败面={:?}",
+        p.bridge_tags,
+        p.failed
+    );
+    assert!(
+        p.failed.iter().all(|(t, _)| t != "trojan-a" && t != "trojan-b"),
+        "③ per-entry 族：同 protocol 两个 outbound 不得有拒发面：{:?}",
+        p.failed
+    );
+
+    // ── 共享状态族（vless = dial_fn 族，读族级共享插件已 build 状态）：第二个
+    //    被拒且 reason 点名（fail-visible，不得静默串状态）。 ──
+    let mut cfg2 = BuiltConfig::default();
+    cfg2.outbounds.push(ob("vless", "vless-a"));
+    cfg2.outbounds.push(ob("vless", "vless-b"));
+    let root2 = serde_json::json!({
+        "outbounds": [
+            section("vless", vless_out_section()),
+            section("vless", vless_out_section()),
+        ]
+    });
+    let p2 = project_assembly(&cfg2, root2).await;
+    assert!(
+        p2.bridge_tags.contains(&"vless-a".to_string()),
+        "③ 共享状态族：首个条目仍须达桥：{:?}",
+        p2.bridge_tags
+    );
+    assert!(
+        !p2.bridge_tags.contains(&"vless-b".to_string()),
+        "③ 共享状态族：第二个条目不得达桥（串状态 = 语义错）：{:?}",
+        p2.bridge_tags
+    );
+    assert!(
+        p2.failed.iter().any(|(t, r)| t == "vless-b" && r.contains("shared plugin state")),
+        "③ 共享状态族：第二个条目的拒因必须**点名**共享状态（fail-visible）：{:?}",
+        p2.failed
+    );
+}
+
 /// 恒绿防线：多造一条差异必须被判未知（证明台账不是照抄现状的自证）。
 #[test]
 fn unknown_difference_is_reported_not_absorbed() {

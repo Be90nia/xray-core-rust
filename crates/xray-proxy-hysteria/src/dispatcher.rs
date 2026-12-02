@@ -101,13 +101,17 @@ impl Connection for HysteriaUdpConnection {
 
 impl HysteriaUdpConnection {
     /// 从 InterConn（UDP session）构造：spawn XUDP↔UdpMessage 桥接 pump。
-    fn from_udp(ctx: &PluginContext, conn: Arc<InterConn>, default_dest: Destination) -> Self {
+    fn from_udp(
+        ctx: &PluginContext,
+        conn: Arc<InterConn>,
+        default_dest: Destination,
+    ) -> std::io::Result<Self> {
         let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
-        // for_plugin/装配根 scope 均不 close——闸关态=装配 bug，fail-visible。
-        let pump = ctx
-            .spawn(pump_hysteria_udp(conn, server_io, default_dest))
-            .expect("plugin ctx FxScope is never closed (assembly-owned)");
-        Self { inner: client_io, _pump: pump }
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：桥接泵缺位 = 连接不可用，禁 panic。
+        let pump = ctx.spawn(pump_hysteria_udp(conn, server_io, default_dest)).map_err(|err| {
+            std::io::Error::other(format!("hysteria udp bridge pump spawn rejected: {err}"))
+        })?;
+        Ok(Self { inner: client_io, _pump: pump })
     }
 }
 
@@ -421,8 +425,9 @@ pub fn make_hysteria_dial_fn(
                 Network::UDP => {
                     let result = client.udp().await;
                     match result {
-                        Ok(conn) => Ok(Box::new(HysteriaUdpConnection::from_udp(&ctx, conn, dest))
-                            as Box<dyn Connection>),
+                        Ok(conn) => HysteriaUdpConnection::from_udp(&ctx, conn, dest)
+                            .map(|c| Box::new(c) as Box<dyn Connection>)
+                            .map_err(|e| format!("hysteria udp dial: {e}")),
                         Err(e) => {
                             DISPATCH_LOG.warn(format!(
                                 "hysteria udp dial failed: {e} server={server_addr_str}"

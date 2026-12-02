@@ -9,7 +9,7 @@ use skeleton::{
     clock::{MockClock, SystemClock},
     config::{ConfigError, ConfigPort, EnvSource, MockEnv},
 };
-use skeleton_infra::fx::ScopeClosed;
+use skeleton_infra::fx::AdmissionError;
 use xray_frame::{
     context::{PluginContext, derive_fingerprint},
     error::PluginError,
@@ -41,13 +41,15 @@ async fn spawn_joins_value_through_scope() {
 }
 
 /// ② 透传层特有语义（A2 收敛，bd bbvuo）：闸的作用面 = 仅 spawn 托管口——
-/// 拒发错误原样透传 udf `ScopeClosed`（零包装、不裹 PluginError）；而
-/// `with_deadline` 是纯 timeout 形态、不经 accepting 闸，闸关后照常透传值。
+/// 拒发错误原样透传 udf 的 typed 准入错误（零包装、不裹 PluginError；闸关 =
+/// `AdmissionError::Closed`，容量触顶 = `PendingFull`/`TrackedFull`，**禁**
+/// 把容量拒绝折成闸关）；而 `with_deadline` 是纯 timeout 形态、不经 accepting
+/// 闸，闸关后照常透传值。
 /// 机制级「关闸拒发 + 在途不 abort」由 src/scope.rs A2 canonical 覆盖。
 #[tokio::test]
 async fn gate_close_shuts_only_the_spawn_face() {
     let fx = ArmScope::new();
-    fx.close();
+    fx.cancel();
     let ctx = PluginContext::new(
         "stub",
         fx,
@@ -58,7 +60,7 @@ async fn gate_close_shuts_only_the_spawn_face() {
         LogFacade::new("stub", vec![]),
         Arc::new(xray_frame::AuditHandle::new(xray_frame::DEFAULT_AUDIT_RING_CAP)),
     );
-    assert!(matches!(ctx.spawn(async {}), Err(ScopeClosed)));
+    assert!(matches!(ctx.spawn(async {}), Err(AdmissionError::Closed)));
 
     // 闸关不波及其他托管面：with_deadline 照常透传值（作用面独立的负向锚——
     // 若有人把闸检查错误地加进 with_deadline，此处必红）。
@@ -95,7 +97,8 @@ fn section_routes_outbounds_by_protocol() {
         ]
     });
     let ctx = ctx_at("freedom", config);
-    let section = ctx.section().expect("outbound section present");
+    // 兼容语义（首个 protocol 匹配）= **显式** opt-in 的兼容 API（生产默认走绑定面）。
+    let section = ctx.section_first_match().expect("outbound section present");
     assert_eq!(section["settings"]["domainStrategy"], "AsIs");
 }
 
@@ -107,7 +110,10 @@ fn section_falls_back_to_inbounds_by_protocol() {
         ]
     });
     let ctx = ctx_at("dokodemo-door", config);
-    assert_eq!(ctx.section().expect("inbound section present")["settings"]["port"], 10808);
+    assert_eq!(
+        ctx.section_first_match().expect("inbound section present")["settings"]["port"],
+        10808
+    );
 }
 
 #[test]
@@ -163,10 +169,17 @@ fn load_config_section_overrides_env_and_env_backfills() {
         Arc::new(SystemClock),
         derive_fingerprint(Some(FIXED_ADDR)),
         env,
-        config,
+        config.clone(),
         LogFacade::new("freedom", vec![]),
         Arc::new(xray_frame::AuditHandle::new(xray_frame::DEFAULT_AUDIT_RING_CAP)),
     );
+    // 逐条目绑定（生产装配同口径）：ctx 绑到那条段 ⇒ `load_config` 读到它。
+    let entry = xray_frame::config::config_entries(&config)
+        .expect("entries enumerate")
+        .into_iter()
+        .find(|e| e.target.protocol == "freedom")
+        .expect("freedom entry");
+    let ctx = ctx.bind_target(entry.target, entry.section);
     let (port, level) = ctx.load_config(TwoKeysPort).expect("combined source");
     assert_eq!(port, "10808", "段值压过 env 值");
     assert_eq!(

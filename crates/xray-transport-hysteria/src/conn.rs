@@ -860,52 +860,45 @@ impl UdpSessionManager {
             g.udp_idle_timeout
         };
         let clean_inner = Arc::clone(&self.inner);
-        // §3.5.6 ①类托管（bd fsdbw）：闸关（构造期不可达）时 fail-visible 留痕，
-        // 清理循环缺席 ⇒ idle 会话不回收，必须可诊断。
-        if self
-            .scope
-            .spawn(async move {
-                let mut ticker = tokio::time::interval(IDLE_CLEANUP_INTERVAL);
-                // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    ticker.tick().await;
-                    let to_close = {
-                        let g = clean_inner.lock().await;
-                        if g.closed {
-                            return;
-                        }
-                        #[allow(
-                            clippy::disallowed_methods,
-                            reason = "UDP idle 清理墙钟取时；Clock 端口注入待 bd 39hko"
-                        )]
-                        let now = Instant::now();
-                        let mut out = Vec::new();
-                        for (id, sess) in &g.sessions {
-                            if now.duration_since(sess.last_active()) > timeout {
-                                out.push(*id);
-                            }
-                        }
-                        out
-                    };
-                    for id in to_close {
-                        let sess = {
-                            let mut g = clean_inner.lock().await;
-                            g.sessions.remove(&id)
-                        };
-                        if let Some(s) = sess {
-                            let _ = s.close().await;
+        // §3.5.6 ①类托管（bd fsdbw）：清理循环缺席 ⇒ idle 会话不回收（缓增长）。
+        // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
+        // 归持有件（R3/S7 共享件）——启动期本站闸未关，拒发只会是容量触顶，
+        // 持有件限频 WARN 是唯一留痕（本站不重复落日志）。
+        let _ = self.scope.spawn(async move {
+            let mut ticker = tokio::time::interval(IDLE_CLEANUP_INTERVAL);
+            // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let to_close = {
+                    let g = clean_inner.lock().await;
+                    if g.closed {
+                        return;
+                    }
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "UDP idle 清理墙钟取时；Clock 端口注入待 bd 39hko"
+                    )]
+                    let now = Instant::now();
+                    let mut out = Vec::new();
+                    for (id, sess) in &g.sessions {
+                        if now.duration_since(sess.last_active()) > timeout {
+                            out.push(*id);
                         }
                     }
+                    out
+                };
+                for id in to_close {
+                    let sess = {
+                        let mut g = clean_inner.lock().await;
+                        g.sessions.remove(&id)
+                    };
+                    if let Some(s) = sess {
+                        let _ = s.close().await;
+                    }
                 }
-            })
-            .is_err()
-        {
-            crate::LOG.warn(format!(
-                "udp-idle-clean: scope closed at startup — idle UDP sessions will not be reclaimed (rejected {})",
-                self.scope.rejected_spawns()
-            ));
-        }
+            }
+        });
 
         let run_inner = Arc::clone(&self.inner);
         let run_conn = Arc::clone(&conn);

@@ -34,7 +34,7 @@ async fn parent_close_cancels_child_tasks() {
         .expect("子 scope 可 spawn");
     assert!(child.in_flight() >= 1, "任务在途");
 
-    parent.close();
+    parent.cancel();
     wait_idle(&child).await;
     assert!(handle.is_finished(), "父关 → 子任务结束");
 }
@@ -44,14 +44,14 @@ async fn parent_close_cancels_child_tasks() {
 #[tokio::test]
 async fn parent_closed_before_child_registers_observed_immediately() {
     let parent = ArmScope::new();
-    parent.close();
+    parent.cancel();
 
     let child = ConnScope::child_of(&parent);
     assert!(child.is_closed(), "父先关 → 子注册即已关（同步观察）");
     assert!(child.token().is_cancelled(), "级联取消令牌已置位");
     assert!(child.spawn(async {}).is_err(), "已级联关闭的子 scope 拒新任务（fail-closed）");
-    // 幂等：重复观察仍为已关，子侧 close 不 panic。
-    child.close();
+    // 幂等：重复观察仍为已关，子侧 cancel 不 panic。
+    child.cancel();
     assert!(child.is_closed(), "重复观察幂等");
 }
 
@@ -69,7 +69,7 @@ async fn child_wakes_on_parent_close_while_suspended() {
         .expect("子 scope 可 spawn");
 
     let started = std::time::Instant::now();
-    parent.close();
+    parent.cancel();
     let joined = tokio::time::timeout(Duration::from_millis(50), handle.join())
         .await
         .expect("级联唤醒 < 50ms（事件驱动）")
@@ -95,7 +95,7 @@ async fn cascade_has_no_timer_dependency() {
         })
         .expect("子 scope 可 spawn");
 
-    parent.close();
+    parent.cancel();
     let joined = handle.join().await.expect("join");
     assert_eq!(joined, None, "虚拟钟冻结下级联仍即时完成 = 无定时器依赖");
 }
@@ -110,15 +110,15 @@ async fn child_close_does_not_affect_parent() {
         })
         .expect("父 scope 可 spawn");
 
-    child.close();
+    child.cancel();
     wait_idle(&child).await;
     assert_eq!(parent.fx().in_flight(), 1, "子关不影响父的在途任务");
     assert!(!parent_task.is_finished(), "父任务仍在跑");
     // 子关后父仍可继续派生子 scope 并正常关闭（中枢可复用）。
     let child2 = ConnScope::child_of(&parent);
     assert!(child2.spawn(async {}).is_ok(), "子先关后父仍可派生");
-    child2.close();
-    parent.close();
+    child2.cancel();
+    parent.cancel();
     assert!(parent.is_closed());
 }
 
@@ -126,7 +126,7 @@ async fn child_close_does_not_affect_parent() {
 async fn closed_scope_rejects_new_tasks() {
     let parent = ArmScope::new();
     let child = ConnScope::child_of(&parent);
-    child.close();
+    child.cancel();
     assert!(child.is_closed(), "关闭后闸关");
     assert!(child.spawn(async {}).is_err(), "关闭后拒新任务（fail-closed）");
 }
@@ -148,7 +148,7 @@ async fn cancelled_task_joins_with_none() {
             1u32
         })
         .expect("spawn");
-    child.close();
+    child.cancel();
     wait_idle(&child).await;
     let joined = handle.join().await.expect("join");
     assert_eq!(joined, None, "被取消 → None（与完成可区分）");

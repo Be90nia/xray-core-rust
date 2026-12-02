@@ -127,14 +127,14 @@ async fn listen_ws(
 
     let local_addr = ws_listener.local_addr().map_err(io::Error::other)?;
     let tls_config = build_tls_config(settings)?;
-    Ok(spawn_ws_accept_loop(
+    spawn_ws_accept_loop(
         ws_listener,
         tls_config,
         handler.clone(),
         "ws",
         local_addr.to_string(),
         local_addr,
-    ))
+    )
 }
 
 /// unix 路径 WS 监听（对应 Go hub.go:100-104 `port == net.Port(0)` 分支：
@@ -167,7 +167,7 @@ async fn listen_unix_ws(
 
     let local_addr = ws_listener.local_addr().map_err(io::Error::other)?;
     let tls_config = build_tls_config(&settings)?;
-    Ok(spawn_ws_accept_loop(ws_listener, tls_config, handler, "ws-unix", path, local_addr))
+    spawn_ws_accept_loop(ws_listener, tls_config, handler, "ws-unix", path, local_addr)
 }
 
 /// 按 security 构造可选 TLS acceptor（TCP 与 unix 监听共用）。
@@ -196,7 +196,7 @@ fn spawn_ws_accept_loop(
     tag: &'static str,
     ident: String,
     local_addr: SocketAddr,
-) -> Box<dyn TransportListener> {
+) -> io::Result<Box<dyn TransportListener>> {
     let close_notify = Arc::new(tokio::sync::Notify::new());
     let close_notify_clone = close_notify.clone();
     let log_ident = ident.clone();
@@ -299,15 +299,18 @@ fn spawn_ws_accept_loop(
             }
         }
         })
-        .expect("freshly created scope never closed");
+        // 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒ 干净
+        // 报错拒起（R3/F-2：禁 panic、禁半启动）。
+        .map_err(|err| io::Error::other(format!("ws {ident} accept loop spawn rejected: {err}")))?;
     // 意外退出监控：循环只应经 close_notify 分支退出；panic（如 handler 回调
     // panic 沿任务栈炸掉 accept task）会静默杀掉监听——error! 兜底发声。
     // 监控与泵同账（bd 29sgj）：句柄两吃 `Spawned::join()`（TaskError 分类）。
-    scope
-        .spawn(supervise_accept_loop(tag, ident, accept_loop_handle.join()))
-        .expect("freshly created scope never closed");
+    let supervise_label = ident.clone();
+    scope.spawn(supervise_accept_loop(tag, ident, accept_loop_handle.join())).map_err(|err| {
+        io::Error::other(format!("ws {supervise_label} supervise spawn rejected: {err}"))
+    })?;
 
-    Box::new(WsTransportListener { local_addr, close_notify, scope })
+    Ok(Box::new(WsTransportListener { local_addr, close_notify, scope }))
 }
 
 /// WebSocket `TransportListener` wrapper。持有 local_addr + close 通知 + 握手任务托管口。
