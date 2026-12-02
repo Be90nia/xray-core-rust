@@ -37,6 +37,17 @@
    ⇒ 候选 0d9a7cd（最后一个全绿 push）。**禁**用「本地 udf 子集测试绿」替代上游
    全绿（见下方明确禁止）。
 
+   **候选还须含「消费者必需的上游修复」**（2026-12-02 实例补充）：判绿之后，候选
+   还必须是本仓消费侧所必需的上游修复的**祖先**——例：本仓消费
+   `skeleton_infra::logx::ChannelSink`（宿主实现 trait 方法），上游 #129
+   （宿主 trait 方法必须在槽锁外调用）是 Xray P0 consumer gate ⇒ 候选必须含其修复
+   commit `fd97410`，否则本仓继续暴露在「宿主 trait 在上游锁内被调用」下。判据：
+   `git -C crates/udf-frame merge-base --is-ancestor <修复commit> <候选>`。
+   注意上游 CI workflow 可能只在某日起才在 main 上跑 ⇒ 更早的 commit 一律
+   「无 check-run 记录」⇒ 按 fail-closed 不得视为绿；此时「有记录且全绿」与
+   「含消费者修复」两个条件可能无交集 ⇒ 此时走**消费者迁移**（候选内含消费者
+   修复）或等上游补 CI 记录，**不放宽绿点口径**。
+
 2. **换本地工作副本**：
 
    ```bash
@@ -56,12 +67,24 @@
    cargo test -p xray-conf udf_rev_anchor        # 锚：HEAD == pin
    cargo test --workspace --all-targets
    cargo clippy --workspace --all-targets -- -D warnings
-   cargo fmt --all -- --check
+   # fmt 必须逐 workspace 成员（CI 同款，stable 工具链）：`cargo fmt --all` 会把
+   # crates/udf-frame（workspace excluded 的 path 依赖）纳入格式化面 → 本仓
+   # rustfmt.toml 覆盖上游排版 → 恒红
+   for c in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name'); do
+     cargo fmt -p "$c" -- --check
+   done
    cargo doc --workspace --no-deps
    ```
 
-5. **PR**：diff 必须只动 `.github/udf-frame.rev` 一行；Xray 自身 required CI 全绿后合入
-   （issue #68：「候选 pin 上游全绿 + 本仓全绿」双闸后才被接受）。
+5. **PR**：diff 默认只动 `.github/udf-frame.rev` 一行；**若候选 commit 含破坏性上游
+   API 变更**，允许在同一 PR 内带**最小消费者迁移**（编译期迁移、无行为变更）
+   + 本流程文档的相应修订；PR 描述须列「上游变更 → 本仓消费点」对照表。Xray 自身
+   required CI 全绿后合入（issue #68：「候选 pin 上游全绿 + 本仓全绿」双闸后才被接受）。
+
+   实例（2026-12-02）：pin `0d9a7cd` → `f1f282f0`。上游 `compose!` 的「省略 `lift`
+   则子件须 `Op = Infallible`」零效果闸收紧 ⇒ 本仓 `crates/xray-frame/src/state_loop.rs`
+   的审计分片组合改走上游 `discard_effects` 臂（语义等价：审计分片本就不产效果，
+   `reduce` 只写 `next.entries`）。
 
 ## CI summary 里在哪看
 

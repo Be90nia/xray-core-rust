@@ -503,7 +503,10 @@ impl AssemblyRoot {
                 }
             },
         );
-        // 审计分片：只记账不派效果 → 无 lift（子片不产效果，无可上提）。
+        // 审计分片：只记账不派效果（`reduce` 只写 `next.entries`，不 push）→
+        // 省略 `lift` 会被上游的零效果闸拦（子件 `Op` 须为 `Infallible`，而
+        // AuditReducer 的词表是 `AssemblyOp`）→ 走 `discard_effects` 臂：效果
+        // 丢弃这一决定显式写在调用点（上游三档：lift / discard_effects / 零效果闸）。
         let audit = combine!(
             AuditReducer,
             AssemblyState.audit,
@@ -511,6 +514,7 @@ impl AssemblyRoot {
             unwrap: |action: &AssemblyAction| match action {
                 AssemblyAction::Lifecycle(inner) => Some(inner.clone()),
             },
+            discard_effects,
         );
         Self {
             lifecycle: Box::new(lifecycle),
@@ -1193,6 +1197,13 @@ mod tests {
             if self.appends > self.fail_append_at {
                 return Err(JournalError::VersionMismatch { found: 0, expected: 1 });
             }
+            Ok(())
+        }
+
+        /// 持久化位（udf `JournalPort::flush` 自 pin `f1f282f0` 起为**必实现**项：
+        /// 无默认实现——默认 `Ok(())` 会让无持久化位的后端静默谎报持久）。
+        /// 本替身无持久化位（只计数）⇒ 显式表态「进程内语义」：接受即已可见。
+        fn flush(&mut self) -> Result<(), JournalError> {
             Ok(())
         }
 
