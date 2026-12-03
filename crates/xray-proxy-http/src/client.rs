@@ -383,8 +383,9 @@ async fn establish_h2_tunnel(
                     driver_log.debug(format!("h2 connection driver ended (error={e})"));
                 }
             });
-            // for_plugin/装配根 scope 均不 close——闸关态=装配 bug，fail-visible。
-            driver_task.expect("plugin ctx FxScope is never closed (assembly-owned)");
+            // 拒发（闸关停机 / 容量触顶）typed 上抛：驱动任务缺位 = h2 连接
+            // 无人驱动（静默死连接），禁 panic。
+            driver_task.map_err(|err| format!("h2 connection driver spawn rejected: {err}"))?;
 
             let mut req_builder =
                 http::Request::builder().method(http::Method::CONNECT).uri(host_port.as_str());

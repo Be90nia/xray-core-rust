@@ -171,6 +171,14 @@ struct RegisteredFamily {
     protocol: &'static str,
     plugin: Arc<dyn Plugin>,
     outbound: Option<OutboundConvert>,
+    /// 该族的**出站转换是否逐条目独立**（#746）。
+    ///
+    /// `true` = 转换缝只吃**本条目**的 [`BuiltOutbound`]（`build_single_outbound`
+    /// 逐条目解析客户端配置）⇒ 同 protocol 多个 outbound 条目**各走各的**上游
+    /// （转换面不依赖族级共享插件的已 build 状态）。
+    /// `false` = 转换缝读**族级共享插件**的已 build 状态（`built_outbound()` /
+    /// `built_config()`）⇒ 同 protocol 多条目会串状态，仍拒（fail-visible）。
+    per_entry_convert: bool,
     unhandled: &'static [EntryFacet],
     /// loopback 专用：回注 sink 的 late-bind 槽（其余族 `None`）。handler 构造期
     /// 生产 sink 尚不存在（dispatcher 在注入点内才就绪），装配返回后回填。
@@ -313,6 +321,7 @@ fn inbound_only<P: Plugin + Default + 'static>(protocol: &'static str) -> Regist
         protocol,
         plugin: Arc::new(P::default()),
         outbound: None,
+        per_entry_convert: false,
         unhandled: &[],
         loopback_slot: None,
         chain_slot: None,
@@ -329,6 +338,9 @@ fn core_outbound_family<P: Plugin + Default + 'static>(protocol: &'static str) -
     RegisteredFamily {
         protocol,
         plugin: Arc::new(P::default()),
+        // 转换缝 = `build_single_outbound(ob)`：逐条目解析客户端配置 ⇒ 同 protocol
+        // 多个 outbound **各走各的**上游（#746）。
+        per_entry_convert: true,
         unhandled: CORE_SINGLE_UNHANDLED,
         loopback_slot: None,
         chain_slot: None,
@@ -378,6 +390,9 @@ where
     let slots = Arc::clone(&chain_slot);
     RegisteredFamily {
         protocol,
+        // 转换缝读**族级共享插件**的 `built_outbound()` ⇒ 同 protocol 多条目会
+        // 串已 build 状态 ⇒ 仍按「首个 protocol 匹配」口径（fail-visible）。
+        per_entry_convert: false,
         unhandled: PLUGIN_SEAM_UNHANDLED,
         loopback_slot: None,
         chain_slot: Some(chain_slot),
@@ -410,6 +425,8 @@ fn freedom_family(
     let inbound_rules = inbound_rules.clone();
     RegisteredFamily {
         protocol: "freedom",
+        // 转换缝读族级共享插件的 `built_config()` ⇒ 同 protocol 多条目串状态。
+        per_entry_convert: false,
         unhandled: PLUGIN_SEAM_UNHANDLED,
         loopback_slot: None,
         chain_slot: Some(chain_slot),
@@ -477,6 +494,8 @@ fn blackhole_family() -> RegisteredFamily {
     let p = Arc::clone(&plugin);
     RegisteredFamily {
         protocol: "blackhole",
+        // 转换缝读族级共享插件的 `dispatch_handler` ⇒ 同 protocol 多条目串状态。
+        per_entry_convert: false,
         // 生产构造器不消费这些面：代理链/sendThrough/streamSettings 生产同样
         // 忽略；mux 包装对本族无语义（流量全丢）。
         unhandled: &[],
@@ -504,6 +523,8 @@ fn loopback_family() -> RegisteredFamily {
     let slot: LoopbackSlot = Arc::new(OnceLock::new());
     RegisteredFamily {
         protocol: "loopback",
+        // 转换缝读族级共享插件的 `handler` ⇒ 同 protocol 多条目串状态。
+        per_entry_convert: false,
         // 生产构造器只消费 inboundTag/sniffing：代理链/sendThrough/streamSettings
         // 生产同样忽略；mux 包装对本族无语义（链接回注即重新选路）。
         unhandled: &[],
@@ -601,6 +622,14 @@ struct FamilyPlan {
 
 /// 从 `BuiltConfig` 的 inbound/outbound 段轮出协议族（首现去重）：注册集 =
 /// 配置引用集，禁硬编码清单。
+///
+/// **按 protocol 去重**（注册表按插件名唯一 ⇒ 同名多注册 = 装配门 `Duplicate`）：
+/// 一族一份插件实例（一次 build ⇒ 一份已 build 状态）。
+///
+/// **同 protocol 多个 outbound 的逐条目隔离**（#746）落在**转换缝**面：转换缝
+/// 只吃本条目配置（`build_single_outbound(ob)`）的族（`per_entry_convert`）
+/// ⇒ 多个条目各转各的 handler（各走各的上游）；读族级共享插件状态的族仍拒
+/// （串状态 = 语义错误）。
 fn derive_families(built: &BuiltConfig) -> FamilyPlan {
     let mut plan = FamilyPlan { families: Vec::new(), unregistered: Vec::new() };
     // 生产同源表（xray-core `register_outbounds` 同一函数）：freedom 的默认
@@ -743,11 +772,21 @@ fn fill_bridge(
             record_failure(&mut fill, &ob.tag, reason);
             continue;
         }
-        if converted_protocols.contains(&family.protocol) {
+        // 同 protocol 多条目：转换缝**逐条目独立**的族（`build_single_outbound`
+        // 逐条解析客户端配置）⇒ 放行（各走各的上游，#746）；读族级共享插件已
+        // build 状态的族 ⇒ 仍拒（串状态 = 语义错误，fail-visible）。
+        //
+        // **已知限制（#746 余项，治理票 bd c3q5l）**：共享状态族的同 protocol
+        // 第二条目在此被拒 ⇒ 该协议的多实例出站在框架路上不可用（生产主路
+        // xray-conf/BuiltConfig 不受影响）。bd c3q5l（PluginRegistry 实例键 +
+        // state_loop ctx 表 + 依赖解析）落地后，共享状态族方可逐条目各建实例。
+        if !family.per_entry_convert && converted_protocols.contains(&family.protocol) {
             record_failure(
                 &mut fill,
                 &ob.tag,
-                "duplicate protocol entry: xray-frame v0.1 builds the first section only".into(),
+                "duplicate protocol entry: this family's conversion reads shared plugin state \
+                 (first section only)"
+                    .into(),
             );
             continue;
         }
@@ -755,7 +794,9 @@ fn fill_bridge(
             Ok(handler) => {
                 fill.bridge.insert(ob.tag.clone(), Arc::clone(&handler));
                 fill.outbound_handlers.push(handler);
-                converted_protocols.push(family.protocol);
+                if !converted_protocols.contains(&family.protocol) {
+                    converted_protocols.push(family.protocol);
+                }
                 fill.ok += 1;
             },
             Err(reason) => record_failure(&mut fill, &ob.tag, reason),

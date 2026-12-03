@@ -164,21 +164,16 @@ async fn listen_hysteria(
                 },
             };
             let h = handler.clone();
-            // 闸关（停机中）：连接随 conn 释放，留可诊断日志（禁静默）。
-            if conn_scope
-                .spawn(async move {
-                    accept_hysteria_conn(conn, h).await;
-                })
-                .is_err()
-            {
-                crate::LOG.debug(format!(
-                    "hysteria: scope closed at shutdown, connection dropped — rejected {}",
-                    conn_scope.rejected_spawns()
-                ));
-            }
+            // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与
+            // 计数归持有件（R3/S7 共享件）；拒发即连接随 conn 释放（对端 EOF）。
+            let _ = conn_scope.spawn(async move {
+                accept_hysteria_conn(conn, h).await;
+            });
         }
         })
-        .expect("freshly created scope never closed");
+        // 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒ 干净
+        // 报错拒起（R3/F-2：禁 panic、禁半启动）。
+        .map_err(|err| io::Error::other(format!("hysteria {local}: accept loop spawn rejected: {err}")))?;
     // 意外退出监控（同账）：循环只应经 close() 的停机信号退出；panic 会静默杀掉
     // 监听——error! 兜底发声。
     scope
@@ -187,7 +182,9 @@ async fn listen_hysteria(
             local.to_string(),
             accept_task.join(),
         ))
-        .expect("freshly created scope never closed");
+        .map_err(|err| {
+            io::Error::other(format!("hysteria {local}: supervise spawn rejected: {err}"))
+        })?;
 
     Ok(Box::new(HysteriaTransportListener { local, listener: quic_listener, stop, scope }))
 }

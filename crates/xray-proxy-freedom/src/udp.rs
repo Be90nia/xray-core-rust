@@ -154,7 +154,7 @@ pub async fn relay_policy(
     // 上行结束信号：泵据此从「无超时等待」切到 DownlinkOnly 空闲窗
     // （Go `requestDone` 的 `defer timer.SetTimeout(DownlinkOnly)`，freedom.go:418）。
     let (uplink_done_tx, mut uplink_done_rx) = tokio::sync::watch::channel(false);
-    // for_plugin/装配根 scope 均不 close——闸关态=装配 bug，fail-visible。
+    // 拒发（闸关停机 / 容量触顶）typed 上抛：响应泵缺位 = 会话不可用，禁 panic。
     let resp_task = ctx
         .spawn(async move {
             pump_response(
@@ -166,7 +166,9 @@ pub async fn relay_policy(
             )
             .await
         })
-        .expect("plugin ctx FxScope is never closed (assembly-owned)");
+        .map_err(|err| {
+            std::io::Error::other(format!("freedom udp response pump spawn rejected: {err}"))
+        })?;
 
     // 5. 请求 pump: link.reader → XUDP 帧 → socket.send_to noises 在首个真实数据报前注入（对齐 Go
     //    NoisePacketWriter 首写触发）

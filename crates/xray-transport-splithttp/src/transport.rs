@@ -298,21 +298,18 @@ async fn listen_tcp(
                 let tls = tls_cfg.clone();
                 let rc = reality.clone();
                 let probe = reality_probe.clone();
-                // 闸关（停机中）：连接随 stream 释放，留可诊断日志（禁静默）。
-                if hub_scope
-                    .spawn(async move {
-                        handle_accepted_stream(stream, peer, local, tls, rc, probe, ctx).await;
-                    })
-                    .is_err()
-                {
-                    crate::LOG.debug(format!(
-                        "splithttp: scope closed at shutdown, connection dropped — rejected {}",
-                        hub_scope.rejected_spawns()
-                    ));
-                }
+                // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）
+                // 与计数归持有件（R3/S7 共享件）；拒发即连接随 stream 释放（对端 EOF）。
+                let _ = hub_scope.spawn(async move {
+                    handle_accepted_stream(stream, peer, local, tls, rc, probe, ctx).await;
+                });
             }
         })
-        .expect("freshly created scope never closed");
+        // 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒ 干净
+        // 报错拒起（R3/F-2：禁 panic、禁半启动）。
+        .map_err(|err| {
+            std::io::Error::other(format!("splithttp {local}: accept loop spawn rejected: {err}"))
+        })?;
     // 意外退出监控：循环只应经 close() 的停机信号退出；panic 会静默杀掉监听。
     listener_scope
         .spawn(xray_transport::accept_policy::supervise_accept_loop(
@@ -320,7 +317,9 @@ async fn listen_tcp(
             local.to_string(),
             accept_task.join(),
         ))
-        .expect("freshly created scope never closed");
+        .map_err(|err| {
+            std::io::Error::other(format!("splithttp {local}: supervise spawn rejected: {err}"))
+        })?;
     Ok(Box::new(SplithttpListener {
         local,
         tcp_stop: Some(tcp_stop),
@@ -397,6 +396,9 @@ pub async fn listen_unix_splithttp(
     // 恒等 manager 占位（unix 无 finalmask，入口已拒绝非空配置）。
     let tcpmask = Some(Arc::new(xray_transport::finalmask::TcpmaskManager::new(Vec::new())));
     let log_ident = path.clone();
+    // 启动期拒发的错误文案标签（`log_ident`/`path` 都会 move 进任务或监督壳，
+    // 两个 map_err 闭包执行时它们已不可借用）。
+    let spawn_label = path.clone();
     // 停机信号：`close()` 唤醒 ⇒ 泵退出并 drop unix listener（socket 释放）。
     let tcp_stop = Arc::new(tokio::sync::Notify::new());
     let tcp_stop_loop = Arc::clone(&tcp_stop);
@@ -414,20 +416,19 @@ pub async fn listen_unix_splithttp(
                 let tls = tls_cfg.clone();
                 let rc = reality.clone();
                 let probe = reality_probe.clone();
-                if hub_scope
+                // 拒发分流与计数归持有件（R3/S7 共享件）；拒发即连接随 stream 释放。
+                let _ = hub_scope
                     .spawn(async move {
                         handle_accepted_stream(stream, peer, local, tls, rc, probe, ctx).await;
-                    })
-                    .is_err()
-                {
-                    crate::LOG.debug(format!(
-                        "splithttp unix: scope closed at shutdown, connection dropped — rejected {}",
-                        hub_scope.rejected_spawns()
-                    ));
-                }
+                    });
             }
         })
-        .expect("freshly created scope never closed");
+        // 监听启动期 spawn（fresh scope 首批）：任何拒发 ⇒ 干净报错拒起（R3/F-2）。
+        .map_err(|err| {
+            std::io::Error::other(format!(
+                "splithttp-unix {spawn_label}: accept loop spawn rejected: {err}"
+            ))
+        })?;
     // 意外退出监控（同账）：panic 静默杀掉监听 ⇒ error! 留痕（accept_policy 铁律 3）。
     listener_scope
         .spawn(xray_transport::accept_policy::supervise_accept_loop(
@@ -435,7 +436,11 @@ pub async fn listen_unix_splithttp(
             path,
             accept_task.join(),
         ))
-        .expect("freshly created scope never closed");
+        .map_err(|err| {
+            std::io::Error::other(format!(
+                "splithttp-unix {spawn_label}: supervise spawn rejected: {err}"
+            ))
+        })?;
     Ok(Box::new(SplithttpListener {
         local,
         tcp_stop: Some(tcp_stop),
@@ -991,7 +996,7 @@ async fn listen_h3(
     let gate = xray_transport::handshake_gate::HandshakeGate::new(
         xray_transport::handshake_gate::effective_inflight_limit(),
     );
-    spawn_h3_accept(&listener_scope, endpoint, gate, ctx);
+    spawn_h3_accept(&listener_scope, endpoint, gate, ctx)?;
     Ok(Box::new(SplithttpListener {
         local,
         tcp_stop: None,
@@ -1005,19 +1010,26 @@ async fn listen_h3(
 /// 循环唯一合法退出是 listener `close()`（endpoint 关闭 → `accept` 返回 `None`）；
 /// panic 则监听静默消失——endpoint 的另一 clone 留在 `SplithttpListener` 里，
 /// UDP 端口仍绑定但永不 accept（`accept_policy` 铁律 3：意外退出必须 `error!` 留痕）。
+/// 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒ 干净报错拒起
+/// （R3/F-2：禁 panic、禁半启动）。
 fn spawn_supervised_h3_accept(
     scope: &xray_frame::scope::ComponentScope,
     local: SocketAddr,
     body: impl Future<Output = ()> + Send + 'static,
-) {
-    let accept_task = scope.spawn(body).expect("freshly created scope never closed");
+) -> std::io::Result<()> {
+    let accept_task = scope.spawn(body).map_err(|err| {
+        std::io::Error::other(format!("splithttp-h3 {local}: accept loop spawn rejected: {err}"))
+    })?;
     scope
         .spawn(xray_transport::accept_policy::supervise_accept_loop(
             "splithttp-h3",
             local.to_string(),
             accept_task.join(),
         ))
-        .expect("freshly created scope never closed");
+        .map_err(|err| {
+            std::io::Error::other(format!("splithttp-h3 {local}: supervise spawn rejected: {err}"))
+        })?;
+    Ok(())
 }
 
 /// H3 accept 泵 + 每连接握手并发闸 + 应用层握手窗（jcnjb⑤，rd8yj① 同款配方）。
@@ -1035,7 +1047,7 @@ fn spawn_h3_accept(
     endpoint: quinn::Endpoint,
     gate: std::sync::Arc<xray_transport::handshake_gate::HandshakeGate>,
     ctx: Arc<HandlerContext>,
-) {
+) -> io::Result<()> {
     let local = endpoint.local_addr().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
     // §3.5.6 ①类托管：hub 级托管口（每 QUIC 连接的握手+服务任务归它）；任务住在
     // 本账本里 ⇒ 只持弱引用句柄（B2 破环）。
@@ -1050,7 +1062,8 @@ fn spawn_h3_accept(
             };
             let ctx = Arc::clone(&ctx);
             let g = Arc::clone(&gate);
-            let spawned = hub_scope.spawn(async move {
+            // 拒发分流与计数归持有件（R3/S7 共享件）；拒发即连接放弃。
+            let _ = hub_scope.spawn(async move {
                 let conn = match tokio::time::timeout(
                     xray_transport_quic::transport::QUIC_HANDSHAKE_TIMEOUT,
                     incoming,
@@ -1069,14 +1082,8 @@ fn spawn_h3_accept(
                 drop(permit); // 握手完成即让位；已建连接活性归 idle 超时管
                 serve_h3_conn(conn, ctx).await;
             });
-            if spawned.is_err() {
-                crate::LOG.debug(format!(
-                    "splithttp h3: scope closed at shutdown, connection dropped — rejected {}",
-                    hub_scope.rejected_spawns()
-                ));
-            }
         }
-    });
+    })
 }
 
 /// 单个 QUIC 连接：h3 server handshake → accept 请求循环。
@@ -1432,7 +1439,8 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:8443".parse().expect("addr");
         // 账本必须在测试存活期内持有：泵与监控都住在它里面。
         let scope = xray_frame::scope::ComponentScope::new("splithttp-hub:supervise-test");
-        spawn_supervised_h3_accept(&scope, addr, async { panic!("h3 accept loop exploded") });
+        let _ =
+            spawn_supervised_h3_accept(&scope, addr, async { panic!("h3 accept loop exploded") });
         // 监督 task 与被监督 task 的调度次序不确定：墙钟截止轮询等到监控落日志
         // （取时走 clock 端口，裸 Instant::now 被 lint 禁）
         let deadline = xray_frame::compat::clock().now_instant() + Duration::from_secs(5);
@@ -1741,7 +1749,7 @@ mod tests {
         let owner = xray_frame::scope::ComponentScope::new("splithttp-hub-test");
         let ctx = build_context(&config, server_addr, handler, &owner, None);
         let gate = xray_transport::handshake_gate::HandshakeGate::new(1); // 容量 1：单名额可观测
-        spawn_h3_accept(&owner, endpoint, Arc::clone(&gate), ctx);
+        let _ = spawn_h3_accept(&owner, endpoint, Arc::clone(&gate), ctx);
 
         // 永挂验证器客户端：占住唯一名额（entered ⇒ 服务器已接纳、许可已被占）。
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();

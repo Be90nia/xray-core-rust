@@ -82,13 +82,13 @@ impl SsConnection {
         sock: UdpSocket,
         account: MemoryAccount,
         default_dest: Destination,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
-        // for_plugin/装配根 scope 均不 close——闸关态=装配 bug，fail-visible。
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：泵缺位 = 连接不可用，禁 panic。
         let pump = ctx
             .spawn(pump_ss_udp(sock, account, server_io, default_dest))
-            .expect("plugin ctx FxScope is never closed (assembly-owned)");
-        Self { inner: client_io, _pump: pump, _ctx: Arc::clone(ctx) }
+            .map_err(|err| format!("ss udp pump spawn rejected: {err}"))?;
+        Ok(Self { inner: client_io, _pump: pump, _ctx: Arc::clone(ctx) })
     }
 }
 
@@ -100,13 +100,13 @@ impl SsConnection {
         sock: UdpSocket,
         params: Ss2022DialParams,
         default_dest: Destination,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
-        // for_plugin/装配根 scope 均不 close——闸关态=装配 bug，fail-visible。
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：泵缺位 = 连接不可用，禁 panic。
         let pump = ctx
             .spawn(pump_ss2022_udp(sock, params, server_io, default_dest))
-            .expect("plugin ctx FxScope is never closed (assembly-owned)");
-        Self { inner: client_io, _pump: pump, _ctx: Arc::clone(ctx) }
+            .map_err(|err| format!("ss2022 udp pump spawn rejected: {err}"))?;
+        Ok(Self { inner: client_io, _pump: pump, _ctx: Arc::clone(ctx) })
     }
 }
 
@@ -449,21 +449,19 @@ pub fn make_ss_dial_fn_with_ctx(config: Arc<SsOutboundConfig>, ctx: Arc<PluginCo
                     sock.connect(server).await.map_err(|e| format!("ss udp connect: {e}"))?;
                     let default_dest = Destination::udp(target_addr, Port::new(target_port));
                     if let Some(p) = &config.ss2022 {
-                        Ok(
-                            Box::new(SsConnection::new_udp_2022(
-                                &ctx,
-                                sock,
-                                p.clone(),
-                                default_dest,
-                            )) as Box<dyn Connection>,
-                        )
+                        Ok(Box::new(SsConnection::new_udp_2022(
+                            &ctx,
+                            sock,
+                            p.clone(),
+                            default_dest,
+                        )?) as Box<dyn Connection>)
                     } else {
                         Ok(Box::new(SsConnection::new_udp(
                             &ctx,
                             sock,
                             config.account.clone(),
                             default_dest,
-                        )) as Box<dyn Connection>)
+                        )?) as Box<dyn Connection>)
                     }
                 },
                 Network::Unix => Err("ss outbound does not support unix network".to_string()),

@@ -97,7 +97,9 @@ impl InboundHandler for BlackholeInboundHandler {
                     // future 专持克隆：async move 捕获的绑定不得与 spawn
                     // 接收者同源（E0505：&self 借用期间不可 move out）。
                     let fut_ctx = Arc::clone(&ctx);
-                    ctx.spawn(async move {
+                    // 无返回通道：拒发只落 DEBUG（持有件 `RejectCounts` 限频 WARN +
+                    // 分账计数承担可见性），连接 future 随拒发 drop 即静默关闭。
+                    if let Err(err) = ctx.spawn(async move {
                         match &response {
                             ResponseConfig::None => {
                                 // 静默关闭：直接 drop 连接
@@ -131,11 +133,17 @@ impl InboundHandler for BlackholeInboundHandler {
                                 let _ = stream.shutdown().await;
                             },
                         }
-                    })
-                    .expect("plugin ctx FxScope is never closed (assembly-owned)");
+                    }) {
+                        ctx.log().debug(format!(
+                            "blackhole inbound conn task rejected tag={tag} error={err}"
+                        ));
+                    }
                 }
             })
-            .expect("plugin ctx FxScope is never closed (assembly-owned)");
+            .map_err(|err| {
+                // 拒发 = accept 环缺位（容量触顶 / 闸关）：启动失败，禁止 panic。
+                InboundError::AcceptError(format!("blackhole accept loop spawn rejected: {err}"))
+            })?;
         self.ctx.log().info(format!("blackhole inbound started tag={} port={port}", self.tag));
         Ok(())
     }

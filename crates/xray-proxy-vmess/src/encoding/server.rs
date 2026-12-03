@@ -76,10 +76,13 @@ impl SessionHistory {
     /// 装配期调用：起 30s 周期清理任务（Go `SessionHistory` 的 `task.Periodic`）。
     ///
     /// 任务落装配点 `ctx.spawn`（坑约束 5：随 inbound 停机取消）。持 `Weak`：
-    /// history 释放后循环自然退出，不需要额外停机信令。
+    /// history 释放后循环自然退出，不需要额外停机信令。拒发分流（预期停机
+    /// DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数归 `ArmScope::spawn`
+    /// （xray-frame R3 共享件）；拒发 = 清理循环未起（反重放历史不过期，
+    /// 内存缓增长）——容量 WARN 是唯一留痕，装配点本站不重复落日志。
     pub fn start_cleanup(self: &Arc<Self>, ctx: &xray_frame::PluginContext) {
         let weak = Arc::downgrade(self);
-        ctx.spawn(async move {
+        let _ = ctx.spawn(async move {
             let mut ticker = tokio::time::interval(CLEANUP_INTERVAL);
             // Go time.Ticker 丢 tick 不补发
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -88,8 +91,7 @@ impl SessionHistory {
                 let Some(history) = weak.upgrade() else { return };
                 history.retain_expired();
             }
-        })
-        .expect("plugin ctx FxScope is never closed (assembly-owned)");
+        });
     }
 
     /// 丢弃过期条目（Go `SessionHistory.clean`）。

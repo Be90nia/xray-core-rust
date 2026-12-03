@@ -178,6 +178,55 @@ impl<T> SpawnAtShutdown<T>
     }
 }
 
+/// typed 准入拒绝的停机态归一（#744；R3/N8 分流件站点形态）。
+///
+/// `AdmissionError::Closed` = 闸已关（设计内的停机正常返回，DEBUG）；
+/// `PendingFull` / `TrackedFull` = **容量触顶**（过载，非停机）⇒ 分流件
+/// `RejectCounts::record` 已落**限频 WARN + 独立分账计数**，站点侧只留 DEBUG
+/// （禁双写、禁按连接刷 WARN）；`NoRuntime` = 环境错误（spawn 不在 runtime 内，
+/// 非过载非停机）⇒ **单列** ERROR——持有件分流件已计数，此处是调用方侧的最
+/// 终留痕（不该发生的路径，出现即编程错误）。
+impl<T> SpawnAtShutdown<T>
+    for Result<skeleton_infra::fx::Spawned<T>, skeleton_infra::fx::AdmissionError>
+{
+    fn at_shutdown(self, what: &str) {
+        match self {
+            Ok(_) => {},
+            Err(skeleton_infra::fx::AdmissionError::Closed) => {
+                tracing::debug!(what, "arm scope closed at shutdown; task not spawned");
+            },
+            Err(err @ skeleton_infra::fx::AdmissionError::NoRuntime) => {
+                tracing::error!(what, error = %err, "arm scope spawn rejected (no runtime context); task not spawned");
+            },
+            Err(err) => {
+                // 容量拒绝的限频 WARN + 分账计数归持有件（RejectCounts::record）；
+                // 站点侧只留 DEBUG（禁双写、禁按连接刷 WARN，bd 9ka5w）。
+                tracing::debug!(what, error = %err, "arm scope admission rejected (capacity); task not spawned");
+            },
+        }
+    }
+
+    fn at_shutdown_handle(self, what: &str) -> Option<skeleton_infra::fx::Spawned<T>> {
+        match self {
+            Ok(handle) => Some(handle),
+            Err(skeleton_infra::fx::AdmissionError::Closed) => {
+                tracing::debug!(what, "arm scope closed at shutdown; task not spawned");
+                None
+            },
+            Err(err @ skeleton_infra::fx::AdmissionError::NoRuntime) => {
+                tracing::error!(what, error = %err, "arm scope spawn rejected (no runtime context); task not spawned");
+                None
+            },
+            Err(err) => {
+                // 容量拒绝的限频 WARN + 分账计数归持有件（RejectCounts::record）；
+                // 站点侧只留 DEBUG（禁双写、禁按连接刷 WARN，bd 9ka5w）。
+                tracing::debug!(what, error = %err, "arm scope admission rejected (capacity); task not spawned");
+                None
+            },
+        }
+    }
+}
+
 /// 入站连接元数据提取（txno④ + txno-splice）。
 ///
 /// 对应 Go `session.Inbound` 的三块元数据：`Conn`（raw fd，session.go:52-53）、
@@ -3943,12 +3992,18 @@ pub(crate) fn spawn_inbound_serve(
         // 启动即遇停机（arm scope 闸已关，A1）：无 serve 任务可监视——只做幂等排空，
         // 不再 `.expect` 炸壳。
         let Some(inner) = inner else {
-            drain_report(&tag, arm.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await);
+            let pending = arm.arm_scope().in_flight();
+            drain_report(
+                &tag,
+                pending,
+                arm.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await,
+            );
             return;
         };
         tokio::select! {
             _ = watch_token.cancelled() => {
-                drain_report(&tag, arm.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await);
+                let pending = arm.arm_scope().in_flight();
+                drain_report(&tag, pending, arm.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await);
             }
             joined = inner.join() => {
                 // select! 双臂同就绪随机裁决（serve 与监视令牌同听一个 token，
@@ -3956,8 +4011,10 @@ pub(crate) fn spawn_inbound_serve(
                 // 押在裁决随机性上（a9xgp 修复首跑即踩中）。token 已取消 =
                 // 停机形态 → 幂等排空、不计失败（任务被关闸结束是预期结局）。
                 if watch_token.is_cancelled() {
+                    let pending = arm.arm_scope().in_flight();
                     drain_report(
                         &tag,
+                        pending,
                         arm.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await,
                     );
                     return;
@@ -3981,9 +4038,11 @@ pub(crate) fn spawn_inbound_serve(
     })
 }
 
-/// 停机排空留痕（仅日志面）：超时档已到 = 剩余任务已被 abort 兜底；排空中收割到
-/// 的任务 panic 逐条上报（udf `51c2428b` 前这条路径会静默丢弃 join 结果）。
-fn drain_report(tag: &str, report: skeleton_infra::fx::ShutdownReport) {
+/// 停机排空留痕（仅日志面）：**成功路径也落一条数值 INFO**（E1/F-7：`in_flight`
+/// 前/后与收割数可观测，禁「归零只能由无超时告警反推」）；超时档已到 = 剩余任务
+/// 已被 abort 兜底；排空中收割到的任务 panic 逐条上报（udf `51c2428b` 前这条
+/// 路径会静默丢弃 join 结果）。
+fn drain_report(tag: &str, pending: usize, report: skeleton_infra::fx::ShutdownReport) {
     for msg in &report.panicked {
         tracing::error!(tag = %tag, payload = %msg, "arm scope task panicked during drain");
     }
@@ -3994,6 +4053,15 @@ fn drain_report(tag: &str, report: skeleton_infra::fx::ShutdownReport) {
             "arm scope drain timed out; residual tasks aborted"
         );
     }
+    tracing::info!(
+        tag = %tag,
+        in_flight_before = pending,
+        completed = report.completed,
+        cancelled = report.cancelled,
+        failed = report.failed,
+        in_flight_after = report.still_running,
+        "arm scope drain report"
+    );
 }
 
 /// 从 inbound streamSettings 构建 TLS acceptor（security=tls 时）。
@@ -14131,11 +14199,11 @@ mod tests {
         let conn_b = arm.conn_scope();
         let a = conn_a.spawn(std::future::pending::<()>()).expect("连接 scope 可 spawn");
         let b = conn_b.spawn(std::future::pending::<()>()).expect("连接 scope 可 spawn");
-        conn_a.close();
+        conn_a.cancel();
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         assert!(a.is_finished(), "本连接结束 → 本连接任务结束");
         assert!(!b.is_finished(), "sibling 连接任务不得被连坐");
-        conn_b.close();
+        conn_b.cancel();
     }
 
     // ── xiuvr-3a 阶段 2：影子注册表双跑对照（零行为改变；阶段 4 删影子）──

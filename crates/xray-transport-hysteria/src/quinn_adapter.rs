@@ -491,20 +491,26 @@ impl QuinnListenerFactory {
 /// 循环唯一合法退出是 listener `close()`（endpoint 关闭 → `accept` 返回 `None`）；
 /// panic 则监听静默消失——endpoint 的另一 clone 留在 listener 句柄里，UDP 端口
 /// 仍绑定但永不 accept，且无任何日志（`accept_policy` 铁律 3：意外退出必须
-/// `error!` 留痕）。
+/// `error!` 留痕）。监听启动期 spawn（fresh scope 首批）：任何拒发（含容量
+/// 触顶）⇒ 干净报错拒起（R3/F-2：禁 panic、禁半启动）。
 fn spawn_supervised_accept_loop(
     scope: &xray_frame::scope::ComponentScope,
     local: SocketAddr,
     body: impl Future<Output = ()> + Send + 'static,
-) {
-    let accept_task = scope.spawn(body).expect("freshly created scope never closed");
+) -> io::Result<()> {
+    let accept_task = scope.spawn(body).map_err(|err| {
+        io::Error::other(format!("hysteria-quic {local}: accept loop spawn rejected: {err}"))
+    })?;
     scope
         .spawn(xray_transport::accept_policy::supervise_accept_loop(
             "hysteria-quic",
             local.to_string(),
             accept_task.join(),
         ))
-        .expect("freshly created scope never closed");
+        .map_err(|err| {
+            io::Error::other(format!("hysteria-quic {local}: supervise spawn rejected: {err}"))
+        })?;
+    Ok(())
 }
 
 impl HysteriaListenerFactory for QuinnListenerFactory {
@@ -606,7 +612,7 @@ impl HysteriaListenerFactory for QuinnListenerFactory {
                 udp_idle_timeout,
                 &scope,
                 Arc::clone(&closing),
-            );
+            )?;
 
             let listener = QuinnQuicListener::new(endpoint, scope, closing).ok_or_else(|| {
                 crate::error::HysteriaError::Io(io::Error::other("local_addr failed"))
@@ -645,7 +651,8 @@ fn spawn_gated_hysteria_accept(
     // bd gqpck：显式 close 标志（listener.close() 置位），用于区分「主动关」与
     // 「endpoint 自己死了」，两者在 `ep.accept()==None` 时不可区分。
     closing: Arc<AtomicBool>,
-) {
+    // 监听启动期 spawn 拒发（含容量触顶）⇒ 干净报错拒起（R3/F-2）。
+) -> io::Result<()> {
     let local = ep.local_addr().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
     // 泵住在本账本里（bd 29sgj）⇒ 泵体只持弱引用句柄（B2 破环）。
     let pump_scope = scope.downgrade();
@@ -668,52 +675,44 @@ fn spawn_gated_hysteria_accept(
             let mut server_config = template.clone();
             server_config.transport_config(Arc::new(tc));
             let conn_scope = pump_scope.clone();
-            // 闸关（停机中）：连接随 incoming 释放，留可诊断日志（禁静默）。
-            if pump_scope
-                .spawn(async move {
-                    match incoming.accept_with(Arc::new(server_config)) {
-                        Ok(connecting) => {
-                            match tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connecting).await {
-                                Ok(Ok(conn)) => {
-                                    drop(permit); // 握手完成即让位；已建连接活性归 idle 超时管
-                                    serve_hysteria_connection(
-                                        conn,
-                                        validator,
-                                        on_new_conn,
-                                        quic_params,
-                                        cc_slot,
-                                        masq_handler,
-                                        static_auth,
-                                        udp_idle_timeout,
-                                        on_new_udp,
-                                        conn_scope,
-                                    )
-                                    .await;
-                                },
-                                Ok(Err(e)) => {
-                                    crate::LOG.debug(format!(
-                                        "error={e:?} hysteria quic handshake failed"
-                                    ));
-                                },
-                                Err(_) => {
-                                    // 握手窗超时：Connecting 被 drop = 连接放弃；
-                                    // 许可随 task 结束归还（行为断言见 tests）。
-                                    g.record_failure("hysteria", &"handshake window timeout");
-                                },
-                            }
-                        },
-                        Err(e) => {
-                            crate::LOG.debug(format!("error={e:?} hysteria quic accept failed"));
-                        },
-                    }
-                })
-                .is_err()
-            {
-                crate::LOG.debug(format!(
-                    "hysteria quic: scope closed at shutdown, connection dropped — rejected {}",
-                    pump_scope.rejected_spawns()
-                ));
-            }
+            // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与
+            // 计数归持有件（R3/S7 共享件）；拒发即连接随 incoming 释放（对端 EOF）。
+            let _ = pump_scope.spawn(async move {
+                match incoming.accept_with(Arc::new(server_config)) {
+                    Ok(connecting) => {
+                        match tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connecting).await {
+                            Ok(Ok(conn)) => {
+                                drop(permit); // 握手完成即让位；已建连接活性归 idle 超时管
+                                serve_hysteria_connection(
+                                    conn,
+                                    validator,
+                                    on_new_conn,
+                                    quic_params,
+                                    cc_slot,
+                                    masq_handler,
+                                    static_auth,
+                                    udp_idle_timeout,
+                                    on_new_udp,
+                                    conn_scope,
+                                )
+                                .await;
+                            },
+                            Ok(Err(e)) => {
+                                crate::LOG
+                                    .debug(format!("error={e:?} hysteria quic handshake failed"));
+                            },
+                            Err(_) => {
+                                // 握手窗超时：Connecting 被 drop = 连接放弃；
+                                // 许可随 task 结束归还（行为断言见 tests）。
+                                g.record_failure("hysteria", &"handshake window timeout");
+                            },
+                        }
+                    },
+                    Err(e) => {
+                        crate::LOG.debug(format!("error={e:?} hysteria quic accept failed"));
+                    },
+                }
+            });
         }
         // bd gqpck / H-A1：`ep.accept()` 返 None 有两条来源——`close()` 主动关
         // （`closing` 已置位）与 endpoint driver 自己死了（未置位）。后者此前与
@@ -723,7 +722,7 @@ fn spawn_gated_hysteria_accept(
                 "tag=hysteria local={local} hysteria quic: accept 循环意外退出（endpoint 未被显式 close）——UDP 端口仍绑定但不再接受连接；疑 endpoint driver/IO 崩溃，见 quinn tracing"
             ));
         }
-    });
+    })
 }
 
 /// 服务单个 hysteria QUIC 连接：h3 `/auth` 握手 → CC 协商 → raw bidi stream 循环。
@@ -1088,20 +1087,14 @@ async fn h3_auth(
                     // 连接 churn 不再累积泄漏。
                     let hold_conn = conn.clone();
                     // §3.5.6 ①类：持有任务归连接账本（连接终结自然退出；停机随
-                    // scope abort，此时对端连接已一并关闭，drop 安全）。
-                    if scope
-                        .spawn(async move {
-                            let _held = h3_server;
-                            let _ = hold_conn.closed().await;
-                            // conn closed：对端不再消费流，此刻 drop 安全
-                        })
-                        .is_err()
-                    {
-                        crate::LOG.debug(format!(
-                            "hysteria h3 auth: scope closed at shutdown, state not held — rejected {}",
-                            scope.rejected_spawns()
-                        ));
-                    }
+                    // scope abort，此时对端连接已一并关闭，drop 安全）。拒发分流
+                    // 与计数归持有件（R3/S7 共享件）；拒发 = h3 状态不滞留（随
+                    // 本连接 drop 回收——与修复前 mem::forget 形态相比是安全侧）。
+                    let _ = scope.spawn(async move {
+                        let _held = h3_server;
+                        let _ = hold_conn.closed().await;
+                        // conn closed：对端不再消费流，此刻 drop 安全
+                    });
                     return Some(client_down);
                 }
 
@@ -1515,7 +1508,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:9527".parse().expect("addr");
         // 账本必须在测试存活期内持有：泵与监控都住在它里面。
         let scope = xray_frame::scope::ComponentScope::new("hysteria-quic:supervise-test");
-        spawn_supervised_accept_loop(&scope, addr, async {
+        let _ = spawn_supervised_accept_loop(&scope, addr, async {
             panic!("hysteria accept loop exploded")
         });
         // 监督 task 与被监督 task 的调度次序不确定：墙钟截止轮询等到监控落日志
@@ -2934,7 +2927,7 @@ mod tests {
 
         let scope = xray_frame::scope::ComponentScope::new(format!("hysteria-quinn:{label}"));
         let closing = Arc::new(AtomicBool::new(false));
-        spawn_gated_hysteria_accept(
+        let _ = spawn_gated_hysteria_accept(
             endpoint.clone(),
             HandshakeGate::new(4),
             template,
@@ -3046,7 +3039,7 @@ mod tests {
         let gate = HandshakeGate::new(1); // 容量 1：单名额可观测占用/释放
         // 账本必须在测试存活期内持有（生产 = listener 字段）：泵与监控都住在它里面。
         let accept_scope = xray_frame::scope::ComponentScope::new("hysteria-gate-test");
-        spawn_gated_hysteria_accept(
+        let _ = spawn_gated_hysteria_accept(
             endpoint,
             Arc::clone(&gate),
             template,

@@ -69,8 +69,8 @@ pub struct Instance {
     shutdown_token: CancellationToken,
     /// inbound arm scope 登记表（bd a9xgp）：装配期经 `InboundRuntime` 注入
     /// 到每个 inbound arm 的 `PluginContext`，`spawn_inbound_serve` 登记；`close`
-    /// 在 token cancel 后**逆序显式 close**（广播父闸 → `ConnScope` 级联取消
-    /// 在途连接）。
+    /// 在 token cancel 后**逆序 `cancel_all_reverse`**（广播父闸 → `ConnScope`
+    /// 级联取消在途连接）。
     arm_scopes: Arc<xray_frame::ArmScopeRegistry>,
 }
 
@@ -363,11 +363,12 @@ impl Instance {
         self.shutdown_token.cancel();
 
         // 停机级联（bd a9xgp）：token cancel 之后、feature stop 序列之前，逆序
-        // 显式关停全部 inbound arm scope——watch 广播父闸 → `ConnScope` 级联取消
-        // 在途连接（泵/每连接任务）；arm 内残余任务由各 arm 停机监视任务
-        // （spawn_inbound_serve 壳）有界排空（abort + 超时兜底）。幂等：裸
-        // token cancel 形态下监视任务已关过的 arm 在此重复 close 无害。
-        let closed_arms = self.arm_scopes.close_all_reverse();
+        // 显式取消全部 inbound arm scope——arm 自有取消源发信号 + 级联子
+        // `ConnScope` 取消在途连接（泵/每连接任务）；arm 内残余任务由各 arm
+        // 停机监视任务（spawn_inbound_serve 壳）有界排空（abort + 超时兜底）。
+        // 幂等：裸 token cancel 形态下监视任务已取消过的 arm 在此重复 cancel
+        // 无害。
+        let closed_arms = self.arm_scopes.cancel_all_reverse();
         if closed_arms > 0 {
             tracing::info!(
                 arms = closed_arms,

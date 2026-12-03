@@ -251,11 +251,11 @@ impl AnytlsClient {
         stream.write(&socks_bytes).await?;
 
         let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
-        // for_plugin/装配根 scope 均不 close——闸关态=装配 bug，fail-visible。
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：泵缺位 = 连接不可用，禁 panic。
         let pump = self
             .ctx
             .spawn(pump_stream(stream, server_io))
-            .expect("plugin ctx FxScope is never closed (assembly-owned)");
+            .map_err(|err| std::io::Error::other(format!("anytls pump spawn rejected: {err}")))?;
 
         Ok(AnytlsConn { inner: client_io, _pump: pump })
     }

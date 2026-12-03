@@ -1088,25 +1088,18 @@ pub(crate) fn now_nanos() -> i64 {
 /// 无 try_lock 探测——owner task 独占 session，map 移除即可回收）。
 /// 经 tun 组件托管口 spawn（§3.5.6 ①类），无关主 driver loop。
 fn spawn_udp_session_sweeper(sessions: UdpSessions, scope: &xray_frame::scope::ScopeRef) {
-    if scope
-        .spawn(async move {
-            let mut tick = interval(Duration::from_secs(UDP_SESSION_SWEEP_SECS));
-            // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // 跳过首 tick（首次运行时所有 entry 都很新）
+    // 拒发分流与计数归持有件（闸关 DEBUG / 容量限频 WARN）；站点只消费 Err。
+    let _ = scope.spawn(async move {
+        let mut tick = interval(Duration::from_secs(UDP_SESSION_SWEEP_SECS));
+        // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 跳过首 tick（首次运行时所有 entry 都很新）
+        tick.tick().await;
+        loop {
             tick.tick().await;
-            loop {
-                tick.tick().await;
-                sweep_udp_sessions(&sessions);
-            }
-        })
-        .is_err()
-    {
-        crate::TUN_LOG.debug(format!(
-            "tun udp sweeper: managed scope closed (shutdown), sweeper not started — rejected {}",
-            scope.rejected_spawns()
-        ));
-    }
+            sweep_udp_sessions(&sessions);
+        }
+    });
 }
 
 /// 单轮 idle 淘汰（票 8gr6）：owner task 独占 session，sweep 只需从 map 移除
@@ -1180,7 +1173,7 @@ fn spawn_udp_session_task(
     // 消费，device.send 慢时积压），满时丢包计数——见 [`try_enqueue_reply`]。
     let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(UDP_SESSION_QUEUE_CAP);
     // §3.5.6 ①类：会话 task 归 tun 组件托管口（close 三段排空即 abort）。
-    let session = match scope.spawn(run_udp_session(
+    let Ok(session) = scope.spawn(run_udp_session(
         dispatch,
         cmd_rx,
         reply_tx,
@@ -1190,36 +1183,22 @@ fn spawn_udp_session_task(
         sessions,
         entry,
         user_level,
-    )) {
-        Ok(handle) => handle,
-        Err(_) => {
-            crate::TUN_LOG.debug(format!(
-                "tun udp: managed scope closed (shutdown), session not started — rejected {}",
-                scope.rejected_spawns()
-            ));
-            return;
-        },
+    )) else {
+        // 拒发分流与计数归持有件（闸关 DEBUG / 容量限频 WARN）；站点只消费 Err。
+        return;
     };
     // 写回 task 同归托管口；写回端退出（device 失败）时显式终止会话 task——
-    // 该句柄是定向 abort 面，不是第二本账。
-    if scope
-        .spawn(async move {
-            while let Some(reply) = reply_rx.recv().await {
-                if let Err(e) = device.send(&reply).await {
-                    crate::TUN_LOG.warn(format!("udp: write reply to tun failed error={e}"));
-                    break;
-                }
+    // 该句柄是定向 abort 面，不是第二本账。拒发分流与计数归持有件。
+    let _ = scope.spawn(async move {
+        while let Some(reply) = reply_rx.recv().await {
+            if let Err(e) = device.send(&reply).await {
+                crate::TUN_LOG.warn(format!("udp: write reply to tun failed error={e}"));
+                break;
             }
-            // 写回端退出（device 失败或会话结束）——终止会话 task
-            session.abort();
-        })
-        .is_err()
-    {
-        crate::TUN_LOG.debug(format!(
-            "tun udp: managed scope closed (shutdown), reply writer not started — rejected {}",
-            scope.rejected_spawns()
-        ));
-    }
+        }
+        // 写回端退出（device 失败或会话结束）——终止会话 task
+        session.abort();
+    });
 }
 
 /// UDP 会话主循环（票 8gr6）：channel 驱动 send、`select!` 驱动 recv，
@@ -1417,10 +1396,7 @@ async fn accept_tcp_connection(
     };
     // §3.5.6 ①类：中继与 dispatch 任务归 tun 组件托管口（close 三段排空即 abort）。
     if scope.spawn(relay.run()).is_err() {
-        crate::TUN_LOG.debug(format!(
-            "tun tcp: managed scope closed (shutdown), relay not started — rejected {}",
-            scope.rejected_spawns()
-        ));
+        // 拒发（闸关停机 / 容量触顶；分流与计数归持有件）：socket 归零，不再派发。
         netstack.lock().await.remove_socket(event.handle);
         return;
     }
@@ -1433,17 +1409,9 @@ async fn accept_tcp_connection(
         level: user_level,
         ..xray_app_dispatcher::AccessContext::default()
     };
-    if scope
-        .spawn(async move {
-            dispatch.dispatch_with_access(&dest, link, access).await;
-        })
-        .is_err()
-    {
-        crate::TUN_LOG.debug(format!(
-            "tun tcp: managed scope closed (shutdown), dispatch not started — rejected {}",
-            scope.rejected_spawns()
-        ));
-    }
+    let _ = scope.spawn(async move {
+        dispatch.dispatch_with_access(&dest, link, access).await;
+    });
 }
 
 /// smoltcp IpEndpoint → Destination（TCP）。

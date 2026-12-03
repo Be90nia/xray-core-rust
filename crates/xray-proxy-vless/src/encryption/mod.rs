@@ -938,7 +938,8 @@ impl ServerInstance {
             // 713x6：清理任务的分钟读数经 ctx.clock() 注入（生产 SystemClock
             // 直通语义零变化；测试可 MockClock 冻结时间线）。
             let clock = std::sync::Arc::clone(ctx.clock());
-            // for_plugin/装配根 scope 均不 close——闸关态=装配 bug，fail-visible。
+            // 拒发（闸关停机 / 容量触顶）typed 上抛：清理任务缺位 = 会话管理
+            // 失效（ticket 累积），禁 panic。
             ctx.spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
                 // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
@@ -953,7 +954,9 @@ impl ServerInstance {
                     s.cleanup_expired(unix_minute_of(clock.now_system()));
                 }
             })
-            .expect("plugin ctx FxScope is never closed (assembly-owned)");
+            .map_err(|err| {
+                VlessError::Other(format!("vless 0-rtt cleanup spawn rejected: {err}"))
+            })?;
         }
         Ok(())
     }

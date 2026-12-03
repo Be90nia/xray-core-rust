@@ -61,6 +61,7 @@ pub mod hot_slot;
 // 收编，另立 bd 票）。
 pub mod ipstack;
 pub mod lifecycle;
+pub mod limits;
 pub mod logging;
 // 网络 socket 机制件（bd vqvn1 NEW-02）：Windows ICMP-unreachable 上报关闭的唯一
 // 实现（xray-transport 与 xray-proxy-dns 都转调本件，udf 因方向性不收）。
@@ -93,8 +94,9 @@ pub use assembly::{Framework, FrameworkBuilder, FrameworkOptions};
 pub use audit::{AuditHandle, AuditRecord, DEFAULT_AUDIT_RING_CAP};
 pub use compat::{CompatAlreadyInstalled, CompatCaps, CompatGuard};
 pub use config::{
-    ConfigLayerError, MergePolicy, PluginConfig, TagArraySpec, UnmatchedPolicy, XrayConfigLayers,
-    build_plugins_from_config, xray_policy,
+    BuiltPluginEntry, ConfigEntry, ConfigLayerError, ConfigLayout, ConfigTarget, MergePolicy,
+    PluginConfig, TagArraySpec, UnmatchedPolicy, XrayConfigLayers, build_plugins_from_config,
+    build_plugins_per_entry, config_entries, validate_entry_tags, xray_policy,
 };
 pub use context::{PluginContext, derive_fingerprint};
 pub use deadline::{
@@ -105,6 +107,7 @@ pub use dispatch::{HandlerCapability, Lookup, lookup};
 pub use error::{LifecyclePhase, PluginError};
 pub use hot_slot::HotSlot;
 pub use lifecycle::{Phase, StartedPlugins, bring_up};
+pub use limits::{DomainLimits, domain_limits};
 pub use logging::{HotBuf, HotLog, LogFacade, init_from_env};
 pub use observe::{ObserveFields, ObserveSink, Stage, emit};
 pub use plugin::{ClauseId, Lifecycle, Plugin, PluginContract, PluginDep};
@@ -118,7 +121,7 @@ pub use reload::{
     ConfigChange, ConfigReloadListener, ConfigSource, ReloadError, ReloadTx, Swap, clean, swap_all,
     swap_one,
 };
-pub use scope::{ArmScope, ArmScopeRegistry, ComponentScope, ConnScope};
+pub use scope::{ArmScope, ArmScopeRegistry, ComponentScope, ConnScope, ScopeLimits};
 
 #[cfg(test)]
 mod wiring_smoke_tests {

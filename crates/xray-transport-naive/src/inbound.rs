@@ -186,16 +186,17 @@ impl InboundHandler for NaiveInboundHandler {
         scope
             .spawn(async move {
                 loop {
-                match listener.accept().await {
-                    Ok((tcp, _peer)) => {
-                        let acceptor = acceptor.clone();
-                        let auth = Arc::clone(&auth);
-                        let dispatch = dispatch.clone();
-                        let conn_scope = accept_scope.clone();
-                        // §3.5.6 ①类：每连接 TLS/h2 任务归 handler 自持 scope；
-                        // 闸关即拒（留 debug）；在途收口只经 close() 显式排空（§2.2 Q3）。
-                        let spawned = accept_scope.spawn(async move {
-                            let tls =
+                    match listener.accept().await {
+                        Ok((tcp, _peer)) => {
+                            let acceptor = acceptor.clone();
+                            let auth = Arc::clone(&auth);
+                            let dispatch = dispatch.clone();
+                            let conn_scope = accept_scope.clone();
+                            // §3.5.6 ①类：每连接 TLS/h2 任务归 handler 自持 scope；
+                            // 拒发（闸关停机 / 容量触顶）即丢连接（tls 随句柄 drop）；
+                            // 在途收口只经 close() 显式排空（§2.2 Q3）。
+                            let _ = accept_scope.spawn(async move {
+                                let tls =
                                 match xray_transport::tls_handshake_gate::accept_tls_with_timeout(
                                     &acceptor,
                                     tcp,
@@ -209,44 +210,45 @@ impl InboundHandler for NaiveInboundHandler {
                                         return;
                                     },
                                 };
-                            let service_scope = conn_scope.clone();
-                            let service = service_fn(move |req| {
-                                handle_request(
-                                    req,
-                                    dispatch.clone(),
-                                    Arc::clone(&auth),
-                                    service_scope.clone(),
-                                )
+                                let service_scope = conn_scope.clone();
+                                let service = service_fn(move |req| {
+                                    handle_request(
+                                        req,
+                                        dispatch.clone(),
+                                        Arc::clone(&auth),
+                                        service_scope.clone(),
+                                    )
+                                });
+                                // bd wz2b N1：hyper server h2 缺省收窗 1MB/1MB + 每流
+                                // send 400KB，naiveh2 下行钉 1MB/RTT。16/32MB + send
+                                // 16MB 对齐 h2 族（同 splithttp serve_http_conn）。
+                                if let Err(e) =
+                                    hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                                        .initial_stream_window_size(16 * 1024 * 1024)
+                                        .initial_connection_window_size(32 * 1024 * 1024)
+                                        .max_send_buf_size(16 * 1024 * 1024)
+                                        .serve_connection(TokioIo::new(tls), service)
+                                        .await
+                                {
+                                    crate::LOG.debug(format!("error={e} h2 connection ended"));
+                                }
                             });
-                            // bd wz2b N1：hyper server h2 缺省收窗 1MB/1MB + 每流
-                            // send 400KB，naiveh2 下行钉 1MB/RTT。16/32MB + send
-                            // 16MB 对齐 h2 族（同 splithttp serve_http_conn）。
-                            if let Err(e) =
-                                hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                                    .initial_stream_window_size(16 * 1024 * 1024)
-                                    .initial_connection_window_size(32 * 1024 * 1024)
-                                    .max_send_buf_size(16 * 1024 * 1024)
-                                    .serve_connection(TokioIo::new(tls), service)
-                                    .await
-                            {
-                                crate::LOG.debug(format!("error={e} h2 connection ended"));
-                            }
-                        });
-                        if spawned.is_err() {
-                            crate::LOG.debug(format!(
-                                "naive inbound: scope closed at shutdown, connection dropped — rejected {}",
-                                accept_scope.rejected_spawns()
-                            ));
-                        }
-                    },
-                    Err(e) => {
-                        crate::LOG.debug(format!("error={e} accept failed"));
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    },
+                        },
+                        Err(e) => {
+                            crate::LOG.debug(format!("error={e} accept failed"));
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        },
+                    }
                 }
-            }
             })
-            .expect("freshly created scope never closed");
+            // 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒
+            // 干净报错拒起（R3/F-2：禁 panic、禁半启动）。
+            .map_err(|err| {
+                InboundError::ListenError(format!(
+                    "naive {} accept loop spawn rejected: {err}",
+                    self.bind_addr
+                ))
+            })?;
         *self.lock_slot() = Some(InboundSlot { scope: scope_for_slot });
         crate::LOG
             .info(format!("tag={} addr={} naive inbound listening", self.tag, self.bind_addr));
@@ -328,7 +330,10 @@ async fn handle_request(
             // §3.5.6 ①类：tunnel 任务归 handler 账本（弱引用句柄入集，B2 破环）。
             // 闸关即拒（200 已回，客户端读到断流而非挂住）；升级失败同口径——连接
             // 已随账本归零，tunnel 不再派发（fail-visible 留 debug）。
-            let spawned = scope.spawn(async move {
+            // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与
+            // 计数归持有件（R3/S7 共享件）；拒发 = 本次隧道不派发（响应仍 200
+            // 建立成功但无数据面——对端读 EOF）。
+            let _ = scope.spawn(async move {
                 let upgraded = match upgrade.await {
                     Ok(u) => u,
                     Err(e) => {
@@ -343,21 +348,10 @@ async fn handle_request(
                 );
                 let _ = dispatch.dispatch(&dest, link).await;
             });
-            if spawned.is_err() {
-                crate::LOG.debug(format!(
-                    "naive tunnel: scope closed at shutdown, tunnel not dispatched — rejected {}",
-                    scope.rejected_spawns()
-                ));
-            }
         },
         None => {
             // §3.5.6 ①类：mock relay 同归连接 scope。
-            if scope.spawn(relay_mock_direct(host.clone(), port, upgrade, padded)).is_err() {
-                crate::LOG.debug(format!(
-                    "naive mock relay: scope closed at shutdown, relay not dispatched — rejected {}",
-                    scope.rejected_spawns()
-                ));
-            }
+            let _ = scope.spawn(relay_mock_direct(host.clone(), port, upgrade, padded));
         },
     }
 

@@ -18,7 +18,7 @@ use skeleton::{
     clock::{Clock, SystemClock},
     config::{ConfigError, ConfigPort, EnvError, EnvSource, StdEnv},
 };
-use skeleton_infra::fx::{CancelToken, ScopeClosed, Spawned};
+use skeleton_infra::fx::{AdmissionError, CancelToken, Spawned};
 use std_ext::{hash::stable64, id::IdGen};
 
 use crate::{
@@ -126,6 +126,13 @@ pub struct PluginContext {
     /// `spawn_inbound_serve`）按装配序登记本 ctx 的 scope，宿主 `close` 逆序
     /// 显式关停。`None` = 未接线（独立装配配方/测试 ctx；停机级联由 Drop 兜底）。
     arm_registry: Option<Arc<crate::scope::ArmScopeRegistry>>,
+    /// 已绑定的配置条目身份（#746）：装配期逐条目绑定 ⇒ [`Self::section`] 直返
+    /// **那一条**的段，**不再**按 protocol 名回扫 root。`None` = 未绑定 ⇒
+    /// [`Self::section`] **`Err`**（fail-visible；旧「首个 protocol 匹配」语义
+    /// 在显式 API [`Self::section_first_match`]）。
+    target: Option<crate::config::ConfigTarget>,
+    /// 已绑定的配置段（#746）：与 `target` 字段同生死（绑定即有段）。
+    bound_section: Option<serde_json::Value>,
 }
 
 impl PluginContext {
@@ -162,6 +169,8 @@ impl PluginContext {
             audit,
             handlers: HashMap::new(),
             arm_registry: None,
+            target: None,
+            bound_section: None,
         }
     }
 
@@ -176,7 +185,9 @@ impl PluginContext {
     pub fn for_plugin(plugin_name: &'static str) -> Self {
         Self::new(
             plugin_name,
-            ArmScope::new(),
+            // 日志域 = 协议名（R3：拒发分流日志——容量限频 WARN / 预期停机
+            // DEBUG——可定位协议族）。
+            ArmScope::new_labelled(plugin_name),
             Arc::new(SystemClock),
             derive_fingerprint(None),
             Arc::new(StdEnv),
@@ -187,12 +198,16 @@ impl PluginContext {
     }
 
     // ── 异步托管（能力①）——唯一合法 spawn 口，透传 FxScope 契约 ──
-    /// 闸关 → `Err(ScopeClosed)`；join 责任归插件，泄漏断言归 `expect_body_idle`
-    /// （PM 拍板 2026-10-23：透传 `FxScope::Spawned`，不新造句柄类型）。
+    /// 闸关 → `Err(AdmissionError::Closed)`；**容量触顶 → typed 原因**
+    /// （`PendingFull` / `TrackedFull`，#744）——**禁**把容量拒绝折成闸关
+    /// （`Closed` 只表示准入闸已关）。
+    ///
+    /// join 责任归插件，泄漏断言归 `expect_body_idle`（PM 拍板 2026-10-23：
+    /// 透传 `FxScope::Spawned`，不新造句柄类型）。
     pub fn spawn<T>(
         &self,
         fut: impl Future<Output = T> + Send + 'static,
-    ) -> Result<Spawned<T>, ScopeClosed>
+    ) -> Result<Spawned<T>, AdmissionError>
     where
         T: Send + 'static,
     {
@@ -200,8 +215,12 @@ impl PluginContext {
     }
 
     /// 取消令牌观察面（Clone = 同一取消态；任务内携带判停）。
+    ///
+    /// **arm 自有令牌**（#747）：`ArmScope::cancel()` / `shutdown_timeout()` 后
+    /// 本令牌观察到的即 cancelled（arm 级取消权归 xray-frame，udf 停机/Drop
+    /// 不代取消）。
     pub fn token(&self) -> CancelToken {
-        self.fx.fx().token()
+        self.fx.token()
     }
 
     // ── 两级 scope（面 6）：连接级子 scope ──
@@ -279,12 +298,50 @@ impl PluginContext {
     }
 
     // ── 配置（能力⑥；坑约束 7 per-plugin 段路由）──
-    /// 段路由：`outbounds[]` 内取 `protocol == plugin_name` 的元素，
-    /// 回落 `inbounds[]`（PM 拍板：复用既有布局，不新增 `plugins` 段）。
-    /// 缺段 → `Err`（fail-fast，坑约束 7 装配半边；模型 §5 缺口 #7 升级 L5）。
-    // shortcut: 按 protocol 取首个匹配段，多实例同协议（不同端口/tag）会路由到同一段；
-    // 升级 = P3-2 配置解析接注册链时改按实例 index/tag 路由
+    /// **绑定配置条目身份 + 段**（#746）：装配期逐条目绑定 ⇒ 后续
+    /// [`Self::section`] 直返**那一条**的段（精确配置身份，**不**按 protocol
+    /// 名回扫 root）。
+    ///
+    /// 绑定后本 ctx 即**该条目专属**：同 protocol 的多个条目各自持一份 ctx，
+    /// 互不串段（namespace = 布局 + 原始序，见
+    /// [`crate::config::ConfigTarget`]）。
+    pub fn bind_target(
+        mut self,
+        target: crate::config::ConfigTarget,
+        section: serde_json::Value,
+    ) -> Self {
+        self.target = Some(target);
+        self.bound_section = Some(section);
+        self
+    }
+
+    /// 段路由：**已绑定** ⇒ 直返绑定的那一条（#746 精确身份）。
+    ///
+    /// **未绑定 ⇒ `Err`（fail-visible，禁静默回落）**（打回项 C9）：生产装配
+    /// 路径按插件绑定**首个**同 protocol 条目（注册表按插件名唯一 ⇒ 每插件
+    /// 一条段；同 protocol 第二条起在插件层不绑——已知限制，bd c3q5l），故
+    /// 常规路径恒返回**那一条**；确需旧「首个 protocol 匹配」语义 ⇒ 显式调
+    /// [`Self::section_first_match`]（**显式 opt-in 的兼容 API**，非生产默认）。
     pub fn section(&self) -> Result<&serde_json::Value, PluginError> {
+        if let Some(section) = self.bound_section.as_ref() {
+            return Ok(section);
+        }
+        Err(PluginError::Config(ConfigError::Missing {
+            key: format!(
+                "outbounds[]/inbounds[] protocol={} (section unbound: 装配期未 bind_target；\
+                 兼容语义请显式调 section_first_match())",
+                self.plugin_name
+            ),
+        }))
+    }
+
+    /// **兼容面**（显式 opt-in，非生产默认）：`outbounds[]` 内取
+    /// `protocol == plugin_name` 的元素，回落 `inbounds[]`（PM 拍板：复用既有
+    /// 布局，不新增 `plugins` 段）；缺段 → `Err`。
+    ///
+    /// 与 [`Self::section`] 的差别 = 未绑定 ctx 的**首个 protocol 匹配**回落
+    /// （多实例同协议会路由到同一段）——**生产装配路径不走本面**（逐条目绑定）。
+    pub fn section_first_match(&self) -> Result<&serde_json::Value, PluginError> {
         for layout in ["outbounds", "inbounds"] {
             let Some(items) = self.config_root.get(layout).and_then(|v| v.as_array()) else {
                 continue;
@@ -408,16 +465,32 @@ mod tests {
 
     /// 组装配方（同集成测 ctx_at：FxScope + SystemClock + MockEnv）。
     fn ctx_at(plugin: &'static str, config: serde_json::Value) -> PluginContext {
-        PluginContext::new(
+        let ctx = PluginContext::new(
             plugin,
             ArmScope::new(),
             Arc::new(SystemClock),
             derive_fingerprint(Some(FIXED_ADDR)),
             Arc::new(MockEnv::new()),
-            config,
+            config.clone(),
             LogFacade::new(plugin, vec![]),
             Arc::new(AuditHandle::new(crate::audit::DEFAULT_AUDIT_RING_CAP)),
-        )
+        );
+        bind_first_entry(ctx, plugin, &config)
+    }
+
+    /// 绑定面（与生产装配同口径）：把 ctx 绑到 config_root 内**首个**同 protocol
+    /// 条目 ⇒ `ctx.section()` 直返那一条（未绑定 ctx 的 `section()` 是
+    /// fail-visible，见 `PluginContext::section`）。
+    fn bind_first_entry(
+        ctx: PluginContext,
+        plugin: &str,
+        root: &serde_json::Value,
+    ) -> PluginContext {
+        let entries = crate::config::config_entries(root).expect("entries enumerate");
+        match entries.into_iter().find(|e| e.target.protocol == plugin) {
+            Some(entry) => ctx.bind_target(entry.target, entry.section),
+            None => ctx,
+        }
     }
 
     /// 原 P0-3 集成测例迁入（take_handler 收回 `pub(crate)` 后 crate 外不可达）。
@@ -466,16 +539,18 @@ mod tests {
         settings: serde_json::Value,
         env: MockEnv,
     ) -> PluginContext {
-        PluginContext::new(
+        let root = json!({ "inbounds": [{ "protocol": plugin, "settings": settings }] });
+        let ctx = PluginContext::new(
             plugin,
             ArmScope::new(),
             Arc::new(SystemClock),
             derive_fingerprint(Some(FIXED_ADDR)),
             Arc::new(env),
-            json!({ "inbounds": [{ "protocol": plugin, "settings": settings }] }),
+            root.clone(),
             LogFacade::new(plugin, vec![]),
             Arc::new(AuditHandle::new(crate::audit::DEFAULT_AUDIT_RING_CAP)),
-        )
+        );
+        bind_first_entry(ctx, plugin, &root)
     }
 
     /// security F10：裸同名 env 是注入面——不得喂入插件 settings 缺省键。
@@ -511,16 +586,18 @@ mod tests {
     /// 缺 `settings` 键仍退化用段本体（P0 期自持 fixture 依赖），行为不变。
     #[test]
     fn missing_settings_falls_back_to_section_body() {
+        let root = json!({ "inbounds": [{ "protocol": "vmess-in", "PORT": "1080" }] });
         let ctx = PluginContext::new(
             "vmess-in",
             ArmScope::new(),
             Arc::new(SystemClock),
             derive_fingerprint(Some(FIXED_ADDR)),
             Arc::new(MockEnv::new()),
-            json!({ "inbounds": [{ "protocol": "vmess-in", "PORT": "1080" }] }),
+            root.clone(),
             LogFacade::new("vmess-in", vec![]),
             Arc::new(AuditHandle::new(crate::audit::DEFAULT_AUDIT_RING_CAP)),
         );
+        let ctx = bind_first_entry(ctx, "vmess-in", &root);
         assert_eq!(
             ctx.load_config(KeyProbe("PORT")).expect("load").as_deref(),
             Some("1080"),

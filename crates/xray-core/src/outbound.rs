@@ -2169,18 +2169,16 @@ async fn dispatch_dns_link(
                             let w = client_tx_for_req.clone();
                             let t = tag.clone();
                             // §3.5.6 ①类：应答任务归 DNS outbound 托管 ctx（arm
-                            // scope，停机关闸拒新），拒发留日志（禁静默）。
-                            let spawned = plugin_ctx.spawn(async move {
+                            // scope，停机关闸拒新）。拒发分流（预期停机 DEBUG /
+                            // 容量限频 WARN / NoRuntime ERROR）与计数归
+                            // ArmScope::spawn（xray-frame R3 共享件）；拒发 =
+                            // 本次查询应答丢失（持有件留痕，禁静默——此处不
+                            // 复述「scope closed」，容量拒绝不是停机）。
+                            let _ = plugin_ctx.spawn(async move {
                                 if let Some(resp) = handle_ip_query(&query, &svc).await {
                                     write_client_frame(&w, &t, &resp);
                                 }
                             });
-                            if spawned.is_err() {
-                                tracing::warn!(
-                                    tag = %tag,
-                                    "dns hijack: scope closed at shutdown, dropping query reply"
-                                );
-                            }
                         }
                     },
                     Err(e) => {

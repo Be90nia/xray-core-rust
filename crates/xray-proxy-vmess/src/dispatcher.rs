@@ -362,7 +362,7 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
             //    按字节流的连接会合并多次 write 破坏边界）；TCP：VmessConn（读写两半直挂 chunk
             //    wire，响应头在读半惰性解码）。
             if is_udp {
-                return Ok(Box::new(VmessUdpConn::from_udp_conn(
+                return VmessUdpConn::from_udp_conn(
                     &ctx,
                     conn,
                     udp_dest,
@@ -376,7 +376,9 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
                     resp_size_parser,
                     use_padding,
                     !no_termination_signal,
-                )) as Box<dyn Connection>);
+                )
+                .map(|c| Box::new(c) as Box<dyn Connection>)
+                .map_err(|e| format!("vmess udp downlink pump spawn rejected: {e}"));
             }
             Ok(Box::new(VmessConn::from_conn(
                 conn,
@@ -771,14 +773,14 @@ impl VmessUdpConn {
         mut resp_size_parser: Box<dyn SizeParser + Send>,
         resp_padding: bool,
         termination_signal: bool,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let (stream_r, stream_w) = tokio::io::split(conn);
         let up_chunk_cap = crate::encoding::body_chunk::single_chunk_capacity(
             &req_cipher,
             req_size_parser.as_ref(),
         );
-        // for_plugin/装配根 scope 均不 close——闸关态=装配 bug，fail-visible。
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：下行泵缺位 = 连接不可用，禁 panic。
         let down_task = ctx
             .spawn(async move {
                 let mut sr = stream_r;
@@ -816,8 +818,10 @@ impl VmessUdpConn {
                     }
                 }
             })
-            .expect("plugin ctx FxScope is never closed (assembly-owned)");
-        Self {
+            .map_err(|err| {
+                std::io::Error::other(format!("vmess udp downlink pump spawn rejected: {err}"))
+            })?;
+        Ok(Self {
             inner_w: stream_w,
             rx,
             up_nonce: ChunkNonceGenerator::new(&req_iv, 12),
@@ -836,7 +840,7 @@ impl VmessUdpConn {
             wpending: Vec::with_capacity(up_chunk_cap + 96),
             wpos: 0,
             _down_task: down_task,
-        }
+        })
     }
 }
 
@@ -1619,7 +1623,8 @@ mod tests {
             Box::new(PlainSizeParser),
             false,
             true,
-        );
+        )
+        .expect("udp downlink pump spawn");
 
         conn.write_all(&xudp_frame(b"ping", true)).await.unwrap();
         conn.write_all(&xudp_frame(&[9u8; 600], false)).await.unwrap();
@@ -1676,7 +1681,8 @@ mod tests {
             Box::new(PlainSizeParser),
             false,
             true,
-        );
+        )
+        .expect("udp downlink pump spawn");
         let cap = conn.wpending.capacity();
         assert_eq!(cap, conn.up_chunk_cap + 96, "帧缓冲构造期一次预留");
         for _ in 0..8 {

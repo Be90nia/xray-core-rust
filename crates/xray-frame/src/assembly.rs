@@ -5,8 +5,8 @@
 //! - **fail-visible**：任一步失败 → 整链 `Err`，无半启动态外泄。build 阶段失败时 零
 //!   init/start（无回滚对象）；bring_up 失败复用 [`Framework::bring_up`]
 //!   的逆序回滚语义（不另写一套）， `started` 保持 `None`（[`Framework::is_running`] 观察锚）。
-//! - **三段式停机（PM 拍板 2026-10-23：异步排空隔离在第③段）**：① `fx.close()`（拒新 spawn）→ ②
-//!   `coordinator.shutdown()`（插件停机闭包， 注册序 =
+//! - **三段式停机（PM 拍板 2026-10-23：异步排空隔离在第③段）**：① `fx.cancel()`（取消档：关闸 +
+//!   发取消信号）→ ② `coordinator.shutdown()`（插件停机闭包， 注册序 =
 //!   逆启动序，同步快收：只发关闭信号不等排空，否则停机被拖成串行 等待）→ ③
 //!   `fx.shutdown_timeout(d)`（在途 abort + 排空；剩余集 Drop=abort 兜底零残留，但**仅当该
 //!   `FxScope` 已是最后一份强引用**——账本被多持有者共享时 Drop-abort 时点不确定， udf `JoinSet`
@@ -93,7 +93,7 @@ impl Framework {
     }
 
     /// 共享托管 scope（宿主/测试用；不进插件——L2 能力只经 ctx 句柄集）。
-    /// arm 级关闭信号中枢：宿主**必须经 `close()` 关停**（裸 `FxScope::close`
+    /// arm 级关闭信号中枢：宿主**必须经 `cancel()` 关停**（裸 `FxScope::close`
     /// 无级联广播，见 [`ArmScope`]）。
     pub fn scope(&self) -> &Arc<ArmScope> {
         &self.fx
@@ -150,8 +150,8 @@ impl Framework {
     /// 同时覆盖插件闭包与 fx 排空两面（T1.3）；未启动且排空干净 = 空报告
     /// （合法，`is_clean()==true`）。
     pub async fn shutdown(mut self) -> ShutdownReport {
-        // ① 拒新 spawn（闸关；在途不受影响，插件 stop 闭包可安全发停机信号）。
-        self.fx.close();
+        // ① 拒新 spawn（取消档：关闸 + 发取消信号；在途由第③段 abort + 等净）。
+        self.fx.cancel();
         // ② 插件停机闭包：注册序 = 逆启动序，同步快收（异步排空隔离在第③段）。
         let mut report = self.started.take().map(StartedPlugins::tear_down).unwrap_or_default();
         // ③ 在途排空：abort + 超时兜底（剩余集 Drop=abort 零残留，但**仅当该 `FxScope` 已是
@@ -176,6 +176,66 @@ impl Framework {
                 .push(ComponentOutcome { name: "fx_drain".into(), kind: OutcomeKind::TimedOut });
         }
         report
+    }
+}
+
+/// **ctx 配方**（装配根 + 逐条目 API 的**共同配方**，R7 改称）：装配根
+/// [`FrameworkBuilder`] 与配置驱动逐条目装配
+/// （`config::build_plugins_per_entry` / `config::build_plugins_from_config`）
+/// **共用**本配方构造 [`PluginContext`]（打回项 C8：禁第二份手抄配方——
+/// 脱敏 secrets / 池接线 / 指纹 / 审计环必须在两条路径上一致）。
+///
+/// 本配方**不含** secrets 白名单（日志脱敏由各插件域自己定，见
+/// [`LogFacade`]）；它保证的是「能力面齐全 + 配方同源」。
+#[derive(Clone)]
+pub struct CtxRecipe {
+    /// 共享托管 scope（arm 级）。
+    fx: Arc<ArmScope>,
+    /// 身份指纹（`IdGen` 派生源）。
+    fingerprint: u64,
+    /// 全局配置值面（段路由底座）。
+    config_root: serde_json::Value,
+    /// 装配根审计环。
+    audit: Arc<AuditHandle>,
+    /// 装配根缓冲池（`None` = 未接线 ⇒ 插件取池 fail-visible）。
+    pool: Option<Arc<dyn BufferPool>>,
+}
+
+impl CtxRecipe {
+    /// 构造配方（装配根与配置驱动路径共用同一份能力面）。
+    #[must_use]
+    pub fn new(
+        fx: Arc<ArmScope>,
+        fingerprint: u64,
+        config_root: serde_json::Value,
+        audit: Arc<AuditHandle>,
+        pool: Option<Arc<dyn BufferPool>>,
+    ) -> Self {
+        Self { fx, fingerprint, config_root, audit, pool }
+    }
+
+    /// 构造一份 ctx（域 = 插件名；scope / 指纹 / 池 / 审计环 / 配置根同源）。
+    pub fn ctx(&self, plugin_name: &'static str) -> PluginContext {
+        let mut ctx = PluginContext::new(
+            plugin_name,
+            Arc::clone(&self.fx),
+            Arc::new(SystemClock),
+            self.fingerprint,
+            Arc::new(StdEnv),
+            self.config_root.clone(),
+            LogFacade::new(plugin_name, vec![]),
+            Arc::clone(&self.audit),
+        );
+        if let Some(pool) = &self.pool {
+            ctx.set_pool(Arc::clone(pool));
+        }
+        ctx
+    }
+
+    /// 全局配置值面（逐条目绑定时取段用）。
+    #[must_use]
+    pub fn config_root(&self) -> &serde_json::Value {
+        &self.config_root
     }
 }
 
@@ -256,8 +316,19 @@ impl FrameworkBuilder {
     /// panic 装甲同 P0-4 语义（坑约束 #8，payload 转 `Other` 留痕）。
     /// 成功 → [`Framework`]（未启动；启动走 [`Framework::bring_up`]）。
     pub fn build(mut self) -> Result<Framework, PluginError> {
+        // 逐条目绑定（#746）：本插件的 ctx 绑到**它那条**配置段（精确配置身份）
+        // ⇒ `ctx.section()` 直返那一条（**不**按 protocol 名回扫 root；未绑定
+        // 即 `Err` fail-visible，见 `PluginContext::section`）。
+        //
+        // 绑定源 = `config_root` 内**首个**同 protocol 条目（注册表按插件名唯一
+        // ⇒ 一个协议一个插件实例 ⇒ 一个实例只能有一条段；同 protocol 多条目的
+        // **逐条目隔离**由配置驱动装配面 `config::build_plugins_per_entry` 承担）。
+        let entries = crate::config::config_entries(&self.config_root)?;
         for plugin in self.registry.start_order()? {
             let mut ctx = self.new_ctx(plugin.name());
+            if let Some(entry) = entries.iter().find(|e| e.target.protocol == plugin.name()) {
+                ctx = ctx.bind_target(entry.target.clone(), entry.section.clone());
+            }
             guarded_build(&plugin, &mut ctx)?;
             self.ctxs.insert(plugin.name(), ctx);
         }
@@ -287,20 +358,24 @@ impl FrameworkBuilder {
     /// ctx 构造（每插件一份；log 域约定 = 插件名；配置根经 `with_config` 注入，
     /// 缺省空对象——真实配置文件接入归 P3-2，段路由此刻走注入面）。
     fn new_ctx(&self, plugin_name: &'static str) -> PluginContext {
-        let mut ctx = PluginContext::new(
-            plugin_name,
-            Arc::clone(&self.fx),
-            Arc::new(SystemClock),
-            self.fingerprint,
-            Arc::new(StdEnv),
-            self.config_root.clone(),
-            LogFacade::new(plugin_name, vec![]),
-            Arc::clone(&self.audit),
-        );
-        if let Some(pool) = &self.pool {
-            ctx.set_pool(Arc::clone(pool));
+        self.recipe().ctx(plugin_name)
+    }
+
+    /// **ctx 配方**（单一来源）：池 / 指纹 / 审计环 / 配置根 / scope 的组装配方
+    /// 收口于此——**装配根与配置驱动逐条目装配共用**（打回项 C8：禁第二份
+    /// 手抄配方；生产 ctx 与逐条目 ctx 的能力面必须一致：脱敏 secrets、池
+    /// 接线、arm registry 接线都不能只在其中一条路径上有）。
+    ///
+    /// 私有（R7/S6：公开面瘦身——配置驱动路径经 `CtxRecipe::new` 自建同构
+    /// 配方，本面零外部消费方）。
+    fn recipe(&self) -> CtxRecipe {
+        CtxRecipe {
+            fx: Arc::clone(&self.fx),
+            fingerprint: self.fingerprint,
+            config_root: self.config_root.clone(),
+            audit: Arc::clone(&self.audit),
+            pool: self.pool.clone(),
         }
-        ctx
     }
 }
 

@@ -15,7 +15,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use skeleton_infra::fx::{CancelSource, CancelToken, ScopeClosed, cancel_pair};
+use skeleton_infra::fx::{AdmissionError, CancelSource, CancelToken, cancel_pair};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use xray_frame::scope::ComponentScope;
 use xray_transport::connection::Connection;
@@ -54,7 +54,7 @@ impl SessionTasks {
     pub(crate) fn spawn(
         &self,
         fut: impl Future<Output = ()> + Send + 'static,
-    ) -> Result<(), ScopeClosed> {
+    ) -> Result<(), AdmissionError> {
         self.scope.spawn(fut).map(|_| ())
     }
 

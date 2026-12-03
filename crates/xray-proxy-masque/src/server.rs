@@ -477,9 +477,8 @@ impl TunnelAcceptor for ServerAcceptor {
     fn add_tunnel(&self, conn: ServerConn) {
         let server = Arc::clone(&self.0);
         let scope = server.scope.clone();
-        let _ = scope
-            .spawn(process_tunnel(server, conn))
-            .map_err(|_| LOG.warn("masque: scope closed at shutdown, tunnel dropped"));
+        // 拒发分流与计数归持有件（闸关 DEBUG / 容量限频 WARN）；站点只消费 Err。
+        let _ = scope.spawn(process_tunnel(server, conn));
     }
 }
 

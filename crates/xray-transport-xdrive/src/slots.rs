@@ -1484,8 +1484,12 @@ async fn slot_reader_run(
                 let fut =
                     slot_fetch(Arc::clone(&shared), token.clone(), seq, i, Arc::clone(&signal));
                 if tasks.spawn(fut).is_err() {
-                    // 托管口拒绝（scope 已关）：读侧拆除中。
-                    set_err_msg(&shared, "reader loop is being torn down".to_string());
+                    // 拒发分流与计数归持有件（闸关 DEBUG / 容量限频 WARN）；此处只按
+                    // 「取件任务无法入账」终止读侧（容量拒绝不是停机/拆除）。
+                    set_err_msg(
+                        &shared,
+                        "reader loop stopped: fetch task admission rejected".to_string(),
+                    );
                     return;
                 }
                 signals.insert(seq, signal);

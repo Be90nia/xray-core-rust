@@ -531,29 +531,21 @@ fn spawn_x_padding_stream(
     if (has_referer || obfs_padding_accepted) && sc_secs.to > 0 {
         let range = ctx.config.get_normalized_x_padding_bytes();
         // §3.5.6 ①类：keepalive 流归 hub 托管口（流本身随 tx drop 退出；停机
-        // 关闸即不上新）。
-        if ctx
-            .sessions
-            .scope()
-            .spawn(async move {
-                loop {
-                    let n = range.rand().max(0) as usize;
-                    if tx.send(Ok(Frame::data(Bytes::from(vec![b'X'; n])))).await.is_err() {
-                        break;
-                    }
-                    let secs = sc_secs.rand();
-                    if secs > 0 {
-                        tokio::time::sleep(std::time::Duration::from_secs(secs as u64)).await;
-                    }
+        // 关闸即不上新）。拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime
+        // ERROR）与计数归持有件（R3/S7 共享件）；拒发 = 空 padding 流（tx 随
+        // Err 分支不 spawn ⇒ 下游读 EOF，行为同「无条件不满足」）。
+        let _ = ctx.sessions.scope().spawn(async move {
+            loop {
+                let n = range.rand().max(0) as usize;
+                if tx.send(Ok(Frame::data(Bytes::from(vec![b'X'; n])))).await.is_err() {
+                    break;
                 }
-            })
-            .is_err()
-        {
-            crate::LOG.debug(format!(
-                "splithttp hub: scope closed at shutdown, x-padding stream not started — rejected {}",
-                ctx.sessions.scope().rejected_spawns()
-            ));
-        }
+                let secs = sc_secs.rand();
+                if secs > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(secs as u64)).await;
+                }
+            }
+        });
     }
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }

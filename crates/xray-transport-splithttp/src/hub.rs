@@ -245,52 +245,46 @@ impl HubListener {
             };
             let io = hyper_util::rt::TokioIo::new(stream);
             let ctx = Arc::clone(&ctx);
-            if hub_scope
-                .spawn(async move {
-                    use hyper::service::service_fn;
-                    // `ctx` 随 `svc` 闭包移走 ⇒ 先取 h2Params。
-                    let h2_params = ctx.h2_params.clone();
-                    let svc = service_fn(move |req| {
-                        let ctx = Arc::clone(&ctx);
-                        async move {
-                            Ok::<_, std::convert::Infallible>(
-                                handler::handle_request(req, peer_addr, &ctx).await,
-                            )
-                        }
-                    });
-                    // 自动协商 H1/H2：H2 preface 检测，回退到 H1
-                    let mut builder = hyper_util::server::conn::auto::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    );
-                    // bd wz2b S2：与 transport.rs serve_http_conn 同款 h2 显式流控——
-                    // 零设置时收窗 1MB/1MB + 每流 send 400KB 全量默认钉（R3 复核
-                    // caller 全表：明面 listener 与 TLS 路径同构，只差 ALPN）。
-                    // bd xzg3x：明文/unix 无握手 → 无 RTT 信号，取静态保底
-                    // （`server_fallback` = 16MB 流窗 / 32MB 连窗 / 档位 send_buf 8-32MiB）；
-                    // bench env 覆盖（`XRAY_H2_*_OVERRIDE_BYTES`）与 serve_http_conn 同源生效。
-                    let win = crate::flow_window::server_windows();
-                    builder.http1().max_buf_size(max_head_bytes);
-                    builder
-                        .http2()
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        .max_header_list_size(max_head_bytes as u32)
-                        .max_send_buf_size(win.max_send_buf)
-                        .initial_stream_window_size(win.stream_window)
-                        .initial_connection_window_size(win.connection_window);
-                    // h2Params（Go hub.go:559-565）：显式字段覆盖上面的默认值；
-                    // 未配置 ⇒ None ⇒ 零 setter（默认行为逐字节不变）。
-                    if let Some(p) = &h2_params {
-                        p.apply(&mut builder.http2());
+            // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与
+            // 计数归持有件（R3/S7 共享件）；拒发即连接随 io 释放（对端 EOF）。
+            let _ = hub_scope.spawn(async move {
+                use hyper::service::service_fn;
+                // `ctx` 随 `svc` 闭包移走 ⇒ 先取 h2Params。
+                let h2_params = ctx.h2_params.clone();
+                let svc = service_fn(move |req| {
+                    let ctx = Arc::clone(&ctx);
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            handler::handle_request(req, peer_addr, &ctx).await,
+                        )
                     }
-                    let _ = builder.serve_connection(io, svc).await;
-                })
-                .is_err()
-            {
-                crate::LOG.debug(format!(
-                    "splithttp hub: scope closed at shutdown, connection dropped — rejected {}",
-                    hub_scope.rejected_spawns()
-                ));
-            }
+                });
+                // 自动协商 H1/H2：H2 preface 检测，回退到 H1
+                let mut builder = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                );
+                // bd wz2b S2：与 transport.rs serve_http_conn 同款 h2 显式流控——
+                // 零设置时收窗 1MB/1MB + 每流 send 400KB 全量默认钉（R3 复核
+                // caller 全表：明面 listener 与 TLS 路径同构，只差 ALPN）。
+                // bd xzg3x：明文/unix 无握手 → 无 RTT 信号，取静态保底
+                // （`server_fallback` = 16MB 流窗 / 32MB 连窗 / 档位 send_buf 8-32MiB）；
+                // bench env 覆盖（`XRAY_H2_*_OVERRIDE_BYTES`）与 serve_http_conn 同源生效。
+                let win = crate::flow_window::server_windows();
+                builder.http1().max_buf_size(max_head_bytes);
+                builder
+                    .http2()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .max_header_list_size(max_head_bytes as u32)
+                    .max_send_buf_size(win.max_send_buf)
+                    .initial_stream_window_size(win.stream_window)
+                    .initial_connection_window_size(win.connection_window);
+                // h2Params（Go hub.go:559-565）：显式字段覆盖上面的默认值；
+                // 未配置 ⇒ None ⇒ 零 setter（默认行为逐字节不变）。
+                if let Some(p) = &h2_params {
+                    p.apply(&mut builder.http2());
+                }
+                let _ = builder.serve_connection(io, svc).await;
+            });
         }
     }
 }
