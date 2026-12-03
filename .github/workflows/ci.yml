@@ -138,7 +138,14 @@ jobs:
       - name: Prepare ASM boringssl (Windows)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         uses: ./.github/actions/setup-boringssl-asm
-      - run: cargo build --workspace --release
+      # bd ewbhn（红线区触碰记录，用户 2026-12-02 授权）：xray-stress 是压测 bin、非发布
+      # 产物（release.yml 只 build -p xray-cli；stress.yml 单独 -p xray-stress）。它与 xray-cli
+      # 两个 fat-LTO 的 bin 在本步会**同一瞬间启动**并行编译（日志里两条相邻的 Compiling 行
+      # 可证）⇒ 16GB Windows runner rustc-LLVM out of memory（近 4 次尝试 3 红，谁死看调度；
+      # run 46869654732 job 143510281030 实证）。Cargo 不允许在 package profile 里覆盖 lto
+      # ⇒ 只能从本步排除它：「全 workspace release 可编」的门对其余 crate 不变，xray-stress
+      # 的 release 构建由 stress.yml 自带；下一步的调试构建仍含它。
+      - run: cargo build --workspace --release --exclude xray-stress
       - run: cargo build --workspace
       # bd yc54c G6：Windows 腿此前「只编译、不执行」—— xdrive local.rs 的
       # Windows 共享冲突重试路径零 CI 覆盖（仅真机可证）。复用本 job 已就绪的
