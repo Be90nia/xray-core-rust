@@ -147,15 +147,24 @@ fn ss_inbound(port: u16) -> BuiltInbound {
 /// freedom default；按开关追加 dokodemo → echo 与 shadowsocks 入站。
 async fn start_api_instance(with_traffic_path: bool, with_ss_inbound: bool) -> ApiInstance {
     // pick_free_port 是 bind-then-drop 的 TOCTOU：并行测试可能在 drop 与真正 bind
-    // 之间抢走端口（Windows os error 10048）。整体重建配置重试几次即可，
+    // 之间抢走端口（Windows os error 10048 / Linux os error 98）。整体重建配置重试几次即可，
     // 无需改生产装配；非端口类错误立即上抛，不允许被重试掩盖。
     let mut last = String::new();
     for _ in 0..5 {
         match start_api_instance_once(with_traffic_path, with_ss_inbound).await {
             Ok(v) => return v,
             Err(e) => {
+                // 判据必须大小写不敏感：Linux 的 io::Error 文案是
+                // "Address already in use (os error 98)"（大写 A），
+                // Windows 是 "... (os error 10048)"——只认小写会把端口竞态误判成
+                // 非端口错直接 panic（bd 33ln1，CI Linux 实测）。
                 let dbg = format!("{e:?}");
-                if !dbg.contains("10048") && !dbg.contains("address in use") {
+                let lower = dbg.to_ascii_lowercase();
+                if !lower.contains("10048")
+                    && !lower.contains("address already in use")
+                    && !lower.contains("address in use")
+                    && !lower.contains("os error 98")
+                {
                     panic!("start_full failed (not a port race): {dbg}");
                 }
                 last = dbg;
