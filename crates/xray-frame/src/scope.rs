@@ -220,8 +220,29 @@ pub struct ArmScope {
     /// [`Self::unregister_child`] 归还槽位（O(1)）。
     children: std::sync::Mutex<ChildSlots>,
     /// 收割节流计数（O29）：arm scope 每连接 spawn 一次，逐次收割 = 每次 spawn
-    /// 两次同一把 scope 锁；每 [`crate::compat::REAP_EVERY`] 次摊一次。
+    /// 两次同一把 scope 锁；每 [`crate::compat::REAP_EVERY`] 摊一次。
     tick: AtomicUsize,
+    /// 宿主登记表回执（GH #363）：本 scope 在 `ArmScopeRegistry` 中的登记凭据。
+    ///
+    /// **scope 自持一份** ⇒ 登记条目的寿命 = 本 scope 的寿命：scope 关停
+    /// （[`Self::cancel`] / [`Self::shutdown_timeout`]）即释放回执 ⇒ 登记表条目
+    /// 同步摘除 ⇒ 表内不留「已关 scope 的历史条目」（入站反复 Add/Remove 的
+    /// 无界增长根除）。
+    ///
+    /// 为何不由「serve 任务结束」释放：listener 死亡路径下 serve 任务先结束，
+    /// 而本 scope 的子 conn scope（活连接）仍在跑——此时摘登记会让宿主 close
+    /// 的级联取消**够不到**本 scope ⇒ 活连接逃过 close。登记须活到 scope 关停。
+    registration: std::sync::Mutex<RegistrationSlot>,
+}
+
+/// 登记回执槽（`ArmScope` 私有）：关停标志与回执**同锁** ⇒ 「scope 已关 ⇒
+/// 迟到的回执立即释放」零竞态窗口（回执要么装入槽（随 scope 关停释放）、
+/// 要么当场释放；无第三种）。
+struct RegistrationSlot {
+    /// 已关（关停转换已跑）：新到的回执**立即**释放（不装入槽）。
+    closed: bool,
+    /// 登记回执（`None` = 未登记或已释放）。
+    receipt: Option<ArmScopeRegistration>,
 }
 
 impl ArmScope {
@@ -261,6 +282,7 @@ impl ArmScope {
             counts: Arc::new(RejectCounts::default()),
             children: std::sync::Mutex::new(ChildSlots::default()),
             tick: AtomicUsize::new(0),
+            registration: std::sync::Mutex::new(RegistrationSlot { closed: false, receipt: None }),
         })
     }
 
@@ -401,6 +423,40 @@ impl ArmScope {
         self.source.cancel();
         // 关标志 + 逐子取消一体完成（同锁；见 `ChildSlots::close_all`）。
         self.children.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close_all();
+        // 关停即释放登记回执（GH #363）：scope 已关 ⇒ 宿主 close 无需再关它 ⇒
+        // 登记表条目同步摘除（表内不留已关 scope 的历史条目）。
+        self.release_registration();
+    }
+
+    /// 装入登记回执（宿主登记表登记成功后调用）。
+    ///
+    /// scope **已关** ⇒ 回执当场释放（登记随即摘除）：已关 scope 不该留在宿主
+    /// 关停编排表里（关停编排对它无意义）。
+    pub(crate) fn attach_registration(&self, receipt: ArmScopeRegistration) {
+        let mut slot = self.registration.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.closed {
+            drop(slot);
+            // 已关 ⇒ 强制摘除登记（幂等 no-op：未登记过也安全）。
+            receipt.unregister_now();
+        } else {
+            slot.receipt = Some(receipt);
+        }
+    }
+
+    /// 释放登记回执（scope 关停时调用）：强制摘除登记表条目。
+    ///
+    /// **强制**（不等最后一份凭据析构）：scope 已关 ⇒ 宿主 close 无需再关它 ⇒
+    /// 条目即刻摘除 ⇒ 表内不留已关 scope 的历史条目（GH #363）。
+    fn release_registration(&self) {
+        let receipt = {
+            let mut slot =
+                self.registration.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.closed = true;
+            slot.receipt.take()
+        };
+        if let Some(receipt) = receipt {
+            receipt.unregister_now();
+        }
     }
 
     /// 登记子 conn scope 的取消源（父闭 → 级联取消）。
@@ -622,33 +678,90 @@ impl Drop for ConnScope {
     }
 }
 
+/// 登记表生命周期状态（GH #10）。
+///
+/// - `Open`：受理登记。
+/// - `Closing`：**已封闸**（条目快照已取走）⇒ 登记一律拒绝。
+/// - `Closed`：终态（已出清，不可再开）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RegistryPhase {
+    Open,
+    Closing,
+    Closed,
+}
+
+/// 登记表条目：`(tag, generation, scope)`。
+struct RegistryEntry {
+    /// 登记身份（tag）：宿主 slot 表按 tag 唯一 ⇒ 同名 = 重复登记（upsert）。
+    tag: String,
+    /// 登记代号（单调递增）：精确摘除的身份锚（GH #363）。
+    generation: u64,
+    /// 被登记的 arm scope（宿主停机编排面 cancel 的对象）。
+    scope: Arc<ArmScope>,
+}
+
+/// 登记表内部状态（**同一把锁**保护 ⇒ 封闸与取表原子 ⇒ 登记与关停共用一个
+/// 线性化点，GH #10）。
+struct RegistryState {
+    /// 生命周期状态。
+    phase: RegistryPhase,
+    /// 登记序 = 装配序（`cancel_all_reverse` 逆序关停 ⇒ 后装配先停）。
+    entries: Vec<RegistryEntry>,
+    /// 下一个登记代号（单调递增；同 tag 换代亦换号）。
+    next_generation: u64,
+}
+
 /// arm scope 登记表（宿主停机编排面，bd a9xgp）：装配期按装配序登记每个 arm
 /// 的 [`ArmScope`] 句柄，宿主在 token cancel 后经
 /// [`ArmScopeRegistry::cancel_all_reverse`] **逆序显式 cancel**——广播父闸 →
 /// `ConnScope` 级联取消在途连接。裸 token cancel（不经宿主编排）形态由各 arm
 /// 的停机监视任务兜底（消费方自建），本表只承载宿主编排面。
 ///
+/// **生命周期状态机**（GH #10）：`Open → Closing → Closed`，与条目表**同一把锁**
+/// 保护 ⇒ 登记与关停共用**一个线性化点**：
+///
+/// - `Open`：受理登记；
+/// - `Closing`：**已封闸**（条目快照已取走）⇒ 登记一律**拒绝**，且当场 cancel 来登记者的
+///   scope（**不留活体**）；
+/// - `Closed`：终态（已出清，不可再开）。
+///
+/// ⇒ 停机期间的并发登记要么落在封闸之前（**必被本轮 drain 关停**），要么落在
+/// 封闸之后（**当场拒绝 + 当场关停**）——**没有登记能逃过 drain**。
+///
 /// **同 tag upsert**（bd il9lh MW-5）：本表是**每宿主实例一份**，tag 是入站身份
 /// （宿主 slot 表按 tag 唯一，重复 tag 直接 `AlreadyExists`）——同名多条 = 重复
-/// 而非「多实例」。gRPC `AddInbound` 每次「`RemoveInbound` + 同 tag `AddInbound`」
-/// 会在表里留下 1 条永久条目（本表只增不减 → 每重启一次 +1，条目永不回收）。
-/// 故登记按 tag upsert：旧条目摘除、新的挂到登记序末尾（`cancel_all_reverse` 仍是
-/// 「后登记先关」= 后起的 arm 先停）。
+/// 而非「多实例」。故登记按 tag upsert：旧条目摘除（旧的显式 cancel，幂等）、
+/// 新的挂到登记序末尾（`cancel_all_reverse` 仍是「后登记先关」= 后起的 arm 先停）。
 ///
-/// 登记泄漏口径：条目仅在 `cancel_all_reverse` 出清；宿主未编排取消即退出 =
-/// 随表 drop（arm scope 及其任务随之结束，语义等同既有 Arc 归零 Drop 兜底）。
+/// **登记凭据**（[`ArmScopeRegistration`]）：每条登记带**单调代号**（generation），
+/// 凭据析构时按 `(tag, generation)` **精确摘除** ⇒ 旧 arm 的迟到摘除**不会**摘掉
+/// 同 tag 的新条目（GH #363：入站移除后 arm scope 条目不得永久滞留）。
 pub struct ArmScopeRegistry {
-    /// 登记序 = 装配序；(tag, scope)。cancel 幂等，重复取消均无害。
-    entries: std::sync::Mutex<Vec<(String, Arc<ArmScope>)>>,
+    /// 状态 + 条目表（**同一把锁**：封闸与取表原子）。
+    ///
+    /// `Arc` 而非裸锁：登记凭据持 `Weak` 回指本表 ⇒ 凭据可随宿主/arm 生命周期
+    /// 流动，而**不延长条目表的寿命**（表 drop ⇒ 条目与 scope 引用一并释放）。
+    state: Arc<std::sync::Mutex<RegistryState>>,
 }
 
 impl ArmScopeRegistry {
     /// 空表（宿主实例构造期建一份，`Arc` 注入装配链）。
     pub fn new() -> Self {
-        Self { entries: std::sync::Mutex::new(Vec::new()) }
+        Self {
+            state: Arc::new(std::sync::Mutex::new(RegistryState {
+                phase: RegistryPhase::Open,
+                entries: Vec::new(),
+                next_generation: 1,
+            })),
+        }
     }
 
     /// 登记一个 arm scope（**同 tag upsert**：旧条目替换、新的挂登记序末尾）。
+    ///
+    /// - `Open` ⇒ 登记成功，返回 [`ArmScopeRegistration`] 凭据（凭据析构 ⇒ 精确 摘除本条目 ⇒
+    ///   入站移除后表内不留永久条目，GH #363）；
+    /// - `Closing`/`Closed` ⇒ **拒登记且不留活体**：当场 cancel 该 scope（锁外） ⇒ 返回 `None`（GH
+    ///   #10：登记不得逃过 drain）。
     ///
     /// 语义澄清见类型文档：同名 = 重复登记（gRPC 重启同 tag 入站），不是多实例。
     /// 旧条目被替换时**显式 cancel**（幂等）：移除路径（`RemoveInbound` → per-inbound
@@ -656,40 +769,193 @@ impl ArmScopeRegistry {
     /// 时则避免它成为宿主取消编排表外的孤儿 arm（表外 = 宿主停机不再关它）。
     /// 同一 scope 重复登记 = 幂等，**不关闸**（否则刚登记的 arm 当场被关）。
     ///
-    /// 并发：全段在同一把毒锁容忍的互斥锁内完成（无 await、无锁序交叉）——
-    /// gRPC 并发 `AddInbound`/`RemoveInbound` 不引入竞态或死锁。
-    pub fn register(&self, tag: impl Into<String>, scope: Arc<ArmScope>) {
+    /// 并发：封闸判定、条目替换与入表全段在同一把毒锁容忍的互斥锁内完成（无
+    /// await、无锁序交叉）——gRPC 并发 `AddInbound`/`RemoveInbound` 不引入竞态或
+    /// 死锁；**关停工作（cancel）在锁外**（禁锁内做关停工作）。
+    pub fn register(
+        &self,
+        tag: impl Into<String>,
+        scope: Arc<ArmScope>,
+    ) -> Option<ArmScopeRegistration> {
         let tag = tag.into();
-        // 毒锁容忍（装配/停机期不得因别处 panic 拒绝登记或拒关停）：
-        // 同 arm_builders intern 表先例，poison = 数据仍自洽（纯 Vec）直接取用。
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().position(|(t, _)| *t == tag) {
-            let (_, old) = guard.remove(pos);
-            if !Arc::ptr_eq(&old, &scope) {
-                old.cancel();
-                tracing::debug!(tag = %tag, "arm scope replaced (same tag re-registered)");
+        let (generation, replaced) = {
+            // 毒锁容忍（装配/停机期不得因别处 panic 拒绝登记或拒关停）：
+            // 同 arm_builders intern 表先例，poison = 数据仍自洽（纯 Vec）直接取用。
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.phase != RegistryPhase::Open {
+                drop(guard);
+                // 拒登记但不留活体：当场 cancel（锁外做关停工作）。
+                scope.cancel();
+                tracing::warn!(tag = %tag, "arm scope registration rejected (registry closing)");
+                return None;
             }
+            let generation = guard.next_generation;
+            guard.next_generation = guard.next_generation.wrapping_add(1);
+            let replaced = guard
+                .entries
+                .iter()
+                .position(|e| e.tag == tag)
+                .map(|pos| guard.entries.remove(pos).scope);
+            guard.entries.push(RegistryEntry {
+                tag: tag.clone(),
+                generation,
+                scope: Arc::clone(&scope),
+            });
+            (generation, replaced)
+        };
+        // 旧条目替换 ⇒ 旧 scope 显式 cancel（锁外；同 scope 重复登记不关闸）。
+        if let Some(old) = replaced
+            && !Arc::ptr_eq(&old, &scope)
+        {
+            old.cancel();
+            tracing::debug!(tag = %tag, "arm scope replaced (same tag re-registered)");
         }
-        guard.push((tag, scope));
+        // 两份同身份凭据（共享所有权 ⇒ 最后一份析构时摘除）：
+        // - scope 自持一份（关停时释放 ⇒ 条目随 scope 摘除 ⇒ 表内不留已关 scope 的历史条目，GH
+        //   #363）；
+        // - 调用方一份（随调用点生命周期流动 ⇒ 入站 serve 任务结束即释放）。
+        let inner =
+            Arc::new(RegistrationInner { state: Arc::downgrade(&self.state), tag, generation });
+        let receipt = ArmScopeRegistration { inner };
+        scope.attach_registration(receipt.clone());
+        Some(receipt)
+    }
+
+    /// 精确摘除登记（`(tag, generation)` 匹配才摘）。
+    ///
+    /// 未知 tag / 重复摘除 = 幂等 no-op（返回 `false`）：旧 arm 的迟到摘除**不会**
+    /// 摘掉同 tag 的新条目（generation 不匹配 ⇒ 摘不到，GH #363）。
+    pub fn unregister(&self, tag: &str, generation: u64) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) =
+            guard.entries.iter().position(|e| e.tag == tag && e.generation == generation)
+        else {
+            return false;
+        };
+        // 摘除的条目持有 scope 强引用 ⇒ **锁外**释放（释放可能触发 scope 析构 ⇒
+        // 凭据析构 ⇒ 重入本锁 ⇒ 锁内释放 = 自死锁）。
+        let entry = guard.entries.remove(pos);
+        drop(guard);
+        drop(entry);
+        true
     }
 
     /// 逆序（后装配先取消）显式 **cancel** 全部并清空登记，返回取消条数（日志锚）。
     /// cancel 幂等：已被停机监视任务先取消的 arm 在此重复 cancel 无害。
+    ///
+    /// **封闸与取表原子**（GH #10）：锁内 `Open → Closing` + 取走条目快照 ⇒ 与
+    /// [`Self::register`] 共用同一个线性化点 ⇒ 停机期间的并发登记要么落在快照
+    /// 之前（被本轮 drain 关停），要么落在封闸之后（当场拒绝 + 当场关停）。
+    /// 关停在**锁外**执行（禁锁内做关停工作）；重复调用返回 0（幂等）。
     pub fn cancel_all_reverse(&self) -> usize {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = std::mem::take(&mut *guard);
-        drop(guard);
+        let taken = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.phase != RegistryPhase::Open {
+                // 幂等：Closing/Closed 下重复调用不再取表（快照已被前次取走）。
+                return 0;
+            }
+            guard.phase = RegistryPhase::Closing;
+            std::mem::take(&mut guard.entries)
+        };
         let count = taken.len();
-        for (tag, scope) in taken.into_iter().rev() {
-            scope.cancel();
-            tracing::debug!(tag = %tag, "arm scope cancelled (reverse registration order)");
+        for entry in taken.into_iter().rev() {
+            entry.scope.cancel();
+            tracing::debug!(tag = %entry.tag, "arm scope cancelled (reverse registration order)");
+        }
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.phase = RegistryPhase::Closed;
         }
         count
     }
 
     /// 当前登记数（诊断面；`cancel_all_reverse` 后为 0）。
     pub fn registered(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
+    }
+}
+
+/// arm scope 登记**凭据**（GH #363）：登记条目的**身份**（`tag` + `generation`）
+/// 与**释放点**。
+///
+/// **摘除语义**（`(tag, generation)` 精确匹配 ⇒ 旧 arm 的迟到析构**摘不掉**同 tag
+/// 的新条目；未知 tag / 重复摘除 = 幂等 no-op）。
+///
+/// **两份同身份副本**（共享所有权 ⇒ **最后一份析构**时摘除）：
+///
+/// - **scope 自持一份**（arm scope 内部持有，登记时装入）⇒ scope 关停 （`cancel` /
+///   `shutdown_timeout`）时释放 ⇒ 登记表条目随 scope 摘除 ⇒ 表内不留 已关 scope 的历史条目（GH #363
+///   的「入站移除后条目永久滞留」根除）；
+/// - **调用方一份**（`register` 的返回值）⇒ 随调用点生命周期流动（入站：move 进 serve
+///   任务体，任务结束即释放）。
+///
+/// ⇒ 摘除发生在**两份都释放之后**：scope 未关停而调用方先走（`listener` 死亡路径
+/// 下 serve 任务先结束而子 conn scope 仍在跑）⇒ 登记仍在表内 ⇒ 宿主 close 仍须经
+/// 本表 cancel 该 arm ⇒ 在途连接不被漏关（关停级联的完整性）。
+#[derive(Clone)]
+pub struct ArmScopeRegistration {
+    inner: Arc<RegistrationInner>,
+}
+
+/// 登记本体（凭据共享的释放点）。
+struct RegistrationInner {
+    /// 登记表状态（弱引用：凭据**不延长**条目表寿命 ⇒ 表 drop 后凭据析构为 no-op）。
+    state: Weak<std::sync::Mutex<RegistryState>>,
+    /// 登记身份（tag）。
+    tag: String,
+    /// 登记代号（单调递增）。
+    generation: u64,
+}
+
+impl ArmScopeRegistration {
+    /// 登记身份（tag）。
+    #[must_use]
+    pub fn tag(&self) -> &str {
+        &self.inner.tag
+    }
+
+    /// 登记代号（单调递增；同 tag 换代亦换号）。
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.inner.generation
+    }
+
+    /// 强制摘除本条目（幂等：未命中 = 已被同 tag 的新条目顶替或已出清 ⇒ `false`）。
+    ///
+    /// 供 scope 关停路径调用（scope 已关 ⇒ 宿主 close 无需再关它 ⇒ 条目即刻摘除）。
+    fn unregister_now(&self) -> bool {
+        self.inner.unregister_now()
+    }
+}
+
+impl RegistrationInner {
+    /// 精确摘除本条目（幂等 no-op：未命中 ⇒ `false`）。
+    fn unregister_now(&self) -> bool {
+        let Some(state) = self.state.upgrade() else {
+            return false;
+        };
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) =
+            guard.entries.iter().position(|e| e.tag == self.tag && e.generation == self.generation)
+        else {
+            // 已被同 tag 的新条目顶替（或已出清）⇒ 幂等 no-op。
+            return false;
+        };
+        // 摘除的条目持有 scope 强引用 ⇒ **锁外**释放（释放可能触发 scope 析构 ⇒
+        // 凭据析构 ⇒ 重入本锁 ⇒ 锁内释放 = 自死锁）。
+        let entry = guard.entries.remove(pos);
+        drop(guard);
+        drop(entry);
+        tracing::debug!(tag = %self.tag, generation = self.generation, "arm scope registration released");
+        true
+    }
+}
+
+impl Drop for RegistrationInner {
+    /// 最后一份凭据析构 ⇒ 精确摘除本条目（幂等 no-op：未命中 = 已被同 tag 的新条目
+    /// 顶替或已随 `cancel_all_reverse` 出清）。
+    fn drop(&mut self) {
+        self.unregister_now();
     }
 }
 
@@ -1235,7 +1501,7 @@ mod tests {
         let mut scopes = Vec::new();
         for _ in 0..5 {
             let scope = ArmScope::new();
-            reg.register("in-1", Arc::clone(&scope));
+            let _receipt = reg.register("in-1", Arc::clone(&scope));
             scopes.push(scope);
         }
         assert_eq!(reg.registered(), 1, "same tag must upsert, not append");
@@ -1252,8 +1518,8 @@ mod tests {
     fn register_same_scope_twice_keeps_it_open() {
         let reg = ArmScopeRegistry::new();
         let scope = ArmScope::new();
-        reg.register("in-1", Arc::clone(&scope));
-        reg.register("in-1", Arc::clone(&scope));
+        let _first = reg.register("in-1", Arc::clone(&scope));
+        let _second = reg.register("in-1", Arc::clone(&scope));
         assert_eq!(reg.registered(), 1);
         assert!(!scope.is_closed(), "same-scope re-register must not close it");
     }
@@ -1262,8 +1528,8 @@ mod tests {
     #[test]
     fn register_distinct_tags_keep_all_entries() {
         let reg = ArmScopeRegistry::new();
-        reg.register("in-1", ArmScope::new());
-        reg.register("in-2", ArmScope::new());
+        let _one = reg.register("in-1", ArmScope::new());
+        let _two = reg.register("in-2", ArmScope::new());
         assert_eq!(reg.registered(), 2);
         assert_eq!(reg.cancel_all_reverse(), 2);
         assert_eq!(reg.registered(), 0);
@@ -1278,7 +1544,7 @@ mod tests {
                 let reg = std::sync::Arc::clone(&reg);
                 std::thread::spawn(move || {
                     for _ in 0..50 {
-                        reg.register("in-1", ArmScope::new());
+                        let _receipt = reg.register("in-1", ArmScope::new());
                     }
                 })
             })
@@ -1298,7 +1564,7 @@ mod tests {
             let reg = std::sync::Arc::clone(&reg);
             handles.push(std::thread::spawn(move || {
                 for _ in 0..50 {
-                    reg.register(format!("in-{i}"), ArmScope::new());
+                    let _receipt = reg.register(format!("in-{i}"), ArmScope::new());
                 }
             }));
         }
@@ -1315,6 +1581,128 @@ mod tests {
         }
         closer.join().expect("close thread must not panic");
         assert!(reg.registered() <= 4, "entries must stay bounded, got {}", reg.registered());
+    }
+
+    // ==== GH #10 + #363：登记表状态机 + 精确 unregister ====
+
+    /// GH #10：停机（`cancel_all_reverse`）后登记一律被拒 ⇒ **无登记逃过 drain**。
+    ///
+    /// 拒登记时**不留活体**：来登记者的 scope 当场 cancel（`is_closed()` 断言）。
+    #[test]
+    fn register_after_close_is_rejected_and_cancels_scope() {
+        let reg = ArmScopeRegistry::new();
+        assert_eq!(reg.cancel_all_reverse(), 0, "empty table cancels nothing");
+        let scope = ArmScope::new();
+        assert!(reg.register("late", Arc::clone(&scope)).is_none(), "closed registry must reject");
+        assert!(scope.is_closed(), "rejected registration must not leave a live arm");
+        assert_eq!(reg.registered(), 0, "rejected registration must not leave an entry");
+        // 幂等：重复 close 仍返回 0。
+        assert_eq!(reg.cancel_all_reverse(), 0, "repeat close is idempotent");
+    }
+
+    /// GH #10：并发登记 × 停机的**竞态**——每条登记要么落在 drain 内（被关停），
+    /// 要么被拒（且已 cancel）⇒ 返回后**无 scope 仍 accepting**。
+    #[test]
+    fn concurrent_register_racing_close_never_escapes_drain() {
+        let reg = std::sync::Arc::new(ArmScopeRegistry::new());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let scopes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Arc<ArmScope>>::new()));
+        let registrar = {
+            let reg = std::sync::Arc::clone(&reg);
+            let barrier = std::sync::Arc::clone(&barrier);
+            let scopes = std::sync::Arc::clone(&scopes);
+            std::thread::spawn(move || {
+                let mut mine = Vec::new();
+                barrier.wait();
+                for i in 0..200 {
+                    let scope = ArmScope::new();
+                    let _receipt = reg.register(format!("race-{i}"), Arc::clone(&scope));
+                    mine.push(scope);
+                }
+                scopes.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+            })
+        };
+        let closer = {
+            let reg = std::sync::Arc::clone(&reg);
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                reg.cancel_all_reverse();
+            })
+        };
+        registrar.join().expect("registrar must not panic");
+        closer.join().expect("closer must not panic");
+        // 返回后无 scope 仍 accepting（要么被 drain 关停，要么登记被拒时当场 cancel）。
+        for scope in scopes.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            assert!(scope.is_closed(), "no arm may stay accepting after close");
+        }
+    }
+
+    /// GH #363：**精确摘除**——凭据析构（scope 已关停）⇒ 按 `(tag, generation)`
+    /// 摘掉**本条**；未知 tag / 重复摘除 = 幂等 no-op。
+    #[test]
+    fn registration_release_removes_exact_entry() {
+        let reg = ArmScopeRegistry::new();
+        let scope = ArmScope::new();
+        let receipt = reg.register("in-1", Arc::clone(&scope)).expect("open registry accepts");
+        assert_eq!(reg.registered(), 1);
+        // 未知 tag = 幂等 no-op。
+        assert!(!reg.unregister("nope", receipt.generation()), "unknown tag must be a no-op");
+        assert_eq!(reg.registered(), 1, "unknown tag must not remove anything");
+        // scope 关停 ⇒ 条目摘除。
+        scope.cancel();
+        assert_eq!(reg.registered(), 0, "closed scope must release its entry");
+        // 重复摘除 = 幂等 no-op。
+        assert!(!reg.unregister("in-1", receipt.generation()), "repeat unregister must be a no-op");
+    }
+
+    /// GH #363：**同 tag 换代**——旧凭据迟到释放**摘不掉**新条目（generation 不匹配）。
+    #[test]
+    fn stale_registration_does_not_remove_replacement_entry() {
+        let reg = ArmScopeRegistry::new();
+        let old_scope = ArmScope::new();
+        let old_receipt = reg.register("in-1", Arc::clone(&old_scope)).expect("accepts");
+        let new_scope = ArmScope::new();
+        let _new_receipt = reg.register("in-1", Arc::clone(&new_scope)).expect("accepts");
+        assert_eq!(reg.registered(), 1, "same tag must upsert");
+        // 旧 scope 已被 upsert 关停 ⇒ 旧凭据释放 ⇒ 不得摘掉新条目。
+        assert!(old_scope.is_closed(), "replaced scope must be closed");
+        assert_eq!(reg.registered(), 1, "stale release must not remove the replacement entry");
+        assert!(!new_scope.is_closed(), "replacement scope must stay open");
+        // 显式按旧代号摘除 = no-op（generation 不匹配）。
+        assert!(
+            !reg.unregister("in-1", old_receipt.generation()),
+            "stale generation must not match"
+        );
+        assert_eq!(reg.registered(), 1);
+    }
+
+    /// GH #363：**反复唯一 tag 登记/摘除** ⇒ 表内条目数**不增长**（无界增长根除）。
+    #[test]
+    fn repeated_unique_tag_register_release_does_not_grow() {
+        let reg = ArmScopeRegistry::new();
+        for i in 0..50 {
+            let scope = ArmScope::new();
+            let _receipt = reg.register(format!("in-{i}"), Arc::clone(&scope));
+            scope.cancel();
+            assert_eq!(reg.registered(), 0, "entry must be released with its scope");
+        }
+        assert_eq!(reg.registered(), 0, "table must not grow across register/release cycles");
+    }
+
+    /// GH #363：scope **未关停**时凭据释放**不摘条目**——宿主 close 仍须经本表
+    /// cancel 该 arm（`listener` 死亡路径：serve 任务先结束而子 conn scope 仍在跑 ⇒
+    /// 摘早了活连接逃过 close 的级联取消）。
+    #[test]
+    fn releasing_receipt_of_live_scope_keeps_entry() {
+        let reg = ArmScopeRegistry::new();
+        let scope = ArmScope::new();
+        let receipt = reg.register("in-1", Arc::clone(&scope)).expect("accepts");
+        drop(receipt);
+        assert_eq!(reg.registered(), 1, "live arm must stay in the host shutdown table");
+        // 宿主 close 仍能关停它。
+        assert_eq!(reg.cancel_all_reverse(), 1);
+        assert!(scope.is_closed(), "host close must still cancel the arm");
     }
 
     // ==== ADR-0004 §2.6 断言 A2/A3/A4：组件账本持有者契约 ====

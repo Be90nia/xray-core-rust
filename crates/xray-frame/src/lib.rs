@@ -121,7 +121,9 @@ pub use reload::{
     ConfigChange, ConfigReloadListener, ConfigSource, ReloadError, ReloadTx, Swap, clean, swap_all,
     swap_one,
 };
-pub use scope::{ArmScope, ArmScopeRegistry, ComponentScope, ConnScope, ScopeLimits};
+pub use scope::{
+    ArmScope, ArmScopeRegistration, ArmScopeRegistry, ComponentScope, ConnScope, ScopeLimits,
+};
 
 #[cfg(test)]
 mod wiring_smoke_tests {
