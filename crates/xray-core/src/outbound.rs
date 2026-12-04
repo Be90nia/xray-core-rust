@@ -320,7 +320,11 @@ pub fn register_outbounds<T: OutboundTable>(
     // 逆序关停（停机期拨号 fail-visible：spawn Err → 返回 Err 拒连接）。
     let dialer_proxy_ctx = Arc::new(xray_frame::PluginContext::for_plugin("dialerproxy"));
     if let Some(reg) = arm_scopes {
-        reg.register("dialerproxy", Arc::clone(dialer_proxy_ctx.arm_scope()));
+        // 登记凭据（GH #363）：dialerProxy 的钩子 arm **进程级长活** ⇒ 凭据随
+        // scope 存活 ⇒ 登记表条目只在宿主 close 关停该 arm 时才摘除（宿主 close
+        // 仍须经本表 cancel 它 ⇒ 钩子臂的停机编排不丢）。
+        let _dialerproxy_registration =
+            reg.register("dialerproxy", Arc::clone(dialer_proxy_ctx.arm_scope()));
     }
     xray_transport::system_dialer::set_dialer_proxy_hook(Arc::new(
         move |tag: &str, dest: &Destination| {
