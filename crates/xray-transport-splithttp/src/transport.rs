@@ -273,7 +273,7 @@ async fn listen_tcp(
     // 保证（§2.2 Q3）。
     let listener_scope = xray_frame::scope::ComponentScope::new("splithttp-hub");
     let h2_params = parse_h2_params(config)?;
-    let ctx = build_context(config, local, handler, &listener_scope, h2_params);
+    let ctx = build_context(config, local, handler, &listener_scope, h2_params)?;
     let hub_scope = ctx.sessions.scope().clone();
     crate::LOG.info(format!("{local} listening TCP for XHTTP"));
 
@@ -387,7 +387,7 @@ pub async fn listen_unix_splithttp(
         });
     let listener_scope = xray_frame::scope::ComponentScope::new("splithttp-hub");
     let h2_params = parse_h2_params(&config)?;
-    let ctx = build_context(&config, local, handler, &listener_scope, h2_params);
+    let ctx = build_context(&config, local, handler, &listener_scope, h2_params)?;
     // §3.5.6 ①类托管：hub 级托管口（同 TCP 路径：SessionMap 持弱引用，owner 在
     // listener 字段）。任务住在本账本里 ⇒ 只持弱引用句柄（B2 破环）。
     let hub_scope = ctx.sessions.scope().clone();
@@ -986,7 +986,7 @@ async fn listen_h3(
     let listener_scope = xray_frame::scope::ComponentScope::new("splithttp-hub");
     // h3 无 h2 面：Go 同样只在 tcp/unix 分支读 `h2Params`（hub.go:559-565 在
     // `if l.listener != nil` 内）⇒ h3 不解析、不因此拒启。
-    let ctx = build_context(config, local, handler, &listener_scope, None);
+    let ctx = build_context(config, local, handler, &listener_scope, None)?;
     crate::LOG.info(format!("{local} listening QUIC for XHTTP/3"));
 
     let listener_endpoint = endpoint.clone();
@@ -1234,14 +1234,16 @@ fn parse_h2_params(config: &Config) -> io::Result<Option<Arc<crate::h2_params::H
 ///
 /// `scope` 为 hub 账本 owner（在 listen 入口创建、由 listener 字段持有）；本上下文
 /// 内的 `SessionMap` 只取弱引用句柄（B2 破环：任务不得持账本 owner 强引用）。
+/// `scMaxEachPostBytes` 非法（绕过配置入口直接构造的 `Config`）⇒ `Err`，不回绕成
+/// 巨大上限。
 fn build_context(
     config: &Arc<Config>,
     local: SocketAddr,
     handler: ConnHandler,
     scope: &xray_frame::scope::ComponentScope,
     h2_params: Option<Arc<crate::h2_params::H2Params>>,
-) -> Arc<HandlerContext> {
-    Arc::new(HandlerContext {
+) -> io::Result<Arc<HandlerContext>> {
+    Ok(Arc::new(HandlerContext {
         config: Arc::clone(config),
         h2_params,
         host: config.host.clone(),
@@ -1250,8 +1252,10 @@ fn build_context(
         sessions: Arc::new(SessionMap::new(scope)),
         conn_handler: Arc::new(ConnHandlerAdapter(handler)),
         max_buffered_posts: config.normalized_sc_max_buffered_posts() as usize,
-        sc_max_each_post_bytes: config.normalized_sc_max_each_post_bytes().to as usize,
-    })
+        sc_max_each_post_bytes: config
+            .sc_max_each_post_bytes_limit()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
+    }))
 }
 
 /// `ConnHandler`（registry 的 `Arc<dyn Fn(Box<dyn Connection>)>`）→ `HubConnHandler`。
@@ -1333,7 +1337,8 @@ mod tests {
         let handle = owner.downgrade();
         let config = Arc::new(crate::register::parse_splithttp_config(None).expect("parse config"));
         let (handler, _count) = greeting_handler();
-        let ctx = build_context(&config, "127.0.0.1:1".parse().unwrap(), handler, &owner, None);
+        let ctx = build_context(&config, "127.0.0.1:1".parse().unwrap(), handler, &owner, None)
+            .expect("build context");
 
         // 每连接任务形态：持 `Arc<HandlerContext>`（生产路径的捕获链）
         let conn_ctx = Arc::clone(&ctx);
@@ -1546,6 +1551,89 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 1, "handler should see 1 conn");
     }
 
+    /// GH #572：非法 `scMaxEachPostBytes` 在真实监听入口拒启，不得带病监听。修前
+    /// 负上界经 `to as usize` 回绕成巨大上限（等于关掉请求体上限）后照常返回 listener。
+    #[tokio::test]
+    async fn listen_rejects_non_positive_sc_max_each_post_bytes() {
+        for (json, needle) in [
+            (r#"-5"#, "from=-5 to=-5"),
+            (r#"{"from":-5,"to":5}"#, "from=-5 to=5"),
+            (r#"{"from":0,"to":8}"#, "from=0 to=8"),
+        ] {
+            let settings = StreamSettings {
+                protocol: "splithttp".into(),
+                transport_json: Some(
+                    serde_json::from_str(&format!(r#"{{"scMaxEachPostBytes":{json}}}"#)).unwrap(),
+                ),
+                ..Default::default()
+            };
+            let listener = listen_splithttp(
+                "127.0.0.1:0".parse().unwrap(),
+                &settings,
+                &SocketOptions::default(),
+                Arc::new(|_conn: Box<dyn Connection>| {}),
+            )
+            .await;
+            let err = listener
+                .err()
+                .unwrap_or_else(|| panic!("{json}: 非法 scMaxEachPostBytes 必须拒启"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{json}");
+            let msg = err.to_string();
+            assert!(msg.contains("scMaxEachPostBytes") && msg.contains(needle), "{json}: {msg}");
+        }
+    }
+
+    /// GH #572：服务端构建上下文时对绕过配置入口直接构造的 `Config` 同样把关——
+    /// 非法 `scMaxEachPostBytes` ⇒ `Err`（修前 `to as usize` 把负上界回绕成巨大上限），
+    /// 合法值给出确定上限。
+    #[tokio::test]
+    async fn build_context_rejects_invalid_sc_max_each_post_bytes() {
+        let owner = xray_frame::scope::ComponentScope::new("splithttp-hub-test");
+        let (handler, _count) = greeting_handler();
+        for (from, to) in [(-5, -5), (-5, 5), (0, 8), (900_000, 100_000)] {
+            let config = Arc::new(Config {
+                sc_max_each_post_bytes: Some(crate::config::RangeConfig::new(from, to)),
+                ..Default::default()
+            });
+            let Err(err) = build_context(
+                &config,
+                "127.0.0.1:1".parse().unwrap(),
+                handler.clone(),
+                &owner,
+                None,
+            ) else {
+                panic!("from={from} to={to}: 非法 scMaxEachPostBytes 必须 Err");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "from={from} to={to}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scMaxEachPostBytes") && msg.contains(&format!("from={from} to={to}")),
+                "{msg}"
+            );
+        }
+        for (sc, expected) in [
+            (None, 1_000_000usize),
+            (Some((0, 0)), 1_000_000),
+            (Some((1, 1)), 1),
+            (Some((2_000_000, 2_000_000)), 2_000_000),
+        ] {
+            let config = Arc::new(Config {
+                sc_max_each_post_bytes: sc
+                    .map(|(from, to)| crate::config::RangeConfig::new(from, to)),
+                ..Default::default()
+            });
+            let ctx = build_context(
+                &config,
+                "127.0.0.1:1".parse().unwrap(),
+                handler.clone(),
+                &owner,
+                None,
+            )
+            .expect("合法 scMaxEachPostBytes");
+            assert_eq!(ctx.sc_max_each_post_bytes, expected, "{sc:?}");
+        }
+    }
+
     /// H3 server 接收：alpn=["h3"] → QUIC listener；quinn+h3 客户端 GET stream-one。
     #[tokio::test]
     async fn h3_server_receives_stream_one() {
@@ -1747,7 +1835,8 @@ mod tests {
         let config = Arc::new(crate::register::parse_splithttp_config(None).expect("parse config"));
         let (handler, _count) = greeting_handler();
         let owner = xray_frame::scope::ComponentScope::new("splithttp-hub-test");
-        let ctx = build_context(&config, server_addr, handler, &owner, None);
+        let ctx =
+            build_context(&config, server_addr, handler, &owner, None).expect("build context");
         let gate = xray_transport::handshake_gate::HandshakeGate::new(1); // 容量 1：单名额可观测
         let _ = spawn_h3_accept(&owner, endpoint, Arc::clone(&gate), ctx);
 

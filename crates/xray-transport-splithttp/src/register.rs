@@ -800,6 +800,11 @@ fn parse_splithttp_fields(obj: &serde_json::Map<String, serde_json::Value>) -> i
     // sessionIDTable / sessionIDLength 的 ASCII + roomSize + from>0 校验在构造点统一
     // 执行，与 proto 入口共用（bd 1a2yy 收口入口漂移；roomSize 方向见 bd bnt45）。
     crate::config::validate_session_id(&config.session_id_table, config.session_id_length)?;
+    // scMaxEachPostBytes 同理与 proto 入口共用判据（GH #572）：倒序已由 parse_range
+    // 按 Go ensureOrder 交换，这里只拒负 / 零下界。
+    config
+        .validated_sc_max_each_post_bytes()
+        .map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
     Ok(config)
 }
 
@@ -833,30 +838,32 @@ fn default_xhttp_config() -> Config {
 /// （"Invalid integer range, expected either string of form \"1-2\" or plain integer."）。
 /// 本函数按 Go 的两种形态解析；另保留对象形态作为 Rust 侧**宽松超集**（既有配置与
 /// 内部用例依赖；写反不会静默跨端漂移——Go 会报错）。
+///
+/// 上下界写反的范围（`from > to`）**接受并交换**：Go `Int32Range.UnmarshalJSON` 带
+/// `defer ensureOrder()`（`common.go:317`、`:336-341`），`newRangeConfig` 取交换后的
+/// From/To（`transport_method.go:309-314`）⇒ Go 的 From <= To 恒成立。所有走本函数的
+/// `Int32Range` 字段同此语义。
 fn parse_range(v: &serde_json::Value) -> Option<crate::config::RangeConfig> {
-    if let Some(obj) = v.as_object() {
-        let from = obj.get("from").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-        let to = obj.get("to").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-        Some(crate::config::RangeConfig::new(from, to))
+    let (from, to) = if let Some(obj) = v.as_object() {
+        (
+            obj.get("from").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            obj.get("to").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        )
     } else if let Some(n) = v.as_i64() {
-        let n = n as i32;
-        Some(crate::config::RangeConfig::new(n, n))
-    } else if let Some(s) = v.as_str() {
+        (n as i32, n as i32)
+    } else {
         // Go `ParseRangeString`："7" → (7,7)；"1-2" → (1,2)。
         // shortcut: 负数为分隔符的形态（Go "-114-514" → (-114,514)）不解析——
         // splithttp 各范围字段无负数语义，需要时按 Go `splitFromSecondDash` 补齐。
-        let s = s.trim();
+        let s = v.as_str()?.trim();
         if let Ok(n) = s.parse::<i64>() {
-            let n = n as i32;
-            return Some(crate::config::RangeConfig::new(n, n));
+            (n as i32, n as i32)
+        } else {
+            let (left, right) = s.split_once('-')?;
+            (left.trim().parse::<i64>().ok()? as i32, right.trim().parse::<i64>().ok()? as i32)
         }
-        let (left, right) = s.split_once('-')?;
-        let from = left.trim().parse::<i64>().ok()? as i32;
-        let to = right.trim().parse::<i64>().ok()? as i32;
-        Some(crate::config::RangeConfig::new(from, to))
-    } else {
-        None
-    }
+    };
+    Some(crate::config::RangeConfig::new(from.min(to), from.max(to)))
 }
 
 /// 把 JSON 子对象解析为 `HashMap<String, String>`。非 object 或缺失返回 `None`。
@@ -1147,6 +1154,108 @@ mod tests {
         assert!(cfg.sc_max_each_post_bytes.is_none());
         let n = cfg.normalized_sc_max_each_post_bytes();
         assert_eq!((n.from, n.to), (1_000_000, 1_000_000));
+    }
+
+    /// GH #572：JSON 入口写反的范围**接受并交换**——Go `Int32Range.UnmarshalJSON` 带
+    /// `defer ensureOrder()`（infra/conf/common.go:317、:336-341），`newRangeConfig` 取
+    /// 交换后的 From/To（transport_method.go:309-314）。Go 探针逐值：
+    /// `"2000000-1000000"` → From=1000000 To=2000000。
+    ///
+    /// 修前 Rust 原样保留倒序 ⇒ 同一份 Go 能跑的配置在 Rust 客户端恒按 from（大值）
+    /// 切片、服务端按 to（小值）封顶 ⇒ 全 413。
+    #[test]
+    fn parse_range_swaps_reversed_like_go_ensure_order() {
+        let swapped = |json: &str| {
+            let v: serde_json::Value = serde_json::from_str(json).unwrap();
+            let r = parse_range(&v).unwrap();
+            (r.from, r.to)
+        };
+        assert_eq!(swapped(r#""900000-100000""#), (100_000, 900_000));
+        assert_eq!(swapped(r#"{"from":900000,"to":100000}"#), (100_000, 900_000));
+
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"scMaxEachPostBytes":"2000000-1000000"}"#).unwrap();
+        let cfg = parse_splithttp_config(Some(&v)).expect("倒序 JSON 在 Go 是合法配置");
+        let r = cfg.normalized_sc_max_each_post_bytes();
+        assert_eq!((r.from, r.to), (1_000_000, 2_000_000));
+    }
+
+    /// GH #572：负 / 零下界在 JSON 入口即拒，文案点名字段与实际值。Go 是「JSON 接受、
+    /// 拨号 panic / 服务端全 413」的 accept-then-broken（`dialer.go:456-458`、
+    /// `hub.go:188`、`:293-297`），fail-visible 拒绝是本仓口径。
+    #[test]
+    fn parse_splithttp_sc_max_each_post_bytes_rejects_non_positive() {
+        for (json, needle) in [
+            (r#"-5"#, "from=-5 to=-5"),
+            (r#""-5""#, "from=-5 to=-5"),
+            (r#"{"from":-5,"to":-1}"#, "from=-5 to=-1"),
+            (r#"{"from":-5,"to":5}"#, "from=-5 to=5"),
+            (r#"{"from":0,"to":8}"#, "from=0 to=8"),
+            (r#""0-800000""#, "from=0 to=800000"),
+            // Go `"500000-0"` 经 ensureOrder 得 From=0 / To=500000（`To != 0`，不是缺省）⇒
+            // 零下界。
+            (r#""500000-0""#, "from=0 to=500000"),
+            (r#"{"from":500000,"to":0}"#, "from=0 to=500000"),
+        ] {
+            let v: serde_json::Value =
+                serde_json::from_str(&format!(r#"{{"scMaxEachPostBytes":{json}}}"#)).unwrap();
+            let err = parse_splithttp_config(Some(&v)).expect_err(json);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{json}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scMaxEachPostBytes") && msg.contains(needle),
+                "{json}: expected field name and `{needle}` in `{msg}`"
+            );
+        }
+        // 经 `extra` / `downloadSettings.splithttpSettings` 递归进入的两条子入口同样拒。
+        for json in [
+            r#"{"extra":{"scMaxEachPostBytes":-5}}"#,
+            r#"{"downloadSettings":{"address":"d.example.com","port":443,
+                "splithttpSettings":{"scMaxEachPostBytes":-5}}}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(json).unwrap();
+            let err = parse_splithttp_config(Some(&v)).expect_err(json);
+            assert!(err.to_string().contains("scMaxEachPostBytes"), "{json}: {err}");
+        }
+    }
+
+    /// GH #572：缺省归一化不变——缺失，或**交换后**仍 `to == 0`（`0` / `"0"` / `"0-0"` /
+    /// `{"from":-5,"to":0}`；Go 探针逐值同 → 默认 1MB），`1` 与正常大值照常放行。
+    #[test]
+    fn parse_splithttp_sc_max_each_post_bytes_keeps_default_and_legal_values() {
+        let normalized = |json: Option<&str>| {
+            let cfg = match json {
+                None => parse_splithttp_config(None),
+                Some(json) => {
+                    let v: serde_json::Value = serde_json::from_str(json).unwrap();
+                    parse_splithttp_config(Some(&v))
+                },
+            }
+            .unwrap();
+            let r = cfg.normalized_sc_max_each_post_bytes();
+            (r.from, r.to)
+        };
+        for json in [
+            Some(r#"{}"#),
+            Some(r#"{"scMaxEachPostBytes":0}"#),
+            Some(r#"{"scMaxEachPostBytes":"0"}"#),
+            Some(r#"{"scMaxEachPostBytes":"0-0"}"#),
+            Some(r#"{"scMaxEachPostBytes":{"from":-5,"to":0}}"#),
+        ] {
+            assert_eq!(normalized(json), (1_000_000, 1_000_000), "{json:?}");
+        }
+        assert_eq!(normalized(None), (1_000_000, 1_000_000));
+        assert_eq!(normalized(Some(r#"{"scMaxEachPostBytes":1}"#)), (1, 1));
+        assert_eq!(normalized(Some(r#"{"scMaxEachPostBytes":"1"}"#)), (1, 1));
+        assert_eq!(normalized(Some(r#"{"scMaxEachPostBytes":2000000}"#)), (2_000_000, 2_000_000));
+        assert_eq!(
+            normalized(Some(r#"{"scMaxEachPostBytes":"1000000-2000000"}"#)),
+            (1_000_000, 2_000_000)
+        );
+        assert_eq!(
+            normalized(Some(r#"{"scMaxEachPostBytes":2147483647}"#)),
+            (2_147_483_647, 2_147_483_647)
+        );
     }
 
     /// 票 037f：extra 整体覆盖（Go transport_method.go:317-326）——extra 字段生效、
