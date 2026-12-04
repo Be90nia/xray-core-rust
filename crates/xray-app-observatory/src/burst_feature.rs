@@ -119,18 +119,17 @@ impl Feature for BurstObservatoryFeature {
     }
 
     /// bd 2umqf：装配阶段接线（对应 Go RequireFeatures 拿 outbound.Manager +
-    /// dispatcher）。`outbound_selector` 到场（`init_dependencies` 二次注入，
-    /// functions.rs bag2）时用 health ping settings 构造 [`HttpProbeExecutor`]
+    /// dispatcher）。每个 Instance 装配**恰好调用一次**（GH #655），
+    /// `outbound_selector` 到场时用 health ping settings 构造 [`HttpProbeExecutor`]
     /// 直连兜底注入——subject 非空时 `start` 不再 StartFailed。
     ///
-    /// soqc：**生产装配不走此兜底**——xray-core functions.rs 在 bag2 之前
+    /// soqc：**生产装配不走此兜底**——xray-core functions.rs 在同一 bag 之前
     /// `set_io` 注入 [`RealOutboundProbeExecutor`](crate::observer::RealOutboundProbeExecutor)
     /// （经 outbound 拨号，对齐 Go ping.go:42 tagged.Dialer），已注入跳过保护
-    /// 使兜底不覆盖。幂等：已注入跳过（f23r 双阶段注入惯例，factory 阶段仍
-    /// 不注入）。
-    fn init_dependencies(&self, deps: &xray_features::DepBag) {
+    /// 使兜底不覆盖（factory 阶段仍不注入）。
+    fn init_dependencies(&self, deps: &xray_features::DepBag) -> Result<()> {
         if deps.outbound_selector.is_none() || self.executor.lock().is_some() {
-            return;
+            return Ok(());
         }
         let s = self.observer.settings();
         let timeout_ms = (s.timeout / 1_000_000).max(1) as u64;
@@ -139,6 +138,7 @@ impl Feature for BurstObservatoryFeature {
             HttpProbeExecutor::new(s.destination.clone(), s.http_method.clone(), timeout_ms)
                 .with_clock(Arc::clone(self.observer.clock())),
         ));
+        Ok(())
     }
 }
 
@@ -242,7 +242,7 @@ mod tests {
 
         let sel: Arc<dyn xray_features::OutboundTagSelector> = Arc::new(NoTags);
         let bag = xray_features::DepBag::new().with_outbound_selector(sel);
-        f.init_dependencies(&bag);
+        f.init_dependencies(&bag).expect("dependency injection should succeed");
         f.start().expect("start after init_dependencies must succeed");
         assert!(f.observer.is_scheduler_running());
         f.close().expect("close");
@@ -252,7 +252,7 @@ mod tests {
     fn init_dependencies_without_selector_stays_unwired() {
         let f = BurstObservatoryFeature::new(vec!["out-a".to_string()], Some(&ping_json()))
             .expect("valid pingConfig");
-        f.init_dependencies(&xray_features::DepBag::new());
+        f.init_dependencies(&xray_features::DepBag::new()).expect("empty bag is legal at assembly");
         let err = f.start().expect_err("no selector → no executor → StartFailed");
         assert!(matches!(err, FeatureError::StartFailed { .. }));
     }

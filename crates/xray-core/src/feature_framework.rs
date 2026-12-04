@@ -121,8 +121,8 @@ impl Plugin for FeaturePlugin {
     }
 
     fn build(&self, _ctx: &mut PluginContext) -> std::result::Result<(), PluginError> {
-        // Feature 无 build 相：DepBag 依赖注入留在 Instance 装配期（new_from_built /
-        // functions.rs 双阶段），不经框架 build 面。
+        // Feature 无 build 相：DepBag 依赖注入留在 Instance 装配期
+        // （`Instance::bind_dependencies` 恰好一次），不经框架 build 面。
         Ok(())
     }
 }

@@ -2,9 +2,9 @@
 //!
 //! 对应 Go `core.New` 里 `RequireFeatures(callback)` 反射 DI：Go 通过 reflect
 //! 扫描回调参数类型 + `features` 列表匹配注入；Rust 走显式 [`DepBag`]，
-//! Instance 在所有 feature 注册完成后调用
-//! [`Feature::init_dependencies`](crate::Feature::init_dependencies) 传同一个 bag，feature
-//! 自取所需依赖。
+//! Instance 在全部 provider 就绪后经 `Instance::bind_dependencies` 恰好调用一次
+//! [`Feature::init_dependencies`](crate::Feature::init_dependencies) 传同一个 bag，
+//! feature 自取所需依赖。
 //!
 //! # 设计权衡
 //!

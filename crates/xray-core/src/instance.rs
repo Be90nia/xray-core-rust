@@ -192,13 +192,8 @@ impl Instance {
             });
         xray_transport::system_dialer::init_system_dialer(dns_client);
 
-        // 装配阶段依赖注入（bd f23r）：构造 DepBag 并调用所有 feature 的
-        // `init_dependencies` hook。当前阶段 proxyman/OutboundManager 尚未
-        // 注册（register_outbounds 在 start_full 等上层 API 内发生），bag 留空；
-        let bag = xray_features::DepBag::new();
-        for feat in inst.features() {
-            feat.init_dependencies(&bag);
-        }
+        // 依赖注入不在此处（GH #655）：provider 尚未就绪，空 bag 也不代表最终
+        // 快照。调用方在全部 provider 构建完成后调 `bind_dependencies` 恰好一次。
         tracing::info!(
             app_count = inst.feature_count(),
             inbound_count = built.inbound_count(),
@@ -206,6 +201,25 @@ impl Instance {
             "Instance constructed from BuiltConfig (inbound/outbound handler registration pending c2v)"
         );
         Ok(inst)
+    }
+
+    /// 装配阶段依赖注入：按注册序调用每个 feature 的 [`Feature::init_dependencies`]。
+    ///
+    /// **每个 Instance 恰好调用一次**，由启动入口保证：`start_from_built` 传空 bag，
+    /// `start_full_dispatched` 在 outbound/dispatcher/observatory provider 就绪后传带
+    /// selector 的 bag（GH #655）。必须在任何 [`Feature::start`] 之前调用。
+    ///
+    /// 首个 `Err` 即返回（带 feature 名上下文），其余 feature 不注入也不启动——
+    /// 缺必需依赖在装配期 fail-visible。本方法不做去重，重复调用会重复注入；
+    /// 单次调用契约由调用点保证。
+    pub fn bind_dependencies(&self, deps: &xray_features::DepBag) -> Result<()> {
+        for feat in &self.features {
+            feat.init_dependencies(deps).map_err(|e| FeatureError::StartFailed {
+                name: feat.feature_name(),
+                message: format!("dependency init failed: {e}"),
+            })?;
+        }
+        Ok(())
     }
 
     /// 注册一个 Feature 到实例。同一 [`TypeId`] 可多次注册（与 Go 一致：
@@ -508,6 +522,56 @@ mod tests {
         inst.add_feature(mk()).unwrap();
         assert_eq!(inst.feature_count(), 2);
         assert_eq!(inst.get_feature::<CountingFeature>().unwrap().name, "dup");
+    }
+
+    /// GH #655：记录 init_dependencies 调用次数 + bag 是否带 outbound selector。
+    struct DepRecordingFeature {
+        calls: Arc<AtomicUsize>,
+        saw_selector: Arc<AtomicBool>,
+    }
+
+    impl Feature for DepRecordingFeature {
+        fn init_dependencies(&self, deps: &xray_features::DepBag) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if deps.outbound_selector.is_some() {
+                self.saw_selector.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    struct FixedSelector;
+
+    impl xray_features::OutboundTagSelector for FixedSelector {
+        fn select_by_prefix(&self, prefixes: &[String]) -> Vec<String> {
+            prefixes.to_vec()
+        }
+    }
+
+    /// GH #655：`bind_dependencies` 是显式动作——每次调用都注入一次（不做静默
+    /// 去重），并把调用方给的 bag 原样交给 feature。单次调用契约由启动入口
+    /// （`start_from_built` / `start_full_dispatched`）保证，两路各有测试锁。
+    #[test]
+    fn bind_dependencies_injects_explicitly_once_per_invocation() {
+        let mut inst = Instance::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw_selector = Arc::new(AtomicBool::new(false));
+        inst.add_feature(Arc::new(DepRecordingFeature {
+            calls: calls.clone(),
+            saw_selector: saw_selector.clone(),
+        }))
+        .unwrap();
+
+        inst.bind_dependencies(&xray_features::DepBag::new()).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one injection per call");
+        assert!(!saw_selector.load(Ordering::SeqCst), "empty bag carries no selector");
+
+        let bag = xray_features::DepBag::new().with_outbound_selector(
+            Arc::new(FixedSelector) as Arc<dyn xray_features::OutboundTagSelector>
+        );
+        inst.bind_dependencies(&bag).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "explicit action, not deduped");
+        assert!(saw_selector.load(Ordering::SeqCst), "provider-ready bag is visible to feature");
     }
 
     #[test]
