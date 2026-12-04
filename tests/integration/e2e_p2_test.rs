@@ -468,13 +468,13 @@ async fn e2e_p2_dns_core_resolution() {
     // 本段只验证 UdpNameServer 直查 mock。
     let ns = Arc::new(
         UdpNameServer::new(
-        Destination::udp(
-            Address::from(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-            Port::new(dns_port),
-        ),
-        Arc::new(CacheController::new("test", true, false, 0, 0)),
-        Vec::new(),
-        Duration::from_secs(2),
+            Destination::udp(
+                Address::from(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                Port::new(dns_port),
+            ),
+            Arc::new(CacheController::new("test", true, false, 0, 0)),
+            Vec::new(),
+            Duration::from_secs(2),
             Arc::new(SystemHostResolver),
         )
         .force_local(true),
