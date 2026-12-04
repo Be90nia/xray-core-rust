@@ -59,8 +59,10 @@ pub type Result<T> = std::result::Result<T, FeatureError>;
 /// # 生命周期
 ///
 /// 1. 通过 `Instance::add_feature` 注册到 Instance 容器。
-/// 2. `Instance::start()` 按注册顺序调用所有 feature 的 `start()`。
-/// 3. `Instance::close()` 按注册逆序调用所有 feature 的 `close()`。
+/// 2. `Instance::bind_dependencies()` **恰好一次**，在全部 provider 就绪后、`start` 前， 调用所有
+///    feature 的 `init_dependencies()`（失败即装配期中止）。
+/// 3. `Instance::start()` 按注册顺序调用所有 feature 的 `start()`。
+/// 4. `Instance::close()` 按注册逆序调用所有 feature 的 `close()`。
 ///
 /// # 线程安全
 ///
@@ -94,16 +96,21 @@ pub trait Feature: Any + Send + Sync + 'static {
         Ok(())
     }
 
-    /// 装配阶段依赖注入 hook：Instance 在所有 feature 注册完成后、[`start`](Self::start)
-    /// 之前调用一次。feature 可在此拉取 outbound.Manager / dispatcher 等运行时依赖。
+    /// 装配阶段依赖注入 hook：**每个 Instance 装配恰好调用一次**（`Instance::bind_dependencies`），
+    /// 在全部 provider 就绪后、任何 [`start`](Self::start) 之前。feature 可在此拉取
+    /// outbound.Manager / dispatcher 等运行时依赖。
     ///
     /// 对应 Go `New(ctx, config)` 中 `RequireFeatures(...)` 反射 DI：Go 端通过
     /// 反射扫回调参数类型 + features 列表匹配；Rust 端走显式 [`DepBag`](crate::deps::DepBag)，
     /// 编译期类型安全，避免 Go 端 reflect panic。
     ///
+    /// 调用方必须先完成全部 provider 构建再调用：拿到的 bag 就是最终快照，feature
+    /// 不得自行猜测「空 bag = early 还是 final」。返回 `Err` = 必需依赖缺失，
+    /// 装配期 fail-visible（该 feature 不会被 `start`）。
+    ///
     /// 默认 no-op：feature 无外部依赖时无需覆盖。
-    fn init_dependencies(&self, _deps: &crate::deps::DepBag) {
-        // 默认空实现
+    fn init_dependencies(&self, _deps: &crate::deps::DepBag) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -141,8 +148,8 @@ mod tests {
         let f = NoopFeature;
         assert!(f.start().is_ok());
         assert!(f.close().is_ok());
-        // init_dependencies is fn(&DepBag) -> () (no Result); just verify it doesn't panic.
-        f.init_dependencies(&crate::deps::DepBag::new());
+        // init_dependencies default is Ok(()) — instance binding is a no-op for this feature.
+        f.init_dependencies(&crate::deps::DepBag::new()).expect("default init_dependencies is Ok");
     }
 
     #[test]

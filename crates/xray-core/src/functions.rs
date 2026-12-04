@@ -171,7 +171,11 @@ fn install_secret_masking(built: &xray_conf::BuiltConfig) {
 
 /// 从已构建的 `BuiltConfig` 启动新实例。
 ///
-/// 内部步骤：`Instance::new_from_built(built)` → `instance.start()` → 包装为 `Arc<Instance>`。
+/// 内部步骤：`Instance::new_from_built(built)` → `instance.bind_dependencies(&DepBag::new())`
+/// → `instance.start()` → 包装为 `Arc<Instance>`。
+///
+/// 本路径没有 outbound/dispatcher provider（不注册 handler），故依赖快照为空 bag
+/// ——这是最终快照，不是早期快照（GH #655 单次 dependency-ready 契约）。
 ///
 /// 对应 Go `core.New(config)` + `instance.Start()` 组合。**不阻塞**：调用方需自行管理
 /// instance 生命周期（如等待信号、监听关闭事件）。
@@ -182,6 +186,7 @@ pub fn start_from_built(
     register_all_features();
     register_all_transports();
     let mut instance = Instance::new_from_built(built)?;
+    instance.bind_dependencies(&xray_features::DepBag::new())?;
     instance.start()?;
     Ok(Arc::new(instance))
 }
@@ -483,14 +488,12 @@ async fn start_full_dispatched(
             bf.set_io(Arc::new(executor));
         }
     }
-    // 此次 init_dependencies 与 instance.new_from_built 里的第一次是幂等
-    // 的（已 set_io 的 feature 跳过），允许双阶段注入。
+    // 依赖注入（GH #655）：provider（outbound 表 / dispatcher / observatory IO）已就绪，
+    // 这是每个 feature 的**唯一一次** `init_dependencies`——bag 即最终快照。
     let ohm_selector: Arc<dyn xray_features::OutboundTagSelector> =
         Arc::new(OhmTagSelector(Arc::clone(&ohm)));
-    let bag2 = xray_features::DepBag::new().with_outbound_selector(ohm_selector);
-    for feat in instance.features() {
-        feat.init_dependencies(&bag2);
-    }
+    let bag = xray_features::DepBag::new().with_outbound_selector(ohm_selector);
+    instance.bind_dependencies(&bag)?;
     // Commander（api）真注入（bd ze3/bg7/jezb）：HandlerService 操作生产 SimpleOhm
     //（proto config → try_build_handler 复用静态注册构建路径），inbound 域接
     // InboundRuntime，LoggerService 接 DefaultLogService（LogInstance::restart）。
@@ -1024,7 +1027,7 @@ pub fn start_instance(
 mod tests {
     use std::sync::{
         Arc as StdArc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use tokio::{
@@ -1152,6 +1155,58 @@ mod tests {
         }
     }
 
+    /// GH #655 契约探针：记录 init_dependencies / start 调用次数，以及注入时
+    /// bag 是否已带 outbound selector（= provider 是否就绪）。
+    struct DepRecordingFeature {
+        init_calls: StdArc<AtomicUsize>,
+        saw_outbound_selector: StdArc<AtomicBool>,
+        start_calls: StdArc<AtomicUsize>,
+        init_fails: bool,
+    }
+
+    impl Feature for DepRecordingFeature {
+        fn feature_name(&self) -> &'static str {
+            "DepRecordingFeature"
+        }
+
+        fn init_dependencies(&self, deps: &xray_features::DepBag) -> Result<(), FeatureError> {
+            self.init_calls.fetch_add(1, Ordering::SeqCst);
+            if deps.outbound_selector.is_some() {
+                self.saw_outbound_selector.store(true, Ordering::SeqCst);
+            }
+            if self.init_fails {
+                return Err(FeatureError::StartFailed {
+                    name: "DepRecordingFeature",
+                    message: "required dependency missing".into(),
+                });
+            }
+            Ok(())
+        }
+
+        fn start(&self) -> Result<(), FeatureError> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn register_dep_recording_feature(
+        kind: &'static str,
+        init_calls: StdArc<AtomicUsize>,
+        saw_outbound_selector: StdArc<AtomicBool>,
+        start_calls: StdArc<AtomicUsize>,
+        init_fails: bool,
+    ) {
+        let factory: FeatureFactory = StdArc::new(move |_data: &[u8]| {
+            Ok(StdArc::new(DepRecordingFeature {
+                init_calls: init_calls.clone(),
+                saw_outbound_selector: saw_outbound_selector.clone(),
+                start_calls: start_calls.clone(),
+                init_fails,
+            }) as StdArc<dyn Feature>)
+        });
+        let _ = registry::register_feature(kind, factory);
+    }
+
     #[test]
     fn start_instance_rejects_non_json_format() {
         let err = start_instance("yaml", b"{}").err().expect("should error");
@@ -1217,6 +1272,124 @@ mod tests {
         let inst = start_from_built(&built).expect("registered feature should start");
         assert_eq!(inst.feature_count(), 5); // 4 defaults + 1 test app
         assert_eq!(counter.load(Ordering::SeqCst), 1, "feature.start should be called once");
+    }
+
+    /// GH #655：`start_from_built` 路径 = 最终空 bag 恰一次 `init_dependencies`，随后 start。
+    #[test]
+    fn start_from_built_binds_dependencies_exactly_once_with_final_empty_bag() {
+        let init_calls = StdArc::new(AtomicUsize::new(0));
+        let saw_selector = StdArc::new(AtomicBool::new(false));
+        let start_calls = StdArc::new(AtomicUsize::new(0));
+        register_dep_recording_feature(
+            "xray.test.dep_recording_from_built",
+            init_calls.clone(),
+            saw_selector.clone(),
+            start_calls.clone(),
+            false,
+        );
+
+        let mut built = xray_conf::BuiltConfig::default();
+        built.apps.push(xray_conf::BuiltEntry {
+            kind: "xray.test.dep_recording_from_built".into(),
+            data: b"{}".to_vec(),
+        });
+        let inst = start_from_built(&built).expect("recording feature should start");
+        assert!(inst.is_running());
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1, "init_dependencies runs exactly once");
+        assert!(!saw_selector.load(Ordering::SeqCst), "start_from_built has no outbound provider");
+        assert_eq!(start_calls.load(Ordering::SeqCst), 1, "start runs after dependency binding");
+    }
+
+    /// GH #655：`start_full` 路径 = provider（ohm/dispatcher）就绪后的 bag 恰一次注入，
+    /// feature 能看见 final 快照（outbound_selector = Some）。
+    #[tokio::test]
+    async fn start_full_binds_dependencies_exactly_once_with_outbound_selector() {
+        let init_calls = StdArc::new(AtomicUsize::new(0));
+        let saw_selector = StdArc::new(AtomicBool::new(false));
+        let start_calls = StdArc::new(AtomicUsize::new(0));
+        register_dep_recording_feature(
+            "xray.test.dep_recording_full",
+            init_calls.clone(),
+            saw_selector.clone(),
+            start_calls.clone(),
+            false,
+        );
+
+        let (_ports, _inst, _ohm, handles) = start_full_retrying_eaddrinuse(1, |ports| {
+            let mut built = BuiltConfig::default();
+            built.inbounds.push(BuiltInbound {
+                entry: BuiltEntry { kind: "socks".into(), data: vec![] },
+                tag: "socks-in".into(),
+                port: Some(ports[0]),
+                listen: Some("127.0.0.1".into()),
+                stream_settings_json: None,
+                sniffing_json: None,
+            });
+            built.outbounds.push(BuiltOutbound {
+                entry: BuiltEntry {
+                    kind: "freedom".into(),
+                    data: FREEDOM_ALLOW_ALL_SETTINGS.to_vec(),
+                },
+                tag: "direct".into(),
+                send_through: None,
+                stream_settings_json: None,
+                proxy_settings_json: None,
+                mux_json: None,
+                target_strategy: None,
+            });
+            built.apps.push(xray_conf::BuiltEntry {
+                kind: "xray.test.dep_recording_full".into(),
+                data: b"{}".to_vec(),
+            });
+            built
+        })
+        .await;
+
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1, "init_dependencies runs exactly once");
+        assert!(
+            saw_selector.load(Ordering::SeqCst),
+            "start_full must hand features the provider-ready bag (outbound selector present)"
+        );
+        assert_eq!(start_calls.load(Ordering::SeqCst), 1, "start runs after dependency binding");
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    /// GH #655：必需依赖缺失 = 装配期 fail-visible，且失败发生在任何 feature 启动之前。
+    #[test]
+    fn dependency_init_failure_aborts_before_any_feature_starts() {
+        let init_calls = StdArc::new(AtomicUsize::new(0));
+        let saw_selector = StdArc::new(AtomicBool::new(false));
+        let start_calls = StdArc::new(AtomicUsize::new(0));
+        register_dep_recording_feature(
+            "xray.test.dep_recording_failing",
+            init_calls.clone(),
+            saw_selector.clone(),
+            start_calls.clone(),
+            true,
+        );
+
+        let mut built = xray_conf::BuiltConfig::default();
+        built.apps.push(xray_conf::BuiltEntry {
+            kind: "xray.test.dep_recording_failing".into(),
+            data: b"{}".to_vec(),
+        });
+        let err = start_from_built(&built)
+            .err()
+            .expect("missing required dependency must abort assembly");
+        assert!(matches!(err, CoreFunctionError::InstanceInit(_)), "{err:?}");
+        assert!(err.to_string().contains("required dependency missing"), "{err}");
+        assert_eq!(
+            init_calls.load(Ordering::SeqCst),
+            1,
+            "failure surfaces from the first injection"
+        );
+        assert_eq!(
+            start_calls.load(Ordering::SeqCst),
+            0,
+            "no feature may start after dependency failure"
+        );
     }
 
     /// bd 16uis（S4）：factory 失败同样拒启——Go `initInstanceWithConfig` 对任一

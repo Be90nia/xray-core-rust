@@ -1772,7 +1772,7 @@ mod tests {
         }
         let bag = DepBag::new()
             .with_outbound_selector(Arc::new(EchoBackend) as Arc<dyn OutboundTagSelector>);
-        feat.init_dependencies(&bag);
+        feat.init_dependencies(&bag).expect("dependency injection should succeed");
         // 注入后 start 不再 fail-fast（即使探测失败，start 本身 OK）。
         feat.start().expect("start should succeed after IO injected");
     }

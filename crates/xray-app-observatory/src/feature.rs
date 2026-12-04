@@ -8,9 +8,9 @@
 //! # 装配路径（bd issue f23r wiring 双断点修复）
 //!
 //! - 直接构造后手动 `set_io` 后 [`start`](Feature::start)； 适用测试。
-//! - 通过 [`init_dependencies`](Feature::init_dependencies) 走 [`DepBag`]： Instance 在所有 feature
-//!   注册完成后、start 前调用本方法，本方法 从 bag 拿 `OutboundTagSelector` 后端并装配
-//!   [`RealOutboundSelector`] + [`HttpProbeExecutor::from_config`] 自动注入
+//! - 通过 [`init_dependencies`](Feature::init_dependencies) 走 [`DepBag`]： Instance 装配期
+//!   **恰好调用一次**（provider 就绪后、start 前），本方法 从 bag 拿 `OutboundTagSelector`
+//!   后端并装配 [`RealOutboundSelector`] + [`HttpProbeExecutor::from_config`] 自动注入
 //!   IO。`bag.outbound_selector` 为 `None`（proxyman 尚未装配）时 fail-fast： `SubjectSelector`
 //!   非空但缺 IO → 返 [`FeatureError::StartFailed`]； `SubjectSelector` 为空 → 与 Go observer.go:50
 //!   一致静默 no-op。
@@ -105,7 +105,9 @@ impl Feature for ObservatoryFeature {
     /// 装配阶段依赖注入（兜底）：若 bag 提供 `OutboundTagSelector` 则注入
     /// [`RealOutboundSelector`] + [`HttpProbeExecutor::from_config`] 直连探测。
     ///
-    /// soqc：**生产装配不走此兜底**——xray-core functions.rs 在 bag2 之前
+    /// 每个 Instance 装配**恰好调用一次**（GH #655），bag 即最终快照。
+    ///
+    /// soqc：**生产装配不走此兜底**——xray-core functions.rs 在同一 bag 之前
     /// `set_io` 注入 `RealOutboundProbeExecutor`（经 dispatcher forced-tag
     /// 拨号 + rustls 完整 HTTPS GET，对齐 Go observer.go:130-159），
     /// "已 set_io 跳过"保护使本兜底不覆盖。
@@ -116,12 +118,12 @@ impl Feature for ObservatoryFeature {
     /// `bag.outbound_selector` 为 `None` 时**不注入也不报错**——start 阶段
     /// 由 [`start`](Self::start) 负责 fail-fast 决策（IO 缺失 + selector 非空
     /// → StartFailed）。
-    fn init_dependencies(&self, deps: &DepBag) {
+    fn init_dependencies(&self, deps: &DepBag) -> Result<()> {
         if self.io.read().is_some() {
-            return; // 显式 set_io 优先
+            return Ok(()); // 显式 set_io 优先
         }
         let Some(backend) = deps.outbound_selector.clone() else {
-            return;
+            return Ok(());
         };
         let selector: Arc<dyn OutboundSelector> =
             Arc::new(RealOutboundSelector::with_selector(backend));
@@ -131,6 +133,7 @@ impl Feature for ObservatoryFeature {
                 .with_clock(Arc::clone(self.observer.clock())),
         );
         self.set_io(selector, executor);
+        Ok(())
     }
 }
 
@@ -219,7 +222,7 @@ mod tests {
         let f = ObservatoryFeature::new(cfg);
         let bag = DepBag::new()
             .with_outbound_selector(Arc::new(EchoSelector) as Arc<dyn OutboundTagSelector>);
-        f.init_dependencies(&bag);
+        f.init_dependencies(&bag).expect("dependency injection should succeed");
         // start 现在不返 Err（IO 已注入），即使探测失败也仅是单 round 失败。
         f.start().expect("start should succeed after init_dependencies wires IO");
         assert!(f.observer().is_started());
@@ -230,7 +233,7 @@ mod tests {
         // bag.outbound_selector=None → 不注入 IO，start 仍 fail-fast。
         use xray_features::DepBag;
         let f = ObservatoryFeature::new(fast_cfg());
-        f.init_dependencies(&DepBag::new());
+        f.init_dependencies(&DepBag::new()).expect("empty bag is legal at assembly");
         let err = f.start().expect_err("start must still fail with no backend in bag");
         assert!(matches!(
             err,
@@ -258,7 +261,8 @@ mod tests {
         f.set_io(Arc::new(NoopOutboundSelector::new(vec!["a".into()])), exec.clone());
         f.init_dependencies(&DepBag::new().with_outbound_selector(
             Arc::new(BoomSelector) as Arc<dyn xray_features::OutboundTagSelector>
-        ));
+        ))
+        .expect("explicit set_io wins, injection is a no-op");
         f.start().unwrap();
         assert!(f.observer().is_started());
     }
