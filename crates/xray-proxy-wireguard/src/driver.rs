@@ -41,7 +41,7 @@ use xray_app_dispatcher::default::DialFn;
 use xray_common::net::{address::Address, destination::Destination};
 use xray_frame::PluginContext;
 use xray_transport::connection::Connection;
-use xray_xudp::packet::{PacketReader, PacketWriter};
+use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
 use crate::{
     dispatcher::{apply_reserved, clear_reserved},
@@ -246,26 +246,33 @@ impl DialedUdp {
             }
             acc.extend_from_slice(&buf[..n]);
             loop {
-                let frame = {
-                    let mut cursor = std::io::Cursor::new(&acc[..]);
-                    let mut reader = PacketReader::new(&mut cursor);
-                    match reader.read_packet() {
-                        Ok(Some(pkt)) => Some((cursor.position() as usize, pkt)),
-                        Ok(None) => None, // 半帧，等更多字节
-                        Err(_) => {
-                            acc.clear(); // 坏帧：丢弃重同步
-                            None
-                        },
-                    }
+                let pkt = match classify_frame(&acc[..]) {
+                    ParsedFrame::Frame(pkt) => pkt,
+                    // 流结束帧（XUDP End）：与连接 EOF 同路径收尾（作废连接，下次 send 重拨）
+                    ParsedFrame::Ended => {
+                        self.drop_conn(&conn);
+                        return;
+                    },
+                    // 半帧：等更多字节
+                    ParsedFrame::NeedMore => break,
+                    // 坏帧：记日志后丢弃重同步
+                    ParsedFrame::Invalid(e, _) => {
+                        crate::WG_LOG.warn(format!(
+                            "wg dialed udp read: invalid XUDP frame, dropping accumulated bytes: {e}"
+                        ));
+                        acc.clear();
+                        break;
+                    },
                 };
-                let Some((consumed, pkt)) = frame else { break };
-                let (mut payload, _) = pkt.into_parts();
+                let consumed = pkt.consumed;
+                // 读队列要拥有型载荷（与旧路径的载荷 Vec 同成本）
+                let mut payload = pkt.data.to_vec();
+                acc.drain(..consumed);
                 clear_reserved(&mut payload);
                 if tx.send((payload, src)).await.is_err() {
                     self.drop_conn(&conn);
                     return;
                 }
-                acc.drain(..consumed);
             }
         }
         self.drop_conn(&conn); // 连接死——下次 send 重拨
@@ -821,6 +828,7 @@ pub async fn bind_udp_socket(bind_addr: &str) -> Result<Arc<UdpSocket>> {
 mod tests {
     use xray_common::net::{network::Network, port::Port};
     use xray_frame::PluginContext;
+    use xray_xudp::packet::PacketReader;
 
     use super::*;
     use crate::{

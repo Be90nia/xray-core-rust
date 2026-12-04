@@ -40,7 +40,9 @@ use xray_buf::{
 };
 use xray_common::net::destination::Destination;
 use xray_transport::{connection::Connection, link::Link};
-use xray_xudp::packet::{FrameMetadata, PacketError, parse_packet_slice_at};
+use xray_xudp::packet::{
+    FrameMetadata, FrameStatus, OPT_DATA, PacketError, ParsedFrame, classify_frame,
+};
 
 use crate::DispatchHandler;
 
@@ -228,8 +230,9 @@ impl UdpDispatchSession {
 
     /// 接收一个响应数据报 `(来源, payload)`。
     ///
-    /// `Ok(None)`：outbound 已关闭（会话结束）。未建立 link（尚未发包）时
-    /// 永久挂起——供 `select!` 与 inbound socket 读竞争。
+    /// `Ok(None)`：outbound 已关闭，或响应流里读到流结束帧（XUDP End）——会话结束。
+    /// 半帧（响应帧跨读边界到达）不算结束：保留已累积字节继续读。
+    /// 未建立 link（尚未发包）时永久挂起——供 `select!` 与 inbound socket 读竞争。
     pub async fn recv_packet(&mut self) -> io::Result<Option<(Destination, Vec<u8>)>> {
         let inner = match self.inner.as_mut() {
             Some(i) => i,
@@ -245,20 +248,34 @@ impl UdpDispatchSession {
                 // 载荷仍需**拥有型 Vec** 返回给调用方（本 API 契约：10+ 调用方
                 // 依赖 `(Destination, Vec<u8>)`，含 xray-core 红线文件）→ 载荷
                 // 一次分配 + 一次拷贝（残留 1 分配，报告登记）。
-                let parsed = match parse_packet_slice_at(&inner.accum[inner.start..]) {
-                    (Ok(p), _) => p,
-                    (Err(PacketError::Io(e)), _)
-                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        // 半帧：等更多字节
-                        None
+                match classify_frame(&inner.accum[inner.start..]) {
+                    ParsedFrame::Frame(pkt) => {
+                        let consumed = pkt.consumed;
+                        // 残留 1 分配 + 1 拷贝（bd lppdz 登记）：本 API 的返回契约是
+                        // `(Destination, Vec<u8>)`，载荷必须脱开 `accum` 独立存活
+                        // （借用与游标前进互斥）→ 拥有型 Vec 无法零拷贝。要归零
+                        // 需改 recv_packet 签名（10+ 调用方，含 xray-core
+                        // inbound/outbound 红线文件），不属本票。
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "bd lppdz 残留：recv_packet 契约要求拥有型载荷 Vec，借用无法跨 accum 前进存活"
+                        )]
+                        let data = pkt.data.to_vec();
+                        let target = pkt.target;
+                        inner.consume(consumed);
+                        let source = target.unwrap_or_else(|| inner.dest.clone());
+                        return Ok(Some((source, data)));
                     },
-                    (Err(e), consumed) => {
-                        // qyn8：协议解析错误先消费已解析的坏帧字节再报错。
-                        // 解析错误发生时至少已消费 2B 长度头，不前进游标
-                        // 则坏帧永久滞留 accum，容忍型调用方 continue 即在同一
-                        // 字节上无限 Err（同步忙旋 100% CPU）。传输层错误不经
-                        // 此路径（resp.read 的 io Err 由下方 `?` 直接传播）。
+                    // 流结束帧（XUDP End）：与内层 EOF 同路径收尾（会话结束）
+                    ParsedFrame::Ended => return Ok(None),
+                    // 半帧：保留已累积字节，落到下面的读循环继续读
+                    ParsedFrame::NeedMore => {},
+                    // qyn8：协议解析错误先消费已解析的坏帧字节再报错。
+                    // 解析错误发生时至少已消费 2B 长度头，不前进游标
+                    // 则坏帧永久滞留 accum，容忍型调用方 continue 即在同一
+                    // 字节上无限 Err（同步忙旋 100% CPU）。传输层错误不经
+                    // 此路径（resp.read 的 io Err 由下方 `?` 直接传播）。
+                    ParsedFrame::Invalid(e, consumed) => {
                         let live = inner.accum.len() - inner.start;
                         inner.consume(consumed.min(live));
                         return Err(std::io::Error::new(
@@ -266,23 +283,6 @@ impl UdpDispatchSession {
                             e.to_string(),
                         ));
                     },
-                };
-                if let Some(pkt) = parsed {
-                    let consumed = pkt.consumed;
-                    // 残留 1 分配 + 1 拷贝（bd lppdz 登记）：本 API 的返回契约是
-                    // `(Destination, Vec<u8>)`，载荷必须脱开 `accum` 独立存活
-                    // （借用与游标前进互斥）→ 拥有型 Vec 无法零拷贝。要归零
-                    // 需改 recv_packet 签名（10+ 调用方，含 xray-core
-                    // inbound/outbound 红线文件），不属本票。
-                    #[allow(
-                        clippy::disallowed_methods,
-                        reason = "bd lppdz 残留：recv_packet 契约要求拥有型载荷 Vec，借用无法跨 accum 前进存活"
-                    )]
-                    let data = pkt.data.to_vec();
-                    let target = pkt.target;
-                    inner.consume(consumed);
-                    let source = target.unwrap_or_else(|| inner.dest.clone());
-                    return Ok(Some((source, data)));
                 }
             }
             inner.buf.clear();
@@ -357,15 +357,20 @@ impl UdpDispatchSession {
 // 跨实现双向皆废（见 `reports/audit-2026-10-31-perf-mem-wiring/round4/Verify-XUDP.md`）。
 // 本节的四个适配件在**边界**上做表示转换，内部 link 契约不变。
 
-/// 探测到的 XUDP 帧边界。
+/// 探测到的 XUDP 帧种类与边界。
 ///
 /// 帧线格式（`xray-xudp/src/packet.rs`）：`[2B meta_len][meta][?2B data_len][data]`，
 /// data 段仅在 `opt & OPT_DATA` 置位时存在。载荷偏移由 meta_len 直接算出，
-/// **不解析地址**——拆帧路径零分配、零摊平。
-struct FrameHead {
-    /// 帧头字节数（含 2B data_len，若存在）。
-    header_len: usize,
-    data_len: usize,
+/// **不解析地址**——拆帧路径零分配、零摊平。status 走规范解析器同一张表
+/// （`FrameStatus::from_byte`），不按 OPT_DATA 推断帧类。
+enum FrameHead {
+    /// 数据帧（New/Keep 带非空载荷）：`header_len` 字节帧头 + `data_len` 字节载荷
+    Data { header_len: usize, data_len: usize },
+    /// 整帧消费、不交付的帧：KeepAlive（载荷段一并丢弃）与空数据帧（Go xudp 读端
+    /// `length > 0` 才交付，否则跳过）；整帧 `frame_len` 字节
+    Skip { frame_len: usize },
+    /// 流结束（End）：逻辑流到此为止，其后字节不再解析
+    End,
 }
 
 /// meta 段上限：XUDP meta 含域名地址时最长 ~270B，512 足量。超限即判流损坏，
@@ -384,19 +389,50 @@ fn probe_xudp_frame(data: &[u8]) -> Result<Option<FrameHead>, PacketError> {
     if data.len() < 2 + meta_len {
         return Ok(None);
     }
-    // meta 布局：[2B len][2B session][1B status][1B opt]… → opt 在 data[5]
-    if data[5] & 1 == 0 {
-        // 无 data 段的控制帧（End/KeepAlive）：整帧跳过
-        return Ok(Some(FrameHead { header_len: 2 + meta_len, data_len: 0 }));
+    // meta 布局：[2B len][2B session][1B status][1B opt] → status 在 data[4]、opt 在 data[5]
+    let status = FrameStatus::from_byte(data[4]).ok_or(PacketError::InvalidStatus(data[4]))?;
+    // End：不读 data 段即流结束（规范解析器同款；Go xudp.go 在看 opt 之前就返回）
+    if status == FrameStatus::End {
+        return Ok(Some(FrameHead::End));
     }
-    if data.len() < 4 + meta_len {
-        return Ok(None);
+    let mut frame_len = 2 + meta_len;
+    let mut data_len = 0;
+    if (data[5] & OPT_DATA) != 0 {
+        if data.len() < frame_len + 2 {
+            return Ok(None);
+        }
+        data_len = usize::from(u16::from_be_bytes([data[frame_len], data[frame_len + 1]]));
+        frame_len += 2 + data_len;
+        if data.len() < frame_len {
+            return Ok(None);
+        }
     }
-    let data_len = usize::from(u16::from_be_bytes([data[2 + meta_len], data[3 + meta_len]]));
-    if data.len() < 4 + meta_len + data_len {
-        return Ok(None);
+    Ok(Some(if status == FrameStatus::KeepAlive || data_len == 0 {
+        FrameHead::Skip { frame_len }
+    } else {
+        FrameHead::Data { header_len: frame_len - data_len, data_len }
+    }))
+}
+
+/// 在 `data` 上连续切帧，直到数据不足（半帧留给调用方）或遇到 End。
+/// 返回停下的偏移，以及是否已读到 End；出错时附带出错前停下的偏移。
+fn split_frames<F>(data: &[u8], mut emit: F) -> Result<(usize, bool), (PacketError, usize)>
+where
+    F: FnMut(&[u8], &[u8]),
+{
+    let mut off = 0;
+    while let Some(h) = probe_xudp_frame(&data[off..]).map_err(|e| (e, off))? {
+        match h {
+            FrameHead::Data { header_len, data_len } => {
+                let frame = &data[off..off + header_len + data_len];
+                emit(&frame[..header_len - 2], &frame[header_len..]);
+                off += header_len + data_len;
+            },
+            FrameHead::Skip { frame_len } => off += frame_len,
+            FrameHead::End => return Ok((off, true)),
+        }
     }
-    Ok(Some(FrameHead { header_len: 4 + meta_len, data_len }))
+    Ok((off, false))
 }
 
 /// XUDP 帧长度字段下界（`[2B session][1B status][1B opt]`）。
@@ -425,23 +461,54 @@ fn frame_err(e: PacketError) -> xray_buf::io::Error {
 ///
 /// 帧完整落在单次输入内时**零拷贝**（直接在入参切片上切，仅回调切片）；
 /// 只有跨 Buffer 边界的半帧才并入 `accum` 留待下次（一次拷贝）。
+/// 帧种类（数据 / KeepAlive·空帧 / End）由 `probe_xudp_frame` 判定：status 与规范
+/// 解析器同源校验，读到 End 即流结束（见 `ended()`）。
 #[derive(Debug, Default)]
 pub struct XudpUnframer {
     /// 跨 Buffer 的半帧残留（常态空）。
     accum: Vec<u8>,
+    /// 已读到 End：逻辑流结束，其后字节不再拆帧（feed 为空操作）。
+    ended: bool,
+    /// 读端遇坏帧后暂存的 typed 错误：下次读入口不等内层直接返回它，只报一次。
+    pending_err: Option<PacketError>,
 }
 
 impl XudpUnframer {
     /// 新建拆帧器。
     #[must_use]
     pub fn new() -> Self {
-        Self { accum: Vec::new() }
+        Self { accum: Vec::new(), ended: false, pending_err: None }
     }
 
     /// 是否有未成帧的残留字节。
     #[must_use]
     pub fn pending(&self) -> bool {
         !self.accum.is_empty()
+    }
+
+    /// 是否已读到 End（流结束）。调用方据此以 EOF 收尾，不得继续等更多字节。
+    #[must_use]
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// 标记流结束（常态零拷贝路径直接探帧、不经 `feed` 时用）。
+    fn set_ended(&mut self) {
+        self.ended = true;
+    }
+
+    /// 读端遇坏帧：暂存 typed 错误（同批已切出的好帧照常交付，错误留给读入口返回）。
+    fn park_error(&mut self, e: PacketError) {
+        self.pending_err = Some(e);
+    }
+
+    /// 取走暂存的坏帧错误（只报一次），并丢弃已被污染的残留字节——读端状态就此收敛。
+    fn take_pending_error(&mut self) -> Option<PacketError> {
+        let e = self.pending_err.take();
+        if e.is_some() {
+            self.accum.clear();
+        }
+        e
     }
 
     /// 把一段裸字节并入残留（调用方已自行切走完整帧时用）。
@@ -454,38 +521,34 @@ impl XudpUnframer {
     /// 喂入一段字节；每个完整数据帧回调 `(meta 字节, 载荷)`。
     ///
     /// `meta` 为 `[2B meta_len][meta body]`（可直接喂 `FrameMetadata::from_bytes`）。
+    /// KeepAlive 与空数据帧整帧消费、不回调；读到 End 即置流结束标志，其后字节
+    /// 不再拆帧（再 feed 为空操作）。
     pub fn feed<F>(&mut self, bytes: &[u8], mut emit: F) -> Result<(), PacketError>
     where
         F: FnMut(&[u8], &[u8]),
     {
-        if bytes.is_empty() {
+        if bytes.is_empty() || self.ended {
             return Ok(());
         }
         // 无残留 → 直接在入参切片上切（零拷贝）；有残留 → 并进 accum 一次性切。
         if self.accum.is_empty() {
-            let mut off = 0;
-            while let Some(h) = probe_xudp_frame(&bytes[off..])? {
-                let end = off + h.header_len + h.data_len;
-                if h.data_len > 0 {
-                    emit(&bytes[off..off + h.header_len - 2], &bytes[off + h.header_len..end]);
-                }
-                off = end;
+            let (off, ended) = split_frames(bytes, &mut emit).map_err(|(e, _)| e)?;
+            self.ended = ended;
+            if !ended {
+                self.push_tail(&bytes[off..]);
             }
-            self.push_tail(&bytes[off..]);
             return Ok(());
         }
         self.accum.extend_from_slice(bytes);
-        let mut off = 0;
-        while let Some(h) = probe_xudp_frame(&self.accum[off..])? {
-            let end = off + h.header_len + h.data_len;
-            if h.data_len > 0 {
-                emit(
-                    &self.accum[off..off + h.header_len - 2],
-                    &self.accum[off + h.header_len..end],
-                );
-            }
-            off = end;
-        }
+        let (off, ended) = match split_frames(&self.accum, &mut emit) {
+            Ok(split) => split,
+            // 出错前已切出的帧已回调过：同样按偏移前进，重入才不会重复交付（M-4）
+            Err((e, off)) => {
+                self.accum.drain(..off);
+                return Err(e);
+            },
+        };
+        self.ended = ended;
         if off > 0 {
             self.accum.drain(..off);
         }
@@ -541,6 +604,11 @@ impl XudpReframer {
 ///
 /// 一包一 Buffer 是 mux `TransferType::Packet` 写端的硬前提（它按 Buffer
 /// 切帧——多包同 Buffer 会被拼进同一帧、单包跨 Buffer 会被拆成多帧）。
+///
+/// 流结束语义（GH #721）：读到 End 帧先交付此前的载荷，随后返回空（EOF）且其后
+/// 恒 EOF，不再回内层等更多字节；内层 EOF 时若仍残留半帧，按截断报错（#127）。
+/// 坏帧语义：同批已切出的好帧先交付，错误由本次调用或下次读入口直接返回一次——
+/// 不等内层，也不会被随后的承载 EOF 改报成截断；返回后读端状态收敛。
 pub struct XudpUnframingReader {
     inner: Box<dyn Reader>,
     unframer: XudpUnframer,
@@ -560,31 +628,61 @@ impl Reader for XudpUnframingReader {
     ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>> {
         Box::pin(async move {
             loop {
+                // End 之后恒 EOF：不再回内层等更多字节
+                if self.unframer.ended() {
+                    return Ok(MultiBuffer::new());
+                }
+                // 暂存的坏帧错误：读入口不等内层直接返回一次；承载随后沉默或 EOF 都不改写它
+                if let Some(e) = self.unframer.take_pending_error() {
+                    return Err(frame_err(e));
+                }
                 let mut out = MultiBuffer::new();
                 // 残留半帧在补入更多字节前切不出东西 → 先读一批
                 let mb = self.inner.read_multi_buffer().await?;
                 if mb.is_empty() {
-                    return Ok(MultiBuffer::new()); // 内层 EOF
+                    // 内层 EOF：只有帧边界上才是干净 EOF；残留半帧 = 承载在帧中途截断（#127）
+                    return if self.unframer.pending() {
+                        Err(xray_buf::io::Error::ReadError(
+                            "xudp frame: truncated tail at EOF".to_string(),
+                        ))
+                    } else {
+                        Ok(MultiBuffer::new())
+                    };
                 }
-                for mut buf in mb.into_buffers() {
+                'bufs: for mut buf in mb.into_buffers() {
                     if self.unframer.pending() {
                         // 半帧路径：并入 accum 后整段切（拷贝）
-                        self.unframer
-                            .feed(buf.bytes(), |_, payload| {
-                                out.push(buffer_from_slice(payload));
-                            })
-                            .map_err(frame_err)?;
+                        if let Err(e) = self.unframer.feed(buf.bytes(), |_, payload| {
+                            out.push(buffer_from_slice(payload));
+                        }) {
+                            // 坏帧：同批已切出的好帧照常交付，错误留给本批结束后返回（N-2）
+                            self.unframer.park_error(e);
+                            break 'bufs;
+                        }
+                        if self.unframer.ended() {
+                            break 'bufs;
+                        }
                         continue;
                     }
                     // 常态路径：Buffer 原地剥头 + split_to 取载荷（零拷贝）
                     loop {
-                        match probe_xudp_frame(buf.bytes()).map_err(frame_err)? {
-                            Some(h) => {
-                                buf.advance(h.header_len);
-                                let payload = buf.split_to(h.data_len);
-                                if !payload.is_empty() {
-                                    out.push(payload);
-                                }
+                        let head = match probe_xudp_frame(buf.bytes()) {
+                            Ok(head) => head,
+                            // 坏帧：自坏帧起的字节丢弃、错误暂存；同批已切出的好帧先交付（N-1）
+                            Err(e) => {
+                                self.unframer.park_error(e);
+                                break 'bufs;
+                            },
+                        };
+                        match head {
+                            Some(FrameHead::Data { header_len, data_len }) => {
+                                buf.advance(header_len);
+                                out.push(buf.split_to(data_len));
+                            },
+                            Some(FrameHead::Skip { frame_len }) => buf.advance(frame_len),
+                            Some(FrameHead::End) => {
+                                self.unframer.set_ended();
+                                break 'bufs;
                             },
                             None => {
                                 self.unframer.push_tail(buf.bytes());
@@ -595,6 +693,10 @@ impl Reader for XudpUnframingReader {
                 }
                 if !out.is_empty() {
                     return Ok(out);
+                }
+                // 同批没有已切出的好帧：本次调用直接报坏帧错误（不留给下次）
+                if let Some(e) = self.unframer.take_pending_error() {
+                    return Err(frame_err(e));
                 }
             }
         })
@@ -785,6 +887,10 @@ impl<C: AsyncWrite + Unpin> AsyncWrite for XudpWireConn<C> {
         let this = self.get_mut();
         // 上一轮已收下 buf（Pending 重入）→ 只排干，不再重复喂
         if this.fed == 0 {
+            // End 之后上行已 EOF 收尾：其后字节不拆帧、不报错（End 前的帧已全部下发）
+            if this.unframer.ended() {
+                return Poll::Ready(Ok(buf.len()));
+            }
             let mut framed = std::mem::take(&mut this.wpending);
             framed.clear();
             this.wpos = 0;
@@ -843,8 +949,8 @@ pub(crate) mod tests {
     use std::net::Ipv4Addr;
 
     use xray_common::net::{address::Address, port::Port};
-    // PacketReader 只剩测试在用（生产收包路径已换借用式 parse_packet_slice_at）
-    use xray_xudp::packet::PacketReader;
+    // PacketReader 只剩测试在用（生产收包路径已换借用式 classify_frame）
+    use xray_xudp::packet::{PacketReader, parse_packet_slice_at};
 
     use super::*;
 
@@ -1001,8 +1107,12 @@ pub(crate) mod tests {
         assert_eq!(first.status(), xray_xudp::packet::FrameStatus::New, "首帧必须是 New");
         assert!(first.global_id().is_some(), "New 帧必须带 GlobalID");
         assert_eq!(first.target(), Some(&udp_dest([8, 8, 8, 8], 53)), "帧目标 = 会话目标");
-        let h1 = probe_xudp_frame(&bytes).unwrap().expect("首帧完整");
-        let (second, _) = FrameMetadata::from_bytes(&bytes[h1.header_len + h1.data_len..]).unwrap();
+        let FrameHead::Data { header_len, data_len } =
+            probe_xudp_frame(&bytes).unwrap().expect("首帧完整")
+        else {
+            panic!("首帧必须是数据帧");
+        };
+        let (second, _) = FrameMetadata::from_bytes(&bytes[header_len + data_len..]).unwrap();
         assert_eq!(second.status(), xray_xudp::packet::FrameStatus::Keep, "后续帧必须是 Keep");
 
         // 拆帧还原：载荷逐字节一致（New/Keep 都是数据帧）
@@ -1590,5 +1700,523 @@ pub(crate) mod tests {
         );
         assert_eq!(old_pp, 2, "旧收包路径每包 2 次分配（reader scratch + 载荷 Vec）");
         assert_eq!(new_pp, 1, "新收包路径每包 1 次分配（仅载荷 to_vec 契约成本）");
+    }
+
+    // ── GH #721：End = 流结束；#126 未知 status；#127 截断尾（快路径）──────────
+
+    /// 裸 XUDP 帧：body = session_id(2) + status + opt + tail
+    fn raw_frame(status: u8, opt: u8, tail: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8, 0, status, opt];
+        body.extend_from_slice(tail);
+        let mut w = (body.len() as u16).to_be_bytes().to_vec();
+        w.extend_from_slice(&body);
+        w
+    }
+
+    /// `[port=53][ATYP=1][127.0.0.1]`：IPv4 目标尾
+    const V4_ADDR: [u8; 7] = [0x00, 53, 1, 127, 0, 0, 1];
+
+    /// 带 IPv4 目标与 OPT_DATA 的数据帧
+    fn data_frame(status: u8, payload: &[u8]) -> Vec<u8> {
+        let mut f = raw_frame(status, 0x01, &V4_ADDR);
+        f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        f.extend_from_slice(payload);
+        f
+    }
+
+    /// End 帧（status 3，无 data 段）
+    const END: [u8; 6] = [0x00, 0x04, 0x00, 0x00, 0x03, 0x00];
+
+    /// 脚本化读端：按块交付预置字节；交付完后 `open` 则**永不结束**（End 后仍保持
+    /// 打开的承载连接），否则返回空（内层 EOF）。
+    struct ScriptedReader {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+        open: bool,
+    }
+
+    impl ScriptedReader {
+        fn new(open: bool, chunks: &[&[u8]]) -> Self {
+            Self { chunks: chunks.iter().map(|c| c.to_vec()).collect(), open }
+        }
+    }
+
+    impl Reader for ScriptedReader {
+        fn read_multi_buffer(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>> {
+            Box::pin(async move {
+                match self.chunks.pop_front() {
+                    Some(chunk) => {
+                        let mut mb = MultiBuffer::new();
+                        mb.push(Buffer::from_vec(chunk));
+                        Ok(mb)
+                    },
+                    None if self.open => std::future::pending().await,
+                    None => Ok(MultiBuffer::new()),
+                }
+            })
+        }
+    }
+
+    /// 快路径读端的终止结论
+    #[derive(Debug, PartialEq, Eq)]
+    enum Terminal {
+        Eof,
+        /// 1 秒内既不交付也不结束（挂起）
+        Pending,
+        Err(String),
+    }
+
+    /// 读到 EOF/错误为止，收集载荷与终止结论；每次读带 1 秒超时（挂起 = 测试失败）。
+    async fn drain_fast_reader(reader: &mut XudpUnframingReader) -> (Vec<Vec<u8>>, Terminal) {
+        let mut payloads = Vec::new();
+        loop {
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(1), reader.read_multi_buffer())
+                    .await;
+            match read {
+                Err(_) => return (payloads, Terminal::Pending),
+                Ok(Err(e)) => return (payloads, Terminal::Err(e.to_string())),
+                Ok(Ok(mb)) if mb.is_empty() => return (payloads, Terminal::Eof),
+                Ok(Ok(mb)) => {
+                    for b in mb.into_buffers() {
+                        payloads.push(b.bytes().to_vec());
+                    }
+                },
+            }
+        }
+    }
+
+    /// GH #721：End 帧后承载连接保持打开——读端必须立即 EOF，不等更多字节；其后恒 EOF。
+    #[tokio::test]
+    async fn end_frame_returns_eof_without_waiting_for_carrier() {
+        let mut reader = XudpUnframingReader::new(Box::new(ScriptedReader::new(true, &[&END])));
+        assert_eq!(drain_fast_reader(&mut reader).await, (Vec::<Vec<u8>>::new(), Terminal::Eof));
+    }
+
+    /// 载荷帧后跟 End：先交付载荷，再 EOF（同批到达与分批到达一致）。
+    #[tokio::test]
+    async fn payload_then_end_delivers_payload_then_eof() {
+        let mut bytes = data_frame(1, b"first");
+        bytes.extend_from_slice(&END);
+        let (head, end) = bytes.split_at(bytes.len() - END.len());
+        for chunks in [vec![bytes.as_slice()], vec![head, end]] {
+            let mut reader = XudpUnframingReader::new(Box::new(ScriptedReader::new(true, &chunks)));
+            assert_eq!(
+                drain_fast_reader(&mut reader).await,
+                (vec![b"first".to_vec()], Terminal::Eof)
+            );
+        }
+    }
+
+    /// 同一批里 End 之后还有字节：不得再解析/交付。
+    #[tokio::test]
+    async fn bytes_after_end_are_not_delivered() {
+        let mut bytes = END.to_vec();
+        bytes.extend_from_slice(&data_frame(2, b"late"));
+        let mut reader = XudpUnframingReader::new(Box::new(ScriptedReader::new(true, &[&bytes])));
+        assert_eq!(drain_fast_reader(&mut reader).await, (Vec::<Vec<u8>>::new(), Terminal::Eof));
+    }
+
+    /// KeepAlive（含带载荷的变体，#124）后跟合法数据帧：跳过保活，只交付数据。
+    #[tokio::test]
+    async fn keep_alive_frames_are_skipped_before_data_frame() {
+        let mut keep_alive_with_payload = raw_frame(4, 0x01, &[]);
+        keep_alive_with_payload.extend_from_slice(&3u16.to_be_bytes());
+        keep_alive_with_payload.extend_from_slice(b"bad");
+        let mut bytes = raw_frame(4, 0x00, &[]);
+        bytes.extend_from_slice(&keep_alive_with_payload);
+        bytes.extend_from_slice(&data_frame(2, b"real"));
+        for chunk in [bytes.len(), 1, 3, 7] {
+            let pieces: Vec<Vec<u8>> = bytes.chunks(chunk).map(<[u8]>::to_vec).collect();
+            let refs: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+            let mut reader = XudpUnframingReader::new(Box::new(ScriptedReader::new(false, &refs)));
+            assert_eq!(
+                drain_fast_reader(&mut reader).await,
+                (vec![b"real".to_vec()], Terminal::Eof),
+                "chunk={chunk}"
+            );
+        }
+    }
+
+    /// #126：未知 status（带/不带 OPT_DATA）是协议错误，载荷不得交付——`feed` 入口。
+    #[test]
+    fn unknown_status_is_a_protocol_error_through_feed() {
+        for opt in [0x00, 0x01] {
+            let mut bytes = raw_frame(0x7F, opt, &V4_ADDR);
+            bytes.extend_from_slice(&[0x00, 0x02, b'x', b'y']);
+            let mut unframer = XudpUnframer::new();
+            let mut emitted = 0;
+            let err = unframer
+                .feed(&bytes, |_, payload| emitted += payload.len())
+                .expect_err("未知 status 必须报错");
+            assert!(matches!(err, PacketError::InvalidStatus(0x7F)), "opt={opt}: {err}");
+            assert_eq!(emitted, 0, "opt={opt}：未知 status 的载荷不得交付");
+        }
+    }
+
+    /// #126：未知 status（带/不带 OPT_DATA）——读端入口同样返回 typed 协议错误。
+    #[tokio::test]
+    async fn unknown_status_is_a_protocol_error_through_reader() {
+        for opt in [0x00, 0x01] {
+            let mut bytes = raw_frame(0x7F, opt, &V4_ADDR);
+            bytes.extend_from_slice(&[0x00, 0x02, b'x', b'y']);
+            let mut reader =
+                XudpUnframingReader::new(Box::new(ScriptedReader::new(true, &[&bytes])));
+            assert_eq!(
+                drain_fast_reader(&mut reader).await,
+                (
+                    Vec::<Vec<u8>>::new(),
+                    Terminal::Err(
+                        "read error: xudp frame: invalid session status: 0x7f".to_string()
+                    )
+                ),
+                "opt={opt}"
+            );
+        }
+    }
+
+    /// #127：内层 EOF 时仍残留半帧 = 承载在帧中途截断，必须报错而不是干净 EOF；
+    /// 帧边界上的 EOF 才是干净 EOF。
+    #[tokio::test]
+    async fn truncated_tail_at_inner_eof_is_an_error() {
+        let frame = data_frame(2, b"payload");
+        for cut in [1, 3, 6, 10, 13, 14, 15, 21] {
+            let mut reader =
+                XudpUnframingReader::new(Box::new(ScriptedReader::new(false, &[&frame[..cut]])));
+            let (got, terminal) = drain_fast_reader(&mut reader).await;
+            assert!(got.is_empty(), "cut={cut}");
+            assert!(
+                matches!(&terminal, Terminal::Err(m) if m.contains("truncated")),
+                "cut={cut}: {terminal:?}"
+            );
+        }
+        let mut reader = XudpUnframingReader::new(Box::new(ScriptedReader::new(false, &[&frame])));
+        assert_eq!(
+            drain_fast_reader(&mut reader).await,
+            (vec![b"payload".to_vec()], Terminal::Eof)
+        );
+    }
+
+    /// GH #721：规范解析器 `read_packet` 与快路径读端对同一字节序列给出同一结论
+    /// （载荷序列 + 终止结论），且与字节到达的分片方式无关。
+    ///
+    /// 覆盖 End / KeepAlive / 合法 data / 未知 status。New/Keep 空数据帧是**已知差异**
+    /// （规范解析器 = 流结束，Go 与快路径 = 跳过），不在此对照。
+    #[tokio::test]
+    async fn fast_path_reaches_the_same_conclusion_as_canonical_reader() {
+        fn canonical(bytes: &[u8]) -> (Vec<Vec<u8>>, String) {
+            let mut reader = PacketReader::new(std::io::Cursor::new(bytes));
+            let mut payloads = Vec::new();
+            loop {
+                match reader.read_packet() {
+                    Ok(Some(p)) => payloads.push(p.data().to_vec()),
+                    Ok(None) => return (payloads, "eof".to_string()),
+                    Err(e) => return (payloads, e.to_string()),
+                }
+            }
+        }
+
+        async fn fast(bytes: &[u8], chunk: usize) -> (Vec<Vec<u8>>, String) {
+            let pieces: Vec<Vec<u8>> = bytes.chunks(chunk).map(<[u8]>::to_vec).collect();
+            let refs: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+            let mut reader = XudpUnframingReader::new(Box::new(ScriptedReader::new(false, &refs)));
+            let (payloads, terminal) = drain_fast_reader(&mut reader).await;
+            let conclusion = match terminal {
+                Terminal::Eof => "eof".to_string(),
+                Terminal::Pending => panic!("快路径挂起（chunk={chunk}）"),
+                Terminal::Err(msg) => {
+                    msg.strip_prefix("read error: xudp frame: ").unwrap_or(&msg).to_string()
+                },
+            };
+            (payloads, conclusion)
+        }
+
+        let mut keep_alive_with_payload = raw_frame(4, 0x01, &[]);
+        keep_alive_with_payload.extend_from_slice(&3u16.to_be_bytes());
+        keep_alive_with_payload.extend_from_slice(b"bad");
+        let mut end_with_data = raw_frame(3, 0x01, &[]);
+        end_with_data.extend_from_slice(&[0x00, 0x03, b'e', b'n', b'd']);
+        let mut bad_without_data = raw_frame(0x7F, 0x00, &V4_ADDR);
+        bad_without_data.extend_from_slice(&data_frame(2, b"after-bad"));
+        let mut bad_with_data = raw_frame(0x7F, 0x01, &V4_ADDR);
+        bad_with_data.extend_from_slice(&[0x00, 0x02, b'x', b'y']);
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("End", END.to_vec()),
+            ("End 带 OPT_DATA 与载荷", end_with_data),
+            ("载荷后 End", [data_frame(2, b"a"), END.to_vec()].concat()),
+            (
+                "End 后还有数据帧",
+                [data_frame(2, b"before"), END.to_vec(), data_frame(2, b"late")].concat(),
+            ),
+            ("KeepAlive", raw_frame(4, 0x00, &[])),
+            (
+                "KeepAlive 带载荷后接数据帧",
+                [keep_alive_with_payload, data_frame(2, b"real")].concat(),
+            ),
+            ("New + Keep 数据帧", [data_frame(1, b"n"), data_frame(2, b"k")].concat()),
+            ("未知 status 无 data 段", bad_without_data),
+            ("未知 status 带 data 段", bad_with_data),
+        ];
+
+        for (name, bytes) in &cases {
+            let want = canonical(bytes);
+            for chunk in [bytes.len(), 3, 1] {
+                assert_eq!(fast(bytes, chunk).await, want, "{name}（chunk={chunk}）");
+            }
+        }
+    }
+
+    /// XudpWireConn 上行：End 之前的帧全部下发；End 之后的写入不拆帧、不报错（EOF 收尾）。
+    #[tokio::test]
+    async fn wire_conn_uplink_ends_at_end_frame() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (inner, mut peer) = tokio::io::duplex(4096);
+        let mut conn = XudpWireConn::new(inner, udp_dest([8, 8, 8, 8], 53));
+
+        let mut bytes = data_frame(2, b"one");
+        bytes.extend_from_slice(&data_frame(2, b"two"));
+        bytes.extend_from_slice(&END);
+        bytes.extend_from_slice(&data_frame(2, b"late"));
+        assert_eq!(conn.write(&bytes).await.expect("End 不是写错误"), bytes.len());
+
+        let after = data_frame(2, b"after");
+        assert_eq!(conn.write(&after).await.expect("End 之后写入不得报错"), after.len());
+
+        // wire 侧只应收到 End 之前的两包（`[2B len][payload]`）
+        let mut want = Vec::new();
+        for payload in [b"one".as_slice(), b"two".as_slice()] {
+            want.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            want.extend_from_slice(payload);
+        }
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), peer.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => panic!("duplex 不应 EOF"),
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(e)) => panic!("peer read: {e}"),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(got, want);
+    }
+
+    /// GH #721：outbound 在响应流里发了 End 且 link 仍开着——`recv_packet` 必须以
+    /// `Ok(None)`（会话结束）立即收尾，不等承载关闭。
+    #[tokio::test]
+    async fn recv_packet_ends_session_at_end_frame() {
+        struct EndThenHold;
+
+        impl std::fmt::Debug for EndThenHold {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("EndThenHold")
+            }
+        }
+
+        impl DispatchHandler for EndThenHold {
+            fn tag(&self) -> &str {
+                "end-then-hold"
+            }
+
+            fn dispatch(&self, _dest: &Destination, link: Link) -> crate::default::PinFuture<()> {
+                Box::pin(async move {
+                    use xray_buf::io::{Reader, Writer};
+                    let (mut reader, mut writer) = (link.reader, link.writer);
+                    let _ = reader.read_multi_buffer().await;
+                    let mut out = MultiBuffer::new();
+                    out.merge_bytes(&udp_frame(b"reply", [1, 1, 1, 1], 53));
+                    out.merge_bytes(&END);
+                    let _ = writer.write_multi_buffer(out).await;
+                    // 持有 link 两端直到 dispatch 任务被取消：承载连接保持打开
+                    std::future::pending::<()>().await;
+                })
+            }
+        }
+
+        let mut session = UdpDispatchSession::new(Arc::new(EndThenHold));
+        session.send_packet(&udp_dest([8, 8, 8, 8], 53), b"q").await.unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), session.recv_packet())
+            .await
+            .expect("首个回包")
+            .unwrap()
+            .expect("reply");
+        assert_eq!(first.1, b"reply");
+        let second = tokio::time::timeout(std::time::Duration::from_secs(1), session.recv_packet())
+            .await
+            .expect("End 后不得等承载关闭")
+            .unwrap();
+        assert!(second.is_none(), "End = 会话结束");
+    }
+
+    /// 复审 C-1 回归：响应帧在 8 KiB 读边界被切开（突发量 > `RECV_BUF`）且承载保持
+    /// 打开时，半帧必须继续读——全部载荷按序交付、会话不结束。改前半帧被当成 End ⇒
+    /// 第 111 次 `recv_packet` 即 `Ok(None)`、排队回包全丢。
+    #[tokio::test]
+    async fn recv_packet_keeps_reading_across_split_response_frames() {
+        const FRAMES: usize = 300;
+        const PAYLOAD: usize = 50;
+        struct BurstThenHold;
+
+        impl std::fmt::Debug for BurstThenHold {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("BurstThenHold")
+            }
+        }
+
+        impl DispatchHandler for BurstThenHold {
+            fn tag(&self) -> &str {
+                "burst-then-hold"
+            }
+
+            fn dispatch(&self, _dest: &Destination, link: Link) -> crate::default::PinFuture<()> {
+                Box::pin(async move {
+                    use xray_buf::io::{Reader, Writer};
+                    let (mut reader, mut writer) = (link.reader, link.writer);
+                    let _ = reader.read_multi_buffer().await;
+                    // 300 × 74 B ≈ 21.5 KiB 一次入队：必然在某个 8 KiB 读边界切断一帧
+                    let mut out = MultiBuffer::new();
+                    for i in 0..FRAMES {
+                        // 每帧唯一载荷（4 字节序号 + 填充）：`[i as u8; N]` 在 i ≥ 256
+                        // 后重复，断言失效
+                        let mut payload = vec![b'x'; PAYLOAD];
+                        payload[..4].copy_from_slice(&(i as u32).to_be_bytes());
+                        out.merge_bytes(&udp_frame(&payload, [1, 1, 1, 1], 53));
+                    }
+                    let _ = writer.write_multi_buffer(out).await;
+                    // 持有 link 两端：承载连接保持打开
+                    std::future::pending::<()>().await;
+                })
+            }
+        }
+
+        let mut session = UdpDispatchSession::new(Arc::new(BurstThenHold));
+        session.send_packet(&udp_dest([8, 8, 8, 8], 53), b"q").await.unwrap();
+        for i in 0..FRAMES {
+            let (_, data) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), session.recv_packet())
+                    .await
+                    .expect("会话不得在半帧处结束或挂起")
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("第 {i} 个回包之前会话被错误收尾"));
+            let mut want = vec![b'x'; PAYLOAD];
+            want[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            assert_eq!(data, want, "回包必须逐帧精确、按序交付");
+        }
+        // 承载仍开着且已无回包：应保持等待，而不是报会话结束
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), session.recv_packet())
+                .await
+                .is_err(),
+            "半帧读尽后不得把开着的承载当成会话结束"
+        );
+    }
+
+    /// 第二轮复审 N-1 / N-2：坏帧的错误既不随 `?` 丢掉同批已切出的好帧，也不等内层——
+    /// 同批有已切出的好帧就先交付并暂存 typed 错误，否则本次直接返回；暂存错误在下次
+    /// 读入口直接返回一次（对端沉默不挂、承载 EOF 不改报截断），返回后状态收敛。
+    /// 同一字节流按整块 / 逐字节 / 首帧跨读边界三种切法必须报同一个错。
+    #[tokio::test]
+    async fn bad_frame_error_is_stashed_then_returned_once_at_next_read_entry() {
+        const WANT: &str = "read error: xudp frame: invalid session status: 0x7f";
+        let first = data_frame(2, b"good-a");
+        let second = data_frame(2, b"good-b");
+        let later = data_frame(2, b"good-c");
+        let mut bad = raw_frame(0x7F, 0x00, &V4_ADDR);
+        bad.extend_from_slice(&data_frame(2, b"after-bad"));
+        let (a_head, a_tail) = first.split_at(first.len() - 3);
+        let whole = [first.clone(), second.clone(), bad.clone()].concat();
+        let straddle = [a_tail, second.as_slice(), bad.as_slice()].concat();
+        let layouts: Vec<(&str, Vec<Vec<u8>>)> = vec![
+            ("整块", vec![whole.clone()]),
+            ("逐字节", whole.chunks(1).map(<[u8]>::to_vec).collect()),
+            ("首帧跨读边界", vec![a_head.to_vec(), straddle]),
+        ];
+        let want = vec![b"good-a".to_vec(), b"good-b".to_vec()];
+
+        /// 一次读，1 秒超时：`None` = 挂起
+        async fn next(
+            reader: &mut XudpUnframingReader,
+        ) -> Option<xray_buf::io::Result<MultiBuffer>> {
+            tokio::time::timeout(std::time::Duration::from_secs(1), reader.read_multi_buffer())
+                .await
+                .ok()
+        }
+        fn payloads(mb: &MultiBuffer) -> Vec<Vec<u8>> {
+            mb.iter().map(|b| b.bytes().to_vec()).collect()
+        }
+
+        let mut failures = Vec::new();
+        // open = 承载保持沉默（错误不得等内层）；!open = 坏帧之后承载直接 EOF（不得改报截断）
+        for open in [true, false] {
+            for (name, chunks) in &layouts {
+                let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+                let mut reader =
+                    XudpUnframingReader::new(Box::new(ScriptedReader::new(open, &refs)));
+                let mut delivered = Vec::new();
+                let terminal = loop {
+                    match next(&mut reader).await {
+                        None => break Terminal::Pending,
+                        Some(Err(e)) => {
+                            if !matches!(e, xray_buf::io::Error::ReadError(_)) {
+                                failures
+                                    .push(format!("{name}/open={open}：错误类型应为 ReadError"));
+                            }
+                            break Terminal::Err(e.to_string());
+                        },
+                        Some(Ok(mb)) if mb.is_empty() => break Terminal::Eof,
+                        Some(Ok(mb)) => delivered.extend(payloads(&mb)),
+                    }
+                };
+                if delivered != want {
+                    failures.push(format!(
+                        "{name}/open={open}：同批已切出的好帧必须先交付，实际 {delivered:?}"
+                    ));
+                }
+                if terminal != Terminal::Err(WANT.to_string()) {
+                    failures.push(format!(
+                        "{name}/open={open}：坏帧错误必须立即、原样报出，实际 {terminal:?}"
+                    ));
+                }
+            }
+        }
+        // 读完暂存错误后状态收敛：其后到达的字节照常解析，不重复报错、不复用已污染的残留。
+        // 坏帧矢量里 trailing 的 after-bad：逐字节切法下它在报错之后才到、照常交付；整块 /
+        // 跨边界切法下它与坏帧同批、随坏帧丢弃——断言只看「不再报错 + good-c 最终送达」
+        for (name, chunks) in &layouts {
+            let mut chunks = chunks.clone();
+            chunks.push(later.clone());
+            let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+            let mut reader = XudpUnframingReader::new(Box::new(ScriptedReader::new(true, &refs)));
+            while let Some(Ok(mb)) = next(&mut reader).await {
+                assert!(!mb.is_empty(), "{name}：坏帧之前不得 EOF");
+            }
+            let mut after = Vec::new();
+            loop {
+                match next(&mut reader).await {
+                    None => {
+                        failures.push(format!("{name}：读完暂存错误后不得挂起"));
+                        break;
+                    },
+                    Some(Err(e)) => {
+                        failures.push(format!("{name}：暂存错误不得重复报：{e}"));
+                        break;
+                    },
+                    Some(Ok(mb)) => {
+                        after.extend(payloads(&mb));
+                        if after.iter().any(|p| p.as_slice() == b"good-c".as_slice()) {
+                            break;
+                        }
+                    },
+                }
+            }
+            if !after.iter().any(|p| p.as_slice() == b"good-c".as_slice()) {
+                failures.push(format!("{name}：收敛后应能交付坏帧之后的数据，实际 {after:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "N-1/N-2：\n{}", failures.join("\n"));
     }
 }

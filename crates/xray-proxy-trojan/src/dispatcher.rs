@@ -211,6 +211,10 @@ impl AsyncWrite for TrojanUdpFramedConn {
         let this = self.get_mut();
         // 上一轮已收下 buf（Pending 重入）→ 只排干，不再重复喂
         if this.fed == 0 {
+            // End 之后上行已 EOF 收尾：其后字节不拆帧、不报错（End 前的帧已全部下发）
+            if this.unframer.ended() {
+                return Poll::Ready(Ok(buf.len()));
+            }
             // 剥 XUDP 帧，按包构 Trojan UDP 帧（wire 每包自描述目标）
             let fallback_addr = this.addr.clone();
             let fallback_port = this.port;
@@ -493,5 +497,46 @@ mod tests {
         let mut out = [0u8; 16];
         let result = framed.read(&mut out).await;
         assert!(result.is_err(), "fatal frame must terminate the session, got {result:?}");
+    }
+
+    /// GH #721：上行 XUDP 流在 End 处收尾——End 之前的帧全部下发，其后的写入不拆帧、
+    /// 不报错（EOF 收尾）。
+    #[tokio::test]
+    async fn udp_framed_conn_uplink_ends_at_end_frame() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
+
+        let (client_side, mut server_side) = tokio::io::duplex(4096);
+        let mut framed = TrojanUdpFramedConn::new(
+            Box::new(xray_transport::connection::DuplexConnection::new(client_side)),
+            Address::from_ipv4_bytes([8, 8, 8, 8]),
+            53,
+        );
+
+        let mut bytes = xudp_frame(b"one");
+        bytes.extend_from_slice(&xudp_frame(b"two"));
+        bytes.extend_from_slice(&[0x00, 0x04, 0x00, 0x00, 0x03, 0x00]);
+        bytes.extend_from_slice(&xudp_frame(b"late"));
+        assert_eq!(framed.write(&bytes).await.unwrap(), bytes.len());
+
+        let after = xudp_frame(b"after");
+        assert_eq!(framed.write(&after).await.unwrap(), after.len());
+
+        // wire 侧：恰两帧 Trojan UDP 包，载荷为 End 之前的两包
+        let mut wire = Vec::new();
+        let mut tmp = [0u8; 512];
+        let idle = std::time::Duration::from_millis(50);
+        while let Ok(Ok(n)) = tokio::time::timeout(idle, server_side.read(&mut tmp)).await {
+            if n == 0 {
+                break;
+            }
+            wire.extend_from_slice(&tmp[..n]);
+        }
+        let mut payloads = Vec::new();
+        while !wire.is_empty() {
+            let (_, _, payload, consumed) = crate::protocol::parse_udp_packet(&wire).unwrap();
+            payloads.push(payload.to_vec());
+            wire.drain(..consumed);
+        }
+        assert_eq!(payloads, vec![b"one".to_vec(), b"two".to_vec()]);
     }
 }

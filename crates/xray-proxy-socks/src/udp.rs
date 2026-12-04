@@ -36,7 +36,7 @@ use xray_common::net::{address::Address, destination::Destination, port::Port};
 use xray_frame::{LogFacade, PluginContext};
 use xray_transport::link::Link;
 use xray_xudp::packet::{
-    MAX_FRAME_OVERHEAD, PacketError, parse_packet_slice, write_packet_into_buffer,
+    MAX_FRAME_OVERHEAD, PacketError, ParsedFrame, classify_frame, write_packet_into_buffer,
 };
 
 use crate::{
@@ -328,16 +328,16 @@ async fn pump_request(
             // 借用式就地解析（bd lppdz）：载荷借用 accum，不落中间 Vec（旧的
             // Cursor + PacketReader 路径每帧 2 次分配 + 2 次拷贝）；清理已消费
             // 字节放在最后一次使用载荷之后。
-            let parsed = match parse_packet_slice(&accum[..]) {
-                Ok(p) => p,
+            let pkt = match classify_frame(&accum[..]) {
+                ParsedFrame::Frame(pkt) => pkt,
                 // 半帧：读边界切开，继续追加字节而非终止
-                Err(PacketError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(PacketError::MetadataTooShort(_)) => return Ok(()),
-                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-            };
-            // 协议层终止帧（流内非数据帧）
-            let Some(pkt) = parsed else {
-                return Ok(());
+                ParsedFrame::NeedMore => break,
+                // 协议层终止帧（流内非数据帧）
+                ParsedFrame::Ended => return Ok(()),
+                ParsedFrame::Invalid(PacketError::MetadataTooShort(_), _) => return Ok(()),
+                ParsedFrame::Invalid(e, _) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                },
             };
             let consumed = pkt.consumed;
             let data = pkt.data;
