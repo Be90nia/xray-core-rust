@@ -1637,6 +1637,46 @@ mod tests {
         assert_eq!(start_calls.load(Ordering::SeqCst), 1, "start runs after dependency binding");
     }
 
+    /// GH #725 e2e：真实 `start_from_built`（生产入口）之后的晚期注册走同一
+    /// 事务——成功态 = 注入快照 + 启动 + 登记；start 失败态 = Err 且不登记。
+    #[test]
+    fn late_registration_after_start_from_built_is_transactional() {
+        let built = xray_conf::BuiltConfig::default();
+        let mut instance = start_from_built(&built).expect("production entry starts");
+        assert!(instance.is_running(), "start_from_built leaves the instance running");
+        let before = instance.feature_count();
+
+        // 成功态：依赖快照由 start_from_built 的 bind_dependencies 落盘。
+        let init_calls = StdArc::new(AtomicUsize::new(0));
+        let saw_selector = StdArc::new(AtomicBool::new(false));
+        let start_calls = StdArc::new(AtomicUsize::new(0));
+        Arc::get_mut(&mut instance)
+            .expect("sole owner")
+            .add_feature(StdArc::new(DepRecordingFeature {
+                init_calls: init_calls.clone(),
+                saw_outbound_selector: saw_selector.clone(),
+                start_calls: start_calls.clone(),
+                init_fails: false,
+            }))
+            .expect("late registration succeeds");
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1, "late feature sees the bound snapshot");
+        assert!(!saw_selector.load(Ordering::SeqCst), "start_from_built bag has no selector");
+        assert_eq!(start_calls.load(Ordering::SeqCst), 1, "started after injection");
+        assert_eq!(instance.feature_count(), before + 1, "published exactly once");
+
+        // 失败态：start 失败不得登记（无「已登记但未运行」）。
+        let err = Arc::get_mut(&mut instance)
+            .expect("sole owner")
+            .add_feature(StdArc::new(StartFailingFeature))
+            .unwrap_err();
+        assert!(matches!(err, FeatureError::StartFailed { .. }), "{err:?}");
+        assert_eq!(
+            instance.feature_count(),
+            before + 1,
+            "failed late registration must not register"
+        );
+    }
+
     /// GH #655：`start_full` 路径 = provider（ohm/dispatcher）就绪后的 bag 恰一次注入，
     /// feature 能看见 final 快照（outbound_selector = Some）。
     #[tokio::test]
