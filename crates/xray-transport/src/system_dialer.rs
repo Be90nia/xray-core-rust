@@ -1471,12 +1471,34 @@ mod tests {
         assert!(lock.dest_ip_address().is_none());
     }
 
+    /// 同进程并行用例（`happy_eyeballs` / `sockopt` 等）不持锁地往同一张进程级表注册，
+    /// 「读前长度 → 注册 → 读后长度」窗口内长度可变（bd k3yih R4）。兄弟注册只追加不删除
+    /// ⇒ 稳定轮的判据是「读后表 == 读前表 ++ [本条目]」（按 `Arc` 身份逐项比对）；有界重试
+    /// 到该式成立，超限显式失败——多推 / 漏推 / 顶掉既有条目在任何一轮都不成立，仍能抓回归。
     #[test]
     fn register_controller_appends_to_list() {
-        let initial = registered_controllers().len();
-        let controller: DialerController = Arc::new(|_socket: &Socket2, _dest: &SocketAddr| Ok(()));
-        register_dialer_controller(controller).unwrap();
-        assert_eq!(registered_controllers().len(), initial + 1);
+        const ATTEMPTS: usize = 200;
+        for attempt in 1..=ATTEMPTS {
+            let controller: DialerController =
+                Arc::new(|_socket: &Socket2, _dest: &SocketAddr| Ok(()));
+            let before = registered_controllers();
+            register_dialer_controller(Arc::clone(&controller)).unwrap();
+            let after = registered_controllers();
+            let appended = after.len() == before.len() + 1
+                && after.iter().zip(&before).all(|(a, b)| Arc::ptr_eq(a, b))
+                && after.last().is_some_and(|last| Arc::ptr_eq(last, &controller));
+            if appended {
+                return;
+            }
+            if attempt == ATTEMPTS {
+                panic!(
+                    "注册后表不是「读前表 ++ [本条目]」（连续 {ATTEMPTS} 轮都有兄弟用例插队，或注册面回归）：\
+                     读前 {} 条 / 读后 {} 条",
+                    before.len(),
+                    after.len()
+                );
+            }
+        }
     }
 
     #[tokio::test]

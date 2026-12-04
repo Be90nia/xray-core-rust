@@ -173,6 +173,30 @@ async fn bind_free_port() -> SocketAddr {
     probe.local_addr().expect("probe addr")
 }
 
+/// `bind_free_port()` 返回即 drop：probe 端口到被测方真正 bind 之间可被同进程并行用例抢走
+/// （同 binary 3 个用例同时启动、各 2 个窗口；bd k3yih R3）⇒ `AddrInUse` 换端口有界重试。
+/// `first` = 调用方已取好的地址（首轮用）；`listen` 每轮拿到一个地址，被 move 的参数在闭包内
+/// 逐轮重建。
+async fn bind_retrying<T, F, Fut>(what: &str, first: SocketAddr, listen: F) -> T
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    const MAX_PORT_ATTEMPTS: u32 = 8;
+    let mut addr = first;
+    let mut attempt = 1;
+    loop {
+        match listen(addr).await {
+            Ok(bound) => return bound,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < MAX_PORT_ATTEMPTS => {
+                addr = bind_free_port().await;
+                attempt += 1;
+            },
+            Err(e) => panic!("{what}: {e:?}（已尝试 {attempt}/{MAX_PORT_ATTEMPTS} 个端口）"),
+        }
+    }
+}
+
 fn server_tls_stream(cert: &CertGuard) -> StreamSettings {
     StreamSettings {
         protocol: "masque".into(),
@@ -209,17 +233,18 @@ async fn setup_l2() -> L2Env {
             Arc::new(DialBridge::new("g2-freedom-out", make_freedom_dial_fn())),
         )),
     });
-    let (proxy_listener, proxy_server) = serve(
-        proxy_addr,
-        "g2-proxy-in",
-        proxy_settings,
-        proxy_dispatch,
-        ComponentScope::new("g2-proxy-in"),
-        server_tls_stream(&cert),
-        SocketOptions::default(),
-    )
-    .await
-    .expect("serve masque proxy");
+    let (proxy_listener, proxy_server) = bind_retrying("serve masque proxy", proxy_addr, |addr| {
+        serve(
+            addr,
+            "g2-proxy-in",
+            proxy_settings.clone(),
+            Arc::clone(&proxy_dispatch),
+            ComponentScope::new("g2-proxy-in"),
+            server_tls_stream(&cert),
+            SocketOptions::default(),
+        )
+    })
+    .await;
     let proxy_port = proxy_listener.local_addr().expect("proxy local addr").port();
 
     // 3) VLESS 入站（transport listener 注册表形态——生产 spawn_transport_listener_inbound
@@ -276,14 +301,17 @@ async fn setup_l2() -> L2Env {
             }
         });
     });
-    let vless_listener = xray_transport::listener_registry::listen_tcp(
-        vless_bind,
-        server_tls_stream(&cert),
-        SocketOptions::default(),
-        on_conn,
-    )
-    .await
-    .expect("listen vless over masque transport");
+    // shortcut: 重试换端口后 `on_conn` 的兜底地址仍是首轮 probe（只在 transport 解包丢失地址时
+    // 才读，本用例不依赖它），用例开始依赖兜底地址时改成监听成功后回填。
+    let vless_listener = bind_retrying("listen vless over masque transport", vless_bind, |addr| {
+        xray_transport::listener_registry::listen_tcp(
+            addr,
+            server_tls_stream(&cert),
+            SocketOptions::default(),
+            Arc::clone(&on_conn),
+        )
+    })
+    .await;
     let vless_port = vless_listener.local_addr().expect("vless local addr").port();
     assert_ne!(proxy_port, vless_port, "two inbounds must bind distinct ports");
 
