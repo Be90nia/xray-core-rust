@@ -26,7 +26,7 @@ use skeleton_infra::fx::{FxScope, Spawned};
 use xray_features::{Feature, FeatureError};
 
 use crate::{
-    error::{CommanderError, log_warning},
+    error::{CommanderError, log_error, log_warning},
     grpc,
     server::OutboundHandlerRegistry,
 };
@@ -254,6 +254,12 @@ pub struct Commander {
     listen: Option<String>,
     services: RwLock<Vec<Arc<dyn Service>>>,
     running: AtomicBool,
+    /// start/close 串行闸（GH #696）：单靠 `running` CAS 挡不住「A 在 setup 中 →
+    /// B close 复位 → C start 再占位」——两代 serve 同时在跑、后者覆盖前者的 task
+    /// 句柄。占位→setup、复位→拆除各自整段持锁，任意时刻至多一代。
+    /// 锁跨 bind / spawn / registrar 回调持有：注入的 registrar 或 handler 回调里
+    /// 禁重入同一 Commander 的 start / close（现状生产实现不回调）。
+    lifecycle: Mutex<()>,
     /// HandlerService gRPC 操作的共享 handler 注册中心。
     handler_registry: Arc<OutboundHandlerRegistry>,
     /// gRPC server 后台 task 句柄（listen 模式启动后持有，close 时 abort）。
@@ -296,6 +302,7 @@ impl Commander {
             listen,
             services: RwLock::new(Vec::new()),
             running: AtomicBool::new(false),
+            lifecycle: Mutex::new(()),
             handler_registry: Arc::new(OutboundHandlerRegistry::new()),
             grpc_task: Mutex::new(None),
             fx: Arc::new(FxScope::new()),
@@ -437,31 +444,55 @@ impl Commander {
         &self,
         registrar: &mut R,
     ) -> Result<(), CommanderError> {
-        // 已运行则幂等返回
+        self.start_transaction(|| {
+            // 注册每个 service
+            let services = self.services.read().clone();
+            for s in &services {
+                registrar.register(s.as_ref())?;
+            }
+
+            // listen 模式判断
+            match &self.listen {
+                Some(addr) => {
+                    tracing::info!("commander would listen on `{addr}` (actual bind deferred)");
+                },
+                None => {
+                    tracing::info!(
+                        "commander in outbound mode (tag=`{}`) — no listen address configured",
+                        self.tag
+                    );
+                },
+            }
+            Ok(())
+        })
+    }
+
+    /// start 的事务骨架（两个 start 入口共用，GH #696）：占位 running → 执行
+    /// `setup`；setup 失败 ⇒ 走 `close` 同一条拆除路径回收本次创建的资源、复位
+    /// running、返回原错误——失败的 start 不留「running=true 但没有 listener」的
+    /// 僵尸，同一实例可直接重试。真正运行中时幂等（no-op `Ok`）。
+    fn start_transaction(
+        &self,
+        setup: impl FnOnce() -> Result<(), CommanderError>,
+    ) -> Result<(), CommanderError> {
+        let _lifecycle = self.lifecycle.lock();
         if self.running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             log_warning("commander already running, start is no-op");
             return Ok(());
         }
-
-        // 注册每个 service
-        let services = self.services.read().clone();
-        for s in &services {
-            registrar.register(s.as_ref())?;
-        }
-
-        // listen 模式判断
-        match &self.listen {
-            Some(addr) => {
-                tracing::info!("commander would listen on `{addr}` (actual bind deferred)");
-            },
-            None => {
-                tracing::info!(
-                    "commander in outbound mode (tag=`{}`) — no listen address configured",
-                    self.tag
-                );
+        match setup() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                if let Err(teardown) = self.teardown() {
+                    log_error(format!(
+                        "commander start rollback hit an error (tag=`{}`): {teardown}",
+                        self.tag
+                    ));
+                }
+                Err(err)
             },
         }
-        Ok(())
     }
 
     /// 启动 gRPC server（三种模式，对应 Go `Commander.Start` commander.go:64-116）。
@@ -702,17 +733,8 @@ impl Commander {
         }
     }
 
-    /// 关闭 Commander。对应 Go `Commander.Close()`。
-    ///
-    /// 标记 running=false，关闭 outbound listener（终止 accept stream → serve
-    /// 循环退出），abort 后台 gRPC serve task。
-    pub fn close(&self) -> Result<(), CommanderError> {
-        let was_running =
-            self.running.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst);
-        if was_running.is_err() {
-            log_warning("commander not running, close is no-op");
-            return Ok(());
-        }
+    /// 拆除本代 start 创建的资源（`close` 与 start 失败回滚共用，GH #696）。
+    fn teardown(&self) -> Result<(), CommanderError> {
         // outbound 模式：关 listener（accept 返回 None → serve_with_incoming 结束）
         use crate::outbound::OutboundListener as _;
         if let Some(listener) = self.outbound_listener.write().take() {
@@ -723,6 +745,22 @@ impl Commander {
             handle.abort();
             tracing::info!("commander gRPC server stopped (tag=`{}`)", self.tag);
         }
+        Ok(())
+    }
+
+    /// 关闭 Commander。对应 Go `Commander.Close()`。
+    ///
+    /// 标记 running=false，关闭 outbound listener（终止 accept stream → serve
+    /// 循环退出），abort 后台 gRPC serve task。
+    pub fn close(&self) -> Result<(), CommanderError> {
+        let _lifecycle = self.lifecycle.lock();
+        let was_running =
+            self.running.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst);
+        if was_running.is_err() {
+            log_warning("commander not running, close is no-op");
+            return Ok(());
+        }
+        self.teardown()?;
         tracing::info!("commander closed (tag=`{}`)", self.tag);
         Ok(())
     }
@@ -754,14 +792,8 @@ impl Feature for Commander {
     }
 
     fn start(&self) -> xray_features::Result<()> {
-        // 幂等：已运行直接返回。
-        if self.running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            log_warning("commander already running, start is no-op");
-            return Ok(());
-        }
-        self.serve_grpc()
-            .map_err(|e| FeatureError::StartFailed { name: "commander", message: e.to_string() })?;
-        Ok(())
+        self.start_transaction(|| self.serve_grpc())
+            .map_err(|e| FeatureError::StartFailed { name: "commander", message: e.to_string() })
     }
 
     fn close(&self) -> xray_features::Result<()> {
@@ -1015,15 +1047,16 @@ mod tests {
 
     // --- Registrar error propagation ---
 
+    /// 对每个 service 的 `register` 都报错的注册器（`GrpcServerRegistrar` 实现侧故障）。
+    struct FailingRegistrar;
+    impl GrpcServerRegistrar for FailingRegistrar {
+        fn register(&mut self, service: &dyn Service) -> Result<(), CommanderError> {
+            Err(CommanderError::Registrar(format!("fail on {}", service.type_url())))
+        }
+    }
+
     #[test]
     fn registrar_error_propagates() {
-        struct FailingRegistrar;
-        impl GrpcServerRegistrar for FailingRegistrar {
-            fn register(&mut self, service: &dyn Service) -> Result<(), CommanderError> {
-                Err(CommanderError::Registrar(format!("fail on {}", service.type_url())))
-            }
-        }
-
         let c = Commander::new("t", None);
         c.add_service(make_stats());
         let mut reg = FailingRegistrar;
@@ -1034,9 +1067,22 @@ mod tests {
             },
             e => panic!("expected Registrar, got {e:?}"),
         }
-        // 失败时 running 标志未回滚（Go 行为一致，错误冒泡给上层）
-        // 这是设计取舍：要么回滚要么不回滚，Go 行为是 server 已创建 + 部分注册
+        // GH #696：失败的 start 回滚本次尝试并复位 running。Go 没有 running 标志
+        //（每次 `Start` 无条件重建 grpc.Server），不存在「失败后不可重试」的状态。
+        assert!(!c.running(), "failed start must not leave running=true");
+    }
+
+    /// GH #696：register 失败后换一个能成功的 registrar 可重试，且确实重新注册。
+    #[test]
+    fn start_with_registrar_is_retryable_after_register_failure() {
+        let c = Commander::new("t", None);
+        c.add_service(make_stats());
+        let mut failing = FailingRegistrar;
+        assert!(c.start_with_registrar(&mut failing).is_err());
+        let mut reg = NoopRegistrar::new();
+        c.start_with_registrar(&mut reg).expect("start must be retryable after a failed register");
         assert!(c.running());
+        assert_eq!(reg.registered.len(), 1, "retry must actually register the services");
     }
 
     // ===== bd pa7：outbound 模式（cnc dispatch → OutboundListener → gRPC）=====
@@ -1340,5 +1386,232 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("StatsService"), "error must name the service: {msg}");
         assert!(msg.contains("no backend injected"), "unexpected error: {msg}");
+    }
+
+    // ===== GH #696：失败的 start 事务化（回滚本次资源 + 复位 running，可重试）=====
+
+    /// 等本实例的 serve task 归零（abort 是取消请求，任务体在下一个让渡点才
+    /// 终止；5s 墙钟上限防挂死）。
+    async fn wait_serve_tasks_reaped(commander: &Commander) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while commander.fx.in_flight() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leaked serve task(s): {} still in flight after close",
+                commander.fx.in_flight()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// GH #696：admin TCP 端口被占 → start 失败 → 释放端口 → **同一实例**再次
+    /// start 必须真正 bind 成功并 accept 真实连接。
+    ///
+    /// 旧行为：失败后 running 留 true，二次 start 走「already running」no-op
+    /// 返回 Ok，但没有任何 listener（连接被拒）——直到显式 close 才能恢复。
+    #[tokio::test]
+    async fn tcp_bind_failure_rolls_back_so_start_is_retryable() {
+        use xray_features::Feature as _;
+
+        // 端口 TOCTOU：`drop(holder)` → commander bind 之间端口可能被并行测试抢占
+        // ——被抢就换端口重来（Commander 的 listen 不可变，故每轮新建实例）。
+        for _ in 0..5 {
+            let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = holder.local_addr().unwrap().port();
+            let commander = Commander::new("api", Some(format!("127.0.0.1:{port}")));
+
+            let err = commander.start().expect_err("occupied admin port must fail start");
+            assert!(err.to_string().contains("bind tcp"), "unexpected error: {err}");
+            let running_after_failure = commander.running();
+            drop(holder);
+
+            match commander.start() {
+                Ok(()) => {
+                    // 真实连接：holder 已释放，端口只在本次 start 真正 bind 后才可连。
+                    tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .expect("retry start must own a live listener (start was a no-op?)");
+                    assert!(!running_after_failure, "failed start must not leave running=true");
+                    commander.close().unwrap();
+                    assert!(!commander.running());
+                    return;
+                },
+                Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+                Err(e) => panic!("commander start after freeing the port: {e}"),
+            }
+        }
+        panic!("admin port was re-occupied by other tests 5 times in a row");
+    }
+
+    /// GH #696（unix socket 形态）：socket 路径被同名普通文件占住 → bind 失败 →
+    /// running 复位 → 移除占位文件后同一实例重试成功并 accept 真实连接。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bind_failure_rolls_back_so_start_is_retryable() {
+        use xray_features::Feature as _;
+
+        // PID 命名的临时目录可能撞上一轮测试的同名残留：先清再建。
+        let dir = std::env::temp_dir().join(format!("xray-commander-696-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let commander = Commander::new("api", Some(path.to_string_lossy().into_owned()));
+        std::fs::write(&path, b"").unwrap();
+
+        let err = commander.start().expect_err("occupied unix socket path must fail start");
+        assert!(err.to_string().contains("bind unix socket"), "unexpected error: {err}");
+        assert!(!commander.running(), "failed start must not leave running=true");
+
+        std::fs::remove_file(&path).unwrap();
+        commander.start().expect("start must be retryable once the path is free");
+        tokio::net::UnixStream::connect(&path)
+            .await
+            .expect("retry start must own a live unix listener");
+        commander.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 可切换故障的 dispatch 注册器：`fail_add` 置真时 add 报错（模拟生产
+    /// `ohm.AddHandler` 失败面），否则登记进真实 SimpleOhm。
+    struct FlakyDispatchRegistrar {
+        ohm: Arc<xray_app_dispatcher::default::SimpleOhm>,
+        fail_add: AtomicBool,
+    }
+
+    impl crate::server::DispatchRegistrar for FlakyDispatchRegistrar {
+        fn add_dispatch_handler(
+            &self,
+            tag: &str,
+            handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
+        ) -> Result<(), CommanderError> {
+            if self.fail_add.load(Ordering::SeqCst) {
+                return Err(CommanderError::OutboundRegisterFailed(tag.to_string()));
+            }
+            self.ohm.add(tag, handler);
+            Ok(())
+        }
+
+        fn remove_dispatch_handler(&self, tag: &str) -> bool {
+            self.ohm.remove(tag)
+        }
+    }
+
+    /// GH #696：注入的出站注册器报错（`ohm.AddHandler` 失败面）→ start 失败、
+    /// running 复位、本次 handler 未进表、无 listener / task 残留；排除故障后
+    /// 同一实例重试可用。
+    #[tokio::test]
+    async fn outbound_register_failure_rolls_back_so_start_is_retryable() {
+        use xray_app_dispatcher::{OutboundHandlerManager as _, default::SimpleOhm};
+        use xray_features::Feature as _;
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let commander = Commander::new("api", None);
+        let registrar = Arc::new(FlakyDispatchRegistrar {
+            ohm: Arc::clone(&ohm),
+            fail_add: AtomicBool::new(true),
+        });
+        commander.set_dispatch_registrar(registrar.clone());
+
+        let err = commander.start().expect_err("failing dispatch registrar must fail start");
+        assert!(
+            err.to_string().contains("outbound handler register failed for tag `api`"),
+            "original error must surface unchanged: {err}"
+        );
+        assert!(!commander.running(), "failed start must not leave running=true");
+        assert!(ohm.get_handler("api").is_none(), "failed attempt must leave no handler behind");
+        assert!(commander.outbound_listener.read().is_none());
+        assert!(commander.grpc_task.lock().is_none());
+
+        registrar.fail_add.store(false, Ordering::SeqCst);
+        commander.start().expect("start must be retryable once registration succeeds");
+        assert!(commander.running());
+        assert!(ohm.get_handler("api").is_some(), "retry must register the handler");
+        commander.close().unwrap();
+        wait_serve_tasks_reaped(&commander).await;
+    }
+
+    /// add 时阻塞到闸门放行的注册器：把 start 钉在 setup 中段（已占 running、
+    /// 尚未登记 task），让别的线程得以在其间插入 close / start。
+    struct GatedDispatchRegistrar {
+        entered: std::sync::mpsc::Sender<()>,
+        gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl crate::server::DispatchRegistrar for GatedDispatchRegistrar {
+        fn add_dispatch_handler(
+            &self,
+            _tag: &str,
+            _handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
+        ) -> Result<(), CommanderError> {
+            self.entered.send(()).expect("test thread still listening");
+            let (lock, cvar) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+            Ok(())
+        }
+
+        fn remove_dispatch_handler(&self, _tag: &str) -> bool {
+            false
+        }
+    }
+
+    /// GH #696：start 的 setup 中段并发插入 close 与 start——任意交错下都只允许
+    /// 一个 generation 拥有 listener 与 serve task，收尾 close 后零残留。
+    ///
+    /// 仅靠 running CAS 挡不住「A 在 setup 中 → B close 复位 → C start 再占位 →
+    /// 放行 A」：A、C 各起一代 serve，后写者覆盖 `grpc_task` 句柄而前者无人
+    /// abort（`Spawned` Drop 不 abort）⇒ 泄漏一个永远在跑的 gRPC server。
+    #[tokio::test]
+    async fn concurrent_start_close_never_leaks_a_generation() {
+        use xray_features::Feature as _;
+
+        let commander = Arc::new(Commander::new("api", None));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        commander.set_dispatch_registrar(Arc::new(GatedDispatchRegistrar {
+            entered: entered_tx,
+            gate: Arc::clone(&gate),
+        }));
+
+        // generation A：start 停在 setup 中段。
+        let a = Arc::clone(&commander);
+        let start_a = tokio::task::spawn_blocking(move || a.start());
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("start A must reach setup");
+        // 其间插入 close 与 start（阻塞池线程；两者谁先谁后由调度决定）。
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let b = Arc::clone(&commander);
+        let b_ready = ready_tx.clone();
+        let close_b = tokio::task::spawn_blocking(move || {
+            b_ready.send(()).expect("test thread still listening");
+            b.close()
+        });
+        let c = Arc::clone(&commander);
+        let start_c = tokio::task::spawn_blocking(move || {
+            ready_tx.send(()).expect("test thread still listening");
+            c.start()
+        });
+        for _ in 0..2 {
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("close B and start C must be invoked");
+        }
+        // 放行 A。
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+
+        start_a.await.unwrap().expect("start A completes once released");
+        close_b.await.unwrap().expect("close B ok");
+        start_c.await.unwrap().expect("start C ok (fresh generation or idempotent no-op)");
+
+        // 收尾：无论 B/C 交错序如何，显式 close 后不得残留任何一代。
+        commander.close().unwrap();
+        wait_serve_tasks_reaped(&commander).await;
+        assert!(commander.grpc_task.lock().is_none());
+        assert!(commander.outbound_listener.read().is_none());
+        assert!(!commander.running());
     }
 }
