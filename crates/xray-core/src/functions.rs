@@ -556,10 +556,22 @@ async fn start_full_dispatched(
     // 缺 deps / 非法 tag 即启动失败（Go `core.RequireFeatures` 同款硬错）。
     crate::reverse::install_vless_reverse(&mut instance, built, &ohm, &dispatcher)?;
 
-    instance.start()?;
-    let handles = spawn_inbounds(built, &inbound_runtime)
-        .await
-        .map_err(|e| CoreFunctionError::InstanceStart(e.to_string()))?;
+    // GH #592（bd o5kzo）启动事务：任一阶段失败都回滚已获资源——`Instance::close`
+    // （关闸 + 取消 token + arm 级联 + Feature 逆序 close + 摘装配期全局槽）→ 显式
+    // abort+join 已起 listener（Dropped JoinHandle 只是 detach，任务继续 accept、
+    // 端口不释放）→ 返回原始错误（primary），清理失败只作 secondary 诊断。
+    if let Err(e) = instance.start() {
+        // Feature 已由框架逆序回滚（stop→close）；close 在未 running 时早退，补的是
+        // 装配期写入的进程级全局槽（token/arm 尚无消费方，无需取消）。
+        return Err(rollback_startup(&mut instance, Vec::new(), CoreFunctionError::from(e)).await);
+    }
+    let handles = match spawn_inbounds(built, &inbound_runtime).await {
+        Ok(handles) => handles,
+        Err(e) => {
+            let primary = CoreFunctionError::InstanceStart(e.error.to_string());
+            return Err(rollback_startup(&mut instance, e.handles, primary).await);
+        },
+    };
     tracing::info!(
         inbounds = handles.len(),
         routed = routing_adapter.is_some(),
@@ -598,6 +610,47 @@ async fn start_full_dispatched(
 /// dispatcher 后台任务排空超时（对齐停机档 5s：xray-frame
 /// `DEFAULT_SHUTDOWN_TIMEOUT` / `shutdown_bridge::DEFAULT_CLOSE_TIMEOUT`）。
 const DISPATCHER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 启动事务回滚（GH #592 / bd o5kzo）：释放 [`start_full_dispatched`] 已获资源，
+/// 返回以 `primary` 为首因的错误。
+///
+/// 顺序固定：`Instance::close()`（关闸 + 取消 token + arm 级联 + Feature 逆序
+/// close + 摘装配期全局槽）先于停 listener——listener 的 arm scope 由 close 级联
+/// 取消，abort+join 是兜底。清理失败与监听任务 panic 只落 `tracing::error` 并附加
+/// 在消息尾部，**不替换 primary**。
+async fn rollback_startup(
+    instance: &mut Instance,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    primary: CoreFunctionError,
+) -> CoreFunctionError {
+    let mut secondary: Vec<String> = Vec::new();
+    if let Err(e) = instance.close() {
+        secondary.push(format!("instance close: {e}"));
+    }
+    for handle in handles {
+        handle.abort();
+        // abort 后必须 join：只丢 JoinHandle = detach，任务仍可能持有 listener。
+        // abort 生效时 join 返回 Cancelled，属预期结局，只有 panic 需要上报。
+        if let Err(e) = handle.await {
+            if e.is_panic() {
+                secondary.push(format!("listener task panicked: {e}"));
+            }
+        }
+    }
+    if secondary.is_empty() {
+        return primary;
+    }
+    for item in &secondary {
+        tracing::error!(rollback = %item, "startup rollback incomplete");
+    }
+    let note = format!("; rollback: {}", secondary.join("; "));
+    match primary {
+        CoreFunctionError::ConfigLoad(m) => CoreFunctionError::ConfigLoad(m + &note),
+        CoreFunctionError::ConfigBuild(m) => CoreFunctionError::ConfigBuild(m + &note),
+        CoreFunctionError::InstanceInit(m) => CoreFunctionError::InstanceInit(m + &note),
+        CoreFunctionError::InstanceStart(m) => CoreFunctionError::InstanceStart(m + &note),
+    }
+}
 
 // ========== gRPC HandlerService 生产实现（bd jezb）==========
 
@@ -1205,6 +1258,290 @@ mod tests {
             }) as StdArc<dyn Feature>)
         });
         let _ = registry::register_feature(kind, factory);
+    }
+
+    /// GH #592（bd o5kzo）：启动事务探针——记录 start/close 次数。
+    struct StartCloseCounterFeature {
+        starts: StdArc<AtomicUsize>,
+        closes: StdArc<AtomicUsize>,
+    }
+
+    impl Feature for StartCloseCounterFeature {
+        fn feature_name(&self) -> &'static str {
+            "StartCloseCounterFeature"
+        }
+
+        fn start(&self) -> Result<(), FeatureError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), FeatureError> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// GH #592：start 恒失败的 feature（feature start 失败回滚路径探针）。
+    struct StartFailingFeature;
+
+    impl Feature for StartFailingFeature {
+        fn feature_name(&self) -> &'static str {
+            "StartFailingFeature"
+        }
+
+        fn start(&self) -> Result<(), FeatureError> {
+            Err(FeatureError::StartFailed {
+                name: "StartFailingFeature",
+                message: "start boom".into(),
+            })
+        }
+    }
+
+    /// GH #592：close 恒失败的 feature（primary 优先探针）。
+    struct CloseFailingFeature;
+
+    impl Feature for CloseFailingFeature {
+        fn feature_name(&self) -> &'static str {
+            "CloseFailingFeature"
+        }
+
+        fn close(&self) -> Result<(), FeatureError> {
+            Err(FeatureError::CloseFailed {
+                name: "CloseFailingFeature",
+                message: "close boom".into(),
+            })
+        }
+    }
+
+    /// 注册一个测试 feature kind（工厂每次构造新实例）。
+    fn register_test_feature(
+        kind: &'static str,
+        make: impl Fn() -> StdArc<dyn Feature> + Send + Sync + 'static,
+    ) {
+        let factory: FeatureFactory = StdArc::new(move |_data: &[u8]| Ok(make()));
+        let _ = registry::register_feature(kind, factory);
+    }
+
+    /// GH #592：两个 socks inbound —— `a-in` 先起（空闲端口），`b-in` 后起（被外部
+    /// listener 占住）。
+    fn two_inbound_built(port_a: u16, port_b: u16) -> BuiltConfig {
+        let mut built = BuiltConfig::default();
+        for (tag, port) in [("a-in", port_a), ("b-in", port_b)] {
+            built.inbounds.push(BuiltInbound {
+                entry: BuiltEntry { kind: "socks".into(), data: vec![] },
+                tag: tag.into(),
+                port: Some(port),
+                listen: Some("127.0.0.1".into()),
+                stream_settings_json: None,
+                sniffing_json: None,
+            });
+        }
+        built
+    }
+
+    /// 起一个必失败的两入站启动（`b-in` 被外部占住），返回 `a-in` 的端口与错误。
+    /// `a-in` 端口被并行测试抢占时（错误点名 `a-in`）整组换号重试——同
+    /// [`start_full_retrying_eaddrinuse`] 的 TOCTOU 纪律。
+    async fn start_full_expecting_bind_failure(
+        port_b: u16,
+        decorate: impl Fn(&mut BuiltConfig),
+    ) -> (u16, CoreFunctionError) {
+        for _ in 0..5 {
+            let port_a = xray_common::testing::pick_free_ports(1).await[0];
+            let mut built = two_inbound_built(port_a, port_b);
+            decorate(&mut built);
+            let err = match start_full(&built).await {
+                Ok(_) => panic!("occupied port must abort startup"),
+                Err(e) => e,
+            };
+            if format!("{err}").contains("inbound `a-in`") {
+                continue;
+            }
+            assert!(
+                format!("{err}").contains("inbound `b-in`"),
+                "expected b-in bind failure: {err}"
+            );
+            return (port_a, err);
+        }
+        panic!("port for a-in kept getting stolen");
+    }
+
+    /// 回滚返回后 listener socket 可能还需一次调度 tick 才真正 close（被 abort 的
+    /// 任务 future 由 runtime 下一轮 poll drop）——有界等待后重绑成功即证明已释放。
+    async fn assert_port_released(port: u16) {
+        for _ in 0..500 {
+            if let Ok(probe) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                drop(probe);
+                return;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        panic!("port {port} still bound 1s after startup rollback");
+    }
+
+    /// GH #592（bd o5kzo）：第 N 个 inbound bind 失败 → 事务回滚收回已起 listener
+    /// （端口可重绑），且回滚后可重试成功。
+    #[tokio::test]
+    async fn start_full_rolls_back_started_listeners_when_bind_fails() {
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("occupier bind");
+        let port_b = occupied.local_addr().expect("occupier addr").port();
+
+        let (port_a, err) = start_full_expecting_bind_failure(port_b, |_| {}).await;
+        assert!(
+            !format!("{err}").contains("rollback:"),
+            "clean rollback must not add a secondary note: {err}"
+        );
+
+        // a-in 的 listener 已被回滚收回（只丢 JoinHandle 则这里必失败）。
+        assert_port_released(port_a).await;
+
+        // b-in 释放后重试成功：无残留全局槽/端口阻塞重启。
+        drop(occupied);
+        let (_ports, inst, _ohm, handles) =
+            start_full_retrying_eaddrinuse(2, |ports| two_inbound_built(ports[0], ports[1])).await;
+        assert!(inst.is_running());
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    /// GH #592：bind 失败回滚对已启动 Feature 各调一次 close（不多不少）。
+    #[tokio::test]
+    async fn start_full_closes_started_features_once_when_bind_fails() {
+        let starts = StdArc::new(AtomicUsize::new(0));
+        let closes = StdArc::new(AtomicUsize::new(0));
+        let (starts_for_factory, closes_for_factory) = (starts.clone(), closes.clone());
+        register_test_feature("xray.test.rollback_close_counter", move || {
+            StdArc::new(StartCloseCounterFeature {
+                starts: starts_for_factory.clone(),
+                closes: closes_for_factory.clone(),
+            }) as StdArc<dyn Feature>
+        });
+
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("occupier bind");
+        let port_b = occupied.local_addr().expect("occupier addr").port();
+        let (port_a, err) = start_full_expecting_bind_failure(port_b, |built| {
+            built.apps.push(BuiltEntry {
+                kind: "xray.test.rollback_close_counter".into(),
+                data: b"{}".to_vec(),
+            });
+        })
+        .await;
+        assert!(format!("{err}").contains("inbound `b-in`"), "bind error must be primary: {err}");
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "feature starts once before the bind failure");
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            1,
+            "rollback closes the started feature exactly once"
+        );
+        assert_port_released(port_a).await;
+        drop(occupied);
+    }
+
+    /// GH #592：Feature start 失败 → 已启动 Feature 由框架逆序回滚 close 恰一次，
+    /// 返回原错误（primary）；全局槽摘除后可再正常启动。
+    #[tokio::test]
+    async fn start_full_rolls_back_started_features_when_later_feature_start_fails() {
+        let starts = StdArc::new(AtomicUsize::new(0));
+        let closes = StdArc::new(AtomicUsize::new(0));
+        let (starts_for_factory, closes_for_factory) = (starts.clone(), closes.clone());
+        register_test_feature("xray.test.rollback_start_ok", move || {
+            StdArc::new(StartCloseCounterFeature {
+                starts: starts_for_factory.clone(),
+                closes: closes_for_factory.clone(),
+            }) as StdArc<dyn Feature>
+        });
+        register_test_feature("xray.test.rollback_start_fails", || {
+            StdArc::new(StartFailingFeature) as StdArc<dyn Feature>
+        });
+
+        let mut built = BuiltConfig::default();
+        built.outbounds.push(BuiltOutbound {
+            entry: BuiltEntry { kind: "freedom".into(), data: FREEDOM_ALLOW_ALL_SETTINGS.to_vec() },
+            tag: "direct".into(),
+            send_through: None,
+            stream_settings_json: None,
+            proxy_settings_json: None,
+            mux_json: None,
+            target_strategy: None,
+        });
+        built
+            .apps
+            .push(BuiltEntry { kind: "xray.test.rollback_start_ok".into(), data: b"{}".to_vec() });
+        built.apps.push(BuiltEntry {
+            kind: "xray.test.rollback_start_fails".into(),
+            data: b"{}".to_vec(),
+        });
+
+        let err = match start_full(&built).await {
+            Ok(_) => panic!("feature start failure must abort startup"),
+            Err(e) => e,
+        };
+        assert!(
+            format!("{err}").contains("start boom"),
+            "primary must be the original start error: {err}"
+        );
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "the good feature started before the failing one"
+        );
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            1,
+            "framework rollback closes the started feature exactly once"
+        );
+
+        // 全局槽已摘（`Instance::close` 幂等摘除）：进程级槽无并发安全读法（并行
+        // 测试互写），以「随后正常启动成功」作代理证据。
+        let (_ports, inst, _ohm, handles) = start_full_retrying_eaddrinuse(1, |ports| {
+            let mut built = BuiltConfig::default();
+            built.inbounds.push(BuiltInbound {
+                entry: BuiltEntry { kind: "socks".into(), data: vec![] },
+                tag: "socks-in".into(),
+                port: Some(ports[0]),
+                listen: Some("127.0.0.1".into()),
+                stream_settings_json: None,
+                sniffing_json: None,
+            });
+            built
+        })
+        .await;
+        assert!(inst.is_running());
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    /// GH #592：回滚自身失败（Feature close Err）不替换 primary——bind 错误在前，
+    /// 清理诊断附在 `; rollback: ...`。
+    #[tokio::test]
+    async fn start_full_keeps_bind_error_primary_when_rollback_close_fails() {
+        register_test_feature("xray.test.rollback_close_fails", || {
+            StdArc::new(CloseFailingFeature) as StdArc<dyn Feature>
+        });
+
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("occupier bind");
+        let port_b = occupied.local_addr().expect("occupier addr").port();
+        let (_port_a, err) = start_full_expecting_bind_failure(port_b, |built| {
+            built.apps.push(BuiltEntry {
+                kind: "xray.test.rollback_close_fails".into(),
+                data: b"{}".to_vec(),
+            });
+        })
+        .await;
+
+        let msg = format!("{err}");
+        let primary_at = msg.find("inbound `b-in`").expect("bind error must stay primary");
+        let rollback_at = msg.find("; rollback: ").expect("close failure must be appended");
+        assert!(primary_at < rollback_at, "primary precedes rollback note: {msg}");
+        assert!(
+            msg[rollback_at..].contains("close boom"),
+            "secondary carries the close failure: {msg}"
+        );
+        drop(occupied);
     }
 
     #[test]
