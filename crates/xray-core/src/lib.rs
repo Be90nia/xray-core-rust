@@ -56,6 +56,8 @@ mod arm_builders;
 pub(crate) mod arm_registry;
 // bd c89uy：协议账号载荷编解码（Go 线格式 proto Account ↔ 内部 JSON 契约）。
 pub mod account;
+// #725 第 1 步：Instance 的 feature 容器与装配 scope 存活锚（features 面）。
+mod assembly_owner;
 pub mod config;
 pub mod context;
 // bd ji765c：tun 系统 DNS 接管防环路探针的生产接线（门控与 `xray-proxy-tun`

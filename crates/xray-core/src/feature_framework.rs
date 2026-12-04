@@ -28,6 +28,7 @@ use xray_frame::{
     error::PluginError,
     plugin::{ClauseId, Lifecycle, Plugin, PluginContract, PluginDep},
     pool::{BufferPool, ManagedBufferPool, XrayBufPool},
+    scope::ArmScope,
 };
 
 /// Feature 适配壳的条款声明：12 条协议运行时条款全部不适用——真源在协议
@@ -196,11 +197,15 @@ impl Lifecycle for PoolGateLifecycle {
 /// 按注册序把全部 feature 经框架装配启动（[`crate::instance::Instance::start`]
 /// 的 feature-on 路径）。失败 = 已启动者已被框架逆序回滚（stop →
 /// `Feature::close`）。
-pub(super) fn bring_up_features(features: &[Arc<dyn Feature>]) -> Result<()> {
+///
+/// 成功返回装配 `ArmScope`（`None` = 空实例 no-op）：它是插件 ctx 派生任务的
+/// 生命周期集唯一存活锚，调用方必须留存——不存则 `Framework` 就地丢弃时 Arc
+/// 归零，全部任务被 Drop abort（#725 第 1 步）。
+pub(super) fn bring_up_features(features: &[Arc<dyn Feature>]) -> Result<Option<Arc<ArmScope>>> {
     if features.is_empty() {
         // 空实例启动 = 合法 no-op（与旧循环一致）；注册表 fail-closed
         // （cap 0 → Err(Full)），不能走装配。
-        return Ok(());
+        return Ok(None);
     }
     let opts = FrameworkOptions {
         registry_cap: features.len() + 1, // +1 = 缓冲池金丝雀
@@ -224,10 +229,11 @@ pub(super) fn bring_up_features(features: &[Arc<dyn Feature>]) -> Result<()> {
     }
     let mut framework = builder.build().map_err(to_feature_err)?;
     framework.bring_up().map_err(to_feature_err)?;
-    // framework 就地丢弃：stop 闭包随 coordinator 释放。停机编排权在
-    // shutdown_bridge（sync 形态；框架 shutdown 为 async 三段式，不合 Instance
-    // 同步 close）——见模块文档。
-    Ok(())
+    // Framework 就地丢弃（stop 闭包随 coordinator 释放），但 arm scope 必须
+    // 留存：插件 ctx 的任务住在其 udf `FxScope` 生命周期集里，Arc 归零即
+    // Drop abort。停机编排权在 shutdown_bridge（sync 形态；框架 shutdown 为
+    // async 三段式，不合 Instance 同步 close）——见模块文档。
+    Ok(Some(Arc::clone(framework.scope())))
 }
 
 /// 同 TypeId 多份（Instance 契约）的注册表键合成：`ordinal == 0` → 原名；
@@ -348,7 +354,7 @@ mod tests {
         let (a, a_close) = probe("ok-a", FailMode::Ok);
         let (b, _b_close) = probe("bad-b", FailMode::Err);
         let feats: Vec<Arc<dyn Feature>> = vec![a, b];
-        let err = bring_up_features(&feats).expect_err("start 失败必须 Err");
+        let err = bring_up_features(&feats).err().expect("start 失败必须 Err");
         assert!(
             matches!(&err, FeatureError::StartFailed { name, .. } if *name == "bad-b"),
             "Err 变体与 name 保全: {err}"
@@ -362,7 +368,7 @@ mod tests {
         let (b, _b_close) = probe("panic-b", FailMode::Panic);
         let feats: Vec<Arc<dyn Feature>> = vec![a, b];
         // panic 装甲：转 Err 而非炸穿调用方。
-        let err = bring_up_features(&feats).expect_err("panic 必须转 Err");
+        let err = bring_up_features(&feats).err().expect("panic 必须转 Err");
         assert!(err.to_string().contains("panic-b") || err.to_string().contains("panic"), "{err}");
         assert_eq!(a_close.load(Ordering::SeqCst), 1, "panic 前已启动者必须回滚");
     }

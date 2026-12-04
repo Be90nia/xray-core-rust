@@ -10,14 +10,12 @@
 //!
 //! 这避免了 Go 端因 reflect 带来的 panic 风险与错误处理模糊。
 
-use std::{
-    any::{Any, TypeId},
-    collections::HashMap,
-    sync::Arc,
-};
+use std::{any::TypeId, sync::Arc};
 
 use tokio_util::sync::CancellationToken;
 use xray_features::{Feature, FeatureError, Result};
+
+use crate::assembly_owner::InstanceAssemblyOwner;
 
 /// 安装 panic → tracing hook（幂等，进程一次）。
 ///
@@ -56,20 +54,13 @@ fn install_panic_hook() {
 ///
 /// 同一 [`TypeId`] 可多次注册（与 Go 一致）；[`Self::get_feature`] 返回首份。
 pub struct Instance {
-    /// 按注册顺序的 feature 列表，用于 `start`/`close` 顺序调用。
-    features: Vec<Arc<dyn Feature>>,
-    /// `TypeId` → 类型擦除的 `Arc<T>`，用于 `get_feature::<T>()` 类型化获取。
-    /// 同一 Arc 实例在 `features` 与本 map 各持一份引用。
-    feature_typed: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    /// feature 容器 + 依赖快照 + 装配 scope 存活锚（#725 第 1 步）。
+    assembly: InstanceAssemblyOwner,
     /// 是否已 `start`。`start` 后再 `add_feature` 走晚期注册事务
     /// （注入依赖快照 → `start` → 登记；失败不登记，GH #725）。
     running: bool,
     /// 生命周期状态锁，保证 `start`/`close`/`add_feature` 互斥。
     state_lock: parking_lot::Mutex<()>,
-    /// [`Self::bind_dependencies`] 交出的 bag 快照：晚期注册要走与装配期同一
-    /// 依赖视图（GH #725）。**最后写入者赢**——唯一 owner 的最后一次 bind
-    /// 即最终快照。
-    deps_snapshot: parking_lot::Mutex<Option<xray_features::DepBag>>,
     /// 关闭时取消此 token，所有监听此 token 的连接/任务应主动终止。
     shutdown_token: CancellationToken,
     /// inbound arm scope 登记表（bd a9xgp）：装配期经 `InboundRuntime` 注入
@@ -84,11 +75,9 @@ impl Instance {
     /// 再调用 [`Self::start`] 启动。
     pub fn new() -> Self {
         Self {
-            features: Vec::new(),
-            feature_typed: HashMap::new(),
+            assembly: InstanceAssemblyOwner::new(),
             running: false,
             state_lock: parking_lot::Mutex::new(()),
-            deps_snapshot: parking_lot::Mutex::new(None),
             shutdown_token: CancellationToken::new(),
             arm_scopes: Arc::new(xray_frame::ArmScopeRegistry::new()),
         }
@@ -107,13 +96,9 @@ impl Instance {
         let _guard = self.state_lock.lock();
         let tid = feature.feature_type();
         if self.running {
-            self.late_register(&feature)?;
+            self.assembly.late_register(&feature)?;
         }
-        self.feature_typed.entry(tid).or_insert_with(|| {
-            let erased: Arc<dyn Any + Send + Sync> = feature.clone();
-            erased
-        });
-        self.features.push(feature);
+        self.assembly.register(tid, feature);
         Ok(())
     }
 
@@ -215,35 +200,7 @@ impl Instance {
     /// 单次调用契约由调用点保证。交出的 bag 同时被记为依赖快照（最后写入者
     /// 赢），供实例 running 后的晚期注册复用（GH #725）。
     pub fn bind_dependencies(&self, deps: &xray_features::DepBag) -> Result<()> {
-        // 先存快照再注入：晚期注册（实例 running 后 `add_feature`）复用它，
-        // 否则新 feature 拿不到 provider 就绪后的最终依赖视图（GH #725）。
-        *self.deps_snapshot.lock() = Some(deps.clone());
-        for feat in &self.features {
-            feat.init_dependencies(deps).map_err(|e| FeatureError::StartFailed {
-                name: feat.feature_name(),
-                message: format!("dependency init failed: {e}"),
-            })?;
-        }
-        Ok(())
-    }
-
-    /// 实例已 running 时的注册事务（GH #725）：验证依赖快照 → 注入依赖 →
-    /// 启动。任一步失败原样返回错误，调用方**不得**登记该 feature——不留
-    /// 「已登记但未运行」的条目。
-    fn late_register(&self, feature: &Arc<dyn Feature>) -> Result<()> {
-        let bag = self.deps_snapshot.lock().clone().ok_or_else(|| FeatureError::StartFailed {
-            name: feature.feature_name(),
-            message: "dependency snapshot not bound before late registration".into(),
-        })?;
-        feature.init_dependencies(&bag)?;
-        feature.start().map_err(|e| {
-            tracing::error!(
-                name = feature.feature_name(),
-                error = %e,
-                "failed to start feature on late registration; not registered"
-            );
-            e
-        })
+        self.assembly.bind_dependencies(deps)
     }
 
     /// 注册一个 Feature 到实例。同一 [`TypeId`] 可多次注册（与 Go 一致：
@@ -261,15 +218,9 @@ impl Instance {
         let tid = TypeId::of::<T>();
         if self.running {
             let erased: Arc<dyn Feature> = feature.clone();
-            self.late_register(&erased)?;
+            self.assembly.late_register(&erased)?;
         }
-        // feature_typed 只首次记录（与 Go GetFeature 返回首份一致）。
-        self.feature_typed.entry(tid).or_insert_with(|| {
-            let erased: Arc<dyn Any + Send + Sync> = feature.clone();
-            erased
-        });
-        // features slice 总是追加（允许同类型多实例）。
-        self.features.push(feature);
+        self.assembly.register(tid, feature);
         Ok(())
     }
 
@@ -278,7 +229,7 @@ impl Instance {
     where
         T: Feature,
     {
-        self.feature_typed.contains_key(&TypeId::of::<T>())
+        self.assembly.has_feature::<T>()
     }
 
     /// 按 [`TypeId`] 获取已注册 Feature 的强类型 `Arc<T>`。
@@ -289,19 +240,18 @@ impl Instance {
     where
         T: Feature,
     {
-        let any = self.feature_typed.get(&TypeId::of::<T>())?;
-        any.clone().downcast::<T>().ok()
+        self.assembly.get_feature::<T>()
     }
 
     /// 获取所有已注册 feature 的不可变切片（按注册顺序）。用于诊断、统计、
     /// 或自定义遍历逻辑。
     pub fn features(&self) -> &[Arc<dyn Feature>] {
-        &self.features
+        self.assembly.features()
     }
 
     /// 已注册 feature 数量。
     pub fn feature_count(&self) -> usize {
-        self.features.len()
+        self.assembly.feature_count()
     }
 
     /// 实例是否处于运行态（已 `start` 且未 `close`）。
@@ -327,21 +277,12 @@ impl Instance {
         // 注意：Go 是先调用 Start 再设 running；这里把 running 设到 start 调用前
         // 是为了让本批 features 的 Start 内部若有 add_feature 也能立即启动。
         self.running = true;
-        #[cfg(feature = "shutdown-coordinator")]
-        {
-            // W1-1b：启动编排权交 xray-frame（Feature→Plugin 适配壳 + Framework
-            // register→build→bring_up）。失败路径已由框架回滚关停已启动者，
-            // running 复位 false。
-            if let Err(e) = crate::feature_framework::bring_up_features(&self.features) {
-                self.running = false;
-                return Err(e);
-            }
-        }
-        #[cfg(not(feature = "shutdown-coordinator"))]
-        {
-            for feat in &self.features {
-                feat.start()?;
-            }
+        // W1-1b：启动编排权交 xray-frame（Feature→Plugin 适配壳 + Framework
+        // register→build→bring_up），装配 scope 留在 owner 作存活锚（#725）。
+        // 失败路径已由框架回滚关停已启动者，running 复位 false。
+        if let Err(e) = self.assembly.bring_up() {
+            self.running = false;
+            return Err(e);
         }
         // 注意：本方法只启动 feature，inbound listener 由调用方随后绑定
         // （functions.rs::start_full_dispatched → spawn_inbounds）。此日志若写成
@@ -374,6 +315,9 @@ impl Instance {
     /// `ShutdownCoordinator` 编排——组件默认 5s 超时（对齐 xray-frame
     /// `DEFAULT_SHUTDOWN_TIMEOUT`，P0-8）、panic 隔离、outcome 全量入报告、
     /// 非 clean 行走 general 通道 warn；关 = 旧逆序循环（无超时/无隔离）。
+    ///
+    /// 装配 scope（feature 经框架 ctx 派生的任务）在 feature 关闭**之前**取消
+    /// （#725 第 1 步）：任务先收到取消信号，再停 feature 自有资源。
     pub fn close(&mut self) -> Result<()> {
         let _guard = self.state_lock.lock();
         // bd krogs：先摘装配期写入的两个进程级全局 dialer 槽（DNS 共享 dialer 由
@@ -409,36 +353,7 @@ impl Instance {
             );
         }
 
-        let result = {
-            #[cfg(feature = "shutdown-coordinator")]
-            {
-                crate::shutdown_bridge::close_features(&self.features)
-            }
-
-            #[cfg(not(feature = "shutdown-coordinator"))]
-            {
-                let mut errors: Vec<FeatureError> = Vec::new();
-                // 逆序关闭：后注册的先关闭，模拟栈式生命周期。
-                for feat in self.features.iter().rev() {
-                    if let Err(e) = feat.close() {
-                        tracing::warn!(
-                            name = feat.feature_name(),
-                            error = %e,
-                            "feature close failed"
-                        );
-                        errors.push(e);
-                    }
-                }
-                if errors.is_empty() {
-                    Ok(())
-                } else {
-                    // 聚合错误：用第一个错误作主因，其余记入日志已记录。
-                    // 设计权衡：返回 Vec<FeatureError> 会破坏单一错误型 API；用 anyhow!
-                    // 字符串拼接丢失类型信息。这里折中返回第一个错误，已通过 tracing 记录全部。
-                    Err(errors.into_iter().next().expect("non-empty errors"))
-                }
-            }
-        };
+        let result = self.assembly.close();
         // 停机末段：释放进程级 QUIC 客户端 endpoint 池（每个端点 8 MiB 内核缓冲
         // ×2）。挂在这里而非装配期全局槽清理段——那些槽只是摘引用，端点要等
         // 在途连接自然结束后的关闭动作才好落（审计 2026-11-08 CQ P2 #2）。
@@ -901,6 +816,47 @@ mod tests {
         // 二次 close 应短路返回 Ok（running=false）。
         inst.close().unwrap();
     }
+
+    /// #725 第 1 步：装配 scope 必须随实例留存（改前 `Framework` 就地丢弃 ⇒
+    /// Arc 归零 ⇒ 生命周期集 Drop abort 全部任务），`close` 先取消它——在飞
+    /// 任务收到取消令牌而不是被静默 abort。
+    #[cfg(feature = "shutdown-coordinator")]
+    #[tokio::test]
+    async fn close_cancels_retained_assembly_scope() {
+        let mut inst = Instance::new();
+        inst.add_feature(Arc::new(CountingFeature {
+            name: "scope-anchor",
+            start_count: Arc::new(AtomicUsize::new(0)),
+            close_count: Arc::new(AtomicUsize::new(0)),
+            start_fails: false,
+        }))
+        .unwrap();
+        inst.start().unwrap();
+        let scope = Arc::clone(
+            inst.assembly
+                .assembly_scope()
+                .expect("started instance must retain its assembly scope"),
+        );
+        assert!(!scope.is_closed(), "a live instance keeps its scope open");
+
+        // 探针任务住进装配 scope 的生命周期集（与插件经 ctx 派生的任务同集）：
+        // close 前存活，close 的 cancel 必须送达到任务体。
+        let woken = Arc::new(AtomicBool::new(false));
+        let token = scope.token();
+        let flag = Arc::clone(&woken);
+        let task = scope
+            .spawn(async move {
+                token.cancelled().await;
+                flag.store(true, Ordering::SeqCst);
+            })
+            .expect("open scope admits the probe task");
+
+        inst.close().unwrap();
+
+        assert!(scope.is_closed(), "close must cancel the retained assembly scope");
+        task.join().await.expect("probe task ends by cancellation, not by drop-abort");
+        assert!(woken.load(Ordering::SeqCst), "task body observed the cancel token");
+    }
     /// T1.1 panic 隔离：close 中 panic 的 feature 不再炸穿 close；其余 feature
     /// 照常关闭；API 返回 CloseFailed（fail-visible）。
     #[test]
@@ -990,7 +946,7 @@ mod tests {
         inst.start().unwrap();
         // 直驱报告注入面：与生产 close 同一编排实现（仅输出目标不同）。
         let err = crate::shutdown_bridge::close_features_with_sink(
-            &inst.features,
+            inst.features(),
             std::time::Duration::from_secs(5),
             &sink,
         )
