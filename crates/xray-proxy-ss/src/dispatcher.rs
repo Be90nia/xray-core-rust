@@ -32,7 +32,7 @@ use xray_app_dispatcher::default::DialFn;
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
 use xray_frame::{LogFacade, PluginContext};
 use xray_transport::connection::Connection;
-use xray_xudp::packet::{PacketError, PacketWriter, parse_packet_slice_at};
+use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
 use crate::{
     client::Client,
@@ -720,16 +720,17 @@ async fn parse_and_send_2022(
     if accum.is_empty() {
         return Ok(UplinkStep::NeedMore);
     }
-    let (pkt, consumed) = match parse_packet_slice_at(&accum[..]) {
-        (Ok(Some(pkt)), consumed) => (pkt, consumed),
+    let pkt = match classify_frame(&accum[..]) {
+        ParsedFrame::Frame(pkt) => pkt,
         // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
-        (Ok(None), _) => return Ok(UplinkStep::Ended),
+        ParsedFrame::Ended => return Ok(UplinkStep::Ended),
         // 半帧：等更多字节
-        (Err(PacketError::Io(e)), _) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            return Ok(UplinkStep::NeedMore);
+        ParsedFrame::NeedMore => return Ok(UplinkStep::NeedMore),
+        ParsedFrame::Invalid(e, _) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
         },
-        (Err(e), _) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
     };
+    let consumed = pkt.consumed;
     // 载荷借用 accum：最后一次使用之后再清理已消费字节
     let dest = pkt.target.clone().unwrap_or_else(|| default_dest.clone());
     session
@@ -753,16 +754,17 @@ async fn parse_and_send(
     if accum.is_empty() {
         return Ok(UplinkStep::NeedMore);
     }
-    let (pkt, consumed) = match parse_packet_slice_at(&accum[..]) {
-        (Ok(Some(pkt)), consumed) => (pkt, consumed),
+    let pkt = match classify_frame(&accum[..]) {
+        ParsedFrame::Frame(pkt) => pkt,
         // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
-        (Ok(None), _) => return Ok(UplinkStep::Ended),
+        ParsedFrame::Ended => return Ok(UplinkStep::Ended),
         // 半帧：等更多字节
-        (Err(PacketError::Io(e)), _) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            return Ok(UplinkStep::NeedMore);
+        ParsedFrame::NeedMore => return Ok(UplinkStep::NeedMore),
+        ParsedFrame::Invalid(e, _) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
         },
-        (Err(e), _) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
     };
+    let consumed = pkt.consumed;
     // 载荷借用 accum：最后一次使用之后再清理已消费字节
     let dest = pkt.target.clone().unwrap_or_else(|| default_dest.clone());
     encode_udp_packet_into(account, dest.address(), dest.port().value(), pkt.data, enc)

@@ -40,7 +40,7 @@ use xray_buf::{
 };
 use xray_common::net::destination::Destination;
 use xray_transport::{connection::Connection, link::Link};
-use xray_xudp::packet::{FrameMetadata, FrameStatus, PacketError, parse_packet_slice_at};
+use xray_xudp::packet::{FrameMetadata, FrameStatus, PacketError, ParsedFrame, classify_frame};
 
 use crate::DispatchHandler;
 
@@ -228,8 +228,9 @@ impl UdpDispatchSession {
 
     /// 接收一个响应数据报 `(来源, payload)`。
     ///
-    /// `Ok(None)`：outbound 已关闭（会话结束）。未建立 link（尚未发包）时
-    /// 永久挂起——供 `select!` 与 inbound socket 读竞争。
+    /// `Ok(None)`：outbound 已关闭，或响应流里读到流结束帧（XUDP End）——会话结束。
+    /// 半帧（响应帧跨读边界到达）不算结束：保留已累积字节继续读。
+    /// 未建立 link（尚未发包）时永久挂起——供 `select!` 与 inbound socket 读竞争。
     pub async fn recv_packet(&mut self) -> io::Result<Option<(Destination, Vec<u8>)>> {
         let inner = match self.inner.as_mut() {
             Some(i) => i,
@@ -245,20 +246,34 @@ impl UdpDispatchSession {
                 // 载荷仍需**拥有型 Vec** 返回给调用方（本 API 契约：10+ 调用方
                 // 依赖 `(Destination, Vec<u8>)`，含 xray-core 红线文件）→ 载荷
                 // 一次分配 + 一次拷贝（残留 1 分配，报告登记）。
-                let parsed = match parse_packet_slice_at(&inner.accum[inner.start..]) {
-                    (Ok(p), _) => p,
-                    (Err(PacketError::Io(e)), _)
-                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        // 半帧：等更多字节
-                        None
+                match classify_frame(&inner.accum[inner.start..]) {
+                    ParsedFrame::Frame(pkt) => {
+                        let consumed = pkt.consumed;
+                        // 残留 1 分配 + 1 拷贝（bd lppdz 登记）：本 API 的返回契约是
+                        // `(Destination, Vec<u8>)`，载荷必须脱开 `accum` 独立存活
+                        // （借用与游标前进互斥）→ 拥有型 Vec 无法零拷贝。要归零
+                        // 需改 recv_packet 签名（10+ 调用方，含 xray-core
+                        // inbound/outbound 红线文件），不属本票。
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "bd lppdz 残留：recv_packet 契约要求拥有型载荷 Vec，借用无法跨 accum 前进存活"
+                        )]
+                        let data = pkt.data.to_vec();
+                        let target = pkt.target;
+                        inner.consume(consumed);
+                        let source = target.unwrap_or_else(|| inner.dest.clone());
+                        return Ok(Some((source, data)));
                     },
-                    (Err(e), consumed) => {
-                        // qyn8：协议解析错误先消费已解析的坏帧字节再报错。
-                        // 解析错误发生时至少已消费 2B 长度头，不前进游标
-                        // 则坏帧永久滞留 accum，容忍型调用方 continue 即在同一
-                        // 字节上无限 Err（同步忙旋 100% CPU）。传输层错误不经
-                        // 此路径（resp.read 的 io Err 由下方 `?` 直接传播）。
+                    // 流结束帧（XUDP End）：与内层 EOF 同路径收尾（会话结束）
+                    ParsedFrame::Ended => return Ok(None),
+                    // 半帧：保留已累积字节，落到下面的读循环继续读
+                    ParsedFrame::NeedMore => {},
+                    // qyn8：协议解析错误先消费已解析的坏帧字节再报错。
+                    // 解析错误发生时至少已消费 2B 长度头，不前进游标
+                    // 则坏帧永久滞留 accum，容忍型调用方 continue 即在同一
+                    // 字节上无限 Err（同步忙旋 100% CPU）。传输层错误不经
+                    // 此路径（resp.read 的 io Err 由下方 `?` 直接传播）。
+                    ParsedFrame::Invalid(e, consumed) => {
                         let live = inner.accum.len() - inner.start;
                         inner.consume(consumed.min(live));
                         return Err(std::io::Error::new(
@@ -266,27 +281,7 @@ impl UdpDispatchSession {
                             e.to_string(),
                         ));
                     },
-                };
-                // 流结束帧（End）：规范解析器 `Ok(None)` = outbound 侧会话结束，与内层 EOF
-                // 同路径收尾
-                let Some(pkt) = parsed else {
-                    return Ok(None);
-                };
-                let consumed = pkt.consumed;
-                // 残留 1 分配 + 1 拷贝（bd lppdz 登记）：本 API 的返回契约是
-                // `(Destination, Vec<u8>)`，载荷必须脱开 `accum` 独立存活
-                // （借用与游标前进互斥）→ 拥有型 Vec 无法零拷贝。要归零
-                // 需改 recv_packet 签名（10+ 调用方，含 xray-core
-                // inbound/outbound 红线文件），不属本票。
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "bd lppdz 残留：recv_packet 契约要求拥有型载荷 Vec，借用无法跨 accum 前进存活"
-                )]
-                let data = pkt.data.to_vec();
-                let target = pkt.target;
-                inner.consume(consumed);
-                let source = target.unwrap_or_else(|| inner.dest.clone());
-                return Ok(Some((source, data)));
+                }
             }
             inner.buf.clear();
             let n = inner.buf.read_from(&mut inner.resp, RECV_BUF).await?;
@@ -418,13 +413,13 @@ fn probe_xudp_frame(data: &[u8]) -> Result<Option<FrameHead>, PacketError> {
 }
 
 /// 在 `data` 上连续切帧，直到数据不足（半帧留给调用方）或遇到 End。
-/// 返回停下的偏移，以及是否已读到 End。
-fn split_frames<F>(data: &[u8], mut emit: F) -> Result<(usize, bool), PacketError>
+/// 返回停下的偏移，以及是否已读到 End；出错时附带出错前停下的偏移。
+fn split_frames<F>(data: &[u8], mut emit: F) -> Result<(usize, bool), (PacketError, usize)>
 where
     F: FnMut(&[u8], &[u8]),
 {
     let mut off = 0;
-    while let Some(h) = probe_xudp_frame(&data[off..])? {
+    while let Some(h) = probe_xudp_frame(&data[off..]).map_err(|e| (e, off))? {
         match h {
             FrameHead::Data { header_len, data_len } => {
                 let frame = &data[off..off + header_len + data_len];
@@ -519,7 +514,7 @@ impl XudpUnframer {
         }
         // 无残留 → 直接在入参切片上切（零拷贝）；有残留 → 并进 accum 一次性切。
         if self.accum.is_empty() {
-            let (off, ended) = split_frames(bytes, &mut emit)?;
+            let (off, ended) = split_frames(bytes, &mut emit).map_err(|(e, _)| e)?;
             self.ended = ended;
             if !ended {
                 self.push_tail(&bytes[off..]);
@@ -527,7 +522,14 @@ impl XudpUnframer {
             return Ok(());
         }
         self.accum.extend_from_slice(bytes);
-        let (off, ended) = split_frames(&self.accum, &mut emit)?;
+        let (off, ended) = match split_frames(&self.accum, &mut emit) {
+            Ok(split) => split,
+            // 出错前已切出的帧已回调过：同样按偏移前进，重入才不会重复交付（M-4）
+            Err((e, off)) => {
+                self.accum.drain(..off);
+                return Err(e);
+            },
+        };
         self.ended = ended;
         if off > 0 {
             self.accum.drain(..off);
@@ -638,7 +640,17 @@ impl Reader for XudpUnframingReader {
                     }
                     // 常态路径：Buffer 原地剥头 + split_to 取载荷（零拷贝）
                     loop {
-                        match probe_xudp_frame(buf.bytes()).map_err(frame_err)? {
+                        let head = match probe_xudp_frame(buf.bytes()) {
+                            Ok(head) => head,
+                            // 同一 Buffer 里「好帧 + 坏帧」：先交付已切出的好帧，坏帧留到
+                            // 下次调用再报（M-3）；此后承载直接 EOF 则按截断报错
+                            Err(_) if !out.is_empty() => {
+                                self.unframer.push_tail(buf.bytes());
+                                break 'bufs;
+                            },
+                            Err(e) => return Err(frame_err(e)),
+                        };
+                        match head {
                             Some(FrameHead::Data { header_len, data_len }) => {
                                 buf.advance(header_len);
                                 out.push(buf.split_to(data_len));
@@ -909,8 +921,8 @@ pub(crate) mod tests {
     use std::net::Ipv4Addr;
 
     use xray_common::net::{address::Address, port::Port};
-    // PacketReader 只剩测试在用（生产收包路径已换借用式 parse_packet_slice_at）
-    use xray_xudp::packet::PacketReader;
+    // PacketReader 只剩测试在用（生产收包路径已换借用式 classify_frame）
+    use xray_xudp::packet::{PacketReader, parse_packet_slice_at};
 
     use super::*;
 
@@ -2010,5 +2022,62 @@ pub(crate) mod tests {
             .expect("End 后不得等承载关闭")
             .unwrap();
         assert!(second.is_none(), "End = 会话结束");
+    }
+
+    /// 复审 C-1 回归：响应帧在 8 KiB 读边界被切开（突发量 > `RECV_BUF`）且承载保持
+    /// 打开时，半帧必须继续读——全部载荷按序交付、会话不结束。改前半帧被当成 End ⇒
+    /// 第 111 次 `recv_packet` 即 `Ok(None)`、排队回包全丢。
+    #[tokio::test]
+    async fn recv_packet_keeps_reading_across_split_response_frames() {
+        const FRAMES: usize = 300;
+        const PAYLOAD: usize = 50;
+        struct BurstThenHold;
+
+        impl std::fmt::Debug for BurstThenHold {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("BurstThenHold")
+            }
+        }
+
+        impl DispatchHandler for BurstThenHold {
+            fn tag(&self) -> &str {
+                "burst-then-hold"
+            }
+
+            fn dispatch(&self, _dest: &Destination, link: Link) -> crate::default::PinFuture<()> {
+                Box::pin(async move {
+                    use xray_buf::io::{Reader, Writer};
+                    let (mut reader, mut writer) = (link.reader, link.writer);
+                    let _ = reader.read_multi_buffer().await;
+                    // 300 × 74 B ≈ 21.5 KiB 一次入队：必然在某个 8 KiB 读边界切断一帧
+                    let mut out = MultiBuffer::new();
+                    for i in 0..FRAMES {
+                        out.merge_bytes(&udp_frame(&[i as u8; PAYLOAD], [1, 1, 1, 1], 53));
+                    }
+                    let _ = writer.write_multi_buffer(out).await;
+                    // 持有 link 两端：承载连接保持打开
+                    std::future::pending::<()>().await;
+                })
+            }
+        }
+
+        let mut session = UdpDispatchSession::new(Arc::new(BurstThenHold));
+        session.send_packet(&udp_dest([8, 8, 8, 8], 53), b"q").await.unwrap();
+        for i in 0..FRAMES {
+            let (_, data) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), session.recv_packet())
+                    .await
+                    .expect("会话不得在半帧处结束或挂起")
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("第 {i} 个回包之前会话被错误收尾"));
+            assert_eq!(data, vec![i as u8; PAYLOAD], "回包必须按序交付");
+        }
+        // 承载仍开着且已无回包：应保持等待，而不是报会话结束
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), session.recv_packet())
+                .await
+                .is_err(),
+            "半帧读尽后不得把开着的承载当成会话结束"
+        );
     }
 }

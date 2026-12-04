@@ -41,7 +41,7 @@ use xray_app_dispatcher::default::DialFn;
 use xray_common::net::{address::Address, destination::Destination};
 use xray_frame::PluginContext;
 use xray_transport::connection::Connection;
-use xray_xudp::packet::{PacketError, PacketWriter, parse_packet_slice_at};
+use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
 use crate::{
     dispatcher::{apply_reserved, clear_reserved},
@@ -246,25 +246,25 @@ impl DialedUdp {
             }
             acc.extend_from_slice(&buf[..n]);
             loop {
-                let (pkt, consumed) = match parse_packet_slice_at(&acc[..]) {
-                    (Ok(Some(pkt)), consumed) => (pkt, consumed),
+                let pkt = match classify_frame(&acc[..]) {
+                    ParsedFrame::Frame(pkt) => pkt,
                     // 流结束帧（XUDP End）：与连接 EOF 同路径收尾（作废连接，下次 send 重拨）
-                    (Ok(None), _) => {
+                    ParsedFrame::Ended => {
                         self.drop_conn(&conn);
                         return;
                     },
                     // 半帧：等更多字节
-                    (Err(PacketError::Io(e)), _)
-                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        break;
-                    },
-                    // 坏帧：丢弃重同步
-                    (Err(_), _) => {
+                    ParsedFrame::NeedMore => break,
+                    // 坏帧：记日志后丢弃重同步
+                    ParsedFrame::Invalid(e, _) => {
+                        crate::WG_LOG.warn(format!(
+                            "wg dialed udp read: invalid XUDP frame, dropping accumulated bytes: {e}"
+                        ));
                         acc.clear();
                         break;
                     },
                 };
+                let consumed = pkt.consumed;
                 // 读队列要拥有型载荷（与旧路径的载荷 Vec 同成本）
                 let mut payload = pkt.data.to_vec();
                 acc.drain(..consumed);

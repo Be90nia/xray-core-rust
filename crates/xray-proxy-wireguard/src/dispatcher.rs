@@ -37,7 +37,7 @@ use xray_app_dns::DnsService;
 use xray_common::net::{address::Address, destination::Destination, network::Network};
 use xray_frame::PluginContext;
 use xray_transport::connection::Connection;
-use xray_xudp::packet::{PacketError, PacketWriter, parse_packet_slice_at};
+use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
 use crate::{config::DeviceConfig, netstack::WgNetStack, outbound::WireguardOutboundHandler};
 
@@ -307,18 +307,22 @@ pub(crate) async fn pump_client_to_udp(
     acc.extend_from_slice(bytes);
 
     loop {
-        let (pkt, consumed) = match parse_packet_slice_at(&acc[..]) {
-            (Ok(Some(pkt)), consumed) => (pkt, consumed),
+        let pkt = match classify_frame(&acc[..]) {
+            ParsedFrame::Frame(pkt) => pkt,
             // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
-            (Ok(None), _) => return true,
+            ParsedFrame::Ended => return true,
             // 半帧：等更多字节
-            (Err(PacketError::Io(e)), _) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            // 坏帧：丢弃全部已累积字节重同步
-            (Err(_), _) => {
+            ParsedFrame::NeedMore => break,
+            // 坏帧：记日志后丢弃全部已累积字节重同步
+            ParsedFrame::Invalid(e, _) => {
+                crate::WG_LOG.warn(format!(
+                    "wg outbound: invalid XUDP frame, dropping accumulated bytes: {e}"
+                ));
                 acc.clear();
                 break;
             },
         };
+        let consumed = pkt.consumed;
         // 载荷借用 acc：最后一次使用之后再清理已消费字节
         let dest = pkt.target.as_ref().unwrap_or(default_dest);
         match destination_to_endpoint(dest) {
@@ -326,7 +330,12 @@ pub(crate) async fn pump_client_to_udp(
                 let mut stack = netstack.lock().await;
                 stack.poll(smoltcp::time::Instant::now());
                 stack.with_udp_socket(handle, |sock| {
-                    let _ = sock.send_slice(pkt.data, endpoint);
+                    // 发送失败（队列满/无路由）落 WARN：可观测丢弃（对齐 masque，bd i43c3）
+                    if let Err(e) = sock.send_slice(pkt.data, endpoint) {
+                        crate::WG_LOG.warn(format!(
+                            "wg outbound: dropping XUDP frame (udp send failed: {e}) dest={dest}"
+                        ));
+                    }
                 });
                 stack.poll(smoltcp::time::Instant::now());
             },

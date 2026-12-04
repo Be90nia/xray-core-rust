@@ -595,6 +595,36 @@ pub fn parse_packet_slice_at(buf: &[u8]) -> (Result<Option<SlicePacket<'_>>, Pac
     }
 }
 
+/// 规范解析器在一段已到达字节前端的结论——**消费方的唯一分类入口**。
+///
+/// 各消费方曾各自手写 `match parse_packet_slice_at(..)`，反复把「半帧」与「流结束帧」
+/// 混为一谈：`Err(Io(UnexpectedEof))` 才是「需更多」，`Ok(None)` 是「结束」。轻则 End
+/// 卡在累积区队首空等承载 EOF，重则半帧被当成会话结束、排队回包全丢。消费方只消费
+/// 本枚举，不要再自己分类。
+#[derive(Debug)]
+pub enum ParsedFrame<'a> {
+    /// 成帧：一个完整数据帧（`consumed` 含其前被跳过的 KeepAlive 帧）
+    Frame(SlicePacket<'a>),
+    /// 需更多：缓冲为空或帧不完整——保留已累积字节，继续读
+    NeedMore,
+    /// 结束：流结束帧（End，或零长载荷的 New/Keep）——与承载 EOF 同路径收尾
+    Ended,
+    /// 非法：协议错误（status 未知 / 长度非法 / 地址非法）；`consumed` = 坏帧已确定的字节数
+    Invalid(PacketError, usize),
+}
+
+/// 解析 `buf` 前端的一帧并归入 [`ParsedFrame`] 四态。
+pub fn classify_frame(buf: &[u8]) -> ParsedFrame<'_> {
+    match parse_packet_slice_at(buf) {
+        (Ok(Some(frame)), _) => ParsedFrame::Frame(frame),
+        (Ok(None), _) => ParsedFrame::Ended,
+        (Err(PacketError::Io(e)), _) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            ParsedFrame::NeedMore
+        },
+        (Err(e), consumed) => ParsedFrame::Invalid(e, consumed),
+    }
+}
+
 /// XUDP 数据包读取器
 pub struct PacketReader<R> {
     reader: R,
@@ -1467,5 +1497,27 @@ mod tests {
             assert!(matches!(pr.read_packet(), Err(PacketError::InvalidStatus(0x7F))));
             assert!(matches!(parse_packet_slice(&bytes), Err(PacketError::InvalidStatus(0x7F))));
         }
+    }
+
+    /// 复审 M-6：四态分类入口逐态核对（成帧 / 需更多 / 结束 / 非法）。
+    #[test]
+    fn classify_frame_sorts_every_outcome() {
+        let data = v4_data_frame(2, b"payload");
+        assert!(matches!(classify_frame(&[]), ParsedFrame::NeedMore));
+        assert!(matches!(classify_frame(&data[..data.len() - 1]), ParsedFrame::NeedMore));
+        assert!(matches!(classify_frame(&data), ParsedFrame::Frame(p) if p.data == b"payload"));
+        assert!(matches!(classify_frame(&END), ParsedFrame::Ended));
+        let bad = raw_frame(0x7F, 0x00, &[]);
+        assert!(matches!(
+            classify_frame(&bad),
+            ParsedFrame::Invalid(PacketError::InvalidStatus(0x7F), _)
+        ));
+        // 成帧的 consumed 含其前被跳过的 KeepAlive
+        let mut keep_alive_then_data = raw_frame(4, 0x00, &[]);
+        keep_alive_then_data.extend_from_slice(&data);
+        assert!(matches!(
+            classify_frame(&keep_alive_then_data),
+            ParsedFrame::Frame(p) if p.consumed == keep_alive_then_data.len()
+        ));
     }
 }

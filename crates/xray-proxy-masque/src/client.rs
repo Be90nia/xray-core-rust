@@ -20,7 +20,7 @@ use xray_common::net::{address::Address, destination::Destination, network::Netw
 use xray_frame::{context::PluginContext, ipstack::PacketStack};
 use xray_transport::{connection::Connection, dialer::StreamSettings, sockopt::SocketOptions};
 use xray_transport_masque::{config::Config as MasqueConfig, connect::MIN_PACKET_SIZE};
-use xray_xudp::packet::PacketWriter;
+use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
 use crate::{LOG, dns, relay};
 
@@ -385,15 +385,19 @@ pub fn make_masque_dial_fn(
                         loop {
                             tokio::select! {
                                 read = relay_from_client.read(&mut scratch) => {
-                                    match read {
-                                        Ok(0) | Err(_) => return,
+                                    let ended = match read {
+                                        // 读端 EOF / 读错误 / 流结束帧（End）：同一路径收尾
+                                        Ok(0) | Err(_) => true,
                                         Ok(n) => {
                                             pump_client_to_udp(
                                                 &stack_for_relay, handle,
                                                 &scratch[..n], &default_dest,
                                                 &mut acc,
-                                            ).await;
-                                        },
+                                            ).await
+                                        }
+                                    };
+                                    if ended {
+                                        return;
                                     }
                                 },
                                 _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
@@ -453,36 +457,37 @@ fn ip_to_cidr(addr: IpAddr) -> smoltcp::wire::IpCidr {
     smoltcp::wire::IpCidr::new(address, len)
 }
 
-/// 上行：duplex 字节 → XUDP 帧 → 栈内 UDP socket（wireguard
-/// `pump_client_to_udp` 同构；`acc` 跨调用保持未消费半帧，坏帧丢弃重同步）。
+/// 上行：duplex 字节 → XUDP 帧 → 栈内 UDP socket（wireguard `pump_client_to_udp`
+/// 同构：`acc` 跨调用保持未消费的半帧；坏帧记日志后丢弃已累积字节重同步）。
+/// 返回 `true` = 读到流结束帧（XUDP End）：上行 EOF 收尾，调用方按读端 EOF 同路径处理。
 async fn pump_client_to_udp(
     stack: &Arc<tokio::sync::Mutex<PacketStack>>,
     handle: smoltcp::iface::SocketHandle,
     bytes: &[u8],
     default_dest: &Destination,
     acc: &mut Vec<u8>,
-) {
-    use xray_xudp::packet::PacketReader;
+) -> bool {
     if bytes.is_empty() {
-        return;
+        return false;
     }
     acc.extend_from_slice(bytes);
     loop {
-        let frame = {
-            let mut cursor = std::io::Cursor::new(&acc[..]);
-            let mut reader = PacketReader::new(&mut cursor);
-            match reader.read_packet() {
-                Ok(Some(pkt)) => Some((cursor.position() as usize, pkt)),
-                Ok(None) => None, // 半帧，等更多字节。
-                Err(_) => {
-                    // 坏帧：丢弃已累积字节重同步。
-                    acc.clear();
-                    None
-                },
-            }
+        let pkt = match classify_frame(&acc[..]) {
+            ParsedFrame::Frame(pkt) => pkt,
+            // 流结束帧（XUDP End）：与读端 EOF 同路径收尾，不得继续等更多字节
+            ParsedFrame::Ended => return true,
+            // 半帧：等更多字节
+            ParsedFrame::NeedMore => break,
+            // 坏帧：记日志后丢弃已累积字节重同步
+            ParsedFrame::Invalid(e, _) => {
+                LOG.warn(format!(
+                    "masque outbound: invalid XUDP frame, dropping accumulated bytes: {e}"
+                ));
+                acc.clear();
+                break;
+            },
         };
-        let Some((consumed, pkt)) = frame else { break };
-        let (payload, target) = pkt.into_parts();
+        let (payload, target, consumed) = (pkt.data, pkt.target, pkt.consumed);
         let dest = target.as_ref().unwrap_or(default_dest);
         match relay::destination_to_endpoint(dest) {
             Some(endpoint) => {
@@ -491,7 +496,7 @@ async fn pump_client_to_udp(
                 s.with_udp_socket(handle, |sock| {
                     // bd i43c3：`Exhausted`（发送队列满/无路由）等错误此前被 `let _`
                     // 吞掉 = 静默丢包；与下方 domain-target 分支同口径落 WARN（可观测丢弃）。
-                    if let Err(e) = sock.send_slice(&payload, endpoint) {
+                    if let Err(e) = sock.send_slice(payload, endpoint) {
                         LOG.warn(format!(
                             "masque outbound: dropping XUDP frame (udp send failed: {e}) dest={dest}"
                         ));
@@ -509,6 +514,7 @@ async fn pump_client_to_udp(
         }
         acc.drain(..consumed);
     }
+    false
 }
 
 /// 下行：栈内 UDP socket → XUDP 帧字节（帧 target = 回包源；wireguard

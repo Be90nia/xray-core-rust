@@ -1922,7 +1922,7 @@ async fn dispatch_dns_link(
         io::{Reader, Writer},
         multi::MultiBuffer,
     };
-    use xray_xudp::packet::{FrameMetadata, PacketError, PacketReader, PacketWriter};
+    use xray_xudp::packet::{FrameMetadata, PacketWriter, ParsedFrame, classify_frame};
 
     if client_is_udp {
         // ---- UDP：XUDP 帧 link ↔ 数据报（Go UDPReader/UDPWriter + outboundConn） ----
@@ -1953,13 +1953,9 @@ async fn dispatch_dns_link(
             }
 
             loop {
-                let (parsed, consumed) = {
-                    let mut cursor = std::io::Cursor::new(&accum[..]);
-                    let mut reader = PacketReader::new(&mut cursor);
-                    (reader.read_packet(), cursor.position() as usize)
-                };
-                let (query, target) = match parsed {
-                    Ok(Some(pkt)) => {
+                let (query, target) = match classify_frame(&accum[..]) {
+                    ParsedFrame::Frame(pkt) => {
+                        let consumed = pkt.consumed;
                         if global_id == [0u8; 8] {
                             if let Ok((meta, _)) = FrameMetadata::from_bytes(&accum[..consumed]) {
                                 if let Some(gid) = meta.global_id() {
@@ -1967,14 +1963,15 @@ async fn dispatch_dns_link(
                                 }
                             }
                         }
+                        let (query, target) = (pkt.data.to_vec(), pkt.target);
                         accum.drain(..consumed);
-                        pkt.into_parts()
+                        (query, target)
                     },
-                    Ok(None) => break, // 半帧：等更多字节
-                    Err(PacketError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        break;
-                    },
-                    Err(e) => {
+                    // 流结束帧（XUDP End）：与 link EOF 同路径收尾（会话关闭）
+                    ParsedFrame::Ended => return,
+                    // 半帧：等更多字节
+                    ParsedFrame::NeedMore => break,
+                    ParsedFrame::Invalid(e, _) => {
                         // 帧流已失步（link 上被写入裸报文等），无可恢复点
                         tracing::warn!(tag = %tag, "dns udp: invalid XUDP frame, closing: {e}");
                         return;
@@ -3025,25 +3022,19 @@ async fn pump_tuic_udp(
     let global_id: [u8; 8] = rand::random();
     let mut accum: Vec<u8> = Vec::new();
     loop {
-        // 尽量消费 accum 里的完整 XUDP 帧
-        let mut made_progress = true;
-        while made_progress {
-            made_progress = match tuic_frame_relay(
-                &assoc,
-                mode,
-                &mut accum,
-                &default_addr,
-                &global_id,
-                &mut writer,
-            )
-            .await
+        // 尽量消费 accum 里的完整 XUDP 帧；流结束帧（End）与 link EOF 同路径收尾
+        loop {
+            match tuic_frame_relay(&assoc, mode, &mut accum, &default_addr, &global_id, &mut writer)
+                .await
             {
-                Ok(made) => made,
+                Ok(TuicRelayStep::Frame) => {},
+                Ok(TuicRelayStep::NeedMore) => break,
+                Ok(TuicRelayStep::Ended) => return Ok(()),
                 Err(e) => {
                     tracing::debug!("tuic udp frame relay: {e}");
                     return Ok(());
                 },
-            };
+            }
         }
         match reader.read_multi_buffer().await {
             Ok(mb) => {
@@ -3062,11 +3053,21 @@ async fn pump_tuic_udp(
     }
 }
 
+/// tuic_frame_relay 的结论。
+#[derive(Debug, PartialEq, Eq)]
+enum TuicRelayStep {
+    /// 消费并转发了一帧，`accum` 里可能还有完整帧
+    Frame,
+    /// `accum` 为空或帧不完整：等更多字节
+    NeedMore,
+    /// 读到流结束帧（XUDP End）：与 link EOF 同路径收尾
+    Ended,
+}
+
 /// 从 accum 前端解析一个 XUDP 帧 → TuicUdpAssoc 发送 → 响应装 XUDP 帧写回。
 ///
-/// 返回 `true` 表示消费了一帧；accum 为空或帧不完整返回 `false`；
-/// 致命错误返回 `Err`。响应帧来源 = 请求目标（TUIC spec：server 回包
-/// addr 与请求目标一致）。
+/// 返回 `TuicRelayStep`（成帧 / 需更多 / 结束）；协议错误返回 `Err`。响应帧来源 = 请求目标（TUIC
+/// spec：server 回包 addr 与请求目标一致）。
 #[allow(clippy::too_many_arguments)] // TUIC 帧中继上下文 6 参直译，打包聚合体属内部 API 变更
 async fn tuic_frame_relay(
     assoc: &xray_proxy_tuic::TuicUdpAssoc,
@@ -3075,21 +3076,15 @@ async fn tuic_frame_relay(
     default_addr: &xray_proxy_tuic::Address,
     global_id: &[u8; 8],
     writer: &mut Box<dyn xray_buf::io::Writer>,
-) -> std::io::Result<bool> {
-    use xray_xudp::packet::{PacketError, PacketReader, PacketWriter};
+) -> std::io::Result<TuicRelayStep> {
+    use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
     if accum.is_empty() {
-        return Ok(false);
+        return Ok(TuicRelayStep::NeedMore);
     }
-    let (result, consumed) = {
-        let mut cursor = std::io::Cursor::new(&accum[..]);
-        let mut pr = PacketReader::new(&mut cursor);
-        (pr.read_packet(), cursor.position() as usize)
-    };
-    match result {
-        Ok(Some(pkt)) => {
-            accum.drain(..consumed);
-            let (data, udp_target) = pkt.into_parts();
+    match classify_frame(&accum[..]) {
+        ParsedFrame::Frame(pkt) => {
+            let (data, udp_target, consumed) = (pkt.data, pkt.target, pkt.consumed);
             let addr = match udp_target.as_ref() {
                 Some(d) => xray_proxy_tuic::dispatcher::dest_to_tuic_address(d)
                     .map_err(std::io::Error::other)?,
@@ -3097,13 +3092,15 @@ async fn tuic_frame_relay(
             };
             let resp = match mode {
                 xray_proxy_tuic::UdpRelayMode::Native => {
-                    assoc.send_recv_native(addr.clone(), &data, None).await
+                    assoc.send_recv_native(addr.clone(), data, None).await
                 },
                 xray_proxy_tuic::UdpRelayMode::Quic => {
-                    assoc.send_recv(addr.clone(), &data, None).await
+                    assoc.send_recv(addr.clone(), data, None).await
                 },
             }
             .map_err(|e| std::io::Error::other(format!("tuic udp send_recv: {e}")))?;
+            // 载荷借用 accum：最后一次使用之后再清理已消费字节
+            accum.drain(..consumed);
             // 响应帧来源 = 请求目标（dest 若被域名帧改写则用帧内目标）
             let source = match udp_target {
                 Some(d) => d,
@@ -3131,12 +3128,15 @@ async fn tuic_frame_relay(
                 frame,
             ));
             writer.write_multi_buffer(mb).await.map_err(std::io::Error::other)?;
-            Ok(true)
+            Ok(TuicRelayStep::Frame)
         },
-        Ok(None) => Ok(false),
-        Err(PacketError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(PacketError::MetadataTooShort(_)) => Ok(false),
-        Err(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+        // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
+        ParsedFrame::Ended => Ok(TuicRelayStep::Ended),
+        // 半帧：等更多字节
+        ParsedFrame::NeedMore => Ok(TuicRelayStep::NeedMore),
+        ParsedFrame::Invalid(e, _) => {
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+        },
     }
 }
 

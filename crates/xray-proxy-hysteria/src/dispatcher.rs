@@ -26,7 +26,7 @@ use xray_transport_hysteria::{
     dialer::{ClientManager, DialDestination, HysteriaTransport},
     proto_config::Config as ProtoConfig,
 };
-use xray_xudp::packet::{PacketError, PacketWriter, parse_packet_slice_at};
+use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
 use crate::{
     config::HysteriaConfig,
@@ -266,16 +266,17 @@ async fn parse_and_forward(
     if accum.is_empty() {
         return Ok(UplinkStep::NeedMore);
     }
-    let (pkt, consumed) = match parse_packet_slice_at(&accum[..]) {
-        (Ok(Some(pkt)), consumed) => (pkt, consumed),
+    let pkt = match classify_frame(&accum[..]) {
+        ParsedFrame::Frame(pkt) => pkt,
         // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
-        (Ok(None), _) => return Ok(UplinkStep::Ended),
+        ParsedFrame::Ended => return Ok(UplinkStep::Ended),
         // 半帧：等更多字节
-        (Err(PacketError::Io(e)), _) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            return Ok(UplinkStep::NeedMore);
+        ParsedFrame::NeedMore => return Ok(UplinkStep::NeedMore),
+        ParsedFrame::Invalid(e, _) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
         },
-        (Err(e), _) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
     };
+    let consumed = pkt.consumed;
     let addr = pkt.target.as_ref().map(dest_net_addr).unwrap_or_else(|| default_addr.to_string());
     // 载荷借用 accum；UdpMessage 要拥有型载荷（与旧路径的载荷 Vec 同成本）
     let msg = UdpMessage {
