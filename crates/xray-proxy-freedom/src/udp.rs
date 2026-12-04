@@ -35,7 +35,7 @@ use xray_buf::{
 use xray_common::net::{address::Address, destination::Destination, port::Port};
 use xray_transport::link::Link;
 use xray_xudp::packet::{
-    MAX_FRAME_OVERHEAD, PacketError, parse_packet_slice, write_packet_into_buffer,
+    MAX_FRAME_OVERHEAD, PacketError, ParsedFrame, classify_frame, write_packet_into_buffer,
 };
 
 /// XUDP GlobalID 长度（与 Go `xudp` 一致，私有常量 GLOBAL_ID_LEN=8）。
@@ -409,16 +409,16 @@ async fn parse_and_send(
     // 借用式就地解析（bd lppdz）：载荷直接借用 `accum`，不落中间 Vec（旧的
     // Cursor + PacketReader 路径每帧 2 次分配 + 2 次拷贝）。借用期禁止修改
     // `accum` → 清理已消费字节必须放在**最后一次使用载荷之后**。
-    let parsed = match parse_packet_slice(&accum[..]) {
-        Ok(p) => p,
-        Err(PacketError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            return Ok(FrameParse::NeedMore);
+    let pkt = match classify_frame(&accum[..]) {
+        ParsedFrame::Frame(pkt) => pkt,
+        ParsedFrame::NeedMore => return Ok(FrameParse::NeedMore),
+        ParsedFrame::Ended => return Ok(FrameParse::Terminated),
+        ParsedFrame::Invalid(PacketError::MetadataTooShort(_), _) => {
+            return Ok(FrameParse::Terminated);
         },
-        Err(PacketError::MetadataTooShort(_)) => return Ok(FrameParse::Terminated),
-        Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-    };
-    let Some(pkt) = parsed else {
-        return Ok(FrameParse::Terminated);
+        ParsedFrame::Invalid(e, _) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+        },
     };
     let consumed = pkt.consumed;
     let data = pkt.data;

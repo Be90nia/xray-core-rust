@@ -32,7 +32,7 @@ use xray_app_dispatcher::default::DialFn;
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
 use xray_frame::{LogFacade, PluginContext};
 use xray_transport::connection::Connection;
-use xray_xudp::packet::{PacketError, PacketReader, PacketWriter};
+use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
 use crate::{
     client::Client,
@@ -511,12 +511,13 @@ async fn pump_ss_udp(
         let mut buf = vec![0u8; 8 * 1024];
         let mut enc = Vec::with_capacity(2048);
         loop {
-            // 先把 accum 里所有完整帧消费掉
-            let mut progress = true;
-            while progress {
+            // 先把 accum 里能切的帧消费完；流结束帧（End）与 link EOF 同路径收尾
+            loop {
                 match parse_and_send(&up_sock, &account, &mut accum, &default_dest, &mut enc).await
                 {
-                    Ok(made) => progress = made,
+                    Ok(UplinkStep::Frame) => {},
+                    Ok(UplinkStep::NeedMore) => break,
+                    Ok(UplinkStep::Ended) => return,
                     Err(e) => {
                         log.debug(format!("ss udp up forward error: {e}"));
                         return;
@@ -623,8 +624,8 @@ async fn pump_ss2022_udp(
         let mut enc = Vec::with_capacity(2048);
         let mut plain = Vec::with_capacity(2048);
         loop {
-            let mut progress = true;
-            while progress {
+            // 先把 accum 里能切的帧消费完；流结束帧（End）与 link EOF 同路径收尾
+            loop {
                 match parse_and_send_2022(
                     &up_sock,
                     &up_session,
@@ -635,7 +636,9 @@ async fn pump_ss2022_udp(
                 )
                 .await
                 {
-                    Ok(made) => progress = made,
+                    Ok(UplinkStep::Frame) => {},
+                    Ok(UplinkStep::NeedMore) => break,
+                    Ok(UplinkStep::Ended) => return,
                     Err(e) => {
                         log.debug(format!("ss2022 udp up forward error: {e}"));
                         return;
@@ -692,9 +695,19 @@ async fn pump_ss2022_udp(
     }
 }
 
+/// 上行拆帧结论（parse_and_send_2022 / parse_and_send 的返回值）。
+#[derive(Debug, PartialEq, Eq)]
+enum UplinkStep {
+    /// 消费了一帧，`accum` 里可能还有完整帧
+    Frame,
+    /// `accum` 为空或帧不完整：等更多字节
+    NeedMore,
+    /// 读到流结束帧（XUDP End）：上行 EOF 收尾，不再等承载
+    Ended,
+}
+
 /// 从 accum 前端解析一个 XUDP 帧 → 2022 帧编码（`enc`/`plain` scratch 复用）→ `sock.send`。
 ///
-/// 返回 `true` 表示消费了一帧；accum 为空或帧不完整返回 `false`；
 /// 致命错误返回 `Err`。
 async fn parse_and_send_2022(
     sock: &Arc<UdpSocket>,
@@ -703,36 +716,33 @@ async fn parse_and_send_2022(
     default_dest: &Destination,
     enc: &mut Vec<u8>,
     plain: &mut Vec<u8>,
-) -> io::Result<bool> {
+) -> io::Result<UplinkStep> {
     if accum.is_empty() {
-        return Ok(false);
+        return Ok(UplinkStep::NeedMore);
     }
-    let (result, consumed) = {
-        let mut cursor = std::io::Cursor::new(&accum[..]);
-        let mut pr = PacketReader::new(&mut cursor);
-        let r = pr.read_packet();
-        (r, cursor.position() as usize)
-    };
-    match result {
-        Ok(Some(pkt)) => {
-            accum.drain(..consumed);
-            let (data, target) = pkt.into_parts();
-            let dest = target.unwrap_or_else(|| default_dest.clone());
-            session
-                .encode_into(dest.address(), dest.port().value(), &data, enc, plain)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            sock.send(&enc[..]).await?;
-            Ok(true)
+    let pkt = match classify_frame(&accum[..]) {
+        ParsedFrame::Frame(pkt) => pkt,
+        // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
+        ParsedFrame::Ended => return Ok(UplinkStep::Ended),
+        // 半帧：等更多字节
+        ParsedFrame::NeedMore => return Ok(UplinkStep::NeedMore),
+        ParsedFrame::Invalid(e, _) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
         },
-        Ok(None) => Ok(false), // 帧不完整，等更多数据
-        Err(PacketError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-    }
+    };
+    let consumed = pkt.consumed;
+    // 载荷借用 accum：最后一次使用之后再清理已消费字节
+    let dest = pkt.target.clone().unwrap_or_else(|| default_dest.clone());
+    session
+        .encode_into(dest.address(), dest.port().value(), pkt.data, enc, plain)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    accum.drain(..consumed);
+    sock.send(&enc[..]).await?;
+    Ok(UplinkStep::Frame)
 }
 
 /// 从 accum 前端解析一个 XUDP 帧 → `encode_udp_packet_into`（`enc` scratch 复用）→ `sock.send`。
 ///
-/// 返回 `true` 表示消费了一帧；accum 为空或帧不完整返回 `false`；
 /// 致命错误返回 `Err`。
 async fn parse_and_send(
     sock: &Arc<UdpSocket>,
@@ -740,30 +750,28 @@ async fn parse_and_send(
     accum: &mut Vec<u8>,
     default_dest: &Destination,
     enc: &mut Vec<u8>,
-) -> io::Result<bool> {
+) -> io::Result<UplinkStep> {
     if accum.is_empty() {
-        return Ok(false);
+        return Ok(UplinkStep::NeedMore);
     }
-    let (result, consumed) = {
-        let mut cursor = std::io::Cursor::new(&accum[..]);
-        let mut pr = PacketReader::new(&mut cursor);
-        let r = pr.read_packet();
-        (r, cursor.position() as usize)
-    };
-    match result {
-        Ok(Some(pkt)) => {
-            accum.drain(..consumed);
-            let (data, target) = pkt.into_parts();
-            let dest = target.unwrap_or_else(|| default_dest.clone());
-            encode_udp_packet_into(account, dest.address(), dest.port().value(), &data, enc)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            sock.send(&enc[..]).await?;
-            Ok(true)
+    let pkt = match classify_frame(&accum[..]) {
+        ParsedFrame::Frame(pkt) => pkt,
+        // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
+        ParsedFrame::Ended => return Ok(UplinkStep::Ended),
+        // 半帧：等更多字节
+        ParsedFrame::NeedMore => return Ok(UplinkStep::NeedMore),
+        ParsedFrame::Invalid(e, _) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
         },
-        Ok(None) => Ok(false), // 帧不完整，等更多数据
-        Err(PacketError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-    }
+    };
+    let consumed = pkt.consumed;
+    // 载荷借用 accum：最后一次使用之后再清理已消费字节
+    let dest = pkt.target.clone().unwrap_or_else(|| default_dest.clone());
+    encode_udp_packet_into(account, dest.address(), dest.port().value(), pkt.data, enc)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    accum.drain(..consumed);
+    sock.send(&enc[..]).await?;
+    Ok(UplinkStep::Frame)
 }
 
 #[cfg(test)]
@@ -786,6 +794,44 @@ mod tests {
     fn config_construction() {
         let cfg = SsOutboundConfig::new(make_account(), Address::new_domain("example.com"), 8388);
         assert_eq!(cfg.server_port, 8388);
+    }
+
+    /// GH #721：上行拆帧对 End / 半帧 / 跨批半帧 的结论。
+    #[tokio::test]
+    async fn uplink_pump_ends_at_end_frame_and_waits_for_split_frames() {
+        let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(peer.local_addr().unwrap()).await.unwrap();
+        let account = make_account();
+        let dest = Destination::new(
+            Address::IPv4(std::net::Ipv4Addr::new(8, 8, 4, 4)),
+            xray_common::net::port::Port::new(53),
+            xray_common::net::network::Network::UDP,
+        );
+        let mut enc = Vec::new();
+
+        // 一帧分两次到达：第一次只报「等更多字节」且保留半帧，补齐后才发出
+        let mut frame = Vec::new();
+        PacketWriter::new(&mut frame, dest.clone(), [0x42; 8]).write_packet(b"split").unwrap();
+        let (head, tail) = frame.split_at(frame.len() - 2);
+        let mut accum = head.to_vec();
+        let step = parse_and_send(&sock, &account, &mut accum, &dest, &mut enc).await.unwrap();
+        assert_eq!(step, UplinkStep::NeedMore);
+        assert_eq!(accum.len(), head.len(), "半帧必须保留");
+        accum.extend_from_slice(tail);
+        let step = parse_and_send(&sock, &account, &mut accum, &dest, &mut enc).await.unwrap();
+        assert_eq!(step, UplinkStep::Frame);
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(1), peer.recv(&mut buf))
+            .await
+            .expect("补齐后应发出一个 SS UDP 数据报")
+            .unwrap();
+        assert!(n > b"split".len(), "数据报含头部与载荷");
+
+        // End 帧：上行 EOF 收尾，不再等承载
+        accum.extend_from_slice(&[0x00, 0x04, 0x00, 0x00, 0x03, 0x00]);
+        let step = parse_and_send(&sock, &account, &mut accum, &dest, &mut enc).await.unwrap();
+        assert_eq!(step, UplinkStep::Ended);
     }
 
     /// bd cjwc G6（Go client.go:64 / ss2022 outbound.go:90 共用环）：dial 拒绝退避
