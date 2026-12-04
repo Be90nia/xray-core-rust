@@ -462,7 +462,12 @@ async fn e2e_p2_dns_core_resolution() {
     });
 
     // (2) Production UdpNameServer lookup against the mock.
-    let ns = Arc::new(UdpNameServer::new(
+    // 强制本地：同 binary 并行用例起完整实例时会装/拆进程级共享 DNS dialer
+    // （xray-core functions.rs / instance.rs 的 set_shared_dialer，不持任何测试锁），
+    // 不强制则本次查询会被路由进兄弟实例的 dispatcher ⇒ 偶发 recv timeout。
+    // 本段只验证 UdpNameServer 直查 mock。
+    let ns = Arc::new(
+        UdpNameServer::new(
         Destination::udp(
             Address::from(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
             Port::new(dns_port),
@@ -470,8 +475,10 @@ async fn e2e_p2_dns_core_resolution() {
         Arc::new(CacheController::new("test", true, false, 0, 0)),
         Vec::new(),
         Duration::from_secs(2),
-        Arc::new(SystemHostResolver),
-    ));
+            Arc::new(SystemHostResolver),
+        )
+        .force_local(true),
+    );
     let (ips, ttl) = tokio::time::timeout(
         Duration::from_secs(5),
         ns.query_ip(
