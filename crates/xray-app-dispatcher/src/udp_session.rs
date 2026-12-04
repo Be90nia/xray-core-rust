@@ -40,7 +40,9 @@ use xray_buf::{
 };
 use xray_common::net::destination::Destination;
 use xray_transport::{connection::Connection, link::Link};
-use xray_xudp::packet::{FrameMetadata, FrameStatus, PacketError, ParsedFrame, classify_frame};
+use xray_xudp::packet::{
+    FrameMetadata, FrameStatus, OPT_DATA, PacketError, ParsedFrame, classify_frame,
+};
 
 use crate::DispatchHandler;
 
@@ -395,7 +397,7 @@ fn probe_xudp_frame(data: &[u8]) -> Result<Option<FrameHead>, PacketError> {
     }
     let mut frame_len = 2 + meta_len;
     let mut data_len = 0;
-    if (data[5] & 1) != 0 {
+    if (data[5] & OPT_DATA) != 0 {
         if data.len() < frame_len + 2 {
             return Ok(None);
         }
@@ -467,13 +469,15 @@ pub struct XudpUnframer {
     accum: Vec<u8>,
     /// 已读到 End：逻辑流结束，其后字节不再拆帧（feed 为空操作）。
     ended: bool,
+    /// 读端遇坏帧后暂存的 typed 错误：下次读入口不等内层直接返回它，只报一次。
+    pending_err: Option<PacketError>,
 }
 
 impl XudpUnframer {
     /// 新建拆帧器。
     #[must_use]
     pub fn new() -> Self {
-        Self { accum: Vec::new(), ended: false }
+        Self { accum: Vec::new(), ended: false, pending_err: None }
     }
 
     /// 是否有未成帧的残留字节。
@@ -491,6 +495,20 @@ impl XudpUnframer {
     /// 标记流结束（常态零拷贝路径直接探帧、不经 `feed` 时用）。
     fn set_ended(&mut self) {
         self.ended = true;
+    }
+
+    /// 读端遇坏帧：暂存 typed 错误（同批已切出的好帧照常交付，错误留给读入口返回）。
+    fn park_error(&mut self, e: PacketError) {
+        self.pending_err = Some(e);
+    }
+
+    /// 取走暂存的坏帧错误（只报一次），并丢弃已被污染的残留字节——读端状态就此收敛。
+    fn take_pending_error(&mut self) -> Option<PacketError> {
+        let e = self.pending_err.take();
+        if e.is_some() {
+            self.accum.clear();
+        }
+        e
     }
 
     /// 把一段裸字节并入残留（调用方已自行切走完整帧时用）。
@@ -589,6 +607,8 @@ impl XudpReframer {
 ///
 /// 流结束语义（GH #721）：读到 End 帧先交付此前的载荷，随后返回空（EOF）且其后
 /// 恒 EOF，不再回内层等更多字节；内层 EOF 时若仍残留半帧，按截断报错（#127）。
+/// 坏帧语义：同批已切出的好帧先交付，错误由本次调用或下次读入口直接返回一次——
+/// 不等内层，也不会被随后的承载 EOF 改报成截断；返回后读端状态收敛。
 pub struct XudpUnframingReader {
     inner: Box<dyn Reader>,
     unframer: XudpUnframer,
@@ -612,6 +632,10 @@ impl Reader for XudpUnframingReader {
                 if self.unframer.ended() {
                     return Ok(MultiBuffer::new());
                 }
+                // 暂存的坏帧错误：读入口不等内层直接返回一次；承载随后沉默或 EOF 都不改写它
+                if let Some(e) = self.unframer.take_pending_error() {
+                    return Err(frame_err(e));
+                }
                 let mut out = MultiBuffer::new();
                 // 残留半帧在补入更多字节前切不出东西 → 先读一批
                 let mb = self.inner.read_multi_buffer().await?;
@@ -628,11 +652,13 @@ impl Reader for XudpUnframingReader {
                 'bufs: for mut buf in mb.into_buffers() {
                     if self.unframer.pending() {
                         // 半帧路径：并入 accum 后整段切（拷贝）
-                        self.unframer
-                            .feed(buf.bytes(), |_, payload| {
-                                out.push(buffer_from_slice(payload));
-                            })
-                            .map_err(frame_err)?;
+                        if let Err(e) = self.unframer.feed(buf.bytes(), |_, payload| {
+                            out.push(buffer_from_slice(payload));
+                        }) {
+                            // 坏帧：同批已切出的好帧照常交付，错误留给本批结束后返回（N-2）
+                            self.unframer.park_error(e);
+                            break 'bufs;
+                        }
                         if self.unframer.ended() {
                             break 'bufs;
                         }
@@ -642,13 +668,11 @@ impl Reader for XudpUnframingReader {
                     loop {
                         let head = match probe_xudp_frame(buf.bytes()) {
                             Ok(head) => head,
-                            // 同一 Buffer 里「好帧 + 坏帧」：先交付已切出的好帧，坏帧留到
-                            // 下次调用再报（M-3）；此后承载直接 EOF 则按截断报错
-                            Err(_) if !out.is_empty() => {
-                                self.unframer.push_tail(buf.bytes());
+                            // 坏帧：自坏帧起的字节丢弃、错误暂存；同批已切出的好帧先交付（N-1）
+                            Err(e) => {
+                                self.unframer.park_error(e);
                                 break 'bufs;
                             },
-                            Err(e) => return Err(frame_err(e)),
                         };
                         match head {
                             Some(FrameHead::Data { header_len, data_len }) => {
@@ -669,6 +693,10 @@ impl Reader for XudpUnframingReader {
                 }
                 if !out.is_empty() {
                     return Ok(out);
+                }
+                // 同批没有已切出的好帧：本次调用直接报坏帧错误（不留给下次）
+                if let Some(e) = self.unframer.take_pending_error() {
+                    return Err(frame_err(e));
                 }
             }
         })
@@ -2070,7 +2098,9 @@ pub(crate) mod tests {
                     .expect("会话不得在半帧处结束或挂起")
                     .unwrap()
                     .unwrap_or_else(|| panic!("第 {i} 个回包之前会话被错误收尾"));
-            assert_eq!(data, vec![i as u8; PAYLOAD], "回包必须按序交付");
+            let mut want = vec![b'x'; PAYLOAD];
+            want[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            assert_eq!(data, want, "回包必须逐帧精确、按序交付");
         }
         // 承载仍开着且已无回包：应保持等待，而不是报会话结束
         assert!(

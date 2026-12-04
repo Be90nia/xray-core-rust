@@ -25,7 +25,8 @@ const STATUS_NEW: u8 = 1;
 const STATUS_KEEP: u8 = 2;
 const STATUS_END: u8 = 3;
 const STATUS_KEEP_ALIVE: u8 = 4;
-const OPT_DATA: u8 = 1;
+/// `opt` 字节的 data 位：置位时 meta 之后跟 `2B data_len + data`（拆帧快路径共用同一常量）。
+pub const OPT_DATA: u8 = 1;
 const NETWORK_UDP: u8 = 2;
 const MIN_META_LEN: usize = 4;
 const GLOBAL_ID_LEN: usize = 8;
@@ -1510,7 +1511,7 @@ mod tests {
         let bad = raw_frame(0x7F, 0x00, &[]);
         assert!(matches!(
             classify_frame(&bad),
-            ParsedFrame::Invalid(PacketError::InvalidStatus(0x7F), _)
+            ParsedFrame::Invalid(PacketError::InvalidStatus(0x7F), 6)
         ));
         // 成帧的 consumed 含其前被跳过的 KeepAlive
         let mut keep_alive_then_data = raw_frame(4, 0x00, &[]);
