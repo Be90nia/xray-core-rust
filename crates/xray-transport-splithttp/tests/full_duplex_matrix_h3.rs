@@ -40,10 +40,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use http::{Method, Response, StatusCode};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream},
-    net::UdpSocket,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
 use xray_transport_splithttp::{
     config::Config,
     dialer::{build_request_url, dial_h3_stream_one, dial_h3_stream_up},
@@ -320,10 +317,18 @@ struct H3Mock {
 async fn start_mock(server_name: &str, spec: MockSpec) -> H3Mock {
     let (cert, key) = make_self_signed_cert(server_name);
     let server_crypto = make_server_crypto(cert.clone(), key);
-    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    // 直接把已绑 socket 交给 quinn（零窗口）：探针后 drop 再让 `Endpoint::server` 重绑，端口可被
+    // 同进程并行用例 / 本用例的另一次 `start_mock` 抢走 ⇒ AddrInUse（bd k3yih R5）。
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
     let server_addr = socket.local_addr().expect("local addr");
-    drop(socket);
-    let endpoint = quinn::Endpoint::server(server_crypto, server_addr).expect("server endpoint");
+    let runtime = quinn::default_runtime().expect("quinn async runtime");
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_crypto),
+        socket,
+        runtime,
+    )
+    .expect("server endpoint");
     let counters = Arc::new(ServerCounters::default());
     let task = tokio::spawn(mock_h3_server(endpoint.clone(), spec, counters.clone()));
 
