@@ -197,7 +197,10 @@ impl Segment for DataSegment {
     ) -> (bool, usize) {
         self.conv = conv;
         self.option = opt;
-        if body.len() < 14 {
+        // Go `DataSegment.parse`（segment.go:61）：body 必须 ≥ 15 = 固定头 14 + 至少 1 字节
+        // 载荷。只查总长、不查 data_len 本身——数据报末尾的 14 字节纯头（哪怕 data_len=0）
+        // 即被拒；后随其他段的字节时按空载荷段接受（与 Go 逐例一致，GH #588）。
+        if body.len() < 15 {
             return (false, 0);
         }
         self.timestamp =
@@ -770,23 +773,53 @@ mod tests {
         assert_eq!(s2.conversation(), 1);
     }
 
-    // k3kh 留账：Go parse 阈值 len(buf)<15（含 1B 最小 data）与发送端 0-data DataSegment
-    // 语义需一并理清才能改 14→15；当前维持与 Go 对端互通验证过的 14 偏移实现。
+    /// 构造 Data 帧：4 字节公共头 + `body_len` 字节 body；body 够长时把 `data_len`
+    /// 写进 body[12..14]。
+    fn data_frame(conv: u16, body_len: usize, data_len: u16) -> Vec<u8> {
+        let mut frame = vec![0u8; 4 + body_len];
+        frame[0..2].copy_from_slice(&conv.to_be_bytes());
+        frame[2] = Command::Data as u8;
+        if body_len >= 14 {
+            frame[16..18].copy_from_slice(&data_len.to_be_bytes());
+        }
+        frame
+    }
+
+    /// Data 段长度边界与 Go 逐例一致：`segment.go:61` `len(buf) < 15` 即拒，
+    /// `:76` `len(buf) < dataLen` 即拒。期望值取自钉定基线 v26.11.9 的 `ReadSegment`
+    /// 实跑输出（同网格 305 行对拍，GH #588）。
     #[test]
-    fn k3kh_data_segment_zero_payload_accepted_by_rust_parse() {
-        // Rust 14 语义：data_len=0 段（body 14B）合法可解析——记录现状，
-        // 若未来对齐 Go 15 阈值，此测试与 flush 链需一起改。
-        let mut buf = vec![0u8; 18];
-        buf[0..2].copy_from_slice(&1u16.to_be_bytes());
-        buf[2] = Command::Data as u8;
-        buf[12..14].copy_from_slice(&0u16.to_be_bytes());
-        let (parsed, consumed) = read_segment(&buf).expect("ok");
-        assert_eq!(consumed, 18);
-        match parsed {
-            SegmentKind::Data(s) => {
-                assert!(s.payload.as_ref().unwrap().is_empty());
-            },
-            other => panic!("expected Data, got {other:?}"),
+    fn data_segment_length_boundaries_match_go() {
+        // (body_len, data_len, 期望载荷字节数；None = 拒)
+        let cases: &[(usize, u16, Option<usize>)] = &[
+            (13, 0, None),
+            (13, 1, None),
+            // 14 字节纯头：data_len=0 也拒（GH #588 本体）；声明 1 字节却没带同样拒。
+            (14, 0, None),
+            (14, 1, None),
+            // 15 字节：data_len=0 合法（后随的 1 字节留给下一段），data_len=1 恰好用满。
+            (15, 0, Some(0)),
+            (15, 1, Some(1)),
+            // 声明长度与实际不符：载荷不够即拒。
+            (15, 2, None),
+            (16, 5, None),
+            (19, 5, Some(5)),
+            (20, 65535, None),
+        ];
+        for &(body_len, data_len, expected) in cases {
+            let frame = data_frame(7, body_len, data_len);
+            let got = read_segment(&frame).map(|(seg, consumed)| {
+                let SegmentKind::Data(d) = seg else {
+                    panic!("expected Data, got {seg:?}");
+                };
+                assert_eq!(
+                    consumed,
+                    4 + 14 + usize::from(data_len),
+                    "body={body_len} data_len={data_len}"
+                );
+                d.payload.as_ref().map_or(0, |b| b.len())
+            });
+            assert_eq!(got, expected, "body={body_len} data_len={data_len}");
         }
     }
 }

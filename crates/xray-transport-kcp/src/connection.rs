@@ -924,9 +924,10 @@ mod tests {
             let size = seg.byte_size();
             let mut buf = vec![0u8; size];
             seg.serialize(&mut buf);
-            if let Some((kind, _)) = crate::segment::read_segment(&buf) {
-                self.segments.lock().push(kind);
-            }
+            // 写出的段必须能被解析器收回：Go 对端会拒收收不回的帧（如 14 字节零长 Data 头）。
+            let (kind, _) = crate::segment::read_segment(&buf)
+                .unwrap_or_else(|| panic!("written segment must parse back: {} bytes", buf.len()));
+            self.segments.lock().push(kind);
             Ok(())
         }
     }
@@ -1186,6 +1187,124 @@ mod tests {
             segs.iter().any(|s| matches!(s, SegmentKind::Ack(_))),
             "flush should send AckSegment for received data"
         );
+    }
+
+    /// 会话状态快照：状态机 / 接收序号 / 接收窗口 / 待 ACK 队列非空 / 重传窗口首序号与
+    /// 是否为空。
+    fn snapshot(conn: &Connection) -> (State, u32, bool, bool, u32, bool) {
+        let receiving = &conn.inner.receiving_worker;
+        let sending = &conn.inner.sending_worker;
+        (
+            conn.state(),
+            receiving.next_number(),
+            receiving.is_data_available(),
+            receiving.update_necessary(),
+            sending.first_unacknowledged(),
+            sending.is_empty(),
+        )
+    }
+
+    /// 被拒帧不得推进接收序号、待 ACK 队列或重传状态：经真实收包入口 `fetch_input`
+    /// 喂入后，状态快照与拒绝前逐项相等，随后 flush 上线的 ACK / 数据段也只含合法
+    /// 历史（GH #588）。帧内字段取「若被误收就会改状态」的值。
+    #[test]
+    fn rejected_datagrams_leave_receive_and_retransmit_state_untouched() {
+        struct OnePacket(Option<Vec<u8>>);
+        impl crate::dialer::PacketInput for OnePacket {
+            fn read_packet(&mut self) -> Option<Vec<u8>> {
+                self.0.take()
+            }
+        }
+        fn raw_frame(cmd: u8, fields: &[&[u8]]) -> Vec<u8> {
+            let mut frame = Vec::with_capacity(20);
+            frame.extend_from_slice(&42u16.to_be_bytes());
+            frame.push(cmd);
+            frame.push(0);
+            for field in fields {
+                frame.extend_from_slice(field);
+            }
+            frame
+        }
+        use crate::{
+            dialer::fetch_input,
+            io::{KCPPacketReader, PacketReader},
+        };
+        let num = u32::to_be_bytes;
+
+        let (conn, writer) = make_connection(42);
+        conn.write(b"p0").unwrap();
+        conn.write(b"p1").unwrap();
+        // 合法历史：收到 #0（待 ACK 队列 = [0]，数据在窗未读）。
+        let history = make_data(42, 0, b"a");
+        let mut packet = vec![0u8; history.byte_size()];
+        history.serialize(&mut packet);
+        fetch_input(&mut OnePacket(Some(packet)), &KCPPacketReader::new(), &conn);
+        let before = snapshot(&conn);
+        assert_eq!(before, (State::Active, 0, true, true, 0, false));
+
+        let rejected: [(&str, Vec<u8>); 8] = [
+            (
+                "零长 Data 头：number=5、sending_next=MAX",
+                raw_frame(1, &[&num(0), &num(5), &num(u32::MAX), &[0, 0]]),
+            ),
+            ("Data 声明 1 字节载荷却没带", raw_frame(1, &[&num(0), &num(5), &num(0), &[0, 1]])),
+            (
+                "Data 声明 5 字节只带 2 字节：number=0",
+                raw_frame(1, &[&num(0), &num(0), &num(0), &[0, 5], &[0, 0]]),
+            ),
+            (
+                "ACK 截断在 12 字节：receiving_window=MAX",
+                raw_frame(0, &[&num(u32::MAX), &num(0), &num(0)]),
+            ),
+            (
+                "ACK count=2 只带 1 个号：#0",
+                raw_frame(0, &[&num(0), &num(0), &num(0), &[2], &num(0)]),
+            ),
+            (
+                "Ping 截断在 11 字节：receiving_next=MAX",
+                raw_frame(3, &[&num(0), &num(u32::MAX), &[0, 0, 0]]),
+            ),
+            ("Terminate 截断在 11 字节", raw_frame(2, &[&[0; 11]])),
+            ("非法 command 99（body 11 字节）", raw_frame(99, &[&[0; 11]])),
+        ];
+        let reader = KCPPacketReader::new();
+        for (name, datagram) in &rejected {
+            assert!(reader.read(datagram).is_empty(), "{name}：解析器必须拒");
+            fetch_input(&mut OnePacket(Some(datagram.clone())), &reader, &conn);
+            assert_eq!(snapshot(&conn), before, "{name}");
+        }
+
+        // 终态取证：待 ACK 队列只剩合法历史的 #0；重传窗口仍是完整的 #0、#1。
+        let acks = conn.inner.receiving_worker.flush(1_000, conn.state());
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0].number_list, vec![0]);
+        conn.inner.sending_worker.flush_with_writer(1_000, &*writer, conn.state());
+        let on_wire: Vec<(u32, Vec<u8>)> = writer
+            .take()
+            .into_iter()
+            .map(|seg| match seg {
+                SegmentKind::Data(d) => {
+                    (d.number, d.payload.as_ref().map_or(vec![], |b| b.bytes().to_vec()))
+                },
+                other => panic!("expected Data, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(on_wire, vec![(0, b"p0".to_vec()), (1, b"p1".to_vec())]);
+        let mut buf = [0u8; 8];
+        assert_eq!(conn.read(&mut buf).unwrap(), 1, "合法历史的数据仍可读出");
+        assert_eq!(buf[0], b'a');
+    }
+
+    /// 空应用写是 no-op：不建段，flush 后线上也没有帧（Go `writeMultiBufferInternal`
+    /// 读到 0 字节时 `ReadFrom` 返回 EOF 即 return，connection.go:405-410）。对齐 Go 的
+    /// 15 字节阈值后，零载荷 Data 段上线即被对端拒收 ⇒ 发送窗口永远等不到 ACK。
+    #[test]
+    fn empty_write_creates_no_segment_like_go() {
+        let (conn, writer) = make_connection(1);
+        assert_eq!(conn.write(b"").unwrap(), 0);
+        assert!(conn.inner.sending_worker.is_empty(), "空写不得进发送窗口");
+        conn.flush();
+        assert_eq!(writer.count(), 0, "空写 flush 后不得上线任何段");
     }
 
     #[test]

@@ -44,7 +44,7 @@ impl PacketReader for KCPPacketReader {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::segment::{CmdOnlySegment, Command, Segment};
+    use crate::segment::{CmdOnlySegment, Command, DataSegment, Segment};
 
     #[test]
     fn empty_input_returns_empty() {
@@ -101,5 +101,38 @@ mod tests {
         let reader = KCPPacketReader::new();
         let segs = reader.read(&packet);
         assert_eq!(segs.len(), 1);
+    }
+
+    /// 14 字节零长 Data 头只在「数据报末尾」被拒（body < 15，GH #588）：被拒时余量整体
+    /// 丢弃（Go `KCPPacketReader.Read` 遇 `seg == nil` 即 `break`，io.go:13-15）。其后若还有
+    /// 字节，Go 同款按空载荷段接受、余量继续解析（`segment.go:61/76`；Go 实跑 `pkt` 行）。
+    #[test]
+    fn zero_len_data_header_is_rejected_only_at_end_of_packet_like_go() {
+        let mut good = DataSegment::new();
+        good.conv = 1;
+        good.number = 0;
+        good.data().write_byte(b'a');
+        let mut good_buf = vec![0u8; good.byte_size()];
+        good.serialize(&mut good_buf);
+
+        let mut bad = vec![0u8; 18];
+        bad[0..2].copy_from_slice(&1u16.to_be_bytes());
+        bad[2] = Command::Data as u8;
+
+        let reader = KCPPacketReader::new();
+        assert_eq!(reader.read(&bad).len(), 0, "仅 14 字节零长头：整包丢弃");
+
+        let mut packet = good_buf.clone();
+        packet.extend_from_slice(&bad);
+        assert_eq!(reader.read(&packet).len(), 1, "合法段 + 末尾被拒段：只交付合法前缀");
+
+        let mut packet = bad.clone();
+        packet.extend_from_slice(&good_buf);
+        assert_eq!(reader.read(&packet).len(), 2, "零长头 + 合法段：空载荷段 + 合法段");
+
+        let mut packet = good_buf.clone();
+        packet.extend_from_slice(&bad);
+        packet.extend_from_slice(&good_buf);
+        assert_eq!(reader.read(&packet).len(), 3, "合法段 + 零长头 + 合法段：三段都收");
     }
 }
