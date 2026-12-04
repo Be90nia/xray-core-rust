@@ -204,13 +204,13 @@ impl Segment for DataSegment {
             return (false, 0);
         }
         self.timestamp =
-            u32::from_be_bytes(body[0..4].try_into().expect("body.len() >= 14 checked above"));
+            u32::from_be_bytes(body[0..4].try_into().expect("body.len() >= 15 checked above"));
         self.number =
-            u32::from_be_bytes(body[4..8].try_into().expect("body.len() >= 14 checked above"));
+            u32::from_be_bytes(body[4..8].try_into().expect("body.len() >= 15 checked above"));
         self.sending_next =
-            u32::from_be_bytes(body[8..12].try_into().expect("body.len() >= 14 checked above"));
+            u32::from_be_bytes(body[8..12].try_into().expect("body.len() >= 15 checked above"));
         let data_len =
-            u16::from_be_bytes(body[12..14].try_into().expect("body.len() >= 14 checked above"))
+            u16::from_be_bytes(body[12..14].try_into().expect("body.len() >= 15 checked above"))
                 as usize;
         if body.len() < 14 + data_len {
             return (false, 0);
