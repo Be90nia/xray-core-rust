@@ -11,6 +11,7 @@
 //! | New       | 1      | 1   | network(1B=2) + PortThenAddress + GlobalID(8B) + data_len(2B) + data |
 //! | Keep      | 2      | 1   | network(1B=2) + PortThenAddress + data_len(2B) + data               |
 //! | KeepAlive | 4      | 0   | (无)                                                                 |
+//! | End       | 3      | -   | (无)                                                                 |
 
 use std::io::{self, Read, Write};
 
@@ -22,8 +23,10 @@ use xray_common::{
 
 const STATUS_NEW: u8 = 1;
 const STATUS_KEEP: u8 = 2;
+const STATUS_END: u8 = 3;
 const STATUS_KEEP_ALIVE: u8 = 4;
-const OPT_DATA: u8 = 1;
+/// `opt` 字节的 data 位：置位时 meta 之后跟 `2B data_len + data`（拆帧快路径共用同一常量）。
+pub const OPT_DATA: u8 = 1;
 const NETWORK_UDP: u8 = 2;
 const MIN_META_LEN: usize = 4;
 const GLOBAL_ID_LEN: usize = 8;
@@ -58,8 +61,10 @@ pub enum FrameStatus {
     New,
     /// 后续帧，仅携带目标地址
     Keep,
-    /// 保活帧，无载荷
+    /// 保活帧：读端整帧消费（带 data 段时读走并丢弃），不交付载荷
     KeepAlive,
+    /// 流结束帧（GH #721）：读端不读 data 段、不解析目标，直接以流结束收尾
+    End,
 }
 
 impl FrameStatus {
@@ -70,6 +75,7 @@ impl FrameStatus {
             Self::New => STATUS_NEW,
             Self::Keep => STATUS_KEEP,
             Self::KeepAlive => STATUS_KEEP_ALIVE,
+            Self::End => STATUS_END,
         }
     }
 
@@ -80,6 +86,7 @@ impl FrameStatus {
             STATUS_NEW => Some(Self::New),
             STATUS_KEEP => Some(Self::Keep),
             STATUS_KEEP_ALIVE => Some(Self::KeepAlive),
+            STATUS_END => Some(Self::End),
             _ => None,
         }
     }
@@ -298,7 +305,7 @@ fn parse_body_target(
                 target = Some(Destination::udp(addr, port));
             }
         },
-        FrameStatus::KeepAlive => {},
+        FrameStatus::KeepAlive | FrameStatus::End => {},
     }
 
     Ok((target, global_id))
@@ -479,8 +486,10 @@ pub struct SlicePacket<'a> {
 /// - 长度字段 < `MIN_META_LEN` → [`PacketError::MetadataTooShort`]；
 /// - 状态字节非法 → [`PacketError::InvalidStatus`]；地址非法 →
 ///   [`PacketError::AddressParseFailed`]；
-/// - KeepAlive 帧自动跳过（与 `read_packet` 同：`consumed` 含被跳过的帧）；
-/// - 非数据帧（零长载荷且非 KeepAlive）→ `Ok(None)`（调用方按“流结束”处理）。
+/// - KeepAlive 帧自动跳过（与 `read_packet` 同：`consumed` 含被跳过的帧，其 data 段一并
+///   计入、不交付）；
+/// - 流结束帧（End，不读其 data 段）与非数据帧（零长载荷的 New/Keep）→ `Ok(None)`
+///   （调用方按“流结束”处理；此时 consumed = 该帧已消费字节数，恒 > 0）。
 ///
 /// 与 `read_packet` 的两处**刻意**差异（`slice_parse_error_semantics_match_stream_reader`
 /// 逐条断言钉住，非放宽校验）：
@@ -538,9 +547,13 @@ pub fn parse_packet_slice_at(buf: &[u8]) -> (Result<Option<SlicePacket<'_>>, Pac
             Ok(v) => v,
             Err(e) => return (Err(e), meta_end),
         };
-        // New/Keep 帧都带目标地址（Go xudp 读端对两者同样提取）
-        let target = meta.target().cloned();
+        // End：不读 data 段、不解析目标即流结束（Go xudp.go default 分支在 `b.Byte(3) == 1`
+        // 之前返回）
+        if meta.status() == FrameStatus::End {
+            return (Ok(None), meta_end);
+        }
         let mut cur = meta_end;
+        let mut data_len = 0;
         if meta.has_data() {
             if buf.len() < cur + 2 {
                 return (
@@ -551,9 +564,9 @@ pub fn parse_packet_slice_at(buf: &[u8]) -> (Result<Option<SlicePacket<'_>>, Pac
                     cur,
                 );
             }
-            let len = u16::from_be_bytes([buf[cur], buf[cur + 1]]) as usize;
+            data_len = u16::from_be_bytes([buf[cur], buf[cur + 1]]) as usize;
             cur += 2;
-            if buf.len() < cur + len {
+            if buf.len() < cur + data_len {
                 return (
                     Err(PacketError::Io(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -562,22 +575,54 @@ pub fn parse_packet_slice_at(buf: &[u8]) -> (Result<Option<SlicePacket<'_>>, Pac
                     cur,
                 );
             }
-            if len > 0 {
-                return (
-                    Ok(Some(SlicePacket {
-                        target,
-                        data: &buf[cur..cur + len],
-                        consumed: cur + len,
-                    })),
-                    cur + len,
-                );
-            }
         }
         if meta.status() == FrameStatus::KeepAlive {
-            off = cur;
+            // 保活帧的 data 段（若有）整段丢弃，继续下一帧（#124，Go discard）
+            off = cur + data_len;
             continue;
         }
+        if data_len > 0 {
+            return (
+                Ok(Some(SlicePacket {
+                    // New/Keep 帧都带目标地址（Go xudp 读端对两者同样提取）
+                    target: meta.target().cloned(),
+                    data: &buf[cur..cur + data_len],
+                    consumed: cur + data_len,
+                })),
+                cur + data_len,
+            );
+        }
         return (Ok(None), cur);
+    }
+}
+
+/// 规范解析器在一段已到达字节前端的结论——**消费方的唯一分类入口**。
+///
+/// 各消费方曾各自手写 `match parse_packet_slice_at(..)`，反复把「半帧」与「流结束帧」
+/// 混为一谈：`Err(Io(UnexpectedEof))` 才是「需更多」，`Ok(None)` 是「结束」。轻则 End
+/// 卡在累积区队首空等承载 EOF，重则半帧被当成会话结束、排队回包全丢。消费方只消费
+/// 本枚举，不要再自己分类。
+#[derive(Debug)]
+pub enum ParsedFrame<'a> {
+    /// 成帧：一个完整数据帧（`consumed` 含其前被跳过的 KeepAlive 帧）
+    Frame(SlicePacket<'a>),
+    /// 需更多：缓冲为空或帧不完整——保留已累积字节，继续读
+    NeedMore,
+    /// 结束：流结束帧（End，或零长载荷的 New/Keep）——与承载 EOF 同路径收尾
+    Ended,
+    /// 非法：协议错误（status 未知 / 长度非法 / 地址非法）；`consumed` = 坏帧已确定的字节数
+    Invalid(PacketError, usize),
+}
+
+/// 解析 `buf` 前端的一帧并归入 [`ParsedFrame`] 四态。
+pub fn classify_frame(buf: &[u8]) -> ParsedFrame<'_> {
+    match parse_packet_slice_at(buf) {
+        (Ok(Some(frame)), _) => ParsedFrame::Frame(frame),
+        (Ok(None), _) => ParsedFrame::Ended,
+        (Err(PacketError::Io(e)), _) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            ParsedFrame::NeedMore
+        },
+        (Err(e), consumed) => ParsedFrame::Invalid(e, consumed),
     }
 }
 
@@ -601,9 +646,9 @@ impl<R: Read> PacketReader<R> {
 
     /// 读取一个数据包
     ///
-    /// 返回 `Ok(Some(PacketData))` 表示读到有效数据，
-    /// `Ok(None)` 表示流结束（UnexpectedEof），
-    /// KeepAlive 帧会被自动跳过。
+    /// 返回 `Ok(Some(PacketData))` 表示读到有效数据；`Ok(None)` 表示流结束——
+    /// 承载 EOF、读到 End 帧（不读其 data 段）、或零长载荷的 New/Keep 帧。
+    /// KeepAlive 帧被跳过（带 data 段时读走并丢弃）。
     pub fn read_packet(&mut self) -> Result<Option<PacketData>, PacketError> {
         loop {
             let mut len_buf = [0u8; 2];
@@ -624,22 +669,41 @@ impl<R: Read> PacketReader<R> {
             self.reader.read_exact(&mut self.frame_scratch[2..])?;
             let (meta, _) = FrameMetadata::from_bytes(&self.frame_scratch)?;
 
+            // End：不读 data 段、不解析目标即流结束（Go xudp.go default 分支在 `b.Byte(3) == 1`
+            // 之前返回）
+            if meta.status() == FrameStatus::End {
+                return Ok(None);
+            }
+
             // New/Keep 帧都带目标地址（Go xudp 读端对两者同样提取）
             let udp_target = meta.target().cloned();
-
+            let mut len = 0;
             if meta.has_data() {
                 let mut dl = [0u8; 2];
                 self.reader.read_exact(&mut dl)?;
-                let len = u16::from_be_bytes(dl) as usize;
-                if len > 0 {
-                    let mut data = vec![0u8; len];
-                    self.reader.read_exact(&mut data)?;
-                    return Ok(Some(PacketData { data, udp_target }));
-                }
+                len = u16::from_be_bytes(dl) as usize;
             }
 
             if meta.status() == FrameStatus::KeepAlive {
+                // 保活帧的 data 段（若有）读走丢弃，继续下一帧（#124，Go discard）
+                if len > 0 {
+                    let mut skip = (&mut self.reader).take(len as u64);
+                    let copied = io::copy(&mut skip, &mut io::sink())?;
+                    if copied != len as u64 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "xudp frame data",
+                        )
+                        .into());
+                    }
+                }
                 continue;
+            }
+
+            if len > 0 {
+                let mut data = vec![0u8; len];
+                self.reader.read_exact(&mut data)?;
+                return Ok(Some(PacketData { data, udp_target }));
             }
 
             return Ok(None);
@@ -686,7 +750,9 @@ mod tests {
 
     #[test]
     fn test_frame_status_roundtrip() {
-        for status in [FrameStatus::New, FrameStatus::Keep, FrameStatus::KeepAlive] {
+        for status in
+            [FrameStatus::New, FrameStatus::Keep, FrameStatus::KeepAlive, FrameStatus::End]
+        {
             assert_eq!(FrameStatus::from_byte(status.to_byte()), Some(status));
         }
         assert_eq!(FrameStatus::from_byte(0), None);
@@ -1328,5 +1394,131 @@ mod tests {
             assert_eq!(old_sem(bytes).0, Sem::NoFrame, "旧路径把耗尽当 EOF");
             assert_eq!(new_sem(bytes).0, Sem::IoEof, "新路径把耗尽当「需要更多字节」");
         }
+    }
+
+    // ── GH #721：End = 流结束；#124：KeepAlive 载荷丢弃 ─────────────────
+
+    /// 裸帧：body = session_id(2) + status + opt + tail
+    fn raw_frame(status: u8, opt: u8, tail: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8, 0, status, opt];
+        body.extend_from_slice(tail);
+        let mut w = (body.len() as u16).to_be_bytes().to_vec();
+        w.extend_from_slice(&body);
+        w
+    }
+
+    /// `[port=53][ATYP=1][127.0.0.1]`：IPv4 目标尾
+    const V4_ADDR: [u8; 7] = [0x00, 53, 1, 127, 0, 0, 1];
+
+    /// 带 IPv4 目标与 OPT_DATA 的数据帧
+    fn v4_data_frame(status: u8, payload: &[u8]) -> Vec<u8> {
+        let mut f = raw_frame(status, 0x01, &V4_ADDR);
+        f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        f.extend_from_slice(payload);
+        f
+    }
+
+    /// End 帧（status 3，无 data 段）
+    const END: [u8; 6] = [0x00, 0x04, 0x00, 0x00, 0x03, 0x00];
+
+    /// End 是流结束而不是错误：只消费 meta，不读 data 段（即使 opt 置位且带载荷）。
+    #[test]
+    fn end_frame_is_stream_end_without_reading_its_data_section() {
+        let mut bytes = raw_frame(3, 0x01, &[]);
+        bytes.extend_from_slice(&[0x00, 0x03, b'e', b'n', b'd']);
+
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let mut pr = PacketReader::new(&mut cursor);
+        assert!(pr.read_packet().expect("End 不是错误").is_none());
+        assert_eq!(cursor.position(), 6, "End 帧只消费 meta，不读 data 段");
+
+        assert!(matches!(parse_packet_slice_at(&bytes), (Ok(None), 6)));
+    }
+
+    /// 载荷帧后跟 End：先交付载荷，再流结束（两条规范解析路径同结论）。
+    #[test]
+    fn payload_then_end_delivers_payload_then_stream_end() {
+        let mut bytes = v4_data_frame(2, b"payload");
+        bytes.extend_from_slice(&END);
+
+        let mut pr = PacketReader::new(Cursor::new(bytes.as_slice()));
+        let pkt = pr.read_packet().expect("read").expect("payload");
+        assert_eq!(pkt.data(), b"payload");
+        assert!(pr.read_packet().expect("End 不是错误").is_none());
+
+        let (pkt, consumed) = match parse_packet_slice_at(&bytes) {
+            (Ok(Some(p)), c) => (p, c),
+            other => panic!("unexpected parse result: {other:?}"),
+        };
+        assert_eq!(pkt.data, b"payload");
+        let (tail, tail_consumed) = parse_packet_slice_at(&bytes[consumed..]);
+        assert!(tail.is_ok_and(|frame| frame.is_none()), "End = 流结束");
+        assert_eq!(tail_consumed, END.len());
+    }
+
+    /// #124：KeepAlive 带 OPT_DATA 与载荷（Go `discard = true`）——载荷读走丢弃、
+    /// 不交付，其后的合法数据帧照常交付。
+    #[test]
+    fn keep_alive_payload_is_discarded_and_reading_continues() {
+        let mut keep_alive = raw_frame(4, 0x01, &[]);
+        keep_alive.extend_from_slice(&3u16.to_be_bytes());
+        keep_alive.extend_from_slice(b"bad");
+        let mut bytes = keep_alive;
+        bytes.extend_from_slice(&v4_data_frame(2, b"real"));
+
+        let mut pr = PacketReader::new(Cursor::new(bytes.as_slice()));
+        let pkt = pr.read_packet().expect("read").expect("KeepAlive 不得终止流");
+        assert_eq!(pkt.data(), b"real", "KeepAlive 的载荷必须丢弃");
+
+        let (pkt, consumed) = match parse_packet_slice_at(&bytes) {
+            (Ok(Some(p)), c) => (p, c),
+            other => panic!("unexpected parse result: {other:?}"),
+        };
+        assert_eq!(pkt.data, b"real");
+        assert_eq!(consumed, bytes.len(), "consumed 含被丢弃的 KeepAlive 帧");
+    }
+
+    /// KeepAlive 的载荷段中途截断 = 半帧错误，不得静默当成已丢弃。
+    #[test]
+    fn truncated_keep_alive_payload_is_an_error() {
+        let mut bytes = raw_frame(4, 0x01, &[]);
+        bytes.extend_from_slice(&3u16.to_be_bytes());
+        bytes.extend_from_slice(b"x");
+        let mut pr = PacketReader::new(Cursor::new(bytes));
+        assert!(matches!(pr.read_packet(), Err(PacketError::Io(_))));
+    }
+
+    /// 未知 status（带/不带 OPT_DATA）在两条规范解析路径上都是 `InvalidStatus`。
+    #[test]
+    fn unknown_status_is_invalid_status_with_or_without_data_option() {
+        for opt in [0x00, 0x01] {
+            let mut bytes = raw_frame(0x7F, opt, &V4_ADDR);
+            bytes.extend_from_slice(&[0x00, 0x02, b'x', b'y']);
+            let mut pr = PacketReader::new(Cursor::new(bytes.as_slice()));
+            assert!(matches!(pr.read_packet(), Err(PacketError::InvalidStatus(0x7F))));
+            assert!(matches!(parse_packet_slice(&bytes), Err(PacketError::InvalidStatus(0x7F))));
+        }
+    }
+
+    /// 复审 M-6：四态分类入口逐态核对（成帧 / 需更多 / 结束 / 非法）。
+    #[test]
+    fn classify_frame_sorts_every_outcome() {
+        let data = v4_data_frame(2, b"payload");
+        assert!(matches!(classify_frame(&[]), ParsedFrame::NeedMore));
+        assert!(matches!(classify_frame(&data[..data.len() - 1]), ParsedFrame::NeedMore));
+        assert!(matches!(classify_frame(&data), ParsedFrame::Frame(p) if p.data == b"payload"));
+        assert!(matches!(classify_frame(&END), ParsedFrame::Ended));
+        let bad = raw_frame(0x7F, 0x00, &[]);
+        assert!(matches!(
+            classify_frame(&bad),
+            ParsedFrame::Invalid(PacketError::InvalidStatus(0x7F), 6)
+        ));
+        // 成帧的 consumed 含其前被跳过的 KeepAlive
+        let mut keep_alive_then_data = raw_frame(4, 0x00, &[]);
+        keep_alive_then_data.extend_from_slice(&data);
+        assert!(matches!(
+            classify_frame(&keep_alive_then_data),
+            ParsedFrame::Frame(p) if p.consumed == keep_alive_then_data.len()
+        ));
     }
 }

@@ -37,7 +37,7 @@ use xray_app_dns::DnsService;
 use xray_common::net::{address::Address, destination::Destination, network::Network};
 use xray_frame::PluginContext;
 use xray_transport::connection::Connection;
-use xray_xudp::packet::{PacketReader, PacketWriter};
+use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
 use crate::{config::DeviceConfig, netstack::WgNetStack, outbound::WireguardOutboundHandler};
 
@@ -258,12 +258,9 @@ impl UdpRelay {
         loop {
             tokio::select! {
                 result = tokio::io::AsyncReadExt::read(&mut self.from_client, &mut user_buf) => {
-                    match result {
-                        Ok(0) | Err(_) => {
-                            let mut stack = self.netstack.lock().await;
-                            stack.remove_socket(self.handle);
-                            return;
-                        }
+                    let ended = match result {
+                        // link EOF / 读错误 / 流结束帧（End）：同一路径收尾
+                        Ok(0) | Err(_) => true,
                         Ok(n) => {
                             pump_client_to_udp(
                                 &self.netstack,
@@ -272,8 +269,13 @@ impl UdpRelay {
                                 &self.dest,
                                 &mut self.acc,
                             )
-                            .await;
+                            .await
                         }
+                    };
+                    if ended {
+                        let mut stack = self.netstack.lock().await;
+                        stack.remove_socket(self.handle);
+                        return;
                     }
                 }
                 _ = timer.tick() => {}
@@ -291,41 +293,49 @@ impl UdpRelay {
 /// 上行泵：duplex 字节 → XUDP 帧 → smoltcp UDP socket 发送。
 ///
 /// `acc` 跨调用保持未消费的半帧字节。坏帧丢弃已累积字节重同步。
+/// 返回 `true` = 读到流结束帧（XUDP End）：上行 EOF 收尾，调用方按 link EOF 同路径处理。
 pub(crate) async fn pump_client_to_udp(
     netstack: &Arc<AsyncMutex<WgNetStack>>,
     handle: smoltcp::iface::SocketHandle,
     bytes: &[u8],
     default_dest: &Destination,
     acc: &mut Vec<u8>,
-) {
+) -> bool {
     if bytes.is_empty() {
-        return;
+        return false;
     }
     acc.extend_from_slice(bytes);
 
     loop {
-        let frame = {
-            let mut cursor = std::io::Cursor::new(&acc[..]);
-            let mut reader = PacketReader::new(&mut cursor);
-            match reader.read_packet() {
-                Ok(Some(pkt)) => Some((cursor.position() as usize, pkt)),
-                Ok(None) => None, // 半帧，等更多字节
-                Err(_) => {
-                    // 坏帧：丢弃全部已累积字节重同步
-                    acc.clear();
-                    None
-                },
-            }
+        let pkt = match classify_frame(&acc[..]) {
+            ParsedFrame::Frame(pkt) => pkt,
+            // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
+            ParsedFrame::Ended => return true,
+            // 半帧：等更多字节
+            ParsedFrame::NeedMore => break,
+            // 坏帧：记日志后丢弃全部已累积字节重同步
+            ParsedFrame::Invalid(e, _) => {
+                crate::WG_LOG.warn(format!(
+                    "wg outbound: invalid XUDP frame, dropping accumulated bytes: {e}"
+                ));
+                acc.clear();
+                break;
+            },
         };
-        let Some((consumed, pkt)) = frame else { break };
-        let (payload, target) = pkt.into_parts();
-        let dest = target.as_ref().unwrap_or(default_dest);
+        let consumed = pkt.consumed;
+        // 载荷借用 acc：最后一次使用之后再清理已消费字节
+        let dest = pkt.target.as_ref().unwrap_or(default_dest);
         match destination_to_endpoint(dest) {
             Some(endpoint) => {
                 let mut stack = netstack.lock().await;
                 stack.poll(smoltcp::time::Instant::now());
                 stack.with_udp_socket(handle, |sock| {
-                    let _ = sock.send_slice(&payload, endpoint);
+                    // 发送失败（队列满/无路由）落 WARN：可观测丢弃（对齐 masque，bd i43c3）
+                    if let Err(e) = sock.send_slice(pkt.data, endpoint) {
+                        crate::WG_LOG.warn(format!(
+                            "wg outbound: dropping XUDP frame (udp send failed: {e}) dest={dest}"
+                        ));
+                    }
                 });
                 stack.poll(smoltcp::time::Instant::now());
             },
@@ -339,6 +349,7 @@ pub(crate) async fn pump_client_to_udp(
         }
         acc.drain(..consumed);
     }
+    false
 }
 
 /// 下行泵：smoltcp UDP socket 接收 → XUDP 帧字节。
@@ -1029,6 +1040,8 @@ async fn wait_tcp_connected(
 
 #[cfg(test)]
 mod tests {
+    use xray_xudp::packet::PacketReader;
+
     use super::*;
 
     #[test]
@@ -1321,6 +1334,45 @@ mod tests {
         assert_eq!(&pkt[udp_start + 2..udp_start + 4], &[0, 53], "dst port");
         let payload_start = udp_start + 8;
         assert_eq!(&pkt[payload_start..], b"dns-query");
+    }
+
+    /// GH #721：上行 XUDP 流在 End 处收尾；跨读边界切开的半帧保留到补齐（不丢包）。
+    #[tokio::test]
+    async fn udp_relay_uplink_ends_at_end_frame_and_keeps_split_frames() {
+        let netstack =
+            std::sync::Arc::new(AsyncMutex::new(WgNetStack::new(&[udp_ip_cidr()], 1420)));
+        let handle = {
+            let mut s = netstack.lock().await;
+            let h = s.add_udp_socket();
+            s.with_udp_socket(h, |sock| {
+                bind_ephemeral(sock);
+            });
+            h
+        };
+        let dest = udp_dest(53);
+        let frame = {
+            let mut frame = Vec::new();
+            let mut pw = xray_xudp::packet::PacketWriter::new(&mut frame, dest.clone(), [0x42; 8]);
+            pw.write_packet(b"split-packet").expect("write frame");
+            frame
+        };
+        let mut acc = Vec::new();
+        // 半帧分两次到达：第一次不得丢弃、不得出包
+        let (head, tail) = frame.split_at(frame.len() - 3);
+        assert!(!pump_client_to_udp(&netstack, handle, head, &dest, &mut acc).await);
+        assert!(!pump_client_to_udp(&netstack, handle, tail, &dest, &mut acc).await);
+        // End 帧：上行 EOF 收尾
+        let end = [0x00, 0x04, 0x00, 0x00, 0x03, 0x00];
+        assert!(pump_client_to_udp(&netstack, handle, &end, &dest, &mut acc).await);
+
+        let tx = {
+            let mut s = netstack.lock().await;
+            s.poll(smoltcp::time::Instant::now());
+            s.drain_tx()
+        };
+        assert_eq!(tx.len(), 1, "半帧补齐后恰好出站一包，End 不出包");
+        let udp_start = ((tx[0][0] & 0x0F) as usize) * 4;
+        assert_eq!(&tx[0][udp_start + 8..], b"split-packet");
     }
 
     #[tokio::test]
