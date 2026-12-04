@@ -3311,8 +3311,14 @@ fn per_inbound_ohm(
         Arc::new(crate::wiring::InboundDispatchHandler::new(Arc::clone(d), sniff, &ib.tag));
     // §3.5.6 ①类托管：mux carrier ctx 随 inbound 登记进宿主注册表，
     // Instance::close 逆序关停（None 接线 = 测试装配，scope 走 Drop 兜底）。
+    //
+    // 登记凭据（GH #363）：mux ctx 长活 ⇒ 凭据随 ctx 存活 ⇒ 登记表条目随 mux
+    // arm scope 关停摘除（表内不留已关 scope 的历史条目）。此处的调用方副本随
+    // 本函数结束释放（scope 自持副本仍在 ⇒ 条目不摘——mux arm 仍活，宿主 close
+    // 仍须经本表关停它）。
     let mux_ctx = Arc::new(xray_frame::PluginContext::for_plugin("muxcarrier"));
-    arm_scopes.register(format!("mux:{}", ib.tag), Arc::clone(mux_ctx.arm_scope()));
+    let _mux_registration =
+        arm_scopes.register(format!("mux:{}", ib.tag), Arc::clone(mux_ctx.arm_scope()));
     snap.set_default(Arc::new(crate::wiring::MuxCarrierHandler::new(inbound_handler, mux_ctx)));
     Ok(snap)
 }
@@ -3965,9 +3971,16 @@ pub(crate) fn spawn_inbound_serve(
 ) -> JoinHandle<()> {
     // ①登记（bd a9xgp）：arm scope 句柄入宿主登记表（装配序）；未接线 ctx
     // （独立装配配方/测试 ctx）跳过——停机级联由 token 监视 + Drop 兜底。
-    if let Some(registry) = arm.arm_registry() {
-        registry.register(tag.as_str(), Arc::clone(arm.arm_scope()));
-    }
+    //
+    // 登记凭据（GH #363）：入站移除后 arm scope 条目不得永久滞留。凭据 **move 进
+    // 内层 serve 任务体** ⇒ 任务结束（含停机/panic 监督壳）即析构 ⇒ 按
+    // `(tag, generation)` 精确摘除本条目（旧 arm 的迟到析构摘不掉同 tag 新条目）。
+    //
+    // 登记表另在 **scope 关停**时强制摘除同一条目（xray-frame `ArmScope` 自持
+    // 凭据）⇒ 两条释放路径互为兜底，任一先到都只摘一次（幂等）。
+    let registration = arm
+        .arm_registry()
+        .and_then(|registry| registry.register(tag.as_str(), Arc::clone(arm.arm_scope())));
     // 停机监视令牌（先于 inner 克隆：shutdown_token 本体随 inner future move）。
     let watch_token = shutdown_token.clone();
     // 内层：serve + shutdown select —— 托管 arm scope。
@@ -3977,6 +3990,9 @@ pub(crate) fn spawn_inbound_serve(
         .spawn({
             let tag_inner = tag.clone();
             async move {
+                // 登记凭据随 serve 任务体存活（RAII）：任务结束（含停机/panic
+                // 监督壳）⇒ 凭据析构 ⇒ 按 `(tag, generation)` 精确摘除登记表条目。
+                let _registration = registration;
                 tokio::select! {
                     r = fut => r,
                     _ = shutdown_token.cancelled() => {
@@ -14350,6 +14366,45 @@ mod tests {
         assert_eq!(listed, vec![tag.to_string()], "slot 不得重复登记/丢失");
         rt.remove_inbound(tag).expect("winner slot must be removable");
         assert!(rt.list().is_empty(), "摘除后注册表必须清空（无孤儿 slot）");
+    }
+
+    /// GH #363：**入站移除后 arm scope 登记表条目不得永久滞留**。
+    ///
+    /// 端到端：起一个真实入站（blackhole ⇒ 真 bind 一个 listener）⇒ 登记表
+    /// 登记 1 条 ⇒ `RemoveInbound` ⇒ arm scope 关停（监督壳排空）⇒ 条目摘除 ⇒
+    /// `registered()` 回落。
+    ///
+    /// 旧行为：条目只在 `Instance::close` 的 `cancel_all_reverse` 才出清 ⇒ 反复
+    /// Add/Remove 的入站条目在实例存活期内**无界增长**。
+    #[tokio::test]
+    async fn remove_inbound_releases_arm_scope_registration() {
+        let rt = Arc::new(xiuvr3a_runtime());
+        let tag = "t-registry-release";
+
+        let handle = rt
+            .start_inbound(&xiuvr3a_inbound("blackhole", tag, serde_json::json!({})))
+            .await
+            .expect("inbound must start")
+            .expect("blackhole yields a listener handle");
+        // 起入站 ⇒ 登记表有 1 条（arm scope 登记面）。
+        assert!(
+            rt.arm_scopes().registered() >= 1,
+            "起入站后 arm scope 必须登记在宿主关停编排表里（实际 {}）",
+            rt.arm_scopes().registered()
+        );
+
+        rt.remove_inbound(tag).expect("slot must be removable");
+        // 监督壳排空 ⇒ arm scope 关停 ⇒ 条目摘除（异步：等排空完成）。
+        let mut released = false;
+        for _ in 0..250 {
+            if rt.arm_scopes().registered() == 0 {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(released, "入站移除后 arm scope 条目必须摘除（不得永久滞留）");
+        drop(handle);
     }
 
     /// 生命周期全操作回归（xiuvr-3a 切 BoundedRegistry 后）：登记/查询/摘除/
