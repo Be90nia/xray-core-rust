@@ -2226,23 +2226,38 @@ mod tests {
 
     /// 监听注册面自检（G-2 的第二半）：装配后必须恰好留下一个本 Router 的监听，
     /// 且 `reload_listener_count` 清空后归零（防全局表泄漏）。
+    ///
+    /// 全局表只暴露计数、不能按来源过滤，而同进程并行的其它装配用例不持 `RELOAD_TEST_LOCK`
+    /// 也会注册 ⇒ 相邻两条语句之间插进一条即假红（bd k3yih R6）。有界重试到「稳定轮」才判：
+    /// 装配前读数 → 装配 → 装配后读数 → 清表 → 清表后读数。兄弟用例只追加、清表只发生在本锁
+    /// 内 ⇒ 增量 0 = 装配没注册（必红）、增量 1 且清表后 0 = 稳定轮（通过）、其余 = 有兄弟插队。
     #[test]
     fn geodata_reload_listener_is_registered_and_clearable() {
         let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        xray_app_geodata::clear_reload_listeners();
-        assert_eq!(xray_app_geodata::reload_listener_count(), 0);
-
         let dir = temp_asset_dir("geodata-listener");
         let json = br#"{"rules":[{"outboundTag":"x","domain":["a.example"]}]}"#;
-        let cfg = parse_routing_json_to_proto_in(json, &dir).expect("parse");
-        let adapter = build_adapter_in(cfg, Arc::new(SimpleSelector::default()), None, &dir)
-            .expect("adapter");
-        // 同进程并行的其它装配测试也可能注册（全局表），故断言 ≥1 而非 ==1。
-        assert!(xray_app_geodata::reload_listener_count() >= 1, "装配必须注册热更监听");
-
-        drop(adapter);
-        xray_app_geodata::clear_reload_listeners();
-        assert_eq!(xray_app_geodata::reload_listener_count(), 0);
+        const ATTEMPTS: usize = 100;
+        for attempt in 1..=ATTEMPTS {
+            let before = xray_app_geodata::reload_listener_count();
+            let cfg = parse_routing_json_to_proto_in(json, &dir).expect("parse");
+            let adapter = build_adapter_in(cfg, Arc::new(SimpleSelector::default()), None, &dir)
+                .expect("adapter");
+            let registered = xray_app_geodata::reload_listener_count();
+            drop(adapter);
+            xray_app_geodata::clear_reload_listeners();
+            let cleared = xray_app_geodata::reload_listener_count();
+            if registered == before {
+                panic!("装配没有注册热更监听（装配前 {before} 条 / 装配后 {registered} 条）");
+            }
+            if registered == before + 1 && cleared == 0 {
+                return;
+            }
+            if attempt == ATTEMPTS {
+                panic!(
+                    "热更监听表读数连续 {ATTEMPTS} 轮无法稳定（最后一轮：装配前 {before} / 装配后 {registered} / 清表后 {cleared}）"
+                );
+            }
+        }
     }
 
     /// Go 官方样例前缀形态逐项断言 proto 字段（Go 对照 infra/conf/router.go

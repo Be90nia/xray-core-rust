@@ -1706,18 +1706,45 @@ mod tests {
             .map(|_| ConnSlot::acquire().expect("软上限不得拒连（Go 无连接总数硬限制）"))
             .collect();
         assert_eq!(held.len(), 40);
-        let stats = conn_stats();
+        // 计数面同源（bd uaoby R-3）：stats 的四个预算字段必须就是单例的当下值，
+        // 不能是装配期快照——运维据此判断「闸在承载过载」而非「网络故障」。
+        //
+        // 同进程并行用例经 `ByteGate::new` / `ConnSlot::acquire` 取还 in-flight 许可时不持
+        // `global_state_guard`，快照与逐项读之间这组进程级原子量可变（bd k3yih R1）⇒ 有界
+        // 重试到「读前快照 == stats 读数 == 读后快照」才断言（兜住 ABA）；超限显式失败——
+        // 来源不同则永不重合，仍能抓回归。
+        fn budget_figures() -> (usize, usize, u64, u64) {
+            let budget = xray_frame::budget::inflight::global();
+            (budget.total(), budget.peak(), budget.backpressure_waits(), budget.resamples())
+        }
+        const ATTEMPTS: usize = 200;
+        let mut attempt = 0;
+        let stats = loop {
+            attempt += 1;
+            let before = budget_figures();
+            let stats = conn_stats();
+            let after = budget_figures();
+            let read = (
+                stats.inflight_total,
+                stats.inflight_peak,
+                stats.backpressure_waits,
+                stats.inflight_resamples,
+            );
+            if before == read && read == after {
+                break stats;
+            }
+            if attempt >= ATTEMPTS {
+                panic!(
+                    "stats 的预算读数连续 {ATTEMPTS} 次尝试都无法与单例稳定同源（读前快照 / stats \
+                     读数 / 读后快照；顺序 = 容量, 峰值, 背压等待, 重调次数）：{before:?} / {read:?} / {after:?}"
+                );
+            }
+            std::thread::yield_now();
+        };
         assert!(stats.active >= 40, "统计必须反映在跑条数：{stats:?}");
         assert!(stats.peak >= 40, "峰值必须 ≥ 40：{stats:?}");
         assert_eq!(stats.soft_limit, conn_limit(), "软上限口径同源");
         assert!(stats.inflight_total > 0, "in-flight 预算必须可见：{stats:?}");
-        // 计数面同源（bd uaoby R-3）：stats 的四个预算字段必须就是单例的当下值，
-        // 不能是装配期快照——运维据此判断「闸在承载过载」而非「网络故障」。
-        let budget = xray_frame::budget::inflight::global();
-        assert_eq!(stats.inflight_total, budget.total(), "容量必须读当下值：{stats:?}");
-        assert_eq!(stats.inflight_peak, budget.peak(), "峰值同源：{stats:?}");
-        assert_eq!(stats.backpressure_waits, budget.backpressure_waits(), "背压计数同源");
-        assert_eq!(stats.inflight_resamples, budget.resamples(), "重调计数同源");
         drop(held);
     }
 

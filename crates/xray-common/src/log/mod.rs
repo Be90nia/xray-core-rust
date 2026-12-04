@@ -319,13 +319,21 @@ mod tests {
         warning("warn msg");
         error("error msg");
 
-        let records = sink.records();
-        assert_eq!(records.len(), 4);
-        assert_eq!(records[0].0, log::Level::Debug);
-        assert_eq!(records[1].0, log::Level::Info);
-        assert_eq!(records[2].0, log::Level::Warn);
-        assert_eq!(records[3].0, log::Level::Error);
-        for (_, target, _) in &records {
+        // 同 binary 的并行用例不持上面的锁，它们的日志同样经全局 `CHANNELS` 落进本 sink
+        // ⇒ 只认本用例自己发的四条，兄弟用例的插队不计（否则偶发 5 ≠ 4）。
+        let mine: Vec<_> = sink
+            .records()
+            .into_iter()
+            .filter(|(_, _, message)| {
+                matches!(message.as_str(), "debug msg" | "info msg" | "warn msg" | "error msg")
+            })
+            .collect();
+        assert_eq!(mine.len(), 4);
+        assert_eq!(mine[0].0, log::Level::Debug);
+        assert_eq!(mine[1].0, log::Level::Info);
+        assert_eq!(mine[2].0, log::Level::Warn);
+        assert_eq!(mine[3].0, log::Level::Error);
+        for (_, target, _) in &mine {
             assert_eq!(target, "xray_frame::log", "埋点 target 规范 xray_frame::<域>");
         }
     }

@@ -1933,28 +1933,43 @@ mod socks_http_fallback_tests {
 
     #[tokio::test]
     async fn socks_inbound_serves_http_proxy_on_non_socks_first_byte() {
-        // 端口先绑 0 取号再释放：bind 由构造函数自己完成（同端口随即复用）。
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-
         let ohm = Arc::new(SimpleOhm::new());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         ohm.set_default(Arc::new(DestRecorder(tx)) as Arc<dyn xray_app_dispatcher::DispatchHandler>);
 
-        let ib = socks_inbound(port);
-        let _serve = build_socks_inbound(
-            &ib,
-            ohm,
-            None,
-            CancellationToken::new(),
-            &format!("127.0.0.1:{port}"),
-            &xray_transport::dialer::StreamSettings::default(),
-            Arc::new(xray_frame::PluginContext::for_plugin("socks-http-fallback")),
-        )
-        .await
-        .expect("socks inbound must build")
-        .expect("socks inbound must spawn");
+        // 端口先绑 0 取号再释放：bind 由构造函数自己完成。drop(probe) 到重绑之间端口可被同进程
+        // 并行用例的 bind(:0) 抢走（xray-core lib 是全仓最大测试二进制）⇒ AddrInUse 换端口有界
+        // 重试（bd k3yih R2）；ohm 等被 move 的参数逐轮 clone 重建。
+        const MAX_PORT_ATTEMPTS: u32 = 8;
+        let mut attempt = 0;
+        let (port, serve) = loop {
+            let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let probe_port = probe.local_addr().unwrap().port();
+            drop(probe);
+            attempt += 1;
+            match build_socks_inbound(
+                &socks_inbound(probe_port),
+                Arc::clone(&ohm),
+                None,
+                CancellationToken::new(),
+                &format!("127.0.0.1:{probe_port}"),
+                &xray_transport::dialer::StreamSettings::default(),
+                Arc::new(xray_frame::PluginContext::for_plugin("socks-http-fallback")),
+            )
+            .await
+            {
+                Ok(serve) => break (probe_port, serve),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse && attempt < MAX_PORT_ATTEMPTS =>
+                {
+                    continue;
+                },
+                Err(e) => panic!(
+                    "socks inbound must build: {e:?}（已尝试 {attempt}/{MAX_PORT_ATTEMPTS} 个端口）"
+                ),
+            }
+        };
+        let _serve = serve.expect("socks inbound must spawn");
 
         // 首字节 'C'(0x43) ∉ {0x05,0x04} → Go 走 HTTP 代理路径
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
