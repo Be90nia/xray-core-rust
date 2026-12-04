@@ -61,10 +61,15 @@ pub struct Instance {
     /// `TypeId` → 类型擦除的 `Arc<T>`，用于 `get_feature::<T>()` 类型化获取。
     /// 同一 Arc 实例在 `features` 与本 map 各持一份引用。
     feature_typed: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
-    /// 是否已 `start`。`start` 后再 `add_feature` 会立即调用其 `start`。
+    /// 是否已 `start`。`start` 后再 `add_feature` 走晚期注册事务
+    /// （注入依赖快照 → `start` → 登记；失败不登记，GH #725）。
     running: bool,
     /// 生命周期状态锁，保证 `start`/`close`/`add_feature` 互斥。
     state_lock: parking_lot::Mutex<()>,
+    /// [`Self::bind_dependencies`] 交出的 bag 快照：晚期注册要走与装配期同一
+    /// 依赖视图（GH #725）。**最后写入者赢**——唯一 owner 的最后一次 bind
+    /// 即最终快照。
+    deps_snapshot: parking_lot::Mutex<Option<xray_features::DepBag>>,
     /// 关闭时取消此 token，所有监听此 token 的连接/任务应主动终止。
     shutdown_token: CancellationToken,
     /// inbound arm scope 登记表（bd a9xgp）：装配期经 `InboundRuntime` 注入
@@ -83,6 +88,7 @@ impl Instance {
             feature_typed: HashMap::new(),
             running: false,
             state_lock: parking_lot::Mutex::new(()),
+            deps_snapshot: parking_lot::Mutex::new(None),
             shutdown_token: CancellationToken::new(),
             arm_scopes: Arc::new(xray_frame::ArmScopeRegistry::new()),
         }
@@ -95,18 +101,13 @@ impl Instance {
     /// 适合配置驱动的运行时 dispatch（如 [`Self::new_from_built`]）。
     ///
     /// 行为与 `add_feature` 完全一致：登记 `feature_typed`（用 `feature_type()` 取 TypeId）
-    /// + 追加 `features` slice。若已 `start`，立即启动新 feature。
+    /// + 追加 `features` slice。若已 `start`，走与装配期同一的晚期注册事务 （验证依赖快照 →
+    ///   `init_dependencies` → `start` → 登记；失败不登记，GH #725）。
     pub fn add_feature_dyn(&mut self, feature: Arc<dyn Feature>) -> Result<()> {
         let _guard = self.state_lock.lock();
         let tid = feature.feature_type();
         if self.running {
-            if let Err(e) = feature.start() {
-                tracing::warn!(
-                    name = feature.feature_name(),
-                    error = %e,
-                    "failed to start feature on late registration"
-                );
-            }
+            self.late_register(&feature)?;
         }
         self.feature_typed.entry(tid).or_insert_with(|| {
             let erased: Arc<dyn Any + Send + Sync> = feature.clone();
@@ -211,8 +212,12 @@ impl Instance {
     ///
     /// 首个 `Err` 即返回（带 feature 名上下文），其余 feature 不注入也不启动——
     /// 缺必需依赖在装配期 fail-visible。本方法不做去重，重复调用会重复注入；
-    /// 单次调用契约由调用点保证。
+    /// 单次调用契约由调用点保证。交出的 bag 同时被记为依赖快照（最后写入者
+    /// 赢），供实例 running 后的晚期注册复用（GH #725）。
     pub fn bind_dependencies(&self, deps: &xray_features::DepBag) -> Result<()> {
+        // 先存快照再注入：晚期注册（实例 running 后 `add_feature`）复用它，
+        // 否则新 feature 拿不到 provider 就绪后的最终依赖视图（GH #725）。
+        *self.deps_snapshot.lock() = Some(deps.clone());
         for feat in &self.features {
             feat.init_dependencies(deps).map_err(|e| FeatureError::StartFailed {
                 name: feat.feature_name(),
@@ -222,11 +227,32 @@ impl Instance {
         Ok(())
     }
 
+    /// 实例已 running 时的注册事务（GH #725）：验证依赖快照 → 注入依赖 →
+    /// 启动。任一步失败原样返回错误，调用方**不得**登记该 feature——不留
+    /// 「已登记但未运行」的条目。
+    fn late_register(&self, feature: &Arc<dyn Feature>) -> Result<()> {
+        let bag = self.deps_snapshot.lock().clone().ok_or_else(|| FeatureError::StartFailed {
+            name: feature.feature_name(),
+            message: "dependency snapshot not bound before late registration".into(),
+        })?;
+        feature.init_dependencies(&bag)?;
+        feature.start().map_err(|e| {
+            tracing::error!(
+                name = feature.feature_name(),
+                error = %e,
+                "failed to start feature on late registration; not registered"
+            );
+            e
+        })
+    }
+
     /// 注册一个 Feature 到实例。同一 [`TypeId`] 可多次注册（与 Go 一致：
     /// `features` slice 追加，[`Self::get_feature`] 返回首份）。
     ///
-    /// 若实例已 `start`，新注册的 feature 会被立即 `start`。失败时
-    /// feature 仍保留在容器中（与 Go 行为一致），由后续 `close` 统一回收。
+    /// 未 `start` 时只登记，依赖注入留给 [`Self::bind_dependencies`]。已 `start`
+    /// 时新 feature 走与装配期相同的**事务**：验证依赖快照 → `init_dependencies`
+    /// → `start` → 登记；任一步失败返回 `Err` 且**不登记**（GH #725：不留
+    /// 「已登记但未运行」的 feature）。
     pub fn add_feature<T>(&mut self, feature: Arc<T>) -> Result<()>
     where
         T: Feature,
@@ -234,15 +260,8 @@ impl Instance {
         let _guard = self.state_lock.lock();
         let tid = TypeId::of::<T>();
         if self.running {
-            // 实例运行中：立即启动新 feature（与 Go `Instance.AddFeature` 一致）。
-            if let Err(e) = feature.start() {
-                // 仍登记到容器，让 close 兜底回收。
-                tracing::warn!(
-                    name = feature.feature_name(),
-                    error = %e,
-                    "failed to start feature on late registration"
-                );
-            }
+            let erased: Arc<dyn Feature> = feature.clone();
+            self.late_register(&erased)?;
         }
         // feature_typed 只首次记录（与 Go GetFeature 返回首份一致）。
         self.feature_typed.entry(tid).or_insert_with(|| {
@@ -684,6 +703,8 @@ mod tests {
     #[test]
     fn late_registration_starts_immediately() {
         let mut inst = Instance::new();
+        // GH #725：晚期注册要求依赖快照已 bind（无快照即 Err，见下组测试）。
+        inst.bind_dependencies(&xray_features::DepBag::new()).unwrap();
         inst.start().unwrap();
         let started = Arc::new(AtomicBool::new(false));
         struct LateStarted {
@@ -697,6 +718,147 @@ mod tests {
         }
         inst.add_feature(Arc::new(LateStarted { flag: started.clone() })).unwrap();
         assert!(started.load(Ordering::SeqCst));
+    }
+
+    /// GH #725：晚期注册事务探针——记录 init/start/close 次数，可按需失败。
+    struct TxnFeature {
+        init_calls: Arc<AtomicUsize>,
+        start_calls: Arc<AtomicUsize>,
+        close_calls: Arc<AtomicUsize>,
+        init_fails: bool,
+        start_fails: bool,
+    }
+
+    impl TxnFeature {
+        fn new(init_fails: bool, start_fails: bool) -> (Self, [Arc<AtomicUsize>; 3]) {
+            let init = Arc::new(AtomicUsize::new(0));
+            let start = Arc::new(AtomicUsize::new(0));
+            let close = Arc::new(AtomicUsize::new(0));
+            let feat = Self {
+                init_calls: Arc::clone(&init),
+                start_calls: Arc::clone(&start),
+                close_calls: Arc::clone(&close),
+                init_fails,
+                start_fails,
+            };
+            (feat, [init, start, close])
+        }
+    }
+
+    impl Feature for TxnFeature {
+        fn feature_name(&self) -> &'static str {
+            "TxnFeature"
+        }
+
+        fn init_dependencies(&self, _deps: &xray_features::DepBag) -> Result<()> {
+            self.init_calls.fetch_add(1, Ordering::SeqCst);
+            if self.init_fails {
+                return Err(FeatureError::StartFailed {
+                    name: self.feature_name(),
+                    message: "init boom".into(),
+                });
+            }
+            Ok(())
+        }
+
+        fn start(&self) -> Result<()> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            if self.start_fails {
+                return Err(FeatureError::StartFailed {
+                    name: self.feature_name(),
+                    message: "start boom".into(),
+                });
+            }
+            Ok(())
+        }
+
+        fn close(&self) -> Result<()> {
+            self.close_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// GH #725：running 后注册成功 = 注入快照恰一次 + 启动恰一次 + 登记恰一次。
+    #[test]
+    fn late_registration_transaction_publishes_on_success() {
+        let mut inst = Instance::new();
+        inst.bind_dependencies(&xray_features::DepBag::new()).unwrap();
+        inst.start().unwrap();
+
+        let (feat, [init, start, close]) = TxnFeature::new(false, false);
+        inst.add_feature(Arc::new(feat)).unwrap();
+
+        assert_eq!(init.load(Ordering::SeqCst), 1, "late feature sees the bound snapshot");
+        assert_eq!(start.load(Ordering::SeqCst), 1, "started exactly once");
+        assert_eq!(close.load(Ordering::SeqCst), 0, "no close without shutdown");
+        assert_eq!(inst.feature_count(), 1, "published exactly once");
+        assert!(inst.has_feature::<TxnFeature>());
+    }
+
+    /// GH #725：running 后 start 失败 → Err 且不登记（无「已登记但未运行」）。
+    #[test]
+    fn late_registration_start_failure_does_not_register() {
+        let mut inst = Instance::new();
+        inst.bind_dependencies(&xray_features::DepBag::new()).unwrap();
+        inst.start().unwrap();
+
+        let (feat, [init, start, close]) = TxnFeature::new(false, true);
+        let err = inst.add_feature(Arc::new(feat)).unwrap_err();
+
+        assert!(matches!(err, FeatureError::StartFailed { .. }), "{err:?}");
+        assert_eq!(init.load(Ordering::SeqCst), 1, "init ran before the failed start");
+        assert_eq!(start.load(Ordering::SeqCst), 1);
+        assert_eq!(close.load(Ordering::SeqCst), 0, "unregistered feature needs no close");
+        assert_eq!(inst.feature_count(), 0, "failed late registration must not register");
+        assert!(!inst.has_feature::<TxnFeature>());
+    }
+
+    /// GH #725：running 后 init_dependencies 失败 → Err 且不登记、不启动。
+    #[test]
+    fn late_registration_init_failure_does_not_register() {
+        let mut inst = Instance::new();
+        inst.bind_dependencies(&xray_features::DepBag::new()).unwrap();
+        inst.start().unwrap();
+
+        let (feat, [_init, start, _close]) = TxnFeature::new(true, false);
+        let err = inst.add_feature(Arc::new(feat)).unwrap_err();
+
+        assert!(matches!(err, FeatureError::StartFailed { .. }), "{err:?}");
+        assert_eq!(start.load(Ordering::SeqCst), 0, "dependency failure aborts before start");
+        assert_eq!(inst.feature_count(), 0, "failed late registration must not register");
+    }
+
+    /// GH #725：running 后无依赖快照 → fail-visible Err（不登记、不启动）。
+    #[test]
+    fn late_registration_without_dependency_snapshot_returns_err() {
+        let mut inst = Instance::new();
+        inst.start().unwrap();
+        assert!(inst.is_running());
+
+        let (feat, [init, start, _close]) = TxnFeature::new(false, false);
+        let err = inst.add_feature(Arc::new(feat)).unwrap_err();
+
+        match &err {
+            FeatureError::StartFailed { message, .. } => {
+                assert!(message.contains("dependency snapshot not bound"), "{message}");
+            },
+            other => panic!("expected StartFailed, got {other:?}"),
+        }
+        assert_eq!(init.load(Ordering::SeqCst), 0, "no snapshot, no injection");
+        assert_eq!(start.load(Ordering::SeqCst), 0);
+        assert_eq!(inst.feature_count(), 0);
+    }
+
+    /// GH #725：未 running 时只登记——注入/启动留给 bind + start。
+    #[test]
+    fn registration_before_start_does_not_init_or_start() {
+        let mut inst = Instance::new();
+        let (feat, [init, start, _close]) = TxnFeature::new(false, false);
+        inst.add_feature(Arc::new(feat)).unwrap();
+
+        assert_eq!(init.load(Ordering::SeqCst), 0, "injection belongs to bind_dependencies");
+        assert_eq!(start.load(Ordering::SeqCst), 0, "start belongs to Instance::start");
+        assert_eq!(inst.feature_count(), 1);
     }
 
     #[test]

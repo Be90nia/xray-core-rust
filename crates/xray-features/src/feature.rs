@@ -96,8 +96,10 @@ pub trait Feature: Any + Send + Sync + 'static {
         Ok(())
     }
 
-    /// 装配阶段依赖注入 hook：**每个 Instance 装配恰好调用一次**（`Instance::bind_dependencies`），
-    /// 在全部 provider 就绪后、任何 [`start`](Self::start) 之前。feature 可在此拉取
+    /// 装配阶段依赖注入 hook：装配期由 `Instance::bind_dependencies` 对所有已注册
+    /// feature **恰好调用一次**，在全部 provider 就绪后、任何 [`start`](Self::start)
+    /// 之前。实例 running 后的晚期注册（`Instance::add_feature`）也会先以同一
+    /// bag 快照调用本方法一次，失败即不登记（GH #725）。feature 可在此拉取
     /// outbound.Manager / dispatcher 等运行时依赖。
     ///
     /// 对应 Go `New(ctx, config)` 中 `RequireFeatures(...)` 反射 DI：Go 端通过
