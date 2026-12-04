@@ -2080,7 +2080,11 @@ pub(crate) mod tests {
                     // 300 × 74 B ≈ 21.5 KiB 一次入队：必然在某个 8 KiB 读边界切断一帧
                     let mut out = MultiBuffer::new();
                     for i in 0..FRAMES {
-                        out.merge_bytes(&udp_frame(&[i as u8; PAYLOAD], [1, 1, 1, 1], 53));
+                        // 每帧唯一载荷（4 字节序号 + 填充）：`[i as u8; N]` 在 i ≥ 256
+                        // 后重复，断言失效
+                        let mut payload = vec![b'x'; PAYLOAD];
+                        payload[..4].copy_from_slice(&(i as u32).to_be_bytes());
+                        out.merge_bytes(&udp_frame(&payload, [1, 1, 1, 1], 53));
                     }
                     let _ = writer.write_multi_buffer(out).await;
                     // 持有 link 两端：承载连接保持打开
@@ -2109,5 +2113,110 @@ pub(crate) mod tests {
                 .is_err(),
             "半帧读尽后不得把开着的承载当成会话结束"
         );
+    }
+
+    /// 第二轮复审 N-1 / N-2：坏帧的错误既不随 `?` 丢掉同批已切出的好帧，也不等内层——
+    /// 同批有已切出的好帧就先交付并暂存 typed 错误，否则本次直接返回；暂存错误在下次
+    /// 读入口直接返回一次（对端沉默不挂、承载 EOF 不改报截断），返回后状态收敛。
+    /// 同一字节流按整块 / 逐字节 / 首帧跨读边界三种切法必须报同一个错。
+    #[tokio::test]
+    async fn bad_frame_error_is_stashed_then_returned_once_at_next_read_entry() {
+        const WANT: &str = "read error: xudp frame: invalid session status: 0x7f";
+        let first = data_frame(2, b"good-a");
+        let second = data_frame(2, b"good-b");
+        let later = data_frame(2, b"good-c");
+        let mut bad = raw_frame(0x7F, 0x00, &V4_ADDR);
+        bad.extend_from_slice(&data_frame(2, b"after-bad"));
+        let (a_head, a_tail) = first.split_at(first.len() - 3);
+        let whole = [first.clone(), second.clone(), bad.clone()].concat();
+        let straddle = [a_tail, second.as_slice(), bad.as_slice()].concat();
+        let layouts: Vec<(&str, Vec<Vec<u8>>)> = vec![
+            ("整块", vec![whole.clone()]),
+            ("逐字节", whole.chunks(1).map(<[u8]>::to_vec).collect()),
+            ("首帧跨读边界", vec![a_head.to_vec(), straddle]),
+        ];
+        let want = vec![b"good-a".to_vec(), b"good-b".to_vec()];
+
+        /// 一次读，1 秒超时：`None` = 挂起
+        async fn next(
+            reader: &mut XudpUnframingReader,
+        ) -> Option<xray_buf::io::Result<MultiBuffer>> {
+            tokio::time::timeout(std::time::Duration::from_secs(1), reader.read_multi_buffer())
+                .await
+                .ok()
+        }
+        fn payloads(mb: &MultiBuffer) -> Vec<Vec<u8>> {
+            mb.iter().map(|b| b.bytes().to_vec()).collect()
+        }
+
+        let mut failures = Vec::new();
+        // open = 承载保持沉默（错误不得等内层）；!open = 坏帧之后承载直接 EOF（不得改报截断）
+        for open in [true, false] {
+            for (name, chunks) in &layouts {
+                let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+                let mut reader =
+                    XudpUnframingReader::new(Box::new(ScriptedReader::new(open, &refs)));
+                let mut delivered = Vec::new();
+                let terminal = loop {
+                    match next(&mut reader).await {
+                        None => break Terminal::Pending,
+                        Some(Err(e)) => {
+                            if !matches!(e, xray_buf::io::Error::ReadError(_)) {
+                                failures
+                                    .push(format!("{name}/open={open}：错误类型应为 ReadError"));
+                            }
+                            break Terminal::Err(e.to_string());
+                        },
+                        Some(Ok(mb)) if mb.is_empty() => break Terminal::Eof,
+                        Some(Ok(mb)) => delivered.extend(payloads(&mb)),
+                    }
+                };
+                if delivered != want {
+                    failures.push(format!(
+                        "{name}/open={open}：同批已切出的好帧必须先交付，实际 {delivered:?}"
+                    ));
+                }
+                if terminal != Terminal::Err(WANT.to_string()) {
+                    failures.push(format!(
+                        "{name}/open={open}：坏帧错误必须立即、原样报出，实际 {terminal:?}"
+                    ));
+                }
+            }
+        }
+        // 读完暂存错误后状态收敛：其后到达的字节照常解析，不重复报错、不复用已污染的残留。
+        // 坏帧矢量里 trailing 的 after-bad：逐字节切法下它在报错之后才到、照常交付；整块 /
+        // 跨边界切法下它与坏帧同批、随坏帧丢弃——断言只看「不再报错 + good-c 最终送达」
+        for (name, chunks) in &layouts {
+            let mut chunks = chunks.clone();
+            chunks.push(later.clone());
+            let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+            let mut reader = XudpUnframingReader::new(Box::new(ScriptedReader::new(true, &refs)));
+            while let Some(Ok(mb)) = next(&mut reader).await {
+                assert!(!mb.is_empty(), "{name}：坏帧之前不得 EOF");
+            }
+            let mut after = Vec::new();
+            loop {
+                match next(&mut reader).await {
+                    None => {
+                        failures.push(format!("{name}：读完暂存错误后不得挂起"));
+                        break;
+                    },
+                    Some(Err(e)) => {
+                        failures.push(format!("{name}：暂存错误不得重复报：{e}"));
+                        break;
+                    },
+                    Some(Ok(mb)) => {
+                        after.extend(payloads(&mb));
+                        if after.iter().any(|p| p.as_slice() == b"good-c".as_slice()) {
+                            break;
+                        }
+                    },
+                }
+            }
+            if !after.iter().any(|p| p.as_slice() == b"good-c".as_slice()) {
+                failures.push(format!("{name}：收敛后应能交付坏帧之后的数据，实际 {after:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "N-1/N-2：\n{}", failures.join("\n"));
     }
 }

@@ -117,8 +117,8 @@ impl HysteriaUdpConnection {
 
 /// XUDP 帧 ↔ hysteria UdpMessage 双向桥（对应 Go `Client.Process` UDP 分支）。
 ///
-/// - up：duplex 字节流内的 XUDP 帧 → [`parse_packet_slice_at`] 拆帧 → [`UdpMessage`] （frag
-///   0/1，per-packet target 或 default dest）→ [`InterConn::write`]。
+/// - up：duplex 字节流内的 XUDP 帧 → `classify_frame` 拆帧 → [`UdpMessage`] （frag 0/1，per-packet
+///   target 或 default dest）→ [`InterConn::write`]。
 /// - down：[`InterConn::read`] → [`UdpMessage::parse`] → [`Defragger`] → 回包来源 addr → XUDP
 ///   帧写回 duplex。
 async fn pump_hysteria_udp(
