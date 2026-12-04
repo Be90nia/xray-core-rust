@@ -4,10 +4,12 @@
 //! 临时件+rename、`rm_all` 树删除）；Windows `ERROR_SHARING_VIOLATION` 重试环
 //! 按上游 Go 556767e4 移植（本机即 Windows，tests/ 有真机复现用例）。
 //!
-//! 与 Go 的一处已声明差异：fsx `atomic_write` 的崩溃残留临时件名（`atomic-…`）
-//! 不带 Go 的 `.xdrive-tmp-` 前缀，list 不滤——它们无法通过 parseEntry/
-//! parseAnnounce（更高层按垃圾条目跳过/丢弃，streams 残留由 collector 回收），
-//! 无正确性影响。
+//! 与 Go 的一处差异：fsx `atomic_write` 的临时件名是 `atomic-…`，不带 Go 的
+//! `.xdrive-tmp-` 前缀。`list` 必须把**两种前缀都滤掉**：曾因只滤
+//! `.xdrive-tmp-` 而已声明为「无正确性影响」——实为错误——监听端的
+//! `acceptPending` 会把在途临时件当垃圾条目 `drop_object` 删掉，写端随即
+//! rename 得 ENOENT（bd 0ao1e 实证；Go `local.go` 的 Put/List 共用
+//! `tempPrefix` 正是为避开该竞态）。
 
 use std::{io, path::PathBuf};
 
@@ -15,6 +17,12 @@ use async_trait::async_trait;
 use std_ext::fsx;
 
 use crate::storage::{Entry, Storage, TEMP_PREFIX, is_not_found, not_found};
+
+/// fsx `atomic_write` 的临时件前缀（udf `std_ext::fsx::atomic` 模块头：
+/// `atomic-{pid}-{seq}{nanos}`）。`list` 必须滤掉在途临时件——否则监听端
+/// 把它们当垃圾条目删掉，写端 rename 得 ENOENT（bd 0ao1e；Go Put/List
+/// 共用 `tempPrefix` 的同款保护）。
+const FSX_ATOMIC_TEMP_PREFIX: &str = "atomic-";
 
 /// 本地文件夹存储（Go `localStorage`）。
 pub struct LocalStorage {
@@ -190,7 +198,7 @@ impl Storage for LocalStorage {
             let entry =
                 entry.map_err(|e| io::Error::other(format!("failed to list {prefix}: {e}")))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(TEMP_PREFIX) {
+            if name.starts_with(TEMP_PREFIX) || name.starts_with(FSX_ATOMIC_TEMP_PREFIX) {
                 continue;
             }
             found.push(Entry { name, inline: None });
@@ -265,6 +273,28 @@ mod tests {
         std::fs::write(root.join("d").join(".xdrive-tmp-junk"), b"").unwrap();
         let listed = storage.list("d").await.unwrap();
         assert!(listed.iter().all(|e| !e.name.starts_with(TEMP_PREFIX)));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// bd 0ao1e 回归：在途原子写临时件（fsx `atomic-*`）不得出现在 `list`——
+    /// 监听端 `acceptPending` 会把未知条目当垃圾 `drop_object` 删掉，误删在途
+    /// 临时件使其后 rename 得 ENOENT（Go Put/List 共用 `tempPrefix` 同款保护）。
+    #[tokio::test]
+    async fn list_skips_inflight_atomic_temp_files() {
+        let root = temp_root("atomictmp");
+        let storage = LocalStorage::new(root.to_string_lossy().as_ref()).unwrap();
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let inflight = sessions.join("atomic-1234-0000000000a1");
+        std::fs::write(&inflight, b"inflight").unwrap();
+        std::fs::write(sessions.join(".xdrive-tmp-go"), b"go-temp").unwrap();
+        std::fs::write(sessions.join("1-abc"), b"announce").unwrap();
+
+        let listed = storage.list("sessions").await.unwrap();
+        let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["1-abc"], "list 只交真实条目：两种临时件前缀都滤");
+        assert!(inflight.exists(), "在途临时件必须原样保留（list 语义不得牵连删除）");
 
         let _ = std::fs::remove_dir_all(root);
     }
