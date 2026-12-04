@@ -26,7 +26,7 @@ use xray_transport_hysteria::{
     dialer::{ClientManager, DialDestination, HysteriaTransport},
     proto_config::Config as ProtoConfig,
 };
-use xray_xudp::packet::{PacketError, PacketReader, PacketWriter};
+use xray_xudp::packet::{PacketError, PacketWriter, parse_packet_slice_at};
 
 use crate::{
     config::HysteriaConfig,
@@ -117,8 +117,8 @@ impl HysteriaUdpConnection {
 
 /// XUDP 帧 ↔ hysteria UdpMessage 双向桥（对应 Go `Client.Process` UDP 分支）。
 ///
-/// - up：duplex 字节流内的 XUDP 帧 → [`PacketReader`] 拆帧 → [`UdpMessage`] （frag 0/1，per-packet
-///   target 或 default dest）→ [`InterConn::write`]。
+/// - up：duplex 字节流内的 XUDP 帧 → [`parse_packet_slice_at`] 拆帧 → [`UdpMessage`] （frag
+///   0/1，per-packet target 或 default dest）→ [`InterConn::write`]。
 /// - down：[`InterConn::read`] → [`UdpMessage::parse`] → [`Defragger`] → 回包来源 addr → XUDP
 ///   帧写回 duplex。
 async fn pump_hysteria_udp(
@@ -138,11 +138,12 @@ async fn pump_hysteria_udp(
         // wire 帧缓冲随 pump 持久化（clear + 复用容量），消每包一次堆分配
         let mut wire: Vec<u8> = Vec::new();
         loop {
-            // 先把 accum 里所有完整帧消费掉
-            let mut progress = true;
-            while progress {
+            // 先把 accum 里能切的帧消费完；流结束帧（End）与 link EOF 同路径收尾
+            loop {
                 match parse_and_forward(&up_conn, &mut accum, &default_addr, &mut wire).await {
-                    Ok(made) => progress = made,
+                    Ok(UplinkStep::Frame) => {},
+                    Ok(UplinkStep::NeedMore) => break,
+                    Ok(UplinkStep::Ended) => return,
                     Err(e) => {
                         log.debug(format!("hysteria udp up forward error: {e}"));
                         return;
@@ -242,50 +243,56 @@ async fn pump_hysteria_udp(
     let _ = close_conn.close().await;
 }
 
+/// 上行拆帧结论（parse_and_forward 的返回值）。
+#[derive(Debug, PartialEq, Eq)]
+enum UplinkStep {
+    /// 消费了一帧，`accum` 里可能还有完整帧
+    Frame,
+    /// `accum` 为空或帧不完整：等更多字节
+    NeedMore,
+    /// 读到流结束帧（XUDP End）：上行 EOF 收尾，不再等承载
+    Ended,
+}
+
 /// 从 accum 前端解析一个 XUDP 帧 → `UdpMessage` → 写 InterConn。
 ///
-/// 返回 `true` 表示有进展（消费了一帧）；accum 为空或帧不完整返回 `false`；
 /// 致命错误返回 `Err`。
 async fn parse_and_forward(
     conn: &Arc<InterConn>,
     accum: &mut Vec<u8>,
     default_addr: &str,
     wire: &mut Vec<u8>,
-) -> io::Result<bool> {
+) -> io::Result<UplinkStep> {
     if accum.is_empty() {
-        return Ok(false);
+        return Ok(UplinkStep::NeedMore);
     }
-    let (result, consumed) = {
-        let mut cursor = std::io::Cursor::new(&accum[..]);
-        let mut pr = PacketReader::new(&mut cursor);
-        let r = pr.read_packet();
-        (r, cursor.position() as usize)
-    };
-    match result {
-        Ok(Some(pkt)) => {
-            accum.drain(..consumed);
-            let (data, udp_target) = pkt.into_parts();
-            let addr =
-                udp_target.as_ref().map(dest_net_addr).unwrap_or_else(|| default_addr.to_string());
-            let msg = UdpMessage {
-                session_id: 0, // 真实 id 由 InterConn::write 信封注入
-                packet_id: 0,
-                frag_id: 0,
-                frag_count: 1,
-                addr,
-                data,
-            };
-            if let Err(e) = write_udp_message(conn, &msg, wire).await {
-                // 对齐 Go UDPWriter（client.go:209-223）：DatagramTooLarge 属可恢复
-                // 错误——丢弃本包继续（UDP 语义），不杀 relay 会话。
-                DISPATCH_LOG.debug(format!("hysteria udp up forward error: {e}"));
-            }
-            Ok(true)
+    let (pkt, consumed) = match parse_packet_slice_at(&accum[..]) {
+        (Ok(Some(pkt)), consumed) => (pkt, consumed),
+        // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
+        (Ok(None), _) => return Ok(UplinkStep::Ended),
+        // 半帧：等更多字节
+        (Err(PacketError::Io(e)), _) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            return Ok(UplinkStep::NeedMore);
         },
-        Ok(None) => Ok(false), // 流内干净结束，但 accum 可能有残留 → 等更多数据
-        Err(PacketError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
+        (Err(e), _) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
+    };
+    let addr = pkt.target.as_ref().map(dest_net_addr).unwrap_or_else(|| default_addr.to_string());
+    // 载荷借用 accum；UdpMessage 要拥有型载荷（与旧路径的载荷 Vec 同成本）
+    let msg = UdpMessage {
+        session_id: 0, // 真实 id 由 InterConn::write 信封注入
+        packet_id: 0,
+        frag_id: 0,
+        frag_count: 1,
+        addr,
+        data: pkt.data.to_vec(),
+    };
+    accum.drain(..consumed);
+    if let Err(e) = write_udp_message(conn, &msg, wire).await {
+        // 对齐 Go UDPWriter（client.go:209-223）：DatagramTooLarge 属可恢复
+        // 错误——丢弃本包继续（UDP 语义），不杀 relay 会话。
+        DISPATCH_LOG.debug(format!("hysteria udp up forward error: {e}"));
     }
+    Ok(UplinkStep::Frame)
 }
 /// QUIC datagram 单帧 payload 上限：1200（Go `hysteria.MaxDatagramFrameSize`）
 /// − 4（InterConn session id 信封）− 9（quinn `Datagram::SIZE_BOUND` 帧界）=

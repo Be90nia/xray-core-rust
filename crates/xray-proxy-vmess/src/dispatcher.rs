@@ -853,6 +853,10 @@ impl AsyncWrite for VmessUdpConn {
         let this = &mut *self;
         // 上一轮已收下 buf（Pending 重入）→ 只排干，不再重复喂
         if this.fed == 0 {
+            // End 之后上行已 EOF 收尾：其后字节不拆帧、不报错（End 前的帧已全部下发）
+            if this.unframer.ended() {
+                return Poll::Ready(Ok(buf.len()));
+            }
             let fed = buf.len();
             let cap = this.up_chunk_cap;
             let mut framed = std::mem::take(&mut this.wpending);
