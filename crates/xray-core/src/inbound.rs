@@ -3237,24 +3237,45 @@ fn sockaddr_storage_to_addr(ss: &libc::sockaddr_storage) -> Option<std::net::Soc
     }
 }
 
+/// [`spawn_inbounds`] 的部分成功错误（GH #592）：已起 listener 的 JoinHandle 随
+/// 错误一并交回，让启动事务能显式 abort+join 收回端口。
+///
+/// 只丢弃这些 handle 等于 detach——listener 任务继续 accept，端口不释放。
+#[derive(Debug)]
+pub struct InboundStartError {
+    /// 失败前已成功启动的 inbound listener 任务（启动序）。
+    pub handles: Vec<JoinHandle<()>>,
+    /// 原始启动错误（已带 inbound tag 上下文）。
+    pub error: std::io::Error,
+}
+
 /// 遍历 BuiltConfig 的 inbounds，经 [`InboundRuntime`] spawn listener tasks。
 ///
-/// 返回每个 inbound 的 JoinHandle（用于优雅关闭）。启动失败的入站带 tag 上抛
-/// （对齐 Go：入站创建失败 → core 启动失败退出）。
+/// 成功返回每个 inbound 的 JoinHandle（用于优雅关闭）。任一入站启动失败即带
+/// tag 上抛（对齐 Go：入站创建失败 → core 启动失败退出），**已起 listener 的
+/// handle 随 [`InboundStartError`] 交回调用方回滚**——本函数不自停已起任务。
 pub async fn spawn_inbounds(
     built: &BuiltConfig,
     runtime: &Arc<InboundRuntime>,
-) -> std::io::Result<Vec<JoinHandle<()>>> {
+) -> Result<Vec<JoinHandle<()>>, InboundStartError> {
     let mut handles = Vec::new();
     for ib in &built.inbounds {
-        // bd 0z7u：绑定失败带 tag 上下文 ERROR 日志后 fatal（对齐 Go xray
-        // 入站创建失败 → core 启动失败退出；裸 io::Error 无 tag 无法定位）。
-        if let Some(handle) = runtime.start_inbound(ib).await.map_err(|e| {
-            tracing::error!(tag = %ib.tag, protocol = %ib.entry.kind, error = %e, "inbound bind failed, aborting startup");
-            std::io::Error::other(format!("inbound `{}` ({}) start failed: {e}", ib.tag, ib.entry.kind))
-        })? {
-            handles.push(handle);
-        }
+        let handle = match runtime.start_inbound(ib).await {
+            Ok(handle) => handle,
+            Err(e) => {
+                // bd 0z7u：绑定失败带 tag 上下文 ERROR 日志后 fatal（对齐 Go xray
+                // 入站创建失败 → core 启动失败退出；裸 io::Error 无 tag 无法定位）。
+                tracing::error!(tag = %ib.tag, protocol = %ib.entry.kind, error = %e, "inbound bind failed, aborting startup");
+                return Err(InboundStartError {
+                    handles,
+                    error: std::io::Error::other(format!(
+                        "inbound `{}` ({}) start failed: {e}",
+                        ib.tag, ib.entry.kind
+                    )),
+                });
+            },
+        };
+        handles.extend(handle);
     }
     // bd 0z7u：启动结束入站绑定汇总（哪些 tag 成功在监听）。
     tracing::info!(
