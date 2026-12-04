@@ -1257,19 +1257,52 @@ mod tests {
 
     /// 运行期读数（bd uaoby R-3）必须与执行点同源：容量读**当下**单例值（运行期按
     /// 实况内存自调，不等于启动快照），软上限读同一个降档值。
+    ///
+    /// 同进程并行用例会经 `budget_report_with` 改写降档值、经桥取还 in-flight 许可，读数
+    /// 窗口内这组进程级原子量可变（bd 5r60y）⇒ 有界重试到「读前快照 == 桥读数 == 读后
+    /// 快照」才断言；超限显式失败——来源不同则永不重合，仍能抓回归。
     #[test]
     fn runtime_stats_read_current_gate_figures() {
-        let plan = xray_frame::budget::plan::MemoryPlan::cached();
-        let budget = xray_frame::budget::inflight::global();
-        let stats = bridge_runtime_stats();
-        assert_eq!(stats.inflight_total, budget.total(), "容量必须是当下值（可被重采样改写）");
-        assert_eq!(stats.inflight_used, budget.used(), "占用同源");
-        assert_eq!(stats.backpressure_waits, budget.backpressure_waits(), "背压计数同源");
-        assert_eq!(stats.soft_limit, plan.effective_max_conns(), "软上限与执行点同一读数");
-        assert!(
-            stats.inflight_total > 0,
-            "容量必须非零（0 = 永不放行，等于把数据面锁死）：{stats:?}"
-        );
+        /// 实现侧四个闸读数：(容量, 占用, 背压等待, 软上限)。
+        type Figures = (usize, usize, u64, usize);
+        fn gate_figures() -> Figures {
+            let budget = xray_frame::budget::inflight::global();
+            (
+                budget.total(),
+                budget.used(),
+                budget.backpressure_waits(),
+                xray_frame::budget::plan::MemoryPlan::cached().effective_max_conns(),
+            )
+        }
+        const ATTEMPTS: usize = 200;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let before = gate_figures();
+            let stats = bridge_runtime_stats();
+            let after = gate_figures();
+            let bridge = (
+                stats.inflight_total,
+                stats.inflight_used,
+                stats.backpressure_waits,
+                stats.soft_limit,
+            );
+            if before == after && bridge == before {
+                assert!(
+                    stats.inflight_total > 0,
+                    "容量必须非零（0 = 永不放行，等于把数据面锁死）：{stats:?}"
+                );
+                return;
+            }
+            if attempt >= ATTEMPTS {
+                panic!(
+                    "运行期读数连续 {ATTEMPTS} 次尝试都无法与执行点稳定同源（读前快照 / \
+                     桥读数 / 读后快照；顺序 = 容量, 占用, 背压等待, 软上限）：{before:?} / \
+                     {bridge:?} / {after:?}；桥全量读数 {stats:?}"
+                );
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// E2（bd 2026-11-08 D-02）：降档 warn 文案承诺的条数 == 写进执行点的条数。

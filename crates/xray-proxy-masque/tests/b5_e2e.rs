@@ -98,10 +98,6 @@ async fn masque_server(tag: &str, dispatch: Arc<dyn DispatchHandler>) -> MasqueS
     }))
     .expect("server settings");
 
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind probe");
-    let addr = probe.local_addr().expect("addr");
-    drop(probe);
-
     let stream = StreamSettings {
         protocol: "masque".into(),
         security: "tls".into(),
@@ -116,17 +112,33 @@ async fn masque_server(tag: &str, dispatch: Arc<dyn DispatchHandler>) -> MasqueS
         })),
         ..StreamSettings::tcp()
     };
-    let (listener, server) = serve(
-        addr,
-        tag,
-        settings,
-        dispatch,
-        ComponentScope::new("b5-e2e"),
-        stream,
-        SocketOptions::default(),
-    )
-    .await
-    .expect("serve masque");
+    // probe 端口从 drop(probe) 到 serve 内部 bind 之间可被同进程并行用例抢走（bd omuo5）
+    // ⇒ AddrInUse 换端口有界重试；serve 会 move 掉 settings/dispatch/scope，逐轮重建。
+    const MAX_PORT_ATTEMPTS: u32 = 8;
+    let mut attempt = 0;
+    let (listener, server) = loop {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind probe");
+        let addr = probe.local_addr().expect("addr");
+        drop(probe);
+        attempt += 1;
+        match serve(
+            addr,
+            tag,
+            settings.clone(),
+            Arc::clone(&dispatch),
+            ComponentScope::new("b5-e2e"),
+            stream.clone(),
+            SocketOptions::default(),
+        )
+        .await
+        {
+            Ok(pair) => break pair,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < MAX_PORT_ATTEMPTS => {
+                continue;
+            },
+            Err(e) => panic!("serve masque: {e:?}（已尝试 {attempt}/{MAX_PORT_ATTEMPTS} 个端口）"),
+        }
+    };
     MasqueServerGuard { listener, server, tmp, pin }
 }
 

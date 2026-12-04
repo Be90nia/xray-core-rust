@@ -8767,12 +8767,31 @@ mod tests {
         assert_eq!(bound.port(), tcp_port, "UDP 与 TCP 同端口");
         drop(udp);
 
-        // UDP 端口已被占 ⇒ 必须返回 Err（旧实现只 warn，TCP 照常服务）
-        let squat = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.expect("squat udp");
-        let squat_port = squat.local_addr().unwrap().port();
-        let tcp2 = InboundTcpListener::bind(&format!("127.0.0.1:{squat_port}"), sockopt)
-            .await
-            .expect("tcp bind on squatted port（TCP/UDP 端口空间独立）");
+        // UDP 端口已被占 ⇒ 必须返回 Err（旧实现只 warn，TCP 照常服务）。
+        // 占号 UDP → 绑同号 TCP 假设该端口号在 TCP 空间空闲，而同进程并行用例可能恰好持有同号
+        // TCP 端口（PR #764 debug 档 Test 实锤 EADDRINUSE；bd k3yih R6b）⇒ AddrInUse 就换一个
+        // UDP 端口重来（有界）；`squat` 一直存活到断言之后。
+        const MAX_SQUAT_ATTEMPTS: u32 = 8;
+        let mut attempt = 0;
+        let (_squat, tcp2) = loop {
+            let squat = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.expect("squat udp");
+            let squat_port = squat.local_addr().unwrap().port();
+            attempt += 1;
+            match InboundTcpListener::bind(&format!("127.0.0.1:{squat_port}"), sockopt.clone())
+                .await
+            {
+                Ok(tcp2) => break (squat, tcp2),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse
+                        && attempt < MAX_SQUAT_ATTEMPTS =>
+                {
+                    drop(squat);
+                },
+                Err(e) => panic!(
+                    "tcp bind on squatted port（TCP/UDP 端口空间独立）: {e:?}（已尝试 {attempt}/{MAX_SQUAT_ATTEMPTS} 个端口）"
+                ),
+            }
+        };
         assert!(
             bind_ss_udp(&tcp2, None).await.is_err(),
             "UDP bind 失败必须上抛（fail-visible），不得静默禁用 UDP relay"
