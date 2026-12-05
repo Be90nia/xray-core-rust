@@ -546,3 +546,171 @@ mod tun_keep_alive_tests {
         );
     }
 }
+
+// ============ bd i1kgv：wireguard 入站 serve 死亡记账 ============
+
+/// WG 的 `start()` 只把主任务投进 handler 自持 scope 便返回（不是 serve loop），
+/// 而监视壳把「serve future 结束 + 令牌未取消」判为死亡 ⇒ 每次启动都记一条假死亡
+/// `serve loop ended without error (listener gone)`。以下三条契约钉住修复语义：
+/// ①生产入口启动不记账；②停机不记账且主任务确实终止；③主任务自行结束仍记账，
+/// reason 指向真实原因。
+mod wireguard_serve_death {
+    use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+    use xray_app_dispatcher::{DispatchHandler, default::SimpleOhm};
+    use xray_common::net::destination::Destination;
+    use xray_conf::{BuiltEntry, BuiltInbound};
+    use xray_transport::link::Link;
+
+    use crate::{
+        arm_builders::inbound::spawn_wireguard_serve,
+        inbound::{dead_inbound_serves, parse_wireguard_inbound_config, spawn_one_inbound},
+    };
+
+    /// 默认出站替身（WG 装配门要求有 default handler；dispatch 不做事）。
+    #[derive(Debug)]
+    struct FakeOutbound;
+
+    impl DispatchHandler for FakeOutbound {
+        fn tag(&self) -> &str {
+            "wg-i1kgv-fake-outbound"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            _link: Link,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+            Box::pin(async {})
+        }
+    }
+
+    fn fake_dispatch() -> Arc<dyn DispatchHandler> {
+        Arc::new(FakeOutbound)
+    }
+
+    /// 最小合法 WG 入站 settings（空 peers 合法；port=0 ⇒ 绑临时端口）。
+    fn settings() -> serde_json::Value {
+        json!({"secretKey": "aa".repeat(32), "peers": [], "port": 0})
+    }
+
+    fn built_inbound(tag: &str) -> BuiltInbound {
+        BuiltInbound {
+            entry: BuiltEntry {
+                kind: "wireguard".to_string(),
+                data: serde_json::to_vec(&settings()).expect("settings"),
+            },
+            tag: tag.to_string(),
+            port: Some(0),
+            listen: Some("127.0.0.1".to_string()),
+            stream_settings_json: None,
+            sniffing_json: None,
+        }
+    }
+
+    async fn new_handler(tag: &str) -> Arc<xray_proxy_wireguard::WireguardInboundHandler> {
+        let data = serde_json::to_vec(&settings()).expect("settings");
+        let (config, port) =
+            parse_wireguard_inbound_config(&data).expect("wireguard inbound settings");
+        Arc::new(
+            xray_proxy_wireguard::WireguardInboundHandler::new(tag, &config, port, fake_dispatch())
+                .await
+                .expect("wireguard inbound handler"),
+        )
+    }
+
+    fn ctx() -> Arc<xray_frame::PluginContext> {
+        Arc::new(xray_frame::PluginContext::for_plugin("wg-i1kgv"))
+    }
+
+    fn died(tag: &str) -> Option<String> {
+        dead_inbound_serves().into_iter().find(|(t, _)| t == tag).map(|(_, r)| r)
+    }
+
+    /// 验收 ①：生产入口启动 WG 入站后不记死亡，运行期 serve 壳也不得自行结束。
+    ///
+    /// 修前：serve future = `start()`（立即返回）⇒ 壳随即结束并落死亡台账。
+    #[tokio::test]
+    async fn wireguard_inbound_start_does_not_record_serve_death() {
+        let tag = "wg-i1kgv-start";
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(fake_dispatch());
+        let token = CancellationToken::new();
+        let handle = spawn_one_inbound(&built_inbound(tag), ohm, None, token.clone(), None)
+            .await
+            .expect("wireguard inbound 装配")
+            .expect("wireguard inbound 必返回 serve 句柄");
+        // 让渡推进 serve 壳到它的第一个等待点（修后：等主任务结局；修前：已结束）。
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !handle.is_finished(),
+            "运行期 serve 壳不得结束（修前 start() 立即返回 ⇒ 壳结束并记假死亡）"
+        );
+        assert_eq!(died(tag), None, "启动不是死亡（bd i1kgv）");
+
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("停机后 serve 句柄必须收敛")
+            .expect("监视壳自身不得 panic");
+        assert_eq!(died(tag), None, "停机不是死亡");
+    }
+
+    /// 验收 ②：停机不记账，且主任务确实终止（让渡等终局，不用计时断言）。
+    #[tokio::test]
+    async fn wireguard_shutdown_stops_main_task_without_death() {
+        let tag = "wg-i1kgv-shutdown";
+        let handler = new_handler(tag).await;
+        let token = CancellationToken::new();
+        let handle =
+            spawn_wireguard_serve(&ctx(), tag.to_string(), token.clone(), Arc::clone(&handler));
+        // 确定性排序：先等主任务真的被启动，再停机——否则监视壳可能先判令牌、
+        // serve future 从未被 poll（主任务压根没起，后面的「已终局」断言无意义）。
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !handler.main_task_started() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("serve future 必须先启动 WG 主任务");
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("停机后 serve 句柄必须收敛")
+            .expect("监视壳自身不得 panic");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !handler.main_task_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("停机后 WG 主任务必须已终局（不能只靠 future drop 停任务）");
+        assert_eq!(died(tag), None, "停机不是死亡");
+    }
+
+    /// 验收 ③：主任务自行结束 ⇒ 死亡台账一条，reason 指向真实原因。
+    #[tokio::test]
+    async fn wireguard_main_task_self_exit_records_real_reason() {
+        let tag = "wg-i1kgv-self-exit";
+        let handler = new_handler(tag).await;
+        let handle = spawn_wireguard_serve(
+            &ctx(),
+            tag.to_string(),
+            CancellationToken::new(),
+            Arc::clone(&handler),
+        );
+        // 注入「自行结束」（permit 留存 ⇒ 主任务是否已启动都不影响时序）。
+        handler.inject_main_task_exit();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("主任务自行结束后 serve 句柄必须收敛")
+            .expect("监视壳自身不得 panic");
+        let reason = died(tag).expect("主任务自行结束必须落死亡台账");
+        assert!(reason.contains("injected exit"), "reason 必须指向真实原因，got: {reason}");
+        assert!(!reason.contains("listener gone"), "reason 不得是旧的假死亡文案：{reason}");
+    }
+}

@@ -17,6 +17,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -30,7 +31,7 @@ use skeleton_infra::fx::{FxScope, Spawned};
 use smoltcp::{iface::SocketHandle, wire::IpEndpoint};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Mutex as AsyncMutex, mpsc},
+    sync::{Mutex as AsyncMutex, Notify, mpsc},
     time::interval,
 };
 use xray_app_dispatcher::{AccessContext, DispatchHandler, UdpDispatchSession};
@@ -71,6 +72,9 @@ const FINISH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// 单会话待发数据报队列上限（Go `udpQueueLimit = 1024` 同值，满即丢）。
 const WG_UDP_QUEUE_CAP: usize = 1024;
 
+/// 主任务结局：`None` = 停机信号先到；`Some(reason)` = 主任务自行结束（真实原因）。
+type MainExit = Option<&'static str>;
+
 /// WireGuard 入站 Handler。
 ///
 /// 持有 driver + 监听状态 + 监听端口 + dispatcher handler。
@@ -86,6 +90,9 @@ pub struct WireguardInboundHandler {
     /// 组件内自持托管 scope（B6，app 家族同款）：start 主任务与 accept 循环内
     /// 的 sweep/dispatch 托管面任务统一经此 spawn。
     fx: Arc<FxScope>,
+    /// 内部终止口（`inject_main_task_exit`，生产零调用）：让主任务按「自行结束」
+    /// 结局退出，供 serve 壳死亡台账契约测试用。
+    injected_exit: Arc<Notify>,
     /// smoltcp 网栈句柄（与 driver 共享）。
     netstack: Arc<AsyncMutex<WgNetStack>>,
     /// dispatcher handler（TCP accept 后桥接到 outbound）。
@@ -153,6 +160,7 @@ impl WireguardInboundHandler {
             registry,
             join: ParkMutex::new(None),
             fx: Arc::new(FxScope::new()),
+            injected_exit: Arc::new(Notify::new()),
             netstack,
             dispatch,
         })
@@ -176,6 +184,69 @@ impl WireguardInboundHandler {
     /// - [`InboundError::AlreadyStarted`]：重复启动。
     /// - [`InboundError::Closed`]：driver 槽为空。
     pub(crate) fn do_start(&self) -> std::result::Result<(), InboundError> {
+        // 本路径不观察主任务结局（停机靠 `close()` abort）：结局接收端在此丢弃。
+        self.spawn_main_task(std::future::pending::<()>()).map(|_| ())
+    }
+
+    /// 装配路径：启动主任务并等它结束，主任务**自己**听 `shutdown`。
+    ///
+    /// `start()` 只把主任务投进组件自持 scope 便返回，**不是** serve loop ⇒ 装配
+    /// 时交出的 serve future 必须是「等主任务结局」，否则监视壳每次启动都看到
+    /// serve 正常结束并记一条假死亡（bd i1kgv）。停机令牌同时交给主任务自听：
+    /// 监视壳先判令牌把本 future drop 掉时，主任务仍会自己退出（不押在 drop 上）。
+    ///
+    /// # Errors
+    ///
+    /// 启动失败（重复启动 / driver 槽空），或主任务**非停机**结局——Err 文案即
+    /// 真实原因（driver/accept 循环终止、panic、被中止），由 serve 壳落死亡台账。
+    pub async fn serve_until_exit<F>(&self, shutdown: F) -> std::io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let exit = self
+            .spawn_main_task(shutdown)
+            .map_err(|e| std::io::Error::other(format!("wireguard inbound: {e}")))?;
+        match exit.await {
+            Ok(None) => Ok(()),
+            Ok(Some(reason)) => Err(std::io::Error::other(reason)),
+            // 结局发送端随 abort/panic 消亡：结局不可得，按非停机死亡上报。
+            Err(_) => Err(std::io::Error::other(
+                "wireguard main task ended without reason (panicked or aborted)",
+            )),
+        }
+    }
+
+    /// 主任务是否已启动（诊断/测试用；未启动 false）。
+    #[must_use]
+    pub fn main_task_started(&self) -> bool {
+        self.join.lock().is_some()
+    }
+
+    /// 主任务是否已终局（诊断/测试用；未启动恒 false）。
+    #[must_use]
+    pub fn main_task_finished(&self) -> bool {
+        self.join.lock().as_ref().is_some_and(Spawned::is_finished)
+    }
+
+    /// 测试注入口（生产零调用）：让主任务走「自行结束」结局退出，供 serve 壳的
+    /// 死亡台账契约测试制造**非停机**结束。
+    ///
+    /// 走 [`Notify`]（permit 会留存）⇒ 主任务启动前后调用都可，不依赖时序。
+    #[doc(hidden)]
+    pub fn inject_main_task_exit(&self) {
+        self.injected_exit.notify_one();
+    }
+
+    /// 启动主任务（driver + accept loop 同 task select），返回结局接收端。
+    ///
+    /// 结局：`None` = 停机先到；`Some(reason)` = 主任务自行结束（真实原因）。
+    fn spawn_main_task<F>(
+        &self,
+        shutdown: F,
+    ) -> std::result::Result<tokio::sync::oneshot::Receiver<MainExit>, InboundError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         if self.started.swap(true, Ordering::SeqCst) {
             return Err(InboundError::AlreadyStarted(self.tag.clone()));
         }
@@ -185,23 +256,35 @@ impl WireguardInboundHandler {
         let netstack = Arc::clone(&self.netstack);
         let registry = Arc::clone(&self.registry);
         let dispatch = Arc::clone(&self.dispatch);
+        let injected_exit = Arc::clone(&self.injected_exit);
 
         // B6（bd t975）：主任务（driver + accept loop select!）经组件自持 scope
         // 托管；close 显式 abort 语义不变，组件释放兜底 abort。
         // 接收者（self.fx）与被 future 捕获的绑定（fx）分离，规避 E0505。
         let fx = Arc::clone(&self.fx);
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
         let main_task = async move {
-            // driver loop 与 accept loop 在同一 task 内 select! 并发
-            tokio::select! {
-                _ = driver.main_loop() => {}
-                _ = wg_accept_loop(netstack, registry, dispatch, fx) => {}
-            }
+            // biased + 停机优先：停机瞬间 driver 恰好退出不得被误记成死亡。
+            let exit = tokio::select! {
+                biased;
+                _ = shutdown => None,
+                _ = injected_exit.notified() => {
+                    Some("wireguard main task stopped by injected exit")
+                }
+                _ = driver.main_loop() => Some("wireguard driver loop exited"),
+                _ = wg_accept_loop(netstack, registry, dispatch, fx) => {
+                    Some("wireguard accept loop exited")
+                }
+            };
+            // 结局供装配路径区分停机/死亡；`do_start` 等不观察结局的路径 send
+            // 失败属预期（接收端已随调用方丢弃）。
+            let _ = exit_tx.send(exit);
         };
         let handle = self.fx.spawn_tracked(main_task).expect("internal FxScope is never closed");
         *self.join.lock() = Some(handle);
         crate::WG_LOG
             .info(format!("wireguard inbound started tag={} port={}", self.tag, self.port));
-        Ok(())
+        Ok(exit_rx)
     }
 
     /// 同步关闭核心——proxyman 适配器复用。
