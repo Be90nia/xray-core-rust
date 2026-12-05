@@ -135,7 +135,8 @@ const MAX_INFLIGHT_POSTS: usize = 4;
 /// - `client`: 已配置的 [`DefaultDialerClient`]（多线程共享，[`Arc`] 包）
 /// - `base_uri`: 完整 URL（`scheme://host/path`，不含 session_id；由调用方构造）
 /// - `session_id`: uuid 字符串（由调用方生成，对应 Go `uuid.New()`）
-/// - `sc_max_each_post_bytes`: 单 POST body 最大字节数（packet 切片阈值）
+/// - `sc_max_each_post_bytes`: 单 POST body 最大字节数（packet 切片阈值）；`0` 返回
+///   [`SplitHttpError::InvalidConfig`]（切片阈值契约 ≥ 1）
 /// - `sc_min_posts_interval_ms`: 两次 POST 最小间隔（毫秒；0 表示不限）
 #[allow(
     clippy::disallowed_methods,
@@ -149,6 +150,14 @@ pub async fn dial_packet_up(
     sc_max_each_post_bytes: usize,
     sc_min_posts_interval_ms: RangeConfig,
 ) -> Result<PacketUpConn> {
+    // 切片阈值契约 ≥ 1：0 ⇒ 读缓冲为空，首读即 0 字节当 EOF、上行泵静默退出。配置来源
+    // 由 `Config::sampled_sc_max_each_post_bytes` 在分发前校验，这里只兜直接调用方
+    // （修前 `.max(1)` 把 0 夹成 1 字节切片，属同类掩盖）。
+    if sc_max_each_post_bytes == 0 {
+        return Err(SplitHttpError::InvalidConfig(
+            "scMaxEachPostBytes slice threshold must be greater than 0, got 0".into(),
+        ));
+    }
     // 1. GET 下载流（stream-down，lazy reader——POST 上传任务见下）。
     // close 信号：SplitConn drop（连接关闭）即终止 GET——hyper 连接按不可复用
     // 处理（h1 关 TCP / h2 RST_STREAM），服务端据此清理会话和桥接链（Go
@@ -181,7 +190,7 @@ pub async fn dial_packet_up(
         let mut seq: u64 = 0;
         // 单缓冲：整条连接只分配一次读缓冲；chunk 按实际长度拷出，交互小包不背
         // max_post 的分配账（数据面分配纪律见本 crate clippy.toml）。
-        let mut buf = vec![0u8; sc_max_each_post_bytes.max(1)];
+        let mut buf = vec![0u8; sc_max_each_post_bytes];
         let in_flight = Arc::new(Semaphore::new(MAX_INFLIGHT_POSTS));
         let mut posts: JoinSet<Result<()>> = JoinSet::new();
         let mut last_write = std::time::Instant::now();
@@ -502,19 +511,14 @@ pub async fn dial(
 
     match mode.as_str() {
         "packet-up" => {
-            let sc_max = config.normalized_sc_max_each_post_bytes();
             let sc_min = config.normalized_sc_min_posts_interval_ms();
-            // H11：Go dialer.go:464 maxUploadSize 每连接 rand() 采样一次
-            // （此前恒取 from——自定义 range 下性能坍塌 + 定长流量指纹）。
-            dial_packet_up(
-                client,
-                download,
-                base_uri,
-                session_id,
-                sc_max.rand().max(1) as usize,
-                sc_min,
-            )
-            .await
+            // H11：Go dialer.go:460 maxUploadSize 每连接 rand() 采样一次
+            // （此前恒取 from——自定义 range 下性能坍塌 + 定长流量指纹）。非法范围
+            // 在此 typed Err——Go dialer.go:456-458 对 `From <= 0` 是 panic，原
+            // `.max(1)` 则把负采样夹成 1 字节切片照常出网。
+            let sc_max_each_post_bytes = config.sampled_sc_max_each_post_bytes()?;
+            dial_packet_up(client, download, base_uri, session_id, sc_max_each_post_bytes, sc_min)
+                .await
         },
         "stream-up" => dial_stream_up(client, download, base_uri, session_id).await,
         "stream-one" => dial_stream_one(client, base_uri, session_id).await,
@@ -823,15 +827,15 @@ where
 
     match mode.as_str() {
         "packet-up" => {
-            let sc_max = config.normalized_sc_max_each_post_bytes();
             let sc_min = config.normalized_sc_min_posts_interval_ms();
-            // H11：同 dial_packet_up——每连接 rand() 采样。
+            // H11：同 dial_packet_up——每连接 rand() 采样；非法范围同样在拨号前 typed Err。
+            let sc_max_each_post_bytes = config.sampled_sc_max_each_post_bytes()?;
             dial_h3_packet_up(
                 client,
                 download,
                 base_uri,
                 session_id,
-                sc_max.rand().max(1) as usize,
+                sc_max_each_post_bytes,
                 sc_min,
             )
             .await
@@ -1089,6 +1093,166 @@ mod tests {
         assert!(
             matches!(err, SplitHttpError::InvalidUrl(m) if m.contains("unknown splithttp mode"))
         );
+    }
+
+    /// 不出网的 h2/h1 客户端：拨号目标指向本机必拒端口（127.0.0.1:9）。
+    /// 「先校验后拨号」只看错误类型——配置错误必须是 `InvalidConfig`，而不是连到
+    /// 对端之后的拨号失败。
+    fn loopback_client(
+        config: Arc<Config>,
+    ) -> Arc<crate::mux::XmuxClient<Arc<DefaultDialerClient>>> {
+        ensure_crypto_provider();
+        let tls = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let client = Arc::new(DefaultDialerClient::new(
+            config,
+            #[allow(clippy::useless_conversion)] // 存量清零批次
+            tls.into(),
+            DialTarget {
+                host: "127.0.0.1".into(),
+                port: 9,
+                sni: String::new(),
+                sockopt: Default::default(),
+            },
+            None,
+            None,
+            None,
+        ));
+        crate::mux::wrap_xmux_client(client)
+    }
+
+    /// GH #572：非法 `scMaxEachPostBytes`（负 / 零下界 / 倒序）在**拨号前**返回 typed
+    /// 配置错误。Go 在此处 panic（`dialer.go:456-458`）；修前 Rust 用 `.max(1)` 把
+    /// 采样值夹成 1 字节切片后照常出网，掩盖非法配置。
+    #[tokio::test]
+    async fn dial_packet_up_rejects_invalid_sc_max_each_post_bytes_before_network() {
+        for (from, to) in [(-5, -5), (-5, 5), (0, 8), (900_000, 100_000)] {
+            let config = Arc::new(Config {
+                mode: "packet-up".into(),
+                sc_max_each_post_bytes: Some(RangeConfig::new(from, to)),
+                ..Default::default()
+            });
+            let client = loopback_client(Arc::clone(&config));
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                dial(client, None, Arc::clone(&config), "http", "127.0.0.1", false),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("from={from} to={to}: dial 未在 5s 内返回"));
+            let Err(err) = result else {
+                panic!("from={from} to={to}: 非法 scMaxEachPostBytes 必须 Err");
+            };
+            assert!(
+                matches!(&err, SplitHttpError::InvalidConfig(m)
+                    if m.contains("scMaxEachPostBytes") && m.contains(&format!("from={from} to={to}"))),
+                "from={from} to={to}: {err}"
+            );
+        }
+    }
+
+    /// GH #572：packet-up 切片阈值契约 ≥ 1。修前 `.max(1)` 把 0 夹成 1 字节切片照常
+    /// 出网；0 若不夹则读缓冲为空、上行泵首读即当 EOF 静默退出——直接调用方传 0
+    /// 必须 typed Err 且不触达网络。
+    #[tokio::test]
+    async fn dial_packet_up_rejects_zero_slice_threshold_without_network() {
+        let config = Arc::new(Config { mode: "packet-up".into(), ..Default::default() });
+        let client = loopback_client(Arc::clone(&config));
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            dial_packet_up(
+                client,
+                None,
+                "http://127.0.0.1/x/".into(),
+                "sid".into(),
+                0,
+                RangeConfig::new(0, 0),
+            ),
+        )
+        .await
+        .expect("0 阈值必须立即返回");
+        let Err(err) = result else { panic!("0 阈值必须 Err") };
+        assert!(
+            matches!(&err, SplitHttpError::InvalidConfig(m) if m.contains("scMaxEachPostBytes")),
+            "{err}"
+        );
+    }
+
+    /// 永不出网的 H3 桩：网络面方法一旦被触达即 panic（抓「未校验先出网」的现行）。
+    #[derive(Clone)]
+    struct ParkedH3Conn;
+
+    impl crate::h3_client::H3ClientLike for ParkedH3Conn {
+        async fn open_stream(
+            &self,
+            _base_uri: &str,
+            _session_id: &str,
+            _body: Option<Vec<u8>>,
+            _close: Option<crate::client::CloseSignal>,
+        ) -> Result<(crate::connection::DownloadBody, std::net::SocketAddr, std::net::SocketAddr)>
+        {
+            panic!("open_stream must not be reached: config must be rejected before network")
+        }
+
+        async fn open_stream_uploading<S>(
+            &self,
+            _base_uri: &str,
+            _session_id: &str,
+            _body_stream: S,
+            _upload_only: bool,
+        ) -> Result<(
+            Option<crate::connection::DownloadBody>,
+            std::net::SocketAddr,
+            std::net::SocketAddr,
+        )>
+        where
+            S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
+        {
+            panic!("open_stream_uploading must not be reached")
+        }
+
+        async fn post_packet(
+            &self,
+            _base_uri: &str,
+            _session_id: &str,
+            _seq_str: &str,
+            _payload: bytes::Bytes,
+            _permit_slot: Option<crate::client::PermitSlot>,
+        ) -> Result<()> {
+            panic!("post_packet must not be reached")
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    impl crate::mux::XmuxConn for ParkedH3Conn {
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    /// GH #572：H3 出站分发同 h2/h1——非法 `scMaxEachPostBytes` 在触达连接前返回
+    /// typed 配置错误（修前 `.max(1)` 夹住后照常出网 ⇒ 桩的 `open_stream` 被触达）。
+    #[tokio::test]
+    async fn dial_h3_rejects_invalid_sc_max_each_post_bytes_before_network() {
+        for (from, to) in [(-5, -5), (0, 8), (900_000, 100_000)] {
+            let config = Arc::new(Config {
+                mode: "packet-up".into(),
+                sc_max_each_post_bytes: Some(RangeConfig::new(from, to)),
+                ..Default::default()
+            });
+            let client = crate::mux::wrap_xmux_client(ParkedH3Conn);
+            let Err(err) = dial_h3(client, None, Arc::clone(&config), "https", "h", false).await
+            else {
+                panic!("from={from} to={to}: 非法 scMaxEachPostBytes 必须 Err");
+            };
+            assert!(
+                matches!(&err, SplitHttpError::InvalidConfig(m) if m.contains("scMaxEachPostBytes")),
+                "from={from} to={to}: {err}"
+            );
+        }
     }
 
     // ===== dial_h3() 未知 mode 错误路径（不发起网络） =====

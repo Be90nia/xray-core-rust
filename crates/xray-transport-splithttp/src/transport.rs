@@ -273,7 +273,7 @@ async fn listen_tcp(
     // 保证（§2.2 Q3）。
     let listener_scope = xray_frame::scope::ComponentScope::new("splithttp-hub");
     let h2_params = parse_h2_params(config)?;
-    let ctx = build_context(config, local, handler, &listener_scope, h2_params);
+    let ctx = build_context(config, local, handler, &listener_scope, h2_params)?;
     let hub_scope = ctx.sessions.scope().clone();
     crate::LOG.info(format!("{local} listening TCP for XHTTP"));
 
@@ -387,7 +387,7 @@ pub async fn listen_unix_splithttp(
         });
     let listener_scope = xray_frame::scope::ComponentScope::new("splithttp-hub");
     let h2_params = parse_h2_params(&config)?;
-    let ctx = build_context(&config, local, handler, &listener_scope, h2_params);
+    let ctx = build_context(&config, local, handler, &listener_scope, h2_params)?;
     // §3.5.6 ①类托管：hub 级托管口（同 TCP 路径：SessionMap 持弱引用，owner 在
     // listener 字段）。任务住在本账本里 ⇒ 只持弱引用句柄（B2 破环）。
     let hub_scope = ctx.sessions.scope().clone();
@@ -986,7 +986,7 @@ async fn listen_h3(
     let listener_scope = xray_frame::scope::ComponentScope::new("splithttp-hub");
     // h3 无 h2 面：Go 同样只在 tcp/unix 分支读 `h2Params`（hub.go:559-565 在
     // `if l.listener != nil` 内）⇒ h3 不解析、不因此拒启。
-    let ctx = build_context(config, local, handler, &listener_scope, None);
+    let ctx = build_context(config, local, handler, &listener_scope, None)?;
     crate::LOG.info(format!("{local} listening QUIC for XHTTP/3"));
 
     let listener_endpoint = endpoint.clone();
@@ -1234,14 +1234,16 @@ fn parse_h2_params(config: &Config) -> io::Result<Option<Arc<crate::h2_params::H
 ///
 /// `scope` 为 hub 账本 owner（在 listen 入口创建、由 listener 字段持有）；本上下文
 /// 内的 `SessionMap` 只取弱引用句柄（B2 破环：任务不得持账本 owner 强引用）。
+/// `scMaxEachPostBytes` 非法（绕过配置入口直接构造的 `Config`）⇒ `Err`，不回绕成
+/// 巨大上限。
 fn build_context(
     config: &Arc<Config>,
     local: SocketAddr,
     handler: ConnHandler,
     scope: &xray_frame::scope::ComponentScope,
     h2_params: Option<Arc<crate::h2_params::H2Params>>,
-) -> Arc<HandlerContext> {
-    Arc::new(HandlerContext {
+) -> io::Result<Arc<HandlerContext>> {
+    Ok(Arc::new(HandlerContext {
         config: Arc::clone(config),
         h2_params,
         host: config.host.clone(),
@@ -1250,8 +1252,10 @@ fn build_context(
         sessions: Arc::new(SessionMap::new(scope)),
         conn_handler: Arc::new(ConnHandlerAdapter(handler)),
         max_buffered_posts: config.normalized_sc_max_buffered_posts() as usize,
-        sc_max_each_post_bytes: config.normalized_sc_max_each_post_bytes().to as usize,
-    })
+        sc_max_each_post_bytes: config
+            .sc_max_each_post_bytes_limit()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
+    }))
 }
 
 /// `ConnHandler`（registry 的 `Arc<dyn Fn(Box<dyn Connection>)>`）→ `HubConnHandler`。
@@ -1333,7 +1337,8 @@ mod tests {
         let handle = owner.downgrade();
         let config = Arc::new(crate::register::parse_splithttp_config(None).expect("parse config"));
         let (handler, _count) = greeting_handler();
-        let ctx = build_context(&config, "127.0.0.1:1".parse().unwrap(), handler, &owner, None);
+        let ctx = build_context(&config, "127.0.0.1:1".parse().unwrap(), handler, &owner, None)
+            .expect("build context");
 
         // 每连接任务形态：持 `Arc<HandlerContext>`（生产路径的捕获链）
         let conn_ctx = Arc::clone(&ctx);
@@ -1546,6 +1551,89 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 1, "handler should see 1 conn");
     }
 
+    /// GH #572：非法 `scMaxEachPostBytes` 在真实监听入口拒启，不得带病监听。修前
+    /// 负上界经 `to as usize` 回绕成巨大上限（等于关掉请求体上限）后照常返回 listener。
+    #[tokio::test]
+    async fn listen_rejects_non_positive_sc_max_each_post_bytes() {
+        for (json, needle) in [
+            (r#"-5"#, "from=-5 to=-5"),
+            (r#"{"from":-5,"to":5}"#, "from=-5 to=5"),
+            (r#"{"from":0,"to":8}"#, "from=0 to=8"),
+        ] {
+            let settings = StreamSettings {
+                protocol: "splithttp".into(),
+                transport_json: Some(
+                    serde_json::from_str(&format!(r#"{{"scMaxEachPostBytes":{json}}}"#)).unwrap(),
+                ),
+                ..Default::default()
+            };
+            let listener = listen_splithttp(
+                "127.0.0.1:0".parse().unwrap(),
+                &settings,
+                &SocketOptions::default(),
+                Arc::new(|_conn: Box<dyn Connection>| {}),
+            )
+            .await;
+            let err = listener
+                .err()
+                .unwrap_or_else(|| panic!("{json}: 非法 scMaxEachPostBytes 必须拒启"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{json}");
+            let msg = err.to_string();
+            assert!(msg.contains("scMaxEachPostBytes") && msg.contains(needle), "{json}: {msg}");
+        }
+    }
+
+    /// GH #572：服务端构建上下文时对绕过配置入口直接构造的 `Config` 同样把关——
+    /// 非法 `scMaxEachPostBytes` ⇒ `Err`（修前 `to as usize` 把负上界回绕成巨大上限），
+    /// 合法值给出确定上限。
+    #[tokio::test]
+    async fn build_context_rejects_invalid_sc_max_each_post_bytes() {
+        let owner = xray_frame::scope::ComponentScope::new("splithttp-hub-test");
+        let (handler, _count) = greeting_handler();
+        for (from, to) in [(-5, -5), (-5, 5), (0, 8), (900_000, 100_000)] {
+            let config = Arc::new(Config {
+                sc_max_each_post_bytes: Some(crate::config::RangeConfig::new(from, to)),
+                ..Default::default()
+            });
+            let Err(err) = build_context(
+                &config,
+                "127.0.0.1:1".parse().unwrap(),
+                handler.clone(),
+                &owner,
+                None,
+            ) else {
+                panic!("from={from} to={to}: 非法 scMaxEachPostBytes 必须 Err");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "from={from} to={to}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scMaxEachPostBytes") && msg.contains(&format!("from={from} to={to}")),
+                "{msg}"
+            );
+        }
+        for (sc, expected) in [
+            (None, 1_000_000usize),
+            (Some((0, 0)), 1_000_000),
+            (Some((1, 1)), 1),
+            (Some((2_000_000, 2_000_000)), 2_000_000),
+        ] {
+            let config = Arc::new(Config {
+                sc_max_each_post_bytes: sc
+                    .map(|(from, to)| crate::config::RangeConfig::new(from, to)),
+                ..Default::default()
+            });
+            let ctx = build_context(
+                &config,
+                "127.0.0.1:1".parse().unwrap(),
+                handler.clone(),
+                &owner,
+                None,
+            )
+            .expect("合法 scMaxEachPostBytes");
+            assert_eq!(ctx.sc_max_each_post_bytes, expected, "{sc:?}");
+        }
+    }
+
     /// H3 server 接收：alpn=["h3"] → QUIC listener；quinn+h3 客户端 GET stream-one。
     #[tokio::test]
     async fn h3_server_receives_stream_one() {
@@ -1653,8 +1741,22 @@ mod tests {
             if let Some(entered) = self.entered.lock().expect("parked verifier lock").take() {
                 let _ = entered.send(());
             }
+            // bd 6qf1b：本回调跑在 tokio runtime worker 上。纯 `thread::sleep` 会
+            // **占住**该 worker；CI runner 只有 4 vCPU，多个 stall 型测试叠加时
+            // worker 被占满 ⇒ 连 `tokio::time::timeout` 的定时器都得不到 poll，
+            // 测试表现为「无 panic、无输出、挂死数十分钟」（本地核多不复现）。
+            // 故在多线程 runtime 上用 `block_in_place` 让运行时补 worker。
+            let multi_thread = tokio::runtime::Handle::try_current()
+                .map(|h| matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread))
+                .unwrap_or(false);
             while !self.release.load(std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                if multi_thread {
+                    tokio::task::block_in_place(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    });
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
             }
             Err(rustls::Error::General("parked verifier released".into()))
         }
@@ -1687,13 +1789,23 @@ mod tests {
         }
     }
 
-    /// 测试收尾守卫（rd8yj 同款）：无论断言过红，Drop 都解除验证器自旋——
-    /// 否则 panic 路径下 quinn 驱动线程卡在自旋里，测试进程 runtime drop 卡死。
-    struct ReleaseGuard(Arc<std::sync::atomic::AtomicBool>);
+    /// 测试收尾守卫（bd 6qf1b）：无论断言过红，Drop 都解除验证器自旋**并关闭
+    /// 两端 endpoint**——否则 panic 路径下自旋虽解（ParkedVerifier 退出），
+    /// `hang_ep`/`keepalive` 却走普通 Drop 而非 `close()`，quinn 驱动仍持 socket
+    /// ⇒ 测试进程在退出阶段永挂。`quinn::Endpoint: Clone` 且 `close` 对 clone
+    /// 生效；close 幂等（覆写同一 close flag + 对残余连接重播 Close），正常路径
+    /// 清理块已显式 close，此处重复调用无副作用。
+    struct CleanupGuard {
+        release: Arc<std::sync::atomic::AtomicBool>,
+        ep: quinn::Endpoint,
+        keepalive: quinn::Endpoint,
+    }
 
-    impl Drop for ReleaseGuard {
+    impl Drop for CleanupGuard {
         fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.release.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.ep.close(0u32.into(), b"panic cleanup");
+            self.keepalive.close(0u32.into(), b"panic cleanup");
         }
     }
 
@@ -1747,14 +1859,14 @@ mod tests {
         let config = Arc::new(crate::register::parse_splithttp_config(None).expect("parse config"));
         let (handler, _count) = greeting_handler();
         let owner = xray_frame::scope::ComponentScope::new("splithttp-hub-test");
-        let ctx = build_context(&config, server_addr, handler, &owner, None);
+        let ctx =
+            build_context(&config, server_addr, handler, &owner, None).expect("build context");
         let gate = xray_transport::handshake_gate::HandshakeGate::new(1); // 容量 1：单名额可观测
         let _ = spawn_h3_accept(&owner, endpoint, Arc::clone(&gate), ctx);
 
         // 永挂验证器客户端：占住唯一名额（entered ⇒ 服务器已接纳、许可已被占）。
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _release_guard = ReleaseGuard(Arc::clone(&release));
         let mut hang_tls = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(ParkedVerifier {
@@ -1767,12 +1879,20 @@ mod tests {
         hang_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(hang_tls).unwrap(),
         )));
+        // panic 安全收尾（bd 6qf1b）：endpoint 一旦存在即入守卫——`connect` 的
+        // unwrap、15s/60s 窗 expect、观测窗后的断言，任何一条 panic 路径都由
+        // Drop 关闭两端 endpoint，进程才退得出去。
+        let _cleanup_guard = CleanupGuard {
+            release: Arc::clone(&release),
+            ep: hang_ep.clone(),
+            keepalive: keepalive.clone(),
+        };
         // 不 await Connecting：Initial 由 endpoint 驱动发出，握手卡死在验证器。
         let _connecting = hang_ep.connect(server_addr, "localhost").unwrap();
 
-        tokio::time::timeout(Duration::from_secs(15), entered_rx)
+        tokio::time::timeout(Duration::from_secs(60), entered_rx)
             .await
-            .expect("verifier must be reached within 15s (stall not established)")
+            .expect("verifier must be reached within 60s (stall not established)")
             .expect("entered channel");
         let admitted_at = std::time::Instant::now();
 
@@ -1799,8 +1919,8 @@ mod tests {
         // ---- 清理先行（此时不得有任何 panic）：解除自旋 + 关两端 endpoint ----
         release.store(true, std::sync::atomic::Ordering::SeqCst);
         drop(_connecting);
-        drop(hang_ep);
         tokio::time::sleep(Duration::from_millis(200)).await;
+        hang_ep.close(0u32.into(), b"test done");
         keepalive.close(0u32.into(), b"test done");
 
         // ---- 断言（全部在清理之后）----

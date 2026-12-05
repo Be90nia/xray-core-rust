@@ -470,6 +470,56 @@ impl Config {
         }
     }
 
+    /// [`Self::normalized_sc_max_each_post_bytes`] 的受校验形态：归一化结果必须
+    /// `from > 0`、`to > 0`、`from <= to`，否则返回点名字段与实际值的文案。两条配置
+    /// 入口（JSON [`crate::register::parse_splithttp_config`] / proto
+    /// [`Self::from_proto`]）与运行期消费点（[`Self::sc_max_each_post_bytes_limit`] /
+    /// [`Self::sampled_sc_max_each_post_bytes`]）共用同一判据。
+    ///
+    /// Go 配置期不校验，恶果留到运行期：出站 packet-up 拨号见 `From <= 0` 直接 panic
+    /// （`dialer.go:456-458`）；服务端把 `To` 当上限（`hub.go:188`），负值让正常载荷
+    /// 全 413，proto 倒序时出站采样（`RandBetween` 会交换，`config.go:491-496`）可超过
+    /// 服务端上限。本仓口径是 fail-visible 的配置错误，且在入口即拒。JSON 入口的倒序
+    /// 已先按 Go `ensureOrder` 交换，不在此列。
+    pub(crate) fn validated_sc_max_each_post_bytes(
+        &self,
+    ) -> std::result::Result<RangeConfig, String> {
+        let range = self.normalized_sc_max_each_post_bytes();
+        if range.from > 0 && range.to > 0 && range.from <= range.to {
+            Ok(range)
+        } else {
+            Err(format!(
+                "splithttpSettings.scMaxEachPostBytes must satisfy from > 0, to > 0 and \
+                 from <= to, got from={} to={}",
+                range.from, range.to
+            ))
+        }
+    }
+
+    /// 服务端消费口：受校验上界（Go `hub.go:188` `int(...To)`——有符号 `int` 不回绕；
+    /// `as usize` 会把负数回绕成巨大上限，等于关掉请求体上限）。
+    pub(crate) fn sc_max_each_post_bytes_limit(&self) -> Result<usize> {
+        let to = self.validated_sc_max_each_post_bytes().map_err(SplitHttpError::InvalidConfig)?.to;
+        usize::try_from(to).map_err(|_| {
+            SplitHttpError::InvalidConfig(format!(
+                "scMaxEachPostBytes.to={to} does not fit in usize"
+            ))
+        })
+    }
+
+    /// 出站消费口：每连接采样一次（Go `dialer.go:460` `maxUploadSize := ...rand()`）
+    /// 并 checked 换算到 `usize` 域。Go dialer.go:456-458 对 `From <= 0` 是 panic，
+    /// 本仓是 typed Err。
+    pub(crate) fn sampled_sc_max_each_post_bytes(&self) -> Result<usize> {
+        let sample =
+            self.validated_sc_max_each_post_bytes().map_err(SplitHttpError::InvalidConfig)?.rand();
+        usize::try_from(sample).map_err(|_| {
+            SplitHttpError::InvalidConfig(format!(
+                "scMaxEachPostBytes sampled {sample} does not fit in usize"
+            ))
+        })
+    }
+
     /// 两次 POST 最小间隔（毫秒）范围。None 或 `to=0` 返回默认 `30..=30`。
     #[must_use]
     pub fn normalized_sc_min_posts_interval_ms(&self) -> RangeConfig {
@@ -696,6 +746,7 @@ impl Config {
             h2_params: p.h2_params,
         };
         validate_session_id(&cfg.session_id_table, cfg.session_id_length)?;
+        cfg.validated_sc_max_each_post_bytes().map_err(SplitHttpError::InvalidConfig)?;
         Ok(cfg)
     }
 
@@ -1224,6 +1275,51 @@ mod tests {
         };
         let r = cfg.normalized_sc_max_each_post_bytes();
         assert_eq!((r.from, r.to), (1_000_000, 1_000_000));
+    }
+
+    /// GH #572：运行期消费口与两条配置入口同判据——非法范围 typed Err（文案点名字段与
+    /// 实际值），缺省 / `1` / 正常大值给出确定的上界与采样值。
+    #[test]
+    fn sc_max_each_post_bytes_runtime_accessors_share_boundary_verdict() {
+        let config = |sc: Option<(i32, i32)>| Config {
+            sc_max_each_post_bytes: sc.map(|(from, to)| RangeConfig::new(from, to)),
+            ..Default::default()
+        };
+        for (from, to) in [(-5, -5), (-5, -1), (-5, 5), (0, 8), (900_000, 100_000)] {
+            let cfg = config(Some((from, to)));
+            let msg = cfg.validated_sc_max_each_post_bytes().expect_err("非法范围必须 Err");
+            assert!(
+                msg.contains("scMaxEachPostBytes") && msg.contains(&format!("from={from} to={to}")),
+                "{msg}"
+            );
+            match cfg.sc_max_each_post_bytes_limit() {
+                Err(SplitHttpError::InvalidConfig(_)) => {},
+                other => panic!("from={from} to={to}: limit 应 InvalidConfig，得 {other:?}"),
+            }
+            match cfg.sampled_sc_max_each_post_bytes() {
+                Err(SplitHttpError::InvalidConfig(_)) => {},
+                other => panic!("from={from} to={to}: sample 应 InvalidConfig，得 {other:?}"),
+            }
+        }
+        for (sc, expected) in [
+            (None, 1_000_000usize),
+            (Some((0, 0)), 1_000_000),
+            (Some((500_000, 0)), 1_000_000),
+            (Some((1, 1)), 1),
+            (Some((2_000_000, 2_000_000)), 2_000_000),
+            (Some((i32::MAX, i32::MAX)), i32::MAX as usize),
+        ] {
+            let cfg = config(sc);
+            assert_eq!(cfg.sc_max_each_post_bytes_limit().expect("合法范围"), expected, "{sc:?}");
+            assert_eq!(cfg.sampled_sc_max_each_post_bytes().expect("合法范围"), expected, "{sc:?}");
+        }
+        // 区间形态：上界 = to，采样落在 [from, to] 内。
+        let cfg = config(Some((100_000, 900_000)));
+        assert_eq!(cfg.sc_max_each_post_bytes_limit().unwrap(), 900_000);
+        for _ in 0..32 {
+            let sample = cfg.sampled_sc_max_each_post_bytes().unwrap();
+            assert!((100_000..=900_000).contains(&sample), "sample={sample}");
+        }
     }
 
     #[test]
@@ -1846,6 +1942,53 @@ mod tests {
         };
         let err = Config::from_proto(present).expect_err("downloadSettings must not be dropped");
         assert!(err.to_string().contains("downloadSettings"), "{err}");
+    }
+
+    /// GH #572：proto 入口对负 / 零下界 / 倒序一律 typed Err，文案点名字段与实际值。
+    ///
+    /// proto 路径没有 JSON 层的 `ensureOrder`：Go 对这些值是「接受后坏」——出站
+    /// packet-up 拨号 panic（`dialer.go:456-458`）、服务端取 `To` 当上限（`hub.go:188`；
+    /// 倒序时出站采样上界超过它 ⇒ 间歇 413）。显式拒绝是有意加固。
+    #[test]
+    fn from_proto_rejects_non_positive_or_reversed_sc_max_each_post_bytes() {
+        for (from, to) in [(-5, -5), (-5, -1), (-5, 5), (0, 8), (900_000, 100_000)] {
+            let p = xray_proto::xray::transport::internet::splithttp::Config {
+                sc_max_each_post_bytes: Some(
+                    xray_proto::xray::transport::internet::splithttp::RangeConfig { from, to },
+                ),
+                ..Default::default()
+            };
+            let err = Config::from_proto(p).expect_err("非法 scMaxEachPostBytes 必须拒");
+            let msg = err.to_string();
+            assert!(
+                matches!(&err, SplitHttpError::InvalidConfig(_) if msg.contains("scMaxEachPostBytes")),
+                "from={from} to={to}: {err}"
+            );
+            assert!(msg.contains(&format!("from={from} to={to}")), "from={from} to={to}: {msg}");
+        }
+    }
+
+    /// GH #572：proto 入口的缺省（缺失 / `to == 0`）归一化不变，`1` 与正常大值放行。
+    #[test]
+    fn from_proto_keeps_default_and_legal_sc_max_each_post_bytes() {
+        let normalized = |sc: Option<(i32, i32)>| {
+            let p = xray_proto::xray::transport::internet::splithttp::Config {
+                sc_max_each_post_bytes: sc.map(|(from, to)| {
+                    xray_proto::xray::transport::internet::splithttp::RangeConfig { from, to }
+                }),
+                ..Default::default()
+            };
+            let r = Config::from_proto(p)
+                .expect("合法 scMaxEachPostBytes")
+                .normalized_sc_max_each_post_bytes();
+            (r.from, r.to)
+        };
+        for sc in [None, Some((0, 0)), Some((500_000, 0))] {
+            assert_eq!(normalized(sc), (1_000_000, 1_000_000), "{sc:?}");
+        }
+        assert_eq!(normalized(Some((1, 1))), (1, 1));
+        assert_eq!(normalized(Some((2_000_000, 2_000_000))), (2_000_000, 2_000_000));
+        assert_eq!(normalized(Some((i32::MAX, i32::MAX))), (i32::MAX, i32::MAX));
     }
 
     /// bd m2mmm 收口（缺口 A）：**三条入口在「用户没填任何 xmux 字段」时产出同一份

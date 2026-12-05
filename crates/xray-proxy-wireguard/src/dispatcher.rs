@@ -142,7 +142,7 @@ impl TcpRelay {
                             return;
                         }
                         Ok(n) => {
-                            self.send_to_smoltcp(&user_buf[..n]).await;
+                            self.send_to_smoltcp(&user_buf[..n], &mut down_buf).await;
                         }
                         Err(_) => {
                             self.close_socket().await;
@@ -169,7 +169,9 @@ impl TcpRelay {
     /// 写完为止：缓冲满期间释放 netstack 锁等待——driver 定时器 drain_tx 把数据
     /// 发上线路、worker ingest 对端 ACK 后空间才腾出；不释放会饿死唯一能推进
     /// 发送的 task。单次调用丢弃残余会让上行恰好在 64KB 处静默截断（票 gmhe）。
-    async fn send_to_smoltcp(&self, mut data: &[u8]) {
+    ///
+    /// `scratch`：等待发送空间期间排空接收侧用的缓冲（调用方循环外复用，bd navyq）。
+    async fn send_to_smoltcp(&mut self, mut data: &[u8], scratch: &mut [u8]) {
         let mut stack = self.netstack.lock().await;
         while !data.is_empty() {
             stack.poll(smoltcp::time::Instant::now());
@@ -184,6 +186,11 @@ impl TcpRelay {
             }
             if !data.is_empty() {
                 drop(stack);
+                // 等发送空间期间也必须收包：停收会让本端接收环堆满 ⇒ 向对端通告零窗口
+                // ⇒ 对端中继同样停在发送等待，双向卡死（bd navyq）。排空期间若发现对端
+                // 已关闭（对端 RST ⇒ socket 非 active；优雅 FIN 走不到），不在此处特判——
+                // 交给循环里既有的 `!active` 出口收尾，至多晚一拍。
+                self.recv_from_smoltcp(scratch).await;
                 tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
                 stack = self.netstack.lock().await;
             }
@@ -1104,6 +1111,111 @@ mod tests {
         let (has_v4, has_v6) = endpoint_families(&cfg);
         assert!(has_v4);
         assert!(has_v6);
+    }
+
+    /// bd navyq 回归：发送环满、`send_to_smoltcp` 原地等空间期间，中继必须继续排空接收侧
+    /// （同 `inbound.rs::WgTcpRelay` 回归，客户端侧）。
+    ///
+    /// 假服务端 = 手工注入的 IP/TCP 包，永不 ACK：握手 → 送一段下行数据 → 本端 tx 缓冲被
+    /// 64KB 未确认数据占满（空间永不腾出）。此刻启动中继并灌上行数据，中继必进入发送
+    /// 等待。修前等待分支只睡 `RELAY_POLL_MS`，唯一收包点 `recv_from_smoltcp` 走不到 ⇒
+    /// 已到达的下行数据永不交付、接收环不再排空 ⇒ 向对端通告零窗口 ⇒ 对端中继同样卡
+    /// 在发送等待（WG 数据面集成测试偶红的根因）。
+    #[tokio::test]
+    async fn relay_drains_rx_while_waiting_for_tx_space() {
+        use smoltcp::{
+            socket::tcp::State,
+            time::Instant,
+            wire::{IpAddress, IpCidr, Ipv4Address, Ipv4Packet, TcpPacket},
+        };
+
+        use crate::netstack::test_packets::{TCP_ACK, TCP_SYN, make_tcp_packet};
+
+        /// IPv4 + TCP 定长头 + payload 的数据段（ACK 标志；RX 侧不校验校验和）。
+        fn make_tcp_data_packet(
+            src: ([u8; 4], u16),
+            dst: ([u8; 4], u16),
+            seq: u32,
+            ack: u32,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let mut pkt = make_tcp_packet(src, dst, TCP_ACK, seq, ack);
+            let total_len = ((pkt.len() + payload.len()) as u16).to_be_bytes();
+            pkt[2..4].copy_from_slice(&total_len);
+            pkt.extend_from_slice(payload);
+            pkt
+        }
+
+        let server = ([10, 0, 0, 1], 80);
+        let local_cidr = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 32);
+        let netstack: Arc<AsyncMutex<WgNetStack>> =
+            Arc::new(AsyncMutex::new(WgNetStack::new(&[local_cidr], 1420)));
+        let downlink: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+
+        let handle = {
+            let mut stack = netstack.lock().await;
+            let handle = stack.add_tcp_socket();
+            stack
+                .tcp_connect(handle, IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 80)
+                .expect("tcp connect");
+            stack.poll(Instant::now());
+            // SYN：取本端端口与 ISN
+            let syn = stack.drain_tx().pop().expect("SYN");
+            let ip = Ipv4Packet::new_checked(&syn).expect("ipv4");
+            let tcp = TcpPacket::new_checked(ip.payload()).expect("tcp");
+            let local = ([10, 0, 0, 2], tcp.src_port());
+            let client_seq = tcp.seq_number().0 as u32;
+
+            stack.ingest_rx(make_tcp_packet(
+                server,
+                local,
+                TCP_SYN | TCP_ACK,
+                5000,
+                client_seq + 1,
+            ));
+            // seq = 服务端 ISN+1（首个数据字节），ack = 本端 ISN+1
+            stack.ingest_rx(make_tcp_data_packet(server, local, 5001, client_seq + 1, &downlink));
+            stack.poll(Instant::now());
+            stack.with_tcp_socket(handle, |s| {
+                assert_eq!(s.state(), State::Established);
+                assert_eq!(s.recv_queue(), downlink.len(), "downlink bytes sit in rx buffer");
+                // 灌满 tx 缓冲：对端永不 ACK ⇒ 空间永不腾出
+                let chunk = [0u8; 8192];
+                while s.send_slice(&chunk).expect("may_send") > 0 {}
+                assert!(!s.can_send(), "tx buffer full");
+            });
+            let _ = stack.drain_tx();
+            handle
+        };
+
+        let (mut client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, mut client_from_relay) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = xray_common::testing::spawn(
+            "relay-drains-rx-while-waiting",
+            TcpRelay {
+                from_client: relay_from_client,
+                to_client: relay_to_client,
+                netstack: Arc::clone(&netstack),
+                handle,
+            }
+            .run(),
+        );
+        // 上行数据 ⇒ send_to_smoltcp 写不进 ⇒ 中继进入发送等待
+        tokio::io::AsyncWriteExt::write_all(&mut client_to_relay, &[0u8; 16 * 1024])
+            .await
+            .expect("write uplink");
+
+        let mut got = vec![0u8; downlink.len()];
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::io::AsyncReadExt::read_exact(&mut client_from_relay, &mut got),
+        )
+        .await;
+        relay.abort();
+        delivered
+            .expect("relay stuck in send-wait: received downlink bytes never delivered")
+            .expect("read downlink");
+        assert_eq!(got, downlink, "downlink bytes delivered verbatim");
     }
 
     /// bd p06j：隧道内 DNS client——查询包经 smoltcp tx 发往 1.1.1.1:53
