@@ -3623,6 +3623,31 @@ impl BuildError {
     }
 }
 
+/// DialerProxy 钩子测试共享锁（bd 4esho）：钩子槽是进程级单例——每次
+/// `register_outbounds` 覆写、`Instance::close` 清空——libtest 并行用例必须串行写入，
+/// 否则依赖它的用例会在「写槽 → 拨号读槽」窗口内被兄弟用例接管拨号。
+/// 读槽的用例全程持锁；只写槽的站点经 `with_dialer_proxy_hook_lock` 转调。
+/// 锁不可重入：已持锁的用例体内直接调生产函数（`register_outbounds` / `Instance::close`）。
+/// 持锁跨 await 只出现在仅被 `block_on` 的测试体 / helper 里（future 不跨线程 spawn），
+/// 各持锁点为此挂 `#[allow(clippy::await_holding_lock)]`。
+#[cfg(test)]
+pub(crate) static DIALER_PROXY_HOOK_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// 持 `DIALER_PROXY_HOOK_TEST_LOCK` 执行一段会写 DialerProxy 钩子槽的同步测试代码。
+#[cfg(test)]
+pub(crate) fn with_dialer_proxy_hook_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
+    f()
+}
+
+/// 异步版：锁持有到 `fut` 完成（`start_full` 内注册写槽，失败回滚的 close 清槽）。
+#[cfg(test)]
+#[allow(clippy::await_holding_lock)] // 测试槽锁刻意持有到 fut 完成（bd 4esho，见锁文档）
+pub(crate) async fn with_dialer_proxy_hook_lock_async<F: Future>(fut: F) -> F::Output {
+    let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
+    fut.await
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -3778,7 +3803,8 @@ mod tests {
         let mut cfg = BuiltConfig::default();
         cfg.outbounds.push(make_outbound("freedom", "direct", "{}"));
         let table = Arc::new(SimpleOhm::new());
-        register_outbounds(&cfg, &table, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &table, None, None, None, None))
+            .unwrap();
         assert!(table.get_handler("direct").is_some(), "前置：表里确有 handler");
 
         // 生产形态：hook 侧拿到的是 Weak 门面。
@@ -3801,7 +3827,8 @@ mod tests {
         let mut cfg = BuiltConfig::default();
         cfg.outbounds.push(make_outbound("freedom", "direct", "{}"));
         let table = SimpleOhm::new();
-        register_outbounds(&cfg, &table, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &table, None, None, None, None))
+            .unwrap();
 
         let (manager, keepalive) = ohm_ref_for_hook(&table);
         assert!(keepalive.is_some(), "借用路径必须持有安装期快照");
@@ -3818,7 +3845,8 @@ mod tests {
         cfg.outbounds.push(make_outbound("freedom", "proxy", "{}"));
         cfg.outbounds.push(make_outbound("freedom", "direct", "{}"));
         let ohm = SimpleOhm::new();
-        register_outbounds(&cfg, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
+            .unwrap();
         let d = ohm.get_default_handler().expect("default handler set");
         assert_eq!(d.tag(), "proxy", "首个 outbound 应保持为默认出站");
     }
@@ -3875,7 +3903,8 @@ mod tests {
         built.outbounds.push(make_outbound("freedom", "direct", "{}"));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
 
         assert!(ohm.get_default_handler().is_some(), "freedom should be default");
         assert!(ohm.get_handler("direct").is_some(), "freedom should be tagged");
@@ -3888,7 +3917,8 @@ mod tests {
         built.outbounds.push(make_outbound("freedom", "direct", "{}"));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
 
         // 第一个设为 default，"direct" 也设为 default（覆盖）
         assert!(ohm.get_default_handler().is_some());
@@ -4024,7 +4054,8 @@ mod tests {
         built.outbounds.push(make_outbound("vless", "vless-out", settings));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
 
         assert!(ohm.get_handler("vless-out").is_some(), "vless should be registered");
     }
@@ -4075,7 +4106,8 @@ mod tests {
         built.outbounds.push(make_outbound("trojan", "trojan-out", settings));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
 
         assert!(ohm.get_handler("trojan-out").is_some(), "trojan should be registered");
     }
@@ -4087,7 +4119,8 @@ mod tests {
         built.outbounds.push(make_outbound("dokodemo", "dokodemo-out", settings));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
 
         assert!(ohm.get_handler("dokodemo-out").is_some(), "dokodemo should be registered");
     }
@@ -4099,7 +4132,8 @@ mod tests {
         built.outbounds.push(make_outbound("tun", "tun-out", "{}"));
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
 
         assert!(ohm.get_handler("tun-out").is_some(), "tun should be registered");
     }
@@ -4114,8 +4148,10 @@ mod tests {
         built.outbounds.push(make_outbound("tun", "tun-out", "{}"));
 
         let ohm = SimpleOhm::new();
-        let err = register_outbounds(&built, &ohm, None, None, None, None)
-            .expect_err("tun on unsupported platform must reject the config");
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None)
+        })
+        .expect_err("tun on unsupported platform must reject the config");
         let msg = err.to_string();
         assert!(msg.contains("only supported on"), "error must state the platform gate: {msg}");
     }
@@ -4135,8 +4171,10 @@ mod tests {
         built.outbounds.push(make_outbound("vless", "bad-vless", settings));
 
         let ohm = SimpleOhm::new();
-        let err = register_outbounds(&built, &ohm, None, None, None, None)
-            .expect_err("invalid vless uuid must reject the config");
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None)
+        })
+        .expect_err("invalid vless uuid must reject the config");
         let msg = err.to_string();
         assert!(msg.contains("bad-vless"), "error must name the tag: {msg}");
         assert!(msg.contains("vless"), "error must name the protocol: {msg}");
@@ -4146,7 +4184,8 @@ mod tests {
     fn register_empty_outbounds_noop() {
         let built = BuiltConfig::default();
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
         assert!(ohm.get_default_handler().is_none());
     }
 
@@ -4889,7 +4928,8 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("blackhole", "bh", "{}"));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
         assert!(ohm.get_handler("bh").is_some(), "blackhole should register");
     }
 
@@ -4901,7 +4941,8 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("blackhole", "bh-http", settings));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
         assert!(ohm.get_handler("bh-http").is_some());
     }
 
@@ -4911,7 +4952,8 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("socks", "socks-out", settings));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
         assert!(ohm.get_handler("socks-out").is_some(), "socks outbound should register");
     }
 
@@ -4922,7 +4964,8 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("socks", "socks-auth", settings));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
         assert!(ohm.get_handler("socks-auth").is_some());
     }
 
@@ -4932,7 +4975,8 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("mux", "mux-out", settings));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
         assert!(ohm.get_handler("mux-out").is_some(), "mux outbound should register");
     }
 
@@ -4941,7 +4985,8 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("mux", "mux-default", "{}"));
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
+            .unwrap();
         assert!(ohm.get_handler("mux-default").is_some());
     }
 
@@ -5261,8 +5306,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("socks", "bad-socks", "{}"));
         let ohm = SimpleOhm::new();
-        let err = register_outbounds(&built, &ohm, None, None, None, None)
-            .expect_err("socks without servers must reject the config");
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None)
+        })
+        .expect_err("socks without servers must reject the config");
         assert!(err.to_string().contains("bad-socks"), "error must name the tag: {err}");
     }
 
@@ -5278,8 +5325,10 @@ mod tests {
         built.outbounds.push(ob);
 
         let ohm = SimpleOhm::new();
-        let err = register_outbounds(&built, &ohm, None, None, None, None)
-            .expect_err("proxySettings must reject the config (removed in Go 26.10.17)");
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None)
+        })
+        .expect_err("proxySettings must reject the config (removed in Go 26.10.17)");
         let msg = err.to_string();
         assert!(msg.contains("proxySettings"), "error must name the key: {msg}");
         assert!(msg.contains("dialerProxy"), "error must point at the replacement: {msg}");
@@ -5847,7 +5896,10 @@ mod tests {
         let built = cfg.build().unwrap();
 
         let ohm = SimpleOhm::new();
-        register_outbounds(&built, &ohm, None, Some(hosts_dns_service()), None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, Some(hosts_dns_service()), None, None)
+        })
+        .unwrap();
         let handler = ohm.get_handler("out").expect("outbound registered");
 
         // inbound 侧 link：pipe 双向
@@ -5888,7 +5940,10 @@ mod tests {
         .build()
         .unwrap();
         let ohm2 = SimpleOhm::new();
-        register_outbounds(&plain, &ohm2, None, Some(hosts_dns_service()), None, None).unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&plain, &ohm2, None, Some(hosts_dns_service()), None, None)
+        })
+        .unwrap();
         let h2 = ohm2.get_handler("plain").unwrap();
         let (up_r2, mut up_w2) =
             xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
@@ -6145,8 +6200,13 @@ mod tests {
     /// CONNECT = trojan 服务器地址（echo 端口），且 payload 经全链路回显。
     /// 两阶段必须串行（全局钩子，最后注册生效）。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 测试槽锁刻意持有到用例末（bd 4esho，见锁文档）
     async fn dialer_proxy_routes_transport_dial_via_socks_outbound() {
         use xray_buf::multi::MultiBuffer;
+
+        // 两轮各自的「注册写槽 → 拨号读槽」全程持锁（bd 4esho）：槽是进程级单例，
+        // 并行兄弟用例的注册/关闭会接管或清空它。锁内直接调 `register_outbounds`（不可重入）。
+        let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
 
         for use_transport_layer in [false, true] {
             let echo_port = spawn_echo().await;
@@ -6242,8 +6302,13 @@ mod tests {
     /// 裸 `proxySettings.tag`（应用层链）形态已移除（bd jwg8y，Go 26.10.17 拒启）——
     /// 只剩 transportLayer 一条链路径。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 测试槽锁刻意持有到用例末（bd 4esho，见锁文档）
     async fn freedom_final_rules_ignored_when_chained_via_dialer_proxy() {
         use xray_buf::multi::MultiBuffer;
+
+        // 全程持锁（bd 4esho，同 `dialer_proxy_routes_transport_dial_via_socks_outbound`）：
+        // 注册写槽 → 拨号读槽之间不得有兄弟用例覆写/清空进程级钩子槽。
+        let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
 
         for use_transport_layer in [false, true] {
             let echo_port = spawn_echo().await;

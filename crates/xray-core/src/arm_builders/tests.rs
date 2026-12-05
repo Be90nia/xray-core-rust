@@ -26,7 +26,9 @@ use super::InboundCtx;
 use crate::{
     arm_registry::{lookup_inbound_builder, lookup_outbound_builder},
     inbound::spawn_one_inbound,
-    outbound::{BuildError, build_protocol_handler, register_outbounds},
+    outbound::{
+        BuildError, build_protocol_handler, register_outbounds, with_dialer_proxy_hook_lock,
+    },
 };
 
 /// 17 个出站协议 + 2 个 Go 老式别名（`direct`/`block`）的最小可构造 settings
@@ -299,7 +301,7 @@ async fn go_legacy_outbound_aliases_assemble_via_register_outbounds() {
         ]
     }));
     let ohm = SimpleOhm::new();
-    register_outbounds(&built, &ohm, None, None, None, None)
+    with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
         .expect("`direct`/`block` are legal Go protocols, must assemble not reject");
     let tags = ohm.list_tags();
     assert!(tags.iter().any(|t| t == "direct"), "direct alias must register: {tags:?}");
@@ -339,8 +341,10 @@ async fn mux_via_unknown_tag_rejects_config() {
             {"tag": "direct", "protocol": "freedom"}
         ]
     }));
-    let err = register_outbounds(&built, &SimpleOhm::new(), None, None, None, None)
-        .expect_err("mux via `ghost` must reject the config (bd 16uis)");
+    let err = with_dialer_proxy_hook_lock(|| {
+        register_outbounds(&built, &SimpleOhm::new(), None, None, None, None)
+    })
+    .expect_err("mux via `ghost` must reject the config (bd 16uis)");
     assert!(err.to_string().contains("ghost"), "error must name the via tag: {err}");
 
     // 正向对照：via 指向在场出站正常装配。
@@ -350,8 +354,10 @@ async fn mux_via_unknown_tag_rejects_config() {
             {"tag": "direct", "protocol": "freedom"}
         ]
     }));
-    register_outbounds(&built, &SimpleOhm::new(), None, None, None, None)
-        .expect("mux via pointing at a registered outbound must assemble");
+    with_dialer_proxy_hook_lock(|| {
+        register_outbounds(&built, &SimpleOhm::new(), None, None, None, None)
+    })
+    .expect("mux via pointing at a registered outbound must assemble");
 }
 
 /// bd 16uis（b）：blackhole outbound 坏 settings JSON 必须报错（旧实现静默
