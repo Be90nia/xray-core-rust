@@ -41,6 +41,7 @@ use xray_transport::link::Link;
 
 use crate::{
     config::DeviceConfig,
+    dispatcher::SocketWakes,
     driver::{WgDriver, bind_udp_socket},
     error::Result,
     netstack::{WgNetStack, nanos_now},
@@ -620,6 +621,7 @@ struct WgTcpRelay {
 impl WgTcpRelay {
     /// 运行中继循环直到 socket 关闭或出错。
     async fn run(mut self) {
+        let wake = SocketWakes::new();
         let mut timer = tokio::time::interval(Duration::from_millis(RELAY_POLL_MS));
         // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -632,6 +634,14 @@ impl WgTcpRelay {
         let mut down_buf = vec![0u8; 64 * 1024];
 
         loop {
+            // 先排空接收侧再等待（bd jgan9 阶段二，同 dispatcher.rs::TcpRelay）：排空的
+            // 同时在栈锁内注册下行 waker，注册恒在等待之前。
+            // up: smoltcp socket recv（WG client 请求）→ link.reader 供 dispatcher 读取
+            if self.recv_from_smoltcp(&mut down_buf, &wake).await {
+                let _ = self.to_client.shutdown().await;
+                self.finish().await;
+                return;
+            }
             tokio::select! {
                 // down: dispatcher 写 link.writer 的响应数据 → smoltcp socket send → WG client
                 result = self.from_client.read(&mut user_buf) => {
@@ -641,17 +651,14 @@ impl WgTcpRelay {
                             return;
                         }
                         Ok(n) => {
-                            self.send_to_smoltcp(&user_buf[..n], &mut down_buf).await;
+                            self.send_to_smoltcp(&user_buf[..n], &mut down_buf, &wake).await;
                         }
                     }
                 }
+                // 下行事件（bd jgan9 阶段二）：数据入缓冲 / socket 关闭即唤醒
+                _ = wake.rx.notified() => {}
+                // 定时器兜底（Go 对齐节拍，常量不改）
                 _ = timer.tick() => {}
-            }
-            // up: smoltcp socket recv（WG client 请求）→ link.reader 供 dispatcher 读取
-            if self.recv_from_smoltcp(&mut down_buf).await {
-                let _ = self.to_client.shutdown().await;
-                self.finish().await;
-                return;
             }
         }
     }
@@ -665,11 +672,14 @@ impl WgTcpRelay {
     /// dispatcher.rs::TcpRelay 修法；Go server.go:381-386 DispatchLink 全量拷贝无丢弃）。
     ///
     /// `scratch`：等待发送空间期间排空接收侧用的缓冲（调用方循环外复用，bd navyq）。
-    async fn send_to_smoltcp(&mut self, mut data: &[u8], scratch: &mut [u8]) {
+    async fn send_to_smoltcp(&mut self, mut data: &[u8], scratch: &mut [u8], wake: &SocketWakes) {
         let mut stack = self.netstack.lock().await;
         while !data.is_empty() {
             stack.poll(smoltcp::time::Instant::now());
             let (written, active) = stack.with_tcp_socket(self.handle, |s| {
+                // 先注册再试写（bd jgan9 阶段二）：缓冲仍满时，对端 ACK 腾出空间
+                // （poll 内 wake）即唤醒下方等待，不必干等一拍。
+                s.register_send_waker(&wake.tx_waker);
                 let written = if s.may_send() { s.send_slice(data).unwrap_or(0) } else { 0 };
                 (written, s.is_active())
             });
@@ -684,8 +694,12 @@ impl WgTcpRelay {
                 // ⇒ 对端中继同样停在发送等待，双向卡死（bd navyq）。排空期间若发现对端
                 // 已关闭（对端 RST ⇒ socket 非 active；优雅 FIN 走不到），不在此处特判——
                 // 交给循环里既有的 `!active` 出口收尾，至多晚一拍。
-                self.recv_from_smoltcp(scratch).await;
-                tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
+                self.recv_from_smoltcp(scratch, wake).await;
+                // ACK 腾出空间走事件分支；5ms 定时器兜底（Go 对齐节拍，常量不改）
+                tokio::select! {
+                    _ = wake.tx.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)) => {},
+                }
                 stack = self.netstack.lock().await;
             }
         }
@@ -699,12 +713,16 @@ impl WgTcpRelay {
     /// driver 事件唤醒出线。
     ///
     /// `scratch` 由调用方循环外复用（bd m6pkl-N6）；本函数只写 `scratch[..n]`。
-    async fn recv_from_smoltcp(&mut self, scratch: &mut [u8]) -> bool {
+    async fn recv_from_smoltcp(&mut self, scratch: &mut [u8], wake: &SocketWakes) -> bool {
         loop {
             let (recv_len, closed) = {
                 let mut stack = self.netstack.lock().await;
                 stack.poll(smoltcp::time::Instant::now());
                 let r = stack.with_tcp_socket(self.handle, |s| {
+                    // 先注册再取数（bd jgan9 阶段二）：同一把栈锁内没有 poll，二者之间
+                    // 不可能有数据入缓冲；锁释放后到达的数据经 rx_waker → Notify permit
+                    // 唤醒下一次等待。
+                    s.register_recv_waker(&wake.rx_waker);
                     let n = s.recv_slice(scratch).unwrap_or(0);
                     (n, !s.is_active())
                 });
@@ -725,7 +743,7 @@ impl WgTcpRelay {
     /// 票 97ng：`close()` 只把残留数据 + FIN 排进 tx 队列，慢客户端可能还有最多
     /// 一个 tx 缓冲（64KB）未 ACK。立即 `remove_socket` 会丢弃这部分数据、且迟到
     /// ACK 撞上无主 socket 被 smoltcp 回 RST——大响应在关闭瞬间被截断。关闭后继续
-    /// poll（driver 定时器同步 drain_tx 发上线路）直到 FIN 被确认或超时再移除。
+    /// poll（driver drain_tx 发上线路）直到 FIN 被确认或超时再移除。
     async fn finish(&self) {
         let mut stack = self.netstack.lock().await;
         stack.with_tcp_socket(self.handle, |s| s.close());

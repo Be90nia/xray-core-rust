@@ -20,7 +20,10 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 boringtun = { workspace = true }
 hex = "0.4"
-smoltcp = { workspace = true }
+# async：smoltcp per-socket waker 注册面（`register_recv_waker`/`register_send_waker`，
+# bd jgan9 阶段二——中继下行/发送空间事件唤醒）。零新依赖，只多出 waker 字段与
+# wake 调用点；不注册 waker 的消费方（如 xray-proxy-tun 自带栈）行为不变。
+smoltcp = { workspace = true, features = ["async"] }
 async-trait = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
@@ -46,3 +49,6 @@ base64 = "0.22"
 [dev-dependencies]
 # Go↔Rust pb 互通 hex fixture 测试用（encode_to_vec/decode 需要 prost::Message trait）
 prost = { workspace = true }
+# 虚拟时钟用例（`#[tokio::test(start_paused = true)]`，bd jgan9 阶段二的中继事件唤醒
+# 断言）：tokio `full` 不含 `test-util`；仅测试构建生效，不进生产依赖树。
+tokio = { workspace = true, features = ["test-util"] }
