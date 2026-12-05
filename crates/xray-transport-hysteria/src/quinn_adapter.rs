@@ -243,9 +243,9 @@ impl QuicConn for QuinnQuicConn {
         // quinn::Connection 内部是 Arc，clone 廉价
         let conn = self.conn.clone();
         Box::pin(async move {
-            conn.read_datagram()
-                .await
-                .map_err(|e| io::Error::other(format!("quinn read_datagram: {e}")))
+            // 连接结束原因按变体分类留痕（常规关闭 / 异常）：错误 typed 保留原生
+            // `quinn::ConnectionError`，不折成 Display 字符串——见 `classify_conn_close`。
+            conn.read_datagram().await.map_err(io::Error::other)
         })
     }
 
@@ -269,6 +269,42 @@ impl QuicConn for QuinnQuicConn {
 
     fn as_quinn_connection(&self) -> Option<&quinn::Connection> {
         Some(&self.conn)
+    }
+}
+
+/// QUIC 连接结束原因的留痕分类（datagram 泵与 accept_bi 循环共用，口径一致）。
+///
+/// 常规关闭不是失败：对端应用层正常关闭（`ApplicationClosed`）与本端主动关闭
+/// （`LocallyClosed`，listener 停机 ⇒ `ep.close()`）每条连接都会发生，按失败留痕会在
+/// 繁忙服务端上把真失败淹掉 ⇒ 只做 DEBUG 事实陈述。其余变体（reset / 超时 / 传输层
+/// 错误 / 对端 QUIC 栈中止 / 版本或 CID 耗尽）一律异常：WARN + `error=`。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConnEnd {
+    /// 常规关闭：变体名 + 一句说明。
+    Routine { variant: &'static str, why: &'static str },
+    /// 异常结束。
+    Abnormal,
+}
+
+/// quinn 原生连接错误分类（`accept_bi` 直接拿到变体）。
+pub(crate) fn classify_quinn_close(err: &quinn::ConnectionError) -> ConnEnd {
+    use quinn::ConnectionError as E;
+    match err {
+        E::ApplicationClosed(_) => {
+            ConnEnd::Routine { variant: "ApplicationClosed", why: "对端正常关闭" }
+        },
+        E::LocallyClosed => ConnEnd::Routine { variant: "LocallyClosed", why: "本端停机" },
+        _ => ConnEnd::Abnormal,
+    }
+}
+
+/// `QuinnQuicConn::receive_datagram` 错误的分类：内层 typed 保留原生
+/// `quinn::ConnectionError`（不靠字符串匹配变体名）。内层不是 quinn 错误（其它
+/// `QuicConn` 实现 / 注入的 io 错误）⇒ 来源不明，按异常处理（留痕宁多勿漏）。
+pub(crate) fn classify_conn_close(err: &io::Error) -> ConnEnd {
+    match err.get_ref().and_then(|inner| inner.downcast_ref::<quinn::ConnectionError>()) {
+        Some(native) => classify_quinn_close(native),
+        None => ConnEnd::Abnormal,
     }
 }
 
@@ -1712,6 +1748,112 @@ mod tests {
         server.send_datagram(Bytes::from_static(b"s2c")).await.unwrap();
         let c_recv = client.receive_datagram().await.unwrap();
         assert_eq!(&c_recv[..], b"s2c");
+    }
+
+    /// bd ndvz3：连接结束原因分类表（裁决：正常关闭不是失败）。只有对端应用层正常关闭
+    /// 与本端主动关闭属常规；其余（含对端 QUIC 栈中止 `ConnectionClosed`）一律异常；
+    /// 来源不明的 io 错误也按异常（留痕宁多勿漏）。
+    #[test]
+    fn close_classification_table() {
+        use quinn::ConnectionError as E;
+        let app_closed = || {
+            E::ApplicationClosed(quinn::ApplicationClose {
+                error_code: 0u32.into(),
+                reason: Bytes::new(),
+            })
+        };
+        assert_eq!(
+            classify_quinn_close(&app_closed()),
+            ConnEnd::Routine { variant: "ApplicationClosed", why: "对端正常关闭" }
+        );
+        assert_eq!(
+            classify_quinn_close(&E::LocallyClosed),
+            ConnEnd::Routine { variant: "LocallyClosed", why: "本端停机" }
+        );
+        for abnormal in [
+            E::Reset,
+            E::TimedOut,
+            E::VersionMismatch,
+            E::CidsExhausted,
+            E::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::APPLICATION_ERROR,
+                frame_type: None,
+                reason: Bytes::new(),
+            }),
+        ] {
+            assert_eq!(classify_quinn_close(&abnormal), ConnEnd::Abnormal, "{abnormal:?}");
+        }
+        assert_eq!(classify_conn_close(&io::Error::other("injected")), ConnEnd::Abnormal);
+    }
+
+    /// bd ndvz3：连接结束原因必须 typed 可辨——真 quinn 连接被对端正常关闭后，
+    /// `receive_datagram` 的 `io::Error` 内层是原生 `quinn::ConnectionError`（不是 Display
+    /// 字符串），与 `accept_bi` 拿到的变体同样分类为常规关闭。修前错误被折成
+    /// `"quinn read_datagram: …"` 字符串，泵只能对字符串做匹配。
+    #[tokio::test]
+    async fn peer_graceful_close_keeps_native_error_and_is_routine() {
+        let (client, server, _ep) = make_loopback_conn_pair().await;
+        client.close_with_error(0, "bye");
+
+        let dg_err =
+            tokio::time::timeout(std::time::Duration::from_secs(10), server.receive_datagram())
+                .await
+                .expect("对端关闭后 receive_datagram 必须返回（10s 未返 = 挂死）")
+                .expect_err("对端关闭后 receive_datagram 必须 Err");
+        assert_eq!(dg_err.kind(), io::ErrorKind::Other);
+        let native = dg_err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<quinn::ConnectionError>())
+            .expect("内层必须 typed 保留 quinn::ConnectionError");
+        assert!(matches!(native, quinn::ConnectionError::ApplicationClosed(_)), "实际: {native:?}");
+        assert_eq!(
+            classify_conn_close(&dg_err),
+            ConnEnd::Routine { variant: "ApplicationClosed", why: "对端正常关闭" }
+        );
+
+        let bi_err =
+            tokio::time::timeout(std::time::Duration::from_secs(10), server.inner().accept_bi())
+                .await
+                .expect("对端关闭后 accept_bi 必须返回（10s 未返 = 挂死）")
+                .expect_err("对端关闭后 accept_bi 必须 Err");
+        assert_eq!(
+            classify_quinn_close(&bi_err),
+            ConnEnd::Routine { variant: "ApplicationClosed", why: "对端正常关闭" }
+        );
+    }
+
+    /// bd ndvz3：listener 停机（`ep.close()`）让在途连接的操作以 `LocallyClosed` 结束——
+    /// 服务端停机时每条在途连接都会走这条退出路径，必须判为常规关闭（不是失败）。
+    #[tokio::test]
+    async fn endpoint_close_is_locally_closed_and_routine() {
+        let (client, server, ep) = make_loopback_conn_pair().await;
+        ep.close(0u32.into(), b"");
+
+        let dg_err =
+            tokio::time::timeout(std::time::Duration::from_secs(10), server.receive_datagram())
+                .await
+                .expect("endpoint 关闭后 receive_datagram 必须返回（10s 未返 = 挂死）")
+                .expect_err("endpoint 关闭后 receive_datagram 必须 Err");
+        let native = dg_err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<quinn::ConnectionError>())
+            .expect("内层必须 typed 保留 quinn::ConnectionError");
+        assert!(matches!(native, quinn::ConnectionError::LocallyClosed), "实际: {native:?}");
+        assert_eq!(
+            classify_conn_close(&dg_err),
+            ConnEnd::Routine { variant: "LocallyClosed", why: "本端停机" }
+        );
+
+        let bi_err =
+            tokio::time::timeout(std::time::Duration::from_secs(10), server.inner().accept_bi())
+                .await
+                .expect("endpoint 关闭后 accept_bi 必须返回（10s 未返 = 挂死）")
+                .expect_err("endpoint 关闭后 accept_bi 必须 Err");
+        assert_eq!(
+            classify_quinn_close(&bi_err),
+            ConnEnd::Routine { variant: "LocallyClosed", why: "本端停机" }
+        );
+        drop(client);
     }
 
     /// bd x8vsd：广告值必须按 quinn 的**收包判据**落定，而不是照抄 Go 的

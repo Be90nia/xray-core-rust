@@ -155,16 +155,23 @@ async fn send_loop<S: SendSink + ?Sized>(
     sink: &S,
     mut send_rx: mpsc::Receiver<(Bytes, SocketAddr)>,
 ) {
+    // 本 driver 的累计发送失败数（单任务访问，无需原子量）。
+    let mut send_failures: u64 = 0;
     while let Some((buf, addr)) = send_rx.recv().await {
         // 发送失败（socket 已坏）：只丢当前包、不中止 driver——QUIC 按 UDP 丢包语义
-        // 容忍（quinn 自己的 `try_send` 同样丢弃发送错误）。留痕必须带 kind/原因：
-        // 静默丢弃时连接只会停等到 idle 超时，重传/断连现场无从追溯。
+        // 容忍（quinn 自己的 `try_send` 同样丢弃发送错误）。失败必须 WARN 留痕带
+        // kind/原因（静默丢弃时连接只会停等到 idle 超时，现场无从追溯）；socket 坏死
+        // 后每包都失败，故按 2 的幂次限频——首次与第 2、4、8… 次失败各留一条
+        // （同 `UdpSessionManager` 会话表满的先例，洪水下不刷屏）。
         if let Err(e) = sink.send_datagram(&buf, addr).await {
-            crate::hot_log!(
-                DEBUG,
-                "error={e} kind={:?} gecko send failed, packet dropped",
-                e.kind()
-            );
+            send_failures = send_failures.saturating_add(1);
+            if send_failures.is_power_of_two() {
+                crate::hot_log!(
+                    tracing::Level::WARN,
+                    "error={e} kind={:?} failures={send_failures} gecko send failed, packet dropped",
+                    e.kind()
+                );
+            }
         }
     }
 }
@@ -597,9 +604,9 @@ mod tests {
         }
     }
 
-    /// 发送失败不得中止 driver（UDP/QUIC 丢包语义：后续包照发），且必须带
-    /// kind/原因留痕——修前 `let _ = conn.send_to(...)` 把错误整个吞掉，
-    /// 连接只能停等到 idle 超时且零线索。
+    /// 发送失败不得中止 driver（UDP/QUIC 丢包语义：后续包照发），且必须 WARN 留痕
+    /// 带 kind/原因/累计失败数——修前 `let _ = conn.send_to(...)` 把错误整个吞掉，
+    /// 连接只能停等到 idle 超时且零线索。成功的包不计入失败数。
     #[tokio::test]
     async fn send_loop_logs_error_kind_and_keeps_sending() {
         let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
@@ -621,11 +628,66 @@ mod tests {
             "错误后必须继续消费下一包（不得中止 driver）"
         );
         let got = logs.lines();
+        let traces: Vec<&str> =
+            got.iter().filter(|m| m.contains("gecko send failed")).map(String::as_str).collect();
+        assert_eq!(traces.len(), 1, "恰一条留痕（成功的第二包不计入失败数），实际: {got:?}");
         assert!(
-            got.iter().any(|m| m.contains("gecko send failed")
-                && m.contains("ConnectionReset")
-                && m.contains("injected send failure")),
-            "发送失败必须 DEBUG 留痕且带 kind/原因，实际: {got:?}"
+            traces[0].starts_with("WARN")
+                && traces[0].contains("ConnectionReset")
+                && traces[0].contains("injected send failure")
+                && traces[0].contains("failures=1"),
+            "发送失败必须 WARN 留痕且带 kind/原因/累计失败数，实际: {:?}",
+            traces[0]
         );
+    }
+
+    /// 逐包失败的留痕按 2 的幂次限频（第 1、2、4、… 次失败各一条）：socket 坏死后
+    /// 每包都失败，不限频即 WARN 洪水。N=100 ⇒ ⌊log2(100)⌋+1 = 7 条，`failures=`
+    /// 恰为 1..64 的 2 的幂；包仍逐个尝试、driver 不中止。
+    #[tokio::test]
+    async fn send_loop_failure_traces_are_power_of_two_rate_limited() {
+        const FAILURES: u64 = 100;
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (_guard, logs) = crate::test_log::capture();
+        let sink = ScriptedSink::new(
+            (0..FAILURES)
+                .map(|_| Err(io::Error::new(io::ErrorKind::ConnectionReset, "injected")))
+                .collect(),
+        );
+        let (tx, rx) = mpsc::channel::<(Bytes, SocketAddr)>(8);
+        // 入队与 driver 同线程并发推进（不 spawn：日志捕获是线程局部的）。发送端在块尾
+        // 显式 drop：join! 不释放已完成的 future，`tx` 不归零则 `recv()` 永不返回 None。
+        let enqueue = async move {
+            for _ in 0..FAILURES {
+                tx.send((Bytes::from_static(b"aa"), addr)).await.unwrap();
+            }
+            drop(tx);
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(send_loop(&sink, rx), enqueue);
+        })
+        .await
+        .expect("driver 必须在发送端归零后退出（5s 未退 = 挂死）");
+
+        assert_eq!(
+            sink.calls.load(Ordering::SeqCst),
+            FAILURES as usize,
+            "每个包都必须尝试发送（不得中止 driver）"
+        );
+        let got = logs.lines();
+        let traces: Vec<&str> =
+            got.iter().filter(|m| m.contains("gecko send failed")).map(String::as_str).collect();
+        // 条数直接数留痕行（不依赖 `failures=` 字段）：不限频时这里是 100。
+        assert_eq!(traces.len(), FAILURES.ilog2() as usize + 1, "留痕条数 = ⌊log2(N)⌋+1");
+        assert!(traces.iter().all(|m| m.starts_with("WARN")), "级别必须为 WARN，实际: {got:?}");
+        let counts: Vec<u64> = traces
+            .iter()
+            .filter_map(|m| m.split("failures=").nth(1))
+            .filter_map(|tail| tail.split_whitespace().next())
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        let expected: Vec<u64> = (0..=FAILURES.ilog2()).map(|k| 1 << k).collect();
+        assert_eq!(counts, expected, "只在第 1、2、4、… 次失败留痕（failures= 为累计失败数）");
     }
 }

@@ -26,6 +26,7 @@ use xray_frame::scope::ComponentScope;
 use crate::{
     config::{IDLE_CLEANUP_INTERVAL, TcpRequestPadding, UDP_MESSAGE_CHAN_SIZE},
     error::Result,
+    quinn_adapter::ConnEnd,
 };
 
 /// Encode a QUIC varint.
@@ -246,7 +247,10 @@ pub trait QuicConn: Send + Sync {
 
     /// 接收 datagram（对应 Go `conn.ReceiveDatagram`）。
     ///
-    /// 返回 owned [`Bytes`]：quinn `read_datagram` 原生产出，零拷贝。
+    /// 返回 owned [`Bytes`]：quinn `read_datagram` 原生产出，零拷贝。连接结束时的错误
+    /// 不折成字符串：quinn 实现内层 typed 保留原生 `quinn::ConnectionError`
+    /// （`err.get_ref().and_then(|e| e.downcast_ref::<quinn::ConnectionError>())` 可取），
+    /// 调用方按变体分类留痕（见 `quinn_adapter::classify_conn_close`）。
     fn receive_datagram(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Bytes>> + Send>>;
@@ -913,12 +917,18 @@ impl UdpSessionManager {
                 let datagram = match run_conn.receive_datagram().await {
                     Ok(d) => d,
                     Err(e) => {
-                        // QUIC 连接终结（任一方向 close / reset / idle 超时）：泵退出后
-                        // 下面兜底关全部 session。原因必须留痕——静默 break 之后只剩
-                        // session 被清空，运维分不清是 idle 超时还是对端 reset。
-                        crate::LOG.debug(format!(
-                            "error={e} remote={run_remote} hysteria udp datagram pump ended"
-                        ));
+                        // 连接结束（任一方向 close / reset / idle 超时）：泵退出后下面兜底关
+                        // 全部 session。留痕按原因分类：常规关闭（对端正常关闭 / 本端停机）
+                        // 只做 DEBUG 事实陈述，其余 WARN + 原因——静默 break 之后 session 被
+                        // 清空而无线索，而把每次正常断连都记成失败会把真失败淹掉。
+                        match crate::quinn_adapter::classify_conn_close(&e) {
+                            ConnEnd::Routine { variant, why } => crate::LOG.debug(format!(
+                                "closed={variant} remote={run_remote} hysteria udp datagram pump ended（{why}）"
+                            )),
+                            ConnEnd::Abnormal => crate::LOG.warn(format!(
+                                "error={e} remote={run_remote} hysteria udp datagram pump ended"
+                            )),
+                        }
                         break;
                     },
                 };
@@ -1442,10 +1452,12 @@ mod tests {
         assert_eq!(conn.read(&mut tail).await.unwrap(), 0, "数据耗尽 = EOF（不得回填残留字节）");
     }
 
-    /// 测试用 QuicConn：`receive_datagram` 立即返终态错误（datagram 泵退出路径）。
+    /// 测试用 QuicConn：`receive_datagram` 立即返工厂给出的终态错误（datagram 泵退出路径；
+    /// `io::Error` 不是 `Clone`，故每次调用现造）。
     struct RecvErrConn {
         local: SocketAddr,
         remote: SocketAddr,
+        make_err: Arc<dyn Fn() -> io::Error + Send + Sync>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -1459,9 +1471,10 @@ mod tests {
 
         fn receive_datagram(&self) -> Pin<Box<dyn Future<Output = io::Result<Bytes>> + Send>> {
             let calls = Arc::clone(&self.calls);
+            let make_err = Arc::clone(&self.make_err);
             Box::pin(async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err(io::Error::new(io::ErrorKind::ConnectionReset, "injected pump error"))
+                Err(make_err())
             })
         }
 
@@ -1476,10 +1489,8 @@ mod tests {
         }
     }
 
-    /// datagram 泵遇终态错误必须带原因留痕并退出（不重试/不自旋）——修前
-    /// `Err(_) => break` 静默退出，日志为空、session 被清空也无线索。
-    #[tokio::test]
-    async fn datagram_pump_logs_error_and_exits() {
+    /// 起一个 datagram 泵并等它退出（1s 预算），返回留痕行（含级别前缀）。
+    async fn pump_exit_traces(make_err: Arc<dyn Fn() -> io::Error + Send + Sync>) -> Vec<String> {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
         let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
@@ -1487,23 +1498,80 @@ mod tests {
         let (_guard, logs) = crate::test_log::capture();
         let calls = Arc::new(AtomicUsize::new(0));
         let conn: Arc<dyn QuicConn> =
-            Arc::new(RecvErrConn { local, remote, calls: Arc::clone(&calls) });
+            Arc::new(RecvErrConn { local, remote, make_err, calls: Arc::clone(&calls) });
         let mgr = UdpSessionManager::new(Duration::from_secs(60), None);
         mgr.start(conn, local, remote).await;
 
         let handle = mgr.run_handle.lock().await.take().expect("泵句柄");
         tokio::time::timeout(Duration::from_secs(1), handle)
             .await
-            .expect("终态错误后泵必须退出（1s 未退 = 挂死）")
+            .expect("连接结束后泵必须退出（1s 未退 = 挂死）")
             .expect("泵任务不得 panic");
-
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1, "终态错误不得重试（原 break 语义）");
-        let got = logs.lines();
-        assert!(
-            got.iter().any(|m| m.contains("datagram pump ended")
-                && m.contains("injected pump error")
-                && m.contains("127.0.0.1:50000")),
-            "泵退出必须带错误原因与 remote 留痕，实际: {got:?}"
-        );
+        logs.lines()
+    }
+
+    /// 留痕行里属于 datagram 泵退出的那一条（每连接恰一条）。
+    fn pump_exit_trace(lines: &[String]) -> String {
+        let traces: Vec<&str> = lines
+            .iter()
+            .filter(|m| m.contains("datagram pump ended"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(traces.len(), 1, "每连接恰一条，实际: {lines:?}");
+        traces[0].to_string()
+    }
+
+    /// 异常结束必须 WARN 留痕含 `error=` 并退出（不重试/不自旋）：来源不明的 io 错误与
+    /// typed 的 `reset by peer` 同待遇——修前 `Err(_) => break` 静默退出、日志为空。
+    #[tokio::test]
+    async fn datagram_pump_logs_error_and_exits() {
+        type ErrFactory = Arc<dyn Fn() -> io::Error + Send + Sync>;
+        for (make_err, needle) in [
+            (
+                Arc::new(|| io::Error::new(io::ErrorKind::ConnectionReset, "injected pump error"))
+                    as ErrFactory,
+                "injected pump error",
+            ),
+            // 与 `QuinnQuicConn::receive_datagram` 同形态：内层 typed 保留 quinn 连接错误。
+            (Arc::new(|| io::Error::other(quinn::ConnectionError::Reset)) as ErrFactory, "error="),
+        ] {
+            let lines = pump_exit_traces(Arc::clone(&make_err)).await;
+            let trace = pump_exit_trace(&lines);
+            assert!(
+                trace.starts_with("WARN")
+                    && trace.contains("error=")
+                    && trace.contains(needle)
+                    && trace.contains("127.0.0.1:50000"),
+                "异常结束必须 WARN 留痕（含错误原因与 remote），实际: {trace:?}"
+            );
+        }
+    }
+
+    /// 常规关闭不是失败：对端正常关闭（ApplicationClosed）/ 本端停机（LocallyClosed）只做
+    /// DEBUG 事实陈述，不得带 `error=`、不得 WARN——否则繁忙服务端每次断连一条 WARN、
+    /// 停机时每条在途连接再一条，把真失败淹掉。
+    #[tokio::test]
+    async fn datagram_pump_routine_close_is_debug_fact_not_warn() {
+        for (err, variant) in [
+            (
+                quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                    error_code: 0u32.into(),
+                    reason: Bytes::new(),
+                }),
+                "ApplicationClosed",
+            ),
+            (quinn::ConnectionError::LocallyClosed, "LocallyClosed"),
+        ] {
+            let lines = pump_exit_traces(Arc::new(move || io::Error::other(err.clone()))).await;
+            let trace = pump_exit_trace(&lines);
+            assert!(
+                trace.starts_with("DEBUG")
+                    && trace.contains(&format!("closed={variant}"))
+                    && trace.contains("127.0.0.1:50000"),
+                "常规关闭必须 DEBUG 陈述变体与 remote，实际: {trace:?}"
+            );
+            assert!(!trace.contains("error="), "常规关闭不是失败，不得带 error=：{trace:?}");
+        }
     }
 }
