@@ -1,6 +1,7 @@
 //! 会话环形槽位：每方向一圈按 id 直读直写的对象，段 n 写入/读出槽 n % depth，
 //! 无 list、无索引等待；读侧以水位线（watermark）记账已读进度，写侧仅在水位线
-//! 表明上一圈内容已被取走后才复用槽位。对应 Go `slots.go` @ `676eaf66`。
+//! 表明上一圈内容已被取走、且同槽上一圈的上传已结束后才复用槽位。对应 Go
+//! `slots.go` @ `676eaf66`。
 //!
 //! 语义锚（bd hjtlk B5）：环槽不是池——udf ObjectPool 的独占借还模型套环槽是
 //! §3.5.4 假同构（B0 已举证），本文件按 Go slots.go 直译槽位状态机/轮转/回收。
@@ -10,16 +11,26 @@
 //! `watch`；slotWriter 阻塞等 slot 的 token → `Semaphore` try-acquire + 写侧
 //! waker（poll_write Pending 回压，读者落后即握住 Write）。
 //!
-//! 对 Go 的两处已声明偏差：① `drained` 的水位线读取不跨 await 持锁（Go ackMu
+//! 对 Go 的三处已声明偏差：① `drained` 的水位线读取不跨 await 持锁（Go ackMu
 //! 串行化两次读取；TTL 100ms 下并发重复读一次，结局一致）；② 逐段 Debug 日志
-//! 不落（goese to LOG.debug 面，本 crate 未接 Debug 通道）。
+//! 不落（goese to LOG.debug 面，本 crate 未接 Debug 通道）；③ 同槽写排序——段
+//! `seq` 写槽前先等同槽上一圈 `seq − depth` 的上传结束（Go `flushLocked` 起
+//! `go w.upload`、`upload` 经 `write` 直接落槽，无此约束）。为什么：水位线授权
+//! 可被「首段经 announce 内嵌」预热——读端带 `first` 创建即落水位线 0，于是
+//! `seq = depth` 在 `seq = 0` 的写仍在飞时就被放行，两者并发落同一槽，后落的
+//! 旧帧把新帧覆盖回去，读端永远等不到 `seq = depth`（整条会话挂死）；Go 的
+//! 协作式调度让其测试碰不到该交错，真实后端（首个 PUT 慢于后续 PUT）同样可
+//! 触发。影响面：只排序，不动线格式与配置；`seq − depth ≥ 1` 的同槽写本就被
+//! 水位线隐含排序（`drained(seq)` 要求水位线到 `seq − depth`，即读者已读到槽内
+//! 上一圈的 `seq − depth` 帧），实际新增的等待只落在「首段预置时的 seq 0 →
+//! seq depth」这一处。
 
 use std::{
     collections::HashMap,
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
@@ -376,6 +387,10 @@ struct WriterShared {
     write_wake: Mutex<Option<Waker>>,
     /// 已交上传未落定的段数（Go `wg`）；watch 是 await 侧唤醒源。
     inflight: Arc<(AtomicUsize, watch::Sender<usize>)>,
+    /// 每槽已结束上传的最大段号（偏差③；下标 = 段号 % depth，初值 = 尚未写过）。
+    slot_done: Vec<AtomicI64>,
+    /// `slot_done` 前移的唤醒源（`notify_waiters` 广播给全部等槽者，不存许可）。
+    slot_free: Notify,
 }
 
 impl WriterShared {
@@ -397,6 +412,36 @@ impl WriterShared {
             state.err = Some(msg);
         }
     }
+
+    /// 段号 → 槽位下标。
+    fn slot_index(&self, seq: i64) -> usize {
+        seq.rem_euclid(self.table.slots.len() as i64) as usize
+    }
+
+    /// 等同槽上一圈 `seq − depth` 的上传结束（偏差③）。水位线授权不足以保证槽内
+    /// 无在飞写：首段经 announce 内嵌时读端一创建就落水位线 0，`seq = depth` 会在
+    /// `seq = 0` 的写仍在飞时被放行。
+    async fn await_slot_free(&self, seq: i64) {
+        let prev = seq - self.table.slots.len() as i64;
+        if prev < 0 {
+            return;
+        }
+        let done = &self.slot_done[self.slot_index(seq)];
+        loop {
+            // `notified()` 先于读条件创建：`notify_waiters` 不存许可。
+            let notified = self.slot_free.notified();
+            if done.load(Ordering::SeqCst) >= prev {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// 登记 `seq` 的上传结束（成功 / ERR 帧 / 判停三条出口皆经此）并唤醒等槽者。
+    fn mark_slot_written(&self, seq: i64) {
+        self.slot_done[self.slot_index(seq)].fetch_max(seq, Ordering::SeqCst);
+        self.slot_free.notify_waiters();
+    }
 }
 
 /// 环槽写侧（Go `slotWriter`）：缓冲、切段、水位线授权后上传、关闭冲净 + `.end`。
@@ -413,7 +458,8 @@ pub(crate) fn new_slot_writer(
     first: Option<mpsc::Sender<Vec<u8>>>,
 ) -> Arc<SlotWriter> {
     let clock = xray_frame::compat::clock();
-    let slot_cap = table.slots.len().min(tuning.write_inflight);
+    let depth = table.slots.len();
+    let slot_cap = depth.min(tuning.write_inflight);
     let shared = Arc::new(WriterShared {
         store,
         table,
@@ -435,6 +481,8 @@ pub(crate) fn new_slot_writer(
         }),
         write_wake: Mutex::new(None),
         inflight: Arc::new((AtomicUsize::new(0), watch::channel(0_usize).0)),
+        slot_done: (0..depth).map(|_| AtomicI64::new(i64::MIN)).collect(),
+        slot_free: Notify::new(),
     });
     let writer = Arc::new(SlotWriter { shared: Arc::clone(&shared) });
     if let Err(e) = tasks.spawn(slot_writer_flush_loop(Arc::clone(&writer))) {
@@ -600,6 +648,8 @@ impl SlotWriter {
             if state.err.is_none() {
                 state.err = Some(format!("failed to store segment: {e}"));
             }
+            // spawn 拒发 ⇒ 毒化 writer ⇒ 无后继等待者；mark 是防御，将来若给 spawn 加重试必须保留。
+            self.shared.mark_slot_written(seq);
         }
         Ok(true)
     }
@@ -676,6 +726,8 @@ async fn slot_writer_upload(
     if let Err(e) = await_drained(&shared, seq).await {
         shared.fail(format!("failed to store segment {seq}: {e}"));
     } else {
+        // 同槽上一圈仍在飞则先等它结束（偏差③）：水位线放行 ≠ 槽内无在飞写。
+        shared.await_slot_free(seq).await;
         let id = slot_id_of(&shared.table, seq);
         let frame = SlotFrame::new(seq, mode, &chunk);
         let body = if mode == SLOT_MEDIA { Some(chunk.as_slice()) } else { None };
@@ -692,6 +744,7 @@ async fn slot_writer_upload(
     }
     drop(permit); // Go defer ①：token 先释放
     shared.finish_upload(); // Go defer ②：wg.Done
+    shared.mark_slot_written(seq); // 偏差③：成功 / ERR 帧 / 判停三条出口皆至此
 }
 
 /// 水位线判定（Go `drained`）：seq 上一圈的内容是否已被读者取走。TTL 内复用缓存。
@@ -1462,8 +1515,12 @@ async fn slot_reader_run(
     loop {
         // 窗口 spawn（Go：window = clamp(frontier-head+fetchAhead, ≥fetchAhead, ≤depth)）。
         let head = {
-            let st = shared.state.lock();
-            let (head, started, frontier) = (st.head, st.started, st.frontier);
+            // 快照后即放锁（Go `r.mu.Unlock()` 同位）：下方 spawn 被闸关拒发时调
+            // `set_err_msg` 会再锁 `state`——持 guard 调它即 parking_lot 自锁。
+            let (head, started, frontier) = {
+                let st = shared.state.lock();
+                (st.head, st.started, st.frontier)
+            };
             let depth = shared.table.slots.len();
             let window = if started {
                 (((frontier - head + shared.tuning.fetch_ahead).max(shared.tuning.fetch_ahead))
@@ -1593,7 +1650,7 @@ async fn slot_reader_ack_loop(shared: Arc<ReaderShared>, token: CancelToken) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::{collections::HashSet, pin::Pin};
 
     use async_trait::async_trait;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1662,6 +1719,10 @@ mod tests {
         body_calls: AtomicUsize,
         /// readBody 恒定延迟并回 1000B（Go timedBodySlots）。
         body_delay: Mutex<Option<Duration>>,
+        /// 扣住该段号的段帧写直至放行（与 `hold_target` 共用 `hold_gate`）。
+        hold_seq: Mutex<Option<i64>>,
+        /// 段帧写进入序 (id, seq, mode)：进 set_slot 即记，先于 hold 判定。
+        frame_writes: Mutex<Vec<(String, i64, u8)>>,
     }
 
     #[derive(Default)]
@@ -1692,6 +1753,8 @@ mod tests {
                 desc_calls: AtomicUsize::new(0),
                 body_calls: AtomicUsize::new(0),
                 body_delay: Mutex::new(None),
+                hold_seq: Mutex::new(None),
+                frame_writes: Mutex::new(Vec::new()),
             }
         }
 
@@ -1717,10 +1780,20 @@ mod tests {
             body: Option<&[u8]>,
             _lane: bool,
         ) -> io::Result<()> {
-            if self.hold_target.lock().as_deref() == Some(id) {
-                self.hold_gate.notified().await;
+            let frame = decode_slot(description);
+            if let Some(f) = &frame {
+                self.frame_writes.lock().push((id.to_string(), f.seq, f.mode));
             }
-            let is_frame = decode_slot(description).is_some();
+            let held = self.hold_target.lock().as_deref() == Some(id)
+                || frame.as_ref().is_some_and(|f| {
+                    matches!(f.mode, SLOT_INLINE | SLOT_MEDIA)
+                        && *self.hold_seq.lock() == Some(f.seq)
+                });
+            let notified = self.hold_gate.notified();
+            if held {
+                notified.await;
+            }
+            let is_frame = frame.is_some();
             if is_frame {
                 let n = self.write_inflight.fetch_add(1, Ordering::SeqCst) + 1;
                 loop {
@@ -2002,6 +2075,72 @@ mod tests {
         let read = conn.read_to_end(&mut got);
         tokio::time::timeout(Duration::from_secs(30), read).await.expect("read timed out")?;
         Ok(got)
+    }
+
+    /// 计数 waker：唤醒只累加计数（时序由测试逐拍决定，不交给调度器）。
+    struct WakeCounter(AtomicUsize);
+
+    impl std::task::Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// `(计数句柄, waker)`；不读计数的一侧丢弃句柄即可。
+    fn counting_waker() -> (Arc<WakeCounter>, Waker) {
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        (Arc::clone(&counter), Waker::from(counter))
+    }
+
+    type ManualUpload = Pin<Box<dyn Future<Output = ()>>>;
+
+    /// 直驱一段上传（不经 `flush_locked`）：在飞记账同源，permit 取 writer 的闸。
+    fn launch_upload(shared: &Arc<WriterShared>, seq: i64, chunk: Vec<u8>) -> ManualUpload {
+        shared.inflight.0.fetch_add(1, Ordering::SeqCst);
+        let permit = shared.sem.clone().try_acquire_owned().unwrap();
+        Box::pin(slot_writer_upload(Arc::clone(shared), seq, chunk, permit))
+    }
+
+    /// 当即 poll 一拍（`Pending` = 这一拍没跑完）。
+    fn poll_once(upload: &mut ManualUpload, waker: &Waker) -> Poll<()> {
+        upload.as_mut().poll(&mut Context::from_waker(waker))
+    }
+
+    /// 段内容：逐段可辨（每字节 = 段号 + 1）。
+    fn segment_bytes(seq: i64) -> Vec<u8> {
+        vec![seq as u8 + 1; 64]
+    }
+
+    /// depth 2、段 4096 的环槽写侧；水位线置 0 = seq 2 已获复用槽 0 的授权
+    /// （读端 `first` 预置即落水位线 0 的等价面）。
+    async fn lap_writer(
+        store: &Arc<MemSlots>,
+        session: &str,
+        tasks: &SessionTasks,
+    ) -> (Arc<WriterShared>, SlotTable) {
+        let p = slot_params(2, 4096);
+        let ring = make_ring(Arc::clone(store) as Arc<dyn SlotStore>, session, &p).await.unwrap();
+        let writer = new_slot_writer(
+            Arc::clone(store) as Arc<dyn SlotStore>,
+            ring.up.clone(),
+            &p,
+            fast_tuning(),
+            tasks.clone(),
+            None,
+        );
+        writer.shared.ack.lock().acked = 0;
+        (Arc::clone(&writer.shared), ring.up)
+    }
+
+    /// 该槽位已进入 set_slot 的段帧（按进入序）。
+    fn written_frames(store: &MemSlots, id: &str) -> Vec<(i64, u8)> {
+        store
+            .frame_writes
+            .lock()
+            .iter()
+            .filter(|(written, _, _)| written == id)
+            .map(|(_, seq, mode)| (*seq, *mode))
+            .collect()
     }
 
     #[test]
@@ -2590,6 +2729,176 @@ mod tests {
         whole.extend_from_slice(&rest);
         assert_eq!(whole, payload_expected, "the stream was duplicated or changed");
         write_task.await.unwrap();
+    }
+
+    /// 同槽上一圈的上传未结束时本圈不得写槽（偏差③）。depth 2 ⇒ seq 0 与 seq 2
+    /// 同槽：夹具扣住 seq 0 的写，而水位线已放行 seq 2。seq 2 的上传必须停在槽外，
+    /// 直到 seq 0 的写结束并把它唤醒；读端最终读到 seq 2。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slot_upload_waits_for_the_previous_lap() {
+        let store = Arc::new(MemSlots::new());
+        *store.hold_seq.lock() = Some(0);
+        let tasks = SessionTasks::new("lap-order");
+        let (shared, up) = lap_writer(&store, "lap-order", &tasks).await;
+        let (slot0, slot1) = (up.slots[0].clone(), up.slots[1].clone());
+        let plain = counting_waker().1;
+
+        let mut up0 = launch_upload(&shared, 0, segment_bytes(0));
+        let mut up1 = launch_upload(&shared, 1, segment_bytes(1));
+        assert!(poll_once(&mut up0, &plain).is_pending(), "segment 0 must stay held");
+        assert!(poll_once(&mut up1, &plain).is_ready(), "segment 1 has a free slot");
+        let mut up2 = launch_upload(&shared, 2, segment_bytes(2));
+        let (wakes, waker) = counting_waker();
+        let second = poll_once(&mut up2, &waker);
+        assert_eq!(
+            written_frames(&store, &slot0),
+            [(0, SLOT_INLINE)],
+            "segment 2 was written into slot 0 while segment 0 was still being written"
+        );
+        assert!(second.is_pending(), "segment 2 must wait for the previous lap of its slot");
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+
+        *store.hold_seq.lock() = None;
+        store.hold_gate.notify_waiters();
+        assert!(poll_once(&mut up0, &plain).is_ready(), "segment 0 never landed");
+        assert!(
+            wakes.0.load(Ordering::SeqCst) > 0,
+            "finishing segment 0 must wake the upload waiting for slot 0"
+        );
+        assert!(poll_once(&mut up2, &waker).is_ready(), "segment 2 never landed");
+        assert_eq!(
+            written_frames(&store, &slot0),
+            [(0, SLOT_INLINE), (2, SLOT_INLINE)],
+            "slot 0 must receive segment 2 only after segment 0"
+        );
+        assert_eq!(written_frames(&store, &slot1), [(1, SLOT_INLINE)]);
+
+        // 读端（first 预置 seq 0）按序取到 seq 1、seq 2。
+        let mut reader = new_slot_reader(
+            Arc::clone(&store) as Arc<dyn SlotStore>,
+            up,
+            &slot_params(2, 4096),
+            fast_tuning(),
+            tasks,
+            Some(segment_bytes(0)),
+        );
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), reader.receiver.recv())
+                .await
+                .expect("the reader stalled: a segment never arrived")
+                .expect("the reader closed early");
+            got.extend(chunk);
+        }
+        assert_eq!(
+            got,
+            [segment_bytes(0), segment_bytes(1), segment_bytes(2)].concat(),
+            "the reader did not receive segments 0, 1, 2 in order"
+        );
+    }
+
+    /// 上一圈以失败收场同样算结束（写失败落 ERR 帧 / `await_drained` 判停、取消）：
+    /// 它必须唤醒并放行下一圈，且下一圈的写不抢在它前面。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slot_upload_failure_frees_the_slot_for_the_next_lap() {
+        let mut raw = MemSlots::new();
+        raw.fail_segment_writes = true;
+        let store = Arc::new(raw);
+        let tasks = SessionTasks::new("lap-failure");
+        let (shared, up) = lap_writer(&store, "lap-failure", &tasks).await;
+        let (slot0, slot1) = (up.slots[0].clone(), up.slots[1].clone());
+        let plain = counting_waker().1;
+
+        // 写失败 → 落 ERR 帧。
+        let mut up0 = launch_upload(&shared, 0, segment_bytes(0));
+        let mut up2 = launch_upload(&shared, 2, segment_bytes(2));
+        let (wakes, waker) = counting_waker();
+        assert!(poll_once(&mut up2, &waker).is_pending());
+        assert!(poll_once(&mut up0, &plain).is_ready());
+        assert!(wakes.0.load(Ordering::SeqCst) > 0, "a failed upload must still wake the next lap");
+        assert!(
+            poll_once(&mut up2, &waker).is_ready(),
+            "segment 2 stayed blocked behind segment 0"
+        );
+        assert_eq!(
+            written_frames(&store, &slot0),
+            [(0, SLOT_INLINE), (0, SLOT_ERR), (2, SLOT_INLINE), (2, SLOT_ERR)]
+        );
+
+        // await_drained 以 Err 返回（判停 / 取消同臂）：seq 3 卡在水位线重试里，
+        // 此时水位线前进放行了 seq 5；seq 3 被取消收场后必须放行 seq 5。
+        let mut up3 = launch_upload(&shared, 3, segment_bytes(3));
+        assert!(poll_once(&mut up3, &plain).is_pending());
+        shared.ack.lock().acked = 3;
+        let mut up5 = launch_upload(&shared, 5, segment_bytes(5));
+        let (wakes, waker) = counting_waker();
+        assert!(poll_once(&mut up5, &waker).is_pending());
+        tasks.cancel_pending();
+        assert!(poll_once(&mut up3, &plain).is_ready());
+        assert!(
+            wakes.0.load(Ordering::SeqCst) > 0,
+            "a cancelled upload must still wake the next lap"
+        );
+        assert!(
+            poll_once(&mut up5, &waker).is_ready(),
+            "segment 5 stayed blocked behind segment 3"
+        );
+        assert_eq!(written_frames(&store, &slot1), [(5, SLOT_INLINE), (5, SLOT_ERR)]);
+    }
+
+    /// 读端窗口 spawn 被会话闸拒发时不得自锁：拒发分支调 `set_err_msg` 会再锁
+    /// `state`，此前快照用的 guard 必须已离开作用域（否则 worker 永久卡死、
+    /// runtime 收不回）。读端循环放独立线程单拍驱动：卡死即超时判红，不挂测试进程。
+    #[test]
+    fn slot_reader_run_ends_when_fetch_spawn_is_rejected() {
+        let (stop, stop_token) = cancel_pair();
+        let (active_gen, _) = watch::channel(0_u64);
+        let now = xray_frame::compat::clock().now_instant();
+        let tasks = SessionTasks::new("rejected-fetch");
+        let shared = Arc::new(ReaderShared {
+            store: Arc::new(MemSlots::new()) as Arc<dyn SlotStore>,
+            table: SlotTable {
+                slots: vec!["up-0".to_string(), "up-1".to_string()],
+                watermark: "up-w".to_string(),
+            },
+            tuning: fast_tuning(),
+            eager_window: Duration::from_millis(50),
+            max_poll_interval: Duration::from_millis(20),
+            state: Mutex::new(ReaderState {
+                head: 0,
+                started: false,
+                frontier: 0,
+                hit_at: now,
+                gap: Duration::ZERO,
+                active_at: now,
+                err: None,
+                body_rate: 0.0,
+            }),
+            wake: Notify::new(),
+            grow: Notify::new(),
+            acks: Notify::new(),
+            active_gen,
+            stop,
+            stop_token: stop_token.clone(),
+        });
+        tasks.close(); // 会话闸已关：此后的取件任务一律拒发。
+
+        let (tx, _rx) = mpsc::channel(1);
+        let mut run = Box::pin(slot_reader_run(Arc::clone(&shared), tasks, tx));
+        let (done, finished) = std::sync::mpsc::channel();
+        let waker = counting_waker().1;
+        std::thread::spawn(move || {
+            let polled = run.as_mut().poll(&mut Context::from_waker(&waker));
+            let _ = done.send(polled);
+        });
+        let polled = finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader run loop deadlocked on a rejected fetch spawn");
+        assert!(polled.is_ready(), "reader run loop kept waiting after a rejected fetch spawn");
+        assert_eq!(
+            shared.state.lock().err.as_deref(),
+            Some("reader loop stopped: fetch task admission rejected")
+        );
     }
 
     /// 过大的首段塞不进 announce（Go TestSlotFirstAnnouncementTooLarge）。
