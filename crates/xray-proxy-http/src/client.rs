@@ -146,6 +146,11 @@ pub fn parse_http_config(data: &[u8]) -> Result<HttpOutboundConfig, String> {
     }
     // h2 CONNECT 开关（缺失=false；Go 侧按 TLS ALPN 协商分流 h1/h2，此处显式配置）。
     config.h2 = first.get("h2").and_then(|v| v.as_bool()).unwrap_or(false);
+    // Go client.go fillRequestHeader 在建隧道前逐头 `template.Parse`：非法/未知
+    // 模板是**配置错误**（启动拒启），而不是渲染期静默发字面量（GH #626）。
+    for (key, value) in &config.headers {
+        parse_header_template(key, value)?;
+    }
     Ok(config)
 }
 /// 构造 HTTP CONNECT 的 DialFn 闭包。
@@ -202,19 +207,12 @@ pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext
             // UA 缺省/枚举时补整套浏览器导航伪装头（不覆盖用户自定义头）；
             // Go client.go:226 补 `Proxy-Connection: Keep-Alive`（0w9l：原先
             // 两者皆缺，CONNECT 指纹与 Go 客户端可辨）。
-            // Go client.go:157-186 fillRequestHeader：config header 值先按模板
-            // 渲染（{{.Source}}/{{.Target}} 子集），再补默认头——TryDefaultHeadersWith
-            // 追加项不参与渲染。
+            // Go `proxy/http/client.go` fillRequestHeader：config header 值先按模板
+            // 渲染（{{.Source}}/{{.Target}} 子集，非法模板在此报错拒连），再补默认头
+            // ——TryDefaultHeadersWith 追加项不参与渲染。
             let template_source = template_source_value();
-            let template_target = format!("tcp:{target_host}:{target_port}");
-            let mut headers: Vec<(String, String)> = config
-                .headers
-                .iter()
-                .map(|(k, v)| {
-                    (k.clone(), render_header_value(v, &template_source, &template_target))
-                })
-                .collect();
-            xray_common::browser::try_default_headers_with(&mut headers, "nav");
+            let template_target = format!("tcp:{host_port}");
+            let headers = render_config_headers(&config, &template_source, &template_target)?;
             for (k, v) in &headers {
                 request.push_str(&format!("{k}: {v}\r\n"));
             }
@@ -354,6 +352,12 @@ async fn establish_h2_tunnel(
         Destination::new(config.server_address.clone(), config.server_port, Network::TCP);
     let sockopt = config.stream_settings.as_ref().map(|s| s.socket_options()).unwrap_or_default();
     let host_port = format!("{target_host}:{target_port}");
+    // Go fillRequestHeader 同 h1 路径：config header 值先渲染再补默认头。模板在
+    // **拨号之前**渲染——非法模板不得发出网络请求，也不进重试环（重试只吸收
+    // 连接级失败）。
+    let template_source = template_source_value();
+    let template_target = format!("tcp:{host_port}");
+    let config_headers = render_config_headers(&config, &template_source, &template_target)?;
 
     let (send_stream, response, remote_addr, local_addr) =
         xray_transport::retry::exponential_backoff(5, 100, || async {
@@ -399,17 +403,8 @@ async fn establish_h2_tunnel(
                         .map_err(|e| format!("h2 Proxy-Authorization encode: {e}"))?;
                 headers.insert(http::header::PROXY_AUTHORIZATION, value);
             }
-            // Go fillRequestHeader 同 h1 路径：config header 值先渲染再补默认头。
-            let template_source = template_source_value();
-            let template_target = format!("tcp:{target_host}:{target_port}");
-            let mut config_headers: Vec<(String, String)> = config
-                .headers
-                .iter()
-                .map(|(k, v)| {
-                    (k.clone(), render_header_value(v, &template_source, &template_target))
-                })
-                .collect();
-            xray_common::browser::try_default_headers_with(&mut config_headers, "nav");
+            // Go fillRequestHeader 同 h1 路径：config header 值先在拨号前渲染好
+            // （见函数头），此处只做 header 名/值校验与写入。
             for (k, v) in &config_headers {
                 let name = http::HeaderName::from_bytes(k.as_bytes())
                     .map_err(|e| format!("h2 header name '{k}': {e}"))?;
@@ -638,31 +633,85 @@ impl Connection for EarlyDataConn {
     }
 }
 
-/// 渲染 header 值：支持 `{{.Source}}` / `{{ .Source }}` / `{{.Target}}` / `{{ .Target }}`。
+/// header 模板段：Go `text/template` 的支撑子集（`{{.Source}}` / `{{.Target}}`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeaderSegment {
+    Text(String),
+    Source,
+    Target,
+}
+
+/// 解析 header 模板：只接受 `{{.Source}}` / `{{ .Source }}` / `{{.Target}}` /
+/// `{{ .Target }}` 动作 + 字面文本，支撑面之外的语法（管道/函数/`if`/注释/空动作/
+/// 未闭合 `{{`）一律报错。
 ///
-/// Go `text/template` 的刻意子集（proxy/http/client.go:167-205 fillRequestHeader
-/// 只传 `Source`/`Target` 两个字段）：仅替换这两个动作，其余占位符（`{{.Foo}}`、
-/// 管道/函数/条件等）原样保留——Go 对未知字段 Execute 会报错断连，这里刻意更
-/// 宽容：非法模板不应让带自定义头的配置整体不可用。
-fn render_header_value(v: &str, source: &str, target: &str) -> String {
-    let mut out = String::with_capacity(v.len());
-    let mut rest = v;
+/// 对齐 Go `proxy/http/client.go` fillRequestHeader：`template.Parse` 失败即
+/// 返回错误、不开隧道。旧实现把未知动作原样保留（刻意的宽容），会让写错的伪装
+/// 头静默以字面量 `{{...}}` 发出（GH #626）。错误只点名头部与动作文本，不回显
+/// 整段值（值里可能是凭据）。
+fn parse_header_template(key: &str, value: &str) -> Result<Vec<HeaderSegment>, String> {
+    let mut segments = Vec::new();
+    let mut rest = value;
     while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
+        if start > 0 {
+            segments.push(HeaderSegment::Text(rest[..start].to_string()));
+        }
         let after = &rest[start + 2..];
         let Some(end) = after.find("}}") else {
-            out.push_str(&rest[start..]);
-            return out;
+            return Err(format!(
+                "http outbound header '{key}': unterminated template action (no closing braces)"
+            ));
         };
-        match after[..end].trim() {
-            ".Source" => out.push_str(source),
-            ".Target" => out.push_str(target),
-            _ => out.push_str(&rest[start..start + end + 4]),
-        }
+        segments.push(match after[..end].trim() {
+            ".Source" => HeaderSegment::Source,
+            ".Target" => HeaderSegment::Target,
+            _ => {
+                let action = &rest[start..start + end + 4];
+                return Err(format!(
+                    "http outbound header '{key}': unsupported template action '{action}' \
+                     (only .Source and .Target are supported)"
+                ));
+            },
+        });
         rest = &after[end + 2..];
     }
-    out.push_str(rest);
-    out
+    if !rest.is_empty() {
+        segments.push(HeaderSegment::Text(rest.to_string()));
+    }
+    Ok(segments)
+}
+
+/// 渲染 header 值（[`parse_header_template`] 的段序列 + 本次拨号的两个值）。
+fn render_header_value(
+    key: &str,
+    value: &str,
+    source: &str,
+    target: &str,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(value.len());
+    for segment in parse_header_template(key, value)? {
+        match segment {
+            HeaderSegment::Text(text) => out.push_str(&text),
+            HeaderSegment::Source => out.push_str(source),
+            HeaderSegment::Target => out.push_str(target),
+        }
+    }
+    Ok(out)
+}
+
+/// 渲染全部 config header（Go `fillRequestHeader` → `TryDefaultHeadersWith` 序：
+/// 先渲染 config header，再补 `nav` 默认头——追加项不参与渲染）。
+fn render_config_headers(
+    config: &HttpOutboundConfig,
+    source: &str,
+    target: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let mut headers = Vec::with_capacity(config.headers.len());
+    for (k, v) in &config.headers {
+        headers.push((k.clone(), render_header_value(k, v, source, target)?));
+    }
+    xray_common::browser::try_default_headers_with(&mut headers, "nav");
+    Ok(headers)
 }
 
 /// `{{.Source}}` 的渲染值，对齐 Go `Destination.String()`（`tcp:` 前缀 +
@@ -831,6 +880,32 @@ mod tests {
         assert_eq!(get("X-Top"), Some("top-value"), "顶层 headers 必须解析: {:?}", config.headers);
         assert_eq!(get("X-Server"), Some("server-value"), "servers[0] 兼容口保留");
         assert_eq!(get("X-Both"), Some("top"), "同 key 顶层（Go 唯一来源）覆盖");
+    }
+
+    /// GH #626：非法模板在配置解析期即拒（启动拒启），合法模板原样保留。
+    #[test]
+    fn parse_http_config_validates_header_templates() {
+        let bad = r#"{
+            "headers": { "X-Camouflage": "{{.Typo}}" },
+            "servers": [{ "address": "proxy.example.com", "port": 8080 }]
+        }"#;
+        let err = parse_http_config(bad.as_bytes()).unwrap_err();
+        assert!(err.contains("'X-Camouflage'"), "{err}");
+        assert!(err.contains("'{{.Typo}}'"), "{err}");
+
+        let unterminated = r#"{
+            "headers": { "X-Camouflage": "{{.Target" },
+            "servers": [{ "address": "proxy.example.com", "port": 8080 }]
+        }"#;
+        let err = parse_http_config(unterminated.as_bytes()).unwrap_err();
+        assert!(err.contains("unterminated"), "{err}");
+
+        let good = r#"{
+            "headers": { "X-Target": "{{.Target}}", "X-Source": "{{ .Source }}" },
+            "servers": [{ "address": "proxy.example.com", "port": 8080 }]
+        }"#;
+        let config = parse_http_config(good.as_bytes()).unwrap();
+        assert_eq!(config.headers.len(), 2, "合法模板必须照常进配置");
     }
 
     /// bd xqf7v：顶层 headers 必须真的出现在 CONNECT 请求里（解析进 config 但
@@ -1077,27 +1152,43 @@ mod tests {
     fn render_header_value_table() {
         let (src, tgt) = ("tcp:1.2.3.4:0", "tcp:h.example:443");
         // 无占位原样
-        assert_eq!(render_header_value("plain", src, tgt), "plain");
+        assert_eq!(render_header_value("X", "plain", src, tgt).unwrap(), "plain");
         // 两占位符
         assert_eq!(
-            render_header_value("{{.Source}}|{{.Target}}", src, tgt),
+            render_header_value("X", "{{.Source}}|{{.Target}}", src, tgt).unwrap(),
             format!("{src}|{tgt}")
         );
         // 带空格形态
-        assert_eq!(render_header_value("{{ .Target }}", src, tgt), tgt);
-        assert_eq!(render_header_value("{{  .Source  }}", src, tgt), src);
+        assert_eq!(render_header_value("X", "{{ .Target }}", src, tgt).unwrap(), tgt);
+        assert_eq!(render_header_value("X", "{{  .Source  }}", src, tgt).unwrap(), src);
         // 多处占位
         assert_eq!(
-            render_header_value("a{{.Target}}b{{.Source}}c{{ .Target }}", src, tgt),
+            render_header_value("X", "a{{.Target}}b{{.Source}}c{{ .Target }}", src, tgt).unwrap(),
             format!("a{tgt}b{src}c{tgt}")
         );
-        // 未知动作 / 未知字段 / 大小写敏感 / 管道与函数 / 未闭合 / 空动作：原样保留
-        assert_eq!(render_header_value("{{.Foo}}", src, tgt), "{{.Foo}}");
-        assert_eq!(render_header_value("{{.source}}", src, tgt), "{{.source}}");
-        assert_eq!(render_header_value("{{if .X}}y{{end}}", src, tgt), "{{if .X}}y{{end}}");
-        assert_eq!(render_header_value("open {{ unclosed", src, tgt), "open {{ unclosed");
-        assert_eq!(render_header_value("{{}}", src, tgt), "{{}}");
-        assert_eq!(render_header_value("", src, tgt), "");
+        assert_eq!(render_header_value("X", "", src, tgt).unwrap(), "");
+    }
+
+    /// GH #626：支撑面外的一切模板语法都是配置错误（Go `template.Parse`/
+    /// `Execute` 同样失败），不再原样当字面量发出去。错误点名头部与动作文本。
+    #[test]
+    fn render_header_value_rejects_unsupported_templates() {
+        let (src, tgt) = ("tcp:1.2.3.4:0", "tcp:h.example:443");
+        let unknown_field = render_header_value("X-Foo", "{{.Foo}}", src, tgt).unwrap_err();
+        assert!(unknown_field.contains("'X-Foo'"), "{unknown_field}");
+        assert!(unknown_field.contains("'{{.Foo}}'"), "{unknown_field}");
+
+        let unterminated =
+            render_header_value("X-Unterm", "open {{ unclosed", src, tgt).unwrap_err();
+        assert!(unterminated.contains("'X-Unterm'"), "{unterminated}");
+        assert!(unterminated.contains("unterminated"), "{unterminated}");
+
+        // 大小写敏感 / 空动作 / 管道 / 函数 / 条件：一律拒绝
+        for bad in ["{{.source}}", "{{}}", "{{.Source | printf \"x\"}}", "{{if .X}}y{{end}}"] {
+            let err = render_header_value("X-Bad", bad, src, tgt).unwrap_err();
+            assert!(err.contains("'X-Bad'"), "{bad}: {err}");
+            assert!(err.contains("unsupported template action"), "{bad}: {err}");
+        }
     }
 
     #[tokio::test]
@@ -1148,7 +1239,6 @@ mod tests {
                 .with_header("X-Target".to_string(), "{{.Target}}".to_string())
                 .with_header("X-Source".to_string(), "{{.Source}}".to_string())
                 .with_header("X-Mixed".to_string(), "a{{ .Target }}b{{.Source}}c".to_string())
-                .with_header("X-Unknown".to_string(), "{{.Foo}} keep".to_string())
                 .with_header("User-Agent".to_string(), "tpl-{{.Target}}".to_string());
         let dial_fn = make_http_dial_fn(Arc::new(cfg), test_ctx());
         let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
@@ -1162,8 +1252,34 @@ mod tests {
             request.contains("X-Mixed: atcp:target.example.com:443btcp:0.0.0.0:0c\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Unknown: {{.Foo}} keep\r\n"), "{request}");
         assert!(request.contains("User-Agent: tpl-tcp:target.example.com:443\r\n"), "{request}");
+    }
+
+    /// GH #626：非法模板在**建连之后写请求之前**就失败（h1/h2 两路径同）——
+    /// 代理服务器根本不该收到连接，更不该收到字面量 `{{...}}` 头。
+    #[tokio::test]
+    async fn invalid_header_template_fails_before_any_connection() {
+        for h2 in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut cfg = HttpOutboundConfig::new(
+                Address::ipv4(std::net::Ipv4Addr::LOCALHOST),
+                Port::new(port),
+            )
+            .with_header("X-Typo".to_string(), "{{.Targte}}".to_string());
+            cfg.h2 = h2;
+            let dial_fn = make_http_dial_fn(Arc::new(cfg), test_ctx());
+            let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
+            let err = dial_fn(&dest).await.err().expect("invalid template must fail the dial");
+            assert!(err.contains("'X-Typo'"), "h2={h2}: {err}");
+            assert!(err.contains("'{{.Targte}}'"), "h2={h2}: {err}");
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                    .await
+                    .is_err(),
+                "h2={h2}: no connection may be opened for an invalid header template"
+            );
+        }
     }
 
     /// h2 路径同样渲染（establish_h2_tunnel 发出的 CONNECT 头）。

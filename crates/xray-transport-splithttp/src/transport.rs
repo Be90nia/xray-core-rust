@@ -1741,8 +1741,22 @@ mod tests {
             if let Some(entered) = self.entered.lock().expect("parked verifier lock").take() {
                 let _ = entered.send(());
             }
+            // bd 6qf1b：本回调跑在 tokio runtime worker 上。纯 `thread::sleep` 会
+            // **占住**该 worker；CI runner 只有 4 vCPU，多个 stall 型测试叠加时
+            // worker 被占满 ⇒ 连 `tokio::time::timeout` 的定时器都得不到 poll，
+            // 测试表现为「无 panic、无输出、挂死数十分钟」（本地核多不复现）。
+            // 故在多线程 runtime 上用 `block_in_place` 让运行时补 worker。
+            let multi_thread = tokio::runtime::Handle::try_current()
+                .map(|h| matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread))
+                .unwrap_or(false);
             while !self.release.load(std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                if multi_thread {
+                    tokio::task::block_in_place(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    });
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
             }
             Err(rustls::Error::General("parked verifier released".into()))
         }
@@ -1775,13 +1789,23 @@ mod tests {
         }
     }
 
-    /// 测试收尾守卫（rd8yj 同款）：无论断言过红，Drop 都解除验证器自旋——
-    /// 否则 panic 路径下 quinn 驱动线程卡在自旋里，测试进程 runtime drop 卡死。
-    struct ReleaseGuard(Arc<std::sync::atomic::AtomicBool>);
+    /// 测试收尾守卫（bd 6qf1b）：无论断言过红，Drop 都解除验证器自旋**并关闭
+    /// 两端 endpoint**——否则 panic 路径下自旋虽解（ParkedVerifier 退出），
+    /// `hang_ep`/`keepalive` 却走普通 Drop 而非 `close()`，quinn 驱动仍持 socket
+    /// ⇒ 测试进程在退出阶段永挂。`quinn::Endpoint: Clone` 且 `close` 对 clone
+    /// 生效；close 幂等（覆写同一 close flag + 对残余连接重播 Close），正常路径
+    /// 清理块已显式 close，此处重复调用无副作用。
+    struct CleanupGuard {
+        release: Arc<std::sync::atomic::AtomicBool>,
+        ep: quinn::Endpoint,
+        keepalive: quinn::Endpoint,
+    }
 
-    impl Drop for ReleaseGuard {
+    impl Drop for CleanupGuard {
         fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.release.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.ep.close(0u32.into(), b"panic cleanup");
+            self.keepalive.close(0u32.into(), b"panic cleanup");
         }
     }
 
@@ -1843,7 +1867,6 @@ mod tests {
         // 永挂验证器客户端：占住唯一名额（entered ⇒ 服务器已接纳、许可已被占）。
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _release_guard = ReleaseGuard(Arc::clone(&release));
         let mut hang_tls = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(ParkedVerifier {
@@ -1856,12 +1879,20 @@ mod tests {
         hang_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(hang_tls).unwrap(),
         )));
+        // panic 安全收尾（bd 6qf1b）：endpoint 一旦存在即入守卫——`connect` 的
+        // unwrap、15s/60s 窗 expect、观测窗后的断言，任何一条 panic 路径都由
+        // Drop 关闭两端 endpoint，进程才退得出去。
+        let _cleanup_guard = CleanupGuard {
+            release: Arc::clone(&release),
+            ep: hang_ep.clone(),
+            keepalive: keepalive.clone(),
+        };
         // 不 await Connecting：Initial 由 endpoint 驱动发出，握手卡死在验证器。
         let _connecting = hang_ep.connect(server_addr, "localhost").unwrap();
 
-        tokio::time::timeout(Duration::from_secs(15), entered_rx)
+        tokio::time::timeout(Duration::from_secs(60), entered_rx)
             .await
-            .expect("verifier must be reached within 15s (stall not established)")
+            .expect("verifier must be reached within 60s (stall not established)")
             .expect("entered channel");
         let admitted_at = std::time::Instant::now();
 
@@ -1888,8 +1919,8 @@ mod tests {
         // ---- 清理先行（此时不得有任何 panic）：解除自旋 + 关两端 endpoint ----
         release.store(true, std::sync::atomic::Ordering::SeqCst);
         drop(_connecting);
-        drop(hang_ep);
         tokio::time::sleep(Duration::from_millis(200)).await;
+        hang_ep.close(0u32.into(), b"test done");
         keepalive.close(0u32.into(), b"test done");
 
         // ---- 断言（全部在清理之后）----
