@@ -640,7 +640,7 @@ impl WgTcpRelay {
                             return;
                         }
                         Ok(n) => {
-                            self.send_to_smoltcp(&user_buf[..n]).await;
+                            self.send_to_smoltcp(&user_buf[..n], &mut down_buf).await;
                         }
                     }
                 }
@@ -662,7 +662,9 @@ impl WgTcpRelay {
     /// 发上线路、WG client ACK 后空间才腾出；不释放会饿死唯一能推进发送的 task。
     /// 单次调用丢弃残余会让下行响应恰好在 64KB 处静默截断（票 gmhe 遗留，同
     /// dispatcher.rs::TcpRelay 修法；Go server.go:381-386 DispatchLink 全量拷贝无丢弃）。
-    async fn send_to_smoltcp(&self, mut data: &[u8]) {
+    ///
+    /// `scratch`：等待发送空间期间排空接收侧用的缓冲（调用方循环外复用，bd navyq）。
+    async fn send_to_smoltcp(&mut self, mut data: &[u8], scratch: &mut [u8]) {
         let mut stack = self.netstack.lock().await;
         while !data.is_empty() {
             stack.poll(smoltcp::time::Instant::now());
@@ -677,6 +679,11 @@ impl WgTcpRelay {
             }
             if !data.is_empty() {
                 drop(stack);
+                // 等发送空间期间也必须收包：停收会让本端接收环堆满 ⇒ 向对端通告零窗口
+                // ⇒ 对端中继同样停在发送等待，双向卡死（bd navyq）。排空期间若发现对端
+                // 已关闭（对端 RST ⇒ socket 非 active；优雅 FIN 走不到），不在此处特判——
+                // 交给循环里既有的 `!active` 出口收尾，至多晚一拍。
+                self.recv_from_smoltcp(scratch).await;
                 tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
                 stack = self.netstack.lock().await;
             }
@@ -1068,6 +1075,188 @@ mod tests {
             assert!(xray_frame::compat::clock().now_instant() < deadline, "no dispatch within 5s");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// 测试用假对端（隧道内 client）与本端（server）tuple。
+    const FAKE_PEER: ([u8; 4], u16) = ([10, 0, 0, 2], 5555);
+    const FAKE_LOCAL: ([u8; 4], u16) = ([10, 0, 0, 1], 80);
+
+    /// TCP RST 标志位（`test_packets` 只导出 SYN / ACK）。
+    const TCP_RST: u8 = 0x04;
+
+    /// 中继回归用例共用的防挂死兜底（与同文件既有用例同款量级）：到达即判红，
+    /// 不是对时序的断言。
+    const HANG_GUARD: Duration = Duration::from_secs(5);
+
+    /// IPv4 + TCP 定长头 + payload 的数据段（ACK 标志；RX 侧不校验校验和）。
+    fn make_tcp_data_packet(
+        src: ([u8; 4], u16),
+        dst: ([u8; 4], u16),
+        seq: u32,
+        ack: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        use crate::netstack::test_packets::{TCP_ACK, make_tcp_packet};
+
+        let mut pkt = make_tcp_packet(src, dst, TCP_ACK, seq, ack);
+        let total_len = ((pkt.len() + payload.len()) as u16).to_be_bytes();
+        pkt[2..4].copy_from_slice(&total_len);
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    /// 假对端 ↔ 本端三次握手（包构造同 accept_loop_lazy_listen_dispatches_syn），返回
+    /// Established 的 socket handle 与本端 ISN。此后对端段的 seq 从 1001 起、ack 用
+    /// `isn + 1`（假对端永不确认本端数据）。
+    async fn accept_from_fake_peer(netstack: &AsyncMutex<WgNetStack>) -> (SocketHandle, u32) {
+        use smoltcp::time::Instant;
+
+        use crate::netstack::test_packets::{TCP_ACK, TCP_SYN, make_tcp_packet, tcp_seq_number};
+
+        let mut stack = netstack.lock().await;
+        stack.ingest_rx(make_tcp_packet(FAKE_PEER, FAKE_LOCAL, TCP_SYN, 1000, 0));
+        stack.poll(Instant::now());
+        let isn = stack.drain_tx().iter().find_map(|p| tcp_seq_number(p)).expect("SYN-ACK");
+        stack.ingest_rx(make_tcp_packet(FAKE_PEER, FAKE_LOCAL, TCP_ACK, 1001, isn + 1));
+        stack.poll(Instant::now());
+        let handle = stack.drain_accepted().pop().expect("server socket established").handle;
+        (handle, isn)
+    }
+
+    /// 把 socket 的 tx 缓冲灌满 64 KiB：假对端永不 ACK ⇒ 空间永不腾出，中继必进发送等待。
+    fn fill_tx_buffer(stack: &mut WgNetStack, handle: SocketHandle) {
+        use smoltcp::socket::tcp::State;
+
+        stack.with_tcp_socket(handle, |s| {
+            assert_eq!(s.state(), State::Established);
+            let chunk = [0u8; 8192];
+            while s.send_slice(&chunk).expect("may_send") > 0 {}
+            assert!(!s.can_send(), "tx buffer full");
+        });
+        let _ = stack.drain_tx();
+    }
+
+    /// 起中继并预灌 16 KiB 上行（在 duplex 容量内，不阻塞）⇒ 中继首轮 `select!` 即走读
+    /// 分支进 `send_to_smoltcp`。返回中继句柄与下行读端（Link 侧）。
+    async fn spawn_relay_with_uplink(
+        netstack: Arc<AsyncMutex<WgNetStack>>,
+        handle: SocketHandle,
+    ) -> (tokio::task::JoinHandle<()>, tokio::io::DuplexStream) {
+        let (mut client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, client_from_relay) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = xray_common::testing::spawn(
+            "relay-under-test",
+            WgTcpRelay {
+                from_client: relay_from_client,
+                to_client: relay_to_client,
+                netstack,
+                handle,
+            }
+            .run(),
+        );
+        client_to_relay.write_all(&[0u8; 16 * 1024]).await.expect("write uplink");
+        (relay, client_from_relay)
+    }
+
+    /// bd navyq 回归：发送环满、`send_to_smoltcp` 原地等空间期间，中继必须继续排空接收侧。
+    ///
+    /// 假对端 = 手工注入的 IP/TCP 包，永不 ACK：握手 → 送一段下行数据 → 本端 tx 缓冲被
+    /// 64KB 未确认数据占满（空间永不腾出）。此刻启动中继并灌上行数据，中继必进入发送
+    /// 等待。修前等待分支只睡 `RELAY_POLL_MS`，唯一收包点 `recv_from_smoltcp` 走不到 ⇒
+    /// 已到达的下行数据永不交付、接收环不再排空 ⇒ 向对端通告零窗口 ⇒ 对端中继同样卡
+    /// 在发送等待（WG 数据面集成测试偶红的根因）。
+    #[tokio::test]
+    async fn relay_drains_rx_while_waiting_for_tx_space() {
+        use smoltcp::{
+            socket::tcp::State,
+            time::Instant,
+            wire::{IpAddress, IpCidr, Ipv4Address},
+        };
+
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        let netstack: Arc<AsyncMutex<WgNetStack>> =
+            Arc::new(AsyncMutex::new(WgNetStack::new(&[local], 1420)));
+        let downlink: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+
+        let (handle, server_seq) = accept_from_fake_peer(&netstack).await;
+        {
+            let mut stack = netstack.lock().await;
+            // seq = 对端 ISN+1（首个数据字节），ack = 本端 ISN+1
+            stack.ingest_rx(make_tcp_data_packet(
+                FAKE_PEER,
+                FAKE_LOCAL,
+                1001,
+                server_seq + 1,
+                &downlink,
+            ));
+            stack.poll(Instant::now());
+            stack.with_tcp_socket(handle, |s| {
+                assert_eq!(s.state(), State::Established);
+                assert_eq!(s.recv_queue(), downlink.len(), "downlink bytes sit in rx buffer");
+            });
+            fill_tx_buffer(&mut stack, handle);
+        }
+
+        let (relay, mut client_from_relay) =
+            spawn_relay_with_uplink(Arc::clone(&netstack), handle).await;
+
+        let mut got = vec![0u8; downlink.len()];
+        let delivered =
+            tokio::time::timeout(HANG_GUARD, client_from_relay.read_exact(&mut got)).await;
+        relay.abort();
+        delivered
+            .expect("relay stuck in send-wait: received downlink bytes never delivered")
+            .expect("read downlink");
+        assert_eq!(got, downlink, "downlink bytes delivered verbatim");
+    }
+
+    /// bd navyq 评审补充：发送等待期间对端 RST ⇒ 中继沿既有关闭路径收尾，不卡死。
+    ///
+    /// 中继进入发送等待后假对端发 RST：等待分支的排空会看到 socket 已非 active，但不在
+    /// 那里特判——交给循环里既有的 `!active` 出口（至多晚一拍）。用例只钉行为：中继任务
+    /// 正常结束（不 panic）、下行 duplex 被 shutdown（读到 EOF）。
+    ///
+    /// 时序确定性：current-thread runtime 下 `yield_now` 让出一次，中继即跑完首轮
+    /// （读上行 → tx 满 → 等待分支排空一次）并停在 `RELAY_POLL_MS` 的 sleep 上，锁已释放。
+    #[tokio::test]
+    async fn relay_closes_cleanly_when_peer_resets_during_send_wait() {
+        use smoltcp::{
+            socket::tcp::State,
+            time::Instant,
+            wire::{IpAddress, IpCidr, Ipv4Address},
+        };
+
+        use crate::netstack::test_packets::make_tcp_packet;
+
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        let netstack: Arc<AsyncMutex<WgNetStack>> =
+            Arc::new(AsyncMutex::new(WgNetStack::new(&[local], 1420)));
+        let (handle, server_seq) = accept_from_fake_peer(&netstack).await;
+        fill_tx_buffer(&mut *netstack.lock().await, handle);
+
+        let (relay, mut client_from_relay) =
+            spawn_relay_with_uplink(Arc::clone(&netstack), handle).await;
+        tokio::task::yield_now().await;
+
+        // 对端 RST：seq = 对端下一序号（落在接收窗内才会被接受），ack = 本端 ISN+1
+        {
+            let mut stack = netstack.lock().await;
+            stack.ingest_rx(make_tcp_packet(FAKE_PEER, FAKE_LOCAL, TCP_RST, 1001, server_seq + 1));
+            stack.poll(Instant::now());
+            assert_eq!(
+                stack.with_tcp_socket(handle, |s| s.state()),
+                State::Closed,
+                "peer RST took effect"
+            );
+        }
+
+        tokio::time::timeout(HANG_GUARD, relay)
+            .await
+            .expect("relay must finish after peer RST")
+            .expect("relay task must not panic");
+        let mut byte = [0u8; 1];
+        let n = client_from_relay.read(&mut byte).await.expect("downlink duplex readable");
+        assert_eq!(n, 0, "downlink duplex shut down by the close path");
     }
 
     /// 端到端：真 WG client（WgDriver）经 UDP loopback 隧道内 TCP 连 Rust wg
