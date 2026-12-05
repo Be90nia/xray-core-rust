@@ -990,9 +990,31 @@ pub(crate) async fn build_wireguard_inbound(
     // bd hl8q6：用户热更接线（注册表与 accept loop 共享同一 Arc）。
     let handler = Arc::new(handler);
     register_wg_user_manager(api, &ib.tag, &handler);
-    Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, async move {
-        handler.start().await.map_err(|e| std::io::Error::other(format!("{e}")))
-    })))
+    Ok(Some(spawn_wireguard_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, handler)))
+}
+
+/// wireguard 入站 serve 装配——生产路径与契约测试共用的唯一形态。
+///
+/// WG 的 `start()` 只把主任务投进 handler 自持 scope 便返回（不是 serve loop），
+/// 故这里交出的 serve future 必须是「等主任务结局」：**停机令牌先到 ⇒ Ok**；
+/// **主任务自行结束 ⇒ Err（reason 即真实原因）**，由 `spawn_inbound_serve` 落死亡
+/// 台账（bd i1kgv：改前把 `start()` 当 serve future，每次启动都记一条假死亡）。
+///
+/// 令牌同时交给主任务自听：监视壳在 select 里先判令牌、把本 future drop 掉时，
+/// 主任务仍会自己退出（不押在 future drop 上）。
+pub(crate) fn spawn_wireguard_serve(
+    plugin_ctx: &Arc<xray_frame::PluginContext>,
+    tag: String,
+    shutdown_token: CancellationToken,
+    handler: Arc<xray_proxy_wireguard::WireguardInboundHandler>,
+) -> JoinHandle<()> {
+    let main_shutdown = {
+        let token = shutdown_token.clone();
+        async move { token.cancelled().await }
+    };
+    spawn_inbound_serve(plugin_ctx, tag, shutdown_token, async move {
+        handler.serve_until_exit(main_shutdown).await
+    })
 }
 
 // dns inbound：UDP+TCP listener → handle_packet/handle_conn
