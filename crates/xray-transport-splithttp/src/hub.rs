@@ -214,7 +214,8 @@ impl HubListener {
 
     /// 运行 accept 循环（消费 self）。每个 TCP 连接 spawn 一个 hyper http1 服务。
     ///
-    /// 返回条件：listener 被关闭（IO 错误）。
+    /// 返回条件：listener 被关闭（IO 错误）；或 `scMaxEachPostBytes` 非法
+    /// （[`SplitHttpError::InvalidConfig`]，进循环前即返回）。
     pub async fn serve(self) -> Result<()> {
         // bd imhvg(b)：`serverMaxHeaderBytes` → h1 head 缓冲上限 + h2
         // SETTINGS_MAX_HEADER_LIST_SIZE（与 TLS 路径 serve_http_conn 同源）。
@@ -232,7 +233,7 @@ impl HubListener {
             sessions: Arc::clone(&self.sessions),
             conn_handler: Arc::clone(&self.conn_handler),
             max_buffered_posts: self.config.normalized_sc_max_buffered_posts() as usize,
-            sc_max_each_post_bytes: self.config.normalized_sc_max_each_post_bytes().to as usize,
+            sc_max_each_post_bytes: self.config.sc_max_each_post_bytes_limit()?,
         });
         // §3.5.6 ①类：每 TCP 连接的 hyper 服务任务归 hub 托管口（listener close
         // 关闸，transport 族关闸档——ADR-0004 §2.2 Q1：不杀已建立连接；Drop
@@ -305,5 +306,45 @@ mod tests {
                 xray_frame::budget::plan::MemoryPlan::cached().tier
             )
         );
+    }
+
+    /// GH #572：非法 `scMaxEachPostBytes` 在进入 accept 循环**之前**拒启。修前
+    /// `to as usize` 把负上界回绕成巨大上限（等于关掉请求体上限）后照常监听 ⇒
+    /// 本用例挂在 accept 循环里超时。
+    #[tokio::test]
+    async fn serve_rejects_invalid_sc_max_each_post_bytes_before_accept_loop() {
+        use std::sync::Arc;
+
+        use super::{Config, HubConnHandler, HubListener, ServerConn, SplitHttpError};
+        struct NoopConnHandler;
+        impl HubConnHandler for NoopConnHandler {
+            fn add_conn(&self, _conn: ServerConn) {}
+        }
+        for (from, to) in [(-5, -5), (-5, 5), (0, 8), (900_000, 100_000)] {
+            let config = Arc::new(Config {
+                sc_max_each_post_bytes: Some(crate::config::RangeConfig::new(from, to)),
+                ..Default::default()
+            });
+            let listener = HubListener::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                config,
+                Arc::new(NoopConnHandler),
+            )
+            .await
+            .expect("bind");
+            let served =
+                tokio::time::timeout(std::time::Duration::from_secs(3), listener.serve()).await;
+            let err = match served {
+                Ok(Err(e)) => e,
+                Ok(Ok(())) => panic!("from={from} to={to}: serve 不应正常返回"),
+                Err(_) => panic!(
+                    "from={from} to={to}: serve 未在 accept 前拒绝非法 scMaxEachPostBytes（进了 accept 循环）"
+                ),
+            };
+            assert!(
+                matches!(&err, SplitHttpError::InvalidConfig(m) if m.contains("scMaxEachPostBytes")),
+                "from={from} to={to}: {err}"
+            );
+        }
     }
 }
