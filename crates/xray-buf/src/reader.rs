@@ -1,6 +1,6 @@
 //! Buffer 读取器实现
 //!
-//! 对应 Go 版本 `common/buf/reader.go`，提供 SingleReader、PacketReader 和 BufferedReader。
+//! 对应 Go 版本 `common/buf/reader.go`，提供 SingleReader 和 BufferedReader。
 
 use std::{
     future::Future,
@@ -69,57 +69,6 @@ impl Reader for SingleReader {
                     Err(io::classify_io_error(e, true))
                 },
             }
-        })
-    }
-}
-
-// ========== PacketReader ==========
-
-/// UDP 包语义读取器
-///
-/// 对应 Go 的 `PacketReader`，模拟 UDP 数据包读取行为。
-/// 读取时跳过空数据包（最多重试 64 次），确保返回非空数据。
-pub struct PacketReader {
-    inner: Box<dyn AsyncRead + Unpin + Send>,
-}
-
-impl PacketReader {
-    /// 创建新的 PacketReader
-    pub fn new(r: impl AsyncRead + Unpin + Send + 'static) -> Self {
-        Self { inner: Box::new(r) }
-    }
-}
-
-impl Reader for PacketReader {
-    fn read_multi_buffer(
-        &mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<MultiBuffer>> + Send + '_>> {
-        Box::pin(async move {
-            const MAX_RETRIES: usize = 64;
-
-            for _ in 0..MAX_RETRIES {
-                let mut buf = Buffer::new();
-                match buf.read_from(&mut *self.inner, buf.free()).await {
-                    Ok(0) => {
-                        buf.release();
-                        return Ok(MultiBuffer::new());
-                    },
-                    Ok(n) => {
-                        if n == 0 {
-                            buf.release();
-                            continue;
-                        }
-                        tracing::trace!(bytes = n, "PacketReader 读取");
-                        return Ok(MultiBuffer::from_buffer(buf));
-                    },
-                    Err(e) => {
-                        buf.release();
-                        return Err(io::classify_io_error(e, true));
-                    },
-                }
-            }
-
-            Ok(MultiBuffer::new())
         })
     }
 }
@@ -321,23 +270,6 @@ mod tests {
         }
         assert_eq!(total.len(), 20000);
         assert_eq!(total.to_vec(), data);
-    }
-
-    #[tokio::test]
-    async fn test_packet_reader_basic() {
-        let cursor = Cursor::new(b"packet data".to_vec());
-        let mut reader = PacketReader::new(cursor);
-        let mb = reader.read_multi_buffer().await.expect("read failed");
-        assert!(!mb.is_empty());
-        assert_eq!(mb.to_vec(), b"packet data");
-    }
-
-    #[tokio::test]
-    async fn test_packet_reader_empty() {
-        let cursor: Cursor<Vec<u8>> = Cursor::new(Vec::new());
-        let mut reader = PacketReader::new(cursor);
-        let mb = reader.read_multi_buffer().await.expect("read failed");
-        assert!(mb.is_empty());
     }
 
     #[tokio::test]
