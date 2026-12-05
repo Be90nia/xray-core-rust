@@ -11,7 +11,8 @@
 //! - 发送 `try_send`：`salt || XOR(contents)` 后 `try_send_to`
 //! - 接收 `poll_recv`：`recv_from` → 剥 salt + XOR 回明文 → 写入 quinn 缓冲； 长度 ≤ salt
 //!   的短包丢弃继续读（对齐 Go `headerManagerConn.ReadFrom` 的 drop-and-continue
-//!   语义，finalmask.go:134-137）
+//!   语义，finalmask.go:134-137）；`WouldBlock` 之外的接收错误原样上抛（对齐 Go
+//!   `salamanderConn.ReadFrom`/`geckoConn.ReadFrom` 的全错误传播，不重试）
 //!
 //! GSO/GRO/ECN 不透传：`max_transmit_segments`/`max_receive_segments` 保持默认 1，
 //! quinn 不会构造多段 Transmit；`may_fragment()==true` 使 quinn 关闭路径 MTU 探测
@@ -202,37 +203,71 @@ impl AsyncUdpSocket for SalamanderSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        loop {
-            // 就绪注册（WouldBlock 时挂 waker，Pending 返回）
-            match self.io.poll_recv_ready(cx) {
-                Poll::Ready(Ok(())) => {},
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-            // try_recv_from 内部即 try_io(READABLE)，WouldBlock 时正确清除就绪状态。
-            // 收到包：剥 salt+XOR 写入 quinn 缓冲；短包（≤ salt）丢弃继续读。
-            let decoded = {
-                let mut raw = self.recv_scratch.lock();
-                self.io.try_recv_from(&mut raw[..]).map(|(n, addr)| {
-                    let payload = self.obfs.deobfuscate(&raw[..n], &mut bufs[0]);
-                    (payload, addr)
-                })
-            };
-            match decoded {
-                Ok((payload, addr)) if payload > 0 => {
-                    meta[0] =
-                        RecvMeta { addr, len: payload, stride: payload, ecn: None, dst_ip: None };
-                    return Poll::Ready(Ok(1));
-                },
-                Ok(_) => continue, // Short packet (≤ salt) dropped, keep reading
-                Err(_) => continue, /* WouldBlock → hang waker; other IO errors retry same as
-                                     * quinn tokio impl */
-            }
-        }
+        recv_loop(&*self.io, &self.obfs, &self.recv_scratch, cx, bufs, meta)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.io.local_addr()
+    }
+}
+
+/// 收包源：生产实现是 tokio [`UdpSocket`]，测试用可注入错误的假 socket。
+///
+/// 契约与 tokio 一致：`try_recv_raw` 返 `WouldBlock` 时必须清就绪位，其后的
+/// `poll_recv_ready` 注册 waker 并返 `Pending`。
+trait RecvSource {
+    fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    fn try_recv_raw(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
+}
+
+impl RecvSource for UdpSocket {
+    fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        UdpSocket::poll_recv_ready(self, cx)
+    }
+
+    fn try_recv_raw(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.try_recv_from(buf)
+    }
+}
+
+/// [`SalamanderSocket::poll_recv`] 的全部逻辑（抽出来以便注入错误的单测）。
+fn recv_loop<S: RecvSource + ?Sized>(
+    io: &S,
+    obfs: &SalamanderObfuscator,
+    recv_scratch: &Mutex<Vec<u8>>,
+    cx: &mut Context<'_>,
+    bufs: &mut [IoSliceMut<'_>],
+    meta: &mut [RecvMeta],
+) -> Poll<io::Result<usize>> {
+    loop {
+        // 就绪注册（WouldBlock 时挂 waker，Pending 返回）
+        match io.poll_recv_ready(cx) {
+            Poll::Ready(Ok(())) => {},
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+        // try_recv_raw 内部即 try_io(READABLE)，WouldBlock 时正确清除就绪状态。
+        // 收到包：剥 salt+XOR 写入 quinn 缓冲；短包（≤ salt）丢弃继续读。
+        let decoded = {
+            let mut raw = recv_scratch.lock();
+            io.try_recv_raw(&mut raw[..]).map(|(n, addr)| {
+                let payload = obfs.deobfuscate(&raw[..n], &mut bufs[0]);
+                (payload, addr)
+            })
+        };
+        match decoded {
+            Ok((payload, addr)) if payload > 0 => {
+                meta[0] = RecvMeta { addr, len: payload, stride: payload, ecn: None, dst_ip: None };
+                return Poll::Ready(Ok(1));
+            },
+            Ok(_) => continue, // Short packet (≤ salt) dropped, keep reading
+            // WouldBlock 已由底层 `try_io` 清就绪：下一轮 `poll_recv_ready` 挂 waker 后
+            // Pending。其它错误（ConnectionReset / 致命 socket 错误）向上抛——就绪位
+            // 可能仍置位，在此重试即自旋；是否致命由 quinn 侧判定（对齐 Go
+            // `salamanderConn.ReadFrom`/`geckoConn.ReadFrom` 的全错误上抛）。
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Poll::Ready(Err(e)),
+        }
     }
 }
 
@@ -391,6 +426,12 @@ fn invalid_range(s: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        task::Waker,
+    };
+
     use super::*;
 
     fn noop_cx() -> Context<'static> {
@@ -521,6 +562,118 @@ mod tests {
             }
             assert!(tokio::time::Instant::now() < deadline, "good packet not recovered");
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
+    /// 按脚本返错误的假收包源，模拟 tokio 就绪语义（仅 WouldBlock 清就绪）。
+    struct ScriptedSource {
+        script: Mutex<VecDeque<io::Result<usize>>>,
+        ready: AtomicBool,
+        try_calls: AtomicUsize,
+        waker_registrations: AtomicUsize,
+        last_waker: Mutex<Option<Waker>>,
+    }
+
+    impl ScriptedSource {
+        fn new(script: Vec<io::Result<usize>>) -> Self {
+            Self {
+                script: Mutex::new(script.into()),
+                ready: AtomicBool::new(true),
+                try_calls: AtomicUsize::new(0),
+                waker_registrations: AtomicUsize::new(0),
+                last_waker: Mutex::new(None),
+            }
+        }
+
+        fn poll_once(
+            &self,
+            obfs: &SalamanderObfuscator,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<usize>> {
+            let mut buf = vec![0u8; 1500];
+            let mut iovs = [IoSliceMut::new(&mut buf)];
+            let mut metas = [RecvMeta::default()];
+            let scratch = Mutex::new(vec![0u8; MAX_WIRE_DATAGRAM]);
+            recv_loop(self, obfs, &scratch, cx, &mut iovs, &mut metas)
+        }
+    }
+
+    impl RecvSource for ScriptedSource {
+        fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.ready.load(Ordering::SeqCst) {
+                return Poll::Ready(Ok(()));
+            }
+            self.waker_registrations.fetch_add(1, Ordering::SeqCst);
+            *self.last_waker.lock() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+
+        fn try_recv_raw(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            self.try_calls.fetch_add(1, Ordering::SeqCst);
+            let next = self
+                .script
+                .lock()
+                .pop_front()
+                .unwrap_or(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+            // tokio try_io 语义：仅 WouldBlock 清就绪；其它错误保持就绪位（自旋前提）
+            if matches!(&next, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                self.ready.store(false, Ordering::SeqCst);
+            }
+            next.map(|n| (n, SocketAddr::from(([127, 0, 0, 1], 1))))
+        }
+    }
+
+    /// 记录 wake 次数的 waker（断言挂上的是本次 poll 的 waker）。
+    #[derive(Default)]
+    struct CountingWaker {
+        wakes: AtomicUsize,
+    }
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// WouldBlock：底层清就绪 → 下一轮注册 waker 并 Pending（不丢 waker、不自旋）。
+    #[test]
+    fn poll_recv_would_block_registers_waker_then_pending() {
+        let src = ScriptedSource::new(vec![Err(io::Error::from(io::ErrorKind::WouldBlock))]);
+        let counter = Arc::new(CountingWaker::default());
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(src.poll_once(&test_obfs(), &mut cx).is_pending());
+        assert_eq!(src.try_calls.load(Ordering::SeqCst), 1, "WouldBlock 后不得再读底层");
+        assert_eq!(src.waker_registrations.load(Ordering::SeqCst), 1, "必须注册 waker");
+        assert!(
+            src.last_waker.lock().as_ref().is_some_and(|w| w.will_wake(&waker)),
+            "注册的 waker 必须来自本次 poll 的 cx"
+        );
+        assert_eq!(counter.wakes.load(Ordering::SeqCst), 0);
+    }
+
+    /// 非 WouldBlock 错误原样向上抛一次，不重试（修前 `Err(_) => continue` 会再读一次）。
+    #[test]
+    fn poll_recv_propagates_terminal_socket_errors() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            // 第二项 WouldBlock：让修前的 continue 收敛到 Pending 而不是死循环
+            let src = ScriptedSource::new(vec![
+                Err(io::Error::new(kind, "injected")),
+                Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            ]);
+            let mut cx = noop_cx();
+
+            match src.poll_once(&test_obfs(), &mut cx) {
+                Poll::Ready(Err(e)) => assert_eq!(e.kind(), kind),
+                other => panic!("{kind:?}: 期望 Ready(Err)，实际 {other:?}"),
+            }
+            assert_eq!(src.try_calls.load(Ordering::SeqCst), 1, "{kind:?}: 终态错误不得重试");
         }
     }
 
