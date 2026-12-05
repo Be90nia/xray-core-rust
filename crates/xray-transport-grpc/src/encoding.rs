@@ -18,7 +18,7 @@
 //! | compressed (1B)| length (4B BE u32)   | protobuf payload |
 //! +----------------+----------------------+------------------+
 //! ```
-//! - `compressed`：0=不压缩，1=compressed（用 message-encoding 头指定算法）
+//! - `compressed`：0=不压缩，1=压缩（算法由 `grpc-encoding` 头指定），其余值拒绝
 //! - `length`：protobuf payload 字节数（大端）
 //! - payload：`Hunk { bytes data = 1; }` 的 protobuf 编码
 //!
@@ -240,6 +240,50 @@ pub fn encode_hunk_frame(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// 已到齐的 gRPC frame 信封。
+struct FrameEnvelope<'a> {
+    /// 本 frame 在 buf 中的结束偏移（header + payload）。
+    frame_end: usize,
+    /// `compressed` flag 为 1。
+    compressed: bool,
+    /// protobuf payload（不含 5 字节 header）。
+    payload: &'a [u8],
+}
+
+/// 解析 gRPC frame 信封（1B compressed flag + 4B BE length），Hunk / MultiHunk
+/// 解码器共用。
+///
+/// flag 只接受 0（未压缩）/ 1（压缩），与 Go grpc-go `checkRecvPayload` 一致：
+/// 其余值报 `received unexpected payload format`。Go 是读完 payload 才拒，
+/// 这里在等待 payload 之前就拒（长度上限检查先于 flag 检查，同 Go）。
+///
+/// # 返回
+/// - `Ok(None)`：缓冲区不足一个完整 frame，需要继续读
+fn parse_frame_envelope(buf: &[u8]) -> Result<Option<FrameEnvelope<'_>>> {
+    let Some(header) = buf.get(..FRAME_HEADER_LEN) else {
+        return Ok(None);
+    };
+    let payload_len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if payload_len > MAX_FRAME_PAYLOAD {
+        return Err(GrpcError::InvalidConfig(format!(
+            "grpc frame: payload {payload_len} exceeds max {MAX_FRAME_PAYLOAD}"
+        )));
+    }
+    let flag = header[0];
+    if flag > 1 {
+        return Err(GrpcError::InvalidConfig(format!(
+            "grpc frame: unexpected compressed flag {flag} (expected 0 or 1)"
+        )));
+    }
+    let frame_end = FRAME_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| GrpcError::InvalidConfig("grpc frame: length overflow".into()))?;
+    let Some(payload) = buf.get(FRAME_HEADER_LEN..frame_end) else {
+        return Ok(None);
+    };
+    Ok(Some(FrameEnvelope { frame_end, compressed: flag == 1, payload }))
+}
+
 /// 解析一个完整的 gRPC frame。
 ///
 /// `encoding` 指定对端声明的压缩算法（来自 HTTP/2 `grpc-encoding` header）。
@@ -248,7 +292,8 @@ pub fn encode_hunk_frame(data: &[u8]) -> Vec<u8> {
 /// # 返回
 /// - `Ok(None)`：缓冲区不足一个完整 frame，需要继续读
 /// - `Ok(Some((consumed, data)))`：成功解析，consumed 是本 frame 在 buf 中占用的字节数
-/// - `Err`：协议错误（截断、长度超限、压缩算法不支持、解压失败、Hunk 解码失败）
+/// - `Err`：协议错误（截断、长度超限、compressed flag 非 0/1、压缩算法不支持、解压失败、Hunk
+///   解码失败）
 pub fn decode_hunk_frame(
     buf: &[u8],
     encoding: Option<CompressionEncoding>,
@@ -293,24 +338,11 @@ pub fn decode_hunk_frame_ref<'a>(
     buf: &'a [u8],
     encoding: Option<CompressionEncoding>,
 ) -> Result<Option<(usize, HunkData<'a>)>> {
-    if buf.len() < FRAME_HEADER_LEN {
+    let Some(env) = parse_frame_envelope(buf)? else {
         return Ok(None);
-    }
-    let compressed = buf[0];
-    let payload_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-    if payload_len > MAX_FRAME_PAYLOAD {
-        return Err(GrpcError::InvalidConfig(format!(
-            "grpc frame: payload {payload_len} exceeds max {MAX_FRAME_PAYLOAD}"
-        )));
-    }
-    let frame_end = FRAME_HEADER_LEN
-        .checked_add(payload_len)
-        .ok_or_else(|| GrpcError::InvalidConfig("grpc frame: length overflow".into()))?;
-    if buf.len() < frame_end {
-        return Ok(None);
-    }
-    let raw_payload = &buf[FRAME_HEADER_LEN..frame_end];
-    let data = if compressed != 0 {
+    };
+    let FrameEnvelope { frame_end, compressed, payload: raw_payload } = env;
+    let data = if compressed {
         let enc = encoding.ok_or_else(|| {
             GrpcError::Decompression(
                 "grpc frame: compressed flag set but no grpc-encoding header".into(),
@@ -390,24 +422,11 @@ pub fn decode_multi_hunk_frame_ref<'a>(
     buf: &'a [u8],
     encoding: Option<CompressionEncoding>,
 ) -> Result<Option<(usize, Vec<HunkData<'a>>)>> {
-    if buf.len() < FRAME_HEADER_LEN {
+    let Some(env) = parse_frame_envelope(buf)? else {
         return Ok(None);
-    }
-    let compressed = buf[0];
-    let payload_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-    if payload_len > MAX_FRAME_PAYLOAD {
-        return Err(GrpcError::InvalidConfig(format!(
-            "grpc frame: payload {payload_len} exceeds max {MAX_FRAME_PAYLOAD}"
-        )));
-    }
-    let frame_end = FRAME_HEADER_LEN
-        .checked_add(payload_len)
-        .ok_or_else(|| GrpcError::InvalidConfig("grpc frame: length overflow".into()))?;
-    if buf.len() < frame_end {
-        return Ok(None);
-    }
-    let raw_payload = &buf[FRAME_HEADER_LEN..frame_end];
-    let datas = if compressed != 0 {
+    };
+    let FrameEnvelope { frame_end, compressed, payload: raw_payload } = env;
+    let datas = if compressed {
         let enc = encoding.ok_or_else(|| {
             GrpcError::Decompression(
                 "grpc frame: compressed flag set but no grpc-encoding header".into(),
@@ -890,6 +909,151 @@ mod tests {
             decode_hunk_frame(&frame, Some(CompressionEncoding::Gzip)).unwrap().unwrap();
         assert_eq!(consumed, frame.len());
         assert_eq!(data, original);
+    }
+
+    // ---- frame compressed flag 校验（GH #529）----
+    // Go grpc-go `checkRecvPayload` 只接受 0 / 1，其余值报 Internal
+    // `received unexpected payload format`；Hunk 与 MultiHunk 共用同一信封解析。
+
+    /// 构造指定 compressed flag 的 gRPC frame，`payload` 原样作为 frame payload。
+    fn frame_with_flag(flag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![flag];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// gzip 压缩 `payload`。
+    fn gzip(payload: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+
+        use flate2::write::GzEncoder;
+
+        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// `(consumed, 载荷列表)` 形态的解码结果。
+    type Decoded = Result<Option<(usize, Vec<Vec<u8>>)>>;
+
+    /// 用两个解码器解同一缓冲，结果统一成 `Decoded`：`[Hunk, MultiHunk]`。
+    fn decode_both(buf: &[u8], encoding: Option<CompressionEncoding>) -> [Decoded; 2] {
+        [
+            decode_hunk_frame(buf, encoding).map(|r| r.map(|(used, d)| (used, vec![d]))),
+            decode_multi_hunk_frame(buf, encoding),
+        ]
+    }
+
+    #[test]
+    fn frame_decode_rejects_compressed_flag_other_than_0_or_1() {
+        // 载荷本身合法（未压缩 proto / gzip 后的 proto），非法 flag 仍必须被拒
+        let plain = Hunk::new(b"plain".to_vec()).encode_to_vec();
+        let gzipped = gzip(&Hunk::new(b"gzipped".to_vec()).encode_to_vec());
+        let cases =
+            [(plain.as_slice(), None), (gzipped.as_slice(), Some(CompressionEncoding::Gzip))];
+        let mut violations = Vec::new();
+        for flag in [2u8, 3, 127, 255] {
+            for (payload, encoding) in cases {
+                for res in decode_both(&frame_with_flag(flag, payload), encoding) {
+                    let msg = match res {
+                        Err(err) => format!("{err}"),
+                        Ok(ok) => format!("ACCEPTED {ok:?}"),
+                    };
+                    if !msg.contains(&format!("unexpected compressed flag {flag}")) {
+                        violations.push(format!("flag={flag}: {msg}"));
+                    }
+                }
+            }
+        }
+        assert!(violations.is_empty(), "\n{}", violations.join("\n"));
+    }
+
+    #[test]
+    fn frame_decode_rejects_illegal_flag_before_payload_arrives() {
+        // 声明 4 字节 payload 但还没到：合法 flag 继续等（Ok(None)），
+        // 非法 flag 在读取 payload 之前就报错
+        for flag in [0u8, 1] {
+            for res in decode_both(&[flag, 0, 0, 0, 4], None) {
+                assert!(matches!(res, Ok(None)), "flag={flag}: {res:?}");
+            }
+        }
+        for flag in [2u8, 255] {
+            for res in decode_both(&[flag, 0, 0, 0, 4], None) {
+                let err = res.unwrap_err();
+                assert!(
+                    format!("{err}").contains("unexpected compressed flag"),
+                    "flag={flag}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frame_decode_multi_hunk_uncompressed_frame_decodes() {
+        let chunks: Vec<Vec<u8>> = vec![b"first".to_vec(), b"second".to_vec()];
+        let frame = encode_multi_hunk_frame(&[chunks[0].as_slice(), chunks[1].as_slice()]);
+        // 本帧之后跟着别的字节（下一帧的开头）：不属于本帧
+        let mut buf = frame.clone();
+        buf.extend_from_slice(&[0xee; 8]);
+        let (consumed, datas) = decode_multi_hunk_frame(&buf, None).unwrap().unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(datas, chunks);
+    }
+
+    #[test]
+    fn frame_decode_multi_hunk_gzip_frame_decodes() {
+        let chunks: Vec<Vec<u8>> = vec![b"first".to_vec(), b"second".to_vec()];
+        let frame = frame_with_flag(1, &gzip(&MultiHunk::new(chunks.clone()).encode_to_vec()));
+        let (consumed, datas) =
+            decode_multi_hunk_frame(&frame, Some(CompressionEncoding::Gzip)).unwrap().unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(datas, chunks);
+    }
+
+    #[test]
+    fn frame_decode_multi_hunk_partial_returns_none() {
+        let frame = encode_multi_hunk_frame(&[b"first", b"second"]);
+        // 信封过短（不足 5 字节 header）/ 缺 payload
+        assert!(matches!(decode_multi_hunk_frame(&frame[..4], None), Ok(None)));
+        assert!(matches!(decode_multi_hunk_frame(&frame[..7], None), Ok(None)));
+    }
+
+    #[test]
+    fn frame_decode_multi_hunk_payload_too_large_errors() {
+        let oversize = (MAX_FRAME_PAYLOAD as u32 + 1).to_be_bytes();
+        let bad = vec![0x00, oversize[0], oversize[1], oversize[2], oversize[3]];
+        let err = decode_multi_hunk_frame(&bad, None).unwrap_err();
+        assert!(format!("{err}").contains("exceeds max"));
+    }
+
+    #[test]
+    fn frame_decode_length_limit_precedes_flag_check() {
+        // 同 Go：长度上限（ResourceExhausted）先于 flag 检查——非法 flag 配超限长度报超限
+        let oversize = (MAX_FRAME_PAYLOAD as u32 + 1).to_be_bytes();
+        let bad = [0x02, oversize[0], oversize[1], oversize[2], oversize[3]];
+        for res in decode_both(&bad, None) {
+            let err = res.unwrap_err();
+            assert!(format!("{err}").contains("exceeds max"), "{err}");
+        }
+    }
+
+    #[test]
+    fn frame_decode_rejects_payload_shorter_than_proto_declares() {
+        // frame 声明 4 字节 payload，proto varint 却要 5 字节数据
+        for res in decode_both(&frame_with_flag(0, &[0x0a, 0x05, b'h', b'i']), None) {
+            let err = res.unwrap_err();
+            assert!(format!("{err}").contains("truncated"), "{err}");
+        }
+    }
+
+    #[test]
+    fn frame_decode_multi_hunk_compressed_without_encoding_errors() {
+        // compressed=1 但未协商压缩（Go checkRecvPayload：compressed flag set with
+        // identity or empty encoding）
+        let bad = frame_with_flag(1, &[0x0a, 0x00]);
+        let err = decode_multi_hunk_frame(&bad, None).unwrap_err();
+        assert!(format!("{err}").contains("decompression"));
     }
 
     // ---- Mock HunkStream ----

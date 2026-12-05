@@ -1417,6 +1417,46 @@ mod tests {
         assert!(err.to_string().contains("non-200"), "unexpected error: {err}");
     }
 
+    /// GH #529：对端发来 compressed flag 非 0/1 的帧，read 必须浮出 flag 协议错误
+    /// （Go grpc-go checkRecvPayload 同款拒绝），不能被当作压缩帧。
+    #[tokio::test]
+    async fn dial_h2_rejects_frame_with_illegal_compressed_flag() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = Config::default();
+        let dialer = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            dial_h2(tcp, test_uri("/GunService/Tun", "", "http"), None, &cfg).await
+        });
+        let (server_tcp, _) = listener.accept().await.unwrap();
+        let mut h2s = server::handshake(server_tcp).await.unwrap();
+        let (_req, mut respond) = h2s.accept().await.unwrap().unwrap();
+        tokio::spawn(async move {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            if let Ok(mut send_stream) = respond.send_response(resp, false) {
+                // flag=2 + 本可解码的 Hunk 载荷
+                let frame = vec![0x02, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02, b'h', b'i'];
+                send_stream.send_data(Bytes::from(frame), true).ok();
+            }
+            while let Some(Ok(_)) = h2s.accept().await {}
+        });
+
+        let mut conn = dialer.await.unwrap().expect("dial returns conn immediately");
+        let mut buf = [0u8; 64];
+        let r = tokio::time::timeout(std::time::Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("read must not hang");
+        let err = r.expect_err("read must return Err, not Ok");
+        assert!(
+            err.to_string().contains("unexpected compressed flag 2"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn grpc_rejects_wrong_service_name_but_accepts_expected() {
         let settings = StreamSettings {
