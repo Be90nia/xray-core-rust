@@ -15,10 +15,11 @@ use std::time::Duration;
 
 use xray_common::net::destination::Destination;
 use xray_transport::{
-    connection::{Connection, TcpConnection},
+    connection::Connection,
     dialer::StreamSettings,
     finalmask::{shared_tcpmask_manager_from_json, wrap_conn_client_into_connection},
-    sockopt::{SocketOptions, dial_client_tcp},
+    sockopt::SocketOptions,
+    system_dialer::dial_system,
 };
 
 use crate::{
@@ -33,15 +34,16 @@ const TCP_DIAL_TIMEOUT: Duration = Duration::from_secs(16);
 
 /// 客户端拨号：建立 CONNECT-IP 隧道并完成地址协商（Go `Dial` h2 分支）。
 ///
-/// `sockopt` 本批未消费（显式收窗等运维面随 B4 接线批对齐 splithttp 同款）。
+/// `sockopt` 经共享 socket 工厂 [`dial_system`] 消费（Go `proxy/masque/client.go:258`
+/// `dialer.Dial` = `internet.Dialer` → `DialSystem`）：绑定源地址/接口/mark/
+/// sendThrough/缓冲策略在 connect 前后按其它出站同一条路径生效，MASQUE 不自建
+/// socket 策略、也不静默丢弃配置。
 pub async fn dial(
     dest: &Destination,
     sockopt: &SocketOptions,
     settings: &StreamSettings,
     config: &Config,
 ) -> Result<ConnectIpSession> {
-    let _ = sockopt;
-
     // MASQUE-TLS-REQUIRED：无 TLS 即硬错（Go dialHTTP2 前置 tlsConfig nil 检查）。
     if settings.security != "tls" {
         return Err(MasqueError::Protocol(format!(
@@ -110,19 +112,19 @@ pub async fn dial(
     let tcpmask = shared_tcpmask_manager_from_json(settings.finalmask_json.as_ref())?;
 
     // TCP（16s 上限；域名前置/CDN 后端下 IP 直连极快，DNS hang 不得拖死拨号）。
-    let addr = format!("{}:{}", dest.address(), dest.port().value());
-    let tcp =
-        tokio::time::timeout(TCP_DIAL_TIMEOUT, dial_client_tcp(&addr)).await.map_err(|_| {
+    // 不经 transport 层的裸 `dial_client_tcp`：那条路无 sockopt 输入，会把出站
+    // 配置的 socket 策略全部丢掉（GH #727）。
+    let tcp = tokio::time::timeout(TCP_DIAL_TIMEOUT, dial_system(dest, sockopt)).await.map_err(
+        |_| {
             MasqueError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "masque dial timeout",
             ))
-        })??;
-    tcp.set_nodelay(true).ok();
+        },
+    )??;
 
     // finalmask 包装（TCP 后、TLS 前——首字节 = mask 头而非 TLS record）。
-    let conn: Box<dyn Connection> =
-        wrap_conn_client_into_connection(&tcpmask, Box::new(TcpConnection::new(tcp)))?;
+    let conn: Box<dyn Connection> = wrap_conn_client_into_connection(&tcpmask, tcp)?;
 
     // TLS（指纹走 btls 真实浏览器 ClientHello，否则 rustls——Go UClient/Client 同判）。
     // ALPN 硬校验在 Box 之前做：ConnInterface 实现挂在具体包装类型上
@@ -172,7 +174,7 @@ fn resolve_authority(config: &Config, server_name: &str, port: u16) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::IpAddr, sync::Arc, time::Duration};
+    use std::{future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 
     use bytes::Bytes;
     use http::{Request, Response};
@@ -194,11 +196,14 @@ mod tests {
         (cert.pem(), key_pair.serialize_pem(), cert.der().to_vec())
     }
 
-    /// 真 TCP + TLS(rustls, pin) + h2 + 胶囊全链路 e2e：finalmask(None)=恒等接线 +
-    /// ALPN 硬校验 + establish 地址协商 + IP 包往返。
-    #[tokio::test]
-    async fn dial_tls_loopback_e2e() {
-        let (cert_pem, key_pem, cert_der) = make_cert();
+    /// h2 CONNECT-IP 回环服务端（自签 TLS → h2 → connect-ip 升级回声）。
+    ///
+    /// 返回值第二项 = 首个 TCP 连接的对端 IP：服务端侧观测点，用来定「socket 策略
+    /// 是否落到实际 server socket」。
+    async fn spawn_h2_loopback_server(
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Option<IpAddr>>>) {
         let server_json = serde_json::json!({
             "certificates": [{ "certificate": cert_pem, "key": key_pem }],
             "alpn": ["h2"],
@@ -208,13 +213,18 @@ mod tests {
             .expect("server config present");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
+        let peer_ip: Arc<std::sync::Mutex<Option<IpAddr>>> = Arc::default();
+        let recorder = Arc::clone(&peer_ip);
         #[allow(
             clippy::disallowed_methods,
             reason = "测试基建 server accept 循环（spawn 三分类②），随用随弃"
         )]
         tokio::spawn(async move {
             loop {
-                let Ok((tcp, _)) = listener.accept().await else { break };
+                let Ok((tcp, peer)) = listener.accept().await else { break };
+                let mut slot = peer_ip.lock().expect("peer lock");
+                slot.get_or_insert(peer.ip());
+                drop(slot);
                 let sc = Arc::clone(&server_cfg);
                 #[allow(
                     clippy::disallowed_methods,
@@ -266,6 +276,109 @@ mod tests {
                 });
             }
         });
+        (addr, recorder)
+    }
+
+    /// 探针拨号器：记录收到的 [`SocketOptions`] 后委托默认实现（xray-proxy-ss
+    /// `ProbeDialer` 同款；并发测试的拨号行为不变）。
+    struct RecordingSystemDialer {
+        seen: Arc<std::sync::Mutex<Vec<SocketOptions>>>,
+        inner: xray_transport::system_dialer::DefaultSystemDialer,
+    }
+
+    impl xray_transport::system_dialer::SystemDialer for RecordingSystemDialer {
+        fn dial<'a>(
+            &'a self,
+            src: Option<std::net::SocketAddr>,
+            destination: &'a Destination,
+            sockopt: &'a SocketOptions,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<Box<dyn Connection>>> + Send + 'a>>
+        {
+            self.seen.lock().expect("seen lock").push(sockopt.clone());
+            xray_transport::system_dialer::SystemDialer::dial(
+                &self.inner,
+                src,
+                destination,
+                sockopt,
+            )
+        }
+    }
+
+    /// GH #727：出站 socket 策略（`streamSettings.sockopt` + `sendThrough`）必须落到
+    /// 实际 server socket，不是解析后丢弃。
+    ///
+    /// 两处取证：① 共享 socket 工厂（`dial_system`）收到的 [`SocketOptions`] 与配置
+    /// 一致；② 服务端 accept 时观测到的源 IP = sendThrough 源地址（127.0.0.2 与 OS
+    /// 缺省 127.0.0.1 有区分度）。
+    #[tokio::test]
+    async fn dial_applies_socket_policy_to_server_socket() {
+        use xray_transport::system_dialer::{
+            DIAL_SRC, DefaultSystemDialer, use_alternative_system_dialer,
+        };
+
+        let (cert_pem, key_pem, cert_der) = make_cert();
+        let (addr, peer_ip) = spawn_h2_loopback_server(&cert_pem, &key_pem).await;
+        let pin = xray_tls::pin::generate_cert_hash_hex(&cert_der);
+        let settings = StreamSettings {
+            protocol: "masque".into(),
+            security: "tls".into(),
+            security_json: Some(serde_json::json!({
+                "serverName": "localhost",
+                "alpn": ["h2"],
+                "pinnedPeerCertSha256": pin,
+            })),
+            ..StreamSettings::tcp()
+        };
+        let dest =
+            Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(addr.port()));
+
+        let seen: Arc<std::sync::Mutex<Vec<SocketOptions>>> = Arc::default();
+        use_alternative_system_dialer(Some(Box::new(RecordingSystemDialer {
+            seen: Arc::clone(&seen),
+            inner: DefaultSystemDialer::new(),
+        })));
+
+        let opts = SocketOptions {
+            receive_buffer_size: 1 << 20,
+            tcp_nodelay: false,
+            mark: 0x2a,
+            ..SocketOptions::default()
+        };
+        // 127.0.0.2 属 loopback /8；macOS/FreeBSD 的 lo0 只配 127.0.0.1（bind
+        // AddrNotAvailable）→ 退化 127.0.0.1，与 `dial_system_binds_dial_src_as_source_ip`
+        // 同修法。
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let src: IpAddr = "127.0.0.1".parse().expect("src");
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        let src: IpAddr = "127.0.0.2".parse().expect("src");
+
+        let mut session = DIAL_SRC
+            .scope(Some(src), dial(&dest, &opts, &settings, &test_config()))
+            .await
+            .expect("dial over real TLS with socket policy");
+        use_alternative_system_dialer(None);
+
+        let seen = seen.lock().expect("seen lock");
+        assert!(
+            seen.iter()
+                .any(|o| o.receive_buffer_size == 1 << 20 && !o.tcp_nodelay && o.mark == 0x2a),
+            "出站 sockopt 必须原样交给共享 socket 工厂，实收 {seen:?}"
+        );
+        assert_eq!(
+            *peer_ip.lock().expect("peer lock"),
+            Some(src),
+            "server socket 源地址必须 = sendThrough 配置（未生效即 OS 缺省 127.0.0.1）"
+        );
+        drop(seen);
+        session.close();
+    }
+
+    /// 真 TCP + TLS(rustls, pin) + h2 + 胶囊全链路 e2e：finalmask(None)=恒等接线 +
+    /// ALPN 硬校验 + establish 地址协商 + IP 包往返。
+    #[tokio::test]
+    async fn dial_tls_loopback_e2e() {
+        let (cert_pem, key_pem, cert_der) = make_cert();
+        let (addr, _peer) = spawn_h2_loopback_server(&cert_pem, &key_pem).await;
 
         let pin = xray_tls::pin::generate_cert_hash_hex(&cert_der);
         let settings = StreamSettings {
