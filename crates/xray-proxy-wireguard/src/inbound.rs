@@ -627,8 +627,9 @@ impl WgTcpRelay {
 
         // 上/下行 scratch 缓冲在循环外复用（bd m6pkl-N6：曾每轮 `vec![0u8;8192]`，
         // tick 5ms ⇒ 空转期每连接 200 次/s 分配；内容每次被覆盖，无需清零）。
+        // down_buf 提到 64KiB 与 smoltcp 接收窗等大：单拍排空整个接收缓冲（bd jgan9）。
         let mut user_buf = vec![0u8; 8192];
-        let mut down_buf = vec![0u8; 8192];
+        let mut down_buf = vec![0u8; 64 * 1024];
 
         loop {
             tokio::select! {
@@ -658,7 +659,7 @@ impl WgTcpRelay {
     /// 发送用户数据到 smoltcp TCP socket。
     ///
     /// `send_slice` 只接受 tx 缓冲当前空闲空间（SOCKET_BUF_SIZE=64KB），必须循环
-    /// 写完为止：缓冲满期间释放 netstack 锁等待——driver 定时器 drain_tx 把数据
+    /// 写完为止：缓冲满期间释放 netstack 锁等待——driver drain_tx 把数据
     /// 发上线路、WG client ACK 后空间才腾出；不释放会饿死唯一能推进发送的 task。
     /// 单次调用丢弃残余会让下行响应恰好在 64KB 处静默截断（票 gmhe 遗留，同
     /// dispatcher.rs::TcpRelay 修法；Go server.go:381-386 DispatchLink 全量拷贝无丢弃）。
@@ -693,22 +694,30 @@ impl WgTcpRelay {
 
     /// 从 smoltcp TCP socket 接收数据写入 to_client。返回 true 表示 socket 已关闭。
     ///
+    /// 循环 `recv_slice` 直到排空（bd jgan9）：一次把整窗（≤64KiB）交给链路，
+    /// 不再一拍 8KiB。每轮取数前 `poll`：出队腾出的接收窗立即以窗口更新入 tx，
+    /// driver 事件唤醒出线。
+    ///
     /// `scratch` 由调用方循环外复用（bd m6pkl-N6）；本函数只写 `scratch[..n]`。
     async fn recv_from_smoltcp(&mut self, scratch: &mut [u8]) -> bool {
-        let (recv_len, closed) = {
-            let mut stack = self.netstack.lock().await;
-            stack.poll(smoltcp::time::Instant::now());
-            let r = stack.with_tcp_socket(self.handle, |s| {
-                let n = s.recv_slice(scratch).unwrap_or(0);
-                (n, !s.is_active())
-            });
-            stack.poll(smoltcp::time::Instant::now());
-            r
-        };
-        if recv_len > 0 {
-            let _ = self.to_client.write_all(&scratch[..recv_len]).await;
+        loop {
+            let (recv_len, closed) = {
+                let mut stack = self.netstack.lock().await;
+                stack.poll(smoltcp::time::Instant::now());
+                let r = stack.with_tcp_socket(self.handle, |s| {
+                    let n = s.recv_slice(scratch).unwrap_or(0);
+                    (n, !s.is_active())
+                });
+                stack.poll(smoltcp::time::Instant::now());
+                r
+            };
+            if recv_len > 0 {
+                let _ = self.to_client.write_all(&scratch[..recv_len]).await;
+            }
+            if recv_len == 0 || closed {
+                return closed;
+            }
         }
-        closed
     }
 
     /// 关闭 smoltcp socket 并从 SocketSet 移除。
@@ -727,7 +736,7 @@ impl WgTcpRelay {
             if !active || xray_frame::compat::clock().now_instant() >= deadline {
                 break;
             }
-            // 释放锁让位给 driver 定时器 drain_tx（唯一把 tx 发上线路的 task）
+            // 释放锁让位给 driver drain_tx（事件唤醒 + 100ms 定时器兜底把 tx 发上线路）
             drop(stack);
             tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
             stack = self.netstack.lock().await;

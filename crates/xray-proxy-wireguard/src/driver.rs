@@ -652,43 +652,53 @@ impl WgDriver {
         let mut last_keepalive = xray_frame::compat::clock().now_instant();
         let keepalive_interval =
             self.peer(0).and_then(|p| p.with_tunnel(|t| t.keepalive_interval()));
+        // tx 出线改事件唤醒（bd jgan9）：smoltcp 一入队就 drain_tx 加密发送，不再
+        // 搭 100ms 协议定时器的车。旧形态下对端 ACK/窗口更新单程要等 ≤100ms 才出线，
+        // 有效 RTT ~200ms ⇒ 每连接被 64KiB 窗压在 0.33 MB/s。定时器保留为兜底
+        // （boringtun 定时器/keepalive 仍按 100ms 语义跑）。
+        let tx_wake = self.netstack.lock().await.tx_wake();
 
         loop {
-            timer.tick().await;
-            let timer_batches: Vec<(Option<SocketAddr>, Vec<Output>)> = {
-                let table = self.peer_table.read();
-                let multi = table.peers.len() > 1;
-                table
-                    .peers
-                    .iter()
-                    .map(|peer| {
-                        let ep = if multi { peer.endpoint() } else { *self.remote.lock() };
-                        let outs = peer.with_tunnel(|t| t.update_timers()).unwrap_or_default();
-                        (ep, outs)
-                    })
-                    .collect()
+            let timed = tokio::select! {
+                _ = timer.tick() => true,
+                _ = tx_wake.notified() => false,
             };
-            for (ep, outs) in timer_batches {
-                if let Some(ep) = ep {
-                    for out in outs {
-                        if let Output::Network(mut wg) = out {
-                            self.send_wg(&mut wg, ep).await;
+            if timed {
+                let timer_batches: Vec<(Option<SocketAddr>, Vec<Output>)> = {
+                    let table = self.peer_table.read();
+                    let multi = table.peers.len() > 1;
+                    table
+                        .peers
+                        .iter()
+                        .map(|peer| {
+                            let ep = if multi { peer.endpoint() } else { *self.remote.lock() };
+                            let outs = peer.with_tunnel(|t| t.update_timers()).unwrap_or_default();
+                            (ep, outs)
+                        })
+                        .collect()
+                };
+                for (ep, outs) in timer_batches {
+                    if let Some(ep) = ep {
+                        for out in outs {
+                            if let Output::Network(mut wg) = out {
+                                self.send_wg(&mut wg, ep).await;
+                            }
                         }
                     }
                 }
-            }
-            if !self.is_multi() {
-                if let Some(interval_secs) = keepalive_interval {
-                    if last_keepalive.elapsed().as_secs() >= u64::from(interval_secs) {
-                        last_keepalive = xray_frame::compat::clock().now_instant();
-                        let ka_outputs =
-                            self.peer(0).map(|p| p.with_tunnel(|t| t.encapsulate(&[])));
-                        if let Some(Ok(outs)) = ka_outputs {
-                            let remote = *self.remote.lock();
-                            if let Some(r) = remote {
-                                for out in outs {
-                                    if let Output::Network(mut wg) = out {
-                                        self.send_wg(&mut wg, r).await;
+                if !self.is_multi() {
+                    if let Some(interval_secs) = keepalive_interval {
+                        if last_keepalive.elapsed().as_secs() >= u64::from(interval_secs) {
+                            last_keepalive = xray_frame::compat::clock().now_instant();
+                            let ka_outputs =
+                                self.peer(0).map(|p| p.with_tunnel(|t| t.encapsulate(&[])));
+                            if let Some(Ok(outs)) = ka_outputs {
+                                let remote = *self.remote.lock();
+                                if let Some(r) = remote {
+                                    for out in outs {
+                                        if let Output::Network(mut wg) = out {
+                                            self.send_wg(&mut wg, r).await;
+                                        }
                                     }
                                 }
                             }

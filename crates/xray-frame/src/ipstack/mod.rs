@@ -26,7 +26,7 @@
 
 use std::{
     collections::{HashSet, VecDeque},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use smoltcp::{
@@ -39,6 +39,7 @@ use smoltcp::{
         Ipv4Packet, Ipv6Address, Ipv6Packet, TcpPacket, UdpPacket,
     },
 };
+use tokio::sync::Notify;
 
 use crate::logging::LogFacade;
 
@@ -186,6 +187,16 @@ impl PacketStack {
     #[must_use]
     pub fn drain_tx(&mut self) -> Vec<Vec<u8>> {
         self.device.tx_queue.drain(..).collect()
+    }
+
+    /// TX 入队唤醒句柄（bd jgan9）。
+    ///
+    /// smoltcp 每把一个出站 IP 包放进 tx_queue 就通知一次；driver 以它把
+    /// `poll + drain_tx + 加密发送` 从 100ms 协议定时器上解耦（定时器只兜底）。
+    /// 不消费该信号的调用方无副作用——无等待者时 `Notify` 只保留一个 permit。
+    #[must_use]
+    pub fn tx_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.device.tx_wake)
     }
 
     /// 驱动 smoltcp 协议栈。driver loop 每次 rx 后 / 每 100ms 调一次。
@@ -629,12 +640,19 @@ pub struct VirtualDevice {
     rx_queue: VecDeque<Vec<u8>>,
     /// TX FIFO：smoltcp → driver（待加密的出站 IP 包）
     tx_queue: VecDeque<Vec<u8>>,
+    /// TX 入队唤醒（见 [`PacketStack::tx_wake`]）。
+    tx_wake: Arc<Notify>,
 }
 
 impl VirtualDevice {
     #[must_use]
     pub fn new(mtu: usize) -> Self {
-        Self { mtu, rx_queue: VecDeque::new(), tx_queue: VecDeque::new() }
+        Self {
+            mtu,
+            rx_queue: VecDeque::new(),
+            tx_queue: VecDeque::new(),
+            tx_wake: Arc::new(Notify::new()),
+        }
     }
 }
 
@@ -655,6 +673,7 @@ impl phy::RxToken for VirtRxToken {
 /// TX token：分配缓冲给 smoltcp 写入，结束后入 TX FIFO。
 pub struct VirtTxToken {
     tx_queue_ptr: *mut VecDeque<Vec<u8>>,
+    tx_wake: Arc<Notify>,
 }
 
 // Safety: tx_queue_ptr 仅在 poll 同步调用栈中存活，由 driver task 单线程驱动。
@@ -673,6 +692,8 @@ impl phy::TxToken for VirtTxToken {
         unsafe {
             (*self.tx_queue_ptr).push_back(buf);
         }
+        // 入队即唤醒出线（bd jgan9）；无等待者时只留一个 permit，不累积、不忙等。
+        self.tx_wake.notify_one();
         result
     }
 }
@@ -695,14 +716,20 @@ impl phy::Device for VirtualDevice {
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         // 取一个 RX 包，同时给一个 TX token（用于立即回包，如 ICMP echo reply）
         self.rx_queue.pop_front().map(|packet| {
-            let tx_token = VirtTxToken { tx_queue_ptr: &mut self.tx_queue as *mut _ };
+            let tx_token = VirtTxToken {
+                tx_queue_ptr: &mut self.tx_queue as *mut _,
+                tx_wake: Arc::clone(&self.tx_wake),
+            };
             (VirtRxToken { packet }, tx_token)
         })
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         // 始终允许发送（缓冲在 VecDeque 中）
-        Some(VirtTxToken { tx_queue_ptr: &mut self.tx_queue as *mut _ })
+        Some(VirtTxToken {
+            tx_queue_ptr: &mut self.tx_queue as *mut _,
+            tx_wake: Arc::clone(&self.tx_wake),
+        })
     }
 
     #[allow(clippy::incompatible_msrv)] // 工作区实际工具链新于 MSRV=1.85，该 API 受控使用
@@ -827,6 +854,40 @@ mod tests {
     #[test]
     fn construct_stack() {
         let _stack = make_stack();
+    }
+
+    /// bd jgan9：tx 入队即唤醒——driver 出线不再等 100ms 协议定时器。
+    ///
+    /// 虚拟时钟（`start_paused`）：唤醒只可能来自入队通知，不可能是定时器。
+    #[tokio::test(start_paused = true)]
+    async fn tx_enqueue_wakes_immediately() {
+        use std::time::Duration;
+
+        let mut stack = make_stack();
+        let wake = stack.tx_wake();
+
+        // 空栈：没有待发送包 ⇒ 无唤醒（只剩虚拟时钟推进的兜底分支）
+        let woken = tokio::select! {
+            biased;
+            _ = wake.notified() => true,
+            _ = tokio::time::sleep(Duration::from_secs(3600)) => false,
+        };
+        assert!(!woken, "空栈不应产生 tx 唤醒");
+
+        // tcp_connect + poll ⇒ SYN 入 tx_queue ⇒ 唤醒信号必须已就绪
+        let handle = stack.add_tcp_socket();
+        stack
+            .tcp_connect(handle, IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 80)
+            .expect("tcp connect");
+        stack.poll(Instant::now());
+        assert_eq!(stack.drain_tx().len(), 1, "SYN 已入 tx_queue");
+
+        let woken = tokio::select! {
+            biased;
+            _ = wake.notified() => true,
+            _ = tokio::time::sleep(Duration::from_secs(0)) => false,
+        };
+        assert!(woken, "tx 入队后必须立即唤醒（旧形态要等 100ms 定时器才出线）");
     }
 
     #[test]

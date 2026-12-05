@@ -127,8 +127,9 @@ impl TcpRelay {
 
         // 上/下行 scratch 缓冲在循环外复用（bd m6pkl-N6：曾每轮 `vec![0u8;8192]`，
         // tick 5ms ⇒ 空转期每连接 200 次/s 分配；内容每次被覆盖，无需清零）。
+        // down_buf 提到 64KiB 与 smoltcp 接收窗等大：单拍排空整个接收缓冲（bd jgan9）。
         let mut user_buf = vec![0u8; 8192];
-        let mut down_buf = vec![0u8; 8192];
+        let mut down_buf = vec![0u8; 64 * 1024];
 
         loop {
             // select! 上 duplex 可读 + 定时器
@@ -166,7 +167,7 @@ impl TcpRelay {
     /// 发送用户数据到 smoltcp TCP socket。
     ///
     /// `send_slice` 只接受 tx 缓冲当前空闲空间（SOCKET_BUF_SIZE=64KB），必须循环
-    /// 写完为止：缓冲满期间释放 netstack 锁等待——driver 定时器 drain_tx 把数据
+    /// 写完为止：缓冲满期间释放 netstack 锁等待——driver drain_tx 把数据
     /// 发上线路、worker ingest 对端 ACK 后空间才腾出；不释放会饿死唯一能推进
     /// 发送的 task。单次调用丢弃残余会让上行恰好在 64KB 处静默截断（票 gmhe）。
     ///
@@ -201,28 +202,37 @@ impl TcpRelay {
     /// 从 smoltcp TCP socket 接收数据，写入 duplex。
     /// 返回 true 表示 socket 已关闭。
     ///
+    /// 循环 `recv_slice` 直到排空（bd jgan9）：一次把整窗（≤64KiB）交给 duplex，
+    /// 不再一拍 8KiB——旧形态下纯下载被 `8KiB / RELAY_POLL_MS` 钉死。每轮取数前
+    /// `poll`：出队腾出的接收窗立即以窗口更新入 tx，driver 事件唤醒出线。
+    ///
     /// `scratch` 由调用方循环外复用（bd m6pkl-N6）；本函数只写 `scratch[..n]`，
     /// 零分配把数据交给 `write_all`。
     async fn recv_from_smoltcp(&mut self, scratch: &mut [u8]) -> bool {
-        let (recv_len, closed) = {
-            let mut stack = self.netstack.lock().await;
-            stack.poll(smoltcp::time::Instant::now());
-            let r = stack.with_tcp_socket(self.handle, |s| {
-                let n = s.recv_slice(scratch).unwrap_or(0);
-                (n, !s.is_active())
-            });
-            stack.poll(smoltcp::time::Instant::now());
-            r
-        };
+        loop {
+            let (recv_len, closed) = {
+                let mut stack = self.netstack.lock().await;
+                stack.poll(smoltcp::time::Instant::now());
+                let r = stack.with_tcp_socket(self.handle, |s| {
+                    let n = s.recv_slice(scratch).unwrap_or(0);
+                    (n, !s.is_active())
+                });
+                stack.poll(smoltcp::time::Instant::now());
+                r
+            };
 
-        if recv_len > 0 {
-            // 数据已从 smoltcp recv 缓冲 dequeue，半途 partial write = 丢数据；
-            // write_all 阻塞即背压（duplex 满 → smoltcp recv 窗口收窄 → 对端节流），
-            // 对应 Go io.Copy 全量转发语义
-            let _ = tokio::io::AsyncWriteExt::write_all(&mut self.to_client, &scratch[..recv_len])
-                .await;
+            if recv_len > 0 {
+                // 数据已从 smoltcp recv 缓冲 dequeue，半途 partial write = 丢数据；
+                // write_all 阻塞即背压（duplex 满 → smoltcp recv 窗口收窄 → 对端节流），
+                // 对应 Go io.Copy 全量转发语义
+                let _ =
+                    tokio::io::AsyncWriteExt::write_all(&mut self.to_client, &scratch[..recv_len])
+                        .await;
+            }
+            if recv_len == 0 || closed {
+                return closed;
+            }
         }
-        closed
     }
 
     async fn close_socket(&self) {
@@ -1216,6 +1226,108 @@ mod tests {
             .expect("relay stuck in send-wait: received downlink bytes never delivered")
             .expect("read downlink");
         assert_eq!(got, downlink, "downlink bytes delivered verbatim");
+    }
+
+    /// bd jgan9 回归：单次 `recv_from_smoltcp` 必须排空整个接收窗（>8 KiB），
+    /// 不再一拍只交付 8 KiB（旧形态纯下载被 `8KiB / RELAY_POLL_MS` 钉死）。
+    #[tokio::test]
+    async fn recv_from_smoltcp_drains_full_window() {
+        use smoltcp::{
+            socket::tcp::State,
+            time::Instant,
+            wire::{IpAddress, IpCidr, Ipv4Address, Ipv4Packet, TcpPacket},
+        };
+
+        use crate::netstack::test_packets::{TCP_ACK, TCP_SYN, make_tcp_packet};
+
+        /// IPv4 + TCP 定长头 + payload 的数据段（RX 侧不校验校验和）。
+        fn make_tcp_data_packet(
+            src: ([u8; 4], u16),
+            dst: ([u8; 4], u16),
+            seq: u32,
+            ack: u32,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let mut pkt = make_tcp_packet(src, dst, TCP_ACK, seq, ack);
+            let total_len = ((pkt.len() + payload.len()) as u16).to_be_bytes();
+            pkt[2..4].copy_from_slice(&total_len);
+            pkt.extend_from_slice(payload);
+            pkt
+        }
+
+        const SEG_PAYLOAD: usize = 1360; // 40B 头 + 1360 = 1400 ≤ MTU 1420
+        const SEGS: usize = 46; // 62560 B：>8 KiB 且装进 64 KiB 接收窗
+        let total = SEG_PAYLOAD * SEGS;
+        let downlink: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+
+        let server = ([10, 0, 0, 1], 80);
+        let local_cidr = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 32);
+        let netstack: Arc<AsyncMutex<WgNetStack>> =
+            Arc::new(AsyncMutex::new(WgNetStack::new(&[local_cidr], 1420)));
+
+        let handle = {
+            let mut stack = netstack.lock().await;
+            let handle = stack.add_tcp_socket();
+            stack
+                .tcp_connect(handle, IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 80)
+                .expect("tcp connect");
+            stack.poll(Instant::now());
+            // SYN：取本端端口与 ISN
+            let syn = stack.drain_tx().pop().expect("SYN");
+            let ip = Ipv4Packet::new_checked(&syn).expect("ipv4");
+            let tcp = TcpPacket::new_checked(ip.payload()).expect("tcp");
+            let local = ([10, 0, 0, 2], tcp.src_port());
+            let client_seq = tcp.seq_number().0 as u32;
+
+            stack.ingest_rx(make_tcp_packet(
+                server,
+                local,
+                TCP_SYN | TCP_ACK,
+                5000,
+                client_seq + 1,
+            ));
+            stack.poll(Instant::now());
+            // 整窗数据：每段 ≤ MTU，逐段投递并 poll（消费 rx 队列）
+            for i in 0..SEGS {
+                let seq = 5001 + (i * SEG_PAYLOAD) as u32;
+                stack.ingest_rx(make_tcp_data_packet(
+                    server,
+                    local,
+                    seq,
+                    client_seq + 1,
+                    &downlink[i * SEG_PAYLOAD..(i + 1) * SEG_PAYLOAD],
+                ));
+                stack.poll(Instant::now());
+            }
+            stack.with_tcp_socket(handle, |s| {
+                assert_eq!(s.state(), State::Established);
+                assert_eq!(s.recv_queue(), total, "整个接收窗的数据都已入栈");
+            });
+            let _ = stack.drain_tx();
+            handle
+        };
+
+        let (_up_tx, up_rx) = tokio::io::duplex(DUPLEX_BUF);
+        let (down_tx, mut down_rx) = tokio::io::duplex(DUPLEX_BUF);
+        let mut relay = TcpRelay {
+            from_client: up_rx,
+            to_client: down_tx,
+            netstack: Arc::clone(&netstack),
+            handle,
+        };
+        let mut scratch = vec![0u8; 64 * 1024];
+
+        // 单次调用：旧形态只交付 8 KiB，余下永远到不了 duplex。
+        let mut got = vec![0u8; total];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            relay.recv_from_smoltcp(&mut scratch).await;
+            tokio::io::AsyncReadExt::read_exact(&mut down_rx, &mut got)
+                .await
+                .expect("read downlink");
+        })
+        .await
+        .expect("单次 recv_from_smoltcp 必须排空整窗（旧形态 8 KiB/拍）");
+        assert_eq!(got, downlink, "整窗数据逐字节交付");
     }
 
     /// bd p06j：隧道内 DNS client——查询包经 smoltcp tx 发往 1.1.1.1:53
