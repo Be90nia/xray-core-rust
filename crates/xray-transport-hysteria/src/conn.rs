@@ -912,7 +912,15 @@ impl UdpSessionManager {
             loop {
                 let datagram = match run_conn.receive_datagram().await {
                     Ok(d) => d,
-                    Err(_) => break,
+                    Err(e) => {
+                        // QUIC 连接终结（任一方向 close / reset / idle 超时）：泵退出后
+                        // 下面兜底关全部 session。原因必须留痕——静默 break 之后只剩
+                        // session 被清空，运维分不清是 idle 超时还是对端 reset。
+                        crate::LOG.debug(format!(
+                            "error={e} remote={run_remote} hysteria udp datagram pump ended"
+                        ));
+                        break;
+                    },
                 };
                 if datagram.len() < 4 {
                     continue;
@@ -1432,5 +1440,70 @@ mod tests {
 
         let mut tail = [0u8; 4];
         assert_eq!(conn.read(&mut tail).await.unwrap(), 0, "数据耗尽 = EOF（不得回填残留字节）");
+    }
+
+    /// 测试用 QuicConn：`receive_datagram` 立即返终态错误（datagram 泵退出路径）。
+    struct RecvErrConn {
+        local: SocketAddr,
+        remote: SocketAddr,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl QuicConn for RecvErrConn {
+        fn send_datagram(
+            &self,
+            _data: Bytes,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn receive_datagram(&self) -> Pin<Box<dyn Future<Output = io::Result<Bytes>> + Send>> {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(io::Error::new(io::ErrorKind::ConnectionReset, "injected pump error"))
+            })
+        }
+
+        fn close_with_error(&self, _code: u64, _reason: &str) {}
+
+        fn local_addr(&self) -> SocketAddr {
+            self.local
+        }
+
+        fn remote_addr(&self) -> SocketAddr {
+            self.remote
+        }
+    }
+
+    /// datagram 泵遇终态错误必须带原因留痕并退出（不重试/不自旋）——修前
+    /// `Err(_) => break` 静默退出，日志为空、session 被清空也无线索。
+    #[tokio::test]
+    async fn datagram_pump_logs_error_and_exits() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let (_guard, logs) = crate::test_log::capture();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let conn: Arc<dyn QuicConn> =
+            Arc::new(RecvErrConn { local, remote, calls: Arc::clone(&calls) });
+        let mgr = UdpSessionManager::new(Duration::from_secs(60), None);
+        mgr.start(conn, local, remote).await;
+
+        let handle = mgr.run_handle.lock().await.take().expect("泵句柄");
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("终态错误后泵必须退出（1s 未退 = 挂死）")
+            .expect("泵任务不得 panic");
+
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1, "终态错误不得重试（原 break 语义）");
+        let got = logs.lines();
+        assert!(
+            got.iter().any(|m| m.contains("datagram pump ended")
+                && m.contains("injected pump error")
+                && m.contains("127.0.0.1:50000")),
+            "泵退出必须带错误原因与 remote 留痕，实际: {got:?}"
+        );
     }
 }

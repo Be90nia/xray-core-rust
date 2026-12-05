@@ -107,6 +107,9 @@ pub use hub::{HysteriaListenerFactory, MasqType};
 pub use proto_config::{Config, default_config};
 pub use udphop::UdpHopPacketConn;
 pub mod register;
+/// 测试日志捕获（`cfg(test)`）：三处可见化用例共用，禁各测试模块各抄一份。
+#[cfg(test)]
+pub(crate) mod test_log;
 
 /// 协议名（对应 Go `const protocolName = "hysteria"`）。
 pub const PROTOCOL_NAME: &str = "hysteria";

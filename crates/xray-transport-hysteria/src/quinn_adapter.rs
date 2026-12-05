@@ -1427,53 +1427,9 @@ mod masq_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 捕获日志 (级别, message)：xray-transport-hysteria 无 tracing-subscriber
-    /// dev-dep（不动 Cargo.toml），手写最小 Subscriber 足够断言留痕。
-    struct CaptureLogs(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl tracing::Subscriber for CaptureLogs {
-        fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _a: &tracing::span::Id, _b: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct MsgVisitor(String);
-            impl tracing::field::Visit for MsgVisitor {
-                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                    if field.name() == "message" {
-                        self.0.push_str(value);
-                    }
-                }
-
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    if field.name() == "message" {
-                        self.0.push_str(&format!("{value:?}"));
-                    }
-                }
-            }
-            let mut v = MsgVisitor(String::new());
-            event.record(&mut v);
-            let line = format!("{} {}", event.metadata().level(), v.0);
-            self.0.lock().expect("log capture lock").push(line);
-        }
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
+    /// 日志捕获（级别, message）：共用 crate 级测试件
+    /// （`crate::test_log`，三处可见化用例同一形态，禁各模块各抄一份）。
+    use crate::test_log::CaptureLogs;
 
     /// E6 现场回显：Drop 时把捕获到的 tracing 日志刷到 stderr。
     /// libtest 只展示失败用例的捕获输出 ⇒ 成功路径不可见（bd gqpck 取证用）。

@@ -199,11 +199,41 @@ async fn accept_hysteria_conn(conn: Arc<dyn QuicConn>, handler: ConnHandler) {
     };
     let local = conn.local_addr();
     let remote = conn.remote_addr();
+    accept_bi_loop(&quinn_conn, local, remote, &handler).await;
+}
 
+/// bi-stream 接收源：生产是 [`quinn::Connection`]，测试注入终态错误的假源。
+trait BiAcceptor {
+    async fn accept_bi(
+        &self,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError>;
+}
+
+impl BiAcceptor for quinn::Connection {
+    async fn accept_bi(
+        &self,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError> {
+        quinn::Connection::accept_bi(self).await
+    }
+}
+
+/// [`accept_hysteria_conn`] 的循环体（抽出以便注入终态错误的单测）。
+async fn accept_bi_loop<A: BiAcceptor>(
+    acceptor: &A,
+    local: SocketAddr,
+    remote: SocketAddr,
+    handler: &ConnHandler,
+) {
     loop {
-        let (send, recv) = match quinn_conn.accept_bi().await {
+        let (send, recv) = match acceptor.accept_bi().await {
             Ok(s) => s,
-            Err(_) => break,
+            Err(e) => {
+                // 连接终结（对端 close/reset/idle 超时；quinn 侧无可恢复类）：本连接
+                // 桥随之结束。原因必须留痕——静默 break 之后 handler 只是不再收到
+                // stream，运维不知连接为何断开、断在第几条。
+                crate::LOG.debug(format!("error={e:?} {remote} hysteria accept_bi loop ended"));
+                break;
+            },
         };
         let stream: Arc<dyn QuicStream> = Arc::new(QuinnQuicStream::new(send, recv, local, remote));
         let frame_type = match crate::conn::read_varint_stream(&*stream).await {
@@ -707,5 +737,48 @@ mod tests {
         TransportListener::close(&listener).expect("close");
         // 不 await 任何 yield 点：close 返回时 body 必须已跑完（spawn 形态此处必红）。
         assert!(closed.load(Ordering::SeqCst), "close 返回时 QUIC close future 必须已执行完");
+    }
+
+    /// 假 bi-stream 接收源：立即返终态错误（`accept_bi` 退出路径）。
+    struct ClosedAcceptor {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BiAcceptor for ClosedAcceptor {
+        async fn accept_bi(
+            &self,
+        ) -> Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(quinn::ConnectionError::LocallyClosed)
+        }
+    }
+
+    /// accept_bi 终态错误必须留痕并结束循环（连接终结，无可恢复类，与原 break 同语义）
+    /// ——修前 `Err(_) => break` 静默，运维只看到 handler 不再收到 stream。
+    #[tokio::test]
+    async fn accept_bi_loop_logs_error_and_exits() {
+        use std::sync::atomic::Ordering;
+
+        let (_guard, logs) = crate::test_log::capture();
+        let acceptor = ClosedAcceptor { calls: std::sync::atomic::AtomicUsize::new(0) };
+        let handler: ConnHandler = Arc::new(|_| {});
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            accept_bi_loop(&acceptor, local, remote, &handler),
+        )
+        .await
+        .expect("终态错误后循环必须退出（1s 未退 = 挂死）");
+
+        assert_eq!(acceptor.calls.load(Ordering::SeqCst), 1, "终态错误不得重试（原 break 语义）");
+        let got = logs.lines();
+        assert!(
+            got.iter().any(|m| m.contains("accept_bi loop ended")
+                && m.contains("LocallyClosed")
+                && m.contains("127.0.0.1:50000")),
+            "accept_bi 终止必须留痕（含错误与 remote），实际: {got:?}"
+        );
     }
 }

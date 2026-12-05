@@ -128,18 +128,45 @@ impl GeckoSocket {
 /// 发送 driver：GeckoConn::send_to 变换（长头分片/短头透传 + XOR）后写 socket。
 ///
 /// 所有 `GeckoSocket` clone drop → send_tx 归零 → `recv()` 返回 None → 退出。
-fn spawn_send_driver(conn: Arc<GeckoConn>, mut send_rx: mpsc::Receiver<(Bytes, SocketAddr)>) {
+fn spawn_send_driver(conn: Arc<GeckoConn>, send_rx: mpsc::Receiver<(Bytes, SocketAddr)>) {
     #[allow(
         clippy::disallowed_methods,
         reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——Gecko 发送 driver（send_rx 循环）；寿命随所属 UDP 会话/socket 关闭自终，停机不拆在途泵（Go 同构 goroutine），不迁托管口"
     )]
     tokio::spawn(async move {
-        while let Some((buf, addr)) = send_rx.recv().await {
-            // 发送失败（socket 已死）只丢当前包；后续包同样失败，QUIC 按丢包处理
-            let _ = conn.send_to(&buf, addr).await;
-        }
+        send_loop(&*conn, send_rx).await;
         // conn 在此 drop（最后一个 Arc，若接收 driver 已先退出）
     });
+}
+
+/// 发包 sink：生产是 [`GeckoConn`]（async [`UdpIo`]），测试注入可脚本化错误的假源。
+trait SendSink {
+    async fn send_datagram(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize>;
+}
+
+impl SendSink for GeckoConn {
+    async fn send_datagram(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        <Self as UdpIo>::send_to(self, buf, addr).await
+    }
+}
+
+/// [`spawn_send_driver`] 的循环体（抽出以便注入错误的单测）。
+async fn send_loop<S: SendSink + ?Sized>(
+    sink: &S,
+    mut send_rx: mpsc::Receiver<(Bytes, SocketAddr)>,
+) {
+    while let Some((buf, addr)) = send_rx.recv().await {
+        // 发送失败（socket 已坏）：只丢当前包、不中止 driver——QUIC 按 UDP 丢包语义
+        // 容忍（quinn 自己的 `try_send` 同样丢弃发送错误）。留痕必须带 kind/原因：
+        // 静默丢弃时连接只会停等到 idle 超时，重传/断连现场无从追溯。
+        if let Err(e) = sink.send_datagram(&buf, addr).await {
+            crate::hot_log!(
+                DEBUG,
+                "error={e} kind={:?} gecko send failed, packet dropped",
+                e.kind()
+            );
+        }
+    }
 }
 
 /// 接收 driver：持续 GeckoConn::recv_datagram（内联重组循环），完整包交 poll_recv。
@@ -549,5 +576,56 @@ mod tests {
             },
             other => panic!("期望 Ready(Err)，实际 {other:?}"),
         }
+    }
+
+    /// 按脚本返结果的假发包 sink；脚本耗尽后返 Ok（循环由队列关闭退出）。
+    struct ScriptedSink {
+        script: Mutex<VecDeque<io::Result<usize>>>,
+        calls: AtomicUsize,
+    }
+
+    impl ScriptedSink {
+        fn new(script: Vec<io::Result<usize>>) -> Self {
+            Self { script: Mutex::new(script.into()), calls: AtomicUsize::new(0) }
+        }
+    }
+
+    impl SendSink for ScriptedSink {
+        async fn send_datagram(&self, _buf: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.script.lock().pop_front().unwrap_or(Ok(0))
+        }
+    }
+
+    /// 发送失败不得中止 driver（UDP/QUIC 丢包语义：后续包照发），且必须带
+    /// kind/原因留痕——修前 `let _ = conn.send_to(...)` 把错误整个吞掉，
+    /// 连接只能停等到 idle 超时且零线索。
+    #[tokio::test]
+    async fn send_loop_logs_error_kind_and_keeps_sending() {
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (_guard, logs) = crate::test_log::capture();
+        let sink = ScriptedSink::new(vec![
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "injected send failure")),
+            Ok(2),
+        ]);
+        let (tx, rx) = mpsc::channel::<(Bytes, SocketAddr)>(8);
+        tx.send((Bytes::from_static(b"aa"), addr)).await.unwrap();
+        tx.send((Bytes::from_static(b"bb"), addr)).await.unwrap();
+        drop(tx); // 队列归零 ⇒ 循环退出
+
+        send_loop(&sink, rx).await;
+
+        assert_eq!(
+            sink.calls.load(Ordering::SeqCst),
+            2,
+            "错误后必须继续消费下一包（不得中止 driver）"
+        );
+        let got = logs.lines();
+        assert!(
+            got.iter().any(|m| m.contains("gecko send failed")
+                && m.contains("ConnectionReset")
+                && m.contains("injected send failure")),
+            "发送失败必须 DEBUG 留痕且带 kind/原因，实际: {got:?}"
+        );
     }
 }
