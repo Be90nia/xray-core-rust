@@ -277,13 +277,6 @@ pub fn new_readv_reader_whole(r: tokio::net::TcpStream) -> Box<dyn Reader> {
     }
 }
 
-/// 将 tokio AsyncRead 包装为 UDP 包语义的 Reader
-///
-/// 对应 Go 的 `buf.NewPacketReader(io.Reader)`，使用 PacketReader 实现。
-pub fn new_packet_reader(r: impl AsyncRead + Unpin + Send + 'static) -> Box<dyn Reader> {
-    Box::new(crate::reader::PacketReader::new(r))
-}
-
 /// 将 tokio AsyncWrite 包装为 Writer
 ///
 /// 对应 Go 的 `buf.NewWriter(io.Writer)`，使用 SequentialWriter 实现。
@@ -382,14 +375,5 @@ mod tests {
         let mut writer = new_writer(buffer);
         let mb = MultiBuffer::from_buffer(crate::buffer::Buffer::from_vec(b"hello".to_vec()));
         writer.write_multi_buffer(mb).await.expect("write should succeed");
-    }
-
-    #[tokio::test]
-    async fn test_new_packet_reader() {
-        use std::io::Cursor;
-        let cursor = Cursor::new(b"packet data".to_vec());
-        let mut reader = new_packet_reader(cursor);
-        let mb = reader.read_multi_buffer().await.expect("read should succeed");
-        assert!(!mb.is_empty());
     }
 }
