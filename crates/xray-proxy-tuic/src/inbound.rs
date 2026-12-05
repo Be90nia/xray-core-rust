@@ -106,11 +106,15 @@ pub struct TuicInboundHandler {
     config: TuicInboundConfig,
     /// 出站 dispatch（Some 时 Connect 走 dispatcher/router；None 直连目标——mock 场景）。
     dispatch: Option<Arc<dyn xray_app_dispatcher::DispatchHandler>>,
-    /// listener + accept 任务句柄，close 时 abort。任务归组件自持 [`FxScope`]
-    /// 托管（B6，bd t975；scope 不接 close，闸关不可达，组件释放兜底 abort）。
+    /// listener + accept 任务句柄，close 时关端点并 abort。任务归组件自持 [`FxScope`]
+    /// 托管（B6，bd t975；scope 不接 close，闸关不可达）。任务 future 持有该 scope 的
+    /// `Arc`（自引用）⇒ **组件释放不会兜底 abort**：停机只能靠主任务自听令牌关端点
+    /// （`serve_until_exit`）或显式 `close()`。
     slot: Mutex<Option<InboundSlot>>,
     /// 组件内自持托管 scope（B6，app 家族同款；accept/per-conn/per-flow 任务
-    /// 统一经此 spawn——生命周期记账 + 停机兜底 abort）。
+    /// 统一经此 spawn，生命周期记账）。任务 future 捕获本 scope 的 `Arc` ⇒ handler
+    /// drop 不会让 scope drop、在途任务也不会被 abort，收口靠端点关闭（停机臂 /
+    /// `close()`）。
     fx: Arc<FxScope>,
     /// 内部终止口（`inject_main_task_exit`，生产零调用）：让主任务按「自行结束」
     /// 结局退出，供 serve 壳死亡台账契约测试用。
@@ -212,6 +216,11 @@ impl TuicInboundHandler {
     /// serve 正常结束并记一条假死亡（bd kl09u）。停机令牌同时交给主任务自听：监视壳
     /// 先判令牌把本 future drop 掉时，主任务仍会自己退出（不押在 drop 上）。
     ///
+    /// 与 `close()` 互斥：两者并存时 `close()` 会 abort 主任务，本方法随之以
+    /// 「panicked or aborted」结局返回 `Err`，serve 壳据此落一条误导性死亡（实为主动
+    /// close）。仓内无并存调用点（生产 handler 的 `Arc` 被 move 进 serve future），
+    /// WG 的 `serve_until_exit` 同性质。
+    ///
     /// # Errors
     ///
     /// 启动失败（重复启动 / 建端点失败），或主任务**非停机**结局——Err 文案即真实
@@ -304,8 +313,9 @@ impl TuicInboundHandler {
         let endpoint_to_close = Arc::clone(&endpoint);
 
         let dispatch = self.dispatch.clone();
-        // B6（bd t975）：accept/per-conn 任务经组件自持 scope 托管（生命周期记账 +
-        // 组件释放兜底 abort；scope 不接 close，闸关不可达）。
+        // B6（bd t975）：accept/per-conn 任务经组件自持 scope 托管（生命周期记账；
+        // scope 不接 close，闸关不可达）。任务 future 捕获 scope 的 `Arc`（自引用）
+        // ⇒ 组件释放不兜底 abort，停机收口在主任务停机臂的关端点。
         // 接收者与被捕获绑定分离（外层接收者 = self.fx，内层接收者 = 外层捕获的
         // fx 本体，future 各捕获独立 clone），规避 E0505。
         let fx = Arc::clone(&self.fx);
