@@ -388,6 +388,7 @@ fn escape_value(s: &str) -> String {
 /// ## 优雅关闭
 /// `TokioHttpServer::shutdown()` 通过 Notify 唤醒所有 task，等待 5s 超时。
 /// 未显式 shutdown 时随 tokio runtime drop 自动释放。
+/// 同步关闭面见 [`TokioHttpServer::close_now`]（abort 档，端口立即释放）。
 #[derive(Clone)]
 pub struct TokioHttpServer {
     inner: Arc<TokioHttpServerInner>,
@@ -421,6 +422,21 @@ impl TokioHttpServer {
         for h in handles {
             let _ = tokio::time::timeout(timeout, h.join()).await;
         }
+    }
+
+    /// 同步关闭面（#725 第 5 步）：唤醒并 abort accept-loop / serve 任务——listener 由
+    /// 任务体持有，任务体析构即释放端口（不再接受连接），不等优雅排空。
+    ///
+    /// 幂等（notify / abort 均可重复；簿记已 drain）。返回时仍可能在飞的任务数：abort
+    /// 是取消请求，任务体在下一个让渡点才析构，调用方据此打收据。异步优雅面见
+    /// [`Self::shutdown`]。
+    pub fn close_now(&self) -> usize {
+        self.inner.shutdown.notify_waiters();
+        let handles: Vec<_> = self.inner.join_handles.lock().drain(..).collect();
+        for h in &handles {
+            h.abort();
+        }
+        self.inner.fx.in_flight()
     }
 }
 

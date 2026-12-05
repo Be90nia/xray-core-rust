@@ -9,7 +9,8 @@
 use std::sync::Arc;
 
 use xray_app_metrics::{
-    MetricsFeature, ObservationCollector, ObservationSnapshot, StatsCollector, StatsSnapshot,
+    MetricsFeature, MetricsHttpServer, ObservationCollector, ObservationSnapshot, StatsCollector,
+    StatsSnapshot, TokioHttpServer,
 };
 use xray_features::Feature;
 
@@ -220,4 +221,103 @@ async fn set_obs_collector_changes_debug_vars_observatory() {
     );
     assert!(resp.contains("\"alive\":\"true\""), "extra 键值必须带上: {resp}");
     injected.close().expect("close ok");
+}
+
+/// 有界等待端口不再接受连接：abort 是取消请求，任务体在下一个让渡点才析构。
+/// 200 次 × 20ms ≈ 4s 预算（不取时钟，禁 `Instant::now`）。
+async fn wait_port_closed(addr: std::net::SocketAddr) {
+    for _ in 0..200 {
+        if !try_connect(addr).await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("port must stop accepting after close: {addr}");
+}
+
+/// #725 第 5 步：close 是同步关闭面——返回后端口不再接受连接。
+#[tokio::test]
+async fn feature_close_releases_port_without_graceful_wait() {
+    let (addr, feature) = start_feature_retrying(|addr| {
+        MetricsFeature::new(xray_app_metrics::MetricsConfig {
+            tag: "sync-close".into(),
+            listen: addr.to_string(),
+        })
+    })
+    .await;
+    assert!(try_connect(addr).await, "should connect before close");
+
+    feature.close().expect("close ok");
+
+    wait_port_closed(addr).await;
+}
+
+/// #725 第 5 步：close 幂等——重复 close 不 panic、不重复 abort 出错。
+#[tokio::test]
+async fn feature_close_is_idempotent() {
+    let (_addr, feature) = start_feature_retrying(|addr| {
+        MetricsFeature::new(xray_app_metrics::MetricsConfig {
+            tag: "idem-close".into(),
+            listen: addr.to_string(),
+        })
+    })
+    .await;
+    feature.close().expect("first close ok");
+    feature.close().expect("second close ok");
+    feature.close().expect("third close ok");
+}
+
+/// #725 第 5 步：close 在 runtime 上下文之外调用（`Instance::close` 的同步形态）也必须
+/// 释放端口——旧 fire-and-forget 形态在该场景下只 drop 句柄，监听一直开到 runtime 结束。
+#[tokio::test]
+async fn feature_close_from_non_runtime_thread_releases_port() {
+    let (addr, feature) = start_feature_retrying(|addr| {
+        MetricsFeature::new(xray_app_metrics::MetricsConfig {
+            tag: "off-runtime-close".into(),
+            listen: addr.to_string(),
+        })
+    })
+    .await;
+    assert!(try_connect(addr).await, "should connect before close");
+
+    // feature 保持存活（Instance 持 Arc 的生产形态）——否则 drop 自身就会 abort
+    // 内部 scope，测不出关闭面是否真的释放了端口。
+    let feature = Arc::new(feature);
+    let closer = Arc::clone(&feature);
+    // 裸线程只为构造「无 tokio runtime 上下文」的调用点；join 立即收割，不留长驻线程。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试需要无 runtime 上下文的调用点来验证同步关闭面"
+    )]
+    std::thread::spawn(move || closer.close().expect("close ok")).join().expect("close thread");
+
+    wait_port_closed(addr).await;
+}
+
+/// #725 第 5 步：accept-loop 任务在同步关闭面后终止——簿记 drain + in_flight 归零。
+#[tokio::test]
+async fn close_now_terminates_accept_loop() {
+    let (addr, server) = loop {
+        let port = xray_common::testing::pick_free_ports(1).await[0];
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let server = TokioHttpServer::new();
+        match server.start_http_listen(&addr.to_string(), Arc::new(FixedStats), None) {
+            Ok(()) => break (addr, server),
+            Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+            Err(e) => panic!("start_http_listen: {e}"),
+        }
+    };
+    assert!(try_connect(addr).await, "should connect before close_now");
+
+    server.close_now();
+
+    // 幂等重入即收据：abort 生效后 in_flight 归零。
+    for _ in 0..200 {
+        if server.close_now() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(server.close_now(), 0, "accept-loop task must terminate after close_now");
+    assert!(!try_connect(addr).await, "port must not accept after close_now");
 }

@@ -144,16 +144,13 @@ impl Feature for MetricsFeature {
 
     fn close(&self) -> xray_features::Result<()> {
         let was_started = self.started.swap(false, Ordering::SeqCst);
-        // 通知 http_server 释放后台 task（5s timeout）。
-        let closer = self.http_server.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                closer.shutdown().await;
-            });
-        } else {
-            // 不在 runtime 内：spawn 时再尝试，不阻塞 close。
-            drop(closer);
-        }
+        // #725 第 5 步：同步关闭 HTTP 面——abort accept-loop + 释放 listener，
+        // close 返回即端口不再接受连接（原先 fire-and-forget 的优雅任务可能在
+        // Instance::close 返回后仍在 accept）。异步优雅面 `TokioHttpServer::shutdown`
+        // 保留给异步调用方。
+        // abort 是异步请求，返回瞬间在飞计数未归零属常态——不打 WARN（否则每次
+        // 正常关闭都告警）。
+        let _ = self.http_server.close_now();
         self.handler.close();
         // bd 0z7zt：Go metrics.go:113-118 Close 时 `ohm.RemoveHandler(tag)`（容忍
         // 失败仅 LogInfo）。仅对真实启动过且配了 tag 的实例反注册。
