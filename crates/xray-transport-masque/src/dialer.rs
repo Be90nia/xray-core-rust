@@ -279,12 +279,18 @@ mod tests {
         (addr, recorder)
     }
 
-    /// 探针拨号器：记录收到的 [`SocketOptions`] 后委托默认实现（xray-proxy-ss
-    /// `ProbeDialer` 同款；并发测试的拨号行为不变）。
+    /// 探针拨号器：记录收到的 [`SocketOptions`]；`sockopt.mark == stop_mark` 的拨号
+    /// 记录后直接返回哨兵错误（不让特权选项落到内核），其余委托默认实现
+    /// （xray-proxy-ss `ProbeDialer` 同款；并发测试的拨号行为不变）。
     struct RecordingSystemDialer {
         seen: Arc<std::sync::Mutex<Vec<SocketOptions>>>,
+        stop_mark: u32,
         inner: xray_transport::system_dialer::DefaultSystemDialer,
     }
+
+    /// 探针短路哨兵：`dial` 的错误文案里必须能认出它，证明 Err 来自探针短路而非更早
+    /// 的配置校验。
+    const STOP_AFTER_RECORD: &str = "masque test: stop after record";
 
     impl xray_transport::system_dialer::SystemDialer for RecordingSystemDialer {
         fn dial<'a>(
@@ -295,6 +301,9 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = std::io::Result<Box<dyn Connection>>> + Send + 'a>>
         {
             self.seen.lock().expect("seen lock").push(sockopt.clone());
+            if sockopt.mark == self.stop_mark {
+                return Box::pin(async move { Err(std::io::Error::other(STOP_AFTER_RECORD)) });
+            }
             xray_transport::system_dialer::SystemDialer::dial(
                 &self.inner,
                 src,
@@ -304,17 +313,68 @@ mod tests {
         }
     }
 
-    /// GH #727：出站 socket 策略（`streamSettings.sockopt` + `sendThrough`）必须落到
-    /// 实际 server socket，不是解析后丢弃。
+    /// GH #727 取证①：`streamSettings.sockopt` 必须原样交给共享 socket 工厂（Go
+    /// `client.go:258` `dialer.Dial`），不是解析后丢弃。
     ///
-    /// 两处取证：① 共享 socket 工厂（`dial_system`）收到的 [`SocketOptions`] 与配置
-    /// 一致；② 服务端 accept 时观测到的源 IP = sendThrough 源地址（127.0.0.2 与 OS
-    /// 缺省 127.0.0.1 有区分度）。
+    /// 不建真实 socket：SO_MARK 在无 CAP_NET_ADMIN 的 CI runner 上会 EPERM，所以探针在
+    /// 记录后短路——断言的是工厂入参，特权选项不落内核，全平台可跑。
     #[tokio::test]
-    async fn dial_applies_socket_policy_to_server_socket() {
-        use xray_transport::system_dialer::{
-            DIAL_SRC, DefaultSystemDialer, use_alternative_system_dialer,
+    async fn dial_hands_socket_options_to_shared_dialer() {
+        use xray_transport::system_dialer::{DefaultSystemDialer, use_alternative_system_dialer};
+
+        let settings = StreamSettings {
+            protocol: "masque".into(),
+            security: "tls".into(),
+            security_json: Some(serde_json::json!({
+                "serverName": "localhost",
+                "alpn": ["h2"],
+            })),
+            ..StreamSettings::tcp()
         };
+        // 目标无需可达（探针在 connect 前短路）；取一个刚释放的环回端口，保证
+        // 走到真实 connect 的路径（修前形态）快速被拒而不是挂到拨号超时。
+        let closed_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+            probe.local_addr().expect("probe addr").port()
+        };
+        let dest =
+            Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(closed_port));
+
+        let seen: Arc<std::sync::Mutex<Vec<SocketOptions>>> = Arc::default();
+        use_alternative_system_dialer(Some(Box::new(RecordingSystemDialer {
+            seen: Arc::clone(&seen),
+            stop_mark: 0x2a,
+            inner: DefaultSystemDialer::new(),
+        })));
+        let opts = SocketOptions {
+            receive_buffer_size: 1 << 20,
+            tcp_nodelay: false,
+            mark: 0x2a,
+            ..SocketOptions::default()
+        };
+        let err = dial(&dest, &opts, &settings, &test_config())
+            .await
+            .expect_err("探针在记录后必须短路返回 Err");
+        use_alternative_system_dialer(None);
+
+        let seen = seen.lock().expect("seen lock");
+        assert!(
+            seen.iter()
+                .any(|o| o.receive_buffer_size == 1 << 20 && !o.tcp_nodelay && o.mark == 0x2a),
+            "出站 sockopt 必须原样交给共享 socket 工厂，实收 {seen:?}"
+        );
+        drop(seen);
+        assert!(err.to_string().contains(STOP_AFTER_RECORD), "Err 必须来自探针短路，实得 {err}");
+    }
+
+    /// GH #727 取证②：sendThrough 源地址必须真的落到 server socket——服务端 accept 时
+    /// 观测对端 IP（127.0.0.2 ≠ OS 缺省源 127.0.0.1，有区分度）。
+    ///
+    /// 真实拨号只带非特权选项（`receiveBufferSize` / `tcpNoDelay` 不需要能力位）；
+    /// SO_MARK 之类特权选项的取证见上一个用例。
+    #[tokio::test]
+    async fn dial_binds_send_through_source_on_server_socket() {
+        use xray_transport::system_dialer::DIAL_SRC;
 
         let (cert_pem, key_pem, cert_der) = make_cert();
         let (addr, peer_ip) = spawn_h2_loopback_server(&cert_pem, &key_pem).await;
@@ -331,17 +391,9 @@ mod tests {
         };
         let dest =
             Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(addr.port()));
-
-        let seen: Arc<std::sync::Mutex<Vec<SocketOptions>>> = Arc::default();
-        use_alternative_system_dialer(Some(Box::new(RecordingSystemDialer {
-            seen: Arc::clone(&seen),
-            inner: DefaultSystemDialer::new(),
-        })));
-
         let opts = SocketOptions {
             receive_buffer_size: 1 << 20,
             tcp_nodelay: false,
-            mark: 0x2a,
             ..SocketOptions::default()
         };
         // 127.0.0.2 属 loopback /8；macOS/FreeBSD 的 lo0 只配 127.0.0.1（bind
@@ -355,21 +407,12 @@ mod tests {
         let mut session = DIAL_SRC
             .scope(Some(src), dial(&dest, &opts, &settings, &test_config()))
             .await
-            .expect("dial over real TLS with socket policy");
-        use_alternative_system_dialer(None);
-
-        let seen = seen.lock().expect("seen lock");
-        assert!(
-            seen.iter()
-                .any(|o| o.receive_buffer_size == 1 << 20 && !o.tcp_nodelay && o.mark == 0x2a),
-            "出站 sockopt 必须原样交给共享 socket 工厂，实收 {seen:?}"
-        );
+            .expect("dial over real TLS with sendThrough source");
         assert_eq!(
             *peer_ip.lock().expect("peer lock"),
             Some(src),
             "server socket 源地址必须 = sendThrough 配置（未生效即 OS 缺省 127.0.0.1）"
         );
-        drop(seen);
         session.close();
     }
 
