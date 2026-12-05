@@ -43,32 +43,91 @@ use crate::{PaddingReader, PaddingWriter, padding::random_padding_header};
 /// 直接 RST）；隧道双向流经 [`hyper::upgrade::on`] 的 `Upgraded` 交付。
 type RespBody = http_body_util::Empty<Bytes>;
 
-/// naive 入站认证配置（sing-box naive inbound 惯例：单 users 条目）。
-#[derive(Debug, Clone)]
+/// naive 入站凭据条数上限（认证对集合逐条比较，条数必须有界）。
+const MAX_USERS: usize = 64;
+
+/// naive 入站认证配置：启动期严格校验的多用户凭据集（GH #589）。
+///
+/// 凭据集语义参照 sing-box naive 的 `users` 列表（多用户、空列表即错），Basic 认证
+/// 语义按 RFC 7617。只能经 [`NaiveInboundConfig::from_settings_json`] 构造 ⇒ 集合内
+/// 每条 `name` 唯一且不含 `:`、`name`/`pass` 非空、条数不超过 `MAX_USERS`。
+#[derive(Clone)]
 pub struct NaiveInboundConfig {
-    /// Basic auth 用户名。
-    pub username: String,
-    /// Basic auth 密码。
-    pub password: String,
+    /// `(name, pass)`，按配置序。
+    users: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for NaiveInboundConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 用户名与口令都不进 Debug 输出：panic 消息/日志里打印凭据集是常见的泄漏面。
+        f.debug_struct("NaiveInboundConfig").field("users", &self.users.len()).finish()
+    }
 }
 
 impl NaiveInboundConfig {
-    /// settings JSON → 认证配置：`{"users":[{"name":"user","pass":"pass"}]}`。
+    /// settings JSON → 凭据集：`{"users":[{"name":"user","pass":"pass"}, …]}`。
     ///
-    /// users 缺失/为空 → 硬错（naive 无匿名模式，对齐 Caddy forwardproxy）。
+    /// 启动期严格校验、fail-visible（GH #589）：`users` 必须是非空对象数组；每条
+    /// `name`/`pass` 必须是非空字符串（缺失 / null / 非字符串 / 空串即错，不静默变
+    /// 空串）；`name` 不得重复、不得含 `:`（Basic 的 user-id 止于首个 `:`，含 `:` 的
+    /// 条目永不可达）；条数不超过 `MAX_USERS`。错误只点名条目序号与字段，不带凭据值。
     pub fn from_settings_json(data: &[u8]) -> std::io::Result<Self> {
         let v: serde_json::Value = serde_json::from_slice(data)
             .map_err(|e| std::io::Error::other(format!("naive inbound settings JSON: {e}")))?;
-        let user =
-            v.get("users").and_then(|u| u.as_array()).and_then(|a| a.first()).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "naive inbound requires users[0] {name, pass}",
-                )
-            })?;
-        let username = user.get("name").and_then(|x| x.as_str()).unwrap_or_default();
-        let password = user.get("pass").and_then(|x| x.as_str()).unwrap_or_default();
-        Ok(Self { username: username.to_string(), password: password.to_string() })
+        let invalid = |what: &str| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("naive inbound {what}"))
+        };
+        let entries = v
+            .get("users")
+            .and_then(|u| u.as_array())
+            .ok_or_else(|| invalid("users: must be an array of objects"))?;
+        if entries.is_empty() {
+            return Err(invalid("users: must not be empty"));
+        }
+        if entries.len() > MAX_USERS {
+            return Err(invalid(&format!(
+                "users: {} entries exceed the limit of {MAX_USERS}",
+                entries.len()
+            )));
+        }
+        let mut users: Vec<(String, String)> = Vec::with_capacity(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            let Some(fields) = entry.as_object() else {
+                return Err(invalid(&format!("users[{i}]: must be an object")));
+            };
+            // `key` 是字段名（name / pass）；文案只回显字段名，永不回显字段值。
+            let field = |key: &str| -> std::io::Result<String> {
+                match fields.get(key).and_then(|x| x.as_str()) {
+                    Some(value) if !value.is_empty() => Ok(value.to_string()),
+                    _ => Err(invalid(&format!("users[{i}].{key}: must be a non-empty string"))),
+                }
+            };
+            let name = field("name")?;
+            // Basic 的 user-id 止于首个 `:`（`check_proxy_auth` 的 `split_once`）⇒ 含 `:`
+            // 的 name 永不可达，配置期直接拒掉。
+            if name.contains(':') {
+                return Err(invalid(&format!("users[{i}].name: must not contain ':'")));
+            }
+            let pass = field("pass")?;
+            if let Some((first, _)) = users.iter().enumerate().find(|(_, (n, _))| n == &name) {
+                return Err(invalid(&format!("users[{i}].name: duplicate of users[{first}]")));
+            }
+            users.push((name, pass));
+        }
+        Ok(Self { users })
+    }
+
+    /// Basic 凭据是否命中集合内任一条。
+    ///
+    /// 逐条常数时间比较、不按用户提前返回（哪一条命中、哪一半不匹配都不改变比较
+    /// 次数）；长度是否相等仍可观测——`ct_eq_str` 长度不等即 false，同 Go
+    /// `subtle.ConstantTimeCompare`。
+    fn matches(&self, user: &str, pass: &str) -> bool {
+        let mut hit = false;
+        for (name, pw) in &self.users {
+            hit |= ct_eq_str(user, name) & ct_eq_str(pass, pw);
+        }
+        hit
     }
 }
 
@@ -378,15 +437,21 @@ fn check_proxy_auth(
     let decoded = B64.decode(credentials).map_err(|_| "bad base64")?;
     let decoded = std::str::from_utf8(&decoded).map_err(|_| "bad utf-8 credentials")?;
     let (user, pass) = decoded.split_once(':').ok_or("no colon in credentials")?;
-    if ct_eq_str(user, &expected.username) && ct_eq_str(pass, &expected.password) {
-        Ok(())
-    } else {
-        Err("credentials mismatch")
-    }
+    if expected.matches(user, pass) { Ok(()) } else { Err("credentials mismatch") }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 测试探针：`ct_eq_str` 调用次数（「逐条都比较、不提前返回」断言用）。
+    static CT_EQ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// 长度不等直接 false 的恒定时间字符串比较（同 Go `subtle.ConstantTimeCompare` 语义）。
 fn ct_eq_str(a: &str, b: &str) -> bool {
+    #[cfg(test)]
+    {
+        CT_EQ_CALLS.with(|calls| calls.set(calls.get() + 1));
+    }
     a.len() == b.len() && a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
@@ -450,7 +515,8 @@ mod tests {
     }
 
     fn test_auth() -> NaiveInboundConfig {
-        NaiveInboundConfig { username: "user".into(), password: "pass".into() }
+        NaiveInboundConfig::from_settings_json(br#"{"users":[{"name":"user","pass":"pass"}]}"#)
+            .unwrap()
     }
 
     fn client_config(port: u16, pin: &str, password: &str) -> NaiveConfig {
@@ -470,15 +536,12 @@ mod tests {
     ///
     /// ponytail: 测试收尾靠进程退出回收端口，不做显式 close。
     async fn start_test_inbound(
+        auth: NaiveInboundConfig,
         dispatch: Option<Arc<dyn DispatchHandler>>,
     ) -> (SocketAddr, String, Vec<u8>) {
         let (config, pin, cert_der) = test_tls();
-        let handler = NaiveInboundHandler::new(
-            "naive-test",
-            "127.0.0.1:0".parse().unwrap(),
-            config,
-            test_auth(),
-        );
+        let handler =
+            NaiveInboundHandler::new("naive-test", "127.0.0.1:0".parse().unwrap(), config, auth);
         let handler = match dispatch {
             Some(d) => handler.with_dispatch(d),
             None => handler,
@@ -487,6 +550,143 @@ mod tests {
         let addr = SocketAddr::from(([127, 0, 0, 1], handler.port()));
         std::mem::forget(handler);
         (addr, pin, cert_der)
+    }
+
+    /// 本地 TCP echo server（真实 socket）：验证 CONNECT 之后的转发。返回端口。
+    async fn spawn_echo_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        xray_common::testing::spawn("naive-test-echo-accept", async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                xray_common::testing::spawn("naive-test-echo-conn", async move {
+                    let (mut rd, mut wr) = sock.into_split();
+                    let _ = tokio::io::copy(&mut rd, &mut wr).await;
+                });
+            }
+        });
+        port
+    }
+
+    /// 只带 `Proxy-Authorization: Basic base64(user:pass)` 的请求头。
+    fn basic_headers(user: &str, pass: &str) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            PROXY_AUTHORIZATION,
+            http::HeaderValue::from_str(&format!("Basic {}", B64.encode(format!("{user}:{pass}"))))
+                .unwrap(),
+        );
+        headers
+    }
+
+    /// 裸 h2 客户端对入站发 CONNECT（`Proxy-Authorization: Basic` 显式构造，不经自家
+    /// 客户端编码器）。被拒返回 Err(状态码)；2xx 则把 `payload` 写进隧道并读回等长
+    /// 字节（dispatch=None ⇒ mock 直连 → echo server）。
+    async fn connect_and_echo(
+        addr: SocketAddr,
+        cert_der: &[u8],
+        user: &str,
+        pass: &str,
+        authority: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, StatusCode> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der.to_vec().into()).unwrap();
+        let mut config =
+            rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                .await
+                .unwrap();
+        // 隧道存活期间请求体不得结束（END_STREAM 会断上行）；drop `tx` 即收尾。
+        let (tx, rx) = tokio::sync::mpsc::channel::<
+            Result<hyper::body::Frame<Bytes>, std::convert::Infallible>,
+        >(1);
+        let body = http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let req = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri(
+                http::Uri::builder()
+                    .authority(authority.parse::<http::uri::Authority>().unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .header(PROXY_AUTHORIZATION, format!("Basic {}", B64.encode(format!("{user}:{pass}"))))
+            .body(body)
+            .unwrap();
+        // 连接驱动与请求同线程 join：exchange 结束即 drop SendRequest ⇒ h2 连接收场。
+        let exchange = async move {
+            let resp = tokio::time::timeout(Duration::from_secs(10), sender.send_request(req))
+                .await
+                .expect("CONNECT response within timeout")
+                .unwrap();
+            let status = resp.status();
+            let on_upgrade = resp.extensions().get::<hyper::upgrade::OnUpgrade>().cloned();
+            drop(resp);
+            if !status.is_success() {
+                drop(tx);
+                return Err(status);
+            }
+            let mut tunnel = TokioIo::new(on_upgrade.expect("2xx CONNECT upgrades").await.unwrap());
+            tunnel.write_all(payload).await.unwrap();
+            let mut echoed = vec![0u8; payload.len()];
+            tunnel.read_exact(&mut echoed).await.unwrap();
+            Ok(echoed)
+        };
+        let (result, _) = tokio::join!(exchange, conn);
+        result
+    }
+
+    /// 最小 Subscriber（xray-transport accept_policy 同款）：收集全部事件的 message。
+    #[derive(Clone)]
+    struct CaptureLogs(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for CaptureLogs {
+        fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _a: &tracing::span::Id, _b: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct MsgVisitor<'a>(&'a mut String);
+            impl tracing::field::Visit for MsgVisitor<'_> {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "message" {
+                        self.0.push_str(value);
+                    }
+                }
+
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        use std::fmt::Write as _;
+                        let _ = write!(self.0, "{value:?}");
+                    }
+                }
+            }
+            let mut message = String::new();
+            event.record(&mut MsgVisitor(&mut message));
+            self.0.lock().unwrap().push(message);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
     }
 
     /// close() 收口（bd 29sgj）：排空连带中止 accept 泵 ⇒ 端口释放，不再接新连接
@@ -621,21 +821,307 @@ mod tests {
         }
     }
 
+    /// 解析出的凭据集真实可认证（单用户配置 = 集合大小 1）；`users` 缺失/为空拒启。
     #[tokio::test]
     async fn settings_json_parses_users() {
         let cfg =
             NaiveInboundConfig::from_settings_json(br#"{"users":[{"name":"user","pass":"pass"}]}"#)
                 .unwrap();
-        assert_eq!(cfg.username, "user");
-        assert_eq!(cfg.password, "pass");
+        assert!(check_proxy_auth(&basic_headers("user", "pass"), &cfg).is_ok());
+        assert!(check_proxy_auth(&basic_headers("user", "other"), &cfg).is_err());
         assert!(NaiveInboundConfig::from_settings_json(b"{}").is_err());
         assert!(NaiveInboundConfig::from_settings_json(br#"{"users":[]}"#).is_err());
+    }
+
+    /// GH #589 #1/#2/#3：单用户配置与多用户配置都生效——集合内每个用户都能认证，
+    /// 交叉拼凑（对用户错口令 / 未知用户）一律拒绝。
+    #[test]
+    fn every_configured_user_authenticates_and_others_do_not() {
+        let cfg = NaiveInboundConfig::from_settings_json(
+            br#"{"users":[{"name":"alice","pass":"pw-a"},{"name":"bob","pass":"pw-b"},{"name":"carol","pass":"pw-c"}]}"#,
+        )
+        .unwrap();
+        for (user, pass) in [("alice", "pw-a"), ("bob", "pw-b"), ("carol", "pw-c")] {
+            assert!(
+                check_proxy_auth(&basic_headers(user, pass), &cfg).is_ok(),
+                "{user} must authenticate"
+            );
+        }
+        for (user, pass) in
+            [("alice", "pw-b"), ("bob", "pw-c"), ("dave", "pw-a"), ("", ""), ("Bob", "pw-b")]
+        {
+            assert!(
+                check_proxy_auth(&basic_headers(user, pass), &cfg).is_err(),
+                "{user}:{pass} must be rejected"
+            );
+        }
+    }
+
+    /// GH #589（时序）：认证对集合逐条比较、不提前返回——无论命中哪一条、哪一半不
+    /// 匹配，每次认证的恒定时间比较次数恒为 2 × 条数（每条 name/pass 各一次）。
+    #[test]
+    fn auth_compares_every_credential_without_early_exit() {
+        let cfg = NaiveInboundConfig::from_settings_json(
+            br#"{"users":[{"name":"alice","pass":"pw-a"},{"name":"bob","pass":"pw-b"},{"name":"carol","pass":"pw-c"}]}"#,
+        )
+        .unwrap();
+        let cases = [
+            (("bob", "pw-b"), true),
+            (("carol", "pw-c"), true),
+            (("nobody", "nothing"), false),
+            (("bob", "wrong"), false),
+            (("nobody", "pw-c"), false),
+        ];
+        for ((user, pass), expected) in cases {
+            CT_EQ_CALLS.with(std::cell::Cell::take);
+            assert_eq!(
+                check_proxy_auth(&basic_headers(user, pass), &cfg).is_ok(),
+                expected,
+                "{user}:{pass}"
+            );
+            assert_eq!(
+                CT_EQ_CALLS.get(),
+                2 * cfg.users.len(),
+                "{user}:{pass}: every entry must be compared on both fields"
+            );
+        }
+    }
+
+    /// 解析失败的文案必须点名条目/字段（`expected`），且不带配置里的任何用户名或
+    /// 口令值（`users[].name` 与 `users[].pass` 同为秘密，见 xray-conf `secrets.rs`）。
+    fn assert_error_names_without_credential_values(
+        err: &std::io::Error,
+        expected: &str,
+        secrets: &[&str],
+        context: &str,
+    ) {
+        let msg = err.to_string();
+        assert!(msg.contains(expected), "{context}: error must name {expected:?}, got: {msg}");
+        for secret in secrets {
+            assert!(
+                !msg.contains(secret),
+                "{context}: error must not carry credential value {secret:?}: {msg}"
+            );
+        }
+    }
+
+    /// GH #589 #4/#5：`users` 容器与条目畸形一律拒启，错误点名条目序号与字段，
+    /// 且不带任何凭据值（用户名与口令同为秘密）。
+    #[test]
+    fn malformed_users_fail_startup_naming_entry_and_field() {
+        let cases = [
+            (r#"{}"#, "users"),
+            (r#"{"users":null}"#, "users"),
+            (r#"{"users":"s3cret"}"#, "users"),
+            (r#"{"users":{"name":"alice","pass":"s3cret"}}"#, "users"),
+            (r#"{"users":[]}"#, "users"),
+            (r#"{"users":[null]}"#, "users[0]"),
+            (r#"{"users":["s3cret"]}"#, "users[0]"),
+            (r#"{"users":[{"name":"alice","pass":"pw-a"},"s3cret"]}"#, "users[1]"),
+            (r#"{"users":[{}]}"#, "users[0].name"),
+            (r#"{"users":[{"pass":"s3cret"}]}"#, "users[0].name"),
+            (r#"{"users":[{"name":"alice"}]}"#, "users[0].pass"),
+            (r#"{"users":[{"name":null,"pass":"pw-a"}]}"#, "users[0].name"),
+            (r#"{"users":[{"name":7,"pass":"pw-a"}]}"#, "users[0].name"),
+            (r#"{"users":[{"name":"alice","pass":false}]}"#, "users[0].pass"),
+            (r#"{"users":[{"name":"","pass":"pw-a"}]}"#, "users[0].name"),
+            (r#"{"users":[{"name":"alice","pass":""}]}"#, "users[0].pass"),
+            (
+                r#"{"users":[{"name":"alice","pass":"pw-a"},{"name":"bob","pass":123}]}"#,
+                "users[1].pass",
+            ),
+        ];
+        for (json, expected) in cases {
+            let err = NaiveInboundConfig::from_settings_json(json.as_bytes())
+                .expect_err("malformed users must fail configuration");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{json}");
+            assert_error_names_without_credential_values(
+                &err,
+                expected,
+                &["alice", "bob", "s3cret", "pw-a"],
+                json,
+            );
+        }
+    }
+
+    /// GH #589：`name` 重复即配置错误（口令相同也不行），错误点名后出现的条目。
+    #[test]
+    fn duplicate_names_fail_startup() {
+        let cases = [
+            (r#"[{"name":"alice","pass":"pw-a"},{"name":"alice","pass":"pw-a"}]"#, 1),
+            (
+                r#"[{"name":"alice","pass":"pw-a"},{"name":"bob","pass":"pw-b"},{"name":"alice","pass":"s3cret"}]"#,
+                2,
+            ),
+        ];
+        for (users, dup_index) in cases {
+            let err = NaiveInboundConfig::from_settings_json(
+                format!(r#"{{"users":{users}}}"#).as_bytes(),
+            )
+            .expect_err("duplicate names must fail configuration");
+            assert_error_names_without_credential_values(
+                &err,
+                &format!("users[{dup_index}].name: duplicate"),
+                &["alice", "bob", "s3cret", "pw-a"],
+                users,
+            );
+        }
+    }
+
+    /// Basic 凭据按**第一个** `:` 切分（`check_proxy_auth` 的 `split_once`；RFC 7617 §2
+    /// 「text after the first colon is part of the password」）：出示的 user-id 里不可能
+    /// 有 `:`——自以为用户名是 `a:b` 的客户端，实际是按 `a` + 口令 `b:pw` 被校验的。
+    #[test]
+    fn basic_credentials_split_user_id_at_first_colon() {
+        let cfg =
+            NaiveInboundConfig::from_settings_json(br#"{"users":[{"name":"a","pass":"b:pw"}]}"#)
+                .unwrap();
+        assert!(
+            check_proxy_auth(&basic_headers("a:b", "pw"), &cfg).is_ok(),
+            "a:b:pw must be read as user-id `a` + password `b:pw`"
+        );
+        let colonless =
+            NaiveInboundConfig::from_settings_json(br#"{"users":[{"name":"a","pass":"pw"}]}"#)
+                .unwrap();
+        assert!(
+            check_proxy_auth(&basic_headers("a:b", "pw"), &colonless).is_err(),
+            "user-id `a:b` cannot be presented: the header is consumed as `a` / `b:pw`"
+        );
+    }
+
+    /// PM 追加：`name` 含 `:` 的条目永不可达（见上一个用例），必须在配置期报错——
+    /// 不接受「收下了却用不了」的凭据。
+    #[test]
+    fn name_with_colon_fails_startup() {
+        let cases = [
+            (r#"[{"name":"carol:admin","pass":"s3cret"}]"#, 0),
+            (r#"[{"name":"alice","pass":"pw-a"},{"name":"bob:admin","pass":"s3cret"}]"#, 1),
+        ];
+        for (users, index) in cases {
+            let err = NaiveInboundConfig::from_settings_json(
+                format!(r#"{{"users":{users}}}"#).as_bytes(),
+            )
+            .expect_err("name containing ':' must fail configuration");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{users}");
+            assert_error_names_without_credential_values(
+                &err,
+                &format!("users[{index}].name"),
+                &["carol", "alice", "bob", "s3cret", "pw-a"],
+                users,
+            );
+        }
+    }
+
+    /// GH #589：凭据条数上限 64——恰好 64 条合法，65 条拒启。
+    #[test]
+    fn more_than_64_users_fail_startup() {
+        let users = |n: usize| -> Vec<serde_json::Value> {
+            (0..n).map(|i| serde_json::json!({"name": format!("user-{i}"), "pass": "pw"})).collect()
+        };
+        let parse = |n: usize| {
+            NaiveInboundConfig::from_settings_json(
+                serde_json::json!({ "users": users(n) }).to_string().as_bytes(),
+            )
+        };
+        assert!(parse(64).is_ok(), "64 users is within the limit");
+        let err = parse(65).expect_err("65 users must fail configuration");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_error_names_without_credential_values(
+            &err,
+            "users: 65 entries exceed the limit of 64",
+            &["user-0", "user-64"],
+            "65 users",
+        );
+    }
+
+    /// `Debug` 只暴露条数：配置里的用户名 / 口令明文不得进 `{:?}`（panic 消息、日志里
+    /// 打印凭据集是常见的泄漏面）。
+    #[test]
+    fn debug_output_counts_users_without_echoing_credentials() {
+        let cfg = NaiveInboundConfig::from_settings_json(
+            br#"{"users":[{"name":"alice","pass":"pw-a"},{"name":"bob","pass":"pw-b"}]}"#,
+        )
+        .unwrap();
+        let rendered = format!("{cfg:?}");
+        // 先断言不泄漏：泄漏比「条数没打出来」重要，失败信息优先报它。
+        for secret in ["alice", "bob", "pw-a", "pw-b"] {
+            assert!(
+                !rendered.contains(secret),
+                "Debug must not echo credential {secret:?}: {rendered}"
+            );
+        }
+        assert!(rendered.contains("users: 2"), "Debug must expose the user count: {rendered}");
+    }
+
+    /// GH #589 #2/#3（端到端）：多用户配置不报错且都生效——每个用户用显式构造的
+    /// `Proxy-Authorization: Basic` 完成 CONNECT 握手，并经隧道转发到 echo server。
+    #[tokio::test]
+    async fn every_user_completes_connect_and_relays() {
+        let echo_port = spawn_echo_server().await;
+        let auth = NaiveInboundConfig::from_settings_json(
+            br#"{"users":[{"name":"alice","pass":"pw-a"},{"name":"bob","pass":"pw-b"}]}"#,
+        )
+        .unwrap();
+        let (addr, _pin, cert_der) = start_test_inbound(auth, None).await;
+        let payload = b"gh589: forwarded through the CONNECT tunnel";
+        for (user, pass) in [("alice", "pw-a"), ("bob", "pw-b")] {
+            let echoed = tokio::time::timeout(
+                Duration::from_secs(10),
+                connect_and_echo(
+                    addr,
+                    &cert_der,
+                    user,
+                    pass,
+                    &format!("127.0.0.1:{echo_port}"),
+                    payload,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("CONNECT roundtrip as {user} timed out"))
+            .unwrap_or_else(|status| panic!("{user} must authenticate, got HTTP {status}"));
+            assert_eq!(echoed, payload, "payload must be relayed byte-for-byte as {user}");
+        }
+    }
+
+    /// GH #589 #6：凭据错误仍 407，且请求路径不落任何凭据数据（配置的与出示的都不落）。
+    #[tokio::test]
+    async fn wrong_credentials_get_407_without_logging_credential_data() {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(CaptureLogs(Arc::clone(&logs)));
+        let auth = NaiveInboundConfig::from_settings_json(
+            br#"{"users":[{"name":"alice","pass":"pw-alice"},{"name":"bob","pass":"pw-bob"}]}"#,
+        )
+        .unwrap();
+        let (addr, _pin, cert_der) = start_test_inbound(auth, None).await;
+
+        for (user, pass) in [("alice", "wrong-pass"), ("nobody", "pw-bob"), ("alice", "pw-bob")] {
+            let status = tokio::time::timeout(
+                Duration::from_secs(10),
+                connect_and_echo(addr, &cert_der, user, pass, "127.0.0.1:9", b"x"),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("CONNECT as {user} timed out"))
+            .expect_err("wrong credentials must be rejected");
+            assert_eq!(status, StatusCode::PROXY_AUTHENTICATION_REQUIRED, "{user}:{pass}");
+        }
+
+        let logs = logs.lock().unwrap().join("\n");
+        assert!(
+            logs.contains("auth rejected"),
+            "capture must see the rejection log, otherwise the checks below prove nothing:\n{logs}"
+        );
+        for secret in ["alice", "bob", "pw-alice", "pw-bob", "wrong-pass", "nobody"] {
+            assert!(
+                !logs.contains(secret),
+                "credential data must not be logged ({secret:?}):\n{logs}"
+            );
+        }
     }
 
     /// 认证失败 → 407，客户端 dial 报错且隧道不建立。
     #[tokio::test]
     async fn auth_failure_rejected() {
-        let (addr, pin, _cert_der) = start_test_inbound(None).await;
+        let (addr, pin, _cert_der) = start_test_inbound(test_auth(), None).await;
         let config = client_config(addr.port(), &pin, "wrong");
         let err = match dial_naive(&config, "127.0.0.1", 1).await {
             Err(e) => e,
@@ -647,7 +1133,8 @@ mod tests {
     /// h2 CONNECT 建链 + 数据双向回传（dispatch 生产路径，>8 帧混合 padding/直通）。
     #[tokio::test]
     async fn connect_establishes_and_relays_bidirectional() {
-        let (addr, pin, _cert_der) = start_test_inbound(Some(Arc::new(EchoDispatch))).await;
+        let (addr, pin, _cert_der) =
+            start_test_inbound(test_auth(), Some(Arc::new(EchoDispatch))).await;
         let config = client_config(addr.port(), &pin, "pass");
         let conn = dial_naive(&config, "echo.test", 443).await.expect("tunnel");
         let (mut rd, mut wr) = tokio::io::split(conn);
@@ -680,7 +1167,7 @@ mod tests {
     /// 非 CONNECT 请求 → 404 fallback（raw h2 client 验证伪装面）。
     #[tokio::test]
     async fn fallback_404_for_non_connect() {
-        let (addr, _pin, cert_der) = start_test_inbound(None).await;
+        let (addr, _pin, cert_der) = start_test_inbound(test_auth(), None).await;
 
         // client：服务端自签证书入 root store（anytls inbound_dispatch 同款）
         let mut roots = rustls::RootCertStore::empty();
