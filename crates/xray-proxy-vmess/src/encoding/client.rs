@@ -656,10 +656,15 @@ mod tests {
     fn new_session_has_random_keys() {
         let s1 = ClientSession::new();
         let s2 = ClientSession::new();
-        // 极大概率两次随机会得到不同 key/iv
+        // 极大概率两次随机会得到不同 key/iv（各 16 字节）
         assert_ne!(s1.request_body_key, s2.request_body_key);
         assert_ne!(s1.request_body_iv, s2.request_body_iv);
-        assert_ne!(s1.response_header, s2.response_header);
+        // response_header 只有 1 字节：两次相同属正常（概率 1/256），不能断言不等
+        // ——改看多样本，64 次全同的概率是 256^-63，只可能是随机源坏了。
+        let mut headers: Vec<u8> = (0..64).map(|_| ClientSession::new().response_header).collect();
+        headers.sort_unstable();
+        headers.dedup();
+        assert!(headers.len() > 1, "response_header 应为随机字节，实际 64 次全同");
     }
 
     #[test]
