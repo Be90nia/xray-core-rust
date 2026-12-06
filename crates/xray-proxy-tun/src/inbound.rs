@@ -1462,7 +1462,11 @@ impl TunTcpRelay {
                         }
                         Ok(n) => {
                             user_buf.truncate(n);
-                            self.send_to_smoltcp(&user_buf).await;
+                            if self.send_to_smoltcp(&user_buf).await {
+                                let _ = self.to_client.shutdown().await;
+                                self.finish().await;
+                                return;
+                            }
                         }
                     }
                 }
@@ -1478,15 +1482,53 @@ impl TunTcpRelay {
     }
 
     /// 发送用户数据到 smoltcp TCP socket。
-    async fn send_to_smoltcp(&self, data: &[u8]) {
+    ///
+    /// `send_slice` 只接受 tx 缓冲（`SOCKET_BUF_SIZE`=64KB）的当前空闲空间，必须
+    /// 循环写完为止：缓冲满期间释放栈锁等待——driver 把数据发上线路、对端 ACK
+    /// 后才有空间；不放锁会饿死唯一能推进发送的 inbound loop。单次调用丢弃残余
+    /// 会让上行恰好在 64KB 处静默截断（票 2pbcw）。
+    ///
+    /// 返回 `true` = 连接已关（对端复位/关闭，或等待期间发现下行已关），调用方
+    /// 按关闭路径收尾——与 [`Self::recv_from_smoltcp`] 及 wireguard `TcpRelay` 同口径。
+    #[must_use = "关闭信号必须交给调用方收尾，忽略即连接留在半死状态"]
+    async fn send_to_smoltcp(&mut self, data: &[u8]) -> bool {
+        let total = data.len();
+        let mut offset = 0;
         let mut stack = self.netstack.lock().await;
-        stack.poll(smoltcp::time::Instant::now());
-        stack.with_tcp_socket(self.handle, |s| {
-            if s.may_send() {
-                let _ = s.send_slice(data);
+        loop {
+            stack.poll(smoltcp::time::Instant::now());
+            let (written, active) = stack.with_tcp_socket(self.handle, |s| {
+                let written =
+                    if s.may_send() { s.send_slice(&data[offset..]).unwrap_or(0) } else { 0 };
+                (written, s.is_active())
+            });
+            offset += written;
+            if offset >= total {
+                stack.poll(smoltcp::time::Instant::now());
+                return false;
             }
-        });
-        stack.poll(smoltcp::time::Instant::now());
+            if !active {
+                // 对端已复位/关闭：残余无处可去
+                break;
+            }
+            drop(stack);
+            // 等发送空间期间也必须收包：停收会让本端接收环堆满 ⇒ 向对端通告零
+            // 窗口 ⇒ 对端中继同样停在发送等待，双向卡死（与 wireguard TcpRelay
+            // 同源，bd navyq）。排空发现下行已关即交调用方收尾。
+            if self.recv_from_smoltcp().await {
+                break;
+            }
+            // 本 crate 未接 wireguard 的 per-socket tx 唤醒（见结构体 ponytail
+            // 注释），退化为定拍重试——sleep 不空转烧 CPU。
+            tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
+            stack = self.netstack.lock().await;
+        }
+        // 只有关闭路径到这里：残余禁静默丢（票 2pbcw）
+        crate::TUN_LOG.warn(format!(
+            "tcp relay tx residual dropped on close handle={:?} sent={offset} total={total}",
+            self.handle
+        ));
+        true
     }
 
     /// 从 smoltcp TCP socket 接收数据写入 to_client。返回 true 表示 socket 已关闭。
@@ -2724,6 +2766,120 @@ mod tests {
             .expect("relay must forward uplink payload within 5s")
             .expect("read_exact must not fail while relay is forwarding");
         assert_eq!(received, payload, "uplink payload must arrive byte-exact");
+    }
+
+    /// 票 2pbcw 回归：对端通告窗口（8KB）远小于上行 payload（192KB = 3 × tx 缓冲），
+    /// `TunTcpRelay::send_to_smoltcp` 必须循环写满不丢字节。改回单次 `send_slice`
+    /// 即红——首轮只能搬走 tx 缓冲（64KB）内的字节，其余静默消失。
+    ///
+    /// 假对端逐轮按序累计 ACK，且每轮只重开 `PEER_WINDOW`：tx 缓冲在窗口排空前
+    /// 必满，relay 必经 `written == 0` 的停泵等待，循环写满才算通过。
+    #[tokio::test]
+    async fn relay_send_loops_until_peer_window_drains() {
+        use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address};
+
+        const PEER_WINDOW: u16 = 8 * 1024;
+        const PAYLOAD_LEN: usize = 192 * 1024;
+
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        let netstack: Arc<AsyncMutex<TunNetStack>> =
+            Arc::new(AsyncMutex::new(TunNetStack::new(&[local], 1500)));
+
+        // 真实握手：SYN → SYN-ACK（读 ISN）→ ACK → accept
+        let syn = make_test_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 1, 1, 1], 443, 1000, 0, 0x02);
+        let synack_seq = {
+            let mut stack = netstack.lock().await;
+            let (_, tx) = drive_stack_batch(&mut stack, vec![syn.to_vec()]);
+            tx.iter()
+                .find(|p| p.len() >= 34 && p[9] == 6 && (p[20 + 13] & 0x12) == 0x12)
+                .map(|p| u32::from_be_bytes([p[20 + 4], p[20 + 5], p[20 + 6], p[20 + 7]]))
+                .expect("SYN-ACK")
+        };
+        let ack = make_test_ipv4_tcp_packet(
+            [10, 0, 0, 2],
+            40000,
+            [1, 1, 1, 1],
+            443,
+            1001,
+            synack_seq.wrapping_add(1),
+            0x10,
+        );
+        let (accepted, _) = {
+            let mut stack = netstack.lock().await;
+            drive_stack_batch(&mut stack, vec![ack])
+        };
+        assert_eq!(accepted.len(), 1);
+        let handle = accepted[0].handle;
+
+        // 与生产 accept_tcp_connection 同形态建 relay
+        let (client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, _client_from_relay) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = TunTcpRelay {
+            from_client: relay_from_client,
+            to_client: relay_to_client,
+            netstack: Arc::clone(&netstack),
+            handle,
+        };
+        xray_common::testing::spawn("relay-send-loops-until-peer-window-drains", relay.run());
+
+        // 上行注入：写端活得比 relay 久（EOF 会让 relay finish() 提前摘 socket）
+        let payload: Vec<u8> = (0..PAYLOAD_LEN).map(|i| (i % 251) as u8).collect();
+        let writer = {
+            let payload = payload.clone();
+            xray_common::testing::spawn("relay-send-loops-writer", async move {
+                let mut user = client_to_relay;
+                user.write_all(&payload).await.expect("write payload into relay");
+                std::future::pending::<()>().await;
+            })
+        };
+
+        // 假对端：累计 ACK + 恒 8KB 窗口（< payload ⇒ tx 缓冲必满）
+        let mut got: Vec<u8> = Vec::with_capacity(PAYLOAD_LEN);
+        let mut next_seq = synack_seq.wrapping_add(1);
+        let collect = async {
+            while got.len() < PAYLOAD_LEN {
+                let before = got.len();
+                let mut ack = make_test_ipv4_tcp_packet(
+                    [10, 0, 0, 2],
+                    40000,
+                    [1, 1, 1, 1],
+                    443,
+                    1001,
+                    next_seq,
+                    0x10,
+                );
+                // TCP 头 window 字段 = IP(20) + TCP 偏移 14
+                ack[34..36].copy_from_slice(&PEER_WINDOW.to_be_bytes());
+                let tx = {
+                    let mut stack = netstack.lock().await;
+                    drive_stack_batch(&mut stack, vec![ack]).1
+                };
+                for pkt in tx {
+                    if pkt.len() <= 40 || pkt[9] != 6 {
+                        continue;
+                    }
+                    let seq = u32::from_be_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]);
+                    let data_offset = usize::from(pkt[32] >> 4) * 4;
+                    let body = &pkt[20 + data_offset..];
+                    // 累计 ACK 只认按序新段；乱序/重传段跳过
+                    if body.is_empty() || seq != next_seq {
+                        continue;
+                    }
+                    got.extend_from_slice(body);
+                    next_seq = next_seq.wrapping_add(body.len() as u32);
+                }
+                if got.len() == before {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                } else {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), collect)
+            .await
+            .expect("192KB 上行必须在对端窗口排空过程中全部送达（单次 send_slice 会截断）");
+        assert_eq!(got, payload, "上行 payload 必须逐字节送达");
+        writer.abort();
     }
 
     /// WFP 阻断失败时的错误文本：Go 把 `leakFilters.String()` 原样拼进文案。
