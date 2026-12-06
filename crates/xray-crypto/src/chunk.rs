@@ -168,12 +168,22 @@ impl<'a> ChunkStreamReader<'a> {
         }
     }
 
-    async fn read_size(&mut self) -> Result<u16, CryptoError> {
-        let n = self.reader.read(&mut self.size_buffer).await;
-        if n < self.size_buffer.len() {
-            return Err(CryptoError::EncryptionError("insufficient bytes for chunk size".into()));
+    /// 读满 size 字段并解码（对齐 Go `io.ReadFull`）。底层读错误原样上抛
+    /// （保留 `ErrorKind`/source），只有正常 EOF 表达为 [`io::Error::Eof`]。
+    async fn read_size(&mut self) -> io::Result<u16> {
+        let mut read = 0;
+        while read < self.size_buffer.len() {
+            let n = self.reader.read(&mut self.size_buffer[read..]).await?;
+            if n == 0 {
+                return Err(if read == 0 {
+                    io::Error::Eof
+                } else {
+                    io::Error::ReadIo(std::io::ErrorKind::UnexpectedEof.into())
+                });
+            }
+            read += n;
         }
-        self.size_decoder.decode(&self.size_buffer)
+        self.size_decoder.decode(&self.size_buffer).map_err(|e| io::Error::ReadError(e.to_string()))
     }
 
     pub async fn read_multi_buffer(&mut self) -> io::Result<MultiBuffer> {
@@ -183,7 +193,7 @@ impl<'a> ChunkStreamReader<'a> {
             if self.max_num_chunk > 0 && self.num_chunk > self.max_num_chunk {
                 return Err(io::Error::Eof);
             }
-            let next_size = self.read_size().await.map_err(|_| io::Error::Eof)?;
+            let next_size = self.read_size().await?;
             if next_size == 0 {
                 return Err(io::Error::Eof);
             }
