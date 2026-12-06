@@ -383,7 +383,8 @@ struct WriterShared {
     /// 首段捕获钩子（Go `w.first`；Dial 的 announce 任务消费）。
     first: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     ack: Mutex<AckState>,
-    /// poll_write 的回压 waker（permit 释放侧唤醒）。
+    /// poll_write 的回压 waker（permit 释放侧唤醒）。单一登记位：只有写者的
+    /// `poll_write` 登记（`&mut Conn` 单任务面）；取出唯一出口 = `wake_write`。
     write_wake: Mutex<Option<Waker>>,
     /// 已交上传未落定的段数（Go `wg`）；watch 是 await 侧唤醒源。
     inflight: Arc<(AtomicUsize, watch::Sender<usize>)>,
@@ -391,6 +392,10 @@ struct WriterShared {
     slot_done: Vec<AtomicI64>,
     /// `slot_done` 前移的唤醒源（`notify_waiters` 广播给全部等槽者，不存许可）。
     slot_free: Notify,
+    /// 测试注入（bd lsp01）：关窗重查的会合门——把「另一线程放回 permit」的时刻钉在
+    /// 两次试探之间，稳定复现「重查成功分支吞掉已登记 waker」。生产构建无此字段。
+    #[cfg(test)]
+    recheck_gate: AtomicUsize,
 }
 
 impl WriterShared {
@@ -401,6 +406,13 @@ impl WriterShared {
         // 关闭序会据此误判「在飞已收净」而提前落 `.end`（丢段）。
         self.inflight.1.send_replace(remaining);
         // 槽位已空：唤醒等在 poll_write 上的写侧（Go token 释放即放行 Write）。
+        self.wake_write();
+    }
+
+    /// 登记位唯一的取出出口：取出必唤醒。**禁**直接 `.take()` 后丢弃——登记过的人
+    /// 可能是另一个任务（写者登记、flush 循环/close 的重查来取），吞掉即永久 Pending
+    /// （bd lsp01 现场：buf=0 / permits 满 / 无人再唤醒）。
+    fn wake_write(&self) {
         if let Some(w) = self.write_wake.lock().take() {
             w.wake();
         }
@@ -444,6 +456,25 @@ impl WriterShared {
     }
 }
 
+#[cfg(test)]
+impl WriterShared {
+    /// 关窗重查的会合点（bd lsp01 回归用例）。`recheck_gate`：0 = 不启用（既有用例
+    /// 恒 0，行为与无此拍一致）；1 = 宣告「第一次试探已失败」并等测试把 permit 放回
+    /// （2）；3 = 已到达会合点（测试据此排定释放时刻）。
+    fn recheck_rendezvous(&self) {
+        if self.recheck_gate.load(Ordering::SeqCst) != 1 {
+            return;
+        }
+        self.recheck_gate.store(3, Ordering::SeqCst);
+        // 有界自旋：测试失约时照常往下走（重查随即失败），不把 worker 钉死。
+        let mut spins = 0u32;
+        while self.recheck_gate.load(Ordering::SeqCst) != 2 && spins < 200_000_000 {
+            std::hint::spin_loop();
+            spins += 1;
+        }
+    }
+}
+
 /// 环槽写侧（Go `slotWriter`）：缓冲、切段、水位线授权后上传、关闭冲净 + `.end`。
 pub(crate) struct SlotWriter {
     shared: Arc<WriterShared>,
@@ -483,6 +514,8 @@ pub(crate) fn new_slot_writer(
         inflight: Arc::new((AtomicUsize::new(0), watch::channel(0_usize).0)),
         slot_done: (0..depth).map(|_| AtomicI64::new(i64::MIN)).collect(),
         slot_free: Notify::new(),
+        #[cfg(test)]
+        recheck_gate: AtomicUsize::new(0),
     });
     let writer = Arc::new(SlotWriter { shared: Arc::clone(&shared) });
     if let Err(e) = tasks.spawn(slot_writer_flush_loop(Arc::clone(&writer))) {
@@ -592,9 +625,13 @@ impl SlotWriter {
                     *self.shared.write_wake.lock() = Some(w.clone());
                 }
                 // 关窗重查：waker 登记与 permit 释放的竞态闭窗（防丢唤醒）。
+                #[cfg(test)]
+                self.shared.recheck_rendezvous();
                 match self.shared.sem.clone().try_acquire_owned() {
                     Ok(permit) => {
-                        self.shared.write_wake.lock().take();
+                        // 重查成功说明 permit 已回池：登记的 waker 可能是写者的（本拍
+                        // waker=None 时必然是），取出即唤醒——丢弃会把写者钉死在 Pending。
+                        self.shared.wake_write();
                         permit
                     },
                     Err(_) => return Ok(false),
@@ -2729,6 +2766,79 @@ mod tests {
         whole.extend_from_slice(&rest);
         assert_eq!(whole, payload_expected, "the stream was duplicated or changed");
         write_task.await.unwrap();
+    }
+
+    /// 回压唤醒契约（bd lsp01）：「关窗重查」以 waker=None 抢到 permit 时，不得把
+    /// 应用登记的 waker 吞掉——被吞 = 应用永久 Pending（现场 buf=0 / permits 满 /
+    /// 无人再唤醒）。会合门把「上传出口放回 permit」钉在两次试探之间。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_recheck_hands_the_write_waker_back() {
+        let store = Arc::new(MemSlots::new());
+        // 后台 flush 循环与本用例共用闸与会合门：1ms 节拍会抢走用例放回的 permit
+        // （评审 I1）——把它的 flush 拍拉到用例寿命之外，闸只归用例操作。
+        let mut p = slot_params(2, 4096);
+        p.flush_interval = Duration::from_secs(60);
+        let ring =
+            make_ring(Arc::clone(&store) as Arc<dyn SlotStore>, "wake-hand", &p).await.unwrap();
+        let tasks = SessionTasks::new("wake-hand");
+        let writer = new_slot_writer(
+            Arc::clone(&store) as Arc<dyn SlotStore>,
+            ring.up.clone(),
+            &p,
+            fast_tuning(),
+            tasks,
+            None,
+        );
+        let shared = Arc::clone(&writer.shared);
+        shared.ack.lock().acked = 0; // 水位线放行：上传不会卡在 drained
+
+        // 1) permit 全在飞（两个上传占满闸）。
+        let held0 = shared.sem.clone().try_acquire_owned().unwrap();
+        let held1 = shared.sem.clone().try_acquire_owned().unwrap();
+        assert_eq!(shared.sem.available_permits(), 0, "闸必须先占满");
+
+        // 2) 应用侧：灌满一段后再写一次 → flush 回压 Pending，waker 登记。
+        let (wakes, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        let full = vec![7u8; 4096];
+        assert!(writer.poll_write(&mut cx, &full).is_ready(), "首写只入缓冲");
+        assert!(writer.poll_write(&mut cx, b"x").is_pending(), "闸满时必须回压");
+        assert!(shared.write_wake.lock().is_some(), "Pending 必须登记 waker");
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+
+        // 3) 另一线程（flush 循环形态，waker=None）停在会合点；该线程放回 permit 后
+        //    重查成功，随后上传出口的 take 才发生（= 偷窃时序）。
+        shared.recheck_gate.store(1, Ordering::SeqCst);
+        let flush = {
+            let writer = Arc::clone(&writer);
+            tokio::spawn(async move {
+                let mut state = writer.shared.state.lock();
+                writer.flush_locked(&mut state, None)
+            })
+        };
+        let mut spins = 0u32;
+        while shared.recheck_gate.load(Ordering::SeqCst) != 3 {
+            std::hint::spin_loop();
+            spins += 1;
+            assert!(spins < 200_000_000, "关窗重查没有走到会合点");
+        }
+        drop(held0); // 「上传出口」先放 permit
+        shared.recheck_gate.store(2, Ordering::SeqCst);
+        let progressed = tokio::time::timeout(Duration::from_secs(5), flush)
+            .await
+            .expect("关窗重查卡死")
+            .unwrap();
+        assert!(progressed.unwrap(), "放回 permit 后重查必须拿得到");
+        shared.inflight.0.fetch_add(1, Ordering::SeqCst);
+        shared.finish_upload(); // 「上传出口」的 take 排在重查之后
+        drop(held1);
+
+        // 4) 契约：登记的 waker 必须被唤醒（被吞 = 计数停在 0）。
+        assert!(
+            wakes.0.load(Ordering::SeqCst) >= 1,
+            "关窗重查把已登记的 waker 吞掉了：写侧永久 Pending"
+        );
+        assert!(shared.write_wake.lock().is_none(), "取走的 waker 必须已唤醒");
     }
 
     /// 同槽上一圈的上传未结束时本圈不得写槽（偏差③）。depth 2 ⇒ seq 0 与 seq 2
