@@ -575,6 +575,22 @@ mod tests {
         ));
     }
 
+    /// bd ba5nm：非法 statusCode 在 masq 构造期即拒——`listen_hysteria` 里
+    /// `MasqType::from_config` 先于 `factory.listen`（bind）；proto 层只做 Go
+    /// `int32` 解码校验（Go `Build` 同样不验 HTTP 范围）。
+    #[test]
+    fn invalid_masq_status_code_rejected_before_listen_bind() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"masquerade":{"type":"string","content":"hi","statusCode":1000}}"#,
+        )
+        .unwrap();
+        let cfg = parse_hysteria_config(Some(&v)).unwrap();
+        match MasqType::from_config(&cfg) {
+            Err(e) => assert!(e.to_string().contains("status code 1000"), "got: {e}"),
+            Ok(m) => panic!("statusCode 1000 必须在 bind 前拒，got: {m:?}"),
+        }
+    }
+
     /// 无 masquerade 键 → 字段保持默认（零行为变化）。
     #[test]
     fn parse_hysteria_config_no_masquerade_untouched() {
