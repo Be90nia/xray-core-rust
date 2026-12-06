@@ -65,8 +65,20 @@ pub fn apply_masquerade_json(
             .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
             .collect();
     }
-    config.masq_string_status_code =
-        m.get("statusCode").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+    // `statusCode`：Go `Masquerade.StatusCode` 是 `int32`（infra/conf
+    // transport_method.go:761），JSON 解码对非数字/非整数/超 int32 一律报错；
+    // 缺省与 null 落零值 0（= 默认 200）。HTTP 取值范围校验在
+    // `MasqType::from_config`（同样在 bind 前）。原实现 `as i32` 会把
+    // 4294967796 截成 418、把字符串形态静默吞成 0（= 200），与 Go 相反（bd ba5nm）。
+    config.masq_string_status_code = match m.get("statusCode") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "masquerade.statusCode must be an integer within i32 range",
+            )
+        })?,
+    };
     Ok(())
 }
 
@@ -244,6 +256,41 @@ mod tests {
         let mut out = Config::default();
         m.to_config(&mut out);
         assert_eq!(out, c);
+    }
+
+    /// bd ba5nm（GH #731）：`statusCode` 先验后窄化——Go 侧字段是 `int32`
+    /// （infra/conf transport_method.go:761），JSON 解码对字符串/小数/超 int32
+    /// 一律报错；缺省与 `null` 落零值 0（= 默认 200）。HTTP 范围校验归
+    /// `MasqType::from_config`，此处只保证不静默吞成 0。
+    #[test]
+    fn masq_status_code_json_decode_matches_go_int32() {
+        for m in [serde_json::json!({}), serde_json::json!({"statusCode": null})] {
+            let mut c = Config::default();
+            apply_masquerade_json(&mut c, &m).unwrap_or_else(|e| panic!("{m} 应被接受，got: {e}"));
+            assert_eq!(c.masq_string_status_code, 0, "缺省/null = Go 零值 0");
+        }
+        for (json, want) in [(0i64, 0i32), (200, 200), (999, 999), (65_535, 65_535), (-1, -1)] {
+            let mut c = Config::default();
+            apply_masquerade_json(&mut c, &serde_json::json!({"statusCode": json}))
+                .unwrap_or_else(|e| panic!("{json} 应被接受，got: {e}"));
+            assert_eq!(c.masq_string_status_code, want);
+        }
+        let rejected = [
+            serde_json::json!("418"),
+            serde_json::json!("abc"),
+            serde_json::json!(""),
+            serde_json::json!("+200"),
+            serde_json::json!(418.5),
+            serde_json::json!(2_147_483_648i64),
+            serde_json::json!(-2_147_483_649i64),
+        ];
+        for bad in rejected {
+            let mut c = Config::default();
+            let err = apply_masquerade_json(&mut c, &serde_json::json!({"statusCode": bad}))
+                .err()
+                .unwrap_or_else(|| panic!("{bad} 必须拒（不得静默吞成 0）"));
+            assert!(err.to_string().contains("statusCode"), "{bad} → got: {err}");
+        }
     }
 
     /// bd mxxzi：masquerade.xForwarded 由「拒启」改为「实现」——true 落到 proto

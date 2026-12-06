@@ -33,6 +33,9 @@ pub enum MasqType {
     /// + `MasqUrlXForwarded`）。
     Proxy { url: String, rewrite_host: bool, insecure: bool, x_forwarded: bool },
     /// 静态字符串响应（对应 Go `"string"`，配置 `MasqString` + Headers + StatusCode）。
+    ///
+    /// `status_code` 恒为已校验的 HTTP 范围：`from_config` 把 0 归一为 200、其余
+    /// 只接受 `100..=999`（越界即配置期 Err），故可直接交给响应 builder。
     String { body: String, headers: HashMap<String, String>, status_code: u16 },
 }
 
@@ -51,11 +54,7 @@ impl MasqType {
             "string" => Ok(Self::String {
                 body: config.masq_string.clone(),
                 headers: config.masq_string_headers.clone(),
-                status_code: if config.masq_string_status_code == 0 {
-                    200
-                } else {
-                    config.masq_string_status_code as u16
-                },
+                status_code: masq_string_status_code(config.masq_string_status_code)?,
             }),
             other => Err(HysteriaError::UnknownMasqType(other.into())),
         }
@@ -113,6 +112,20 @@ impl MasqType {
                 status_code: *status_code,
             }),
         }
+    }
+}
+
+/// 校验并归一 masquerade `string` 状态码（Go `hub.go:270-273`）。
+///
+/// Go 语义：`0` = 未配置 → `http.StatusOK`(200)；非 0 原样交给 `WriteHeader`，
+/// 而 `net/http.checkWriteHeaderCode`（Go server.go:1162）只接受 `100..=999`，
+/// 越界即 panic。本仓既不 panic 也不发非法状态码：非法值在配置期（listener
+/// bind 前）回 typed 错误。
+fn masq_string_status_code(code: i32) -> Result<u16> {
+    match code {
+        0 => Ok(200),
+        100..=999 => Ok(code as u16), // 范围已验，窄化无损
+        _ => Err(HysteriaError::InvalidMasqStatusCode(code)),
     }
 }
 
@@ -637,6 +650,45 @@ mod tests {
             MasqType::String { status_code, .. } => assert_eq!(status_code, 200),
             _ => panic!(),
         }
+    }
+
+    /// bd ba5nm（GH #731）：状态码**先验后窄化**——Go `net/http`
+    /// （server.go:1162 `checkWriteHeaderCode`）只接受 `100..=999`，`0` 是
+    /// "未配置 → 200" 的默认值。非法值在 listener 构造期即 Err（不 wrap、不
+    /// panic、不静默变 200）。
+    #[test]
+    fn masq_string_status_code_validated_before_narrowing() {
+        // 合法：0（默认）与 Go 接受的 100..=999
+        let accepted = [(0, 200), (100, 100), (200, 200), (404, 404), (599, 599), (999, 999)];
+        for (configured, expected) in accepted {
+            let mut c = make_config("string");
+            c.masq_string_status_code = configured;
+            match MasqType::from_config(&c) {
+                Ok(MasqType::String { status_code, .. }) => {
+                    assert_eq!(status_code, expected, "{configured} 应为 {expected}");
+                },
+                other => panic!("{configured} 应被接受，got: {other:?}"),
+            }
+        }
+        // 非法：负数 / <100 / >999 / 超 u16 / i32 边界 → 配置期拒，原值上报
+        for bad in [-1, i32::MIN, 1, 99, 1000, 65_535, 65_536, i32::MAX] {
+            let mut c = make_config("string");
+            c.masq_string_status_code = bad;
+            match MasqType::from_config(&c) {
+                Err(HysteriaError::InvalidMasqStatusCode(v)) => assert_eq!(v, bad),
+                other => panic!("{bad} 必须拒，got: {other:?}"),
+            }
+        }
+    }
+
+    /// 合法状态码从配置一路活到响应（GH #731：valid values retain configured status）。
+    #[tokio::test]
+    async fn masq_string_valid_status_survives_to_handler() {
+        let mut c = make_config("string");
+        c.masq_string_status_code = 404;
+        let h = MasqType::from_config(&c).unwrap().build_handler();
+        let (status, _, _) = h.serve("GET", "/", &HashMap::new()).await;
+        assert_eq!(status, 404);
     }
 
     #[test]
