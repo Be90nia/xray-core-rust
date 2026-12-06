@@ -163,8 +163,12 @@ impl SystemDialer for DefaultSystemDialer {
         sockopt: &'a SocketOptions,
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Connection>>> + Send + 'a>> {
         Box::pin(async move {
+            // 整次拨号预算在解析**之前**起算（Go `net.Dialer.Timeout` 含名字解析）：
+            // 解析吃掉的墙钟直接压缩后续拨号窗口，解析卡住时报拨号超时而非无限期挂住。
+            let deadline = dial_deadline();
             // 域名解析：Domain → IP（tokio lookup_host，使用系统 DNS）。
             let addrs = match destination_to_socket_addr(destination) {
+                // IP 字面量不解析：预算只作用于拨号，路径与改动前一致。
                 Ok(addr) => vec![addr],
                 Err(_) => {
                     // Domain 地址：tokio DNS 解析
@@ -178,8 +182,8 @@ impl SystemDialer for DefaultSystemDialer {
                             ));
                         },
                     };
-                    let socket_addrs: Vec<SocketAddr> =
-                        tokio::net::lookup_host((host, port)).await?.collect();
+                    let socket_addrs =
+                        resolve_within(tokio::net::lookup_host((host, port)), deadline).await?;
                     if socket_addrs.is_empty() {
                         return Err(io::Error::new(
                             io::ErrorKind::NotFound,
@@ -189,9 +193,37 @@ impl SystemDialer for DefaultSystemDialer {
                     socket_addrs
                 },
             };
-            dial_first_reachable(src, &addrs, sockopt).await
+            dial_first_reachable_within(src, &addrs, sockopt, deadline).await
         })
     }
+}
+
+/// 拨号预算截止点：`DEFAULT_DIAL_TIMEOUT` 从现在起算。拨号入口在**解析之前**取
+/// 它并传给 [`resolve_within`]，解析耗时因此计入总预算（Go `net.Dialer.Timeout`
+/// 含名字解析，r7v5f）。
+#[allow(
+    clippy::disallowed_methods,
+    reason = "整次拨号预算锚点必须是 tokio::time::Instant（下游 dial_serial/dial_parallel 的 timeout 面与 tokio 虚拟钟对齐）；本 crate 无 ctx.clock() 注入面，compat::clock 只出 std Instant 面 → 待 Dialer 接 Clock 端口后迁"
+)]
+fn dial_deadline() -> Instant {
+    Instant::now() + DEFAULT_DIAL_TIMEOUT
+}
+
+/// 在 `deadline` 内完成系统解析。Go `net.Dialer.Timeout` 的预算**含名字解析**
+/// （r7v5f），解析卡住时不得无限期挂住。
+///
+/// `resolve` 是解析 future 的接缝：生产传 `tokio::net::lookup_host`，测试传
+/// `pending()` 注入悬挂解析。超时错误与拨号超时同型（`TimedOut` + `"dial
+/// timeout"`），不新造错误族。
+async fn resolve_within<F, T>(resolve: F, deadline: Instant) -> io::Result<Vec<SocketAddr>>
+where
+    F: Future<Output = io::Result<T>>,
+    T: IntoIterator<Item = SocketAddr>,
+{
+    tokio::time::timeout_at(deadline, resolve)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dial timeout"))?
+        .map(|addrs| addrs.into_iter().collect())
 }
 
 /// 多地址拨号入口。语义对齐 Go `net.Dialer.DialContext`（net/dial.go:659-694
@@ -203,20 +235,29 @@ impl SystemDialer for DefaultSystemDialer {
 /// - 双栈时两族并发，回退族 [`FALLBACK_DELAY`] 后启动；主族先失败则回退族立即 启动（Go
 ///   `fallbackTimer.Reset(0)`）——某族地址静默丢包不再拖死整次拨号。
 /// - 全部失败时错误含每个尝试过的地址（[`all_addresses_failed`]）。
-#[allow(
-    clippy::disallowed_methods,
-    reason = "整次拨号预算锚点必须是 tokio::time::Instant（下游 dial_serial/dial_parallel 的 timeout 面与 tokio 虚拟钟对齐）；本 crate 无 ctx.clock() 注入面，compat::clock 只出 std Instant 面 → 待 Dialer 接 Clock 端口后迁"
-)]
+///
+/// 本入口的预算**不含**名字解析（调用方传入的地址已解析）；域名拨号请走
+/// [`dial_first_reachable_within`] 并把解析前的截止点传进来。
 pub(crate) async fn dial_first_reachable(
     src: Option<SocketAddr>,
     addrs: &[SocketAddr],
     sockopt: &SocketOptions,
 ) -> io::Result<Box<dyn Connection>> {
-    let (addr, stream) =
-        dial_addr_list(addrs, Instant::now() + DEFAULT_DIAL_TIMEOUT, |addr, budget| {
-            DefaultSystemDialer::dial_tcp_raw(src, addr, budget, sockopt.bind_if_index, false)
-        })
-        .await?;
+    dial_first_reachable_within(src, addrs, sockopt, dial_deadline()).await
+}
+
+/// 同 [`dial_first_reachable`]，截止点由调用方给定：解析已烧掉的墙钟直接压缩
+/// 后续拨号窗口（总预算含解析 = Go `net.Dialer.Timeout` 语义）。
+async fn dial_first_reachable_within(
+    src: Option<SocketAddr>,
+    addrs: &[SocketAddr],
+    sockopt: &SocketOptions,
+    deadline: Instant,
+) -> io::Result<Box<dyn Connection>> {
+    let (addr, stream) = dial_addr_list(addrs, deadline, |addr, budget| {
+        DefaultSystemDialer::dial_tcp_raw(src, addr, budget, sockopt.bind_if_index, false)
+    })
+    .await?;
     // 应用 sockopt（TCP_NODELAY + SO_KEEPALIVE）。配置错误不换地址重试。
     let std_stream = stream.into_std()?;
     let socket = Socket2::from(std_stream);
@@ -1427,6 +1468,45 @@ mod tests {
         }
     }
 
+    /// r7v5f：系统解析纳入整次拨号预算——悬挂解析在 **调用方传入的** deadline 到达时
+    /// 报拨号超时（与拨号超时同 kind 同文案），不新造第三套错误。
+    ///
+    /// elapsed **精确等于**传入的 1s，而非 `DEFAULT_DIAL_TIMEOUT`：把
+    /// `timeout_at(deadline, ..)` 改成 `timeout(DEFAULT_DIAL_TIMEOUT, ..)`（解析另起
+    /// 一份 16s 预算，正是本票要防的回归）时该断言必红。外层 5s 虚拟超时是兜底：删掉
+    /// `timeout_at` 直接 await 时用例在 5s 断言失败，而不是挂到 CI 作业超时
+    /// （`timeout-minutes: 240`）。
+    #[tokio::test(start_paused = true)]
+    async fn resolve_within_bounds_hung_lookup_with_dial_timeout() {
+        let started = Instant::now();
+        let deadline = started + std::time::Duration::from_secs(1);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolve_within(std::future::pending::<io::Result<Vec<SocketAddr>>>(), deadline),
+        )
+        .await;
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_secs(1),
+            "悬挂解析未在调用方传入的 deadline 处返回：解析不得另起预算"
+        );
+        let err = outcome
+            .expect("deadline 包装缺失：解析未受预算约束")
+            .expect_err("悬挂解析必须在 deadline 处超时");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "dial timeout");
+    }
+
+    /// r7v5f：解析立即完成 → 地址原值透传（超时包装不改语义）。
+    #[tokio::test]
+    async fn resolve_within_passes_through_resolved_addrs() {
+        let want: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let got = resolve_within(async { Ok([want]) }, Instant::now() + DEFAULT_DIAL_TIMEOUT)
+            .await
+            .expect("立即完成的解析应透传");
+        assert_eq!(got, vec![want]);
+    }
+
     #[test]
     fn partial_deadline_shares_remaining_budget() {
         use std::time::Duration;
@@ -2097,10 +2177,11 @@ impl SystemDialer for DnsResolvingDialer {
                 xray_common::net::address::Address::Domain(domain) => {
                     let port = destination.port().value();
                     let lookup = format!("{domain}:{port}");
+                    // 预算在解析之前起算（Go `net.Dialer.Timeout` 含名字解析，r7v5f）。
+                    let deadline = dial_deadline();
                     crate::LOG.debug(format!("target={lookup} resolving domain via system DNS"));
-                    match tokio::net::lookup_host(&lookup).await {
+                    match resolve_within(tokio::net::lookup_host(&lookup), deadline).await {
                         Ok(addrs) => {
-                            let addrs: Vec<SocketAddr> = addrs.collect();
                             if addrs.is_empty() {
                                 return Err(io::Error::new(
                                     io::ErrorKind::AddrNotAvailable,
@@ -2110,10 +2191,15 @@ impl SystemDialer for DnsResolvingDialer {
                             crate::LOG
                                 .debug(format!("target={lookup} addrs={addrs:?} domain resolved"));
                             // 全部解析地址顺序尝试（首个失败换下一个，Go net.Dialer 语义）。
-                            dial_first_reachable(src, &addrs, sockopt).await
+                            dial_first_reachable_within(src, &addrs, sockopt, deadline).await
                         },
                         Err(e) => {
                             crate::LOG.warn(format!("target={domain} error={e} DNS lookup failed"));
+                            // 解析超时保持拨号超时同型（kind + 文案），不折进 DNS 类错误：
+                            // 调用方按 `TimedOut` 分流（Go ctx deadline 同语义）。
+                            if e.kind() == io::ErrorKind::TimedOut {
+                                return Err(e);
+                            }
                             Err(io::Error::new(
                                 io::ErrorKind::AddrNotAvailable,
                                 format!("DNS lookup failed for {domain}: {e}"),
