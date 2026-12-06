@@ -35,10 +35,20 @@ use xray_features::{Feature, FeatureError, FeatureFactory, registry};
 /// *tun 全平台注册（bd b8i，对齐 Go 无条件 init 注册）；支持平台
 /// （Linux/Android/FreeBSD）真实构建在 inbound/outbound 构建层，
 /// 不支持平台 factory/构建层明确拒绝。
+///
+/// 幂等：进程内只真正注册一次（对齐 Go `init()`），重复调用为 no-op。
 pub fn register_all_features() {
-    // 注册失败聚合口（bd u0pe2 ③）：`register_feature` 唯一失败路径是注册表满
-    // （`FeatureError::RegistryFull`）。禁逐条刷屏——失败按 kind 收集，末尾一条
-    // 汇总 warn；正常路径（1024 上限远未触及）零日志。
+    // `register_feature` 严格拒绝重复注册（Go `RegisterConfig` 语义），而本函数
+    // 会被进程内多次启动/装配（`start_full` / `start_from_built` / 测试）重复调用
+    // ——用 Once 把「内建 kind 注册」钉成一次，重复调用不得把内建 kind 报成冲突。
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(register_all_features_inner);
+}
+
+fn register_all_features_inner() {
+    // 注册失败聚合口（bd u0pe2 ③）：失败按 kind 收集，末尾一条汇总 warn；正常
+    // 路径零日志。失败只剩两种来源：外部先占了同名 kind（`AlreadyRegistered`，
+    // 带冲突名）或注册表满（`RegistryFull`）——静默覆盖已被 registry 拒绝。
     let mut failed: Vec<&'static str> = Vec::new();
     fn reg(failed: &mut Vec<&'static str>, kind: &'static str, factory: FeatureFactory) {
         if registry::register_feature(kind, factory).is_err() {
@@ -71,6 +81,12 @@ pub fn register_all_features() {
 
     // --- Proxy outbound kinds ---
     for &kind in PROXY_OUTBOUND_KINDS {
+        // 入站/出站共用的 kind（socks/http/vmess/...）两边是同一 stub 工厂，入站
+        // 循环已注册——跨表复用不算重复注册。表内自身重复仍会撞 `register_feature`
+        // 的重复拒绝并进 failed（fail-visible）。
+        if PROXY_INBOUND_KINDS.contains(&kind) {
+            continue;
+        }
         reg(&mut failed, kind, stub_factory(kind));
     }
 
@@ -82,7 +98,7 @@ pub fn register_all_features() {
 
     if !failed.is_empty() {
         tracing::warn!(
-            "feature registration: {} kind(s) FAILED (registry full?): {}",
+            "feature registration: {} kind(s) FAILED (already registered or registry full): {}",
             failed.len(),
             failed.join(", ")
         );

@@ -1,8 +1,9 @@
 //! L5 装配门第一半：插件静态注册表（模型 §2.2 L5「装配期硬校验」）。
 //!
 //! - 容量 fail-closed（坑约束 #9 装配侧）：`new(0)` 与超容量注册均拒。
-//! - 重名**不覆盖**：强约束模型下同名 = bug，fail-visible——与 `xray-features/src/registry.rs:63
-//!   register_feature` 的同名覆盖语义相反。
+//! - 重名**不覆盖**：强约束模型下同名 = bug，fail-visible。与
+//!   `xray-features::registry::register_feature` 的重复拒绝同向（Go `common.RegisterConfig`
+//!   语义）。
 //! - `start_order` 按 `deps()` 做 Kahn 拓扑排序：注册序 ≠ 启动序，同层并列
 //!   按注册序稳定输出（确定性）；缺依赖 → `MissingDep`（plugin=声明方， dep=缺名），成环 →
 //!   `CyclicDep{cycle}`，均在装配期（启动前）报错。 原型 `xray-core/src/instance.rs:58`
