@@ -342,6 +342,9 @@ impl RealAssetDownloader {
         // rustls::Stream 仅借用 &mut conn + &mut tcp，故 ClientConnection 须在
         // caller 栈上持有以延长 Stream 借用生命周期；https_handshake 内部用
         // `*conn = ClientConnection::new(...)` 重赋值。
+        // 占位 ClientConnection 的裸 builder() 同样依赖进程级 provider（真 config 由
+        // https_handshake 重建）：不先装好，workspace 双 provider 统一特性时此处 panic。
+        xray_common::ensure_default_crypto_provider();
         let mut conn = rustls::ClientConnection::new(
             Arc::new(
                 rustls::ClientConfig::builder()
