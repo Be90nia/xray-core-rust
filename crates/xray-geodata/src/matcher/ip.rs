@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use xray_frame::HotSlot;
 
 use crate::{
@@ -645,19 +645,35 @@ impl IPMatcher for HeuristicMultiIPMatcher {
 pub struct IPSetFactory {
     loader: GeoDataLoader,
     cache: WeakCacheMap<String, IPSet>,
+    /// 同 key 构建单飞闸（GH #671）：同 key 并发未命中只构建一次，不同 key 互不阻塞。
+    flights: BuildFlights,
+    /// 测试探针：慢路径构建次数（生产构建零字段）。
+    #[cfg(test)]
+    builds: std::sync::atomic::AtomicUsize,
 }
 
 impl IPSetFactory {
     /// 以 geodata 资产目录构造（对应 Go `newIPSetFactory` + 全局 `loadIP`）。
     #[must_use]
     pub fn new(datadir: PathBuf) -> Self {
-        Self { loader: GeoDataLoader::new(datadir), cache: WeakCacheMap::new() }
+        Self {
+            loader: GeoDataLoader::new(datadir),
+            cache: WeakCacheMap::new(),
+            flights: BuildFlights::new(),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     /// 同极性 geoip 规则组 → 单个 IPSet（Go `GetOrCreateFromGeoIPRules`）。
     ///
     /// 组内**每个 tag 的 CIDR 并进同一个集合**（不是每 tag 一个集合），这样
     /// neg 组整组取反才是 `¬OR(in_i)` 而非 `OR(¬in_i)`。
+    ///
+    /// 并发语义（GH #671，Go 的工厂级互斥在此细化为 **per-key 单飞**）：缓存未命中
+    /// 时同 key 首个调用者成为领导者并读资产/解码/构建，其余同 key 调用者等待同一
+    /// 结果；不同 key 各持票据、并行构建。成功结果只发布一个共享 `Arc`；失败不写
+    /// 缓存也不留毒票据（原样广播给在飞等待者，票据摘除后后续调用可重试）。
     ///
     /// 失败语义对齐 Go：文件缺失 / tag 不存在 / 解码失败 ⇒ `Err`（Go 的 err 直上
     /// `BuildIPMatcher`，消费方拒启）。tag 有效但 CIDR 全非法 ⇒ `IPSet::from_cidrs`
@@ -667,17 +683,160 @@ impl IPSetFactory {
         rules: &[GeoIpRule],
     ) -> Result<Arc<IPSet>, LoaderError> {
         let key = build_geoip_rules_key(rules);
-        if let Some(ipset) = self.cache.load(&key).and_then(|w| w.upgrade()) {
-            return Ok(ipset);
-        }
+        loop {
+            // 快速路径：命中即返回，不进构建闸。
+            if let Some(ipset) = self.cache.load(&key).and_then(|w| w.upgrade()) {
+                return Ok(ipset);
+            }
 
+            let slot = match self.flights.join(&key) {
+                Flight::Leader(slot) => slot,
+                Flight::Waiter(slot) => match slot.wait() {
+                    FlightOutcome::Built(ipset) => return Ok(ipset),
+                    FlightOutcome::Failed(err) => return Err(err),
+                    // 领导者未上报就 unwind：重新抢建（失败可重试，绝不挂死）。
+                    FlightOutcome::Abandoned => continue,
+                },
+            };
+
+            // 双检：抢到票据前他者可能已完成构建并发布（其票据已摘除）。
+            if let Some(ipset) = self.cache.load(&key).and_then(|w| w.upgrade()) {
+                self.flights.finish(&key, &slot, FlightOutcome::Built(Arc::clone(&ipset)));
+                return Ok(ipset);
+            }
+
+            let mut leader = FlightLeader::new(&self.flights, &key, slot);
+            #[cfg(test)]
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            let result = self.build_from_geoip_rules(rules);
+            if let Ok(ipset) = &result {
+                // 先发布缓存再唤醒等待者：被唤醒后的新调用者直接命中。
+                self.cache.store(key.clone(), Arc::clone(ipset));
+            }
+            leader.publish(match &result {
+                Ok(ipset) => FlightOutcome::Built(Arc::clone(ipset)),
+                Err(err) => FlightOutcome::Failed(err.clone()),
+            });
+            return result;
+        }
+    }
+
+    /// 慢路径：读资产 + 解码 + 构建集合（不持任何闸锁）。
+    fn build_from_geoip_rules(&self, rules: &[GeoIpRule]) -> Result<Arc<IPSet>, LoaderError> {
         let mut cidrs: Vec<Cidr> = Vec::new();
         for rule in rules {
             cidrs.extend(self.loader.load_ip(geoip_file(rule), &rule.code)?.cidr);
         }
-        let ipset = Arc::new(IPSet::from_cidrs(&cidrs));
-        self.cache.store(key, Arc::clone(&ipset));
-        Ok(ipset)
+        Ok(Arc::new(IPSet::from_cidrs(&cidrs)))
+    }
+
+    /// 测试探针：慢路径构建次数。
+    #[cfg(test)]
+    fn build_count(&self) -> usize {
+        self.builds.load(Ordering::Relaxed)
+    }
+}
+
+/// 同 key 构建单飞闸（GH #671）。
+///
+/// 每个 key 一张票据：首个调用者成为领导者并执行文件 I/O / 解码 / 构建，同 key
+/// 其余调用者等待同一结果；不同 key 各持票据、无全局锁 ⇒ 构建互不串行化。结果
+/// （成功 `Arc` 或同类型失败）广播一次后票据从表移除：成功经 [`WeakCacheMap`]
+/// 复用，失败不留毒值 ⇒ 后续调用可重试（Go 同样不缓存失败）。
+struct BuildFlights {
+    slots: Mutex<HashMap<String, Arc<FlightSlot>>>,
+}
+
+/// 抢票结果：领导者负责构建并上报，等待者只收结果。
+enum Flight {
+    Leader(Arc<FlightSlot>),
+    Waiter(Arc<FlightSlot>),
+}
+
+/// 一次构建的上报结果。
+#[derive(Clone)]
+enum FlightOutcome {
+    /// 构建成功：所有等待者共享同一 `Arc`。
+    Built(Arc<IPSet>),
+    /// 构建失败：在飞等待者拿到同一类型错误。
+    Failed(LoaderError),
+    /// 领导者未上报即 unwind：等待者重新抢建，不会永久挂起。
+    Abandoned,
+}
+
+/// 单个 key 的在飞票据。
+struct FlightSlot {
+    outcome: Mutex<Option<FlightOutcome>>,
+    done: Condvar,
+}
+
+impl FlightSlot {
+    fn wait(&self) -> FlightOutcome {
+        let mut done = self.outcome.lock();
+        loop {
+            if let Some(outcome) = done.as_ref() {
+                return outcome.clone();
+            }
+            self.done.wait(&mut done);
+        }
+    }
+}
+
+impl BuildFlights {
+    fn new() -> Self {
+        Self { slots: Mutex::new(HashMap::new()) }
+    }
+
+    /// 抢票：无在飞票据 ⇒ 本调用者为领导者；已有 ⇒ 等待同一结果。
+    fn join(&self, key: &str) -> Flight {
+        let mut slots = self.slots.lock();
+        if let Some(slot) = slots.get(key) {
+            return Flight::Waiter(Arc::clone(slot));
+        }
+        let slot = Arc::new(FlightSlot { outcome: Mutex::new(None), done: Condvar::new() });
+        slots.insert(key.to_owned(), Arc::clone(&slot));
+        Flight::Leader(slot)
+    }
+
+    /// 领导者上报结果：写票据、摘表、唤醒等待者。
+    fn finish(&self, key: &str, slot: &Arc<FlightSlot>, outcome: FlightOutcome) {
+        *slot.outcome.lock() = Some(outcome);
+        {
+            let mut slots = self.slots.lock();
+            // 只摘自己这张票：迟到判定不误删同 key 的新票据。
+            if slots.get(key).is_some_and(|current| Arc::ptr_eq(current, slot)) {
+                slots.remove(key);
+            }
+        }
+        slot.done.notify_all();
+    }
+}
+
+/// 领导者票据守卫：未上报就 drop（panic 弃飞）时以 [`FlightOutcome::Abandoned`]
+/// 唤醒等待者，避免永久在飞条目把同 key 调用者挂死。
+struct FlightLeader<'a> {
+    flights: &'a BuildFlights,
+    key: &'a str,
+    slot: Arc<FlightSlot>,
+    published: bool,
+}
+
+impl<'a> FlightLeader<'a> {
+    fn new(flights: &'a BuildFlights, key: &'a str, slot: Arc<FlightSlot>) -> Self {
+        Self { flights, key, slot, published: false }
+    }
+
+    fn publish(&mut self, outcome: FlightOutcome) {
+        self.flights.finish(self.key, &self.slot, outcome);
+        self.published = true;
+    }
+}
+
+impl Drop for FlightLeader<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.flights.finish(self.key, &self.slot, FlightOutcome::Abandoned);
+        }
     }
 }
 
@@ -1148,6 +1307,86 @@ mod tests {
         let matcher = build_with_factory(&factory, &[geoip_rule("", "CN", false)]).unwrap();
         assert!(matcher.match_ip("103.1.2.3".parse().unwrap()), "资产内 IP 必须命中");
         assert!(!matcher.match_ip("8.8.8.8".parse().unwrap()), "资产外 IP 不得命中");
+    }
+
+    /// GH #671 判别门：并发同 key 未命中只构建一次，所有调用者共享同一 `Arc`。
+    ///
+    /// 修复前每个调用者各自缓存 MISS ⇒ 各构建一份（`build_count` > 1、指针各异）；
+    /// 修复后同 key 单飞 ⇒ 恰一次构建、结果指针全同。集合用大条目拉开构建窗。
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "并发判别门：必须用真实 OS 线程同时撞进同 key 的缓存未命中窗"
+    )]
+    fn concurrent_same_key_builds_once_and_shares_arc() {
+        use std::sync::Barrier;
+
+        let dir = tmp_dir("geoip_single_flight");
+        let cidrs: Vec<Cidr> =
+            (0..50_000u32).map(|i| Cidr::new(vec![10, (i >> 8) as u8, i as u8, 0], 24)).collect();
+        write_geoip_dat(&dir, &[("CN", cidrs)]);
+
+        let factory = Arc::new(IPSetFactory::new(dir));
+        let n = 16;
+        let barrier = Arc::new(Barrier::new(n));
+        let threads: Vec<_> = (0..n)
+            .map(|_| {
+                let factory = Arc::clone(&factory);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    factory
+                        .get_or_create_from_geoip_rules(&[geoip_group_rule("", "CN", false)])
+                        .unwrap()
+                })
+            })
+            .collect();
+        let sets: Vec<Arc<IPSet>> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+
+        assert_eq!(factory.build_count(), 1, "同 key 未命中只允许构建一次");
+        assert!(sets.windows(2).all(|w| Arc::ptr_eq(&w[0], &w[1])), "并发同 key 必须共享同一 Arc");
+    }
+
+    /// GH #671 判别门：不同 key 各持一张票据，不共用一把全局锁（可并行构建）。
+    #[test]
+    fn distinct_keys_do_not_share_a_build_lock() {
+        let flights = BuildFlights::new();
+        let Flight::Leader(slot_a) = flights.join("geoip.dat:CN") else {
+            panic!("首个 key 必为领导者");
+        };
+        // 持住 A 的票据（模拟 A 正在构建）：不同 key 抢票不得被它阻塞。
+        let _held = slot_a.outcome.lock();
+        assert!(
+            matches!(flights.join("geoip.dat:US"), Flight::Leader(_)),
+            "不同 key 必须能独立构建，不被同 key 的构建阻塞"
+        );
+        assert!(matches!(flights.join("geoip.dat:CN"), Flight::Waiter(_)), "同 key 才是等待者");
+    }
+
+    /// GH #671 失败语义：在飞等待者拿到同一类型错误；失败票据摘除 ⇒ 可重试。
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "判别门：等待者需另起真实线程阻塞在票据上")]
+    fn failed_flight_wakes_waiters_with_same_error_and_allows_retry() {
+        let flights = BuildFlights::new();
+        let Flight::Leader(slot) = flights.join("geoip.dat:CN") else {
+            panic!("首个调用者必为领导者");
+        };
+        let Flight::Waiter(waiter_slot) = flights.join("geoip.dat:CN") else {
+            panic!("同 key 第二调用者必为等待者");
+        };
+        let waiter = std::thread::spawn(move || waiter_slot.wait());
+
+        flights.finish("geoip.dat:CN", &slot, FlightOutcome::Failed(LoaderError::VarintOverflow));
+
+        let outcome = waiter.join().unwrap();
+        assert!(
+            matches!(outcome, FlightOutcome::Failed(LoaderError::VarintOverflow)),
+            "等待者必须拿到同一类型错误"
+        );
+        assert!(
+            matches!(flights.join("geoip.dat:CN"), Flight::Leader(_)),
+            "失败票据必须摘除，后到者可重试"
+        );
     }
 
     /// `!geoip:CN` 德摩根：组内 tag 的 CIDR 并成**一个**集合后整组取反

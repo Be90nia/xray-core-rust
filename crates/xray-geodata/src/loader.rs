@@ -29,6 +29,19 @@ pub enum LoaderError {
     VarintOverflow,
 }
 
+// 手动 Clone：`io::Error` 不可 Clone，按 kind + 消息重建（同类型、同展示文本），
+// 其余变体逐字段复制。单飞闸需要把领导者失败原样广播给同 key 等待者（GH #671）。
+impl Clone for LoaderError {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Io(err) => Self::Io(io::Error::new(err.kind(), err.to_string())),
+            Self::NotFound { code } => Self::NotFound { code: code.clone() },
+            Self::Decode(err) => Self::Decode(err.clone()),
+            Self::VarintOverflow => Self::VarintOverflow,
+        }
+    }
+}
+
 // ── Varint 解码 ─────────────────────────────────────────────────
 
 /// 从读取器解码 protobuf varint。
