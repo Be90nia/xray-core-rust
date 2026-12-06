@@ -14004,9 +14004,11 @@ mod tests {
                 ohm,
             )
             .await;
-            // Windows UDP：服务端 relay 未就绪时发包 → ICMP port unreachable
-            // 滞留，本腿 recv 报 ConnectionReset(10054)。等 UDP relay 绑定完成。
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // 不等 relay「就绪」：同端口 UDP socket 在装配期已绑定——`spawn_one_inbound`
+            // 返回前，`build_shadowsocks_inbound` 的 `bind_ss_udp(..).await?` 已先于
+            // `spawn_inbound_serve` 完成（bd zhjhv）⇒ 此刻发出的数据报由内核排队，等
+            // relay 任务首次 recv。固定 sleep 只会把本腿窗口拉宽 200ms，正好被派发序在
+            // 后、把进程级 UDP 会话上限写成 1 的 memory_budget 用例追上（bd cnv1n）。
 
             // 客户端：masked 腿按同配置 wrap（send encode / recv decode 对称）
             let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -14034,13 +14036,18 @@ mod tests {
 
             // 整段限时：红形态 = 服务端解不开 mask → 无 dispatch 无回包 → 超时。
             let mut rbuf = vec![0u8; 2048];
-            let (n, _from) = tokio::time::timeout(
+            let recv = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 client_io.recv_from(&mut rbuf),
             )
-            .await
-            .expect("ss udp finalmask 链路超时（mask 未接线或服务端未解伪装）")
-            .expect("recv from ss udp relay");
+            .await;
+            let (n, _from) = recv
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "ss udp finalmask 链路超时（mask 未接线或服务端未解伪装），masked={masked}"
+                    )
+                })
+                .expect("recv from ss udp relay");
 
             let validator = Validator::new();
             validator.add(MemoryUser::new("u@ss.fm", account.clone())).expect("add user");
