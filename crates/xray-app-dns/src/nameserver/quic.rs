@@ -499,6 +499,9 @@ mod tests {
 
     #[tokio::test]
     async fn doq_connect_failure_returns_error() {
+        // 裸 `ClientConfig::builder()` 依赖进程级 provider；本用例不经 mock server 夹具，
+        // 须自装（否则 `--exact` 单跑 panic，全量只是碰巧被别的用例先装好）。
+        ensure_crypto_provider();
         // 连一个不存在的端口，连接应超时或失败。
         let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

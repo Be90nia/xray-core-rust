@@ -1334,6 +1334,10 @@ mod tests {
 
         use crate::mux::XmuxManager;
 
+        // 池层工厂里是裸 `rustls::ClientConfig::builder()`：依赖进程级 provider，
+        // 不自装则 `--exact` 单跑 panic（全量只是碰巧被别的用例先装好）。
+        xray_common::ensure_default_crypto_provider();
+
         let mut qp = qp_from_json("", "");
         qp.init_stream_receive_window = u64::MAX;
 
