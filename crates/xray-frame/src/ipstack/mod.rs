@@ -278,6 +278,16 @@ impl PacketStack {
         self.sockets.add(socket)
     }
 
+    /// 当前 SocketSet 内的 socket 条目数（诊断/测试观测口，bd 2npn6）。
+    ///
+    /// **非热路径指标**：遍历全部 socket（O(n)），只用于测试断言与一次性诊断，
+    /// 禁当运行时可观测指标使用。`remove_socket` 是释放 socket 收发缓冲的唯一口。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn socket_count(&self) -> usize {
+        self.sockets.iter().count()
+    }
+
     /// 移除 socket。
     pub fn remove_socket(&mut self, handle: SocketHandle) {
         // UDP 监听表以 handle 反查——sweep/防御性回收之外的任意移除路径都不留悬空表项

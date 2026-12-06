@@ -50,6 +50,10 @@ const DUPLEX_BUF: usize = 64 * 1024;
 /// 中继轮询间隔（ms）。
 const RELAY_POLL_MS: u64 = 5;
 
+/// 收尾排空时限：`close()` 后等残留数据/FIN 被对端确认的上限，超时即移除
+/// （同 inbound.rs::FINISH_DRAIN_TIMEOUT，票 97ng/2npn6）。
+const FINISH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 连接建立总时限（含握手期 RST 重试）。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -194,9 +198,10 @@ impl TcpRelay {
             let should_close = self.recv_from_smoltcp(&mut down_buf, &wake).await;
             if should_close {
                 let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.to_client).await;
-                // 对端 FIN 后本端必须回 FIN（否则对端停在 FIN_WAIT_2 永不释放）。
-                // close ≠ remove_socket：SocketSet 回收归 bd 2npn6，本票只发 FIN。
-                self.close_socket().await;
+                // 对端 FIN 后本端必须回 FIN（否则对端停在 FIN_WAIT_2 永不释放）；
+                // finish() = close 发 FIN → 排空至对端确认或超时 → 从 SocketSet 回收
+                // （bd be294 的关闭语义 + bd 2npn6 的回收，二者同一出口）。
+                self.finish().await;
                 return;
             }
 
@@ -205,8 +210,10 @@ impl TcpRelay {
                 result = tokio::io::AsyncReadExt::read(&mut self.from_client, &mut user_buf) => {
                     match result {
                         Ok(0) => {
-                            // 用户侧关闭写入
-                            self.close_socket().await;
+                            // 用户侧关闭写入：先给下游 EOF，再收尾（三出口同序，
+                            // bd 2npn6 评审 F5——下游不必等排空结束才见 EOF）
+                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.to_client).await;
+                            self.finish().await;
                             return;
                         }
                         Ok(n) => {
@@ -215,13 +222,14 @@ impl TcpRelay {
                             if self.send_to_smoltcp(&user_buf[..n], &mut down_buf, &wake).await {
                                 let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.to_client)
                                     .await;
-                                // 同上：本端回 FIN（close ≠ remove_socket，回收归 bd 2npn6）
-                                self.close_socket().await;
+                                // 同上：回 FIN 并排空回收（finish 内含 bd 2npn6 的 SocketSet 摘除）
+                                self.finish().await;
                                 return;
                             }
                         }
                         Err(_) => {
-                            self.close_socket().await;
+                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.to_client).await;
+                            self.finish().await;
                             return;
                         }
                     }
@@ -343,12 +351,45 @@ impl TcpRelay {
         }
     }
 
-    async fn close_socket(&self) {
+    /// 关闭 smoltcp socket，排空未 ACK 数据后从 SocketSet 移除。
+    ///
+    /// 票 2npn6：旧收尾只 `close()` + `poll`，socket 留在 SocketSet 里——每条
+    /// 结束连接遗留 2×64KiB 收发缓冲直到 driver 释放。`close()` 只把残留数据 +
+    /// FIN 排进 tx 队列，立即 `remove_socket` 会丢弃未确认数据、迟到 ACK 撞上无主
+    /// socket 被回 RST（同 inbound.rs::finish，票 97ng）；关闭后继续 poll 直到对端
+    /// 确认（socket 非 active）或超时，再移除。
+    ///
+    /// 两条出口分开：正常排空（对端确认）静默；排空超时（对端不确认，残留数据
+    /// 将随摘除丢弃）**必须留痕 warn**——否则截断症状不可观测（bd 2npn6 评审 F1）。
+    async fn finish(&self) {
         let mut stack = self.netstack.lock().await;
         stack.with_tcp_socket(self.handle, |s| {
             s.close();
         });
-        stack.poll(smoltcp::time::Instant::now());
+        let deadline = xray_frame::compat::clock().now_instant() + FINISH_DRAIN_TIMEOUT;
+        loop {
+            stack.poll(smoltcp::time::Instant::now());
+            if !stack.with_tcp_socket(self.handle, |s| s.is_active()) {
+                // 正常排空：对端已确认（FIN 被 ACK ⇒ 在途数据已 ACK）。
+                break;
+            }
+            if xray_frame::compat::clock().now_instant() >= deadline {
+                // 排空超时：对端未确认（死链路，或对端只 ACK 我方 FIN 而自己不 FIN
+                // ⇒ 停在 FinWait2）。此刻摘除 = 残留未 ACK 数据被丢弃 ⇒ 留痕。
+                let remote = stack.with_tcp_socket(self.handle, |s| s.remote_endpoint());
+                crate::WG_LOG.warn(format!(
+                    "wg tcp relay: close drain timeout, residual data may be dropped \
+                     handle={} remote={remote:?} error=peer ack timeout",
+                    self.handle
+                ));
+                break;
+            }
+            // 释放锁让位给 driver drain_tx（事件唤醒 + 100ms 定时器兜底把 tx 发上线路）
+            drop(stack);
+            tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
+            stack = self.netstack.lock().await;
+        }
+        stack.remove_socket(self.handle);
     }
 }
 
@@ -1715,10 +1756,11 @@ mod tests {
             warns.iter().any(|w| w.contains("downlink write failed") && w.contains("broken pipe")),
             "warn 必须带错误本体，got: {warns:?}"
         );
-        tokio::time::timeout(HANG_GUARD, relay)
-            .await
-            .expect("写失败必须沿关闭路径收尾")
-            .expect("relay task must not panic");
+        // 收尾要等对端确认 FIN（bd 2npn6 的排空），假对端须回应；
+        // 前面已注入 1000B payload（seq 5001..），对端下一序号 = 6001
+        let mut peer = TestPeer::new(65535, true);
+        peer.seq = 6001;
+        await_relay_with_peer_ack(&netstack, &mut peer, relay, HANG_GUARD).await;
     }
 
     /// bd be294 ②（outbound 中继同源）：对端优雅 FIN（CloseWait）必须被识别为
@@ -1762,10 +1804,10 @@ mod tests {
             );
         }
 
-        tokio::time::timeout(HANG_GUARD, relay)
-            .await
-            .expect("对端 FIN 后中继必须立即收尾（旧判据永不结束）")
-            .expect("relay task must not panic");
+        // 本方回 FIN 后等对端确认（bd 2npn6 排空）；对端 FIN 已注入 ⇒ 纯 ACK 即到 Closed
+        let mut peer = TestPeer::new(65535, false);
+        peer.seq = 5002;
+        await_relay_with_peer_ack(&netstack, &mut peer, relay, HANG_GUARD).await;
         let mut byte = [0u8; 1];
         let n = tokio::io::AsyncReadExt::read(&mut down_rx, &mut byte)
             .await
@@ -2572,5 +2614,249 @@ mod tests {
             Err("wireguard outbound: tcp connect timeout or failed".to_string())
         );
         assert_eq!(syns, 1, "超时路径不重试");
+    }
+
+    // ===== bd 2npn6：中继收尾必须回收 socket =====
+
+    use crate::netstack::test_packets::{TCP_ACK, TCP_SYN, make_tcp_packet};
+
+    /// 假对端 ISN（握手后发送序号从 ISN+1 起）。
+    const PEER_ISN: u32 = 5000;
+
+    /// 构造 IPv4 + TCP 定长头包（窗口可控；RX 侧不校验校验和）。
+    fn make_tcp_packet_with_window(
+        src: ([u8; 4], u16),
+        dst: ([u8; 4], u16),
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        window: u16,
+    ) -> Vec<u8> {
+        let mut pkt = make_tcp_packet(src, dst, flags, seq, ack);
+        pkt[34..36].copy_from_slice(&window.to_be_bytes());
+        pkt
+    }
+
+    /// 假对端：应答本端 tx 里的 TCP 段（SYN→SYN|ACK、FIN→FIN|ACK 或纯 ACK、
+    /// 其余→ACK），按通告窗口限制本端发送速率，并记录收到的上行 payload 字节数。
+    struct TestPeer {
+        /// 假对端下一个发送序号。
+        seq: u32,
+        /// 通告窗口——小窗口 ⇒ 本端每次 poll 最多只能发 window 字节。
+        window: u16,
+        /// 是否用 FIN|ACK 应答本端 FIN（false ⇒ 本端停在 FinWait2 等对端 FIN）。
+        answer_fin: bool,
+        /// 上行首个数据字节序号（把段偏移换算成字节数）。
+        data_start: Option<u32>,
+        /// 已收到的上行 payload 字节数（取最大偏移，抵御重传/乱序）。
+        received: usize,
+    }
+
+    impl TestPeer {
+        fn new(window: u16, answer_fin: bool) -> Self {
+            Self { seq: PEER_ISN + 1, window, answer_fin, data_start: None, received: 0 }
+        }
+
+        /// 一个周期：poll 一次、排空 tx、逐段应答。
+        fn cycle(&mut self, stack: &mut WgNetStack) {
+            use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
+
+            stack.poll(smoltcp::time::Instant::now());
+            for pkt in stack.drain_tx() {
+                let Ok(v4) = Ipv4Packet::new_checked(&pkt) else { continue };
+                if v4.next_header() != IpProtocol::Tcp {
+                    continue;
+                }
+                let Ok(tcp) = TcpPacket::new_checked(v4.payload()) else { continue };
+                let seq = tcp.seq_number().0 as u32;
+                let payload_len = tcp.payload().len() as u32;
+                if payload_len > 0 {
+                    let start = *self.data_start.get_or_insert(seq);
+                    let end = seq.wrapping_sub(start) as usize + payload_len as usize;
+                    self.received = self.received.max(end);
+                }
+                let ack = seq + payload_len + u32::from(tcp.syn()) + u32::from(tcp.fin());
+                let reply_seq = self.seq;
+                let flags = if tcp.syn() {
+                    self.seq = self.seq.wrapping_add(1);
+                    TCP_SYN | TCP_ACK
+                } else if tcp.fin() && self.answer_fin {
+                    self.seq = self.seq.wrapping_add(1);
+                    TCP_FIN | TCP_ACK
+                } else {
+                    TCP_ACK
+                };
+                stack.ingest_rx(make_tcp_packet_with_window(
+                    ([10, 0, 0, 1], 80),
+                    ([10, 0, 0, 2], tcp.src_port()),
+                    flags,
+                    reply_seq,
+                    ack,
+                    self.window,
+                ));
+            }
+        }
+    }
+
+    /// 一边等待中继收尾、一边让假对端应答本端发出的段（`finish()` 的排空需要 ACK）。
+    ///
+    /// 合流 bd 2npn6 后，中继收尾不再「发 FIN 即返回」，而是等对端确认或超时——
+    /// 用「不回应」的假对端等中继必然吃满 5s 上限（F4 形态）。
+    async fn await_relay_with_peer_ack(
+        netstack: &Arc<AsyncMutex<WgNetStack>>,
+        peer: &mut TestPeer,
+        relay: tokio::task::JoinHandle<()>,
+        bound: Duration,
+    ) {
+        tokio::time::timeout(bound, async {
+            while !relay.is_finished() {
+                peer.cycle(&mut *netstack.lock().await);
+                tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
+            }
+            relay.await.expect("relay task must not panic");
+        })
+        .await
+        .expect("中继收尾超时");
+    }
+
+    /// 建立一条已握手的 TCP 连接（10.0.0.2 → 10.0.0.1:80），返回 handle 与本端 endpoint。
+    async fn establish_test_tcp(
+        netstack: &Arc<AsyncMutex<WgNetStack>>,
+        window: u16,
+    ) -> (smoltcp::iface::SocketHandle, ([u8; 4], u16)) {
+        use smoltcp::wire::{Ipv4Packet, TcpPacket};
+
+        let mut stack = netstack.lock().await;
+        let handle = stack.add_tcp_socket();
+        stack.tcp_connect(handle, server_addr(), 80).expect("tcp connect");
+        stack.poll(smoltcp::time::Instant::now());
+        let syn = stack.drain_tx().pop().expect("SYN");
+        let ip = Ipv4Packet::new_checked(&syn).expect("ipv4");
+        let tcp = TcpPacket::new_checked(ip.payload()).expect("tcp");
+        let local = ([10, 0, 0, 2], tcp.src_port());
+        stack.ingest_rx(make_tcp_packet_with_window(
+            ([10, 0, 0, 1], 80),
+            local,
+            TCP_SYN | TCP_ACK,
+            PEER_ISN,
+            tcp.seq_number().0 as u32 + 1,
+            window,
+        ));
+        stack.poll(smoltcp::time::Instant::now());
+        stack.with_tcp_socket(handle, |s| {
+            assert_eq!(s.state(), smoltcp::socket::tcp::State::Established, "握手完成")
+        });
+        (handle, local)
+    }
+
+    /// 一轮 churn：建立 → 上行 `payload` → 用户侧 EOF → 假对端应答直到中继收尾。
+    /// 返回 (中继是否在时限内结束, 假对端收到的上行字节数)。
+    async fn churn_one(
+        netstack: &Arc<AsyncMutex<WgNetStack>>,
+        peer: &mut TestPeer,
+        payload: &[u8],
+    ) -> (bool, usize) {
+        let (handle, _local) = establish_test_tcp(netstack, peer.window).await;
+        let (mut client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, client_from_relay) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = xray_common::testing::spawn(
+            "wg-tcp-relay-churn",
+            TcpRelay {
+                from_client: relay_from_client,
+                to_client: relay_to_client,
+                netstack: Arc::clone(netstack),
+                handle,
+            }
+            .run(),
+        );
+        tokio::io::AsyncWriteExt::write_all(&mut client_to_relay, payload).await.expect("uplink");
+        tokio::io::AsyncWriteExt::shutdown(&mut client_to_relay).await.expect("client EOF");
+
+        for _ in 0..2000 {
+            peer.cycle(&mut *netstack.lock().await);
+            if relay.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(client_from_relay);
+        let finished = if relay.is_finished() {
+            relay.await.expect("relay task panicked");
+            true
+        } else {
+            relay.abort();
+            false
+        };
+        (finished, peer.received)
+    }
+
+    /// bd 2npn6 回归：中继收尾必须把 socket 从 SocketSet 移除（否则每条结束连接
+    /// 遗留 2×64KiB 收发缓冲直到 driver 释放）。变异：注释掉 `finish` 末尾的
+    /// `remove_socket` ⇒ 计数逐轮递增 ⇒ 本用例必红。
+    #[tokio::test]
+    async fn relay_close_reaps_socket_from_socket_set() {
+        let netstack = client_stack();
+        let baseline = netstack.lock().await.socket_count();
+        for round in 0..3 {
+            let mut peer = TestPeer::new(65535, true);
+            let (finished, received) = churn_one(&netstack, &mut peer, b"churn").await;
+            assert!(finished, "第 {round} 轮中继未按时收尾");
+            assert_eq!(received, 5, "第 {round} 轮上行数据未被对端收全");
+            assert_eq!(
+                netstack.lock().await.socket_count(),
+                baseline,
+                "第 {round} 轮收尾后 socket 未移除"
+            );
+        }
+    }
+
+    /// bd 2npn6 F2 回归：收尾前必须把未 ACK 的上行数据发完——否则「close → poll 一次
+    /// → 立即 remove」会把 tx 缓冲里的数据一起丢掉（对端只收到前缀）。
+    ///
+    /// 场景：假对端通告 1024B 小窗 ⇒ 本端每次 poll 最多发 1024B ⇒ 数据要多个轮次
+    /// 才发得完；断言中继收尾（socket 被摘）时对端已收全 payload。
+    /// 变异：把 `finish` 改成「close → poll 一次 → remove」⇒ 本用例必红。
+    #[tokio::test]
+    async fn relay_close_drains_unacked_payload_before_removing_socket() {
+        const PAYLOAD: &[u8] = &[0x5Au8; 16 * 1024];
+
+        let netstack = client_stack();
+        let baseline = netstack.lock().await.socket_count();
+        let mut peer = TestPeer::new(1024, true);
+        let (finished, received) = churn_one(&netstack, &mut peer, PAYLOAD).await;
+
+        assert!(finished, "中继未按时收尾");
+        assert_eq!(
+            received,
+            PAYLOAD.len(),
+            "收尾前上行数据未发完（立即 remove 会丢 tx 缓冲里的数据）"
+        );
+        assert_eq!(netstack.lock().await.socket_count(), baseline, "收尾后 socket 未移除");
+    }
+
+    /// bd 2npn6 F1 回归：排空超时（对端 ACK 我方 FIN 但自己不 FIN ⇒ 停在 FinWait2）
+    /// 必须留痕 warn——「超时即丢残留数据」是静默降级，不得无声发生。
+    #[tokio::test]
+    async fn relay_close_drain_timeout_warns() {
+        let capture = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&capture);
+        let guard = tracing::subscriber::set_default(WarnCapture(sink));
+        tracing::callsite::rebuild_interest_cache();
+
+        let netstack = client_stack();
+        let baseline = netstack.lock().await.socket_count();
+        let mut peer = TestPeer::new(65535, false);
+        let (finished, _received) = churn_one(&netstack, &mut peer, b"churn").await;
+        drop(guard);
+
+        assert!(finished, "中继未在排空上限内收尾");
+        let lines = capture.lock().join("\n");
+        assert!(lines.contains("drain timeout"), "排空超时必须留痕 warn: {lines:?}");
+        assert!(lines.contains("handle="), "warn 必须带 socket handle: {lines:?}");
+        assert!(
+            lines.contains("residual data may be dropped"),
+            "warn 必须写明残留数据可能被丢弃: {lines:?}"
+        );
+        assert_eq!(netstack.lock().await.socket_count(), baseline, "收尾后 socket 未移除");
     }
 }
