@@ -1092,7 +1092,9 @@ mod tests {
     use xray_features::{Feature, FeatureError, FeatureFactory, registry};
 
     use super::*;
-    use crate::outbound::with_dialer_proxy_hook_lock_async;
+    use crate::{
+        memory_budget::RestoreEffectiveKnobs, outbound::with_dialer_proxy_hook_lock_async,
+    };
 
     /// 集成链路测试的 freedom settings：显式 allow 全放行。
     ///
@@ -1186,7 +1188,17 @@ mod tests {
     ) -> (Vec<u16>, Arc<Instance>, Arc<SimpleOhm>, Vec<tokio::task::JoinHandle<()>>) {
         for _ in 0..5 {
             let ports = xray_common::testing::pick_free_ports(n_ports).await;
-            match with_dialer_proxy_hook_lock_async(start_full(&build(&ports))).await {
+            // 生产预算门在 `start_full` 内写三旋钮且自身不还原（bd 4jyje）：写窗口
+            // 持写方锁、返回即还原——同二进制其它写方与受害用例读窗口互斥。
+            // 写发生在 `start_full` 的首次 poll 内，锁必须覆盖 await；测试面各
+            // `#[tokio::test]` 是独立 current_thread runtime，本 runtime 无第二个
+            // 取锁者 ⇒ std 锁跨 await 不会自死锁（守卫是 wrapper struct，clippy
+            // `await_holding_lock` 不跟踪，删锁后果由判别用例钉住）。
+            let started = {
+                let _restore = RestoreEffectiveKnobs::capture();
+                with_dialer_proxy_hook_lock_async(start_full(&build(&ports))).await
+            };
+            match started {
                 Ok((inst, ohm, handles)) => return (ports, inst, ohm, handles),
                 Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
                 Err(e) => panic!("instance start: {e:?}"),
@@ -1352,7 +1364,11 @@ mod tests {
             let port_a = xray_common::testing::pick_free_ports(1).await[0];
             let mut built = two_inbound_built(port_a, port_b);
             decorate(&mut built);
-            let err = match with_dialer_proxy_hook_lock_async(start_full(&built)).await {
+            let started = {
+                let _restore = RestoreEffectiveKnobs::capture();
+                with_dialer_proxy_hook_lock_async(start_full(&built)).await
+            };
+            let err = match started {
                 Ok(_) => panic!("occupied port must abort startup"),
                 Err(e) => e,
             };
@@ -1476,7 +1492,11 @@ mod tests {
             data: b"{}".to_vec(),
         });
 
-        let err = match with_dialer_proxy_hook_lock_async(start_full(&built)).await {
+        let started = {
+            let _restore = RestoreEffectiveKnobs::capture();
+            with_dialer_proxy_hook_lock_async(start_full(&built)).await
+        };
+        let err = match started {
             Ok(_) => panic!("feature start failure must abort startup"),
             Err(e) => e,
         };

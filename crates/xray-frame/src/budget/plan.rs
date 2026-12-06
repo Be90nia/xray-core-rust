@@ -716,6 +716,46 @@ fn windows_available_physical() -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// 进程级生效旋钮的还原守卫（bd 4jyje）：本文件两处用例经 setter 把
+    /// `EFFECTIVE_MAX_CONNS` / `EFFECTIVE_MAX_UDP_SESSIONS` 写成 1/1234 且不还原，
+    /// 同二进制并行的用例读到即被静默压小。捕获原值、Drop 写回（断言 panic 的展开
+    /// 同样经过 Drop）；持写方锁防「记原值 → 写回」与另一写方交错。
+    ///
+    /// 两个旋钮的原值直读模块静态：setter 下夹到 1，写不回「未写入」（0）。握手旋钮
+    /// 静态初值 = 硬顶、setter 夹在 `[1, MAX]` ⇒ 公开读回值即精确原值。
+    struct RestoreEffectiveKnobs {
+        max_conns: usize,
+        udp_sessions: usize,
+        handshake_inflight: usize,
+        _writers: std::sync::MutexGuard<'static, ()>,
+    }
+
+    static EFFECTIVE_KNOB_WRITERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    impl RestoreEffectiveKnobs {
+        fn capture() -> Self {
+            let writers =
+                EFFECTIVE_KNOB_WRITERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self {
+                max_conns: super::EFFECTIVE_MAX_CONNS.load(std::sync::atomic::Ordering::Relaxed),
+                udp_sessions: super::EFFECTIVE_MAX_UDP_SESSIONS
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                handshake_inflight: crate::budget::effective_handshake_inflight(),
+                _writers: writers,
+            }
+        }
+    }
+
+    impl Drop for RestoreEffectiveKnobs {
+        fn drop(&mut self) {
+            // 直写静态：`set_*` 夹到 ≥1，表达不了「未写入」（0）。
+            super::EFFECTIVE_MAX_CONNS.store(self.max_conns, std::sync::atomic::Ordering::Relaxed);
+            super::EFFECTIVE_MAX_UDP_SESSIONS
+                .store(self.udp_sessions, std::sync::atomic::Ordering::Relaxed);
+            crate::budget::set_effective_handshake_inflight(self.handshake_inflight);
+        }
+    }
+
     /// 四档总预算 + 闸 + 连接数上限（对应验收 5：256/512/1024/不设 四档）。
     ///
     /// 连接数 13/32/64/170 = `total_budget / PER_CONN_UPPER_BYTES`（3MiB）——**保持
@@ -892,15 +932,39 @@ mod tests {
 
     /// 降档值与执行点读数同一事实源（bd 2026-11-08 D-02）：未写入 = 档位派生值，
     /// 写入后 `effective_max_conns()` 立即反映（桥上 `ConnSlot` 读的就是它）。
-    /// 本测试是本进程唯一写该静态的用例 ⇒ 无需串行化。
+    /// 本二进制所有写方都走 `RestoreEffectiveKnobs`（同一把写方锁）⇒ 读窗口无并发写入。
     #[test]
     fn effective_max_conns_follows_degraded_write() {
+        let _restore = RestoreEffectiveKnobs::capture();
         let plan = MemoryPlan::from_available(256 * MIB);
         assert_eq!(plan.effective_max_conns(), plan.max_conns, "未装配 = 档位派生值");
         assert_eq!(set_effective_max_conns(2), 2, "写 2 生效 2");
         assert_eq!(plan.effective_max_conns(), 2, "执行点必须读降档值");
         assert_eq!(set_effective_max_conns(0), 1, "写 0 夹到 1（全拒不可接受）");
         assert_eq!(plan.effective_max_conns(), 1);
+    }
+
+    /// 注入必红（bd 4jyje 验收）：panic 展开同样经过 Drop ⇒ 两个「写不回未写入」的
+    /// 旋钮（连接数 / UDP 会话）必须还原到原值（0 = 未写入）。
+    #[test]
+    fn effective_knobs_are_restored_even_when_the_test_panics() {
+        let baseline = {
+            let guard = RestoreEffectiveKnobs::capture();
+            (guard.max_conns, guard.udp_sessions, guard.handshake_inflight)
+        };
+        let injected = std::panic::catch_unwind(|| {
+            let _restore = RestoreEffectiveKnobs::capture();
+            set_effective_max_conns(1);
+            set_effective_max_udp_sessions(1);
+            crate::budget::set_effective_handshake_inflight(1);
+            panic!("injected: assertion failed after the caps were rewritten");
+        });
+        assert!(injected.is_err(), "注入的 panic 必须发生");
+        let after = {
+            let guard = RestoreEffectiveKnobs::capture();
+            (guard.max_conns, guard.udp_sessions, guard.handshake_inflight)
+        };
+        assert_eq!(after, baseline, "panic 展开后进程级旋钮必须已还原（0 = 未写入）");
     }
 
     #[test]
@@ -1039,9 +1103,11 @@ mod tests {
     /// bd rmbby：UDP 会话上限的**执行点读数**（未写入 ⇒ `None`，调用方回落实现常量；
     /// 写入后原样读回，0 夹到 1）。
     ///
-    /// 单测串行约束：本文件的其它用例不读此静态 ⇒ 写入不影响它们。
+    /// 本二进制所有写方都走 `RestoreEffectiveKnobs`（同一把写方锁），且它 Drop 时
+    /// 直写静态还原「未写入」（`None`）——setter 夹到 1 表达不了该状态。
     #[test]
     fn effective_max_udp_sessions_roundtrips() {
+        let _restore = RestoreEffectiveKnobs::capture();
         assert_eq!(set_effective_max_udp_sessions(1234), 1234);
         assert_eq!(effective_max_udp_sessions(), Some(1234));
         assert_eq!(set_effective_max_udp_sessions(0), 1, "写 0 = 全拒 ⇒ 夹到 1");
