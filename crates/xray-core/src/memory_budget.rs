@@ -958,6 +958,11 @@ fn check_startup_budget_with(
     Ok(())
 }
 
+/// 同 lib 测试二进制内的其它写方（`functions.rs` 的 `start_full` 入口）复用同一把
+/// 写方锁：守卫必须与本模块 `tests` 里的那份是**同一个静态**，否则锁形同虚设。
+#[cfg(test)]
+pub(crate) use tests::RestoreEffectiveKnobs;
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -966,46 +971,68 @@ mod tests {
 
     use super::*;
 
-    /// 进程级 UDP 会话上限的还原守卫（bd cnv1n）：`budget_report_with` 把本档上限写进
-    /// 进程级原子量——Tiny 档账面饱和时写的是 **1**，且不还原。同进程并行的 UDP relay
-    /// 用例此刻只要另有一条在途会话，`UdpDispatchSession::establish` 就被拒（relay 静默
-    /// 无回包 ⇒ 10s 假红）。捕获时记下原值，Drop 时写回（断言 panic 的展开同样经过
-    /// Drop）；持写方锁保证「记原值 → 写回」成对不交错（两个 writer 并行时，后写回者
-    /// 会把对方已还原的值再盖回小上限）。
-    struct RestoreUdpSessionCap {
-        previous: Option<usize>,
+    /// 进程级生效旋钮的还原守卫（bd cnv1n / bd 4jyje）：`budget_report_with` 把本档
+    /// 上限写进三个进程级原子量——UDP 会话上限、连接数上限、每监听在飞握手上限——
+    /// 且不还原。Tiny 档 UDP 会写 **1**，同进程并行的 UDP relay 用例只要另有一条在途
+    /// 会话，`UdpDispatchSession::establish` 就被拒（relay 静默无回包 ⇒ 10s 假红，
+    /// bd cnv1n）；连接/握手旋钮同族（bd 4jyje）。捕获时记下原值，Drop 时写回（断言
+    /// panic 的展开同样经过 Drop）；持写方锁保证「记原值 → 写回」成对不交错（两个
+    /// writer 并行时，后写回者会把对方已还原的值再盖回小上限）。
+    ///
+    /// 生产 `start_full` 经 `check_startup_budget` 同样无还原地写这三值——同 lib
+    /// 测试二进制的 66 处入口（`functions.rs` 两个 helper + 一处直调）也套本守卫，
+    /// 故该二进制内所有写方共用这一把锁；锁覆盖不到的读者见报告残余窗口。
+    pub(crate) struct RestoreEffectiveKnobs {
+        /// `None` = 未写入（执行点回落实现硬顶）。
+        udp_sessions: Option<usize>,
+        /// 已按执行点口径解出的生效值（`0` 未写入 ≡ 档位派生值）。
+        max_conns: usize,
+        /// 静态初值即硬顶、setter 夹在 `[1, MAX]` ⇒ 读回值可原样写回。
+        handshake_inflight: usize,
         _writers: std::sync::MutexGuard<'static, ()>,
     }
 
-    static UDP_CAP_WRITERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static EFFECTIVE_KNOB_WRITERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    impl RestoreUdpSessionCap {
-        fn capture() -> Self {
-            let writers = UDP_CAP_WRITERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    impl RestoreEffectiveKnobs {
+        pub(crate) fn capture() -> Self {
+            let writers =
+                EFFECTIVE_KNOB_WRITERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             Self {
-                previous: xray_frame::budget::plan::effective_max_udp_sessions(),
+                udp_sessions: xray_frame::budget::plan::effective_max_udp_sessions(),
+                // 本测试二进制的读方（桥 `conn_limit` / 本模块 `gate_figures`）都读
+                // `MemoryPlan::cached()` ⇒ 把 `0`（未写入）还原成它的档位派生值即执行点
+                // 等价。前提：`cached()` 是 `LazyLock`、测试无法改写（无 set 口）⇒
+                // 捕获值与还原后的执行点值在进程内恒定。
+                max_conns: xray_frame::budget::plan::MemoryPlan::cached().effective_max_conns(),
+                handshake_inflight: effective_handshake_inflight(),
                 _writers: writers,
             }
         }
     }
 
-    impl Drop for RestoreUdpSessionCap {
+    impl Drop for RestoreEffectiveKnobs {
         fn drop(&mut self) {
             // `set_*` 下夹到 1，写不回「未写入」；`None` 与实现硬顶对执行点等价
             // （`udp_session::session_cap` = `unwrap_or(MAX_UDP_SESSIONS)`），按硬顶写回。
             xray_frame::budget::plan::set_effective_max_udp_sessions(
-                self.previous.unwrap_or(MAX_UDP_SESSIONS),
+                self.udp_sessions.unwrap_or(MAX_UDP_SESSIONS),
             );
+            // 同理：`0` 未写入 ≡ 档位派生值（`effective_max_conns` 的 `0 => max_conns`），
+            // 捕获的已是该等价值 ⇒ 写回即执行点等价的「未写入」。
+            xray_frame::budget::plan::set_effective_max_conns(self.max_conns);
+            // 握手静态初值 = `HANDSHAKE_INFLIGHT_MAX`、setter 夹到 `[1, MAX]` ⇒ 精确原值。
+            set_effective_handshake_inflight(self.handshake_inflight);
         }
     }
 
-    /// 测试面调 `budget_report_with` 的唯一形态：执行点读数用后还原（见
-    /// `RestoreUdpSessionCap`）。本模块新增用例一律走它，不直调 super。
+    /// 测试面调 `budget_report_with` 的唯一形态：执行点旋钮用后还原（见
+    /// `RestoreEffectiveKnobs`）。本模块新增用例一律走它，不直调 super。
     fn isolated_budget_report(
         built: &xray_conf::BuiltConfig,
         plan: xray_frame::budget::plan::MemoryPlan,
     ) -> Result<BudgetReport, String> {
-        let _restore = RestoreUdpSessionCap::capture();
+        let _restore = RestoreEffectiveKnobs::capture();
         budget_report_with(built, plan)
     }
 
@@ -1014,8 +1041,22 @@ mod tests {
         built: &xray_conf::BuiltConfig,
         plan: xray_frame::budget::plan::MemoryPlan,
     ) -> Result<(), String> {
-        let _restore = RestoreUdpSessionCap::capture();
+        let _restore = RestoreEffectiveKnobs::capture();
         check_startup_budget_with(built, plan)
+    }
+
+    /// 生产入口 `budget_report` 的同形包装：档位取进程级真实探测值（`MemoryPlan::cached`）。
+    fn isolated_cached_budget_report(
+        built: &xray_conf::BuiltConfig,
+    ) -> Result<BudgetReport, String> {
+        let _restore = RestoreEffectiveKnobs::capture();
+        budget_report_with(built, *xray_frame::budget::plan::MemoryPlan::cached())
+    }
+
+    /// 生产入口 `check_startup_budget` 的同形包装（同上）。
+    fn isolated_cached_check_startup_budget(built: &xray_conf::BuiltConfig) -> Result<(), String> {
+        let _restore = RestoreEffectiveKnobs::capture();
+        check_startup_budget_with(built, *xray_frame::budget::plan::MemoryPlan::cached())
     }
 
     /// 注入必红（bd cnv1n 验收）：守卫作用域内 panic（断言失败的形态）也必须还原
@@ -1023,15 +1064,58 @@ mod tests {
     #[test]
     fn udp_session_cap_is_restored_even_when_the_test_panics() {
         // 读数经守卫取：持写方锁时读到的才是稳定基线（并行 writer 窗口内瞬时为 1）。
-        let read_cap = || RestoreUdpSessionCap::capture().previous.unwrap_or(MAX_UDP_SESSIONS);
+        let read_cap = || RestoreEffectiveKnobs::capture().udp_sessions.unwrap_or(MAX_UDP_SESSIONS);
         let before = read_cap();
         let injected = std::panic::catch_unwind(|| {
-            let _restore = RestoreUdpSessionCap::capture();
+            let _restore = RestoreEffectiveKnobs::capture();
             xray_frame::budget::plan::set_effective_max_udp_sessions(2);
             panic!("injected: assertion failed after the cap was rewritten");
         });
         assert!(injected.is_err(), "注入的 panic 必须发生");
         assert_eq!(read_cap(), before, "panic 展开后进程级 UDP 会话上限必须已还原");
+    }
+
+    /// 注入必红（bd 4jyje 验收）：连接数与每监听握手上限同族——panic 展开也必须还原。
+    #[test]
+    fn conn_and_handshake_caps_are_restored_even_when_the_test_panics() {
+        let baseline = {
+            let guard = RestoreEffectiveKnobs::capture();
+            (guard.max_conns, guard.handshake_inflight)
+        };
+        let injected = std::panic::catch_unwind(|| {
+            let _restore = RestoreEffectiveKnobs::capture();
+            xray_frame::budget::plan::set_effective_max_conns(1);
+            set_effective_handshake_inflight(1);
+            panic!("injected: assertion failed after the caps were rewritten");
+        });
+        assert!(injected.is_err(), "注入的 panic 必须发生");
+        let after = RestoreEffectiveKnobs::capture();
+        assert_eq!(
+            (after.max_conns, after.handshake_inflight),
+            baseline,
+            "panic 展开后连接数 / 握手在飞上限必须已还原"
+        );
+    }
+
+    /// 写方锁的判别用例（bd 4jyje 验收）：B 线程的 `capture()` 在 A 持有守卫期间
+    /// 必须阻塞，A 释放后立即完成。其余用例是「有界重试容忍瞬态」，删掉
+    /// `EFFECTIVE_KNOB_WRITERS` 也可能全绿 ⇒ 锁的必要性只能由本用例钉住。
+    #[test]
+    fn capture_blocks_while_another_guard_is_held() {
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = RestoreEffectiveKnobs::capture();
+        let waiter = std::thread::spawn(move || {
+            let _guard = RestoreEffectiveKnobs::capture();
+            tx.send(()).expect("main thread still waiting on the channel");
+        });
+        assert!(
+            rx.recv_timeout(WAIT).is_err(),
+            "另一守卫持锁期间 capture 必须阻塞（锁被删即此处先完成）"
+        );
+        drop(held);
+        rx.recv_timeout(WAIT).expect("守卫释放后 capture 必须立即完成");
+        waiter.join().expect("waiter thread");
     }
 
     /// 手搓 BuiltConfig（policy app 内联 JSON），供预算门单元测试。
@@ -1326,51 +1410,43 @@ mod tests {
     /// 运行期读数（bd uaoby R-3）必须与执行点同源：容量读**当下**单例值（运行期按
     /// 实况内存自调，不等于启动快照），软上限读同一个降档值。
     ///
-    /// 同进程并行用例会经 `budget_report_with` 改写降档值、经桥取还 in-flight 许可，读数
-    /// 窗口内这组进程级原子量可变（bd 5r60y）⇒ 有界重试到「读前快照 == 桥读数 == 读后
-    /// 快照」才断言；超限显式失败——来源不同则永不重合，仍能抓回归。
+    /// 同进程并行用例会经 `budget_report_with` 改写降档值、经桥取还 in-flight 许可。
+    /// 降档值自 bd 664f6 起**只快照一次**：本二进制所有写方共用 `EFFECTIVE_KNOB_WRITERS`
+    /// —— `budget_report_with` / `check_startup_budget_with` 直调（`isolated_*` 包装）
+    /// 与生产 `start_full` 的传递写方（`functions.rs` 两个 helper + 一处直调套同一守卫）
+    /// ⇒ 本用例持锁期间快照与桥读数之间无人改全局。不持锁的读方仍可能在写窗口内读到
+    /// 瞬态值（残余清单见 `reports/impl-4jyje-budget-iso.md` §5）。
+    /// 三个 in-flight 账本读数与旋钮无关，仍可能被桥用例并发改动 ⇒ 对其有界重试。
     #[test]
     fn runtime_stats_read_current_gate_figures() {
-        /// 实现侧四个闸读数：(容量, 占用, 背压等待, 软上限)。
-        type Figures = (usize, usize, u64, usize);
-        fn gate_figures() -> Figures {
-            let budget = xray_frame::budget::inflight::global();
-            (
-                budget.total(),
-                budget.used(),
-                budget.backpressure_waits(),
-                xray_frame::budget::plan::MemoryPlan::cached().effective_max_conns(),
-            )
-        }
+        let _writers =
+            EFFECTIVE_KNOB_WRITERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         const ATTEMPTS: usize = 200;
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let before = gate_figures();
+        let mut failure = String::new();
+        for _ in 0..ATTEMPTS {
+            let budget = xray_frame::budget::inflight::global();
+            // `EFFECTIVE_MAX_CONNS` 快照一次到局部变量，两侧断言共用（bd 664f6）。
+            let soft_limit = xray_frame::budget::plan::MemoryPlan::cached().effective_max_conns();
             let stats = bridge_runtime_stats();
-            let after = gate_figures();
+            let execution =
+                (budget.total(), budget.used(), budget.backpressure_waits(), soft_limit);
             let bridge = (
                 stats.inflight_total,
                 stats.inflight_used,
                 stats.backpressure_waits,
                 stats.soft_limit,
             );
-            if before == after && bridge == before {
+            if bridge == execution {
                 assert!(
                     stats.inflight_total > 0,
                     "容量必须非零（0 = 永不放行，等于把数据面锁死）：{stats:?}"
                 );
                 return;
             }
-            if attempt >= ATTEMPTS {
-                panic!(
-                    "运行期读数连续 {ATTEMPTS} 次尝试都无法与执行点稳定同源（读前快照 / \
-                     桥读数 / 读后快照；顺序 = 容量, 占用, 背压等待, 软上限）：{before:?} / \
-                     {bridge:?} / {after:?}；桥全量读数 {stats:?}"
-                );
-            }
+            failure = format!("桥读数 {bridge:?} / 执行点快照 {execution:?} / 桥全量 {stats:?}");
             std::thread::yield_now();
         }
+        panic!("运行期读数连续 {ATTEMPTS} 次尝试都无法与执行点稳定同源：{failure}");
     }
 
     /// E2（bd 2026-11-08 D-02）：降档 warn 文案承诺的条数 == 写进执行点的条数。
@@ -1941,7 +2017,8 @@ mod tests {
     #[test]
     fn default_config_without_policy_app_passes() {
         // x86/aarch64 CI 均无 XRAY_BUFSIZE 环境 ⇒ env 缺省 512KB/4KB，过门。
-        check_startup_budget(&xray_conf::BuiltConfig::default()).expect("缺省配置必须过预算门");
+        isolated_cached_check_startup_budget(&xray_conf::BuiltConfig::default())
+            .expect("缺省配置必须过预算门");
     }
 
     #[test]
@@ -1949,21 +2026,21 @@ mod tests {
         // 512KB（x86 缺省等值）与 0（Go 合法：limit 0 = 不排队）都过门。
         let built =
             built_with_policy(r#"{"levels": {"0": {"bufferSize": 512}, "3": {"bufferSize": 0}}}"#);
-        check_startup_budget(&built).expect("合法 bufferSize 必须过门");
+        isolated_cached_check_startup_budget(&built).expect("合法 bufferSize 必须过门");
     }
 
     #[test]
     fn cap_boundary_value_passes() {
         // 4096 KB = 4MiB = 上界本身：≤ 判定，过门。
         let built = built_with_policy(r#"{"levels": {"0": {"bufferSize": 4096}}}"#);
-        check_startup_budget(&built).expect("恰好等于上界必须过门（≤ 判定）");
+        isolated_cached_check_startup_budget(&built).expect("恰好等于上界必须过门（≤ 判定）");
     }
 
     #[test]
     fn over_cap_level_is_rejected_and_named() {
         // 256 MiB/方向：96MB 预算下一条连接即超支。
         let built = built_with_policy(r#"{"levels": {"0": {"bufferSize": 262144}}}"#);
-        let err = check_startup_budget(&built).expect_err("超上界必须拒");
+        let err = isolated_cached_check_startup_budget(&built).expect_err("超上界必须拒");
         assert!(err.contains("memory budget exceeded"), "错误必须点名预算门：{err}");
         assert!(err.contains("policy level 0"), "错误必须点名违例 level：{err}");
         assert!(err.contains("268435456"), "错误必须带换算后的字节值（262144 KB × 1024）：{err}");
@@ -1972,7 +2049,7 @@ mod tests {
     #[test]
     fn negative_level_is_unbounded_violation() {
         let built = built_with_policy(r#"{"levels": {"3": {"bufferSize": -1}}}"#);
-        let err = check_startup_budget(&built).expect_err("无界必须拒");
+        let err = isolated_cached_check_startup_budget(&built).expect_err("无界必须拒");
         assert!(err.contains("unbounded"), "错误必须点名无界：{err}");
         assert!(err.contains("policy level 3"), "错误必须点名违例 level：{err}");
     }
@@ -1983,7 +2060,7 @@ mod tests {
         let built = built_with_policy(
             r#"{"levels": {"0": {"bufferSize": -1}, "1": {"bufferSize": 8192}}}"#,
         );
-        let err = check_startup_budget(&built).expect_err("双违例必须拒");
+        let err = isolated_cached_check_startup_budget(&built).expect_err("双违例必须拒");
         assert!(err.contains("policy level 0"), "{err}");
         assert!(err.contains("policy level 1"), "{err}");
     }
@@ -1992,7 +2069,7 @@ mod tests {
     fn invalid_policy_json_is_reported_not_swallowed() {
         let mut built = xray_conf::BuiltConfig::default();
         built.apps.push(BuiltEntry { kind: "policy".into(), data: b"{not json".to_vec() });
-        let err = check_startup_budget(&built).expect_err("坏 JSON 必须显式报错");
+        let err = isolated_cached_check_startup_budget(&built).expect_err("坏 JSON 必须显式报错");
         assert!(err.contains("invalid policy config"), "{err}");
     }
 
@@ -2002,9 +2079,10 @@ mod tests {
     #[test]
     fn f8_buffer_size_zero_is_legal_but_negative_is_unbounded() {
         let zero = built_with_policy(r#"{"levels": {"0": {"bufferSize": 0}}}"#);
-        check_startup_budget(&zero).expect("bufferSize=0（Go 合法不排队）必须过门");
+        isolated_cached_check_startup_budget(&zero).expect("bufferSize=0（Go 合法不排队）必须过门");
         let neg = built_with_policy(r#"{"levels": {"0": {"bufferSize": -1}}}"#);
-        let err = check_startup_budget(&neg).expect_err("bufferSize=-1（无界）必须拒");
+        let err =
+            isolated_cached_check_startup_budget(&neg).expect_err("bufferSize=-1（无界）必须拒");
         assert!(err.contains("unbounded"), "{err}");
     }
 
@@ -2036,7 +2114,7 @@ mod tests {
         for i in 0..8 {
             built.inbounds.push(quic_inbound_with_recv(&format!("q{i}"), 1024 * 1024));
         }
-        let report = budget_report(&built).expect("report");
+        let report = isolated_cached_budget_report(&built).expect("report");
         assert!(report.is_ok(), "8 × 1MiB 显式缓冲 + 最小并发应过门：{:?}", report.violations);
         assert!(
             report.hard.iter().any(|(n, b)| n == "explicit udp sockets" && *b == 16 * 1024 * 1024),
@@ -2059,7 +2137,7 @@ mod tests {
         for i in 0..5 {
             built.inbounds.push(quic_inbound(&format!("q{i}")));
         }
-        let report = budget_report(&built).expect("report");
+        let report = isolated_cached_budget_report(&built).expect("report");
         assert!(
             report.is_ok(),
             "5 个缺省 QUIC 端点必须过门（bd 258qt(c)）：{:?}",
@@ -2127,7 +2205,7 @@ mod tests {
         let mut built = xray_conf::BuiltConfig::default();
         built.inbounds.push(quic_inbound("quic-in"));
         built.outbounds.push(xhttp_outbound("xhttp-out"));
-        check_startup_budget(&built).expect("同拓扑缺省 pipe 必须过门");
+        isolated_cached_check_startup_budget(&built).expect("同拓扑缺省 pipe 必须过门");
     }
 
     /// **真机回归（bd sgdwm，176 生产配置）**：7 个 xhttp 入站 + 缺省 pipe 必须过门。
@@ -2140,7 +2218,7 @@ mod tests {
         for i in 0..7 {
             built.inbounds.push(splithttp_inbound(&format!("xhttp-in-{i}")));
         }
-        check_startup_budget(&built)
+        isolated_cached_check_startup_budget(&built)
             .expect("7 个 xhttp 入站（h2 上限登记不入账）必须过门（176 生产配置回归，bd sgdwm）");
     }
 
@@ -2152,8 +2230,8 @@ mod tests {
         built.inbounds.push(quic_inbound("q1"));
         built.inbounds.push(quic_inbound("q2"));
         built.outbounds.push(xhttp_outbound("x1"));
-        let report = budget_report(&built).expect("report");
-        check_startup_budget(&built).expect("3 端点 + 缺省 pipe 必须过门");
+        let report = isolated_cached_budget_report(&built).expect("report");
+        isolated_cached_check_startup_budget(&built).expect("3 端点 + 缺省 pipe 必须过门");
         // 上限面逐项可见（错误文案/日志共用同一 summary）。
         let summary = report.summary();
         assert!(summary.contains("2 QUIC"), "上限面必须点名 QUIC 端点数：{summary}");
@@ -2164,7 +2242,7 @@ mod tests {
             kind: "policy".into(),
             data: br#"{"levels": {"0": {"bufferSize": 4096}}}"#.to_vec(),
         });
-        let report = budget_report(&built).expect("report");
+        let report = isolated_cached_budget_report(&built).expect("report");
         assert_eq!(report.hard.iter().map(|(_, b)| b).sum::<usize>(), report.projected);
         assert!(
             report
@@ -2793,7 +2871,8 @@ mod tests {
     /// 判「buffer pool 未入账」，实际在账但被一条聚合行藏住；逐项后各面可见。
     #[test]
     fn hard_floor_is_itemized_and_sums_to_total() {
-        let report = budget_report(&xray_conf::BuiltConfig::default()).expect("report");
+        let report =
+            isolated_cached_budget_report(&xray_conf::BuiltConfig::default()).expect("report");
         for key in [
             "floor: xray_buf pool",
             "floor: splithttp shared block pool",
