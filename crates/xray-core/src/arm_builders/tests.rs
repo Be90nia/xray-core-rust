@@ -26,7 +26,9 @@ use super::InboundCtx;
 use crate::{
     arm_registry::{lookup_inbound_builder, lookup_outbound_builder},
     inbound::spawn_one_inbound,
-    outbound::{BuildError, build_protocol_handler, register_outbounds},
+    outbound::{
+        BuildError, build_protocol_handler, register_outbounds, with_dialer_proxy_hook_lock,
+    },
 };
 
 /// 17 个出站协议 + 2 个 Go 老式别名（`direct`/`block`）的最小可构造 settings
@@ -299,7 +301,7 @@ async fn go_legacy_outbound_aliases_assemble_via_register_outbounds() {
         ]
     }));
     let ohm = SimpleOhm::new();
-    register_outbounds(&built, &ohm, None, None, None, None)
+    with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
         .expect("`direct`/`block` are legal Go protocols, must assemble not reject");
     let tags = ohm.list_tags();
     assert!(tags.iter().any(|t| t == "direct"), "direct alias must register: {tags:?}");
@@ -339,8 +341,10 @@ async fn mux_via_unknown_tag_rejects_config() {
             {"tag": "direct", "protocol": "freedom"}
         ]
     }));
-    let err = register_outbounds(&built, &SimpleOhm::new(), None, None, None, None)
-        .expect_err("mux via `ghost` must reject the config (bd 16uis)");
+    let err = with_dialer_proxy_hook_lock(|| {
+        register_outbounds(&built, &SimpleOhm::new(), None, None, None, None)
+    })
+    .expect_err("mux via `ghost` must reject the config (bd 16uis)");
     assert!(err.to_string().contains("ghost"), "error must name the via tag: {err}");
 
     // 正向对照：via 指向在场出站正常装配。
@@ -350,8 +354,10 @@ async fn mux_via_unknown_tag_rejects_config() {
             {"tag": "direct", "protocol": "freedom"}
         ]
     }));
-    register_outbounds(&built, &SimpleOhm::new(), None, None, None, None)
-        .expect("mux via pointing at a registered outbound must assemble");
+    with_dialer_proxy_hook_lock(|| {
+        register_outbounds(&built, &SimpleOhm::new(), None, None, None, None)
+    })
+    .expect("mux via pointing at a registered outbound must assemble");
 }
 
 /// bd 16uis（b）：blackhole outbound 坏 settings JSON 必须报错（旧实现静默
@@ -698,6 +704,175 @@ mod wireguard_serve_death {
         let tag = "wg-i1kgv-self-exit";
         let handler = new_handler(tag).await;
         let handle = spawn_wireguard_serve(
+            &ctx(),
+            tag.to_string(),
+            CancellationToken::new(),
+            Arc::clone(&handler),
+        );
+        // 注入「自行结束」（permit 留存 ⇒ 主任务是否已启动都不影响时序）。
+        handler.inject_main_task_exit();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("主任务自行结束后 serve 句柄必须收敛")
+            .expect("监视壳自身不得 panic");
+        let reason = died(tag).expect("主任务自行结束必须落死亡台账");
+        assert!(reason.contains("injected exit"), "reason 必须指向真实原因，got: {reason}");
+        assert!(!reason.contains("listener gone"), "reason 不得是旧的假死亡文案：{reason}");
+    }
+}
+
+// ============ bd kl09u：tuic 入站 serve 死亡记账 ============
+
+/// tuic 的 `start()` 同 WG（见上）：只把 accept 循环投进 handler 自持 scope 便返回
+/// （不是 serve loop），监视壳却把「serve future 结束 + 令牌未取消」判为死亡 ⇒ 每次
+/// 启动都记一条假死亡 `serve loop ended without error (listener gone)`，且停机后
+/// accept 循环无人去停。三条契约同 i1kgv：①生产入口启动不记账；②停机不记账且主任务
+/// 确实终止；③主任务自行结束仍记账，reason 指向真实原因。
+mod tuic_serve_death {
+    use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+    use xray_app_dispatcher::{DispatchHandler, default::SimpleOhm};
+    use xray_common::net::destination::Destination;
+    use xray_conf::{BuiltEntry, BuiltInbound};
+    use xray_transport::link::Link;
+
+    use crate::{
+        arm_builders::inbound::spawn_tuic_serve,
+        inbound::{dead_inbound_serves, parse_tuic_inbound_config, spawn_one_inbound},
+    };
+
+    /// 默认出站替身（tuic 装配门要求有 default handler；dispatch 不做事）。
+    #[derive(Debug)]
+    struct FakeOutbound;
+
+    impl DispatchHandler for FakeOutbound {
+        fn tag(&self) -> &str {
+            "tuic-kl09u-fake-outbound"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            _link: Link,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+            Box::pin(async {})
+        }
+    }
+
+    fn fake_dispatch() -> Arc<dyn DispatchHandler> {
+        Arc::new(FakeOutbound)
+    }
+
+    /// 最小合法 tuic 入站 settings（uuid + password 必填；证书缺省 rcgen 自签）。
+    fn settings() -> serde_json::Value {
+        json!({"uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "password": "kl09u"})
+    }
+
+    fn built_inbound(tag: &str) -> BuiltInbound {
+        BuiltInbound {
+            entry: BuiltEntry {
+                kind: "tuic".to_string(),
+                data: serde_json::to_vec(&settings()).expect("settings"),
+            },
+            tag: tag.to_string(),
+            port: Some(0),
+            listen: Some("127.0.0.1".to_string()),
+            stream_settings_json: None,
+            sniffing_json: None,
+        }
+    }
+
+    /// 经生产解析器建 handler（`127.0.0.1:0` ⇒ 绑临时端口）。
+    fn new_handler() -> Arc<xray_proxy_tuic::TuicInboundHandler> {
+        let data = serde_json::to_vec(&settings()).expect("settings");
+        Arc::new(
+            parse_tuic_inbound_config(&data, "127.0.0.1:0", None)
+                .expect("tuic inbound handler")
+                .with_dispatch(fake_dispatch()),
+        )
+    }
+
+    fn ctx() -> Arc<xray_frame::PluginContext> {
+        Arc::new(xray_frame::PluginContext::for_plugin("tuic-kl09u"))
+    }
+
+    fn died(tag: &str) -> Option<String> {
+        dead_inbound_serves().into_iter().find(|(t, _)| t == tag).map(|(_, r)| r)
+    }
+
+    /// 验收 ①：生产入口启动 tuic 入站后不记死亡，运行期 serve 壳也不得自行结束。
+    ///
+    /// 修前：serve future = `start()`（立即返回）⇒ 壳随即结束并落死亡台账。
+    #[tokio::test]
+    async fn tuic_inbound_start_does_not_record_serve_death() {
+        let tag = "tuic-kl09u-start";
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(fake_dispatch());
+        let token = CancellationToken::new();
+        let handle = spawn_one_inbound(&built_inbound(tag), ohm, None, token.clone(), None)
+            .await
+            .expect("tuic inbound 装配")
+            .expect("tuic inbound 必返回 serve 句柄");
+        // 让渡推进 serve 壳到它的第一个等待点（修后：等主任务结局；修前：已结束）。
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !handle.is_finished(),
+            "运行期 serve 壳不得结束（修前 start() 立即返回 ⇒ 壳结束并记假死亡）"
+        );
+        assert_eq!(died(tag), None, "启动不是死亡（bd kl09u）");
+
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("停机后 serve 句柄必须收敛")
+            .expect("监视壳自身不得 panic");
+        assert_eq!(died(tag), None, "停机不是死亡");
+    }
+
+    /// 验收 ②：停机不记账，且主任务确实终止（让渡等终局，不用计时断言）；排空后
+    /// arm scope 的 in_flight 归零。
+    #[tokio::test]
+    async fn tuic_shutdown_stops_main_task_without_death() {
+        let tag = "tuic-kl09u-shutdown";
+        let handler = new_handler();
+        let ctx = ctx();
+        let token = CancellationToken::new();
+        let handle = spawn_tuic_serve(&ctx, tag.to_string(), token.clone(), Arc::clone(&handler));
+        // 确定性排序：先等主任务真的被启动，再停机——否则监视壳可能先判令牌、
+        // serve future 从未被 poll（主任务压根没起，后面的「已终局」断言无意义）。
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !handler.main_task_started() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("serve future 必须先启动 tuic 主任务");
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("停机后 serve 句柄必须收敛")
+            .expect("监视壳自身不得 panic");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !handler.main_task_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("停机后 tuic 主任务必须已终局（不能只靠 future drop 停任务）");
+        assert_eq!(ctx.arm_scope().in_flight(), 0, "排空后 arm scope in_flight 必须归零");
+        assert_eq!(died(tag), None, "停机不是死亡");
+    }
+
+    /// 验收 ③：主任务自行结束 ⇒ 死亡台账一条，reason 指向真实原因。
+    #[tokio::test]
+    async fn tuic_main_task_self_exit_records_real_reason() {
+        let tag = "tuic-kl09u-self-exit";
+        let handler = new_handler();
+        let handle = spawn_tuic_serve(
             &ctx(),
             tag.to_string(),
             CancellationToken::new(),

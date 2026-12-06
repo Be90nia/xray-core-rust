@@ -1092,6 +1092,7 @@ mod tests {
     use xray_features::{Feature, FeatureError, FeatureFactory, registry};
 
     use super::*;
+    use crate::outbound::with_dialer_proxy_hook_lock_async;
 
     /// 集成链路测试的 freedom settings：显式 allow 全放行。
     ///
@@ -1185,7 +1186,7 @@ mod tests {
     ) -> (Vec<u16>, Arc<Instance>, Arc<SimpleOhm>, Vec<tokio::task::JoinHandle<()>>) {
         for _ in 0..5 {
             let ports = xray_common::testing::pick_free_ports(n_ports).await;
-            match start_full(&build(&ports)).await {
+            match with_dialer_proxy_hook_lock_async(start_full(&build(&ports))).await {
                 Ok((inst, ohm, handles)) => return (ports, inst, ohm, handles),
                 Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
                 Err(e) => panic!("instance start: {e:?}"),
@@ -1351,7 +1352,7 @@ mod tests {
             let port_a = xray_common::testing::pick_free_ports(1).await[0];
             let mut built = two_inbound_built(port_a, port_b);
             decorate(&mut built);
-            let err = match start_full(&built).await {
+            let err = match with_dialer_proxy_hook_lock_async(start_full(&built)).await {
                 Ok(_) => panic!("occupied port must abort startup"),
                 Err(e) => e,
             };
@@ -1475,7 +1476,7 @@ mod tests {
             data: b"{}".to_vec(),
         });
 
-        let err = match start_full(&built).await {
+        let err = match with_dialer_proxy_hook_lock_async(start_full(&built)).await {
             Ok(_) => panic!("feature start failure must abort startup"),
             Err(e) => e,
         };
