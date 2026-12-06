@@ -707,27 +707,36 @@ mod tests {
     /// bd cjwc G6（Go outbound.go:190）：dial 拒绝退避 5 次。dial_system 带内部
     /// 16s connect timeout 污染虚拟时钟 → 真实时钟断言 sleep 阶梯下界
     /// （末次失败不再延迟：0+200+400+600=1200ms）+ 最终返回错误。
+    ///
+    /// 目标端口取 0（**永不可占用**：`bind(0)` 的语义是「分配临时端口」，没有
+    /// 任何 socket 能 listen 在 0 上），不用「绑定后立即释放的临时端口」——bd
+    /// u4n98：释放的端口在 1.2s 重试窗内可被并发用例/进程重新绑定（Linux 端口
+    /// rover 顺序分配；实测 4 线程并发 `bind(0)`，50 ms 窗口命中释放端口的比例
+    /// 3%），一旦被监听则 connect 成功、`dial_server_conn` 返回 Ok ⇒ 假红（现场
+    /// 红行是 `dial to closed listener must fail`，错误文本为空即 r=Ok）。
     #[tokio::test]
     async fn dial_server_conn_backs_off_five_times() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener); // 立即关闭 → connect 全拒
-
         let cfg = VlessOutboundConfig::new(
             UUID::new(),
             Address::IPv4(std::net::Ipv4Addr::LOCALHOST),
-            Port::new(port),
+            Port::new(0),
         );
         let start = std::time::Instant::now();
-        let r = dial_server_conn(&cfg).await;
+        // 兜底（真挂死能被发现）：上界取产品自身的重试最坏值——5 次尝试各受
+        // sysdial 的 DEFAULT_DIAL_TIMEOUT(16s) 约束，加 1200ms 阶梯；超时即判
+        // 挂死，用例失败而不是把 CI 作业拖到 timeout-minutes。这里刻意不设
+        // 「贴近期望值」的墙钟上界：停顿/高负载把 1.2s 拉长任意倍数是环境噪声，
+        // 拿它当缺陷信号只会制造假红。
+        let r = tokio::time::timeout(std::time::Duration::from_secs(90), dial_server_conn(&cfg))
+            .await
+            .expect("dial_server_conn hung: 5 × 16s dial timeout + 1200ms ladder exhausted");
         let elapsed = start.elapsed();
 
-        assert!(r.is_err(), "dial to closed listener must fail: {}", r.err().unwrap_or_default());
+        assert!(r.is_err(), "dial to port 0 must fail: {}", r.err().unwrap_or_default());
         assert!(
             elapsed >= std::time::Duration::from_millis(1200),
             "5 attempts need the 1200ms backoff ladder, got {elapsed:?}"
         );
-        assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
     }
 
     /// 构造一帧 XUDP（link 侧表示）：`[meta][2B len][payload]`。

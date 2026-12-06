@@ -2690,6 +2690,17 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         // current_thread 测试运行时：thread-local 订阅者跨 await 有效。
         let _guard = tracing::subscriber::set_default(CaptureEvents { sink: Arc::clone(&events) });
+        // bd w8ez8：本 callsite 的 interest 是**进程级**缓存，只在首次执行时计算。若首次
+        // 执行落在没有 thread-local 订阅者的并发兄弟用例线程（tracing `Rebuilder::JustOne`
+        // 用调用线程的 default 判定 ⇒ NoSubscriber ⇒ `Interest::never`），此后 `event!`
+        // 直接短路——本用例再装订阅者也只捕到空（停顿/低核机器上 1/300）。故先在**本线程**
+        // 预热一条同 callsite 事件把注册抢下来（此刻 default = 本用例订阅者 ⇒ always，
+        // 与别的订阅者 AND 后也只会是 sometimes：两种都会在发射时问本线程的订阅者）。
+        redline::event(
+            RedlineSite::VisionSpliceEvent,
+            tracing::Level::DEBUG,
+            format_args!("warmup: register this callsite on the test thread"),
+        );
 
         // 切碎批：record 头声明的长度大于批内实际字节 ⇒ is_complete_record_slices false
         client.write_all(&app[..app.len() - 1]).await.unwrap();
