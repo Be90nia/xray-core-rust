@@ -2522,6 +2522,15 @@ fn udp_try_dispatch<T>(tx: &tokio::sync::mpsc::Sender<T>, item: T, dropped: &mut
     }
 }
 
+/// 建派发会话失败留痕限频：首条 + 每 1024 条（同 `udp_try_dispatch` 口径）。
+///
+/// 计数器**作用域 = serve 循环（每入站实例一份）**，跨该入口按包重建的所有 relay
+/// 任务共享——relay 会话按包重建，每 relay 自持计数器等于每个都是「首条」。
+fn udp_establish_failure_logged(failures: &AtomicU64) -> bool {
+    let n = failures.fetch_add(1, Ordering::Relaxed) + 1;
+    n == 1 || n % 1024 == 0
+}
+
 /// SS Legacy UDP relay 入口。
 /// 对应 Go `proxy/shadowsocks/server.go::handleUDPPayload`：recv_from →
 /// decode_udp_packet（匹配用户 + 解出目标/payload）→ 按客户端源地址分发到
@@ -2539,6 +2548,8 @@ pub async fn serve_ss_udp(
     let mut buf = vec![0u8; 65_536];
     let mut clients: HashMap<SocketAddr, tokio::sync::mpsc::Sender<SsUdpItem>> = HashMap::new();
     let mut dropped: u64 = 0;
+    // 建派发会话失败计数：跨本入口按包重建的全部 relay 共享（每 relay 自持 = 仍按包刷屏）。
+    let establish_failures = Arc::new(AtomicU64::new(0));
     loop {
         let (n, client) = match udp.recv_from(&mut buf).await {
             Ok(v) => v,
@@ -2577,11 +2588,12 @@ pub async fn serve_ss_udp(
             let relay_udp = Arc::clone(&udp);
             let relay_handler = Arc::clone(&handler);
             let ctx_pin = Arc::clone(&plugin_ctx);
+            let relay_failures = Arc::clone(&establish_failures);
             plugin_ctx
                 .spawn(async move {
                     // scope 生命周期锚：client 会话任务存活期间 arm scope 不 drop
                     let _ctx = ctx_pin;
-                    ss_udp_client_relay(relay_udp, client, rx, relay_handler).await;
+                    ss_udp_client_relay(relay_udp, client, rx, relay_handler, relay_failures).await;
                 })
                 .at_shutdown("ss udp client relay");
             tx
@@ -2605,6 +2617,7 @@ async fn ss_udp_client_relay(
     client: SocketAddr,
     mut rx: tokio::sync::mpsc::Receiver<SsUdpItem>,
     handler: Arc<dyn DispatchHandler>,
+    establish_failures: Arc<AtomicU64>,
 ) {
     use xray_proxy_ss::protocol::encode_udp_packet_into;
     // bd kol4a：源 + 协议名随 relay 下传（GlobalID 白名单族 "shadowsocks"）。
@@ -2626,7 +2639,18 @@ async fn ss_udp_client_relay(
                 match item {
                     Some((dest, payload, acct)) => {
                         account = Some(acct);
-                        if session.send_packet(&dest, &payload).await.is_err() {
+                        // bd xahsj：建派发会话失败（典型：进程级 UDP 会话上限）必须
+                        // 默认可见——旧实现直接 break，运维只见「无回包」。限频判定
+                        // 在失败当次自增：首条 + 每 1024 条留痕。
+                        if let Err(e) = session.send_packet(&dest, &payload).await {
+                            if udp_establish_failure_logged(&establish_failures) {
+                                tracing::warn!(
+                                    protocol = "shadowsocks",
+                                    client = %client,
+                                    error = %e,
+                                    "ss udp dispatch session failed; ending client relay"
+                                );
+                            }
                             break;
                         }
                         idle = Budget::tokio().deadline(SS_UDP_IDLE_TIMEOUT);
@@ -2695,6 +2719,8 @@ pub async fn serve_ss2022_udp(
     let mut server_sessions: HashMap<u64, (Arc<ServerUdpSession2022>, std::time::Instant)> =
         HashMap::new();
     let mut dropped: u64 = 0;
+    // 建派发会话失败计数：跨本入口按包重建的全部 relay 共享（每 relay 自持 = 仍按包刷屏）。
+    let establish_failures = Arc::new(AtomicU64::new(0));
     loop {
         let (n, client) = match udp.recv_from(&mut buf).await {
             Ok(v) => v,
@@ -2767,6 +2793,7 @@ pub async fn serve_ss2022_udp(
             let relay_handler = Arc::clone(&handler);
             let relay_session = Arc::clone(&session);
             let ctx_pin = Arc::clone(&plugin_ctx);
+            let relay_failures = Arc::clone(&establish_failures);
             plugin_ctx
                 .spawn(async move {
                     // scope 生命周期锚：session relay 存活期间 arm scope 不 drop
@@ -2777,6 +2804,7 @@ pub async fn serve_ss2022_udp(
                         Some(relay_session),
                         rx,
                         relay_handler,
+                        relay_failures,
                     )
                     .await;
                 })
@@ -2807,6 +2835,8 @@ pub async fn serve_ss2022_relay_udp(
     type Item = (Destination, Vec<u8>, SocketAddr);
     let mut sessions: HashMap<u64, tokio::sync::mpsc::Sender<Item>> = HashMap::new();
     let mut dropped: u64 = 0;
+    // 建派发会话失败计数：跨本入口按包重建的全部 relay 共享（每 relay 自持 = 仍按包刷屏）。
+    let establish_failures = Arc::new(AtomicU64::new(0));
     loop {
         let (n, client) = match udp.recv_from(&mut buf).await {
             Ok(v) => v,
@@ -2833,11 +2863,20 @@ pub async fn serve_ss2022_relay_udp(
             let relay_udp = Arc::clone(&udp);
             let relay_handler = Arc::clone(&handler);
             let ctx_pin = Arc::clone(&plugin_ctx);
+            let relay_failures = Arc::clone(&establish_failures);
             plugin_ctx
                 .spawn(async move {
                     // scope 生命周期锚：session relay 存活期间 arm scope 不 drop
                     let _ctx = ctx_pin;
-                    ss2022_udp_client_relay(relay_udp, client, None, rx, relay_handler).await;
+                    ss2022_udp_client_relay(
+                        relay_udp,
+                        client,
+                        None,
+                        rx,
+                        relay_handler,
+                        relay_failures,
+                    )
+                    .await;
                 })
                 .at_shutdown("ss2022 udp client relay");
             tx
@@ -2862,6 +2901,7 @@ async fn ss2022_udp_client_relay(
     session: Option<Arc<xray_proxy_ss::ss2022::packet::ServerUdpSession2022>>,
     mut rx: tokio::sync::mpsc::Receiver<(Destination, Vec<u8>, SocketAddr)>,
     handler: Arc<dyn DispatchHandler>,
+    establish_failures: Arc<AtomicU64>,
 ) {
     // bd kol4a：源 + 协议名随 relay 下传（GlobalID 白名单族 "shadowsocks"）。
     // client 随每包更新（最新源地址），会话建立取首包源——Go udpNat entry 同语义。
@@ -2882,7 +2922,17 @@ async fn ss2022_udp_client_relay(
                 match item {
                     Some((dest, payload, src)) => {
                         client = src;
-                        if dispatch.send_packet(&dest, &payload).await.is_err() {
+                        // bd xahsj：同 ss_udp_client_relay——建派发会话失败必须留痕，
+                        // 失败当次自增判定：首条 + 每 1024 条（计数器跨 relay 共享）。
+                        if let Err(e) = dispatch.send_packet(&dest, &payload).await {
+                            if udp_establish_failure_logged(&establish_failures) {
+                                tracing::warn!(
+                                    protocol = "shadowsocks-2022",
+                                    client = %client,
+                                    error = %e,
+                                    "ss2022 udp dispatch session failed; ending client relay"
+                                );
+                            }
                             break;
                         }
                         idle = Budget::tokio().deadline(SS_UDP_IDLE_TIMEOUT);
@@ -6875,6 +6925,20 @@ mod tests {
     };
 
     use super::*;
+
+    /// bd xahsj：建派发会话失败留痕限频口径——首条 + 每 1024 条；计数器挂在
+    /// serve 循环侧、跨按包重建的 relay 共享（每 relay 自持计数器 = 每个都是「首条」）。
+    #[test]
+    fn udp_establish_failure_warns_throttle_to_first_and_every_1024th() {
+        let failures = AtomicU64::new(0);
+        let mut logged = Vec::new();
+        for _ in 0..2048 {
+            if udp_establish_failure_logged(&failures) {
+                logged.push(failures.load(Ordering::Relaxed));
+            }
+        }
+        assert_eq!(logged, vec![1, 1024, 2048]);
+    }
 
     /// bd m1oa：inbound dispatch 失败必须留痕。`DispatchHandler::dispatch`
     /// 返回 `()`（错误不走返回通道），可观测面在

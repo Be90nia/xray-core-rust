@@ -576,6 +576,8 @@ where
     W: AsyncWrite + Unpin,
 {
     let udp_dest = Destination::udp(dest.address().clone(), dest.port());
+    // bd xahsj：失败留痕要用用户身份，但 access 随会话移交后不可读 → 先留一份。
+    let user_email = access.email.clone();
     let mut session = UdpDispatchSession::new(handler).with_access(access);
 
     // up：解密 request chunk（与 pump_request_body 同构）→ channel 交 relay。
@@ -644,7 +646,13 @@ where
                     pkt = up_rx.recv() => {
                         match pkt {
                             Some(p) => {
-                                if session.send_packet(&udp_dest, &p).await.is_err() {
+                                // bd xahsj：建派发会话失败（典型：进程级 UDP 会话上限）
+                                // 旧实现直接 break，一条日志都没有。
+                                if let Err(e) = session.send_packet(&udp_dest, &p).await {
+                                    crate::VMESS_LOG.warn(format!(
+                                        "vmess udp dispatch session failed protocol=vmess \
+                                         dest={udp_dest} user={user_email} error={e}"
+                                    ));
                                     break; // dispatch link 已断
                                 }
                                 continue;
