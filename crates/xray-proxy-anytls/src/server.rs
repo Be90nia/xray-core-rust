@@ -659,8 +659,21 @@ mod tests {
         addr
     }
 
+    /// rustls 进程级 CryptoProvider：夹具内先装（幂等；同 crate `inbound.rs` /
+    /// `outbound.rs` 测试夹具同款）。裸 `builder()` 依赖它——夹具不自装时用例单跑
+    /// （`--exact`）即 panic，全量并行只是碰巧被别的用例先装好。
+    static INIT_CRYPTO: std::sync::Once = std::sync::Once::new();
+
+    fn init_crypto() {
+        INIT_CRYPTO.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+    }
+
     /// rcgen 自签证书 → (server config, cert DER)。
     fn make_server_config() -> (RustlsServerConfig, Vec<u8>) {
+        init_crypto();
+
         use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
         let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         params.distinguished_name = DistinguishedName::new();
@@ -705,6 +718,8 @@ mod tests {
         password: &str,
         server_cert_der: &[u8],
     ) -> AnytlsClient {
+        init_crypto();
+
         let mut root_store = rustls::RootCertStore::empty();
         root_store.add(server_cert_der.to_vec().into()).unwrap();
         let tls = Arc::new(
@@ -802,7 +817,6 @@ mod tests {
     #[allow(clippy::disallowed_methods, reason = "测试耗时断言配套，非生产时钟取用")]
     #[tokio::test]
     async fn stream_close_releases_server_connection() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (echo, active) = start_tracked_echo_server().await;
         let (server, cert_der) = start_server_with_password(Some("s3cret")).await;
         let client = make_client(server.local_addr, "s3cret", &cert_der);
@@ -863,7 +877,6 @@ mod tests {
     /// `vec![0u8; padding0_len]` 分配前拒绝——用裸 TLS 直连绕过 AnytlsClient。
     #[tokio::test]
     async fn oversized_padding0_len_rejected() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (server, cert_der) = start_server_with_password(Some("s3cret")).await;
         let mut root_store = rustls::RootCertStore::empty();
         root_store.add(cert_der.into()).unwrap();
@@ -906,7 +919,6 @@ mod tests {
     #[allow(clippy::disallowed_methods, reason = "测试耗时断言配套，非生产时钟取用")]
     #[tokio::test]
     async fn server_closes_connection_after_first_packet_timeout() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (server, cert_der) =
             start_server_with(Some("s3cret"), Duration::from_millis(100)).await;
         let mut root_store = rustls::RootCertStore::empty();
