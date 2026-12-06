@@ -527,7 +527,7 @@ mod tests {
         async fn read_exact_local(reader: &mut BufferedReader, dst: &mut [u8]) {
             let mut off = 0;
             while off < dst.len() {
-                let n = reader.read(&mut dst[off..]).await;
+                let n = reader.read(&mut dst[off..]).await.expect("unexpected read error");
                 assert!(n > 0, "unexpected EOF at offset {off}");
                 off += n;
             }
@@ -536,7 +536,7 @@ mod tests {
             let rd = async {
                 let mut off = 0;
                 while off < head.len() {
-                    let n = reader.read(&mut head[off..]).await;
+                    let n = reader.read(&mut head[off..]).await.expect("unexpected read error");
                     assert!(n > 0, "carrier EOF at frame {frames}");
                     off += n;
                 }

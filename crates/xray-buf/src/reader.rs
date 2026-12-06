@@ -94,54 +94,46 @@ impl BufferedReader {
     /// 从内部缓存读取数据到 dst
     ///
     /// 优先从缓存读取，缓存不足时从底层 Reader 补充。
-    pub async fn read(&mut self, dst: &mut [u8]) -> usize {
+    /// 底层读错误原样上抛（保留 `ErrorKind`/source），只有正常 EOF 返回 `Ok(0)`
+    /// ——对应 Go `BufferedReader.Read` 的 `(int, error)` 语义。
+    pub async fn read(&mut self, dst: &mut [u8]) -> Result<usize> {
         if dst.is_empty() {
-            return 0;
+            return Ok(0);
         }
 
-        if !self.buffer.is_empty() {
-            return self.buffer.read_to(dst);
+        if self.buffer.is_empty() {
+            let mb = self.reader.read_multi_buffer().await?;
+            if mb.is_empty() {
+                return Ok(0);
+            }
+            self.buffer.merge(mb);
         }
-
-        match self.reader.read_multi_buffer().await {
-            Ok(mb) => {
-                if mb.is_empty() {
-                    return 0;
-                }
-                self.buffer.merge(mb);
-                self.buffer.read_to(dst)
-            },
-            Err(_) => 0,
-        }
+        Ok(self.buffer.read_to(dst))
     }
 
     /// 从内部缓存读最多 `limit` 字节**直落** `dst` 可写区（提交写游标），返回实读字节数。
     ///
     /// 与 [`Self::read`] 同语义，差别只在目标形态：`dst` 的可写区是未初始化视图，
     /// 这里按 `Buffer::write_from` 逐块落盘，绕开「先借 `&mut [u8]` 再回拷」的第二遍搬运。
-    pub async fn read_into(&mut self, dst: &mut Buffer, limit: usize) -> usize {
+    pub async fn read_into(&mut self, dst: &mut Buffer, limit: usize) -> Result<usize> {
         // 返回值的语义是「实际写进 dst 的字节数」⇒ 请求量必须按剩余空间截断
         let limit = limit.min(dst.free());
         if limit == 0 {
-            return 0;
+            return Ok(0);
         }
         if self.buffer.is_empty() {
-            match self.reader.read_multi_buffer().await {
-                Ok(mb) => {
-                    if mb.is_empty() {
-                        return 0;
-                    }
-                    self.buffer.merge(mb);
-                },
-                Err(_) => return 0,
+            let mb = self.reader.read_multi_buffer().await?;
+            if mb.is_empty() {
+                return Ok(0);
             }
+            self.buffer.merge(mb);
         }
         let piece = self.buffer.split_bytes(limit);
         let n = piece.len();
         for buf in piece.iter() {
             dst.write_from(buf.bytes());
         }
-        n
+        Ok(n)
     }
 
     /// 读取 MultiBuffer（内部实现）
@@ -288,9 +280,67 @@ mod tests {
         let mut reader = BufferedReader::new(inner);
 
         let mut dst = [0u8; 5];
-        let n = reader.read(&mut dst).await;
+        let n = reader.read(&mut dst).await.expect("read failed");
         assert_eq!(n, 5);
         assert_eq!(&dst, b"hello");
+    }
+
+    /// 底层读错误必须原样上抛（保留 `ErrorKind`），不得伪装成 EOF（bd 841mj /
+    /// GH #658）：变回 `Err(_) => Ok(0)` 即红。
+    #[tokio::test]
+    async fn test_buffered_reader_propagates_underlying_read_error() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        use tokio::io::ReadBuf;
+
+        /// 每次读都返回 ConnectionReset 的假读源。
+        struct ResetReader;
+
+        impl tokio::io::AsyncRead for ResetReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset by peer",
+                )))
+            }
+        }
+
+        let mut reader = BufferedReader::new(new_reader(ResetReader));
+
+        let mut dst = [0u8; 8];
+        let err = reader.read(&mut dst).await.expect_err("reset must not be reported as EOF");
+        assert!(
+            matches!(&err, io::Error::ReadIo(e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+            "read must preserve underlying ErrorKind, got {err:?}"
+        );
+
+        let mut dst = Buffer::new();
+        let err =
+            reader.read_into(&mut dst, 8).await.expect_err("reset must not be reported as EOF");
+        assert!(
+            matches!(&err, io::Error::ReadIo(e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+            "read_into must preserve underlying ErrorKind, got {err:?}"
+        );
+    }
+
+    /// 正常 EOF 仍是 `Ok(0)`（不得因传播错误而把干净关闭改成 Err）。
+    #[tokio::test]
+    async fn test_buffered_reader_eof_is_ok_zero() {
+        let inner = make_cursor_reader(b"");
+        let mut reader = BufferedReader::new(inner);
+
+        let mut dst = [0u8; 8];
+        assert_eq!(reader.read(&mut dst).await.expect("read failed"), 0);
+
+        let mut dst = Buffer::new();
+        assert_eq!(reader.read_into(&mut dst, 8).await.expect("read failed"), 0);
     }
 
     #[tokio::test]
