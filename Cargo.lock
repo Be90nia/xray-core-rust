@@ -6091,6 +6091,7 @@ name = "xray-crypto"
 version = "0.1.0"
 dependencies = [
  "aes 0.9.1",
+ "aes-gcm",
  "cfb-mode",
  "chacha20 0.10.0",
  "chacha20poly1305 0.11.0-rc.3",
