@@ -28,22 +28,37 @@ use crate::{
 /// 对应 Go common/signal/notifier.go：多次写产生多个 signal，读端逐次消费
 /// （Go `Notifier.Wait` 的 `Swap(0)>0 return nil chan` 语义）。
 ///
-/// **waker 槽（bd 34nk）**：poll-based 等待（读/写端直驱
+/// **waker 槽（bd 34nk / bd 1iy99）**：poll-based 等待（读/写端直驱
 /// `poll_read_multi_buffer` / `poll_write_multi_buffer`）下，等待 future 若
 /// 每次 poll 重建，其内部 waiter 注册随 future drop 销毁——后到的 signal 只
 /// 剩计数、不再有任何 waker → 读端永久失唤醒（只能等调用方自己的超时轮询）。
-/// waker 存槽跨 poll 存活，注册持续有效；signal 时取走唤醒。
+/// 注册跨 poll 存活，signal 时取走唤醒。
+///
+/// 每个等待者持一张 [`WaiterTicket`]（id 唯一）；票据 drop 即注销自己的条目
+/// ⇒ 取消的读/写 future、被丢的 Reader/Writer 不再把 waker（及其任务 Arc 图）
+/// 留在注册表里（bd 1iy99）。
 struct CountingNotify {
     count: AtomicU64,
-    /// poll 等待的 waker 槽（跨 poll 存活）。
+    /// 等待者表：票据 id → waker。
     /// 用**列表**而非单槽：pipe 允许多写者/多读者（Go pipe 语义），单槽会让
     /// 其余等待者永不被唤醒（close 时全体挂起 = 死锁）。
-    wakers: parking_lot::Mutex<Vec<std::task::Waker>>,
+    waiters: parking_lot::Mutex<Vec<Waiter>>,
+    /// 票据 id 分配器。
+    next_ticket: AtomicU64,
+}
+
+struct Waiter {
+    ticket: u64,
+    waker: std::task::Waker,
 }
 
 impl CountingNotify {
     fn new() -> Self {
-        Self { count: AtomicU64::new(0), wakers: parking_lot::Mutex::new(Vec::new()) }
+        Self {
+            count: AtomicU64::new(0),
+            waiters: parking_lot::Mutex::new(Vec::new()),
+            next_ticket: AtomicU64::new(0),
+        }
     }
 
     /// 发一个 signal，计数 +1。多次 signal 会累积；首个 signal 唤醒等待者。
@@ -53,34 +68,46 @@ impl CountingNotify {
         }
     }
 
-    /// 唤醒全部等待者（signal 与 close 路径共用）。
+    /// 唤醒全部等待者（signal 与 close 路径共用）。取值后锁外唤醒。
     fn wake_all(&self) {
-        let wakers = std::mem::take(&mut *self.wakers.lock());
-        for w in wakers {
-            w.wake();
+        let waiters = std::mem::take(&mut *self.waiters.lock());
+        for w in waiters {
+            w.waker.wake();
         }
     }
 
-    /// 注册 waker（跨 poll 存活）：同一任务重复 poll 覆盖旧条目，不堆积。
-    fn register(&self, waker: &std::task::Waker) {
-        let mut wakers = self.wakers.lock();
-        match wakers.iter_mut().find(|w| w.will_wake(waker)) {
-            Some(slot) => *slot = waker.clone(),
-            None => wakers.push(waker.clone()),
+    /// 分配一张新票据。
+    fn new_ticket(&self) -> u64 {
+        self.next_ticket.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// 注册/刷新票据对应 waker（同一票据重复 poll 原地覆盖，不堆积）。
+    fn register(&self, ticket: u64, waker: &std::task::Waker) {
+        let mut waiters = self.waiters.lock();
+        match waiters.iter_mut().find(|w| w.ticket == ticket) {
+            Some(slot) => slot.waker = waker.clone(),
+            None => waiters.push(Waiter { ticket, waker: waker.clone() }),
         }
+    }
+
+    /// 注销票据（幂等：条目可能已被 `wake_all` 取走）。
+    fn unregister(&self, ticket: u64) {
+        self.waiters.lock().retain(|w| w.ticket != ticket);
     }
 
     /// 等待 signal：swap 全部 count，如果 >0 立即返回；否则挂起等唤醒。
     /// 对应 Go Notifier.Wait 的 `Swap(0)>0 return nil chan` 语义。
-    /// waker 存槽跨 poll 保活（读/写端 poll 直驱的性命攸关语义，见结构注释）。
-    /// 返回 true = 有 signal 待消费。
-    fn poll_wait(&self, cx: &mut Context<'_>) -> bool {
+    /// 票据跨 poll 保活（读/写端 poll 直驱的性命攸关语义，见结构注释）。
+    /// 返回 true = 有 signal 待消费（已注销票据，不再算等待者）。
+    fn poll_wait(&self, cx: &mut Context<'_>, ticket: u64) -> bool {
         if self.count.swap(0, Ordering::SeqCst) > 0 {
+            self.unregister(ticket);
             return true;
         }
-        self.register(cx.waker());
+        self.register(ticket, cx.waker());
         // 双检：注册窗口内到达的 signal 直接消费（防丢唤醒）
         if self.count.swap(0, Ordering::SeqCst) > 0 {
+            self.unregister(ticket);
             return true;
         }
         false
@@ -92,6 +119,33 @@ enum State {
     Open,
     Closed,
     Errord,
+}
+
+/// 等待方向（读端等数据 / 写端等空间，各一套信号）。
+#[derive(Clone, Copy)]
+enum SignalKind {
+    Read,
+    Write,
+}
+
+/// 等待票据：向 [`CountingNotify`] 注册后，drop 即注销自己的条目。
+/// 读/写 future 被取消、Reader/Writer 被丢弃时，waker 不再滞留注册表（bd 1iy99）。
+struct WaiterTicket {
+    shared: Arc<PipeShared>,
+    kind: SignalKind,
+    id: u64,
+}
+
+impl WaiterTicket {
+    fn new(shared: &Arc<PipeShared>, kind: SignalKind) -> Self {
+        Self { id: shared.notify(kind).new_ticket(), shared: shared.clone(), kind }
+    }
+}
+
+impl Drop for WaiterTicket {
+    fn drop(&mut self) {
+        self.shared.notify(self.kind).unregister(self.id);
+    }
 }
 
 // ========== 选项 ==========
@@ -148,6 +202,14 @@ impl PipeShared {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// 按等待方向取对应通知器。
+    fn notify(&self, kind: SignalKind) -> &CountingNotify {
+        match kind {
+            SignalKind::Read => &self.read_signal,
+            SignalKind::Write => &self.write_signal,
+        }
+    }
+
     /// 标记 close 并通知所有等待者。幂等。
     fn mark_closed(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
@@ -180,7 +242,7 @@ pub fn new_with_option(option: PipeOption) -> (Reader, Writer) {
         closed: AtomicBool::new(false),
         err_slot: parking_lot::Mutex::new(None),
     });
-    (Reader { shared: shared.clone(), idle: None }, Writer(shared))
+    (Reader { shared: shared.clone(), idle: None, waiter: None }, Writer { shared, waiter: None })
 }
 
 // ========== Reader ==========
@@ -191,23 +253,42 @@ pub struct Reader {
     /// idle timeout 定时器（跨 poll 存活；读成功即重置）。
     /// 必须跨 poll 存活：每次 poll 重建的 sleep 永远等不到超时（poll 不再回来）。
     idle: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// 直驱 poll 形态的持久等待票据（`poll_read_multi_buffer` 路径）；
+    /// Reader drop 时随之注销。async 读的票据住在 future 体内。
+    waiter: Option<WaiterTicket>,
 }
 
 impl Clone for Reader {
     fn clone(&self) -> Self {
-        // 克隆体各自持有独立 idle deadline（读端本就单消费者语义）。
-        Self { shared: self.shared.clone(), idle: None }
+        // 克隆体各自持有独立 idle deadline 与等待票据（读端本就单消费者语义）。
+        Self { shared: self.shared.clone(), idle: None, waiter: None }
     }
 }
 
 impl Reader {
-    /// poll 形态读：waker 注册持久于共享槽（跨 poll 存活）——数据/close 到达
-    /// 即真实唤醒读端，而不是等调用方自己的超时轮询（bd 34nk）。
+    /// poll 形态读（直驱路径）：waker 注册持久于 `self.waiter`（跨 poll 存活）——
+    /// 数据/close 到达即真实唤醒读端，而不是等调用方自己的超时轮询（bd 34nk）。
+    /// 读就绪即注销票据；Reader drop 时票据随之注销（bd 1iy99）。
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Result<MultiBuffer>> {
+        let poll = Self::poll_read_with(&self.shared, &mut self.idle, &mut self.waiter, cx);
+        if poll.is_ready() {
+            self.waiter = None;
+        }
+        poll
+    }
+
+    /// 读实现：等待票据由调用方持有——直驱路径住 `self.waiter`，async 路径住
+    /// future 体内（取消即注销）。
+    fn poll_read_with(
+        shared: &Arc<PipeShared>,
+        idle: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+        waiter: &mut Option<WaiterTicket>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<MultiBuffer>> {
         loop {
             // 取 buffered 数据
             let (data, idle_timeout) = {
-                let mut inner = self.shared.inner.lock();
+                let mut inner = shared.inner.lock();
                 let data = if !inner.data.is_empty() {
                     std::mem::take(&mut inner.data)
                 } else {
@@ -218,15 +299,15 @@ impl Reader {
 
             if !data.is_empty() {
                 // 读端腾出空间 → 唤醒等待中的写端
-                self.shared.write_signal.signal();
+                shared.write_signal.signal();
                 // 读成功 → 重置 idle deadline
-                self.idle = None;
+                *idle = None;
                 return Poll::Ready(Ok(data));
             }
 
             // 空，检查状态
             {
-                let inner = self.shared.inner.lock();
+                let inner = shared.inner.lock();
                 match inner.state {
                     State::Open => {},
                     State::Closed => return Poll::Ready(Err(Error::Eof)),
@@ -238,27 +319,28 @@ impl Reader {
 
             // 检查错误槽
             {
-                let mut slot = self.shared.err_slot.lock();
+                let mut slot = shared.err_slot.lock();
                 if let Some(err) = slot.take() {
                     return Poll::Ready(Err(err));
                 }
             }
 
-            // 等待：注册 waker（持久槽）+ 双检；close 与数据 signal 同源唤醒
-            let sig_fired = self.shared.read_signal.poll_wait(cx);
-            let closed_now = self.shared.is_closed();
+            // 等待：注册 waker（票据跨 poll 存活）+ 双检；close 与数据 signal 同源唤醒
+            let ticket = waiter.get_or_insert_with(|| WaiterTicket::new(shared, SignalKind::Read));
+            let sig_fired = shared.read_signal.poll_wait(cx, ticket.id);
+            let closed_now = shared.is_closed();
 
             // idle timeout：定时器跨 poll 存活（否则永远等不到超时）
             if let Some(timeout) = idle_timeout {
-                if self.idle.is_none() {
-                    self.idle = Some(Box::pin(tokio::time::sleep(timeout)));
+                if idle.is_none() {
+                    *idle = Some(Box::pin(tokio::time::sleep(timeout)));
                 }
-                let fired = match self.idle.as_mut() {
+                let fired = match idle.as_mut() {
                     Some(sleep) => sleep.as_mut().poll(cx).is_ready(),
                     None => false,
                 };
                 if fired {
-                    self.idle = None;
+                    *idle = None;
                     return Poll::Ready(Err(Error::Eof));
                 }
             }
@@ -272,8 +354,16 @@ impl Reader {
 
     /// 异步读 MultiBuffer。空且未关闭时阻塞；close 后 buffered 读完返回 EOF；
     /// interrupt 后 buffered 已被丢弃，立即返回错误。
+    ///
+    /// 等待票据住在 future 体内：future 被取消/丢弃（如
+    /// [`Reader::read_multi_buffer_timeout`] 超时、`select!` 分支取消）即注销，
+    /// waker 不滞留注册表（bd 1iy99）。
     pub async fn read_multi_buffer(&mut self) -> Result<MultiBuffer> {
-        std::future::poll_fn(|cx| self.poll_read(cx)).await
+        let mut waiter = None;
+        std::future::poll_fn(|cx| {
+            Self::poll_read_with(&self.shared, &mut self.idle, &mut waiter, cx)
+        })
+        .await
     }
 
     /// 带超时的读。超时返回 [`Error::TimeoutError`]。
@@ -349,8 +439,19 @@ impl BufReader for Reader {
 // ========== Writer ==========
 
 /// Pipe 写端。对应 Go `transport/pipe.Writer`。
-#[derive(Clone)]
-pub struct Writer(Arc<PipeShared>);
+pub struct Writer {
+    shared: Arc<PipeShared>,
+    /// 直驱 poll 形态的持久等待票据（`poll_write_multi_buffer` 路径）；
+    /// Writer drop 时注销。async 写的票据住在 future 体内。
+    waiter: Option<WaiterTicket>,
+}
+
+impl Clone for Writer {
+    fn clone(&self) -> Self {
+        // 票据不随 clone 复制：每个写端实例等自己的 poll。
+        Self { shared: self.shared.clone(), waiter: None }
+    }
+}
 
 /// 写入路径决策（持锁期间计算）。
 enum WriteAction {
@@ -365,15 +466,31 @@ enum WriteAction {
 }
 
 impl Writer {
-    /// poll 形态写：管道满时挂起并把 waker 持久注册于共享槽——读端腾出空间
-    /// 即真实唤醒写端（bd 34nk）。数据留在 `mb` 里（Pending 不丢数据）。
+    /// poll 形态写（直驱路径）：管道满时挂起并把 waker 持久注册于 `self.waiter`
+    /// ——读端腾出空间即真实唤醒写端（bd 34nk）。数据留在 `mb` 里（Pending 不丢数据）。
+    /// 写就绪即注销票据；Writer drop 时票据随之注销（bd 1iy99）。
     fn poll_write(&mut self, cx: &mut Context<'_>, mb: &mut MultiBuffer) -> Poll<Result<()>> {
+        let poll = Self::poll_write_with(&self.shared, &mut self.waiter, cx, mb);
+        if poll.is_ready() {
+            self.waiter = None;
+        }
+        poll
+    }
+
+    /// 写实现：等待票据由调用方持有——直驱路径住 `self.waiter`，async 路径住
+    /// future 体内（取消即注销）。
+    fn poll_write_with(
+        shared: &Arc<PipeShared>,
+        waiter: &mut Option<WaiterTicket>,
+        cx: &mut Context<'_>,
+        mb: &mut MultiBuffer,
+    ) -> Poll<Result<()>> {
         if mb.is_empty() {
             return Poll::Ready(Ok(()));
         }
         loop {
             let action = {
-                let mut inner = self.0.inner.lock();
+                let mut inner = shared.inner.lock();
                 match inner.state {
                     State::Open => {
                         if inner.option.is_full(inner.data.len()) {
@@ -394,7 +511,7 @@ impl Writer {
 
             match action {
                 WriteAction::Done => {
-                    self.0.read_signal.signal();
+                    shared.read_signal.signal();
                     return Poll::Ready(Ok(()));
                 },
                 WriteAction::Discard => {
@@ -406,9 +523,11 @@ impl Writer {
                     return Poll::Ready(Err(Error::WriteError("closed pipe".into())));
                 },
                 WriteAction::Wait => {
-                    // 注册写端 waker（持久槽）+ 双检；读端取走数据即 signal
-                    let sig_fired = self.0.write_signal.poll_wait(cx);
-                    let closed_now = self.0.is_closed();
+                    // 注册写端 waker（票据跨 poll 存活）+ 双检；读端取走数据即 signal
+                    let ticket =
+                        waiter.get_or_insert_with(|| WaiterTicket::new(shared, SignalKind::Write));
+                    let sig_fired = shared.write_signal.poll_wait(cx, ticket.id);
+                    let closed_now = shared.is_closed();
                     if sig_fired || closed_now {
                         continue;
                     }
@@ -420,15 +539,20 @@ impl Writer {
 
     /// 写 MultiBuffer 到 pipe。缓冲满时阻塞，除非 `discard_overflow=true`。
     /// 关闭后写返回 `WriteError`。
+    ///
+    /// 等待票据住在 future 体内：future 被取消/丢弃即注销，waker 不滞留注册表
+    /// （bd 1iy99）。
     pub async fn write_multi_buffer(&mut self, mb: MultiBuffer) -> Result<()> {
         let mut mb = mb;
-        std::future::poll_fn(|cx| self.poll_write(cx, &mut mb)).await
+        let mut waiter = None;
+        std::future::poll_fn(|cx| Self::poll_write_with(&self.shared, &mut waiter, cx, &mut mb))
+            .await
     }
 
     /// 关闭 pipe。读端读完 buffered 后返回 EOF。多次调用幂等。
     pub fn close(&self) -> Result<()> {
         let was_open = {
-            let mut inner = self.0.inner.lock();
+            let mut inner = self.shared.inner.lock();
             let was_open = inner.state == State::Open;
             if was_open {
                 inner.state = State::Closed;
@@ -436,19 +560,19 @@ impl Writer {
             was_open
         };
         if was_open {
-            self.0.mark_closed();
+            self.shared.mark_closed();
         }
         Ok(())
     }
 
     /// 中断 pipe（同 [`Reader::interrupt`]）。
     pub fn interrupt(&self) {
-        Reader::interrupt_shared(&self.0);
+        Reader::interrupt_shared(&self.shared);
     }
 
     /// 当前 buffered 字节数。
     pub fn len(&self) -> usize {
-        self.0.inner.lock().data.len()
+        self.shared.inner.lock().data.len()
     }
 
     /// 是否为空。
@@ -458,7 +582,7 @@ impl Writer {
 
     /// 是否已关闭。
     pub fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.shared.is_closed()
     }
 }
 
@@ -881,12 +1005,11 @@ mod tests {
         }
     }
 
-    /// 回归（bd 34nk）：「poll 一次即丢 future」的读法（`LinkStream::poll_read`
-    /// 形态）下，写端写入后读端必须被唤醒。
+    /// 回归（bd 34nk）：直驱 poll 一次（生产 `LinkStream::poll_read` 形态，
+    /// 不重建 future）后，写端写入必须真实唤醒读端——注册住 Reader 的持久票据。
     ///
-    /// 修复前：pipe 读端在 `select!` 里 await `Notify::notified()`，注册随
-    /// future 丢弃销毁 → 写端 `signal()` 只剩计数、无 waker 可唤醒 → 读端
-    /// 永久失唤醒（只能等调用方自己的超时轮询）。
+    /// 修复前：pipe 读端靠一次性的 waiter 注册，signal 只剩计数、无 waker 可唤醒
+    /// → 读端永久失唤醒（只能等调用方自己的超时轮询）。
     #[tokio::test]
     async fn test_poll_once_reader_woken_by_write() {
         let (mut r, mut w) = new();
@@ -894,11 +1017,8 @@ mod tests {
         let waker = std::task::Waker::from(counter.clone());
         let mut cx = Context::from_waker(&waker);
 
-        // 第一次 poll：空管道 → Pending（future 立即丢弃）
-        let got = {
-            let mut fut = BufReader::read_multi_buffer(&mut r);
-            fut.as_mut().poll(&mut cx)
-        };
+        // 第一次 poll：空管道 → Pending（票据留在 Reader）
+        let got = BufReader::poll_read_multi_buffer(&mut r, &mut cx);
         assert!(got.is_pending(), "空管道读端应 Pending");
 
         // 写端写入 → 读端必须被唤醒
@@ -910,18 +1030,14 @@ mod tests {
         );
 
         // 再 poll 一次应拿到数据
-        let got = {
-            let mut fut = BufReader::read_multi_buffer(&mut r);
-            fut.as_mut().poll(&mut cx)
-        };
-        match got {
+        match BufReader::poll_read_multi_buffer(&mut r, &mut cx) {
             Poll::Ready(Ok(data)) => assert_eq!(data.to_vec(), b"hello"),
             Poll::Ready(Err(e)) => panic!("期望读到数据，实际错误：{e}"),
             Poll::Pending => panic!("期望读到数据，实际 Pending"),
         }
     }
 
-    /// 回归（bd 34nk）：对称场景——管道满时写端 Pending（future 丢弃），
+    /// 回归（bd 34nk）：对称场景——管道满时写端 Pending（票据留在 Writer），
     /// 读端取走数据腾出空间后写端必须被唤醒。
     #[tokio::test]
     async fn test_poll_once_writer_woken_when_reader_drains() {
@@ -934,11 +1050,9 @@ mod tests {
         let waker = std::task::Waker::from(counter.clone());
         let mut cx = Context::from_waker(&waker);
 
-        // 写端 poll：管道满 → Pending（future 立即丢弃；本次只验证唤醒语义）
-        let got = {
-            let mut fut = BufWriter::write_multi_buffer(&mut w, mb(b"more"));
-            fut.as_mut().poll(&mut cx)
-        };
+        // 写端 poll：管道满 → Pending（数据留在 mb，票据留在 Writer）
+        let mut pending = mb(b"more");
+        let got = BufWriter::poll_write_multi_buffer(&mut w, &mut cx, &mut pending);
         assert!(got.is_pending(), "满管道写端应 Pending");
 
         // 读端取走数据 → 写端必须被唤醒
@@ -949,5 +1063,128 @@ mod tests {
             counter.count.load(Ordering::SeqCst) > 0,
             "读端腾出空间后写端未被唤醒（丢唤醒）：写入只能等外部超时轮询才推进"
         );
+    }
+
+    // ========== 取消侧 waker 回收（bd 1iy99） ==========
+
+    /// 反复 poll 后丢弃读 future（任务取消形态）→ 注册表回落到基线，
+    /// 不需要后续 signal/close。
+    #[tokio::test]
+    async fn test_cancelled_read_futures_release_waiters() {
+        let (mut r, _w) = new();
+        let counter = Arc::new(WakeCounter::default());
+        let waker = std::task::Waker::from(counter);
+        let mut cx = Context::from_waker(&waker);
+
+        let baseline = r.shared.read_signal.waiters.lock().len();
+        assert_eq!(baseline, 0);
+        let shared = r.shared.clone();
+
+        for _ in 0..32 {
+            let mut fut = BufReader::read_multi_buffer(&mut r);
+            assert!(fut.as_mut().poll(&mut cx).is_pending(), "空管道读端应 Pending");
+            assert_eq!(shared.read_signal.waiters.lock().len(), baseline + 1, "等待时须在册");
+            drop(fut); // 读端取消
+            assert_eq!(
+                shared.read_signal.waiters.lock().len(),
+                baseline,
+                "取消的读 future 必须注销自己的 waker"
+            );
+        }
+    }
+
+    /// 对称：反复 poll 后丢弃写 future → 写端注册表回落到基线。
+    #[tokio::test]
+    async fn test_cancelled_write_futures_release_waiters() {
+        let opt = PipeOption { limit: 10, ..PipeOption::default() };
+        let (_r, mut w) = new_with_option(opt);
+        // 填满管道（11 > limit=10）
+        w.write_multi_buffer(mb(&[0u8; 11])).await.unwrap();
+
+        let counter = Arc::new(WakeCounter::default());
+        let waker = std::task::Waker::from(counter);
+        let mut cx = Context::from_waker(&waker);
+
+        let shared = w.shared.clone();
+        for _ in 0..32 {
+            let mut fut = BufWriter::write_multi_buffer(&mut w, mb(b"more"));
+            assert!(fut.as_mut().poll(&mut cx).is_pending(), "满管道写端应 Pending");
+            assert_eq!(shared.write_signal.waiters.lock().len(), 1, "等待时须在册");
+            drop(fut); // 写端取消
+            assert_eq!(
+                shared.write_signal.waiters.lock().len(),
+                0,
+                "取消的写 future 必须注销自己的 waker"
+            );
+        }
+    }
+
+    /// 生产取消路径：`read_multi_buffer_timeout` 超时丢弃读 future → 注册表回落。
+    #[tokio::test]
+    async fn test_read_timeout_cancellation_releases_waiter() {
+        let (mut r, _w) = new();
+        let err = r.read_multi_buffer_timeout(Duration::from_millis(10)).await.unwrap_err();
+        assert!(matches!(err, Error::TimeoutError));
+        assert_eq!(
+            r.shared.read_signal.waiters.lock().len(),
+            0,
+            "超时取消的读 future 必须注销 waker"
+        );
+    }
+
+    /// 直驱 poll 的持久票据随 Reader drop 注销（读端任务被取消的形态）。
+    #[tokio::test]
+    async fn test_dropped_reader_releases_persistent_waiter() {
+        let (mut r, _w) = new();
+        let counter = Arc::new(WakeCounter::default());
+        let waker = std::task::Waker::from(counter);
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(BufReader::poll_read_multi_buffer(&mut r, &mut cx).is_pending());
+        let shared = r.shared.clone();
+        assert_eq!(shared.read_signal.waiters.lock().len(), 1);
+        drop(r);
+        assert_eq!(shared.read_signal.waiters.lock().len(), 0, "Reader drop 后必须注销票据");
+    }
+
+    /// 对称：直驱 poll 的持久票据随 Writer drop 注销。
+    #[tokio::test]
+    async fn test_dropped_writer_releases_persistent_waiter() {
+        let opt = PipeOption { limit: 10, ..PipeOption::default() };
+        let (_r, mut w) = new_with_option(opt);
+        w.write_multi_buffer(mb(&[0u8; 11])).await.unwrap();
+
+        let counter = Arc::new(WakeCounter::default());
+        let waker = std::task::Waker::from(counter);
+        let mut cx = Context::from_waker(&waker);
+
+        let mut pending = mb(b"more");
+        assert!(BufWriter::poll_write_multi_buffer(&mut w, &mut cx, &mut pending).is_pending());
+        let shared = w.shared.clone();
+        assert_eq!(shared.write_signal.waiters.lock().len(), 1);
+        drop(w);
+        assert_eq!(shared.write_signal.waiters.lock().len(), 0, "Writer drop 后必须注销票据");
+    }
+
+    /// close 唤醒全部等待者并清空注册表（多读端）。
+    #[tokio::test]
+    async fn test_close_wakes_all_waiters_and_drains_registry() {
+        let (r, w) = new();
+        let mut readers: Vec<Reader> = (0..3).map(|_| r.clone()).collect();
+        let mut counters = Vec::new();
+        for reader in readers.iter_mut() {
+            let counter = Arc::new(WakeCounter::default());
+            let waker = std::task::Waker::from(counter.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(BufReader::poll_read_multi_buffer(reader, &mut cx).is_pending());
+            counters.push(counter);
+        }
+        assert_eq!(r.shared.read_signal.waiters.lock().len(), 3);
+        w.close().unwrap();
+        assert!(
+            counters.iter().all(|c| c.count.load(Ordering::SeqCst) > 0),
+            "close 须唤醒全部等待者"
+        );
+        assert_eq!(r.shared.read_signal.waiters.lock().len(), 0, "wake_all 后注册表应清空");
     }
 }
