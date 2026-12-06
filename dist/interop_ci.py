@@ -25,6 +25,11 @@ REALITY 配置需 Python `cryptography` 包 (X25519 keypair); CI workflow 已装
   其它 URL = 换真上游, 此时不校验固定标记, 只校验 body 体积.
 教训: 整套用例"均匀全超时"先查上游可达性 (本机曾 43/43 皆因 youtube 不可达),
   不是协议回归 —— 判别法: 换 --upstream local 后转绿即上游问题.
+
+取证面已知缺口 (bd nwfbg 登记, 本期不做, 用之前先知道):
+  - 首连/次连未区分: 每用例只打一发 curl, 冷首连与复用路径混在同一判据里;
+  - 挂死无 --upstream local 二分复跑 (排除外网依赖仍需人工换 --upstream local 重跑);
+  - 无小集合 N 次计数率 (单发 PASS/FAIL, 没有成功率统计).
 """
 import argparse
 import base64
@@ -32,6 +37,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -235,10 +241,9 @@ def _ensure_reality_keys():
 
 def _xdrive_folder(port):
     """xdrive local 后端的共享文件夹（双端 rendezvous，服务端/客户端配置同目录）。
-    按端口隔离各用例；留在系统临时目录不清理（与 target/interop_ci 工作目录同口径）。"""
-    folder = os.path.join(tempfile.gettempdir(), 'xdrive-interop-%d' % port)
-    os.makedirs(folder, exist_ok=True)
-    return folder
+    按端口隔离各用例；不预建——根目录由服务端 serve() 创建，其出现即就绪信号
+    （run_x_one 先删再等它重建，见 wait_path）。"""
+    return os.path.join(tempfile.gettempdir(), 'xdrive-interop-%d' % port)
 
 
 def build_x(proto, P):
@@ -452,6 +457,24 @@ def wait_port(port, deadline_s, udp=False):
     return False
 
 
+def wait_path(path, deadline_s):
+    """文件系统就绪探测。xdrive local 后端不 bind 任何 socket（`serve()` 只建
+    storage 根，Go 同款）⇒ 目录出现 = 入站已装载（调用点先删目录再等重建）。"""
+    end = time.time() + deadline_s
+    while time.time() < end:
+        if os.path.isdir(path):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def case_env():
+    """用例进程环境：RUST_LOG=debug（挂死复盘要协议层日志），INTEROP_RUST_LOG
+    可覆盖（例如 trace 手选）。`run` 的 EnvFilter 走 try_from_default_env ⇒
+    RUST_LOG 压过配置 loglevel（xray-cli run.rs init_tracing）。"""
+    return {**os.environ, 'RUST_LOG': os.environ.get('INTEROP_RUST_LOG', 'debug')}
+
+
 def stop(ps):
     for p in ps:
         p.terminate()
@@ -470,6 +493,67 @@ def log_tail(work, idx, err):
         except Exception:
             pass
     return err
+
+
+def _dump_cmd(f, cmd):
+    """跑一条取证命令，`$ cmd` + 原始输出字节写入 f；缺工具/失败写明，不静默。
+    落原始字节（不转码）：netstat 等在 Windows 上按 OEM 代码页输出，转码只会
+    毁掉人眼可读性。"""
+    if shutil.which(cmd[0]) is None:
+        f.write(('$ %s\n  skipped: 本机无此工具\n' % ' '.join(cmd)).encode())
+        return
+    f.write(('$ %s\n' % ' '.join(cmd)).encode())
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=20)
+        out = (r.stdout or b'') + (r.stderr or b'')
+        f.write(out if out else ('  (无输出, rc=%d)\n' % r.returncode).encode())
+    except Exception as e:
+        f.write(('  failed: %s\n' % e).encode())
+
+
+def collect_hang_evidence(procs, work, idx):
+    """挂死现场取证——必须在 stop() 之前调用（杀掉就没现场了）。
+    macOS `sample <pid> 1` 抓用户态栈（shutil.which 门控：Linux/Windows 无此工具
+    即写 skipped）；lsof 抓 socket/文件，netstat -anv 抓连接表。返回落盘路径。"""
+    path = os.path.join(work, 'e%d.evidence.txt' % idx)
+    with open(path, 'wb') as f:
+        for role, p in zip(('server', 'client'), procs):
+            f.write(('== %s pid=%d ==\n' % (role, p.pid)).encode())
+            if p.poll() is not None:
+                f.write(('  已退出 (rc=%s)\n' % p.returncode).encode())
+                continue
+            _dump_cmd(f, ['sample', str(p.pid), '1'])
+            _dump_cmd(f, ['lsof', '-nP', '-p', str(p.pid)])
+        _dump_cmd(f, ['netstat', '-anv'])
+    return path
+
+
+# curl -w 计时: 区分卡在 TCP connect / TLS appconnect / 首字节 starttransfer.
+CURL_FORMAT = ('HTTP:%{http_code} connect=%{time_connect} '
+               'appconnect=%{time_appconnect} start=%{time_starttransfer}')
+
+
+def curl_probe(S, bp, work, idx):
+    """环回验收 curl，返回 (body 体积, PASS, 是否超时, 错误摘要)。
+    --max-time 40 > 产品 DEFAULT_DIAL_TIMEOUT=16s（且 16s 从解析后才计、Rust 侧
+    解析无超时）——15s 会让 harness 先于产品结论杀进程，把「慢」判成「死」；
+    timeout=60 兜底 harness 自身。计时落 c 日志（-o 已吞 body，-w 在 stdout）。"""
+    if os.path.exists(bp):
+        os.remove(bp)  # 残留 body: curl 失败不截断, 上一轮结果会被当本轮
+    try:
+        r = subprocess.run(['curl', '-sS', '--max-time', '40',
+                            '-x', 'socks5h://127.0.0.1:%d' % S,
+                            UPSTREAM_URL, '-o', bp, '-w', CURL_FORMAT],
+                           capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as e:
+        return 0, False, True, str(e)[:60]
+    except Exception as e:
+        return 0, False, False, str(e)[:60]
+    with open(os.path.join(work, 'c%d.log' % idx), 'a', encoding='utf-8',
+              errors='replace') as f:
+        f.write('\n[curl] rc=%d %s\n' % (r.returncode, r.stdout.strip()))
+    bs, ok_body = body_verdict(bp)
+    return bs, ok_body, r.returncode == 28, r.stderr.strip()[:60]
 
 
 def body_verdict(bp):
@@ -536,10 +620,7 @@ def run_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
     procs = []
     bs, err, flag = 0, '', 'FAIL'
     try:
-        # vless_vision_tls 取证：macOS arm 上偶发 client 端握手提前断（server
-        # rustls 报 tls handshake eof），RUST_LOG=trace 全量留痕（s/c log 随
-        # 失败工件上传）。
-        env = {**os.environ, "RUST_LOG": "trace"} if proto == "vless_vision_tls" else None
+        env = case_env()
         slog = open(os.path.join(work, 's%d.log' % idx), 'wb')
         ps = subprocess.Popen([server_bin, 'run', '-c', scp], stdout=slog,
                               stderr=subprocess.STDOUT, env=env)
@@ -560,17 +641,12 @@ def run_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
             else:
                 wait_port(S, 15)
                 bp = os.path.join(work, 'b%d.body' % idx)
-                if os.path.exists(bp):
-                    os.remove(bp)  # 残留 body: curl 失败不截断, 上一轮结果会被当本轮
-                try:
-                    r = subprocess.run(['curl', '-sS', '--max-time', '15', '-x', 'socks5h://127.0.0.1:%d' % S,
-                                        UPSTREAM_URL, '-o', bp, '-w', 'HTTP:%{http_code}'],
-                                       capture_output=True, text=True, timeout=20)
-                    bs, ok_body = body_verdict(bp)
-                    flag = 'PASS' if ok_body else 'FAIL'
-                    err = r.stderr.strip()[:60]
-                except Exception as e:
-                    flag, bs, err = 'FAIL', 0, str(e)[:60]
+                bs, ok_body, timed_out, err = curl_probe(S, bp, work, idx)
+                flag = 'PASS' if ok_body else 'FAIL'
+                if timed_out:
+                    # 先取证再杀：finally 的 stop() 会清掉现场
+                    err += ' evidence=%s' % os.path.basename(
+                        collect_hang_evidence(procs, work, idx))
     finally:
         stop(procs)
         kill_bins(server_bin, client_bin)
@@ -722,8 +798,7 @@ def run_x_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
     bs, err, flag = 0, '', 'FAIL'
     echo_t = None
     try:
-        # 多数新协议依赖网络: 走 RUST_LOG=trace 留痕 (splithttp 偶发 stuck 排查)
-        env = {**os.environ, "RUST_LOG": "trace"} if proto in ('splithttp', 'grpc', 'reality') else None
+        env = case_env()
         # REALITY 需要 echo 在 dest 端口 (build_x 已写死 P-1)
         if proto == 'reality':
             echo_t = _start_echo(P - 1, work, idx)
@@ -732,21 +807,24 @@ def run_x_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
             if ee is not None and ee < 32:
                 print('!! REALITY dest flight EE=%dB < 32B mimicry budget: 认证 reality 握手'
                       '将失败 (padding<0); echo 需协商 ALPN 或加大 dest flight (见 _start_echo 注释)' % ee, flush=True)
+        if proto == 'xdrive':
+            shutil.rmtree(_xdrive_folder(P), ignore_errors=True)  # 就绪信号前提
         slog = open(os.path.join(work, 's%d.log' % idx), 'wb')
         ps = subprocess.Popen([server_bin, 'run', '-c', scp], stdout=slog,
                               stderr=subprocess.STDOUT, env=env)
         slog.close()
         procs.append(ps)
         # hysteria/tuic 是 QUIC/UDP-only 监听, TCP connect 探测恒假失败.
-        # xdrive (local 后端) 入站不真 bind TCP: rendezvous = 共享文件夹
-        # (xdrive_go_interop.rs B6 同款实测), 端口探测恒假失败 => 短等配置装载.
+        # xdrive (local 后端) 不 bind 任何 socket: serve() 只建 storage 根
+        # (Go 同款, xdrive_go_interop.rs B6 实测) ⇒ 先删共享文件夹, 等 serve()
+        # 重建 = 入站已装载的确定性信号 (旧 sleep(1.0) 无判据 = 假就绪).
         if proto == 'xdrive':
-            time.sleep(1.0)
-            listening = True
+            listening = wait_path(_xdrive_folder(P), 15)
         else:
             listening = wait_port(P, 15, udp=proto in ('hysteria2', 'tuic'))
         if not listening:
-            err = 'server 未监听 %d (15s)' % P
+            err = ('server 未就绪 (15s): xdrive folder' if proto == 'xdrive'
+                   else 'server 未监听 %d (15s)' % P)
         else:
             clog = open(os.path.join(work, 'c%d.log' % idx), 'wb')
             pc = subprocess.Popen([client_bin, 'run', '-c', ccp], stdout=clog,
@@ -758,19 +836,12 @@ def run_x_one(idx, proto, server_bin, client_bin, tag, work, dry=False):
             else:
                 wait_port(S, 15)
                 bp = os.path.join(work, 'b%d.body' % idx)
-                if os.path.exists(bp):
-                    os.remove(bp)  # 残留 body: curl 失败不截断, 上一轮结果会被当本轮
-                try:
-                    r = subprocess.run(['curl', '-sS', '--max-time', '15',
-                                        '-x', 'socks5h://127.0.0.1:%d' % S,
-                                        UPSTREAM_URL, '-o', bp, '-w',
-                                        'HTTP:%{http_code}'],
-                                       capture_output=True, text=True, timeout=20)
-                    bs, ok_body = body_verdict(bp)
-                    flag = 'PASS' if ok_body else 'FAIL'
-                    err = r.stderr.strip()[:60]
-                except Exception as e:
-                    flag, bs, err = 'FAIL', 0, str(e)[:60]
+                bs, ok_body, timed_out, err = curl_probe(S, bp, work, idx)
+                flag = 'PASS' if ok_body else 'FAIL'
+                if timed_out:
+                    # 先取证再杀：finally 的 stop() 会清掉现场
+                    err += ' evidence=%s' % os.path.basename(
+                        collect_hang_evidence(procs, work, idx))
     finally:
         stop(procs)
         kill_bins(server_bin, client_bin)
