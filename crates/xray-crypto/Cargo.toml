@@ -21,4 +21,6 @@ chacha20poly1305 = "0.11.0-rc.3"
 aes = "0.9"
 cfb-mode = "0.9"
 ctr = "0.10"
+# AES-GCM 的 AES-192 变体（ring 只提供 128/256 位 GCM）
+aes-gcm = "0.11.0-rc.4"
 tokio = { workspace = true }
