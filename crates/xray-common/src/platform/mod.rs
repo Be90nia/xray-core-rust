@@ -145,9 +145,13 @@ pub fn get_cert_location(file: &str) -> PathBuf {
 
 /// JSON 严格模式（Go `UseStrictJSON`）：`xray.json.strict` == "true" 时
 /// 跳过注释剥离，按严格 RFC 8259 解析。默认 false（宽松，兼容人写注释配置）。
+///
+/// Go 侧是包级 var（`infra/conf/serial/builder.go:22` 启动时算一次），故这里
+/// 同样只解析一次——缓存是**该消费点**的 Go 语义（[`EnvFlag`] 本身每次现读）。
 pub fn use_strict_json() -> bool {
-    static STRICT: LazyLock<EnvFlag> = LazyLock::new(|| EnvFlag::new("xray.json.strict"));
-    STRICT.get_value() == Some("true")
+    static STRICT: LazyLock<bool> =
+        LazyLock::new(|| EnvFlag::new("xray.json.strict").get_value_as_bool());
+    *STRICT
 }
 
 #[cfg(test)]
@@ -156,8 +160,52 @@ mod tests {
 
     #[test]
     fn configuration_path_defaults_to_exe_dir_config_json() {
+        // env 是进程全局：并行用例会临时写 `XRAY_LOCATION_CONFIG`，持共享锁读。
+        let _g = ENV_LOCK.lock();
         // env 未设置时回退 exe 目录（测试环境 current_exe 是测试二进制目录）
         assert_eq!(get_configuration_path(), executable_dir().join("config.json"));
+    }
+
+    /// bd 6lw8w：`get_configuration_path` 每次现读 env（Go `GetConfigurationPath`
+    /// 每次 `NewEnvFlag`，不缓存）。
+    #[test]
+    fn configuration_path_re_reads_env_each_call() {
+        let _g = ENV_LOCK.lock();
+
+        const NAME: &str = "xray.location.config";
+        const ALT: &str = "XRAY_LOCATION_CONFIG";
+        let saved = (std::env::var_os(NAME), std::env::var_os(ALT));
+        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: 测试持进程级 env 锁串行化写窗口
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var(NAME, v),
+                        None => std::env::remove_var(NAME),
+                    }
+                    match self.1.take() {
+                        Some(v) => std::env::set_var(ALT, v),
+                        None => std::env::remove_var(ALT),
+                    }
+                }
+            }
+        }
+        // SAFETY: 同上；先落到干净态，避免宿主环境干扰断言
+        unsafe {
+            std::env::remove_var(NAME);
+            std::env::remove_var(ALT);
+        }
+        let _restore = Restore(saved.0, saved.1);
+
+        // SAFETY: 测试持进程级 env 锁串行化写窗口
+        unsafe { std::env::set_var(ALT, "first-dir") };
+        assert_eq!(get_configuration_path(), PathBuf::from("first-dir").join("config.json"));
+
+        // 改值后再读必须变（首查缓存实现会停在 first-dir）。
+        // SAFETY: 同上
+        unsafe { std::env::set_var(ALT, "second-dir") };
+        assert_eq!(get_configuration_path(), PathBuf::from("second-dir").join("config.json"));
     }
 
     #[test]

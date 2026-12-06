@@ -5167,7 +5167,7 @@ mod tests {
         let (up_port, target) = spawn_fake_socks_upstream().await;
 
         // 2. geoip.dat（PRIVATE 条目）写入路由构建实际读取的资产目录。 get_resource_path 与
-        //    build_adapter 同源（同一缓存值）；文件已存在时 不覆盖，尊重环境真实 geoip 资产（v2fly
+        //    build_adapter 同源（读同一 env 现值）；文件已存在时 不覆盖，尊重环境真实 geoip 资产（v2fly
         //    geoip.dat 自带 private）。
         let asset_dir = xray_common::platform::get_resource_path();
         std::fs::create_dir_all(&asset_dir).expect("create asset dir");
