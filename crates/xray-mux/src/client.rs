@@ -807,11 +807,12 @@ async fn read_frame(reader: &mut BufferedReader) -> Result<(FrameMetadata, Buffe
     Ok((meta, data))
 }
 
-/// 精确读满 `buf`。读到 0 字节（EOF）返回 `Err("")`，部分读后 EOF 带偏移描述。
+/// 精确读满 `buf`。读到 0 字节（EOF）返回 `Err("")`，部分读后 EOF 带偏移描述；
+/// 底层读错误原样上抛为非空消息（不得伪装成干净 EOF）。
 async fn read_exact(reader: &mut BufferedReader, buf: &mut [u8]) -> Result<(), String> {
     let mut off = 0;
     while off < buf.len() {
-        let n = reader.read(&mut buf[off..]).await;
+        let n = reader.read(&mut buf[off..]).await.map_err(|e| e.to_string())?;
         if n == 0 {
             return Err(if off == 0 {
                 String::new()
@@ -836,7 +837,7 @@ async fn read_exact_buffer(
         if n - off > dst.free() {
             return Err(format!("read {n} exceeds buffer capacity at offset {off}"));
         }
-        let got = reader.read_into(dst, n - off).await;
+        let got = reader.read_into(dst, n - off).await.map_err(|e| e.to_string())?;
         if got == 0 {
             return Err(if off == 0 { String::new() } else { format!("EOF at offset {off}/{n}") });
         }

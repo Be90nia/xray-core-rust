@@ -742,14 +742,18 @@ impl ServerWorker {
     }
 
     /// 精确读满 `buf`（调用方栈缓冲直读，无中间分配）。EOF 时返回带 "EOF"
-    /// 前缀的 InvalidFrame 错误（process_frame 据此判干净关闭）。
+    /// 前缀的 InvalidFrame 错误（process_frame 据此判干净关闭）；底层读错误
+    /// 返回非 "EOF" 前缀消息（fail-visible，不得伪装成干净关闭）。
     async fn read_exact_slice(
         reader: &mut BufferedReader,
         buf: &mut [u8],
     ) -> Result<(), ServerError> {
         let mut read = 0;
         while read < buf.len() {
-            let r = reader.read(&mut buf[read..]).await;
+            let r = reader
+                .read(&mut buf[read..])
+                .await
+                .map_err(|e| ServerError::InvalidFrame(e.to_string()))?;
             if r == 0 {
                 return Err(ServerError::InvalidFrame(format!(
                     "EOF reading {} bytes at offset {}",
@@ -774,7 +778,10 @@ impl ServerWorker {
             if remaining > dst.free() {
                 return Err(ServerError::InvalidFrame("read exceeds buffer capacity".to_string()));
             }
-            let r = reader.read_into(dst, remaining).await;
+            let r = reader
+                .read_into(dst, remaining)
+                .await
+                .map_err(|e| ServerError::InvalidFrame(e.to_string()))?;
             if r == 0 {
                 return Err(ServerError::InvalidFrame(format!(
                     "EOF reading {} bytes at offset {}",
@@ -976,7 +983,7 @@ mod tests {
         let mut head = [0u8; 2];
         let mut off = 0;
         while off < head.len() {
-            let n = reader.read(&mut head[off..]).await;
+            let n = reader.read(&mut head[off..]).await.expect("End frame header must be written");
             assert!(n > 0, "End frame header must be written");
             off += n;
         }
@@ -985,7 +992,7 @@ mod tests {
         buf[..2].copy_from_slice(&head);
         let mut off = 0;
         while off < meta_len {
-            let n = reader.read(&mut buf[2 + off..]).await;
+            let n = reader.read(&mut buf[2 + off..]).await.expect("End frame meta must be written");
             assert!(n > 0, "End frame meta must be written");
             off += n;
         }
