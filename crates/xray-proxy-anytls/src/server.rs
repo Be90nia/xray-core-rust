@@ -54,17 +54,15 @@ use crate::{
 static SERVER_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("anytls", vec![]));
 
 /// 服务端握手/首包限时（绝对 deadline，从 accept 起算，覆盖 TLS 握手、认证帧
-/// 读取、session 启动与 SOCKS5 target 首包）。产品缺省对齐 policy
-/// `Timeouts.Handshake`（Go SessionDefault 60s 同源）；cfg(test) 收短为 100ms
-/// （vless inbound 先例，静默连接超时测试可在秒级完成）。
-#[cfg(not(test))]
+/// 读取、session 启动及 SOCKS5 target 首包）。对齐 policy `Timeouts.Handshake`
+/// （Go SessionDefault 60s 同源）。
+///
+/// 测试构建与生产同值，**不**在 `cfg(test)` 下缩水（bd 2oun8；29wt2 实证机理）：
+/// 缩水后预算无余量，线程停顿或慢 CPU 即越界 ⇒ 对端以超时拆连接、本端读到
+/// ConnectionReset。需要短限时的用例经 `AnytlsMockServer::start_with_deadline`
+/// 显式注入，不动默认值。
 fn handshake_timeout() -> std::time::Duration {
     xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT
-}
-
-#[cfg(test)]
-fn handshake_timeout() -> std::time::Duration {
-    std::time::Duration::from_millis(100)
 }
 
 /// 认证帧 padding0 长度上限（16 KiB − 34B 认证头 = 16350）。
@@ -115,6 +113,22 @@ impl AnytlsMockServer {
         dispatch: Option<Arc<dyn DispatchHandler>>,
         password: Option<&str>,
     ) -> Result<Self> {
+        Self::start_with_deadline(bind_addr, tls_acceptor, dispatch, password, handshake_timeout())
+            .await
+    }
+
+    /// 启动并显式指定握手/首包限时——`serve_loop` / `handle_conn` 私有链的注入缝。
+    ///
+    /// 生产与常规测试走 `start` / `start_with_password`，取 `handshake_timeout()`
+    /// 默认值（测试构建与生产同值）；只有需要短限时的用例（静默连接超时）经此
+    /// 注入——测试构建不再靠 `cfg(test)` 缩水默认值（bd 2oun8，29wt2 同族）。
+    async fn start_with_deadline(
+        bind_addr: SocketAddr,
+        tls_acceptor: Arc<InboundTlsAcceptor>,
+        dispatch: Option<Arc<dyn DispatchHandler>>,
+        password: Option<&str>,
+        handshake_timeout: std::time::Duration,
+    ) -> Result<Self> {
         let expected_password_sha256: Option<[u8; 32]> =
             password.map(|p| Sha256::digest(p.as_bytes()).into());
         let listener = TcpListener::bind(bind_addr).await?;
@@ -129,6 +143,7 @@ impl AnytlsMockServer {
                 expected_password_sha256,
                 stop_rx,
                 Arc::clone(&fx),
+                handshake_timeout,
             ))
             .expect("internal FxScope is never closed");
         Ok(Self { local_addr, join, stop_tx, fx })
@@ -148,6 +163,7 @@ async fn serve_loop(
     expected_password_sha256: Option<[u8; 32]>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     fx: Arc<FxScope>,
+    handshake_timeout: std::time::Duration,
 ) {
     loop {
         tokio::select! {
@@ -169,6 +185,7 @@ async fn serve_loop(
                         dispatch,
                         expected_password_sha256,
                         fx_conn,
+                        handshake_timeout,
                     ),
                 )
                 .expect("internal FxScope is never closed");
@@ -183,6 +200,7 @@ async fn handle_conn(
     dispatch: Option<Arc<dyn DispatchHandler>>,
     expected_password_sha256: Option<[u8; 32]>,
     fx: Arc<FxScope>,
+    handshake_timeout: std::time::Duration,
 ) {
     // socket kill 通道：anytls-rs Session 不暴露底层连接，其 terminate() 是纯
     // 本地标记（不关 TLS socket、不唤醒阻塞在 TLS read 的 recv_loop）——没有它
@@ -225,7 +243,7 @@ async fn handle_conn(
     // 到期关闭连接，防止静默连接永久占住任务与 fd（bd v57c）。
     // 握手 deadline 预算（bd 23vrp）：Budget 统一入口——绝对时刻（tokio Instant）
     // 不再出现在本文件，虚拟推进语义由 BudgetDeadline::timeout 保留。
-    let handshake_deadline = xray_frame::deadline::Budget::tokio().deadline(handshake_timeout());
+    let handshake_deadline = xray_frame::deadline::Budget::tokio().deadline(handshake_timeout);
     let mut tls: InboundTlsStream<TcpStream> =
         match handshake_deadline.timeout(tls_acceptor.accept(tcp)).await {
             Ok(Ok(t)) => t,
@@ -237,7 +255,7 @@ async fn handle_conn(
                 SERVER_LOG.debug(format!(
                     "anytls mock server: handshake timeout after {:?}, closing silent \
                      connection (TLS accept)",
-                    handshake_timeout()
+                    handshake_timeout
                 ));
                 return;
             },
@@ -319,7 +337,7 @@ async fn handle_conn(
                 SERVER_LOG.debug(format!(
                     "anytls mock server: handshake timeout after {:?}, closing silent \
                      connection (session setup)",
-                    handshake_timeout()
+                    handshake_timeout
                 ));
                 return;
             },
@@ -641,8 +659,21 @@ mod tests {
         addr
     }
 
+    /// rustls 进程级 CryptoProvider：夹具内先装（幂等；同 crate `inbound.rs` /
+    /// `outbound.rs` 测试夹具同款）。裸 `builder()` 依赖它——夹具不自装时用例单跑
+    /// （`--exact`）即 panic，全量并行只是碰巧被别的用例先装好。
+    static INIT_CRYPTO: std::sync::Once = std::sync::Once::new();
+
+    fn init_crypto() {
+        INIT_CRYPTO.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+    }
+
     /// rcgen 自签证书 → (server config, cert DER)。
     fn make_server_config() -> (RustlsServerConfig, Vec<u8>) {
+        init_crypto();
+
         use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
         let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         params.distinguished_name = DistinguishedName::new();
@@ -659,13 +690,23 @@ mod tests {
         (config, cert_der.to_vec())
     }
 
+    /// 默认限时启动（测试构建与生产同值，见 `handshake_timeout()`）。
     async fn start_server_with_password(password: Option<&str>) -> (AnytlsMockServer, Vec<u8>) {
+        start_server_with(password, handshake_timeout()).await
+    }
+
+    /// 显式限时启动：`handshake_timeout` 经 `start_with_deadline` 注入 serve 私有链。
+    async fn start_server_with(
+        password: Option<&str>,
+        handshake_timeout: Duration,
+    ) -> (AnytlsMockServer, Vec<u8>) {
         let (cfg, cert_der) = make_server_config();
-        let server = AnytlsMockServer::start_with_password(
+        let server = AnytlsMockServer::start_with_deadline(
             "127.0.0.1:0".parse().unwrap(),
             Arc::new(InboundTlsAcceptor::Rustls(Arc::new(cfg).into())),
             None,
             password,
+            handshake_timeout,
         )
         .await
         .expect("start server");
@@ -677,6 +718,8 @@ mod tests {
         password: &str,
         server_cert_der: &[u8],
     ) -> AnytlsClient {
+        init_crypto();
+
         let mut root_store = rustls::RootCertStore::empty();
         root_store.add(server_cert_der.to_vec().into()).unwrap();
         let tls = Arc::new(
@@ -774,7 +817,6 @@ mod tests {
     #[allow(clippy::disallowed_methods, reason = "测试耗时断言配套，非生产时钟取用")]
     #[tokio::test]
     async fn stream_close_releases_server_connection() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (echo, active) = start_tracked_echo_server().await;
         let (server, cert_der) = start_server_with_password(Some("s3cret")).await;
         let client = make_client(server.local_addr, "s3cret", &cert_der);
@@ -835,7 +877,6 @@ mod tests {
     /// `vec![0u8; padding0_len]` 分配前拒绝——用裸 TLS 直连绕过 AnytlsClient。
     #[tokio::test]
     async fn oversized_padding0_len_rejected() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (server, cert_der) = start_server_with_password(Some("s3cret")).await;
         let mut root_store = rustls::RootCertStore::empty();
         root_store.add(cert_der.into()).unwrap();
@@ -863,15 +904,23 @@ mod tests {
         server.stop().await;
     }
 
+    /// bd 2oun8 防回潮：测试构建的握手限时默认值与生产同值。`cfg(test)` 下缩到
+    /// 100ms 会让预算无余量——线程停顿或慢 CPU 即越界，对端以超时拆连接、本端读到
+    /// ConnectionReset（29wt2 实证机理）。短限时只允许经显式注入口传入。
+    #[test]
+    fn handshake_timeout_default_is_not_shrunk_in_test_build() {
+        assert_eq!(super::handshake_timeout(), xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT);
+    }
+
     /// bd v57c：TLS 握手完成后不发认证帧（静默对端）→ 服务端握手限时到期
-    /// 关闭连接，客户端读到 EOF/RST，连接不永久挂起。cfg(test) 下限时收短
-    /// 为 100ms（见 handshake_timeout()）。
+    /// 关闭连接，客户端读到 EOF/RST，连接不永久挂起。限时经 `start_server_with`
+    /// 显式注入 100ms（bd 2oun8：测试构建默认值与生产同为 60s，不缩水）。
     // nn8os 2b 残余豁免：测试耗时断言用 std 即时读数（墙钟差），非插件能力面。
     #[allow(clippy::disallowed_methods, reason = "测试耗时断言配套，非生产时钟取用")]
     #[tokio::test]
     async fn server_closes_connection_after_first_packet_timeout() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let (server, cert_der) = start_server_with_password(Some("s3cret")).await;
+        let (server, cert_der) =
+            start_server_with(Some("s3cret"), Duration::from_millis(100)).await;
         let mut root_store = rustls::RootCertStore::empty();
         root_store.add(cert_der.into()).unwrap();
         let tls = Arc::new(

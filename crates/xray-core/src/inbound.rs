@@ -14004,9 +14004,11 @@ mod tests {
                 ohm,
             )
             .await;
-            // Windows UDP：服务端 relay 未就绪时发包 → ICMP port unreachable
-            // 滞留，本腿 recv 报 ConnectionReset(10054)。等 UDP relay 绑定完成。
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // 不等 relay「就绪」：同端口 UDP socket 在装配期已绑定——`spawn_one_inbound`
+            // 返回前，`build_shadowsocks_inbound` 的 `bind_ss_udp(..).await?` 已先于
+            // `spawn_inbound_serve` 完成（bd zhjhv）⇒ 此刻发出的数据报由内核排队，等
+            // relay 任务首次 recv。固定 sleep 只会把本腿窗口拉宽 200ms，正好被派发序在
+            // 后、把进程级 UDP 会话上限写成 1 的 memory_budget 用例追上（bd cnv1n）。
 
             // 客户端：masked 腿按同配置 wrap（send encode / recv decode 对称）
             let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -14034,13 +14036,18 @@ mod tests {
 
             // 整段限时：红形态 = 服务端解不开 mask → 无 dispatch 无回包 → 超时。
             let mut rbuf = vec![0u8; 2048];
-            let (n, _from) = tokio::time::timeout(
+            let recv = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 client_io.recv_from(&mut rbuf),
             )
-            .await
-            .expect("ss udp finalmask 链路超时（mask 未接线或服务端未解伪装）")
-            .expect("recv from ss udp relay");
+            .await;
+            let (n, _from) = recv
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "ss udp finalmask 链路超时（mask 未接线或服务端未解伪装），masked={masked}"
+                    )
+                })
+                .expect("recv from ss udp relay");
 
             let validator = Validator::new();
             validator.add(MemoryUser::new("u@ss.fm", account.clone())).expect("add user");
@@ -14579,6 +14586,238 @@ mod tests {
         rt.remove_inbound("aa-order").expect("cleanup");
         rt.remove_inbound("zz-order").expect("cleanup");
         assert!(rt.list().is_empty());
+    }
+
+    // ── GH #589：naive 入站 users 配置严格校验（生产入站路径）──
+
+    /// 自签证书（naive 入站 TLS 必配）→ `(streamSettings, 客户端证书 pin)`。
+    fn gh589_naive_tls() -> (serde_json::Value, String) {
+        let (cert_pem, key_pem) =
+            xray_tls::certificate::generate_self_signed_cert(&["localhost"]).unwrap();
+        let entry = serde_json::json!({ "certificate": cert_pem, "key": key_pem });
+        let (certs, _) = xray_tls::certificate::entry_certs_and_key(&entry).unwrap();
+        let pin = xray_tls::pin::generate_cert_hash_hex(certs[0].as_ref());
+        let stream = serde_json::json!({
+            "network": "tcp",
+            "security": "tls",
+            "tlsSettings": { "certificates": [{ "certificate": cert_pem, "key": key_pem }] }
+        });
+        (stream, pin)
+    }
+
+    fn gh589_naive_inbound(
+        tag: &str,
+        port: u16,
+        users: serde_json::Value,
+        stream: serde_json::Value,
+    ) -> BuiltInbound {
+        let mut ib = xiuvr3a_inbound("naive", tag, serde_json::json!({ "users": users }));
+        ib.port = Some(port);
+        ib.stream_settings_json = Some(stream);
+        ib
+    }
+
+    /// 带 freedom 默认出站的运行时（naive 入站要求默认 handler）：让启动失败只可能
+    /// 来自 users 配置本身，而不是「缺默认出站」。
+    fn gh589_runtime() -> InboundRuntime {
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(Arc::new(xray_app_dispatcher::default::DialBridge::new(
+            "freedom",
+            xray_proxy_freedom::make_freedom_dial_fn(),
+        )) as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        InboundRuntime::new(
+            Arc::clone(&ohm),
+            None,
+            CancellationToken::new(),
+            Arc::new(xray_frame::ArmScopeRegistry::new()),
+        )
+    }
+
+    /// [`parse_naive_inbound_settings`]：多用户合法；畸形/重名拒启，错误点名条目与
+    /// 字段且不含口令（校验本体在 xray-transport-naive，这里锁生产入口的透传）。
+    #[test]
+    fn naive_inbound_settings_strict_users_validation_passes_through() {
+        let (stream, _pin) = gh589_naive_tls();
+        let parse = |users: serde_json::Value| {
+            parse_naive_inbound_settings(
+                serde_json::to_vec(&serde_json::json!({ "users": users })).unwrap().as_slice(),
+                Some(&stream),
+            )
+            .map(|_| ())
+        };
+        assert!(
+            parse(serde_json::json!([
+                { "name": "alice", "pass": "pw-a" },
+                { "name": "bob", "pass": "pw-b" }
+            ]))
+            .is_ok(),
+            "多用户配置必须通过生产入口解析"
+        );
+        for (users, expected) in [
+            (serde_json::json!([{ "name": "alice", "pass": "s3cret" }, null]), "users[1]"),
+            (
+                serde_json::json!([
+                    { "name": "alice", "pass": "s3cret" },
+                    { "name": "alice", "pass": "pw-b" }
+                ]),
+                "users[1].name",
+            ),
+            (serde_json::json!(["s3cret"]), "users[0]"),
+        ] {
+            let err = parse(users.clone()).expect_err("malformed users must fail");
+            let msg = err.to_string();
+            assert!(msg.contains(expected), "{users}: error must name {expected:?}, got: {msg}");
+            assert!(
+                !msg.contains("s3cret") && !msg.contains("alice"),
+                "error must not carry credential values: {msg}"
+            );
+        }
+    }
+
+    /// GH #589（端到端，生产入站路径）：users 配置写错 ⇒ `start_inbound` 返回 Err，
+    /// 监听未发布、slot 回滚；错误点名条目与字段且不含口令。
+    #[tokio::test]
+    async fn naive_inbound_bad_users_config_fails_startup_without_listener() {
+        let (stream, _pin) = gh589_naive_tls();
+        let rt = gh589_runtime();
+        let over_limit: Vec<serde_json::Value> = (0..65)
+            .map(|i| serde_json::json!({ "name": format!("user-{i}"), "pass": "s3cret" }))
+            .collect();
+        let cases = [
+            (
+                "malformed",
+                serde_json::json!([{ "name": "alice", "pass": "s3cret" }, null]),
+                "users[1]",
+            ),
+            (
+                "duplicate",
+                serde_json::json!([
+                    { "name": "alice", "pass": "pw-a" },
+                    { "name": "alice", "pass": "s3cret" }
+                ]),
+                "users[1].name",
+            ),
+            ("over-limit", serde_json::json!(over_limit), "limit of 64"),
+        ];
+        for (label, users, expected) in cases {
+            let tag = format!("t-naive-users-{label}");
+            // 监听未发布 = 配置端口连不上。探针端口被并行测试/其他进程抢占（TOCTOU）
+            // 时换端口重验，连续占用才判失败。
+            let mut unpublished = false;
+            for _ in 0..5 {
+                let port = xray_common::testing::pick_free_ports(1).await[0];
+                let err = rt
+                    .start_inbound(&gh589_naive_inbound(&tag, port, users.clone(), stream.clone()))
+                    .await
+                    .expect_err("bad users config must fail startup");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(expected),
+                    "{label}: error must name {expected:?}, got: {msg}"
+                );
+                assert!(
+                    !msg.contains("s3cret") && !msg.contains("alice") && !msg.contains("user-0"),
+                    "{label}: error must not carry credential values: {msg}"
+                );
+                assert!(!rt.contains(&tag), "{label}: failed start must roll back the slot");
+                if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                    unpublished = true;
+                    break;
+                }
+            }
+            assert!(unpublished, "{label}: a listener answered on the configured port");
+        }
+    }
+
+    /// GH #589（端到端，生产入站路径）：合法多用户配置下，以 `users[1]` 身份做真实
+    /// CONNECT（`Proxy-Authorization: Basic`）→ 握手成功并经 freedom 出站转发到
+    /// echo server；错口令仍 407。
+    #[tokio::test]
+    async fn naive_inbound_second_user_connects_and_relays() {
+        let (stream, pin) = gh589_naive_tls();
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = echo.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    },
+                }
+            }
+        });
+
+        let rt = gh589_runtime();
+        let tag = "t-naive-users-multi";
+        let users = serde_json::json!([
+            { "name": "alice", "pass": "pw-a" },
+            { "name": "bob", "pass": "pw-b" }
+        ]);
+        // TOCTOU 加固：探针端口被抢占（10048 / EADDRINUSE）时换端口重试。
+        let mut started = None;
+        for _ in 0..5 {
+            let port = xray_common::testing::pick_free_ports(1).await[0];
+            match rt
+                .start_inbound(&gh589_naive_inbound(tag, port, users.clone(), stream.clone()))
+                .await
+            {
+                Ok(serve) => {
+                    started = Some((port, serve));
+                    break;
+                },
+                Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+                Err(e) => panic!("naive inbound must start: {e}"),
+            }
+        }
+        let (port, _serve) = started
+            .expect("naive inbound did not start: EADDRINUSE persisted across 5 port retries");
+        assert!(rt.contains(tag), "多用户配置必须启动成功并登记 slot");
+        let client = |username: &str, password: &str| {
+            xray_transport_naive::NaiveConfig::from_json(&serde_json::json!({
+                "server": "127.0.0.1",
+                "port": port,
+                "sni": "localhost",
+                "username": username,
+                "password": password,
+                "fingerprint": "chrome",
+                "pinnedPeerCertSha256": pin.clone(),
+            }))
+            .unwrap()
+        };
+
+        // 错口令仍 407（不因多用户集合而放宽）。
+        let err = xray_transport_naive::dial_naive(&client("bob", "wrong"), "127.0.0.1", echo_port)
+            .await
+            .map(|_| ())
+            .expect_err("wrong password must be rejected");
+        assert!(err.contains("407"), "expected 407 rejection, got: {err}");
+
+        // users[1] 真实 CONNECT + 转发往返（freedom 出站 → echo server）。
+        let payload = b"gh589: relayed as users[1]";
+        let roundtrip = async {
+            let mut conn =
+                xray_transport_naive::dial_naive(&client("bob", "pw-b"), "127.0.0.1", echo_port)
+                    .await
+                    .expect("users[1] must authenticate");
+            conn.write_all(payload).await.unwrap();
+            let mut echoed = vec![0u8; payload.len()];
+            conn.read_exact(&mut echoed).await.unwrap();
+            echoed
+        };
+        let echoed = tokio::time::timeout(std::time::Duration::from_secs(20), roundtrip)
+            .await
+            .expect("users[1] CONNECT roundtrip timed out");
+        assert_eq!(
+            echoed, payload,
+            "must be relayed byte-for-byte via the production dispatch path"
+        );
+
+        rt.remove_inbound(tag).expect("cleanup");
     }
 }
 

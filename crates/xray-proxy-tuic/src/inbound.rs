@@ -4,6 +4,7 @@
 //! 复用 [`crate::server`] 中的协议解析与 relay 逻辑。
 
 use std::{
+    future::Future,
     net::SocketAddr,
     sync::{
         Arc, LazyLock,
@@ -13,9 +14,10 @@ use std::{
 };
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use skeleton_infra::fx::{FxScope, Spawned};
-use tokio::sync::Mutex;
+use tokio::sync::Notify;
 use uuid::Uuid;
 use xray_features::inbound::{InboundError, InboundHandler};
 use xray_frame::LogFacade;
@@ -91,6 +93,9 @@ fn gen_self_signed(server_name: &str) -> std::result::Result<TlsCert, rcgen::Err
     Ok(TlsCert { cert_der: cert.der().to_vec(), key_der: key_pair.serialize_der() })
 }
 
+/// accept 主任务结局：`None` = 停机信号先到；`Some(reason)` = 自行结束（真实原因）。
+type MainExit = Option<&'static str>;
+
 /// TUIC 入站 Handler。
 ///
 /// 持有配置 + quinn Endpoint，实现 [`InboundHandler`]。
@@ -101,12 +106,19 @@ pub struct TuicInboundHandler {
     config: TuicInboundConfig,
     /// 出站 dispatch（Some 时 Connect 走 dispatcher/router；None 直连目标——mock 场景）。
     dispatch: Option<Arc<dyn xray_app_dispatcher::DispatchHandler>>,
-    /// listener + accept 任务句柄，close 时 abort。任务归组件自持 [`FxScope`]
-    /// 托管（B6，bd t975；scope 不接 close，闸关不可达，组件释放兜底 abort）。
+    /// listener + accept 任务句柄，close 时关端点并 abort。任务归组件自持 [`FxScope`]
+    /// 托管（B6，bd t975；scope 不接 close，闸关不可达）。任务 future 持有该 scope 的
+    /// `Arc`（自引用）⇒ **组件释放不会兜底 abort**：停机只能靠主任务自听令牌关端点
+    /// （`serve_until_exit`）或显式 `close()`。
     slot: Mutex<Option<InboundSlot>>,
     /// 组件内自持托管 scope（B6，app 家族同款；accept/per-conn/per-flow 任务
-    /// 统一经此 spawn——生命周期记账 + 停机兜底 abort）。
+    /// 统一经此 spawn，生命周期记账）。任务 future 捕获本 scope 的 `Arc` ⇒ handler
+    /// drop 不会让 scope drop、在途任务也不会被 abort，收口靠端点关闭（停机臂 /
+    /// `close()`）。
     fx: Arc<FxScope>,
+    /// 内部终止口（`inject_main_task_exit`，生产零调用）：让主任务按「自行结束」
+    /// 结局退出，供 serve 壳死亡台账契约测试用。
+    injected_exit: Arc<Notify>,
     /// 自签证书 DER（start 时生成，供 client trust store）。
     cert_der: parking_lot::Mutex<Option<Vec<u8>>>,
     /// 实际监听端口（start 后有效；listen 配置 0 时由 OS 分配）。
@@ -128,6 +140,7 @@ impl TuicInboundHandler {
             dispatch: None,
             slot: Mutex::new(None),
             fx: Arc::new(FxScope::new()),
+            injected_exit: Arc::new(Notify::new()),
             cert_der: parking_lot::Mutex::new(None),
             local_port: std::sync::atomic::AtomicU16::new(0),
         })
@@ -195,15 +208,72 @@ impl TuicInboundHandler {
 
         Ok(server_cfg)
     }
-}
 
-#[async_trait]
-impl InboundHandler for TuicInboundHandler {
-    fn tag(&self) -> &str {
-        &self.tag
+    /// 装配路径：启动 accept 主任务并等它结束，主任务**自己**听 `shutdown`。
+    ///
+    /// `start()` 只把 accept 循环投进组件自持 scope 便返回，**不是** serve loop ⇒
+    /// 装配时交出的 serve future 必须是「等主任务结局」，否则监视壳每次启动都看到
+    /// serve 正常结束并记一条假死亡（bd kl09u）。停机令牌同时交给主任务自听：监视壳
+    /// 先判令牌把本 future drop 掉时，主任务仍会自己退出（不押在 drop 上）。
+    ///
+    /// 与 `close()` 互斥：两者并存时 `close()` 会 abort 主任务，本方法随之以
+    /// 「panicked or aborted」结局返回 `Err`，serve 壳据此落一条误导性死亡（实为主动
+    /// close）。仓内无并存调用点（生产 handler 的 `Arc` 被 move 进 serve future），
+    /// WG 的 `serve_until_exit` 同性质。
+    ///
+    /// # Errors
+    ///
+    /// 启动失败（重复启动 / 建端点失败），或主任务**非停机**结局——Err 文案即真实
+    /// 原因（accept 循环终止、panic、被中止），由 serve 壳落死亡台账。
+    pub async fn serve_until_exit<F>(&self, shutdown: F) -> std::io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let exit = self
+            .spawn_accept_task(shutdown)
+            .await
+            .map_err(|e| std::io::Error::other(format!("tuic inbound: {e}")))?;
+        match exit.await {
+            Ok(None) => Ok(()),
+            Ok(Some(reason)) => Err(std::io::Error::other(reason)),
+            // 结局发送端随 abort/panic 消亡：结局不可得，按非停机死亡上报。
+            Err(_) => Err(std::io::Error::other(
+                "tuic accept task ended without reason (panicked or aborted)",
+            )),
+        }
     }
 
-    async fn start(&self) -> std::result::Result<(), InboundError> {
+    /// accept 主任务是否已启动（诊断/测试用；未启动 false）。
+    #[must_use]
+    pub fn main_task_started(&self) -> bool {
+        self.slot.lock().is_some()
+    }
+
+    /// accept 主任务是否已终局（诊断/测试用；未启动恒 false）。
+    #[must_use]
+    pub fn main_task_finished(&self) -> bool {
+        self.slot.lock().as_ref().is_some_and(|s| s._accept_task.is_finished())
+    }
+
+    /// 测试注入口（生产零调用）：让主任务走「自行结束」结局退出，供 serve 壳的
+    /// 死亡台账契约测试制造**非停机**结束。
+    ///
+    /// 走 [`Notify`]（permit 会留存）⇒ 主任务启动前后调用都可，不依赖时序。
+    #[doc(hidden)]
+    pub fn inject_main_task_exit(&self) {
+        self.injected_exit.notify_one();
+    }
+
+    /// 启动 accept 主任务（建端点 + accept 循环），返回结局接收端。
+    ///
+    /// 结局：`None` = 停机先到；`Some(reason)` = 自行结束（真实原因）。
+    async fn spawn_accept_task<F>(
+        &self,
+        shutdown: F,
+    ) -> std::result::Result<tokio::sync::oneshot::Receiver<MainExit>, InboundError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         if self.started.swap(true, Ordering::SeqCst) {
             return Err(InboundError::AlreadyStarted(self.tag.clone()));
         }
@@ -240,13 +310,16 @@ impl InboundHandler for TuicInboundHandler {
         let password = self.config.password.clone();
         let tag = self.tag.clone();
         let endpoint_for_accept = Arc::clone(&endpoint);
+        let endpoint_to_close = Arc::clone(&endpoint);
 
         let dispatch = self.dispatch.clone();
-        // B6（bd t975）：accept/per-conn 任务经组件自持 scope 托管（生命周期记账 +
-        // 组件释放兜底 abort；scope 不接 close，闸关不可达）。
+        // B6（bd t975）：accept/per-conn 任务经组件自持 scope 托管（生命周期记账；
+        // scope 不接 close，闸关不可达）。任务 future 捕获 scope 的 `Arc`（自引用）
+        // ⇒ 组件释放不兜底 abort，停机收口在主任务停机臂的关端点。
         // 接收者与被捕获绑定分离（外层接收者 = self.fx，内层接收者 = 外层捕获的
         // fx 本体，future 各捕获独立 clone），规避 E0505。
         let fx = Arc::clone(&self.fx);
+        let injected_exit = Arc::clone(&self.injected_exit);
         let accept_loop = async move {
             // rd8yj①：每监听握手并发闸——满即 fail-fast 丢弃该 Incoming（不排队，
             // HandshakeGate 家族纪律，ws/httpupgrade 同款；预算依据见常量注释）。
@@ -291,17 +364,50 @@ impl InboundHandler for TuicInboundHandler {
                 .expect("internal FxScope is never closed");
             }
         };
+        // 结局经 oneshot 供装配路径区分停机/死亡。
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let main_task = async move {
+            // biased + 停机优先：停机瞬间 accept 循环恰好退出不得被误记成死亡。
+            let exit = tokio::select! {
+                biased;
+                _ = shutdown => {
+                    // 停机即关端点（`close()` 同义）：slot 另持一份端点句柄，只丢
+                    // accept 循环的话监听照旧、在途连接也不随停机结束。
+                    endpoint_to_close.close(0u32.into(), b"");
+                    None
+                },
+                _ = injected_exit.notified() => {
+                    Some("tuic accept loop stopped by injected exit")
+                },
+                _ = accept_loop => Some("tuic accept loop exited"),
+            };
+            // 结局供装配路径区分停机/死亡；`start()` 等不观察结局的路径 send
+            // 失败属预期（接收端已随调用方丢弃）。
+            let _ = exit_tx.send(exit);
+        };
         let accept_task =
-            self.fx.spawn_tracked(accept_loop).expect("internal FxScope is never closed");
+            self.fx.spawn_tracked(main_task).expect("internal FxScope is never closed");
 
-        let mut slot = self.slot.lock().await;
+        let mut slot = self.slot.lock();
         *slot = Some(InboundSlot { endpoint, _accept_task: accept_task });
-        Ok(())
+        Ok(exit_rx)
+    }
+}
+
+#[async_trait]
+impl InboundHandler for TuicInboundHandler {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    async fn start(&self) -> std::result::Result<(), InboundError> {
+        // 本路径不观察主任务结局（停机靠 `close()` abort）：结局接收端在此丢弃。
+        self.spawn_accept_task(std::future::pending()).await.map(|_| ())
     }
 
     async fn close(&self) -> std::result::Result<(), InboundError> {
         self.started.store(false, Ordering::SeqCst);
-        let slot = self.slot.lock().await.take();
+        let slot = self.slot.lock().take();
         if let Some(s) = slot {
             s.endpoint.close(0u32.into(), b"");
             s._accept_task.abort();

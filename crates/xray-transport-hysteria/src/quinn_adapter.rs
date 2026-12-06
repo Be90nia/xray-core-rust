@@ -243,9 +243,9 @@ impl QuicConn for QuinnQuicConn {
         // quinn::Connection 内部是 Arc，clone 廉价
         let conn = self.conn.clone();
         Box::pin(async move {
-            conn.read_datagram()
-                .await
-                .map_err(|e| io::Error::other(format!("quinn read_datagram: {e}")))
+            // 连接结束原因按变体分类留痕（常规关闭 / 异常）：错误 typed 保留原生
+            // `quinn::ConnectionError`，不折成 Display 字符串——见 `classify_conn_close`。
+            conn.read_datagram().await.map_err(io::Error::other)
         })
     }
 
@@ -269,6 +269,42 @@ impl QuicConn for QuinnQuicConn {
 
     fn as_quinn_connection(&self) -> Option<&quinn::Connection> {
         Some(&self.conn)
+    }
+}
+
+/// QUIC 连接结束原因的留痕分类（datagram 泵与 accept_bi 循环共用，口径一致）。
+///
+/// 常规关闭不是失败：对端应用层正常关闭（`ApplicationClosed`）与本端主动关闭
+/// （`LocallyClosed`，listener 停机 ⇒ `ep.close()`）每条连接都会发生，按失败留痕会在
+/// 繁忙服务端上把真失败淹掉 ⇒ 只做 DEBUG 事实陈述。其余变体（reset / 超时 / 传输层
+/// 错误 / 对端 QUIC 栈中止 / 版本或 CID 耗尽）一律异常：WARN + `error=`。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConnEnd {
+    /// 常规关闭：变体名 + 一句说明。
+    Routine { variant: &'static str, why: &'static str },
+    /// 异常结束。
+    Abnormal,
+}
+
+/// quinn 原生连接错误分类（`accept_bi` 直接拿到变体）。
+pub(crate) fn classify_quinn_close(err: &quinn::ConnectionError) -> ConnEnd {
+    use quinn::ConnectionError as E;
+    match err {
+        E::ApplicationClosed(_) => {
+            ConnEnd::Routine { variant: "ApplicationClosed", why: "对端正常关闭" }
+        },
+        E::LocallyClosed => ConnEnd::Routine { variant: "LocallyClosed", why: "本端停机" },
+        _ => ConnEnd::Abnormal,
+    }
+}
+
+/// `QuinnQuicConn::receive_datagram` 错误的分类：内层 typed 保留原生
+/// `quinn::ConnectionError`（不靠字符串匹配变体名）。内层不是 quinn 错误（其它
+/// `QuicConn` 实现 / 注入的 io 错误）⇒ 来源不明，按异常处理（留痕宁多勿漏）。
+pub(crate) fn classify_conn_close(err: &io::Error) -> ConnEnd {
+    match err.get_ref().and_then(|inner| inner.downcast_ref::<quinn::ConnectionError>()) {
+        Some(native) => classify_quinn_close(native),
+        None => ConnEnd::Abnormal,
     }
 }
 
@@ -1427,53 +1463,9 @@ mod masq_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 捕获日志 (级别, message)：xray-transport-hysteria 无 tracing-subscriber
-    /// dev-dep（不动 Cargo.toml），手写最小 Subscriber 足够断言留痕。
-    struct CaptureLogs(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl tracing::Subscriber for CaptureLogs {
-        fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _a: &tracing::span::Id, _b: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct MsgVisitor(String);
-            impl tracing::field::Visit for MsgVisitor {
-                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                    if field.name() == "message" {
-                        self.0.push_str(value);
-                    }
-                }
-
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    if field.name() == "message" {
-                        self.0.push_str(&format!("{value:?}"));
-                    }
-                }
-            }
-            let mut v = MsgVisitor(String::new());
-            event.record(&mut v);
-            let line = format!("{} {}", event.metadata().level(), v.0);
-            self.0.lock().expect("log capture lock").push(line);
-        }
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
+    /// 日志捕获（级别, message）：共用 crate 级测试件
+    /// （`crate::test_log`，三处可见化用例同一形态，禁各模块各抄一份）。
+    use crate::test_log::CaptureLogs;
 
     /// E6 现场回显：Drop 时把捕获到的 tracing 日志刷到 stderr。
     /// libtest 只展示失败用例的捕获输出 ⇒ 成功路径不可见（bd gqpck 取证用）。
@@ -1756,6 +1748,112 @@ mod tests {
         server.send_datagram(Bytes::from_static(b"s2c")).await.unwrap();
         let c_recv = client.receive_datagram().await.unwrap();
         assert_eq!(&c_recv[..], b"s2c");
+    }
+
+    /// bd ndvz3：连接结束原因分类表（裁决：正常关闭不是失败）。只有对端应用层正常关闭
+    /// 与本端主动关闭属常规；其余（含对端 QUIC 栈中止 `ConnectionClosed`）一律异常；
+    /// 来源不明的 io 错误也按异常（留痕宁多勿漏）。
+    #[test]
+    fn close_classification_table() {
+        use quinn::ConnectionError as E;
+        let app_closed = || {
+            E::ApplicationClosed(quinn::ApplicationClose {
+                error_code: 0u32.into(),
+                reason: Bytes::new(),
+            })
+        };
+        assert_eq!(
+            classify_quinn_close(&app_closed()),
+            ConnEnd::Routine { variant: "ApplicationClosed", why: "对端正常关闭" }
+        );
+        assert_eq!(
+            classify_quinn_close(&E::LocallyClosed),
+            ConnEnd::Routine { variant: "LocallyClosed", why: "本端停机" }
+        );
+        for abnormal in [
+            E::Reset,
+            E::TimedOut,
+            E::VersionMismatch,
+            E::CidsExhausted,
+            E::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::APPLICATION_ERROR,
+                frame_type: None,
+                reason: Bytes::new(),
+            }),
+        ] {
+            assert_eq!(classify_quinn_close(&abnormal), ConnEnd::Abnormal, "{abnormal:?}");
+        }
+        assert_eq!(classify_conn_close(&io::Error::other("injected")), ConnEnd::Abnormal);
+    }
+
+    /// bd ndvz3：连接结束原因必须 typed 可辨——真 quinn 连接被对端正常关闭后，
+    /// `receive_datagram` 的 `io::Error` 内层是原生 `quinn::ConnectionError`（不是 Display
+    /// 字符串），与 `accept_bi` 拿到的变体同样分类为常规关闭。修前错误被折成
+    /// `"quinn read_datagram: …"` 字符串，泵只能对字符串做匹配。
+    #[tokio::test]
+    async fn peer_graceful_close_keeps_native_error_and_is_routine() {
+        let (client, server, _ep) = make_loopback_conn_pair().await;
+        client.close_with_error(0, "bye");
+
+        let dg_err =
+            tokio::time::timeout(std::time::Duration::from_secs(10), server.receive_datagram())
+                .await
+                .expect("对端关闭后 receive_datagram 必须返回（10s 未返 = 挂死）")
+                .expect_err("对端关闭后 receive_datagram 必须 Err");
+        assert_eq!(dg_err.kind(), io::ErrorKind::Other);
+        let native = dg_err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<quinn::ConnectionError>())
+            .expect("内层必须 typed 保留 quinn::ConnectionError");
+        assert!(matches!(native, quinn::ConnectionError::ApplicationClosed(_)), "实际: {native:?}");
+        assert_eq!(
+            classify_conn_close(&dg_err),
+            ConnEnd::Routine { variant: "ApplicationClosed", why: "对端正常关闭" }
+        );
+
+        let bi_err =
+            tokio::time::timeout(std::time::Duration::from_secs(10), server.inner().accept_bi())
+                .await
+                .expect("对端关闭后 accept_bi 必须返回（10s 未返 = 挂死）")
+                .expect_err("对端关闭后 accept_bi 必须 Err");
+        assert_eq!(
+            classify_quinn_close(&bi_err),
+            ConnEnd::Routine { variant: "ApplicationClosed", why: "对端正常关闭" }
+        );
+    }
+
+    /// bd ndvz3：listener 停机（`ep.close()`）让在途连接的操作以 `LocallyClosed` 结束——
+    /// 服务端停机时每条在途连接都会走这条退出路径，必须判为常规关闭（不是失败）。
+    #[tokio::test]
+    async fn endpoint_close_is_locally_closed_and_routine() {
+        let (client, server, ep) = make_loopback_conn_pair().await;
+        ep.close(0u32.into(), b"");
+
+        let dg_err =
+            tokio::time::timeout(std::time::Duration::from_secs(10), server.receive_datagram())
+                .await
+                .expect("endpoint 关闭后 receive_datagram 必须返回（10s 未返 = 挂死）")
+                .expect_err("endpoint 关闭后 receive_datagram 必须 Err");
+        let native = dg_err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<quinn::ConnectionError>())
+            .expect("内层必须 typed 保留 quinn::ConnectionError");
+        assert!(matches!(native, quinn::ConnectionError::LocallyClosed), "实际: {native:?}");
+        assert_eq!(
+            classify_conn_close(&dg_err),
+            ConnEnd::Routine { variant: "LocallyClosed", why: "本端停机" }
+        );
+
+        let bi_err =
+            tokio::time::timeout(std::time::Duration::from_secs(10), server.inner().accept_bi())
+                .await
+                .expect("endpoint 关闭后 accept_bi 必须返回（10s 未返 = 挂死）")
+                .expect_err("endpoint 关闭后 accept_bi 必须 Err");
+        assert_eq!(
+            classify_quinn_close(&bi_err),
+            ConnEnd::Routine { variant: "LocallyClosed", why: "本端停机" }
+        );
+        drop(client);
     }
 
     /// bd x8vsd：广告值必须按 quinn 的**收包判据**落定，而不是照抄 Go 的
@@ -2845,8 +2943,22 @@ mod tests {
             if let Some(entered) = self.entered.lock().take() {
                 let _ = entered.send(());
             }
+            // bd 6qf1b：本回调跑在 tokio runtime worker 上。纯 `thread::sleep` 会
+            // **占住**该 worker；CI runner 只有 4 vCPU，多个 stall 型测试叠加时
+            // worker 被占满 ⇒ 连 `tokio::time::timeout` 的定时器都得不到 poll，
+            // 测试表现为「无 panic、无输出、挂死数十分钟」（本地核多不复现）。
+            // 故在多线程 runtime 上用 `block_in_place` 让运行时补 worker。
+            let multi_thread = tokio::runtime::Handle::try_current()
+                .map(|h| matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread))
+                .unwrap_or(false);
             while !self.release.load(std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(50));
+                if multi_thread {
+                    tokio::task::block_in_place(|| {
+                        std::thread::sleep(Duration::from_millis(20));
+                    });
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
             Err(rustls::Error::General("parked verifier released".into()))
         }
@@ -2881,13 +2993,23 @@ mod tests {
         }
     }
 
-    /// 测试收尾守卫（rd8yj 同款）：无论断言过红，Drop 都解除验证器自旋——
-    /// 否则 panic 路径下 quinn 驱动线程卡在自旋里，测试进程 runtime drop 卡死。
-    struct ReleaseGuard(Arc<std::sync::atomic::AtomicBool>);
+    /// 测试收尾守卫（bd 6qf1b）：无论断言过红，Drop 都解除验证器自旋**并关闭
+    /// 两端 endpoint**——否则 panic 路径下自旋虽解（ParkedVerifier 退出），
+    /// `hang_ep`/`keepalive` 却走普通 Drop 而非 `close()`，quinn 驱动仍持 socket
+    /// ⇒ 测试进程在退出阶段永挂。`quinn::Endpoint: Clone` 且 `close` 对 clone
+    /// 生效；close 幂等（覆写同一 close flag + 对残余连接重播 Close），正常路径
+    /// 清理块已显式 close，此处重复调用无副作用。
+    struct CleanupGuard {
+        release: Arc<std::sync::atomic::AtomicBool>,
+        ep: quinn::Endpoint,
+        keepalive: quinn::Endpoint,
+    }
 
-    impl Drop for ReleaseGuard {
+    impl Drop for CleanupGuard {
         fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.release.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.ep.close(0u32.into(), b"panic cleanup");
+            self.keepalive.close(0u32.into(), b"panic cleanup");
         }
     }
 
@@ -3063,7 +3185,6 @@ mod tests {
         // 永挂验证器客户端：占住唯一名额（entered ⇒ 服务器已接纳、许可已被占）。
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _release_guard = ReleaseGuard(Arc::clone(&release));
         let mut hang_tls = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(ParkedVerifier {
@@ -3076,11 +3197,19 @@ mod tests {
         hang_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(hang_tls).unwrap(),
         )));
+        // panic 安全收尾（bd 6qf1b）：endpoint 一旦存在即入守卫——`connect` 的
+        // unwrap、15s/60s 窗 expect、观测窗后的断言，任何一条 panic 路径都由
+        // Drop 关闭两端 endpoint，进程才退得出去。
+        let _cleanup_guard = CleanupGuard {
+            release: Arc::clone(&release),
+            ep: hang_ep.clone(),
+            keepalive: keepalive.clone(),
+        };
         let _connecting = hang_ep.connect(server_addr, "localhost").unwrap();
 
-        tokio::time::timeout(Duration::from_secs(15), entered_rx)
+        tokio::time::timeout(Duration::from_secs(60), entered_rx)
             .await
-            .expect("verifier must be reached within 15s (stall not established)")
+            .expect("verifier must be reached within 60s (stall not established)")
             .expect("entered channel");
         let admitted_at = std::time::Instant::now();
 
@@ -3107,8 +3236,8 @@ mod tests {
         // ---- 清理先行（此时不得有任何 panic）：解除自旋 + 关两端 endpoint ----
         release.store(true, std::sync::atomic::Ordering::SeqCst);
         drop(_connecting);
-        drop(hang_ep);
         tokio::time::sleep(Duration::from_millis(200)).await;
+        hang_ep.close(0u32.into(), b"test done");
         keepalive.close(0u32.into(), b"test done");
 
         // ---- 断言（全部在清理之后）----
