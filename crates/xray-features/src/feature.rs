@@ -20,8 +20,10 @@ use thiserror::Error;
 /// Feature 注册/生命周期错误。
 #[derive(Debug, Error)]
 pub enum FeatureError {
-    /// 同一 [`TypeId`]（std::any::TypeId）的 Feature 已注册过（Go 端 panic，这里返回错误更安全）。
-    /// `name` 是 `std::any::type_name::<T>()` 返回的类型名。
+    /// 同一标识已注册过。工厂注册表用它报告重复 `type_url`（Go `RegisterConfig`
+    /// 返回 `"<Type> is already registered"`，feature `init()` 经 `common.Must`
+    /// 变成启动期 panic；这里返回错误由调用方决定）。`name` 是冲突键（工厂表为
+    /// prost `type_url`）。
     #[error("feature already registered: {name}")]
     AlreadyRegistered { name: &'static str },
 
