@@ -67,7 +67,7 @@ impl BehaviorSeedLimitedDrainer {
         max_base_drain_size: usize,
         max_rand_drain: usize,
     ) -> Self {
-        let mut dice = DeterministicDice::with_seed(behavior_seed.max(1) as u64);
+        let mut dice = DeterministicDice::with_seed(behavior_seed.max(1));
         let base_drain_size = dice.roll_int63n(max_base_drain_size as i64).max(0) as usize;
         let rand_drain_max = (dice.roll_int63n(max_rand_drain as i64).max(0) as usize) + 1;
         // Go's dice.Roll uses the global rand source (non-deterministic).

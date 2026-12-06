@@ -20,6 +20,7 @@ pub mod ctx;
 pub mod dice;
 pub mod drain;
 pub mod errors;
+pub mod go_rand;
 pub mod log;
 pub mod net;
 pub mod ocsp;
