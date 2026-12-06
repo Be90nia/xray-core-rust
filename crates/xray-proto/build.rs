@@ -9,12 +9,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     collect_protos(&proto_dir, &mut proto_files)?;
     proto_files.sort();
 
+    // 先落 watch 清单再判空：发现退化到 0 个 proto 时清单也只该有目录行（不残留旧清单）。
+    emit_watches(&proto_dir, &proto_files)?;
+
     if proto_files.is_empty() {
         eprintln!("cargo:warning=No .proto files found in {}", proto_dir.display());
         return Ok(());
     }
-
-    println!("cargo:rerun-if-changed={}", proto_dir.display());
 
     let proto_paths: Vec<_> = proto_files.iter().map(|p| p.as_path()).collect();
 
@@ -49,5 +50,23 @@ fn collect_protos(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
             files.push(path);
         }
     }
+    Ok(())
+}
+
+/// 目录级 + 逐文件双保险：目录行兜住新增/删除（依赖 cargo 对目录的递归扫描与目录 mtime，
+/// NTFS 上目录 mtime 更新可延迟到小时级——实测删除深层 proto 后 cargo 有时仍判 Fresh）；
+/// 逐文件行把每个被编译的 proto 显式登记，不依赖目录扫描语义。
+/// 清单同时落 OUT_DIR，供 tests/rerun_watch.rs 断言 watch 集合 == 递归发现集合。
+fn emit_watches(
+    proto_dir: &Path,
+    proto_files: &[PathBuf],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut lines = vec![format!("cargo:rerun-if-changed={}", proto_dir.display())];
+    lines.extend(proto_files.iter().map(|p| format!("cargo:rerun-if-changed={}", p.display())));
+    for line in &lines {
+        println!("{line}");
+    }
+    let out_dir = std::env::var("OUT_DIR")?;
+    std::fs::write(Path::new(&out_dir).join("rerun-if-changed.txt"), lines.join("\n"))?;
     Ok(())
 }
