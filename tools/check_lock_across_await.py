@@ -86,6 +86,10 @@ GUARD_ACROSS_AWAIT_REGISTRY: dict[str, str] = {
     "crates/xray-proxy-anytls/src/inbound.rs#slot": (
         "accepted：inbound start 一次性（AlreadyStarted 门），持锁跨建服务器是该门本体"
     ),
+    "crates/xray-proxy-blackhole/src/inbound.rs#slot": (
+        "accepted：inbound start/close 串行（单 listener 代际，bd efnk4）——持锁跨 bind 与"
+        " close 排空就是该门本体；不持锁则并发 start 会开第二份 listener"
+    ),
     "crates/xray-proxy-dokodemo/src/server.rs#guard": (
         "accepted：inbound start 一次性（AlreadyStarted 门）"
     ),
