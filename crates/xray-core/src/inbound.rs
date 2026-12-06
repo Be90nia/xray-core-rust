@@ -2252,9 +2252,10 @@ pub(crate) async fn bind_ss_udp(
     let listen = std::net::SocketAddr::new(bound.ip(), bound.port());
     // 走掩码 UDP 监听专用绑定：Windows 上关掉 ICMP-unreachable 的错误上报
     // （bd quznp；否则一个伪造包就能让 xdns 的 recv 泵拿假错误自旋）。
+    // 保留底层 kind（AddrInUse 等）：调用方与测试按错误语义判别，不靠文案漂移。
     let sock = xray_transport::udp::bind_udp_no_connreset(listen)
         .await
-        .map_err(|e| std::io::Error::other(format!("ss udp bind {listen}: {e}")))?;
+        .map_err(|e| std::io::Error::new(e.kind(), format!("ss udp bind {listen}: {e}")))?;
     // finalmask.udp（bd 05js，Go udp/hub.go:71-77 WrapPacketConnServer）：
     // recv 侧 decode、回包 send_to 侧 encode；未配置 → 裸 socket 原样。
     match udpmask {
@@ -8819,9 +8820,26 @@ mod tests {
     async fn ss_udp_binds_configured_listen_addr_and_fails_visible() {
         let sockopt = xray_transport::sockopt::SocketOptions::default();
 
-        let tcp = InboundTcpListener::bind("127.0.0.1:0", sockopt.clone()).await.expect("tcp bind");
+        // TCP 的 0 号端口只保证 TCP 空间空闲：UDP 端口空间独立，同号的 UDP 端口可能正被
+        // 并行用例/进程占住（PR #809 Test 实锤 EADDRINUSE，bd hmwnk）⇒ AddrInUse 就换一个
+        // TCP 端口重来（有界）；其它错误立即上抛，不掩盖。
+        const MAX_BIND_ATTEMPTS: u32 = 8;
+        let mut attempt = 0;
+        let (tcp, udp) = loop {
+            attempt += 1;
+            let tcp =
+                InboundTcpListener::bind("127.0.0.1:0", sockopt.clone()).await.expect("tcp bind");
+            match bind_ss_udp(&tcp, None).await {
+                Ok(udp) => break (tcp, udp),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse && attempt < MAX_BIND_ATTEMPTS =>
+                {
+                    drop(tcp);
+                },
+                Err(e) => panic!("ss udp bind（已换 {attempt} 个端口仍失败）: {e}"),
+            }
+        };
         let tcp_port = tcp.local_addr().expect("tcp local addr").port();
-        let udp = bind_ss_udp(&tcp, None).await.expect("ss udp bind");
         let bound = udp.local_addr().expect("udp local addr");
         assert_eq!(
             bound.ip(),
@@ -8856,9 +8874,14 @@ mod tests {
                 ),
             }
         };
-        assert!(
-            bind_ss_udp(&tcp2, None).await.is_err(),
-            "UDP bind 失败必须上抛（fail-visible），不得静默禁用 UDP relay"
+        let err = bind_ss_udp(&tcp2, None)
+            .await
+            .err()
+            .expect("UDP bind 失败必须上抛（fail-visible），不得静默禁用 UDP relay");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "占用端口上的 UDP bind 应以 AddrInUse 失败（按语义而非文案判别），实际: {err}"
         );
     }
 
