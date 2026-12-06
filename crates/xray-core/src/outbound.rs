@@ -6306,6 +6306,12 @@ mod tests {
     async fn freedom_final_rules_ignored_when_chained_via_dialer_proxy() {
         use xray_buf::multi::MultiBuffer;
 
+        // 回显等待是事件驱动的（窗口里出现 payload 即结束），下面这个上界只当 hang 守卫：
+        // 本路径全在 127.0.0.1 回环（IP 字面量，无 DNS、无 dial 回退），一跳往返
+        // 远小于 1 s，无任何「5 s」语义；原 5 s 紧界在全仓并行负载下被调度抖动
+        // 打穿（bd 6wqg2/ytx6i）。30 s 取本 crate e2e 的最宽口径（`functions.rs` 上界）。
+        const ECHO_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
         // 全程持锁（bd 4esho，同 `dialer_proxy_routes_transport_dial_via_socks_outbound`）：
         // 注册写槽 → 拨号读槽之间不得有兄弟用例覆写/清空进程级钩子槽。
         let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
@@ -6364,24 +6370,27 @@ mod tests {
             mb.merge_bytes(payload);
             up_w.write_multi_buffer(mb).await.unwrap();
 
-            let mut acc: Vec<u8> = Vec::new();
-            let echoed = loop {
-                if acc.windows(payload.len()).any(|w| w == payload) {
-                    break true;
+            let wait_started = std::time::Instant::now();
+            let echo = tokio::time::timeout(ECHO_WAIT, async {
+                let mut acc: Vec<u8> = Vec::new();
+                while !acc.windows(payload.len()).any(|w| w == payload) {
+                    // 回读错误（如链路提前关闭 = EOF）单独成臂，别与超时混报（bd ytx6i）
+                    let chunk = dn_r.read_multi_buffer().await.unwrap_or_else(|e| {
+                        panic!(
+                            "transportLayer={use_transport_layer}: read failed before echo \
+                             completed ({e}), accumulated {} bytes",
+                            acc.len()
+                        )
+                    });
+                    acc.extend_from_slice(&chunk.to_vec());
                 }
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    dn_r.read_multi_buffer(),
-                )
-                .await
-                {
-                    Ok(Ok(chunk)) => acc.extend_from_slice(&chunk.to_vec()),
-                    _ => break false,
-                }
-            };
+            })
+            .await;
             assert!(
-                echoed,
-                "transportLayer={use_transport_layer}: payload should echo via chain despite block-all finalRules"
+                echo.is_ok(),
+                "transportLayer={use_transport_layer}: echo timeout after {:?} (bound {ECHO_WAIT:?}), \
+                 payload never came back through the chain despite block-all finalRules",
+                wait_started.elapsed()
             );
 
             // 「经链路而非直连」判别：socks5 服务器必须见到 CONNECT → echo 端口
