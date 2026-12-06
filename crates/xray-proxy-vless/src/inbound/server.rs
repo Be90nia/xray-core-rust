@@ -83,8 +83,8 @@ pub struct VlessInboundOptions {
     /// Sessions/replay 防护状态。
     pub decryption: Option<Arc<crate::encryption::ServerInstance>>,
     /// 握手限时（sm80④：装配层传 `policy_for_level(level).timeout.handshake`，
-    /// 对齐 Go inbound.go:281-284 SetReadDeadline(policy)）。None = 既有兜底
-    /// （产品 SessionDefault 60s；cfg(test) 100ms）。
+    /// 对齐 Go v26.11.9 `inbound.go:280` SetReadDeadline(policy)）。None = 兜底
+    /// `DEFAULT_HANDSHAKE_TIMEOUT`（SessionDefault 60s，测试构建同值）。
     pub handshake_timeout: Option<std::time::Duration>,
     /// 入站会话允许的网络（Go proxyman inbound.go:177-179：splithttp 传输
     /// 入站注入 `AllowedNetwork=UDP`）。None = 不限制。
@@ -287,32 +287,24 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InitialedReader<R
     }
 }
 
-/// 握手限时来源（Go SessionDefault 60s）。独立成函数仅为可测性：cfg(test)
-/// 下收短到 100ms，让"静默客户端 → 超时断开"行为测试无需真实等待 60s；
-/// 产品路径（非 test）恒为 SessionDefault 真值。
-#[cfg(not(test))]
+/// 握手限时兜底值（Go SessionDefault 60s）。测试构建不缩水：本预算从 ENC 握手
+/// 完成后起计，上限必须盖过 clientHello 分片间的随机 gap（默认 padding 配置下
+/// 单侧 ≤110ms；自定义 padding 与服务端自身 serverHello 的段间 gap 另计）加客户端
+/// 收尾；`cfg(test)` 缩到 100ms 曾致 vision+ENC e2e 偶发被握手超时拆除
+/// （bd 29wt2）。需要短限时的用例经
+/// `VlessInboundOptions.handshake_timeout` 显式注入。
 fn handshake_timeout() -> std::time::Duration {
     xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT
 }
 
-#[cfg(test)]
-fn handshake_timeout() -> std::time::Duration {
-    std::time::Duration::from_millis(100)
-}
-
-/// UDP relay 滑动空闲限时（Go `inbound.go:416` ActivityTimer，policy
-/// `Timeouts.ConnectionIdle`）。独立成函数仅为可测性：cfg(test) 收短到
-/// 500ms，让「静默会话 → idle 拆除」行为测试无需真实等待 300s；产品路径
-/// 恒为 SessionDefault 真值。
-#[cfg(not(test))]
+/// UDP relay 滑动空闲限时（Go v26.11.9 `inbound.go:414`
+/// `signal.CancelAfterInactivity`，policy
+/// `Timeouts.ConnectionIdle`）。测试构建同值不缩水（同 handshake_timeout）；
+/// 需要短窗口的用例经 `handle_udp_relay` 的 `idle_timeout` 参数显式传入。
 fn udp_idle_timeout() -> std::time::Duration {
     xray_features::policy::DEFAULT_CONN_IDLE_TIMEOUT
 }
 
-#[cfg(test)]
-fn udp_idle_timeout() -> std::time::Duration {
-    std::time::Duration::from_millis(500)
-}
 /// 带 fallback 的连接处理（Go `vless/inbound/inbound.go::Process` 语义）：
 ///
 /// 1. 预读 first buffer（最多 1024 字节）
@@ -2221,7 +2213,8 @@ mod tests {
 
     /// 握手限时（Go inbound.go:281-284 SetReadDeadline(SessionDefault 60s)）：
     /// 客户端连上后保持静默 → 超时到期 → 服务端以 TimedOut 退出、连接关闭、
-    /// dispatch 不被调用。cfg(test) 下限时收短为 100ms（见 handshake_timeout）。
+    /// dispatch 不被调用。限时经 `VlessInboundOptions.handshake_timeout` 显式注入
+    /// 100ms（默认值测试构建与生产同为 60s，见 handshake_timeout）。
     #[tokio::test]
     async fn vless_handshake_timeout_closes_silent_connection() {
         let capture = std::sync::Arc::new(CaptureDispatchHandler::new());
@@ -2239,7 +2232,10 @@ mod tests {
                         server_stream,
                         &handler_for_task,
                         &validator,
-                        None,
+                        Some(VlessInboundOptions {
+                            handshake_timeout: Some(std::time::Duration::from_millis(100)),
+                            ..Default::default()
+                        }),
                         None,
                         &test_plugin_ctx(),
                     )
@@ -2247,7 +2243,7 @@ mod tests {
                 }
             });
 
-        // 静默不发任何字节：跳过握手限时（cfg(test) 下为 100ms）。
+        // 静默不发任何字节：等注入的握手限时（100ms）到期。
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
         // 服务端以超时错误退出
@@ -2264,6 +2260,12 @@ mod tests {
         let mut buf = [0u8; 16];
         let n = client.read(&mut buf).await.unwrap_or(0);
         assert_eq!(n, 0, "connection should be closed after handshake timeout");
+    }
+
+    /// 防回潮：默认握手限时在测试构建下不得缩水（理由见 handshake_timeout）。
+    #[test]
+    fn handshake_timeout_default_is_not_shrunk_in_test_build() {
+        assert_eq!(handshake_timeout(), xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT);
     }
 
     /// 捕获 Mux dispatch 的 FrameCapture：dest + 透传字节。
@@ -2931,6 +2933,16 @@ mod tests {
         (client_out, server_read, server_write, client_in, decoded)
     }
 
+    /// UDP relay 测试用 idle 窗口：默认值（生产 300s）不随测试构建缩水，需要
+    /// 短窗口的用例经 `handle_udp_relay` 的 `idle_timeout` 参数显式传入。
+    const UDP_IDLE_TEST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// 防回潮：默认 UDP idle 限时在测试构建下不得缩水（同上）。
+    #[test]
+    fn udp_idle_timeout_default_is_not_shrunk_in_test_build() {
+        assert_eq!(udp_idle_timeout(), xray_features::policy::DEFAULT_CONN_IDLE_TIMEOUT);
+    }
+
     /// 回归 1：客户端发 1 包后 FIN，outbound 永不回包 → 会话必须随客户端 EOF
     /// 提前结束（修复前挂在 recv_packet 上，2s 守卫必超时 = WSLEAK 复现）。
     #[tokio::test]
@@ -2951,7 +2963,7 @@ mod tests {
                 server_write,
                 &decoded,
                 &handler,
-                udp_idle_timeout(),
+                UDP_IDLE_TEST_WINDOW,
                 &test_plugin_ctx(),
             ),
         )
@@ -2966,7 +2978,7 @@ mod tests {
         );
     }
 
-    /// 回归 2：客户端静默 + outbound 静默 → idle deadline（cfg(test) 500ms）
+    /// 回归 2：客户端静默 + outbound 静默 → idle deadline（注入 500ms）
     /// 到期拆除会话（计时器兜底；修复前永久挂起）。
     #[tokio::test]
     async fn udp_relay_idle_deadline_fires() {
@@ -2982,7 +2994,7 @@ mod tests {
                 server_write,
                 &decoded,
                 &handler,
-                udp_idle_timeout(),
+                UDP_IDLE_TEST_WINDOW,
                 &test_plugin_ctx(),
             ),
         )
@@ -2991,7 +3003,7 @@ mod tests {
         assert!(result.is_ok(), "idle teardown must be clean: {result:?}");
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= udp_idle_timeout(),
+            elapsed >= UDP_IDLE_TEST_WINDOW,
             "deadline must not fire before the idle window: {elapsed:?}"
         );
     }
@@ -3017,7 +3029,7 @@ mod tests {
                 server_write,
                 &decoded_for_task,
                 &handler_for_task,
-                udp_idle_timeout(),
+                UDP_IDLE_TEST_WINDOW,
                 &test_plugin_ctx(),
             )
             .await
@@ -3103,7 +3115,7 @@ mod tests {
                 server_write,
                 &decoded,
                 &handler,
-                udp_idle_timeout(),
+                UDP_IDLE_TEST_WINDOW,
                 &ctx,
             ),
         )
