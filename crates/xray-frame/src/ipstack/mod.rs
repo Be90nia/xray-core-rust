@@ -27,6 +27,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     sync::{Arc, LazyLock},
+    task::Waker,
 };
 
 use smoltcp::{
@@ -61,13 +62,21 @@ const UDP_META_SLOTS: usize = 32;
 /// # ponytail: 每 slot ~128KB 缓冲，512 上限最坏 ~64MB；出现端口扫描型内存压力再收紧。
 const MAX_PENDING_LISTENS: usize = 512;
 
-/// 同 tuple 惰性监听并发上限——bd n07t F5 的最小 backlog 等价物。
+/// 同 tuple 半开监听并发上限——bd n07t F5 的最小 backlog 等价物（SYN 洪水闸）。
 ///
-/// Go gVisor `tcp.NewForwarder` 对每只 SYN 都建 endpoint（per-request accept，
-/// 无界）；此处按每槽 ~128KB 缓冲给 16 的有界队列：同目标 ≤16 只并发握手/待
-/// accept 连接各占一槽，超出后新 SYN 无 socket 受理，由 smoltcp 回 RST、客户端
-/// 重传退避（与 [`MAX_PENDING_LISTENS`] 溢出语义一致）。
-const MAX_LISTENS_PER_TUPLE: usize = 16;
+/// 同目标至多 [`MAX_LISTENS_PER_TUPLE`] 只**未完成握手**的监听（Listen / SynReceived）各占
+/// 一槽，超出后新 SYN 无 socket 受理、被 smoltcp 回 RST（与 [`MAX_PENDING_LISTENS`]
+/// 溢出语义一致）。已完成握手、等待 accept 的连接不计入——否则一个 accept 节拍内同目标
+/// 超出上限的那条连接即被拒（bd zw1t8 B）。
+///
+/// # 对 Go 的已声明偏差（bd zw1t8 B，PM 裁决 2026-12-06）
+///
+/// Go 基线（v26.11.9 `proxy/tun/stack.go` 的 `handleTCP`）**无同目标半开上限**：每只 SYN
+/// 按流建连接，只有栈级上限 `tcpOpening`（`proxy/tun/tcp_lightweight.go`），且超限的 SYN
+/// 是静默丢弃而非回 RST。本仓为内存防洪自设 per-tuple 上限（每槽 ~128KiB 缓冲，单目标
+/// 最坏 8MiB），全局 [`MAX_PENDING_LISTENS`] 槽兜底。旧上限（bd zw1t8 之前）会让同一瞬间
+/// 并发拨号的多出部分被 RST——入站方向的对端是用户操作系统的 TCP 栈，不会替应用重试。
+const MAX_LISTENS_PER_TUPLE: usize = 64;
 
 /// WireGuard 用的 smoltcp 网络栈。
 ///
@@ -77,7 +86,7 @@ pub struct PacketStack {
     iface: Interface,
     device: VirtualDevice,
     sockets: SocketSet<'static>,
-    /// 下一个 TCP 临时端口种子（smoltcp 0.12 connect 要求本地端口非 0）。
+    /// 下一个 TCP 临时端口种子（smoltcp connect 要求本地端口非 0）。
     ///
     /// # ponytail: 顺序分配 32768..=60767，绕回前不重用；同远端旧连接仍开着的
     /// 精确 tuple 复用需 28000 并发连接，超出代理场景——瓶颈出现再做空闲端口扫描。
@@ -88,7 +97,8 @@ pub struct PacketStack {
     /// `tcp.NewForwarder` 对每个 SYN 走 per-request accept。Rust 等价物：`ingest_rx`
     /// 嗅探隧道内 TCP SYN，按目标 (addr, port) 惰性建听；accept 后同 tuple 补位
     /// （[`Self::drain_accepted`]）。不变量：同 tuple 至多 [`MAX_LISTENS_PER_TUPLE`]
-    /// 个 pending 监听（bd n07t F5：同目标并发 SYN 各占一槽排队，替代旧单槽位）。
+    /// 个半开监听（bd n07t F5：同目标并发 SYN 各占一槽排队，替代旧单槽位；已握手、
+    /// 等待 accept 的条目不计，见 [`MAX_LISTENS_PER_TUPLE`]）。
     ///
     /// 建立时刻供 [`Self::sweep_listens`] 老化（bd uuw3l：只发 SYN 不完成握手的槽位
     /// 会永久占位，512 只即把该 inbound 的 TCP 打死——有界不等于可用）。
@@ -105,6 +115,13 @@ pub struct PacketStack {
     /// 隧道内 UDP 数据报的目标 tuple 惰性建 socket——票 z7ya，对应 Go 栈
     /// `handleUDP` → udp forwarder 的受理点。使用时间供 [`Self::sweep_udp`] 淘汰。
     udp_listens: Vec<(SocketHandle, IpEndpoint, i64)>,
+    /// 握手事件 waker（bd zw1t8 B）：注册在每个惰性监听 socket 的接收唤醒位上，smoltcp
+    /// 在该 socket 的每次状态变化处 wake 它（Listen → SynReceived → Established，含
+    /// 超时/RST 回落）——accept loop 不必等 100ms 节拍取连接。
+    ///
+    /// smoltcp 的注册是 one-shot（wake 即取走）：新槽位在 [`Self::open_listen`] 注册，
+    /// 已在表里的由 [`Self::rearm_accept_waker`] 重注册。
+    accept_waker: Option<Waker>,
 }
 impl PacketStack {
     /// 构造网栈。
@@ -157,6 +174,7 @@ impl PacketStack {
             listening: Vec::new(),
             syn_seen: HashSet::new(),
             udp_listens: Vec::new(),
+            accept_waker: None,
         }
     }
 
@@ -197,6 +215,30 @@ impl PacketStack {
     #[must_use]
     pub fn tx_wake(&self) -> Arc<Notify> {
         Arc::clone(&self.device.tx_wake)
+    }
+
+    /// 安装握手事件 waker（bd zw1t8 B）。
+    ///
+    /// accept loop 启动时调一次，并用同一个 waker 等 `Notify`：此后惰性监听 socket 的
+    /// 每次状态变化（Listen → SynReceived → Established，含超时/RST 回落）都会 wake 它，
+    /// 不必等 100ms 节拍取连接。被 wake 后调 [`Self::drain_accepted`]：它取走已握手的
+    /// 连接，并给仍在监听表里的 socket 重注册（smoltcp 的注册是 one-shot，wake 即取走，
+    /// 不重注册会漏掉后续握手）。重复调用覆盖旧 waker，并立即注册到现有监听 socket 上。
+    pub fn set_accept_waker(&mut self, waker: Waker) {
+        self.accept_waker = Some(waker);
+        self.rearm_accept_waker();
+    }
+
+    /// 给监听表里全部 socket 重注册握手事件 waker（未安装时无操作）。
+    fn rearm_accept_waker(&mut self) {
+        // 字段级拆借：sockets 与 listening / accept_waker 是不相交字段，直接拆借。
+        let Self { sockets, listening, accept_waker, .. } = self;
+        let Some(waker) = accept_waker else {
+            return;
+        };
+        for &(handle, ..) in listening.iter() {
+            sockets.get_mut::<tcp::Socket<'static>>(handle).register_recv_waker(waker);
+        }
     }
 
     /// 驱动 smoltcp 协议栈。driver loop 每次 rx 后 / 每 100ms 调一次。
@@ -265,7 +307,7 @@ impl PacketStack {
 
     /// 发起 TCP 连接（client side）。
     ///
-    /// 本地端口在此分配——smoltcp 0.12 `connect` 要求本地端口非 0（传 0 恒报
+    /// 本地端口在此分配——smoltcp `connect` 要求本地端口非 0（传 0 恒报
     /// `Unaddressable`），本地地址留 `None` 由栈按接口地址自动选源。
     ///
     /// 返回 `Err` 表示 smoltcp 拒绝（如地址族不匹配）。
@@ -287,7 +329,7 @@ impl PacketStack {
     /// 任意 dst 都建听——Go 栈对非本机地址的连接同样受理（netstack.go CreateNetTUN：
     /// "the stack takes every connection ... for any address"）；不可转发的 dst 已被
     /// `not_forwardable`（ingest_rx 入口过滤）挡掉。跳过条件：目标端口 0、该 SYN 的
-    /// 4 元组已受理（重传/握手在途/已建立——[`Self::syn_seen`]）、同 tuple pending
+    /// 4 元组已受理（重传/握手在途/已建立——[`Self::syn_seen`]）、同 tuple 半开监听
     /// 已达 [`MAX_LISTENS_PER_TUPLE`]、或监听表已满且无可逐出的非 Established 槽位。
     ///
     /// 表满（≥ [`MAX_PENDING_LISTENS`]）时先逐出最老的非 Established 槽位（bd uuw3l：
@@ -307,16 +349,33 @@ impl PacketStack {
         }
     }
 
-    /// 同 tuple 的 pending 监听数（握手在途 + 待 accept 连接 + 空闲补位）。
+    /// 同 tuple 的半开监听数（Listen / SynReceived，含空闲补位）。
+    ///
+    /// 已握手、等待 accept 取走的条目不计：它们已过 SYN 洪水这一关，计入上限会让一个
+    /// accept 节拍内同目标超出上限的那条连接无 listener 受理、被回 RST（bd zw1t8 B）。
     fn tuple_pending(&self, dst: IpEndpoint) -> usize {
-        self.listening.iter().filter(|(_, ep, _)| *ep == dst).count()
+        self.listening
+            .iter()
+            .filter(|(handle, ep, _)| *ep == dst && !self.is_established(*handle))
+            .count()
+    }
+
+    /// 该监听槽位是否已完成握手。
+    fn is_established(&self, handle: SocketHandle) -> bool {
+        self.sockets.get::<tcp::Socket<'static>>(handle).state() == tcp::State::Established
     }
 
     /// 创建并注册一个 listen socket；返回是否注册成功（失败已回收 socket）。
     fn open_listen(&mut self, local: IpEndpoint) -> bool {
         let handle = self.add_tcp_socket();
+        let accept_waker = self.accept_waker.clone();
         let result = self.with_tcp_socket(handle, |s| {
-            s.listen(local).map_err(|e| format!("netstack error: tcp listen {local}: {e:?}"))
+            s.listen(local).map_err(|e| format!("netstack error: tcp listen {local}: {e:?}"))?;
+            // `listen` 内部的 reset 会 wake 并取走已有注册：握手事件 waker 必须在它之后注册
+            if let Some(waker) = &accept_waker {
+                s.register_recv_waker(waker);
+            }
+            Ok::<(), String>(())
         });
         match result {
             Ok(()) => {
@@ -417,6 +476,9 @@ impl PacketStack {
             }
             self.open_listen(local);
         }
+        // 握手事件 waker 是 one-shot 注册：与上面的取连接在同一把栈锁内重注册，握手 ACK
+        // 要么已被这次扫描看到，要么落在重注册之后——两者之间不存在漏 wake 的窗口。
+        self.rearm_accept_waker();
         events
     }
 
@@ -751,7 +813,7 @@ impl phy::Device for VirtualDevice {
 
 /// 把 std::net::Ipv4Addr 转 smoltcp::wire::Ipv4Address。
 ///
-/// smoltcp 0.12 直接 re-export `core::net::Ipv4Addr`，所以两者等价——
+/// smoltcp 直接 re-export `core::net::Ipv4Addr`，所以两者等价——
 /// 此函数仅作为显式转换点，方便阅读。
 #[must_use]
 pub fn to_smoltcp_v4(addr: std::net::Ipv4Addr) -> Ipv4Address {
@@ -1003,7 +1065,7 @@ mod tests {
         #[allow(unused_variables)] // 存量清零批次
         let _h2 = stack.add_tcp_socket();
         let dst = IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1));
-        // smoltcp 0.12 对本地端口 0 恒报 Unaddressable——内部分配端口后必须成功
+        // smoltcp 对本地端口 0 恒报 Unaddressable——内部分配端口后必须成功
         stack.tcp_connect(h1, dst, 80).expect("first connect");
     }
 
@@ -1292,5 +1354,528 @@ mod tests {
         let events = stack.drain_accepted();
         assert_eq!(events.len(), 1, "被打满后仍必须能 accept");
         assert_eq!(events[0].local.expect("local").port, new_port);
+    }
+
+    // ===== bd zw1t8 A1：窗口缩放下溢（smoltcp 上游 #1051 / #1079）=====
+
+    use crate::ipstack::test_packets::TCP_ACK;
+
+    const TCP_PSH: u8 = 0x08;
+
+    /// 服务端 → 假对端 方向 IPv4+TCP 段的头部字段。
+    struct WireSeg {
+        flag_syn: bool,
+        flag_ack: bool,
+        flag_rst: bool,
+        seq: u32,
+        ack: u32,
+        win: u16,
+        payload: Vec<u8>,
+    }
+
+    /// 解析 IPv4+TCP 包为 [`WireSeg`]；非 TCP 返回 None。
+    fn parse_wire_seg(pkt: &[u8]) -> Option<WireSeg> {
+        let v4 = Ipv4Packet::new_checked(pkt).ok()?;
+        if v4.next_header() != IpProtocol::Tcp {
+            return None;
+        }
+        let tcp = TcpPacket::new_checked(v4.payload()).ok()?;
+        Some(WireSeg {
+            flag_syn: tcp.syn(),
+            flag_ack: tcp.ack(),
+            flag_rst: tcp.rst(),
+            seq: tcp.seq_number().0 as u32,
+            ack: tcp.ack_number().0 as u32,
+            win: tcp.window_len(),
+            payload: tcp.payload().to_vec(),
+        })
+    }
+
+    /// 构造 IPv4 + TCP 段（`options` 补齐到 4 字节边界；零校验和——RX 不校验）。
+    fn make_tcp_segment(
+        src: ([u8; 4], u16),
+        dst: ([u8; 4], u16),
+        seq_ack: (u32, u32),
+        flags: u8,
+        win: u16,
+        options: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let (seq, ack) = seq_ack;
+        let opt_len = options.len().div_ceil(4) * 4;
+        let header_len = 20 + opt_len;
+        let total_len = u16::try_from(20 + header_len + payload.len()).expect("packet fits IPv4");
+        let mut pkt = vec![0u8; 20 + header_len + payload.len()];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&src.0);
+        pkt[16..20].copy_from_slice(&dst.0);
+        let tcp = &mut pkt[20..20 + header_len];
+        tcp[0..2].copy_from_slice(&src.1.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dst.1.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[12] = ((header_len / 4) as u8) << 4;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&win.to_be_bytes());
+        tcp[20..20 + options.len()].copy_from_slice(options);
+        pkt[20 + header_len..].copy_from_slice(payload);
+        pkt
+    }
+
+    /// 取出服务端紧随上一次 poll 发出的那一个段（恰好一个）。
+    fn pop_server_seg(stack: &mut PacketStack) -> WireSeg {
+        let mut segs: Vec<WireSeg> =
+            stack.drain_tx().iter().filter_map(|p| parse_wire_seg(p)).collect();
+        assert_eq!(segs.len(), 1, "smoltcp 每批数据回一个立即 ACK");
+        segs.pop().expect("one segment")
+    }
+
+    /// 通告窗右沿（已按 shift=1 还原）。
+    fn right_edge(seg: &WireSeg) -> u32 {
+        seg.ack + (u32::from(seg.win) << 1)
+    }
+
+    /// 服务端应用读出恰好 `len` 字节。
+    fn app_read(stack: &mut PacketStack, handle: SocketHandle, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        let n = stack.with_tcp_socket(handle, |s| s.recv_slice(&mut buf).expect("recv"));
+        assert_eq!(n, len, "expected bytes must already be buffered");
+        buf
+    }
+
+    /// 脚本化假对端：payload 按流内字节序号填 `(seq % 251)`，`stream` 是它已发出的字节流。
+    struct ScriptedPeer {
+        addr: ([u8; 4], u16),
+        local: ([u8; 4], u16),
+        first_data_seq: u32,
+        server_seq: u32,
+    }
+
+    impl ScriptedPeer {
+        /// 追加 `len` 字节到 `stream` 并入栈，不 poll。
+        fn enqueue(&self, stack: &mut PacketStack, stream: &mut Vec<u8>, len: usize) {
+            let mut payload = Vec::with_capacity(len);
+            for _ in 0..len {
+                let byte = (stream.len() % 251) as u8;
+                stream.push(byte);
+                payload.push(byte);
+            }
+            let seq =
+                self.first_data_seq + u32::try_from(stream.len() - len).expect("stream fits u32");
+            stack.ingest_rx(make_tcp_segment(
+                self.addr,
+                self.local,
+                (seq, self.server_seq + 1),
+                TCP_ACK | TCP_PSH,
+                65535,
+                &[],
+                &payload,
+            ));
+        }
+
+        /// 追加 `lens` 两段、入栈、poll，返回服务端的那一个 ACK。两段合计 > 对端 MSS：首段
+        /// 只启动延迟 ACK 定时器，第二段把未确认量顶过 MSS 才拨成立即（单段的 ACK 要等
+        /// 10ms 延迟窗，确定性用例不走它）。
+        fn send_batch(
+            &self,
+            stack: &mut PacketStack,
+            stream: &mut Vec<u8>,
+            lens: [usize; 2],
+        ) -> WireSeg {
+            for len in lens {
+                self.enqueue(stack, stream, len);
+            }
+            stack.poll(Instant::now());
+            pop_server_seg(stack)
+        }
+    }
+
+    /// bd zw1t8 A1 回归：窗口缩放向下取整让通告窗右沿回退 1 字节后，发送端按更早（更大）
+    /// 的通告把数据恰好发到旧右沿——smoltcp 0.12 按缓冲容量受理整段，
+    /// `last_ack + last_win - next_ack` 下溢 panic（上游 #1051，修复 #1079 随 0.13 发布）。
+    ///
+    /// 段级时间线照搬诊断报告 §4.2：64KiB 接收缓冲写满 → 应用读 5520 → 两次空闲字节数为
+    /// 奇数的 ACK（右沿各退 1 字节）→ 末段打到先前通告的右沿。确定性：假对端两段一批 ⇒
+    /// smoltcp 立即 ACK（不走延迟 ACK 定时器），全程无 sleep。
+    #[test]
+    fn window_edge_retreat_from_odd_free_space_does_not_panic() {
+        use crate::ipstack::test_packets::TCP_SYN;
+
+        /// WS 选项（kind=3 len=3 shift=1）+ EOL 填充：64KiB 缓冲的本端据此以 shift=1 通告窗口。
+        const WINDOW_SCALE_OPT: [u8; 4] = [3, 3, 1, 0];
+        /// MTU 1420 − IPv4 − TCP。
+        const MSS: usize = 1380;
+        const CLIENT_ISN: u32 = 1000;
+        const FIRST_READ: usize = 5520;
+        let addr = ([10, 0, 0, 1], 5555u16);
+        let local = ([10, 0, 0, 2], 443u16);
+
+        let mut stack = make_stack(); // 本端 10.0.0.2/32
+        stack.ingest_rx(make_tcp_segment(
+            addr,
+            local,
+            (CLIENT_ISN, 0),
+            TCP_SYN,
+            65535,
+            &WINDOW_SCALE_OPT,
+            &[],
+        ));
+        stack.poll(Instant::now());
+        let server_seq = pop_server_seg(&mut stack).seq;
+        stack.ingest_rx(make_tcp_segment(
+            addr,
+            local,
+            (CLIENT_ISN + 1, server_seq + 1),
+            TCP_ACK,
+            65535,
+            &[],
+            &[],
+        ));
+        stack.poll(Instant::now());
+        let _ = stack.drain_tx();
+        let handle = stack.drain_accepted().pop().expect("server socket established").handle;
+
+        let peer = ScriptedPeer { addr, local, first_data_seq: CLIENT_ISN + 1, server_seq };
+        // `stream` = 假对端发出的字节流；`received` = 服务端应用读到的字节流。
+        let mut stream: Vec<u8> = Vec::new();
+        let mut received: Vec<u8> = Vec::new();
+
+        // ① 64KiB 接收缓冲写满：23 × (1380 + 1380) + (1380 + 676)
+        let mut full_ack = None;
+        for lens in std::iter::repeat_n([MSS, MSS], 23).chain([[MSS, SOCKET_BUF_SIZE - 47 * MSS]]) {
+            full_ack = Some(peer.send_batch(&mut stack, &mut stream, lens));
+        }
+        let full_ack = full_ack.expect("ACK after buffer fills");
+        assert_eq!(full_ack.ack, CLIENT_ISN + 1 + SOCKET_BUF_SIZE as u32);
+        assert_eq!(full_ack.win, 0, "接收缓冲满 ⇒ 零窗");
+
+        // ② 应用读 5520 ⇒ 窗口更新 ACK：右沿 R = ack + 5520
+        received.extend(app_read(&mut stack, handle, FIRST_READ));
+        stack.poll(Instant::now());
+        let open = pop_server_seg(&mut stack);
+        assert_eq!(open.win, u16::try_from(FIRST_READ >> 1).expect("fits u16"));
+        let edge = right_edge(&open);
+
+        // ③ 两次空闲字节数为奇数的 ACK（4139 / 1379）：向下取整 ⇒ 右沿各退 1 字节到 R-1
+        let odd_1 = peer.send_batch(&mut stack, &mut stream, [MSS, 1]);
+        assert_eq!(right_edge(&odd_1), edge - 1, "奇数空闲 ⇒ 通告窗右沿回退 1 字节");
+        let odd_2 = peer.send_batch(&mut stack, &mut stream, [MSS, MSS]);
+        assert_eq!(right_edge(&odd_2), edge - 1);
+
+        // ④ 末段恰好打到先前通告的右沿 R。0.12 按缓冲容量受理整段 ⇒
+        //    `last_ack + last_win - next_ack` = -1 ⇒ panic。
+        let tail = (edge - odd_2.ack) as usize;
+        peer.enqueue(&mut stack, &mut stream, tail);
+        stack.poll(Instant::now());
+
+        // ⑤ 连接可继续收发：0.13 把落在最新通告窗之外的末字节挡下 ⇒ 应用恰能读出其余全部
+        //    ⇒ 窗口重开 ⇒ 对端补发末字节 ⇒ 服务端回数据。
+        let pending = stream.len() - received.len() - 1;
+        received.extend(app_read(&mut stack, handle, pending));
+        stack.poll(Instant::now());
+        let reopen = pop_server_seg(&mut stack);
+        assert_eq!(reopen.ack, edge - 1, "落在最新通告窗之外的末字节不予受理");
+        assert!(reopen.win > 0, "读空后必须通告非零窗口");
+
+        let tail_byte = [*stream.last().expect("stream non-empty")];
+        stack.ingest_rx(make_tcp_segment(
+            addr,
+            local,
+            (edge - 1, server_seq + 1),
+            TCP_ACK,
+            65535,
+            &[],
+            &tail_byte,
+        ));
+        stack.poll(Instant::now());
+        let _ = stack.drain_tx();
+        received.extend(app_read(&mut stack, handle, 1));
+        assert_eq!(received, stream, "服务端应用读到的字节流与对端发出的逐字节一致");
+
+        stack.with_tcp_socket(handle, |s| assert_eq!(s.send_slice(b"pong"), Ok(4)));
+        stack.poll(Instant::now());
+        let pong = pop_server_seg(&mut stack);
+        assert_eq!(pong.seq, server_seq + 1);
+        assert_eq!(pong.payload, b"pong");
+    }
+
+    // ===== bd zw1t8 A2 必要性裁决：0.13 零窗探测自愈 =====
+
+    /// bd zw1t8 A2 必要性裁决：确认 smoltcp 0.13 的零窗探测（`Timer::ZeroWindowProbe`）
+    /// 让「远端窗口被乱序入栈的旧 ACK 写成 0、而 tx 还有待发数据」不再永久停摆。
+    ///
+    /// 用例直接构造乱序之后的坏状态（最后一次 ACK = 零窗），不模拟乱序本身：
+    /// - 握手时对端通告窗口 2760 字节（2 × MSS），发送缓冲写满 64 KiB ⇒ 2 段出站、 其余留在 tx
+    ///   缓冲；
+    /// - 对端回「零窗 ACK」⇒ `remote_win_len = 0`，无段可发；
+    /// - RTO（首轮 1 s）未到不发段；到点必须发 **1 字节探测**；
+    /// - 对端以真实窗口 ACK 探测字节 ⇒ 发送立即恢复。
+    ///
+    /// 0.12 的 dispatch 没有探测分支（`win_limit` 恒 0）⇒ 到点无段可发、也无其他段可让
+    /// 对端回话 ⇒ 永久停摆（0.12 下本用例红在「RTO 到点必须发零窗探测」）。
+    #[test]
+    fn zero_window_stall_self_heals_by_probe_after_rto() {
+        use smoltcp::time::Duration;
+
+        use crate::ipstack::test_packets::TCP_SYN;
+
+        const PEER_ISN: u32 = 7000;
+        /// 握手窗 = 2 × MSS(1380)：探测前的出站只占两段。
+        const PEER_WIN: u16 = 2760;
+        let peer = ([10, 0, 0, 1], 80u16);
+
+        let mut stack = make_stack(); // 本端 10.0.0.2/32
+        let handle = stack.add_tcp_socket();
+        stack
+            .tcp_connect(handle, IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 80)
+            .expect("tcp connect");
+        let base = Instant::now();
+        stack.poll(base);
+
+        let syn = stack.drain_tx().pop().expect("SYN 入 tx 队列");
+        let our_isn = parse_wire_seg(&syn).expect("SYN 是 TCP 段").seq;
+        let local_port = {
+            let v4 = Ipv4Packet::new_checked(&syn).expect("IPv4");
+            TcpPacket::new_checked(v4.payload()).expect("TCP").src_port()
+        };
+        let local = ([10, 0, 0, 2], local_port);
+
+        // 握手：SYN-ACK（对端通告 2 段窗口）→ 我们的 ACK。
+        stack.ingest_rx(make_tcp_segment(
+            peer,
+            local,
+            (PEER_ISN, our_isn + 1),
+            TCP_SYN | TCP_ACK,
+            PEER_WIN,
+            &[],
+            &[],
+        ));
+        stack.poll(base);
+        assert!(pop_server_seg(&mut stack).flag_ack, "握手完成");
+
+        // 写满 64 KiB 发送缓冲 ⇒ 只发出窗口允许的 2 段，其余留在 tx 缓冲。
+        stack.with_tcp_socket(handle, |s| {
+            assert_eq!(s.send_slice(&[0xAB; SOCKET_BUF_SIZE]), Ok(SOCKET_BUF_SIZE));
+        });
+        stack.poll(base);
+        let sent: usize = stack
+            .drain_tx()
+            .iter()
+            .filter_map(|p| parse_wire_seg(p))
+            .map(|s| s.payload.len())
+            .sum();
+        assert!(sent > 0 && sent <= PEER_WIN as usize, "按对端窗口发出数据：{sent} 字节");
+        let first_data_seq = our_isn + 1;
+
+        // 对端收下这些字节后通告零窗 ⇒ 无段可发（乱序入栈时这就是最后被处理的那个 ACK）。
+        stack.ingest_rx(make_tcp_segment(
+            peer,
+            local,
+            (PEER_ISN + 1, first_data_seq + u32::try_from(sent).expect("sent fits u32")),
+            TCP_ACK,
+            0,
+            &[],
+            &[],
+        ));
+        stack.poll(base);
+        assert!(stack.drain_tx().is_empty(), "零窗 ⇒ 零出站段");
+
+        // RTO（首轮 1 s）未到：不发探测。
+        stack.poll(base + Duration::from_millis(999));
+        assert!(stack.drain_tx().is_empty(), "RTO 未到不得发探测");
+
+        // RTO 到点：0.13 发 1 字节零窗探测；0.12 无此分支 ⇒ 这里红。
+        stack.poll(base + Duration::from_millis(1000));
+        let probes: Vec<WireSeg> =
+            stack.drain_tx().iter().filter_map(|p| parse_wire_seg(p)).collect();
+        assert_eq!(probes.len(), 1, "RTO 到点必须发一个零窗探测");
+        assert_eq!(probes[0].payload.len(), 1, "探测只带 1 字节");
+        assert_eq!(
+            probes[0].seq,
+            first_data_seq + u32::try_from(sent).expect("sent fits u32"),
+            "探测复用下一待发字节"
+        );
+
+        // 对端收到探测字节，回真实窗口（32 KiB）⇒ 发送恢复。
+        stack.ingest_rx(make_tcp_segment(
+            peer,
+            local,
+            (PEER_ISN + 1, probes[0].seq + 1),
+            TCP_ACK,
+            32768,
+            &[],
+            &[],
+        ));
+        stack.poll(base + Duration::from_millis(1001));
+        let resumed: usize = stack
+            .drain_tx()
+            .iter()
+            .filter_map(|p| parse_wire_seg(p))
+            .map(|s| s.payload.len())
+            .sum();
+        assert!(resumed > 0, "真实窗口的 ACK 到达后发送必须恢复");
+    }
+
+    // ===== bd zw1t8 B：per-tuple 监听上限只数半开连接 =====
+
+    /// bd zw1t8 B 回归：同一 tuple 连续 4 × [`MAX_LISTENS_PER_TUPLE`] 只 SYN 各自完成握手、
+    /// 全部建连、全部被 accept（accept loop 全程未运行——已握手的连接都还挂在监听表里）。
+    /// 只数必须高过上限本身：上限放宽到多少，这条用例都还能抓到「已握手被计入」的回归。
+    ///
+    /// 旧 `tuple_pending` 把「已握手、尚未被 accept 取走」的条目也算进
+    /// [`MAX_LISTENS_PER_TUPLE`]：一个 accept 节拍（100ms）内同目标超出上限的那条连接即
+    /// 无 listener 受理、被回 RST，客户端拨号立即失败。
+    #[test]
+    fn established_pending_accept_do_not_count_against_per_tuple_cap() {
+        use crate::ipstack::test_packets::{TCP_ACK, TCP_SYN, make_tcp_packet};
+
+        const CONNS: u16 = (MAX_LISTENS_PER_TUPLE * 4) as u16;
+        let dst = ([10, 0, 0, 2], 443u16);
+        let mut stack = make_stack(); // 本端 10.0.0.2/32
+
+        for i in 0..CONNS {
+            let src = ([10, 0, 0, 1], 10_000 + i);
+            stack.ingest_rx(make_tcp_packet(src, dst, TCP_SYN, 1000 + u32::from(i), 0));
+            stack.poll(Instant::now());
+            let mut replies: Vec<WireSeg> =
+                stack.drain_tx().iter().filter_map(|p| parse_wire_seg(p)).collect();
+            assert_eq!(replies.len(), 1, "第 {} 条连接恰好回一个段", i + 1);
+            let reply = replies.pop().expect("one reply");
+            assert!(
+                reply.flag_syn && reply.flag_ack && !reply.flag_rst,
+                "第 {} 条连接被 RST：syn={} ack={} rst={}",
+                i + 1,
+                reply.flag_syn,
+                reply.flag_ack,
+                reply.flag_rst
+            );
+            stack.ingest_rx(make_tcp_packet(src, dst, TCP_ACK, 1001 + u32::from(i), reply.seq + 1));
+            stack.poll(Instant::now());
+            let _ = stack.drain_tx();
+        }
+
+        let events = stack.drain_accepted();
+        assert_eq!(events.len(), usize::from(CONNS), "{} 条连接全部被 accept", CONNS);
+        for event in &events {
+            assert_eq!(stack.with_tcp_socket(event.handle, |s| s.state()), tcp::State::Established);
+        }
+        let mut remotes: Vec<u16> = events.iter().map(|e| e.remote.port).collect();
+        remotes.sort_unstable();
+        remotes.dedup();
+        assert_eq!(remotes, (10_000..10_000 + CONNS).collect::<Vec<u16>>());
+    }
+
+    /// 半开连接仍受上限约束（SYN 洪水闸不因上条放开）：同 tuple 未完成握手的 SYN 达到
+    /// [`MAX_LISTENS_PER_TUPLE`] 只之后，再多的一只无 listener 受理、被回 RST。
+    #[test]
+    fn half_open_listens_are_still_capped_per_tuple() {
+        use crate::ipstack::test_packets::{TCP_SYN, make_tcp_packet, tcp_flags};
+
+        let dst = ([10, 0, 0, 2], 443u16);
+        let mut stack = make_stack();
+        for i in 0..=MAX_LISTENS_PER_TUPLE as u16 {
+            stack.ingest_rx(make_tcp_packet(
+                ([10, 0, 0, 1], 10_000 + i),
+                dst,
+                TCP_SYN,
+                1000 + u32::from(i),
+                0,
+            ));
+        }
+        assert_eq!(stack.listening.len(), MAX_LISTENS_PER_TUPLE, "超限的 SYN 不建槽");
+        stack.poll(Instant::now());
+
+        let (syn_acks, rsts) =
+            stack.drain_tx().iter().fold((0, 0), |(acks, rsts), p| match tcp_flags(p) {
+                Some((true, true, _)) => (acks + 1, rsts),
+                Some((_, _, true)) => (acks, rsts + 1),
+                _ => (acks, rsts),
+            });
+        assert_eq!(syn_acks, MAX_LISTENS_PER_TUPLE);
+        assert_eq!(rsts, 1, "超限的 SYN 被回 RST");
+    }
+
+    /// per-tuple 上限放宽之后（bd zw1t8 B 裁决：十六 → 本常量）多目标各打满也不越过全局
+    /// [`MAX_PENDING_LISTENS`] 槽——每槽 ~128KiB 缓冲的内存上界不随 per-tuple 上限变化；
+    /// 表满时按既有语义逐出最老的半开槽位。
+    #[test]
+    fn per_tuple_caps_across_targets_stay_within_the_global_listen_table() {
+        use crate::ipstack::test_packets::{TCP_SYN, make_tcp_packet};
+
+        let tuples = MAX_PENDING_LISTENS / MAX_LISTENS_PER_TUPLE + 1;
+        let mut stack = make_stack();
+        for t in 0..tuples {
+            let dst = ([10, 0, 0, 2], 1000 + t as u16);
+            for i in 0..=MAX_LISTENS_PER_TUPLE as u16 {
+                stack.ingest_rx(make_tcp_packet(
+                    ([10, 0, 0, 1], 10_000 + i),
+                    dst,
+                    TCP_SYN,
+                    1000 + u32::from(i),
+                    0,
+                ));
+            }
+            let endpoint = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_octets(dst.0)), dst.1);
+            assert_eq!(
+                stack.tuple_pending(endpoint),
+                MAX_LISTENS_PER_TUPLE,
+                "目标 {t}：半开监听恰好占满 per-tuple 上限，多出的 SYN 不建槽"
+            );
+        }
+        assert!(
+            stack.listening.len() <= MAX_PENDING_LISTENS,
+            "监听表越过全局槽位上限：{} > {MAX_PENDING_LISTENS}",
+            stack.listening.len()
+        );
+    }
+
+    // ===== bd zw1t8 B：握手事件 waker（one-shot 注册 + drain 重注册）=====
+
+    /// 计数 waker：smoltcp 在栈内同步 wake，这里只累计次数。
+    #[derive(Default)]
+    struct CountingWake(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// bd zw1t8 B 回归：握手事件 waker 是 one-shot 注册——SYN 那次状态变化把它取走，
+    /// [`PacketStack::drain_accepted`] 必须给仍在监听表里的 socket 重注册，否则握手完成
+    /// （SynReceived → Established）无人接住，accept 退回等 100ms 节拍。
+    #[test]
+    fn accept_waker_is_rearmed_by_drain_so_handshake_completion_wakes() {
+        use crate::ipstack::test_packets::{TCP_SYN, make_tcp_packet};
+
+        let dst = ([10, 0, 0, 2], 443u16);
+        let src = |port: u16| ([10, 0, 0, 1], port);
+        let wakes = Arc::new(CountingWake::default());
+        let mut stack = make_stack();
+        stack.set_accept_waker(Waker::from(Arc::clone(&wakes)));
+        let count = || wakes.0.load(std::sync::atomic::Ordering::SeqCst);
+
+        // SYN：新建的监听 socket 在创建时即注册——Listen → SynReceived wake 一次。
+        stack.ingest_rx(make_tcp_packet(src(5555), dst, TCP_SYN, 1000, 0));
+        stack.poll(Instant::now());
+        assert_eq!(count(), 1, "新建监听未注册握手事件 waker");
+        let server_seq = pop_server_seg(&mut stack).seq;
+
+        // accept loop 被 SYN 唤醒后 drain：此刻没有连接可取，但重注册了在监听的 socket。
+        assert!(stack.drain_accepted().is_empty());
+
+        // 握手完成：SynReceived → Established 必须再 wake（one-shot 注册已被上一拍取走）。
+        stack.ingest_rx(make_tcp_packet(src(5555), dst, TCP_ACK, 1001, server_seq + 1));
+        stack.poll(Instant::now());
+        assert_eq!(count(), 2, "drain 后未重注册：握手完成无人接住");
+        assert_eq!(stack.drain_accepted().len(), 1);
+
+        // 补位监听对下一条连接的 SYN 同样 wake。
+        stack.ingest_rx(make_tcp_packet(src(5556), dst, TCP_SYN, 1000, 0));
+        stack.poll(Instant::now());
+        assert_eq!(count(), 3, "补位监听未注册握手事件 waker");
     }
 }

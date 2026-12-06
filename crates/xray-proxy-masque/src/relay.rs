@@ -90,7 +90,7 @@ impl StackTcpRelay {
             let mut stack = self.stack.lock().await;
             stack.poll(smoltcp::time::Instant::now());
             let r = stack.with_tcp_socket(self.handle, |s| {
-                // EOF 判据 = `may_recv()`（smoltcp 0.12：Established/FinWait* 或
+                // EOF 判据 = `may_recv()`（smoltcp：Established/FinWait* 或
                 // rx_buffer 非空为真）。对端 FIN 后 socket 进 CloseWait——
                 // `is_active()` 在该态恒 true，拿它判 EOF 会把「对端已关」挂死
                 // 成永久等待（L2 e2e 1MiB 往返实锤：数据 1.6s 全到、EOF 永不
