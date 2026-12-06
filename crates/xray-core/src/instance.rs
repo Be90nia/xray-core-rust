@@ -374,6 +374,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
+    use crate::outbound::with_dialer_proxy_hook_lock;
     #[test]
     fn panic_hook_install_is_idempotent() {
         install_panic_hook();
@@ -564,7 +565,7 @@ mod tests {
         inst.add_feature(Arc::new(OrderSensitive { tag: "f1", order: order.clone() })).unwrap();
         inst.add_feature(Arc::new(OrderSensitive { tag: "f2", order: order.clone() })).unwrap();
         inst.start().unwrap();
-        inst.close().unwrap();
+        with_dialer_proxy_hook_lock(|| inst.close()).unwrap();
         let recorded = order.lock().clone();
         assert_eq!(
             recorded,
@@ -611,7 +612,7 @@ mod tests {
         .unwrap();
         // start 失败但实例进入 running 态（设计：失败不回滚）。
         let _ = inst.start();
-        inst.close().unwrap();
+        with_dialer_proxy_hook_lock(|| inst.close()).unwrap();
         assert_eq!(close_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -812,9 +813,9 @@ mod tests {
         }))
         .unwrap();
         inst.start().unwrap();
-        inst.close().unwrap();
+        with_dialer_proxy_hook_lock(|| inst.close()).unwrap();
         // 二次 close 应短路返回 Ok（running=false）。
-        inst.close().unwrap();
+        with_dialer_proxy_hook_lock(|| inst.close()).unwrap();
     }
 
     /// #725 第 1 步：装配 scope 必须随实例留存（改前 `Framework` 就地丢弃 ⇒
@@ -851,7 +852,7 @@ mod tests {
             })
             .expect("open scope admits the probe task");
 
-        inst.close().unwrap();
+        with_dialer_proxy_hook_lock(|| inst.close()).unwrap();
 
         assert!(scope.is_closed(), "close must cancel the retained assembly scope");
         task.join().await.expect("probe task ends by cancellation, not by drop-abort");
@@ -881,7 +882,7 @@ mod tests {
         }))
         .unwrap();
         inst.start().unwrap();
-        let err = inst.close().unwrap_err();
+        let err = with_dialer_proxy_hook_lock(|| inst.close()).unwrap_err();
         assert!(matches!(err, FeatureError::CloseFailed { .. }), "{err}");
         // panic 不阻断后续关闭：C（panic 前已关）与 A（panic 后仍关）各 1 次。
         assert_eq!(close_c.load(Ordering::SeqCst), 1);
@@ -1054,6 +1055,7 @@ mod tests {
         };
 
         use super::{CountingFeature, Instance};
+        use crate::outbound::DIALER_PROXY_HOOK_TEST_LOCK;
 
         /// 惰性假 DNS 拨号器：本测试只关心槽内引用身份，从不真拨号。
         struct InertDialer;
@@ -1129,7 +1131,11 @@ mod tests {
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)] // 测试槽锁刻意持有到用例末（bd 4esho，见锁文档）
         async fn close_releases_process_global_dialer_slots() {
+            // 全程持锁（bd 4esho）：本用例直接装/摘 DialerProxy 钩子槽并读它，须与其它写槽
+            // 用例串行；锁内直接调 `close` / `set_dialer_proxy_hook`（锁不可重入）。
+            let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
             // 实例 A：模拟装配期写入两槽（生产写点 functions.rs set_shared_dialer /
             // outbound.rs register_outbounds → set_dialer_proxy_hook）后关闭。
             let a_dialer: Arc<dyn QueryDialer> = Arc::new(InertDialer);
@@ -1178,6 +1184,7 @@ mod tests {
         use xray_app_dns::fakedns::{FakeDnsPool, HolderMulti};
 
         use super::{CountingFeature, Instance};
+        use crate::outbound::with_dialer_proxy_hook_lock;
 
         fn holder() -> Arc<HolderMulti> {
             Arc::new(HolderMulti::new(vec![FakeDnsPool::default_v4()]).expect("fake dns holder"))
@@ -1203,8 +1210,9 @@ mod tests {
 
             let mut a = instance_with_one_feature();
             a.start().expect("instance A starts");
-            a.close().expect("instance A closes");
-            a.close().expect("close 幂等：重复关闭仍 Ok");
+            // close 顺带清 DialerProxy 钩子槽（bd 4esho）：测试里关实例一律持钩子锁。
+            with_dialer_proxy_hook_lock(|| a.close()).expect("instance A closes");
+            with_dialer_proxy_hook_lock(|| a.close()).expect("close 幂等：重复关闭仍 Ok");
 
             // 用引用身份而非绝对空态：槽是进程级全局，本测试二进制里 fakeDns factory
             // 测试会在并行线程改写它——他测写入不改变本结论。
@@ -1221,7 +1229,7 @@ mod tests {
 
             let mut b = instance_with_one_feature();
             b.start().expect("instance B starts");
-            b.close().expect("instance B closes");
+            with_dialer_proxy_hook_lock(|| b.close()).expect("instance B closes");
 
             if let Some(installed) = xray_app_dns::fakedns::shared_multi() {
                 assert!(
