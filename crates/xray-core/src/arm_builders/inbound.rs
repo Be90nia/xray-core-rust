@@ -874,12 +874,35 @@ pub(crate) async fn build_tuic_inbound(
     let dispatch = ohm
         .get_default_handler()
         .ok_or_else(|| std::io::Error::other("tuic inbound requires a default outbound handler"))?;
-    let handler =
+    let handler = Arc::new(
         parse_tuic_inbound_config(&ib.entry.data, addr, ib.stream_settings_json.as_ref())?
-            .with_dispatch(dispatch);
-    Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, async move {
-        handler.start().await.map_err(|e| std::io::Error::other(format!("{e}")))
-    })))
+            .with_dispatch(dispatch),
+    );
+    Ok(Some(spawn_tuic_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, handler)))
+}
+
+/// tuic 入站 serve 装配——生产路径与契约测试共用的唯一形态。
+///
+/// tuic 的 `start()` 只把 accept 循环投进 handler 自持 scope 便返回（不是 serve
+/// loop），故这里交出的 serve future 必须是「等主任务结局」：**停机令牌先到 ⇒ Ok**；
+/// **主任务自行结束 ⇒ Err（reason 即真实原因）**，由 `spawn_inbound_serve` 落死亡
+/// 台账（bd kl09u：改前把 `start()` 当 serve future，每次启动都记一条假死亡）。
+///
+/// 令牌同时交给主任务自听：监视壳在 select 里先判令牌、把本 future drop 掉时，
+/// 主任务仍会自己退出（不押在 future drop 上）。
+pub(crate) fn spawn_tuic_serve(
+    plugin_ctx: &Arc<xray_frame::PluginContext>,
+    tag: String,
+    shutdown_token: CancellationToken,
+    handler: Arc<xray_proxy_tuic::TuicInboundHandler>,
+) -> JoinHandle<()> {
+    let main_shutdown = {
+        let token = shutdown_token.clone();
+        async move { token.cancelled().await }
+    };
+    spawn_inbound_serve(plugin_ctx, tag, shutdown_token, async move {
+        handler.serve_until_exit(main_shutdown).await
+    })
 }
 
 // naive inbound：TLS + h2 CONNECT（naiveproxy 服务端语义，bd 88vp）

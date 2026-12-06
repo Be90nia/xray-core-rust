@@ -966,6 +966,74 @@ mod tests {
 
     use super::*;
 
+    /// 进程级 UDP 会话上限的还原守卫（bd cnv1n）：`budget_report_with` 把本档上限写进
+    /// 进程级原子量——Tiny 档账面饱和时写的是 **1**，且不还原。同进程并行的 UDP relay
+    /// 用例此刻只要另有一条在途会话，`UdpDispatchSession::establish` 就被拒（relay 静默
+    /// 无回包 ⇒ 10s 假红）。捕获时记下原值，Drop 时写回（断言 panic 的展开同样经过
+    /// Drop）；持写方锁保证「记原值 → 写回」成对不交错（两个 writer 并行时，后写回者
+    /// 会把对方已还原的值再盖回小上限）。
+    struct RestoreUdpSessionCap {
+        previous: Option<usize>,
+        _writers: std::sync::MutexGuard<'static, ()>,
+    }
+
+    static UDP_CAP_WRITERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    impl RestoreUdpSessionCap {
+        fn capture() -> Self {
+            let writers = UDP_CAP_WRITERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self {
+                previous: xray_frame::budget::plan::effective_max_udp_sessions(),
+                _writers: writers,
+            }
+        }
+    }
+
+    impl Drop for RestoreUdpSessionCap {
+        fn drop(&mut self) {
+            // `set_*` 下夹到 1，写不回「未写入」；`None` 与实现硬顶对执行点等价
+            // （`udp_session::session_cap` = `unwrap_or(MAX_UDP_SESSIONS)`），按硬顶写回。
+            xray_frame::budget::plan::set_effective_max_udp_sessions(
+                self.previous.unwrap_or(MAX_UDP_SESSIONS),
+            );
+        }
+    }
+
+    /// 测试面调 `budget_report_with` 的唯一形态：执行点读数用后还原（见
+    /// `RestoreUdpSessionCap`）。本模块新增用例一律走它，不直调 super。
+    fn isolated_budget_report(
+        built: &xray_conf::BuiltConfig,
+        plan: xray_frame::budget::plan::MemoryPlan,
+    ) -> Result<BudgetReport, String> {
+        let _restore = RestoreUdpSessionCap::capture();
+        budget_report_with(built, plan)
+    }
+
+    /// 同 `isolated_budget_report`，对应 `check_startup_budget_with`。
+    fn isolated_check_startup_budget(
+        built: &xray_conf::BuiltConfig,
+        plan: xray_frame::budget::plan::MemoryPlan,
+    ) -> Result<(), String> {
+        let _restore = RestoreUdpSessionCap::capture();
+        check_startup_budget_with(built, plan)
+    }
+
+    /// 注入必红（bd cnv1n 验收）：守卫作用域内 panic（断言失败的形态）也必须还原
+    /// 进程级 UDP 会话上限——只在函数体末尾还原的写法过不了本用例。
+    #[test]
+    fn udp_session_cap_is_restored_even_when_the_test_panics() {
+        // 读数经守卫取：持写方锁时读到的才是稳定基线（并行 writer 窗口内瞬时为 1）。
+        let read_cap = || RestoreUdpSessionCap::capture().previous.unwrap_or(MAX_UDP_SESSIONS);
+        let before = read_cap();
+        let injected = std::panic::catch_unwind(|| {
+            let _restore = RestoreUdpSessionCap::capture();
+            xray_frame::budget::plan::set_effective_max_udp_sessions(2);
+            panic!("injected: assertion failed after the cap was rewritten");
+        });
+        assert!(injected.is_err(), "注入的 panic 必须发生");
+        assert_eq!(read_cap(), before, "panic 展开后进程级 UDP 会话上限必须已还原");
+    }
+
     /// 手搓 BuiltConfig（policy app 内联 JSON），供预算门单元测试。
     fn built_with_policy(json: &str) -> xray_conf::BuiltConfig {
         let mut built = xray_conf::BuiltConfig::default();
@@ -1007,7 +1075,7 @@ mod tests {
             let plan = xray_frame::budget::plan::MemoryPlan::from_available(available);
             assert_eq!(plan.max_conns, design_conns, "{available}B 档：档位设计值");
             let report =
-                budget_report_with(&xray_conf::BuiltConfig::default(), plan).expect("report");
+                isolated_budget_report(&xray_conf::BuiltConfig::default(), plan).expect("report");
             assert_eq!(report.budget, budget as usize, "{available}B 档总预算");
             assert_eq!(report.max_conns, design_conns, "{available}B 档：生效上限 = 档位设计值");
             let ledger = plan.total_budget.saturating_sub(fixed) / per_conn;
@@ -1036,7 +1104,7 @@ mod tests {
         let mut built = built_with_policy(r#"{"levels": {"0": {"bufferSize": 4096}}}"#);
         built.inbounds.push(splithttp_inbound("xhttp-in"));
         let plan = plan_256mb();
-        let report = budget_report_with(&built, plan).expect("report");
+        let report = isolated_budget_report(&built, plan).expect("report");
         assert!(report.is_ok(), "256MB 档降档不得拒启：{:?}", report.violations);
         assert!(
             report.projected <= report.budget,
@@ -1147,7 +1215,7 @@ mod tests {
         let capture = Capture::default();
         tracing::subscriber::with_default(capture.clone(), || {
             // 缺省配置必须过门（否则走不到打日志那一步）。
-            check_startup_budget_with(&xray_conf::BuiltConfig::default(), plan_96mb())
+            isolated_check_startup_budget(&xray_conf::BuiltConfig::default(), plan_96mb())
                 .expect("缺省配置必须过预算门");
         });
         let logs = capture.0.lock().clone();
@@ -1171,7 +1239,7 @@ mod tests {
         let mut built = built_with_policy(r#"{"levels": {"0": {"bufferSize": 4096}}}"#);
         // 4GiB 显式 UDP 账面（×2）= 8GiB ≫ 40MB 档预算。
         built.inbounds.push(quic_inbound_with_recv("quic-in", 4 * 1024 * 1024 * 1024));
-        let err = check_startup_budget_with(&built, plan_256mb())
+        let err = isolated_check_startup_budget(&built, plan_256mb())
             .expect_err("连 1 条连接都装不下必须拒启");
         assert!(err.contains("even for 1 conn"), "错误必须点名「连 1 条都装不下」：{err}");
         assert!(err.contains("tiny"), "错误必须点名档位：{err}");
@@ -1192,7 +1260,7 @@ mod tests {
             [(256 * MIB, 13usize), (512 * MIB, 32), (1024 * MIB, 64), (16 * 1024 * MIB, 170)]
         {
             let plan = xray_frame::budget::plan::MemoryPlan::from_available(available);
-            let report = budget_report_with(&xray_conf::BuiltConfig::default(), plan)
+            let report = isolated_budget_report(&xray_conf::BuiltConfig::default(), plan)
                 .expect("缺省配置必须出报告");
             let product = report.max_conns * 2 * plan.bridge_gate;
             println!(
@@ -1232,7 +1300,7 @@ mod tests {
     #[test]
     fn full_load_warn_states_inflight_budget_caps_aggregate() {
         let plan = xray_frame::budget::plan::MemoryPlan::from_available(256 * MIB);
-        let report = budget_report_with(&xray_conf::BuiltConfig::default(), plan)
+        let report = isolated_budget_report(&xray_conf::BuiltConfig::default(), plan)
             .expect("缺省配置必须出报告");
         let degraded = report.degraded.as_deref().expect("过订必须出 WARN（禁静默）");
         assert!(
@@ -1314,7 +1382,7 @@ mod tests {
     fn degraded_warn_text_matches_effective_conn_limit() {
         let mut built = built_with_policy(r#"{"levels": {"0": {"bufferSize": 4096}}}"#);
         built.inbounds.push(splithttp_inbound("xhttp-in"));
-        let report = budget_report_with(&built, plan_256mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_256mb()).expect("report");
         let degraded = report.degraded.as_deref().expect("超预算配置必须降档并 warn");
         assert!(
             degraded.contains(&format!("连接数**软上限**降为 {} 条", report.max_conns)),
@@ -1347,7 +1415,7 @@ mod tests {
             let plan = xray_frame::budget::plan::MemoryPlan::from_available(available);
             let mut built = xray_conf::BuiltConfig::default();
             built.inbounds.push(quic_inbound("q1"));
-            let report = budget_report_with(&built, plan).expect("report");
+            let report = isolated_budget_report(&built, plan).expect("report");
             // 生效上限 = 档位设计值（用户裁决 2026-11-14「总数压小」，账本余量更大但不用）。
             assert_eq!(report.max_conns, tier_conns, "{available}B 档并发能力被改动了");
 
@@ -1468,7 +1536,7 @@ mod tests {
             let mut built = xray_conf::BuiltConfig::default();
             built.inbounds.push(xdrive_inbound("xd-in", true));
             built.outbounds.push(xdrive_outbound("xd-out", true));
-            let report = budget_report_with(&built, plan).expect("report");
+            let report = isolated_budget_report(&built, plan).expect("report");
             // 生效上限 = 档位设计值（用户裁决 2026-11-14「总数压小」，账本余量更大但不用）。
             assert_eq!(report.max_conns, tier_conns, "{available}B 档并发能力被改动了");
 
@@ -1543,7 +1611,7 @@ mod tests {
     fn xdrive_non_h3_has_no_window_ledger() {
         let mut built = xray_conf::BuiltConfig::default();
         built.inbounds.push(xdrive_inbound("xd-in", false));
-        let report = budget_report_with(&built, plan_96mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
         assert!(
             !report.hard.iter().any(|(n, b)| n.contains("xdrive h3 conn receive window") && *b > 0),
             "非 h3 分支不得记非零窗口账：{:?}",
@@ -1564,7 +1632,7 @@ mod tests {
         let mut built = xray_conf::BuiltConfig::default();
         built.inbounds.push(xdns_inbound("xdns-in"));
         let plan = plan_256mb();
-        let report = budget_report_with(&built, plan).expect("report");
+        let report = isolated_budget_report(&built, plan).expect("report");
         let (name, booked) = report
             .hard
             .iter()
@@ -1591,7 +1659,7 @@ mod tests {
             report.budget
         );
         // 不拒启：gate 返回 Ok（只 WARN）。
-        check_startup_budget_with(&built, plan).expect("Tiny + xdns 只 WARN 不拒启");
+        isolated_check_startup_budget(&built, plan).expect("Tiny + xdns 只 WARN 不拒启");
     }
 
     /// 瞬时面上界超预算的告警条数 ≥1（frag + QUIC 同时超 ⇒ 各自独立告警）；
@@ -1601,7 +1669,7 @@ mod tests {
         let mut built = xray_conf::BuiltConfig::default();
         built.inbounds.push(xdns_inbound("xdns-in"));
         built.inbounds.push(quic_inbound("quic-in"));
-        let report = budget_report_with(&built, plan_256mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_256mb()).expect("report");
         assert!(report.violations.is_empty(), "瞬时面超预算不得记违例：{:?}", report.violations);
         let notes = report.degraded.as_deref().unwrap_or_default();
         let warns = notes.matches("只 WARN 不拒启").count();
@@ -1738,7 +1806,7 @@ mod tests {
         for i in 0..3 {
             built.outbounds.push(tuic_outbound(&format!("tuic-out-{i}")));
         }
-        let report = budget_report_with(&built, plan_96mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
         let booked = report
             .hard
             .iter()
@@ -1757,7 +1825,7 @@ mod tests {
         for i in 0..20 {
             built.outbounds.push(tuic_outbound(&format!("tuic-out-{i}")));
         }
-        let report = budget_report_with(&built, plan_96mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
         let booked = report
             .hard
             .iter()
@@ -1795,7 +1863,7 @@ mod tests {
         // （D-03：端点是开关不是乘数——一条连接一条隧道账面）；装得下 ⇒ 无 masque WARN。
         let mut built = xray_conf::BuiltConfig::default();
         built.outbounds.push(masque_outbound("masque-out"));
-        let report = budget_report_with(&built, plan_96mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
         let booked = report
             .hard
             .iter()
@@ -1826,7 +1894,7 @@ mod tests {
         // 0 端点 ⇒ 记账 0（开关关闭；hard 栏按既有形态全项列出，0 值即未记账，
         // 同 `"0 QUIC conn receive window"` 先例）。
         let built = xray_conf::BuiltConfig::default();
-        let report = budget_report_with(&built, plan_96mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
         let booked = report
             .hard
             .iter()
@@ -1841,7 +1909,7 @@ mod tests {
         for i in 0..12 {
             built.outbounds.push(masque_outbound(&format!("masque-out-{i}")));
         }
-        let report = budget_report_with(&built, plan_96mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
         let booked = report
             .hard
             .iter()
@@ -1951,7 +2019,7 @@ mod tests {
     fn gate_rejects_legal_config_whose_occupancy_exceeds_budget() {
         let mut built = built_with_policy(r#"{"levels": {"0": {"bufferSize": 4096}}}"#);
         built.inbounds.push(quic_inbound_with_recv("quic-in", 64 * 1024 * 1024));
-        let err = check_startup_budget_with(&built, plan_96mb())
+        let err = isolated_check_startup_budget(&built, plan_96mb())
             .expect_err("配置合法但占用超预算必须拒（bd sgdwm 扩面）");
         assert!(err.contains("actual occupancy"), "错误必须带占用算式：{err}");
         assert!(err.contains("explicit udp sockets"), "错误必须点名显式 socket 面：{err}");
@@ -2030,7 +2098,7 @@ mod tests {
             built.inbounds.push(splithttp_inbound(&format!("xhttp-in-{i}")));
         }
         let plan = plan_96mb();
-        let report = budget_report_with(&built, plan).expect("report");
+        let report = isolated_budget_report(&built, plan).expect("report");
         assert!(
             report.is_ok(),
             "7 监听 × 4MiB pipe 在 96MB 档只降档不拒启（bd sfqlu）：{:?}",
@@ -2531,8 +2599,8 @@ mod tests {
     /// （还没算 duplex）静默吃进预算外。
     #[test]
     fn udp_sessions_degrade_on_tiny_tier() {
-        let report =
-            budget_report_with(&xray_conf::BuiltConfig::default(), plan_256mb()).expect("report");
+        let report = isolated_budget_report(&xray_conf::BuiltConfig::default(), plan_256mb())
+            .expect("report");
         assert!(report.is_ok(), "会话降档不得拒启：{:?}", report.violations);
         let (resident, worst) = udp_session_columns(&report);
         let cap = resident / UDP_SESSION_RESIDENT_BYTES;
@@ -2563,7 +2631,7 @@ mod tests {
         for available in [512 * MIB, 1024 * MIB] {
             let plan = xray_frame::budget::plan::MemoryPlan::from_available(available);
             let report =
-                budget_report_with(&xray_conf::BuiltConfig::default(), plan).expect("report");
+                isolated_budget_report(&xray_conf::BuiltConfig::default(), plan).expect("report");
             assert!(report.is_ok(), "{available}B 档不得拒启：{:?}", report.violations);
             let (resident, worst) = udp_session_columns(&report);
             assert_eq!(
@@ -2595,7 +2663,7 @@ mod tests {
         for available in [256 * MIB, 512 * MIB, 1024 * MIB, 16 * 1024 * MIB] {
             let plan = xray_frame::budget::plan::MemoryPlan::from_available(available);
             let report =
-                budget_report_with(&xray_conf::BuiltConfig::default(), plan).expect("report");
+                isolated_budget_report(&xray_conf::BuiltConfig::default(), plan).expect("report");
             let (resident, worst) = udp_session_columns(&report);
             let cap = resident / UDP_SESSION_RESIDENT_BYTES;
             assert!((1..=MAX_UDP_SESSIONS).contains(&cap), "{available}B 档条数越界：{cap}");
@@ -2629,7 +2697,7 @@ mod tests {
         let mut built = xray_conf::BuiltConfig::default();
         built.inbounds.push(tls_splithttp_inbound("xhttp-tls-in"));
         built.outbounds.push(tls_xhttp_outbound("xhttp-tls-out"));
-        let report = budget_report_with(&built, plan_96mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
         assert!(report.is_ok(), "每连接面上限不得拒启（只 WARN）：{:?}", report.violations);
 
         let cap = |key: &str| -> usize {
@@ -2699,7 +2767,7 @@ mod tests {
     fn tls_conn_state_caps_only_for_tls_endpoints() {
         let mut built = xray_conf::BuiltConfig::default();
         built.inbounds.push(splithttp_inbound("xhttp-plain"));
-        let report = budget_report_with(&built, plan_96mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
         assert!(
             !report.caps.iter().any(|(n, _)| n.contains("tls record state")),
             "无 TLS 端点不得出该行（防噪音）：{:?}",
@@ -2708,7 +2776,7 @@ mod tests {
 
         let mut built = xray_conf::BuiltConfig::default();
         built.inbounds.push(reality_inbound("reality-in"));
-        let report = budget_report_with(&built, plan_96mb()).expect("report");
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
         assert!(
             report.caps.iter().any(|(n, _)| n.contains("1 tls endpoints")),
             "reality 走同一 TLS 栈，必须计入每连接 TLS 面：{:?}",
