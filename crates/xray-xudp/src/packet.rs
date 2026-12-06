@@ -328,6 +328,8 @@ pub const MAX_FRAME_OVERHEAD: usize = 4 + 1 + 1 + 1 + 2 + 1 + 256 + 8;
 /// # Errors
 /// `frame` 剩余容量不足容纳整帧（调用方按 `MAX_FRAME_OVERHEAD + 2 + 载荷长`
 /// 取池即可满足）时返回 [`PacketError::Io`]——拒绝静默截断（截断帧会打爆读端解析）。
+/// 失败时缓冲一字节未写、`new_sent` 保持原值 ⇒ 换足够大的 `frame` 可原样重试
+/// （首帧仍是 New；先置 `new_sent` 会静默把重试变成缺 GlobalID 的 Keep，GH #647）。
 pub fn write_packet_into_buffer(
     frame: &mut Buffer,
     new_sent: &mut bool,
@@ -338,12 +340,6 @@ pub fn write_packet_into_buffer(
     if data.is_empty() || data.len() > MAX_DATA_LEN {
         return Ok(());
     }
-    let meta = if !*new_sent && dest.network() == Network::UDP {
-        *new_sent = true;
-        FrameMetadata::new_udp(dest.address().clone(), dest.port(), global_id)
-    } else {
-        FrameMetadata::keep_udp(dest.address().clone(), dest.port())
-    };
     let need = MAX_FRAME_OVERHEAD + 2 + data.len();
     if frame.free() < need {
         return Err(PacketError::Io(std::io::Error::new(
@@ -351,6 +347,12 @@ pub fn write_packet_into_buffer(
             format!("xudp frame buffer too small: free={} need={need}", frame.free()),
         )));
     }
+    let meta = if !*new_sent && dest.network() == Network::UDP {
+        *new_sent = true;
+        FrameMetadata::new_udp(dest.address().clone(), dest.port(), global_id)
+    } else {
+        FrameMetadata::keep_udp(dest.address().clone(), dest.port())
+    };
     meta.write_into_buffer(frame);
     frame.write_from(&(data.len() as u16).to_be_bytes());
     frame.write_from(data);
@@ -1048,6 +1050,29 @@ mod tests {
             write_packet_into_buffer(&mut frame, &mut new_sent, &dest, test_global_id(), &payload);
         assert!(r.is_err(), "undersized frame buffer must error, not truncate");
         assert!(frame.bytes().is_empty(), "报错路径不得写入半个帧");
+    }
+
+    /// 容量失败不得消费 New 状态（GH #647）：局部可恢复错误后换足够大的缓冲重试，
+    /// 首帧必须仍是 New（含 GlobalID）——否则对端从未见过 New/GlobalID，会话无法初始化。
+    #[test]
+    fn capacity_failure_keeps_new_state_for_retry() {
+        let dest = ipv4_dest("10.0.0.9", 53);
+        let gid = test_global_id();
+        let payload = b"retry-after-capacity-error";
+        let mut new_sent = false;
+
+        let mut too_small = Buffer::with_capacity(16);
+        assert!(
+            write_packet_into_buffer(&mut too_small, &mut new_sent, &dest, gid, payload).is_err()
+        );
+        assert!(!new_sent, "容量错误不得消费 New 状态（重试会退化成 Keep）");
+
+        let mut frame = Buffer::new_pooled(MAX_FRAME_OVERHEAD + 2 + payload.len());
+        write_packet_into_buffer(&mut frame, &mut new_sent, &dest, gid, payload)
+            .expect("retry with sufficient buffer");
+        let (meta, _) = FrameMetadata::from_bytes(frame.bytes()).expect("parse retry frame");
+        assert_eq!(meta.status(), FrameStatus::New, "重试首帧必须是 New");
+        assert_eq!(meta.global_id(), Some(&gid), "重试首帧必须携带 GlobalID");
     }
 
     /// 写入后的帧必须能被 PacketReader 原样读回（快路径 → 读端闭环）。
