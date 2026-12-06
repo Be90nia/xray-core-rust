@@ -31,8 +31,8 @@ use crate::{
         command::{TOKEN_LEN, type_code},
     },
     server::{
-        ReplySink, UdpAssocTable, addr_to_socket_addr, handle_incoming_uni, read_authenticate,
-        read_frame_from_recv, relay_to_tcp,
+        ReplySink, UdpAssocBudget, UdpAssocTable, addr_to_socket_addr, handle_incoming_uni,
+        read_authenticate, read_frame_from_recv, relay_to_tcp,
     },
 };
 
@@ -116,6 +116,9 @@ pub struct TuicInboundHandler {
     /// drop 不会让 scope drop、在途任务也不会被 abort，收口靠端点关闭（停机臂 /
     /// `close()`）。
     fx: Arc<FxScope>,
+    /// UDP assoc 会话准入预算（bd y7z1v）：本 inbound 全部 QUIC 连接共享一本账
+    /// （单连接上限 + 聚合在途上限）。
+    assoc_budget: Arc<UdpAssocBudget>,
     /// 内部终止口（`inject_main_task_exit`，生产零调用）：让主任务按「自行结束」
     /// 结局退出，供 serve 壳死亡台账契约测试用。
     injected_exit: Arc<Notify>,
@@ -140,6 +143,7 @@ impl TuicInboundHandler {
             dispatch: None,
             slot: Mutex::new(None),
             fx: Arc::new(FxScope::new()),
+            assoc_budget: Arc::new(UdpAssocBudget::for_component()),
             injected_exit: Arc::new(Notify::new()),
             cert_der: parking_lot::Mutex::new(None),
             local_port: std::sync::atomic::AtomicU16::new(0),
@@ -319,6 +323,7 @@ impl TuicInboundHandler {
         // 接收者与被捕获绑定分离（外层接收者 = self.fx，内层接收者 = 外层捕获的
         // fx 本体，future 各捕获独立 clone），规避 E0505。
         let fx = Arc::clone(&self.fx);
+        let budget = Arc::clone(&self.assoc_budget);
         let injected_exit = Arc::clone(&self.injected_exit);
         let accept_loop = async move {
             // rd8yj①：每监听握手并发闸——满即 fail-fast 丢弃该 Incoming（不排队，
@@ -340,6 +345,7 @@ impl TuicInboundHandler {
                 let t = tag.clone();
                 let dispatch = dispatch.clone();
                 let fx_task = Arc::clone(&fx);
+                let budget_task = Arc::clone(&budget);
                 // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
                 xray_frame::compat::spawn_reaping(&fx, &INBOUND_LOG, "tuic conn", async move {
                     // rd8yj①：QUIC 握手应用层窗——quinn idle 超时（缺省 300s）只管
@@ -356,7 +362,9 @@ impl TuicInboundHandler {
                         Ok(Err(_)) | Err(_) => return,
                     };
                     drop(permit); // 握手完成即让位
-                    if let Err(e) = handle_connection(conn, uuid, &pwd, dispatch, &fx_task).await {
+                    if let Err(e) =
+                        handle_connection(conn, uuid, &pwd, dispatch, &fx_task, &budget_task).await
+                    {
                         INBOUND_LOG
                             .debug(format!("tuic inbound connection error tag={t} error={e:?}"));
                     }
@@ -428,6 +436,7 @@ async fn handle_connection(
     password: &str,
     dispatch: Option<Arc<dyn xray_app_dispatcher::DispatchHandler>>,
     fx: &Arc<FxScope>,
+    assoc_budget: &Arc<UdpAssocBudget>,
 ) -> Result<()> {
     // 生成 expected_token (对齐官方 tuic v5: label=UUID 16字节)
     let mut expected_token = [0u8; TOKEN_LEN];
@@ -470,7 +479,8 @@ async fn handle_connection(
     // Heartbeat/Dissociate 走 uni stream；UDP 包可走 bi-stream（quic 模式）
     // 或 QUIC DATAGRAM（native 模式，spec：datagram 承载完整 Packet 命令帧）。
     // UDP 会话表注入 dispatch（with_dispatch 生产路径；None 回退 mock 直连）。
-    let mut udp_table = UdpAssocTable::new(dispatch.clone(), Arc::clone(fx));
+    let mut udp_table =
+        UdpAssocTable::new(dispatch.clone(), Arc::clone(fx), Arc::clone(assoc_budget));
     loop {
         tokio::select! {
             bi = conn.accept_bi() => {
@@ -513,7 +523,10 @@ fn handle_datagram(dg: &bytes::Bytes, conn: &quinn::Connection, table: &mut UdpA
     let mut cursor = &dg[..];
     match crate::protocol::parse_header(&mut cursor) {
         Ok(t) if t == type_code::PACKET => match Packet::read_payload(&mut cursor) {
-            Ok(pkt) => table.handle_packet(pkt, ReplySink::Dgram(conn.clone())),
+            // 容量的 typed 拒绝已在表内限频 WARN + 计数（bd y7z1v），此处无额外动作
+            Ok(pkt) => {
+                let _ = table.handle_packet(pkt, ReplySink::Dgram(conn.clone()));
+            },
             Err(e) => log.debug(format!("tuic inbound: datagram packet parse: {e:?}")),
         },
         Ok(_) => {}, // Heartbeat 可走 datagram（spec），保活语义无需处理
