@@ -750,7 +750,13 @@ pub(crate) fn build_naive_outbound(
     BuildError,
 > {
     let config = parse_naive_config(&ob.entry.data)?;
-    let dial_fn = xray_transport_naive::make_naive_dial_fn(config);
+    // streamSettings.sockopt → server TCP 拨号（GH #728；Go 每个出站 handler 的
+    // server dial 都经带 SocketSettings 的 dialer，见 proxyman/outbound/handler.go
+    // `Dial` → `internet.Dial(ctx, dest, h.streamSettings)`）。
+    let sockopt =
+        xray_transport::dialer::StreamSettings::from_json(ob.stream_settings_json.as_ref())
+            .socket_options();
+    let dial_fn = xray_transport_naive::make_naive_dial_fn(config, sockopt);
     wrap_bridge(
         ob.tag.clone(),
         dial_fn,

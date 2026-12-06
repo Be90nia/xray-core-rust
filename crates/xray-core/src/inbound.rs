@@ -14855,19 +14855,28 @@ mod tests {
         };
 
         // 错口令仍 407（不因多用户集合而放宽）。
-        let err = xray_transport_naive::dial_naive(&client("bob", "wrong"), "127.0.0.1", echo_port)
-            .await
-            .map(|_| ())
-            .expect_err("wrong password must be rejected");
+        let err = xray_transport_naive::dial_naive(
+            &client("bob", "wrong"),
+            "127.0.0.1",
+            echo_port,
+            &xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("wrong password must be rejected");
         assert!(err.contains("407"), "expected 407 rejection, got: {err}");
 
         // users[1] 真实 CONNECT + 转发往返（freedom 出站 → echo server）。
         let payload = b"gh589: relayed as users[1]";
         let roundtrip = async {
-            let mut conn =
-                xray_transport_naive::dial_naive(&client("bob", "pw-b"), "127.0.0.1", echo_port)
-                    .await
-                    .expect("users[1] must authenticate");
+            let mut conn = xray_transport_naive::dial_naive(
+                &client("bob", "pw-b"),
+                "127.0.0.1",
+                echo_port,
+                &xray_transport::sockopt::SocketOptions::default(),
+            )
+            .await
+            .expect("users[1] must authenticate");
             conn.write_all(payload).await.unwrap();
             let mut echoed = vec![0u8; payload.len()];
             conn.read_exact(&mut echoed).await.unwrap();

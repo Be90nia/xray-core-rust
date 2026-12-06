@@ -128,6 +128,99 @@ async fn arm_lookup_outbound_entry_builds_every_protocol() {
     }
 }
 
+/// GH #728：naive 出站的 `streamSettings.sockopt` 必须落到 server TCP 拨号
+/// （Go 每个出站 handler 的 server dial 都经带 SocketSettings 的 dialer：
+/// `app/proxyman/outbound/handler.go::Dial` → `internet.Dial(ctx, dest, h.streamSettings)`）。
+///
+/// 判别力（GH #727 masque 取证同法）：注入记录型 `SystemDialer`。探针只截获
+/// 专属域名 `naive-sockopt-probe.invalid` 的拨号、记录入参后即时短路；其余目标
+/// 委托默认实现，避免干扰同进程并发测试。修复前 builder 不解析 sockopt ⇒
+/// 拨号收默认值，断言必红。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn naive_outbound_forwards_socket_options_to_server_dial() {
+    use std::{future::Future, net::SocketAddr, pin::Pin};
+
+    use xray_transport::{
+        connection::Connection,
+        link::Link,
+        sockopt::SocketOptions,
+        system_dialer::{DefaultSystemDialer, SystemDialer, use_alternative_system_dialer},
+    };
+
+    struct ProbeDialer {
+        seen: Arc<std::sync::Mutex<Vec<SocketOptions>>>,
+        inner: DefaultSystemDialer,
+    }
+
+    impl SystemDialer for ProbeDialer {
+        fn dial<'a>(
+            &'a self,
+            src: Option<SocketAddr>,
+            destination: &'a xray_common::net::destination::Destination,
+            sockopt: &'a SocketOptions,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<Box<dyn Connection>>> + Send + 'a>>
+        {
+            if destination.address().as_domain() != Some("naive-sockopt-probe.invalid") {
+                return self.inner.dial(src, destination, sockopt);
+            }
+            self.seen.lock().expect("seen lock").push(sockopt.clone());
+            Box::pin(async move { Err(std::io::Error::other("probe: options recorded")) })
+        }
+    }
+
+    // 只覆盖非特权字段（mark 无 CAP_NET_ADMIN 也不落内核——探针在 connect 前短路）。
+    let stream = json!({
+        "network": "tcp",
+        "sockopt": {
+            "mark": 424242,
+            "tcpKeepAliveIdle": 42,
+            "receiveBufferSize": 1_048_576,
+        },
+    });
+    let settings = json!({
+        "server": "naive-sockopt-probe.invalid",
+        "port": 443,
+        "username": "u",
+        "password": "p",
+    });
+    let ob = ob_of("naive", &settings, Some(&stream));
+    let empty_rules = HashMap::new();
+    let mut bridges = Vec::new();
+    let (handler, _bridge_ref, _chain) =
+        build_protocol_handler(&ob, None, &mut bridges, None, &empty_rules, None)
+            .expect("naive outbound must build");
+
+    let seen: Arc<std::sync::Mutex<Vec<SocketOptions>>> = Arc::default();
+    use_alternative_system_dialer(Some(Box::new(ProbeDialer {
+        seen: Arc::clone(&seen),
+        inner: DefaultSystemDialer::new(),
+    })));
+    let (up_r, _up_w) = xray_buf::pipe::new();
+    let (_dn_r, dn_w) = xray_buf::pipe::new();
+    let link = Link::new(
+        Box::new(up_r) as Box<dyn xray_buf::io::Reader>,
+        Box::new(dn_w) as Box<dyn xray_buf::io::Writer>,
+    );
+    let dest = xray_common::net::destination::Destination::new(
+        xray_common::net::address::Address::new_domain("example.com"),
+        xray_common::net::port::Port::new(80),
+        xray_common::net::network::Network::TCP,
+    );
+    let dispatched =
+        tokio::time::timeout(std::time::Duration::from_secs(5), handler.dispatch(&dest, link))
+            .await;
+    use_alternative_system_dialer(None);
+    dispatched.expect("dispatch must finish once the probe short-circuits");
+
+    let seen = seen.lock().expect("seen lock");
+    assert!(
+        seen.iter().any(|o| o.mark == 424_242
+            && o.tcp_keepalive_idle == std::time::Duration::from_secs(42)
+            && o.receive_buffer_size == 1_048_576),
+        "naive 出站的 streamSettings.sockopt 必须原样落到 server TCP 拨号，实收 {seen:?}"
+    );
+}
+
 /// inbound 表完备性 + fn 指针等同：20 协议（含 hysteria 双键别名 + dokodemo 双键 +
 /// Go 老式 `tunnel` 别名 + tun）的表值必须指向对应适配器函数；UDS 形态槽必须恰好
 /// 登记 5 个裸流 + 4 个 transport 协议（原手写白名单/inline match 的替代真源）。

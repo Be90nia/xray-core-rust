@@ -44,19 +44,24 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 
 /// 建立 naive 隧道（CONNECT authority-form 指向 `target_host:target_port`）。
 ///
+/// `sockopt` = 出站 `streamSettings.sockopt`（GH #728）：server TCP 拨号必须走
+/// 它而不是默认值——keepalive/缓冲/mark/dialerProxy/domainStrategy 全在系统
+/// 拨号层消费。
+///
 /// # Errors
 /// TCP/TLS/h2 握手失败或 CONNECT 非 200 时返回 `Err(String)`。
 pub async fn dial_naive(
     config: &NaiveConfig,
     target_host: &str,
     target_port: u16,
+    sockopt: &SocketOptions,
 ) -> Result<Box<dyn Connection>, String> {
     let server_dest = Destination::new(
         Address::Domain(config.host.clone()),
         Port::new(config.port),
         Network::TCP,
     );
-    let tcp = dial_system(&server_dest, &SocketOptions::default())
+    let tcp = dial_system(&server_dest, sockopt)
         .await
         .map_err(|e| format!("naive tcp dial {}: {e}", config.host))?;
     // 回接证书验证（Xray-core-rust-pz6c）：naive 连接真实公网站点，默认完整

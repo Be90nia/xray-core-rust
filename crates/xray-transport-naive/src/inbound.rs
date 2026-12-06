@@ -736,9 +736,14 @@ mod tests {
         );
         handler.start().await.expect("naive inbound start");
         let addr = SocketAddr::from(([127, 0, 0, 1], handler.port()));
-        let conn = dial_naive(&client_config(addr.port(), &pin, "pass"), "drain.test", 443)
-            .await
-            .expect("tunnel");
+        let conn = dial_naive(
+            &client_config(addr.port(), &pin, "pass"),
+            "drain.test",
+            443,
+            &xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .expect("tunnel");
         let scope = {
             let guard = handler.lock_slot();
             Arc::clone(&guard.as_ref().expect("slot").scope)
@@ -774,9 +779,14 @@ mod tests {
             Arc::downgrade(&slot.scope)
         };
         // 真实连接：h2 服务任务入账本（B2 前它持 owner 强引用 = 环）
-        let conn = dial_naive(&client_config(addr.port(), &pin, "pass"), "ring.test", 443)
-            .await
-            .expect("tunnel");
+        let conn = dial_naive(
+            &client_config(addr.port(), &pin, "pass"),
+            "ring.test",
+            443,
+            &xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .expect("tunnel");
 
         let slot = handler.lock_slot().take().expect("slot");
         drop(slot);
@@ -1123,7 +1133,14 @@ mod tests {
     async fn auth_failure_rejected() {
         let (addr, pin, _cert_der) = start_test_inbound(test_auth(), None).await;
         let config = client_config(addr.port(), &pin, "wrong");
-        let err = match dial_naive(&config, "127.0.0.1", 1).await {
+        let err = match dial_naive(
+            &config,
+            "127.0.0.1",
+            1,
+            &xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        {
             Err(e) => e,
             Ok(_) => panic!("wrong credentials must be rejected"),
         };
@@ -1136,7 +1153,14 @@ mod tests {
         let (addr, pin, _cert_der) =
             start_test_inbound(test_auth(), Some(Arc::new(EchoDispatch))).await;
         let config = client_config(addr.port(), &pin, "pass");
-        let conn = dial_naive(&config, "echo.test", 443).await.expect("tunnel");
+        let conn = dial_naive(
+            &config,
+            "echo.test",
+            443,
+            &xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .expect("tunnel");
         let (mut rd, mut wr) = tokio::io::split(conn);
 
         // 12 块写：首 8 帧走 padding 帧化，后 4 块直通（覆盖两种路径）
