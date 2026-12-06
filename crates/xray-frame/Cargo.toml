@@ -41,7 +41,10 @@ xray-buf = { path = "../xray-buf" }
 arc-swap = { workspace = true }
 # ipstack 机制件（masque B3 净移动自 xray-proxy-wireguard/netstack）：workspace
 # 已有（同版同 feature 面，零新第三方），特征面由 workspace 定义统一供给。
-smoltcp = { workspace = true }
+# async：smoltcp per-socket waker 注册面（`register_recv_waker`）——惰性监听 socket 的
+# 状态变化经它唤醒 accept loop（bd zw1t8 B）；零依赖 feature，只多出 waker 注册位与
+# wake 调用点。
+smoltcp = { workspace = true, features = ["async"] }
 
 # net::disable_icmp_unreachable_report（bd vqvn1 NEW-02）：WSAIoctl 关 Windows
 # ICMP-unreachable 上报的唯一实现。WSAIoctl 签名引用 OVERLAPPED ⇒ 该符号在

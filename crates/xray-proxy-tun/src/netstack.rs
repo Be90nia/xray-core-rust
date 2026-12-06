@@ -633,10 +633,10 @@ impl phy::Device for VirtualDevice {
 
 /// 把 std::net::Ipv4Addr 转 smoltcp::wire::Ipv4Address。
 ///
-/// smoltcp 0.12 直接 re-export `core::net::Ipv4Addr`，所以两者等价——
+/// smoltcp 直接 re-export `core::net::Ipv4Addr`，所以两者等价——
 /// 此函数仅作为显式转换点，方便阅读。
 #[must_use]
-#[allow(clippy::incompatible_msrv)] // smoltcp 0.12 仅暴露 from_octets 构造（字段私有），workspace MSRV 声明滞后
+#[allow(clippy::incompatible_msrv)] // smoltcp 仅暴露 from_octets 构造（字段私有），workspace MSRV 声明滞后
 pub fn to_smoltcp_v4(addr: std::net::Ipv4Addr) -> Ipv4Address {
     Ipv4Address::from_octets(addr.octets())
 }
@@ -691,7 +691,7 @@ pub fn is_multicast_or_broadcast_dst(addr: &IpAddress) -> bool {
 ///
 /// # 为什么不用 smoltcp UDP socket 接收
 ///
-/// smoltcp 0.12 的 `udp::Socket::bind` 禁止 port 0（`BindError::Unaddressable`，
+/// smoltcp 的 `udp::Socket::bind` 禁止 port 0（`BindError::Unaddressable`，
 /// `socket/udp.rs:222`），且 `accepts` 严格匹配 `endpoint.port == dst_port`
 /// （`iface/interface/udp.rs:481`）——无法"接收任意端口的 UDP"。TUN 的语义是
 /// 截获所有进站 UDP，必须在 IP 层解析。

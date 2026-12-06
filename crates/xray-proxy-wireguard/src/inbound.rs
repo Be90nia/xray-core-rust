@@ -42,7 +42,7 @@ use xray_transport::link::Link;
 
 use crate::{
     config::DeviceConfig,
-    dispatcher::SocketWakes,
+    dispatcher::{SocketWakes, notify_waker},
     driver::{WgDriver, bind_udp_socket},
     error::Result,
     netstack::{WgNetStack, nanos_now},
@@ -345,7 +345,8 @@ fn parse_local_cidrs(config: &DeviceConfig) -> Result<Vec<smoltcp::wire::IpCidr>
         .collect()
 }
 
-/// accept loop——周期性 poll 网栈并 drain 已建立的惰性监听连接，dispatch 到 outbound。
+/// accept loop——握手完成事件或 100ms 节拍驱动：poll 网栈并 drain 已建立的惰性监听连接，
+/// dispatch 到 outbound。
 ///
 /// 监听 socket 不在启动时预建：netstack 在嗅探到隧道内 TCP SYN 时按目标 tuple
 /// 惰性建立（smoltcp 无通配监听语义，对应 Go `tcp.NewForwarder` 的 per-request
@@ -361,6 +362,11 @@ async fn wg_accept_loop(
     // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     crate::WG_LOG.debug("wg accept loop started");
+    // 握手完成即唤醒（bd zw1t8 B）：waker 注册在每个惰性监听 socket 上，状态一变
+    // （SynReceived → Established）smoltcp 就 wake——accept 不再等 100ms 节拍；节拍窗口内
+    // 已握手的连接曾把同目标第 17 条连接挤出 per-tuple 上限。定时器保留兜底（常量不改）。
+    let (accept_wake, accept_waker) = notify_waker();
+    netstack.lock().await.set_accept_waker(accept_waker);
 
     // 内层 UDP 转发（票 z7ya）：per-源会话表 + 空闲清扫（Go udp forwarder 语义，
     // 结构对齐 xray-proxy-tun/src/inbound.rs 的 full-cone 会话模型）
@@ -400,7 +406,10 @@ async fn wg_accept_loop(
         .expect("internal FxScope is never closed");
 
     loop {
-        timer.tick().await;
+        tokio::select! {
+            _ = timer.tick() => {}
+            _ = accept_wake.notified() => {}
+        }
         let mut stack = netstack.lock().await;
         stack.poll(smoltcp::time::Instant::now());
 
@@ -740,7 +749,8 @@ impl WgTcpRelay {
                 }
                 // 下行事件（bd jgan9 阶段二）：数据入缓冲 / socket 关闭即唤醒
                 _ = wake.rx.notified() => {}
-                // 定时器兜底（Go 对齐节拍，常量不改）
+                // 兜底 + smoltcp 协议定时器驱动源（Go 对齐节拍，常量不改）：事件之外由它
+                // 推进延迟 ACK / RTO / TIME-WAIT——本 crate 不调 poll_delay/poll_at。
                 _ = timer.tick() => {}
             }
         }
@@ -1187,6 +1197,88 @@ mod tests {
         }
     }
 
+    /// bd zw1t8 B②：握手完成即事件驱动 accept——不等 100ms 节拍。
+    ///
+    /// 虚拟时钟。第 1 条连接由 accept loop 启动时的立即节拍取走（新旧形态相同），它被
+    /// dispatch 即证明 loop 已进入「等节拍」；此后完成第 2 条握手，其 dispatch 必须在
+    /// 50ms 虚拟超时内发生（旧形态只能等 100ms 节拍 ⇒ 超时）。
+    #[tokio::test(start_paused = true)]
+    async fn accept_loop_dispatches_on_handshake_completion_without_waiting_for_tick() {
+        use smoltcp::{
+            time::Instant,
+            wire::{IpAddress, IpCidr, Ipv4Address},
+        };
+
+        use crate::netstack::test_packets::{TCP_ACK, TCP_SYN, make_tcp_packet};
+
+        /// 测试侧直接入栈完成一条握手（假对端 `src_port` → FAKE_LOCAL）。
+        async fn complete_handshake(
+            netstack: &AsyncMutex<WgNetStack>,
+            src_port: u16,
+            client_isn: u32,
+        ) {
+            let mut stack = netstack.lock().await;
+            let peer = ([10, 0, 0, 2], src_port);
+            stack.ingest_rx(make_tcp_packet(peer, FAKE_LOCAL, TCP_SYN, client_isn, 0));
+            stack.poll(Instant::now());
+            // 栈上还有别的连接的段：只认发往本对端端口的 SYN-ACK。
+            let syn_ack_for = |pkt: &[u8]| -> Option<u32> {
+                let tcp = smoltcp::wire::TcpPacket::new_checked(
+                    smoltcp::wire::Ipv4Packet::new_checked(pkt).ok()?.payload(),
+                )
+                .ok()?;
+                (tcp.syn() && tcp.ack() && tcp.dst_port() == src_port)
+                    .then(|| tcp.seq_number().0 as u32)
+            };
+            let server_seq = stack.drain_tx().iter().find_map(|p| syn_ack_for(p)).expect("SYN-ACK");
+            stack.ingest_rx(make_tcp_packet(
+                peer,
+                FAKE_LOCAL,
+                TCP_ACK,
+                client_isn + 1,
+                server_seq + 1,
+            ));
+            stack.poll(Instant::now());
+        }
+
+        async fn wait_dispatches(calls: &AtomicU32, want: u32) {
+            while calls.load(Ordering::SeqCst) < want {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        let netstack: Arc<AsyncMutex<WgNetStack>> =
+            Arc::new(AsyncMutex::new(WgNetStack::new(&[local], 1420)));
+        let (dispatch, calls) = make_dispatch();
+        let registry = test_registry();
+        xray_common::testing::spawn(
+            "accept-loop-event-driven",
+            wg_accept_loop(
+                Arc::clone(&netstack),
+                registry,
+                dispatch,
+                Arc::new(skeleton_infra::fx::FxScope::new()),
+            ),
+        );
+
+        complete_handshake(&netstack, 5555, 1000).await;
+        tokio::time::timeout(Duration::from_secs(60), wait_dispatches(&calls, 1))
+            .await
+            .expect("第 1 条连接由启动时的立即节拍 dispatch");
+
+        complete_handshake(&netstack, 5556, 2000).await;
+        let handshake_done = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_millis(50), wait_dispatches(&calls, 2))
+            .await
+            .expect("accept 必须由握手完成事件驱动，而不是等 100ms 节拍");
+        assert!(
+            handshake_done.elapsed() < Duration::from_millis(ACCEPT_POLL_MS),
+            "dispatch 早于 100ms 节拍：{:?}",
+            handshake_done.elapsed()
+        );
+    }
+
     /// 测试用假对端（隧道内 client）与本端（server）tuple。
     const FAKE_PEER: ([u8; 4], u16) = ([10, 0, 0, 2], 5555);
     const FAKE_LOCAL: ([u8; 4], u16) = ([10, 0, 0, 1], 80);
@@ -1327,7 +1419,8 @@ mod tests {
     /// 正常结束（不 panic）、下行 duplex 被 shutdown（读到 EOF）。
     ///
     /// 时序确定性：current-thread runtime 下 `yield_now` 让出一次，中继即跑完首轮
-    /// （读上行 → tx 满 → 等待分支排空一次）并停在 `RELAY_POLL_MS` 的 sleep 上，锁已释放。
+    /// （读上行 → tx 满 → 等待分支排空一次）并停在 `select! { tx 事件 / 5ms 兜底 sleep }` 上，
+    /// 锁已释放。
     #[tokio::test]
     async fn relay_closes_cleanly_when_peer_resets_during_send_wait() {
         use smoltcp::{
@@ -1367,6 +1460,113 @@ mod tests {
         let mut byte = [0u8; 1];
         let n = client_from_relay.read(&mut byte).await.expect("downlink duplex readable");
         assert_eq!(n, 0, "downlink duplex shut down by the close path");
+    }
+
+    /// I-2（PR #787 补审）：inbound 中继的下行事件唤醒——数据入 smoltcp 缓冲后必须立即
+    /// 交给 Link，不等 5ms/100ms 兜底拍。删掉 `WgTcpRelay::run` 的 rx 事件分支或
+    /// `recv_from_smoltcp` 的 `register_recv_waker` 即红。
+    #[tokio::test(start_paused = true)]
+    async fn relay_delivers_downlink_without_waiting_for_poll_timer() {
+        use smoltcp::{
+            time::Instant,
+            wire::{IpAddress, IpCidr, Ipv4Address},
+        };
+
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        let netstack: Arc<AsyncMutex<WgNetStack>> =
+            Arc::new(AsyncMutex::new(WgNetStack::new(&[local], 1420)));
+        let (handle, server_seq) = accept_from_fake_peer(&netstack).await;
+
+        let (_client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, mut client_from_relay) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = xray_common::testing::spawn(
+            "inbound-downlink-event-wake",
+            WgTcpRelay {
+                from_client: relay_from_client,
+                to_client: relay_to_client,
+                netstack: Arc::clone(&netstack),
+                handle,
+            }
+            .run(),
+        );
+        // 首轮排空（同轮注册下行 waker）后停在等待上
+        tokio::task::yield_now().await;
+
+        let payload: Vec<u8> = (0..1400u32).map(|i| (i % 251) as u8).collect();
+        {
+            let mut stack = netstack.lock().await;
+            stack.ingest_rx(make_tcp_data_packet(
+                FAKE_PEER,
+                FAKE_LOCAL,
+                1001,
+                server_seq + 1,
+                &payload,
+            ));
+            stack.poll(Instant::now());
+        }
+        let mut got = vec![0u8; payload.len()];
+        let t0 = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_millis(1), client_from_relay.read_exact(&mut got))
+            .await
+            .expect("下行数据入栈后必须在兜底定时器到期前交付（旧形态等 5ms 拍）")
+            .expect("read downlink");
+        relay.abort();
+        assert_eq!(tokio::time::Instant::now(), t0, "交付未消耗任何虚拟时间");
+        assert_eq!(got, payload, "下行载荷逐字节一致");
+    }
+
+    /// I-2（PR #787 补审）：inbound 中继的发送等待由「对端 ACK 腾出 tx 空间」唤醒，不干等
+    /// 5ms 兜底拍。删掉 `send_to_smoltcp` 的 tx 事件分支或 `register_send_waker` 即红。
+    #[tokio::test(start_paused = true)]
+    async fn relay_send_wait_resumes_on_ack_before_poll_timer() {
+        use smoltcp::{
+            time::Instant,
+            wire::{IpAddress, IpCidr, Ipv4Address},
+        };
+
+        use crate::netstack::test_packets::{TCP_ACK, make_tcp_packet};
+
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        let netstack: Arc<AsyncMutex<WgNetStack>> =
+            Arc::new(AsyncMutex::new(WgNetStack::new(&[local], 1420)));
+        let (handle, server_seq) = accept_from_fake_peer(&netstack).await;
+        fill_tx_buffer(&mut *netstack.lock().await, handle);
+
+        let (_client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, _client_from_relay) = tokio::io::duplex(DUPLEX_BUF);
+        let mut relay = WgTcpRelay {
+            from_client: relay_from_client,
+            to_client: relay_to_client,
+            netstack: Arc::clone(&netstack),
+            handle,
+        };
+        let mut scratch = vec![0u8; 64 * 1024];
+        let sender = xray_common::testing::spawn("inbound-send-wait-resumes-on-ack", async move {
+            relay.send_to_smoltcp(&[0x5Au8; 8192], &mut scratch, &SocketWakes::new()).await;
+        });
+        // 让中继进入发送等待
+        tokio::task::yield_now().await;
+
+        let t0 = tokio::time::Instant::now();
+        {
+            let mut stack = netstack.lock().await;
+            // 对端 ACK 掉前 8 KiB ⇒ tx 缓冲腾出空间（poll 内 wake tx waker）
+            stack.ingest_rx(make_tcp_packet(
+                FAKE_PEER,
+                FAKE_LOCAL,
+                TCP_ACK,
+                1001,
+                server_seq + 1 + 8192,
+            ));
+            stack.poll(Instant::now());
+        }
+        tokio::time::timeout(Duration::from_millis(1), sender)
+            .await
+            .expect("ACK 腾出空间后发送等待必须在兜底定时器到期前恢复（旧形态干等 5ms 拍）")
+            .expect("sender task");
+        assert_eq!(tokio::time::Instant::now(), t0, "恢复未消耗任何虚拟时间");
+        // 8 KiB 新数据已入队：缓冲仍满
+        netstack.lock().await.with_tcp_socket(handle, |s| assert!(!s.can_send()));
     }
 
     /// 端到端：真 WG client（WgDriver）经 UDP loopback 隧道内 TCP 连 Rust wg

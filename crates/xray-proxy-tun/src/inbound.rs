@@ -30,7 +30,7 @@
 //!
 //! ## UDP dispatch（bd 9wc，当前切片）
 //!
-//! smoltcp 0.12 的 `udp::Socket::bind` 禁止 port 0 且 `accepts` 严格匹配
+//! smoltcp 的 `udp::Socket::bind` 禁止 port 0 且 `accepts` 严格匹配
 //! `endpoint.port == dst_port`（`smoltcp/socket/udp.rs:222`、`iface/interface/udp.rs:481`），
 //! 无法"接收任意端口的 UDP"。TUN 必须截获所有 UDP 流量，绕过 smoltcp UDP socket：
 //!

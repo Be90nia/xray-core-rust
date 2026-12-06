@@ -11,11 +11,13 @@
 //! ```
 //!
 //! 中继 task 持有 duplex 另一端 + `Arc<AsyncMutex<WgNetStack>>` + socket handle，
-//! 用 `tokio::select!` 同时等待 duplex 可读 + 定时器，驱动 smoltcp socket IO。
+//! 用 `tokio::select!` 同时等待 duplex 可读 + 下行事件 + 定时器兜底，驱动 smoltcp socket IO。
 //! UDP 走 XUDP 帧约定（对应 Go `client.go` 的 `udpConnClient`——逐帧 UDP target）。
 //!
-//! # ponytail: 事件驱动桥接（smoltcp per-socket waker，bd jgan9 阶段二）；5ms 定时器仅作
-//! 兜底（Go 对齐），不做 waker 之外的延迟优化。
+//! # ponytail: 事件驱动桥接（smoltcp per-socket waker，bd jgan9 阶段二）；5ms 定时器不只是
+//! 兜底——整个 crate 不调 `poll_delay`/`poll_at`，延迟 ACK（10ms）/ RTO / TIME-WAIT 都只能
+//! 靠周期 `poll` 推进；有活跃连接时它是唯一的亚 100ms 协议定时器驱动源。要做延迟优化须先把
+//! driver 的 sleep 改成按 `iface.poll_delay` 驱动，再放宽此节拍（bd ncb44 / fc9sa）。
 
 use std::{
     io,
@@ -48,6 +50,18 @@ const DUPLEX_BUF: usize = 64 * 1024;
 /// 中继轮询间隔（ms）。
 const RELAY_POLL_MS: u64 = 5;
 
+/// 连接建立总时限（含握手期 RST 重试）。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 握手期被回 RST（socket 即时 Closed）的重试次数上限（bd zw1t8 B③）。
+///
+/// 典型诱因 = 服务端 per-tuple 监听上限在一个 accept 节拍内被打满、多出的 SYN 被回 RST，
+/// 稍后重发即有归宿。超时不是重试对象（重发只会再超时）；重试共用同一总时限。
+const CONNECT_REFUSED_RETRIES: u32 = 2;
+
+/// 握手期 RST 后的重试间隔（给对端留出重整监听表的时间）。
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 /// smoltcp per-socket 事件 → tokio 唤醒桥（bd jgan9 阶段二）。
 ///
 /// smoltcp 在 `poll` 内于 socket 状态变化处调用已注册的 waker：下行数据入缓冲、
@@ -75,15 +89,19 @@ impl std::task::Wake for NotifyWaker {
 
 impl SocketWakes {
     pub(crate) fn new() -> Self {
-        let rx = Arc::new(Notify::new());
-        let tx = Arc::new(Notify::new());
-        Self {
-            rx: Arc::clone(&rx),
-            tx: Arc::clone(&tx),
-            rx_waker: Waker::from(Arc::new(NotifyWaker(rx))),
-            tx_waker: Waker::from(Arc::new(NotifyWaker(tx))),
-        }
+        let (rx, rx_waker) = notify_waker();
+        let (tx, tx_waker) = notify_waker();
+        Self { rx, tx, rx_waker, tx_waker }
     }
+}
+
+/// 新建一对 `Notify` + 桥接它的 waker（accept loop 与中继共用）：把 waker 注册到 smoltcp
+/// socket 上，socket 事件即 `notify_one()`，等这个 `Notify` 的任务被唤醒。`Notify` 的
+/// permit 语义消除「事件先于 await」的丢唤醒窗。
+pub(crate) fn notify_waker() -> (Arc<Notify>, Waker) {
+    let notify = Arc::new(Notify::new());
+    let waker = Waker::from(Arc::new(NotifyWaker(Arc::clone(&notify))));
+    (notify, waker)
 }
 
 /// WireGuard 连接——包装 tokio duplex 的一半。
@@ -199,7 +217,8 @@ impl TcpRelay {
                 }
                 // 下行事件（bd jgan9 阶段二）：数据入缓冲 / socket 关闭即唤醒
                 _ = wake.rx.notified() => {}
-                // 定时器兜底：检查 smoltcp socket 状态 + 接收数据（Go 对齐节拍，常量不改）
+                // 兜底 + smoltcp 协议定时器驱动源（Go 对齐节拍，常量不改）：事件之外由它
+                // 推进延迟 ACK / RTO / TIME-WAIT——本 crate 不调 poll_delay/poll_at。
                 _ = timer.tick() => {}
             }
         }
@@ -643,21 +662,7 @@ pub fn make_wireguard_dial_fn(
                         Address::Domain(_) => unreachable!("resolved above"),
                     };
                     let port = dest.port().value();
-                    let handle = {
-                        let mut stack = netstack.lock().await;
-                        let handle = stack.add_tcp_socket();
-                        stack
-                            .tcp_connect(handle, ip, port)
-                            .map_err(|e| format!("smoltcp tcp_connect: {e}"))?;
-                        handle
-                    };
-
-                    let connected = wait_tcp_connected(netstack, handle, clock.as_ref()).await;
-                    if !connected {
-                        let mut stack = netstack.lock().await;
-                        stack.remove_socket(handle);
-                        return Err("wireguard outbound: tcp connect timeout or failed".to_string());
-                    }
+                    let handle = connect_tcp(netstack, ip, port, clock.as_ref()).await?;
 
                     spawn_relay(&ctx, |from_client, to_client| {
                         UdpOrTcpRelay::Tcp(TcpRelay {
@@ -1074,17 +1079,19 @@ fn dns_skip_name(payload: &[u8], pos: &mut usize) -> Result<(), String> {
     }
 }
 
-/// 等待 smoltcp TCP socket 连接建立（轮询，最多 5 秒）。
+/// 等待 smoltcp TCP socket 连接建立（轮询），到 `deadline` 为止。
 ///
 /// 713x6：轮询截止走注入 Clock（P1-12 时间源契约——调用方 dial 闭包持
 /// `clock: Arc<dyn Clock>`，生产 SystemClock / 测试 MockClock 可冻结时间线）。
+///
+/// 握手期 socket 即时 Closed / CloseWait（对端回了 RST）也返回 `false`，调用方据剩余
+/// 时限决定是否重试。
 async fn wait_tcp_connected(
     netstack: &Arc<AsyncMutex<WgNetStack>>,
     handle: smoltcp::iface::SocketHandle,
+    deadline: std::time::Instant,
     clock: &dyn Clock,
 ) -> bool {
-    let timeout = Duration::from_secs(5);
-    let start = clock.now_instant();
     let poll_interval = Duration::from_millis(RELAY_POLL_MS);
 
     loop {
@@ -1100,11 +1107,47 @@ async fn wait_tcp_connected(
             }
         }
 
-        if start.elapsed() >= timeout {
+        if clock.now_instant() >= deadline {
             return false;
         }
         tokio::time::sleep(poll_interval).await;
     }
+}
+
+/// 经 smoltcp 栈发起 TCP 连接：握手期被回 RST 时有界重试（bd zw1t8 B③）。
+///
+/// # Errors
+///
+/// smoltcp 拒绝 connect；或总时限内未建连（超时，或 RST 重试用尽）。
+async fn connect_tcp(
+    netstack: &Arc<AsyncMutex<WgNetStack>>,
+    ip: smoltcp::wire::IpAddress,
+    port: u16,
+    clock: &dyn Clock,
+) -> Result<smoltcp::iface::SocketHandle, String> {
+    let deadline = clock.now_instant() + CONNECT_TIMEOUT;
+    for attempt in 0..=CONNECT_REFUSED_RETRIES {
+        let handle = {
+            let mut stack = netstack.lock().await;
+            let handle = stack.add_tcp_socket();
+            stack.tcp_connect(handle, ip, port).map_err(|e| format!("smoltcp tcp_connect: {e}"))?;
+            handle
+        };
+
+        if wait_tcp_connected(netstack, handle, deadline, clock).await {
+            return Ok(handle);
+        }
+        netstack.lock().await.remove_socket(handle);
+
+        // 超时不是重试对象（重发只会再超时）：重试必须整段落在总时限内。
+        if attempt == CONNECT_REFUSED_RETRIES
+            || clock.now_instant() + CONNECT_RETRY_DELAY >= deadline
+        {
+            break;
+        }
+        tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+    }
+    Err("wireguard outbound: tcp connect timeout or failed".to_string())
 }
 
 #[cfg(test)]
@@ -1591,6 +1634,26 @@ mod tests {
         }
         assert_eq!(event_wakes, 0, "空闲连接 10s 内的下行事件唤醒数");
         assert_eq!(ticks, 2000, "10s / 5ms 兜底拍（与阶段一相同）");
+    }
+
+    /// I-1（PR #787 补审）：`Notify` 的 permit 语义——事件先于等待（wake 时没有等待者）
+    /// 必须留给下一次 `notified()`，否则发送等待每轮退回最多 5ms 兜底拍。
+    ///
+    /// 把 `NotifyWaker::wake` 的 `notify_one()` 换成 `notify_waiters()` 即红。
+    #[tokio::test(start_paused = true)]
+    async fn wake_before_await_survives_as_notify_permit() {
+        let wake = SocketWakes::new();
+        let t0 = tokio::time::Instant::now();
+        // 等价于中继释放栈锁后、停在 select 之前，worker 的 poll 处理掉了对端 ACK。
+        wake.tx_waker.wake_by_ref();
+        tokio::time::timeout(Duration::from_millis(1), wake.tx.notified()).await.expect(
+            "先于等待的 wake 被吞掉（notify_waiters 语义）：下一次 notified 只能干等兜底拍",
+        );
+        assert_eq!(tokio::time::Instant::now(), t0, "permit 命中不消耗虚拟时间");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), wake.tx.notified()).await.is_err(),
+            "permit 只保留一次——边沿事件不能退化成电平条件"
+        );
     }
 
     /// bd p06j：隧道内 DNS client——查询包经 smoltcp tx 发往 1.1.1.1:53
@@ -2092,5 +2155,150 @@ mod tests {
             &data[..data.len().min(4)]
         );
         assert_eq!(&data[1..4], &[7, 8, 9], "reserved 写入包头（Go bind.go:184-186）");
+    }
+
+    // ===== bd zw1t8 B③：握手期 RST 的有界重试 =====
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// TCP RST 标志位（`test_packets` 只导出 SYN / ACK）。
+    const TCP_RST: u8 = 0x04;
+
+    /// 假服务端看到的一只 SYN：client ISN 与 client 端口。
+    struct SynSeen {
+        isn: u32,
+        port: u16,
+    }
+
+    /// client 侧栈（本端 10.0.0.2/32）；假服务端 = 10.0.0.1:80。
+    fn client_stack() -> Arc<AsyncMutex<WgNetStack>> {
+        use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address};
+
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 32);
+        Arc::new(AsyncMutex::new(WgNetStack::new(&[local], 1420)))
+    }
+
+    /// 取出 client 栈此刻发出的全部 SYN。
+    fn take_syns(stack: &mut WgNetStack) -> Vec<SynSeen> {
+        use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
+
+        stack.poll(smoltcp::time::Instant::now());
+        stack
+            .drain_tx()
+            .into_iter()
+            .filter_map(|pkt| {
+                let v4 = Ipv4Packet::new_checked(&pkt).ok()?;
+                if v4.next_header() != IpProtocol::Tcp {
+                    return None;
+                }
+                let tcp = TcpPacket::new_checked(v4.payload()).ok()?;
+                tcp.syn().then(|| SynSeen { isn: tcp.seq_number().0 as u32, port: tcp.src_port() })
+            })
+            .collect()
+    }
+
+    /// 假服务端：对第 `n` 只 SYN 按 `answer(n)` 回 SYN-ACK（`Some(服务端 ISN)`）或 RST|ACK
+    /// （`None`）；`done` 置位后退出，返回见到的 SYN 数。
+    async fn fake_server(
+        netstack: Arc<AsyncMutex<WgNetStack>>,
+        answer: impl Fn(usize) -> Option<u32>,
+        done: Arc<AtomicBool>,
+    ) -> usize {
+        use crate::netstack::test_packets::{TCP_ACK, TCP_SYN, make_tcp_packet};
+
+        let mut seen = 0;
+        while !done.load(Ordering::SeqCst) {
+            {
+                let mut stack = netstack.lock().await;
+                for syn in take_syns(&mut stack) {
+                    seen += 1;
+                    let (flags, seq) = match answer(seen) {
+                        Some(server_isn) => (TCP_SYN | TCP_ACK, server_isn),
+                        None => (TCP_RST | TCP_ACK, 0),
+                    };
+                    stack.ingest_rx(make_tcp_packet(
+                        ([10, 0, 0, 1], 80),
+                        ([10, 0, 0, 2], syn.port),
+                        flags,
+                        seq,
+                        syn.isn + 1,
+                    ));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        seen
+    }
+
+    fn server_addr() -> smoltcp::wire::IpAddress {
+        smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(10, 0, 0, 1))
+    }
+
+    /// bd zw1t8 B③：握手期被回 RST 时有界重试——前 2 只 SYN 被 RST、第 3 只回 SYN-ACK ⇒
+    /// 连接建立，且恰好发出 3 只 SYN。
+    #[tokio::test]
+    async fn connect_retries_bounded_times_on_handshake_rst() {
+        let netstack = client_stack();
+        let done = Arc::new(AtomicBool::new(false));
+        let server = xray_common::testing::spawn(
+            "fake-tcp-server",
+            fake_server(Arc::clone(&netstack), |nth| (nth >= 3).then_some(7000), Arc::clone(&done)),
+        );
+
+        let handle = connect_tcp(&netstack, server_addr(), 80, &SystemClock)
+            .await
+            .expect("第 3 只 SYN 得到 SYN-ACK，连接建立");
+
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(server.await.expect("fake server task"), 3, "首发 + 至多 2 次重试");
+        assert_eq!(
+            netstack.lock().await.with_tcp_socket(handle, |s| s.state()),
+            tcp::State::Established
+        );
+    }
+
+    /// 恒被 RST ⇒ 有界重试后报错（3 只 SYN 为止，不无限重试），错误串不变。
+    #[tokio::test]
+    async fn connect_gives_up_after_bounded_retries() {
+        let netstack = client_stack();
+        let done = Arc::new(AtomicBool::new(false));
+        let server = xray_common::testing::spawn(
+            "fake-tcp-server",
+            fake_server(Arc::clone(&netstack), |_| None, Arc::clone(&done)),
+        );
+
+        let err = connect_tcp(&netstack, server_addr(), 80, &SystemClock)
+            .await
+            .expect_err("恒被 RST 必须失败");
+
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(server.await.expect("fake server task"), 3, "3 只 SYN 后放弃");
+        assert_eq!(err, "wireguard outbound: tcp connect timeout or failed");
+    }
+
+    /// 超时不是重试对象：服务端不应答 ⇒ 总时限到即报错，只发过 1 只 SYN。
+    #[tokio::test]
+    async fn connect_timeout_is_not_retried() {
+        let clock = Arc::new(skeleton::clock::MockClock::new());
+        let netstack = client_stack();
+        let dial = {
+            let netstack = Arc::clone(&netstack);
+            let clock = Arc::clone(&clock);
+            xray_common::testing::spawn("connect-with-mock-clock", async move {
+                connect_tcp(&netstack, server_addr(), 80, clock.as_ref()).await
+            })
+        };
+
+        let mut syns = 0;
+        while !dial.is_finished() {
+            clock.advance(Duration::from_secs(1));
+            tokio::task::yield_now().await;
+            syns += take_syns(&mut *netstack.lock().await).len();
+        }
+        assert_eq!(
+            dial.await.expect("dial task"),
+            Err("wireguard outbound: tcp connect timeout or failed".to_string())
+        );
+        assert_eq!(syns, 1, "超时路径不重试");
     }
 }

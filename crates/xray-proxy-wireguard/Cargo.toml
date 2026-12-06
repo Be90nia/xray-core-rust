@@ -21,8 +21,9 @@ tracing = { workspace = true }
 boringtun = { workspace = true }
 hex = "0.4"
 # async：smoltcp per-socket waker 注册面（`register_recv_waker`/`register_send_waker`，
-# bd jgan9 阶段二——中继下行/发送空间事件唤醒）。零新依赖，只多出 waker 字段与
-# wake 调用点；不注册 waker 的消费方（如 xray-proxy-tun 自带栈）行为不变。
+# bd jgan9 阶段二——中继下行/发送空间事件唤醒）。零新依赖；`async` feature 门控 waker
+# 字段与 wake 调用点（0.13.1 tcp.rs 的 `#[cfg(feature="async")]` 段），并额外提供注册
+# API；不注册 waker 的消费方（如 xray-proxy-tun 自带栈）行为不变。
 smoltcp = { workspace = true, features = ["async"] }
 async-trait = { workspace = true }
 parking_lot = { workspace = true }
