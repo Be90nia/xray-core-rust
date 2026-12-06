@@ -11,7 +11,10 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -493,6 +496,13 @@ pub(crate) enum ReplySink {
 }
 
 impl ReplySink {
+    /// 回写目标连接的客户端地址（建链失败留痕用，bd 8yx63）。
+    fn remote_address(&self) -> SocketAddr {
+        match self {
+            Self::Dgram(c) | Self::Uni(c) => c.remote_address(),
+        }
+    }
+
     /// 以 Packet 帧格式（VER + TYPE + 负载）回写一个响应。
     ///
     /// native（DATAGRAM）模式：单 datagram 有容量上限（~1200B），响应超过即
@@ -555,11 +565,21 @@ pub(crate) struct UdpAssocTable {
     frags: HashMap<u16, (crate::protocol::FragmentAssembler, std::time::Instant)>,
     /// 组件自持托管 scope（B6，bd t975）：per-assoc 会话任务经此 spawn。
     fx: Arc<FxScope>,
+    /// 建派发会话失败计数（bd 8yx63）：跨**本连接**全部 assoc 任务共享——建链
+    /// 失败后任务即退、sender 被 `retain` 清掉，下一个包重建任务再失败；每任务
+    /// 自持计数器等于每个都是「首条」，逐包 warn 即洪泛。
+    establish_failures: Arc<AtomicU64>,
 }
 
 impl UdpAssocTable {
     pub(crate) fn new(dispatcher: Option<Arc<dyn DispatchHandler>>, fx: Arc<FxScope>) -> Self {
-        Self { dispatcher, sessions: HashMap::new(), frags: HashMap::new(), fx }
+        Self {
+            dispatcher,
+            sessions: HashMap::new(),
+            frags: HashMap::new(),
+            fx,
+            establish_failures: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// 路由一个客户端 Packet 到其 assoc 会话；无则新建。
@@ -632,13 +652,14 @@ impl UdpAssocTable {
         let tx = self.sessions.entry(assoc_id).or_insert_with(|| {
             let (tx, rx) = tokio::sync::mpsc::channel(16);
             let dispatcher = self.dispatcher.clone();
+            let failures = Arc::clone(&self.establish_failures);
             // B6（bd t975）：per-assoc 会话任务经组件自持 scope 托管。
             // 每 assoc spawn 前先收割（bd 86i4h 阶段2）：条目不随 assoc 数增长。
             xray_frame::compat::spawn_reaping(
                 &self.fx,
                 &SERVER_LOG,
                 "tuic udp assoc",
-                udp_assoc_task(assoc_id, dispatcher, rx),
+                udp_assoc_task(assoc_id, dispatcher, rx, failures),
             )
             .expect("internal FxScope is never closed");
             tx
@@ -656,6 +677,14 @@ impl UdpAssocTable {
     }
 }
 
+/// 建派发会话失败留痕限频：首条 + 每 1024 条（同 SS/VMess 口径，bd xahsj）。
+///
+/// 首条必须放行——只判 `% 1024` 会让第一个失败静默，正是本票要修的形态。
+fn establish_failure_logged(failures: &AtomicU64) -> bool {
+    let n = failures.fetch_add(1, Ordering::Relaxed) + 1;
+    n == 1 || n % 1024 == 0
+}
+
 /// 单 assoc 会话 task：上行（客户端包 → outbound）+ 下行（outbound 响应 → 客户端）。
 ///
 /// 发送端（表 entry）drop 或 60s 双向无活动时退出。
@@ -663,9 +692,10 @@ async fn udp_assoc_task(
     assoc_id: u16,
     dispatcher: Option<Arc<dyn DispatchHandler>>,
     rx: tokio::sync::mpsc::Receiver<UdpAssocItem>,
+    establish_failures: Arc<AtomicU64>,
 ) {
     match dispatcher {
-        Some(d) => udp_assoc_dispatch(assoc_id, d, rx).await,
+        Some(d) => udp_assoc_dispatch(assoc_id, d, rx, establish_failures).await,
         None => udp_assoc_direct(assoc_id, rx).await,
     }
 }
@@ -738,6 +768,7 @@ async fn udp_assoc_dispatch(
     assoc_id: u16,
     dispatcher: Arc<dyn DispatchHandler>,
     mut rx: tokio::sync::mpsc::Receiver<UdpAssocItem>,
+    establish_failures: Arc<AtomicU64>,
 ) {
     let log = &*SERVER_LOG;
     let mut session = UdpDispatchSession::new(dispatcher);
@@ -751,8 +782,21 @@ async fn udp_assoc_dispatch(
                 match item {
                     Some((dest, payload, s)) => {
                         sink = Some(s);
+                        // bd 8yx63：建派发会话失败（典型：进程级 UDP 会话上限）必须默认
+                        // 可见——旧实现 debug 级且文案无 failed，warn 门与留痕门 (a) 都扫
+                        // 不到。任务失败即退、sender 被表 retain 清掉 ⇒ 同 assoc 下一包重
+                        // 建任务再失败，逐包 warn 即洪泛；计数器跨本连接全部 assoc 共享。
                         if let Err(e) = session.send_packet(&dest, &payload).await {
-                            log.debug(format!("tuic udp assoc {assoc_id} dispatch send: {e:?}"));
+                            if establish_failure_logged(&establish_failures) {
+                                let client = sink.as_ref().map_or_else(
+                                    || "unknown".to_owned(),
+                                    |s| s.remote_address().to_string(),
+                                );
+                                log.warn(format!(
+                                    "tuic udp assoc {assoc_id} dispatch session failed \
+                                     protocol=tuic client={client} dest={dest} error={e}"
+                                ));
+                            }
                             break;
                         }
                         idle.reset(UDP_ASSOC_IDLE);
@@ -897,6 +941,18 @@ mod udp_assoc_tests {
             }
         });
         addr
+    }
+
+    /// bd 8yx63：建链失败留痕限频口径——首条必留痕（只判 `% 1024` 则首个失败
+    /// 静默），其后每 1024 条一条；计数器跨 assoc 任务共享。
+    #[test]
+    fn establish_failure_logs_first_and_every_1024th() {
+        let failures = std::sync::atomic::AtomicU64::new(0);
+        let logged: Vec<u64> = (0..2048u64)
+            .filter(|_| super::establish_failure_logged(&failures))
+            .map(|_| failures.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        assert_eq!(logged, vec![1, 1024, 2048]);
     }
 
     fn make_client_config(cert_der: &[u8]) -> Arc<rustls::ClientConfig> {
