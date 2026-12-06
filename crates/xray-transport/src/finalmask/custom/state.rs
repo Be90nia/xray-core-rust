@@ -75,13 +75,19 @@ mod tests {
 
     #[test]
     fn expired_entry_returns_none() {
-        let store = StateStore::new(Duration::from_millis(10));
+        // 大边距：load 高的 runner 上 set→get 之间停顿可达数十 ms，小 TTL 会让
+        // 「未过期」断言随机变红（CI run 47613995850：macOS Interop 停顿 >10ms）。
+        // TTL 200ms / 等待 250ms ⇒ 只有 ≥200ms 的停顿才会红；过期侧由单调钟
+        // （sleep 至少睡满）保证，250ms > 200ms 恒成立。
+        // shortcut: 仍是概率解（≤ TTL 的真实停顿），升级路径 = 给 StateStore
+        // 注入可推进时钟（仓内 skeleton::clock::MockClock 惯例）。
+        let store = StateStore::new(Duration::from_millis(200));
         let vars = HashMap::new();
         store.set("key", &vars);
         assert!(store.get("key").is_some());
 
         // 等过期
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(250));
         assert!(store.get("key").is_none());
         // 第二次 get 不应 panic（已清理）
         assert!(store.get("key").is_none());
