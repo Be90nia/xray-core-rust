@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""je3u3 质量门八件套 —— MASTER-BACKLOG「防复发机制」表的脚本化落盘。
+"""je3u3 质量门九件套 —— MASTER-BACKLOG「防复发机制」表的脚本化落盘。
 
-八道门（对应 MASTER-BACKLOG.md 门表 1-4 + CQ-04 / PM-04 / u0pe2 / er2q5 防复发 +
-bd st3l1/s4xsk 的 `#[ignore]` 登记 + bd xosi9 的 ②类 spawn 登记）：
+九道门（对应 MASTER-BACKLOG.md 门表 1-4 + CQ-04 / PM-04 / u0pe2 / er2q5 防复发 +
+bd st3l1/s4xsk 的 `#[ignore]` 登记 + bd xosi9 的 ②类 spawn 登记 + bd amjs9 的
+dialerProxy 钩子槽测试站点登记）：
   (a) 失败留痕门    生产代码禁 `hot_log!(DEBUG, "error=…")` 形态——失败在默认
                     warn 门下必须可见（bd u0pe2 ① 缺陷指纹：26 处失败留痕在
                     loglevel=warn 下零痕迹）。白名单只登记有 Go 源码依据的
@@ -44,9 +45,9 @@ bd st3l1/s4xsk 的 `#[ignore]` 登记 + bd xosi9 的 ②类 spawn 登记）：
                     段）或 `check_scope_claims.py --self-test` 本地跑。
 
 用法（房规 check_udp_binds.py / check_proto_drift.py）：
-  python tools/check_quality_gates.py             # 八道门全跑（(c) 含 cargo）
-  python tools/check_quality_gates.py --no-cargo  # 只跑静态门 (a)(b)(d)(e)(f)(g)(h)（快路径）
-  python tools/check_quality_gates.py --list      # 枚举 (a)(b)(d)(f)(h) 全部命中与分类
+  python tools/check_quality_gates.py             # 九道门全跑（(c) 含 cargo）
+  python tools/check_quality_gates.py --no-cargo  # 只跑静态门 (a)(b)(d)(e)(f)(g)(h)(i)（快路径）
+  python tools/check_quality_gates.py --list      # 枚举 (a)(b)(d)(f)(h)(i) 全部命中与分类
   python tools/check_quality_gates.py --self-test # 每道门各一条故意违反→必须报错
   python tools/check_lock_across_await.py [--list|--self-test]  # (f) 单独跑（实现所在）
 
@@ -69,6 +70,22 @@ bd st3l1/s4xsk 的 `#[ignore]` 登记 + bd xosi9 的 ②类 spawn 登记）：
                     模板串（`任务必须长于组件` / 「进程级+数据面逐包泵+公开契约外返」
                     三连）视为无理由。
                     `#![cfg_attr(test, allow(…))]` 不覆盖生产面。
+  (i) dialerProxy 钩子槽测试站点门（bd amjs9 / PR #788 bd 4esho）：`#[cfg(test)]`
+                    上下文里写进程级 DialerProxy 钩子槽的调用点（`set/clear_dialer_
+                    proxy_hook` / `register_outbounds` / `start_full[_with_outbound_
+                    handlers]` / `Instance::close`，`Instance` 构造认全 `Instance::<关联函数>(`
+                    ——`default()` / `new_from_built(..)` 同样算）必须被串行锁包裹——判据是
+                    **调用点所在函数体内、调用点之前**有 `DIALER_PROXY_HOOK_TEST_LOCK.lock()`
+                    （guard 生命周期静态判不准，保守放行），或写槽点落在
+                    `with_dialer_proxy_hook_lock[_async]` 的**实参括号区间内**（helper 代持须其
+                    全部调用点都被覆盖，逐层回溯；禁按行距猜）。锁不可重入：已持锁体内再经 helper
+                    取锁会**挂住**。跨 crate 写槽（不同测试进程、取不到该 cfg(test) 锁）
+                    按 `CROSS_CRATE_SLOT_FILES` 逐文件登记，登记文件仍须自带 `.lock(`。
+                    **fail-closed**：有文件读不了（漏扫）或扫描到 0 处写槽（符号改名/扫描失效）
+                    门即红——扫描面缺口不许放行。
+                    **盲区（登记，不静默）**：`crates/*/tests/**` 集成测试面不在门内
+                    （那里的库没编 cfg(test) 锁，取不到）；`for`/`match` 绑定的 Instance
+                    局部名不识别，`.close()` 站点可能漏判。
 """
 
 from __future__ import annotations
@@ -84,7 +101,10 @@ from pathlib import Path
 # 行号与括号配对）——同一套扫描语义，禁在两个门脚本里各养一份 lexer。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_udp_binds import (  # noqa: E402  (房规工具导入)
+    ATTR_OPEN,
+    bracket_end,
     candidate_files,
+    cfg_test_attr_spans,
     line_of,
     strip_cfg_test_blocks,
     strip_comments_and_strings,
@@ -1083,6 +1103,281 @@ def count_class1_debt(root: Path, registry: dict[str, str] | None = None) -> int
 
 
 # ---------------------------------------------------------------------------
+# (i) dialerProxy 钩子槽测试站点门（bd amjs9 / PR #788 bd 4esho）
+# ---------------------------------------------------------------------------
+# `DIALER_PROXY_HOOK_TEST_LOCK` 串行化「写 DialerProxy 钩子槽」的测试站点，但纪律此前
+# 只写在 outbound.rs 的 doc 注释里。两种漏网都静默：新增一个不收锁的写槽站点 ⇒ 低概率
+# flaky；已持锁的用例体内经 helper 再取锁 ⇒ **挂住**（parking_lot/std 锁不可重入），
+# 不是报错。故本门按**函数体边界**判包裹（禁按行距猜）。
+DIALER_HOOK_WRITES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("set_dialer_proxy_hook", re.compile(r"\bset_dialer_proxy_hook\s*\(")),
+    ("clear_dialer_proxy_hook", re.compile(r"\bclear_dialer_proxy_hook\s*\(")),
+    ("register_outbounds", re.compile(r"\bregister_outbounds\s*\(")),
+    ("start_full", re.compile(r"\bstart_full\s*\(")),
+    (
+        "start_full_with_outbound_handlers",
+        re.compile(r"\bstart_full_with_outbound_handlers\s*\("),
+    ),
+)
+# 取锁判据（**必须出现在调用点之前、同一函数体内**）：直取槽锁，或经 helper 转调
+# （helper 内部仍直取槽锁——锁不可重入，持锁体内直调生产函数是唯一合法形态）。
+HOOK_GUARD = re.compile(
+    r"DIALER_PROXY_HOOK_TEST_LOCK\s*\.\s*lock\s*\(|with_dialer_proxy_hook_lock(?:_async)?\s*\("
+)
+# `Instance::close` 清槽：`.close()` 满仓（listener/sink/feature 都有），故只在接收者
+# 能判成 Instance 时算站点（`Instance::new()` / 返回类型含 Instance 的工厂绑定的局部名）。
+DIALER_HOOK_CLOSE = re.compile(r"\.\s*close\s*\(\s*\)")
+INSTANCE_FACTORY = re.compile(r"\bfn\s+([A-Za-z_]\w*)\s*\([^;{]*?\)\s*->\s*([^;{]*)\{", re.S)
+# 关联构造要认全：`Instance::default()` / `Instance::new_from_built(..)` 造出的同样是真
+# Instance（`close` 在 `running` 判断**之前**无条件清槽），只认 `Instance::new` 即漏站。
+# 前导 `\b` 挡掉 `ClientInstance::new(` 这类「名字以 Instance 结尾」的别的类型。
+LET_BINDING = re.compile(
+    r"\blet\s+([^=;]+?)=\s*(?:\b(Instance::\w+)\s*\(|([A-Za-z_]\w*)\s*\()", re.S
+)
+LET_KEYWORDS = {"mut", "ref", "let", "_"}
+# 零站下限：符号改名/扫描失效时站点数会静默归零，门必须自己先红。
+DIALER_HOOK_MIN_SITES = 1
+# 跨 crate 站点：槽本体在 xray-core::outbound，别的 crate 的测试二进制里取不到这把
+# cfg(test) 锁（libtest 并行只在同一进程内，跨 crate 是不同进程 ⇒ 不共享槽竞争）。
+# 登记文件 = 自带文件级锁纪律；门对其站点只要求「所在函数体内有任意 `.lock(` 取锁」，
+# 未登记文件按正常判据 ⇒ 新 crate 写槽即红。
+CROSS_CRATE_SLOT_FILES: dict[str, str] = {
+    "crates/xray-transport/src/system_dialer.rs": (
+        "槽函数本体所在 crate：其 mod tests 用自持 `HOOK_TEST_LOCK` 同进程串行，"
+        "取不到 xray-core 的 cfg(test) 锁；跨 crate 测试是不同进程，不共享槽竞争"
+    ),
+}
+ANY_LOCK_GUARD = re.compile(r"\.\s*lock\s*\(")
+# 预筛：只有出现这些字样的文件才需要掏注释/切函数体（否则全树 lex 白烧时间）。
+DIALER_SCAN_NEEDLES = (
+    "set_dialer_proxy_hook",
+    "clear_dialer_proxy_hook",
+    "register_outbounds",
+    "start_full",
+    "with_dialer_proxy_hook_lock",
+)
+
+
+def cfg_test_span_ranges(cleaned: str) -> list[tuple[int, int]]:
+    """全部 `#[cfg(test)]` 项跨度（`mod X { … }` 块与 `fn/static/use` 单条都算）。
+
+    `strip_cfg_test_blocks` 只剥 `mod` 项（其它 cfg(test) 项保守保留为生产面）；本门
+    要的是**反向**集合——测试面清单，故逐项取边界。
+    """
+    spans: list[tuple[int, int]] = []
+    for a_start, a_end in cfg_test_attr_spans(cleaned):
+        j = a_end
+        while True:  # 跳过链上的其它属性（#[allow] / #[tokio::test] …）
+            if not ATTR_OPEN.match(cleaned, j):
+                break
+            nxt = bracket_end(cleaned, cleaned.index("[", j))
+            if nxt is None:
+                break
+            j = nxt
+        window = cleaned[j : j + 4000]
+        semi, brace = window.find(";"), window.find("{")
+        if semi != -1 and (brace == -1 or semi < brace):
+            spans.append((a_start, j + semi + 1))
+        elif brace == -1:
+            spans.append((a_start, len(cleaned)))  # 判不出边界 ⇒ 保守归测试面
+        else:
+            close = matching_brace(cleaned, j + brace)
+            spans.append((a_start, len(cleaned) if close is None else close + 1))
+    return spans
+
+
+def instance_locals(cleaned: str, body: tuple[int, int], factories: set[str]) -> set[str]:
+    """函数体内「可判成 Instance」的局部名（`let` 绑定 RHS 是工厂调用）。
+
+    过度近似（保守 = 多报）：元组解构 `let (_p, inst, ..) = <返回 Instance 的工厂>` 把
+    模式里所有标识符都算进来。`for`/`match` 绑定不在覆盖面内（登记为已知盲区）。
+    """
+    names: set[str] = set()
+    for m in LET_BINDING.finditer(cleaned, body[0], body[1]):
+        if m.group(2) is None and m.group(3) not in factories:
+            continue
+        for ident in re.findall(r"[A-Za-z_]\w*", m.group(1)):
+            if ident not in LET_KEYWORDS:
+                names.add(ident)
+    return names
+
+
+def matching_paren(cleaned: str, open_idx: int) -> int | None:
+    """`(` 配对的 `)` 下标（cleaned 已掏空注释/字符串 ⇒ 圆括号只在代码面）。"""
+    depth = 0
+    for j in range(open_idx, len(cleaned)):
+        if cleaned[j] == "(":
+            depth += 1
+        elif cleaned[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+    return None
+
+
+def hook_guard_covers(cleaned: str, body_open: int, pos: int) -> bool:
+    """写槽点是否被取锁覆盖（pos 必须已在同一函数体内，见 `_guarded`）。
+
+    - `DIALER_PROXY_HOOK_TEST_LOCK.lock()`：同函数体内、调用点之前即可——guard 的
+      生命周期静态判不准（`drop` 后再写槽看不出来），保守放行（多报方向）。
+    - `with_dialer_proxy_hook_lock[_async](…)`：只认**写槽点落在该调用的实参括号区间内**；
+      「先空锁一次、之后裸写」是真实的未持锁形态，不能靠「token 在调用点之前」放行。
+    """
+    for m in HOOK_GUARD.finditer(cleaned, body_open, pos + 1):
+        if m.group(0).startswith("DIALER_PROXY_HOOK_TEST_LOCK"):
+            return True
+        open_paren = cleaned.index("(", m.start())
+        close = matching_paren(cleaned, open_paren)
+        if close is not None and open_paren < pos < close:
+            return True
+    return False
+
+
+class DialerHookScan:
+    """cfg(test) 写槽调用点 × 「函数体内取锁」判定（门 (i) 的扫描本体）。"""
+
+    def __init__(self, root: Path, registry: dict[str, str] | None = None) -> None:
+        self.registry = CROSS_CRATE_SLOT_FILES if registry is None else registry
+        self.raw: dict[str, str] = {}
+        # 读不了的文件不能静默跳过（漏扫 = 假绿）——收集起来由门显式报数。
+        self.skipped: list[str] = []
+        for p in candidate_files(root):
+            try:
+                self.raw[rel(root, p)] = p.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                self.skipped.append(rel(root, p))
+        self.lexed: dict[str, tuple[str, list[tuple[int, int]], list]] = {}
+        self.factories: set[str] = set()
+        for src in self.raw.values():
+            if "Instance" not in src:
+                continue
+            for m in INSTANCE_FACTORY.finditer(src):
+                if "Instance" in m.group(2):
+                    self.factories.add(m.group(1))
+        self.mounted = self._mounted_test_files()
+        self._call_sites: dict[str, list[tuple[str, int]]] = {}
+
+    # -- 面判定 ------------------------------------------------------------
+    @staticmethod
+    def _needs_lex(src: str) -> bool:
+        return any(n in src for n in DIALER_SCAN_NEEDLES) or (
+            ".close(" in src and "Instance" in src
+        )
+
+    def _mounted_test_files(self) -> set[str]:
+        """`#[cfg(test)] mod X;` 挂载的测试支撑文件（整文件 = 测试面）。
+
+        声明点既可能是子目录的 `mod.rs`，也可能是 crate 根的 `lib.rs`——只查 `mod.rs`
+        会让根级挂载的测试文件静默漏扫（M7 同族 fail-open）。
+        """
+        out: set[str] = set()
+        dirs = {Path(r).parent.as_posix() for r, s in self.raw.items() if self._needs_lex(s)}
+        for d in dirs:
+            for mod_file in ("mod.rs", "lib.rs"):
+                src = self.raw.get(f"{d}/{mod_file}".lstrip("./"))
+                if src is None:
+                    continue
+                _, mods = strip_cfg_test_blocks(strip_comments_and_strings(src))
+                for name in mods:
+                    out.add(f"{d}/{name}.rs".lstrip("./"))
+                    out.add(f"{d}/{name}/mod.rs".lstrip("./"))
+        return out
+
+    def _lex(self, r: str) -> tuple[str, list[tuple[int, int]], list]:
+        if r not in self.lexed:
+            cleaned = strip_comments_and_strings(self.raw[r])
+            spans = [] if r in self.mounted else cfg_test_span_ranges(cleaned)
+            self.lexed[r] = (cleaned, spans, fn_body_scopes(cleaned))
+        return self.lexed[r]
+
+    def _in_test(self, r: str, pos: int) -> bool:
+        if r in self.mounted:
+            return True
+        spans = self._lex(r)[1]
+        return any(s <= pos < e for s, e in spans)
+
+    # -- 包裹判定 ----------------------------------------------------------
+    def _helper_calls(self, name: str) -> list[tuple[str, int]]:
+        """helper 名在测试面的全部调用点（定义行不计；惰性、按需 lex）。"""
+        if name in self._call_sites:
+            return self._call_sites[name]
+        pat = re.compile(rf"\b{re.escape(name)}\s*\(")
+        out: list[tuple[str, int]] = []
+        for r, src in self.raw.items():
+            if name not in src:
+                continue
+            cleaned = self._lex(r)[0]
+            for m in pat.finditer(cleaned):
+                if re.search(r"\bfn\s+$", cleaned[max(0, m.start() - 12) : m.start()]):
+                    continue
+                if self._in_test(r, m.start()):
+                    out.append((r, m.start()))
+        self._call_sites[name] = out
+        return out
+
+    def _guarded(
+        self, r: str, pos: int, depth: int = 0, seen: frozenset[str] = frozenset()
+    ) -> bool:
+        """调用点是否被取锁覆盖：本函数体内（调用点之前）有取锁，或测试 helper 代持。"""
+        cleaned, _, scopes = self._lex(r)
+        fn = enclosing_fn(scopes, pos)
+        if fn is None:
+            return False  # 函数外（模块级）无锁可持
+        _, body_open, _, name = fn
+        if hook_guard_covers(cleaned, body_open, pos):
+            return True
+        if depth >= 6 or name in seen:
+            return False
+        calls = self._helper_calls(name)
+        if not calls:
+            return False  # 无人调用（死 helper）⇒ 不认定代持
+        return all(self._guarded(cr, cpos, depth + 1, seen | {name}) for cr, cpos in calls)
+
+    def _hit(self, r: str, pos: int, kind: str) -> dict:
+        cleaned, _, scopes = self._lex(r)
+        if r in self.registry:
+            fn = enclosing_fn(scopes, pos)
+            guarded = fn is not None and ANY_LOCK_GUARD.search(cleaned, fn[1], pos + 1) is not None
+        else:
+            guarded = self._guarded(r, pos)
+        return {
+            "file": r,
+            # 行号回**原文**取：共享 lexer 会把字符串里的 `\` 续行（`"…\` + 换行）后那个
+            # 换行一起掏空（长度保持、换行数少），在 cleaned 上数行会少算。
+            "line": line_of(self.raw[r], pos),
+            "kind": kind,
+            "guarded": guarded,
+            "registered": r in self.registry,
+        }
+
+    # -- 站点枚举 ----------------------------------------------------------
+    def sites(self) -> list[dict]:
+        out: list[dict] = []
+        for r, src in self.raw.items():
+            if not self._needs_lex(src):
+                continue
+            cleaned, _, scopes = self._lex(r)
+            for kind, pat in DIALER_HOOK_WRITES:
+                for m in pat.finditer(cleaned):
+                    if re.search(r"\bfn\s+$", cleaned[max(0, m.start() - 12) : m.start()]):
+                        continue  # 定义行（`fn start_full(`）
+                    if self._in_test(r, m.start()):
+                        out.append(self._hit(r, m.start(), kind))
+            for m in DIALER_HOOK_CLOSE.finditer(cleaned):
+                if not self._in_test(r, m.start()):
+                    continue
+                fn = enclosing_fn(scopes, m.start())
+                if fn is None:
+                    continue
+                recv = re.search(r"([A-Za-z_]\w*)\s*$", cleaned[max(0, m.start() - 80) : m.start()])
+                if recv is None:
+                    continue
+                if recv.group(1) in instance_locals(cleaned, (fn[1], fn[2]), self.factories):
+                    out.append(self._hit(r, m.start(), "Instance::close"))
+        return sorted(out, key=lambda h: (h["file"], h["line"]))
+
+
+# ---------------------------------------------------------------------------
 # 门执行
 # ---------------------------------------------------------------------------
 
@@ -1272,6 +1567,52 @@ def gate_h(root: Path, registry: dict[str, str] | None = None) -> tuple[bool, st
     )
 
 
+def gate_i(root: Path, registry: dict[str, str] | None = None) -> tuple[bool, str]:
+    """(i) dialerProxy 钩子槽测试站点门：cfg(test) 写槽调用点 ⊆ 取锁包裹集合（bd amjs9）。
+
+    判据 = 调用点**所在函数体内、调用点之前**有取锁（槽锁直取或 helper 转调）；唯一放宽
+    是测试 helper 代持（helper 全部调用点在持锁体内，逐层回溯）。跨 crate 登记文件按其
+    自带锁纪律判（任意 `.lock(`）。
+    """
+    scan = DialerHookScan(root, registry)
+    hits = scan.sites()
+    if scan.skipped:
+        lines = [
+            f"FAIL (i) dialerProxy 钩子槽测试站点门：{len(scan.skipped)} 个文件读不了"
+            "（漏扫 = 假绿）："
+        ]
+        lines += [f"  {f}" for f in scan.skipped]
+        lines.append(
+            "    → 扫描面 = crates/*/src/**/*.rs；不可读或非 UTF-8 属环境异常，"
+            "修好权限/编码后重跑（读不了就不许放行）"
+        )
+        return False, "\n".join(lines)
+    if len(hits) < DIALER_HOOK_MIN_SITES:
+        return False, (
+            f"FAIL (i) dialerProxy 钩子槽测试站点门：cfg(test) 写槽 {len(hits)} 处"
+            "（基线 ≥1）——写槽符号已改名或扫描失效，门已失效"
+        )
+    bad = [h for h in hits if not h["guarded"]]
+    if bad:
+        lines = [f"FAIL (i) dialerProxy 钩子槽测试站点门：未取锁 {len(bad)} 处（全量 {len(hits)}）："]
+        for h in bad:
+            lines.append(f"  {h['file']}:{h['line']}  {h['kind']}")
+        lines.append(
+            "    → 在调用点**所在函数体内、调用点之前**取"
+            " `DIALER_PROXY_HOOK_TEST_LOCK.lock()`，或把调用包进"
+            " `with_dialer_proxy_hook_lock[|_async]` 的实参（写完再裸调不算）；"
+            "槽锁不可重入——已持锁的用例体内"
+            "直接调生产函数，别套 helper（会挂住，bd 4esho）"
+        )
+        return False, "\n".join(lines)
+    reg = sorted({h["file"] for h in hits if h["registered"]})
+    reg_desc = f"；跨 crate 登记文件：{', '.join(reg)}" if reg else ""
+    return True, (
+        f"OK (i) dialerProxy 钩子槽测试站点门：cfg(test) 写槽 {len(hits)} 处全部取锁"
+        f"{reg_desc}"
+    )
+
+
 def gate_c(run_cargo: bool) -> tuple[bool, str]:
     if not run_cargo:
         return True, "SKIP (c) 登记簿漂移门：--no-cargo（静态快路径不含 cargo 面）"
@@ -1296,6 +1637,373 @@ def gate_c(run_cargo: bool) -> tuple[bool, str]:
 # --self-test：四道门各一条「故意违反 → 脚本报错」用例（AC#3，形态照
 # check_udp_binds.py --self-test 的临时树 + 断言式）。
 # ---------------------------------------------------------------------------
+
+def _dialer_fixture(files: dict[str, str]) -> tuple[tempfile.TemporaryDirectory, Path]:
+    td = tempfile.TemporaryDirectory(prefix="qgates-i-")
+    root = Path(td.name)
+    for relpath, body in files.items():
+        p = root / relpath
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    return td, root
+
+
+def _fixture_line(body: str, marker: str) -> int:
+    for i, line in enumerate(body.splitlines(), 1):
+        if marker in line:
+            return i
+    raise AssertionError(f"self-test fixture 缺标记 {marker!r}")
+
+
+def self_test_dialer_hook_gate(check) -> None:
+    """(i) 门注入必红自证（bd amjs9）：合法/未包裹/锁在别的函数/helper 代持/跨 crate/
+    Instance 非 new 构造/实参区间取代持/不可读文件/零站点/挂载测试文件/生产面与定义行/原文行号。"""
+    legal = "\n".join([
+        "fn register_outbounds() {}",  # 生产面写槽：不许被判成测试站点
+        "fn set_dialer_proxy_hook() {}",
+        "fn prod_assembly() { register_outbounds(); }",  # 生产面**调用**：同样不计站
+        "#[cfg(test)]",
+        "mod tests {",
+        "    use super::*;",
+        "    fn start_full() {}",  # 测试面内的**定义行**：不计站
+        "",
+        "    fn install_hook() {",  # helper 代持：自身不取锁，全部调用点在持锁体内
+        "        set_dialer_proxy_hook();",
+        "    }",
+        "",
+        "    fn instance_helper() -> Instance {",
+        "        Instance::new()",
+        "    }",
+        "",
+        "    #[test]",
+        "    fn wrapped_by_helper() {",
+        "        with_dialer_proxy_hook_lock(|| register_outbounds());",
+        "    }",
+        "",
+        "    #[test]",
+        "    fn wrapped_by_guard() {",
+        "        let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();",
+        "        let mut inst = Instance::new();",
+        "        inst.close();",
+        "        let mut other = instance_helper();",
+        "        other.close();",
+        "        install_hook();",
+        "    }",
+        "",
+        "    #[tokio::test]",
+        "    async fn wrapped_async() {",
+        "        with_dialer_proxy_hook_lock_async(start_full()).await;",
+        "    }",
+        "}",
+        "",
+    ])
+    path = "crates/core/src/lib.rs"
+    td, root = _dialer_fixture({path: legal})
+    try:
+        ok_legal, msg_legal = gate_i(root)
+        check("(i) 全部合法（含生产站点 / helper 代持 / 直取锁 / async 转调）⇒ 绿", ok_legal)
+        check("(i) 合法面点数 = 5（生产写槽不计）", "写槽 5 处" in msg_legal)
+
+        # ② 一处未包裹 ⇒ 红且点名 file:line
+        unwrapped = legal.replace(
+            "    #[tokio::test]",
+            "    #[test]\n    fn unwrapped() {\n        register_outbounds();\n    }\n\n    #[tokio::test]",
+        )
+        td2, root2 = _dialer_fixture({path: unwrapped})
+        try:
+            want = _fixture_line(unwrapped, "        register_outbounds();")
+            ok2, msg2 = gate_i(root2)
+            check("(i) 一处未包裹 ⇒ 门必须红", not ok2 and "FAIL (i)" in msg2)
+            check(f"(i) 未包裹点必须点名 {path}:{want}", f"{path}:{want}  register_outbounds" in msg2)
+            check("(i) 红面只点 1 处", "未取锁 1 处" in msg2)
+        finally:
+            td2.cleanup()
+
+        # ③ 锁在**另一个函数**里（块边界外，行距很近）⇒ 必须红（防按距离猜）
+        sibling = "\n".join([
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "",
+            "    #[test]",
+            "    fn takes_the_lock() {",
+            "        let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();",
+            "    }",
+            "",
+            "    #[test]",
+            "    fn writes_without_lock() {",
+            "        set_dialer_proxy_hook();",
+            "    }",
+            "}",
+            "",
+        ])
+        td3, root3 = _dialer_fixture({path: sibling})
+        try:
+            want3 = _fixture_line(sibling, "        set_dialer_proxy_hook();")
+            ok3, msg3 = gate_i(root3)
+            check("(i) 锁在另一个函数（块边界外）⇒ 必须红", not ok3)
+            check(f"(i) 跨函数锁不得蹭过 {path}:{want3}", f"{path}:{want3}" in msg3)
+        finally:
+            td3.cleanup()
+
+        # ④ helper 代持的反面：调用点不持锁 ⇒ 红在 helper 的写槽点
+        bad_helper = "\n".join([
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "",
+            "    fn install_hook() {",
+            "        set_dialer_proxy_hook();",
+            "    }",
+            "",
+            "    #[test]",
+            "    fn no_lock() {",
+            "        install_hook();",
+            "    }",
+            "}",
+            "",
+        ])
+        td4, root4 = _dialer_fixture({path: bad_helper})
+        try:
+            want4 = _fixture_line(bad_helper, "        set_dialer_proxy_hook();")
+            ok4, msg4 = gate_i(root4)
+            check("(i) helper 调用点不持锁 ⇒ 必须红", not ok4 and f"{path}:{want4}" in msg4)
+        finally:
+            td4.cleanup()
+
+        # ⑤ 跨 crate：未登记文件按正常判据（无槽锁 ⇒ 红）；登记后仍须自带 `.lock(`
+        other = "crates/other/src/lib.rs"
+        other_body = "\n".join([
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "",
+            "    #[test]",
+            "    fn locked_by_own_lock() {",
+            "        let _guard = HOOK_TEST_LOCK.lock();",
+            "        set_dialer_proxy_hook();",
+            "    }",
+            "}",
+            "",
+        ])
+        td5, root5 = _dialer_fixture({other: other_body})
+        try:
+            check("(i) 跨 crate 未登记文件写槽 ⇒ 必须红", not gate_i(root5)[0])
+            check(
+                "(i) 跨 crate 登记后自带取锁 ⇒ 绿",
+                gate_i(root5, registry={other: "self-test"})[0],
+            )
+            unlocked_other = other_body.replace(
+                "        let _guard = HOOK_TEST_LOCK.lock();\n", ""
+            )
+            td6, root6 = _dialer_fixture({other: unlocked_other})
+            try:
+                check(
+                    "(i) 跨 crate 登记 ≠ 免判：无 `.lock(` ⇒ 仍红",
+                    not gate_i(root6, registry={other: "self-test"})[0],
+                )
+            finally:
+                td6.cleanup()
+        finally:
+            td5.cleanup()
+
+        # ⑥ Instance 的非 `new` 关联构造（default / new_from_built）+ `.close()` ⇒ 必须红
+        # （close 在 `running` 判断前无条件清槽 ⇒ 任何 Instance 的 close 都是真写槽）
+        ctor = "\n".join([
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "",
+            "    #[test]",
+            "    fn closes_default_instance() {",
+            "        let mut plain = Instance::default();",
+            "        plain.close();",
+            "    }",
+            "",
+            "    #[test]",
+            "    fn closes_built_instance() {",
+            "        let mut built_inst = Instance::new_from_built(&b).unwrap();",
+            "        built_inst.close();",
+            "    }",
+            "}",
+            "",
+        ])
+        td7, root7 = _dialer_fixture({path: ctor})
+        try:
+            want7a = _fixture_line(ctor, "        plain.close();")
+            want7b = _fixture_line(ctor, "        built_inst.close();")
+            ok7, msg7 = gate_i(root7)
+            check("(i) Instance::default()/new_from_built + close 未取锁 ⇒ 必须红", not ok7)
+            check(
+                f"(i) 两种非 new 构造都点名 {path}:{want7a} / :{want7b}",
+                f"{path}:{want7a}  Instance::close" in msg7
+                and f"{path}:{want7b}  Instance::close" in msg7,
+            )
+        finally:
+            td7.cleanup()
+
+        # ⑦ `with_…` 代持按实参括号区间判：写点在实参内 ⇒ 绿；先空锁一次再裸写 ⇒ 红
+        inside_args = "\n".join([
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "",
+            "    #[test]",
+            "    fn writes_inside_args() {",
+            "        with_dialer_proxy_hook_lock(|| register_outbounds());",
+            "    }",
+            "}",
+            "",
+        ])
+        td8, root8 = _dialer_fixture({path: inside_args})
+        try:
+            check("(i) 写点在 with_dialer_proxy_hook_lock 实参内 ⇒ 绿", gate_i(root8)[0])
+        finally:
+            td8.cleanup()
+
+        after_empty_guard = "\n".join([
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "",
+            "    #[test]",
+            "    fn writes_after_other_lock_scope() {",
+            "        with_dialer_proxy_hook_lock(|| {});",
+            "        register_outbounds();",
+            "    }",
+            "}",
+            "",
+        ])
+        td9, root9 = _dialer_fixture({path: after_empty_guard})
+        try:
+            want9 = _fixture_line(after_empty_guard, "        register_outbounds();")
+            ok9, msg9 = gate_i(root9)
+            check("(i) 空锁一次再裸写（写点在实参区间外）⇒ 必须红", not ok9)
+            check(f"(i) 裸写点必须点名 {path}:{want9}", f"{path}:{want9}  register_outbounds" in msg9)
+        finally:
+            td9.cleanup()
+
+        # ⑧ 不可读文件（非 UTF-8 ⇒ UnicodeDecodeError）⇒ 门必须红并点名
+        locked = "\n".join([
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "",
+            "    #[test]",
+            "    fn locked() {",
+            "        let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();",
+            "        register_outbounds();",
+            "    }",
+            "}",
+            "",
+        ])
+        broken = "crates/core/src/broken.rs"
+        td10, root10 = _dialer_fixture({path: locked})
+        try:
+            (root10 / broken).write_bytes(b"\xff\xfe\nregister_outbounds();\n")
+            ok10, msg10 = gate_i(root10)
+            check("(i) 有文件读不了 ⇒ 门必须红（漏扫 = 假绿）", not ok10 and "读不了" in msg10)
+            check(f"(i) 不可读文件必须点名 {broken}", broken in msg10)
+        finally:
+            td10.cleanup()
+
+        # ⑨ 零站点下限：扫描面一个写槽都没有 ⇒ 红（符号改名/扫描失效，门已失效）
+        td11, root11 = _dialer_fixture({path: "fn nothing() {}\n"})
+        try:
+            ok11, msg11 = gate_i(root11)
+            check("(i) 扫描到 0 处写槽 ⇒ 门必须红", not ok11 and "写槽 0 处" in msg11)
+        finally:
+            td11.cleanup()
+
+        # ⑩ 挂载式测试文件：`#[cfg(test)] mod tests;` 的 tests.rs 整文件算测试面
+        # （删掉该机制会静默丢站——评审 M7 在真实树 46→43 仍绿）
+        mount_dir = "crates/core/src/arm"
+        mounted = "\n".join([
+            "pub fn noop() {}",
+            "",
+            "#[cfg(test)]",
+            "mod tests;",
+            "",
+        ])
+        mount_tests = "\n".join([
+            "fn bare() {",
+            "    register_outbounds();",
+            "}",
+            "",
+        ])
+        td12, root12 = _dialer_fixture({f"{mount_dir}/mod.rs": mounted, f"{mount_dir}/tests.rs": mount_tests})
+        try:
+            want12 = _fixture_line(mount_tests, "    register_outbounds();")
+            ok12, msg12 = gate_i(root12)
+            check("(i) 挂载测试文件里的裸写 ⇒ 必须红", not ok12)
+            check(
+                f"(i) 挂载测试文件必须点名 {mount_dir}/tests.rs:{want12}",
+                f"{mount_dir}/tests.rs:{want12}  register_outbounds" in msg12,
+            )
+        finally:
+            td12.cleanup()
+
+        # ⑪ crate 根的 `lib.rs` 挂载同样算测试面（M7 同族：只查 mod.rs 会漏扫根级挂载）
+        root_mounted = "#[cfg(test)]\nmod tests;\n"
+        td13, root13 = _dialer_fixture({path: root_mounted, "crates/core/src/tests.rs": mount_tests})
+        try:
+            check("(i) lib.rs 挂载的测试文件同样必须红", not gate_i(root13)[0])
+        finally:
+            td13.cleanup()
+
+        # ⑫ 生产面**调用**与定义行都不计站：只有测试面那 1 处合规站点
+        face = "\n".join([
+            "fn register_outbounds() {}",
+            "fn prod_assembly() { register_outbounds(); }",
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "    fn set_dialer_proxy_hook() {}",
+            "",
+            "    #[test]",
+            "    fn locked() {",
+            "        let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();",
+            "        register_outbounds();",
+            "    }",
+            "}",
+            "",
+        ])
+        td14, root14 = _dialer_fixture({path: face})
+        try:
+            ok14, msg14 = gate_i(root14)
+            check("(i) 生产调用 / 定义行不计站 ⇒ 绿", ok14)
+            check("(i) 合法面点数 = 1（生产调用与定义行都不计）", "写槽 1 处" in msg14)
+        finally:
+            td14.cleanup()
+
+        # ⑬ 行号回**原文**取：`\` 续行字符串会把 lexer 的换行吃掉，行号必须漂回原位
+        cont = "\n".join([
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "",
+            "    #[test]",
+            "    fn writes_after_cont_string() {",
+            '        let _s = "a\\',
+            'b";',
+            "        register_outbounds();",
+            "    }",
+            "}",
+            "",
+        ])
+        td15, root15 = _dialer_fixture({path: cont})
+        try:
+            want15 = _fixture_line(cont, "        register_outbounds();")
+            ok15, msg15 = gate_i(root15)
+            check(
+                f"(i) 续行字符串后的站点点名行号 = 原文 {want15}",
+                not ok15 and f"{path}:{want15}  register_outbounds" in msg15,
+            )
+        finally:
+            td15.cleanup()
+    finally:
+        td.cleanup()
+
 
 def cmd_self_test() -> int:
     ok = True
@@ -1637,6 +2345,8 @@ def cmd_self_test() -> int:
         )
         check("(h) 有违规 ⇒ 门必须红", not gate_h(troot, registry={})[0])
 
+        self_test_dialer_hook_gate(check)
+
     print("SELF-TEST:", "PASS" if ok else "FAIL")
     return 0 if ok else 2
 
@@ -1673,16 +2383,21 @@ def cmd_list(root: Path) -> int:
     print(h_msg)
     for h in scan_spawn_registrations(root):
         print(f"  {h['kind']:22} {h['file']}:{h['line']}")
-    return 0 if (a_ok and b_ok and e_ok and f_ok and g_ok and h_ok) else 1
+    i_ok, i_msg = gate_i(root)
+    print(i_msg)
+    for h in DialerHookScan(root).sites():
+        mark = "REGISTERED" if h["registered"] else ("GUARDED" if h["guarded"] else "UNGUARDED")
+        print(f"  {mark:12} {h['file']}:{h['line']}  {h['kind']}")
+    return 0 if (a_ok and b_ok and e_ok and f_ok and g_ok and h_ok and i_ok) else 1
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="je3u3 质量门八件套（失败留痕/抑制登记/登记簿漂移/注释漂移/ignore 理由/锁跨 await/scope 契约/②类 spawn 登记）"
+        description="je3u3 质量门九件套（失败留痕/抑制登记/登记簿漂移/注释漂移/ignore 理由/锁跨 await/scope 契约/②类 spawn 登记/dialerProxy 钩子槽测试站点）"
     )
     ap.add_argument("--no-cargo", action="store_true", help="跳过 (c) cargo 面（纯静态快路径）")
-    ap.add_argument("--list", action="store_true", help="枚举 (a)(b)(d)(f)(h) 全部命中与分类")
-    ap.add_argument("--self-test", action="store_true", help="注入违规自测（八道门各一条）")
+    ap.add_argument("--list", action="store_true", help="枚举 (a)(b)(d)(f)(h)(i) 全部命中与分类")
+    ap.add_argument("--self-test", action="store_true", help="注入违规自测（每道门各一条）")
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = ap.parse_args()
     if args.self_test:
@@ -1710,6 +2425,9 @@ def main() -> int:
     h_gate = gate_h(args.root)
     results.append(("h", *h_gate))
     print(h_gate[1])
+    i_gate = gate_i(args.root)
+    results.append(("i", *i_gate))
+    print(i_gate[1])
     c_gate = gate_c(run_cargo=not args.no_cargo)
     results.append(("c", *c_gate))
     print(c_gate[1])
@@ -1721,6 +2439,7 @@ def main() -> int:
     print(
         "\n质量门 PASS：(a) 失败留痕 / (b) 抑制登记 / (c) 登记簿漂移 / (d) 注释漂移抽查"
         " / (e) ignore 理由 / (f) 锁跨 await / (g) scope 契约 / (h) ②类 spawn 登记"
+        " / (i) dialerProxy 钩子槽测试站点"
     )
     return 0
 
