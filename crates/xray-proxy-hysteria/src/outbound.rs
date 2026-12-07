@@ -79,7 +79,8 @@ impl HysteriaOutboundHandler {
     /// 从 [`HysteriaConfig`] 构造 transport 层 [`ProtoConfig`]。
     fn build_proto_config(&self) -> ProtoConfig {
         ProtoConfig {
-            auth: self.config.auth.clone(),
+            // 配置语法 `base64:` 不上 wire（GH #255）：header 值规范化一次。
+            auth: self.config.auth_header_value().to_string(),
             udp_idle_timeout: self.config.udp_idle_timeout_secs as i64,
             ..ProtoConfig::default()
         }
@@ -228,6 +229,14 @@ mod tests {
         assert!(h.is_ok());
         let h = h.unwrap();
         assert_eq!(h.tag(), "test");
+    }
+
+    /// 生产 transport 配置只携带规范化后的 header 值（GH #255：`base64:` 不上 wire）。
+    #[test]
+    fn proto_config_uses_normalized_auth_header() {
+        let cfg = HysteriaConfig::new("127.0.0.1:443", "base64:dGVzdA==");
+        let h = HysteriaOutboundHandler::new("test", cfg, Arc::new(NoopTransport)).unwrap();
+        assert_eq!(h.build_proto_config().auth, "dGVzdA==");
     }
 
     #[test]

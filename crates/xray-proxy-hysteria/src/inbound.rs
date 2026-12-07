@@ -25,9 +25,13 @@ use std::{
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::{
+    inbound::{InboundError, InboundHandler},
+    policy::DEFAULT_HANDSHAKE_TIMEOUT,
+};
 use xray_frame::LogFacade;
 use xray_transport_hysteria::{
+    config::PEER_MAX_DATAGRAM_PAYLOAD,
     conn::{InterConn, InterStreamConn},
     hub::{
         AuthValidator, HysteriaListener, HysteriaListenerFactory, HysteriaQuicListener, MasqType,
@@ -423,9 +427,28 @@ async fn handle_tcp_stream(
     // InterStreamConn 是 async read，需要逐步读取到 buffer 再解析
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
+    // 绝对 deadline（Go server.go：`SetReadDeadline(now+Timeouts.Handshake)` 包住
+    // 整段 ReadTCPRequest，读完清除）：不随每次 read 重置，慢速滴灌无法无限占用
+    // stream/task（GH #228）。取 time 经 Budget 统一入口（tokio 时钟，paused 可推进）。
+    let handshake_deadline =
+        xray_frame::deadline::Budget::tokio().deadline(DEFAULT_HANDSHAKE_TIMEOUT);
     // 读取足够数据解析 TCP 请求帧（至少 varint + addr + varint + padding）
     loop {
-        let n = stream.read(&mut tmp).await?;
+        let n = match handshake_deadline.timeout(stream.read(&mut tmp)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                INBOUND_LOG.debug(format!(
+                    "hysteria inbound tcp request frame timeout after {:?} remote={}",
+                    DEFAULT_HANDSHAKE_TIMEOUT,
+                    stream.remote_addr()
+                ));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "tcp request frame read timeout",
+                ));
+            },
+        };
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -496,7 +519,12 @@ async fn handle_udp_session(
 
     let mut session = UdpDispatchSession::new(dispatcher);
     let mut df = Defragger::new();
-    let mut buf = vec![0u8; 65535];
+    // 读缓冲 = 传输层对端 datagram 物理上限（quinn 收包窗口判据
+    // `PEER_MAX_DATAGRAM_PAYLOAD`，feed 已剥 4B session id）——不再按 UDP 理论
+    // 上限 65535 每会话固定分配（GH #246）。栈上缓冲，每会话零堆分配（Go
+    // UDPReader 同样用栈上 [1500]byte）。超限帧由 InterConn::read 回 typed io
+    // 错误（短缓冲不截断）。
+    let mut buf = [0u8; PEER_MAX_DATAGRAM_PAYLOAD];
     // 缓冲随会话持久化（clear + 复用容量）：wire 序列化出站帧
     let mut wire: Vec<u8> = Vec::new();
     loop {
@@ -668,6 +696,64 @@ mod tests {
         let (dest, payload) = disp.0.lock().expect("capture lock").clone();
         assert_eq!(dest, addr);
         assert_eq!(payload, b"PING123");
+    }
+
+    /// 静默流（永不到帧）由一次性绝对 deadline 收尾（GH #228）：paused 时钟推进到
+    /// 握手限额即返回 TimedOut，不永久占用 stream/task。
+    #[tokio::test(start_paused = true)]
+    async fn tcp_request_frame_read_times_out_on_silent_stream() {
+        let stream = Arc::new(InterStreamConn::new(
+            Arc::new(SilentQuicStream),
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+            false,
+        ));
+        let disp = Arc::new(CaptureDispatcher(std::sync::Mutex::new((String::new(), Vec::new()))));
+        let err =
+            handle_tcp_stream(stream, disp).await.expect_err("静默流必须被握手 deadline 收尾");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// 永不到数据的 QUIC stream（握手 deadline 用例）。
+    #[derive(Debug)]
+    struct SilentQuicStream;
+
+    impl xray_transport_hysteria::conn::QuicStream for SilentQuicStream {
+        fn read<'a>(
+            &'a self,
+            _buf: &'a mut [u8],
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<usize>> + Send + 'a>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn write<'a>(
+            &'a self,
+            buf: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<usize>> + Send + 'a>> {
+            Box::pin(async move { Ok(buf.len()) })
+        }
+
+        fn poll_write(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn cancel_read(&self, _code: u64) {}
+
+        fn close(&self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn local_addr(&self) -> std::net::SocketAddr {
+            "127.0.0.1:1".parse().expect("static addr")
+        }
+
+        fn remote_addr(&self) -> std::net::SocketAddr {
+            "127.0.0.1:2".parse().expect("static addr")
+        }
     }
 
     /// 把整段 wire 一次性吐出的最小 stream 替身（模拟 QUIC read 的「有多少给多少」）。
