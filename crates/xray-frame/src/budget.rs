@@ -108,9 +108,11 @@ pub const QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES: usize =
 /// `SO_RCVBUF`（每 socket，1 端点 1 份）；本项是流控信用换来的、对端在窗内可
 /// **无背压灌满**的缓冲，**每已建立连接一份**。
 ///
-/// **为什么必须入硬账（bd 2026-11-08 D-03）**：已握手的 QUIC 连接**没有连接级
-/// 准入闸**（唯一的闸是握手在飞 [`HANDSHAKE_INFLIGHT_MAX`]），旧簿只登记了
-/// socket 面 ⇒ N 条连接可占 `N × 32 MiB` 而预算门看不见。现计入预算门硬账，
+/// **为什么必须入硬账（bd 2026-11-08 D-03）**：旧簿只登记了 socket 面 ⇒ N 条
+/// 连接可占 `N × 32 MiB` 而预算门看不见（bd ct2v4 起执行侧另有**已建立连接闸**
+/// `xray_transport::handshake_gate::ConnectionGate`，上限
+/// [`effective_established_conns`]——窗口账按本乘数登记，两者共同约束）。
+/// 现计入预算门硬账，
 /// 乘数 = **本预算余量实际装得下几条满窗连接**（`min(并发上限, 余额/32MiB)`；
 /// 用档位最大并发当乘数会恒得 10× 超账 ⇒ 告警退化成噪音，PM 2026-11-08 纠偏），
 /// 真装不下时 emit WARN 点明「第 N+1 条起不受预算约束」（用户裁决：预算不足
@@ -226,6 +228,43 @@ pub const HYPER_IDLE_CONN_EST_BYTES: usize = 100 * 1024;
 /// 进预算门 caps 栏（条数 = 预算余量装得下的条数，bd p5m5m）。实现侧两个量分别是
 /// `pub(crate)` 常量与 trait 方法 ⇒ 按实现代码口径登记（改读/写缓冲须同步本式）。
 pub const TLS_CONN_STATE_EST_BYTES: usize = 64 * 1024 + 16 * 1024;
+
+/// 已建立 QUIC 连接的**每连接常驻估算**（字节）= 80KiB —— 复用
+/// [`TLS_CONN_STATE_EST_BYTES`] 同一口径：TLS 记录层缓冲 + quinn 连接状态 +
+/// 每连接任务/H3 auth 态 + UDP 会话表条目。
+///
+/// 流控接收窗（[`QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES`]，32MiB/连接）是**信用
+/// 上界**而非常驻，单列记账，不重复计入本值。
+///
+/// 消费点：`xray_transport::handshake_gate::ConnectionGate` 的每监听上限由
+/// [`effective_established_conns`] 给出（与握手闸分离：permit 持有到连接任务退出）。
+pub const ESTABLISHED_CONN_EST_BYTES: usize = TLS_CONN_STATE_EST_BYTES;
+
+/// 未经过装配期内存计划时的每监听已建立连接准入上限兜底值
+/// = [`XRAY_BUDGET_BYTES`] / [`ESTABLISHED_CONN_EST_BYTES`]。
+#[must_use]
+pub fn default_established_conns() -> usize {
+    (XRAY_BUDGET_BYTES / ESTABLISHED_CONN_EST_BYTES).max(1)
+}
+
+/// 装配期写入的每监听已建立连接上限（0 = 未写入 ⇒ 用 [`default_established_conns`]）。
+static EFFECTIVE_ESTABLISHED_CONNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 读每监听已建立连接准入上限（边界闸按本值 fail-fast）。
+#[must_use]
+pub fn effective_established_conns() -> usize {
+    match EFFECTIVE_ESTABLISHED_CONNS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => default_established_conns(),
+        n => n,
+    }
+}
+
+/// 写入每监听已建立连接上限（装配期一次性，`xray-core::memory_budget` 调）。
+/// 夹到 ≥1：写 0 = 全拒（运维/测试误写即服务不可用）。
+pub fn set_effective_established_conns(limit: usize) {
+    EFFECTIVE_ESTABLISHED_CONNS.store(limit.max(1), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// tokio **线程栈**账面（字节/线程）= 2MiB（tokio `Builder::thread_stack_size`
 /// 缺省值；本仓未覆写 ⇒ worker 与 spawn_blocking 线程同档）。

@@ -78,21 +78,22 @@ use xray_app_dispatcher::udp_session::{
 pub use xray_frame::budget::{
     BRIDGE_BACKPRESSURE_BOUND_PER_CONN_BYTES, DNS_CACHE_ESTIMATE_BYTES, DNS_CACHE_MAX_ENTRIES,
     DNS_PENDING_EST_BYTES, DNS_PENDING_MAX_ENTRIES, DNS_SINGLEFLIGHT_UNBOUNDED_NOTE,
-    DOH3_SESSION_SOCKET_BOOKED_BYTES, FINALMASK_XMC_POOL_MAX_BYTES, H2_MAX_SEND_BUF_PER_CONN_BYTES,
-    HANDSHAKE_INFLIGHT_MAX, HANDSHAKE_TASK_EST_BYTES, HYPER_IDLE_CONN_EST_BYTES,
-    HYPER_MAX_IDLE_PER_HOST_CONNECTIONS, HYSTERIA_UDPHOP_SHARED_POOL_MAX_BYTES,
-    MAX_EXPLICIT_SOCKET_BUFFER_BYTES, MAX_PER_CONN_BUFFER_BYTES, MIN_VIABLE_CONCURRENCY,
-    NEW_POOLS_TOTAL_MAX_BYTES, QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES,
-    QUIC_STREAM_RECEIVE_WINDOW_BYTES, QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES,
-    QUIC_UDP_DEFAULT_RECV_BUFFER_BYTES, RESERVE_MARGIN_MIN_BYTES, SOCKET_KERNEL_BOOKKEEPING_FACTOR,
+    DOH3_SESSION_SOCKET_BOOKED_BYTES, ESTABLISHED_CONN_EST_BYTES, FINALMASK_XMC_POOL_MAX_BYTES,
+    H2_MAX_SEND_BUF_PER_CONN_BYTES, HANDSHAKE_INFLIGHT_MAX, HANDSHAKE_TASK_EST_BYTES,
+    HYPER_IDLE_CONN_EST_BYTES, HYPER_MAX_IDLE_PER_HOST_CONNECTIONS,
+    HYSTERIA_UDPHOP_SHARED_POOL_MAX_BYTES, MAX_EXPLICIT_SOCKET_BUFFER_BYTES,
+    MAX_PER_CONN_BUFFER_BYTES, MIN_VIABLE_CONCURRENCY, NEW_POOLS_TOTAL_MAX_BYTES,
+    QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES, QUIC_STREAM_RECEIVE_WINDOW_BYTES,
+    QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES, QUIC_UDP_DEFAULT_RECV_BUFFER_BYTES,
+    RESERVE_MARGIN_MIN_BYTES, SOCKET_KERNEL_BOOKKEEPING_FACTOR,
     SPLITHTTP_H2_CLIENT_FLOW_WINDOW_BYTES, SPLITHTTP_H2_SERVER_STREAM_WINDOW_BYTES,
     SPLITHTTP_SHARED_BLOCK_POOL_MAX_BYTES, TLS_CONN_STATE_EST_BYTES,
     TLS_SESSION_CACHE_ESTIMATE_BYTES, TLS_SESSION_CACHE_MAX_ENTRIES, TOKIO_THREAD_STACK_BYTES,
     WS_PER_CONN_BUFFER_BOOKED_BYTES, XDNS_FRAG_WORST_CASE_BYTES, XDRIVE_H2_SEND_BUF_PER_CONN_BYTES,
     XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES, XRAY_BUDGET_BYTES, XRAY_BUF_POOL_TOTAL_MAX_BYTES,
-    effective_handshake_inflight, set_effective_handshake_inflight, startup_fixed_floor_bytes,
-    startup_fixed_floor_bytes_for, startup_fixed_floor_bytes_for_with_inflight,
-    startup_fixed_floor_items_for_with_inflight,
+    effective_handshake_inflight, set_effective_established_conns,
+    set_effective_handshake_inflight, startup_fixed_floor_bytes, startup_fixed_floor_bytes_for,
+    startup_fixed_floor_bytes_for_with_inflight, startup_fixed_floor_items_for_with_inflight,
 };
 
 /// 单项每连接缓冲预算校验（字节；`origin` 指明值的来源，进错误文案）。
@@ -402,6 +403,12 @@ pub fn budget_report_with(
     // 固定底数用**本次反解值**算（不读进程级 static）——static 被同进程其它实例/测试
     // 并发改写时读它会与报告内其它数字不一致（bd p5m5m 实测过该竞态）。
     let fixed = startup_fixed_floor_bytes_for_with_inflight(cores, listeners, hs_per_listener);
+    // 已建立 QUIC 连接准入上限（bd ct2v4 / GH #224）：与握手闸分离的独立预算——
+    // 预算余量 ÷ 每连接常驻估算 ÷ 监听数（闸每监听一份，与握手闸同口径）。
+    // 执行点 `xray_transport::handshake_gate::ConnectionGate` fail-fast，超限关连接。
+    let established_per_listener =
+        (budget.saturating_sub(fixed) / ESTABLISHED_CONN_EST_BYTES / listeners.max(1)).max(1);
+    set_effective_established_conns(established_per_listener);
     // 固定面与显式 socket 先扣，剩下的才是连接可用额。不足 = 一条满额 pipe 都装不下。
     let for_conns = budget.saturating_sub(fixed + quic_explicit_booked);
     // `bufferSize 0`（Go 合法「不排队」）不占字节 ⇒ 装得下的条数不受限。
@@ -611,8 +618,10 @@ pub fn budget_report_with(
         if quic_conns > 0 {
             parts.push(format!(
                 "QUIC 接收窗：预算只装得下 {quic_conns} 条满窗连接（\
-                 {QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES}B/连接），且**无连接级准入闸**\
-                 （唯一闸是握手在飞）⇒ 第 {} 条起的窗口内存不受预算约束",
+                 {QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES}B/连接），已建立连接闸上限 \
+                 {established_per_listener} 条/监听（`xray_transport::handshake_gate::\
+                 ConnectionGate`，bd ct2v4）⇒ 第 {} 条起的窗口内存不受预算约束\
+                 （超过闸上限的新连接被 fail-fast 关闭）",
                 quic_conns + 1
             ));
         }

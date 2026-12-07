@@ -36,7 +36,7 @@ use xray_common::net::destination::Destination;
 use xray_transport::{
     connection::Connection,
     dialer::StreamSettings,
-    handshake_gate::HandshakeGate,
+    handshake_gate::{ConnectionGate, HandshakeGate},
     listener_registry::{ConnHandler, TransportListener},
     sockopt::SocketOptions,
 };
@@ -199,10 +199,13 @@ pub async fn listen(
     // 每连接握手闸 + 应用层握手窗（见 [`spawn_quic_accept`]）。
     // 闸容量 = MAX_INFLIGHT_HANDSHAKES，预算依据见其常量注释（handshake_gate 家族口径）。
     let gate = HandshakeGate::new(xray_transport::handshake_gate::effective_inflight_limit());
+    // 已建立连接闸（bd ct2v4）：与握手闸分离，permit 持有到每连接任务退出。
+    let conn_gate =
+        ConnectionGate::new(xray_transport::handshake_gate::effective_established_limit());
     // accept 泵托管口（§3.5.6 ①）：stop 面 = transport 族关闸档（ADR-0004 §2.2 Q1）
     // ——`close()` 关 QUIC 栈（accept 收 None）+ 关闸拒新。
     let scope = xray_frame::scope::ComponentScope::new(format!("quic-accept:{local}"));
-    spawn_quic_accept(&scope, endpoint, gate, handler)?;
+    spawn_quic_accept(&scope, endpoint, gate, conn_gate, handler)?;
 
     Ok(Box::new(QuicListener { local, endpoint: listener_endpoint, scope }))
 }
@@ -242,10 +245,14 @@ fn make_server_endpoint(
 ///   任务。QUIC 侧静默丢弃 = 对端收不到回应。
 /// - **握手窗**：per-conn 以 [`QUIC_HANDSHAKE_TIMEOUT`] 罩 `incoming.await`， 超时放弃——「发
 ///   Initial 不完成握手」的连接最多占在途名额一个窗的时间。
+/// - **已建立连接闸**（bd ct2v4）：握手成功后取 [`ConnectionGate`] 许可并把许可
+///   持有到该连接任务退出；满即 `close` 新连接（fail-fast，不排队）。与握手闸 分离 ⇒
+///   慢握手不占已建立容量、长连接不占握手容量。
 fn spawn_quic_accept(
     scope: &xray_frame::scope::ComponentScope,
     endpoint: quinn::Endpoint,
     gate: Arc<HandshakeGate>,
+    conn_gate: Arc<ConnectionGate>,
     handler: ConnHandler,
 ) -> io::Result<()> {
     scope
@@ -261,6 +268,7 @@ fn spawn_quic_accept(
                 continue;
             };
             let g = Arc::clone(&gate);
+            let cg = Arc::clone(&conn_gate);
             let h = handler.clone();
             #[allow(
                 clippy::disallowed_methods,
@@ -278,6 +286,12 @@ fn spawn_quic_accept(
                     },
                 };
                 drop(permit); // 握手完成即让位；已建连接的活性归 idle 超时管
+                // 已建立连接闸（bd ct2v4）：许可持有到本任务退出（连接关闭/停机）。
+                let Some(conn_permit) = cg.try_admit() else {
+                    cg.record_reject("quic");
+                    conn.close(0u32.into(), b"established connection limit reached");
+                    return;
+                };
                 let local = conn.local_ip().map(|ip| SocketAddr::new(ip, 0));
                 let remote = conn.remote_address();
                 // 每个 QUIC 连接上接受任意数量的 bi-stream，每个 stream 都作为独立 Connection
@@ -286,6 +300,7 @@ fn spawn_quic_accept(
                     let c = QuicConn::new(send, recv, local, Some(remote), ());
                     h(Box::new(c));
                 }
+                drop(conn_permit); // 连接任务退出 ⇒ 恰好归还 1 个已建立许可
             });
         }
         })
@@ -769,7 +784,9 @@ mod tests {
         let gate = HandshakeGate::new(1); // 容量 1：单名额可观测占用/释放
         // 账本必须在测试存活期内持有：accept 泵住在它里面。
         let scope = xray_frame::scope::ComponentScope::new("quic-accept:gate-test");
-        spawn_quic_accept(&scope, endpoint, Arc::clone(&gate), echo_handler())
+        // 本用例只观测握手闸；已建立闸给足容量（避免干扰名额观测）。
+        let conn_gate = ConnectionGate::new(8);
+        spawn_quic_accept(&scope, endpoint, Arc::clone(&gate), conn_gate, echo_handler())
             .expect("quic accept 泵启动（fresh scope 首拒必先拒起）");
 
         // 永挂验证器 + 完成信号（entered ⇒ 服务器已接纳该连接并回过飞行包）。
@@ -846,5 +863,76 @@ mod tests {
             held_for >= QUIC_HANDSHAKE_TIMEOUT - Duration::from_secs(1),
             "名额仅被占 {held_for:?}（窗 = {QUIC_HANDSHAKE_TIMEOUT:?}）——提前让位 = 闸未按窗工作"
         );
+    }
+
+    /// bd ct2v4 行为断言：已建立连接满额后新连接被确定性关闭；关一条恰好归还
+    /// 1 个 permit；停机（endpoint close）时在途连接任务退出、无 permit 泄漏。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn established_gate_bounds_and_returns_permits() {
+        ensure_provider();
+        let endpoint = make_server_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+            &tls_server_settings(),
+            &Default::default(),
+        )
+        .expect("make server endpoint");
+        let addr = endpoint.local_addr().unwrap();
+        let keepalive = endpoint.clone(); // endpoint 本体 move 进 accept 泵
+        let gate = HandshakeGate::new(8);
+        let conn_gate = ConnectionGate::new(1); // 容量 1：单名额可观测占用/释放
+        let scope = xray_frame::scope::ComponentScope::new("quic-accept:established-gate-test");
+        spawn_quic_accept(&scope, endpoint, gate, Arc::clone(&conn_gate), echo_handler())
+            .expect("quic accept 泵启动");
+
+        // 客户端 idle 30s（> 观测窗）：排除 idle 超时抢先关连的假阳性。
+        let client_tls = xray_tls::client_config::build_client_config(
+            "tls",
+            Some(&serde_json::json!({"allowInsecure": true})),
+            "127.0.0.1",
+        )
+        .unwrap()
+        .expect("client tls config");
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(30_000))));
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+        ));
+        client_cfg.transport_config(Arc::new(transport));
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(client_cfg);
+
+        async fn wait_until(mut f: impl FnMut() -> bool, what: &str) {
+            for _ in 0..250 {
+                if f() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("超时未满足：{what}");
+        }
+
+        let c1 = ep.connect(addr, "127.0.0.1").unwrap().await.expect("first handshake");
+        wait_until(|| conn_gate.active() == 1, "first connection admitted").await;
+
+        // 第二条：服务端握手完成后取闸失败 ⇒ 确定性关闭（客户端可能先看到握手成功）。
+        if let Ok(conn) = ep.connect(addr, "127.0.0.1").unwrap().await {
+            tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .expect("over-cap connection must be closed by server");
+        }
+        wait_until(|| conn_gate.rejected() == 1, "over-cap connection rejected").await;
+        assert_eq!(conn_gate.active(), 1, "拒绝不得消耗已建立名额");
+
+        // 关一条 ⇒ 恰好归还 1 个 permit。
+        c1.close(0u32.into(), b"done");
+        wait_until(|| conn_gate.active() == 0, "exactly one permit returned").await;
+
+        // 停机竞态：再来一条在途连接，随后关 endpoint ⇒ 任务退出、permit 归零。
+        let c3 = ep.connect(addr, "127.0.0.1").unwrap().await.expect("third handshake");
+        wait_until(|| conn_gate.active() == 1, "third connection admitted").await;
+        keepalive.close(0u32.into(), b"shutdown");
+        ep.close(0u32.into(), b"test done");
+        wait_until(|| conn_gate.active() == 0, "shutdown must not leak permits").await;
+        drop(c3);
     }
 }
