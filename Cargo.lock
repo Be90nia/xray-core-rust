@@ -5696,6 +5696,7 @@ dependencies = [
  "udf-skeleton",
  "udf-skeleton-infra",
  "udf-std-ext",
+ "url",
  "webpki-roots 1.0.11",
  "xray-common",
  "xray-features",
