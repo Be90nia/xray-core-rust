@@ -195,8 +195,19 @@ fn parallel_load_end_to_end_balance_and_panic_isolation() {
     assert_eq!(m.degraded, 0);
     assert_eq!(m.core.borrowed, 0, "panic task must not leak its buffer");
     // 泄漏判据=账本闭合（见 loader.rs balance 测试注释）：懒创建池不承诺长满。
+    // panic 任务的缓冲按 udf 契约（objpool unwind 语义）**销毁且不回池**
+    // （`panic_dropped`），终态 idle 的绝对值取决于「建过几块缓冲」——调度可让
+    // 全程只建 1 块（单核/CI 上 5 个微秒级任务被同一 worker 串行清空）
+    // ⇒ idle==0 是健康终态而非泄漏（单核 affinity 实测 14/20 次
+    // constructed=1 / idle=0 且 borrowed=0、dropped_overflow=0）。
+    // 故钉不变量：宇宙存活 = 工厂建出 − panic 销毁（无溢出丢弃、无降级直构）。
     assert_eq!(m.core.dropped_overflow, 0);
-    assert!(m.core.idle >= 1);
+    assert_eq!(m.panic_dropped, 1, "panic 任务必须销毁且不回池其缓冲");
+    assert_eq!(
+        m.core.idle,
+        (m.constructed - m.panic_dropped) as usize,
+        "账本闭合：idle == constructed - panic_dropped"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
