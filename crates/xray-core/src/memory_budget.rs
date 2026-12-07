@@ -432,7 +432,8 @@ pub fn budget_report_with(
     // 三项都**由远端/负载推高、装配期不可判定**，但真的会吃掉预算：
     // - xdns frag：每 xdns server 满表 41.2MiB（`frag_n` 由对端片数控制， security P2-2：旧状只进
     //   caps 栏 ⇒ 等于不判，Tiny 40MiB 档静默超账）；
-    // - QUIC 连接接收窗：每已建立连接 32MiB，且**无连接级准入闸**（唯一闸是 握手在飞）⇒
+    // - QUIC 连接接收窗：每已建立连接 32MiB；执行侧已有已建立连接闸
+    //   （`xray_transport::handshake_gate::ConnectionGate`，bd ct2v4），窗口账仍按本乘数 ⇒
     //   入账乘数取「预算余量装得下几条满窗连接」（不是档位并发上限， 那样恒得 10× 超账 ⇒
     //   告警噪音；D-03：旧状全仓零登记）；
     // - TUIC dgram 信箱（bd k5pqt）：每 TUIC 出站一个 per-connection 收包信箱，滞留
@@ -1597,7 +1598,7 @@ mod tests {
             // 只 WARN 不拒启，且**只有真装不下时才告警**（告警 ↔ 超预算一一对应）。
             assert!(report.is_ok(), "瞬时面超预算不得拒启：{:?}", report.violations);
             let over = report.projected > report.budget;
-            let warned = report.degraded.as_deref().is_some_and(|d| d.contains("无连接级准入闸"));
+            let warned = report.degraded.as_deref().is_some_and(|d| d.contains("已建立连接闸上限"));
             assert_eq!(
                 warned, over,
                 "{} 档：账面超预算（{over}）与告警存在（{warned}）必须一一对应：{:?}",
@@ -1946,7 +1947,10 @@ mod tests {
         let warns = notes.matches("只 WARN 不拒启").count();
         assert!(warns >= 1, "至少 1 条 warn（实际 {warns}）：{notes}");
         assert!(notes.contains("xdns frag"), "frag 告警必须在：{notes}");
-        assert!(notes.contains("无连接级准入闸"), "QUIC 窗告警（缺准入闸那句）必须在：{notes}");
+        assert!(
+            notes.contains("已建立连接闸上限"),
+            "QUIC 窗告警（已建立连接闸那句）必须在：{notes}"
+        );
     }
 
     fn quic_inbound(tag: &str) -> BuiltInbound {
