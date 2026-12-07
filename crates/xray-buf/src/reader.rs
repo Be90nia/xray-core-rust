@@ -180,16 +180,32 @@ impl BufferedReader {
         Ok(result)
     }
 
-    /// 将缓存数据写入 Writer
+    /// 将缓存与底层剩余数据写入 Writer，返回写入字节数
     ///
-    /// 对应 Go 的 `BufferedReader.WriteTo`。
-    pub async fn write_to(&mut self, writer: &mut dyn Writer) -> Result<()> {
+    /// 对应 Go 的 `BufferedReader.WriteTo`：先写缓存，再 `Copy` 底层 Reader
+    /// 直至 EOF（旧实现只写缓存，空缓存直接成功）。EOF 视为成功（Go `WriteTo`
+    /// 把 `errors.Cause(err) == io.EOF` 折叠为 nil），非 EOF 错误原样上抛。
+    pub async fn write_to(&mut self, writer: &mut dyn Writer) -> Result<u64> {
+        let mut written = 0u64;
         if !self.buffer.is_empty() {
             let len = self.buffer.len();
+            written += len as u64;
             let mb = self.buffer.split_bytes(len);
             writer.write_multi_buffer(mb).await?;
         }
-        Ok(())
+        loop {
+            let mb = match self.reader.read_multi_buffer().await {
+                Ok(mb) => mb,
+                Err(io::Error::Eof) => break,
+                Err(e) => return Err(e),
+            };
+            if mb.is_empty() {
+                break;
+            }
+            written += mb.len() as u64;
+            writer.write_multi_buffer(mb).await?;
+        }
+        Ok(written)
     }
 
     /// 发送中断信号
@@ -199,9 +215,13 @@ impl BufferedReader {
         self.interrupted.store(true, Ordering::Relaxed);
     }
 
-    /// 关闭读取器，释放内部缓存
+    /// 关闭读取器：释放内部缓存并把关闭传递给底层 Reader
+    ///
+    /// 对应 Go `BufferedReader.Close` → `common.Close(r.Reader)`（底层不实现
+    /// `Closable` 时为空操作，故 [`Reader::close`] 缺省即空）。
     pub fn close(&mut self) {
         self.buffer.release();
+        self.reader.close();
     }
 
     /// 检查是否已中断
@@ -227,6 +247,19 @@ mod tests {
 
     fn make_cursor_reader(data: &[u8]) -> Box<dyn Reader> {
         new_reader(Cursor::new(data.to_vec()))
+    }
+
+    /// 记录写入字节的测试 Writer。
+    struct RecordingWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Writer for RecordingWriter {
+        fn write_multi_buffer(
+            &mut self,
+            mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            self.0.lock().expect("sink poisoned").extend_from_slice(&mb.to_vec());
+            Box::pin(async { Ok(()) })
+        }
     }
 
     #[tokio::test]
@@ -382,6 +415,30 @@ mod tests {
         reader.close();
     }
 
+    /// GH #644：close 必须传递到被包装的 Reader（对应 Go `common.Close(r.Reader)`）。
+    #[tokio::test]
+    async fn test_buffered_reader_close_propagates_to_underlying() {
+        struct CloseTrackingReader(Arc<AtomicBool>);
+
+        impl Reader for CloseTrackingReader {
+            fn read_multi_buffer(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<MultiBuffer>> + Send + '_>> {
+                Box::pin(async { Ok(MultiBuffer::new()) })
+            }
+
+            fn close(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut reader = BufferedReader::new(Box::new(CloseTrackingReader(Arc::clone(&closed))));
+        assert!(!closed.load(Ordering::Relaxed));
+        reader.close();
+        assert!(closed.load(Ordering::Relaxed), "close 必须传递到底层 Reader");
+    }
+
     #[tokio::test]
     async fn test_buffered_reader_is_interrupted() {
         let inner = make_cursor_reader(b"hello");
@@ -414,6 +471,59 @@ mod tests {
         let buffer: Vec<u8> = Vec::new();
         let mut writer = crate::io::new_writer(buffer);
         reader.write_to(&mut writer).await.expect("write failed");
+    }
+
+    /// GH #645：write_to 必须排空底层 Reader（旧实现只写缓存，空缓存直接成功）。
+    #[tokio::test]
+    async fn test_buffered_reader_write_to_drains_underlying() {
+        let inner = make_cursor_reader(b"hello world");
+        let mut reader = BufferedReader::new(inner);
+
+        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer = RecordingWriter(Arc::clone(&sink));
+
+        let n = reader.write_to(&mut writer).await.expect("write failed");
+        assert_eq!(n, 11, "返回写入字节数（Go WriteTo 的 int64）");
+        assert_eq!(&*sink.lock().expect("sink poisoned"), b"hello world");
+
+        // 底层已 EOF：再次 WriteTo 成功且零字节（Go 把 io.EOF 视为成功）。
+        assert_eq!(reader.write_to(&mut writer).await.expect("eof must be ok"), 0);
+    }
+
+    /// GH #645：非 EOF 读错误必须上抛，不得当成排空成功。
+    #[tokio::test]
+    async fn test_buffered_reader_write_to_propagates_error() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        use tokio::io::ReadBuf;
+
+        struct ResetReader;
+
+        impl tokio::io::AsyncRead for ResetReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset by peer",
+                )))
+            }
+        }
+
+        let mut reader = BufferedReader::new(new_reader(ResetReader));
+        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer = RecordingWriter(Arc::clone(&sink));
+
+        let err = reader.write_to(&mut writer).await.expect_err("reset must not be EOF");
+        assert!(
+            matches!(&err, io::Error::ReadIo(e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+            "write_to must preserve underlying ErrorKind, got {err:?}"
+        );
     }
 
     #[tokio::test]

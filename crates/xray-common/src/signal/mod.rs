@@ -3,7 +3,10 @@
 //! 对应 Go 版本 `common/signal` 包，包含 Done 信号、Notifier、
 //! ActivityTimer、PubSub 和 Semaphore 等并发原语。
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
 
 use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore as TokioSemaphore, watch};
@@ -256,13 +259,13 @@ type SubscriberMap<T> = HashMap<String, Vec<watch::Sender<Option<T>>>>;
 /// - 旧 `subscribe()` / `publish()` 不传主题等价 `PubSubTopic::Global`（向后兼容）。
 /// - `subscribe_topic(topic)` / `publish_topic(topic, msg)` 走指定主题。
 pub struct PubSub<T: Clone + Send + Sync + 'static> {
-    subscribers: Arc<tokio::sync::RwLock<SubscriberMap<T>>>,
+    subscribers: Arc<RwLock<SubscriberMap<T>>>,
 }
 
 impl<T: Clone + Send + Sync + 'static> PubSub<T> {
     /// 创建新的 PubSub 服务。
     pub fn new() -> Self {
-        Self { subscribers: Arc::new(tokio::sync::RwLock::new(HashMap::new())) }
+        Self { subscribers: Arc::new(RwLock::new(HashMap::new())) }
     }
 
     /// 订阅全局主题（无主题名），返回订阅者。
@@ -282,15 +285,18 @@ impl<T: Clone + Send + Sync + 'static> PubSub<T> {
     /// 订阅自定义主题名（Rust 扩展，让外部 crate 注册私有主题）。
     pub async fn subscribe_named(&self, name: &str) -> PubSubSubscriber<T> {
         let (tx, rx) = watch::channel(None);
-        let mut subs = self.subscribers.write().await;
-        // 清理该主题内已断开的订阅者
-        if let Some(bucket) = subs.get_mut(name) {
-            bucket.retain(|s| s.receiver_count() > 0);
-            bucket.push(tx);
-        } else {
-            subs.insert(name.to_string(), vec![tx]);
+        let subscribers = Arc::clone(&self.subscribers);
+        {
+            let mut subs = subscribers.write().expect("pubsub lock poisoned");
+            // 清理该主题内已断开的订阅者（对应 Go Cleanup 的惰性路径）
+            if let Some(bucket) = subs.get_mut(name) {
+                bucket.retain(|s| s.receiver_count() > 0);
+                bucket.push(tx.clone());
+            } else {
+                subs.insert(name.to_string(), vec![tx.clone()]);
+            }
         }
-        PubSubSubscriber { receiver: rx }
+        PubSubSubscriber { sender: tx, receiver: rx, subscribers, topic: name.to_string() }
     }
 
     /// 向全局主题发布消息。
@@ -309,10 +315,15 @@ impl<T: Clone + Send + Sync + 'static> PubSub<T> {
 
     /// 向自定义主题名发布消息（Rust 扩展）。
     pub async fn publish_named(&self, name: &str, message: T) {
-        let mut subs = self.subscribers.write().await;
+        let mut subs = self.subscribers.write().expect("pubsub lock poisoned");
+        let mut remove_topic = false;
         if let Some(bucket) = subs.get_mut(name) {
             // retain：移除已断开的订阅者；send 失败时 retain 会丢弃。
             bucket.retain(|s| s.send(Some(message.clone())).is_ok());
+            remove_topic = bucket.is_empty();
+        }
+        if remove_topic {
+            subs.remove(name);
         }
         // 未订阅主题 → no-op（Go 同行为，subs[name] 不存在则 range 空）。
     }
@@ -320,7 +331,7 @@ impl<T: Clone + Send + Sync + 'static> PubSub<T> {
     /// 当前每个主题的活跃订阅者数量（按主题聚合）。
     /// 主要用于测试 / 诊断。
     pub async fn subscribers_by_topic(&self) -> HashMap<String, usize> {
-        let subs = self.subscribers.read().await;
+        let subs = self.subscribers.read().expect("pubsub lock poisoned");
         subs.iter().map(|(k, v)| (k.clone(), v.len())).collect()
     }
 }
@@ -333,7 +344,28 @@ impl<T: Clone + Send + Sync + 'static> Default for PubSub<T> {
 
 /// PubSub 订阅者。
 pub struct PubSubSubscriber<T: Clone + Send + Sync + 'static> {
+    /// 与内部订阅者表同通道的发送端副本，仅用于 Drop 时按通道身份摘除自己。
+    sender: watch::Sender<Option<T>>,
     receiver: watch::Receiver<Option<T>>,
+    subscribers: Arc<RwLock<SubscriberMap<T>>>,
+    topic: String,
+}
+
+/// GH #678：Drop 即反注册（Go 靠 30s `task.Periodic` 扫已 Close 的订阅者；
+/// Rust 的订阅者生命周期就是 receiver 的生命周期，drop 时直接摘除 ⇒ 无需
+/// 后续该主题的流量或周期任务即可回收）。
+impl<T: Clone + Send + Sync + 'static> Drop for PubSubSubscriber<T> {
+    fn drop(&mut self) {
+        let mut subs = self.subscribers.write().expect("pubsub lock poisoned");
+        let mut remove_topic = false;
+        if let Some(bucket) = subs.get_mut(&self.topic) {
+            bucket.retain(|s| !s.same_channel(&self.sender));
+            remove_topic = bucket.is_empty();
+        }
+        if remove_topic {
+            subs.remove(&self.topic);
+        }
+    }
 }
 
 impl<T: Clone + Send + Sync + 'static> PubSubSubscriber<T> {
@@ -549,6 +581,34 @@ mod tests {
         let msg1 = sub.wait().await;
         // watch channel 只保留最新值，可能丢失中间消息
         assert!(msg1.is_some());
+    }
+
+    /// GH #678：订阅者 drop 即反注册，不需要后续该主题的流量或周期任务。
+    #[tokio::test]
+    async fn test_pubsub_drop_reclaims_last_subscriber() {
+        let pubsub: PubSub<i32> = PubSub::new();
+        {
+            let _sub = pubsub.subscribe_topic(PubSubTopic::DnsStats).await;
+            assert_eq!(pubsub.subscribers_by_topic().await.get("dns.stats"), Some(&1));
+        }
+        assert!(
+            pubsub.subscribers_by_topic().await.is_empty(),
+            "最后一个订阅者 drop 后主题必须回收（旧实现要等下一次 publish 才清）"
+        );
+    }
+
+    /// GH #678：只摘除 drop 的那一个，其余订阅者与发布路由不受影响。
+    #[tokio::test]
+    async fn test_pubsub_drop_keeps_other_subscribers() {
+        let pubsub: PubSub<i32> = PubSub::new();
+        let mut kept = pubsub.subscribe().await;
+        {
+            let _gone = pubsub.subscribe().await;
+        }
+        assert_eq!(pubsub.subscribers_by_topic().await.get(""), Some(&1));
+
+        pubsub.publish(7).await;
+        assert_eq!(kept.wait().await, Some(7));
     }
 
     // ---- Semaphore 测试 ----
