@@ -305,19 +305,23 @@ pub const SPLITHTTP_H2_CLIENT_FLOW_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
 /// bd rjzw2）。同上，非内存账面，只防回档。
 pub const SPLITHTTP_H2_SERVER_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 
-/// xdrive **每会话** WAL 段缓冲账面（字节）= (1 + 3×并发缺省 8) × 段缺省 512KiB
-/// = **12.5MiB**（bd yc54c G5）。派生式（实现侧 `xray-transport-xdrive`
-/// `params.rs`/`wal.rs` 的缺省常量为私有 ⇒ 按实现代码口径登记，「仅登记不保证」，
-/// 改实现侧缺省须同步本式；交叉断言住账本公式锚 `memory_budget` tests）：
-/// - 写侧（每方向一个 writer）：累计 buf ≤ 1 段 + 在飞上传 ≤ `concurrency` × 1 段；
-/// - 读侧（对端方向一个 reader）：段投递 mpsc（容量 = `concurrency`）× 1 段
-///   + 批量取段暂存 ≤ `concurrency` × 1 段。
+/// xdrive **每会话** WAL 段缓冲账面（字节），**缺省参数下的派生值** =
+/// (2×并发缺省 8 + 2) × 段缺省 512KiB = **9 MiB**（bd 8e4fn / GH #729 改派生化；
+/// 旧口径 `(1 + 3×8)` 把整批取段暂存与投递通道双算，读侧现已逐段取段直送）。
 ///
-/// `segmentBytes`（上限 16MiB）/ `concurrency`（上限 256）可被配置放大 ⇒ 理论上界
-/// 远高于本档；与 xhttp 端点账面（`xray-core::memory_budget` 的
-/// `xhttp_conn_booked_bytes`）同口径：按**缺省档**登记，
-/// 上限面（caps 栏）按端点数可见，不进硬账（装配期零会话 ⇒ 真实占用 0）。
-pub const XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES: usize = (1 + 3 * 8) * 512 * 1024;
+/// **仅作设置缺失/非法时的回退值**：账本对可解析的 xdrive 端点一律用运行时同一份
+/// 归一化参数派生（`xray_transport_xdrive::Params::session_wal_buffer_bytes`），
+/// 禁拿本常量顶替配置值。配置 `segmentBytes`（上限 16MiB）/ `concurrency`
+/// （上限 256）可把每会话账面放大到数 GiB ⇒ 超实例预算
+/// （`MemoryPlan::total_budget`）的组合由 `xray-core::memory_budget` 启动期拒启，
+/// 运行时 `dial`/`serve` 同闸（fail-visible）。
+///
+/// 派生式（实现侧 `xray-transport-xdrive` `params.rs`；交叉断言住
+/// `xray-core::memory_budget` tests）：
+/// - 写侧（每方向一个 writer）：累计 buf ≤ 1 段 + 在飞上传 ≤ `concurrency` 段；
+/// - 读侧（对端方向一个 reader）：段投递 mpsc（容量 = `concurrency` 段）
+///   + 在取 1 段（逐段取段直送，不暂存整批）。
+pub const XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES: usize = (2 * 8 + 2) * 512 * 1024;
 
 /// xdrive **h2/h1** 每连接发送缓冲（字节）= hyper 缺省 400KiB（xdrive 的 hyper
 /// builder 未覆写 send buf——对照 splithttp 显式 16MiB，enc8x 战役口径）。

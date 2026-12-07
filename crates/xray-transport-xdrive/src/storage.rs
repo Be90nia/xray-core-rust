@@ -100,6 +100,19 @@ pub fn is_not_found(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
 }
 
+/// 该 `service` 是否提供槽位后端（`Storage::as_slot_store` 的覆写面：当前仅
+/// google-drive）。[`new_storage`] 的槽位分支与 [`Params::for_config`] 的归一化
+/// 共用本判据——装配期账本拿不到后端句柄，按 service 名判定时不得另写一份名单。
+///
+/// 名单取自 `config::DRIVE_SERVICES`（服务名单一源，配置期 3-secrets 校验同源）——
+/// 禁在此另写一份 `matches!`。
+///
+/// [`Params::for_config`]: crate::params::Params::for_config
+#[must_use]
+pub fn service_has_slots(service: &str) -> bool {
+    crate::config::DRIVE_SERVICES.contains(&service)
+}
+
 /// 按流设置构造后端（Go `newStorage`）。
 ///
 /// `local` 直建；`template` 经共享实例表去重（Go `sharedStorage`）——dial/serve
@@ -115,7 +128,7 @@ pub fn new_storage(
     let config = Config::from_settings(settings)?;
     match config.service.as_str() {
         "local" => Ok(Arc::new(LocalStorage::new(&config.remote_folder)?)),
-        "google-drive" | "Google Drive" => shared_storage(Some(settings), &config, || {
+        service if service_has_slots(service) => shared_storage(Some(settings), &config, || {
             Ok(Arc::new(crate::drive::DriveStorage::new(settings, &config)?))
         }),
         "template" => shared_storage(Some(settings), &config, || {
