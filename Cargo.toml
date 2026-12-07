@@ -126,6 +126,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # 网络
 bytes = "1"
 socket2 = "0.5"
+# 标准 URL 解析（WHATWG / RFC 3986）：geodata 下载器解析 https authority，
+# 禁手工 find/rfind 切分（IPv6 方括号 / 查询串 / 端口全在规范里）。
+url = "2.5"
 
 # yamux 多路复用（反向代理 bridge/portal 用）
 yamux = "0.14"
