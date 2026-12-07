@@ -193,6 +193,9 @@ pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext
 
             // 2. 构造 CONNECT 请求
             let host_port = format!("{target_host}:{target_port}");
+            // GH #528：构造的 Host/请求目标不得让控制字节进请求行——校验在拨号前，
+            // 失败即不向代理发任何字节。
+            validate_connect_target(&host_port)?;
             let mut request = format!("CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n");
             if let Some(auth) = &config.auth {
                 // ponytail: base64 编码认证，用标准库（RFC 7617 Basic auth）
@@ -282,29 +285,25 @@ pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext
                         }
                     }
                 }
+                if !found_end {
+                    // 头块在 4KB 内没有终止符：截断/超限响应不得被当成功（GH #628）。
+                    return Err("http CONNECT proxy response header exceeds 4096 bytes".to_string());
+                }
                 Ok((conn, buf, total))
             })
             .await
             .map_err(|e| format!("http dial proxy: retries exhausted: {e}"))?;
-            // 5. 解析响应行（第一行：`HTTP/1.x STATUS_CODE ...`）
-            let header_end = buf[..total]
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| p + 4)
-                .unwrap_or(total);
-            let first_line_end =
-                buf[..header_end].iter().position(|&b| b == b'\r').unwrap_or(header_end);
-            let first_line = std::str::from_utf8(&buf[..first_line_end])
-                .map_err(|e| format!("http response not UTF-8: {e}"))?;
-            // 6a5v：状态码必须**严格等于 200**（第二字段），而非 contains("200")。
-            // contains 误判形如 "HTTP/1.1 2100 OK" 或 "HTTP/1.1 2000 ..." 这种首行
-            // 恰含 "200" 的非 200 响应 → 误建隧道。Go http.Header.Get("Status") 路径
-            // 按 HTTP/1.x SPEC 解析三位状态码。
-            let mut parts = first_line.split_ascii_whitespace();
-            let _version = parts.next();
-            let status = parts.next().unwrap_or("");
-            if status != "200" {
-                return Err(format!("http CONNECT proxy returned non-200: {first_line}"));
+            // 5. 完整响应头解析（状态行 + 每个 header 行），与入站共用一个解析器
+            // （GH #614/#624/#628）：完整且语法合法的 200 头之后才建隧道。
+            let header_end =
+                buf[..total].windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).ok_or_else(
+                    || "http CONNECT proxy returned an incomplete response header".to_string(),
+                )?;
+            let head_text = crate::server::latin1_decode(&buf[..header_end - 4]);
+            let (status, status_line) = crate::server::parse_response_head(&head_text)
+                .map_err(|e| format!("http CONNECT proxy response: {e}"))?;
+            if status != 200 {
+                return Err(format!("http CONNECT proxy returned non-200: {status_line}"));
             }
             // Go client.go:253-260 + 391-402（earlyDataConn）：隧道字节可能与 200 响应
             // 同批到达（服务端先发言的协议：SMTP/FTP/MySQL 问候）——头之后的残留必须
@@ -711,7 +710,37 @@ fn render_config_headers(
         headers.push((k.clone(), render_header_value(k, v, source, target)?));
     }
     xray_common::browser::try_default_headers_with(&mut headers, "nav");
+    // GH #528：序列化前校验最终形态（模板已渲染 + 默认头已补），字段名 ∈ HTTP
+    // token、值无 CR/LF/NUL 等控制字节；失败在拨号前返回，代理收不到任何字节。
+    for (k, v) in &headers {
+        validate_connect_header(k, v)?;
+    }
     Ok(headers)
+}
+
+/// CONNECT 请求 header 校验（GH #528）：字段名必须是 HTTP token，值不得含 CR/LF/
+/// NUL 等控制字节——手写拼串序列化没有 Go `Request.Write` 的校验/清洗面。
+fn validate_connect_header(name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty() || !name.bytes().all(crate::server::is_tchar) {
+        return Err(format!("http outbound header name {name:?} is not a valid HTTP token"));
+    }
+    if !crate::server::header_value_is_valid(value) {
+        return Err(format!(
+            "http outbound header {name:?} value contains a prohibited control character"
+        ));
+    }
+    Ok(())
+}
+
+/// 构造的 CONNECT authority 校验（GH #528）：非空且无空白/控制字节，防止地址
+/// 格式化把额外内容注入请求行。
+fn validate_connect_target(host_port: &str) -> Result<(), String> {
+    if host_port.is_empty()
+        || host_port.bytes().any(|c| c.is_ascii_whitespace() || c < 0x20 || c == 0x7f)
+    {
+        return Err(format!("http CONNECT target {host_port:?} is not a valid authority"));
+    }
+    Ok(())
 }
 
 /// `{{.Source}}` 的渲染值，对齐 Go `Destination.String()`（`tcp:` 前缀 +
@@ -1335,5 +1364,95 @@ mod tests {
         };
         assert_eq!(get("x-target"), Some("tcp:target.example.com:443"));
         assert_eq!(get("x-source"), Some("tcp:0.0.0.0:0"));
+    }
+
+    /// 起一个单次连接的假代理，回固定响应字节；返回 (port, dial 结果)。
+    async fn dial_against_response(response: &'static [u8]) -> std::result::Result<(), String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        xray_common::testing::spawn("dial-against-response-accept", async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut req = Vec::new();
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                req.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(response).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let cfg = Arc::new(HttpOutboundConfig::new(
+            Address::ipv4(std::net::Ipv4Addr::LOCALHOST),
+            Port::new(port),
+        ));
+        let dial_fn = make_http_dial_fn(cfg, test_ctx());
+        let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
+        dial_fn(&dest).await.map(|_| ())
+    }
+
+    /// GH #624：完整状态行语法校验——`GARBAGE 200`（坏版本）、`2000`（四位）、
+    /// `20`（两位）这些 Go `ReadResponse` 拒绝的形态一律不建隧道。
+    #[tokio::test]
+    async fn connect_rejects_malformed_status_lines() {
+        let err = dial_against_response(b"GARBAGE 200 OK\r\n\r\n").await.unwrap_err();
+        assert!(err.contains("malformed HTTP version"), "{err}");
+
+        let err = dial_against_response(b"HTTP/1.1 2000 OK\r\n\r\n").await.unwrap_err();
+        assert!(err.contains("malformed HTTP status code"), "{err}");
+
+        let err = dial_against_response(b"HTTP/1.1 20 OK\r\n\r\n").await.unwrap_err();
+        assert!(err.contains("malformed HTTP status code"), "{err}");
+    }
+
+    /// GH #628：完整头块校验——状态行是 200 但 header 行畸形也必须拒建隧道。
+    #[tokio::test]
+    async fn connect_rejects_malformed_response_headers() {
+        let err = dial_against_response(b"HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n").await.unwrap_err();
+        assert!(err.contains("malformed MIME header"), "{err}");
+
+        let err = dial_against_response(b"HTTP/1.1 200 OK\r\nX: a\x01b\r\n\r\n").await.unwrap_err();
+        assert!(err.contains("malformed MIME header"), "{err}");
+    }
+
+    /// GH #624：合法 HTTP/1.0 200（带 reason）照常建隧道。
+    #[tokio::test]
+    async fn connect_accepts_valid_h10_200() {
+        dial_against_response(b"HTTP/1.0 200 OK\r\n\r\n").await.expect("valid 200 must connect");
+    }
+
+    /// GH #528：畸形 header 名/值在拨号前拒发；代理不得收到任何连接。
+    #[tokio::test]
+    async fn connect_rejects_header_injection_before_connecting() {
+        for (name, value) in [
+            ("X-Inject", "a\r\nEvil: 1"),
+            ("X-Inject", "a\nEvil: 1"),
+            ("X-Inject", "a\0b"),
+            ("Bad Name", "v"),
+            ("Bad:Name", "v"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let cfg = HttpOutboundConfig::new(
+                Address::ipv4(std::net::Ipv4Addr::LOCALHOST),
+                Port::new(port),
+            )
+            .with_header(name.to_string(), value.to_string());
+            let dial_fn = make_http_dial_fn(Arc::new(cfg), test_ctx());
+            let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
+            let err = dial_fn(&dest)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("header {name:?}={value:?} must be rejected"));
+            assert!(
+                err.contains("not a valid HTTP token") || err.contains("control character"),
+                "header {name:?}={value:?}: {err}"
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                    .await
+                    .is_err(),
+                "header {name:?}={value:?}: no connection may be opened"
+            );
+        }
     }
 }

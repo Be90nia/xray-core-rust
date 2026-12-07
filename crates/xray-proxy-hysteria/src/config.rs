@@ -135,11 +135,15 @@ impl HysteriaConfig {
         self
     }
 
-    /// 返回 auth 的 HTTP 头值。
+    /// 返回 auth 的 HTTP 头值（配置语法 → wire 值的唯一规范化点）。
     ///
     /// Hysteria 协议支持两种 auth 格式：
     /// - 明文 password：直接作为 `Hysteria-Auth` 头值
     /// - base64 编码：以 `base64:` 前缀标识，本方法去掉前缀后返回原始 base64
+    ///
+    /// 策略（GH #255）：`base64:` 只剥一次（重复前缀不再剥——它属配置语法，
+    /// 正常只出现一次）；空值 / 剥后为空原样发送空头（与 Go 侧原值发送同形，
+    /// 由服务端按自身配置判定）；不做 base64 解码（wire 传文本 token）。
     #[must_use]
     pub fn auth_header_value(&self) -> &str {
         self.auth.strip_prefix("base64:").unwrap_or(&self.auth)
@@ -608,6 +612,19 @@ mod tests {
     fn auth_header_value_passthrough_plaintext() {
         let cfg = HysteriaConfig::new("a.com:443", "plain-password");
         assert_eq!(cfg.auth_header_value(), "plain-password");
+    }
+
+    #[test]
+    fn auth_header_value_strips_single_prefix_only() {
+        // 重复前缀属异常配置：只剥一次，原样保留后续内容（GH #255 策略）
+        let cfg = HysteriaConfig::new("a.com:443", "base64:base64:x");
+        assert_eq!(cfg.auth_header_value(), "base64:x");
+    }
+
+    #[test]
+    fn auth_header_value_empty_stays_empty() {
+        assert_eq!(HysteriaConfig::new("a.com:443", "").auth_header_value(), "");
+        assert_eq!(HysteriaConfig::new("a.com:443", "base64:").auth_header_value(), "");
     }
 
     #[test]

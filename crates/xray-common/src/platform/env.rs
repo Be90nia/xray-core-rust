@@ -3,17 +3,17 @@
 //! 对应 Go 版本 `platform.NewEnvFlag`，提供环境变量读取和类型转换。
 
 use std::sync::{
-    LazyLock, OnceLock,
+    LazyLock,
     atomic::{AtomicBool, Ordering},
 };
 
-/// 环境标志，首次访问时从环境变量读取值并缓存。
+/// 环境标志：**每次访问现读环境变量**（Go `EnvFlag.GetValue` 用
+/// `os.LookupEnv`，不缓存；嵌宿主/热重载中途改 env 后立即生效）。
 ///
 /// 对应 Go 版本 `platform.EnvFlag`。
 pub struct EnvFlag {
     name: String,
     alt_name: String,
-    value: OnceLock<Option<String>>,
 }
 
 impl EnvFlag {
@@ -21,26 +21,21 @@ impl EnvFlag {
     ///
     /// `name` 为环境变量名称（Go 点式如 `xray.location.asset`）。读取时先查
     /// 原名，再查归一化大写形式（`XRAY_LOCATION_ASSET`），对应 Go
-    /// `platform.NewEnvFlag` 的 Name/AltName 双查。值在首次 `get_value()`
-    /// 调用时读取并缓存。
+    /// `platform.NewEnvFlag` 的 Name/AltName 双查。
     pub fn new(name: impl Into<String>) -> Self {
         let name = name.into();
         let alt_name = name.to_uppercase().replace('.', "_");
-        Self { name, alt_name, value: OnceLock::new() }
+        Self { name, alt_name }
     }
 
-    /// 获取标志值，首次访问时从环境变量读取。
+    /// 获取标志值：每次调用现读环境变量（对齐 Go `GetValue`，Go 侧不缓存）。
     ///
-    /// 返回环境变量的字符串值引用，未设置时返回 `None`。**已设置但为空串**时返回
+    /// 返回环境变量的字符串值，未设置时返回 `None`。**已设置但为空串**时返回
     /// `Some("")`——对齐 Go `GetValue`（`platform.go:38-50` 用 `os.LookupEnv`，
     /// 命中即返回，不过滤空串；bd 3317m(c)）。调用方若要把空串当「未设置」自行
     /// 处理（如 `Option::filter(|v| !v.is_empty())`）。
-    pub fn get_value(&self) -> Option<&str> {
-        self.value
-            .get_or_init(|| {
-                std::env::var(&self.name).ok().or_else(|| std::env::var(&self.alt_name).ok())
-            })
-            .as_deref()
+    pub fn get_value(&self) -> Option<String> {
+        std::env::var(&self.name).ok().or_else(|| std::env::var(&self.alt_name).ok())
     }
 
     /// 获取标志值的布尔形式，默认为 `false`。
@@ -51,7 +46,7 @@ impl EnvFlag {
     /// 一律为假（bd 3317m(c)：旧实现接受 `"1"`，让 `xray.cone.disabled=1`
     /// 在 Rust 侧真的关掉 cone，而 Go 侧保持开启 = 语义反向）。
     pub fn get_value_as_bool(&self) -> bool {
-        self.get_value() == Some("true")
+        self.get_value().as_deref() == Some("true")
     }
 
     /// 获取标志值的整数形式。
@@ -181,8 +176,7 @@ pub fn xudp_basekey_raw() -> Option<String> {
 /// 对应 Go `platform.UseCone`（core/xray.go:191：`!= "true"` 决定 cone 是否启用）。
 /// 返回值即 Go 「disabled」含义，调用方需取反得到 cone 启用状态。
 pub fn cone_disabled() -> bool {
-    static FLAG: LazyLock<EnvFlag> = LazyLock::new(|| EnvFlag::new("xray.cone.disabled"));
-    FLAG.get_value_as_bool()
+    EnvFlag::new("xray.cone.disabled").get_value_as_bool()
 }
 
 /// `xray.tun.fd`（alt `XRAY_TUN_FD`）— Tun Fd 整数字符串。
@@ -192,8 +186,7 @@ pub fn cone_disabled() -> bool {
 /// 命中语义——空串天然解析失败，由调用方的 `str::from_str::<i32>()` 拒掉）。
 #[must_use]
 pub fn tun_fd_raw() -> Option<String> {
-    static FLAG: LazyLock<EnvFlag> = LazyLock::new(|| EnvFlag::new("xray.tun.fd"));
-    FLAG.get_value().map(str::to_owned)
+    EnvFlag::new("xray.tun.fd").get_value()
 }
 
 /// 启动期扫描「Rust 无消费点」的 Go env：被设置即 warn 指名，不静默丢。
@@ -248,12 +241,62 @@ mod tests {
         assert_eq!(flag.get_value_as_int(), None);
     }
 
+    /// bd 6lw8w：`EnvFlag` 每次现读环境（Go `GetValue`/`os.LookupEnv` 不缓存）。
+    ///
+    /// 判别力：设值→读→改值→再读必须看到**新**值——恢复首查缓存实现即红。
     #[test]
-    fn test_env_flag_caches_value() {
-        let flag = EnvFlag::new("TEST_XRAY_ENV_FLAG_CACHE");
-        let v1 = flag.get_value();
-        let v2 = flag.get_value();
-        assert_eq!(v1, v2);
+    fn env_flag_re_reads_env_each_call() {
+        use crate::platform::ENV_LOCK;
+        let _g = ENV_LOCK.lock();
+
+        const NAME: &str = "xray.test.6lw8w.env.reread";
+        const ALT: &str = "XRAY_TEST_6LW8W_ENV_REREAD";
+        let saved = (std::env::var_os(NAME), std::env::var_os(ALT));
+        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: 测试持进程级 env 锁串行化写窗口
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var(NAME, v),
+                        None => std::env::remove_var(NAME),
+                    }
+                    match self.1.take() {
+                        Some(v) => std::env::set_var(ALT, v),
+                        None => std::env::remove_var(ALT),
+                    }
+                }
+            }
+        }
+        // SAFETY: 同上；先落到干净态，避免宿主环境干扰断言
+        unsafe {
+            std::env::remove_var(NAME);
+            std::env::remove_var(ALT);
+        }
+        let _restore = Restore(saved.0, saved.1);
+
+        let flag = EnvFlag::new(NAME);
+        assert_eq!(flag.get_value(), None, "未设置 ⇒ None（默认值由调用方给）");
+
+        // SAFETY: 测试持进程级 env 锁串行化写窗口
+        unsafe { std::env::set_var(NAME, "first") };
+        assert_eq!(flag.get_value().as_deref(), Some("first"));
+
+        // 同一实例改值后再读必须变（缓存实现会停在 "first"）。
+        // SAFETY: 同上
+        unsafe { std::env::set_var(NAME, "second") };
+        assert_eq!(flag.get_value().as_deref(), Some("second"));
+
+        // alt 名兜底同样每次现读。
+        // SAFETY: 同上
+        unsafe {
+            std::env::remove_var(NAME);
+            std::env::set_var(ALT, "alt-first");
+        }
+        assert_eq!(flag.get_value().as_deref(), Some("alt-first"));
+        // SAFETY: 同上
+        unsafe { std::env::set_var(ALT, "alt-second") };
+        assert_eq!(flag.get_value().as_deref(), Some("alt-second"));
     }
 
     /// bd 3317m(c)：`EnvFlag` 的空串与布尔语义对齐 Go。
@@ -268,7 +311,7 @@ mod tests {
         let _g = LOCK.lock();
 
         let name = "xray.test.3317m.flag";
-        // 每次用新 EnvFlag（内部 OnceLock 缓存，跨断言不可复用）。
+        // 每次设值后现读（EnvFlag 不缓存，同一实例跨断言亦可见新值）。
         let with = |value: Option<&str>| {
             // SAFETY: 测试持全局锁串行化 env 访问（进程内无并发读者）。
             unsafe {
@@ -278,7 +321,7 @@ mod tests {
                 }
             }
             let flag = EnvFlag::new(name);
-            let got = (flag.get_value().map(str::to_owned), flag.get_value_as_bool());
+            let got = (flag.get_value(), flag.get_value_as_bool());
             // SAFETY: 同上；恢复干净态，不把测试值泄漏给同进程其它测试。
             unsafe { std::env::remove_var(name) };
             got

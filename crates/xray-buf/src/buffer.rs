@@ -11,10 +11,14 @@ use bytes::{Buf, Bytes, BytesMut};
 
 use crate::alloc;
 
-/// Buffer 内部存储双态。
+/// Buffer 内部存储三态。
 enum Inner {
     /// 池化管理：Drop / release 归还分配池。
     Pooled(BytesMut),
+    /// 外部所有权可变（[`Buffer::from_bytes`] 接管外部 `BytesMut`）。
+    /// 非池来源：Drop / release 直接释放，**不回池**（外部块的容量任意，
+    /// 恰好等于标准档时入池会污染分层）。
+    Unmanaged(BytesMut),
     /// 外部所有权冻结只读（hyper/h2 chunk 经 [`Buffer::from_bytes_frozen`] 进入）。
     /// 非池来源：Drop 直接释放。首次可变访问写时复制（引用计数唯一则零拷贝转正）。
     Frozen(Bytes),
@@ -81,14 +85,15 @@ impl Buffer {
         Self { inner: Inner::Pooled(inner), start: 0, end: 0, udp: None }
     }
 
-    /// 从外部数据构造缓冲区（非池化管理）。
+    /// 从外部数据构造缓冲区（非池化所有权，可继续可变写）。
     ///
     /// 写游标设置为数据末尾，即所有数据都可读。
-    /// 释放时容量不匹配池分层会直接丢弃。
+    /// 释放 / Drop 直接丢弃，**不回池**：外部块的容量任意，容量恰好等于标准档
+    /// （2/8/32/64/128 KiB）时标 Pooled 会把它留在池里污染分层。
     pub fn from_bytes(data: impl Into<BytesMut>) -> Self {
         let inner = data.into();
         let end = inner.len();
-        Self { inner: Inner::Pooled(inner), start: 0, end, udp: None }
+        Self { inner: Inner::Unmanaged(inner), start: 0, end, udp: None }
     }
 
     /// 持有外部 `Bytes`（零拷贝只读入口，所有权转移 freeze）。
@@ -111,15 +116,16 @@ impl Buffer {
     /// Vec 的任意值，若标 Pooled，Drop 会把它按实际 capacity 回池（alloc::release
     /// 按 capacity 选层、alloc 取层不验容量），小容量假块污染池分层 + TLS_CACHE
     /// 粘线程，下游拿到后写入触发重分配/行为错乱——节点级选择性死亡
-    /// （2026-10-17 us1 cdn 钉死节点实证）。Frozen 写路径走 COW 转正，读零拷贝。
+    /// （2026-10-17 us1 cdn 钉死节点实证）。Frozen 写路径走 COW 转**非池**可变块，读零拷贝。
     pub fn from_vec(data: Vec<u8>) -> Self {
         let end = data.len();
         Self { inner: Inner::Frozen(Bytes::from(data)), start: 0, end, udp: None }
     }
 
-    /// 写路径统一入口：`Frozen` → `Pooled` 写时复制（COW）。
+    /// 写路径统一入口：`Frozen` → `Unmanaged` 写时复制（COW）。
     ///
-    /// frozen 是非池只读所有权，首次可变访问转正为普通 `BytesMut`；
+    /// frozen 是非池只读所有权，首次可变访问转正为可变外部块（**非池**：
+    /// 其内存来自外部分配，容量任意，回池会污染分层）；
     /// 引用计数唯一走 `try_into_mut` 零拷贝，共享才真实拷贝——永不 panic，
     /// 只读 relay 热路径（`bytes()`/`advance`/`split_to`）完全不经过这里。
     fn pooled_mut(&mut self) -> &mut BytesMut {
@@ -133,10 +139,10 @@ impl Buffer {
                     m
                 },
             };
-            self.inner = Inner::Pooled(converted);
+            self.inner = Inner::Unmanaged(converted);
         }
         match &mut self.inner {
-            Inner::Pooled(m) => m,
+            Inner::Pooled(m) | Inner::Unmanaged(m) => m,
             Inner::Frozen(_) => unreachable!("上一分支已转正"),
         }
     }
@@ -163,7 +169,7 @@ impl Buffer {
     #[inline]
     pub fn bytes(&self) -> &[u8] {
         match &self.inner {
-            Inner::Pooled(m) => &m[self.start..self.end],
+            Inner::Pooled(m) | Inner::Unmanaged(m) => &m[self.start..self.end],
             Inner::Frozen(b) => &b[self.start..self.end],
         }
     }
@@ -246,7 +252,7 @@ impl Buffer {
     #[inline]
     pub fn capacity(&self) -> usize {
         match &self.inner {
-            Inner::Pooled(m) => m.capacity(),
+            Inner::Pooled(m) | Inner::Unmanaged(m) => m.capacity(),
             Inner::Frozen(b) => b.len(),
         }
     }
@@ -559,6 +565,16 @@ impl Buffer {
                 self.end = remaining;
                 Inner::Pooled(front)
             },
+            Inner::Unmanaged(m) => {
+                // 同 Pooled 的 O(1) 分割，两半都保持非池所有权。
+                if self.start > 0 {
+                    m.advance(self.start);
+                }
+                let front = m.split_to(n);
+                self.start = 0;
+                self.end = remaining;
+                Inner::Unmanaged(front)
+            },
             Inner::Frozen(b) => {
                 // 底层不动：返回切片，原缓冲纯游标推进
                 let front = b.slice(self.start..split_end);
@@ -586,6 +602,15 @@ impl Buffer {
                 self.end = remaining;
                 Inner::Pooled(front)
             },
+            Inner::Unmanaged(m) => {
+                if self.start > 0 {
+                    m.advance(self.start);
+                }
+                let front = m.split_to(n);
+                self.start = 0;
+                self.end = remaining;
+                Inner::Unmanaged(front)
+            },
             Inner::Frozen(b) => {
                 let front = b.slice(self.start..split_end);
                 self.start = split_end;
@@ -605,7 +630,7 @@ impl Buffer {
     pub fn into_bytes(mut self) -> Bytes {
         let logical = self.len();
         match &mut self.inner {
-            Inner::Pooled(m) => {
+            Inner::Pooled(m) | Inner::Unmanaged(m) => {
                 // 取出所有权：尾部余块随 Bytes 离开池（与 `split()` 的旧行为一致），
                 // 也避免把「部分容量」的块按错误分层归还给池。
                 let mut owned = std::mem::replace(m, BytesMut::new());
@@ -651,7 +676,8 @@ impl Buffer {
     /// 释放缓冲区回池中。
     ///
     /// 对应 Go 的 `Buffer.Release()`。重置游标并归还 `BytesMut` 到分配池。
-    /// Frozen 变体（[`Buffer::from_bytes_frozen`] 非池来源）直接释放，**不回池**。
+    /// 非池来源（[`Buffer::from_bytes`] 的外部可变块 /
+    /// [`Buffer::from_bytes_frozen`]）直接释放，**不回池**。
     pub fn release(&mut self) {
         self.start = 0;
         self.end = 0;
@@ -662,6 +688,7 @@ impl Buffer {
                 let old = std::mem::replace(m, BytesMut::new());
                 alloc::release(old);
             },
+            Inner::Unmanaged(m) => *m = BytesMut::new(),
             Inner::Frozen(b) => *b = Bytes::new(),
         }
     }
@@ -670,7 +697,7 @@ impl Buffer {
     #[inline]
     pub fn is_released(&self) -> bool {
         match &self.inner {
-            Inner::Pooled(m) => m.capacity() == 0,
+            Inner::Pooled(m) | Inner::Unmanaged(m) => m.capacity() == 0,
             Inner::Frozen(b) => b.is_empty(),
         }
     }
@@ -678,7 +705,7 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // 只有池化分支回池；Frozen 非池来源随 Bytes 引用计数自然释放。
+        // 只有池化分支回池；Unmanaged/Frozen 非池来源随底层分配自然释放。
         if let Inner::Pooled(m) = &mut self.inner {
             if m.capacity() > 0 {
                 self.start = 0;
@@ -790,6 +817,21 @@ mod tests {
         let buf = Buffer::from_bytes(BytesMut::from("hello"));
         assert_eq!(buf.len(), 5);
         assert_eq!(buf.bytes(), b"hello");
+    }
+
+    /// #682（i27r5）：`from_bytes` 的外部块是非池所有权——即使容量恰等于
+    /// 标准档，release 也不得入池（入池会污染分层、下游拿到不足额块）。
+    #[test]
+    fn test_from_bytes_not_returned_to_pool() {
+        let _g = init();
+        let mut buf = Buffer::from_bytes(BytesMut::with_capacity(alloc::DEFAULT_SIZE));
+        assert_eq!(buf.write_from(b"x"), 1);
+        let before = alloc::stats();
+        buf.release();
+        drop(buf);
+        let after = alloc::stats();
+        assert_eq!(after.resident_blocks, before.resident_blocks, "外部块不得入全局分片池");
+        assert_eq!(after.tls_bytes, before.tls_bytes, "外部块不得入 TLS 缓存");
     }
 
     #[test]

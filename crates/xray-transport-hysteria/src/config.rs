@@ -31,6 +31,12 @@ pub const AUTH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// 恶意客户端可用大 body × 并发放大约 8MiB/流。超限回 413 并停止读流。
 pub const MAX_MASQ_BODY_BYTES: usize = 8 * 1024 * 1024;
 
+/// masq 文件体流式写出的单块上限（GH #238）。
+///
+/// GET 静态文件按本尺寸逐块读+写：每请求常驻内存 = 一块（外加 h3 流控窗），
+/// 与文件大小无关；64 KiB 是吞吐/唤醒的常规折中。
+pub const MASQ_STREAM_CHUNK: usize = 64 * 1024;
+
 // ===== HTTP 头部常量 =====
 
 /// HTTP Host（对应 Go `URLHost = "hysteria"`）。

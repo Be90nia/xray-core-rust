@@ -40,6 +40,21 @@
 //!   outbound_mux_concurrency`，bd 1sl22 revert）——xdrive 的 lint 只**要求** mux
 //!   开启，不触碰该缺省。
 //!
+//! ## 读侧大小闸（与 Go 的有意偏离，内存安全优先）
+//!
+//! 读侧对端可控的段/帧大小，一律以**本端 `segmentBytes` 为硬上限**：超过 ⇒
+//! `InvalidData` typed 错误 + 留痕，**不截断、不入通道、不缓存毒对象**
+//! （WAL 段体、槽帧声明、槽段体、槽 description、接受端首段五道闸）。
+//!
+//! **与 Go 的宽松口径有意偏离**：Go 允许对端用更大的 `segmentBytes` 落盘，本仓
+//! 直接 fail-closed 断连——理由是内存安全优先（对端声明的大小不可作为本端的
+//! 分配依据）。后果：两侧 `segmentBytes` 必须对称（非对称部署 ⇒ 断连）；
+//! 对称配置（两侧同参；Go interop 用的 64KiB 与 16KiB 两组均不受影响）行为不变。
+//!
+//! 已知残留：单对象的**瞬时**物化仍可能发生（WAL `storage.get()` 先物化后判限；
+//! 对端谎报小 size、实给大 body 同理）——与 Go 同款，彻底消除需给 `Storage`
+//! 加限长读 API（公共 trait 变更 ⇒ 另票，本仓不在此改）。
+//!
 //! ## 任务托管（§3.5.6 ①类）
 //!
 //! WAL flush/reader/discard 循环挂每连接 `SessionTasks`；listener 的

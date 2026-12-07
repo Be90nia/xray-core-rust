@@ -476,7 +476,10 @@ impl ClientWorker {
         // payload Buffer（cap 8KB、len 常小）若进 BufferedWriter 缓冲分支
         // （len <= cap/2）会滞留到 close 才落盘，破坏全双工时序。
         let mut output = BufferedWriter::new(link.writer);
-        output.set_buffered(false);
+        // 新建即空 ⇒ 关档 flush 无 I/O，失败按调度失败处理。
+        if output.set_buffered(false).await.is_err() {
+            return false;
+        }
         session.set_output(output).await;
 
         let global_id = if dest.network() == Network::UDP && inbound.is_none() {

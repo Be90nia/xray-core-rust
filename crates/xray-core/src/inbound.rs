@@ -858,7 +858,7 @@ pub(crate) async fn serve_mixed_conn<S>(
             };
             // bd 2b1c：access 带 from（process/source 规则 + access log 来源）
             let access = http_inbound_access(&stream, peer);
-            if hs.method != "CONNECT" {
+            if !hs.method.eq_ignore_ascii_case("CONNECT") {
                 // P1-1：此分支此前只处理一个请求就断连，与响应头写出的
                 // keep-alive 承诺矛盾；plain 处置语义与 serve_http 同款。
                 match handle_plain_http(&mut stream, &hs, Arc::clone(&handler), access).await {
@@ -953,7 +953,7 @@ pub async fn serve_http(
                     // 2. Plain HTTP proxy（GET/POST 等）
                     // bd 2b1c：access 必须带 from（process/source 规则 + access log 来源）
                     let access = http_inbound_access(&stream, peer);
-                    if hs.method != "CONNECT" {
+                    if !hs.method.eq_ignore_ascii_case("CONNECT") {
                         // ft58 S1 keep-alive：成功转发后不关连接，按响应可定界性与客户端
                         // close 语义回循环读下一请求（Go server.go Start + errWaitAnother；
                         // 连接语义为 HTTP/1.1 默认 keep-alive，客户端 close token 收尾关闭）。
@@ -2252,9 +2252,10 @@ pub(crate) async fn bind_ss_udp(
     let listen = std::net::SocketAddr::new(bound.ip(), bound.port());
     // 走掩码 UDP 监听专用绑定：Windows 上关掉 ICMP-unreachable 的错误上报
     // （bd quznp；否则一个伪造包就能让 xdns 的 recv 泵拿假错误自旋）。
+    // 保留底层 kind（AddrInUse 等）：调用方与测试按错误语义判别，不靠文案漂移。
     let sock = xray_transport::udp::bind_udp_no_connreset(listen)
         .await
-        .map_err(|e| std::io::Error::other(format!("ss udp bind {listen}: {e}")))?;
+        .map_err(|e| std::io::Error::new(e.kind(), format!("ss udp bind {listen}: {e}")))?;
     // finalmask.udp（bd 05js，Go udp/hub.go:71-77 WrapPacketConnServer）：
     // recv 侧 decode、回包 send_to 侧 encode；未配置 → 裸 socket 原样。
     match udpmask {
@@ -6080,9 +6081,10 @@ pub(crate) fn build_vmess_validator(
                 })
                 .map_err(|e| std::io::Error::other(format!("vmess account parse: {e}")))?;
             let user = VmessMemoryUser::new(email, account).with_level(level);
-            if let Err(e) = VmessValidator::add(&validator, user) {
-                tracing::warn!(error = %e, "skip vmess user during validator build");
-            }
+            // Go `proxy/vmess/inbound/inbound.go:126-130`：用户初始化失败（重名
+            // email = AddUser 报错）即整入站拒启，不 warn+skip。
+            VmessValidator::add(&validator, user)
+                .map_err(|e| std::io::Error::other(format!("vmess user: {e}")))?;
         }
     }
     Ok(std::sync::Arc::new(validator))
@@ -8819,9 +8821,26 @@ mod tests {
     async fn ss_udp_binds_configured_listen_addr_and_fails_visible() {
         let sockopt = xray_transport::sockopt::SocketOptions::default();
 
-        let tcp = InboundTcpListener::bind("127.0.0.1:0", sockopt.clone()).await.expect("tcp bind");
+        // TCP 的 0 号端口只保证 TCP 空间空闲：UDP 端口空间独立，同号的 UDP 端口可能正被
+        // 并行用例/进程占住（PR #809 Test 实锤 EADDRINUSE，bd hmwnk）⇒ AddrInUse 就换一个
+        // TCP 端口重来（有界）；其它错误立即上抛，不掩盖。
+        const MAX_BIND_ATTEMPTS: u32 = 8;
+        let mut attempt = 0;
+        let (tcp, udp) = loop {
+            attempt += 1;
+            let tcp =
+                InboundTcpListener::bind("127.0.0.1:0", sockopt.clone()).await.expect("tcp bind");
+            match bind_ss_udp(&tcp, None).await {
+                Ok(udp) => break (tcp, udp),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse && attempt < MAX_BIND_ATTEMPTS =>
+                {
+                    drop(tcp);
+                },
+                Err(e) => panic!("ss udp bind（已换 {attempt} 个端口仍失败）: {e}"),
+            }
+        };
         let tcp_port = tcp.local_addr().expect("tcp local addr").port();
-        let udp = bind_ss_udp(&tcp, None).await.expect("ss udp bind");
         let bound = udp.local_addr().expect("udp local addr");
         assert_eq!(
             bound.ip(),
@@ -8856,9 +8875,14 @@ mod tests {
                 ),
             }
         };
-        assert!(
-            bind_ss_udp(&tcp2, None).await.is_err(),
-            "UDP bind 失败必须上抛（fail-visible），不得静默禁用 UDP relay"
+        let err = bind_ss_udp(&tcp2, None)
+            .await
+            .err()
+            .expect("UDP bind 失败必须上抛（fail-visible），不得静默禁用 UDP relay");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "占用端口上的 UDP bind 应以 AddrInUse 失败（按语义而非文案判别），实际: {err}"
         );
     }
 
@@ -13047,6 +13071,23 @@ mod tests {
         let validator = super::build_vmess_validator(&data).unwrap();
         use xray_proxy_vmess::Validator as VmessValidatorTrait;
         assert_eq!(VmessValidatorTrait::count(&*validator), 2);
+    }
+
+    /// GH #552：重名 email 拒绝整入站构建（Go `AddUser` → `New` 返回错误）。
+    #[test]
+    fn build_vmess_validator_duplicate_email_rejected() {
+        let settings = serde_json::json!({
+            "clients": [
+                { "id": "66ad4540-b58c-4ad2-9926-ea63445a9b57", "email": "a@example.com" },
+                { "id": "11111111-2222-3333-4444-555555555555", "email": "A@Example.com" }
+            ],
+        });
+        let data = serde_json::to_vec(&settings).unwrap();
+        let err = match super::build_vmess_validator(&data) {
+            Ok(_) => panic!("duplicate email must reject the inbound"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("already exists"), "{err}");
     }
 
     #[test]
