@@ -134,14 +134,17 @@ async fn pump_hysteria_udp(
     // up: duplex rd → XUDP 帧解析 → UdpMessage → InterConn write
     let up = async move {
         let mut accum: Vec<u8> = Vec::new();
+        // 解析游标（GH #229）：逐帧 `drain(..consumed)` 在一次 8 KiB 读含 N 个小帧时
+        // 会做 N 次前端 memmove；改为只推进 offset，读入新字节前一次压实。
+        let mut off = 0usize;
         let mut buf = vec![0u8; 8 * 1024];
         // wire 帧缓冲随 pump 持久化（clear + 复用容量），消每包一次堆分配
         let mut wire: Vec<u8> = Vec::new();
         loop {
             // 先把 accum 里能切的帧消费完；流结束帧（End）与 link EOF 同路径收尾
             loop {
-                match parse_and_forward(&up_conn, &mut accum, &default_addr, &mut wire).await {
-                    Ok(UplinkStep::Frame) => {},
+                match parse_and_forward(&up_conn, &accum, off, &default_addr, &mut wire).await {
+                    Ok(UplinkStep::Frame(next)) => off = next,
                     Ok(UplinkStep::NeedMore) => break,
                     Ok(UplinkStep::Ended) => return,
                     Err(e) => {
@@ -149,6 +152,11 @@ async fn pump_hysteria_udp(
                         return;
                     },
                 }
+            }
+            // 整轮解析后的唯一一次压实：残尾（不完整帧）字节原样保留。
+            if off > 0 {
+                accum.drain(..off);
+                off = 0;
             }
             match rd.read(&mut buf).await {
                 Ok(0) => return, // link EOF
@@ -246,8 +254,8 @@ async fn pump_hysteria_udp(
 /// 上行拆帧结论（parse_and_forward 的返回值）。
 #[derive(Debug, PartialEq, Eq)]
 enum UplinkStep {
-    /// 消费了一帧，`accum` 里可能还有完整帧
-    Frame,
+    /// 消费了一帧；值为下一帧起点的绝对 offset（`accum` 里可能还有完整帧）
+    Frame(usize),
     /// `accum` 为空或帧不完整：等更多字节
     NeedMore,
     /// 读到流结束帧（XUDP End）：上行 EOF 收尾，不再等承载
@@ -259,14 +267,15 @@ enum UplinkStep {
 /// 致命错误返回 `Err`。
 async fn parse_and_forward(
     conn: &Arc<InterConn>,
-    accum: &mut Vec<u8>,
+    accum: &[u8],
+    off: usize,
     default_addr: &str,
     wire: &mut Vec<u8>,
 ) -> io::Result<UplinkStep> {
-    if accum.is_empty() {
+    if accum[off..].is_empty() {
         return Ok(UplinkStep::NeedMore);
     }
-    let pkt = match classify_frame(&accum[..]) {
+    let pkt = match classify_frame(&accum[off..]) {
         ParsedFrame::Frame(pkt) => pkt,
         // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
         ParsedFrame::Ended => return Ok(UplinkStep::Ended),
@@ -287,14 +296,14 @@ async fn parse_and_forward(
         addr,
         data: pkt.data.to_vec(),
     };
-    accum.drain(..consumed);
     if let Err(e) = write_udp_message(conn, &msg, wire).await {
         // 对齐 Go UDPWriter（client.go:209-223）：DatagramTooLarge 属可恢复
         // 错误——丢弃本包继续（UDP 语义），不杀 relay 会话。
         DISPATCH_LOG.debug(format!("hysteria udp up forward error: {e}"));
     }
-    Ok(UplinkStep::Frame)
+    Ok(UplinkStep::Frame(off + consumed))
 }
+
 /// QUIC datagram 单帧 payload 上限：1200（Go `hysteria.MaxDatagramFrameSize`）
 /// − 4（InterConn session id 信封）− 9（quinn `Datagram::SIZE_BOUND` 帧界）=
 /// 1187，保证加信封后的 datagram 不超对端上限。超限消息按 Go `UDPWriter`
@@ -401,7 +410,9 @@ pub fn make_hysteria_dial_fn(
             let dial_dest = DialDestination { udp_addr, host: server_name.clone() };
 
             let proto_config = Arc::new(ProtoConfig {
-                auth: config.auth.clone(),
+                // 配置语法 `base64:` 只属入站配置面，不上 wire（GH #255）：header 值
+                // 走 `auth_header_value` 规范化一次，连接池之前定值。
+                auth: config.auth_header_value().to_string(),
                 udp_idle_timeout: config.udp_idle_timeout_secs as i64,
                 ..ProtoConfig::default()
             });
@@ -682,6 +693,65 @@ mod tests {
         })
         .await
         .expect("timed out waiting for echo frame")
+    }
+
+    /// 多完整帧 + 残尾：游标只推进已消费字节、NeedMore 不推进，残尾字节原样留待
+    /// 下一次读入（GH #229：一次读含 N 小帧不再 N 次前端 memmove）。
+    #[tokio::test]
+    async fn parse_and_forward_multi_frame_keeps_partial_tail() {
+        let local: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let conn = Arc::new(InterConn::new(local, remote, 1, 8));
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::<Bytes>::new()));
+        {
+            let sent = Arc::clone(&sent);
+            conn.set_write_fn(move |payload| {
+                let sent = Arc::clone(&sent);
+                async move {
+                    sent.lock().push(payload);
+                    Ok(())
+                }
+            });
+        }
+
+        let dest =
+            Destination::new(Address::new_domain("d.example.com"), Port::new(53), Network::UDP);
+        let mut frames = Vec::new();
+        {
+            let mut pw = PacketWriter::new(&mut frames, dest, [9u8; 8]);
+            pw.write_packet(b"one").unwrap();
+            pw.write_packet(b"two").unwrap();
+        }
+        let two_frames_len = frames.len();
+        // 第三帧只到 3 字节（残尾）
+        let mut third = Vec::new();
+        {
+            let alt =
+                Destination::new(Address::new_domain("e.example.com"), Port::new(53), Network::UDP);
+            let mut pw = PacketWriter::new(&mut third, alt, [9u8; 8]);
+            pw.write_packet(b"three").unwrap();
+        }
+        frames.extend_from_slice(&third[..3]);
+
+        let mut accum = frames;
+        let mut off = 0usize;
+        let mut wire = Vec::new();
+        for index in 0..2 {
+            let step =
+                parse_and_forward(&conn, &accum, off, "d.example.com:53", &mut wire).await.unwrap();
+            let UplinkStep::Frame(next) = step else {
+                panic!("第 {index} 帧应被消费，got {step:?}");
+            };
+            assert!(next > off, "游标必须前进");
+            off = next;
+        }
+        assert_eq!(off, two_frames_len, "两帧消费后游标 = 两帧总长");
+        let step =
+            parse_and_forward(&conn, &accum, off, "d.example.com:53", &mut wire).await.unwrap();
+        assert_eq!(step, UplinkStep::NeedMore, "残尾不足一帧 → 等更多字节");
+        accum.drain(..off);
+        assert_eq!(accum.as_slice(), &third[..3], "压实后残尾字节原样保留");
+        assert_eq!(sent.lock().len(), 2, "恰好写出两帧");
     }
 
     /// 多会话并发：两次 UDP dial 得到两条独立 session，回包不串台。

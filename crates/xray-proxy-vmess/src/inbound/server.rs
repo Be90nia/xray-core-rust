@@ -37,7 +37,6 @@ use crate::{
         generate_chacha20poly1305_key,
         server::{ServerSession, SessionHistory},
     },
-    error::VmessError,
     inbound::chunk_stream::{ChunkReader, ChunkWriter, ClosingPipeWriter},
     request_option,
     validator::TimedUserValidator,
@@ -294,32 +293,31 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let (header, user) = match decoded {
         Ok(v) => v,
         Err(e) => {
-            // Go `server.go::DecodeRequestHeader`：认证失败先 AcknowledgeReceive（已读
-            // 字节），裸 TCP 连接再读走 drainer 决定的字节数才关闭（防时序指纹）。
             let err = std::io::Error::other(format!("vmess decode header: {e}"));
+            // Go `server.go::DecodeRequestHeader`：只有 authID 查表失败与 AEAD 头
+            // 读/解密失败先 AcknowledgeReceive 再 drain（裸 TCP/Unix）；初始 16B
+            // 短读与解密后校验失败（checksum/地址/重放会话/security）直接关闭。
             if is_drain {
-                use xray_common::drain::{BehaviorSeedLimitedDrainer, Drainer as _};
-                let drainer = BehaviorSeedLimitedDrainer::new(
-                    crate::validator::Validator::behavior_seed(validator.as_ref()) as i64,
-                    16 + 38,
-                    3266,
-                    64,
-                );
-                // Go server.go:137 drainConnection 恒 acknowledge buffer.Len()=16
-                //（auth_id）；解密失败分支（server.go:167-169）另 acknowledge
-                // OpenVMessAEADHeader 回传的 AEAD 层精确 bytesRead（73fr：原先
-                // 固定 16 近似，伪造头场景关闭前读取总量与 Go 可辨）。
-                drainer.acknowledge_receive(16);
-                if let VmessError::AeadReadFailed { should_drain: true, bytes_read, .. } = &e {
-                    drainer.acknowledge_receive(*bytes_read);
+                if let Some(aead_bytes) = e.drain_ack_bytes() {
+                    use xray_common::drain::{BehaviorSeedLimitedDrainer, Drainer as _};
+                    let drainer = BehaviorSeedLimitedDrainer::new(
+                        crate::validator::Validator::behavior_seed(validator.as_ref()) as i64,
+                        16 + 38,
+                        3266,
+                        64,
+                    );
+                    // drainConnection 恒 acknowledge buffer.Len()=16（auth_id）；
+                    // AEAD 解密失败分支另 acknowledge AEAD 层精确 bytesRead。
+                    drainer.acknowledge_receive(16);
+                    drainer.acknowledge_receive(aead_bytes);
+                    // drain 受同一 handshake deadline 限制（Go SetReadDeadline 覆盖
+                    // decode+drain 总时长）。
+                    let _ = xray_frame::deadline::timeout(
+                        drainer.drain(&mut stream_r),
+                        handshake_deadline.remaining(),
+                    )
+                    .await;
                 }
-                // drain 受同一 handshake deadline 限制（Go SetReadDeadline 覆盖
-                // decode+drain 总时长；原硬编码 4s 偏离 policy 缺省 60s）
-                let _ = xray_frame::deadline::timeout(
-                    drainer.drain(&mut stream_r),
-                    handshake_deadline.remaining(),
-                )
-                .await;
             }
             return Err(err);
         },
@@ -775,6 +773,120 @@ mod tests {
             as Arc<dyn DispatchHandler>;
         ohm.set_default(bridge);
         ohm
+    }
+
+    /// 记录被读走字节数的内存流（GH #554 drain 行为测试）。
+    struct CountingStream {
+        data: Vec<u8>,
+        pos: usize,
+        read: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingStream {
+        fn new(data: Vec<u8>) -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+            let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (Self { data, pos: 0, read: Arc::clone(&read) }, read)
+        }
+    }
+
+    impl AsyncRead for CountingStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let rest = &self.data[self.pos..];
+            let n = rest.len().min(buf.remaining());
+            buf.put_slice(&rest[..n]);
+            self.pos += n;
+            self.read.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for CountingStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 对给定字节流跑一次请求头解码，返回 (结果, 实际读走字节数)。
+    async fn run_header_case(
+        stream: Vec<u8>,
+        validator: Arc<TimedUserValidator>,
+    ) -> (std::io::Result<()>, usize) {
+        let ohm = make_ohm_with_freedom();
+        let handler = ohm.get_default_handler().expect("default handler");
+        let history = Arc::new(SessionHistory::new());
+        let (io, read) = CountingStream::new(stream);
+        let res = handle_connection(
+            io,
+            &handler,
+            &validator,
+            &history,
+            true,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        (res, read.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// GH #554：invalid user（authID 查表失败）按 Go 语义 drain 后备字节。
+    #[tokio::test]
+    async fn unknown_user_drains_extra_bytes() {
+        let mut stream = vec![0u8; 16]; // 未注册 authID
+        stream.extend_from_slice(&[0u8; 4096]); // 供 drain 消费
+        let (res, read) = run_header_case(stream, Arc::new(TimedUserValidator::new())).await;
+        assert!(res.is_err());
+        assert!(read > 16, "drain must consume beyond authID, read={read}");
+    }
+
+    /// GH #554：AEAD length 解密失败 → drain（Go `OpenVMessAEADHeader` 错误）。
+    #[tokio::test]
+    async fn aead_decrypt_failure_drains() {
+        let (validator, cmd_key) = make_validator_with_user();
+        let client = ClientSession::new();
+        let dest = Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(80));
+        let header = RequestHeader::new(VERSION, Command::Tcp, dest, SecurityType::Aes128Gcm);
+        let mut sealed = client.encode_request_header(&header, &cmd_key).expect("encode");
+        sealed[20] ^= 0xFF; // 破坏 18B 加密 length（offset 16..34）的 tag
+        sealed.extend_from_slice(&[0u8; 4096]);
+        let (res, read) = run_header_case(sealed, validator).await;
+        assert!(res.is_err());
+        assert!(read > 42, "AEAD failure must drain beyond 16B authID + 26B AEAD, read={read}");
+    }
+
+    /// GH #554：解密后校验失败（security=AUTO）直接关闭，不 drain。
+    #[tokio::test]
+    async fn post_decrypt_validation_failure_does_not_drain() {
+        let (validator, cmd_key) = make_validator_with_user();
+        let client = ClientSession::new();
+        let dest = Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(80));
+        let header = RequestHeader::new(VERSION, Command::Tcp, dest, SecurityType::Auto);
+        let sealed = client.encode_request_header(&header, &cmd_key).expect("encode");
+        let mut stream = sealed.clone();
+        stream.extend_from_slice(&[0u8; 4096]);
+        let (res, read) = run_header_case(stream, validator).await;
+        assert!(res.is_err());
+        assert_eq!(read, sealed.len(), "post-decrypt rejection must not drain");
     }
 
     /// 端到端测试核心：VMess client → serve_vmess → freedom → echo。

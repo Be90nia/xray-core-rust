@@ -90,6 +90,11 @@ pub enum VmessError {
     #[error("invalid user: {0}")]
     InvalidUser(String),
 
+    /// 用户 email 重复（Go `proxy/vmess/inbound/inbound.go:171`
+    /// `User <email> already exists.`，大小写不敏感）。
+    #[error("User {0} already exists.")]
+    UserAlreadyExists(String),
+
     /// padding 读取失败。
     #[error("failed to read padding")]
     ReadPaddingFailed,
@@ -151,6 +156,30 @@ pub enum VmessError {
     NotImplemented(&'static str),
 }
 
+impl VmessError {
+    /// 请求头解码失败的 drain 资格，对齐 Go `proxy/vmess/encoding/server.go:132-186`
+    /// `DecodeRequestHeader`：只有 authID 查表失败（Go `default` = invalid user，
+    /// 含时间戳/重放）与 AEAD 头读/解密失败走 `drainConnection`；初始 16B 短读
+    /// 和解密后校验失败（checksum/地址/重放会话/security）直接返回。
+    ///
+    /// 返回需额外 acknowledge 的 AEAD 层已读字节（Go `AcknowledgeReceive(bytesRead)`；
+    /// 仅 `should_drain` 分支计数，读流失败为 0）。`None` = 不 drain。
+    #[must_use]
+    pub fn drain_ack_bytes(&self) -> Option<usize> {
+        match self {
+            Self::UserNotFound
+            | Self::NegativeTime
+            | Self::InvalidTime
+            | Self::Replay
+            | Self::InvalidUser(_) => Some(0),
+            Self::AeadReadFailed { should_drain, bytes_read, .. } => {
+                Some(if *should_drain { *bytes_read } else { 0 })
+            },
+            _ => None,
+        }
+    }
+}
+
 /// VMess crate 的统一 Result 类型别名。
 pub type Result<T> = std::result::Result<T, VmessError>;
 
@@ -202,6 +231,43 @@ mod tests {
         let crypto_err = CryptoError::InvalidKeyLength(8);
         let err: VmessError = crypto_err.into();
         assert!(matches!(err, VmessError::Crypto(_)));
+    }
+
+    /// GH #554：drain 资格对照 Go `server.go::DecodeRequestHeader` 各失败阶段。
+    #[test]
+    fn drain_ack_bytes_matches_go_failure_stages() {
+        // authID 查表失败（Go `default` invalid user，含时间/重放）→ drain。
+        for err in [
+            VmessError::UserNotFound,
+            VmessError::NegativeTime,
+            VmessError::InvalidTime,
+            VmessError::Replay,
+            VmessError::InvalidUser("x".into()),
+        ] {
+            assert_eq!(err.drain_ack_bytes(), Some(0), "{err:?}");
+        }
+        // AEAD 读/解密失败 → drain；should_drain 决定额外 acknowledge 的字节。
+        assert_eq!(
+            VmessError::AeadReadFailed { msg: "x".into(), should_drain: true, bytes_read: 26 }
+                .drain_ack_bytes(),
+            Some(26)
+        );
+        assert_eq!(
+            VmessError::AeadReadFailed { msg: "x".into(), should_drain: false, bytes_read: 26 }
+                .drain_ack_bytes(),
+            Some(0)
+        );
+        // 初始 16B 短读（Io）与解密后校验失败 → 不 drain。
+        for err in [
+            VmessError::Io(std::io::Error::other("eof")),
+            VmessError::ReadRequestHeaderFailed,
+            VmessError::InvalidAuth,
+            VmessError::DuplicateSession,
+            VmessError::UnknownSecurityType(2),
+            VmessError::ReadPaddingFailed,
+        ] {
+            assert_eq!(err.drain_ack_bytes(), None, "{err:?}");
+        }
     }
 
     #[test]

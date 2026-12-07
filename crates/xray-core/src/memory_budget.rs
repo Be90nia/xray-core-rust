@@ -37,6 +37,12 @@
 //!    `not memory`，**禁**乘条数记成内存。固定面则**逐项**入硬账
 //!    （[`startup_fixed_floor_items_for_with_inflight`]）——xray_buf 池/共享块池/
 //!    DNS 缓存/TLS session cache/握手在途各自可见，合计不变。
+//!
+//!    **xdrive 每会话 WAL 面（bd 8e4fn / GH #729）**：账面按每个端点的归一化
+//!    `segmentBytes`/`concurrency` 派生（运行时同一份 `Params` 的
+//!    `session_wal_buffer_bytes`，旧缺省常量只作设置缺失回退）。装配期零会话 ⇒
+//!    仍不进硬账；但**派生的每会话最坏上界超实例预算即拒启**（配置级理论最坏，
+//!    不属「预算不足不得拒启」的瞬时面；运行时 `dial`/`serve` 同闸 fail-visible）。
 //! 4. **UDP dispatch 会话面（bd rmbby）**：每会话**常驻** `UDP_SESSION_RESIDENT_BYTES` （8KiB
 //!    池化读缓冲，建会话即占）进硬账——条数按**余量口径**反解 （余额 ÷ 常驻字节，上界 =
 //!    `MAX_UDP_SESSIONS`）并写进执行点 （`plan::set_effective_max_udp_sessions`，dispatcher
@@ -299,9 +305,11 @@ pub fn budget_report_with(
     let mut quic_endpoints = 0usize;
     let mut splithttp = 0usize;
     // xdrive 端点数与其中 h3 分支数（bd yc54c G5）：h3 连接窗入硬账（同 D-03 口径），
-    // WAL 会话缓冲面上限面。
+    // WAL 会话缓冲面上限面（账面按配置归一化派生，bd 8e4fn / GH #729）。
     let mut xdrive_endpoints = 0usize;
     let mut xdrive_h3_endpoints = 0usize;
+    let mut xdrive_wal_booked = 0usize;
+    let mut xdrive_wal_cap_max = 0usize;
     // masque 端点数（bd anygg G3 / 规划 R14 B4.6）：masque 一体 inbound/outbound 与
     // 纯 transport 形态都带 `network:"masque"` ⇒ 统一按 streamSettings 计数；每条
     // 连接一条 CONNECT-IP 隧道（R15 shortcut），隧道 h2 send_buf 上界入硬账。
@@ -335,6 +343,30 @@ pub fn budget_report_with(
                 xdrive_endpoints += 1;
                 if xdrive_h3(ss) {
                     xdrive_h3_endpoints += 1;
+                }
+                // 每会话 WAL 账面与运行时同一份归一化参数（bd 8e4fn / GH #729）：
+                // 配置放大的 `segmentBytes`/`concurrency` 必须反映到账本，超实例
+                // 预算即拒启（issue 口径：fail visibly，禁拿缺省常量冒充）。
+                let wal_params = xdrive_wal_params(ss);
+                let session_bytes = wal_params
+                    .map_or(XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES, |p| {
+                        p.session_wal_buffer_bytes()
+                    });
+                xdrive_wal_booked = xdrive_wal_booked.saturating_add(session_bytes);
+                xdrive_wal_cap_max = xdrive_wal_cap_max.max(session_bytes);
+                if session_bytes > plan.total_budget {
+                    let detail = wal_params.map_or_else(String::new, |p| {
+                        format!(
+                            " (normalized segmentBytes={} concurrency={}; WAL formula, \
+                             slot mode approximated)",
+                            p.segment_bytes, p.concurrency
+                        )
+                    });
+                    violations.push(format!(
+                        "xdrive endpoint per-session session buffer bound {session_bytes}B\
+                         {detail} exceeds instance budget {}B; lower segmentBytes/concurrency",
+                        plan.total_budget
+                    ));
                 }
             },
             Some(xray_common::net::transport::TransportProtocol::Masque) => {
@@ -722,14 +754,25 @@ pub fn budget_report_with(
             ),
             quic_default * QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES,
         ),
-        // bd yc54c G5：xdrive 会话缓冲面上限面（WAL 段缓冲 + h2 send buf，均
-        // 惰性/会话级，装配期零会话 ⇒ 不进硬账）。
+        // bd yc54c G5 / bd 8e4fn：xdrive 会话缓冲面上限面（会话段缓冲 + h2 send buf，
+        // 均惰性/会话级，装配期零会话 ⇒ 不进硬账）。会话段缓冲面按每个端点配置
+        // 归一化派生（`segmentBytes`/`concurrency` 放大即账面放大），超实例预算的
+        // 组合已在扫描段进 violations（拒启）。下面两行分开写：最坏单会话上界与
+        // 跨会话合计（勿把两者混读；WAL 公式，槽位模式为近似口径）。
         (
             format!(
-                "{xdrive_endpoints} xdrive x {XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES}B \
-                 WAL session buffers"
+                "{xdrive_endpoints} xdrive sessions: worst per-session session buffer bound \
+                 (normalized segmentBytes/concurrency; WAL formula, slot mode approximated)",
             ),
-            xdrive_endpoints * XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES,
+            xdrive_wal_cap_max,
+        ),
+        (
+            format!(
+                "{xdrive_endpoints} xdrive sessions: total session buffer bound \
+                 (sum across sessions; normalized segmentBytes/concurrency; WAL formula, \
+                 slot mode approximated)",
+            ),
+            xdrive_wal_booked,
         ),
         (
             format!(
@@ -878,6 +921,16 @@ pub fn budget_report_with(
         degraded,
         violations,
     })
+}
+
+/// xdrive 端点归一化参数——与运行时同一份（`Params::for_config`：service 判后端、
+/// 缺省/封顶；GH #729 / bd 8e4fn）。设置缺失/非法 ⇒ `None`（该端点在 transport
+/// 构造期即硬错，账本只作缺省面登记）。
+fn xdrive_wal_params(ss: Option<&serde_json::Value>) -> Option<xray_transport_xdrive::Params> {
+    let settings = ss.and_then(|v| v.get("xdriveSettings"));
+    xray_transport_xdrive::Config::from_config_json(settings)
+        .ok()
+        .map(|config| xray_transport_xdrive::Params::for_config(&config))
 }
 
 /// streamSettings 的 xdrive h3 派生位（Go `transport_internet.go:93-120` 的
@@ -1593,13 +1646,140 @@ mod tests {
         }
     }
 
-    /// 账本公式锚（bd yc54c G5）：WAL 会话缓冲 = (1 + 3×8) × 512KiB（实现侧
-    /// `params.rs` 缺省常量私有 ⇒ 钉公式与字面值，改实现缺省须两处同步）。
+    /// 账本公式锚（bd yc54c G5 / bd 8e4fn）：WAL 会话缓冲 = (2×缺省并发 8 + 2) ×
+    /// 段缺省 512KiB = 9MiB；账本派生式必须与运行时同一份归一化参数（改实现缺省
+    /// 或派生式即红）。
     #[test]
     fn xdrive_wal_buffer_formula_anchor() {
-        assert_eq!(XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES, (1 + 3 * 8) * 512 * 1024);
-        assert_eq!(XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES, 13_107_200, "25 × 512KiB 口径锚");
+        assert_eq!(XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES, (2 * 8 + 2) * 512 * 1024);
+        assert_eq!(XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES, 9 * 1024 * 1024, "18 × 512KiB 口径锚");
+        let default = xray_transport_xdrive::Params::from_config(&xray_transport_xdrive::Config {
+            service: "local".into(),
+            ..Default::default()
+        });
+        assert_eq!(default.session_wal_buffer_bytes(), XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES);
         assert_eq!(XDRIVE_H2_SEND_BUF_PER_CONN_BYTES, 400 * 1024, "hyper 缺省 send buf 估档");
+    }
+
+    /// bd 8e4fn / GH #729：账本随配置的 `segmentBytes`/`concurrency` 走（缺省常量
+    /// 顶替即红），超实例预算的组合启动期拒启（fail-visible）。
+    #[test]
+    fn xdrive_wal_budget_follows_configured_limits() {
+        let plan = xray_frame::budget::plan::MemoryPlan::from_available(512 * MIB);
+        let with_settings = |segment_bytes: u32, concurrency: u32| {
+            let mut built = xray_conf::BuiltConfig::default();
+            let mut inbound = xdrive_inbound("xd-in", false);
+            inbound.stream_settings_json = Some(serde_json::json!({
+                "network": "xdrive",
+                "xdriveSettings": {
+                    "service": "local",
+                    "remoteFolder": "/tmp/x",
+                    "segmentBytes": segment_bytes,
+                    "concurrency": concurrency,
+                },
+            }));
+            built.inbounds.push(inbound);
+            isolated_budget_report(&built, plan).expect("report")
+        };
+        // caps 分两行：最坏单会话上界与跨会话合计（勿混读）。
+        let caps_total = |report: &BudgetReport| {
+            report
+                .caps
+                .iter()
+                .find(|(n, _)| n.contains("xdrive sessions: total session buffer bound"))
+                .map(|(_, b)| *b)
+                .expect("xdrive 会话合计面必须进 caps")
+        };
+        let caps_worst = |report: &BudgetReport| {
+            report
+                .caps
+                .iter()
+                .find(|(n, _)| n.contains("xdrive sessions: worst per-session session buffer"))
+                .map(|(_, b)| *b)
+                .expect("xdrive 最坏单会话面必须进 caps")
+        };
+
+        // 缺省（0 = 不写）：18 × 512KiB，过门。
+        let report = with_settings(0, 0);
+        assert_eq!(caps_total(&report), (2 * 8 + 2) * 512 * 1024);
+        assert_eq!(caps_worst(&report), (2 * 8 + 2) * 512 * 1024);
+        assert!(report.is_ok(), "缺省配置必须过门：{:?}", report.violations);
+
+        // 混合：1MiB 段 × 4 并发 ⇒ (2×4+2) × 1MiB，账面必须随配置变（常量顶替即红）。
+        let report = with_settings(1 << 20, 4);
+        assert_eq!(caps_total(&report), (2 * 4 + 2) << 20);
+        assert_eq!(caps_worst(&report), (2 * 4 + 2) << 20);
+        assert_ne!(
+            caps_total(&report),
+            XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES,
+            "配置值必须进账本，禁拿缺省常量冒充"
+        );
+        assert!(report.is_ok(), "{:?}", report.violations);
+
+        // 极端（u32::MAX 封顶到 16MiB × 256）：8.2GiB > small 档（96MiB）预算 ⇒ 拒启。
+        let report = with_settings(u32::MAX, u32::MAX);
+        assert_eq!(caps_total(&report), (2 * 256 + 2) * 16 * 1024 * 1024);
+        assert!(!report.is_ok(), "超实例预算的组合必须 fail-visible");
+        assert!(
+            report.violations.iter().any(|v| v.contains("per-session session buffer bound")),
+            "违例必须点名 xdrive 会话账面：{:?}",
+            report.violations
+        );
+    }
+
+    /// 槽位后端（google-drive）缺省并发 64 也走同一派生式：账本不是按 WAL 缺省 8 拍死。
+    #[test]
+    fn xdrive_slot_backend_uses_slot_normalized_caps() {
+        let mut built = xray_conf::BuiltConfig::default();
+        let mut inbound = xdrive_inbound("xd-in", false);
+        inbound.stream_settings_json = Some(serde_json::json!({
+            "network": "xdrive",
+            "xdriveSettings": {
+                "service": "google-drive",
+                "remoteFolder": "/tmp/x",
+                "secrets": ["client-id", "client-secret", "refresh-token"],
+            },
+        }));
+        built.inbounds.push(inbound);
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+        let caps_total = report
+            .caps
+            .iter()
+            .find(|(n, _)| n.contains("xdrive sessions: total session buffer bound"))
+            .map(|(_, b)| *b)
+            .expect("xdrive 会话合计面必须进 caps");
+        assert_eq!(caps_total, (2 * 64 + 2) * 512 * 1024);
+        assert!(report.is_ok(), "{:?}", report.violations);
+    }
+
+    /// 槽位后端的档位边界（GH #729 评审 I2）：槽位缺省会话面（并发 64 ⇒
+    /// (2×64+2)×512KiB = 65MiB）装不进 tiny 档（40MiB）⇒ 拒启；small 档（96MiB）过门。
+    #[test]
+    fn xdrive_slot_backend_tiny_tier_rejects_session_buffer() {
+        let mut built = xray_conf::BuiltConfig::default();
+        let mut inbound = xdrive_inbound("xd-in", false);
+        inbound.stream_settings_json = Some(serde_json::json!({
+            "network": "xdrive",
+            "xdriveSettings": {
+                "service": "google-drive",
+                "remoteFolder": "/tmp/x",
+                "secrets": ["client-id", "client-secret", "refresh-token"],
+            },
+        }));
+        built.inbounds.push(inbound);
+        let tiny = isolated_budget_report(
+            &built,
+            xray_frame::budget::plan::MemoryPlan::from_available(40 * MIB),
+        )
+        .expect("report");
+        assert!(!tiny.is_ok(), "the tiny tier must reject the slot session buffer");
+        assert!(
+            tiny.violations.iter().any(|v| v.contains("per-session session buffer bound")),
+            "the violation must name the session buffer bound: {:?}",
+            tiny.violations
+        );
+        let small = isolated_budget_report(&built, plan_96mb()).expect("report");
+        assert!(small.is_ok(), "{:?}", small.violations);
     }
 
     /// G5 验收：xdrive h3 连接窗**入硬账**（同 D-03 乘数口径）+ WAL/h2 面
@@ -1636,6 +1816,12 @@ mod tests {
             let fit = report.budget.saturating_sub(fixed + explicit + conns_pipe)
                 / QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES;
             let windows = report.max_conns.min(fit.max(1));
+            let wal_caps = report
+                .caps
+                .iter()
+                .find(|(n, _)| n.contains("xdrive") && n.contains("WAL"))
+                .map(|(_, b)| *b)
+                .unwrap_or(0);
             println!(
                 "tier {} budget {}B max_conns {} xdrive h3 window booked {} conns = {}B; \
                  caps WAL face 2 x {}B = {}B",
@@ -1645,7 +1831,7 @@ mod tests {
                 windows,
                 booked,
                 XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES,
-                2 * XDRIVE_SESSION_WAL_BUFFER_BOOKED_BYTES,
+                wal_caps,
             );
             assert_eq!(
                 booked,
@@ -1661,7 +1847,7 @@ mod tests {
             assert!(report.is_ok(), "瞬时面超预算不得拒启：{:?}", report.violations);
             // WAL 会话面 + h2 send buf 面必须进 caps 栏（上限面可见）。
             assert!(
-                report.caps.iter().any(|(n, _)| n.contains("xdrive x") && n.contains("WAL")),
+                report.caps.iter().any(|(n, _)| n.contains("xdrive") && n.contains("WAL")),
                 "WAL 会话面必须进 caps：{:?}",
                 report.caps
             );

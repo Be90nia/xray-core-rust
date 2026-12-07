@@ -93,16 +93,19 @@ async fn write_sequential<W: AsyncWrite + Unpin + ?Sized>(
     Ok(())
 }
 
-/// vectored 聚合写：把全部非空块收集为 iovec，尽量单次 `poll_write_vectored`
-/// 写出；部分写（返回值小于总量）时从断点继续。N×8KB 块从 N 次 syscall
-/// 收敛到 ~1 次。
+/// vectored 聚合写：把非空块收集为 iovec，按 [`MAX_SEGMENTS_PER_WRITE`] 分批
+/// 逐批 `poll_write_vectored`；部分写（返回值小于总量）时从断点继续。N×8KB
+/// 块从 N 次 syscall 收敛到 ~1 次。
 async fn write_vectored_all<W: AsyncWrite + Unpin + ?Sized>(
     w: &mut W,
     buffers: &[Buffer],
 ) -> Result<()> {
-    let slices: Vec<IoSlice<'_>> =
-        buffers.iter().map(|b| IoSlice::new(b.bytes())).filter(|s| !s.is_empty()).collect();
-    write_iovecs_all(w, slices).await
+    for batch in buffers.chunks(MAX_SEGMENTS_PER_WRITE) {
+        let slices: Vec<IoSlice<'_>> =
+            batch.iter().map(|b| IoSlice::new(b.bytes())).filter(|s| !s.is_empty()).collect();
+        write_iovecs_all(w, slices).await?;
+    }
+    Ok(())
 }
 
 /// 向量写核心：一次 `poll_write_vectored` 交付全部 iovec，部分写时从断点
@@ -163,7 +166,8 @@ pub async fn write_segments<W: AsyncWrite + Unpin + ?Sized>(
         return Ok(());
     }
     for batch in segments.chunks(MAX_SEGMENTS_PER_WRITE) {
-        let slices: Vec<IoSlice<'_>> = batch.iter().map(|s| IoSlice::new(s)).collect();
+        let slices: Vec<IoSlice<'_>> =
+            batch.iter().map(|s| IoSlice::new(s)).filter(|s| !s.is_empty()).collect();
         write_iovecs_all(w, slices).await?;
     }
     Ok(())
@@ -205,23 +209,26 @@ impl BufferedWriter {
 
     /// 写入单个 Buffer
     ///
-    /// 在缓冲模式下，尝试将数据追加到内部缓冲区；空间不足时先刷新再缓冲。
+    /// 在缓冲模式下，尝试将数据追加到内部缓冲区；空间不足或**写满**时刷新。
     /// 在非缓冲模式下，直接写入底层 Writer。
+    ///
+    /// `flush_next` 不在这里消费——对应 Go 的消费点是整批
+    /// [`BufferedWriter::write_multi_buffer_impl`] 末尾。
     pub async fn write_buffer(&mut self, mut buf: Buffer) -> Result<()> {
         if !self.buffered {
             let mb = MultiBuffer::from_buffer(buf);
             return self.writer.write_multi_buffer(mb).await;
         }
 
-        if self.flush_next {
-            self.flush().await?;
-            self.flush_next = false;
-        }
-
-        if let Some(ref mut inner) = self.buffer {
+        if let Some(inner) = &mut self.buffer {
             if inner.free() >= buf.len() {
                 inner.write_from(buf.bytes());
                 buf.release();
+                // Go writer.go::WriteMultiBuffer 每轮回写后查 IsFull ⇒ flushInternal：
+                // 写满即刷，不等下一次写入。
+                if inner.free() == 0 {
+                    self.flush().await?;
+                }
                 return Ok(());
             }
             self.flush().await?;
@@ -239,8 +246,19 @@ impl BufferedWriter {
 
     /// 写入 MultiBuffer
     pub async fn write_multi_buffer_impl(&mut self, mb: MultiBuffer) -> Result<()> {
-        for buf in mb.into_buffers() {
+        let buffers = mb.into_buffers();
+        if buffers.is_empty() {
+            return Ok(());
+        }
+        for buf in buffers {
             self.write_buffer(buf).await?;
+        }
+        // Go writer.go::WriteMultiBuffer 尾：整批写完才消费 flushNext——置非缓冲
+        // 并 flush 一次。逐 Buffer 消费会让批首字节就换档、批内后续数据全直写。
+        if self.flush_next {
+            self.buffered = false;
+            self.flush_next = false;
+            self.flush().await?;
         }
         Ok(())
     }
@@ -259,14 +277,21 @@ impl BufferedWriter {
 
     /// 设置缓冲模式
     ///
-    /// buffered = true 时启用内部缓冲，false 时直接写入底层。
-    pub fn set_buffered(&mut self, buffered: bool) {
+    /// buffered = true 时启用内部缓冲；false 时**先 flush 内部缓冲**再切换
+    /// （对应 Go `BufferedWriter.SetBuffered`：关档即 flushInternal，否则旧
+    /// 缓冲字节会被后续直写超越）。flush 失败保持原档位并返回错误。
+    pub async fn set_buffered(&mut self, buffered: bool) -> Result<()> {
+        if !buffered {
+            self.flush().await?;
+        }
         self.buffered = buffered;
+        Ok(())
     }
 
-    /// 设置下次写入前先刷新
+    /// 标记下一次整批写入后 flush 并切换为非缓冲
     ///
-    /// 对应 Go 的 `BufferedWriter.SetFlushNext`。
+    /// 对应 Go 的 `BufferedWriter.SetFlushNext`：在
+    /// [`BufferedWriter::write_multi_buffer_impl`] 末尾消费。
     pub fn set_flush_next(&mut self) {
         self.flush_next = true;
     }
@@ -303,8 +328,16 @@ impl Writer for BufferedWriter {
     fn shutdown(&self) {
         // 转发内层（pipe.Writer 覆写为实际 close → 读端 EOF）。默认 no-op 会让
         // 包裹 pipe 的会话写端永不通知 EOF（Go common.Close(s.output) 无对应）。
-        // 不排空内部缓冲——需要保序的调用方先 flush 再 shutdown。
+        // 不排空内部缓冲——排空走 shutdown_flush。
         self.writer.shutdown()
+    }
+
+    fn shutdown_flush(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            // Go Close：先 Flush 再 Close 下层；flush 失败不下发 shutdown。
+            self.flush().await.map_err(std::io::Error::from)?;
+            self.writer.shutdown_flush().await
+        })
     }
 }
 
@@ -470,7 +503,7 @@ mod tests {
         let seq_writer = SequentialWriter::new(buffer);
         let mut writer = BufferedWriter::new(Box::new(seq_writer));
 
-        writer.set_buffered(false);
+        writer.set_buffered(false).await.expect("set_buffered");
         assert!(!writer.is_buffered());
 
         let buf = Buffer::from_vec(b"hello".to_vec());
@@ -493,21 +526,31 @@ mod tests {
         writer.flush().await.expect("flush failed");
     }
 
+    /// #642（njhox）：`SetFlushNext` 在整批末尾消费——批末 flush 一次并切非缓冲，
+    /// 此后写入直通底层（不按 Buffer 逐个提前触发，也不只是清标志）。
     #[tokio::test]
     async fn test_buffered_writer_set_flush_next() {
-        let buffer: Vec<u8> = Vec::new();
-        let seq_writer = SequentialWriter::new(buffer);
-        let mut writer = BufferedWriter::new(Box::new(seq_writer));
+        let (mock, probe) = NonVectoredMock::new();
+        let mut writer = BufferedWriter::new(Box::new(SequentialWriter::new(mock)));
 
-        let buf1 = Buffer::from_vec(b"hello".to_vec());
-        writer.write_buffer(buf1).await.expect("write failed");
-
+        let mut a = Buffer::with_capacity(16);
+        assert_eq!(a.write_from(b"hello"), 5);
+        let mut b = Buffer::with_capacity(16);
+        assert_eq!(b.write_from(b" world"), 6);
         writer.set_flush_next();
+        writer.write_multi_buffer(MultiBuffer::from_buffers(vec![a, b])).await.expect("write");
 
-        let buf2 = Buffer::from_vec(b" world".to_vec());
-        writer.write_buffer(buf2).await.expect("write failed");
+        assert_eq!(
+            *probe.data.lock().unwrap(),
+            b"hello world".as_slice(),
+            "批末 flush 必须保序落盘"
+        );
+        assert!(!writer.is_buffered(), "flush_next 消费后必须置非缓冲（Go SetFlushNext 语义）");
 
-        writer.flush().await.expect("flush failed");
+        let mut c = Buffer::with_capacity(16);
+        assert_eq!(c.write_from(b"!"), 1);
+        writer.write_buffer(c).await.expect("write");
+        assert_eq!(*probe.data.lock().unwrap(), b"hello world!".as_slice(), "切非缓冲后直通且保序");
     }
 
     #[tokio::test]
@@ -542,6 +585,100 @@ mod tests {
         writer.write_buffer(buf).await.expect("write failed");
 
         writer.flush().await.expect("flush failed");
+    }
+
+    /// #679（ce20z）：内部缓冲写满必须立即落盘（Go 每轮回写后查 IsFull），
+    /// 不必等显式 flush。
+    #[tokio::test]
+    async fn test_buffered_writer_flushes_when_full() {
+        let (mock, probe) = NonVectoredMock::new();
+        let mut writer = BufferedWriter::new(Box::new(SequentialWriter::new(mock)));
+
+        let mut a = Buffer::with_capacity(8);
+        assert_eq!(a.write_from(b"abcd"), 4);
+        writer.write_buffer(a).await.expect("write failed");
+        assert!(probe.data.lock().unwrap().is_empty(), "半容量缓冲不应提前落盘");
+
+        let mut b = Buffer::with_capacity(8);
+        assert_eq!(b.write_from(b"efgh"), 4);
+        writer.write_buffer(b).await.expect("write failed");
+        assert_eq!(*probe.data.lock().unwrap(), b"abcdefgh".as_slice(), "写满必须立即 flush");
+    }
+
+    /// #641（eu2ns）：`set_buffered(false)` 必须先 flush 既有缓冲再换档
+    /// （Go `SetBuffered` 关档即 flushInternal），否则前缀字节被后续直写超越。
+    #[tokio::test]
+    async fn test_set_buffered_flushes_buffer() {
+        let (mock, probe) = NonVectoredMock::new();
+        let mut writer = BufferedWriter::new(Box::new(SequentialWriter::new(mock)));
+
+        let mut a = Buffer::with_capacity(16);
+        assert_eq!(a.write_from(b"pre"), 3);
+        writer.write_buffer(a).await.expect("write failed");
+        assert!(probe.data.lock().unwrap().is_empty());
+
+        writer.set_buffered(false).await.expect("set_buffered");
+        assert!(!writer.is_buffered());
+        assert_eq!(*probe.data.lock().unwrap(), b"pre".as_slice(), "关档必须 flush 前缀");
+
+        let mut b = Buffer::with_capacity(16);
+        assert_eq!(b.write_from(b"post"), 4);
+        writer.write_buffer(b).await.expect("write failed");
+        assert_eq!(*probe.data.lock().unwrap(), b"prepost".as_slice(), "换档后直写且保序");
+    }
+
+    /// #680（nsd5j）：覆写 `shutdown_flush`——先排空内部缓冲，再下发底层
+    /// shutdown_flush（Go `Close` = Flush + Close）。
+    #[tokio::test]
+    async fn test_buffered_writer_shutdown_flush_drains_then_shuts_down() {
+        let (mock, probe) = NonVectoredMock::new();
+        let mut writer = BufferedWriter::new(Box::new(SequentialWriter::new(mock)));
+
+        let mut a = Buffer::with_capacity(16);
+        assert_eq!(a.write_from(b"tail"), 4);
+        writer.write_buffer(a).await.expect("write failed");
+        assert!(probe.data.lock().unwrap().is_empty(), "缓冲中尚未落盘");
+
+        writer.shutdown_flush().await.expect("shutdown_flush");
+        use std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(*probe.data.lock().unwrap(), b"tail".as_slice(), "shutdown 前必须排空");
+        assert_eq!(probe.shutdown_calls.load(Relaxed), 1, "排空后必须下发底层 shutdown");
+    }
+
+    /// #688（habyq）：MultiBuffer 主写路径（SequentialWriter 的 vectored 分支）
+    /// 必须按 [`MAX_SEGMENTS_PER_WRITE`] 分段交付，不得一次性塞 >8 段。
+    #[tokio::test]
+    async fn test_sequential_writer_vectored_batches_over_limit() {
+        let (mock, probe) = VectoredMock::new(None);
+        let mut writer = SequentialWriter::new(mock);
+
+        let mut mb = MultiBuffer::new();
+        for i in 0..9u8 {
+            mb.push(Buffer::from_vec(vec![i + 1; 3]));
+        }
+        writer.write_multi_buffer(mb).await.expect("write failed");
+
+        use std::sync::atomic::Ordering::Relaxed;
+        let expect: Vec<u8> = (0..9u8).flat_map(|i| [i + 1; 3]).collect();
+        assert_eq!(*probe.data.lock(), expect.as_slice(), "分批后线序仍不变");
+        assert_eq!(probe.vectored_calls.load(Relaxed), 2, "9 段必须分两批（8 + 1）");
+    }
+
+    /// #689（vf01r）：vectored 路径跳过空段；全空输入不得 poll 底层
+    /// （底层返 0 会被误判 WriteZero）。
+    #[tokio::test]
+    async fn test_write_segments_skips_empty_segments() {
+        let (mut w, probe) = VectoredMock::new(None);
+
+        let empties: [&[u8]; 3] = [b"", b"", b""];
+        write_segments(&mut w, &empties).await.expect("全空段必须是无操作的 Ok");
+        use std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(probe.vectored_calls.load(Relaxed), 0, "全空段不得触发向量写");
+
+        let mixed: [&[u8]; 3] = [b"", b"body", b""];
+        write_segments(&mut w, &mixed).await.expect("write_segments");
+        assert_eq!(*probe.data.lock(), b"body".as_slice(), "混合空段线序不变");
+        assert_eq!(probe.vectored_calls.load(Relaxed), 1, "混合空段只发一批");
     }
 
     #[tokio::test]

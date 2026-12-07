@@ -64,7 +64,7 @@ pub fn parse_http_version(token: &str) -> HttpVersion {
 pub struct HandshakeResult {
     /// 解析出的目标地址（CONNECT 从 authority，plain HTTP 从 Host header）。
     pub dest: Destination,
-    /// HTTP 方法（大写）。
+    /// HTTP 方法（保留原 token 大小写；Go `ReadRequest` 语义）。
     pub method: String,
     /// 请求行 target 字段（CONNECT = `host:port`，plain HTTP = 绝对 URL 或路径）。
     pub target: String,
@@ -120,20 +120,57 @@ const RESPONSE_SERVICE_UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r
     Proxy-Connection: close\r\n\
     Content-Length: 0\r\n\r\n";
 
-/// 从请求行 target 提取 path（含 query）。
+/// 绝对 URI 的 scheme 前缀（大小写不敏感，Go `net/url` 语义）→ scheme 之后的
+/// 剩余部分；非绝对 URI 返回 `None`。
+fn absolute_form_rest(target: &str) -> Option<&str> {
+    let scheme_len = if target.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        7
+    } else if target.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        8
+    } else {
+        return None;
+    };
+    Some(&target[scheme_len..])
+}
+
+/// authority 在该段里的结束偏移（Go `net/url`：`/`、`?`、`#` 都终结 authority）。
+fn authority_end(rest: &str) -> usize {
+    rest.find(['/', '?', '#']).unwrap_or(rest.len())
+}
+
+/// origin-form path（去掉 fragment、保留 query）。空 path → `/`（Go
+/// `URL.RequestURI`：`EscapedPath` 为空时补 `/`，`ForceQuery`/RawQuery 保留）。
+fn path_from_origin(origin: &str) -> String {
+    let before_fragment = origin.split_once('#').map_or(origin, |(path, _)| path);
+    let (path, query) = match before_fragment.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (before_fragment, None),
+    };
+    let mut out = if path.is_empty() { "/".to_string() } else { escape_path(path) };
+    if let Some(query) = query {
+        out.push('?');
+        out.push_str(query);
+    }
+    out
+}
+
+/// 从请求行 target 提取 path（含 query），对齐 Go `http.Request.Write` 的
+/// `URL.RequestURI()`：绝对 URI 的大小写混合 scheme 一样剥除 authority，空 path
+/// 补 `/`，query 保留（含空 query 的 `?`），fragment 丢弃（不进 origin request line）。
 ///
 /// `http://example.com/path?q=1` → `/path?q=1`
+/// `HTTP://example.com?x=1` → `/?x=1`
+/// `http://example.com/path#section` → `/path`
 /// `/path` → `/path`（透明代理）
 /// `example.com:8080/path` → `/path`（无 scheme）
-/// `example.com` → `/`（无 path）
+/// `example.com` → `/`（无 path，既有行为）
 pub fn extract_request_path(target: &str) -> String {
-    let after_scheme = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))
-        .unwrap_or(target);
-    match after_scheme.find('/') {
-        Some(slash) => escape_path(&after_scheme[slash..]),
-        None => "/".to_string(),
+    match absolute_form_rest(target) {
+        Some(rest) => path_from_origin(&rest[authority_end(rest)..]),
+        None => match target.find('/') {
+            Some(slash) => path_from_origin(&target[slash..]),
+            None => "/".to_string(),
+        },
     }
 }
 
@@ -465,7 +502,7 @@ async fn serve_connection(
             },
             Ok(Ok(hs)) => hs,
         };
-        if hs.method != "CONNECT" {
+        if !hs.method.eq_ignore_ascii_case("CONNECT") {
             // Go Process: keepAlive := TrimSpace(ToLower(Proxy-Connection)) == "keep-alive"
             let keep_alive_req = request_keep_alive(&hs.headers);
             match handle_plain_http(&mut client, &mut hs).await {
@@ -580,69 +617,84 @@ where
     let path = extract_request_path(&hs.target);
 
     // Go: dispatcher.Dispatch(ctx, dest) —— 每请求新上游连接
-    // 上游响应头同样走 8KB 块读（`read_http_line` 需要 `AsyncBufRead`）；头后多读
-    // 到的字节是响应体前缀，留在 reader 里由下面各 body 分支消费（bd y5cy9）。
     let mut upstream = BufReader::new(dial_destination(&hs.dest).await?);
 
-    // requestDone：Connection: close + 请求头 + body 定长透传
+    // requestDone：Connection: close + 请求头（体在下面与响应读取并发泵）
     let forwarded = build_forwarded_request(&hs.method, &path, &hs.headers);
     upstream.write_all(&forwarded).await?;
-    if req_chunked {
-        if let Err(e) = forward_chunked_frames(client, &mut upstream).await {
-            // 非法 chunked 帧（size 行不可解析 / 提前 EOF）→ 400 + close，保持
-            // fail-visible（上游半截请求随 upstream drop 断开）。
-            CONN_LOG.warn(format!("malformed chunked request body method={} error={e}", hs.method));
-            let _ = client.write_all(RESPONSE_BAD_REQUEST).await;
-            return Ok(PlainOutcome::Close);
+
+    // Go `handlePlainHTTP` 用 `task.Run(requestDone, responseDone)` 并发写请求体与
+    // 读上游响应：`Expect: 100-continue` 时客户端持 body 等上游 100，串行会让两侧
+    // 互等（GH #607）。拆读写半后请求泵读 client 写 upstream、响应泵读 upstream 写
+    // client，`try_join!` 任一失败即取消另一侧（Go task.Run 的取消语义）。
+    //
+    // `ReadHalf` 不实现 `AsyncBufRead`，且对 client 侧预读会把 keep-alive 下一请求
+    // 的字节吞进临时缓冲——故 client 侧用不预读的 [`read_http_line_exact`]（仅
+    // chunk size/trailer 短行；定长体走精确长度 `copy_exact_n`）。上游连接一次性
+    // 使用（请求带 Connection: close），可包 `BufReader` 块读。
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (upstream_read, upstream_write) = tokio::io::split(upstream);
+    let mut upstream_write = upstream_write;
+    let mut upstream_read = BufReader::new(upstream_read);
+
+    let mut chunked_failed = false;
+    let mut response_started = false;
+
+    let request_done = async {
+        if req_chunked {
+            if let Err(e) =
+                forward_request_chunked_frames(&mut client_read, &mut upstream_write).await
+            {
+                chunked_failed = true;
+                return Err(e);
+            }
+        } else if let Some(n) = req_body_len {
+            copy_exact_n(&mut client_read, &mut upstream_write, n)
+                .await
+                .map_err(HttpProxyError::Io)?;
         }
-    } else if let Some(n) = req_body_len {
-        copy_exact_n(client, &mut upstream, n).await?;
-    }
-    // 转发请求带 Connection: close，上游响应完即关——响应读取阶段无独立
-    // half-close 需求；upstream 在本函数返回时 drop（Go defer Close(link.Writer)）。
-
-    // responseDone
-    let resp = match tokio::time::timeout(
-        UPSTREAM_RESPONSE_TIMEOUT,
-        read_response_head(&mut upstream, client),
-    )
-    .await
-    {
-        Err(_) | Ok(Err(_)) => {
-            // 对齐 Go：503 + 双 close 头；result 保持 errWaitAnother
-            let _ = client.write_all(RESPONSE_SERVICE_UNAVAILABLE).await;
-            return Ok(PlainOutcome::WaitAnother);
-        },
-        Ok(Ok(resp)) => resp,
+        Ok::<(), HttpProxyError>(())
     };
 
-    let chunked_resp = headers_indicate_chunked(&resp.headers);
-    // 非法 Content-Length 属上游协议错 → 同 503 路径
-    let declared_len = match parse_content_length(&resp.headers) {
-        Ok(len) => len,
-        Err(_) => {
-            let _ = client.write_all(RESPONSE_SERVICE_UNAVAILABLE).await;
-            return Ok(PlainOutcome::WaitAnother);
-        },
-    };
-    // HEAD / 204 / 304：有长度声明但无 body（Go http.ReadResponse 语义——
-    // HEAD 无 CL 头时 ContentLength 也按 0 处理，仍走 keep-alive 分支）
-    let bodyless = hs.method == "HEAD" || resp.code == 204 || resp.code == 304;
-    // Go `response.ContentLength`（readTransfer/fixLength 语义）：chunked → -1；
-    // HEAD → 声明的 CL（无则 0）；204/304 → 0；其余 → 声明的 CL（无则 -1）。
-    // `>= 0` ⇔ Go 的 keep-alive 三头 + `response.Close = false`。
-    let effective_cl: Option<u64> = if chunked_resp {
-        None
-    } else if bodyless {
-        Some(if hs.method == "HEAD" { declared_len.unwrap_or(0) } else { 0 })
-    } else {
-        declared_len
-    };
-    let keep_alive = effective_cl.is_some();
+    let response_done = async {
+        let resp = match tokio::time::timeout(
+            UPSTREAM_RESPONSE_TIMEOUT,
+            read_response_head(&mut upstream_read, &mut client_write, &mut response_started),
+        )
+        .await
+        {
+            Err(_) | Ok(Err(_)) => {
+                // 对齐 Go：503 + 双 close 头；result 保持 errWaitAnother
+                response_started = true;
+                let _ = client_write.write_all(RESPONSE_SERVICE_UNAVAILABLE).await;
+                return Ok::<PlainOutcome, HttpProxyError>(PlainOutcome::WaitAnother);
+            },
+            Ok(Ok(resp)) => resp,
+        };
 
-    if keep_alive {
-        // Go: response.ContentLength >= 0 → keep-alive 三头 + Close=false，
-        // result 保持 errWaitAnother
+        let chunked_resp = headers_indicate_chunked(&resp.headers);
+        // 非法 Content-Length 属上游协议错 → 同 503 路径
+        let declared_len = match parse_content_length(&resp.headers) {
+            Ok(len) => len,
+            Err(_) => {
+                response_started = true;
+                let _ = client_write.write_all(RESPONSE_SERVICE_UNAVAILABLE).await;
+                return Ok(PlainOutcome::WaitAnother);
+            },
+        };
+        // HEAD / 204 / 304：有长度声明但无 body（Go http.ReadResponse 语义——
+        // HEAD 无 CL 头时 ContentLength 也按 0 处理，仍走 keep-alive 分支）
+        let bodyless = hs.method == "HEAD" || resp.code == 204 || resp.code == 304;
+        // Go `response.ContentLength`（readTransfer/fixLength 语义）：chunked → -1；
+        // HEAD → 声明的 CL（无则 0）；204/304 → 0；其余 → 声明的 CL（无则 -1）。
+        // `>= 0` ⇔ Go 的 keep-alive 三头 + `response.Close = false`。
+        let effective_cl: Option<u64> = if chunked_resp {
+            None
+        } else if bodyless {
+            Some(if hs.method == "HEAD" { declared_len.unwrap_or(0) } else { 0 })
+        } else {
+            declared_len
+        };
         let head = serialize_go_response_head(
             &resp.status_line,
             resp.code,
@@ -650,37 +702,51 @@ where
             effective_cl,
             chunked_resp,
         );
-        client.write_all(&head).await?;
-        let body_len = if bodyless { 0 } else { declared_len.unwrap_or(0) };
-        copy_exact_n(&mut upstream, client, body_len).await?;
-        return Ok(PlainOutcome::WaitAnother);
-    }
+        response_started = true;
+        client_write.write_all(&head).await?;
 
-    // Go: response.Close = true; result = nil —— chunked / close-delimited 不循环
-    let head = serialize_go_response_head(
-        &resp.status_line,
-        resp.code,
-        &resp.headers,
-        effective_cl,
-        chunked_resp,
-    );
-    client.write_all(&head).await?;
-    if !bodyless {
-        if chunked_resp {
-            forward_chunked_frames(&mut upstream, client).await?;
-        } else if declared_len.is_none() {
-            // close-delimited：透传到上游 EOF
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = upstream.read(&mut buf).await?;
-                if n == 0 {
-                    break;
+        if effective_cl.is_some() {
+            // Go: response.ContentLength >= 0 → keep-alive 三头 + Close=false，
+            // result 保持 errWaitAnother
+            let body_len = if bodyless { 0 } else { declared_len.unwrap_or(0) };
+            copy_exact_n(&mut upstream_read, &mut client_write, body_len).await?;
+            return Ok(PlainOutcome::WaitAnother);
+        }
+
+        // Go: response.Close = true; result = nil —— chunked / close-delimited 不循环
+        if !bodyless {
+            if chunked_resp {
+                forward_chunked_frames(&mut upstream_read, &mut client_write).await?;
+            } else if declared_len.is_none() {
+                // close-delimited：透传到上游 EOF
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = upstream_read.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    client_write.write_all(&buf[..n]).await?;
                 }
-                client.write_all(&buf[..n]).await?;
             }
         }
+        Ok::<PlainOutcome, HttpProxyError>(PlainOutcome::Close)
+    };
+
+    match tokio::try_join!(request_done, response_done) {
+        Ok(((), outcome)) => Ok(outcome),
+        Err(e) => {
+            if chunked_failed && !response_started {
+                // 非法 chunked 帧（size 行不可解析 / 提前 EOF）→ 400 + close，保持
+                // fail-visible；仅当响应侧尚未写出任何字节时补 400（否则会污染响应）。
+                CONN_LOG
+                    .warn(format!("malformed chunked request body method={} error={e}", hs.method));
+                let _ = client_write.write_all(RESPONSE_BAD_REQUEST).await;
+                Ok(PlainOutcome::Close)
+            } else {
+                Err(e)
+            }
+        },
     }
-    Ok(PlainOutcome::Close)
 }
 
 /// 从请求/响应头解析 Content-Length。缺失 → `None`；非法值 / 多值不一致 → 报错
@@ -732,15 +798,8 @@ pub fn request_keep_alive(headers: &HashMap<String, Vec<String>>) -> bool {
 /// `parseAuthority`：`LastIndex("@")` 之后才是 host）——不剥会把整段当域名去解析，
 /// 必然 503（H30）。
 fn extract_url_host(target: &str) -> Option<&str> {
-    let lower = target.get(..target.len().min(8))?.to_ascii_lowercase();
-    let after_scheme = if lower.starts_with("http://") {
-        target.get(7..)?
-    } else if lower.starts_with("https://") {
-        target.get(8..)?
-    } else {
-        return None;
-    };
-    let authority = after_scheme.split('/').next().unwrap_or_default();
+    let rest = absolute_form_rest(target)?;
+    let authority = &rest[..authority_end(rest)];
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     (!host.is_empty()).then_some(host)
 }
@@ -778,34 +837,52 @@ struct ResponseHead {
 
 /// 读上游响应头。1xx 中间响应头块原样透传给客户端后继续读最终响应
 /// （对齐 Go `readResponseAndHandle100Continue`）。
-async fn read_response_head<R, W>(upstream: &mut R, client: &mut W) -> Result<ResponseHead>
+async fn read_response_head<R, W>(
+    upstream: &mut R,
+    client: &mut W,
+    response_started: &mut bool,
+) -> Result<ResponseHead>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     loop {
-        let status_line = read_http_line(upstream).await?;
-        let code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse::<u16>().ok())
-            .ok_or_else(|| {
-                HttpProxyError::InvalidRequest(format!("malformed status line: {status_line:?}"))
-            })?;
+        let raw_status_line = read_http_line(upstream).await?;
+        let (code, status_line) =
+            parse_status_line(&raw_status_line).map_err(HttpProxyError::Protocol)?;
         let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut last_name: Option<String> = None;
         loop {
             let line = read_http_line(upstream).await?;
             if line.is_empty() {
                 break;
             }
-            if let Some((k, v)) = line.split_once(':') {
-                headers
-                    .entry(trim_ows(k).to_ascii_lowercase())
-                    .or_default()
-                    .push(trim_ows(v).to_string());
+            // Go `textproto.readMIMEHeader`：行首 SP/HTAB 是续行，折进上一头的值。
+            // 首行即续行 → "malformed MIME header initial line"。
+            if line.starts_with([' ', '\t']) {
+                let Some(name) = last_name.as_ref() else {
+                    return Err(HttpProxyError::Protocol(format!(
+                        "malformed MIME header initial line: {line:?}"
+                    )));
+                };
+                if !header_value_is_valid(&line) {
+                    return Err(HttpProxyError::Protocol(format!(
+                        "malformed MIME header line: {line:?}"
+                    )));
+                }
+                if let Some(value) = headers.get_mut(name).and_then(|values| values.last_mut()) {
+                    value.push(' ');
+                    value.push_str(trim_ows(&line));
+                }
+                continue;
             }
+            let (name, value) = parse_header_line(&line)?;
+            let name = trim_ows(name).to_ascii_lowercase();
+            headers.entry(name.clone()).or_default().push(trim_ows(value).to_string());
+            last_name = Some(name);
         }
         if (100..200).contains(&code) {
+            *response_started = true;
             // 1xx：透传头块，继续读最终响应（非代理处理目标）。逐字节还原
             // （Latin-1 逆编码），非 UTF-8 头值不在透传中变形。
             let mut block = Vec::with_capacity(256);
@@ -1000,6 +1077,76 @@ where
     }
 }
 
+/// 逐字节读一行（不预读）——供 `tokio::io::split` 出的读半使用：`ReadHalf` 不实现
+/// `AsyncBufRead`，而包一层 `BufReader` 会把 keep-alive 下一请求的字节吞进临时缓冲。
+/// 仅用于请求体的 chunk size / trailer 短行；定长体走 [`copy_exact_n`]。
+async fn read_http_line_exact<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
+    let mut buf = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte).await {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Err(HttpProxyError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "connection closed before request",
+                    )));
+                }
+                break;
+            },
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                buf.push(byte[0]);
+                if buf.len() > MAX_HTTP_HEAD_BYTES {
+                    return Err(HttpProxyError::Protocol(format!(
+                        "http header line exceeds {MAX_HTTP_HEAD_BYTES} bytes"
+                    )));
+                }
+            },
+            Err(e) => return Err(HttpProxyError::Io(e)),
+        }
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(latin1_decode(&buf))
+}
+
+/// 请求体 chunked 帧透传（[`forward_chunked_frames`] 的不预读变体，供 split 读半）：
+/// 帧字节原样转发，终止块即请求体结束。
+async fn forward_request_chunked_frames<R, W>(from: &mut R, to: &mut W) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let size_line = read_http_line_exact(from).await?;
+        let size =
+            usize::from_str_radix(size_line.split(';').next().unwrap_or_default().trim(), 16)
+                .map_err(|_| {
+                    HttpProxyError::InvalidRequest(format!("malformed chunk size: {size_line:?}"))
+                })?;
+        to.write_all(&latin1_encode(&size_line)).await?;
+        to.write_all(b"\r\n").await?;
+        if size == 0 {
+            loop {
+                let line = read_http_line_exact(from).await?;
+                to.write_all(&latin1_encode(&line)).await?;
+                to.write_all(b"\r\n").await?;
+                if line.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+        copy_exact_n(from, to, size as u64).await?;
+        let mut crlf = [0u8; 2];
+        from.read_exact(&mut crlf).await?;
+        to.write_all(&crlf).await?;
+    }
+}
+
 /// 按 [`Destination`] 拨号 TCP。IP 直连；域名走系统解析（tokio `ToSocketAddrs`）。
 async fn dial_destination(dest: &Destination) -> Result<TcpStream> {
     let port = dest.port().value();
@@ -1077,14 +1224,17 @@ where
     // origin-form 请求一路走到 handlePlainHTTP 才回 400；Rust 的 host 解析对空 host
     // 直接报错 → 退化成静默断链（方向与 Go 相反）。条件与 Go 等价，故把 400 判定
     // 提到解析之前即可两侧对齐。
-    if method != "CONNECT" && !config.allow_transparent && !target.contains("://") {
+    if !method.eq_ignore_ascii_case("CONNECT")
+        && !config.allow_transparent
+        && !target.contains("://")
+    {
         stream.write_all(RESPONSE_BAD_REQUEST).await?;
         return Err(HttpProxyError::InvalidRequest(
             "origin-form request target requires allowTransparent".into(),
         ));
     }
 
-    let dest = if method == "CONNECT" {
+    let dest = if method.eq_ignore_ascii_case("CONNECT") {
         // CONNECT 的 target 是 authority-form：`http.ReadRequest` 把它包成
         // `http://host:port` 再剥掉 scheme → URL.Host = authority → 同一条规则。
         parse_host_port(&target, default_port)?
@@ -1095,7 +1245,7 @@ where
     };
 
     // 5. 回 200（CONNECT）
-    if method == "CONNECT" {
+    if method.eq_ignore_ascii_case("CONNECT") {
         stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
     }
 
@@ -1123,7 +1273,9 @@ where
             "invalid control character in request target: {target:?}"
         )));
     }
-    let method = method.to_ascii_uppercase();
+    // Go `net/http.ReadRequest` 保留方法原大小写；CONNECT 判定走
+    // `strings.EqualFold`（Go `proxy/http/server.go:155`），序列化用原 token。
+    let method = method.to_string();
     let http_version = parse_http_version(version_token);
     let target = target.to_string();
 
@@ -1270,7 +1422,7 @@ fn parse_request_line(line: &str) -> Result<(&str, &str, &str)> {
 }
 
 /// RFC 7230 `tchar`（Go `validHeaderFieldByte` / `isToken`）。
-fn is_tchar(c: u8) -> bool {
+pub(crate) fn is_tchar(c: u8) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
             c,
@@ -1303,6 +1455,44 @@ fn is_http_version_token(version: &str) -> bool {
         && b[7].is_ascii_digit()
 }
 
+/// Go `http.ReadResponse` 的状态码规则：第二段必须**恰好 3 个字符**且
+/// `strconv.Atoi` 可解析为非负（⇒ 3 位十进制，或 `+` 加 2 位；`020` → 20）。
+fn parse_status_code(token: &str) -> Option<u16> {
+    if token.len() != 3 {
+        return None;
+    }
+    let digits = token.strip_prefix('+').unwrap_or(token);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u16>().ok()
+}
+
+/// 解析完整状态行（Go `http.ReadResponse` / `ParseHTTPVersion` 语义）：
+/// `HTTP/<d>.<d> SP 3 位状态码 [SP reason]`。首个空格切 proto/status，status
+/// 左剥空格后取到下一个空格为状态码；reason 原样保留、不参与 token 判定。
+/// 返回 `(状态码, 归一化状态行)`——归一化即 Go `response.Write` 的
+/// `Proto + " " + Status`（单空格分隔，保留 reason 内部空格）。
+fn parse_status_line(line: &str) -> std::result::Result<(u16, String), String> {
+    let Some((proto, rest)) = line.split_once(' ') else {
+        return Err(format!("malformed HTTP response status line: {line:?}"));
+    };
+    let status = rest.trim_start_matches(' ');
+    let code_token = status.split(' ').next().unwrap_or_default();
+    let code = parse_status_code(code_token)
+        .ok_or_else(|| format!("malformed HTTP status code: {code_token:?}"))?;
+    if !is_http_version_token(proto) {
+        return Err(format!("malformed HTTP version: {proto:?}"));
+    }
+    Ok((code, format!("{proto} {status}")))
+}
+
+/// Go `validHeaderValueByte`：HTAB / SP / VCHAR / obs-text(≥0x80) 合法，
+/// 其余 CTL（含 CR/LF/NUL）与 DEL 非法。
+pub(crate) fn header_value_is_valid(value: &str) -> bool {
+    !value.bytes().any(|c| c != b'\t' && (c < 0x20 || c == 0x7f))
+}
+
 /// 解析一行 header（对齐 Go `net/textproto/reader.go:544-560` `readMIMEHeader`）。
 ///
 /// 缺冒号 / 空头名 / 头名含 tchar 与空格之外字节 / 值含 CTL → 协议错误。原实现
@@ -1314,11 +1504,39 @@ fn parse_header_line(line: &str) -> Result<(&str, &str)> {
     if name.is_empty() || !name.bytes().all(|c| is_tchar(c) || c == b' ') {
         return Err(malformed());
     }
-    // Go `validHeaderValueByte`：HTAB / SP / VCHAR / obs-text(≥0x80) 合法
-    if value.bytes().any(|c| c != b'\t' && (c < 0x20 || c == 0x7f)) {
+    if !header_value_is_valid(value) {
         return Err(malformed());
     }
     Ok((name, value))
+}
+
+/// 解析完整响应头块（状态行 + header 行；**不含**结尾空行），与
+/// [`read_response_head`] 共用状态行/头行校验。供出站 CONNECT 客户端复用，
+/// 避免两侧解析严格度分叉（GH #624/#628）。
+///
+/// 入参是 Latin-1 文本（`\r\n` 分行）。返回 `(状态码, 归一化状态行)`。
+pub(crate) fn parse_response_head(text: &str) -> std::result::Result<(u16, String), String> {
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let (code, normalized) = parse_status_line(status_line)?;
+    let mut seen_header = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            if !seen_header {
+                return Err(format!("malformed MIME header initial line: {line:?}"));
+            }
+            if !header_value_is_valid(line) {
+                return Err(format!("malformed MIME header line: {line:?}"));
+            }
+            continue;
+        }
+        parse_header_line(line).map_err(|e| e.to_string())?;
+        seen_header = true;
+    }
+    Ok((code, normalized))
 }
 
 /// 解析 `host:port` 字符串为 [`Destination`]。无端口时用 `default_port`。
@@ -1754,6 +1972,23 @@ mod tests {
         assert_eq!(hs.dest.port().value(), 80);
     }
 
+    /// GH #518：方法 token 保留原大小写（Go `ReadRequest` 语义），CONNECT 判定走
+    /// `strings.EqualFold`（Go `proxy/http/server.go:155`）——小写 `connect` 同样进
+    /// 隧道，`get` 不被提升成 `GET`。
+    #[tokio::test]
+    async fn handshake_preserves_method_case() {
+        let req = b"connect example.com:443 HTTP/1.1\r\n\r\n";
+        let (_, result) = tcp_handshake(req, ServerConfig::default()).await;
+        let hs = result.unwrap();
+        assert_eq!(hs.method, "connect", "原 token 必须保留");
+        assert_eq!(hs.dest.port().value(), 443, "EqualFold 判定 → 仍是 CONNECT 目标");
+
+        let req = b"get http://example.com/p HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let (_, result) = tcp_handshake(req, ServerConfig::default()).await;
+        let hs = result.unwrap();
+        assert_eq!(hs.method, "get", "扩展方法不得被提升为大写");
+    }
+
     // ===== plain HTTP proxy 辅助函数测试 =====
 
     #[test]
@@ -1790,6 +2025,70 @@ mod tests {
         }
         assert_eq!(trim_ows("\u{85}\u{a0}v\u{85}"), "\u{85}\u{a0}v\u{85}");
         assert_eq!(trim_ows(" \tv \t"), "v");
+    }
+
+    /// GH #605：query-only 绝对目标保留 query，fragment 不进请求行。
+    #[test]
+    fn extract_request_path_query_only_and_fragment() {
+        assert_eq!(extract_request_path("http://example.com?x=1"), "/?x=1");
+        assert_eq!(extract_request_path("https://example.com?x=1&y=2"), "/?x=1&y=2");
+        assert_eq!(extract_request_path("http://example.com/path#section"), "/path");
+        assert_eq!(extract_request_path("http://example.com/path?q=1#section"), "/path?q=1");
+        assert_eq!(extract_request_path("http://example.com?"), "/?");
+        // origin-form 的 fragment 同样丢弃（Go url.URL.RequestURI 不写 Fragment）
+        assert_eq!(extract_request_path("/path#section"), "/path");
+    }
+
+    /// GH #604：绝对 URI 的 scheme 大小写不敏感，authority 不得漏进 path。
+    #[test]
+    fn extract_request_path_scheme_case_insensitive() {
+        assert_eq!(extract_request_path("http://example.com/a?b=1"), "/a?b=1");
+        assert_eq!(extract_request_path("HTTP://example.com/a?b=1"), "/a?b=1");
+        assert_eq!(extract_request_path("HtTpS://example.com/a"), "/a");
+        assert_eq!(extract_request_path("HTTPS://user:pass@[::1]:8443/a"), "/a");
+        // 路由 authority 与转发 path 用同一份 scheme 判定
+        assert_eq!(extract_url_host("HTTP://example.com/a"), Some("example.com"));
+        assert_eq!(extract_url_host("http://example.com?x=1"), Some("example.com"));
+    }
+
+    /// GH #614：状态行按 Go `http.ReadResponse` 规则解析（Go 1.27 实测矩阵）。
+    #[test]
+    fn parse_status_line_matches_go_read_response() {
+        assert_eq!(parse_status_line("HTTP/1.1 200 OK").unwrap(), (200, "HTTP/1.1 200 OK".into()));
+        assert_eq!(parse_status_line("HTTP/1.0 200").unwrap(), (200, "HTTP/1.0 200".into()));
+        // 多余空格被归一化（Go `Status = TrimLeft(rest, " ")`）
+        assert_eq!(parse_status_line("HTTP/1.1  200 OK").unwrap(), (200, "HTTP/1.1 200 OK".into()));
+        // Go Atoi：三位十进制 / `+` 加两位 / 前导零都接受
+        assert_eq!(parse_status_line("HTTP/1.1 020 OK").unwrap().0, 20);
+        assert_eq!(parse_status_line("HTTP/1.1 +20 OK").unwrap().0, 20);
+        assert_eq!(parse_status_line("HTTP/1.1 999 OK").unwrap().0, 999);
+        // 拒绝：Go 实测同款
+        for bad in [
+            "HTTP/1.1 2000 OK",
+            "HTTP/1.1 20 OK",
+            "HTTP/1.1 -20 OK",
+            "GARBAGE 200 OK",
+            "HTTP/x.y 200 OK",
+            "HTTP/1.1\t200 OK",
+            "200 OK",
+            "HTTP/1.1",
+        ] {
+            assert!(parse_status_line(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    /// GH #628：完整响应头块逐行校验（缺冒号/空名/控制字节/首行续行即拒）。
+    #[test]
+    fn parse_response_head_validates_all_header_lines() {
+        assert_eq!(parse_response_head("HTTP/1.1 200 OK\r\nX: y\r\nX: z").unwrap().0, 200);
+        for bad in [
+            "HTTP/1.1 200 OK\r\nBadHeader",
+            "HTTP/1.1 200 OK\r\n: v",
+            "HTTP/1.1 200 OK\r\nX: a\x01b",
+            "HTTP/1.1 200 OK\r\n cont",
+        ] {
+            assert!(parse_response_head(bad).is_err(), "{bad:?} must be rejected");
+        }
     }
 
     #[test]
@@ -2287,6 +2586,21 @@ mod tests {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> (tokio::task::JoinHandle<Vec<u8>>, String, PlainOutcome) {
+        run_plain_http_with_response(
+            http_version,
+            headers,
+            body,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        )
+        .await
+    }
+
+    async fn run_plain_http_with_response(
+        http_version: HttpVersion,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        upstream_response: &'static [u8],
+    ) -> (tokio::task::JoinHandle<Vec<u8>>, String, PlainOutcome) {
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_listener.local_addr().unwrap();
         // 上游实际收到的定界方式：HTTP/1.0 的 TE 被服务端剥除（Go parseTransferEncoding），
@@ -2312,7 +2626,7 @@ mod tests {
                     break;
                 }
             }
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            let _ = sock.write_all(upstream_response).await;
             head
         });
 
@@ -2398,5 +2712,90 @@ mod tests {
         .await;
         assert!(client_resp.starts_with("HTTP/1.1 400"), "got: {client_resp}");
         assert_eq!(outcome, PlainOutcome::Close);
+    }
+
+    /// GH #614：上游状态行非法 → 受控 503 + close，非法状态行不得回写给客户端。
+    #[tokio::test]
+    async fn plain_http_malformed_upstream_status_returns_503() {
+        for bad in [
+            &b"HTTP/1.1 2000 OK\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"GARBAGE 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n"[..],
+        ] {
+            let (_upstream, client_resp, outcome) =
+                run_plain_http_with_response(HttpVersion::H11, &[("host", "127.0.0.1")], b"", bad)
+                    .await;
+            assert!(client_resp.starts_with("HTTP/1.1 503"), "bad={bad:?} got: {client_resp}");
+            assert!(!client_resp.contains("2000"), "malformed status must not leak: {client_resp}");
+            assert_eq!(outcome, PlainOutcome::WaitAnother);
+        }
+    }
+
+    /// GH #607：客户端持 body 等上游 100 时，代理必须先并发转发 100（旧串行实现
+    /// 在 body 转发完成后才读响应 → 两侧互等死锁）。
+    #[tokio::test]
+    async fn plain_http_expect_100_continue_unblocks_body() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream = xray_common::testing::spawn("expect-100-upstream-accept", async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                head.extend_from_slice(&buf[..n]);
+            }
+            // 先回 100，再等请求体——与「客户端等 100 才发 body」形成互等。
+            sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+            let mut body = [0u8; 5];
+            sock.read_exact(&mut body).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+            body.to_vec()
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let (server_side, _) = proxy_listener.accept().await.unwrap();
+        let mut server_stream = BufReader::new(server_side);
+
+        let client_task = xray_common::testing::spawn("expect-100-client", async move {
+            let mut byte = [0u8; 1];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = client.read(&mut byte).await.unwrap();
+                assert!(n > 0, "proxy closed before 100 Continue");
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            assert!(head.starts_with("HTTP/1.1 100"), "first interim response: {head}");
+            client.write_all(b"hello").await.unwrap();
+            let mut resp = Vec::new();
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp)).await;
+            String::from_utf8_lossy(&resp).into_owned()
+        });
+
+        let dest = parse_host_port(&format!("127.0.0.1:{}", upstream_addr.port()), 80).unwrap();
+        let mut hs = HandshakeResult {
+            dest,
+            method: "POST".into(),
+            target: format!("http://127.0.0.1:{}/up", upstream_addr.port()),
+            http_version: HttpVersion::H11,
+            headers: [
+                ("host".to_string(), vec!["127.0.0.1".to_string()]),
+                ("content-length".to_string(), vec!["5".to_string()]),
+                ("expect".to_string(), vec!["100-continue".to_string()]),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let outcome = handle_plain_http(&mut server_stream, &mut hs).await.unwrap();
+        drop(server_stream);
+        let body = upstream.await.unwrap();
+        let client_resp = client_task.await.unwrap();
+        assert_eq!(body, b"hello", "request body must reach upstream after 100 Continue");
+        assert!(client_resp.starts_with("HTTP/1.1 200"), "final response: {client_resp}");
+        assert_eq!(outcome, PlainOutcome::WaitAnother);
     }
 }

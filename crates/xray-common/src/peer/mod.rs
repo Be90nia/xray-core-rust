@@ -39,10 +39,12 @@ impl AverageLatency {
 
     /// 用新采样值更新延迟（加权移动平均）。
     ///
-    /// 公式：`(old + sample * 2) / 3`。
+    /// 公式：`(old + sample * 2) / 3`。与 Go `common/peer/latency.go` 一致
+    /// 按 uint64 回绕（Go 无符号整数溢出即回绕）；Rust 缺省在 debug 下 panic，
+    /// 故显式 `wrapping_*`。
     pub fn update(&self, new_value: u64) {
         let mut inner = self.inner.lock();
-        inner.value = (inner.value + new_value * 2) / 3;
+        inner.value = inner.value.wrapping_add(new_value.wrapping_mul(2)) / 3;
     }
 }
 
@@ -80,6 +82,21 @@ mod tests {
         // (30 + 60 * 2) / 3 = 150 / 3 = 50
         latency.update(60);
         assert_eq!(latency.value(), 50);
+    }
+
+    /// GH #683：Go 的 uint64 溢出即回绕，Rust 必须显式 wrapping（否则 debug
+    /// 下大样本 panic，release 回绕 = 行为随 profile 变）。
+    #[test]
+    fn test_update_wraps_like_go_on_overflow() {
+        // (0 + u64::MAX * 2 mod 2^64) / 3 = (2^64 - 2) / 3
+        let latency = AverageLatency::new();
+        latency.update(u64::MAX);
+        assert_eq!(latency.value(), 6148914691236517204, "Go uint64 回绕语义");
+
+        // (u64::MAX + u64::MAX * 2 mod 2^64) / 3 = (2^64 - 3) / 3
+        let latency = AverageLatency::with_value(u64::MAX);
+        latency.update(u64::MAX);
+        assert_eq!(latency.value(), 6148914691236517204, "Go uint64 回绕语义");
     }
 
     #[test]

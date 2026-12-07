@@ -746,7 +746,8 @@ pub(crate) fn xdrive_xmux_config(
     };
 
     let is_empty = |r: &Option<RangeConfig>| r.as_ref().is_none_or(|r| r.from == 0 && r.to == 0);
-    let drive = matches!(service, "google-drive" | "Google Drive");
+    // Drive 服务名单一源（config::DRIVE_SERVICES）——禁在此另写一份 `matches!`。
+    let drive = crate::config::DRIVE_SERVICES.contains(&service);
     if cfg.max_connections.as_ref().is_some_and(|r| r.to > 0)
         && cfg.max_concurrency.as_ref().is_some_and(|r| r.to > 0)
     {

@@ -1303,6 +1303,29 @@ mod tests {
         assert_eq!(out[0], vec![0, 0, 0, 7, 0x11]);
     }
 
+    /// 会话读缓冲上限 = 传输层 datagram 物理上限（GH #246）：满帧可读回全部；
+    /// 调用方缓冲短于 datagram → typed `WriteZero`（不截断、不静默丢字节）。
+    #[tokio::test]
+    async fn udp_session_read_bounds_match_transport_datagram_limit() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let conn = Arc::new(InterConn::new(local, remote, 3, 8));
+
+        // quinn 收包窗口允许的最大 body（feed 调用方已剥 4B session id 信封）
+        let body = vec![0xABu8; crate::config::PEER_MAX_DATAGRAM_PAYLOAD - 4];
+        conn.feed(Bytes::from(body.clone()));
+        let mut buf = [0u8; crate::config::PEER_MAX_DATAGRAM_PAYLOAD];
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(n, body.len(), "满帧必须完整读出");
+        assert_eq!(&buf[..n], body.as_slice());
+
+        // 短缓冲：typed 错误（不截断）
+        conn.feed(Bytes::from_static(&[1, 2, 3]));
+        let mut short = [0u8; 2];
+        let err = conn.read(&mut short).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    }
+
     /// bd n6jqu F4：会话表满 ⇒ 新 id 丢包并计数，已有 session 不受影响。
     #[tokio::test]
     async fn feed_drops_new_ids_over_session_cap() {

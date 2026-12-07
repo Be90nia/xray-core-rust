@@ -7,6 +7,18 @@
 
 use std::io;
 
+/// Google Drive 服务名（含 Go 弃用别名 `"Google Drive"`）——**服务名单一源**。
+///
+/// 消费面三处，全部读本表（禁再散落 `matches!` 名单）：
+/// - 配置期 3-secrets 校验（`validate_service_shape`）；
+/// - 槽位后端判定（`storage::service_has_slots`）；
+/// - xmux 缺省连接数（`client::xdrive_xmux_config`）。
+///
+/// 槽位判据当前 ≡ 本表（唯一实现 `SlotStore` 的后端是 Drive）；将来新增**非
+/// Drive** 的槽位后端时，须把本表拆成「槽位集 ⊇ Drive 集」两表（Drive 集仍供
+/// 3-secrets 校验与 xmux 缺省用）。
+pub(crate) const DRIVE_SERVICES: [&str; 2] = ["google-drive", "Google Drive"];
+
 /// xdrive 协议设置（对齐 Go `Config` proto 字段集 + `h3` 派生位）。
 #[derive(Debug, Clone, Default)]
 pub struct Config {
@@ -142,16 +154,17 @@ impl Config {
 /// 这些检查拖延到首连接的 storage 构造，坏配置能启动成功。现经
 /// [`Config::from_config_json`] 在每次解析即拒（装配期 xray-conf lint 复用同一入口）。
 fn validate_service_shape(config: &Config) -> io::Result<()> {
-    match config.service.as_str() {
+    let service = config.service.as_str();
+    if DRIVE_SERVICES.contains(&service) {
+        if config.secrets.len() != 3 {
+            return Err(invalid_settings(
+                "Google Drive needs 3 secrets in order of ClientID, ClientSecret, RefreshToken",
+            ));
+        }
+        return Ok(());
+    }
+    match service {
         "local" => Ok(()),
-        "google-drive" | "Google Drive" => {
-            if config.secrets.len() != 3 {
-                return Err(invalid_settings(
-                    "Google Drive needs 3 secrets in order of ClientID, ClientSecret, RefreshToken",
-                ));
-            }
-            Ok(())
-        },
         "template" => {
             if config.template.is_none() {
                 return Err(invalid_settings(r#"service "template" needs a "template" object"#));
@@ -310,6 +323,41 @@ mod tests {
             "{}",
             err
         );
+    }
+
+    /// M3：服务名单**单一来源**（`DRIVE_SERVICES`）——配置期 Drive 闸与槽位判据
+    /// （`storage::service_has_slots`）必须对同一批 service 名给出一致结论；
+    /// 任一侧另写一份名单 ⇒ 本用例红。
+    #[test]
+    fn drive_service_list_is_the_single_source() {
+        for name in DRIVE_SERVICES {
+            // 配置期：Drive 名 ⇒ 缺 secrets 报 3-secrets 错（不是「unknown service」）。
+            let err = Config::from_config_json(Some(&serde_json::json!(
+                {"service": name, "remoteFolder": "f", "secrets": ["a", "b"]}
+            )))
+            .expect_err("Drive 名缺 3 secrets 必须在配置期被拒")
+            .to_string();
+            assert!(
+                err.contains("Google Drive needs 3 secrets"),
+                "{name}: 配置期未按 Drive 闸拒：{err}"
+            );
+            // 槽位判据：同一批名 ⇒ 有槽位能力（`for_config` 与 `for_storage` 同覆盖面）。
+            assert!(crate::storage::service_has_slots(name), "{name}: 槽位判据未认 Drive 名");
+        }
+        // 非 Drive 名：两侧都不得当 Drive（槽位缺省不套用、3-secrets 闸不误触发）。
+        for name in ["local", "template", "s3"] {
+            assert!(!crate::storage::service_has_slots(name), "{name}: 非 Drive 名不得有槽位能力");
+            let err = Config::from_config_json(Some(&serde_json::json!(
+                {"service": name, "remoteFolder": "f", "secrets": ["a", "b"]}
+            )))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+            assert!(
+                !err.contains("Google Drive needs 3 secrets"),
+                "{name}: 非 Drive 名误走 Drive 闸：{err}"
+            );
+        }
     }
 
     /// Go `XDriveConfig.Build:1031-1033`：双上限同配在**配置装载期**就拒（旧态 Rust
