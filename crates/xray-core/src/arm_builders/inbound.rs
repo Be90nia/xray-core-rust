@@ -1099,11 +1099,19 @@ pub(crate) async fn build_blackhole_inbound(
     plugin_ctx: Arc<xray_frame::PluginContext>,
 ) -> std::io::Result<Option<JoinHandle<()>>> {
     let response = parse_blackhole_inbound_response(&ib.entry.data)?;
-    let handler = BlackholeInboundHandler::new(Arc::clone(&plugin_ctx), &ib.tag, response, addr);
+    let handler =
+        Arc::new(BlackholeInboundHandler::new(Arc::clone(&plugin_ctx), &ib.tag, response, addr));
     handler.start().await.map_err(|e| std::io::Error::other(format!("blackhole inbound: {e}")))?;
-    // accept 循环在 start() 内部 spawn，此 task 保持 handler 存活并监听 shutdown。
-    Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, async move {
-        std::future::pending::<()>().await;
+    // 停机面（§3.5.6 ①类，bd efnk4）：accept 环与每连接响应任务记在 handler 自有
+    // 账本里，stop 面 = handler.close()（关闸 + abort 在途 + 等净；listener 释放后
+    // 端口才归零）。本任务先观察入站 token，再自己跑完 close，**最后**才把壳看的
+    // `watch` 令牌取消——否则壳的 select! 与 token 竞争会在 close 前 drop 本任务
+    // （实测 321µs 结束），close 永不执行、停机只剩 drop-abort 兜底。
+    let watch = CancellationToken::new();
+    Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), watch.clone(), async move {
+        shutdown_token.cancelled().await;
+        handler.close().await.map_err(std::io::Error::other)?;
+        watch.cancel();
         Ok(())
     })))
 }
