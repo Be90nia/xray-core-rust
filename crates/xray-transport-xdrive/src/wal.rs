@@ -275,7 +275,7 @@ async fn wal_writer_upload(shared: Arc<WalWriterShared>, seq: i64, chunk: Vec<u8
 /// 分段 WAL 读侧句柄（Go `walReader`）：轮询 `list` → 连续取段 → 推给消费者。
 pub struct WalReader {
     receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    err: Arc<Mutex<Option<String>>>,
+    err: Arc<Mutex<Option<io::Error>>>,
     wake: Arc<tokio::sync::Notify>,
 }
 
@@ -296,6 +296,7 @@ impl WalReader {
             storage: Arc::clone(&storage),
             prefix: prefix.to_string(),
             concurrency: params.concurrency,
+            max_segment_bytes: params.segment_bytes,
             min_poll_interval: params.min_poll_interval,
             max_poll_interval: params.max_poll_interval,
             eager_window: params.eager_window,
@@ -308,7 +309,7 @@ impl WalReader {
         };
         if let Err(e) = tasks.spawn(wal_reader_run(runner)) {
             LOG.warn(format!("xdrive wal: reader poll loop spawn rejected: {e}"));
-            *err.lock() = Some(format!("reader loop spawn rejected: {e}"));
+            *err.lock() = Some(io::Error::other(format!("reader loop spawn rejected: {e}")));
         }
         let discard_runner = WalReaderDiscard { storage, discards_rx, token: tasks.token.clone() };
         if let Err(e) = tasks.spawn(wal_reader_discard_loop(discard_runner)) {
@@ -327,7 +328,7 @@ impl WalReader {
 
     /// 消费者侧错误快照（Go `Err()`：存储失败/空洞超时；EOF 不在此）。
     pub(crate) fn take_err(&self) -> Option<io::Error> {
-        self.err.lock().take().map(io::Error::other)
+        self.err.lock().take()
     }
 
     /// 有进展信号（Go `Wake`；本地写后调用以提速轮询节拍外的自身复核）。
@@ -340,6 +341,11 @@ struct WalReaderRun {
     storage: Arc<dyn Storage>,
     prefix: String,
     concurrency: usize,
+    /// 本端段大小上限（`Params::segment_bytes`）：对端段超此值 ⇒ typed 拒。
+    ///
+    /// 本端 `segmentBytes` 是**硬上限**：对端更大 ⇒ fail-closed 断连——与 Go 的
+    /// 宽松口径**有意偏离**（内存安全优先，见 crate 文档「读侧大小闸」）。
+    max_segment_bytes: usize,
     min_poll_interval: Duration,
     max_poll_interval: Duration,
     eager_window: Duration,
@@ -348,7 +354,7 @@ struct WalReaderRun {
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     discards_tx: tokio::sync::mpsc::Sender<String>,
     wake: Arc<tokio::sync::Notify>,
-    err: Arc<Mutex<Option<String>>>,
+    err: Arc<Mutex<Option<io::Error>>>,
 }
 
 async fn wal_reader_run(runner: WalReaderRun) {
@@ -412,12 +418,12 @@ async fn wal_reader_poll(
     clock: &std::sync::Arc<dyn skeleton::clock::Clock>,
     seq: &mut i64,
     hole_since: &mut Option<std::time::Instant>,
-) -> Result<(bool, bool), String> {
+) -> Result<(bool, bool), io::Error> {
     let listed = runner
         .storage
         .list(&runner.prefix)
         .await
-        .map_err(|e| format!("failed to list {}: {e}", runner.prefix))?;
+        .map_err(|e| io::Error::other(format!("failed to list {}: {e}", runner.prefix)))?;
     if listed.is_empty() {
         return Ok((false, false));
     }
@@ -439,9 +445,9 @@ async fn wal_reader_poll(
             None => *hole_since = Some(clock.now_instant()),
             Some(since) => {
                 if clock.now_instant() - *since >= runner.hole_timeout {
-                    return Err(format!(
+                    return Err(io::Error::other(format!(
                         "segment {seq} never arrived while later ones did, the peer lost it"
-                    ));
+                    )));
                 }
             },
         }
@@ -455,11 +461,14 @@ async fn wal_reader_poll(
         if let Some(entry) = pending.get(seq) {
             if entry.name.ends_with(ERR_SUFFIX) {
                 let _ = runner.discards_tx.try_send(format!("{}/{}", runner.prefix, entry.name));
-                return Err(format!("the peer could not store segment {seq}"));
+                return Err(io::Error::other(format!("the peer could not store segment {seq}")));
             }
         }
 
         // 连续段批量（Go nextBatch）：≤ concurrency；期望位是 .end 即正常收尾。
+        // 批里只留条目名（小对象）；段体**逐段取、逐段送**（GH #729 / bd 8e4fn）——
+        // 整批暂存会让读侧在 `concurrency × segmentBytes` 之上再压一整批，配置放大
+        // 时可达数 GiB。逐段投递后读侧峰值 = 通道容量 `concurrency` 段 + 在取 1 段。
         let mut batch: Vec<Entry> = Vec::new();
         let mut done = false;
         for i in 0..runner.concurrency {
@@ -484,21 +493,34 @@ async fn wal_reader_poll(
             return Ok((advanced, false));
         }
 
-        // 取段（Go fetch：inline 直用；缺失按「还没出现」回到轮询）。
-        let mut chunks = Vec::with_capacity(batch.len());
-        for entry in &batch {
-            if let Some(inline) = &entry.inline {
-                chunks.push(inline.clone());
-                continue;
+        for entry in batch {
+            // 取段（Go fetch：inline 直用；缺失按「还没出现」回到轮询）。
+            let chunk = if let Some(inline) = &entry.inline {
+                inline.clone()
+            } else {
+                match runner.storage.get(&format!("{}/{}", runner.prefix, entry.name)).await {
+                    Ok(data) => data,
+                    Err(e) if is_not_found(&e) => return Ok((advanced, false)),
+                    Err(e) => {
+                        return Err(io::Error::other(format!(
+                            "failed to fetch segment {}: {e}",
+                            entry.name
+                        )));
+                    },
+                }
+            };
+            // 对端段体超本端上限 ⇒ 读入前拒（typed 错误 + 留痕）：不入通道、不缓存
+            // 毒对象（GH #729 评审 B2）。
+            if chunk.len() > runner.max_segment_bytes {
+                let msg = format!(
+                    "the peer segment {} is {}B over the local limit of {}B",
+                    entry.name,
+                    chunk.len(),
+                    runner.max_segment_bytes
+                );
+                LOG.warn(format!("xdrive wal: {msg}"));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
             }
-            match runner.storage.get(&format!("{}/{}", runner.prefix, entry.name)).await {
-                Ok(data) => chunks.push(data),
-                Err(e) if is_not_found(&e) => return Ok((advanced, false)),
-                Err(e) => return Err(format!("failed to fetch segment {}: {e}", entry.name)),
-            }
-        }
-
-        for (i, chunk) in chunks.into_iter().enumerate() {
             let Some(send_result) = runner.token.run_until_cancelled(runner.tx.send(chunk)).await
             else {
                 return Ok((advanced, true)); // 消费者取消
@@ -508,7 +530,7 @@ async fn wal_reader_poll(
             }
             *seq += 1;
             advanced = true;
-            let _ = runner.discards_tx.try_send(format!("{}/{}", runner.prefix, batch[i].name));
+            let _ = runner.discards_tx.try_send(format!("{}/{}", runner.prefix, entry.name));
         }
     }
 }
@@ -535,7 +557,14 @@ async fn wal_reader_discard_loop(mut runner: WalReaderDiscard) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use crate::{
+        config::Config,
+        local::LocalStorage,
+        storage::{Entry, Storage},
+    };
 
     #[test]
     fn object_name_roundtrip_parse_entry() {
@@ -553,5 +582,167 @@ mod tests {
         assert_eq!(parse_entry("abc.seg"), None);
         assert_eq!(parse_entry("1.2.seg"), None);
         assert_eq!(parse_entry(""), None);
+    }
+
+    /// 对端段体超本端上限 ⇒ typed 拒（读入前拦；不入通道、不缓存毒对象）。
+    #[tokio::test]
+    async fn wal_reader_rejects_oversize_peer_segment() {
+        /// 恒给 16MiB 段的存储（对端写大段，本端上限 512KiB）。
+        struct OverSizeStorage;
+
+        #[async_trait::async_trait]
+        impl Storage for OverSizeStorage {
+            async fn put(&self, _name: &str, _data: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            async fn get(&self, name: &str) -> std::io::Result<Vec<u8>> {
+                if name.ends_with(SEG_SUFFIX) {
+                    Ok(vec![0u8; 16 * 1024 * 1024])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+
+            async fn delete(&self, _name: &str) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            async fn list(&self, _prefix: &str) -> std::io::Result<Vec<Entry>> {
+                Ok(vec![Entry { name: "000000000.seg".to_string(), inline: None }])
+            }
+
+            async fn close(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let p = Params::from_config(&Config {
+            service: "local".into(),
+            segment_bytes: 512 * 1024,
+            concurrency: 4,
+            poll_interval_ms: 1,
+            ..Config::default()
+        });
+        let tasks = crate::conn::SessionTasks::new("wal-oversize-test");
+        // 任务面留在本作用域（scope 析构会关闸，读侧任务随之退场）。
+        let mut reader = WalReader::new(
+            Arc::new(OverSizeStorage) as Arc<dyn Storage>,
+            "streams/s/c2s",
+            &p,
+            tasks.clone(),
+        );
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut err = None;
+        for _ in 0..300 {
+            if let std::task::Poll::Ready(Some(_)) = reader.poll_chunk(&mut cx) {
+                panic!("an oversize peer segment was delivered to the consumer");
+            }
+            if let Some(e) = reader.take_err() {
+                err = Some(e);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let err = err.expect("the wal reader reported no error");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("over the local limit"), "{err}");
+    }
+
+    /// 慢消费者：读侧逐段取、逐段投 ⇒ 已取未读最多「通道容量 + 在取 1 段」。
+    ///
+    /// 旧实现整批暂存（先取满 `concurrency` 段再发）在这里会取到 `2×concurrency`
+    /// 段 —— 本断言即红；GH #729 / bd 8e4fn。
+    #[tokio::test]
+    async fn slow_consumer_retains_at_most_channel_plus_one_segment() {
+        const SEGMENT: usize = 4096;
+        const CONCURRENCY: usize = 4;
+        const SEGMENTS: i64 = 12;
+
+        struct CountingGet {
+            inner: LocalStorage,
+            gets: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Storage for CountingGet {
+            async fn put(&self, name: &str, data: &[u8]) -> std::io::Result<()> {
+                self.inner.put(name, data).await
+            }
+
+            async fn get(&self, name: &str) -> std::io::Result<Vec<u8>> {
+                let data = self.inner.get(name).await?;
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                Ok(data)
+            }
+
+            async fn delete(&self, name: &str) -> std::io::Result<()> {
+                self.inner.delete(name).await
+            }
+
+            async fn list(&self, prefix: &str) -> std::io::Result<Vec<Entry>> {
+                self.inner.list(prefix).await
+            }
+
+            async fn close(&self) -> std::io::Result<()> {
+                self.inner.close().await
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("xdrive-wal-slow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gets = Arc::new(AtomicUsize::new(0));
+        let storage: Arc<dyn Storage> = Arc::new(CountingGet {
+            inner: LocalStorage::new(&root.join("r").to_string_lossy()).unwrap(),
+            gets: Arc::clone(&gets),
+        });
+        let prefix = "streams/slow/c2s";
+        for seq in 0..SEGMENTS {
+            storage.put(&object_name(prefix, seq, SEG_SUFFIX), &vec![0xAB; SEGMENT]).await.unwrap();
+        }
+        let params = Params::from_config(&Config {
+            service: "local".to_string(),
+            segment_bytes: SEGMENT as u32,
+            concurrency: CONCURRENCY as u32,
+            poll_interval_ms: 1,
+            ..Config::default()
+        });
+        let tasks = crate::conn::SessionTasks::new("wal-slow-consumer-test");
+        let mut reader = WalReader::new(Arc::clone(&storage), prefix, &params, tasks.clone());
+
+        // 不消费：等取段停住（通道满 + 在取 1 段）。
+        let mut last = 0;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let now = gets.load(Ordering::SeqCst);
+            if now > 0 && now == last {
+                break;
+            }
+            last = now;
+        }
+        let fetched = gets.load(Ordering::SeqCst);
+        assert!(
+            fetched <= CONCURRENCY + 1,
+            "慢消费者下读侧最多在取通道容量+1 段，实际 {fetched} 段（整批暂存会到 {}）",
+            2 * CONCURRENCY
+        );
+        assert!(
+            fetched * SEGMENT <= params.session_wal_buffer_bytes(),
+            "已取未读字节必须落在派生账面内"
+        );
+
+        // 排空后按序交付全部段（行为不变）。
+        let mut total = 0usize;
+        while total < SEGMENTS as usize * SEGMENT {
+            let chunk = reader.receiver.recv().await.expect("segment channel closed early");
+            assert!(chunk.iter().all(|b| *b == 0xAB));
+            total += chunk.len();
+        }
+        assert_eq!(total, SEGMENTS as usize * SEGMENT);
+
+        tasks.close();
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

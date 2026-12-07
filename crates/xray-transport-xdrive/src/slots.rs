@@ -54,6 +54,9 @@ use crate::{
 const SLOT_MAGIC: &[u8; 8] = b"XDRVSL01";
 /// 描述头长：魔数 8 + seq 8 + mode 1 + size 4 + crc 4（Go `slotHeaderLen`）。
 const SLOT_HEADER_LEN: usize = 8 + 8 + 1 + 4 + 4;
+/// description 长度上限（base64 字符）：合法帧 = 头 + 内联载荷（Go `slotInlineLimit`
+/// = 14KiB）⇒ 4·ceil((25 + 14336)/3)。对端可控的输入，超限即拒（免解码期放大）。
+const MAX_DESCRIPTION_LEN: usize = 4 * (SLOT_HEADER_LEN + SLOT_INLINE_LIMIT).div_ceil(3);
 /// 段内联上限：≤ 此值随 description 一请求送达，省一次 body 读（Go `slotInlineLimit`）。
 pub(crate) const SLOT_INLINE_LIMIT: usize = 14 << 10;
 /// 同尺寸连续段数达此值即倍增段大小，从内联上限涨到 segmentBytes（Go `inlineRampSegments`）。
@@ -910,7 +913,8 @@ impl FetchSignal {
 enum FetchOutcome {
     Body(Vec<u8>),
     End,
-    Err(String),
+    /// 读侧错误（typed：`io::ErrorKind` 可分；对端越界数据 = `InvalidData`）。
+    Err(io::Error),
 }
 
 struct ReaderState {
@@ -922,7 +926,8 @@ struct ReaderState {
     /// 段间间隔的指数平滑（0 = 未测；Go `gap`）。
     gap: Duration,
     active_at: Instant,
-    err: Option<String>,
+    /// 读侧错误（typed：`io::ErrorKind` 可分）。
+    err: Option<io::Error>,
     /// body 读速率的指数平滑（字节/秒；Go `bodyRate`）。
     body_rate: f64,
 }
@@ -934,6 +939,13 @@ pub(crate) struct ReaderShared {
     tuning: SlotTuning,
     eager_window: Duration,
     max_poll_interval: Duration,
+    /// 本端段大小上限（`Params::segment_bytes`）：对端帧/段体超此值 ⇒ typed 拒。
+    ///
+    /// 本端 `segmentBytes` 是**硬上限**：对端更大 ⇒ fail-closed 断连——与 Go 的
+    /// 宽松口径**有意偏离**（内存安全优先，见 crate 文档「读侧大小闸」）。
+    max_segment_bytes: usize,
+    /// 读侧取件窗口上界 = min(环深, 本端并发)（Go `window` 的 depth 项 + 本端闸）。
+    window_bound: usize,
     state: Mutex<ReaderState>,
     /// 有段到了/ Wake（Go `r.wake`）。
     wake: Notify,
@@ -974,12 +986,25 @@ pub(crate) fn new_slot_reader(
     let (tx, receiver) = mpsc::channel(p.concurrency.max(1));
     let (stop, stop_token) = cancel_pair();
     let (active_gen, _) = watch::channel(0_u64);
+    // 读侧窗口上界：环深（可能由对端声明）与本端并发的较小者（GH #729 评审 B1）。
+    // 对端环深更大 ⇒ 取本端并发；更小 ⇒ 不放大（环深即协议约束，不可抬）。
+    let depth = table.slots.len();
+    let local_concurrency = p.concurrency.max(1);
+    let window_bound = depth.min(local_concurrency);
+    if window_bound < depth {
+        LOG.warn(format!(
+            "xdrive slots: the ring depth {depth} exceeds the local concurrency \
+             {local_concurrency}; the read window is clamped to {window_bound}"
+        ));
+    }
     let shared = Arc::new(ReaderShared {
         store,
         table,
         tuning,
         eager_window: p.eager_window,
         max_poll_interval: p.max_poll_interval,
+        max_segment_bytes: p.segment_bytes,
+        window_bound,
         state: Mutex::new(ReaderState {
             head: i64::from(primed),
             started: primed,
@@ -998,9 +1023,20 @@ pub(crate) fn new_slot_reader(
         stop_token: stop_token.clone(),
     });
     if let Some(first) = first.filter(|f| !f.is_empty()) {
-        // 容量 ≥ 1 且通道全新：try_send 恒成功（Go `r.ch <- first` 的等价面）。
-        let _ = tx.try_send(first);
-        shared.acks.notify_one();
+        if first.len() > p.segment_bytes {
+            // 对端首段超本端段上限 ⇒ typed 错误 + 留痕（不入通道、不缓存毒对象）。
+            let msg = format!(
+                "the peer first segment is {}B over the local limit of {}B",
+                first.len(),
+                p.segment_bytes
+            );
+            LOG.warn(format!("xdrive slots: {msg}"));
+            set_err(&shared, io::Error::new(io::ErrorKind::InvalidData, msg));
+        } else {
+            // 容量 ≥ 1 且通道全新：try_send 恒成功（Go `r.ch <- first` 的等价面）。
+            let _ = tx.try_send(first);
+            shared.acks.notify_one();
+        }
     }
     if let Err(e) = tasks.spawn(slot_reader_run(Arc::clone(&shared), tasks.clone(), tx)) {
         LOG.warn(format!("xdrive slots: reader run loop spawn rejected: {e}"));
@@ -1020,7 +1056,7 @@ impl SlotReader {
 
     /// 消费者侧错误快照（Go `Err()`：EOF 不在此——通道闭且无错误即 EOF）。
     pub(crate) fn take_err(&self) -> Option<io::Error> {
-        self.shared.state.lock().err.take().map(io::Error::other)
+        self.shared.state.lock().err.take()
     }
 
     /// 头段即刻起询（Go `Wake`）：有段很可能要来。
@@ -1040,21 +1076,26 @@ impl SlotReader {
     }
 }
 
-/// 记错误 + 停读侧任务族（Go `setErr`）。
-fn set_err_msg(shared: &ReaderShared, msg: String) {
+/// 记错误 + 停读侧任务族（Go `setErr`）：typed 错误入账（`io::ErrorKind` 可分）。
+fn set_err(shared: &ReaderShared, err: io::Error) {
     {
         let mut st = shared.state.lock();
         if st.err.is_none() {
-            st.err = Some(msg);
+            st.err = Some(err);
         }
     }
     shared.stop.cancel();
 }
 
+/// 记错误（字符串面；普通失败走 `io::ErrorKind::Other`）。
+fn set_err_msg(shared: &ReaderShared, msg: String) {
+    set_err(shared, io::Error::other(msg));
+}
+
 impl ReaderShared {
     /// 外部错误注入面（Go `reader.setErr`；announce 失败等共享核持有人调用）。
-    pub(crate) fn set_err(&self, msg: String) {
-        set_err_msg(self, msg);
+    pub(crate) fn set_err(&self, err: io::Error) {
+        set_err(self, err);
     }
 }
 
@@ -1224,7 +1265,31 @@ async fn fetch_inner(
                 Err(e) => (String::new(), Some(e)),
             }
         };
+        // description 长度闸（对端可控的输入）：合法帧的 base64 上限 = 头 + 内联
+        // 载荷（Go `slotInlineLimit`）；超限即拒，免解码期放大分配。
+        if description.len() > MAX_DESCRIPTION_LEN {
+            let msg = format!(
+                "the peer description of segment {seq} is {}B over the limit of \
+                 {MAX_DESCRIPTION_LEN}B",
+                description.len()
+            );
+            LOG.warn(format!("xdrive slots: {msg}"));
+            return Some(FetchOutcome::Err(io::Error::new(io::ErrorKind::InvalidData, msg)));
+        }
         let frame = decode_slot(&description);
+        // 对端声明的段大小超本端上限 ⇒ 读入前拒（typed 错误 + 留痕）：不读 body、
+        // 不缓存毒对象（GH #729 评审 B2）。
+        if let Some(f) = frame.as_ref() {
+            if f.size > shared.max_segment_bytes {
+                let msg = format!(
+                    "the peer frame of segment {seq} declares {}B over the local limit of \
+                     {}B",
+                    f.size, shared.max_segment_bytes
+                );
+                LOG.warn(format!("xdrive slots: {msg}"));
+                return Some(FetchOutcome::Err(io::Error::new(io::ErrorKind::InvalidData, msg)));
+            }
+        }
         let absent = read_err.as_ref().map(is_not_found).unwrap_or(false)
             || (read_err.is_none() && description.is_empty());
         if absent {
@@ -1246,8 +1311,9 @@ async fn fetch_inner(
             match f.mode {
                 SLOT_END => finish = Some(FetchOutcome::End),
                 SLOT_ERR => {
-                    finish =
-                        Some(FetchOutcome::Err(format!("the peer could not store segment {seq}")));
+                    finish = Some(FetchOutcome::Err(io::Error::other(format!(
+                        "the peer could not store segment {seq}"
+                    ))));
                 },
                 SLOT_INLINE => {
                     finish = Some(FetchOutcome::Body(f.data.clone()));
@@ -1255,6 +1321,20 @@ async fn fetch_inner(
                     hit(shared, &mut st, clock.now_instant());
                 },
                 SLOT_MEDIA => match read_body_hedged(shared, tasks, &id, f.size).await {
+                    // 段体超本端上限 ⇒ typed 错误 + 留痕（丢弃毒对象，不入通道）。
+                    Ok(body) if body.len() > shared.max_segment_bytes => {
+                        let msg = format!(
+                            "the peer body of segment {seq} is {}B over the local limit of \
+                             {}B",
+                            body.len(),
+                            shared.max_segment_bytes
+                        );
+                        LOG.warn(format!("xdrive slots: {msg}"));
+                        finish = Some(FetchOutcome::Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            msg,
+                        )));
+                    },
                     Ok(body) if f.holds(&body) => {
                         finish = Some(FetchOutcome::Body(body));
                         let mut st = shared.state.lock();
@@ -1282,10 +1362,10 @@ async fn fetch_inner(
                         let since = visible_since.unwrap_or_else(|| clock.now_instant());
                         if clock.now_instant().duration_since(since) > shared.tuning.stall_timeout {
                             let base = body_err.map(|e| format!(": {e}")).unwrap_or_default();
-                            finish = Some(FetchOutcome::Err(format!(
+                            finish = Some(FetchOutcome::Err(io::Error::other(format!(
                                 "segment {seq} has no usable body after {:?}{base}",
                                 shared.tuning.stall_timeout
-                            )));
+                            ))));
                         }
                     },
                 },
@@ -1295,9 +1375,9 @@ async fn fetch_inner(
             // 在场但不可解码的 description 不是空闲：越过判停即失败。
             let since = visible_since.get_or_insert(clock.now_instant());
             if clock.now_instant().duration_since(*since) > shared.tuning.stall_timeout {
-                finish = Some(FetchOutcome::Err(format!(
+                finish = Some(FetchOutcome::Err(io::Error::other(format!(
                     "slot {id} of segment {seq} holds an invalid frame"
-                )));
+                ))));
             }
         } else if read_err.as_ref().map(is_not_found).unwrap_or(false) {
             match gone_since {
@@ -1307,15 +1387,15 @@ async fn fetch_inner(
                         && is_head(shared, seq)
                     {
                         let why = read_err.as_ref().map(|e| e.to_string()).unwrap_or_default();
-                        finish = Some(FetchOutcome::Err(format!(
+                        finish = Some(FetchOutcome::Err(io::Error::other(format!(
                             "slot {id} of segment {seq} is gone: {why}"
-                        )));
+                        ))));
                     }
                 },
             }
         } else if let Some(err) = &read_err {
             if is_auth_error(err) {
-                finish = Some(FetchOutcome::Err(err.to_string()));
+                finish = Some(FetchOutcome::Err(io::Error::other(err.to_string())));
             } else {
                 gone_since = None;
                 if !tasks.is_cancelled()
@@ -1558,11 +1638,12 @@ async fn slot_reader_run(
                 let st = shared.state.lock();
                 (st.head, st.started, st.frontier)
             };
-            let depth = shared.table.slots.len();
+            // 窗口上界 = min(环深, 本端并发)（构造期算好）：对端声明的环深不得
+            // 放大本端读侧驻留（GH #729 评审 B1）。
             let window = if started {
                 (((frontier - head + shared.tuning.fetch_ahead).max(shared.tuning.fetch_ahead))
                     as usize)
-                    .min(depth)
+                    .min(shared.window_bound)
             } else {
                 1
             };
@@ -1609,8 +1690,8 @@ async fn slot_reader_run(
         while let Some(outcome) = signals.get(&head_now).and_then(|sig| sig.take()) {
             signals.remove(&head_now); // 已消费（Go delete(fetches, head)）
             match outcome {
-                FetchOutcome::Err(msg) => {
-                    set_err_msg(&shared, msg);
+                FetchOutcome::Err(err) => {
+                    set_err(&shared, err);
                     return;
                 },
                 FetchOutcome::End => {
@@ -2498,6 +2579,98 @@ mod tests {
         );
     }
 
+    /// 读侧窗口按本端并发裁剪（GH #729 评审 B1）：对端声明的环深更大 ⇒ 取本端并发；
+    /// 更小 ⇒ 不放大（环深即协议约束，抬不得）。
+    #[test]
+    fn slot_reader_window_is_clamped_to_local_concurrency() {
+        let p = slot_params(8, 64 << 10);
+        let store = Arc::new(MemSlots::new());
+        let deep = new_slot_reader(
+            Arc::clone(&store) as Arc<dyn SlotStore>,
+            SlotTable {
+                slots: (0..256).map(|i| format!("slot-{i}")).collect(),
+                watermark: "w".to_string(),
+            },
+            &p,
+            fast_tuning(),
+            SessionTasks::new("window-clamp-test"),
+            None,
+        );
+        assert_eq!(
+            deep.shared.window_bound, 8,
+            "a 256-slot peer ring must not raise the read window above the local concurrency"
+        );
+        let shallow = new_slot_reader(
+            Arc::clone(&store) as Arc<dyn SlotStore>,
+            SlotTable { slots: vec!["a".to_string(), "b".to_string()], watermark: "w".to_string() },
+            &p,
+            fast_tuning(),
+            SessionTasks::new("window-shallow-test"),
+            None,
+        );
+        assert_eq!(
+            shallow.shared.window_bound, 2,
+            "a shallower peer ring must not be enlarged up to the local concurrency"
+        );
+    }
+
+    /// 对端帧声明的段大小超本端上限 ⇒ typed 拒（读入前拦；不读 body、不缓存毒对象）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slot_reader_rejects_oversize_peer_frame() {
+        let store = Arc::new(MemSlots::new());
+        let p = slot_params(8, 4096); // 本端段上限 4KiB
+        let id = store.make_slot("s", false).await.unwrap();
+        let description = raw_media_description(0, 16 << 20);
+        store.set_slot(&id, &description, None, true).await.unwrap();
+        let tasks = SessionTasks::new("oversize-frame-test");
+        let reader = new_slot_reader(
+            Arc::clone(&store) as Arc<dyn SlotStore>,
+            SlotTable { slots: vec![id], watermark: "w".to_string() },
+            &p,
+            fast_tuning(),
+            tasks.clone(),
+            None,
+        );
+        let err = wait_reader_err(&reader).await;
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "an oversize peer frame must be a typed error: {err}"
+        );
+        assert!(
+            err.to_string().contains("over the local limit"),
+            "the error must name the limit: {err}"
+        );
+        assert_eq!(
+            store.body_calls.load(Ordering::SeqCst),
+            0,
+            "an oversize frame must be rejected before the body read"
+        );
+    }
+
+    /// 构造声明给定大小的 media 帧 description（畸形帧面：size 与实际载荷无关）。
+    fn raw_media_description(seq: i64, size: u32) -> String {
+        let mut b = Vec::with_capacity(SLOT_HEADER_LEN);
+        b.extend_from_slice(SLOT_MAGIC);
+        b.extend_from_slice(&seq.to_be_bytes());
+        b.push(SLOT_MEDIA);
+        b.extend_from_slice(&size.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes());
+        base64_encode(&b, Base64Alphabet::Std, true)
+    }
+
+    /// 等读侧报错（读侧把错误放进共享核；消费者面 `take_err` 取走）。
+    async fn wait_reader_err(reader: &SlotReader) -> io::Error {
+        for _ in 0..300 {
+            let err = reader.shared.state.lock().err.take();
+            if let Some(err) = err {
+                return err;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the slot reader reported no error");
+    }
+
     /// 首次头读挂死被对冲救回（Go TestSlotHeadReadOverlaps）。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn slot_head_read_overlaps() {
@@ -2974,6 +3147,8 @@ mod tests {
             tuning: fast_tuning(),
             eager_window: Duration::from_millis(50),
             max_poll_interval: Duration::from_millis(20),
+            max_segment_bytes: 64 << 10,
+            window_bound: 2,
             state: Mutex::new(ReaderState {
                 head: 0,
                 started: false,
@@ -3006,8 +3181,8 @@ mod tests {
             .expect("reader run loop deadlocked on a rejected fetch spawn");
         assert!(polled.is_ready(), "reader run loop kept waiting after a rejected fetch spawn");
         assert_eq!(
-            shared.state.lock().err.as_deref(),
-            Some("reader loop stopped: fetch task admission rejected")
+            shared.state.lock().err.as_ref().map(io::Error::to_string),
+            Some("reader loop stopped: fetch task admission rejected".to_string())
         );
     }
 
