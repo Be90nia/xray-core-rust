@@ -858,7 +858,7 @@ pub(crate) async fn serve_mixed_conn<S>(
             };
             // bd 2b1c：access 带 from（process/source 规则 + access log 来源）
             let access = http_inbound_access(&stream, peer);
-            if hs.method != "CONNECT" {
+            if !hs.method.eq_ignore_ascii_case("CONNECT") {
                 // P1-1：此分支此前只处理一个请求就断连，与响应头写出的
                 // keep-alive 承诺矛盾；plain 处置语义与 serve_http 同款。
                 match handle_plain_http(&mut stream, &hs, Arc::clone(&handler), access).await {
@@ -953,7 +953,7 @@ pub async fn serve_http(
                     // 2. Plain HTTP proxy（GET/POST 等）
                     // bd 2b1c：access 必须带 from（process/source 规则 + access log 来源）
                     let access = http_inbound_access(&stream, peer);
-                    if hs.method != "CONNECT" {
+                    if !hs.method.eq_ignore_ascii_case("CONNECT") {
                         // ft58 S1 keep-alive：成功转发后不关连接，按响应可定界性与客户端
                         // close 语义回循环读下一请求（Go server.go Start + errWaitAnother；
                         // 连接语义为 HTTP/1.1 默认 keep-alive，客户端 close token 收尾关闭）。
