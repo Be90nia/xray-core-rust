@@ -26,7 +26,10 @@
 
 use std::{
     collections::{HashSet, VecDeque},
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     task::Waker,
 };
 
@@ -78,6 +81,92 @@ const MAX_PENDING_LISTENS: usize = 512;
 /// 并发拨号的多出部分被 RST——入站方向的对端是用户操作系统的 TCP 栈，不会替应用重试。
 const MAX_LISTENS_PER_TUPLE: usize = 64;
 
+/// 单栈已受理（established）TCP 连接上限（票 #247）。
+///
+/// [`MAX_PENDING_LISTENS`] 只约束**未握手**的监听槽位：连接一旦 Established 就被
+/// [`PacketStack::drain_accepted`] 移出 `listening` 交给 relay，socket 仍留在
+/// `SocketSet` 直到 relay `remove_socket`——旧实现在此无上限，客户端建连快于关连
+/// 即可无界增长。每只 socket 固定 2×[`SOCKET_BUF_SIZE`]（TCP）或 2×
+/// [`SOCKET_BUF_SIZE`]（UDP，仍走 512 的 `udp_listens` 上限）⇒ 本上限 512 ×
+/// 128 KiB = 64 MiB，与待握手表同档。
+///
+/// 配额经 [`PacketStack::drain_accepted`] 返回的 [`TcpPermit`] 随连接生命周期释放
+/// （relay 结束 / spawn 失败 / 任务取消都走 Drop），见 [`TcpPermit`]。
+///
+/// # ponytail: 512 为保守缺省；出现单栈高并发长连接场景再按实测上调（setter 已留）。
+const MAX_ESTABLISHED_TCP: usize = 512;
+
+/// 已受理 TCP 连接的准入账本（原子计数，permit 跨任务 Drop 释放）。
+#[derive(Debug)]
+struct TcpAdmission {
+    max: AtomicUsize,
+    active: AtomicUsize,
+    high_water: AtomicUsize,
+    rejected: AtomicU64,
+}
+
+impl TcpAdmission {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max: AtomicUsize::new(max),
+            active: AtomicUsize::new(0),
+            high_water: AtomicUsize::new(0),
+            rejected: AtomicU64::new(0),
+        })
+    }
+
+    /// 占一个准入配额；触顶则记一次拒绝并返回 None。
+    fn try_acquire(self: &Arc<Self>) -> Option<TcpPermit> {
+        let mut cur = self.active.load(Ordering::Relaxed);
+        loop {
+            if cur >= self.max.load(Ordering::Relaxed) {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.high_water.fetch_max(cur + 1, Ordering::Relaxed);
+                    return Some(TcpPermit { adm: Arc::clone(self) });
+                },
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// 已受理 TCP 连接的准入配额（票 #247）。
+///
+/// [`PacketStack::drain_accepted`] 为每个交付的 Established 连接发一枚。消费方
+/// **必须**把它持有到该连接的中继任务结束（masque server / wireguard inbound 均把
+/// 它移入 relay task 的 future）：Drop 时归还配额，覆盖正常结束、spawn 失败与
+/// 任务取消。提前丢弃 = 主动把在途连接从账本里摘掉，会放大并发上限。
+#[derive(Debug)]
+pub struct TcpPermit {
+    adm: Arc<TcpAdmission>,
+}
+
+impl Drop for TcpPermit {
+    fn drop(&mut self) {
+        self.adm.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 已受理 TCP 连接的准入观测快照（票 #247）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpAdmissionStats {
+    /// 当前在账的已受理连接数。
+    pub active: usize,
+    /// 历史峰值。
+    pub high_water: usize,
+    /// 触顶被拒的累计数（accept 阶段 RST 回收的连接）。
+    pub rejected: u64,
+}
+
 /// WireGuard 用的 smoltcp 网络栈。
 ///
 /// 内部持有 Interface（不可跨线程共享）+ VirtualDevice（FIFO）+ SocketSet。
@@ -122,6 +211,8 @@ pub struct PacketStack {
     /// smoltcp 的注册是 one-shot（wake 即取走）：新槽位在 [`Self::open_listen`] 注册，
     /// 已在表里的由 [`Self::rearm_accept_waker`] 重注册。
     accept_waker: Option<Waker>,
+    /// 已受理 TCP 连接准入账本（票 #247；permit 随 relay 生命周期释放）。
+    admission: Arc<TcpAdmission>,
 }
 impl PacketStack {
     /// 构造网栈。
@@ -175,6 +266,7 @@ impl PacketStack {
             syn_seen: HashSet::new(),
             udp_listens: Vec::new(),
             accept_waker: None,
+            admission: TcpAdmission::new(MAX_ESTABLISHED_TCP),
         }
     }
 
@@ -286,6 +378,23 @@ impl PacketStack {
     #[must_use]
     pub fn socket_count(&self) -> usize {
         self.sockets.iter().count()
+    }
+
+    /// 已受理 TCP 连接的准入观测快照（票 #247）。O(1)，可作运行时可观测指标。
+    #[must_use]
+    pub fn tcp_admission_stats(&self) -> TcpAdmissionStats {
+        TcpAdmissionStats {
+            active: self.admission.active.load(Ordering::Relaxed),
+            high_water: self.admission.high_water.load(Ordering::Relaxed),
+            rejected: self.admission.rejected.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 调整已受理 TCP 连接上限（票 #247；运维/测试用，缺省 `MAX_ESTABLISHED_TCP`）。
+    ///
+    /// 只影响之后的准入判定；已在账的连接不受影响（缩容不踢现有连接）。
+    pub fn set_max_established_tcp(&mut self, max: usize) {
+        self.admission.max.store(max, Ordering::Relaxed);
     }
 
     /// 移除 socket。
@@ -460,9 +569,15 @@ impl PacketStack {
     /// 取出全部已 accept（监听 → Established）的连接，并为同 tuple 立即补位新监听。
     ///
     /// accept loop 每 tick 调用一次。补位让下一条到同端口的连接无需等 SYN 重传。
+    ///
+    /// 票 #247：每个交付的连接带一枚 [`TcpPermit`]，消费方须持有到 relay 结束。
+    /// 触顶时该连接被 RST 回收（不交付、不建补位监听），并在
+    /// [`TcpAdmissionStats::rejected`] 记账。
     #[must_use]
     pub fn drain_accepted(&mut self) -> Vec<TcpAcceptEvent> {
         let mut events = Vec::new();
+        // 触顶被回收的连接：先 abort（下一个 poll 把 RST 送出）再摘除。
+        let mut rejected: Vec<SocketHandle> = Vec::new();
         let mut i = 0;
         while i < self.listening.len() {
             let (handle, local, _) = self.listening[i];
@@ -474,17 +589,33 @@ impl PacketStack {
             let remote = socket.remote_endpoint();
             // 该 socket 已转为连接 socket，从监听表移除
             self.listening.swap_remove(i);
-            match remote {
-                Some(remote) => {
-                    // 4 元组槽位已交付 relay，允许同 4 元组后续新连接重新建槽
-                    self.syn_seen.remove(&(remote, local));
-                    events.push(TcpAcceptEvent { handle, local: Some(local), remote });
-                },
+            let Some(remote) = remote else {
                 // Established 却无对端 tuple 理论不可达；防御性回收
                 //（syn_seen 键随条目遗留，理论上不可达路径不设清扫）
-                None => self.remove_socket(handle),
+                self.remove_socket(handle);
+                self.open_listen(local);
+                continue;
+            };
+            // 4 元组槽位已交付 relay，允许同 4 元组后续新连接重新建槽
+            self.syn_seen.remove(&(remote, local));
+            match self.admission.try_acquire() {
+                Some(permit) => {
+                    events.push(TcpAcceptEvent { handle, local: Some(local), remote, permit });
+                    self.open_listen(local);
+                },
+                None => {
+                    // 握手窗口内触顶：abort 让 smoltcp 回 RST，poll 后再摘除
+                    //（abort 只置状态，RST 由下一次 poll 的 dispatch 发出）。
+                    self.sockets.get_mut::<tcp::Socket<'static>>(handle).abort();
+                    rejected.push(handle);
+                },
             }
-            self.open_listen(local);
+        }
+        if !rejected.is_empty() {
+            self.poll(Instant::now());
+            for handle in rejected {
+                self.remove_socket(handle);
+            }
         }
         // 握手事件 waker 是 one-shot 注册：与上面的取连接在同一把栈锁内重注册，握手 ACK
         // 要么已被这次扫描看到，要么落在重注册之后——两者之间不存在漏 wake 的窗口。
@@ -690,7 +821,9 @@ fn not_forwardable(pkt: &[u8]) -> bool {
 ///
 /// 由 SYN 驱动的惰性监听在 SYN-RCVD → ESTABLISHED 转换时产生，
 /// [`PacketStack::drain_accepted`] 批量取出。与 tun crate 的同名事件语义相同。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// 捕获 `permit` 后不可再 Clone/Copy：一枚配额只对应一条连接。
+#[derive(Debug)]
 pub struct TcpAcceptEvent {
     /// 已接受的 socket handle。
     pub handle: SocketHandle,
@@ -698,6 +831,8 @@ pub struct TcpAcceptEvent {
     pub local: Option<IpEndpoint>,
     /// 远端地址（客户端 IP+端口）。
     pub remote: IpEndpoint,
+    /// 已受理连接的准入配额（票 #247）：消费方须持有到 relay 结束。
+    pub permit: TcpPermit,
 }
 
 // ===== VirtualDevice：smoltcp phy::Device 实现 =====
@@ -1364,6 +1499,114 @@ mod tests {
         let events = stack.drain_accepted();
         assert_eq!(events.len(), 1, "被打满后仍必须能 accept");
         assert_eq!(events[0].local.expect("local").port, new_port);
+    }
+
+    /// 票 #247：established TCP 触顶后，新连接在 accept 阶段被 RST 回收（不交付
+    /// relay、不占 socket）；permit Drop 后配额归还、新连接重新可受理。
+    #[test]
+    fn established_tcp_cap_rejects_new_syn_and_releases_on_permit_drop() {
+        use crate::ipstack::test_packets::{
+            TCP_ACK, TCP_SYN, make_tcp_packet, tcp_flags, tcp_seq_number,
+        };
+
+        let mut stack = make_stack();
+        stack.set_max_established_tcp(1);
+        let dst = ([10, 0, 0, 2], 443u16);
+
+        // 连接 1 完整握手 → 交付一枚 permit。
+        let src1 = ([10, 0, 0, 1], 10_000u16);
+        stack.ingest_rx(make_tcp_packet(src1, dst, TCP_SYN, 1000, 0));
+        stack.poll(Instant::now());
+        let seq = stack.drain_tx().iter().find_map(|p| tcp_seq_number(p)).expect("SYN-ACK");
+        stack.ingest_rx(make_tcp_packet(src1, dst, TCP_ACK, 1001, seq + 1));
+        stack.poll(Instant::now());
+        let events = stack.drain_accepted();
+        assert_eq!(events.len(), 1, "首条连接必须被受理");
+        assert_eq!(stack.tcp_admission_stats().active, 1);
+        let sockets_at_cap = stack.socket_count();
+
+        // 连接 2 完整握手（补位 listener 受理）→ accept 阶段触顶：RST 回收、不交付。
+        let src2 = ([10, 0, 0, 1], 10_001u16);
+        stack.ingest_rx(make_tcp_packet(src2, dst, TCP_SYN, 2000, 0));
+        stack.poll(Instant::now());
+        let seq = stack.drain_tx().iter().find_map(|p| tcp_seq_number(p)).expect("SYN-ACK");
+        stack.ingest_rx(make_tcp_packet(src2, dst, TCP_ACK, 2001, seq + 1));
+        stack.poll(Instant::now());
+        assert!(stack.drain_accepted().is_empty(), "触顶的连接不得交付 relay");
+        assert!(
+            stack.drain_tx().iter().filter_map(|p| tcp_flags(p)).any(|(_, _, rst)| rst),
+            "触顶连接必须被 RST"
+        );
+        assert_eq!(stack.tcp_admission_stats().rejected, 1, "拒绝必须记账");
+        assert!(
+            stack.socket_count() <= sockets_at_cap,
+            "被拒 socket 必须回收，socket 数不得增长（{} > {sockets_at_cap}）",
+            stack.socket_count()
+        );
+
+        // permit 释放 → 配额归还，新连接重新可受理。
+        drop(events);
+        assert_eq!(stack.tcp_admission_stats().active, 0, "permit Drop 必须归还配额");
+        let src3 = ([10, 0, 0, 1], 10_002u16);
+        stack.ingest_rx(make_tcp_packet(src3, dst, TCP_SYN, 3000, 0));
+        stack.poll(Instant::now());
+        let seq = stack.drain_tx().iter().find_map(|p| tcp_seq_number(p)).expect("SYN-ACK");
+        stack.ingest_rx(make_tcp_packet(src3, dst, TCP_ACK, 3001, seq + 1));
+        stack.poll(Instant::now());
+        let events = stack.drain_accepted();
+        assert_eq!(events.len(), 1, "配额归还后新连接必须可受理");
+        assert_eq!(stack.tcp_admission_stats().active, 1);
+        assert_eq!(stack.tcp_admission_stats().high_water, 1, "峰值按实际在账数");
+    }
+
+    /// 票 #247：握手在途期间触顶（多条 Established 同一轮 drain）——超出配额的那条
+    /// 被 abort（回 RST）且不交付，计数只按配额上行。
+    #[test]
+    fn establishment_race_over_cap_rejects_excess_with_rst() {
+        use crate::ipstack::test_packets::{TCP_ACK, TCP_SYN, make_tcp_packet, tcp_flags};
+
+        let mut stack = make_stack();
+        stack.set_max_established_tcp(1);
+        let dst = ([10, 0, 0, 2], 443u16);
+
+        // 两条连接都在 drain 之前完成握手（SYN 阶段 active=0，均建槽成功）。
+        let mut syn_acks = Vec::new();
+        for i in 0..2u16 {
+            let src = ([10, 0, 0, 1], 10_000 + i);
+            stack.ingest_rx(make_tcp_packet(src, dst, TCP_SYN, 1000 + u32::from(i), 0));
+            stack.poll(Instant::now());
+            let seq = stack
+                .drain_tx()
+                .iter()
+                .filter_map(|p| {
+                    let (syn, ack, _) = tcp_flags(p)?;
+                    (syn && ack)
+                        .then(|| crate::ipstack::test_packets::tcp_seq_number(p).expect("seq"))
+                })
+                .next()
+                .expect("SYN-ACK");
+            syn_acks.push((src, seq));
+        }
+        for (i, (src, seq)) in syn_acks.iter().enumerate() {
+            stack.ingest_rx(make_tcp_packet(
+                *src,
+                dst,
+                TCP_ACK,
+                1001 + u32::from(i as u16),
+                seq + 1,
+            ));
+        }
+        stack.poll(Instant::now());
+        let _ = stack.drain_tx();
+
+        let events = stack.drain_accepted();
+        assert_eq!(events.len(), 1, "只交付配额内的那一条");
+        assert_eq!(stack.tcp_admission_stats().active, 1);
+        assert_eq!(stack.tcp_admission_stats().rejected, 1, "超额的那条必须记账");
+        assert!(
+            stack.drain_tx().iter().filter_map(|p| tcp_flags(p)).any(|(_, _, rst)| rst),
+            "超额连接必须被 RST"
+        );
     }
 
     // ===== bd zw1t8 A1：窗口缩放下溢（smoltcp 上游 #1051 / #1079）=====
