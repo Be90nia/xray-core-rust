@@ -8,7 +8,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -126,6 +126,8 @@ pub struct TuicInboundHandler {
     cert_der: parking_lot::Mutex<Option<Vec<u8>>>,
     /// 实际监听端口（start 后有效；listen 配置 0 时由 OS 分配）。
     local_port: std::sync::atomic::AtomicU16,
+    /// 已接受（服务端握手完成）连接计数：诊断/测试用，见 [`Self::accepted_connections`]。
+    accepted: Arc<AtomicUsize>,
 }
 
 struct InboundSlot {
@@ -147,6 +149,7 @@ impl TuicInboundHandler {
             injected_exit: Arc::new(Notify::new()),
             cert_der: parking_lot::Mutex::new(None),
             local_port: std::sync::atomic::AtomicU16::new(0),
+            accepted: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -259,6 +262,16 @@ impl TuicInboundHandler {
         self.slot.lock().as_ref().is_some_and(|s| s._accept_task.is_finished())
     }
 
+    /// 已接受（服务端 QUIC 握手完成、进入 `handle_connection`）的连接数。
+    ///
+    /// 停机测试用：握手为 0-RTT 前态时端点关闭只能发传输层 APPLICATION_ERROR，
+    /// 对端看到的不是 `ApplicationClosed(0)`；等本计数 ≥1 再停机可排除该时序窗口。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn accepted_connections(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
     /// 测试注入口（生产零调用）：让主任务走「自行结束」结局退出，供 serve 壳的
     /// 死亡台账契约测试制造**非停机**结束。
     ///
@@ -325,6 +338,7 @@ impl TuicInboundHandler {
         let fx = Arc::clone(&self.fx);
         let budget = Arc::clone(&self.assoc_budget);
         let injected_exit = Arc::clone(&self.injected_exit);
+        let accepted = Arc::clone(&self.accepted);
         let accept_loop = async move {
             // rd8yj①：每监听握手并发闸——满即 fail-fast 丢弃该 Incoming（不排队，
             // HandshakeGate 家族纪律，ws/httpupgrade 同款；预算依据见常量注释）。
@@ -346,6 +360,7 @@ impl TuicInboundHandler {
                 let dispatch = dispatch.clone();
                 let fx_task = Arc::clone(&fx);
                 let budget_task = Arc::clone(&budget);
+                let accepted_task = Arc::clone(&accepted);
                 // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
                 xray_frame::compat::spawn_reaping(&fx, &INBOUND_LOG, "tuic conn", async move {
                     // rd8yj①：QUIC 握手应用层窗——quinn idle 超时（缺省 300s）只管
@@ -362,8 +377,16 @@ impl TuicInboundHandler {
                         Ok(Err(_)) | Err(_) => return,
                     };
                     drop(permit); // 握手完成即让位
-                    if let Err(e) =
-                        handle_connection(conn, uuid, &pwd, dispatch, &fx_task, &budget_task).await
+                    if let Err(e) = handle_connection(
+                        conn,
+                        uuid,
+                        &pwd,
+                        dispatch,
+                        &fx_task,
+                        &budget_task,
+                        &accepted_task,
+                    )
+                    .await
                     {
                         INBOUND_LOG
                             .debug(format!("tuic inbound connection error tag={t} error={e:?}"));
@@ -437,7 +460,11 @@ async fn handle_connection(
     dispatch: Option<Arc<dyn xray_app_dispatcher::DispatchHandler>>,
     fx: &Arc<FxScope>,
     assoc_budget: &Arc<UdpAssocBudget>,
+    accepted: &AtomicUsize,
 ) -> Result<()> {
+    // 服务端握手已完成（`incoming.await` 已解析）：此点之后的端点关闭走 1-RTT
+    // application close，对端看到 ApplicationClosed 而非握手期的 APPLICATION_ERROR。
+    accepted.fetch_add(1, Ordering::SeqCst);
     // 生成 expected_token (对齐官方 tuic v5: label=UUID 16字节)
     let mut expected_token = [0u8; TOKEN_LEN];
     conn.export_keying_material(&mut expected_token, expected_uuid.as_bytes(), password.as_bytes())

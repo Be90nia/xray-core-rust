@@ -103,6 +103,17 @@ async fn shutdown_closes_established_connection_and_stops_accepting() {
     .expect("握手超时")
     .expect("停机前握手必须成功");
 
+    // 客户端 connect 解析 ≠ 服务端握手已完成（quinn 两侧视图有窗口）。服务端握手未完成
+    // 时端点关闭只能发传输层 APPLICATION_ERROR(0xC)，对端看到的不是 ApplicationClosed(0)
+    // ——等 handle_connection 入口计数 ≥1（= 服务端握手完成）再停机，消除该时序竞争。
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handler.accepted_connections() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("停机前服务端必须完成握手（accepted_connections ≥ 1）");
+
     // 停机。
     shutdown.notify_one();
     let outcome = tokio::time::timeout(Duration::from_secs(10), serve)
