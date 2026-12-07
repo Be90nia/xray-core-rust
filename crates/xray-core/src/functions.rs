@@ -723,7 +723,7 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
             .start_inbound(&ib)
             .await
             .map_err(|e| ProxymanError::ListenSocketFailed(e.to_string()))?;
-        if started.is_none() {
+        if started.is_empty() {
             // 无监听端口的入站（API 语义下等于什么都没起）——不静默成功。
             let _ = self.inbounds.remove_inbound(&ib.tag);
             return Err(ProxymanError::ListenSocketFailed(format!(
@@ -1344,7 +1344,7 @@ mod tests {
             built.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: tag.into(),
-                port: Some(port),
+                ports: vec![port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -1522,7 +1522,7 @@ mod tests {
             built.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: "socks-in".into(),
-                port: Some(ports[0]),
+                ports: vec![ports[0]],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -1718,7 +1718,7 @@ mod tests {
             built.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: "socks-in".into(),
-                port: Some(ports[0]),
+                ports: vec![ports[0]],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -1932,7 +1932,7 @@ mod tests {
             built.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: "socks-in".into(),
-                port: Some(socks_port),
+                ports: vec![socks_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -2041,7 +2041,7 @@ mod tests {
                         data: br#"{"users":[{"name":"user","pass":"pass"}]}"#.to_vec(),
                     },
                     tag: "naive-in".into(),
-                    port: Some(naive_port),
+                    ports: vec![naive_port],
                     listen: Some("127.0.0.1".into()),
                     stream_settings_json: Some(serde_json::json!({
                         "network": "tcp",
@@ -2078,7 +2078,7 @@ mod tests {
                 client_cfg.inbounds.push(BuiltInbound {
                     entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                     tag: "socks-in".into(),
-                    port: Some(socks_port),
+                    ports: vec![socks_port],
                     listen: Some("127.0.0.1".into()),
                     stream_settings_json: None,
                     sniffing_json: None,
@@ -2188,7 +2188,7 @@ mod tests {
             server_cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: "socks-in".into(),
-                port: Some(server_socks_port),
+                ports: vec![server_socks_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -2218,7 +2218,7 @@ mod tests {
             client_cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: "socks-in".into(),
-                port: Some(client_socks_port),
+                ports: vec![client_socks_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -2350,7 +2350,7 @@ mod tests {
             built.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: "socks-in".into(),
-                port: Some(socks_port),
+                ports: vec![socks_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -2438,7 +2438,7 @@ mod tests {
             built.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: "socks-in".into(),
-                port: Some(socks_port),
+                ports: vec![socks_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -2579,7 +2579,7 @@ mod tests {
                             .to_vec(),
                     },
                     tag: "ss-in".into(),
-                    port: Some(ss_port),
+                    ports: vec![ss_port],
                     listen: Some("127.0.0.1".into()),
                     stream_settings_json: None,
                     sniffing_json: None,
@@ -2609,7 +2609,7 @@ mod tests {
                 client_cfg.inbounds.push(BuiltInbound {
                     entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                     tag: "socks-in".into(),
-                    port: Some(socks_port),
+                    ports: vec![socks_port],
                     listen: Some("127.0.0.1".into()),
                     stream_settings_json: None,
                     sniffing_json: None,
@@ -2777,7 +2777,7 @@ mod tests {
                         .to_vec(),
                 },
                 tag: "vmess-in".into(),
-                port: Some(vmess_port),
+                ports: vec![vmess_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -2807,7 +2807,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -2884,7 +2884,7 @@ mod tests {
             server_cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: kind.into(), data: server_settings.as_bytes().to_vec() },
                 tag: "proxy-in".into(),
-                port: Some(in_port),
+                ports: vec![in_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -2915,7 +2915,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -3020,7 +3020,7 @@ mod tests {
         server_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "vless".into(),
                 data: br#"{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}],"decryption":"none"}"#.to_vec() },
-            tag: "vless-in".into(), port: Some(vless_port), listen: Some("127.0.0.1".into()),
+            tag: "vless-in".into(), ports: vec![vless_port], listen: Some("127.0.0.1".into()),
             stream_settings_json: None, sniffing_json: None,
         });
         server_cfg.outbounds.push(BuiltOutbound {
@@ -3044,7 +3044,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -3123,7 +3123,7 @@ mod tests {
                     data: br#"{"clients":[{"password":"test-pass-12345"}]}"#.to_vec(),
                 },
                 tag: "trojan-in".into(),
-                port: Some(trojan_port),
+                ports: vec![trojan_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -3152,7 +3152,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -3231,7 +3231,7 @@ mod tests {
         server_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "vless".into(),
                 data: br#"{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}],"decryption":"none"}"#.to_vec() },
-            tag: "vless-ws-in".into(), port: Some(vless_port), listen: Some("127.0.0.1".into()),
+            tag: "vless-ws-in".into(), ports: vec![vless_port], listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(ws_settings.into()), sniffing_json: None,
         });
         server_cfg.outbounds.push(BuiltOutbound {
@@ -3256,7 +3256,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -3350,7 +3350,7 @@ mod tests {
                     .into_bytes(),
                 },
                 tag: "ss2022-ws-in".into(),
-                port: Some(ss_port),
+                ports: vec![ss_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: Some(ws_settings.into()),
                 sniffing_json: None,
@@ -3380,7 +3380,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -3498,7 +3498,7 @@ mod tests {
         cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -3604,7 +3604,7 @@ mod tests {
         server_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "vless".into(),
                 data: br#"{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}],"decryption":"none"}"#.to_vec() },
-            tag: "vless-tls-in".into(), port: Some(vless_port), listen: Some("127.0.0.1".into()),
+            tag: "vless-tls-in".into(), ports: vec![vless_port], listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(serde_json::from_str(&server_tls).unwrap()), sniffing_json: None,
         });
         server_cfg.outbounds.push(BuiltOutbound {
@@ -3629,7 +3629,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -3719,7 +3719,7 @@ mod tests {
         server_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "vless".into(),
                 data: br#"{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","flow":"xtls-rprx-vision"}],"decryption":"none"}"#.to_vec() },
-            tag: "vless-vision-in".into(), port: Some(vless_port), listen: Some("127.0.0.1".into()),
+            tag: "vless-vision-in".into(), ports: vec![vless_port], listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(serde_json::from_str(&server_tls).unwrap()), sniffing_json: None,
         });
         server_cfg.outbounds.push(BuiltOutbound {
@@ -3743,7 +3743,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -3862,7 +3862,7 @@ mod tests {
         server_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "vless".into(),
                 data: br#"{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","flow":"xtls-rprx-vision","testseed":[7,8,9,10]}],"decryption":"none"}"#.to_vec() },
-            tag: "vless-seed-in".into(), port: Some(vless_port), listen: Some("127.0.0.1".into()),
+            tag: "vless-seed-in".into(), ports: vec![vless_port], listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(serde_json::from_str(&server_tls).unwrap()), sniffing_json: None,
         });
         server_cfg.outbounds.push(BuiltOutbound {
@@ -3887,7 +3887,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -4318,7 +4318,7 @@ mod tests {
                 data: br#"{"clients":[{"password":"test-pass-12345"}]}"#.to_vec(),
             },
             tag: "trojan-tls-in".into(),
-            port: Some(trojan_port),
+            ports: vec![trojan_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(serde_json::from_str(&server_tls).unwrap()),
             sniffing_json: None,
@@ -4344,7 +4344,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -4431,7 +4431,7 @@ mod tests {
                 data: br#"{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}]}"#.to_vec(),
             },
             tag: "vmess-tls-in".into(),
-            port: Some(vmess_port),
+            ports: vec![vmess_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(serde_json::from_str(&server_tls).unwrap()),
             sniffing_json: None,
@@ -4457,7 +4457,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -4540,7 +4540,7 @@ mod tests {
                 kind: "trojan".into(),
                 data: format!(r#"{{"clients":[{{"password":"test-pass-12345"}}],"fallbacks":[{{"dest":"{fb_addr}","xver":0}}]}}"#).into_bytes(),
             },
-            tag: "trojan-fb-in".into(), port: Some(trojan_port), listen: Some("127.0.0.1".into()),
+            tag: "trojan-fb-in".into(), ports: vec![trojan_port], listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(serde_json::from_str(&server_tls).unwrap()), sniffing_json: None,
         });
         server_cfg.outbounds.push(BuiltOutbound {
@@ -4616,7 +4616,7 @@ mod tests {
             server_cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: "socks-in".into(),
-                port: Some(port),
+                ports: vec![port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -4646,7 +4646,7 @@ mod tests {
             client_cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: "socks-in".into(),
-                port: Some(port),
+                ports: vec![port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -4737,7 +4737,7 @@ mod tests {
                         .to_vec(),
                 },
                 tag: "ss-in".into(),
-                port: Some(ss_port),
+                ports: vec![ss_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -4766,7 +4766,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -4866,7 +4866,7 @@ mod tests {
                 kind: "vless".into(),
                 data: format!(r#"{{"clients":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}}],"decryption":"none","fallbacks":[{{"dest":"{fb_addr}","xver":0}}]}}"#).into_bytes(),
             },
-            tag: "vless-fb-in".into(), port: Some(vless_port), listen: Some("127.0.0.1".into()),
+            tag: "vless-fb-in".into(), ports: vec![vless_port], listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(serde_json::from_str(&server_tls).unwrap()), sniffing_json: None,
         });
         server_cfg.outbounds.push(BuiltOutbound {
@@ -4891,7 +4891,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -5079,7 +5079,7 @@ mod tests {
         cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: Some(serde_json::json!({
@@ -5196,7 +5196,7 @@ mod tests {
             cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: vec![] },
                 tag: "socks-in".into(),
-                port: Some(socks_port),
+                ports: vec![socks_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -5378,7 +5378,7 @@ mod tests {
         cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: vec![] },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -5592,7 +5592,7 @@ mod tests {
                     data: br#"{"auth":"noauth","udp":true}"#.to_vec(),
                 },
                 tag: "socks-in".into(),
-                port: Some(socks_port),
+                ports: vec![socks_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -5719,7 +5719,7 @@ mod tests {
                 data: br#"{"auth":"noauth","udp":true}"#.to_vec(),
             },
             tag: "socks-in".into(),
-            port: Some(socks_port),
+            ports: vec![socks_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -5856,7 +5856,7 @@ mod tests {
                         .to_vec(),
                 },
                 tag: "ss-in".into(),
-                port: Some(ss_port),
+                ports: vec![ss_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -5965,7 +5965,7 @@ mod tests {
             server_cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: br#"{"auth":"noauth"}"#.to_vec() },
                 tag: "socks-in".into(),
-                port: Some(server_port),
+                ports: vec![server_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -6006,7 +6006,7 @@ mod tests {
             client_cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: br#"{"auth":"noauth"}"#.to_vec() },
                 tag: "socks-in".into(),
-                port: Some(client_port),
+                ports: vec![client_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -6117,7 +6117,7 @@ mod tests {
                         .to_vec(),
                 },
                 tag: "vmess-in".into(),
-                port: Some(server_port),
+                ports: vec![server_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -6158,7 +6158,7 @@ mod tests {
             client_cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: br#"{"auth":"noauth"}"#.to_vec() },
                 tag: "socks-in".into(),
-                port: Some(client_port),
+                ports: vec![client_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -6263,7 +6263,7 @@ mod tests {
         server_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "vless".into(),
                 data: br#"{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}],"decryption":"none"}"#.to_vec() },
-            tag: "vless-in".into(), port: Some(server_port), listen: Some("127.0.0.1".into()),
+            tag: "vless-in".into(), ports: vec![server_port], listen: Some("127.0.0.1".into()),
             stream_settings_json: None, sniffing_json: None,
         });
         server_cfg.outbounds.push(BuiltOutbound {
@@ -6299,7 +6299,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: br#"{"auth":"noauth"}"#.to_vec() },
             tag: "socks-in".into(),
-            port: Some(client_port),
+            ports: vec![client_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -6416,7 +6416,7 @@ mod tests {
         client_cfg.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: br#"{"auth":"noauth"}"#.to_vec() },
             tag: "socks-in".into(),
-            port: Some(client_port),
+            ports: vec![client_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -6515,7 +6515,7 @@ mod tests {
             server_cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: br#"{"auth":"noauth"}"#.to_vec() },
                 tag: "socks-in".into(),
-                port: Some(server_port),
+                ports: vec![server_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -6548,7 +6548,7 @@ mod tests {
                     data: br#"{"auth":"noauth","udp":true}"#.to_vec(),
                 },
                 tag: "socks-in".into(),
-                port: Some(client_port),
+                ports: vec![client_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -6674,7 +6674,7 @@ mod tests {
                     data: br#"{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","flow":"xtls-rprx-vision"}],"decryption":"none"}"#.to_vec(),
                 },
                 tag: "vless-in".into(),
-                port: Some(server_port),
+                ports: vec![server_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: Some(serde_json::from_str(&server_tls).unwrap()),
                 sniffing_json: None,
@@ -6713,7 +6713,7 @@ mod tests {
                     data: br#"{"auth":"noauth","udp":true}"#.to_vec(),
                 },
                 tag: "socks-in".into(),
-                port: Some(client_port),
+                ports: vec![client_port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -6824,7 +6824,7 @@ mod tests {
             server_cfg.inbounds.push(BuiltInbound {
                 entry: BuiltEntry { kind: "socks".into(), data: br#"{"auth":"noauth"}"#.to_vec() },
                 tag: "socks-in".into(),
-                port: Some(ports[0]),
+                ports: vec![ports[0]],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -6861,7 +6861,7 @@ mod tests {
                     data: br#"{"auth":"noauth","udp":true}"#.to_vec(),
                 },
                 tag: "socks-in".into(),
-                port: Some(ports[0]),
+                ports: vec![ports[0]],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -6872,7 +6872,7 @@ mod tests {
                     data: dokodemo_settings.clone().into_bytes(),
                 },
                 tag: "dod-in".into(),
-                port: Some(ports[1]),
+                ports: vec![ports[1]],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -7002,7 +7002,7 @@ mod tests {
                     data: dokodemo_dest.clone().into_bytes(),
                 },
                 tag: tag.into(),
-                port: Some(port),
+                ports: vec![port],
                 listen: Some("127.0.0.1".into()),
                 stream_settings_json: None,
                 sniffing_json: None,

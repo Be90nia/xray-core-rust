@@ -524,7 +524,7 @@ mod tests {
                 data: serde_json::to_vec(&json!({"inboundTag": "in-main"})).expect("settings"),
             },
             tag: "t-arm-registry-in".to_string(),
-            port: Some(1),
+            ports: vec![1],
             listen: Some("127.0.0.1".to_string()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -543,11 +543,11 @@ mod tests {
             addr: "127.0.0.1:1",
             settings: &settings,
             api: None,
-            plugin_ctx: xray_frame::PluginContext::for_plugin("loopback"),
+            plugin_ctx: std::sync::Arc::new(xray_frame::PluginContext::for_plugin("loopback")),
         })
         .await
         .expect("registry path spawn");
-        assert!(r1.is_none() && r2.is_none(), "loopback 两路都须 Ok(None)");
+        assert!(r1.is_empty() && r2.is_none(), "loopback 两路都须 Ok(无 listener)");
     }
 
     /// 未命中协议：注册表查表返回 None（入口显式 warn+skip / Unsupported，绝不静默构造）。

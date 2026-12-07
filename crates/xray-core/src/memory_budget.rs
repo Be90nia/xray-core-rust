@@ -345,8 +345,9 @@ pub fn budget_report_with(
     }
 
     // ── 3) 硬账 + 档位降级（bd sfqlu）──
-    // 监听数 = 真正 listen 的入站数（握手闸每 accept 循环一份，bd 258qt(a)）。
-    let listeners = built.inbounds.iter().filter(|i| i.port.is_some()).count();
+    // 监听数 = 真正 listen 的 listener 数（每端口一个 accept 循环；握手闸每循环
+    // 一份，bd 258qt(a)）。UDS/tun 无端口不计（与改前 `port.is_some()` 口径一致）。
+    let listeners: usize = built.inbounds.iter().map(|i| i.ports.len()).sum();
     // 每连接 pipe 占用按两方向计（上/下行各一条 policy pipe，见 MAX_PER_CONN_BUFFER_BYTES doc）。
     let per_conn_pipe = max_pipe_bytes * 2;
     let budget = plan.total_budget;
@@ -1565,7 +1566,7 @@ mod tests {
         BuiltInbound {
             entry: BuiltEntry { kind: "dokodemo-door".into(), data: b"{}".to_vec() },
             tag: tag.into(),
-            port: Some(443),
+            ports: vec![443],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(ss),
             sniffing_json: None,
@@ -1758,7 +1759,7 @@ mod tests {
         BuiltInbound {
             entry: BuiltEntry { kind: "dokodemo-door".into(), data: b"{}".to_vec() },
             tag: tag.into(),
-            port: Some(443),
+            ports: vec![443],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(serde_json::json!({"network": "quic"})),
             sniffing_json: None,
@@ -1769,7 +1770,7 @@ mod tests {
         BuiltInbound {
             entry: BuiltEntry { kind: "dokodemo-door".into(), data: b"{}".to_vec() },
             tag: tag.into(),
-            port: Some(8080),
+            ports: vec![8080],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: Some(serde_json::json!({"network": "splithttp"})),
             sniffing_json: None,

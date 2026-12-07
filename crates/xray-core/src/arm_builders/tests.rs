@@ -290,7 +290,7 @@ fn arm_lookup_inbound_table_is_complete() {
 }
 
 /// loopback inbound（无 bind 副作用的唯一臂）：生产入口 `spawn_one_inbound`
-/// （含前置逻辑 + 表分派）与直接调用表值两路 e2e 对照，均须 `Ok(None)`。
+/// （含前置逻辑 + 表分派）与直接调用表值两路 e2e 对照，均须 `Ok(无 listener)`。
 #[tokio::test]
 async fn arm_lookup_inbound_loopback_entry_matches_table_value() {
     let ib = BuiltInbound {
@@ -300,7 +300,7 @@ async fn arm_lookup_inbound_loopback_entry_matches_table_value() {
         },
         tag: "t-arm-lookup-in".to_string(),
         // port 必须在场以越过「inbound has no port」早退；loopback 臂自身不 bind。
-        port: Some(1),
+        ports: vec![1],
         listen: Some("127.0.0.1".to_string()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -309,7 +309,7 @@ async fn arm_lookup_inbound_loopback_entry_matches_table_value() {
     let r1 = spawn_one_inbound(&ib, Arc::new(SimpleOhm::new()), None, token.clone(), None)
         .await
         .expect("entry spawn");
-    assert!(r1.is_none(), "loopback entry path must be Ok(None)");
+    assert!(r1.is_empty(), "loopback entry path must be Ok(no listener)");
     let entry = lookup_inbound_builder("loopback").expect("loopback missing from inbound table");
     let settings = xray_transport::dialer::StreamSettings::from_json(None);
     let r2 = (entry.stream)(InboundCtx {
@@ -320,7 +320,7 @@ async fn arm_lookup_inbound_loopback_entry_matches_table_value() {
         addr: "127.0.0.1:1",
         settings: &settings,
         api: None,
-        plugin_ctx: xray_frame::PluginContext::for_plugin("loopback"),
+        plugin_ctx: Arc::new(xray_frame::PluginContext::for_plugin("loopback")),
     })
     .await
     .expect("table path spawn");
@@ -351,7 +351,7 @@ async fn arm_lookup_missing_key_fails_visible() {
     let ib = BuiltInbound {
         entry: BuiltEntry { kind: UNKNOWN.to_string(), data: b"{}".to_vec() },
         tag: "t-arm-lookup-miss".to_string(),
-        port: Some(1),
+        ports: vec![1],
         listen: Some("127.0.0.1".to_string()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -702,7 +702,7 @@ mod wireguard_serve_death {
                 data: serde_json::to_vec(&settings()).expect("settings"),
             },
             tag: tag.to_string(),
-            port: Some(0),
+            ports: vec![0],
             listen: Some("127.0.0.1".to_string()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -737,10 +737,11 @@ mod wireguard_serve_death {
         let ohm = Arc::new(SimpleOhm::new());
         ohm.set_default(fake_dispatch());
         let token = CancellationToken::new();
-        let handle = spawn_one_inbound(&built_inbound(tag), ohm, None, token.clone(), None)
+        let mut handles = spawn_one_inbound(&built_inbound(tag), ohm, None, token.clone(), None)
             .await
-            .expect("wireguard inbound 装配")
-            .expect("wireguard inbound 必返回 serve 句柄");
+            .expect("wireguard inbound 装配");
+        assert_eq!(handles.len(), 1, "wireguard inbound 必返回 1 个 serve 句柄");
+        let handle = handles.remove(0);
         // 让渡推进 serve 壳到它的第一个等待点（修后：等主任务结局；修前：已结束）。
         for _ in 0..64 {
             tokio::task::yield_now().await;
@@ -870,7 +871,7 @@ mod tuic_serve_death {
                 data: serde_json::to_vec(&settings()).expect("settings"),
             },
             tag: tag.to_string(),
-            port: Some(0),
+            ports: vec![0],
             listen: Some("127.0.0.1".to_string()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -904,10 +905,11 @@ mod tuic_serve_death {
         let ohm = Arc::new(SimpleOhm::new());
         ohm.set_default(fake_dispatch());
         let token = CancellationToken::new();
-        let handle = spawn_one_inbound(&built_inbound(tag), ohm, None, token.clone(), None)
+        let mut handles = spawn_one_inbound(&built_inbound(tag), ohm, None, token.clone(), None)
             .await
-            .expect("tuic inbound 装配")
-            .expect("tuic inbound 必返回 serve 句柄");
+            .expect("tuic inbound 装配");
+        assert_eq!(handles.len(), 1, "tuic inbound 必返回 1 个 serve 句柄");
+        let handle = handles.remove(0);
         // 让渡推进 serve 壳到它的第一个等待点（修后：等主任务结局；修前：已结束）。
         for _ in 0..64 {
             tokio::task::yield_now().await;

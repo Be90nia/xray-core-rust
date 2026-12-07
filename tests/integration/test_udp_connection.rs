@@ -67,7 +67,7 @@ fn dokodemo_udp_inbound(port: u16, target_addr: &str, target_port: u16) -> Built
     BuiltInbound {
         entry: BuiltEntry { kind: "dokodemo".into(), data },
         tag: "dokodemo-udp-in".into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,

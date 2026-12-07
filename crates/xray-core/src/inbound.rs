@@ -3781,6 +3781,11 @@ impl InboundRuntime {
 
     /// 启动一个 inbound 并登记（配置期与 gRPC AddInbound 共用同一路径）。
     ///
+    /// **一个逻辑入站 = 一个 slot**：`ib.ports` 的每个端口起一个 listener 任务
+    /// （Go `AlwaysOnInboundHandler` 每端口一个 worker、共享 tag），返回值是该
+    /// 入站的全部 listener 任务句柄。任一端口 bind 失败 → 已绑端口全部回滚
+    /// （取消 + 收净，端口释放）→ Err。
+    ///
     /// 去重与登记在**同一把写锁内**完成（bd ym0z8）：并发同 tag 的调用只有一个
     /// 能插入（udf `BoundedRegistry::insert` 对重复键是静默覆盖，故此处先 `get`
     /// 复查再插，锁内原子），输家直接返回 `AlreadyExists`，不会把赢家的 slot
@@ -3792,10 +3797,7 @@ impl InboundRuntime {
     /// - 同 tag 已登记 → [`std::io::ErrorKind::AlreadyExists`]（`existing tag found`）
     /// - listener 绑定/协议配置失败 → 原错误上抛
     /// - 启动期间被取消 → [`std::io::ErrorKind::Interrupted`]
-    pub async fn start_inbound(
-        &self,
-        ib: &BuiltInbound,
-    ) -> std::io::Result<Option<JoinHandle<()>>> {
+    pub async fn start_inbound(&self, ib: &BuiltInbound) -> std::io::Result<Vec<JoinHandle<()>>> {
         let cancel = self.shutdown.child_token();
         let type_url = format!("xray.proxy.{}.Config", ib.entry.kind);
         {
@@ -3826,7 +3828,7 @@ impl InboundRuntime {
             };
         match spawn_one_inbound(ib, per_ohm, self.policy.clone(), cancel.clone(), Some(self)).await
         {
-            Ok(handle) => {
+            Ok(handles) => {
                 // 启动期间被 RemoveInbound 取消：listener 已随 token 收起，报 Err。
                 if cancel.is_cancelled() {
                     self.slots.write().remove(ib.tag.as_str());
@@ -3835,7 +3837,7 @@ impl InboundRuntime {
                         format!("inbound {} cancelled during start", ib.tag),
                     ));
                 }
-                Ok(handle)
+                Ok(handles)
             },
             Err(e) => {
                 // udf `remove<Q: Borrow<Q>>`：String 键以 `&str` 借用摘除，零分配。
@@ -3911,7 +3913,9 @@ impl InboundRuntime {
 ///
 /// TypedMessage 约定与 CLI（`api_exec::build_inbound_configs`）一致：
 /// - `proxy_settings.type`：`xray.proxy.{protocol}.Config`，value = settings JSON
-/// - `receiver_settings.value`：`{"listen","port","streamSettings","sniffing"}` JSON
+/// - `receiver_settings.value`：`{"listen","port"|"portList","streamSettings","sniffing"}`
+///   JSON（`portList` = Go proto JSON `{"range":[{"from","to"}]}`；本仓该字段仍按 内部 JSON
+///   契约解析，`TypedMessage.value` 的 protobuf wire 解码归 GH #396）
 pub fn built_inbound_from_proto(cfg: &ProtoInboundConfig) -> Result<BuiltInbound, ProxymanError> {
     let type_url = cfg.proxy_settings.as_ref().map(|m| m.r#type.as_str()).unwrap_or_default();
     let kind =
@@ -3929,22 +3933,66 @@ pub fn built_inbound_from_proto(cfg: &ProtoInboundConfig) -> Result<BuiltInbound
             .map_err(|e| ProxymanError::Other(format!("inbound receiver_settings: {e}")))?,
         _ => serde_json::Value::Null,
     };
-    let port = match receiver.get("port") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => Some(
-            v.as_u64()
-                .and_then(|p| u16::try_from(p).ok())
-                .ok_or_else(|| ProxymanError::Other(format!("invalid inbound port: {v}")))?,
-        ),
+    // 端口：Go proto JSON `portList`（`{"range":[{"from","to"}]}`，ReceiverConfig
+    // 的第一字段）优先；否则按配置文件形态的标量/字符串/数组 `port`（CLI
+    // `api add-inbound -c` 原样复制 config 的 port 字段，范围是 `"10000-10003"`）。
+    let ports = match receiver.get("portList").or_else(|| receiver.get("port_list")) {
+        Some(pl) => parse_receiver_port_list(pl)?,
+        None => match receiver.get("port") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(v) => ports_from_conf_port(v)?,
+        },
     };
     Ok(BuiltInbound {
         entry: xray_conf::BuiltEntry { kind: kind.to_string(), data },
         tag: cfg.tag.clone(),
-        port,
+        ports,
         listen: receiver.get("listen").and_then(|v| v.as_str()).map(String::from),
         stream_settings_json: receiver.get("streamSettings").cloned(),
         sniffing_json: receiver.get("sniffing").cloned(),
     })
+}
+
+/// Go proto JSON `PortList`（`{"range":[{"from":..,"to":..}]}`）→ 端口集合。
+///
+/// 每 range 按闭区间展开（Go `for port := pr.From; port <= pr.To; port++`）；
+/// `from > to` 或超出 u16 即报错——fail-visible，不静默少绑端口。
+fn parse_receiver_port_list(pl: &serde_json::Value) -> Result<Vec<u16>, ProxymanError> {
+    let ranges = pl
+        .get("range")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| ProxymanError::Other(format!("invalid inbound portList: {pl}")))?;
+    let mut ports = Vec::new();
+    for range in ranges {
+        let from = range
+            .get("from")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or_else(|| {
+                ProxymanError::Other(format!("invalid inbound portList range: {range}"))
+            })?;
+        let to = range
+            .get("to")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or_else(|| {
+                ProxymanError::Other(format!("invalid inbound portList range: {range}"))
+            })?;
+        if from > to {
+            return Err(ProxymanError::Other(format!(
+                "invalid inbound portList range (from > to): {range}"
+            )));
+        }
+        ports.extend(from..=to);
+    }
+    Ok(ports)
+}
+
+/// 配置文件形态的 `port`（number / `"10000-10003"` / 数组）→ 端口集合。
+fn ports_from_conf_port(port: &serde_json::Value) -> Result<Vec<u16>, ProxymanError> {
+    let list: xray_conf::PortList = serde_json::from_value(port.clone())
+        .map_err(|e| ProxymanError::Other(format!("invalid inbound port: {e}")))?;
+    Ok(list.0.iter().flat_map(|r| r.start..=r.end).collect())
 }
 
 /// inbound arm scope 停机排空预算（bd a9xgp）。
@@ -5016,7 +5064,7 @@ pub(crate) async fn spawn_one_inbound(
     policy: Option<Arc<dyn xray_features::policy::PolicyManager>>,
     shutdown_token: CancellationToken,
     api: Option<&InboundRuntime>,
-) -> std::io::Result<Option<JoinHandle<()>>> {
+) -> std::io::Result<Vec<JoinHandle<()>>> {
     // T4.2 phase 4 / W1-1a：构造走 xray-frame PluginRegistry（唯一路径，旧 match
     // 已删）。表条目转发 phase 1 同一构造函数；未命中 = 未支持协议 → **拒启**
     // （bd vdl95：Go infra/conf/xray.go「unknown protocol」硬错；旧行为 warn+skip
@@ -5031,8 +5079,21 @@ pub(crate) async fn spawn_one_inbound(
     // 与地址解析直接分派（平台门控在表值 `tun_entry` 内）。
     if !ctor.needs_listen_addr {
         let settings = xray_transport::dialer::StreamSettings::from_json(None);
-        return build_inbound(ctor.stream, ib, ohm, policy, shutdown_token, "", &settings, api)
-            .await;
+        let plugin_ctx = inbound_plugin_ctx(ib, api);
+        return Ok(build_inbound(
+            ctor.stream,
+            ib,
+            ohm,
+            policy,
+            shutdown_token,
+            "",
+            &settings,
+            api,
+            plugin_ctx,
+        )
+        .await?
+        .into_iter()
+        .collect());
     }
     // sockopt 数值/类型启动期硬错（Go 解码期语义；tcp/unix 监听分支共用）。参数须是
     // `streamSettings.sockopt` 子对象——传整个 streamSettings 会让本门恒空转（键全在
@@ -5047,32 +5108,92 @@ pub(crate) async fn spawn_one_inbound(
     // Address::is_unix_path 一致（'/' 绝对路径 / '@' abstract）。UDS 形态同样查
     // 同一张表（`uds_stream` / `uds_transport` 槽）。
     if is_unix_listen_path(listen) {
-        return spawn_unix_inbound(ib, ohm, policy, shutdown_token, listen, api, ctor).await;
+        return Ok(spawn_unix_inbound(ib, ohm, policy, shutdown_token, listen, api, ctor)
+            .await?
+            .into_iter()
+            .collect());
     }
-    let port = match ib.port {
-        Some(p) => p,
-        None => {
-            tracing::warn!(
-                tag = %ib.tag,
-                protocol = %ib.entry.kind,
-                "inbound has no port, skipping"
-            );
-            return Ok(None);
-        },
-    };
-    let addr = parse_listen_addr(listen, port)?.to_string();
+    if ib.ports.is_empty() {
+        tracing::warn!(
+            tag = %ib.tag,
+            protocol = %ib.entry.kind,
+            "inbound has no port, skipping"
+        );
+        return Ok(Vec::new());
+    }
     // e7le/finalmask.tcp：入站 sockopt 与 tcpmask 装配随臂构造逻辑迁入
     // arm_builders::inbound（各 builder 内 settings.socket_options() 同值）。
     let settings =
         xray_transport::dialer::StreamSettings::from_json(ib.stream_settings_json.as_ref());
-    build_inbound(ctor.stream, ib, ohm, policy, shutdown_token, &addr, &settings, api).await
+    // 全部端口共享一份 L2 ctx：一条逻辑入站 = 一个 arm scope。若每端口各建一个
+    // ctx，同 tag 的 arm 登记会互相顶掉（旧 scope 被 cancel ⇒ 先前端口静默失效）。
+    let plugin_ctx = inbound_plugin_ctx(ib, api);
+    // 本次启动的监听取消令牌（父 token 取消 ⇒ 全端口下线）。部分端口 bind 失败
+    // 时只取消本逻辑入站的这一支，等已绑 listener 收净（端口释放）再报错——
+    // 对齐 Go handler.Close 的原子回滚。
+    let listeners_token = shutdown_token.child_token();
+    let mut handles = Vec::with_capacity(ib.ports.len());
+    // shortcut: 每端口各自构造协议 handler（静态配置等价；Go 共享一个 proxy 实例）。
+    // 已知差异 = 动态用户热更（gRPC adu/rmu）只命中最后注册的用户管理器；升级时机 =
+    // 需要多端口共享 handler/用户表时改为一 handler 多 listener。
+    for &port in &ib.ports {
+        let addr = match parse_listen_addr(listen, port) {
+            Ok(addr) => addr.to_string(),
+            Err(e) => {
+                rollback_listeners(&listeners_token, handles).await;
+                return Err(e);
+            },
+        };
+        let built = build_inbound(
+            ctor.stream,
+            ib,
+            Arc::clone(&ohm),
+            policy.clone(),
+            listeners_token.clone(),
+            &addr,
+            &settings,
+            api,
+            Arc::clone(&plugin_ctx),
+        )
+        .await;
+        match built {
+            Ok(Some(handle)) => handles.push(handle),
+            Ok(None) => {},
+            Err(e) => {
+                rollback_listeners(&listeners_token, handles).await;
+                return Err(e);
+            },
+        }
+    }
+    Ok(handles)
 }
 
-/// 表值调用的唯一入口：构造 L2 能力句柄（bd a9xgp 宿主 arm scope 登记表注入；
-/// api 缺省 = 独立/测试构造，不接线，级联由 token 监视 + Drop 兜底）后转发 ctor。
+/// 回滚本次启动：取消监听令牌并等已起 listener 收净（listener 随 serve future
+/// drop 释放端口；对齐 Go `AlwaysOnInboundHandler.Close` 的原子回滚）。
+async fn rollback_listeners(token: &CancellationToken, handles: Vec<JoinHandle<()>>) {
+    token.cancel();
+    for handle in handles {
+        let _ = handle.await;
+    }
+}
+
+/// 逻辑入站的 L2 能力句柄（全部端口共享一份；`api` 接线宿主 arm 登记表）。
+fn inbound_plugin_ctx(
+    ib: &BuiltInbound,
+    api: Option<&InboundRuntime>,
+) -> Arc<xray_frame::PluginContext> {
+    let mut ctx = crate::arm_builders::arm_plugin_ctx(ib.entry.kind.as_str());
+    if let Some(api) = api {
+        ctx = ctx.with_arm_registry(Arc::clone(api.arm_scopes()));
+    }
+    Arc::new(ctx)
+}
+
+/// 表值调用的唯一入口：转发 ctor（L2 能力句柄由 [`spawn_one_inbound`] 逐逻辑
+/// 入站构造一次、多端口共享）。
 #[allow(
     clippy::too_many_arguments,
-    reason = "8 参 = 入口前置换算产物直译（ctor/ib/ohm/policy/token/addr/settings/api），打包聚合体属内部 API 变更"
+    reason = "9 参 = 入口前置换算产物直译（ctor/ib/ohm/policy/token/addr/settings/api/plugin_ctx），打包聚合体属内部 API 变更"
 )]
 async fn build_inbound(
     ctor: crate::arm_builders::InboundBuilder,
@@ -5083,11 +5204,8 @@ async fn build_inbound(
     addr: &str,
     settings: &xray_transport::dialer::StreamSettings,
     api: Option<&InboundRuntime>,
+    plugin_ctx: Arc<xray_frame::PluginContext>,
 ) -> std::io::Result<Option<JoinHandle<()>>> {
-    let mut plugin_ctx = crate::arm_builders::arm_plugin_ctx(ib.entry.kind.as_str());
-    if let Some(api) = api {
-        plugin_ctx = plugin_ctx.with_arm_registry(Arc::clone(api.arm_scopes()));
-    }
     ctor(crate::arm_builders::InboundCtx {
         ib,
         ohm,
@@ -7109,7 +7227,7 @@ mod tests {
         let ib = BuiltInbound {
             entry: xray_conf::BuiltEntry { kind: "tun".to_string(), data: b"{}".to_vec() },
             tag: "tun-in".to_string(),
-            port: None,
+            ports: Vec::new(),
             listen: None,
             stream_settings_json: None,
             sniffing_json: None,
@@ -7136,7 +7254,7 @@ mod tests {
         let ib = BuiltInbound {
             entry: xray_conf::BuiltEntry { kind: "socks".to_string(), data: b"{}".to_vec() },
             tag: "uds-win".to_string(),
-            port: None,
+            ports: Vec::new(),
             listen: Some("/tmp/xray-uds-win.sock".to_string()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -7193,7 +7311,7 @@ mod tests {
         let ib = BuiltInbound {
             entry: xray_conf::BuiltEntry { kind: "socks".to_string(), data: b"{}".to_vec() },
             tag: "uds-e2e".to_string(),
-            port: None,
+            ports: Vec::new(),
             listen: Some(sock_path.to_string_lossy().into_owned()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -7275,7 +7393,7 @@ mod tests {
         let ib = BuiltInbound {
             entry: xray_conf::BuiltEntry { kind: "socks".to_string(), data: b"{}".to_vec() },
             tag: "uds-socks-http".to_string(),
-            port: None,
+            ports: Vec::new(),
             listen: Some(sock_path.to_string_lossy().into_owned()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -7510,7 +7628,7 @@ mod tests {
         let ib = BuiltInbound {
             entry: xray_conf::BuiltEntry { kind: "vless".to_string(), data: vless_entry_data() },
             tag: "vless-ws-uds".to_string(),
-            port: None,
+            ports: Vec::new(),
             listen: Some(sock_path.to_string_lossy().into_owned()),
             stream_settings_json: Some(serde_json::json!({
                 "network": "ws",
@@ -7573,7 +7691,7 @@ mod tests {
         let ib = BuiltInbound {
             entry: xray_conf::BuiltEntry { kind: "vless".to_string(), data: vless_entry_data() },
             tag: "vless-hu-uds".to_string(),
-            port: None,
+            ports: Vec::new(),
             listen: Some(sock_path.to_string_lossy().into_owned()),
             stream_settings_json: Some(serde_json::json!({
                 "network": "httpupgrade",
@@ -7631,7 +7749,7 @@ mod tests {
         let ib = BuiltInbound {
             entry: xray_conf::BuiltEntry { kind: "vless".to_string(), data: vless_entry_data() },
             tag: "vless-ws-tls-uds".to_string(),
-            port: None,
+            ports: Vec::new(),
             listen: Some(sock_path.to_string_lossy().into_owned()),
             stream_settings_json: Some(serde_json::json!({
                 "network": "ws",
@@ -7704,7 +7822,7 @@ mod tests {
         let ib = BuiltInbound {
             entry: xray_conf::BuiltEntry { kind: "vless".to_string(), data: vless_entry_data() },
             tag: "vless-kcp-uds".to_string(),
-            port: None,
+            ports: Vec::new(),
             listen: Some("/tmp/xray-uds-vless-kcp.sock".into()),
             stream_settings_json: Some(serde_json::json!({
                 "network": "kcp",
@@ -7737,7 +7855,7 @@ mod tests {
         let ib = BuiltInbound {
             entry: xray_conf::BuiltEntry { kind: "vless".to_string(), data: vless_entry_data() },
             tag: "vless-grpc-uds".to_string(),
-            port: None,
+            ports: Vec::new(),
             listen: Some(sock_path.to_string_lossy().into_owned()),
             stream_settings_json: Some(serde_json::json!({
                 "network": "grpc",
@@ -13913,8 +14031,8 @@ mod tests {
             )
             .await
             {
-                Ok(Some(handle)) => return (port, handle),
-                Ok(None) => panic!("inbound spawn returned no handle"),
+                Ok(mut handles) if handles.len() == 1 => return (port, handles.remove(0)),
+                Ok(_) => panic!("inbound spawn returned no/unexpected listener"),
                 Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
                 Err(e) => panic!("inbound spawn: {e}"),
             }
@@ -13955,7 +14073,7 @@ mod tests {
                         data: users_json.clone(),
                     },
                     tag: "ss-fm".into(),
-                    port: Some(port),
+                    ports: vec![port],
                     listen: Some("127.0.0.1".into()),
                     stream_settings_json: masked.then(|| stream_json.clone()),
                     sniffing_json: None,
@@ -14060,7 +14178,7 @@ mod tests {
                         data: users_json.clone(),
                     },
                     tag: "ss-udp-fm".into(),
-                    port: Some(port),
+                    ports: vec![port],
                     listen: Some("127.0.0.1".into()),
                     stream_settings_json: masked.then(|| stream_json.clone()),
                     sniffing_json: None,
@@ -14149,7 +14267,7 @@ mod tests {
                         data: br#"{"address":"8.8.8.8","port":53,"network":"udp"}"#.to_vec(),
                     },
                     tag: "dok-udp-fm".into(),
-                    port: Some(port),
+                    ports: vec![port],
                     listen: Some("127.0.0.1".into()),
                     stream_settings_json: masked.then(|| stream_json.clone()),
                     sniffing_json: None,
@@ -14351,7 +14469,7 @@ mod tests {
                 data: serde_json::to_vec(&settings).expect("settings serialize"),
             },
             tag: tag.to_string(),
-            port: Some(0),
+            ports: vec![0],
             listen: Some("127.0.0.1".to_string()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -14471,11 +14589,11 @@ mod tests {
         let rt = Arc::new(xiuvr3a_runtime());
         let tag = "t-registry-release";
 
-        let handle = rt
+        let mut handles = rt
             .start_inbound(&xiuvr3a_inbound("blackhole", tag, serde_json::json!({})))
             .await
-            .expect("inbound must start")
-            .expect("blackhole yields a listener handle");
+            .expect("inbound must start");
+        assert_eq!(handles.len(), 1, "blackhole 单端口必须起 1 个 listener");
         // 起入站 ⇒ 登记表有 1 条（arm scope 登记面）。
         assert!(
             rt.arm_scopes().registered() >= 1,
@@ -14494,7 +14612,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(released, "入站移除后 arm scope 条目必须摘除（不得永久滞留）");
-        drop(handle);
+        handles.clear();
     }
 
     /// 生命周期全操作回归（xiuvr-3a 切 BoundedRegistry 后）：登记/查询/摘除/
@@ -14531,7 +14649,7 @@ mod tests {
                 data: b"not json".to_vec(),
             },
             tag: "t-bad".to_string(),
-            port: Some(0),
+            ports: vec![0],
             listen: Some("127.0.0.1".to_string()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -14676,7 +14794,7 @@ mod tests {
         stream: serde_json::Value,
     ) -> BuiltInbound {
         let mut ib = xiuvr3a_inbound("naive", tag, serde_json::json!({ "users": users }));
-        ib.port = Some(port);
+        ib.ports = vec![port];
         ib.stream_settings_json = Some(stream);
         ib
     }
@@ -14943,7 +15061,7 @@ mod user_manager_resurrection {
         BuiltInbound {
             entry: xray_conf::BuiltEntry { kind: "blackhole".into(), data: b"{}".to_vec() },
             tag: tag.to_string(),
-            port: Some(0),
+            ports: vec![0],
             listen: Some("127.0.0.1".to_string()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -15061,7 +15179,7 @@ mod user_manager_wiring {
                 .expect("settings serialize"),
             },
             tag: tag.to_string(),
-            port: Some(0),
+            ports: vec![0],
             listen: Some("127.0.0.1".to_string()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -15139,7 +15257,7 @@ mod user_manager_wiring {
                     data: serde_json::to_vec(&settings).expect("settings serialize"),
                 },
                 tag: tag.clone(),
-                port: Some(0),
+                ports: vec![0],
                 listen: Some("127.0.0.1".to_string()),
                 stream_settings_json: None,
                 sniffing_json: None,
@@ -15236,7 +15354,7 @@ mod user_manager_wiring {
                 .expect("settings serialize"),
             },
             tag: tag.to_string(),
-            port: Some(0),
+            ports: vec![0],
             listen: Some("127.0.0.1".to_string()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -15309,5 +15427,282 @@ mod user_manager_wiring {
         .expect("settings serialize");
         let err = rt.start_inbound(&ib).await.expect_err("must be a hard error");
         assert!(err.to_string().contains("mutually exclusive"), "got {err}");
+    }
+}
+
+/// bd k6hpb（GH #403）：`ReceiverConfig.PortList` 多端口 = 一个 tag / 一个 slot，
+/// 每端口一个 listener（Go `AlwaysOnInboundHandler` 语义）；覆盖 gRPC 入口的
+/// proto `portList` 解码、末端口 bind 失败整组回滚、RemoveInbound 全关。
+#[cfg(test)]
+mod port_list_multi {
+    use std::sync::Arc;
+
+    use tokio::net::{TcpListener, TcpStream};
+    use xray_proto::xray::common::serial::TypedMessage;
+
+    use super::*;
+
+    fn runtime() -> Arc<InboundRuntime> {
+        Arc::new(InboundRuntime::new(
+            Arc::new(SimpleOhm::new()),
+            None,
+            CancellationToken::new(),
+            Arc::new(xray_frame::ArmScopeRegistry::new()),
+        ))
+    }
+
+    fn inbound_with_ports(tag: &str, ports: Vec<u16>) -> BuiltInbound {
+        BuiltInbound {
+            entry: xray_conf::BuiltEntry { kind: "blackhole".into(), data: b"{}".to_vec() },
+            tag: tag.to_string(),
+            ports,
+            listen: Some("127.0.0.1".into()),
+            stream_settings_json: None,
+            sniffing_json: None,
+        }
+    }
+
+    fn proto_inbound(tag: &str, receiver: serde_json::Value) -> ProtoInboundConfig {
+        ProtoInboundConfig {
+            tag: tag.to_string(),
+            receiver_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                value: serde_json::to_vec(&receiver).expect("receiver json"),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.blackhole.Config".into(),
+                value: b"{}".to_vec(),
+            }),
+        }
+    }
+
+    /// 端口是否都已释放（可重绑）。
+    async fn rebindable(ports: &[u16]) -> bool {
+        for p in ports {
+            match TcpListener::bind(("127.0.0.1", *p)).await {
+                Ok(l) => drop(l),
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    async fn wait_released(ports: &[u16]) {
+        for p in ports {
+            let mut released = false;
+            for _ in 0..200 {
+                match TcpListener::bind(("127.0.0.1", *p)).await {
+                    Ok(l) => {
+                        drop(l);
+                        released = true;
+                        break;
+                    },
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+            assert!(released, "port {p} must be released");
+        }
+    }
+
+    async fn all_listening(ports: &[u16]) -> bool {
+        for p in ports {
+            if TcpStream::connect(("127.0.0.1", *p)).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// gRPC 入口同源：proto `portList` 多 range（闭区间）→ 端口集合。
+    #[test]
+    fn proto_port_list_ranges_decode_to_ports() {
+        let cfg = proto_inbound(
+            "api-multi",
+            serde_json::json!({
+                "listen": "127.0.0.1",
+                "portList": { "range": [
+                    { "from": 10000, "to": 10003 },
+                    { "from": 10005, "to": 10005 }
+                ]}
+            }),
+        );
+        let ib = built_inbound_from_proto(&cfg).expect("portList must decode");
+        assert_eq!(ib.ports, vec![10000, 10001, 10002, 10003, 10005]);
+        assert_eq!(ib.listen.as_deref(), Some("127.0.0.1"));
+    }
+
+    /// CLI `api add-inbound -c`：receiver 里的 config 形态 `port` 范围串也解成多端口。
+    #[test]
+    fn proto_conf_port_range_string_decodes_to_ports() {
+        let cfg = proto_inbound("api-range", serde_json::json!({ "port": "10000-10003" }));
+        let ib = built_inbound_from_proto(&cfg).expect("range string must decode");
+        assert_eq!(ib.ports, vec![10000, 10001, 10002, 10003]);
+    }
+
+    /// 非法 range（from > to / 超出 u16）fail-visible，不静默少绑端口。
+    #[test]
+    fn proto_port_list_rejects_invalid_ranges() {
+        let reversed = proto_inbound(
+            "api-bad",
+            serde_json::json!({ "portList": { "range": [{"from": 10, "to": 5}] } }),
+        );
+        assert!(built_inbound_from_proto(&reversed).is_err(), "from > to must fail");
+        let overflow = proto_inbound(
+            "api-bad",
+            serde_json::json!({ "portList": { "range": [{"from": 70000, "to": 70001}] } }),
+        );
+        assert!(built_inbound_from_proto(&overflow).is_err(), "port > u16 must fail");
+    }
+
+    /// 一个 tag 多端口：每端口一个 listener、只占一个 slot；RemoveInbound 全关。
+    #[tokio::test]
+    async fn one_tag_multi_port_listeners_start_and_stop() {
+        let rt = runtime();
+        let mut started = None;
+        for _ in 0..5 {
+            let ports = xray_common::testing::pick_free_ports(4).await;
+            match rt.start_inbound(&inbound_with_ports("t-multi", ports.clone())).await {
+                Ok(handles) => {
+                    started = Some((ports, handles));
+                    break;
+                },
+                Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+                Err(e) => panic!("multi-port start failed: {e}"),
+            }
+        }
+        let (ports, mut handles) = started.expect("multi-port inbound could not bind free ports");
+        assert_eq!(handles.len(), ports.len(), "每端口一个 listener");
+        assert_eq!(rt.list().len(), 1, "多端口只占一个 tag slot");
+        assert!(rt.contains("t-multi"));
+        assert!(all_listening(&ports).await, "全部端口必须真在监听：{ports:?}");
+
+        rt.remove_inbound("t-multi").expect("remove must succeed");
+        assert!(!rt.contains("t-multi"));
+        wait_released(&ports).await;
+        handles.clear();
+    }
+
+    /// 末端口 bind 失败：已绑端口全部回滚（端口释放）+ slot 摘除（Go handler.Close）。
+    #[tokio::test]
+    async fn last_port_bind_failure_rolls_back_earlier_ports() {
+        let rt = runtime();
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).await.expect("occupy port");
+        let occupied_port = occupied.local_addr().expect("occupied addr").port();
+        let mut verified = false;
+        for _ in 0..5 {
+            let free = xray_common::testing::pick_free_ports(2).await;
+            if free.contains(&occupied_port) {
+                continue;
+            }
+            let ports = vec![free[0], free[1], occupied_port];
+            let err = rt
+                .start_inbound(&inbound_with_ports("t-rollback", ports))
+                .await
+                .expect_err("occupied last port must fail");
+            assert!(
+                xray_common::testing::is_addr_in_use_err(&err),
+                "expected addr-in-use, got: {err}"
+            );
+            assert!(!rt.contains("t-rollback"), "failed start must roll back the slot");
+            // 已绑端口必须已释放（若被外部抢先则本轮重试）。
+            if rebindable(&free).await {
+                verified = true;
+                break;
+            }
+        }
+        assert!(verified, "rollback scenario could not keep free ports");
+    }
+
+    /// 找一段全部空闲的连续端口（范围配置要用连续端口，拿到后立即释放再交给启动路径）。
+    async fn free_consecutive_pair() -> (u16, u16) {
+        for _ in 0..64 {
+            let probe = TcpListener::bind(("127.0.0.1", 0)).await.expect("probe bind");
+            let p = probe.local_addr().expect("probe addr").port();
+            drop(probe);
+            if p == 0 || p == u16::MAX {
+                continue;
+            }
+            let a = TcpListener::bind(("127.0.0.1", p)).await;
+            let b = TcpListener::bind(("127.0.0.1", p + 1)).await;
+            if let (Ok(a), Ok(b)) = (a, b) {
+                drop(a);
+                drop(b);
+                return (p, p + 1);
+            }
+        }
+        panic!("could not find two consecutive free ports");
+    }
+
+    /// 原始缺陷路径复现：配置文件 `"port": "<p>-<p+1>"` → build（1 条 BuiltInbound）
+    /// → `spawn_inbounds` 两端口全起（旧实现按端口拆同 tag 多条，第二条即拒启）。
+    #[tokio::test]
+    async fn config_port_range_starts_all_ports_under_one_tag() {
+        let rt = runtime();
+        let mut started = None;
+        for _ in 0..5 {
+            let (p0, p1) = free_consecutive_pair().await;
+            let json = format!(
+                r#"{{
+                    "inbounds": [{{ "protocol": "blackhole", "tag": "range-in",
+                                    "listen": "127.0.0.1", "port": "{p0}-{p1}", "settings": {{}} }}],
+                    "outbounds": [{{ "protocol": "freedom", "tag": "direct" }}]
+                }}"#
+            );
+            let built = xray_conf::Config::from_json_str(&json)
+                .expect("config parse")
+                .build()
+                .expect("config build");
+            assert_eq!(built.inbounds.len(), 1, "range = one logical inbound");
+            match spawn_inbounds(&built, &rt).await {
+                Ok(handles) => {
+                    started = Some((p0, p1, handles));
+                    break;
+                },
+                // 端口被外部抢先（probe→启动之间的 TOCTOU）⇒ 换一对端口重试。
+                Err(_) => continue,
+            }
+        }
+        let (p0, p1, handles) = started.expect("range inbound could not bind free ports");
+        assert_eq!(handles.len(), 2, "range 两端口各一个 listener");
+        assert_eq!(rt.list().len(), 1);
+        assert!(all_listening(&[p0, p1]).await, "range 端口必须真在监听");
+        rt.remove_inbound("range-in").expect("remove must succeed");
+        wait_released(&[p0, p1]).await;
+    }
+
+    /// gRPC 入口两步（proto `portList` 解码 → start_inbound）真实起多 listener。
+    #[tokio::test]
+    async fn grpc_port_list_add_inbound_starts_all_listeners() {
+        let rt = runtime();
+        let mut started = None;
+        for _ in 0..5 {
+            let ports = xray_common::testing::pick_free_ports(3).await;
+            let ranges: Vec<serde_json::Value> =
+                ports.iter().map(|p| serde_json::json!({"from": p, "to": p})).collect();
+            let cfg = proto_inbound(
+                "api-grpc-multi",
+                serde_json::json!({
+                    "listen": "127.0.0.1",
+                    "portList": { "range": ranges }
+                }),
+            );
+            let ib = built_inbound_from_proto(&cfg).expect("portList decode");
+            match rt.start_inbound(&ib).await {
+                Ok(handles) => {
+                    started = Some((ports, handles));
+                    break;
+                },
+                Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+                Err(e) => panic!("gRPC multi-port start failed: {e}"),
+            }
+        }
+        let (ports, mut handles) =
+            started.expect("gRPC portList inbound could not bind free ports");
+        assert_eq!(handles.len(), ports.len(), "portList 每 range 起一个 listener");
+        assert_eq!(rt.list().len(), 1);
+        assert!(all_listening(&ports).await, "gRPC portList 端口必须真在监听");
+        rt.remove_inbound("api-grpc-multi").expect("remove must succeed");
+        wait_released(&ports).await;
+        handles.clear();
     }
 }
