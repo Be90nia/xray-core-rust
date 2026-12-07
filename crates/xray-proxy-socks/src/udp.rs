@@ -71,6 +71,9 @@ pub struct SocksUdpClient {
     relay_addr: SocketAddr,
     /// FRAG != 0 丢帧计数（Go 同样不支持分片）。
     frag_dropped: AtomicU64,
+    /// relay recv scratch（bd 8q7ux）：跨数据报复用，不再每次 `recv_frame` 分配
+    /// 64 KiB。`recv_frame(&mut self)` 的独占借用即接收串行化（无锁跨 await）。
+    recv_buf: Vec<u8>,
 }
 
 impl SocksUdpClient {
@@ -111,7 +114,13 @@ impl SocksUdpClient {
         };
         let relay = xray_transport::udp::bind_udp_no_connreset(bind_addr).await?;
         relay.connect(relay_addr).await?;
-        Ok(Self { ctrl, relay, relay_addr, frag_dropped: AtomicU64::new(0) })
+        Ok(Self {
+            ctrl,
+            relay,
+            relay_addr,
+            frag_dropped: AtomicU64::new(0),
+            recv_buf: vec![0u8; RECV_BUF_SIZE],
+        })
     }
 
     /// relay 地址（BND.ADDR/PORT 解析结果，含 0.0.0.0 回落后的最终值）。
@@ -136,11 +145,12 @@ impl SocksUdpClient {
 
     /// relay recv → 剥 SOCKS5 头 → (来源, payload)。
     /// `FRAG != 0` / 畸形帧丢弃并计数，循环取下一个合法帧。
-    pub async fn recv_frame(&self) -> Result<(Destination, Vec<u8>)> {
-        let mut buf = vec![0u8; RECV_BUF_SIZE];
+    pub async fn recv_frame(&mut self) -> Result<(Destination, Vec<u8>)> {
         loop {
-            let n = self.relay.recv(&mut buf).await?;
-            if let Some((source, payload)) = parse_relay_frame(&buf[..n], &self.frag_dropped) {
+            let n = self.relay.recv(&mut self.recv_buf).await?;
+            if let Some((source, payload)) =
+                parse_relay_frame(&self.recv_buf[..n], &self.frag_dropped)
+            {
                 return Ok((socks_to_destination(source), payload.to_vec()));
             }
         }
@@ -270,7 +280,7 @@ pub async fn relay(
     link: Link,
 ) -> io::Result<()> {
     let Link { mut reader, writer } = link;
-    let SocksUdpClient { mut ctrl, relay, relay_addr: _, frag_dropped } = client;
+    let SocksUdpClient { mut ctrl, relay, relay_addr: _, frag_dropped, recv_buf: _ } = client;
     let relay = Arc::new(relay);
     let global_id: [u8; GLOBAL_ID_LEN] = rand::random();
 
@@ -482,9 +492,10 @@ mod tests {
             run_udp_echo_server(listener, config, false, tx),
         );
 
-        let client = SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
-            .await
-            .expect("associate");
+        let mut client =
+            SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
+                .await
+                .expect("associate");
 
         let dest = udp_dest(Ipv4Addr::new(8, 8, 8, 8), 53);
         client.send_frame(&dest, b"hello-udp").await.expect("send_frame");
@@ -515,9 +526,10 @@ mod tests {
             run_udp_echo_server(listener, config, true, tx),
         );
 
-        let client = SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
-            .await
-            .expect("associate");
+        let mut client =
+            SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
+                .await
+                .expect("associate");
         let dest = udp_dest(Ipv4Addr::new(1, 1, 1, 1), 443);
         client.send_frame(&dest, b"real-frame").await.expect("send_frame");
 
@@ -527,6 +539,54 @@ mod tests {
             .expect("recv_frame");
         assert_eq!(payload, b"real-frame", "FRAG 帧被丢弃后真实帧应照常收到");
         assert_eq!(client.frag_dropped(), 1, "FRAG != 0 应计数 1");
+
+        server.abort();
+    }
+
+    /// bd 8q7ux 回归：recv scratch 是 `SocksUdpClient` 字段，跨数据报复用——
+    /// 连续两次 recv 不得重新分配（旧形态每次 `recv_frame` 分配 64 KiB）。
+    #[tokio::test]
+    async fn recv_scratch_is_reused_across_datagrams() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let server_addr = listener.local_addr().unwrap();
+        let config = ServerConfig { udp_enabled: true, ..Default::default() };
+        let server = xray_common::testing::spawn(
+            "recv-scratch-is-reused-across-datagrams-echo",
+            async move {
+                let (mut ctrl, _) = listener.accept().await.expect("accept");
+                let relay = match socks5_server_handshake(&mut ctrl, &config).await {
+                    Ok(SocksRequest::UdpAssociate { socket: relay, .. }) => relay,
+                    Ok(other) => panic!("expected UdpAssociate, got {other:?}"),
+                    Err(e) => panic!("server handshake failed: {e}"),
+                };
+                // 两轮回显：验证客户端第二次 recv 仍复用同一 scratch。
+                for _ in 0..2 {
+                    let mut buf = vec![0u8; 65535];
+                    let (n, peer) = relay.recv_from(&mut buf).await.expect("relay recv_from");
+                    let (dest, payload) = decode_udp_packet(&buf[..n]).expect("decode");
+                    let _ = relay.send_to(&encode_udp_packet(&dest, payload), peer).await;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            },
+        );
+
+        let mut client =
+            SocksUdpClient::associate(&ClientConfig::new_noauth(server_addr.to_string()))
+                .await
+                .expect("associate");
+        let dest = udp_dest(Ipv4Addr::new(1, 1, 1, 1), 443);
+        let ptr = client.recv_buf.as_ptr();
+        let cap = client.recv_buf.capacity();
+        for _ in 0..2 {
+            client.send_frame(&dest, b"reuse").await.expect("send_frame");
+            let (_, payload) = tokio::time::timeout(ECHO_TIMEOUT, client.recv_frame())
+                .await
+                .expect("recv timeout")
+                .expect("recv_frame");
+            assert_eq!(payload, b"reuse");
+        }
+        assert_eq!(client.recv_buf.as_ptr(), ptr, "scratch 不得跨数据报重新分配");
+        assert_eq!(client.recv_buf.capacity(), cap, "scratch 容量不随载荷大小增长");
 
         server.abort();
     }
@@ -685,7 +745,7 @@ mod tests {
                 let _ = echo.send_to(&buf[..n], peer).await;
             });
 
-        let client = SocksUdpClient::associate(&ClientConfig::new_noauth(go_addr))
+        let mut client = SocksUdpClient::associate(&ClientConfig::new_noauth(go_addr))
             .await
             .expect("associate with Go socks server");
         #[allow(clippy::print_stdout)] // interop 取证输出（--nocapture 人眼核对）
