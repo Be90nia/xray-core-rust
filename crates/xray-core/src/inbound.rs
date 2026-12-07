@@ -7316,10 +7316,12 @@ mod tests {
             stream_settings_json: None,
             sniffing_json: None,
         };
-        let handle = spawn_one_inbound(&ib, Arc::clone(&ohm), None, CancellationToken::new(), None)
-            .await
-            .unwrap()
-            .expect("uds socks inbound should spawn a serve task");
+        let mut handles =
+            spawn_one_inbound(&ib, Arc::clone(&ohm), None, CancellationToken::new(), None)
+                .await
+                .expect("uds socks inbound should spawn");
+        assert_eq!(handles.len(), 1, "uds socks inbound should spawn exactly one serve task");
+        let handle = handles.remove(0);
 
         // 4. UDS client：握手 → CONNECT echo → 回读
         let mut client = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
@@ -7398,7 +7400,7 @@ mod tests {
             stream_settings_json: None,
             sniffing_json: None,
         };
-        let handle = spawn_one_inbound(
+        let mut handles = spawn_one_inbound(
             &ib,
             {
                 // plain HTTP 的 dispatch 必须「spawn 后立即返回」（生产
@@ -7415,8 +7417,9 @@ mod tests {
             None,
         )
         .await
-        .unwrap()
-        .expect("uds socks inbound should spawn a serve task");
+        .expect("uds socks inbound should spawn");
+        assert_eq!(handles.len(), 1, "uds socks inbound should spawn exactly one serve task");
+        let handle = handles.remove(0);
 
         // 3. UDS client 发 plain HTTP 代理请求（首字节 'G' ∉ {0x05,0x04}）
         let mut client = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
@@ -7637,10 +7640,11 @@ mod tests {
             })),
             sniffing_json: None,
         };
-        let handle = spawn_one_inbound(&ib, ohm, None, CancellationToken::new(), None)
+        let mut handles = spawn_one_inbound(&ib, ohm, None, CancellationToken::new(), None)
             .await
-            .unwrap()
             .expect("vless+ws unix inbound should spawn");
+        assert_eq!(handles.len(), 1, "vless+ws unix inbound should spawn exactly one serve task");
+        let handle = handles.remove(0);
 
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let uds = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
@@ -7700,10 +7704,15 @@ mod tests {
             })),
             sniffing_json: None,
         };
-        let handle = spawn_one_inbound(&ib, ohm, None, CancellationToken::new(), None)
+        let mut handles = spawn_one_inbound(&ib, ohm, None, CancellationToken::new(), None)
             .await
-            .unwrap()
             .expect("vless+httpupgrade unix inbound should spawn");
+        assert_eq!(
+            handles.len(),
+            1,
+            "vless+httpupgrade unix inbound should spawn exactly one serve task"
+        );
+        let handle = handles.remove(0);
 
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let uds = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
@@ -7762,10 +7771,15 @@ mod tests {
             })),
             sniffing_json: None,
         };
-        let handle = spawn_one_inbound(&ib, ohm, None, CancellationToken::new(), None)
+        let mut handles = spawn_one_inbound(&ib, ohm, None, CancellationToken::new(), None)
             .await
-            .unwrap()
-            .expect("vless+ws+tls unix inbound should spawn (security gate removed)");
+            .expect("vless+ws+tls unix inbound should spawn");
+        assert_eq!(
+            handles.len(),
+            1,
+            "vless+ws+tls unix inbound should spawn exactly one serve task"
+        );
+        let handle = handles.remove(0);
 
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             // UDS → rustls（信任自签证书）→ WS 升级 → vless
@@ -7864,10 +7878,11 @@ mod tests {
             })),
             sniffing_json: None,
         };
-        let handle = spawn_one_inbound(&ib, ohm, None, CancellationToken::new(), None)
+        let mut handles = spawn_one_inbound(&ib, ohm, None, CancellationToken::new(), None)
             .await
-            .unwrap()
             .expect("vless+grpc unix inbound should spawn via registered hub");
+        assert_eq!(handles.len(), 1, "vless+grpc unix inbound should spawn exactly one serve task");
+        let handle = handles.remove(0);
         // listener 已 bind：UDS 建连被受理。
         let _uds = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
         handle.abort();
