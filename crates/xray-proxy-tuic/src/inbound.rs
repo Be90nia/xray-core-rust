@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 use xray_features::inbound::{InboundError, InboundHandler};
 use xray_frame::LogFacade;
-use xray_transport::handshake_gate::HandshakeGate;
+use xray_transport::handshake_gate::{ConnectionGate, HandshakeGate};
 
 use crate::{
     client::{CongestionControl, apply_congestion_to_transport, apply_default_windows},
@@ -132,6 +132,9 @@ pub struct TuicInboundHandler {
     /// close 的「复位 → 取走 slot → 关端点」互斥。临界区内无 await（建端点全同步），
     /// 故 close 与启动并发时不会出现「close 完成后迟到的 endpoint 又被发布」。
     lifecycle: parking_lot::Mutex<()>,
+    /// 已建立连接准入上限覆盖（`inject_established_conn_limit`，生产恒 0 = 用预算缺省
+    /// [`xray_transport::handshake_gate::effective_established_limit`]）。
+    established_limit: AtomicUsize,
 }
 
 struct InboundSlot {
@@ -180,6 +183,7 @@ impl TuicInboundHandler {
             local_port: std::sync::atomic::AtomicU16::new(0),
             accepted: Arc::new(AtomicUsize::new(0)),
             lifecycle: parking_lot::Mutex::new(()),
+            established_limit: AtomicUsize::new(0),
         })
     }
 
@@ -311,6 +315,13 @@ impl TuicInboundHandler {
         self.injected_exit.notify_one();
     }
 
+    /// 测试注入口（生产零调用）：覆盖已建立连接准入上限（bd ct2v4 行为测试注入
+    /// 小容量；0 = 恢复预算缺省）。须在 `start` 之前调用——上限在 accept 循环构造闸时读取。
+    #[doc(hidden)]
+    pub fn inject_established_conn_limit(&self, limit: usize) {
+        self.established_limit.store(limit, Ordering::SeqCst);
+    }
+
     /// 启动 accept 主任务（建端点 + accept 循环），返回结局接收端。
     ///
     /// 结局：`None` = 停机先到；`Some(reason)` = 自行结束（真实原因）。
@@ -371,11 +382,19 @@ impl TuicInboundHandler {
         let budget = Arc::clone(&self.assoc_budget);
         let injected_exit = Arc::clone(&self.injected_exit);
         let accepted = Arc::clone(&self.accepted);
+        // 已建立连接闸上限（bd ct2v4 / GH #224）：预算缺省，测试可注入。
+        let established_limit = match self.established_limit.load(Ordering::SeqCst) {
+            0 => xray_transport::handshake_gate::effective_established_limit(),
+            n => n,
+        };
         let accept_loop = async move {
             // rd8yj①：每监听握手并发闸——满即 fail-fast 丢弃该 Incoming（不排队，
             // HandshakeGate 家族纪律，ws/httpupgrade 同款；预算依据见常量注释）。
             let gate =
                 HandshakeGate::new(xray_transport::handshake_gate::effective_inflight_limit());
+            // 已建立连接闸：与握手闸分离——握手许可完成即让位，已建立许可持有到
+            // 连接任务退出（认证窗超时 / 对端关闭 / 停机），慢握手不占已建立容量。
+            let conn_gate = ConnectionGate::new(established_limit);
             loop {
                 let incoming = endpoint_for_accept.accept().await;
                 let Some(incoming) = incoming else {
@@ -393,6 +412,7 @@ impl TuicInboundHandler {
                 let fx_task = Arc::clone(&fx);
                 let budget_task = Arc::clone(&budget);
                 let accepted_task = Arc::clone(&accepted);
+                let cg = Arc::clone(&conn_gate);
                 // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
                 xray_frame::compat::spawn_reaping(&fx, &INBOUND_LOG, "tuic conn", async move {
                     // rd8yj①：QUIC 握手应用层窗——quinn idle 超时（缺省 300s）只管
@@ -409,6 +429,13 @@ impl TuicInboundHandler {
                         Ok(Err(_)) | Err(_) => return,
                     };
                     drop(permit); // 握手完成即让位
+                    let Some(conn_permit) = cg.try_admit() else {
+                        // 满即 fail-fast 关新连接（不排队）；被拒连接不进
+                        // `handle_connection`，故不计入 `accepted_connections`。
+                        cg.record_reject("tuic");
+                        conn.close(0u32.into(), b"established connection limit reached");
+                        return;
+                    };
                     if let Err(e) = handle_connection(
                         conn,
                         uuid,
@@ -423,6 +450,7 @@ impl TuicInboundHandler {
                         INBOUND_LOG
                             .debug(format!("tuic inbound connection error tag={t} error={e:?}"));
                     }
+                    drop(conn_permit); // 连接任务退出 ⇒ 恰好归还 1 个已建立许可
                 })
                 .expect("internal FxScope is never closed");
             }
@@ -451,10 +479,14 @@ impl TuicInboundHandler {
         let accept_task =
             self.fx.spawn_tracked(main_task).expect("internal FxScope is never closed");
 
+        // 端口先于 slot 落地：`main_task_started()`（= slot 已发布）为真时 `port()`
+        // 必须已有效——外部等 main_task_started 后再取 port() 连接，反序会让对方
+        // 读到 0（listen 配置 0 时）。端点与 accept task 此前已完全建立，二者仍在
+        // 同一同步临界区内、撤防之前发布。
+        self.local_port.store(local_addr.port(), std::sync::atomic::Ordering::SeqCst);
         let mut slot = self.slot.lock();
         *slot = Some(InboundSlot { endpoint, _accept_task: accept_task });
-        // 端点与 accept task 已原子发布 ⇒ 启动事务成功，回滚守卫撤防。
-        self.local_port.store(local_addr.port(), std::sync::atomic::Ordering::SeqCst);
+        // 启动事务成功，回滚守卫撤防。
         rollback.disarm();
         INBOUND_LOG.info(format!("tuic inbound listening tag={} addr={}", self.tag, local_addr));
         Ok(exit_rx)
@@ -961,5 +993,115 @@ mod start_lifecycle_tests {
             matches!(err2, InboundError::ListenError(_)),
             "配置失败后 started 未复位（假 started）: {err2:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod established_gate_tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    /// 真实 quinn 客户端：信任服务端自签证书、ALPN=tuic、idle 60s（排除 idle 抢先关连）。
+    fn tuic_client(cert_der: Vec<u8>) -> quinn::Endpoint {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der.into()).expect("add cert");
+        let mut client_tls =
+            rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"tuic".to_vec()];
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+        ));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(60_000))));
+        client_cfg.transport_config(Arc::new(transport));
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(client_cfg);
+        ep
+    }
+
+    /// 轮询至条件成立（约 5s 截止）；返回是否成立——调用方先清理、后断言。
+    async fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..250 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cond()
+    }
+
+    /// bd ct2v4 / GH #224（tuic inbound 站）：已建立连接满额后新连接被确定性关闭
+    /// （带原因的 ApplicationClose）且不计入 `accepted_connections`；关一条后名额
+    /// 恰好可复用一个（第三条被接纳）。容量 1 经 `inject_established_conn_limit` 注入。
+    ///
+    /// 结构纪律：**先清理、后断言**——闸失效时第二条不会被关，该失败以值带过清理段。
+    // 测试耗时断言用即时读数（墙钟差），非生产时钟取用（nn8os 2b 同款豁免）。
+    #[allow(clippy::disallowed_methods, reason = "测试耗时断言配套，非生产时钟取用")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn established_gate_bounds_and_returns_permits() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let handler = TuicInboundHandler::new(
+            "established-gate-test",
+            TuicInboundConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: "localhost".to_string(),
+                uuid: Uuid::new_v4(),
+                password: "established-gate".to_string(),
+                cert_der: None,
+                key_der: None,
+                congestion_control: None,
+                brutal_up_bps: 0,
+                sockopt: Default::default(),
+            },
+        )
+        .unwrap();
+        handler.inject_established_conn_limit(1);
+        handler.start().await.expect("start");
+        let addr = std::net::SocketAddr::new(Ipv4Addr::LOCALHOST.into(), handler.port());
+        let ep = tuic_client(handler.cert_der().expect("cert after start"));
+
+        // 第一条：握手完成即占住唯一名额（客户端静默 ⇒ 最长占满 4s 认证读窗）。
+        let c1 = ep.connect(addr, "localhost").unwrap().await.expect("first handshake");
+        let first_admitted = wait_until(|| handler.accepted_connections() == 1).await;
+
+        // 第二条：服务端握手完成后取闸失败 ⇒ 确定性关闭（客户端可能先看到握手成功）。
+        // 记「发起 → 被关」耗时：被闸拒绝是立即的；连接若其实被接纳，只会在认证读窗
+        // （AUTH_WINDOW）之后才以 "auth timeout" 关闭——耗时把两种结局分开。
+        let second_started = std::time::Instant::now();
+        let second = match ep.connect(addr, "localhost").unwrap().await {
+            Ok(conn) => tokio::time::timeout(Duration::from_secs(5), conn.closed()).await,
+            Err(e) => Ok(e),
+        };
+        let second_elapsed = second_started.elapsed();
+        let accepted_after_reject = handler.accepted_connections();
+
+        // 关一条 ⇒ 名额归还：第三条被接纳（进入 handle_connection）。
+        c1.close(0u32.into(), b"done");
+        let c3 = ep.connect(addr, "localhost").unwrap().await.expect("third handshake");
+        let third_admitted = wait_until(|| handler.accepted_connections() >= 2).await;
+
+        // ---- 清理先行（此时不得有任何 panic）----
+        c3.close(0u32.into(), b"done");
+        ep.close(0u32.into(), b"test done");
+        handler.close().await.ok();
+
+        // ---- 断言（全部在清理之后）----
+        assert!(first_admitted, "第一条连接必须进入 handle_connection（占住名额）");
+        let second = second.expect("满额的第二条必须被服务端关闭（未关 = 闸未生效）");
+        assert!(
+            second_elapsed < AUTH_WINDOW - Duration::from_secs(1),
+            "第二条在 {second_elapsed:?} 后才被关（认证读窗 {AUTH_WINDOW:?}）⇒ 它被接纳后走认证超时，已建立连接闸未生效"
+        );
+        match second {
+            quinn::ConnectionError::ApplicationClosed(closed) => assert_eq!(
+                closed.reason.as_ref(),
+                b"established connection limit reached",
+                "关闭原因必须是已建立连接上限"
+            ),
+            other => panic!("期望 ApplicationClosed(established connection limit)，实际 {other:?}"),
+        }
+        assert_eq!(accepted_after_reject, 1, "被拒连接不得计入 accepted_connections");
+        assert!(third_admitted, "关一条后必须恰好归还一个名额（第三条应被接纳）");
     }
 }
