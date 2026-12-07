@@ -323,7 +323,7 @@ mod tests {
                 inbounds: vec![BuiltInbound {
                     entry,
                     tag: "t".to_string(),
-                    port: None,
+                    ports: Vec::new(),
                     listen: None,
                     stream_settings_json: None,
                     sniffing_json: None,

@@ -107,7 +107,7 @@ fn vless_inbound(port: u16, tag: &str) -> BuiltInbound {
                 .into_bytes(),
         },
         tag: tag.into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -152,7 +152,7 @@ fn socks_inbound(port: u16) -> BuiltInbound {
     BuiltInbound {
         entry: BuiltEntry { kind: "socks".into(), data: vec![] },
         tag: "socks-in".into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,

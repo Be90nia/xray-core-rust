@@ -430,7 +430,7 @@ pub const RESERVE_MARGIN_MIN_BYTES: usize = 50 * 1024 * 1024;
 
 /// 装配期**固定占用**下限（字节）：进程级池/缓存合计 + 每监听握手在途。
 ///
-/// `listeners` = 配置里真正 listen 的入站数（`BuiltInbound::port.is_some()`）——
+/// `listeners` = 配置里真正 listen 的 listener 数（各 `BuiltInbound::ports` 长度之和）——
 /// 握手闸每个 accept 循环各一份（bd 258qt(a)），故该项随监听数线性增长。
 /// 不含连接面、爆队上界与二进制/运行时 RSS 面（PM-07 公式口径的其余成员见各常量 doc）。
 #[must_use]

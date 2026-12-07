@@ -1756,7 +1756,7 @@ pub(crate) fn socks_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.shutdown_token,
         ctx.addr,
         ctx.settings,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
@@ -1768,7 +1768,7 @@ pub(crate) fn mixed_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.shutdown_token,
         ctx.addr,
         ctx.settings,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
@@ -1780,7 +1780,7 @@ pub(crate) fn vless_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.shutdown_token,
         ctx.addr,
         ctx.api,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
@@ -1792,7 +1792,7 @@ pub(crate) fn trojan_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.shutdown_token,
         ctx.addr,
         ctx.api,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
@@ -1804,7 +1804,7 @@ pub(crate) fn vmess_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.shutdown_token,
         ctx.addr,
         ctx.api,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
@@ -1816,7 +1816,7 @@ pub(crate) fn http_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.shutdown_token,
         ctx.addr,
         ctx.settings,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
@@ -1827,7 +1827,7 @@ pub(crate) fn dokodemo_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.shutdown_token,
         ctx.addr,
         ctx.settings,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
@@ -1839,7 +1839,7 @@ pub(crate) fn shadowsocks_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> 
         ctx.shutdown_token,
         ctx.addr,
         ctx.api,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
@@ -1850,48 +1850,24 @@ pub(crate) fn hysteria_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.shutdown_token,
         ctx.addr,
         ctx.api,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
 pub(crate) fn anytls_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
-    Box::pin(build_anytls_inbound(
-        ctx.ib,
-        ctx.ohm,
-        ctx.shutdown_token,
-        ctx.addr,
-        Arc::new(ctx.plugin_ctx),
-    ))
+    Box::pin(build_anytls_inbound(ctx.ib, ctx.ohm, ctx.shutdown_token, ctx.addr, ctx.plugin_ctx))
 }
 
 pub(crate) fn tuic_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
-    Box::pin(build_tuic_inbound(
-        ctx.ib,
-        ctx.ohm,
-        ctx.shutdown_token,
-        ctx.addr,
-        Arc::new(ctx.plugin_ctx),
-    ))
+    Box::pin(build_tuic_inbound(ctx.ib, ctx.ohm, ctx.shutdown_token, ctx.addr, ctx.plugin_ctx))
 }
 
 pub(crate) fn naive_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
-    Box::pin(build_naive_inbound(
-        ctx.ib,
-        ctx.ohm,
-        ctx.shutdown_token,
-        ctx.addr,
-        Arc::new(ctx.plugin_ctx),
-    ))
+    Box::pin(build_naive_inbound(ctx.ib, ctx.ohm, ctx.shutdown_token, ctx.addr, ctx.plugin_ctx))
 }
 
 pub(crate) fn masque_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
-    Box::pin(build_masque_inbound(
-        ctx.ib,
-        ctx.ohm,
-        ctx.shutdown_token,
-        ctx.addr,
-        Arc::new(ctx.plugin_ctx),
-    ))
+    Box::pin(build_masque_inbound(ctx.ib, ctx.ohm, ctx.shutdown_token, ctx.addr, ctx.plugin_ctx))
 }
 
 pub(crate) fn wireguard_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
@@ -1901,7 +1877,7 @@ pub(crate) fn wireguard_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.shutdown_token,
         ctx.addr,
         ctx.api,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
@@ -1912,7 +1888,7 @@ pub(crate) fn dns_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.shutdown_token,
         ctx.addr,
         ctx.settings,
-        Arc::new(ctx.plugin_ctx),
+        ctx.plugin_ctx,
     ))
 }
 
@@ -1921,22 +1897,11 @@ pub(crate) fn loopback_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
 }
 
 pub(crate) fn blackhole_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
-    Box::pin(build_blackhole_inbound(
-        ctx.ib,
-        ctx.shutdown_token,
-        ctx.addr,
-        Arc::new(ctx.plugin_ctx),
-    ))
+    Box::pin(build_blackhole_inbound(ctx.ib, ctx.shutdown_token, ctx.addr, ctx.plugin_ctx))
 }
 
 pub(crate) fn freedom_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
-    Box::pin(build_freedom_inbound(
-        ctx.ib,
-        ctx.ohm,
-        ctx.shutdown_token,
-        ctx.addr,
-        Arc::new(ctx.plugin_ctx),
-    ))
+    Box::pin(build_freedom_inbound(ctx.ib, ctx.ohm, ctx.shutdown_token, ctx.addr, ctx.plugin_ctx))
 }
 
 #[cfg(test)]
@@ -1977,7 +1942,7 @@ mod socks_http_fallback_tests {
         BuiltInbound {
             entry: BuiltEntry { kind: "socks".into(), data: b"{}".to_vec() },
             tag: "socks-http-fallback".into(),
-            port: Some(port),
+            ports: vec![port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -2078,7 +2043,7 @@ mod transport_on_conn_shutdown_tests {
                 data: br#"{"clients":[{"password":"shutdownpw"}]}"#.to_vec(),
             },
             tag: "trojan-shutdown".into(),
-            port: Some(12829),
+            ports: vec![12829],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,

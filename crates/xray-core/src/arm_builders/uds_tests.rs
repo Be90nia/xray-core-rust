@@ -4,7 +4,7 @@
 //! Windows 上编译不到，非 unix 的 32/32 覆盖不到它们，本文件是这道契约闸。
 //!
 //! 断言口径（逐变体）：
-//! 1. `spawn_one_inbound` 返回 `Ok(Some(handle))`（协议解析 + bind 全成功）；
+//! 1. `spawn_one_inbound` 返回 `Ok(handles)` 且恰 1 个句柄（协议解析 + bind 全成功）；
 //! 2. UDS 路径可建连（listener 真实在听，不只是构造返回）；
 //! 3. 拆除后 socket 文件清理（不跨用例污染）。
 //!
@@ -54,7 +54,7 @@ fn inbound_at(kind: &str, tag: &str, sock: &std::path::Path, port: u16) -> Built
             data: serde_json::to_vec(&settings_for(kind)).expect("settings serialize"),
         },
         tag: tag.to_string(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some(sock.to_string_lossy().into_owned()),
         stream_settings_json: None,
         sniffing_json: None,
@@ -84,15 +84,16 @@ async fn uds_table_forms_spawn_and_listen() {
         let _ = std::fs::remove_file(&sock);
         let mut ib = inbound_at(kind, &format!("uds-{case}"), &sock, 62_001 + i as u16);
         ib.stream_settings_json = stream;
-        let handle = spawn_one_inbound(&ib, Arc::clone(&ohm), None, CancellationToken::new(), None)
-            .await
-            .unwrap_or_else(|e| panic!("{case}: uds spawn failed: {e}"))
-            .unwrap_or_else(|| panic!("{case}: uds form must spawn a serve task"));
+        let mut handles =
+            spawn_one_inbound(&ib, Arc::clone(&ohm), None, CancellationToken::new(), None)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: uds spawn failed: {e}"));
+        assert_eq!(handles.len(), 1, "{case}: uds form must spawn one serve task");
         // listener 真实在听：UDS 建连成功 = bind + accept 路径已就位。
         tokio::net::UnixStream::connect(&sock)
             .await
             .unwrap_or_else(|e| panic!("{case}: uds listener not accepting: {e}"));
-        handle.abort();
+        handles.remove(0).abort();
         let _ = std::fs::remove_file(&sock);
     }
 }
