@@ -937,6 +937,9 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             Err(_) => continue,
         };
         let (client, server) = tokio::io::duplex(64 * 1024);
+        // bd 29mq2：泵错误必须送达 handler 侧（DuplexConn 读优先返错），否则解码
+        // 失败/写失败都退化成干净 EOF＝截断伪装正常关闭。
+        let (pump_err_tx, pump_err_rx) = tokio::sync::oneshot::channel::<io::Error>();
         let h2 = handler.clone();
         tokio::spawn(async move {
             let (mut rd, mut wr) = tokio::io::split(server);
@@ -993,11 +996,36 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
                 }
                 Ok::<_, io::Error>(())
             };
-            let _ = tokio::try_join!(s, r);
+            // bd 29mq2：旧实现 `let _ = tokio::try_join!(s, r)` 把两侧泵错误
+            // 连同日志/状态一起吞掉——客户端只看得到干净 EOF。一侧失败即：
+            // ① warn 留痕（error 本体 + peer/mode）② 回 gRPC status 13（流已关
+            // 则在同一行说明）③ 错误交给 handler 侧读路径（cancel_rx 优先于 EOF）。
+            let joined = tokio::try_join!(s, r);
+            if let Err(e) = joined {
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
+                if let Ok(msg) = http::HeaderValue::from_str(&grpc_message_header(&e)) {
+                    trailers.insert("grpc-message", msg);
+                }
+                let status = match send_resp.send_trailers(trailers) {
+                    Ok(()) => "sent".to_string(),
+                    Err(te) => format!("not sent ({te})"),
+                };
+                crate::LOG.warn(format!(
+                    "grpc server stream pump failed (peer={remote_addr} multi={multi_mode}): {e} — grpc-status 13 {status}"
+                ));
+                // 接收端已 drop = handler 先结束连接，错误已在上面留痕，无第二个去处。
+                let _ = pump_err_tx.send(io::Error::new(e.kind(), e.to_string()));
+            }
         });
         // finalmask 已在 accept 层（TLS/h2 之前）套上——此处只交付 hunk 管道
         // （bd dppv）。
-        h2(Box::new(DuplexConn::with_remote(client, remote_addr)));
+        h2(Box::new(DuplexConn {
+            inner: client,
+            cancel_rx: Some(pump_err_rx),
+            remote: Some(remote_addr),
+            _conn_kill: None,
+        }));
     }
 }
 
@@ -1034,6 +1062,12 @@ fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// `grpc-message` 头值只接受可见 ASCII（gRPC 规范要求 percent-encode；详细
+/// 错误文本的载体是服务端日志，这里只做最小替换避免非法 header 值）。
+fn grpc_message_header(e: &io::Error) -> String {
+    e.to_string().chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect()
+}
+
 /// 从累积缓冲解出尽可能多的 gRPC 帧并写入 `wr`。
 ///
 /// 借用化解码（P1 F5 既有件 `decode_*_hunk_frame_ref`）：未压缩帧直写下游，
@@ -1068,15 +1102,16 @@ where
 
 struct DuplexConn {
     inner: tokio::io::DuplexStream,
-    /// 4tap：后台泵（dial_h2 spawned task）经 cancel_tx 送达的下行错误——
-    /// 响应头校验失败 / h2 body / hunk 解码错误。poll_read 优先返回该错误
-    /// 而非干净 EOF：数据截断伪装正常关闭是排障黑洞（B 类节点）。
+    /// 4tap：后台泵（dial_h2 或 accept_h2 的 spawned 泵 task）经 cancel_tx 送达
+    /// 的流错误——响应头校验失败 / h2 body / hunk 编解码 / 内层连接读写失败。
+    /// poll_read 优先返回该错误而非干净 EOF：数据截断伪装正常关闭是排障黑洞
+    /// （B 类节点）。
     cancel_rx: Option<tokio::sync::oneshot::Receiver<io::Error>>,
     /// H13：trust-gated 源地址（XFF 采纳或真实 peer；None = 未知）。
     remote: Option<SocketAddr>,
     /// conn-kill guard：持有 dial_h2 的连接驱动/保活泵 task，drop 时 abort——
     /// h2_conn 驱动 future 随之 drop，h2 连接关闭、TCP fd 释放。server 侧
-    /// 构造（with_remote）为 None 不受影响。
+    /// 构造为 None 不受影响。
     _conn_kill: Option<tokio::task::JoinHandle<()>>,
 }
 impl Drop for DuplexConn {
@@ -1084,11 +1119,6 @@ impl Drop for DuplexConn {
         if let Some(task) = self._conn_kill.take() {
             task.abort();
         }
-    }
-}
-impl DuplexConn {
-    fn with_remote(inner: tokio::io::DuplexStream, remote: SocketAddr) -> Self {
-        Self { inner, cancel_rx: None, remote: Some(remote), _conn_kill: None }
     }
 }
 impl AsyncRead for DuplexConn {
@@ -1711,6 +1741,131 @@ mod tests {
 
         let _ = tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|v| !v.is_empty())).await;
         assert_eq!(rx.borrow().clone(), b"alphabeta", "单流模式服务端必须按 path=Multi 解帧");
+    }
+
+    // ===== bd 29mq2：服务端泵错误可见 + 连接错误语义 =====
+
+    /// 极简 warn 捕获 subscriber（同族：xray-app-dns jsonconf 用例）。
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.level() <= &tracing::Level::WARN
+        }
+
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fmt(String);
+            impl tracing::field::Visit for Fmt {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.push_str(&format!("{}={value} ", field.name()));
+                }
+
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut v = Fmt(String::new());
+            event.record(&mut v);
+            self.0.lock().unwrap().push(v.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// bd 29mq2 回归：客户端上行非法 gRPC 帧（compressed flag=2）→ 服务端 `r`
+    /// 泵解码失败。断言 ① warn 留痕（error 本体 + peer）② handler 侧连接以
+    /// Err 结束（修复前干净 EOF＝Ok(0)）③ 客户端收到 grpc-status 13。
+    /// 变异（恢复 `let _ = tokio::try_join!`）⇒ ①②③ 全红。
+    #[tokio::test]
+    async fn listen_pump_decode_failure_is_logged_and_surfaces_as_error() {
+        let capture = LogCapture::default();
+        // 单线程 runtime：spawned 泵 task 在测试线程内 poll，线程级 default 可见。
+        let _guard = tracing::subscriber::set_default(capture.clone());
+
+        let settings = StreamSettings {
+            protocol: "grpc".to_string(),
+            transport_json: Some(serde_json::json!({"serviceName": "MySvc"})),
+            ..StreamSettings::tcp()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<usize, String>>(1);
+        let handler: ConnHandler = Arc::new(move |conn| {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut conn = conn;
+                let mut buf = [0u8; 16];
+                let res = conn.read(&mut buf).await.map_err(|e| e.to_string());
+                let _ = tx.send(res).await;
+            });
+        });
+        let listener = listen("127.0.0.1:0".parse().unwrap(), &settings, handler, Vec::new())
+            .await
+            .expect("listen");
+        let addr = listener.local_addr().unwrap();
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut send_req, conn) = client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/MySvc/Tun")
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut stream) = send_req.send_request(req, false).unwrap();
+        // compressed flag=2：服务端 drain_grpc_frames 必拒（Go checkRecvPayload 同款）。
+        stream
+            .send_data(
+                Bytes::from(vec![0x02, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02, b'h', b'i']),
+                true,
+            )
+            .unwrap();
+
+        // ② handler 侧读必须拿到 Err（而非 Ok(0)）。
+        let handler_res = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("handler read must not hang")
+            .expect("handler must report");
+        let err = handler_res.expect_err("conn must end with Err, not clean EOF");
+        assert!(err.contains("unexpected compressed flag 2"), "unexpected error: {err}");
+
+        // ① 日志留痕：warn 带 error 本体。
+        let logs = capture.0.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|l| l.contains("grpc server stream pump failed")
+                && l.contains("unexpected compressed flag 2")),
+            "pump failure must be logged, got: {logs:?}"
+        );
+
+        // ③ gRPC 语义：客户端收 trailers grpc-status=13。
+        let trailers = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut body = resp_fut.await.unwrap().into_body();
+            while let Some(d) = body.data().await {
+                d.expect("response body must not error");
+            }
+            body.trailers().await.unwrap()
+        })
+        .await
+        .expect("client must observe stream end")
+        .expect("trailers must be present");
+        assert_eq!(trailers.get("grpc-status").map(|v| v.to_str().unwrap()), Some("13"));
     }
 
     #[test]

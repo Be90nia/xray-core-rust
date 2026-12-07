@@ -117,6 +117,13 @@ pub trait Reader: Send {
         let mut fut = self.read_multi_buffer();
         fut.as_mut().poll(cx)
     }
+
+    /// 关闭读取器（对应 Go `common.Close`）。
+    ///
+    /// 默认空操作——与 Go 一致：只有底层实现 `Closable` 时 `common.Close` 才真正
+    /// 传递关闭；Rust 侧需要关闭资源的读取器覆写本方法（[`crate::reader::BufferedReader`]
+    /// 会把关闭传给被包装的 Reader）。
+    fn close(&mut self) {}
 }
 
 // ========== Writer trait ==========
@@ -180,6 +187,10 @@ impl Reader for Box<dyn Reader> {
     /// （如 `pipe::Reader`）的 poll 覆写 → 又变回「每次 poll 重建 future」。
     fn poll_read_multi_buffer(&mut self, cx: &mut Context<'_>) -> Poll<Result<MultiBuffer>> {
         (**self).poll_read_multi_buffer(cx)
+    }
+
+    fn close(&mut self) {
+        (**self).close();
     }
 }
 

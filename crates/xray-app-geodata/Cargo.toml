@@ -12,7 +12,9 @@ xray-proto = { path = "../xray-proto" }
 xray-geodata = { path = "../xray-geodata" }
 # P1-2 互喂试点：启动期 geodata 加载走 udf PooledThreadPool（默认 feature 已含
 # pool→memgov，PooledThreadPool 为根导出；零新增第三方依赖）。
-udf-skeleton-infra = { path = "../udf-frame/skeleton-infra" }
+# tokio feature = fx 域（取消对 `cancel_pair`/`CancelSource`）：下载取消令牌复用
+# udf 机制件（§3.5.2 禁自造轮子），不自建 AtomicBool 取消对。
+udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }
 # bd bf92：cron 执行面走 udf std_ext::scheduler（after/close/panic_count），
 # 时间面契约走 skeleton::clock（SystemClock 缺省）。path 形态同 skeleton-infra
 #（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
@@ -35,6 +37,8 @@ webpki-roots = { workspace = true }
 # bd 1qmer B-6：gzip 响应体流式解压（Go `gzip.NewReader(br)`）。workspace 既有依赖
 # （rust_backend = miniz_oxide 纯 Rust），零新 crate 入图。
 flate2 = { workspace = true }
+# bd vja0u：URL 解析走标准实现（scheme/host/端口/path/query/userinfo 分离）。
+url = { workspace = true }
 
 [dev-dependencies]
 xray-geodata = { path = "../xray-geodata" }

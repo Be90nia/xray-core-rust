@@ -47,6 +47,10 @@ pub enum GeodataError {
     #[error("connection idle timeout")]
     IdleTimeout,
 
+    /// 下载被取消（Go `downloader.ctx` 取消：Feature/Instance close 时在途 fetch 中止）。
+    #[error("download cancelled")]
+    Cancelled,
+
     #[error("asset file path invalid: {0}")]
     InvalidFilePath(String),
 

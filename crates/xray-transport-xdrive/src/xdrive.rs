@@ -335,8 +335,33 @@ async fn announce_slot_session(
     if let Err(e) = storage.put(&name, &announce).await {
         let err = io::Error::other(format!("failed to announce session {session}: {e}"));
         writer.fail(err.to_string());
-        reader.set_err(err.to_string());
+        reader.set_err(err);
     }
+}
+
+/// 会话缓冲账面闸（GH #729 / bd 8e4fn）：归一化 [`Params`] 派生的每会话最坏
+/// 缓冲上界超实例预算 ⇒ 端点拒用（fail-visible）。口径：WAL 公式，槽位模式近似。
+///
+/// 账本（`xray_core::memory_budget`）用同一派生式在启动期拒启；本闸兜住不经
+/// 账本的库内入口，保证「账面 = 运行时执行」同一口径。归一化走
+/// [`Params::for_config`]（service 判后端，与 [`Params::for_storage`] 同一覆盖面）。
+fn ensure_session_budget(config: &Config) -> io::Result<()> {
+    ensure_session_budget_with(config, xray_frame::budget::plan::MemoryPlan::cached().total_budget)
+}
+
+/// 同上，但预算面显式注入（单测给确定预算；运行期用 [`MemoryPlan::cached`]）。
+fn ensure_session_budget_with(config: &Config, budget: usize) -> io::Result<()> {
+    let params = Params::for_config(config);
+    let booked = params.session_wal_buffer_bytes();
+    if booked > budget {
+        return Err(io::Error::other(format!(
+            "xdrive: per-session session buffer bound {booked}B (segmentBytes={} x \
+             (2 x concurrency={} + 2); WAL formula, slot mode approximated) exceeds the \
+             instance memory budget {budget}B; lower segmentBytes/concurrency",
+            params.segment_bytes, params.concurrency
+        )));
+    }
+    Ok(())
 }
 
 /// 出站拨号（Go `Dial`）：槽位后端走环形槽位 announce 路（带预热取件），其余
@@ -352,6 +377,7 @@ pub async fn dial(
 ) -> io::Result<Box<dyn Connection>> {
     let _ = (dest, sockopt);
     let config = Config::from_settings(settings)?;
+    ensure_session_budget(&config)?;
     let warm_probe = Params::from_config(&config);
 
     // 预热取件（Go takeSpare，用 config 级 params 判鲜）；未命中走冷路径。
@@ -471,6 +497,7 @@ pub async fn serve(
 ) -> io::Result<Box<dyn TransportListener>> {
     let _ = sockopt;
     let config = Config::from_settings(&settings)?;
+    ensure_session_budget(&config)?;
     let storage = new_storage(&settings)?;
     let params = Params::for_storage(&config, storage.as_ref());
 
@@ -813,6 +840,24 @@ mod tests {
         assert_eq!(session_prefix("s1"), "streams/s1");
         assert_eq!(uplink_prefix("s1"), "streams/s1/c2s");
         assert_eq!(downlink_prefix("s1"), "streams/s1/s2c");
+    }
+
+    /// serve 闸拒绝路径（预算面显式注入）：槽位缺省会话面（并发 64 ⇒
+    /// (2×64+2)×512KiB = 65MiB）装不进 tiny 档（40MiB）⇒ 拒（fail-visible）；
+    /// small 档（96MiB）过闸。
+    #[test]
+    fn ensure_session_budget_rejects_oversized_session_buffer() {
+        let config = Config { service: "google-drive".to_string(), ..Config::default() };
+        let err = ensure_session_budget_with(&config, 40 * 1024 * 1024)
+            .expect_err("the tiny budget must reject the slot session buffer");
+        assert!(
+            err.to_string().contains("per-session session buffer bound"),
+            "the rejection must name the session buffer bound: {err}"
+        );
+        assert!(
+            ensure_session_budget_with(&config, 96 * 1024 * 1024).is_ok(),
+            "the small budget must pass the slot session buffer"
+        );
     }
 
     /// 旧预热件泄放、只交新鲜件（Go TestTakeSpareSkipsStale）。

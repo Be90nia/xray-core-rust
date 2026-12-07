@@ -34,7 +34,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 
-use crate::hub::{MasqRequest, MasqResponse, MasqueradeHandler};
+use crate::hub::{MasqBody, MasqRequest, MasqResponse, MasqueradeHandler};
 
 /// 上游整段交换（DNS/TCP 连接 + TLS 握手 + 请求 + 响应体）的**绝对**截止时间
 /// （票 #225）。
@@ -255,7 +255,7 @@ fn proxy_bad_gateway(reason: &str) -> MasqResponse {
     (
         502,
         HashMap::from([("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())]),
-        format!("Bad Gateway: {reason}\n").into_bytes(),
+        MasqBody::Bytes(format!("Bad Gateway: {reason}\n").into_bytes()),
     )
 }
 
@@ -380,7 +380,11 @@ impl ProxyMasqHandler {
                     out_headers.insert(name.as_str().to_string(), v.to_string());
                 }
             }
-            Ok::<MasqResponse, String>((parts.status.as_u16(), out_headers, bytes.to_vec()))
+            Ok::<MasqResponse, String>((
+                parts.status.as_u16(),
+                out_headers,
+                MasqBody::Bytes(bytes.to_vec()),
+            ))
         };
         // 一个绝对 deadline 包住整段交换：慢 connect / TLS / 请求 / body trickle 都算在内。
         tokio::time::timeout(self.upstream_timeout, exchange)
@@ -606,7 +610,7 @@ mod tests {
             .await;
 
         assert_eq!(resp.0, 200, "上游 200 必须原样回传");
-        assert_eq!(resp.2, b"upstream-ok");
+        assert_eq!(resp.2.into_bytes().await, b"upstream-ok");
 
         let seen = seen.lock().await;
         assert_eq!(seen.len(), 1, "上游必须收到恰好一个请求");
