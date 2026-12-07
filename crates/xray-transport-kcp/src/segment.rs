@@ -28,6 +28,8 @@
 //!   +12..16 peer_rto:       u32 BE
 //! ```
 
+use std::sync::Arc;
+
 use xray_buf::buffer::Buffer;
 
 /// KCP 命令类型（对应 Go `Command byte`）。
@@ -98,8 +100,11 @@ pub trait Segment: Send {
 
 /// 数据段。
 ///
-/// 对应 Go `DataSegment`，但 payload 用 `xray_buf::Buffer` 替代 Go `*buf.Buffer`。
-#[derive(Debug)]
+/// 对应 Go `DataSegment`，但 payload 用 `Arc<xray_buf::Buffer>` 替代 Go `*buf.Buffer`。
+///
+/// `Clone` 是**快照语义**：元数据逐字段拷贝，载荷共享同一 `Arc` 字节
+/// （首传/重传零拷贝，GH #475）。入窗后的载荷只读，最后一个引用 drop 时回池。
+#[derive(Debug, Clone)]
 pub struct DataSegment {
     /// 会话 ID。
     pub conv: u16,
@@ -111,8 +116,8 @@ pub struct DataSegment {
     pub number: u32,
     /// 对端期望的下一个发送序号（流控）。
     pub sending_next: u32,
-    /// 数据负载。
-    pub payload: Option<Buffer>,
+    /// 数据负载（与 flush 快照共享，零拷贝；入窗后只读）。
+    pub payload: Option<Arc<Buffer>>,
 
     /// 内部：超时时间戳（由 sending_window 维护）。
     pub timeout: u32,
@@ -137,14 +142,31 @@ impl DataSegment {
     }
 
     /// 取出 payload，留下 `None`（对应 Go `Detach()`）。
+    ///
+    /// 接收路径段载荷恒为唯一所有权（直接取回）；若与 flush 快照共享
+    /// （不可达：接收段不进发送窗）退化为拷贝，保证数据不丢。
     #[must_use]
     pub fn detach(&mut self) -> Option<Buffer> {
-        self.payload.take()
+        self.payload.take().map(|arc| match Arc::try_unwrap(arc) {
+            Ok(buf) => buf,
+            Err(shared) => {
+                let mut buf = Buffer::new_pooled(shared.len());
+                let written = buf.write_from(shared.bytes());
+                assert_eq!(written, shared.len(), "载荷块按源长度取块");
+                buf
+            },
+        })
     }
 
     /// 获取可变 payload（懒分配，对应 Go `Data()`）。
+    ///
+    /// # Panics
+    /// 载荷已被 flush 快照共享时 panic —— 入窗后的载荷只读（GH #475：
+    /// 重传引用存在期间不改写载荷）。
     pub fn data(&mut self) -> &mut Buffer {
-        self.payload.get_or_insert_with(Buffer::new)
+        let arc = self.payload.get_or_insert_with(|| Arc::new(Buffer::new()));
+        Arc::get_mut(arc)
+            .expect("DataSegment payload is immutable once shared with a send snapshot")
     }
 }
 
@@ -156,9 +178,8 @@ impl Default for DataSegment {
 
 impl Segment for DataSegment {
     fn release(&mut self) {
-        if let Some(mut b) = self.payload.take() {
-            b.release();
-        }
+        // 最后一个引用 drop 时 Buffer 回池（快照共享期间不回收）。
+        self.payload = None;
     }
 
     fn conversation(&self) -> u16 {
