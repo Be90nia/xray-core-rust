@@ -57,7 +57,10 @@ pub(crate) struct InboundCtx<'a> {
     pub(crate) api: Option<&'a crate::inbound::InboundRuntime>,
     /// L2 能力句柄（nn8os 2b 装配期注入：按协议 kind 经
     /// [`arm_plugin_ctx`] 构造，handler 收编 spawn/log/audit 面）。
-    pub(crate) plugin_ctx: PluginContext,
+    ///
+    /// `Arc`：一条逻辑入站的全部端口 listener 共享同一份句柄 = 同一个 arm
+    /// scope（同 tag 多 scope 登记会互相顶掉，先登记端口会静默失效）。
+    pub(crate) plugin_ctx: Arc<PluginContext>,
 }
 
 /// inbound 构造 future（async fn 匿名 future 无法作 fn 指针值，统一装箱；

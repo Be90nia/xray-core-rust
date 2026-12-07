@@ -442,7 +442,7 @@ fn crate_ib(kind: &str, tag: &str) -> BuiltInbound {
     BuiltInbound {
         entry: BuiltEntry { kind: kind.to_string(), data: b"{}".to_vec() },
         tag: tag.to_string(),
-        port: None,
+        ports: Vec::new(),
         listen: None,
         stream_settings_json: None,
         sniffing_json: None,

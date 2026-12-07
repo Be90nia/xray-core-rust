@@ -36,6 +36,7 @@ serde_json = { workspace = true }
 # （hyper/hyper-util/http-body-util/tokio-rustls/webpki-roots），无新增外部 crate。
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+hyper-rustls = { workspace = true }
 http-body-util = { workspace = true }
 tokio-rustls = { workspace = true }
 webpki-roots = { workspace = true }
