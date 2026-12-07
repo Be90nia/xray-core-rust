@@ -65,6 +65,8 @@ pub struct TimedUserValidator {
 
 struct TimedUserValidatorInner {
     users: HashMap<[u8; 16], MemoryUser>,
+    /// 非空 email（小写）→ cmd_key，Go `userByEmail.addNoLock` 的重复检测面。
+    emails: HashMap<String, [u8; 16]>,
     behavior_seed: u64,
     behavior_fused: bool,
 }
@@ -76,6 +78,7 @@ impl TimedUserValidator {
         Self {
             inner: Mutex::new(TimedUserValidatorInner {
                 users: HashMap::new(),
+                emails: HashMap::new(),
                 behavior_seed: 0,
                 behavior_fused: false,
             }),
@@ -116,6 +119,16 @@ impl Validator for TimedUserValidator {
         let mut inner = self.inner.lock();
         let cmd_key = user.account.cmd_key();
 
+        // Go `proxy/vmess/inbound/inbound.go:171` AddUser：非空 email 重复即拒
+        //（`userByEmail` 小写键；空 email 不登记、可重复，同 addNoLock）。
+        let email = user.email.to_lowercase();
+        if !email.is_empty() {
+            if inner.emails.contains_key(&email) {
+                return Err(crate::error::VmessError::UserAlreadyExists(user.email));
+            }
+            inner.emails.insert(email, cmd_key);
+        }
+
         // 更新 behavior_seed（如果未冻结）
         if !inner.behavior_fused {
             use hmac::{Hmac, Mac};
@@ -146,6 +159,7 @@ impl Validator for TimedUserValidator {
         }
         if let Some(key) = found_key {
             inner.users.remove(&key);
+            inner.emails.remove(&target_email);
             self.holder.remove_user(&key);
             true
         } else {
@@ -212,6 +226,41 @@ mod tests {
         v.add(sample_user("alice@example.com", 0x7)).expect("add");
         v.add(sample_user("bob@example.com", 0x8)).expect("add");
         assert_eq!(v.count(), 2);
+    }
+
+    /// GH #552：非空 email 重复即拒（Go `AddUser`，大小写不敏感），第一个用户保留。
+    #[test]
+    fn add_duplicate_email_fails() {
+        let v = TimedUserValidator::new();
+        v.add(sample_user("alice@example.com", 0x7)).expect("add 1");
+        let err = v.add(sample_user("alice@example.com", 0x8)).unwrap_err();
+        assert!(matches!(err, crate::error::VmessError::UserAlreadyExists(_)), "{err:?}");
+        assert_eq!(v.count(), 1);
+    }
+
+    #[test]
+    fn add_duplicate_email_is_case_insensitive() {
+        let v = TimedUserValidator::new();
+        v.add(sample_user("alice@example.com", 0x7)).expect("add 1");
+        assert!(v.add(sample_user("ALICE@Example.com", 0x8)).is_err());
+        assert_eq!(v.count(), 1);
+    }
+
+    #[test]
+    fn add_empty_email_allows_multiple() {
+        let v = TimedUserValidator::new();
+        v.add(sample_user("", 0x7)).expect("add 1");
+        v.add(sample_user("", 0x8)).expect("add 2");
+        assert_eq!(v.count(), 2);
+    }
+
+    #[test]
+    fn re_add_after_remove_same_email_succeeds() {
+        let v = TimedUserValidator::new();
+        v.add(sample_user("alice@example.com", 0x7)).expect("add");
+        assert!(v.remove("alice@example.com"));
+        v.add(sample_user("alice@example.com", 0x8)).expect("re-add after remove");
+        assert_eq!(v.count(), 1);
     }
 
     #[test]

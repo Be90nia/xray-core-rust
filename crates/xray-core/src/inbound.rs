@@ -6081,9 +6081,10 @@ pub(crate) fn build_vmess_validator(
                 })
                 .map_err(|e| std::io::Error::other(format!("vmess account parse: {e}")))?;
             let user = VmessMemoryUser::new(email, account).with_level(level);
-            if let Err(e) = VmessValidator::add(&validator, user) {
-                tracing::warn!(error = %e, "skip vmess user during validator build");
-            }
+            // Go `proxy/vmess/inbound/inbound.go:126-130`：用户初始化失败（重名
+            // email = AddUser 报错）即整入站拒启，不 warn+skip。
+            VmessValidator::add(&validator, user)
+                .map_err(|e| std::io::Error::other(format!("vmess user: {e}")))?;
         }
     }
     Ok(std::sync::Arc::new(validator))
@@ -13070,6 +13071,23 @@ mod tests {
         let validator = super::build_vmess_validator(&data).unwrap();
         use xray_proxy_vmess::Validator as VmessValidatorTrait;
         assert_eq!(VmessValidatorTrait::count(&*validator), 2);
+    }
+
+    /// GH #552：重名 email 拒绝整入站构建（Go `AddUser` → `New` 返回错误）。
+    #[test]
+    fn build_vmess_validator_duplicate_email_rejected() {
+        let settings = serde_json::json!({
+            "clients": [
+                { "id": "66ad4540-b58c-4ad2-9926-ea63445a9b57", "email": "a@example.com" },
+                { "id": "11111111-2222-3333-4444-555555555555", "email": "A@Example.com" }
+            ],
+        });
+        let data = serde_json::to_vec(&settings).unwrap();
+        let err = match super::build_vmess_validator(&data) {
+            Ok(_) => panic!("duplicate email must reject the inbound"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("already exists"), "{err}");
     }
 
     #[test]

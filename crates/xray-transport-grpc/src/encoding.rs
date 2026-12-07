@@ -55,17 +55,27 @@ pub enum CompressionEncoding {
     Gzip,
 }
 
+/// 解压后消息上限（对齐 grpc-go 默认 4 MiB receive-message 限制；含 protobuf 信封）。
+const MAX_DECOMPRESSED_PAYLOAD: usize = 4 * 1024 * 1024;
+
 /// 解压 gRPC frame payload。
 ///
 /// `compressed=1` 时 payload 是压缩后的 protobuf，需先解压再解码 Hunk。
+/// 解压产物有 4 MiB 上限（grpc-go 默认 receive-message 限制）：增量读、超限即停，
+/// 防 gzip bomb 无界分配（上限含 protobuf 信封，不只 Hunk.data）。
 fn decompress_payload(payload: &[u8], encoding: CompressionEncoding) -> Result<Vec<u8>> {
     match encoding {
         CompressionEncoding::Gzip => {
-            let mut decoder = GzDecoder::new(payload);
-            let mut buf = Vec::with_capacity(payload.len());
-            decoder
+            let mut limited = GzDecoder::new(payload).take(MAX_DECOMPRESSED_PAYLOAD as u64 + 1);
+            let mut buf = Vec::with_capacity(payload.len().min(MAX_DECOMPRESSED_PAYLOAD));
+            limited
                 .read_to_end(&mut buf)
                 .map_err(|e| GrpcError::Decompression(format!("gzip: {e}")))?;
+            if buf.len() > MAX_DECOMPRESSED_PAYLOAD {
+                return Err(GrpcError::Decompression(format!(
+                    "gzip: decompressed payload exceeds {MAX_DECOMPRESSED_PAYLOAD} bytes"
+                )));
+            }
             Ok(buf)
         },
     }
@@ -73,6 +83,86 @@ fn decompress_payload(payload: &[u8], encoding: CompressionEncoding) -> Result<V
 
 /// Hunk proto field tag：field_number=1, wire_type=2(length-delimited)。
 const HUNK_TAG: u8 = 0x0a;
+
+/// 读取一个 protobuf 字段 key：`(field_number, wire_type)` 与值起点。
+///
+/// `Ok(None)` = 消息结束。只接受 wire type 0/1/2/5（生成解码器可跳过的标量形态）；
+/// field_number 0、组类型（3/4）及其余 wire type 视为畸形（Go 生成解码器同样拒绝）。
+fn read_field_key(buf: &[u8], pos: usize) -> Result<Option<(u64, u8, usize)>> {
+    if pos >= buf.len() {
+        return Ok(None);
+    }
+    let (key, consumed) = decode_varint(&buf[pos..])
+        .ok_or_else(|| GrpcError::InvalidConfig("proto: truncated field key".into()))?;
+    let field = key >> 3;
+    let wire_type = (key & 0x07) as u8;
+    if field == 0 {
+        return Err(GrpcError::InvalidConfig("proto: invalid field number 0".into()));
+    }
+    if !matches!(wire_type, 0 | 1 | 2 | 5) {
+        return Err(GrpcError::InvalidConfig(format!("proto: invalid wire type {wire_type}")));
+    }
+    Ok(Some((field, wire_type, pos + consumed)))
+}
+
+/// 读取 length-delimited 字段值（`pos` 指向长度 varint）。
+fn read_length_delimited(buf: &[u8], pos: usize) -> Result<(&[u8], usize)> {
+    let (len, consumed) = decode_varint(&buf[pos..])
+        .ok_or_else(|| GrpcError::InvalidConfig("proto: truncated length varint".into()))?;
+    let start = pos + consumed;
+    let end = usize::try_from(len)
+        .ok()
+        .and_then(|len| start.checked_add(len))
+        .ok_or_else(|| GrpcError::InvalidConfig("proto: length overflow".into()))?;
+    if end > buf.len() {
+        return Err(GrpcError::InvalidConfig(format!(
+            "proto: data truncated (need {len} bytes, have {})",
+            buf.len() - start
+        )));
+    }
+    Ok((&buf[start..end], end))
+}
+
+/// 跳过一个未知字段的值（`pos` 指向值起点；wire type 已在 [`read_field_key`] 校验）。
+fn skip_field_value(buf: &[u8], pos: usize, wire_type: u8) -> Result<usize> {
+    match wire_type {
+        0 => {
+            let (_, consumed) = decode_varint(&buf[pos..])
+                .ok_or_else(|| GrpcError::InvalidConfig("proto: truncated varint".into()))?;
+            Ok(pos + consumed)
+        },
+        1 => fixed_width_end(buf, pos, 8),
+        2 => read_length_delimited(buf, pos).map(|(_, next)| next),
+        5 => fixed_width_end(buf, pos, 4),
+        other => Err(GrpcError::InvalidConfig(format!("proto: invalid wire type {other}"))),
+    }
+}
+
+/// 定长字段边界检查（wire type 1 = 8B / 5 = 4B）。
+fn fixed_width_end(buf: &[u8], pos: usize, width: usize) -> Result<usize> {
+    let end = pos
+        .checked_add(width)
+        .filter(|&end| end <= buf.len())
+        .ok_or_else(|| GrpcError::InvalidConfig("proto: truncated fixed-width field".into()))?;
+    Ok(end)
+}
+
+/// 按 protobuf 语义遍历消息中的 field 1 (`bytes`) 值：未知字段按 wire type 跳过，
+/// 重复出现逐个回调（Hunk 取最后值，MultiHunk 累积）。
+fn for_each_hunk_field<'a>(buf: &'a [u8], mut f: impl FnMut(&'a [u8])) -> Result<()> {
+    let mut pos = 0;
+    while let Some((field, wire_type, next)) = read_field_key(buf, pos)? {
+        pos = next;
+        if field == 1 && wire_type == 2 {
+            let (value, after) = read_length_delimited(buf, pos)?;
+            f(value);
+            pos = after;
+        } else {
+            pos = skip_field_value(buf, pos, wire_type)?;
+        }
+    }
+    Ok(())
+}
 
 /// Hunk proto：`{ bytes data = 1; }` 的纯数据载体。
 ///
@@ -106,34 +196,15 @@ impl Hunk {
     /// 从 protobuf 字节流解码。
     ///
     /// 输入应是从 frame payload 中提取的 Hunk 编码（不含 frame 头）。
+    /// 未知字段按 protobuf 语义跳过；`data` 是 singular `bytes`，重复出现取最后值
+    /// （同 Go 生成解码器）。空消息 = 空 data。
     ///
     /// # Errors
-    /// - 截断（不足 tag + len）
-    /// - tag 不匹配（非 0x0a）
-    /// - len 超过剩余字节数
+    /// - 畸形字段 key / 非法 wire type / 截断的 varint、定长值或长度
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        if buf.is_empty() {
-            return Err(GrpcError::InvalidConfig("hunk proto: empty buffer".into()));
-        }
-        if buf[0] != HUNK_TAG {
-            return Err(GrpcError::InvalidConfig(format!(
-                "hunk proto: tag mismatch (expected 0x{:02x}, got 0x{:02x})",
-                HUNK_TAG, buf[0]
-            )));
-        }
-        let (len, consumed) = decode_varint(&buf[1..])
-            .ok_or_else(|| GrpcError::InvalidConfig("hunk proto: truncated varint".into()))?;
-        let data_start = 1 + consumed;
-        let data_end = data_start
-            .checked_add(len as usize)
-            .ok_or_else(|| GrpcError::InvalidConfig("hunk proto: length overflow".into()))?;
-        if data_end > buf.len() {
-            return Err(GrpcError::InvalidConfig(format!(
-                "hunk proto: data truncated (need {len} bytes, have {})",
-                buf.len() - data_start
-            )));
-        }
-        Ok(Self { data: buf[data_start..data_end].to_vec() })
+        let mut data = Vec::new();
+        for_each_hunk_field(buf, |value| data = value.to_vec())?;
+        Ok(Self { data })
     }
 }
 
@@ -177,37 +248,13 @@ impl MultiHunk {
     /// 从 protobuf 字节流解码。
     ///
     /// 输入应是从 frame payload 中提取的 MultiHunk 编码（不含 frame 头）。
+    /// 未知字段按 protobuf 语义跳过；`data` 是 repeated `bytes`，按出现顺序累积。
     ///
     /// # Errors
-    /// - 空缓冲区返回空 MultiHunk（合法）
-    /// - tag 不匹配
-    /// - 截断数据
+    /// - 畸形字段 key / 非法 wire type / 截断的 varint、定长值或长度
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let mut data = Vec::new();
-        let mut pos = 0;
-        while pos < buf.len() {
-            if buf[pos] != HUNK_TAG {
-                return Err(GrpcError::InvalidConfig(format!(
-                    "multi_hunk proto: tag mismatch at offset {pos} (expected 0x{:02x}, got 0x{:02x})",
-                    HUNK_TAG, buf[pos]
-                )));
-            }
-            let (len, consumed) = decode_varint(&buf[pos + 1..]).ok_or_else(|| {
-                GrpcError::InvalidConfig("multi_hunk proto: truncated varint".into())
-            })?;
-            let data_start = pos + 1 + consumed;
-            let data_end = data_start.checked_add(len as usize).ok_or_else(|| {
-                GrpcError::InvalidConfig("multi_hunk proto: length overflow".into())
-            })?;
-            if data_end > buf.len() {
-                return Err(GrpcError::InvalidConfig(format!(
-                    "multi_hunk proto: data truncated at offset {pos} (need {len} bytes, have {})",
-                    buf.len() - data_start
-                )));
-            }
-            data.push(buf[data_start..data_end].to_vec());
-            pos = data_end;
-        }
+        for_each_hunk_field(buf, |value| data.push(value.to_vec()))?;
         Ok(Self { data })
     }
 }
@@ -351,29 +398,10 @@ pub fn decode_hunk_frame_ref<'a>(
         let payload = decompress_payload(raw_payload, enc)?;
         HunkData::Owned(Hunk::decode(&payload)?.data)
     } else {
-        // Hunk::decode 的借用化：tag/varint/range 校验，切片零拷贝
-        if raw_payload.is_empty() {
-            return Err(GrpcError::InvalidConfig("hunk proto: empty buffer".into()));
-        }
-        if raw_payload[0] != HUNK_TAG {
-            return Err(GrpcError::InvalidConfig(format!(
-                "hunk proto: tag mismatch (expected 0x{:02x}, got 0x{:02x})",
-                HUNK_TAG, raw_payload[0]
-            )));
-        }
-        let (len, consumed) = decode_varint(&raw_payload[1..])
-            .ok_or_else(|| GrpcError::InvalidConfig("hunk proto: truncated varint".into()))?;
-        let data_start = 1 + consumed;
-        let data_end = data_start
-            .checked_add(len as usize)
-            .ok_or_else(|| GrpcError::InvalidConfig("hunk proto: length overflow".into()))?;
-        if data_end > raw_payload.len() {
-            return Err(GrpcError::InvalidConfig(format!(
-                "hunk proto: data truncated (need {len} bytes, have {})",
-                raw_payload.len() - data_start
-            )));
-        }
-        HunkData::Borrowed(&buf[FRAME_HEADER_LEN + data_start..FRAME_HEADER_LEN + data_end])
+        // Hunk::decode 的借用化：同一 wire 校验（未知字段跳过），切片零拷贝。
+        let mut data: Option<&[u8]> = None;
+        for_each_hunk_field(raw_payload, |value| data = Some(value))?;
+        HunkData::Borrowed(data.unwrap_or(&[]))
     };
     Ok(Some((frame_end, data)))
 }
@@ -436,32 +464,7 @@ pub fn decode_multi_hunk_frame_ref<'a>(
         MultiHunk::decode(&payload)?.data.into_iter().map(HunkData::Owned).collect()
     } else {
         let mut datas = Vec::new();
-        let mut pos = 0;
-        while pos < raw_payload.len() {
-            if raw_payload[pos] != HUNK_TAG {
-                return Err(GrpcError::InvalidConfig(format!(
-                    "multi_hunk proto: tag mismatch at offset {pos} (expected 0x{:02x}, got 0x{:02x})",
-                    HUNK_TAG, raw_payload[pos]
-                )));
-            }
-            let (len, consumed) = decode_varint(&raw_payload[pos + 1..]).ok_or_else(|| {
-                GrpcError::InvalidConfig("multi_hunk proto: truncated varint".into())
-            })?;
-            let data_start = pos + 1 + consumed;
-            let data_end = data_start.checked_add(len as usize).ok_or_else(|| {
-                GrpcError::InvalidConfig("multi_hunk proto: length overflow".into())
-            })?;
-            if data_end > raw_payload.len() {
-                return Err(GrpcError::InvalidConfig(format!(
-                    "multi_hunk proto: data truncated at offset {pos} (need {len} bytes, have {})",
-                    raw_payload.len() - data_start
-                )));
-            }
-            datas.push(HunkData::Borrowed(
-                &buf[FRAME_HEADER_LEN + data_start..FRAME_HEADER_LEN + data_end],
-            ));
-            pos = data_end;
-        }
+        for_each_hunk_field(raw_payload, |value| datas.push(HunkData::Borrowed(value)))?;
         datas
     };
     Ok(Some((frame_end, datas)))
@@ -780,10 +783,31 @@ mod tests {
     }
 
     #[test]
-    fn hunk_decode_tag_mismatch_errors() {
-        let bad = [0x12, 0x05, b'h', b'e', b'l', b'l', b'o'];
-        let err = Hunk::decode(&bad).unwrap_err();
-        assert!(format!("{err}").contains("tag mismatch"));
+    fn hunk_decode_skips_unknown_fields() {
+        // field 2 varint（前）+ field 1 bytes（中）+ field 3 fixed32 / field 4
+        // fixed64 / field 5 length-delimited（后）——Go 生成解码器全部跳过。
+        let mut buf = vec![0x10, 0x07]; // field 2 wire 0 = 7
+        buf.extend_from_slice(&[HUNK_TAG, 0x02, b'h', b'i']);
+        buf.extend_from_slice(&[0x1d, 1, 2, 3, 4]); // field 3 wire 5
+        buf.extend_from_slice(&[0x21, 1, 2, 3, 4, 5, 6, 7, 8]); // field 4 wire 1
+        buf.extend_from_slice(&[0x2a, 0x03, b'x', b'y', b'z']); // field 5 wire 2
+        assert_eq!(Hunk::decode(&buf).unwrap().data, b"hi");
+    }
+
+    #[test]
+    fn hunk_decode_duplicate_field_one_takes_last() {
+        // singular bytes 语义：后者覆盖前者。
+        let buf = [HUNK_TAG, 0x01, b'a', HUNK_TAG, 0x01, b'b'];
+        assert_eq!(Hunk::decode(&buf).unwrap().data, b"b");
+    }
+
+    #[test]
+    fn multi_hunk_decode_accumulates_repeated_field_one() {
+        // repeated bytes 语义：按出现顺序累积，未知字段跳过。
+        let mut buf = vec![HUNK_TAG, 0x01, b'a'];
+        buf.extend_from_slice(&[0x10, 0x09]); // 未知 field 2 varint
+        buf.extend_from_slice(&[HUNK_TAG, 0x01, b'b']);
+        assert_eq!(MultiHunk::decode(&buf).unwrap().data, vec![b"a".to_vec(), b"b".to_vec()]);
     }
 
     #[test]
@@ -795,9 +819,26 @@ mod tests {
     }
 
     #[test]
-    fn hunk_decode_empty_buffer_errors() {
-        let err = Hunk::decode(&[]).unwrap_err();
-        assert!(format!("{err}").contains("empty"));
+    fn hunk_decode_rejects_malformed_unknown_fields() {
+        // 截断的 key varint / 非法 wire type / field 0 / 截断的定长值 / 截断的未知长度值
+        let cases: &[&[u8]] = &[
+            &[HUNK_TAG, 0x01, b'a', 0x80],
+            &[0x0e],
+            &[0x00],
+            &[0x21, 1, 2, 3],
+            &[0x12, 0x05, b'a'],
+        ];
+        for bad in cases {
+            assert!(Hunk::decode(bad).is_err(), "must reject {bad:?}");
+        }
+        let err = Hunk::decode(&[0x0e]).unwrap_err();
+        assert!(format!("{err}").contains("invalid wire type"));
+    }
+
+    #[test]
+    fn hunk_decode_empty_buffer_is_empty_message() {
+        // 空 protobuf 消息合法（Go 生成解码器返回零值）。
+        assert_eq!(Hunk::decode(&[]).unwrap(), Hunk::default());
     }
 
     // ---- varint 编解码 ----
@@ -909,6 +950,53 @@ mod tests {
             decode_hunk_frame(&frame, Some(CompressionEncoding::Gzip)).unwrap().unwrap();
         assert_eq!(consumed, frame.len());
         assert_eq!(data, original);
+    }
+
+    #[test]
+    fn frame_decode_skips_unknown_proto_fields() {
+        // 未压缩 frame 的两条零拷贝路径（Hunk / MultiHunk）同样跳过未知字段。
+        let mut payload = vec![0x10, 0x07]; // 未知 field 2 varint
+        payload.extend_from_slice(&[HUNK_TAG, 0x02, b'h', b'i']);
+        let [hunk, multi] = decode_both(&frame_with_flag(0, &payload), None);
+        assert_eq!(hunk.unwrap().unwrap().1, vec![b"hi".to_vec()]);
+        assert_eq!(multi.unwrap().unwrap().1, vec![b"hi".to_vec()]);
+
+        // 畸形 wire type 经 frame 路径拒绝
+        for res in decode_both(&frame_with_flag(0, &[0x0e]), None) {
+            assert!(format!("{}", res.unwrap_err()).contains("invalid wire type"));
+        }
+    }
+
+    // ---- decompressed size limit（GH #530）----
+
+    #[test]
+    fn frame_decode_gzip_decompressed_size_limit() {
+        // 解压后恰为上限（4 MiB，含 protobuf 信封：tag 1B + varint 4B）→ 接受。
+        let data_len = MAX_DECOMPRESSED_PAYLOAD - 5;
+        let payload = Hunk::new(vec![b'z'; data_len]).encode_to_vec();
+        assert_eq!(payload.len(), MAX_DECOMPRESSED_PAYLOAD);
+        let frame = frame_with_flag(1, &gzip(&payload));
+        let (_, data) =
+            decode_hunk_frame(&frame, Some(CompressionEncoding::Gzip)).unwrap().unwrap();
+        assert_eq!(data.len(), data_len);
+
+        // 超限 1 字节 → Decompression 错误；Hunk / MultiHunk 两路一致。
+        let payload = Hunk::new(vec![b'z'; data_len + 1]).encode_to_vec();
+        assert_eq!(payload.len(), MAX_DECOMPRESSED_PAYLOAD + 1);
+        let frame = frame_with_flag(1, &gzip(&payload));
+        for res in decode_both(&frame, Some(CompressionEncoding::Gzip)) {
+            let err = res.unwrap_err();
+            assert!(format!("{err}").contains("exceeds"), "{err}");
+        }
+    }
+
+    #[test]
+    fn frame_decode_gzip_bomb_is_bounded() {
+        // 5 MiB 展开 → 必须在上限处停止（take(limit+1)），不无界分配。
+        let bomb = gzip(&vec![0u8; MAX_DECOMPRESSED_PAYLOAD + 1024 * 1024]);
+        let err = decode_hunk_frame(&frame_with_flag(1, &bomb), Some(CompressionEncoding::Gzip))
+            .unwrap_err();
+        assert!(format!("{err}").contains("exceeds"), "{err}");
     }
 
     // ---- frame compressed flag 校验（GH #529）----
