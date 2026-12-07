@@ -445,11 +445,16 @@ async fn wg_accept_loop(
                 netstack: Arc::clone(&netstack),
                 handle: event.handle,
             };
+            // 票 #247：准入配额随 relay 任务存活（正常结束 / spawn 失败 / 取消都 Drop 归还）。
+            let permit = event.permit;
             // spawn 中继 task（smoltcp socket ↔ duplex）——组件自持 FxScope
             // 记账（B6 t975），scope drop 兜底 abort；每条 TCP 连接先收割
             // （bd 86i4h 阶段2），条目不随累计连接数增长。
-            xray_frame::compat::spawn_reaping(&fx, &crate::WG_LOG, "wg tcp relay", relay.run())
-                .expect("internal FxScope is never closed");
+            xray_frame::compat::spawn_reaping(&fx, &crate::WG_LOG, "wg tcp relay", async move {
+                let _permit = permit;
+                relay.run().await
+            })
+            .expect("internal FxScope is never closed");
 
             // spawn dispatch（link → outbound），挂 per-user 上下文
             // （Go server.go:352-364：GetUserByAddr(隧道内源) →

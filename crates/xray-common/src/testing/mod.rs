@@ -55,6 +55,8 @@ pub async fn pick_free_ports(n: usize) -> Vec<u16> {
 /// 形态 `Os { code: 10048, kind: AddrInUse, .. }` 经 `#[from]` 透传）。
 pub fn is_addr_in_use_err(err: impl std::fmt::Debug) -> bool {
     let s = format!("{err:?}");
-    s.contains("(os error 10048)") || s.contains("(os error 98)") || s.contains("(os error 48)")
+    s.contains("(os error 10048)")
+        || s.contains("(os error 98)")
+        || s.contains("(os error 48)")
         || s.contains("AddrInUse")
 }
