@@ -200,7 +200,7 @@ fn parse_section(section: &serde_json::Value) -> Result<VmessFace, PluginError> 
 /// - `default.level` 是用户缺 level 时的回落（Go VMessDefaultConfig）；
 /// - `alterId`≠0 = legacy VMess 配置残留，只 warn 不拒启（Go 同语义：`infra/conf/vmess.go:20-24` 的
 ///   Account 无 alterId 字段，JSON 未知键被忽略）；数字/字符串都认；
-/// - UUID 非法 / 重名用户分别硬错 / warn+skip。
+/// - UUID 非法 / 重名 email 均硬错（Go `AddUser`：`User <email> already exists.`）。
 fn parse_inbound_validator(
     settings: &serde_json::Value,
 ) -> Result<Arc<TimedUserValidator>, PluginError> {
@@ -238,9 +238,9 @@ fn parse_inbound_validator(
             let uuid =
                 UUID::parse(id).ok_or_else(|| PluginError::Other("vmess invalid uuid".into()))?;
             let user = MemoryUser::new(email, MemoryAccount::new(uuid)).with_level(level);
-            if let Err(e) = Validator::add(&validator, user) {
-                crate::VMESS_LOG.warn(format!("skip vmess user during validator build error={e}"));
-            }
+            // 同 Go AddUser：重名 email 即拒（整入站 build 失败）。
+            Validator::add(&validator, user)
+                .map_err(|e| PluginError::Other(format!("vmess user: {e}").into()))?;
         }
     }
     Ok(Arc::new(validator))
@@ -309,6 +309,18 @@ mod tests {
             panic!("入站段必须解析为 Inbound")
         };
         assert_eq!(Validator::count(&*validator), 1, "alterId 是残留键，用户照常建");
+    }
+
+    /// GH #552：重名 email 拒绝插件 build（Go `AddUser` → 入站 New 失败）。
+    #[test]
+    fn duplicate_email_is_rejected() {
+        let err = parse_err(&json!({
+            "clients": [
+                { "id": UUID_A, "email": "a@example.com" },
+                { "id": UUID_B, "email": "A@Example.com" }
+            ]
+        }));
+        assert!(err.to_string().contains("already exists"), "实际: {err}");
     }
 
     #[test]

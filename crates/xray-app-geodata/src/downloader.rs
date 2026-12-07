@@ -4,11 +4,20 @@
 //! HTTP fetch 与 dispatcher dial 全部留 trait 注入，避免绑定 hyper/reqwest。
 
 use std::{
+    io::{ErrorKind, Read},
+    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use skeleton::clock::{Clock, SystemClock};
+use skeleton_infra::fx::CancelSource;
+use url::Url;
 use xray_common::platform::filesystem::validate_local_name;
 
 use crate::{
@@ -26,6 +35,12 @@ pub trait AssetDownloader: Send + Sync {
     ///
     /// 对应 Go `filesystem.ResolveAsset(asset.File)`。
     fn resolve_target(&self, file: &str) -> Result<PathBuf, GeodataError>;
+
+    /// 中止在途下载（Go `downloader.ctx` 取消：Instance/Feature close 时在途 fetch
+    /// 立即结束）。幂等、单向（取消后不再复位）。
+    ///
+    /// 缺省 no-op：注入实现若没有可取消的阻塞 IO 则无需覆盖。
+    fn cancel_in_flight(&self) {}
 }
 
 /// 解析资产名为 `dir` 内的路径，先过 Go `filepath.IsLocal` 等价守卫。
@@ -165,7 +180,9 @@ impl GeodataReloader for NoopReloader {
 ///   已删除非 TLS 客户端，只剩 `httpsClient` 单一路径
 /// - 跟随 redirect：Go `CheckRedirect` 语义（目标必须 https，最多 10 跳）
 /// - 单连接一次性 GET，Body 流式落 temp 文件，落盘字节受 [`MAX_DOWNLOAD_SIZE`] 限制
-/// - 默认 30s 超时（与 Go `idleTimeout` 对齐），可用 `with_timeout` 覆盖
+/// - 默认 30s **每次读的空闲预算**（Go `idleConn.Read` 同语义，不是总时长），可用 `with_timeout`
+///   覆盖；TLS 握手另有 30s 预算
+/// - `cancel_in_flight` 可中止在途下载（Go `downloader.ctx` 取消）
 /// - 状态码非 2xx → `UnexpectedStatus`
 /// - 响应体为空 → `EmptyResponse`
 pub struct RealAssetDownloader {
@@ -178,16 +195,22 @@ pub struct RealAssetDownloader {
     max_download_size: u64,
     /// 额外信任根（自签 / 私有 CA）。缺省仅 webpki-roots。
     extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    /// 取消对（udf `CancelSource`，粘性）：`cancel_in_flight` 置位后，
+    /// connect / 握手 / 读写每个 IO 边界立即返回 `Cancelled`。
+    cancel: CancelSource,
 }
 
 impl RealAssetDownloader {
     pub fn new(asset_dir: PathBuf) -> Self {
+        // 只留源：取消是粘性状态（无接收者期间也存下），读侧即 `CancelSource::is_cancelled`。
+        let (cancel, _token) = skeleton_infra::fx::cancel_pair();
         Self {
             asset_dir,
             timeout: std::time::Duration::from_secs(30),
             clock: Arc::new(SystemClock),
             max_download_size: MAX_DOWNLOAD_SIZE,
             extra_roots: Vec::new(),
+            cancel,
         }
     }
 
@@ -222,41 +245,41 @@ impl RealAssetDownloader {
         self
     }
 
-    fn parse_url(&self, url: &str) -> Result<ParsedUrl, GeodataError> {
-        let url = url.trim();
+    fn parse_url(&self, raws: &str) -> Result<ParsedUrl, GeodataError> {
+        let raw = raws.trim();
+        let fail = |reason: String| GeodataError::DownloadFailed { url: raw.to_string(), reason };
+        let url = Url::parse(raw).map_err(|e| fail(format!("invalid url: {e}")))?;
         // Go v26.11.9 `app/geodata/download.go`：非 TLS 客户端已删除，只剩 https
         // 路径（`downloader.httpsClient` 单一 client）。故 http:// 一律拒收。
-        let (scheme, rest) = if let Some(s) = url.strip_prefix("https://") {
-            ("https", s)
-        } else {
-            return Err(GeodataError::DownloadFailed {
-                url: url.to_string(),
-                reason: "scheme must be https".into(),
-            });
+        if url.scheme() != "https" {
+            return Err(fail("scheme must be https".into()));
+        }
+        // Go 会把 userinfo 写成 Basic 认证头；本客户端无该能力，显式拒收
+        //（fail-visible，优于静默发出不带凭据的请求）。
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(fail("userinfo in url is not supported".into()));
+        }
+        let host = url.host().ok_or_else(|| fail("url has no host".into()))?;
+        // rustls `ServerName` 要裸 IP/域名：IPv6 的 URL 方括号必须去掉。
+        let sni_host = match &host {
+            url::Host::Ipv6(ip) => ip.to_string(),
+            url::Host::Ipv4(ip) => ip.to_string(),
+            url::Host::Domain(domain) => domain.to_string(),
         };
-
-        let (host_port, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
+        // Host 头 = URL authority 原样：IPv6 保留方括号，显式非默认端口保留
+        //（Go `net/http` 写 `req.URL.Host`）。
+        let authority = url.host_str().unwrap_or_default();
+        let host_header = match url.port() {
+            Some(port) => format!("{authority}:{port}"),
+            None => authority.to_string(),
         };
-        let (host, port) = match host_port.rfind(':') {
-            Some(i) => {
-                let p: u16 =
-                    host_port[i + 1..].parse().map_err(|_| GeodataError::DownloadFailed {
-                        url: url.to_string(),
-                        reason: format!("invalid port: {}", &host_port[i + 1..]),
-                    })?;
-                (&host_port[..i], p)
-            },
-            None => (host_port, if scheme == "https" { 443 } else { 80 }),
+        // 请求目标 = path[?query]；空路径由 url crate 归一为 `/`（特殊 scheme），
+        // 百分号编码原样保留。
+        let target = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_string(),
         };
-
-        Ok(ParsedUrl {
-            scheme: scheme.to_string(),
-            host: host.to_string(),
-            port,
-            path: path.to_string(),
-        })
+        Ok(ParsedUrl { url, sni_host, host_header, target })
     }
 }
 
@@ -271,38 +294,33 @@ const MAX_REDIRECTS: usize = 10;
 /// → 拒（读到第 max+1 字节即中止）。故**恰好 256 MiB 允许**，超出 1 字节即拒。
 pub const MAX_DOWNLOAD_SIZE: u64 = 256 * 1024 * 1024;
 
+#[derive(Debug)]
 struct ParsedUrl {
-    scheme: String,
-    host: String,
-    port: u16,
-    path: String,
+    /// 解析后的完整 URL（重定向相对解析的基准）。
+    url: Url,
+    /// TLS SNI：IPv6 去方括号。
+    sni_host: String,
+    /// HTTP `Host` 头：authority 原样（含方括号 / 显式端口）。
+    host_header: String,
+    /// 请求目标：`path[?query]`。
+    target: String,
 }
 
 impl ParsedUrl {
     /// 把响应 `Location` 解析为绝对 URL，并按 Go `CheckRedirect` 校验 scheme。
     ///
-    /// Go 的 `http.Client` 支持任意相对 URL 解析；这里覆盖绝对 URL 与根相对路径
-    /// （GitHub raw 走绝对 URL），其余相对形态显式报错。
-    fn resolve_location(&self, url: &str, location: &str) -> Result<String, GeodataError> {
-        let loc = location.trim();
-        let absolute = if loc.starts_with("http://") || loc.starts_with("https://") {
-            loc.to_string()
-        } else if loc.starts_with('/') {
-            let default_port = (self.scheme == "https" && self.port == 443)
-                || (self.scheme == "http" && self.port == 80);
-            let port = if default_port { String::new() } else { format!(":{}", self.port) };
-            format!("{}://{}{}{}", self.scheme, self.host, port, loc)
-        } else {
-            return Err(GeodataError::DownloadFailed {
-                url: url.to_string(),
-                reason: format!("unsupported relative redirect location: {loc}"),
-            });
-        };
+    /// Go `http.Client` 按 RFC 3986 相对解析；[`Url::join`] 同语义（绝对 /
+    /// 根相对 / 相对路径全部覆盖），比手写拼接更接近 Go。
+    fn resolve_location(&self, location: &str) -> Result<String, GeodataError> {
+        let next = self.url.join(location.trim()).map_err(|e| GeodataError::DownloadFailed {
+            url: self.url.to_string(),
+            reason: format!("invalid redirect location {location}: {e}"),
+        })?;
         // Go CheckRedirect：`req.URL.Scheme != "https"` 一律拒绝（含 http→http）。
-        if !absolute.starts_with("https://") {
-            return Err(GeodataError::InsecureRedirect(absolute));
+        if next.scheme() != "https" {
+            return Err(GeodataError::InsecureRedirect(next.to_string()));
         }
-        Ok(absolute)
+        Ok(next.to_string())
     }
 }
 
@@ -315,26 +333,25 @@ impl RealAssetDownloader {
     ) -> Result<Option<String>, GeodataError> {
         let parsed = self.parse_url(url)?;
 
-        use std::{io::Write, net::TcpStream};
+        use std::io::Write;
 
-        let addr = format!("{}:{}", parsed.host, parsed.port);
-        let mut tcp = TcpStream::connect(&addr).map_err(|e| GeodataError::DownloadFailed {
+        let addrs = parsed.url.socket_addrs(|| None).map_err(|e| GeodataError::DownloadFailed {
             url: url.to_string(),
-            reason: format!("connect {addr}: {e}"),
+            reason: format!("resolve {}: {e}", parsed.sni_host),
         })?;
-        tcp.set_read_timeout(Some(self.timeout)).map_err(|e| GeodataError::DownloadFailed {
+        let mut tcp = connect_with_cancel(&addrs, self.timeout, &self.cancel, url)?;
+        // 读超时只是「IO 分片」：空闲预算与取消由 `IdleStream` 在每片到期时判定
+        //（Go 用独立 goroutine 关连接，本同步实现用可轮询的短读窗口等价）。
+        tcp.set_read_timeout(Some(IO_SLICE)).map_err(|e| GeodataError::DownloadFailed {
             url: url.to_string(),
             reason: format!("set_read_timeout: {e}"),
         })?;
-        tcp.set_write_timeout(Some(self.timeout)).map_err(|e| GeodataError::DownloadFailed {
-            url: url.to_string(),
-            reason: format!("set_write_timeout: {e}"),
-        })?;
+        // Go `idleConn.Write` 直通底层连接、不设写超时：此处同样不设。
 
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: xray-rust/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-            path = parsed.path,
-            host = parsed.host,
+            path = parsed.target,
+            host = parsed.host_header,
         );
         // 713x6：deadline 起点取自注入时钟（原 bd 39hko 挂账收口，逐点 allow 已撤）。
         // Go v26.11.9 `app/geodata/download.go`：非 TLS 客户端已删除，只剩 https
@@ -351,7 +368,7 @@ impl RealAssetDownloader {
                     .with_root_certificates(rustls::RootCertStore::empty())
                     .with_no_client_auth(),
             ),
-            rustls::pki_types::ServerName::try_from(parsed.host.clone()).map_err(|e| {
+            rustls::pki_types::ServerName::try_from(parsed.sni_host.clone()).map_err(|e| {
                 GeodataError::DownloadFailed {
                     url: url.to_string(),
                     reason: format!("invalid server name for SNI: {e}"),
@@ -367,11 +384,15 @@ impl RealAssetDownloader {
         let mut tls = https_handshake(
             &mut conn,
             &mut tcp,
-            &parsed.host,
+            &parsed.sni_host,
             self.clock.as_ref(),
             self.timeout,
             &self.extra_roots,
+            &self.cancel,
         )?;
+        if self.cancel.is_cancelled() {
+            return Err(GeodataError::Cancelled);
+        }
         tls.write_all(req.as_bytes()).map_err(|e| GeodataError::DownloadFailed {
             url: url.to_string(),
             reason: format!("write request (tls): {e}"),
@@ -381,11 +402,12 @@ impl RealAssetDownloader {
             url,
             temp_path,
             self.clock.as_ref(),
-            self.clock.now_instant() + self.timeout,
+            self.timeout,
+            &self.cancel,
             self.max_download_size,
         )?;
         match redirect {
-            Some(location) => Ok(Some(parsed.resolve_location(url, &location)?)),
+            Some(location) => Ok(Some(parsed.resolve_location(&location)?)),
             None => Ok(None),
         }
     }
@@ -408,7 +430,158 @@ impl AssetDownloader for RealAssetDownloader {
     fn resolve_target(&self, file: &str) -> Result<PathBuf, GeodataError> {
         resolve_under_dir(&self.asset_dir, file)
     }
+
+    fn cancel_in_flight(&self) {
+        self.cancel.cancel();
+    }
 }
+/// 同步 IO 的轮询分片：socket 读超时按此设置，空闲/取消判定不必等满整个预算。
+const IO_SLICE: Duration = Duration::from_millis(500);
+
+/// 响应头上限（Go `http.DefaultMaxHeaderBytes` = 1 MiB）。去掉绝对 deadline 后，
+/// 「每字节都有进展」的响应能无限增长，必须有独立上限。
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
+
+/// 空闲读的 abort 码：读端写在这里，错误落 `GeodataError` 时再定因
+/// （gzip 解码层可能包装 `io::Error`，不能只靠 kind 区分）。
+const ABORT_IDLE: u8 = 1;
+const ABORT_CANCEL: u8 = 2;
+
+/// 把读错误落成 `GeodataError`：先看 abort 槽（空闲 / 取消），否则是传输错误。
+fn read_error(abort: &AtomicU8, url: &str, what: &str, e: std::io::Error) -> GeodataError {
+    match abort.load(Ordering::Acquire) {
+        ABORT_IDLE => GeodataError::IdleTimeout,
+        ABORT_CANCEL => GeodataError::Cancelled,
+        _ => GeodataError::DownloadFailed { url: url.to_string(), reason: format!("{what}: {e}") },
+    }
+}
+
+/// 可取消的阻塞 `connect`（Go `task.Run(ctx, dial)` 的同步等价）。
+///
+/// std 没有「可打断的 connect」：阻塞拨号放到旁路线程（自带 `idle` 预算，最迟
+/// 预算到期自行退出并释放 socket），调用线程每 [`IO_SLICE`] 轮询取消令牌，因此
+/// Feature/Instance close 能立刻归还下载 worker。按解析出的地址逐个尝试
+/// （同 std `TcpStream::connect` 的多地址语义）。
+fn connect_with_cancel(
+    addrs: &[SocketAddr],
+    idle: Duration,
+    cancel: &CancelSource,
+    url: &str,
+) -> Result<TcpStream, GeodataError> {
+    if addrs.is_empty() {
+        return Err(GeodataError::DownloadFailed {
+            url: url.to_string(),
+            reason: "url resolved to no address".into(),
+        });
+    }
+    let mut last = String::new();
+    for addr in addrs {
+        let (tx, rx) = mpsc::channel();
+        let addr = *addr;
+        // §3.5.6 ①类站点：本同步路径没有 async 托管口；线程只做一次阻塞 connect，
+        // 寿命 <= idle 预算，取消后最迟预算到期自行退出。
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "同步 HTTP 客户端无 async 托管口；阻塞 connect 必须旁路才能被取消打断，线程寿命 <= idle 预算"
+        )]
+        let _spawned = std::thread::spawn(move || {
+            let _ = tx.send(TcpStream::connect_timeout(&addr, idle));
+        });
+        // 线程创建失败不影响正确性：错误经 channel 断开体现。
+        loop {
+            if cancel.is_cancelled() {
+                return Err(GeodataError::Cancelled);
+            }
+            match rx.recv_timeout(IO_SLICE) {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => {
+                    last = format!("connect {addr}: {e}");
+                    break;
+                },
+                Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    last = format!("connect {addr}: worker exited");
+                    break;
+                },
+            }
+        }
+    }
+    Err(GeodataError::DownloadFailed { url: url.to_string(), reason: last })
+}
+
+/// 空闲读端（Go `idleConn.Read` 语义）。
+///
+/// 底层 socket 读超时是 [`IO_SLICE`] 而非整个预算，故每片到期都能检查取消令牌与
+/// 空闲预算：每读成功一次即重置预算 ⇒ 慢而持续（每片都有进展）的响应不会被总时长
+/// 误拒；单次停滞超过 `idle` 才报 `IdleTimeout`；取消令牌置位即返回。
+struct IdleStream<'a, R: Read> {
+    inner: R,
+    clock: &'a dyn Clock,
+    idle: Duration,
+    deadline: Instant,
+    cancel: &'a CancelSource,
+    abort: &'a AtomicU8,
+}
+
+impl<'a, R: Read> IdleStream<'a, R> {
+    fn new(
+        inner: R,
+        clock: &'a dyn Clock,
+        idle: Duration,
+        cancel: &'a CancelSource,
+        abort: &'a AtomicU8,
+    ) -> Self {
+        Self { inner, clock, idle, deadline: clock.now_instant() + idle, cancel, abort }
+    }
+
+    fn abort_with(&self, code: u8) -> std::io::Error {
+        self.abort.store(code, Ordering::Release);
+        // 只借 TimedOut 做载体：定因看 abort 槽（`read_error`）。
+        std::io::Error::from(ErrorKind::TimedOut)
+    }
+}
+
+impl<R: Read> Read for IdleStream<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(self.abort_with(ABORT_CANCEL));
+            }
+            match self.inner.read(buf) {
+                Ok(n) => {
+                    if n > 0 {
+                        self.deadline = self.clock.now_instant() + self.idle;
+                    }
+                    return Ok(n);
+                },
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if self.clock.now_instant() >= self.deadline {
+                        return Err(self.abort_with(ABORT_IDLE));
+                    }
+                },
+                Err(e) if e.kind() == ErrorKind::Interrupted => {},
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// 把 rustls「对端未发 close_notify 即关连接」的 `UnexpectedEof` 当 body 结束。
+///
+/// Go `crypto/tls.Conn` 对无 close_notify 的关闭按 EOF 处理；HTTP/1.1 body 本就以
+/// Content-Length 或连接关闭定界。不翻译的话，多 member gzip 读完末 member 再探
+/// 下一 member 时会把正常响应误判成传输中断。
+struct TolerantEof<R>(R);
+
+impl<R: Read> Read for TolerantEof<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.read(buf) {
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(0),
+            other => other,
+        }
+    }
+}
+
 /// 共享 HTTP/1.1 响应解析与 body 落盘逻辑。
 ///
 /// 接收任意 `R: Read`：裸 TCP（http） 或 `rustls::Stream<...>`（https）。
@@ -423,25 +596,25 @@ impl AssetDownloader for RealAssetDownloader {
 /// gzip：body 前两字节为 `1f 8b` 时流式解压后落盘（Go `gzip.NewReader(br)`），
 /// 此时 ② 的上限作用在**解压后**字节。内存上界与 body 大小无关：8 KiB 读缓冲 +
 /// 解码器自带 8 KiB BufReader + 32 KiB inflate 窗口。
+///
+/// 超时 = Go `idleConn.Read` 语义：`idle` 是**每次读**的空闲预算（成功读一次即
+/// 重置），不是整段响应的总时长；`cancel` 置位即中止。
 fn read_http_body<R: std::io::Read>(
-    mut stream: R,
+    stream: R,
     url: &str,
     temp_path: &std::path::Path,
     clock: &dyn Clock,
-    deadline: std::time::Instant,
+    idle: std::time::Duration,
+    cancel: &CancelSource,
     max_size: u64,
 ) -> Result<Option<String>, GeodataError> {
-    // gzip 分支的 `Cursor::take` / `Chain` 需要 `Read` 的扩展方法在 scope 内。
-    use std::io::Read;
+    let abort = AtomicU8::new(0);
+    let mut stream = IdleStream::new(stream, clock, idle, cancel, &abort);
 
     // 读 headers 到 \r\n\r\n。
     let mut header_buf = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     loop {
-        // 713x6：idle 截止检查取自注入时钟（原 bd 39hko 挂账收口，allow 已撤）。
-        if clock.now_instant() > deadline {
-            return Err(GeodataError::IdleTimeout);
-        }
         match stream.read(&mut byte) {
             Ok(0) => break,
             Ok(_) => {
@@ -449,19 +622,14 @@ fn read_http_body<R: std::io::Read>(
                 if header_buf.ends_with(b"\r\n\r\n") {
                     break;
                 }
+                if header_buf.len() > MAX_HEADER_BYTES {
+                    return Err(GeodataError::DownloadFailed {
+                        url: url.to_string(),
+                        reason: format!("response headers exceed {MAX_HEADER_BYTES} bytes"),
+                    });
+                }
             },
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                return Err(GeodataError::IdleTimeout);
-            },
-            Err(e) => {
-                return Err(GeodataError::DownloadFailed {
-                    url: url.to_string(),
-                    reason: format!("read header: {e}"),
-                });
-            },
+            Err(e) => return Err(read_error(&abort, url, "read header", e)),
         }
     }
 
@@ -528,25 +696,10 @@ fn read_http_body<R: std::io::Read>(
     let mut head = [0u8; 2];
     let mut head_len = 0usize;
     while head_len < head.len() {
-        if clock.now_instant() > deadline {
-            return Err(GeodataError::IdleTimeout);
-        }
         match stream.read(&mut head[head_len..]) {
             Ok(0) => break,
             Ok(n) => head_len += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                return Err(GeodataError::IdleTimeout);
-            },
-            Err(e) => {
-                return Err(GeodataError::DownloadFailed {
-                    url: url.to_string(),
-                    reason: format!("read body head: {e}"),
-                });
-            },
+            Err(e) => return Err(read_error(&abort, url, "read body head", e)),
         }
     }
     let is_gzip = head[..head_len] == [0x1f_u8, 0x8b];
@@ -555,18 +708,28 @@ fn read_http_body<R: std::io::Read>(
 
     let total = if is_gzip {
         // 上限作用在**解压后**字节（Go `io.LimitReader(zr, max+1)`）：防解压炸弹。
-        // 截断/损坏的 gzip 由解码器报错（footer EOF → `unexpected end of file`），
+        // 截断/损坏的 gzip 由解码器报错（member 中途 EOF → `unexpected end of file`），
         // 半截 temp 文件由 `download_one` 在错误路径删掉，不会静默当资产用。
         //
-        // 用单 member `GzDecoder`：读完本 member footer 即返 Ok(0)，不再向底层流多读
-        // 一次。Go `gzip.Reader` 缺省 Multistream 会再探下一 member，但那要越过 body
-        // 末尾再读 —— rustls 在无 close_notify 的 EOF 上报错（Go `crypto/tls` 视为正常
-        // EOF），多 member 探测会把正常响应变成错误。geodata 资产是单 member gzip。
-        let mut decoder = flate2::read::GzDecoder::new(&mut body);
-        copy_body(&mut decoder, &mut out, url, max_size, None, OnTimeout::Fail)?
+        // body 边界：Content-Length 已知就钳住（Go `http.body` 同语义），末 member
+        // 后是干净 EOF；未知长度时把「无 close_notify 的 TLS EOF」当 body 结束，
+        // 否则多 member 探测会把正常响应误判成传输中断（判错由 gzip 层兜住：
+        // 截断的 member 仍报错）。
+        let body: Box<dyn std::io::Read + '_> = match content_length {
+            Some(len) => Box::new(TolerantEof(body.take(len as u64))),
+            None => Box::new(TolerantEof(body)),
+        };
+        // `MultiGzDecoder` = Go `gzip.NewReader` 缺省 `Multistream(true)`：
+        // 串联 member 逐个解压到 body 结束，不再停在第一个 member。
+        let mut decoder = flate2::read::MultiGzDecoder::new(body);
+        copy_body(&mut decoder, &mut out, url, max_size, &abort)?
     } else {
-        let on_timeout = if content_length.is_some() { OnTimeout::Fail } else { OnTimeout::Eof };
-        copy_body(&mut body, &mut out, url, max_size, content_length, on_timeout)?
+        // 明文 body：长度已知则钳住；未知长度读到连接关闭（rustls 的 EOF 报错
+        // 仍按传输错误上抛，不吞截断）。
+        match content_length {
+            Some(len) => copy_body(&mut body.take(len as u64), &mut out, url, max_size, &abort)?,
+            None => copy_body(&mut body, &mut out, url, max_size, &abort)?,
+        }
     };
 
     if total == 0 {
@@ -575,20 +738,11 @@ fn read_http_body<R: std::io::Read>(
     Ok(None)
 }
 
-/// 读 body 时遇到 `WouldBlock` / `TimedOut`（socket 读超时）的语义。
-enum OnTimeout {
-    /// 中止（数据不完整：已知 Content-Length，或正在解压的 gzip 流）。
-    Fail,
-    /// 视为 body 结束（历史行为：未知长度的明文流）。
-    Eof,
-}
-
 /// 把 `reader` 流式写到 `out`，返回落盘字节数。
 ///
 /// Go `io.Copy(writer, io.LimitReader(body, max+1))` + `n > max → 拒` 的等价语义：
 /// 恰好 `max_size` 允许，超 1 字节即拒（超限字节不写进 temp）。
-/// `content_length` 只用于把单次读取上界钳在该长度内；未知长度或解压后的 gzip 流
-/// 传 `None`（此时读到 EOF 为止）。
+/// body 边界由调用方钳住（Content-Length / 连接关闭），此处读到 EOF 为止。
 ///
 /// 内存上界：固定 8 KiB 栈缓冲，与 body 大小无关。
 fn copy_body<R: std::io::Read>(
@@ -596,21 +750,14 @@ fn copy_body<R: std::io::Read>(
     out: &mut std::fs::File,
     url: &str,
     max_size: u64,
-    content_length: Option<usize>,
-    on_timeout: OnTimeout,
+    abort: &AtomicU8,
 ) -> Result<u64, GeodataError> {
     use std::io::Write;
 
     let mut chunk = [0u8; 8192];
-    let mut remaining = content_length;
     let mut total: u64 = 0;
     loop {
-        let want = match remaining {
-            Some(0) => break,
-            Some(r) => r.min(chunk.len()),
-            None => chunk.len(),
-        };
-        match reader.read(&mut chunk[..want]) {
+        match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 if total + n as u64 > max_size {
@@ -618,25 +765,8 @@ fn copy_body<R: std::io::Read>(
                 }
                 out.write_all(&chunk[..n])?;
                 total += n as u64;
-                if let Some(r) = remaining.as_mut() {
-                    *r -= n;
-                }
             },
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                match on_timeout {
-                    OnTimeout::Fail => return Err(GeodataError::IdleTimeout),
-                    OnTimeout::Eof => break,
-                }
-            },
-            Err(e) => {
-                return Err(GeodataError::DownloadFailed {
-                    url: url.to_string(),
-                    reason: format!("read body: {e}"),
-                });
-            },
+            Err(e) => return Err(read_error(abort, url, "read body", e)),
         }
     }
     Ok(total)
@@ -663,6 +793,7 @@ fn https_handshake<'a>(
     clock: &dyn Clock,
     timeout: std::time::Duration,
     extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+    cancel: &CancelSource,
 ) -> Result<rustls::Stream<'a, rustls::ClientConnection, std::net::TcpStream>, GeodataError> {
     use rustls::{ClientConfig, pki_types::ServerName};
 
@@ -699,6 +830,9 @@ fn https_handshake<'a>(
     // 期间 100% CPU）。`complete_io` 是 rustls 官方驱动方式（read → process_new_packets
     // → write，直到握手完成）。
     while conn.is_handshaking() {
+        if cancel.is_cancelled() {
+            return Err(GeodataError::Cancelled);
+        }
         if clock.now_instant() > deadline {
             return Err(GeodataError::IdleTimeout);
         }
@@ -812,6 +946,7 @@ mod tests {
         reason = "713x6：测试计时不得改语义（契约）——unique_dir 取时保持原语义，时钟禁令只约束生产路径"
     )]
     use parking_lot::Mutex;
+    use skeleton::clock::MockClock;
 
     use super::*;
 
@@ -992,49 +1127,45 @@ mod tests {
         assert!(NoopReloader.reload().is_ok());
     }
 
-    fn parsed(scheme: &str, host: &str, port: u16) -> ParsedUrl {
-        ParsedUrl { scheme: scheme.into(), host: host.into(), port, path: "/a".into() }
+    fn parsed(url: &str) -> ParsedUrl {
+        RealAssetDownloader::new(PathBuf::from("/var/geo")).parse_url(url).unwrap()
     }
 
     #[test]
     fn resolve_location_accepts_absolute_https() {
-        let p = parsed("https", "example.com", 443);
-        let got = p.resolve_location("https://ex.com/a", "https://cdn.test/f.dat").unwrap();
+        let p = parsed("https://example.com/a");
+        let got = p.resolve_location("https://cdn.test/f.dat").unwrap();
         assert_eq!(got, "https://cdn.test/f.dat");
     }
 
     #[test]
     fn resolve_location_rejects_non_https_target() {
         // Go CheckRedirect: `req.URL.Scheme != "https"` → 拒绝（http→http 也拒）。
-        let p = parsed("http", "127.0.0.1", 8080);
-        let err =
-            p.resolve_location("http://127.0.0.1:8080/a", "http://127.0.0.1:8080/b").unwrap_err();
+        let p = parsed("https://127.0.0.1:8080/a");
+        let err = p.resolve_location("http://127.0.0.1:8080/b").unwrap_err();
         assert!(matches!(err, GeodataError::InsecureRedirect(_)), "got {err:?}");
-        // http 基址 + 根相对路径 → 解析结果仍是 http → 同样拒绝
-        let err = p.resolve_location("http://127.0.0.1:8080/a", "/b").unwrap_err();
-        assert!(matches!(err, GeodataError::InsecureRedirect(_)), "got {err:?}");
+        // 同一基址 + 根相对路径 → 解析结果仍是 https → 放行（Go 同语义）
+        assert_eq!(
+            p.resolve_location("/b").unwrap(),
+            "https://127.0.0.1:8080/b",
+            "根相对路径应与 Go net/url 一样解析"
+        );
     }
 
     #[test]
     fn resolve_location_builds_root_relative_on_same_origin() {
-        let p = parsed("https", "example.com", 443);
-        assert_eq!(
-            p.resolve_location("https://example.com/a", "/f.dat").unwrap(),
-            "https://example.com/f.dat"
-        );
+        let p = parsed("https://example.com/a");
+        assert_eq!(p.resolve_location("/f.dat").unwrap(), "https://example.com/f.dat");
         // 非默认端口需带回
-        let p = parsed("https", "example.com", 8443);
-        assert_eq!(
-            p.resolve_location("https://example.com:8443/a", "/f.dat").unwrap(),
-            "https://example.com:8443/f.dat"
-        );
+        let p = parsed("https://example.com:8443/a");
+        assert_eq!(p.resolve_location("/f.dat").unwrap(), "https://example.com:8443/f.dat");
     }
 
+    /// Go `net/url` 支持任意相对 `Location`：裸相对路径也按当前路径解析。
     #[test]
-    fn resolve_location_rejects_bare_relative() {
-        let p = parsed("https", "example.com", 443);
-        let err = p.resolve_location("https://example.com/a", "f.dat").unwrap_err();
-        assert!(matches!(err, GeodataError::DownloadFailed { .. }), "got {err:?}");
+    fn resolve_location_accepts_bare_relative_like_go() {
+        let p = parsed("https://example.com/dir/a.dat");
+        assert_eq!(p.resolve_location("f.dat").unwrap(), "https://example.com/dir/f.dat");
     }
 
     /// bd vfu5l 验收：TLS 握手必须真的推进。
@@ -1087,6 +1218,7 @@ mod tests {
         .unwrap();
 
         let started = std::time::Instant::now();
+        let (cancel, _) = skeleton_infra::fx::cancel_pair();
         let err = match https_handshake(
             &mut conn,
             &mut tcp,
@@ -1094,6 +1226,7 @@ mod tests {
             &SystemClock,
             std::time::Duration::from_secs(5),
             &[],
+            &cancel,
         ) {
             Ok(_) => panic!("self-signed cert must fail verification"),
             Err(e) => e,
@@ -1130,12 +1263,21 @@ mod tests {
         assert_eq!(MAX_DOWNLOAD_SIZE, 256 * 1024 * 1024);
     }
 
-    /// 本地回环 TLS server：回写固定 HTTP 响应（含 Content-Length 头）。
+    /// 测试空闲预算（远大于任何本地回环读的「进展间隔」）。
+    const TEST_IDLE: Duration = Duration::from_secs(5);
+
+    fn no_cancel() -> CancelSource {
+        skeleton_infra::fx::cancel_pair().0
+    }
+
+    /// 本地回环 TLS server：回写固定 HTTP 响应，并把收到的请求回传给测试。
     ///
-    /// 返回 `(addr, 自签证书)` —— 证书供 `with_extra_root_cert` 注入信任根。
+    /// 返回 `(addr, 自签证书, 请求文本 rx)` —— 证书供 `with_extra_root_cert` 注入
+    /// 信任根；请求文本用于断言请求行 / `Host` 头。
     fn spawn_tls_responder(
         response: Vec<u8>,
-    ) -> (std::net::SocketAddr, rustls::pki_types::CertificateDer<'static>) {
+    ) -> (std::net::SocketAddr, rustls::pki_types::CertificateDer<'static>, mpsc::Receiver<String>)
+    {
         xray_common::ensure_default_crypto_provider();
         // SAN = 127.0.0.1（IP SAN）：客户端 SNI 走 `ServerName::try_from("127.0.0.1")`
         // → `ServerName::IpAddress`，webpki 走 IP SAN 校验路径。
@@ -1151,6 +1293,7 @@ mod tests {
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = mpsc::channel();
         #[allow(
             clippy::disallowed_methods,
             reason = "测试：本地 TLS stub 服务器线程，随进程退出回收"
@@ -1168,11 +1311,12 @@ mod tests {
             use std::io::{Read, Write};
             // 读走请求（客户端写完 GET 后等响应），再回写响应。
             let mut buf = [0u8; 1024];
-            let _ = tls.read(&mut buf);
+            let n = tls.read(&mut buf).unwrap_or(0);
+            let _ = request_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
             let _ = tls.write_all(&response);
             let _ = tls.flush();
         });
-        (addr, cert_der)
+        (addr, cert_der, request_rx)
     }
 
     /// Go `resp.ContentLength > maxDownloadSize` → 头部即拒（不下载 body）。
@@ -1195,7 +1339,8 @@ mod tests {
             "https://example.com/geoip.dat",
             &temp,
             &SystemClock,
-            SystemClock.now_instant() + std::time::Duration::from_secs(5),
+            TEST_IDLE,
+            &no_cancel(),
             1024,
         )
         .unwrap_err();
@@ -1221,7 +1366,8 @@ mod tests {
             "https://example.com/geoip.dat",
             &temp,
             &SystemClock,
-            SystemClock.now_instant() + std::time::Duration::from_secs(5),
+            TEST_IDLE,
+            &no_cancel(),
             1024,
         )
         .expect("恰好等于上限应放行");
@@ -1236,7 +1382,8 @@ mod tests {
             "https://example.com/geoip.dat",
             &temp2,
             &SystemClock,
-            SystemClock.now_instant() + std::time::Duration::from_secs(5),
+            TEST_IDLE,
+            &no_cancel(),
             1024,
         )
         .unwrap_err();
@@ -1255,7 +1402,7 @@ mod tests {
         )
         .into_bytes();
         resp.extend_from_slice(&body);
-        let (addr, cert) = spawn_tls_responder(resp);
+        let (addr, cert, _req) = spawn_tls_responder(resp);
 
         let dl = RealAssetDownloader::new(dir.clone())
             .with_extra_root_cert(cert)
@@ -1278,7 +1425,7 @@ mod tests {
         )
         .into_bytes();
         resp.extend_from_slice(&body);
-        let (addr, cert) = spawn_tls_responder(resp);
+        let (addr, cert, _req) = spawn_tls_responder(resp);
 
         let dl = RealAssetDownloader::new(dir.clone()).with_extra_root_cert(cert);
         let url = format!("https://127.0.0.1:{}/geoip.dat", addr.port());
@@ -1344,7 +1491,8 @@ mod tests {
             "https://example.com/geoip.dat",
             temp,
             &SystemClock,
-            SystemClock.now_instant() + std::time::Duration::from_secs(5),
+            TEST_IDLE,
+            &no_cancel(),
             max_size,
         )
         .map(|_| ())
@@ -1427,7 +1575,7 @@ mod tests {
         let dir = unique_dir("gz_e2e");
         let plain = b"GZIP-E2E-PAYLOAD-".repeat(32);
         let packed = gzip(&plain);
-        let (addr, cert) = spawn_tls_responder(response(&packed, true));
+        let (addr, cert, _req) = spawn_tls_responder(response(&packed, true));
 
         let dl = RealAssetDownloader::new(dir.clone()).with_extra_root_cert(cert);
         let url = format!("https://127.0.0.1:{}/geoip.dat", addr.port());
@@ -1435,5 +1583,372 @@ mod tests {
         dl.download_to(&url, &temp).expect("gzip https 下载应成功");
         assert_eq!(std::fs::read(&temp).unwrap(), plain);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== bd vja0u（GH #405）：URL authority 解析与 Host 端口 =====
+
+    #[test]
+    fn parse_url_extracts_authority_like_net_url() {
+        let d = RealAssetDownloader::new(PathBuf::from("/var/geo"));
+
+        let p = d.parse_url("https://example.com/geoip.dat").unwrap();
+        assert_eq!(p.sni_host, "example.com");
+        assert_eq!(p.host_header, "example.com");
+        assert_eq!(p.target, "/geoip.dat");
+
+        // 显式非默认端口：Host 头必须带端口（旧实现丢端口 → 路由到错虚拟主机）。
+        let p = d.parse_url("https://example.com:8443/g.dat").unwrap();
+        assert_eq!(p.host_header, "example.com:8443");
+        assert_eq!(p.target, "/g.dat");
+
+        // bracketed IPv6（无端口）：Host 头保留方括号，SNI 去方括号。
+        let p = d.parse_url("https://[2001:db8::1]/g.dat").unwrap();
+        assert_eq!(p.sni_host, "2001:db8::1");
+        assert_eq!(p.host_header, "[2001:db8::1]");
+        // bracketed IPv6 + 显式端口（旧实现把末段 IPv6 当端口 → 直接报错）。
+        let p = d.parse_url("https://[2001:db8::1]:8443/g.dat").unwrap();
+        assert_eq!(p.sni_host, "2001:db8::1");
+        assert_eq!(p.host_header, "[2001:db8::1]:8443");
+
+        // query-only（无斜杠）：query 属于请求目标，不得并入 authority。
+        let p = d.parse_url("https://example.com?token=x").unwrap();
+        assert_eq!(p.sni_host, "example.com");
+        assert_eq!(p.target, "/?token=x");
+
+        // 百分号编码原样保留（不二次编解码）。
+        let p = d.parse_url("https://example.com/a%20b/c?q=1%2F2").unwrap();
+        assert_eq!(p.target, "/a%20b/c?q=1%2F2");
+
+        // fragment 不进请求目标（Go 也不发）。
+        let p = d.parse_url("https://example.com/g.dat#frag").unwrap();
+        assert_eq!(p.target, "/g.dat");
+
+        // userinfo：Go 会转 Basic 认证头，本客户端无该能力 → 显式拒收。
+        let err = d.parse_url("https://user:pass@example.com/g.dat").unwrap_err();
+        assert!(err.to_string().contains("userinfo"), "got {err}");
+    }
+
+    /// IPv6 去方括号后可交给 rustls 作 `ServerName`；目标地址解析保留方括号。
+    #[test]
+    fn parse_url_ipv6_sni_is_valid_server_name() {
+        let p = RealAssetDownloader::new(PathBuf::from("/var/geo"))
+            .parse_url("https://[::1]:8443/x.dat")
+            .unwrap();
+        let name = rustls::pki_types::ServerName::try_from(p.sni_host.clone()).unwrap();
+        assert!(
+            matches!(name, rustls::pki_types::ServerName::IpAddress(_)),
+            "SNI 必须是裸 IP（不含 URL 方括号）: {name:?}"
+        );
+        let addrs = p.url.socket_addrs(|| None).unwrap();
+        assert_eq!(addrs, vec!["[::1]:8443".parse::<SocketAddr>().unwrap()]);
+    }
+
+    /// Host 头带显式端口，请求目标带 path[?query]（Go `net/http` 同语义）。
+    #[test]
+    fn download_sends_authority_in_host_header() {
+        let dir = unique_dir("host_header");
+        let (addr, cert, req) = spawn_tls_responder(response(b"OK", true));
+        let dl = RealAssetDownloader::new(dir.clone()).with_extra_root_cert(cert);
+        let url = format!("https://127.0.0.1:{}/geoip.dat?token=abc", addr.port());
+        let temp = dir.join("out.tmp");
+        dl.download_to(&url, &temp).expect("下载应成功");
+
+        let request =
+            req.recv_timeout(std::time::Duration::from_secs(5)).expect("server 应回传收到的请求");
+        assert!(
+            request.starts_with("GET /geoip.dat?token=abc HTTP/1.1\r\n"),
+            "请求行须带 query: {request}"
+        );
+        assert!(
+            request.contains(&format!("Host: 127.0.0.1:{}\r\n", addr.port())),
+            "Host 头须带显式端口: {request}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== bd xajtq（GH #402）：串联 gzip member（Go `gzip.Reader` 缺省 Multistream）=====
+
+    fn gzip_members(members: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for member in members {
+            out.extend_from_slice(&gzip(member));
+        }
+        out
+    }
+
+    #[test]
+    fn read_http_body_decompresses_concatenated_gzip_members() {
+        let dir = unique_dir("gz_multi");
+        let temp = dir.join("out.tmp");
+        let packed = gzip_members(&[b"AAAA".to_vec(), b"BBBBBB".to_vec(), b"CC".to_vec()]);
+        body_into(response(&packed, true), &temp, 1024 * 1024).expect("多 member 应全部解压");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"AAAABBBBBBCC");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第二个 member 截断 → 报错（不得静默停在第一个 member）。
+    #[test]
+    fn read_http_body_rejects_truncated_second_gzip_member() {
+        let dir = unique_dir("gz_multi_trunc");
+        let temp = dir.join("out.tmp");
+        let mut packed = gzip(b"FIRST-MEMBER");
+        let second = gzip(&b"SECOND-MEMBER".repeat(16));
+        packed.extend_from_slice(&second[..second.len() / 2]);
+        let err = body_into(response(&packed, true), &temp, 1024 * 1024).unwrap_err();
+        assert!(matches!(err, GeodataError::DownloadFailed { .. }), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 解压后上限跨 member 累计（Go `io.LimitReader` 在解压后的整体流上）。
+    #[test]
+    fn read_http_body_gzip_limit_applies_across_members() {
+        let dir = unique_dir("gz_multi_cap");
+        let temp = dir.join("out.tmp");
+        let packed = gzip_members(&[vec![b'x'; 600], vec![b'y'; 600]]);
+        let err = body_into(response(&packed, true), &temp, 1024).unwrap_err();
+        assert!(matches!(err, GeodataError::DownloadTooLarge { limit: 1024 }), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端多 member（TLS 回环）：Content-Length 已知 / 未知各一次。未知长度分支
+    /// 同时验证「无 close_notify 的 TLS EOF 不把正常响应变成错误」。
+    #[test]
+    fn download_over_tls_decompresses_concatenated_gzip_members() {
+        for with_cl in [true, false] {
+            let dir = unique_dir(&format!("gz_multi_e2e_{with_cl}"));
+            let packed = gzip_members(&[b"ONE-".to_vec(), b"TWO".to_vec()]);
+            let (addr, cert, _req) = spawn_tls_responder(response(&packed, with_cl));
+            let dl = RealAssetDownloader::new(dir.clone()).with_extra_root_cert(cert);
+            let url = format!("https://127.0.0.1:{}/geoip.dat", addr.port());
+            let temp = dir.join("multi.tmp");
+            dl.download_to(&url, &temp).expect("多 member https 下载应成功");
+            assert_eq!(std::fs::read(&temp).unwrap(), b"ONE-TWO", "with_content_length={with_cl}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // ===== bd uy898（GH #398）：Go 逐读空闲超时 / 取消 =====
+
+    /// 慢而持续：每次 read 交付 1 字节并把虚拟时钟推进 `step`（总时长可远超 idle）。
+    struct SlowReader {
+        data: Vec<u8>,
+        pos: usize,
+        clock: Arc<MockClock>,
+        step: Duration,
+    }
+
+    impl Read for SlowReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() || self.pos == self.data.len() {
+                return Ok(0);
+            }
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            self.clock.advance(self.step);
+            Ok(1)
+        }
+    }
+
+    /// 停滞：每次 read 都返回 `WouldBlock` 并推进虚拟时钟；可选在第 N 次触发取消。
+    struct StallReader {
+        clock: Arc<MockClock>,
+        step: Duration,
+        reads: usize,
+        cancel_at: Option<(usize, CancelSource)>,
+    }
+
+    impl Read for StallReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            self.clock.advance(self.step);
+            if let Some((at, source)) = &self.cancel_at {
+                if self.reads >= *at {
+                    source.cancel();
+                }
+            }
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        }
+    }
+
+    /// 慢而持续（每读 < idle，总时长 > idle）→ 必须成功（旧实现按单一绝对 deadline 误拒）。
+    #[test]
+    fn read_http_body_accepts_slow_but_progressing_response() {
+        let dir = unique_dir("slow_hdr");
+        let temp = dir.join("out.tmp");
+        let clock = Arc::new(MockClock::new());
+        let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nX-Pad: ".to_vec();
+        resp.extend_from_slice(&[b'p'; 32]);
+        resp.extend_from_slice(b"\r\n\r\n");
+        resp.extend_from_slice(&[b'd'; 40]);
+        let reader =
+            SlowReader { data: resp, pos: 0, clock: clock.clone(), step: Duration::from_secs(1) };
+        read_http_body(
+            reader,
+            "https://example.com/g.dat",
+            &temp,
+            clock.as_ref(),
+            Duration::from_secs(30),
+            &no_cancel(),
+            1024,
+        )
+        .expect("每读都有进展 ⇒ 不得按总时长拒");
+        assert_eq!(std::fs::read(&temp).unwrap().len(), 40);
+        assert!(
+            clock.unix_offset() > Duration::from_secs(30),
+            "用例必须真的超过 30s 总时长，实际 {:?}",
+            clock.unix_offset()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 单次停滞超过 idle → IdleTimeout（逐读重置，不是整段响应总时长）。
+    #[test]
+    fn read_http_body_fails_after_single_idle_window() {
+        let dir = unique_dir("idle_stall");
+        let temp = dir.join("out.tmp");
+        let clock = Arc::new(MockClock::new());
+        let reader = StallReader {
+            clock: clock.clone(),
+            step: Duration::from_secs(1),
+            reads: 0,
+            cancel_at: None,
+        };
+        let err = read_http_body(
+            reader,
+            "https://example.com/g.dat",
+            &temp,
+            clock.as_ref(),
+            Duration::from_secs(30),
+            &no_cancel(),
+            1024,
+        )
+        .unwrap_err();
+        assert!(matches!(err, GeodataError::IdleTimeout), "got {err:?}");
+        assert!(clock.unix_offset() >= Duration::from_secs(30));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 取消令牌置位 → 在途读立刻返回 Cancelled（不等 idle 预算耗尽）。
+    #[test]
+    fn read_http_body_returns_cancelled_when_cancelled_mid_transfer() {
+        let dir = unique_dir("cancel_read");
+        let temp = dir.join("out.tmp");
+        let clock = Arc::new(MockClock::new());
+        let (cancel, _) = skeleton_infra::fx::cancel_pair();
+        let reader = StallReader {
+            clock: clock.clone(),
+            step: Duration::from_secs(1),
+            reads: 0,
+            cancel_at: Some((3, cancel.clone())),
+        };
+        let err = read_http_body(
+            reader,
+            "https://example.com/g.dat",
+            &temp,
+            clock.as_ref(),
+            Duration::from_secs(30),
+            &cancel,
+            1024,
+        )
+        .unwrap_err();
+        assert!(matches!(err, GeodataError::Cancelled), "got {err:?}");
+        assert!(
+            clock.unix_offset() < Duration::from_secs(30),
+            "取消不得等满 idle 预算，实际 {:?}",
+            clock.unix_offset()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Feature/Instance close 取消在途 connect：挂起的拨号立刻归还 worker。
+    ///
+    /// 192.0.2.1 = TEST-NET-1（RFC 5737，不可路由）⇒ connect 挂起到超时；
+    /// 取消后必须远早于 idle 预算返回。
+    #[test]
+    fn cancel_in_flight_aborts_pending_connect() {
+        let dir = unique_dir("cancel_connect");
+        let dl =
+            Arc::new(RealAssetDownloader::new(dir.clone()).with_timeout(Duration::from_secs(30)));
+        let canceller = Arc::clone(&dl);
+        #[allow(clippy::disallowed_methods, reason = "测试：触发取消的旁观线程")]
+        let watcher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            canceller.cancel_in_flight();
+        });
+        let temp = dir.join("out.tmp");
+        let started = std::time::Instant::now();
+        let err = dl.download_to("https://192.0.2.1/geoip.dat", &temp).unwrap_err();
+        watcher.join().unwrap();
+        assert!(matches!(err, GeodataError::Cancelled), "got {err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "取消必须立刻归还 worker，实际 {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 虚拟钟每次读取前跳 10s：握手在几个检查点内超过 30s 预算 → IdleTimeout。
+    struct JumpClock {
+        base: std::time::Instant,
+        calls: std::sync::atomic::AtomicU32,
+    }
+
+    impl Clock for JumpClock {
+        fn now_instant(&self) -> std::time::Instant {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.base + Duration::from_secs(u64::from(n) * 10)
+        }
+
+        fn now_system(&self) -> std::time::SystemTime {
+            std::time::SystemTime::UNIX_EPOCH
+        }
+    }
+
+    /// TLS 握手超过 30s 预算 → IdleTimeout（Go `context.WithTimeout(ctx, idleTimeout)`）。
+    #[test]
+    fn https_handshake_fails_when_it_exceeds_timeout() {
+        xray_common::ensure_default_crypto_provider();
+        // 对端只 accept 不回字节：握手永远停在等 ServerHello。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：静默 TLS 对端线程")]
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            drop(tcp);
+        });
+
+        let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut conn = rustls::ClientConnection::new(
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(rustls::RootCertStore::empty())
+                    .with_no_client_auth(),
+            ),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let clock = JumpClock {
+            base: std::time::Instant::now(),
+            calls: std::sync::atomic::AtomicU32::new(0),
+        };
+        let (cancel, _) = skeleton_infra::fx::cancel_pair();
+        let err = match https_handshake(
+            &mut conn,
+            &mut tcp,
+            "localhost",
+            &clock,
+            Duration::from_secs(30),
+            &[],
+            &cancel,
+        ) {
+            Ok(_) => panic!("静默对端不可能完成握手"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, GeodataError::IdleTimeout), "got {err:?}");
+        drop(tcp);
+        drop(server);
     }
 }

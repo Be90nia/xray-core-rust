@@ -89,6 +89,8 @@ impl Feature for GeodataFeature {
     }
 
     fn close(&self) -> xray_features::Result<()> {
+        // Go `Instance.close` 取消 ctx：在途 fetch（含挂起的 connect）随之中止。
+        self.downloader.cancel_in_flight();
         self.instance
             .close()
             .map_err(|e| FeatureError::CloseFailed { name: "geodata", message: e.to_string() })

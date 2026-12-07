@@ -1,14 +1,15 @@
 //! gRPC transport: h2 client/server tunnel.
 // L3 存量登记（bd a5r4j/lzzja / f17zu）：本文件多处裸 spawn（生产 + 测试），
 // 超 clippy.toml 的 20 处/文件分层阈值 → 文件头 inner allow（含 reason，逐点属性
-// 海不经济）。构成：数据面连接/泵任务（h2 conn driver、grpc accept 泵、
-// ping_pong、duplex 桥 copy 泵等）+ 测试 echo/handshake 任务。服务端每连接的
-// RPC 流任务自 bd #506 起归 `JoinSet`（不再裸 spawn）。
+// 海不经济）。构成：数据面连接/泵任务（h2 conn driver（含客户端 keepalive）、
+// grpc accept 泵、duplex 桥 copy 泵等）+ 测试 echo/handshake 任务。服务端每连接的
+// 任务（RPC 流泵 + keepalive pinger）自 bd #506 起归连接内 `JoinSet` 任务组（不再
+// 裸 spawn；连接结束时由宿主显式 shutdown）。
 // 托管裁决（bd hj3jf）：本 crate 生产依赖图无 PluginContext（ctx 不可达）→ 全部
 // 显式脱管，寿命随所属 h2 连接 / stream 对象。
 #![allow(
     clippy::disallowed_methods,
-    reason = "grpc transport 生产 conn driver/accept/ping_pong/duplex 泵等裸 spawn >20 处/文件（含测试任务），按 clippy.toml 分层规则挂文件级；ctx 不可达 + 显式脱管：寿命随 h2 连接/stream 对象（bd hj3jf）"
+    reason = "grpc transport 生产 conn driver（含客户端 keepalive）/accept/duplex 泵等裸 spawn >20 处/文件（含测试任务），按 clippy.toml 分层规则挂文件级；ctx 不可达 + 显式脱管：寿命随 h2 连接/stream 对象（bd hj3jf）"
 )]
 
 use std::{
@@ -716,8 +717,8 @@ async fn accept_grpc_conn(
 
 /// 单条已 accept 连接：TLS（可选）→ h2 服务分发。TCP 与 unix 共用。
 ///
-/// `close` 是 listener 级关闭广播：命中即 drop 整个连接 future（h2 连接 +
-/// 其 JoinSet 流任务一并终止，Go `grpc.Server.Stop()` 语义，bd #506）。
+/// `close` 是 listener 级关闭广播（bd #506）：TLS 握手期命中即放弃该连接（此时
+/// 尚无流任务）；h2 服务期交给 [`accept_h2`]——停止收新流并显式中止本连接的任务组。
 #[allow(clippy::too_many_arguments)] // 同 accept_h2：Go 装配 API 参数面直译，打包结构属 API 变更
 async fn serve_grpc_conn(
     stream: Box<dyn Connection>,
@@ -732,31 +733,31 @@ async fn serve_grpc_conn(
     keepalive_enabled: bool,
     close: &mut tokio::sync::watch::Receiver<bool>,
 ) {
-    let serve = async {
-        if let Some(tc) = tls {
-            // bd xmv43：eager 握手套显式超时窗（同 splithttp transport）——半开连接
-            // 「连了不发 ClientHello」在窗尾被清，不再无限期占任务 + fd。
-            let acc = tokio_rustls::TlsAcceptor::from(tc);
-            if let Ok(c) = xray_transport::tls_handshake_gate::accept_tls_with_timeout(
+    if let Some(tc) = tls {
+        // bd xmv43：eager 握手套显式超时窗（同 splithttp transport）——半开连接
+        // 「连了不发 ClientHello」在窗尾被清，不再无限期占任务 + fd。
+        let acc = tokio_rustls::TlsAcceptor::from(tc);
+        let accepted = tokio::select! {
+            r = xray_transport::tls_handshake_gate::accept_tls_with_timeout(
                 &acc,
                 stream,
                 xray_transport::tls_handshake_gate::TLS_HANDSHAKE_TIMEOUT,
-            )
-            .await
-            {
-                accept_h2(c, h, ep, mm, peer, &tr, ka_time, ka_timeout, keepalive_enabled).await
-            }
-        } else {
-            accept_h2(stream, h, ep, mm, peer, &tr, ka_time, ka_timeout, keepalive_enabled).await;
+            ) => r,
+            // bd #506：TLS 握手期 listener close → 放弃本连接，不等握手兜底窗。
+            _ = wait_closed(close) => return,
+        };
+        if let Ok(c) = accepted {
+            accept_h2(c, h, ep, mm, peer, &tr, ka_time, ka_timeout, keepalive_enabled, close).await;
         }
-    };
-    tokio::select! {
-        _ = serve => {},
-        _ = wait_closed(close) => {},
+    } else {
+        accept_h2(stream, h, ep, mm, peer, &tr, ka_time, ka_timeout, keepalive_enabled, close)
+            .await;
     }
 }
 
-/// 监听器关闭广播：值为 `true` 或发送端已 drop（listener 释放）都算关闭。
+/// 等待 listener 关闭广播：值为 `true` 即关闭；发送端先被 drop（listener 未显式
+/// `close()` 就被释放）同样按关闭处理——那是兜底的实现事实，非契约保证，停机契约
+/// 只来自显式 `close()`。
 async fn wait_closed(close: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = close.wait_for(|closed| *closed).await;
 }
@@ -865,6 +866,7 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     ka_time: u64,
     ka_timeout: u64,
     keepalive_enabled: bool,
+    close: &mut tokio::sync::watch::Receiver<bool>,
 ) {
     // bd wz2b W3：server::handshake 直调 = 零 Builder 零设置 → 收流窗/连接窗落 RFC
     // 9113 缺省 65535（全仓最狠钉：64KB/RTT@150ms≈0.43MB/s 上行）、每流 send buffer
@@ -882,20 +884,25 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     // bd lfeu：handshake 对发完 preface 即静默/hard-close 的对端无限等待
     // （N-1 fd 泄漏族，同 724cc20 ws serve_h2_reject 30s 兜底形态）。
     // 合法握手毫秒级完成，30s 仅覆盖慢链路重传窗。
-    let mut h2_srv = match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        builder.handshake::<_, Bytes>(conn),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        _ => return,
+    let mut h2_srv = tokio::select! {
+        r = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            builder.handshake::<_, Bytes>(conn),
+        ) => match r {
+            Ok(Ok(s)) => s,
+            _ => return,
+        },
+        // bd #506：握手期 listener close → 即时放弃本连接，不等 30s 兜底窗。
+        _ = wait_closed(close) => return,
     };
+    // 本连接的任务组（keepalive pinger + RPC 流泵），bd #506：连接结束时由宿主
+    // 显式 `shutdown`（abort + 等净），见 accept 循环之后。
+    let mut streams = tokio::task::JoinSet::new();
     // H13：server keepalive ping（Go hub.go:86-93 ServerParameters → grpc-go
     // http2_server 每 Time 无活动发 ping、Timeout 内无 pong 断连）。
     if keepalive_enabled {
         if let Some(mut pinger) = h2_srv.ping_pong() {
-            tokio::spawn(async move {
+            streams.spawn(async move {
                 let mut tick =
                     tokio::time::interval(std::time::Duration::from_secs(ka_time.max(1)));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -918,21 +925,25 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         }
     }
     // a9p7 短期治本：h2 server::Connection 有 poll_closed API，但当前
-    // `while let Some(r) = h2_srv.accept().await` 循环在 peer GOAWAY 后
-    // accept() 返回 None 隐式退出 = 已具备 GOAWAY 监听能力。改 match 显式
-    // trace 让 GOAWAY 触发在日志可见。
-    // 本连接内的 RPC 流任务组：连接结束/被取消时 drop 即 abort 全部流
-    // （否则流泵任务只随对端句柄停，listener close 后仍可能滞留，bd #506）。
-    let mut streams = tokio::task::JoinSet::new();
-    while let Some(r) = h2_srv.accept().await {
-        // 回收已完成流任务，防任务表随连接寿命无界增长。
+    // `h2_srv.accept()` 循环在 peer GOAWAY 后 accept() 返回 None 隐式退出 = 已具备
+    // GOAWAY 监听能力。match 显式 trace 让 GOAWAY 触发在日志可见。
+    loop {
+        // bd #506：listener close 广播 → 停止收新流；在途任务由循环之后的显式
+        // shutdown 中止（否则流泵任务只随对端句柄停，listener close 后仍会滞留）。
+        let r = tokio::select! {
+            r = h2_srv.accept() => r,
+            _ = wait_closed(close) => break,
+        };
+        // 回收已结束的任务，防任务表随连接寿命无界增长。
         while streams.try_join_next().is_some() {}
         let (req, mut respond) = match r {
-            Ok(v) => v,
-            Err(e) => {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => {
                 crate::LOG.debug(format!("grpc h2 server accept error (peer GOAWAY?): {e}"));
                 continue;
             },
+            // 对端 GOAWAY / EOF：accept() 返回 None。
+            None => break,
         };
         if req.method() != "POST" {
             let r = http::Response::builder().status(404).body(()).expect("fixed 404 response");
@@ -989,6 +1000,9 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             Err(_) => continue,
         };
         let (client, server) = tokio::io::duplex(64 * 1024);
+        // bd 29mq2：泵错误必须送达 handler 侧（DuplexConn 读优先返错），否则解码
+        // 失败/写失败都退化成干净 EOF＝截断伪装正常关闭。
+        let (pump_err_tx, pump_err_rx) = tokio::sync::oneshot::channel::<io::Error>();
         let h2 = handler.clone();
         streams.spawn(async move {
             let (mut rd, mut wr) = tokio::io::split(server);
@@ -1025,23 +1039,6 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
                 }
                 .await;
                 xray_buf::alloc::release(buf);
-                // bd #505：gRPC 流必须以 trailing HEADERS 的 grpc-status 终止
-                // （DATA END_STREAM 不是合法终止）；泵失败且流仍可写时回
-                // INTERNAL，写不进去则保留 h2 自身的 reset/错误。
-                let mut trailers = http::HeaderMap::new();
-                match &res {
-                    Ok(()) => {
-                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-                    },
-                    Err(_) => {
-                        trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
-                        trailers.insert(
-                            "grpc-message",
-                            http::HeaderValue::from_static("transport error"),
-                        );
-                    },
-                }
-                let _ = send_resp.send_trailers(trailers);
                 res
             };
             let r = async {
@@ -1061,12 +1058,71 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
                 }
                 Ok::<_, io::Error>(())
             };
-            let _ = tokio::try_join!(s, r);
+            // bd 29mq2：旧实现 `let _ = tokio::try_join!(s, r)` 把两侧泵错误
+            // 连同日志/状态一起吞掉——客户端只看得到干净 EOF。任一泵失败即：
+            // ① warn 留痕（error 本体 + peer/mode）② 回 gRPC status 13（流已关
+            // 则在同一行说明）③ 错误交给 handler 侧读路径（cancel_rx 优先于 EOF）。
+            // bd #505：终止状态由下行泵定（Go hub.go `Tun`：HunkConn.Close() →
+            // cancel → RPC 返回 nil = status OK）：下行 EOF 即回 grpc-status 0 并
+            // 停读上行（Go Close 后不再 Recv）；上行先半关不终止，继续等下行 EOF。
+            // handler 先关连接时上行写入得到 BrokenPipe——消费者已不在，不是 RPC
+            // 失败（状态仍由下行泵的 EOF 定），不算进 13 的失败面。
+            let outcome = {
+                tokio::pin!(s);
+                tokio::pin!(r);
+                let mut uplink_done = false;
+                loop {
+                    tokio::select! {
+                        res = &mut s => break res,
+                        res = &mut r, if !uplink_done => {
+                            uplink_done = true;
+                            if let Err(e) = res {
+                                if e.kind() != io::ErrorKind::BrokenPipe {
+                                    break Err(e);
+                                }
+                            }
+                        },
+                    }
+                }
+            };
+            let mut trailers = http::HeaderMap::new();
+            match &outcome {
+                Ok(()) => {
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                },
+                Err(e) => {
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
+                    if let Ok(msg) = http::HeaderValue::from_str(&grpc_message_header(e)) {
+                        trailers.insert("grpc-message", msg);
+                    }
+                },
+            }
+            let sent = send_resp.send_trailers(trailers);
+            if let Err(e) = outcome {
+                let status = match sent {
+                    Ok(()) => "sent".to_string(),
+                    Err(te) => format!("not sent ({te})"),
+                };
+                crate::LOG.warn(format!(
+                    "grpc server stream pump failed (peer={remote_addr} multi={multi_mode}): {e} — grpc-status 13 {status}"
+                ));
+                // 接收端已 drop = handler 先结束连接，错误已在上面留痕，无第二个去处。
+                let _ = pump_err_tx.send(io::Error::new(e.kind(), e.to_string()));
+            }
         });
         // finalmask 已在 accept 层（TLS/h2 之前）套上——此处只交付 hunk 管道
         // （bd dppv）。
-        h2(Box::new(DuplexConn::with_remote(client, remote_addr)));
+        h2(Box::new(DuplexConn {
+            inner: client,
+            cancel_rx: Some(pump_err_rx),
+            remote: Some(remote_addr),
+            _conn_kill: None,
+        }));
     }
+    // bd #506：连接结束（对端关闭/GOAWAY 或 listener close）时由宿主显式中止并等净
+    // 本连接全部任务（Go `grpc.Server.Stop()` 语义）——在途终止来自这次显式
+    // shutdown，不以 Drop 为手段。
+    streams.shutdown().await;
 }
 
 /// H13：按信任门控从 `X-Forwarded-For` 提取源地址。对应 Go
@@ -1100,6 +1156,12 @@ fn parse_config(s: &StreamSettings) -> io::Result<Config> {
 }
 fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
     io::Error::other(e.to_string())
+}
+
+/// `grpc-message` 头值只接受可见 ASCII（gRPC 规范要求 percent-encode；详细
+/// 错误文本的载体是服务端日志，这里只做最小替换避免非法 header 值）。
+fn grpc_message_header(e: &io::Error) -> String {
+    e.to_string().chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect()
 }
 
 /// 从累积缓冲解出尽可能多的 gRPC 帧并写入 `wr`。
@@ -1136,15 +1198,16 @@ where
 
 struct DuplexConn {
     inner: tokio::io::DuplexStream,
-    /// 4tap：后台泵（dial_h2 spawned task）经 cancel_tx 送达的下行错误——
-    /// 响应头校验失败 / h2 body / hunk 解码错误。poll_read 优先返回该错误
-    /// 而非干净 EOF：数据截断伪装正常关闭是排障黑洞（B 类节点）。
+    /// 4tap：后台泵（dial_h2 或 accept_h2 的 spawned 泵 task）经 cancel_tx 送达
+    /// 的流错误——响应头校验失败 / h2 body / hunk 编解码 / 内层连接读写失败。
+    /// poll_read 优先返回该错误而非干净 EOF：数据截断伪装正常关闭是排障黑洞
+    /// （B 类节点）。
     cancel_rx: Option<tokio::sync::oneshot::Receiver<io::Error>>,
     /// H13：trust-gated 源地址（XFF 采纳或真实 peer；None = 未知）。
     remote: Option<SocketAddr>,
     /// conn-kill guard：持有 dial_h2 的连接驱动/保活泵 task，drop 时 abort——
     /// h2_conn 驱动 future 随之 drop，h2 连接关闭、TCP fd 释放。server 侧
-    /// 构造（with_remote）为 None 不受影响。
+    /// 构造为 None 不受影响。
     _conn_kill: Option<tokio::task::JoinHandle<()>>,
 }
 impl Drop for DuplexConn {
@@ -1152,11 +1215,6 @@ impl Drop for DuplexConn {
         if let Some(task) = self._conn_kill.take() {
             task.abort();
         }
-    }
-}
-impl DuplexConn {
-    fn with_remote(inner: tokio::io::DuplexStream, remote: SocketAddr) -> Self {
-        Self { inner, cancel_rx: None, remote: Some(remote), _conn_kill: None }
     }
 }
 impl AsyncRead for DuplexConn {
@@ -1209,9 +1267,11 @@ impl Connection for DuplexConn {
 
 struct GrpcListener {
     local: SocketAddr,
-    // bd #506：单一 close 广播。`true` → accept 循环退出（listener drop、端口
-    // 释放）且在途 serve task 命中后 drop 连接/h2 状态（Go `grpc.Server.Stop()`）。
-    // sync trait 无法 await 排空；发送端 drop 亦被各 receiver 视为关闭。
+    // bd #506：单一 close 广播。`true` → accept 循环退出（端口/socket 释放），
+    // 在途连接停止收新流并显式 shutdown 各自的任务组（Go `grpc.Server.Stop()`）。
+    // trait 的 `close` 是同步口，不提供等净；「在途归零」发生在各连接任务内的
+    // 显式 shutdown。未显式 close 而 listener 被 drop 时由 Drop 调 close()，属兜底
+    // 的实现事实，非契约保证。
     close: tokio::sync::watch::Sender<bool>,
 }
 
@@ -1782,6 +1842,131 @@ mod tests {
         assert_eq!(rx.borrow().clone(), b"alphabeta", "单流模式服务端必须按 path=Multi 解帧");
     }
 
+    // ===== bd 29mq2：服务端泵错误可见 + 连接错误语义 =====
+
+    /// 极简 warn 捕获 subscriber（同族：xray-app-dns jsonconf 用例）。
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.level() <= &tracing::Level::WARN
+        }
+
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fmt(String);
+            impl tracing::field::Visit for Fmt {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.push_str(&format!("{}={value} ", field.name()));
+                }
+
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut v = Fmt(String::new());
+            event.record(&mut v);
+            self.0.lock().unwrap().push(v.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// bd 29mq2 回归：客户端上行非法 gRPC 帧（compressed flag=2）→ 服务端 `r`
+    /// 泵解码失败。断言 ① warn 留痕（error 本体 + peer）② handler 侧连接以
+    /// Err 结束（修复前干净 EOF＝Ok(0)）③ 客户端收到 grpc-status 13。
+    /// 变异（恢复 `let _ = tokio::try_join!`）⇒ ①②③ 全红。
+    #[tokio::test]
+    async fn listen_pump_decode_failure_is_logged_and_surfaces_as_error() {
+        let capture = LogCapture::default();
+        // 单线程 runtime：spawned 泵 task 在测试线程内 poll，线程级 default 可见。
+        let _guard = tracing::subscriber::set_default(capture.clone());
+
+        let settings = StreamSettings {
+            protocol: "grpc".to_string(),
+            transport_json: Some(serde_json::json!({"serviceName": "MySvc"})),
+            ..StreamSettings::tcp()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<usize, String>>(1);
+        let handler: ConnHandler = Arc::new(move |conn| {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut conn = conn;
+                let mut buf = [0u8; 16];
+                let res = conn.read(&mut buf).await.map_err(|e| e.to_string());
+                let _ = tx.send(res).await;
+            });
+        });
+        let listener = listen("127.0.0.1:0".parse().unwrap(), &settings, handler, Vec::new())
+            .await
+            .expect("listen");
+        let addr = listener.local_addr().unwrap();
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut send_req, conn) = client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/MySvc/Tun")
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut stream) = send_req.send_request(req, false).unwrap();
+        // compressed flag=2：服务端 drain_grpc_frames 必拒（Go checkRecvPayload 同款）。
+        stream
+            .send_data(
+                Bytes::from(vec![0x02, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02, b'h', b'i']),
+                true,
+            )
+            .unwrap();
+
+        // ② handler 侧读必须拿到 Err（而非 Ok(0)）。
+        let handler_res = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("handler read must not hang")
+            .expect("handler must report");
+        let err = handler_res.expect_err("conn must end with Err, not clean EOF");
+        assert!(err.contains("unexpected compressed flag 2"), "unexpected error: {err}");
+
+        // ① 日志留痕：warn 带 error 本体。
+        let logs = capture.0.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|l| l.contains("grpc server stream pump failed")
+                && l.contains("unexpected compressed flag 2")),
+            "pump failure must be logged, got: {logs:?}"
+        );
+
+        // ③ gRPC 语义：客户端收 trailers grpc-status=13。
+        let trailers = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut body = resp_fut.await.unwrap().into_body();
+            while let Some(d) = body.data().await {
+                d.expect("response body must not error");
+            }
+            body.trailers().await.unwrap()
+        })
+        .await
+        .expect("client must observe stream end")
+        .expect("trailers must be present");
+        assert_eq!(trailers.get("grpc-status").map(|v| v.to_str().unwrap()), Some("13"));
+    }
+
     /// bd #505：服务端正常收尾必须发 trailing `grpc-status: 0`（DATA END_STREAM
     /// 不是合法 gRPC 终止；grpc-go 客户端会报 unknown status）。
     #[tokio::test]
@@ -1830,6 +2015,64 @@ mod tests {
             trailers.get("grpc-status").map(|v| v.to_str().unwrap()),
             Some("0"),
             "clean stream end must be grpc-status 0"
+        );
+    }
+
+    /// bd #505：常规收尾序——客户端先 END_STREAM（上行 half-close），handler 收完
+    /// 数据后关连接 → 下行 EOF → 仍必须是 grpc-status 0：上行先结束既不终止流，
+    /// 也不得让随后的下行 EOF 被当成失败。
+    #[tokio::test]
+    async fn listen_clean_end_after_uplink_half_close_sends_status_zero() {
+        let settings = StreamSettings {
+            protocol: "grpc".to_string(),
+            transport_json: Some(serde_json::json!({})),
+            ..StreamSettings::tcp()
+        };
+        // handler 读完一帧就关连接（上行 half-close 不向 handler 传 EOF 是既有行为）。
+        let handler: ConnHandler = Arc::new(|conn| {
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut conn = conn;
+                let mut buf = [0u8; 16];
+                let _ = conn.read(&mut buf).await;
+            });
+        });
+        let listener = listen("127.0.0.1:0".parse().unwrap(), &settings, handler, Vec::new())
+            .await
+            .expect("listen");
+        let addr = listener.local_addr().unwrap();
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut send_req, conn) = client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/GunService/Tun")
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut stream) = send_req.send_request(req, false).unwrap();
+        stream.send_data(Bytes::from(crate::encoding::encode_hunk_frame(b"hi")), true).unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(2), resp_fut)
+            .await
+            .expect("response head")
+            .unwrap();
+        let mut body = resp.into_body();
+        while let Some(d) = body.data().await {
+            d.unwrap();
+        }
+        let trailers = tokio::time::timeout(Duration::from_secs(2), body.trailers())
+            .await
+            .expect("trailers must not hang")
+            .unwrap()
+            .expect("stream end must carry trailers");
+        assert_eq!(
+            trailers.get("grpc-status").map(|v| v.to_str().unwrap()),
+            Some("0"),
+            "uplink half-close followed by downlink EOF must be grpc-status 0"
         );
     }
 
@@ -2207,11 +2450,36 @@ mod tests {
         // 持住 client 半不写不关：hyper 读完前置等待（无 EOF 无数据）→ 挂起。
         let (_client, server) = tokio::io::duplex(64 * 1024);
         let peer: std::net::SocketAddr = "127.0.0.1:65000".parse().unwrap();
-        let serve =
-            tokio::spawn(accept_h2(server, handler, None, false, peer, &[], 7200, 20, false));
+        // 发送端存活到测试结束：关闭广播保持 open，才轮得到 30s 握手兜底窗。
+        let (_close_tx, mut close_rx) = tokio::sync::watch::channel(false);
+        let serve = tokio::spawn(async move {
+            accept_h2(server, handler, None, false, peer, &[], 7200, 20, false, &mut close_rx)
+                .await;
+        });
         // paused：显式快进越过 30s 兜底窗，timeout Elapsed → accept_h2 返回。
         tokio::time::advance(Duration::from_secs(31)).await;
         serve.await.expect("accept_h2 must return after handshake timeout");
+    }
+
+    /// bd #506：h2 握手期（对端静默）listener close 也必须即时切断——bd lfeu 的
+    /// 30s 兜底窗只管「对端不发 preface」，不能让已关闭 listener 的连接再挂 30s。
+    #[tokio::test]
+    async fn accept_h2_close_broadcast_cuts_silent_handshake() {
+        let handler: ConnHandler = Arc::new(|_conn| {
+            panic!("handler must not be called when the listener closes");
+        });
+        let (_client, server) = tokio::io::duplex(64 * 1024);
+        let peer: std::net::SocketAddr = "127.0.0.1:65000".parse().unwrap();
+        let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
+        let serve = tokio::spawn(async move {
+            accept_h2(server, handler, None, false, peer, &[], 7200, 20, false, &mut close_rx)
+                .await;
+        });
+        close_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), serve)
+            .await
+            .expect("close must cut the handshake long before the 30s window")
+            .unwrap();
     }
 
     // ===== 2xgln：h2 并发流上限（raw h2 客户端，忽略 SETTINGS 才能越限）=====
@@ -2288,7 +2556,10 @@ mod tests {
         });
         let serve = tokio::spawn(async move {
             let (tcp, peer) = listener.accept().await.unwrap();
-            accept_h2(tcp, handler, None, false, peer, &[], 7200, 20, false).await;
+            // 关闭广播保持 open：发送端存活到 accept_h2 返回。
+            let (close_tx, mut close) = tokio::sync::watch::channel(false);
+            accept_h2(tcp, handler, None, false, peer, &[], 7200, 20, false, &mut close).await;
+            drop(close_tx);
         });
 
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();

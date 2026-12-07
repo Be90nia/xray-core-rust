@@ -72,10 +72,7 @@ fn expand_env(s: &str) -> Cow<'_, str> {
         || Cow::Borrowed(s),
         |name| {
             Cow::Owned(
-                xray_common::platform::env::EnvFlag::new(name)
-                    .get_value()
-                    .unwrap_or_default()
-                    .to_owned(),
+                xray_common::platform::env::EnvFlag::new(name).get_value().unwrap_or_default(),
             )
         },
     )

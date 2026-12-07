@@ -42,6 +42,13 @@ use crate::{
     validator::{MemoryUser, TimedUserValidator, Validator},
 };
 
+/// AEAD 头阶段的读流失败（Go `OpenVMessAEADHeader` 的 `io.ReadFull` 失败）：
+/// `should_drain=false`（不计 AEAD 层 bytes）但仍进 drain 分支；与初始 16B
+/// authID 短读（`VmessError::Io`，不 drain）区分。
+fn aead_read_failed(e: std::io::Error) -> VmessError {
+    VmessError::AeadReadFailed { msg: e.to_string(), should_drain: false, bytes_read: 0 }
+}
+
 /// Session ID：用于反重放，由 user_uuid + requestBodyKey + requestBodyIV 组成。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId {
@@ -204,7 +211,9 @@ impl<'v> ServerSession<'v> {
                 OpenHeaderError::InvalidKeyLength(n) => {
                     VmessError::Other(format!("cmd_key length mismatch: {n}"))
                 },
-                OpenHeaderError::Io(io) => VmessError::Io(io),
+                // Go encrypt.go:112：AEAD 层读流失败 shouldDrain=false（只 acknowledge
+                // 16B），但仍属 AEAD 阶段 ⇒ 进 drain 分支。
+                OpenHeaderError::Io(io) => aead_read_failed(io),
                 OpenHeaderError::Crypto { msg, should_drain, bytes_read } => {
                     VmessError::AeadReadFailed { msg, should_drain, bytes_read }
                 },
@@ -561,7 +570,7 @@ impl<'v> ServerSession<'v> {
 
         // 2. Async read 26B (18B enc_len + 8B nonce)
         let mut prefix = [0u8; 26];
-        reader.read_exact(&mut prefix).await?;
+        reader.read_exact(&mut prefix).await.map_err(aead_read_failed)?;
 
         // 3. Decrypt length inline to determine payload size
         let nonce_bytes: &[u8] = &prefix[18..26];
@@ -592,7 +601,7 @@ impl<'v> ServerSession<'v> {
 
         // 4. Async read encrypted payload
         let mut enc_payload = vec![0u8; usize::from(payload_len) + 16];
-        reader.read_exact(&mut enc_payload).await?;
+        reader.read_exact(&mut enc_payload).await.map_err(aead_read_failed)?;
 
         // 5. Construct cursor with all header bytes and call sync open
         let mut all = Vec::with_capacity(26 + enc_payload.len());

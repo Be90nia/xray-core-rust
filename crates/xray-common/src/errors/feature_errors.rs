@@ -23,6 +23,7 @@ pub fn print_deprecated_feature_warning(feature: &str, migrate_feature: &str) {
 /// 返回「已移除」特性错误；`migrate_feature` 为空时省略迁移目标。
 ///
 /// 对应 Go `PrintRemovedFeatureError`（返回 error 而非日志）。
+#[track_caller]
 pub fn print_removed_feature_error(feature: &str, migrate_feature: &str) -> Error {
     Error::new(removed_feature_message(feature, migrate_feature))
 }
@@ -113,8 +114,9 @@ mod tests {
     #[test]
     fn removed_error_with_migrate_aligns_go() {
         // Go feature_errors.go:27；与 xray-conf ConfError::Removed 文案一致。
+        // Display 现在额外带 caller 位置，Go 文案断言走 message()。
         assert_eq!(
-            print_removed_feature_error("legacy reverse", "VLESS Reverse Proxy").to_string(),
+            print_removed_feature_error("legacy reverse", "VLESS Reverse Proxy").message(),
             "The feature legacy reverse has been removed and migrated to VLESS Reverse \
              Proxy. Please update your config(s) according to release note and documentation."
         );
@@ -124,7 +126,7 @@ mod tests {
     fn removed_error_without_migrate_aligns_go() {
         // Go feature_errors.go:29
         assert_eq!(
-            print_removed_feature_error("old transport", "").to_string(),
+            print_removed_feature_error("old transport", "").message(),
             "The feature old transport has been removed. Please update your config(s) \
              according to release note and documentation."
         );

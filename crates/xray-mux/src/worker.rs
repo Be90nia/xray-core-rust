@@ -324,7 +324,10 @@ impl ServerWorker {
         // payload Buffer（cap 8KB、len 常小）走 BufferedWriter 缓冲分支会滞
         // 留到 close 才落盘。
         let mut output = BufferedWriter::new(link.writer);
-        output.set_buffered(false);
+        output
+            .set_buffered(false)
+            .await
+            .map_err(|e| ServerError::DispatchFailed(format!("disable output buffering: {e}")))?;
         // 写入 New frame 的 data 到 session.output（在 spawn 反向 task 前同步完成，
         // 对齐 Go handleStatusNew 中 `buf.Copy(rr, s.output)` 的语义）
         if !data.is_empty() {
@@ -433,7 +436,10 @@ impl ServerWorker {
         // ponytail: miss 路径建新上游；hit 路径复用旧上游（zv9l 已对齐 Go
         // server.go:216-260），两条路径在此汇合收尾。
         let mut output = BufferedWriter::new(link.writer);
-        output.set_buffered(false);
+        output
+            .set_buffered(false)
+            .await
+            .map_err(|e| ServerError::DispatchFailed(format!("disable output buffering: {e}")))?;
         if !data.is_empty() {
             output
                 .write_multi_buffer_impl(MultiBuffer::from_buffer(data))
@@ -1022,7 +1028,7 @@ mod tests {
         let worker = ServerWorker::new(Arc::new(MockDispatcher));
         let session = Session::new(5, TransferType::Stream);
         let mut output = BufferedWriter::new(Box::new(FailingWriter));
-        output.set_buffered(false);
+        output.set_buffered(false).await.expect("disable output buffering");
         session.set_output(output).await;
         let session = worker.session_manager.add(session).await.expect("add session");
 
@@ -1070,7 +1076,7 @@ mod tests {
         let worker = ServerWorker::new(Arc::new(MockDispatcher));
         let session = Session::new(7, TransferType::Stream);
         let mut output = BufferedWriter::new(Box::new(GatedWriter { gate: Arc::clone(&gate) }));
-        output.set_buffered(false);
+        output.set_buffered(false).await.expect("disable output buffering");
         session.set_output(output).await;
         let session = worker.session_manager.add(session).await.expect("add session");
 
