@@ -91,28 +91,50 @@ pub(crate) fn parse_grpc_config(json: Option<&serde_json::Value>) -> io::Result<
     let get_bool = |camel: &str, snake: &str| {
         obj.get(camel).or_else(|| obj.get(snake)).and_then(|x| x.as_bool()).unwrap_or(false)
     };
-    let get_i32 = |camel: &str, snake: &str| {
-        obj.get(camel).or_else(|| obj.get(snake)).and_then(|x| x.as_i64()).unwrap_or(0) as i32
-    };
+    // int32 字段：越界/非整数一律拒启（Go `encoding/json` 解 int32 同样在
+    // Unmarshal 阶段报错，不是静默落零；bd #610）。camel/snake 同一校验路径。
+    let get_i32 = |camel: &str, snake: &str| get_i32_field(obj, camel, snake);
 
     // 缺省 0 = 不发 keepalive（Go `dial.go:166-172` 只在 >0 时装参数）；缺省 30 会被
     // grpc-go 服务端 `too_many_pings` GOAWAY（bd x0v47，见 `Config::idle_timeout` doc）。
-    let idle_timeout = obj
-        .get("idleTimeout")
-        .or_else(|| obj.get("idle_timeout"))
-        .and_then(|x| x.as_i64())
-        .map(|v| v as i32)
-        .unwrap_or(0);
-
     Ok(Config {
         authority: get_str("authority", "authority"),
         service_name: get_str("serviceName", "service_name"),
         multi_mode: get_bool("multiMode", "multi_mode"),
-        idle_timeout,
-        health_check_timeout: get_i32("healthCheckTimeout", "health_check_timeout"),
+        idle_timeout: get_i32("idleTimeout", "idle_timeout")?,
+        health_check_timeout: get_i32("healthCheckTimeout", "health_check_timeout")?,
         permit_without_stream: get_bool("permitWithoutStream", "permit_without_stream"),
-        initial_windows_size: get_i32("initialWindowSize", "initial_windows_size"),
+        initial_windows_size: get_i32("initialWindowSize", "initial_windows_size")?,
         user_agent: get_str("userAgent", "user_agent"),
+    })
+}
+
+/// 读取 int32 配置字段（camel/snake 双写法）。
+///
+/// 字段缺失或 `null` → 0（Go `encoding/json` 对非指针 int 字段的同义行为）；
+/// 非整数值或超出 `i32` 范围 → `InvalidData`（带字段名，bd #610）。
+fn get_i32_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    camel: &str,
+    snake: &str,
+) -> io::Result<i32> {
+    let Some(v) = obj.get(camel).or_else(|| obj.get(snake)) else {
+        return Ok(0);
+    };
+    if v.is_null() {
+        return Ok(0);
+    }
+    let n = v.as_i64().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("grpcSettings.{camel} must be an integer"),
+        )
+    })?;
+    i32::try_from(n).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("grpcSettings.{camel} out of int32 range: {n}"),
+        )
     })
 }
 
@@ -435,5 +457,56 @@ mod tests {
         assert_eq!(cfg_server.service_name(), "A/B");
         assert_eq!(cfg_server.tun_stream_name(), "Tun");
         assert_eq!(cfg_server.tun_multi_stream_name(), "TunMulti");
+    }
+
+    fn parse_one(field: &str, value: serde_json::Value) -> io::Result<Config> {
+        let mut obj = serde_json::Map::new();
+        obj.insert(field.to_string(), value);
+        parse_grpc_config(Some(&serde_json::Value::Object(obj)))
+    }
+
+    /// bd #610：int32 字段越界或非整数必须拒启（Go `encoding/json` 解 int32
+    /// 字段在 Unmarshal 阶段即报错，不是静默落零/回绕）。
+    #[test]
+    fn config_rejects_out_of_range_and_non_integer_i32() {
+        let out_of_range = [
+            ("idleTimeout", serde_json::json!(2147483648i64)),
+            ("idle_timeout", serde_json::json!(-2147483649i64)),
+            ("healthCheckTimeout", serde_json::json!(4294967296i64)),
+            ("health_check_timeout", serde_json::json!(2147483648i64)),
+            ("initialWindowSize", serde_json::json!(-2147483649i64)),
+            ("initial_windows_size", serde_json::json!(4294967296u64)),
+        ];
+        for (field, value) in out_of_range {
+            let err = parse_one(field, value).expect_err(field);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{field}: {err}");
+            // 报错带字段名（camelCase 规范名），值原样回显。
+            assert!(err.to_string().contains("int32 range"), "{field}: {err}");
+        }
+        for (field, value) in
+            [("idleTimeout", serde_json::json!(1.5)), ("idle_timeout", serde_json::json!("30"))]
+        {
+            let err = parse_one(field, value).expect_err(field);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{field}: {err}");
+            assert!(err.to_string().contains("must be an integer"), "{field}: {err}");
+        }
+    }
+
+    /// bd #610：i32 边界值接受；字段缺失/null 仍保持零缺省。
+    #[test]
+    fn config_accepts_i32_boundaries_and_preserves_defaults() {
+        let parsed = parse_grpc_config(Some(&serde_json::json!({
+            "idleTimeout": 2147483647i64,
+            "healthCheckTimeout": -2147483648i64,
+            "initial_window_size": 0,
+        })))
+        .expect("i32 boundary values must be accepted");
+        assert_eq!(parsed.idle_timeout, i32::MAX);
+        assert_eq!(parsed.health_check_timeout, i32::MIN);
+        assert_eq!(parsed.initial_windows_size, 0);
+
+        let parsed = parse_grpc_config(Some(&serde_json::json!({"idleTimeout": null})))
+            .expect("null stays default");
+        assert_eq!(parsed.idle_timeout, 0);
     }
 }
