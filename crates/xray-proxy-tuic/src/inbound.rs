@@ -126,11 +126,40 @@ pub struct TuicInboundHandler {
     cert_der: parking_lot::Mutex<Option<Vec<u8>>>,
     /// 实际监听端口（start 后有效；listen 配置 0 时由 OS 分配）。
     local_port: std::sync::atomic::AtomicU16,
+    /// 生命周期串行化（bd 6eeyv）：start 的「置位 → 建端点 → 发布 slot」与
+    /// close 的「复位 → 取走 slot → 关端点」互斥。临界区内无 await（建端点全同步），
+    /// 故 close 与启动并发时不会出现「close 完成后迟到的 endpoint 又被发布」。
+    lifecycle: parking_lot::Mutex<()>,
 }
 
 struct InboundSlot {
     endpoint: Arc<quinn::Endpoint>,
     _accept_task: Spawned<()>,
+}
+
+/// 启动事务回滚（bd 6eeyv）：任一 fallible 步骤早退时 Drop 复位 `started`，
+/// 只有 endpoint + accept task 已发布进 slot 才 `disarm`——失败不留假 started。
+struct StartRollback<'a> {
+    started: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a> StartRollback<'a> {
+    fn new(started: &'a AtomicBool) -> Self {
+        Self { started, armed: true }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.started.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 impl TuicInboundHandler {
@@ -147,6 +176,7 @@ impl TuicInboundHandler {
             injected_exit: Arc::new(Notify::new()),
             cert_der: parking_lot::Mutex::new(None),
             local_port: std::sync::atomic::AtomicU16::new(0),
+            lifecycle: parking_lot::Mutex::new(()),
         })
     }
 
@@ -278,9 +308,14 @@ impl TuicInboundHandler {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        // 生命周期互斥（bd 6eeyv）：close 并发时要么看到已发布的 slot 并关掉，
+        // 要么等本事务结束后再关——不会出现 close 之后迟到发布。
+        let _lifecycle = self.lifecycle.lock();
         if self.started.swap(true, Ordering::SeqCst) {
             return Err(InboundError::AlreadyStarted(self.tag.clone()));
         }
+        // 未成功发布前任何早退（含 `?`）都由 Drop 复位 started。
+        let rollback = StartRollback::new(&self.started);
 
         let server_cfg = self
             .build_server_config()
@@ -306,9 +341,6 @@ impl TuicInboundHandler {
         let local_addr = endpoint
             .local_addr()
             .map_err(|e| InboundError::ListenError(format!("tuic local_addr: {e}")))?;
-
-        self.local_port.store(local_addr.port(), std::sync::atomic::Ordering::SeqCst);
-        INBOUND_LOG.info(format!("tuic inbound listening tag={} addr={}", self.tag, local_addr));
 
         let uuid = self.config.uuid;
         let password = self.config.password.clone();
@@ -398,6 +430,10 @@ impl TuicInboundHandler {
 
         let mut slot = self.slot.lock();
         *slot = Some(InboundSlot { endpoint, _accept_task: accept_task });
+        // 端点与 accept task 已原子发布 ⇒ 启动事务成功，回滚守卫撤防。
+        self.local_port.store(local_addr.port(), std::sync::atomic::Ordering::SeqCst);
+        rollback.disarm();
+        INBOUND_LOG.info(format!("tuic inbound listening tag={} addr={}", self.tag, local_addr));
         Ok(exit_rx)
     }
 }
@@ -414,6 +450,9 @@ impl InboundHandler for TuicInboundHandler {
     }
 
     async fn close(&self) -> std::result::Result<(), InboundError> {
+        // 与 start 共用生命周期锁（bd 6eeyv）：等待在飞启动事务落定后才取 slot，
+        // 保证「close 完成后不存在迟到的 endpoint 发布」；本临界区无 await。
+        let _lifecycle = self.lifecycle.lock();
         self.started.store(false, Ordering::SeqCst);
         let slot = self.slot.lock().take();
         if let Some(s) = slot {
@@ -804,5 +843,96 @@ mod auth_window_tests {
 
         handler.close().await.ok();
         ep.close(0u32.into(), b"test done");
+    }
+}
+
+#[cfg(test)]
+mod start_lifecycle_tests {
+    use super::*;
+
+    fn make_handler_at(listen: std::net::SocketAddr) -> TuicInboundHandler {
+        TuicInboundHandler::new(
+            "start-lifecycle-test",
+            TuicInboundConfig {
+                listen,
+                server_name: "localhost".to_string(),
+                uuid: Uuid::new_v4(),
+                password: "start-lifecycle".to_string(),
+                cert_der: None,
+                key_der: None,
+                congestion_control: None,
+                brutal_up_bps: 0,
+                sockopt: Default::default(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// bd 6eeyv 验收：占用端口 → start 失败 → 释放端口 → 不 close 直接重试成功。
+    /// 修复前 `started` 在 bind 失败后残留 true ⇒ 第二次 start 返回 AlreadyStarted。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_recovers_after_bind_failure() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let occupied = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("occupy udp port");
+        let addr = occupied.local_addr().unwrap();
+        let handler = make_handler_at(addr);
+
+        let err = handler.start().await.expect_err("occupied udp port must fail");
+        assert!(matches!(err, InboundError::ListenError(_)), "expected ListenError, got {err:?}");
+        assert!(!handler.main_task_started(), "失败后 slot 必须为空");
+
+        // 仍占用 → 第二次必须是同类 ListenError（不是 false-started 的 AlreadyStarted）。
+        let err2 = handler.start().await.expect_err("port still occupied");
+        assert!(
+            matches!(err2, InboundError::ListenError(_)),
+            "bind 失败后 started 未复位（假 started）: {err2:?}"
+        );
+
+        drop(occupied);
+        handler.start().await.expect("释放端口后重试必须成功（无需中间 close）");
+        assert!(handler.main_task_started(), "成功后 slot 必须发布");
+        handler.close().await.expect("close");
+
+        // start/close 反复往返幂等（不泄漏端点/任务）；用 OS 分配端口，
+        // 避免固定端口关闭后驱动回收 socket 的瞬时竞态。
+        let cycles = make_handler_at("127.0.0.1:0".parse().unwrap());
+        cycles.start().await.expect("start on ephemeral port");
+        cycles.close().await.expect("close");
+        cycles.start().await.expect("restart after close");
+        cycles.close().await.expect("close again");
+        assert!(!cycles.main_task_started());
+    }
+
+    /// bd 6eeyv 验收：配置错误（证书/私钥不可解析）→ start 失败 →
+    /// `started` 必须已复位（重试得到同类 ListenError 而非 AlreadyStarted），
+    /// slot 保持为空。
+    #[tokio::test]
+    async fn start_config_failure_resets_state() {
+        let handler = TuicInboundHandler::new(
+            "start-config-failure-test",
+            TuicInboundConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: "localhost".to_string(),
+                uuid: Uuid::new_v4(),
+                password: "start-config".to_string(),
+                // 畸形 DER：rustls 建 server config 必失败。
+                cert_der: Some(vec![1, 2, 3]),
+                key_der: Some(vec![1, 2, 3]),
+                congestion_control: None,
+                brutal_up_bps: 0,
+                sockopt: Default::default(),
+            },
+        )
+        .unwrap();
+
+        let err = handler.start().await.expect_err("malformed cert/key must fail");
+        assert!(matches!(err, InboundError::ListenError(_)), "expected ListenError, got {err:?}");
+        assert!(!handler.main_task_started(), "配置失败后 slot 必须为空");
+
+        let err2 = handler.start().await.expect_err("still malformed");
+        assert!(
+            matches!(err2, InboundError::ListenError(_)),
+            "配置失败后 started 未复位（假 started）: {err2:?}"
+        );
     }
 }
