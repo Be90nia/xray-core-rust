@@ -6,28 +6,57 @@
 //! |---|---|
 //! | `r.SetURL(u)`：出站 scheme/host 取 `MasqUrl`；path = `joinURLPath(MasqUrl.path, 入站 path)`；query = `MasqUrl.query` + "&" + 入站 query；`r.Out.Host = ""` | [`MasqTarget`] 解析 + `join_url_path` / `join_query` |
 //! | `if !MasqUrlRewriteHost { r.Out.Host = r.In.Host }` | `rewrite_host=false`（**Go 默认**）→ Host 头保留**客户端原始 Host**；`true` → Host 头 = 上游 authority |
-//! | `MasqUrlInsecure`（仅 http/https）→ 上游 TLS `InsecureSkipVerify` | `tls_connector` 的 `insecure` 分支（跳过证书校验） |
+//! | `MasqUrlInsecure`（仅 http/https）→ 上游 TLS `InsecureSkipVerify` | `tls_client_config` 的 `insecure` 分支（跳过证书校验） |
 //! | Rewrite 前剥除客户端自带 `X-Forwarded-*` | `strip_forwarded_headers` |
 //! | `if MasqUrlXForwarded { r.SetXForwarded() }` | [`ProxyMasqHandler::with_x_forwarded`]：注入 XFF（客户端 IP）/ XFH（入站 Host）/ XFP（`https`，hysteria 恒 QUIC+TLS） |
 //! | hop-by-hop 头不转发（Go `ReverseProxy`） | `HOP_BY_HOP` |
 //! | `ErrorHandler` → `502 Bad Gateway` | `proxy_bad_gateway` |
+//! | 上游连接复用（Go `http.Transport` 连接池） | hyper-util legacy 连接池：TLS 配置每 handler 只建一次，空闲 90s / 每 host 8 条（池随 handler（listener）drop 关闭） |
 //! | scheme `""`/`unix` → unix socket 上游 | 未实现：构造期报错（Rust 侧无 unix socket 上游面） |
 //!
 //! 未对齐（已知偏差，报告登记）：Go 的 `cleanQueryParams`（丢弃不可解析的 query
-//! 参数）、Go 的连接池（`MaxIdleConns=100`；本实现每请求一次连接，伪装面低频可接受）。
+//! 参数）。
+//!
+//! 资源边界（票 #225）：整段上游交换受 `UPSTREAM_TIMEOUT` 绝对截止时间约束，
+//! 响应体受 `MAX_UPSTREAM_BODY_BYTES` 上限约束；两者只在测试里可调（无配置面）。
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Request,
     header::{HeaderName, HeaderValue},
 };
-use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite};
+use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioTimer},
+};
 
 use crate::hub::{MasqRequest, MasqResponse, MasqueradeHandler};
+
+/// 上游整段交换（DNS/TCP 连接 + TLS 握手 + 请求 + 响应体）的**绝对**截止时间
+/// （票 #225）。
+///
+/// 一个 deadline 包住整段：body 分块慢速到达（trickle）不会重置计时，
+/// 慢连接/停摆上游无法无限占用 Hysteria 的 masquerade 任务与 H3 流。
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 上游响应体字节上限（票 #225；与入站 masquerade body 的 8 MiB 同档）。
+///
+/// 超限即报错 → 502，不保留完整 body（`Limited` 逐帧判定后中止）。
+const MAX_UPSTREAM_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// 上游连接池空闲超时（Go `http.Transport.IdleConnTimeout` 缺省 90s，同值）。
+const UPSTREAM_POOL_IDLE: Duration = Duration::from_secs(90);
+
+/// 每 host 保留的空闲连接数上界：8 条（反代目标通常只有单一 origin，取比 Go
+/// `http.Transport` 的每 host 缺省更宽的值，覆盖并发的伪装请求）。
+const UPSTREAM_POOL_MAX_IDLE_PER_HOST: usize = 8;
+
+/// 反代上游 HTTP 客户端（hyper-util 连接池：按 scheme+authority 复用 TCP/TLS/HTTP/1.1）。
+type UpstreamClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// hop-by-hop 头（Go `ReverseProxy` 不转发；RFC 7230 §6.1）。
 const HOP_BY_HOP: &[&str] = &[
@@ -49,13 +78,10 @@ const FORWARDED_HEADERS: &[&str] =
 /// 上游 URL 解析结果（Go `url.Parse(config.MasqUrl)`）。
 #[derive(Debug, Clone)]
 pub struct MasqTarget {
-    /// `http` / `https`。
+    /// `http` / `https`（URI scheme 与连接池选路用）。
     scheme: String,
-    /// 主机名（TLS SNI / DNS 用，不含端口）。
-    host: String,
-    /// 端口（缺省 http=80 / https=443）。
-    port: u16,
-    /// URL 里显式写的 authority（Host 头用；Go `URL.Host` 保留原样，含端口）。
+    /// URL 里显式写的 authority（URI authority 与 Host 头用；Go `URL.Host`
+    /// 保留原样，含端口）。端口合法性在解析期已校验。
     authority: String,
     /// `MasqUrl` 的 path（参与 `joinURLPath`）。
     path: String,
@@ -87,38 +113,35 @@ pub fn parse_masq_target(url: &str) -> Result<MasqTarget, String> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
-    let (host, port, authority) = split_authority(authority, &scheme)?;
     let (path, query) = match path_query.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (path_query.to_string(), String::new()),
     };
-    Ok(MasqTarget { scheme, host, port, authority, path, query })
+    Ok(MasqTarget { scheme, authority: split_authority(authority)?, path, query })
 }
 
-/// authority → (host, port, 原样 authority)；IPv6 `[::1]:port` 形态。
-fn split_authority(authority: &str, scheme: &str) -> Result<(String, u16, String), String> {
-    let default_port = if scheme == "https" { 443 } else { 80 };
+/// 校验 authority 的端口并原样返回（IPv6 `[::1]:port` 形态；缺省端口不补全——
+/// Go `URL.Host` 保留原样）。端口非法 = 配置错误（Go `Listen` 期报错）。
+fn split_authority(authority: &str) -> Result<String, String> {
+    if authority.is_empty() {
+        return Err("masq url missing authority".into());
+    }
     if let Some(stripped) = authority.strip_prefix('[') {
         let Some(close) = stripped.find(']') else {
             return Err(format!("masq url bad ipv6 authority: {authority}"));
         };
-        let host = &stripped[..close];
         let tail = &stripped[close + 1..];
-        let (port, raw) = match tail.strip_prefix(':') {
-            Some(p) => (
-                p.parse::<u16>().map_err(|_| format!("masq url bad port: {p}"))?,
-                authority.to_string(),
-            ),
-            None => (default_port, authority.to_string()),
-        };
-        return Ok((host.to_string(), port, raw));
+        if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| format!("masq url bad port: {p}"))?;
+        }
+        return Ok(authority.to_string());
     }
     match authority.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-            let port = p.parse::<u16>().map_err(|_| format!("masq url bad port: {p}"))?;
-            Ok((h.to_string(), port, authority.to_string()))
+        Some((_, p)) => {
+            p.parse::<u16>().map_err(|_| format!("masq url bad port: {p}"))?;
+            Ok(authority.to_string())
         },
-        _ => Ok((authority.to_string(), default_port, authority.to_string())),
+        None => Ok(authority.to_string()),
     }
 }
 
@@ -153,10 +176,13 @@ fn strip_forwarded_headers(headers: &mut HashMap<String, String>) {
     });
 }
 
-/// 上游 TLS 连接器（`MasqUrlInsecure` → 跳过证书校验）。
-fn tls_connector(insecure: bool) -> Result<tokio_rustls::TlsConnector, String> {
+/// 上游 TLS 客户端配置（`MasqUrlInsecure` → 跳过证书校验）。
+///
+/// 每 handler 只建一次（票 #225）：旧实现每请求重建 root store / ClientConfig /
+/// TLS connector 并重新握手，反代面每次请求白付一次 TLS 状态构造。
+fn tls_client_config(insecure: bool) -> rustls::ClientConfig {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let config = if insecure {
+    if insecure {
         rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify))
@@ -165,13 +191,23 @@ fn tls_connector(insecure: bool) -> Result<tokio_rustls::TlsConnector, String> {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
-    };
-    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+    }
 }
 
-/// 上游 IO（明文 TCP 或 TLS）——`dyn` 需要单一主 trait，故用组合 trait。
-trait UpstreamIo: AsyncRead + AsyncWrite {}
-impl<T: AsyncRead + AsyncWrite> UpstreamIo for T {}
+/// 建上游连接池客户端（票 #225）：TCP/TLS/HTTP 状态按 origin 复用，空闲超时与
+/// 每 host 空闲上限有界；池随 handler（listener）drop 关闭。
+fn build_upstream_client(insecure: bool) -> UpstreamClient {
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(tls_client_config(insecure))
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(UPSTREAM_POOL_IDLE)
+        .pool_max_idle_per_host(UPSTREAM_POOL_MAX_IDLE_PER_HOST)
+        .pool_timer(TokioTimer::new())
+        .build(connector)
+}
 
 /// `MasqUrlInsecure` 的校验器：接受任意证书（Go `InsecureSkipVerify`）。
 #[derive(Debug)]
@@ -230,17 +266,28 @@ pub struct ProxyMasqHandler {
     target: Result<MasqTarget, String>,
     /// `MasqUrlRewriteHost`：false（Go 默认）保留客户端原始 Host。
     rewrite_host: bool,
-    /// `MasqUrlInsecure`：跳过上游 TLS 证书校验。
-    insecure: bool,
     /// `MasqUrlXForwarded`：注入 `X-Forwarded-For/Host/Proto`（Go `r.SetXForwarded()`）。
     x_forwarded: bool,
+    /// 上游连接池客户端（票 #225；TLS 配置已在此内固化，pool 随 handler drop 关闭）。
+    client: UpstreamClient,
+    /// 整段上游交换的绝对截止时间（票 #225）。
+    upstream_timeout: Duration,
+    /// 上游响应体字节上限（票 #225）。
+    upstream_body_cap: usize,
 }
 
 impl ProxyMasqHandler {
     /// 构造反代 handler（对应 Go `Listen` 的 `"proxy"` 分支）。
     #[must_use]
     pub fn new(url: &str, rewrite_host: bool, insecure: bool) -> Self {
-        Self { target: parse_masq_target(url), rewrite_host, insecure, x_forwarded: false }
+        Self {
+            target: parse_masq_target(url),
+            rewrite_host,
+            x_forwarded: false,
+            client: build_upstream_client(insecure),
+            upstream_timeout: UPSTREAM_TIMEOUT,
+            upstream_body_cap: MAX_UPSTREAM_BODY_BYTES,
+        }
     }
 
     /// `MasqUrlXForwarded`（Go `hub.go:254`）：反代请求注入 `X-Forwarded-*`。
@@ -250,53 +297,36 @@ impl ProxyMasqHandler {
         self
     }
 
+    /// 测试用：收紧上游 deadline / body 上限（生产无配置面）。
+    #[cfg(test)]
+    fn with_upstream_limits(mut self, timeout: Duration, body_cap: usize) -> Self {
+        self.upstream_timeout = timeout;
+        self.upstream_body_cap = body_cap;
+        self
+    }
+
     /// 反代一次请求（Go `ReverseProxy.ServeHTTP`）。
-    async fn forward(
-        target: &MasqTarget,
-        rewrite_host: bool,
-        insecure: bool,
-        x_forwarded: bool,
-        req: MasqRequest,
-    ) -> Result<MasqResponse, String> {
+    ///
+    /// 票 #225：连接/TLS 状态来自 [`Self::client`] 的池（按 origin 复用）；整段
+    /// 交换受 [`Self::upstream_timeout`] 绝对截止时间约束（trickle 不重置）；响应体
+    /// 受 [`Self::upstream_body_cap`] 上限约束（超限中止，不保留完整 body）。
+    async fn forward(&self, req: MasqRequest) -> Result<MasqResponse, String> {
+        let target = self.target.as_ref().map_err(Clone::clone)?;
         let (in_path, in_query) = match req.path.split_once('?') {
             Some((p, q)) => (p.to_string(), q.to_string()),
             None => (req.path.clone(), String::new()),
         };
         let path = join_url_path(&target.path, &in_path);
         let query = join_query(&target.query, &in_query);
-        let uri = if query.is_empty() { path } else { format!("{path}?{query}") };
-
-        // 连接上游（DNS + TCP；TLS 由 scheme 决定）。
-        let stream = tokio::net::TcpStream::connect((target.host.as_str(), target.port))
-            .await
-            .map_err(|e| format!("connect upstream: {e}"))?;
-        let io: Box<dyn UpstreamIo + Unpin + Send> = if target.scheme == "https" {
-            let connector = tls_connector(insecure)?;
-            let name = rustls::pki_types::ServerName::try_from(target.host.clone())
-                .map_err(|e| format!("bad server name: {e}"))?;
-            let tls =
-                connector.connect(name, stream).await.map_err(|e| format!("tls handshake: {e}"))?;
-            Box::new(tls)
-        } else {
-            Box::new(stream)
-        };
-
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(|e| format!("upstream handshake: {e}"))?;
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "②豁免（bd kwevg · §3.5.6）：上游 HTTP/1.1 连接驱动任务（hyper conn）；随上游响应/错误结束即退出，生命周期短于本 handler，句柄无需持有，不迁托管口"
-        )]
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let path_and_query = if query.is_empty() { path } else { format!("{path}?{query}") };
+        // 连接池按 URI 的 scheme+authority 选路：必须给绝对 URI（旧实现直连可用相对 path）。
+        let uri = format!("{}://{}{}", target.scheme, target.authority(), path_and_query);
 
         // 请求头：剥 hop-by-hop + 客户端转发头；Host 按 MasqUrlRewriteHost 语义。
         let mut headers = req.headers.clone();
         strip_forwarded_headers(&mut headers);
         headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
-        let host_header = if rewrite_host {
+        let host_header = if self.rewrite_host {
             target.authority().to_string()
         } else if !req.host.is_empty() {
             req.host.clone()
@@ -308,7 +338,7 @@ impl ProxyMasqHandler {
         // `SplitHostPort` 失败则不写），XFH = 入站 Host（Go 无条件 Set），XFP = https
         // （hysteria 恒 QUIC+TLS；quic-go `http3/server_conn.go:165-167` 给 h3 请求填了
         // 非 nil `req.TLS` ⇒ Go 侧取值同为 "https"）。
-        if x_forwarded {
+        if self.x_forwarded {
             if let Some(ip) = req.remote_ip {
                 headers.insert("x-forwarded-for".to_string(), ip.to_string());
             }
@@ -331,21 +361,31 @@ impl ProxyMasqHandler {
             .body(Full::new(Bytes::from(req.body)))
             .map_err(|e| format!("build request: {e}"))?;
 
-        let response =
-            sender.send_request(request).await.map_err(|e| format!("upstream request: {e}"))?;
-        let (parts, body) = response.into_parts();
-        let bytes = body.collect().await.map_err(|e| format!("upstream body: {e}"))?.to_bytes();
-        let mut out_headers = HashMap::new();
-        for (name, value) in parts.headers.iter() {
-            let lower = name.as_str().to_ascii_lowercase();
-            if HOP_BY_HOP.contains(&lower.as_str()) {
-                continue;
+        let exchange = async {
+            let response =
+                self.client.request(request).await.map_err(|e| format!("upstream request: {e}"))?;
+            let (parts, body) = response.into_parts();
+            let bytes = Limited::new(body, self.upstream_body_cap)
+                .collect()
+                .await
+                .map_err(|e| format!("upstream body: {e}"))?
+                .to_bytes();
+            let mut out_headers = HashMap::new();
+            for (name, value) in parts.headers.iter() {
+                let lower = name.as_str().to_ascii_lowercase();
+                if HOP_BY_HOP.contains(&lower.as_str()) {
+                    continue;
+                }
+                if let Ok(v) = value.to_str() {
+                    out_headers.insert(name.as_str().to_string(), v.to_string());
+                }
             }
-            if let Ok(v) = value.to_str() {
-                out_headers.insert(name.as_str().to_string(), v.to_string());
-            }
-        }
-        Ok((parts.status.as_u16(), out_headers, bytes.to_vec()))
+            Ok::<MasqResponse, String>((parts.status.as_u16(), out_headers, bytes.to_vec()))
+        };
+        // 一个绝对 deadline 包住整段交换：慢 connect / TLS / 请求 / body trickle 都算在内。
+        tokio::time::timeout(self.upstream_timeout, exchange)
+            .await
+            .map_err(|_| format!("upstream timeout after {:?}", self.upstream_timeout))?
     }
 }
 
@@ -377,19 +417,11 @@ impl MasqueradeHandler for ProxyMasqHandler {
         &self,
         req: MasqRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MasqResponse> + Send>> {
-        let target = self.target.clone();
-        let rewrite_host = self.rewrite_host;
-        let insecure = self.insecure;
-        let x_forwarded = self.x_forwarded;
+        // handler 本身 Clone（client 为 Arc 句柄）：把副本移进 'static future，
+        // 请求期间池/TLS 状态共享，drop 副本不关池。
+        let this = self.clone();
         Box::pin(async move {
-            let target = match &target {
-                Ok(t) => t.clone(),
-                Err(e) => {
-                    crate::LOG.debug(format!("masq proxy target invalid: {e}"));
-                    return proxy_bad_gateway(e);
-                },
-            };
-            match Self::forward(&target, rewrite_host, insecure, x_forwarded, req).await {
+            match this.forward(req).await {
                 Ok(resp) => resp,
                 Err(e) => {
                     crate::LOG.debug(format!("masq proxy error: {e}"));
@@ -641,24 +673,23 @@ mod tests {
     fn masq_target_parsing() {
         let t = parse_masq_target("http://example.com:8080/base?x=1").expect("parse");
         assert_eq!(t.scheme, "http");
-        assert_eq!(t.host, "example.com");
-        assert_eq!(t.port, 8080);
         assert_eq!(t.authority(), "example.com:8080");
         assert_eq!(t.path, "/base");
         assert_eq!(t.query, "x=1");
 
+        // 缺省端口不补全（Go `URL.Host` 原样保留）。
         let t = parse_masq_target("https://example.com").expect("parse");
-        assert_eq!(t.port, 443);
+        assert_eq!(t.scheme, "https");
         assert_eq!(t.authority(), "example.com");
 
         assert!(parse_masq_target("example.com").is_err(), "缺 scheme 必须报错");
         assert!(parse_masq_target("unix:/tmp/s.sock").is_err(), "unix scheme 未实现");
+        assert!(parse_masq_target("http://example.com:bad/").is_err(), "端口非法必须报错");
     }
 
-    /// 上游沉默时**不早退**（Go 默认 transport 无响应头超时：`ResponseHeaderTimeout`
-    /// 零值 → 一直等；本实现同款，不擅自加超时）。
+    /// 票 #225：上游沉默 → 绝对 deadline 到点回 502（trickle 不重置，任务不无限占用）。
     #[tokio::test]
-    async fn proxy_silent_upstream_does_not_early_return() {
+    async fn proxy_silent_upstream_times_out_to_502() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         xray_common::testing::spawn("masq-proxy-silent-upstream", async move {
@@ -667,10 +698,91 @@ mod tests {
                 drop(sock);
             }
         });
+        let handler = ProxyMasqHandler::new(&format!("http://127.0.0.1:{port}/"), false, false)
+            .with_upstream_limits(Duration::from_millis(200), 1024);
+        let started = std::time::Instant::now();
+        let resp = handler.serve_request(masq_request("GET", "/", "h", "")).await;
+        assert_eq!(resp.0, 502, "上游沉默超 deadline → 502");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "deadline 必须收敛，实耗 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 票 #225：上游响应体超上限 → 502，不因 body 大小无界增长。
+    #[tokio::test]
+    async fn proxy_rejects_oversized_upstream_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        xray_common::testing::spawn("masq-proxy-big-upstream", async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut tmp = [0u8; 1024];
+                let _ = sock.read(&mut tmp).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock.write_all(&[b'x'; 64]).await;
+            }
+        });
+        let handler = ProxyMasqHandler::new(&format!("http://127.0.0.1:{port}/"), false, false)
+            .with_upstream_limits(Duration::from_secs(5), 32);
+        let resp = handler.serve_request(masq_request("GET", "/", "h", "")).await;
+        assert_eq!(resp.0, 502, "超上限的上游 body 必须拒绝");
+    }
+
+    /// 票 #225：反代面复用上游连接（TCP/TLS/HTTP 状态不再每请求重建）。
+    #[tokio::test]
+    async fn proxy_reuses_pooled_upstream_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepts);
+        xray_common::testing::spawn("masq-proxy-keepalive-upstream", async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                xray_common::testing::spawn("masq-proxy-keepalive-conn", async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Some(end) =
+                            buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+                        {
+                            buf.drain(..end);
+                            if sock
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+                                      Connection: keep-alive\r\n\r\nok",
+                                )
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
         let handler = ProxyMasqHandler::new(&format!("http://127.0.0.1:{port}/"), false, false);
-        let fut = handler.serve_request(masq_request("GET", "/", "h", ""));
-        // 500ms 后仍未返回 = 与 Go 一致（等上游，不早退）
-        let pending = tokio::time::timeout(Duration::from_millis(500), fut).await;
-        assert!(pending.is_err(), "上游沉默时不得早退（Go 默认 transport 无响应超时）");
+        let first = handler.serve_request(masq_request("GET", "/a", "h", "")).await;
+        assert_eq!(first.0, 200, "首请求应成功");
+        // 等连接归还进池（hyper 在后台连接任务里回填）。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let second = handler.serve_request(masq_request("GET", "/b", "h", "")).await;
+        assert_eq!(second.0, 200, "第二请求应成功");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "两条请求必须复用同一上游 TCP 连接");
     }
 }

@@ -14,7 +14,16 @@
 //! `xray-app-dispatcher` 需引入 smoltcp 依赖——依赖方向归 PM 裁决，本批自持
 //! （见 crate 文档）。
 
-use std::{collections::HashMap, io, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::sync::mpsc;
 use xray_app_dispatcher::{AccessContext, DispatchHandler, UdpDispatchSession};
@@ -38,6 +47,13 @@ use crate::{LOG, MASQUE_PROTOCOL};
 
 /// 隧道间转发有界队列（Go `server.go:37 tunnelQueueSize = 512`）。
 const TUNNEL_QUEUE_SIZE: usize = 512;
+
+/// 隧道间转发队列的**服务端聚合字节上限**（票 #252）。
+///
+/// 512 的包计数上限不封顶字节：单包可到内层 MTU（≤65535），一条慢隧道即可滞留
+/// ~32 MiB，隧道数相乘无上界。聚合上限给整个进程一个实际内存预算；每隧道另有
+/// `TUNNEL_QUEUE_SIZE × mtu` 的字节上限（见 [`TunnelQueue`]）。
+const TUNNEL_TOTAL_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// 栈 driver 轮询间隔（wireguard accept loop 同档；Go readFromStack 是阻塞
 /// 泵，本仓轮询形态取 accept 桥同值）。
@@ -191,10 +207,125 @@ impl Validator {
 
 // ===== 隧道句柄与服务器 =====
 
+/// 隧道间转发队列的字节账本（票 #252）：每隧道上限 + 服务端聚合上限。
+///
+/// 入队前预扣、出队/丢弃时归还；原子计数使写泵（dequeue）与读泵（enqueue）无需
+/// 同一把锁。`total` 是全 server 共享的聚合账本，`queued`（在 [`TunnelQueue`] 里）
+/// 是单隧道账本。
+#[derive(Debug)]
+struct TunnelQueueBudget {
+    total: AtomicUsize,
+    high_water: AtomicUsize,
+    dropped: AtomicU64,
+    total_cap: usize,
+}
+
+impl TunnelQueueBudget {
+    fn new(total_cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total: AtomicUsize::new(0),
+            high_water: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+            total_cap,
+        })
+    }
+
+    /// 预扣 `len` 字节：先过单隧道上限，再过聚合上限；任一失败即回滚并记一次丢弃。
+    fn reserve(&self, queued: &AtomicUsize, per_tunnel_cap: usize, len: usize) -> bool {
+        if !try_reserve(queued, per_tunnel_cap, len) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if !try_reserve(&self.total, self.total_cap, len) {
+            let _ = queued.fetch_sub(len, Ordering::AcqRel);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.high_water.fetch_max(self.total.load(Ordering::Relaxed), Ordering::Relaxed);
+        true
+    }
+
+    /// 归还 `len` 字节（出队 / 发送失败 / 队列关闭时恰好一次）。
+    fn release(&self, queued: &AtomicUsize, len: usize) {
+        let _ = queued.fetch_sub(len, Ordering::AcqRel);
+        let _ = self.total.fetch_sub(len, Ordering::AcqRel);
+    }
+}
+
+/// 原子加法带上限（compare_exchange 循环，失败重读重试）。
+fn try_reserve(counter: &AtomicUsize, cap: usize, len: usize) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_add(len);
+        if next > cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// 单隧道的转发队列 + 字节账本（票 #252）。
+#[derive(Debug)]
+struct TunnelQueue {
+    tx: mpsc::Sender<Vec<u8>>,
+    /// 本隧道在队字节（per-tunnel 账本；写泵只共享这一份 Arc，**不**持有 sender，
+    /// 否则表内句柄全 drop 后 channel 仍开、写泵永不退出）。
+    queued: Arc<AtomicUsize>,
+    /// 单隧道字节上限 = `TUNNEL_QUEUE_SIZE × mtu`（512 个 MTU 满包）。
+    per_tunnel_cap: usize,
+    budget: Arc<TunnelQueueBudget>,
+}
+
+impl TunnelQueue {
+    fn new(
+        tx: mpsc::Sender<Vec<u8>>,
+        per_tunnel_cap: usize,
+        budget: Arc<TunnelQueueBudget>,
+    ) -> Arc<Self> {
+        Arc::new(Self { tx, queued: Arc::new(AtomicUsize::new(0)), per_tunnel_cap, budget })
+    }
+
+    /// 写泵持有的账本句柄（出队侧归还用；不含 sender）。
+    fn ledger(&self) -> (Arc<AtomicUsize>, Arc<TunnelQueueBudget>) {
+        (Arc::clone(&self.queued), Arc::clone(&self.budget))
+    }
+
+    /// 非阻塞投递（Go `serverTunnel.send`：满/关 = false）；字节账本同步预扣。
+    fn send(&self, pkt: Vec<u8>) -> bool {
+        let len = pkt.len();
+        if !self.budget.reserve(&self.queued, self.per_tunnel_cap, len) {
+            return false;
+        }
+        match self.tx.try_send(pkt) {
+            Ok(()) => true,
+            Err(_) => {
+                // channel 满/关闭：包不占内存，归还预扣并记一次丢弃。
+                self.budget.release(&self.queued, len);
+                self.budget.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+        }
+    }
+}
+
+/// 隧道转发队列的观测快照（票 #252）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunnelQueueStats {
+    /// 当前全部隧道队列在队字节。
+    pub queued_bytes: usize,
+    /// 历史峰值（聚合）。
+    pub high_water_bytes: usize,
+    /// 因单隧道/聚合上限或 channel 满被丢弃的包数。
+    pub dropped_packets: u64,
+}
+
 /// 活跃隧道句柄（Go `serverTunnel` 的路由面；写泵独占消费 queue）。
 struct TunnelHandle {
-    /// 隧道间转发队列（512 有界；`try_send` 满 = 丢弃，Go `t.send` 同语义）。
-    queue_tx: mpsc::Sender<Vec<u8>>,
+    /// 隧道间转发队列（512 包 + 字节双上限；满 = 丢弃，Go `t.send` 同语义）。
+    queue: Arc<TunnelQueue>,
     /// 隧道归属用户 email（AccessContext.email；Go `t.user.Email`）。
     user_email: String,
     /// 归属用户层级（AccessContext.level）。
@@ -204,7 +335,7 @@ struct TunnelHandle {
 impl TunnelHandle {
     /// 非阻塞投递（Go `serverTunnel.send`：满/关 = false）。
     fn send(&self, pkt: Vec<u8>) -> bool {
-        self.queue_tx.try_send(pkt).is_ok()
+        self.queue.send(pkt)
     }
 }
 
@@ -252,6 +383,10 @@ pub struct MasqueServer {
     tunnels: std::sync::Mutex<HashMap<IpAddr, Arc<TunnelHandle>>>,
     /// 本机栈（Go `s.dev` = wireguard.CreateNetTUN 产物对应面）。
     stack: Arc<tokio::sync::Mutex<PacketStack>>,
+    /// 隧道转发队列的聚合字节账本（票 #252，全部隧道共享）。
+    queue_budget: Arc<TunnelQueueBudget>,
+    /// 单隧道转发队列字节上限 = `TUNNEL_QUEUE_SIZE × mtu`（票 #252）。
+    tunnel_queue_bytes_per_tunnel: usize,
     dispatch: Arc<dyn DispatchHandler>,
     /// §3.5.6 ①类托管：server 任务账本（driver loop + 隧道泵 + 栈桥）。
     scope: ComponentScope,
@@ -291,6 +426,8 @@ impl MasqueServer {
             local,
             tunnels: std::sync::Mutex::new(HashMap::new()),
             stack,
+            queue_budget: TunnelQueueBudget::new(TUNNEL_TOTAL_QUEUE_BYTES),
+            tunnel_queue_bytes_per_tunnel: TUNNEL_QUEUE_SIZE.saturating_mul(settings.mtu),
             dispatch,
             scope,
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -412,6 +549,16 @@ impl MasqueServer {
         self.tunnels.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(addr).cloned()
     }
 
+    /// 隧道转发队列的字节账本快照（票 #252；O(1)，供运维观测）。
+    #[must_use]
+    pub fn tunnel_queue_stats(&self) -> TunnelQueueStats {
+        TunnelQueueStats {
+            queued_bytes: self.queue_budget.total.load(Ordering::Relaxed),
+            high_water_bytes: self.queue_budget.high_water.load(Ordering::Relaxed),
+            dropped_packets: self.queue_budget.dropped.load(Ordering::Relaxed),
+        }
+    }
+
     /// 目的地址是否落在任一池前缀内（Go `s.inPool`）。
     fn in_pool(&self, addr: &IpAddr) -> bool {
         self.pools.iter().any(|p| {
@@ -447,7 +594,12 @@ impl MasqueServer {
             stack: Arc::clone(&self.stack),
             handle: event.handle,
         };
-        let _ = self.scope.spawn(async move { relay.run().await });
+        // 票 #247：准入配额随 relay 任务存活（正常结束 / spawn 失败 / 取消都 Drop 归还）。
+        let permit = event.permit;
+        let _ = self.scope.spawn(async move {
+            let _permit = permit;
+            relay.run().await
+        });
         // AccessContext（Go :448-470 ContextWithAccessMessage 面；email/level 由
         // 隧道归属用户填充——注册表键 = 分配地址）。
         let src_ip = endpoint_to_ip(&event.remote.addr);
@@ -531,8 +683,13 @@ async fn process_tunnel(server: Arc<MasqueServer>, conn: ServerConn) {
     }
 
     // 注册隧道表（Go s.register；server 关闭态 = 拒）。
-    let queue_tx = {
+    {
         let (queue_tx, mut queue_rx) = mpsc::channel(TUNNEL_QUEUE_SIZE);
+        let queue = TunnelQueue::new(
+            queue_tx,
+            server.tunnel_queue_bytes_per_tunnel,
+            Arc::clone(&server.queue_budget),
+        );
         {
             let mut map = server.tunnels.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if server.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -543,7 +700,7 @@ async fn process_tunnel(server: Arc<MasqueServer>, conn: ServerConn) {
                 map.insert(
                     *addr,
                     Arc::new(TunnelHandle {
-                        queue_tx: queue_tx.clone(),
+                        queue: Arc::clone(&queue),
                         user_email: email.clone(),
                         user_level: level,
                     }),
@@ -559,9 +716,12 @@ async fn process_tunnel(server: Arc<MasqueServer>, conn: ServerConn) {
             },
         };
         let stack = Arc::clone(&server.stack);
+        let (pump_queued, pump_budget) = queue.ledger();
         let _ = server.scope.spawn(async move {
             let mut writer = pump_writer;
             while let Some(pkt) = queue_rx.recv().await {
+                // 票 #252：出队即归还字节（发送失败也不占队列账本）。
+                pump_budget.release(&pump_queued, pkt.len());
                 match writer.send_packet(&pkt).await {
                     Ok(Some(icmp)) => {
                         let mut s = stack.lock().await;
@@ -569,13 +729,15 @@ async fn process_tunnel(server: Arc<MasqueServer>, conn: ServerConn) {
                         s.poll(smoltcp::time::Instant::now());
                     },
                     Ok(None) => {},
-                    Err(_) => return,
+                    Err(_) => break,
                 }
             }
+            // 写泵早退时把 channel 里残留的包也从聚合账本放掉（包已随 recv 端 drop）。
+            while let Ok(pkt) = queue_rx.try_recv() {
+                pump_budget.release(&pump_queued, pkt.len());
+            }
         });
-        queue_tx
-    };
-    drop(queue_tx); // 表内句柄持克隆；本任务只留所有权转移记录
+    }
 
     // 读泵（Go readFromTunnel）：隧道包 → 隧道间转发 / 本机栈。
     // 本隧道句柄（Go other != t 的回环判定锚：注册表命中的是自己的地址 =
@@ -1135,9 +1297,10 @@ mod tests {
         assert_eq!(free_addrs(&server).len(), 4, "gate 已租走 1 条");
         // 模拟已注册后早退：表条目也必须随租约 Drop 摘除。
         let (queue_tx, _queue_rx) = mpsc::channel(1);
+        let queue = TunnelQueue::new(queue_tx, 1024, TunnelQueueBudget::new(1024));
         server.tunnels.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(
             leased[0],
-            Arc::new(TunnelHandle { queue_tx, user_email: "u@t".into(), user_level: 0 }),
+            Arc::new(TunnelHandle { queue, user_email: "u@t".into(), user_level: 0 }),
         );
 
         drop(grant);
@@ -1148,5 +1311,64 @@ mod tests {
         let free = free_addrs(&server);
         assert_eq!(free.len(), 5, "租约 Drop 后池须恢复满载：{free:?}");
         assert!(free.contains(&leased[0]), "早退隧道占的地址必须归还：{free:?}");
+    }
+
+    /// 票 #252：单隧道字节上限 + 服务端聚合上限；出队归还后聚合预算可再用。
+    #[tokio::test]
+    async fn tunnel_queue_bounds_bytes_per_tunnel_and_aggregate() {
+        let budget = TunnelQueueBudget::new(100);
+        let (tx1, mut rx1) = mpsc::channel(64);
+        let q1 = TunnelQueue::new(tx1, 60, Arc::clone(&budget));
+        let (tx2, _rx2) = mpsc::channel(64);
+        let q2 = TunnelQueue::new(tx2, 60, Arc::clone(&budget));
+
+        assert!(q1.send(vec![0; 40]), "首包应在两重上限内");
+        assert!(!q1.send(vec![0; 30]), "单隧道 70 > 60 必须拒");
+        assert!(q1.send(vec![0; 20]), "单隧道恰好 60 应放行");
+        assert_eq!(budget.total.load(Ordering::Relaxed), 60);
+        assert_eq!(budget.dropped.load(Ordering::Relaxed), 1);
+
+        assert!(q2.send(vec![0; 40]), "聚合 100 恰好触顶应放行");
+        assert!(!q2.send(vec![0; 1]), "聚合 101 > 100 必须拒");
+        assert_eq!(budget.total.load(Ordering::Relaxed), 100);
+        assert_eq!(budget.high_water.load(Ordering::Relaxed), 100);
+        assert_eq!(budget.dropped.load(Ordering::Relaxed), 2);
+
+        // 出队归还：聚合预算立即回填，其他隧道可继续入队。
+        let pkt = rx1.try_recv().expect("首包可出队");
+        budget.release(&q1.queued, pkt.len());
+        assert_eq!(budget.total.load(Ordering::Relaxed), 60);
+        assert!(q2.send(vec![0; 20]), "归还后聚合 80 应放行");
+        assert_eq!(q1.queued.load(Ordering::Relaxed), 20, "单隧道账本亦归还");
+    }
+
+    /// 票 #252：channel 满（包计数上限）时 `try_send` 失败——预扣字节必须归还且记丢弃。
+    #[tokio::test]
+    async fn tunnel_queue_channel_full_releases_reserved_bytes() {
+        let budget = TunnelQueueBudget::new(1024);
+        let (tx, _rx) = mpsc::channel(1);
+        let q = TunnelQueue::new(tx, 1024, Arc::clone(&budget));
+        assert!(q.send(vec![0; 10]));
+        assert!(!q.send(vec![0; 10]), "channel 满 = 丢弃（Go 非阻塞语义）");
+        assert_eq!(budget.total.load(Ordering::Relaxed), 10, "失败包不得占账本");
+        assert_eq!(q.queued.load(Ordering::Relaxed), 10);
+        assert_eq!(budget.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    /// 票 #252：写泵侧的账本句柄不得持有 sender——表内句柄全 drop 后 channel 必须
+    /// 关闭，否则写泵任务永不退出（曾把 `Arc<TunnelQueue>`（含 tx）传给写泵）。
+    #[tokio::test]
+    async fn tunnel_queue_ledger_handle_does_not_keep_channel_open() {
+        let budget = TunnelQueueBudget::new(1024);
+        let (tx, mut rx) = mpsc::channel(4);
+        let q = TunnelQueue::new(tx, 1024, Arc::clone(&budget));
+        let (queued, ledger) = q.ledger();
+        assert!(q.send(vec![0; 10]));
+        drop(q);
+
+        let pkt = rx.recv().await.expect("关闭前残留包仍可取出");
+        ledger.release(&queued, pkt.len());
+        assert!(rx.recv().await.is_none(), "表内句柄全 drop 后写泵必须能退出");
+        assert_eq!(budget.total.load(Ordering::Relaxed), 0, "残留字节必须归还");
     }
 }

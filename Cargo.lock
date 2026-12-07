@@ -6911,6 +6911,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "parking_lot",
  "quinn",
