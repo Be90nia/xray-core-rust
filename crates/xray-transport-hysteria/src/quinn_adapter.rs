@@ -1181,7 +1181,7 @@ async fn h3_auth(
                     // server_conn.go:167）；xForwarded 的 XFF 取这里的 IP。
                     remote_ip: Some(conn.remote_address().ip()),
                 };
-                let (status, headers, body) = masq.serve_request(masq_req).await;
+                let (status, headers, mut body) = masq.serve_request(masq_req).await;
                 let mut builder = http::Response::builder().status(status);
                 for (k, v) in &headers {
                     builder = builder.header(k.as_str(), v.as_str());
@@ -1189,8 +1189,11 @@ async fn h3_auth(
                 match builder.body(()) {
                     Ok(r) => {
                         let _ = stream.send_response(r).await;
-                        if !body.is_empty() {
-                            let _ = stream.send_data(bytes::Bytes::from(body)).await;
+                        // 文件体逐块流式写出（GH #238）：常驻内存 = 一块。
+                        while let Some(chunk) = body.next_chunk().await {
+                            if stream.send_data(chunk).await.is_err() {
+                                break; // 对端取消：句柄随 body drop 关闭
+                            }
                         }
                         let _ = stream.finish().await;
                     },
@@ -1338,7 +1341,8 @@ impl HysteriaHttp3Server for QuinnHttp3Server {
                                     body,
                                     remote_ip: Some(remote_ip),
                                 };
-                                let (status, headers, body) = masq.serve_request(masq_req).await;
+                                let (status, headers, mut body) =
+                                    masq.serve_request(masq_req).await;
                                 let mut builder = http::Response::builder().status(status);
                                 for (k, v) in &headers {
                                     builder = builder.header(k.as_str(), v.as_str());
@@ -1347,7 +1351,12 @@ impl HysteriaHttp3Server for QuinnHttp3Server {
                                     .body(())
                                     .expect("masquerade headers are trusted config values");
                                 let _ = stream.send_response(resp).await;
-                                let _ = stream.send_data(bytes::Bytes::from(body)).await;
+                                // 文件体逐块流式写出（GH #238）：常驻内存 = 一块。
+                                while let Some(chunk) = body.next_chunk().await {
+                                    if stream.send_data(chunk).await.is_err() {
+                                        break; // 对端取消：句柄随 body drop 关闭
+                                    }
+                                }
                             }
                             let _ = stream.finish().await;
                         });

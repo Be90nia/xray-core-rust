@@ -27,7 +27,7 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::hub::{MasqRequest, MasqResponse, MasqueradeHandler};
+use crate::hub::{MasqBody, MasqRequest, MasqResponse, MasqueradeHandler};
 
 /// hop-by-hop 头（Go `ReverseProxy` 不转发；RFC 7230 §6.1）。
 const HOP_BY_HOP: &[&str] = &[
@@ -219,7 +219,7 @@ fn proxy_bad_gateway(reason: &str) -> MasqResponse {
     (
         502,
         HashMap::from([("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())]),
-        format!("Bad Gateway: {reason}\n").into_bytes(),
+        MasqBody::Bytes(format!("Bad Gateway: {reason}\n").into_bytes()),
     )
 }
 
@@ -345,7 +345,7 @@ impl ProxyMasqHandler {
                 out_headers.insert(name.as_str().to_string(), v.to_string());
             }
         }
-        Ok((parts.status.as_u16(), out_headers, bytes.to_vec()))
+        Ok((parts.status.as_u16(), out_headers, MasqBody::Bytes(bytes.to_vec())))
     }
 }
 
@@ -574,7 +574,7 @@ mod tests {
             .await;
 
         assert_eq!(resp.0, 200, "上游 200 必须原样回传");
-        assert_eq!(resp.2, b"upstream-ok");
+        assert_eq!(resp.2.into_bytes().await, b"upstream-ok");
 
         let seen = seen.lock().await;
         assert_eq!(seen.len(), 1, "上游必须收到恰好一个请求");
