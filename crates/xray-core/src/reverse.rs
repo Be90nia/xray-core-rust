@@ -212,7 +212,7 @@ mod tests {
         built.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "vless".into(), data: ib_data.to_vec() },
             tag: "portal-in".into(),
-            port: Some(443),
+            ports: vec![443],
             listen: None,
             stream_settings_json: None,
             sniffing_json: None,

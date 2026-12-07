@@ -48,8 +48,12 @@ pub struct BuiltInbound {
     pub entry: BuiltEntry,
     /// 入站 tag，路由匹配与日志关联。
     pub tag: String,
-    /// 监听端口（取 PortList 第一个 range 的起始端口）。
-    pub port: Option<u16>,
+    /// 监听端口集合（PortList 全部 range 按闭区间展开，保序；UDS/tun 为空）。
+    ///
+    /// 一个逻辑入站 = 一份共享配置 + 多个监听端口（Go `AlwaysOnInboundHandler`
+    /// 每端口一个 worker、同 tag）：端口不是独立入站，运行时按本集合起多个
+    /// listener、共用一个 slot。
+    pub ports: Vec<u16>,
     /// 监听地址（IP / Domain 字符串）。
     pub listen: Option<String>,
     /// streamSettings 子对象（TLS/WS/gRPC 等），原样透传给传输层。
@@ -204,7 +208,8 @@ impl Config {
                 })?,
                 None => Vec::new(),
             };
-            // 展开 PortList 所有 range 为多个 BuiltInbound（对齐 Go 多端口监听）。
+            // PortList 全部 range 按闭区间展开为**一个**逻辑入站的端口集合
+            //（对齐 Go multi-port 监听：同 tag 下每端口一个 worker，不拆成多条）。
             let ports: Vec<u16> = match &ib.port {
                 Some(pl) => pl.0.iter().flat_map(|r| r.start..=r.end).collect(),
                 None => vec![],
@@ -229,35 +234,19 @@ impl Config {
                     ),
                 });
             }
-            if ports.is_empty() && portless_ok {
-                // UDS/tun 无端口 → 推一个占位 BuiltInbound（port=None, listen=Some），
-                // 上层 listener 会按 UDS/tun 形态接管（不依赖 port 字段）。
-                out.inbounds.push(BuiltInbound {
-                    entry: BuiltEntry { kind: ib.protocol.clone(), data: data.clone() },
-                    tag: ib.tag.clone(),
-                    port: None,
-                    listen: ib.listen.as_ref().map(|a| a.0.clone()),
-                    stream_settings_json: ib.stream_settings.clone(),
-                    sniffing_json: ib
-                        .sniffing
-                        .as_ref()
-                        .map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
-                });
-                continue;
-            }
-            for port in ports {
-                out.inbounds.push(BuiltInbound {
-                    entry: BuiltEntry { kind: ib.protocol.clone(), data: data.clone() },
-                    tag: ib.tag.clone(),
-                    port: Some(port),
-                    listen: ib.listen.as_ref().map(|a| a.0.clone()),
-                    stream_settings_json: ib.stream_settings.clone(),
-                    sniffing_json: ib
-                        .sniffing
-                        .as_ref()
-                        .map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
-                });
-            }
+            // 一条配置 = 一个 BuiltInbound（UDS/tun 无端口时 ports 为空，上层按
+            // listen 形态接管）。
+            out.inbounds.push(BuiltInbound {
+                entry: BuiltEntry { kind: ib.protocol.clone(), data },
+                tag: ib.tag.clone(),
+                ports,
+                listen: ib.listen.as_ref().map(|a| a.0.clone()),
+                stream_settings_json: ib.stream_settings.clone(),
+                sniffing_json: ib
+                    .sniffing
+                    .as_ref()
+                    .map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
+            });
         }
 
         // Outbounds
@@ -746,7 +735,7 @@ mod tests {
         assert_eq!(built.inbounds.len(), 1);
         let ib = &built.inbounds[0];
         assert_eq!(ib.tag, "uds-in");
-        assert!(ib.port.is_none(), "UDS inbound should have port=None");
+        assert!(ib.ports.is_empty(), "UDS inbound should have no ports");
         assert_eq!(ib.listen.as_deref(), Some("/tmp/xray.sock"));
     }
 
@@ -762,7 +751,7 @@ mod tests {
         }"#;
         let cfg: Config = serde_json::from_str(json).unwrap();
         let built = cfg.build().expect("abstract UDS inbound should build");
-        assert!(built.inbounds[0].port.is_none());
+        assert!(built.inbounds[0].ports.is_empty());
     }
 
     /// 6k4h: protocol=tun 不需要 port（Go xray.go:140-143 豁免）。
@@ -778,7 +767,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(json).unwrap();
         let built = cfg.build().expect("tun inbound should build without port");
         assert_eq!(built.inbounds[0].entry.kind, "tun");
-        assert!(built.inbounds[0].port.is_none());
+        assert!(built.inbounds[0].ports.is_empty());
     }
 
     /// 6k4h: 其它协议（vless）无 port 仍应硬报错（保持原行为）。
@@ -794,5 +783,41 @@ mod tests {
         let cfg: Config = serde_json::from_str(json).unwrap();
         let err = cfg.build().unwrap_err();
         assert!(err.to_string().contains("inbound.port"), "unexpected error: {err}");
+    }
+
+    /// bd k6hpb（GH #403）：PortList 端口范围 = **一个**逻辑入站的多端口集合
+    /// （Go `AlwaysOnInboundHandler` 每端口一个 worker、同 tag），不得拆成同 tag
+    /// 多条——拆开后第二个端口就因 `existing tag found` 拒启。
+    #[test]
+    fn build_port_range_is_one_inbound_with_all_ports() {
+        let _g = registry_lock();
+        let json = r#"{
+            "inbounds": [
+                { "protocol": "vless", "tag": "multi", "port": "10000-10003",
+                  "settings": { "decryption": "none" } }
+            ],
+            "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
+        }"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        let built = cfg.build().expect("port range inbound should build");
+        assert_eq!(built.inbounds.len(), 1, "range must stay one logical inbound");
+        assert_eq!(built.inbounds[0].ports, vec![10000, 10001, 10002, 10003]);
+    }
+
+    /// bd k6hpb：多个不相邻 range 同样落在一个入站的端口集合里（保序）。
+    #[test]
+    fn build_multiple_disjoint_ranges_share_one_inbound() {
+        let _g = registry_lock();
+        let json = r#"{
+            "inbounds": [
+                { "protocol": "vless", "tag": "multi", "port": "10000-10001,10005",
+                  "settings": { "decryption": "none" } }
+            ],
+            "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
+        }"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        let built = cfg.build().expect("multi-range inbound should build");
+        assert_eq!(built.inbounds.len(), 1);
+        assert_eq!(built.inbounds[0].ports, vec![10000, 10001, 10005]);
     }
 }

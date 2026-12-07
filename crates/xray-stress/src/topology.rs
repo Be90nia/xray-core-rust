@@ -115,7 +115,7 @@ fn built_inbound(kind: &str, data: Vec<u8>, tag: &str, port: u16) -> BuiltInboun
     BuiltInbound {
         entry: BuiltEntry { kind: kind.into(), data },
         tag: tag.into(),
-        port: Some(port),
+        ports: vec![port],
         listen: Some("127.0.0.1".into()),
         stream_settings_json: None,
         sniffing_json: None,

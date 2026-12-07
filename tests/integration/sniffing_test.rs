@@ -113,7 +113,7 @@ async fn start_topology(
         built.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "http".into(), data: b"{}".to_vec() },
             tag: "http-in".into(),
-            port: Some(http_port),
+            ports: vec![http_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: None,
@@ -125,7 +125,7 @@ async fn start_topology(
                 data: br#"{"address":"127.0.0.1","port":443}"#.to_vec(),
             },
             tag: "snif-in".into(),
-            port: Some(snif_port),
+            ports: vec![snif_port],
             listen: Some("127.0.0.1".into()),
             stream_settings_json: None,
             sniffing_json: sniffing_json.clone(),

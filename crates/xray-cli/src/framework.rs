@@ -1288,7 +1288,7 @@ mod tests {
         built.inbounds.push(BuiltInbound {
             entry: BuiltEntry { kind: "socks".to_string(), data: b"{}".to_vec() },
             tag: "socks-in".to_string(),
-            port: Some(10808),
+            ports: vec![10808],
             listen: Some("127.0.0.1".to_string()),
             stream_settings_json: None,
             sniffing_json: None,
