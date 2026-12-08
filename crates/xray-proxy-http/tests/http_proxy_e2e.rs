@@ -73,7 +73,9 @@ async fn http_connect_proxy_to_echo_target_e2e() {
 async fn http_plain_proxy_chunked_and_content_length_post_e2e() {
     use std::time::Duration;
 
-    use xray_proxy_http::server::{build_forwarded_request, extract_request_path};
+    use xray_proxy_http::server::{
+        build_forwarded_request, extract_request_path, parse_transfer_encoding,
+    };
 
     // 目标服务器：accept 两次，解析每个请求的头+body，回报 channel 供断言
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -114,7 +116,8 @@ async fn http_plain_proxy_chunked_and_content_length_post_e2e() {
             let config = ServerConfig::default();
             let hs = http_server_handshake(&mut client_stream, &config).await.expect("handshake");
             let path = extract_request_path(&hs.target);
-            let req_bytes = build_forwarded_request(&hs.method, &path, &hs.headers);
+            let chunked = parse_transfer_encoding(&hs.headers, hs.http_version).expect("valid TE");
+            let req_bytes = build_forwarded_request(&hs.method, &path, &hs.headers, chunked);
             let mut target =
                 dial_system(&hs.dest, &SocketOptions::default()).await.expect("dial target");
             target.write_all(&req_bytes).await.unwrap();
@@ -222,7 +225,9 @@ fn decode_chunked(raw: &[u8]) -> Vec<u8> {
 async fn http_plain_proxy_get_forwarded_e2e() {
     use std::time::Duration;
 
-    use xray_proxy_http::server::{build_forwarded_request, extract_request_path};
+    use xray_proxy_http::server::{
+        build_forwarded_request, extract_request_path, parse_transfer_encoding,
+    };
 
     // ===== 1. HTTP 目标服务器（返回固定响应） =====
     let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -248,7 +253,8 @@ async fn http_plain_proxy_get_forwarded_e2e() {
 
         // 重建转发请求（绝对 URL → 相对 path，移除 hop-by-hop）
         let path = extract_request_path(&hs.target);
-        let req_bytes = build_forwarded_request(&hs.method, &path, &hs.headers);
+        let chunked = parse_transfer_encoding(&hs.headers, hs.http_version).expect("valid TE");
+        let req_bytes = build_forwarded_request(&hs.method, &path, &hs.headers, chunked);
         assert!(String::from_utf8_lossy(&req_bytes).contains("GET /test HTTP/1.1"));
 
         // 拨号目标 + 写请求 + 读响应 → 转发客户端

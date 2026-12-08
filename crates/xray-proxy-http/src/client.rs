@@ -1420,6 +1420,83 @@ mod tests {
         dial_against_response(b"HTTP/1.0 200 OK\r\n\r\n").await.expect("valid 200 must connect");
     }
 
+    /// GH #608：可重连的假代理——重试环每次重连都拿到同一段响应字节后对端关闭。
+    /// 用于「响应内容层面」的拒建隧道用例（一次性 accept 的
+    /// [`dial_against_response`] 在第 2 次重试时会挂死）。
+    async fn dial_against_repeated_response(response: Vec<u8>) -> std::result::Result<(), String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        xray_common::testing::spawn("dial-repeated-response-accept", async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let response = response.clone();
+                xray_common::testing::spawn("dial-repeated-response-write", async move {
+                    let mut buf = [0u8; 4096];
+                    let mut req = Vec::new();
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = sock.write_all(&response).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let cfg = Arc::new(HttpOutboundConfig::new(
+            Address::ipv4(std::net::Ipv4Addr::LOCALHOST),
+            Port::new(port),
+        ));
+        let dial_fn = make_http_dial_fn(cfg, test_ctx());
+        let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
+        dial_fn(&dest).await.map(|_| ())
+    }
+
+    /// GH #608：没有任何 `\r\n\r\n` 终止符时，头块填满 4096 字节缓冲必须拒绝——
+    /// 旧实现把 `total` 当合成头尾，`HTTP/1.1 200` + 未终止头块也能"建隧道"。
+    #[tokio::test]
+    async fn connect_rejects_header_without_terminator() {
+        // 状态行 + 填充到恰好 4096 字节，无终止符。
+        let mut full = b"HTTP/1.1 200 OK\r\nX-Fill: ".to_vec();
+        full.resize(4096, b'a');
+        let err = dial_against_repeated_response(full).await.unwrap_err();
+        assert!(err.contains("exceeds 4096 bytes"), "{err}");
+
+        // 头块超过 4096（终止符在 5000 字节之后）。
+        let mut oversized = b"HTTP/1.1 200 OK\r\nX-Fill: ".to_vec();
+        oversized.resize(5000, b'a');
+        oversized.extend_from_slice(b"\r\n\r\n");
+        let err = dial_against_repeated_response(oversized).await.unwrap_err();
+        assert!(err.contains("exceeds 4096 bytes"), "{err}");
+
+        // 终止符前对端 EOF。
+        let err = dial_against_repeated_response(b"HTTP/1.1 200 OK\r\nX-Part: y".to_vec())
+            .await
+            .unwrap_err();
+        assert!(err.contains("closed connection before response"), "{err}");
+    }
+
+    /// GH #608：终止符落在缓冲**最后一个可能位置**（第 4092..4096 字节）仍算完整头。
+    #[tokio::test]
+    async fn connect_accepts_terminator_at_last_buffer_position() {
+        let mut resp = b"HTTP/1.1 200 OK\r\nX-Fill: ".to_vec();
+        resp.resize(4092, b'a');
+        resp.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(resp.len(), 4096);
+        dial_against_repeated_response(resp)
+            .await
+            .expect("terminator inside the buffer must connect");
+    }
+
+    /// GH #608：完整 200 之后的状态码校验——非 200 不得建隧道。
+    #[tokio::test]
+    async fn connect_rejects_non_200() {
+        let err = dial_against_repeated_response(b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec())
+            .await
+            .unwrap_err();
+        assert!(err.contains("non-200"), "{err}");
+    }
+
     /// GH #528：畸形 header 名/值在拨号前拒发；代理不得收到任何连接。
     #[tokio::test]
     async fn connect_rejects_header_injection_before_connecting() {

@@ -131,7 +131,7 @@ impl SocksClient {
 
         // 3. CONNECT 请求
         let mut req = vec![SOCKS5_VERSION, CMD_TCP_CONNECT, 0x00];
-        let _ = write_address_port(&mut req, target);
+        write_address_port(&mut req, target)?;
         stream.write_all(&req).await?;
 
         // 4. 读响应头 [VER, REP, RSV, ATYP]
@@ -360,6 +360,22 @@ mod tests {
             .expect("timeout")
             .unwrap();
         assert_eq!(&buf[..n], b"hello socks");
+
+        server.abort();
+    }
+
+    /// GH #513：CONNECT 目标域名 > 255 字节 → 编码期即拒，不向代理发错位帧
+    /// （旧实现钳位长度字段却追加整个域名 ⇒ 接收端把域名尾部当端口）。
+    #[tokio::test]
+    async fn dial_rejects_domain_longer_than_255() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server = start_echo_socks_server(listener, ServerConfig::default());
+
+        let client = SocksClient::new(ClientConfig::new_noauth(server_addr.to_string()));
+        let target = SocksAddr::domain("a".repeat(256), 443);
+        let err = client.dial(&target).await.unwrap_err();
+        assert!(matches!(err, SocksError::InvalidFrame(_)), "got: {err:?}");
 
         server.abort();
     }

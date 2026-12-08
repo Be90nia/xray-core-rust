@@ -6076,7 +6076,7 @@ mod tests {
                     let mut buf = vec![0u8; 65535];
                     if let Ok((n, peer)) = relay.recv_from(&mut buf).await {
                         if let Ok((dst, payload)) = xray_proxy_socks::decode_udp_packet(&buf[..n]) {
-                            let frame = xray_proxy_socks::encode_udp_packet(&dst, payload);
+                            let frame = xray_proxy_socks::encode_udp_packet(&dst, payload).unwrap();
                             let _ = relay.send_to(&frame, peer).await;
                         }
                     }
