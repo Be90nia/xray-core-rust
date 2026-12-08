@@ -55,6 +55,17 @@
 //! 对端谎报小 size、实给大 body 同理）——与 Go 同款，彻底消除需给 `Storage`
 //! 加限长读 API（公共 trait 变更 ⇒ 另票，本仓不在此改）。
 //!
+//! ## WAL 资源护栏（继承 Go 语义，**有意硬化**；GH #726 / #729 / #732）
+//!
+//! - **写侧**：上传许可在**切段前**取得（在飞 + 排队 ≤ `concurrency` 段）； 闸满时
+//!   `AsyncWrite::poll_write` 回 `Pending`，不吞字节。 驻留 ≤ 1 段缓冲 + `concurrency` 段，与
+//!   `Params::session_wal_buffer_bytes` 账面一致。
+//! - **读侧**：按序号窗口列举（[`storage::Storage::list_window`]； S3 走 `start-after`
+//!   提前停页），只物化 `[seq, seq + concurrency]` 条目； 丢弃队列满可观测（计数 +
+//!   限频告警），删除失败有界重试后交 collector TTL。
+//!
+//! 段序号、结尾/失败标记、空洞、丢弃语义与 Go 一致——上述只收紧资源上界。
+//!
 //! ## 任务托管（§3.5.6 ①类）
 //!
 //! WAL flush/reader/discard 循环挂每连接 `SessionTasks`；listener 的
@@ -90,7 +101,7 @@ pub use drive::DriveStorage;
 pub use local::LocalStorage;
 pub use params::Params;
 pub use register::{register_dialer, register_listener};
-pub use storage::{Entry, SlotStore, Storage, session_storage, shared_storage};
+pub use storage::{Entry, SegmentWindow, SlotStore, Storage, session_storage, shared_storage};
 pub use template::TemplateStorage;
 pub use wal::{WalReader, WalWriter};
 pub use xdrive::{dial, serve};

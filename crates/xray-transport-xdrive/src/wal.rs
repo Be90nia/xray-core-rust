@@ -12,8 +12,9 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -67,11 +68,15 @@ struct WriterState {
 struct WalWriterShared {
     storage: Arc<dyn Storage>,
     prefix: String,
+    /// 每段一份上传许可。**切段前先取**（GH #726 / bd zr22e）——许可同时封顶
+    /// 在飞与排队段数，排队字节 ≤ `concurrency × segment_bytes`。
     sem: Arc<tokio::sync::Semaphore>,
     tasks: crate::conn::SessionTasks,
     state: Mutex<WriterState>,
     /// 已交由上传任务、尚未落定的段数（Go `wg`）；`watch` 是 await 侧唤醒源。
     inflight: Arc<(AtomicUsize, tokio::sync::watch::Sender<usize>)>,
+    /// 闸满时登记的写者 waker（`poll_write` 单写者，一槽足够）；上传落定即唤醒。
+    write_wake: Mutex<Option<Waker>>,
 }
 
 impl WalWriterShared {
@@ -80,6 +85,13 @@ impl WalWriterShared {
         // `send_replace` 而非 `send`：无订阅者时 tokio `send` 回 Err 且不落值
         // （关闭序订阅之前全程无订阅者），计数停在初值 0 → 提前落 `.end` 丢段。
         self.inflight.1.send_replace(remaining);
+        self.wake_write();
+    }
+
+    fn wake_write(&self) {
+        if let Some(waker) = self.write_wake.lock().take() {
+            waker.wake();
+        }
     }
 }
 
@@ -106,6 +118,7 @@ impl WalWriter {
             tasks,
             state: Mutex::new(WriterState::default()),
             inflight: Arc::new((AtomicUsize::new(0), tokio::sync::watch::channel(0_usize).0)),
+            write_wake: Mutex::new(None),
         });
         let writer = Arc::new(Self {
             shared: Arc::clone(&shared),
@@ -118,26 +131,40 @@ impl WalWriter {
         writer
     }
 
-    /// 追加数据（Go `Write`）：满段即同步切段上传；错误在后续写上浮。
+    /// 追加数据（Go `Write`）的 poll 形态：上传闸满时不吞新字节（Pending +
+    /// 登记 waker），上传落定即唤醒（GH #726 / bd zr22e）。
     ///
-    /// # Errors
-    /// 已有存储失败、或连接已关闭（Go `io.ErrClosedPipe`）。
-    pub fn write(&self, data: &[u8]) -> io::Result<usize> {
+    /// 驻留上界 = 未满 1 段缓冲 + ≤ `concurrency` 个已切段（在飞/排队）。重入
+    /// 安全：Pending 返回时 `data` 未入缓冲，调用方按 `Ok(n)` 的 n 续写。
+    pub(crate) fn poll_write(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let mut state = self.shared.state.lock();
         if let Some(err) = &state.err {
-            return Err(io::Error::other(err.clone()));
+            return Poll::Ready(Err(io::Error::other(err.clone())));
         }
         if state.closed {
-            return Err(io::Error::new(
+            return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "io.ErrClosedPipe: wal writer closed",
-            ));
+            )));
         }
-        state.buf.extend_from_slice(data);
-        while state.buf.len() >= self.segment_bytes {
-            self.flush_locked(&mut state)?;
+        let mut accepted = 0;
+        loop {
+            // 满段先切走（需许可）；切不动即停在此（不越过一段继续吃字节）。
+            if state.buf.len() >= self.segment_bytes {
+                if !self.flush_locked(&mut state, Some(cx.waker()))? {
+                    break;
+                }
+                continue;
+            }
+            let remaining = data.len() - accepted;
+            if remaining == 0 {
+                break;
+            }
+            let n = (self.segment_bytes - state.buf.len()).min(remaining);
+            state.buf.extend_from_slice(&data[accepted..accepted + n]);
+            accepted += n;
         }
-        Ok(data.len())
+        if accepted == 0 && !data.is_empty() { Poll::Pending } else { Poll::Ready(Ok(accepted)) }
     }
 
     /// 冲净 + 等在飞上传收净 + 落 `.end`（Go `Close`）。幂等（二次关闭恒
@@ -152,8 +179,24 @@ impl WalWriter {
                 return Ok(());
             }
             state.closed = true;
-            while !state.buf.is_empty() && state.err.is_none() {
-                self.flush_locked(&mut state)?;
+        }
+        // 冲净余段：许可全在飞时等一个落定（Go flushLocked 阻塞等 token）。
+        loop {
+            let blocked = {
+                let mut state = self.shared.state.lock();
+                if state.err.is_some() || state.buf.is_empty() {
+                    false
+                } else {
+                    !self.flush_locked(&mut state, None)?
+                }
+            };
+            if !blocked {
+                break;
+            }
+            match self.shared.tasks.token.run_until_cancelled(self.shared.sem.acquire()).await {
+                None => return Err(io::Error::other("context canceled")),
+                Some(Err(e)) => return Err(io::Error::other(e.to_string())),
+                Some(Ok(permit)) => drop(permit),
             }
         }
         // 等在飞上传收净（Go wg.Wait；watch 变更唤醒，无轮询）。计数以原子为准。
@@ -174,14 +217,33 @@ impl WalWriter {
         self.shared.storage.put(&name, &[]).await
     }
 
-    /// 切段交上传（调用方须已持 `state` 锁；Go `flushLocked`）。
-    fn flush_locked(&self, state: &mut WriterState) -> io::Result<()> {
+    /// 切段交上传（调用方须已持 `state` 锁；Go `flushLocked`）。返回 `false` =
+    /// 上传闸满（waker 已登记，缓冲未动——调用方以 Pending 回压）。
+    fn flush_locked(&self, state: &mut WriterState, waker: Option<&Waker>) -> io::Result<bool> {
         if state.buf.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         if let Some(err) = &state.err {
             return Err(io::Error::other(err.clone()));
         }
+        // 许可必须在**从缓冲摘走字节之前**拿到（排队段数/字节由此封顶）。
+        let permit = match self.shared.sem.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if let Some(waker) = waker {
+                    *self.shared.write_wake.lock() = Some(waker.clone());
+                }
+                // 关窗重查：登记与许可释放的竞态闭环（漏唤醒会把写者钉死在 Pending）。
+                match self.shared.sem.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        // 重查成功说明许可已回池：登记的 waker 必须取走唤醒。
+                        self.shared.wake_write();
+                        permit
+                    },
+                    Err(_) => return Ok(false),
+                }
+            },
+        };
         let n = state.buf.len().min(self.segment_bytes);
         let chunk = state.buf[..n].to_vec();
         let seq = state.seq;
@@ -192,7 +254,7 @@ impl WalWriter {
 
         self.shared.inflight.0.fetch_add(1, Ordering::SeqCst);
         self.shared.inflight.1.send_replace(self.shared.inflight.0.load(Ordering::SeqCst));
-        let upload = wal_writer_upload(Arc::clone(&self.shared), seq, chunk);
+        let upload = wal_writer_upload(Arc::clone(&self.shared), seq, chunk, permit);
         if let Err(e) = self.shared.tasks.spawn(upload) {
             // 托管口拒绝（scope 已关）：连接已在拆除，段不会落盘——按存储失败记账。
             self.shared.finish_upload();
@@ -200,7 +262,7 @@ impl WalWriter {
                 state.err = Some(format!("failed to store segment: {e}"));
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// 合并判定（Go `readyToFlush`）：有增长时最多 held 8 拍再切，防碎片段。
@@ -231,7 +293,7 @@ async fn wal_writer_flush_loop(writer: Arc<WalWriter>) {
                 && !state.buf.is_empty()
                 && writer.ready_to_flush(&mut state)
             {
-                if let Err(e) = writer.flush_locked(&mut state) {
+                if let Err(e) = writer.flush_locked(&mut state, None) {
                     // 失败即记账（此后条件短路不再进入，单条告警）。
                     LOG.warn(format!("xdrive wal: flush failed: {e}"));
                 }
@@ -244,14 +306,12 @@ async fn wal_writer_flush_loop(writer: Arc<WalWriter>) {
     }
 }
 
-async fn wal_writer_upload(shared: Arc<WalWriterShared>, seq: i64, chunk: Vec<u8>) {
-    let token = shared.tasks.token.clone();
-    let sem = Arc::clone(&shared.sem);
-    // 并发闸（Go sem chan）；取消即放弃本段（Go select ctx.Done）。
-    let Some(permit) = token.run_until_cancelled(sem.acquire_owned()).await else {
-        shared.finish_upload();
-        return;
-    };
+async fn wal_writer_upload(
+    shared: Arc<WalWriterShared>,
+    seq: i64,
+    chunk: Vec<u8>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let name = object_name(&shared.prefix, seq, SEG_SUFFIX);
     if let Err(e) = shared.storage.put(&name, &chunk).await {
         {
@@ -304,6 +364,7 @@ impl WalReader {
             token: tasks.token.clone(),
             tx,
             discards_tx,
+            discards_dropped: AtomicU64::new(0),
             wake: Arc::clone(&wake),
             err: Arc::clone(&err),
         };
@@ -353,8 +414,25 @@ struct WalReaderRun {
     token: CancelToken,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     discards_tx: tokio::sync::mpsc::Sender<String>,
+    /// discard 队列满被放弃的条数（GH #732 可观测性；残留由会话 collector 按 TTL 回收）。
+    discards_dropped: AtomicU64,
     wake: Arc<tokio::sync::Notify>,
     err: Arc<Mutex<Option<io::Error>>>,
+}
+
+impl WalReaderRun {
+    /// 交删除（尽力而为）：队列满即计不可删数并告警，不阻塞读循环。
+    fn enqueue_discard(&self, name: String) {
+        if self.discards_tx.try_send(name).is_ok() {
+            return;
+        }
+        let dropped = self.discards_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped == 1 || dropped % 1024 == 0 {
+            LOG.warn(format!(
+                "xdrive wal: discard queue full ({dropped} segment(s) left to session collector TTL)"
+            ));
+        }
+    }
 }
 
 async fn wal_reader_run(runner: WalReaderRun) {
@@ -419,19 +497,24 @@ async fn wal_reader_poll(
     seq: &mut i64,
     hole_since: &mut Option<std::time::Instant>,
 ) -> Result<(bool, bool), io::Error> {
+    // 有序窗口列举（GH #732 / bd 8da8i）：只拉「当前 seq + 本批跨度」内的条目，
+    // 不把整段历史（已消费但删除失败/滞后的段）拉回内存。
     let listed = runner
         .storage
-        .list(&runner.prefix)
+        .list_window(&runner.prefix, *seq, runner.concurrency)
         .await
         .map_err(|e| io::Error::other(format!("failed to list {}: {e}", runner.prefix)))?;
-    if listed.is_empty() {
+    let mut ahead = listed.ahead;
+    if listed.entries.is_empty() && !ahead {
         return Ok((false, false));
     }
 
-    let mut pending: HashMap<i64, Entry> = HashMap::with_capacity(listed.len());
-    let mut ahead = false;
-    for entry in listed {
+    let mut pending: HashMap<i64, Entry> = HashMap::with_capacity(listed.entries.len());
+    for entry in listed.entries {
         if let Some(entry_seq) = parse_entry(&entry.name) {
+            if entry_seq < *seq {
+                continue; // 防御：落后端覆写窗口时也不进 pending
+            }
             if entry_seq > *seq {
                 ahead = true;
             }
@@ -460,7 +543,7 @@ async fn wal_reader_poll(
         // 对端存储失败标记：立刻判错（Go errSuffix 分支）。
         if let Some(entry) = pending.get(seq) {
             if entry.name.ends_with(ERR_SUFFIX) {
-                let _ = runner.discards_tx.try_send(format!("{}/{}", runner.prefix, entry.name));
+                runner.enqueue_discard(format!("{}/{}", runner.prefix, entry.name));
                 return Err(io::Error::other(format!("the peer could not store segment {seq}")));
             }
         }
@@ -478,8 +561,7 @@ async fn wal_reader_poll(
             };
             if !entry.name.ends_with(SEG_SUFFIX) {
                 if i == 0 && entry.name.ends_with(END_SUFFIX) {
-                    let _ =
-                        runner.discards_tx.try_send(format!("{}/{}", runner.prefix, entry.name));
+                    runner.enqueue_discard(format!("{}/{}", runner.prefix, entry.name));
                     done = true;
                 }
                 break;
@@ -530,7 +612,7 @@ async fn wal_reader_poll(
             }
             *seq += 1;
             advanced = true;
-            let _ = runner.discards_tx.try_send(format!("{}/{}", runner.prefix, entry.name));
+            runner.enqueue_discard(format!("{}/{}", runner.prefix, entry.name));
         }
     }
 }
@@ -541,29 +623,48 @@ struct WalReaderDiscard {
     token: CancelToken,
 }
 
+/// 删除一次失败后的重试次数（GH #732 / bd 8da8i）：失败删除有界重试，仍失败
+/// 即交会话 collector 按 TTL 回收——不无限重排队。
+const DISCARD_RETRIES: usize = 1;
+/// 重试间隔（给瞬时后端错误一个自愈窗口）。
+const DISCARD_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 async fn wal_reader_discard_loop(mut runner: WalReaderDiscard) {
     loop {
-        // 通道闭（读循环退出）或取消 → 结束。删除尽力而为：残留由 listener
-        // collector 按 TTL 回收（Go discardLoop 同口径，不重试）。
+        // 通道闭（读循环退出）或取消 → 结束。
         let Some(Some(name)) = runner.token.run_until_cancelled(runner.discards_rx.recv()).await
         else {
             return;
         };
-        if let Err(e) = runner.storage.delete(&name).await {
-            LOG.warn(format!("xdrive wal: failed to discard {name}: {e}"));
+        let mut result = runner.storage.delete(&name).await;
+        for _ in 0..DISCARD_RETRIES {
+            if result.is_ok() {
+                break;
+            }
+            let slept =
+                runner.token.run_until_cancelled(tokio::time::sleep(DISCARD_RETRY_DELAY)).await;
+            if slept.is_none() {
+                return;
+            }
+            result = runner.storage.delete(&name).await;
+        }
+        if let Err(e) = result {
+            LOG.warn(format!(
+                "xdrive wal: failed to discard {name}: {e} (left to session collector TTL)"
+            ));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::*;
     use crate::{
         config::Config,
         local::LocalStorage,
-        storage::{Entry, Storage},
+        storage::{Entry, SegmentWindow, Storage},
     };
 
     #[test]
@@ -740,6 +841,327 @@ mod tests {
             total += chunk.len();
         }
         assert_eq!(total, SEGMENTS as usize * SEGMENT);
+
+        tasks.close();
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("condition not met within 2s");
+    }
+
+    /// GH #732 / bd 8da8i：缺省窗口列举丢掉历史段、封住条数、报告窗口后仍有键。
+    #[test]
+    fn window_listing_drops_stale_and_reports_ahead() {
+        let listed: Vec<Entry> =
+            (0..5000).map(|seq| Entry { name: format!("{seq:09}.seg"), inline: None }).collect();
+        let window = SegmentWindow::from_listing(listed, 4000, 8);
+        assert!(window.ahead);
+        let seqs: Vec<i64> = window.entries.iter().filter_map(|e| parse_entry(&e.name)).collect();
+        assert_eq!(seqs, (4000..=4008).collect::<Vec<_>>());
+    }
+
+    /// GH #726 / bd zr22e：上传闸满时写侧 Pending（不吞字节），落定后唤醒续写。
+    /// 同时钉住 GH #729 的运行时口径：驻留 ≤ 1 段缓冲 + `concurrency` 段在飞/排队。
+    #[tokio::test]
+    async fn writer_backpressures_at_upload_budget() {
+        const SEG: usize = 1024;
+        const CONC: usize = 2;
+
+        struct GatedStorage {
+            gate: Arc<tokio::sync::Semaphore>,
+            started: Arc<AtomicUsize>,
+            names: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Storage for GatedStorage {
+            async fn put(&self, name: &str, _data: &[u8]) -> std::io::Result<()> {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                self.names.lock().push(name.to_string());
+                // 测试逐个放许可；放行后不归还（等价「上传一直占着并发」）。
+                let permit = self.gate.clone().acquire_owned().await.unwrap();
+                std::mem::forget(permit);
+                Ok(())
+            }
+
+            async fn get(&self, _name: &str) -> std::io::Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+
+            async fn delete(&self, _name: &str) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            async fn list(&self, _prefix: &str) -> std::io::Result<Vec<Entry>> {
+                Ok(Vec::new())
+            }
+
+            async fn close(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FlagWaker(AtomicUsize);
+
+        impl std::task::Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let storage: Arc<dyn Storage> = Arc::new(GatedStorage {
+            gate: Arc::clone(&gate),
+            started: Arc::clone(&started),
+            names: Arc::clone(&names),
+        });
+        let params = Params::from_config(&Config {
+            service: "local".to_string(),
+            segment_bytes: SEG as u32,
+            concurrency: CONC as u32,
+            flush_interval_ms: 3_600_000,
+            ..Config::default()
+        });
+        let tasks = crate::conn::SessionTasks::new("wal-writer-backpressure-test");
+        let writer = WalWriter::new(Arc::clone(&storage), "streams/w/c2s", &params, tasks.clone());
+
+        let flag = Arc::new(FlagWaker(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&flag));
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        let data = vec![0x5Au8; 3 * SEG + 10];
+        // 前两段切走、第三段卡在闸上 ⇒ 只吃 3 段。
+        let std::task::Poll::Ready(Ok(accepted)) = writer.poll_write(&mut cx, &data) else {
+            panic!("the first write must make progress");
+        };
+        assert_eq!(accepted, 3 * SEG);
+        wait_until(|| started.load(Ordering::SeqCst) == CONC).await;
+
+        // 闸满：再写不吞字节（Pending），缓冲只剩 1 段、在飞/排队 = concurrency。
+        assert!(matches!(writer.poll_write(&mut cx, &data[accepted..]), std::task::Poll::Pending));
+        let (buf_len, inflight) = {
+            let state = writer.shared.state.lock();
+            (state.buf.len(), writer.shared.inflight.0.load(Ordering::SeqCst))
+        };
+        assert_eq!(buf_len, SEG, "未满段缓冲超过一段");
+        assert_eq!(inflight, CONC);
+        assert!(buf_len + inflight * SEG <= params.session_wal_buffer_bytes());
+
+        // 放行一个上传 ⇒ 唤醒写者。
+        gate.add_permits(1);
+        wait_until(|| flag.0.load(Ordering::SeqCst) > 0).await;
+
+        // 醒后续写：切走满段、吃下余下 10 字节。
+        let std::task::Poll::Ready(Ok(accepted)) = writer.poll_write(&mut cx, &data[3 * SEG..])
+        else {
+            panic!("the writer must resume after upload completion");
+        };
+        assert_eq!(accepted, 10);
+        assert_eq!(writer.shared.inflight.0.load(Ordering::SeqCst), CONC);
+
+        // 收尾：放够许可让余段 + `.end` 落定。
+        gate.add_permits(16);
+        writer.close().await.unwrap();
+        assert!(names.lock().iter().any(|n| n.ends_with(END_SUFFIX)));
+        tasks.close();
+    }
+
+    /// GH #732 / bd 8da8i：读侧按窗口列目录（不调全量 list），窗口跨度 ≤ concurrency。
+    #[tokio::test]
+    async fn reader_lists_bounded_windows_and_delivers_in_order() {
+        const SEG: usize = 16;
+        const CONC: usize = 2;
+        const TOTAL: i64 = 5;
+
+        struct WindowedStorage {
+            calls: Arc<Mutex<Vec<(i64, usize)>>>,
+            full_lists: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Storage for WindowedStorage {
+            async fn put(&self, _name: &str, _data: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            async fn get(&self, _name: &str) -> std::io::Result<Vec<u8>> {
+                panic!("inline 段不得再 get")
+            }
+
+            async fn delete(&self, _name: &str) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            async fn list(&self, _prefix: &str) -> std::io::Result<Vec<Entry>> {
+                self.full_lists.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+
+            async fn list_window(
+                &self,
+                _prefix: &str,
+                from: i64,
+                limit: usize,
+            ) -> std::io::Result<SegmentWindow> {
+                self.calls.lock().push((from, limit));
+                let mut entries = Vec::new();
+                for seq in from..=from + limit as i64 {
+                    if seq < TOTAL {
+                        entries.push(Entry {
+                            name: format!("{seq:09}.seg"),
+                            inline: Some(vec![seq as u8; SEG]),
+                        });
+                    } else if seq == TOTAL {
+                        entries.push(Entry { name: format!("{seq:09}.end"), inline: None });
+                    }
+                }
+                Ok(SegmentWindow { entries, ahead: false })
+            }
+
+            async fn close(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let full_lists = Arc::new(AtomicUsize::new(0));
+        let storage: Arc<dyn Storage> = Arc::new(WindowedStorage {
+            calls: Arc::clone(&calls),
+            full_lists: Arc::clone(&full_lists),
+        });
+        let params = Params::from_config(&Config {
+            service: "local".to_string(),
+            segment_bytes: SEG as u32,
+            concurrency: CONC as u32,
+            poll_interval_ms: 1,
+            ..Config::default()
+        });
+        let tasks = crate::conn::SessionTasks::new("wal-window-test");
+        let mut reader = WalReader::new(storage, "streams/w2/c2s", &params, tasks.clone());
+
+        let mut seen = Vec::new();
+        while let Some(chunk) = reader.receiver.recv().await {
+            seen.push(chunk[0]);
+        }
+        assert_eq!(seen, (0..TOTAL as u8).collect::<Vec<_>>());
+        assert_eq!(full_lists.load(Ordering::SeqCst), 0, "读侧必须走窗口列举");
+        let calls = calls.lock();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|(_, limit)| *limit == CONC), "{calls:?}");
+        assert!(calls.windows(2).all(|w| w[1].0 > w[0].0), "窗口起点必须随 seq 前移: {calls:?}");
+        drop(calls);
+        tasks.close();
+    }
+
+    /// GH #732 / bd 8da8i：删除瞬时失败有界重试；队列满丢件计数可观测。
+    #[tokio::test]
+    async fn discard_failures_retry_and_queue_overflow_is_counted() {
+        use std::collections::{HashMap, HashSet};
+
+        struct FlakyDelete {
+            inner: LocalStorage,
+            attempts: Arc<Mutex<HashMap<String, usize>>>,
+            deleted: Arc<Mutex<HashSet<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Storage for FlakyDelete {
+            async fn put(&self, name: &str, data: &[u8]) -> std::io::Result<()> {
+                self.inner.put(name, data).await
+            }
+
+            async fn get(&self, name: &str) -> std::io::Result<Vec<u8>> {
+                self.inner.get(name).await
+            }
+
+            async fn delete(&self, name: &str) -> std::io::Result<()> {
+                let attempt = {
+                    let mut attempts = self.attempts.lock();
+                    let count = attempts.entry(name.to_string()).or_insert(0);
+                    *count += 1;
+                    *count
+                };
+                if attempt == 1 {
+                    return Err(std::io::Error::other("transient"));
+                }
+                self.inner.delete(name).await?;
+                self.deleted.lock().insert(name.to_string());
+                Ok(())
+            }
+
+            async fn list(&self, prefix: &str) -> std::io::Result<Vec<Entry>> {
+                self.inner.list(prefix).await
+            }
+
+            async fn close(&self) -> std::io::Result<()> {
+                self.inner.close().await
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("xdrive-wal-discard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inner = LocalStorage::new(&root.join("r").to_string_lossy()).unwrap();
+        let prefix = "streams/d/c2s";
+        for seq in 0..3 {
+            inner.put(&object_name(prefix, seq, SEG_SUFFIX), b"x").await.unwrap();
+        }
+        let attempts = Arc::new(Mutex::new(HashMap::new()));
+        let deleted = Arc::new(Mutex::new(HashSet::new()));
+        let storage: Arc<dyn Storage> = Arc::new(FlakyDelete {
+            inner,
+            attempts: Arc::clone(&attempts),
+            deleted: Arc::clone(&deleted),
+        });
+        let params = Params::from_config(&Config {
+            service: "local".to_string(),
+            segment_bytes: 1024,
+            concurrency: 2,
+            poll_interval_ms: 1,
+            ..Config::default()
+        });
+        let tasks = crate::conn::SessionTasks::new("wal-discard-retry-test");
+        let mut reader = WalReader::new(Arc::clone(&storage), prefix, &params, tasks.clone());
+        for _ in 0..3 {
+            reader.receiver.recv().await.expect("segment channel closed early");
+        }
+        wait_until(|| deleted.lock().len() >= 3).await;
+        for seq in 0..3 {
+            let name = object_name(prefix, seq, SEG_SUFFIX);
+            assert_eq!(attempts.lock().get(&name), Some(&2), "{name} 必须重试一次");
+        }
+
+        // 队列满：丢弃计数 +1（可观测），不阻塞读循环。
+        let (tx, _tx_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let (discards_tx, _discards_rx) = tokio::sync::mpsc::channel::<String>(1);
+        discards_tx.try_send("queued".to_string()).unwrap();
+        let runner = WalReaderRun {
+            storage,
+            prefix: prefix.to_string(),
+            concurrency: 1,
+            max_segment_bytes: 1,
+            min_poll_interval: Duration::ZERO,
+            max_poll_interval: Duration::ZERO,
+            eager_window: Duration::ZERO,
+            hole_timeout: Duration::ZERO,
+            token: tasks.token.clone(),
+            tx,
+            discards_tx,
+            discards_dropped: AtomicU64::new(0),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            err: Arc::new(Mutex::new(None)),
+        };
+        runner.enqueue_discard("dropped".to_string());
+        assert_eq!(runner.discards_dropped.load(Ordering::Relaxed), 1);
 
         tasks.close();
         drop(reader);
