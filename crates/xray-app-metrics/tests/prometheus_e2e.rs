@@ -186,3 +186,28 @@ async fn shutdown_interrupts_blocked_response_write() {
         .expect("shutdown must interrupt a blocked response write within grace");
     assert_eq!(report.timed_out, 0, "cancellation should drain conn tasks cleanly");
 }
+
+/// 票 #376：同一实例 close 后 restart 仍能服务——粘性取消不可重置，start 必须换新
+/// 取消 pair，否则新 accept-loop 首次轮询即被旧取消信号终止。
+#[tokio::test]
+async fn restart_after_close_serves_again() {
+    let (addr, server) = start_server_retrying(Arc::new(ConstStats), None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(http_get(addr, "/metrics").await.starts_with("HTTP/1.1 200 OK"));
+
+    server.close_now();
+    for _ in 0..200 {
+        if !try_connect(addr).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    server
+        .start_http_listen(&addr.to_string(), Arc::new(ConstStats), None)
+        .expect("restart must rebind");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let resp = http_get(addr, "/metrics").await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "restart must serve again: {resp:?}");
+    server.shutdown().await;
+}

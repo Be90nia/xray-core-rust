@@ -409,10 +409,10 @@ pub struct TokioHttpServer {
 }
 
 struct TokioHttpServerInner {
-    /// 粘性取消源（票 #376）：任务即使晚于取消才首次轮询 `cancelled()` 也立即返回；
-    /// 与 `Notify` 的一次性唤醒不同，不存在「取消先于订阅即丢失」窗口。
-    cancel: CancelSource,
-    shutdown: CancelToken,
+    /// 粘性取消 `(源, 令牌)`（票 #376）：任务即使晚于取消才首次轮询 `cancelled()` 也
+    /// 立即返回；与 `Notify` 的一次性唤醒不同，不存在「取消先于订阅即丢失」窗口。
+    /// 粘性取消不可重置，故同一实例 restart 时换新 pair（见 `spawn_token`）。
+    shutdown: Mutex<(CancelSource, CancelToken)>,
     /// B6（bd t975）：后台任务唯一托管口（坑约束 5）。本 crate 不在此处 close——
     /// 停机走 `shutdown()`/`close_now()`，scope 随 server drop 兜底 abort。
     fx: Arc<FxScope>,
@@ -422,22 +422,35 @@ struct TokioHttpServerInner {
 impl TokioHttpServer {
     /// 创建一个新的 TokioHttpServer，未启动任何 listener。
     pub fn new() -> Self {
-        let (cancel, shutdown) = cancel_pair();
         Self {
             inner: Arc::new(TokioHttpServerInner {
-                cancel,
-                shutdown,
+                shutdown: Mutex::new(cancel_pair()),
                 fx: Arc::new(FxScope::new()),
                 join_handles: Mutex::new(Vec::new()),
             }),
         }
     }
 
+    /// 取本次 run 的取消令牌：上一次 run 已取消（同一实例 restart）则换新 pair，
+    /// 否则复用当前 pair（listen 与 outbound 两个 loop 共享同一取消）。
+    fn spawn_token(&self) -> CancelToken {
+        let mut state = self.inner.shutdown.lock();
+        if state.1.is_cancelled() {
+            *state = cancel_pair();
+        }
+        state.1.clone()
+    }
+
+    /// 触发当前 pair 的粘性取消（幂等）。
+    fn cancel_shutdown(&self) {
+        self.inner.shutdown.lock().0.cancel();
+    }
+
     /// 优雅关闭（票 #376/#388）：粘性取消唤醒所有 loop/连接任务，按 `DRAIN_GRACE` 宽限
     /// 等待 accept-loop 退出（其退出即代表连接 JoinSet 已排空或已 abort）；超时则 abort
     /// 残留并计入报告，不再静默丢弃。
     pub async fn shutdown(&self) -> ShutdownReport {
-        self.inner.cancel.cancel();
+        self.cancel_shutdown();
         let handles: Vec<_> = self.inner.join_handles.lock().drain(..).collect();
         // 整体宽限（一次计时覆盖全部 accept-loop；非逐任务计时累加）。
         let within_grace = tokio::time::timeout(DRAIN_GRACE, async {
@@ -466,7 +479,7 @@ impl TokioHttpServer {
     /// 是取消请求，任务体在下一个让渡点才析构，调用方据此打收据。异步优雅面见
     /// [`Self::shutdown`]。
     pub fn close_now(&self) -> usize {
-        self.inner.cancel.cancel();
+        self.cancel_shutdown();
         let handles: Vec<_> = self.inner.join_handles.lock().drain(..).collect();
         for h in &handles {
             h.abort();
@@ -524,7 +537,7 @@ impl MetricsHttpServer for TokioHttpServer {
         };
         let listener = tokio::net::TcpListener::from_std(std_listener)
             .map_err(|e| MetricsError::ListenInvalid(format!("from_std: {e}")))?;
-        let shutdown = self.inner.shutdown.clone();
+        let shutdown = self.spawn_token();
         let fx = Arc::clone(&self.inner.fx);
         // 闸关不可达：内部 scope 无 close 调用（停机走 cancel + drain）。
         let handle = fx
@@ -560,7 +573,7 @@ impl MetricsHttpServer for TokioHttpServer {
         stats: Arc<dyn StatsCollector>,
         obs: Option<Arc<dyn ObservationCollector>>,
     ) -> Result<(), MetricsError> {
-        let shutdown = self.inner.shutdown.clone();
+        let shutdown = self.spawn_token();
         let listener = outbound.listener_clone();
         let fx = Arc::clone(&self.inner.fx);
         // 闸关不可达：内部 scope 无 close 调用（停机走 cancel + drain）。
