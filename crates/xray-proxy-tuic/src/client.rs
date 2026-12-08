@@ -15,7 +15,17 @@
 //! ## 连接池
 //!
 //! 通过 [`crate::pool::QuinnConnectionPool`] 复用 QUIC 连接，避免每次 dial 新建 endpoint。
-//! 连接池 key = (server_addr, server_name, alpn)。
+//! 连接池 key = (server_addr, server_name, alpn) + **连接身份**（认证身份 + TLS 策略 +
+//! 连接级传输策略，GH #24）——已认证的 TUIC 连接只在身份完全相同的调用方之间复用。
+//!
+//! ## 认证与 endpoint 生命周期（GH #23/#24）
+//!
+//! - **认证在建链内部完成**：TUIC 认证是连接作用域的一次性握手（服务端把首条 uni stream 当
+//!   `Authenticate` 校验一次），故复用已认证连接时**不得**再发
+//!   `Authenticate`——每个新建连接（含重连）各自认证一次。
+//! - **endpoint 与连接同生共死**：建链方把 [`quinn::Endpoint`] 连同连接交给连接池 （drop ≠
+//!   close：句柄 drop 不发 close，池因此必须显式持有 endpoint 才能在 clear/remove
+//!   时显式关闭连接与释放 socket）。
 
 use std::{
     net::{SocketAddr, ToSocketAddrs},
@@ -29,7 +39,10 @@ use xray_frame::LogFacade;
 
 use crate::{
     error::{Result, TuicError},
-    pool::{MultiplexedConnection, PoolKey, QuinnConnectionPool, ReconnectingConnection},
+    pool::{
+        ConnectionIdentity, MultiplexedConnection, PoolKey, QuicConnectionOwner,
+        QuinnConnectionPool, ReconnectingConnection, TransportIdentity,
+    },
     protocol::{
         address::Address,
         command::{TOKEN_LEN, type_code},
@@ -81,6 +94,21 @@ impl CongestionControl {
             _ => None,
         }
     }
+
+    /// 稳定编号（池复用边界用，GH #24）。
+    ///
+    /// 拥塞控制在建链时装进 `TransportConfig`——复用连接等于静默继承先建链者
+    /// 的算法，故不同算法必须是不同的复用边界。编号只在本进程内比较。
+    #[must_use]
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Bbr => 0,
+            Self::Cubic => 1,
+            Self::NewReno => 2,
+            Self::HysteriaBbr => 3,
+            Self::HysteriaBrutal => 4,
+        }
+    }
 }
 
 /// UDP relay 模式（官方 tuic-client `udp_relay_mode`）。
@@ -116,9 +144,9 @@ pub struct TuicConnectOptions {
     pub heartbeat: std::time::Duration,
     /// UDP relay 模式。
     ///
-    /// 决定 [`TuicUdpAssoc::send_recv`]（quic uni-stream）与
-    /// [`TuicUdpAssoc::send_recv_native`]（QUIC DATAGRAM）哪个作为
-    /// dispatcher UDP 分支的承载方式。
+    /// 决定 [`TuicUdpAssoc::send`]/[`TuicUdpAssoc::recv`]（quic uni-stream）与
+    /// [`TuicUdpAssoc::send_native`]/[`TuicUdpAssoc::recv_native`]（QUIC DATAGRAM）
+    /// 哪个作为 dispatcher UDP 分支的承载方式。
     pub udp_relay_mode: UdpRelayMode,
     /// Brutal 上行带宽（bps）。仅 [`CongestionControl::HysteriaBrutal`] 消费；
     /// 0（默认）= 未配置 → 回落 BBR。
@@ -215,6 +243,11 @@ impl TuicClient {
     }
 
     /// [`connect`](Self::connect) 的完整版：带连接选项（拥塞控制/心跳/UDP relay 模式）。
+    ///
+    /// 复用边界（GH #24）：pool key 含**连接身份**（UUID + 口令指纹 + TLS 策略身份 +
+    /// 拥塞控制/带宽/socket 选项指纹）——不同身份的调用方各建各的连接，绝不共用一条
+    /// 已认证连接（服务端只认首条 uni stream 的 `Authenticate`，第二个身份在已认证
+    /// 连接上再发 `Authenticate` 属协议误用）。
     pub async fn connect_with(
         server: impl ToSocketAddrs,
         server_name: &str,
@@ -229,57 +262,47 @@ impl TuicClient {
             .next()
             .ok_or_else(|| std::io::Error::other("to_socket_addrs returned empty"))?;
 
-        // 构造连接池 key
-        let key = PoolKey::new(server_addr, server_name, &rustls_config.alpn_protocols);
+        // 构造连接池 key（目标 + ALPN + 连接身份）
+        let identity = ConnectionIdentity::new(
+            uuid,
+            password,
+            &rustls_config,
+            TransportIdentity {
+                congestion_tag: options.congestion_control.tag(),
+                brutal_up_bps: options.brutal_up_bps,
+                sockopt_tag: crate::pool::sockopt_fingerprint(&options.sockopt),
+            },
+        );
+        let key = PoolKey::new(server_addr, server_name, &effective_alpn(&rustls_config), identity);
 
         // 构造重连包装
         let reconnect = ReconnectingConnection::new(pool.clone(), key.clone());
 
-        // 获取或新建连接
-        let congestion_control = options.congestion_control;
-        let brutal_up_bps = options.brutal_up_bps;
-        let sockopt = options.sockopt.clone();
+        // 获取或新建连接（**认证在建链内部完成**——复用已认证连接不得再发 Authenticate）
         let pooled = reconnect
             .get_or_reconnect(|| {
                 let rustls_config = rustls_config.clone();
                 let server_name = server_name.to_string();
-                let sockopt = sockopt.clone();
+                let options = options.clone();
+                let password = password.to_string();
                 async move {
                     Self::create_quic_connection(
                         server_addr,
                         &server_name,
                         rustls_config,
-                        congestion_control,
-                        brutal_up_bps,
-                        sockopt,
+                        uuid,
+                        &password,
+                        options,
                     )
                     .await
                 }
             })
             .await?;
 
-        // 认证：token = TLS exporter(label=uuid 16字节, context=password)。
-        // 官方 EAimTY/tuic v5 语义 (tuic-server 1.0.0 tuic/src/model/authenticate.rs) 用
-        // uuid.as_ref() 取 16 原始字节；之前误用 uuid.to_string() 的 36 字节带连字符字符串，
-        // 服务端校验 AuthFailed → 连接被关 → 整个 TCP relay 无响应。
-        let mut token = [0u8; TOKEN_LEN];
-        pooled
-            .conn
-            .export_keying_material(&mut token, uuid.as_bytes(), password.as_bytes())
-            .map_err(|_| TuicError::KeyingMaterialExport)?;
-        // open uni stream → write Authenticate
-        let mut uni = pooled.conn.open_uni().await?;
-        let cmd = crate::protocol::Command::Authenticate { uuid_bytes: *uuid.as_bytes(), token };
-        let mut buf = BytesMut::with_capacity(cmd.encoded_len());
-        cmd.write_to(&mut buf);
-        uni.write_all(&buf).await?;
-        let _ = uni.finish();
-
+        // uni 响应路由**随连接**（每条连接一个）：路由泵 `accept_uni` 是连接级的，
+        // 同连接再 spawn 一个泵会把回包分流到两个泵（跨 assoc 错投，GH #24）。
+        let router = pooled.router.clone();
         let multiplexed = MultiplexedConnection::new(pooled);
-
-        // quic 模式 UDP 响应 pump：server 每个响应新开 uni stream，
-        // 按 assoc_id 配对给等待中的请求（PKT_ID 只用于分片重组，见 `udp` 模块文档）
-        let router = UniRespRouter::spawn(multiplexed.pooled.conn.clone());
 
         Ok(Self {
             multiplexed,
@@ -293,24 +316,35 @@ impl TuicClient {
         })
     }
 
-    /// 内部：新建 QUIC 连接（无池复用路径）。
+    /// 内部：新建 QUIC 连接 + 完成 TUIC 认证（无池复用路径）。
+    ///
+    /// GH #23：返回 [`QuicConnectionOwner`]——连接 + **endpoint 所有者** + TLS 策略锚。
+    /// endpoint 必须随连接一起交出：quinn 的 endpoint 句柄是 driver/socket 的所有者
+    /// （句柄 drop ≠ `Endpoint::close`），池据此才能在 clear/remove 时显式关闭连接并
+    /// 让 socket 生命周期可控。
+    ///
+    /// GH #24：认证在建链内部完成——TUIC 认证是**连接作用域**的一次性握手，复用
+    /// 已认证连接时不得再发 `Authenticate`（服务端只认首条 uni stream）。
+    ///
+    /// `options` 只消费建链相关字段（拥塞控制/带宽/socket 选项）；心跳周期与 UDP
+    /// relay 模式由客户端层使用。
     async fn create_quic_connection(
         server_addr: SocketAddr,
         server_name: &str,
         rustls_config: Arc<rustls::ClientConfig>,
-        congestion_control: CongestionControl,
-        brutal_up_bps: u64,
-        sockopt: xray_transport::sockopt::SocketOptions,
-    ) -> Result<quinn::Connection> {
+        uuid: Uuid,
+        password: &str,
+        options: TuicConnectOptions,
+    ) -> Result<QuicConnectionOwner> {
         // TUIC v5 要求 ALPN；仅在未配置时用默认 [h3, tuic]，用户 alpn 不覆盖（bd 7p0）
-        let mut rustls_config = (*rustls_config).clone();
-        if rustls_config.alpn_protocols.is_empty() {
-            rustls_config.alpn_protocols = vec![b"h3".to_vec(), b"tuic".to_vec()];
+        let mut effective = (*rustls_config).clone();
+        if effective.alpn_protocols.is_empty() {
+            effective.alpn_protocols = effective_alpn(&rustls_config);
         }
-        let rustls_config = Arc::new(rustls_config);
+        let effective = Arc::new(effective);
 
         let quinn_client_cfg = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config).map_err(|e| {
+            quinn::crypto::rustls::QuicClientConfig::try_from(effective).map_err(|e| {
                 TuicError::Io(std::io::Error::other(format!("quinn rustls client convert: {e}")))
             })?,
         ));
@@ -318,7 +352,11 @@ impl TuicClient {
         transport.datagram_receive_buffer_size(Some(TUIC_DATAGRAM_RECV_BUFFER));
         // bd wp9o：quinn 缺省 1.25MB 流收窗高 BDP 钉——显式 16MB 流窗 + 32MB 连接窗。
         apply_default_windows(&mut transport);
-        apply_congestion_to_transport(&mut transport, congestion_control, brutal_up_bps);
+        apply_congestion_to_transport(
+            &mut transport,
+            options.congestion_control,
+            options.brutal_up_bps,
+        );
         let mut quinn_client_cfg = quinn_client_cfg;
         quinn_client_cfg.transport_config(Arc::new(transport));
 
@@ -329,7 +367,7 @@ impl TuicClient {
         } else {
             std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
         };
-        let std_sock = xray_transport::sockopt::bind_udp_endpoint(local_bind, &sockopt)
+        let std_sock = xray_transport::sockopt::bind_udp_endpoint(local_bind, &options.sockopt)
             .map_err(|e| TuicError::Io(std::io::Error::other(format!("endpoint bind: {e}"))))?;
         let mut endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
@@ -345,7 +383,17 @@ impl TuicClient {
             .map_err(|e| TuicError::Io(std::io::Error::other(format!("quinn connect: {e}"))))?
             .await?;
 
-        Ok(conn)
+        // 认证：连接作用域的一次性握手（token = TLS exporter(label=uuid 16 原始字节,
+        // context=password)）。官方 EAimTY/tuic v5 语义
+        // (tuic-server 1.0.0 tuic/src/model/authenticate.rs) 用 uuid.as_ref() 取 16 原始
+        // 字节；之前误用 uuid.to_string() 的 36 字节带连字符字符串，服务端校验
+        // AuthFailed → 连接被关 → 整个 TCP relay 无响应。
+        authenticate(&conn, uuid, password).await?;
+
+        // per-connection 响应路由由连接池在条目建立时 spawn（**每条连接一个泵**，
+        // GH #24）——路由泵 `accept_uni` 是连接级的，多泵会把回包分流。
+
+        Ok(QuicConnectionOwner { endpoint, conn, tls_policy: rustls_config })
     }
 
     /// 对目标地址发起 TCP relay。
@@ -405,8 +453,9 @@ impl TuicClient {
     /// 分配 UDP 关联（assoc_id），返回 UDP relay 句柄。
     ///
     /// `assoc_id` 由调用方指定（客户端负责任意分配），同一关联内 UDP 包共用
-    /// 一个逻辑会话。后续调用 [`TuicUdpAssoc::send_recv`]（quic uni-stream 模式）
-    /// 或 [`TuicUdpAssoc::send_recv_native`]（native datagram 模式）收发 UDP 包。
+    /// 一个逻辑会话。后续调用 [`TuicUdpAssoc::send`]/[`TuicUdpAssoc::recv`]
+    /// （quic uni-stream 模式）或 [`TuicUdpAssoc::send_native`]/
+    /// [`TuicUdpAssoc::recv_native`]（native datagram 模式）收发 UDP 包。
     #[must_use]
     pub fn dial_udp(&self, assoc_id: u16) -> TuicUdpAssoc {
         TuicUdpAssoc::new(
@@ -426,6 +475,40 @@ impl TuicClient {
     pub async fn recv_datagram(&self) -> Result<bytes::Bytes> {
         self.multiplexed.recv_datagram().await
     }
+}
+
+/// 有效 ALPN（未配置时用 TUIC v5 缺省 `[h3, tuic]`，bd 7p0）。
+///
+/// 池 key 必须用**有效** ALPN（建链时协商的），否则「未配置 ALPN」与
+/// 「显式配置 `[h3, tuic]`」会落进同一个 key 却在链路上协商不同协议集。
+fn effective_alpn(rustls_config: &rustls::ClientConfig) -> Vec<Vec<u8>> {
+    if rustls_config.alpn_protocols.is_empty() {
+        vec![b"h3".to_vec(), b"tuic".to_vec()]
+    } else {
+        rustls_config.alpn_protocols.clone()
+    }
+}
+
+/// 建链后的**一次性** TUIC 认证（GH #24）。
+///
+/// token = TLS exporter(label = uuid 16 原始字节, context = password)，经首条
+/// uni stream 的 `Authenticate` 命令帧发送。
+///
+/// **只在建链时调用一次**：TUIC 认证是连接作用域的——服务端把首条 uni stream
+/// 当 `Authenticate` 校验一次，随后进入已认证命令循环；复用已认证连接时再发
+/// `Authenticate` 是协议误用（服务端不会二次认证，第二个逻辑客户端因此拿不到
+/// 自己的认证态）。
+async fn authenticate(conn: &quinn::Connection, uuid: Uuid, password: &str) -> Result<()> {
+    let mut token = [0u8; TOKEN_LEN];
+    conn.export_keying_material(&mut token, uuid.as_bytes(), password.as_bytes())
+        .map_err(|_| TuicError::KeyingMaterialExport)?;
+    let mut uni = conn.open_uni().await?;
+    let cmd = crate::protocol::Command::Authenticate { uuid_bytes: *uuid.as_bytes(), token };
+    let mut buf = BytesMut::with_capacity(cmd.encoded_len());
+    cmd.write_to(&mut buf);
+    uni.write_all(&buf).await?;
+    let _ = uni.finish();
+    Ok(())
 }
 
 /// QUIC DATAGRAM 接收缓冲大小（client / server 同值）。

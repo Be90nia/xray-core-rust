@@ -3096,13 +3096,21 @@ async fn tuic_frame_relay(
             };
             let resp = match mode {
                 xray_proxy_tuic::UdpRelayMode::Native => {
-                    assoc.send_recv_native(addr.clone(), data, None).await
+                    assoc
+                        .send_native(addr.clone(), data)
+                        .await
+                        .map_err(|e| std::io::Error::other(format!("tuic udp send: {e}")))?;
+                    assoc.recv_native(None).await
                 },
                 xray_proxy_tuic::UdpRelayMode::Quic => {
-                    assoc.send_recv(addr.clone(), data, None).await
+                    assoc
+                        .send(addr.clone(), data)
+                        .await
+                        .map_err(|e| std::io::Error::other(format!("tuic udp send: {e}")))?;
+                    assoc.recv(None).await
                 },
             }
-            .map_err(|e| std::io::Error::other(format!("tuic udp send_recv: {e}")))?;
+            .map_err(|e| std::io::Error::other(format!("tuic udp recv: {e}")))?;
             // 载荷借用 accum：最后一次使用之后再清理已消费字节
             accum.drain(..consumed);
             // 响应帧来源 = 请求目标（dest 若被域名帧改写则用帧内目标）

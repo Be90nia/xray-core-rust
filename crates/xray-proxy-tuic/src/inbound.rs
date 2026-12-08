@@ -595,7 +595,7 @@ async fn handle_connection(
                     Err(quinn::ConnectionError::ApplicationClosed(_)) => break,
                     Err(e) => return Err(e.into()),
                 };
-                handle_incoming_uni(uni, &conn, &mut udp_table, "tuic inbound").await;
+                handle_incoming_uni(uni, &conn, &mut udp_table, "tuic inbound", None).await;
             }
             dg = conn.read_datagram() => {
                 match dg {
