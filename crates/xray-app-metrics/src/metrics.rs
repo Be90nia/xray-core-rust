@@ -12,7 +12,7 @@
 use std::{collections::HashMap, net::ToSocketAddrs, sync::Arc};
 
 use parking_lot::Mutex;
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::{CancelSource, CancelToken, FxScope, Spawned, cancel_pair};
 
 use crate::{
     config::MetricsConfig,
@@ -374,6 +374,19 @@ fn escape_value(s: &str) -> String {
     escape_label(s)
 }
 
+/// 取消后等待任务自退的宽限；超时即 abort 残留（票 #388）。
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 单请求绝对截止：覆盖请求头读、快照采集与响应写（票 #388）。
+const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 停机结果（票 #388）：`timed_out` = 宽限期内未退出、已被 abort 的任务数。
+/// 原先 5s 超时被静默丢弃；现在作为显式读数返回。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShutdownReport {
+    pub timed_out: usize,
+}
+
 /// 基于 tokio 的最小 Prometheus HTTP server 实现 [`MetricsHttpServer`]。
 ///
 /// 设计目标：验收 `curl /metrics` 拿到 Prometheus exposition format 文本响应。
@@ -386,8 +399,9 @@ fn escape_value(s: &str) -> String {
 ///   连接，bd 0z7zt）走同一 HTTP 处理逻辑。
 ///
 /// ## 优雅关闭
-/// `TokioHttpServer::shutdown()` 通过 Notify 唤醒所有 task，等待 5s 超时。
-/// 未显式 shutdown 时随 tokio runtime drop 自动释放。
+/// 取消 = udf 粘性取消源（票 #376：替换丢信号的 `Notify::notify_waiters`）。
+/// `TokioHttpServer::shutdown()` 取消后按宽限等待 accept-loop 退出；超时 abort 残留并计入
+/// [`ShutdownReport`]。未显式 shutdown 时随 tokio runtime drop 自动释放。
 /// 同步关闭面见 [`TokioHttpServer::close_now`]（abort 档，端口立即释放）。
 #[derive(Clone)]
 pub struct TokioHttpServer {
@@ -395,9 +409,12 @@ pub struct TokioHttpServer {
 }
 
 struct TokioHttpServerInner {
-    shutdown: Arc<tokio::sync::Notify>,
+    /// 粘性取消 `(源, 令牌)`（票 #376）：任务即使晚于取消才首次轮询 `cancelled()` 也
+    /// 立即返回；与 `Notify` 的一次性唤醒不同，不存在「取消先于订阅即丢失」窗口。
+    /// 粘性取消不可重置，故同一实例 restart 时换新 pair（见 `spawn_token`）。
+    shutdown: Mutex<(CancelSource, CancelToken)>,
     /// B6（bd t975）：后台任务唯一托管口（坑约束 5）。本 crate 不在此处 close——
-    /// 停机走 `shutdown()`（Notify + join 排空），scope 随 server drop 兜底 abort。
+    /// 停机走 `shutdown()`/`close_now()`，scope 随 server drop 兜底 abort。
     fx: Arc<FxScope>,
     join_handles: Mutex<Vec<Spawned<()>>>,
 }
@@ -407,31 +424,62 @@ impl TokioHttpServer {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(TokioHttpServerInner {
-                shutdown: Arc::new(tokio::sync::Notify::new()),
+                shutdown: Mutex::new(cancel_pair()),
                 fx: Arc::new(FxScope::new()),
                 join_handles: Mutex::new(Vec::new()),
             }),
         }
     }
 
-    /// 优雅关闭：notify + 等待所有 task 退出（超时 5s/task）。
-    pub async fn shutdown(&self) {
-        self.inner.shutdown.notify_waiters();
-        let handles: Vec<_> = self.inner.join_handles.lock().drain(..).collect();
-        let timeout = std::time::Duration::from_secs(5);
-        for h in handles {
-            let _ = tokio::time::timeout(timeout, h.join()).await;
+    /// 取本次 run 的取消令牌：上一次 run 已取消（同一实例 restart）则换新 pair，
+    /// 否则复用当前 pair（listen 与 outbound 两个 loop 共享同一取消）。
+    fn spawn_token(&self) -> CancelToken {
+        let mut state = self.inner.shutdown.lock();
+        if state.1.is_cancelled() {
+            *state = cancel_pair();
         }
+        state.1.clone()
     }
 
-    /// 同步关闭面（#725 第 5 步）：唤醒并 abort accept-loop / serve 任务——listener 由
-    /// 任务体持有，任务体析构即释放端口（不再接受连接），不等优雅排空。
+    /// 触发当前 pair 的粘性取消（幂等）。
+    fn cancel_shutdown(&self) {
+        self.inner.shutdown.lock().0.cancel();
+    }
+
+    /// 优雅关闭（票 #376/#388）：粘性取消唤醒所有 loop/连接任务，按 `DRAIN_GRACE` 宽限
+    /// 等待 accept-loop 退出（其退出即代表连接 JoinSet 已排空或已 abort）；超时则 abort
+    /// 残留并计入报告，不再静默丢弃。
+    pub async fn shutdown(&self) -> ShutdownReport {
+        self.cancel_shutdown();
+        let handles: Vec<_> = self.inner.join_handles.lock().drain(..).collect();
+        // 整体宽限（一次计时覆盖全部 accept-loop；非逐任务计时累加）。
+        let within_grace = tokio::time::timeout(DRAIN_GRACE, async {
+            while !handles.iter().all(Spawned::is_finished) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let timed_out = if within_grace.is_err() {
+            let n = handles.iter().filter(|h| !h.is_finished()).count();
+            for h in &handles {
+                h.abort();
+            }
+            n
+        } else {
+            0
+        };
+        ShutdownReport { timed_out }
+    }
+
+    /// 同步关闭面（#725 第 5 步）：粘性取消 + abort accept-loop / serve 任务——listener
+    /// 由任务体持有，任务体析构即释放端口（不再接受连接），不等优雅排空。abort 直接取消
+    /// 任务，同样覆盖「取消先于任务首次轮询」的窗口（票 #376）。
     ///
-    /// 幂等（notify / abort 均可重复；簿记已 drain）。返回时仍可能在飞的任务数：abort
+    /// 幂等（cancel / abort 均可重复；簿记已 drain）。返回时仍可能在飞的任务数：abort
     /// 是取消请求，任务体在下一个让渡点才析构，调用方据此打收据。异步优雅面见
     /// [`Self::shutdown`]。
     pub fn close_now(&self) -> usize {
-        self.inner.shutdown.notify_waiters();
+        self.cancel_shutdown();
         let handles: Vec<_> = self.inner.join_handles.lock().drain(..).collect();
         for h in &handles {
             h.abort();
@@ -489,9 +537,9 @@ impl MetricsHttpServer for TokioHttpServer {
         };
         let listener = tokio::net::TcpListener::from_std(std_listener)
             .map_err(|e| MetricsError::ListenInvalid(format!("from_std: {e}")))?;
-        let shutdown = self.inner.shutdown.clone();
+        let shutdown = self.spawn_token();
         let fx = Arc::clone(&self.inner.fx);
-        // 闸关不可达：内部 scope 无 close 调用（停机走 Notify + join 排空）。
+        // 闸关不可达：内部 scope 无 close 调用（停机走 cancel + drain）。
         let handle = fx
             .spawn_tracked(async move {
                 // 每连接 task 由本 task 内的 JoinSet 持有：完成即收割（join_next 分支），
@@ -500,7 +548,7 @@ impl MetricsHttpServer for TokioHttpServer {
                 loop {
                     tokio::select! {
                         biased;
-                        _ = shutdown.notified() => break,
+                        _ = shutdown.cancelled() => break,
                         Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
                         accept = listener.accept() => {
                             let Ok((stream, _)) = accept else { continue; };
@@ -511,8 +559,7 @@ impl MetricsHttpServer for TokioHttpServer {
                         }
                     }
                 }
-                // 关闭：等待残留连接任务退出
-                while conn_tasks.join_next().await.is_some() {}
+                drain_conn_tasks(&mut conn_tasks).await;
             })
             .expect("internal FxScope is never closed");
         // 仅 accept-loop 自身的 handle 入共享簿记（shutdown 时等待其退出）
@@ -526,38 +573,67 @@ impl MetricsHttpServer for TokioHttpServer {
         stats: Arc<dyn StatsCollector>,
         obs: Option<Arc<dyn ObservationCollector>>,
     ) -> Result<(), MetricsError> {
-        let shutdown = self.inner.shutdown.clone();
+        let shutdown = self.spawn_token();
         let listener = outbound.listener_clone();
         let fx = Arc::clone(&self.inner.fx);
-        // 闸关不可达：内部 scope 无 close 调用（停机走 Notify + join 排空）。
+        // 闸关不可达：内部 scope 无 close 调用（停机走 cancel + drain）。
         let handle = fx
             .spawn_tracked(async move {
                 // 每连接 task 由本 task 内的 JoinSet 持有：完成即收割（票 fu4y）
                 let mut conn_tasks = tokio::task::JoinSet::new();
+                // 单个常驻阻塞 accept 循环，连接经有界 channel 交回 async 侧：阻塞 accept
+                // 不逐轮重建——丢弃 JoinHandle 不会取消 blocking work，逐轮重建会遗留
+                // 脱离线程（票 #376）。
+                let (conn_tx, mut conn_rx) = tokio::sync::mpsc::channel(1024);
+                let accept_thread = tokio::task::spawn_blocking({
+                    let l = listener.clone();
+                    move || {
+                        // listener 已关 ⇒ accept 返回 Err 结束；async 侧已退出 ⇒
+                        // blocking_send 返回 Err 结束。
+                        while let Ok(conn) = l.accept() {
+                            if conn_tx.blocking_send(conn).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
                 loop {
                     tokio::select! {
                         biased;
-                        _ = shutdown.notified() => break,
+                        _ = shutdown.cancelled() => break,
                         Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                        conn = tokio::task::spawn_blocking({
-                            let l = listener.clone();
-                            move || l.accept()
-                        }) => {
-                            let Ok(boxed) = conn else { continue; };
-                            let Ok(conn) = boxed else { break; };
+                        Some(conn) = conn_rx.recv() => {
                             let stats = stats.clone();
                             let obs = obs.clone();
                             let shutdown = shutdown.clone();
                             conn_tasks.spawn(serve_boxed_conn(conn, stats, obs, shutdown));
                         }
+                        // 阻塞 accept 线程已退出（listener 关）且无残留连接：停。
+                        else => break,
                     }
                 }
-                // 关闭：等待残留连接任务退出
-                while conn_tasks.join_next().await.is_some() {}
+                // 关闭：close listener 唤醒阻塞 accept，drop 接收端让 blocking_send 返回
+                // Err，再 join 该 blocking 线程（丢弃 JoinHandle 不会取消它，票 #376）。
+                listener.close();
+                drop(conn_rx);
+                let _ = accept_thread.await;
+                drain_conn_tasks(&mut conn_tasks).await;
             })
             .expect("internal FxScope is never closed");
         self.inner.join_handles.lock().push(handle);
         Ok(())
+    }
+}
+
+/// 取消后按宽限排空连接 JoinSet：先让 serve_one 经取消自退，超时则 abort 残留
+/// （票 #388：drain 不再无上界）。
+async fn drain_conn_tasks(conn_tasks: &mut tokio::task::JoinSet<()>) {
+    if tokio::time::timeout(DRAIN_GRACE, async { while conn_tasks.join_next().await.is_some() {} })
+        .await
+        .is_err()
+    {
+        conn_tasks.abort_all();
+        while conn_tasks.join_next().await.is_some() {}
     }
 }
 
@@ -566,52 +642,62 @@ impl MetricsHttpServer for TokioHttpServer {
 /// 对流类型泛型：`tokio::net::TcpStream`（listen 形态）与
 /// `ContentNetworkConnection`（tag 形态，dispatcher Link 伪装）共用同一处理逻辑。
 async fn serve_one<S>(
-    mut stream: S,
+    stream: S,
     stats: Arc<dyn StatsCollector>,
     obs: Option<Arc<dyn ObservationCollector>>,
-    shutdown: Arc<tokio::sync::Notify>,
+    shutdown: CancelToken,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = [0u8; 1024];
-    let body: &[u8] = tokio::select! {
-        biased;
-        _ = shutdown.notified() => return,
-        r = stream.read(&mut buf) => match r {
-            Ok(0) | Err(_) => return,
-            Ok(n) => &buf[..n],
-        },
-    };
-    let request_line = body.split(|&b| b == b'\n').next().unwrap_or(&[]);
-    let line = String::from_utf8_lossy(request_line);
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    // path 剥离 query（Go /debug/pprof/goroutine?debug=1 形态）
-    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
-    let response = match (method, path) {
-        ("GET", "/metrics") => {
-            let snapshot = stats.collect();
-            let obs_snapshot = obs.as_ref().and_then(|o| o.collect());
-            let body = format_prometheus(&snapshot, obs_snapshot.as_ref());
-            ok_response("text/plain; version=0.0.4; charset=utf-8", &body)
-        },
-        ("GET", "/debug/vars") => {
-            let snapshot = stats.collect();
-            let obs_snapshot = obs.as_ref().and_then(|o| o.collect());
-            let body = crate::debug::expvars_json(&snapshot, obs_snapshot.as_ref());
-            ok_response("application/json; charset=utf-8", &body)
-        },
-        ("GET", "/debug/pprof/goroutine") => {
-            ok_response("text/plain; charset=utf-8", &crate::debug::pprof_goroutine_snapshot())
-        },
-        ("GET", "/debug/pprof") | ("GET", "/debug/pprof/") => {
-            ok_response("text/html; charset=utf-8", &crate::debug::pprof_index())
-        },
-        _ => not_found_response(),
-    };
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    // 单请求绝对截止：timeout 从本次调用起算，覆盖请求头读 + 采集 + 响应写（票 #388）。
+    let _ = tokio::time::timeout(REQUEST_DEADLINE, async move {
+        let mut stream = stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 1024];
+        let body: &[u8] = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            r = stream.read(&mut buf) => match r {
+                Ok(0) | Err(_) => return,
+                Ok(n) => &buf[..n],
+            },
+        };
+        let request_line = body.split(|&b| b == b'\n').next().unwrap_or(&[]);
+        let line = String::from_utf8_lossy(request_line);
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        // path 剥离 query（Go /debug/pprof/goroutine?debug=1 形态）
+        let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+        let response = match (method, path) {
+            ("GET", "/metrics") => {
+                let snapshot = stats.collect();
+                let obs_snapshot = obs.as_ref().and_then(|o| o.collect());
+                let body = format_prometheus(&snapshot, obs_snapshot.as_ref());
+                ok_response("text/plain; version=0.0.4; charset=utf-8", &body)
+            },
+            ("GET", "/debug/vars") => {
+                let snapshot = stats.collect();
+                let obs_snapshot = obs.as_ref().and_then(|o| o.collect());
+                let body = crate::debug::expvars_json(&snapshot, obs_snapshot.as_ref());
+                ok_response("application/json; charset=utf-8", &body)
+            },
+            ("GET", "/debug/pprof/goroutine") => {
+                ok_response("text/plain; charset=utf-8", &crate::debug::pprof_goroutine_snapshot())
+            },
+            ("GET", "/debug/pprof") | ("GET", "/debug/pprof/") => {
+                ok_response("text/html; charset=utf-8", &crate::debug::pprof_index())
+            },
+            _ => not_found_response(),
+        };
+        // 阻塞写计入取消：客户端停止读取大响应时由停机/截止打断（票 #388）。
+        let _ = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            r = stream.write_all(response.as_bytes()) => r,
+        };
+        let _ = stream.shutdown().await;
+    })
+    .await;
 }
 
 /// 200 响应模板：Content-Length 按 body 字节数。
@@ -639,7 +725,7 @@ async fn serve_boxed_conn(
     conn: crate::outbound::BoxedConn,
     stats: Arc<dyn StatsCollector>,
     obs: Option<Arc<dyn ObservationCollector>>,
-    shutdown: Arc<tokio::sync::Notify>,
+    shutdown: CancelToken,
 ) {
     // downcast 吃所有权：tag 形态（生产路径）先试，回落 listen 形态，未命中走兜底。
     let fallback = match conn.downcast::<xray_transport::cnc::ContentNetworkConnection>() {
