@@ -899,57 +899,38 @@ where
     W: AsyncWrite + Unpin,
 {
     loop {
-        let raw_status_line = read_http_line(upstream).await?;
-        let (code, status_line) =
-            parse_status_line(&raw_status_line).map_err(HttpProxyError::Protocol)?;
-        let mut headers: HashMap<String, Vec<String>> = HashMap::new();
-        let mut last_name: Option<String> = None;
+        // 状态行 + header 行攒成一块（不含结尾空行），交给与 CONNECT 客户端、
+        // xray-core 内联转发共用的严格解析器——错误分类与严格度只此一处。
+        let mut block = String::new();
         loop {
             let line = read_http_line(upstream).await?;
             if line.is_empty() {
                 break;
             }
-            // Go `textproto.readMIMEHeader`：行首 SP/HTAB 是续行，折进上一头的值。
-            // 首行即续行 → "malformed MIME header initial line"。
-            if line.starts_with([' ', '\t']) {
-                let Some(name) = last_name.as_ref() else {
-                    return Err(HttpProxyError::Protocol(format!(
-                        "malformed MIME header initial line: {line:?}"
-                    )));
-                };
-                if !header_value_is_valid(&line) {
-                    return Err(HttpProxyError::Protocol(format!(
-                        "malformed MIME header line: {line:?}"
-                    )));
-                }
-                if let Some(value) = headers.get_mut(name).and_then(|values| values.last_mut()) {
-                    value.push(' ');
-                    value.push_str(trim_ows(&line));
-                }
-                continue;
+            if !block.is_empty() {
+                block.push_str("\r\n");
             }
-            let (name, value) = parse_header_line(&line)?;
-            let name = trim_ows(name).to_ascii_lowercase();
-            headers.entry(name.clone()).or_default().push(trim_ows(value).to_string());
-            last_name = Some(name);
+            block.push_str(&line);
         }
+        let (status_line, code, headers) =
+            parse_response_head_block(&block).map_err(HttpProxyError::Protocol)?;
         if (100..200).contains(&code) {
             *response_started = true;
             // 1xx：透传头块，继续读最终响应（非代理处理目标）。逐字节还原
             // （Latin-1 逆编码），非 UTF-8 头值不在透传中变形。
-            let mut block = Vec::with_capacity(256);
-            block.extend_from_slice(&latin1_encode(&status_line));
-            block.extend_from_slice(b"\r\n");
+            let mut out = Vec::with_capacity(256);
+            out.extend_from_slice(&latin1_encode(&status_line));
+            out.extend_from_slice(b"\r\n");
             for (k, vals) in &headers {
                 for v in vals {
-                    block.extend_from_slice(&latin1_encode(k));
-                    block.extend_from_slice(b": ");
-                    block.extend_from_slice(&latin1_encode(v));
-                    block.extend_from_slice(b"\r\n");
+                    out.extend_from_slice(&latin1_encode(k));
+                    out.extend_from_slice(b": ");
+                    out.extend_from_slice(&latin1_encode(v));
+                    out.extend_from_slice(b"\r\n");
                 }
             }
-            block.extend_from_slice(b"\r\n");
-            client.write_all(&block).await?;
+            out.extend_from_slice(b"\r\n");
+            client.write_all(&out).await?;
             continue;
         }
         return Ok(ResponseHead { status_line, code, headers });
@@ -1562,33 +1543,52 @@ fn parse_header_line(line: &str) -> Result<(&str, &str)> {
     Ok((name, value))
 }
 
-/// 解析完整响应头块（状态行 + header 行；**不含**结尾空行），与
-/// [`read_response_head`] 共用状态行/头行校验。供出站 CONNECT 客户端复用，
-/// 避免两侧解析严格度分叉（GH #624/#628）。
+/// [`parse_response_head_block`] 的解析结果：`(归一化状态行, 状态码, headers)`。
+pub type ParsedResponseHead = (String, u16, HashMap<String, Vec<String>>);
+
+/// 解析完整响应头块（状态行 + header 行；**不含**结尾空行），返回
+/// `(归一化状态行, 状态码, headers)`。Go `textproto.readMIMEHeader` 严格度：
+/// 状态行按 `parse_status_line`（版本 token + 恰好 3 位状态码），obs-fold 折进
+/// 上一头的值，缺冒号/空头名/控制字节整块拒绝。
 ///
-/// 入参是 Latin-1 文本（`\r\n` 分行）。返回 `(状态码, 归一化状态行)`。
-pub(crate) fn parse_response_head(text: &str) -> std::result::Result<(u16, String), String> {
+/// 入站响应读、出站 CONNECT 校验与 `xray-core` 内联 plain HTTP 转发共用同一份
+/// 语法——三处解析严格度不得分叉（GH #614/#624/#628）。
+pub fn parse_response_head_block(text: &str) -> std::result::Result<ParsedResponseHead, String> {
     let mut lines = text.split("\r\n");
     let status_line = lines.next().unwrap_or_default();
     let (code, normalized) = parse_status_line(status_line)?;
-    let mut seen_header = false;
+    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut last_name: Option<String> = None;
     for line in lines {
         if line.is_empty() {
             continue;
         }
+        // Go `textproto.readMIMEHeader`：行首 SP/HTAB 是续行，折进上一头的值。
+        // 首行即续行 → "malformed MIME header initial line"。
         if line.starts_with([' ', '\t']) {
-            if !seen_header {
+            let Some(name) = last_name.as_ref() else {
                 return Err(format!("malformed MIME header initial line: {line:?}"));
-            }
+            };
             if !header_value_is_valid(line) {
                 return Err(format!("malformed MIME header line: {line:?}"));
             }
+            if let Some(value) = headers.get_mut(name).and_then(|values| values.last_mut()) {
+                value.push(' ');
+                value.push_str(trim_ows(line));
+            }
             continue;
         }
-        parse_header_line(line).map_err(|e| e.to_string())?;
-        seen_header = true;
+        let (name, value) = parse_header_line(line).map_err(|e| e.to_string())?;
+        let name = trim_ows(name).to_ascii_lowercase();
+        headers.entry(name.clone()).or_default().push(trim_ows(value).to_string());
+        last_name = Some(name);
     }
-    Ok((code, normalized))
+    Ok((normalized, code, headers))
+}
+
+/// [`parse_response_head_block`] 的状态行子集（出站 CONNECT 只校验语法与码值）。
+pub(crate) fn parse_response_head(text: &str) -> std::result::Result<(u16, String), String> {
+    parse_response_head_block(text).map(|(normalized, code, _)| (code, normalized))
 }
 
 /// 解析 `host:port` 字符串为 [`Destination`]。无端口时用 `default_port`。

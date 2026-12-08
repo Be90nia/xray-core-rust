@@ -209,7 +209,7 @@ async fn dial_splithttp(
         let quic_params = xray_transport::memory_settings::parse_quic_params_config(
             settings.finalmask_json.as_ref().and_then(|f| f.get("quicParams")),
         )?;
-        let h3_conn = {
+        let (h3_conn, h3_lease) = {
             // xmux 接线（bd s42cg）：Go 的 h3 也经 `getHTTPClient` 的 xmux manager
             // 复用（`dialer.go:63-79`）——Rust 侧此前每拨新建一条 QUIC 连接。
             // 池单元是 [`LazyH3Conn`]（握手推迟到首次使用，对齐 Go 的 lazy transport）。
@@ -238,11 +238,23 @@ async fn dial_splithttp(
                     )
                 }))
             });
-            manager.get_xmux_client()
+            // POST 侧轮换句柄（Go `dialer.go:515` `getHTTPClient`）——packet-up 泵
+            // 在 `hMaxRequestTimes` 耗尽 / `hMaxReusableSecs` 过期时换一条同源 QUIC
+            // 连接（GET 下载流留在原连接上）。
+            let lease = manager.lease_provider();
+            (manager.get_xmux_client(), lease)
         };
-        dialer::dial_h3(h3_conn, download_side.as_ref(), config, scheme, &host, has_reality)
-            .await
-            .map_err(|e| {
+        dialer::dial_h3(
+            h3_conn,
+            Some(h3_lease),
+            download_side.as_ref(),
+            config,
+            scheme,
+            &host,
+            has_reality,
+        )
+        .await
+        .map_err(|e| {
             io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!("splithttp H3 dial failed: {e}"),
@@ -316,7 +328,7 @@ async fn dial_splithttp(
             // Rust 侧此前每拨现建（dialer.rs 对 mux:: 零引用）⇒ 每条代理连接一条新
             // TCP。接线后：客户端按 xmux 五维判定从池里取（新建 ≤ maxConnections，
             // 之后按 maxConcurrency 随机选），复用即**复用底层 TCP 连接**。
-            let client = {
+            let (client, lease) = {
                 let xmux_config = config.xmux.clone().unwrap_or_default();
                 let key = crate::mux::xmux_manager_key(
                     dest,
@@ -343,11 +355,23 @@ async fn dial_splithttp(
                         ))
                     }))
                 });
-                manager.get_xmux_client()
+                // POST 侧轮换句柄（Go `dialer.go:515` `getHTTPClient`）——packet-up 泵
+                // 在 `hMaxRequestTimes` 耗尽 / `hMaxReusableSecs` 过期时换一条同源
+                // 客户端（GET 下载流留在原连接上）。
+                let lease = manager.lease_provider();
+                (manager.get_xmux_client(), lease)
             };
-            dialer::dial(client, download_side.as_ref(), config, scheme, &host, has_reality)
-                .await
-                .map_err(|e| {
+            dialer::dial(
+                client,
+                Some(lease),
+                download_side.as_ref(),
+                config,
+                scheme,
+                &host,
+                has_reality,
+            )
+            .await
+            .map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     format!("splithttp dial failed: {e}"),

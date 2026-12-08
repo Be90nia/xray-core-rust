@@ -253,10 +253,10 @@ enum EntryFacet {
     /// `build_single_outbound` 丢弃三组件装配形态的 bridge ref + tag，框架看不
     /// 见 `DialBridge` 就无法 late-bind。
     ProxyChainTag,
-    /// 传输层代理链（`sockopt.dialerProxy` 非空）：拨号重定向走全局
-    /// `DIALER_PROXY_HOOK`（pipe + chained Dispatch，Go dialer.go:270-279），
-    /// 安装点在 `register_outbounds` 尾部；框架注入臂不装钩子（xray-core 未
-    /// 暴露 pub 安装入口），sockopts 兄弟键覆盖与否均同拒。
+    /// 传输层代理链（`sockopt.dialerProxy` 非空）：拨号重定向走实例 DialerProxy
+    /// 钩子（pipe + chained Dispatch，Go dialer.go:270-279），安装点在
+    /// `register_outbounds` 尾部；框架注入臂不装钩子（xray-core 未暴露 pub
+    /// 安装入口），sockopts 兄弟键覆盖与否均同拒。
     DialerProxy,
     /// `mux` 包装（`MuxBridge` 承载会话复用）。
     Mux,
@@ -290,9 +290,9 @@ impl EntryFacet {
                  cannot late-bind what it cannot see"
             },
             Self::DialerProxy => {
-                "sockopt.dialerProxy redirects the transport dial through the global \
-                 DIALER_PROXY_HOOK, which only register_outbounds installs; the framework \
-                 injection arm has no hook (xray-core exposes no public hook installer)"
+                "sockopt.dialerProxy redirects the transport dial through the instance \
+                 DialerProxy hook (DIALER_PROXY dispatch scope), which only \
+                 register_outbounds installs; the framework injection arm has no hook"
             },
             Self::Mux => "mux wrapping (MuxBridge) is not applied by this family's conversion",
             Self::SendThrough => {
@@ -1546,7 +1546,7 @@ mod tests {
         ob.stream_settings_json =
             Some(serde_json::json!({"sockopt": {"dialerProxy": "hop", "mark": 42}}));
         let err = guard_outbound_entry(&ob, &vless).expect_err("dialerProxy must stay rejected");
-        assert!(err.contains("DIALER_PROXY_HOOK"), "reason must name the hook: {err}");
+        assert!(err.contains("DialerProxy"), "reason must name the hook: {err}");
         assert!(err.contains("register_outbounds"), "reason must name the installer: {err}");
     }
 

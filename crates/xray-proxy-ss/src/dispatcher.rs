@@ -38,7 +38,6 @@ use crate::{
     client::Client,
     config::MemoryAccount,
     protocol::{decode_udp_packet_into, encode_udp_packet_into},
-    ss2022::UdpOverTcpConfig,
     validator::{MemoryUser, Validator},
 };
 
@@ -163,8 +162,6 @@ pub struct SsOutboundConfig {
     pub email: String,
     /// SS-2022 出站参数（method 命中 2022-blake3-* 时 Some，account 字段不用于该路径）。
     pub ss2022: Option<Ss2022DialParams>,
-    /// UDP-over-TCP 配置（仅 SS-2022 路径填充；Go 旧 AEAD ClientConfig 无 UoT 字段）。
-    pub udp_over_tcp: UdpOverTcpConfig,
     /// 可选 streamSettings（TLS/WS/...）。None 走 raw TCP（与 trojan/vmess dispatcher 一致）。
     pub stream_settings: Option<xray_transport::dialer::StreamSettings>,
 }
@@ -189,7 +186,6 @@ impl SsOutboundConfig {
             level: 0,
             email: String::new(),
             ss2022: None,
-            udp_over_tcp: UdpOverTcpConfig::default(),
             stream_settings: None,
         }
     }
@@ -224,13 +220,6 @@ impl SsOutboundConfig {
         self.ss2022 = Some(params);
         self
     }
-
-    /// 设置 UDP-over-TCP 配置（builder 风格）。
-    #[must_use]
-    pub fn with_udp_over_tcp(mut self, cfg: UdpOverTcpConfig) -> Self {
-        self.udp_over_tcp = cfg;
-        self
-    }
 }
 
 /// 解析 SS outbound settings JSON → `SsOutboundConfig`。
@@ -240,6 +229,9 @@ impl SsOutboundConfig {
 ///   "password": "..." }] }`（Go infra/conf/shadowsocks.go 标准）
 /// - 裸字段形态：`{ "address": "...", "port": 8388, "method": "...", "password": "..." }` （v2rayN
 ///   / 旧 v2ray-core，2022 节点亦用此形）
+///
+/// SS-2022 的 `uot`/`uotVersion` 扩展不受支持（UoT 传输未实现）：任一键出现
+/// 即配置拒绝，不再保留「已解析但运行期忽略」的假生效状态（GH #11）。
 pub fn parse_ss_config(data: &[u8]) -> Result<SsOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     // 形 1: servers 数组; 形 2: settings 裸字段(顶层含 address)。两种都映射到 `first`。
@@ -272,11 +264,17 @@ pub fn parse_ss_config(data: &[u8]) -> Result<SsOutboundConfig, String> {
         let port = u16::try_from(port).map_err(|_| "port out of range")?;
         let level = first.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let email = first.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        // uot/uotVersion → UdpOverTcpConfig（Rust 扩展，Go 26.10.17 无 UoT；零值 false/0）。
-        let uot_cfg = UdpOverTcpConfig {
-            enabled: first.get("uot").and_then(|v| v.as_bool()).unwrap_or(false),
-            version: first.get("uotVersion").and_then(|v| v.as_i64()).unwrap_or(0) as u32,
-        };
+        // uot/uotVersion 是 Rust 侧扩展（Go 无此字段），UoT 传输未实现：静默忽略
+        // 会让 uot:true 假装生效（GH #11），故这两个键一出现就配置即拒。
+        // shortcut: 只支持原生 UDP；实现真实 UoT 传输后再放开该键。
+        if first.get("uot").is_some_and(|v| v != &serde_json::Value::Bool(false))
+            || first.get("uotVersion").is_some()
+        {
+            return Err(
+                "ss2022 uot (UDP-over-TCP) is not implemented; remove \"uot\"/\"uotVersion\" to use native UDP"
+                    .to_string(),
+            );
+        }
         // Go ParsePSKList：密码按 ':' 拆 PSK 链（收全段）；chacha + 多 PSK
         // 硬错（Go outbound.go:48-50，NewClient 构造期错误 → 配置即拒）。
         let psk_list_b64: Vec<String> = password.split(':').map(str::to_string).collect();
@@ -301,7 +299,6 @@ pub fn parse_ss_config(data: &[u8]) -> Result<SsOutboundConfig, String> {
         return Ok(SsOutboundConfig::new(placeholder, Address::Domain(address.to_string()), port)
             .with_level(level)
             .with_email(email)
-            .with_udp_over_tcp(uot_cfg)
             .with_ss2022(Ss2022DialParams { method: method.to_string(), psk_list_b64 }));
     }
     let cipher_type = crate::config::CipherType::from_name(method)
@@ -1119,31 +1116,37 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// GH #11：UoT 未实现 → `uot`（非 false）/`uotVersion` 任一出现即配置拒绝，
+    /// 不再保留「已解析但运行期忽略」的假生效状态；缺省/false 保持原生 UDP 路径。
     #[test]
-    fn parse_ss_config_maps_uot_to_udp_over_tcp() {
-        // 2022 路径：uot/uotVersion → UdpOverTcpConfig（Rust 扩展，Go 无 UoT）。
-        let data = br#"{"servers":[{"address":"ss.example.com","port":8388,
-            "method":"2022-blake3-aes-256-gcm",
-            "password":"aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ==",
-            "uot":true,"uotVersion":1}]}"#;
-        let cfg = parse_ss_config(data).unwrap();
-        assert!(cfg.udp_over_tcp.enabled);
-        assert_eq!(cfg.udp_over_tcp.version, 1);
-
-        // 缺省 uot → false/0。
-        let data = br#"{"servers":[{"address":"ss.example.com","port":8388,
-            "method":"2022-blake3-aes-256-gcm",
-            "password":"aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ=="}]}"#;
-        let cfg = parse_ss_config(data).unwrap();
-        assert!(!cfg.udp_over_tcp.enabled);
-        assert_eq!(cfg.udp_over_tcp.version, 0);
-
-        // 旧 AEAD 路径：Go 旧 ClientConfig 无 UoT 字段 → 保持默认。
-        let data = br#"{"servers":[{"address":"ss.example.com","port":8388,
-            "method":"aes-256-gcm","password":"secret","uot":true,"uotVersion":1}]}"#;
-        let cfg = parse_ss_config(data).unwrap();
-        assert!(!cfg.udp_over_tcp.enabled);
-        assert_eq!(cfg.udp_over_tcp.version, 0);
+    fn parse_ss_config_rejects_uot() {
+        let base = |extra: &str| {
+            format!(
+                r#"{{"servers":[{{"address":"ss.example.com","port":8388,
+                "method":"2022-blake3-aes-256-gcm",
+                "password":"aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ=="{extra}}}]}}"#
+            )
+        };
+        for extra in [
+            r#","uot":true"#,
+            r#","uot":true,"uotVersion":1"#,
+            r#","uot":true,"uotVersion":99"#,
+            r#","uot":"true""#,
+            r#","uot":false,"uotVersion":1"#,
+            r#","uotVersion":1"#,
+        ] {
+            let err = parse_ss_config(base(extra).as_bytes()).unwrap_err();
+            assert!(
+                err.contains("uot (UDP-over-TCP) is not implemented"),
+                "extra={extra}, got {err}"
+            );
+        }
+        // 缺省 / 显式 false：原生 UDP 路径不变。
+        for extra in ["", r#","uot":false"#] {
+            let cfg =
+                parse_ss_config(base(extra).as_bytes()).expect("native UDP config must parse");
+            assert!(cfg.ss2022.is_some());
+        }
     }
 
     /// `SsStreamConn`（直挂 wire）端到端：客户端 AsyncRead/AsyncWrite → 加密 chunk →

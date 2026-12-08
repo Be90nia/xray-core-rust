@@ -217,6 +217,29 @@ impl<C: XmuxConn + 'static> XmuxClient<C> {
         });
     }
 
+    /// Go packet-up 泵的**换连接判据**：`LeftRequests <= 0 || UnreusableAt 已过`
+    /// （Go `transport/internet/splithttp/dialer.go:512-515`）。
+    ///
+    /// 与 `Self::is_unreusable` 的分工：后者是**池剪枝**判据（还看
+    /// `conn.is_closed()` / 预约越界）；本方法只回答 Go 语义下「是否该为下一个
+    /// POST 换一条客户端」。
+    #[must_use]
+    pub fn needs_rotation(&self) -> bool {
+        if self.left_requests.load(Ordering::SeqCst) <= 0 {
+            return true;
+        }
+        if let Some(t) = *self.unreusable_at.lock() {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "数据面热路径豁免（坑约束⑫）+ ctx 不可达：splithttp 传输层无 Clock 注入面；xmux client 换连接判据锚点（Go xmux time.Time 墙钟语义），FxScope/Clock 迁移收口见 bd 39hko"
+            )]
+            if Instant::now() > t {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 判断此 client 是否已不可复用（5 维任一触发即返回 `true`）。
     fn is_unreusable(&self) -> bool {
         if self.conn.is_closed() {
@@ -250,6 +273,16 @@ impl<C: XmuxConn + 'static> XmuxClient<C> {
 /// `None` = 缺省「整机内存份额派生 ∩ 显式上限」（[`xray_frame::budget::plan::xmux_pool_cap`]）。
 /// 注入面（测试替身 / 将来接别的信号）——生产用 [`XmuxManager::new`]（缺省派生）。
 pub type CapacityProvider = Option<Arc<dyn Fn() -> usize + Send + Sync>>;
+
+/// xmux 池的**取用句柄**——packet-up 泵按 Go 语义轮换 POST 侧客户端时用
+/// （Go `dialer.go:515` `getHTTPClient(ctx, dest, streamSettings)`）。
+///
+/// 语义：从**同一个 manager**（同一 dest + 同一配置内容）取一个 client ⇒
+/// 新客户端与旧客户端同 dest / 同 TLS-SNI / 同传输配置 / 同 finalmask / 同
+/// HTTP 版本（构造闭包由 manager 持有）。取用即**预约**
+/// （[`XmuxManager::get_xmux_client`]）⇒ 调用方负责归还
+/// （`XmuxClient::dec_reserved`），否则预约只增不减。
+pub type XmuxLease<C> = Arc<dyn Fn() -> Arc<XmuxClient<C>> + Send + Sync>;
 
 /// xmux 多路复用管理器。对应 Go `XmuxManager`。
 ///
@@ -492,6 +525,17 @@ impl<C: XmuxConn + 'static> XmuxManager<C> {
     /// 当前池中 client 数量（含可能不可复用的；测试用）。
     pub fn pool_size(&self) -> usize {
         self.xmux_clients.lock().len()
+    }
+
+    /// 构造**取用句柄**（[`XmuxLease`]）——packet-up 泵按 Go 语义轮换 POST 侧
+    /// 客户端时用（Go `dialer.go:515` `getHTTPClient`）。
+    ///
+    /// 取到的 client 与本 manager 同源（同 dest / 同配置内容）⇒ 与被替换的
+    /// 旧 client 在 TLS-SNI / 传输配置 / finalmask / HTTP 版本上完全一致。
+    #[must_use]
+    pub fn lease_provider(self: &Arc<Self>) -> XmuxLease<C> {
+        let manager = Arc::clone(self);
+        Arc::new(move || manager.get_xmux_client())
     }
 }
 

@@ -6540,6 +6540,7 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rcgen 0.13.2",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde_json",

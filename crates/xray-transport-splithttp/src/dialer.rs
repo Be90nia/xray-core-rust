@@ -163,6 +163,9 @@ where
 /// # 参数
 ///
 /// - `client`: 已配置的 [`DefaultDialerClient`]（多线程共享，[`Arc`] 包）
+/// - `lease`: **POST 侧客户端轮换句柄**（Go `dialer.go:515` `getHTTPClient`）—— `hMaxRequestTimes`
+///   耗尽或 `hMaxReusableSecs` 过期时，泵为**后续 POST** 换一条同源客户端（GET
+///   下载流仍在原连接上）。`None` = 不轮换（直连/测试路径）
 /// - `base_uri`: 完整 URL（`scheme://host/path`，不含 session_id；由调用方构造）
 /// - `session_id`: uuid 字符串（由调用方生成，对应 Go `uuid.New()`）
 /// - `sc_max_each_post_bytes`: 单 POST body 最大字节数（packet 切片阈值）；`0` 返回
@@ -174,6 +177,7 @@ where
 )]
 pub async fn dial_packet_up(
     client: Arc<crate::mux::XmuxClient<Arc<DefaultDialerClient>>>,
+    lease: Option<crate::mux::XmuxLease<Arc<DefaultDialerClient>>>,
     download: Option<&DownloadSide>,
     base_uri: String,
     session_id: String,
@@ -210,13 +214,15 @@ pub async fn dial_packet_up(
     // 3. spawn 后台上行泵：读 pipe → 并发 POST packet（seq 单调，见 MAX_INFLIGHT_POSTS）
     let base_uri_for_task = base_uri.clone();
     let session_id_for_task = session_id.clone();
-    let conn = Arc::clone(&client.conn);
-    let xmux_client = Arc::clone(&client);
+    // POST 侧客户端（**可轮换**）：Go `dialer.go:475-476` 的 `dynamicHTTPClient` /
+    // `dynamicXmuxClient` 等价物。GET 下载流不参与轮换（留在原连接上）。
+    let client_for_task = Arc::clone(&client);
     #[allow(
         clippy::disallowed_methods,
         reason = "②豁免（bd kwevg · §3.5.6）：数据面上传泵（packet-up pipe→并发 POST）；数据面泵：寿命 = 该 packet-up 请求体（EOF 即上传泵自终），坑约束⑫ 数据面零改动红线，不迁托管口"
     )]
     tokio::spawn(async move {
+        let mut post_client = client_for_task;
         let mut seq: u64 = 0;
         // 单缓冲：整条连接只分配一次读缓冲；chunk 按实际长度拷出，交互小包不背
         // max_post 的分配账（数据面分配纪律见本 crate clippy.toml）。
@@ -286,6 +292,7 @@ pub async fn dial_packet_up(
 
             // issue #39：响应任务名额（与 body 写名额独立）。满额 = 对端迟迟不给
             // 响应头 → 阻塞上传泵（背压），pending POST future / HTTP 流不再无界增长。
+            // 先取响应名额再判轮换：名额可能阻塞，轮换判定须尽量贴近实际投递。
             let Ok(resp_permit) = pending_responses.clone().acquire_owned().await else {
                 crate::hot_log!(
                     DEBUG,
@@ -294,8 +301,26 @@ pub async fn dial_packet_up(
                 break;
             };
 
-            let conn = Arc::clone(&conn);
-            let xmux_client = Arc::clone(&xmux_client);
+            // Go dialer.go:512-515：每个 POST 扣一次 `LeftRequests`；扣到 ≤0 或
+            // `UnreusableAt` 已过 ⇒ 为**本次及后续 POST** 换一条同源客户端
+            // （GET 下载流仍在原连接上，Go 语义同）。
+            post_client.dec_left_requests();
+            if post_client.needs_rotation() {
+                if let Some(lease) = lease.as_ref() {
+                    let rotated = lease();
+                    // 取用预约归还：POST 侧客户端是「临时借用」，不是「已分配未结束」
+                    // 的逻辑连接 ⇒ 预约立即归还，否则幽灵预约会把池单元判死
+                    // （bd m2mmm 评审 B2 的同一失效模式）。
+                    rotated.dec_reserved();
+                    crate::hot_log!(
+                        DEBUG,
+                        "packet-up POST client rotated (hMaxRequestTimes/hMaxReusableSecs exhausted)"
+                    );
+                    post_client = rotated;
+                }
+            }
+
+            let conn = Arc::clone(&post_client.conn);
             let base_uri = base_uri_for_task.clone();
             let session_id = session_id_for_task.clone();
             posts.spawn(async move {
@@ -306,8 +331,7 @@ pub async fn dial_packet_up(
                 // 器 ≈ Go WroteRequest）即释，Drop 兜底幂等（bd jz351 C4）——
                 // 名额周转与 RTT 解耦，响应头/收尾不再占名额。
                 let slot: PermitSlot = Arc::new(parking_lot::Mutex::new(Some(permit)));
-                // Go dialer.go:512：每个 POST 扣一次 LeftRequests（≤0 即换连接）。
-                xmux_client.dec_left_requests();
+                // LeftRequests 的扣减已前移到泵循环（轮换判定需要，见上）。
                 post_with_timeout(
                     conn.post_packet(&base_uri, &session_id, &seq_str, payload, Some(slot)),
                     POST_RESPONSE_TIMEOUT,
@@ -533,8 +557,9 @@ pub fn build_request_url(scheme: &str, host: &str, path: &str, query: &str) -> S
 /// # 参数
 ///
 /// - `client`: 已配置的 [`DefaultDialerClient`]（含 TLS 配置，REALITY 也通过此处注入）
+/// - `lease`: **POST 侧客户端轮换句柄**（Go `dialer.go:515`）——仅 packet-up 用
 /// - `config`: splithttp 主配置（取 `mode` / `host` / `path` 等）
-/// - `scheme`: URL scheme（`\"http\"` / `\"https\"`，由调用方根据 tls/reality 决定）
+/// - `scheme`: URL scheme（`"http"` / `"https"`，由调用方根据 tls/reality 决定）
 /// - `host`: URL host（含端口，由调用方决定）
 /// - `has_reality`: 是否启用 REALITY（影响默认 mode 推断）
 ///
@@ -544,6 +569,7 @@ pub fn build_request_url(scheme: &str, host: &str, path: &str, query: &str) -> S
 /// - 子函数错误透传（[`dial_packet_up`] / [`dial_stream_up`] / [`dial_stream_one`]）
 pub async fn dial(
     client: Arc<crate::mux::XmuxClient<Arc<DefaultDialerClient>>>,
+    lease: Option<crate::mux::XmuxLease<Arc<DefaultDialerClient>>>,
     download: Option<&DownloadSide>,
     config: Arc<Config>,
     scheme: &str,
@@ -566,8 +592,16 @@ pub async fn dial(
             // 在此 typed Err——Go dialer.go:456-458 对 `From <= 0` 是 panic，原
             // `.max(1)` 则把负采样夹成 1 字节切片照常出网。
             let sc_max_each_post_bytes = config.sampled_sc_max_each_post_bytes()?;
-            dial_packet_up(client, download, base_uri, session_id, sc_max_each_post_bytes, sc_min)
-                .await
+            dial_packet_up(
+                client,
+                lease,
+                download,
+                base_uri,
+                session_id,
+                sc_max_each_post_bytes,
+                sc_min,
+            )
+            .await
         },
         "stream-up" => dial_stream_up(client, download, base_uri, session_id).await,
         "stream-one" => dial_stream_one(client, base_uri, session_id).await,
@@ -591,6 +625,7 @@ pub async fn dial(
 )]
 pub async fn dial_h3_packet_up<C>(
     client: Arc<crate::mux::XmuxClient<C>>,
+    lease: Option<crate::mux::XmuxLease<C>>,
     download: Option<&DownloadSide>,
     base_uri: String,
     session_id: String,
@@ -618,13 +653,15 @@ where
     // 3. spawn 后台 POST 任务
     let base_uri_for_task = base_uri.clone();
     let session_id_for_task = session_id.clone();
+    // POST 侧客户端（**可轮换**）：Go `dialer.go:475-476` 的 `dynamicHTTPClient` /
+    // `dynamicXmuxClient` 等价物（h3 侧 = 换一条 QUIC 连接）。GET 不参与轮换。
     let client_for_task = Arc::clone(&client);
-    let xmux_client = Arc::clone(&client);
     #[allow(
         clippy::disallowed_methods,
         reason = "②豁免（bd kwevg · §3.5.6）：数据面上传泵（H3 packet-up pipe→POST）；数据面泵：寿命 = 该 h3 packet-up 请求体（EOF 即上传泵自终），坑约束⑫ 数据面零改动红线，不迁托管口"
     )]
     tokio::spawn(async move {
+        let mut post_client = client_for_task;
         let mut seq: u64 = 0;
         // 单缓冲：split().freeze() 把整块所有权转给 POST body，之后每轮 reserve 重新
         // 要一份容量（容量不跨 chunk 复用——见下方 split 语义注释，bd yqyi6）
@@ -704,6 +741,7 @@ where
 
             // issue #39：响应任务名额（与 body 写名额独立）。满额 = 对端迟迟不给
             // 响应头 → 阻塞上传泵（背压），pending POST future / QUIC 流不再无界增长。
+            // 先取响应名额再判轮换：名额可能阻塞，轮换判定须尽量贴近实际投递。
             let Ok(resp_permit) = pending_responses.clone().acquire_owned().await else {
                 crate::hot_log!(
                     DEBUG,
@@ -712,8 +750,24 @@ where
                 break;
             };
 
-            let xmux_client = Arc::clone(&xmux_client);
-            let client_for_post = Arc::clone(&client_for_task);
+            // Go dialer.go:512-515：每个 POST 扣一次 `LeftRequests`；扣到 ≤0 或
+            // `UnreusableAt` 已过 ⇒ 为**本次及后续 POST** 换一条同源客户端
+            // （GET 下载流仍在原 QUIC 连接上，Go 语义同）。
+            post_client.dec_left_requests();
+            if post_client.needs_rotation() {
+                if let Some(lease) = lease.as_ref() {
+                    let rotated = lease();
+                    // 取用预约归还（POST 侧客户端是「临时借用」）。
+                    rotated.dec_reserved();
+                    crate::hot_log!(
+                        DEBUG,
+                        "h3 packet-up POST client rotated (hMaxRequestTimes/hMaxReusableSecs exhausted)"
+                    );
+                    post_client = rotated;
+                }
+            }
+
+            let client_for_post = Arc::clone(&post_client);
             let base_uri = base_uri_for_task.clone();
             let session_id = session_id_for_task.clone();
             posts.spawn(async move {
@@ -723,8 +777,7 @@ where
                 // 名额装进槽随流走：`finish()`（请求流终结）即释，Drop 兜底幂等
                 // （bd jz351 C4）——响应头/收尾不再占名额。
                 let slot: PermitSlot = Arc::new(parking_lot::Mutex::new(Some(permit)));
-                // Go dialer.go:512：每个 POST 扣一次 LeftRequests（≤0 即换连接）。
-                xmux_client.dec_left_requests();
+                // LeftRequests 的扣减已前移到泵循环（轮换判定需要，见上）。
                 post_with_timeout(
                     client_for_post.conn.post_packet(
                         &base_uri,
@@ -873,12 +926,14 @@ where
 /// # 参数
 ///
 /// - `client`: 已连接的 [`H3Conn`]（`H3Conn::connect` 完成）
+/// - `lease`: **POST 侧客户端轮换句柄**（Go `dialer.go:515`）——仅 packet-up 用
 /// - `config`: splithttp 主配置
 /// - `scheme`: URL scheme（H3 通常 `\"https\"`，因 QUIC + TLS）
 /// - `host`: URL host
 /// - `has_reality`: 是否启用 REALITY（影响默认 mode 推断）
 pub async fn dial_h3<C>(
     client: Arc<crate::mux::XmuxClient<C>>,
+    lease: Option<crate::mux::XmuxLease<C>>,
     download: Option<&DownloadSide>,
     config: Arc<Config>,
     scheme: &str,
@@ -903,6 +958,7 @@ where
             let sc_max_each_post_bytes = config.sampled_sc_max_each_post_bytes()?;
             dial_h3_packet_up(
                 client,
+                lease,
                 download,
                 base_uri,
                 session_id,
@@ -1156,7 +1212,7 @@ mod tests {
             None,
         ));
         let client = crate::mux::wrap_xmux_client(client);
-        let result = dial(client, None, config, "http", "h", false).await;
+        let result = dial(client, None, None, config, "http", "h", false).await;
         let err = match result {
             Err(e) => e,
             Ok(_) => panic!("unknown mode should fail, got Ok"),
@@ -1207,7 +1263,7 @@ mod tests {
             let client = loopback_client(Arc::clone(&config));
             let result = tokio::time::timeout(
                 Duration::from_secs(5),
-                dial(client, None, Arc::clone(&config), "http", "127.0.0.1", false),
+                dial(client, None, None, Arc::clone(&config), "http", "127.0.0.1", false),
             )
             .await
             .unwrap_or_else(|_| panic!("from={from} to={to}: dial 未在 5s 内返回"));
@@ -1233,6 +1289,7 @@ mod tests {
             Duration::from_secs(5),
             dial_packet_up(
                 client,
+                None,
                 None,
                 "http://127.0.0.1/x/".into(),
                 "sid".into(),
@@ -1315,7 +1372,8 @@ mod tests {
                 ..Default::default()
             });
             let client = crate::mux::wrap_xmux_client(ParkedH3Conn);
-            let Err(err) = dial_h3(client, None, Arc::clone(&config), "https", "h", false).await
+            let Err(err) =
+                dial_h3(client, None, None, Arc::clone(&config), "https", "h", false).await
             else {
                 panic!("from={from} to={to}: 非法 scMaxEachPostBytes 必须 Err");
             };

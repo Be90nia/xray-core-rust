@@ -24,7 +24,7 @@ use hyper::{Method, Request, Response, StatusCode, body::Frame};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use super::{
-    HubConnHandler, ServerConn, ServerConnCloseSignal, SessionMap,
+    HttpSession, HubConnHandler, ServerConn, ServerConnCloseSignal, SessionMap,
     dl_stream::MpscDownlinkWriter,
     meta::extract_meta,
     session::{SessionUpsertError, is_valid_session_id},
@@ -318,6 +318,15 @@ where
         Err(_) => return status_response(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
+    // GH #48：**先**绑定会话世代再读请求体（Go hub.go:186 的 `upsertSession`
+    // 同样在解析 body 之前）。body 读取期间会话可能被 reap/GET 终结并由同 id
+    // 的新世代替换——迟到的旧 POST 只会 push 进**捕获的那个**队列；该世代已
+    // 关闭 ⇒ push 失败回 409，绝不二次 upsert 挂到新世代上。
+    let session = match ctx.sessions.upsert(session_id, ctx.max_buffered_posts).await {
+        Ok(s) => s,
+        Err(e) => return session_error_response(e),
+    };
+
     let payload = match tokio::time::timeout(
         PACKET_UP_TIMEOUT,
         extract_packet_payload(req, ctx, ctx.sc_max_each_post_bytes),
@@ -333,10 +342,6 @@ where
         return status_response(StatusCode::PAYLOAD_TOO_LARGE);
     }
 
-    let session = match ctx.sessions.upsert(session_id, ctx.max_buffered_posts).await {
-        Ok(s) => s,
-        Err(e) => return session_error_response(e),
-    };
     let push = tokio::time::timeout(
         PACKET_UP_TIMEOUT,
         session.upload_queue.push(Packet::new(payload, seq)),
@@ -420,7 +425,11 @@ where
     });
 
     // H3c：服务端 X 填充流（Go hub.go:219-232）。条件不满足时为空流（行为同旧实现）。
-    let fill_stream = spawn_x_padding_stream(ctx, has_referer, obfs_padding_accepted);
+    //
+    // 生命周期绑会话（GH #46）：会话终结 ⇒ padding 生产者停止 ⇒ 响应 body EOF
+    // （Go `httpSC.Wait()` 语义）。
+    let fill_stream =
+        spawn_x_padding_stream(ctx, has_referer, obfs_padding_accepted, session.terminal_signal());
     let body = StreamBody::new(PushFailGuardedStream {
         inner: fill_stream,
         failed: false,
@@ -457,16 +466,29 @@ where
         super::dl_stream::DOWNLINK_QUEUE_CAP,
     );
     let has_session = !session_id.is_empty();
-    if has_session {
+    let claimed_session: Option<Arc<HttpSession>> = if has_session {
         // stream-down: UploadQueue → upload_tx
         let session = match ctx.sessions.upsert(session_id, ctx.max_buffered_posts).await {
             Ok(s) => s,
             Err(e) => return session_error_response(e),
         };
+        // GH #45：UploadQueue 是单消费者队列——第二个并发 GET 共享同一队列会
+        // 与第一个瓜分字节流（两边都收不到完整有序流）。首个 GET 原子认领，
+        // 重复 GET 回 409；拒绝不得摘除/关闭持有者的会话。
+        // 重连策略：持有者 GET 终结即删会话，同 id 重连 = 新世代新认领；与旧
+        // 持有者拆除竞态的重复 GET 回 409，由客户端重试。
+        if !session.try_claim_get() {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "duplicate GET for split session (upload consumer already claimed), rejecting"
+            );
+            return status_response(StatusCode::CONFLICT);
+        }
         session.mark_fully_connected(); // 禁用 30s reap
         let queue = Arc::clone(&session.upload_queue);
         let sessions = Arc::clone(&ctx.sessions);
         let sid = session_id.to_string();
+        let task_session = Arc::clone(&session);
         let failure = Arc::clone(&failure);
         #[allow(
             clippy::disallowed_methods,
@@ -474,8 +496,10 @@ where
         )]
         tokio::spawn(async move {
             forward_queue_to_writer(queue, upload_tx, failure).await;
-            sessions.remove(&sid).await; // 兜底（幂等）：forward 正常结束也清
+            // GH #44：只清本次 GET 认领的那个世代（幂等）。
+            sessions.remove_if_current(&sid, &task_session).await;
         });
+        Some(session)
     } else {
         // stream-one: request body → upload_tx
         let failure = Arc::clone(&failure);
@@ -512,7 +536,8 @@ where
             }
             let _ = tx.shutdown().await;
         });
-    }
+        None
+    };
 
     // 下行 body = mpsc 直推帧（C3）：dispatcher MultiBuffer 经 CoalescingWriter 聚合 →
     // ServerConn.writer（MpscDownlinkWriter）一次拷贝产 Bytes → ReceiverStream 产
@@ -524,9 +549,10 @@ where
     // 解体（对齐 Go hub.go:399 conn.Close()——conn 关闭即整个 splitConn 终结，
     // 上行 queue 消费链随之退出，不滞留至 ConnectionIdle 超时）。
     let (close_signal, conn_close_signal) = ServerConnCloseSignal::new();
-    let guard = has_session.then(|| SessionDropGuard {
+    let guard = claimed_session.map(|session| SessionDropGuard {
         sessions: Arc::clone(&ctx.sessions),
         sid: session_id.to_string(),
+        session,
         close_signal: Some(close_signal),
     });
     let body = StreamBody::new(GuardedStream {
@@ -561,15 +587,28 @@ where
 /// X 填充 keepalive 流（Go hub.go:219-232）：Referer 非空或 obfs padding 被接受
 /// 且 scStreamUpServerSecs 上界 > 0 时，每 `rand()` 秒产出 `rand()` 个 'X'；
 /// 条件不满足时 tx 立即 drop → 空流（stream-up 响应 body 专用）。
+///
+/// # 生命周期（GH #46）
+///
+/// keepalive 与**上传会话同寿命**：会话终结（`session.terminal_signal()` 置位
+/// ——GET 腿结束 / reap / 客户端断开）或响应读端被丢弃 ⇒ 生产者立即退出，
+/// 响应 body 随之 EOF。旧实现只靠「读端 drop」兜底，而客户端的
+/// `spawn_upload_body_drain` 会**持续消费** padding ⇒ 生产者与 drain 都会
+/// 活过实际上传/连接（Go 用 `httpSC.Wait()` 把它绑到会话上）。
 fn spawn_x_padding_stream(
     ctx: &HandlerContext,
     has_referer: bool,
     obfs_padding_accepted: bool,
+    terminal: tokio::sync::watch::Receiver<bool>,
 ) -> tokio_stream::wrappers::ReceiverStream<io::Result<Frame<Bytes>>> {
     let sc_secs = ctx.config.normalized_sc_stream_up_server_secs();
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
     if (has_referer || obfs_padding_accepted) && sc_secs.to > 0 {
         let range = ctx.config.get_normalized_x_padding_bytes();
+        // 读端 drop 的探测句柄（与 `tx` 分开持一份：避免 `send`（&mut）与
+        // `closed`（&）的借用冲突）。
+        let tx_probe = tx.clone();
+        let mut terminal = terminal;
         // §3.5.6 ①类：keepalive 流归 hub 托管口（流本身随 tx drop 退出；停机
         // 关闸即不上新）。拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime
         // ERROR）与计数归持有件（R3/S7 共享件）；拒发 = 空 padding 流（tx 随
@@ -577,17 +616,41 @@ fn spawn_x_padding_stream(
         let _ = ctx.sessions.scope().spawn(async move {
             loop {
                 let n = range.rand().max(0) as usize;
-                if tx.send(Ok(Frame::data(Bytes::from(vec![b'X'; n])))).await.is_err() {
-                    break;
+                // 会话终结 / 读端已走 ⇒ 立即停止（不等下一帧）。
+                tokio::select! {
+                    _ = wait_terminated(&mut terminal) => break,
+                    _ = tx_probe.closed() => break,
+                    res = tx.send(Ok(Frame::data(Bytes::from(vec![b'X'; n])))) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    },
                 }
                 let secs = sc_secs.rand();
                 if secs > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(secs as u64)).await;
+                    // 睡眠也须可取消：会话终结时不得等到下一帧才退出。
+                    tokio::select! {
+                        _ = wait_terminated(&mut terminal) => break,
+                        _ = tx_probe.closed() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(secs as u64)) => {},
+                    }
                 }
             }
         });
     }
     tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
+/// 等会话终结信号（`true` = 会话已删除）。发送端被丢弃时也视为终结。
+async fn wait_terminated(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// UploadQueue → AsyncWrite（duplex 管道写端）。
@@ -670,9 +733,12 @@ impl AsyncRead for FailureAwareReader {
 /// 时删除会话。对齐 Go hub.go:352-353 `defer h.sessions.Delete(sessionId)`——
 /// 半开断连不再等 forward task 级联（最坏滞留至 dispatcher bridge 300s idle）。
 /// `SessionMap` 是 tokio Mutex，Drop 内 spawn 异步删除。
+///
+/// GH #44：只清 `session` 这个实例——同 id 的新世代（重连）不得被旧 guard 删掉。
 struct SessionDropGuard {
     sessions: Arc<SessionMap>,
     sid: String,
+    session: Arc<HttpSession>,
     /// GET 断开时的连接终结信号（ServerConn 上行读注入 EOF）。
     close_signal: Option<ServerConnCloseSignal>,
 }
@@ -684,12 +750,13 @@ impl Drop for SessionDropGuard {
         }
         let sessions = Arc::clone(&self.sessions);
         let sid = std::mem::take(&mut self.sid);
+        let session = Arc::clone(&self.session);
         #[allow(
             clippy::disallowed_methods,
             reason = "②豁免（bd kwevg · §3.5.6）：SessionMap 是 tokio Mutex 故 Drop 内只能 spawn 异步删除会话；任务为一次性删除消息（删完自终），Drop 无 await 面可挂托管口，不迁托管口"
         )]
         tokio::spawn(async move {
-            sessions.remove(&sid).await;
+            sessions.remove_if_current(&sid, &session).await;
         });
     }
 }
@@ -986,6 +1053,15 @@ fn session_error_response(err: SessionUpsertError) -> Response<BoxBody<Bytes, io
                 "session table full (max reached), rejecting new session"
             );
             status_response(StatusCode::TOO_MANY_REQUESTS)
+        },
+        // GH #30：停机中建会话（reap 任务无法武装，插入已回滚）——503 让客户端
+        // 视为可重试的服务端不可用，而非把它当协议错误。
+        SessionUpsertError::ShuttingDown => {
+            crate::hot_log!(
+                tracing::Level::DEBUG,
+                "component scope closed at shutdown, rejecting new session"
+            );
+            status_response(StatusCode::SERVICE_UNAVAILABLE)
         },
     }
 }
@@ -1494,6 +1570,89 @@ mod tests {
         );
     }
 
+    /// GH #45：同世代的并发 GET 必须只允许一个消费者；第二个 GET 回 409，
+    /// 且不得摘除/关闭持有者的会话（UploadQueue 是单消费者队列，共享即瓜分字节流）。
+    #[tokio::test]
+    async fn duplicate_get_for_same_session_rejected() {
+        let ctx = make_ctx("");
+        let req = Request::builder().method(Method::GET).body(Full::new(Bytes::new())).unwrap();
+        let first =
+            handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "sess-dupget", &ctx).await;
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let req = Request::builder().method(Method::GET).body(Full::new(Bytes::new())).unwrap();
+        let second =
+            handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "sess-dupget", &ctx).await;
+        assert_eq!(second.status(), StatusCode::CONFLICT, "同世代第二个 GET 必须 409");
+
+        let session = ctx.sessions.get("sess-dupget").await.expect("owner session must remain");
+        session
+            .upload_queue
+            .push(Packet::new(b"kept".to_vec(), 0))
+            .await
+            .expect("owner queue must stay open");
+        drop(first);
+    }
+
+    /// GH #48：packet-up POST 在**读 body 前**绑定会话世代——body 读取期间旧世代
+    /// 被同 id 新世代替换后，迟到 payload 必须回 409，绝不二次 upsert 挂到新世代。
+    #[tokio::test]
+    async fn packet_up_binds_generation_before_body_read() {
+        let ctx = Arc::new(make_ctx(""));
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/sess-bind/0")
+            .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            .unwrap();
+        let ctx_task = Arc::clone(&ctx);
+        let task =
+            tokio::spawn(async move { handle_packet_up(req, "sess-bind", "0", &ctx_task).await });
+
+        // 等 handler 完成 admission（世代已建、正在读 body）。
+        let old = loop {
+            if let Some(s) = ctx.sessions.get("sess-bind").await {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+
+        // 旧世代终结 + 同 id 新世代（重连）。
+        ctx.sessions.remove_if_current("sess-bind", &old).await;
+        let new = ctx.sessions.upsert("sess-bind", 16).await.expect("new generation");
+        assert!(!Arc::ptr_eq(&old, &new));
+
+        // 放行旧 POST 的 body：payload 必须被拒（旧队列已关闭）。
+        tx.send(Ok(Frame::data(Bytes::from_static(b"stale")))).await.unwrap();
+        drop(tx);
+        let resp = task.await.expect("handler task must not panic");
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "旧世代 payload 必须 409");
+
+        // 新世代队列只含随后推的哨兵包。
+        new.upload_queue.push(Packet::new(b"fresh".to_vec(), 0)).await.expect("new queue open");
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(2), new.upload_queue.read(&mut buf))
+            .await
+            .expect("sentinel must be readable")
+            .expect("queue must not error");
+        assert_eq!(&buf[..n], b"fresh", "迟到旧 payload 绝不得进入新世代队列");
+    }
+
+    /// GH #30：停机中建会话被拒 → 503（fail-visible），不得发布无 reap 的会话。
+    #[tokio::test]
+    async fn session_creation_during_shutdown_returns_503() {
+        let owner = xray_frame::scope::ComponentScope::new("splithttp-shutdown-test");
+        owner.close_gate();
+        let mut ctx = make_ctx("");
+        ctx.sessions = Arc::new(SessionMap::new(&owner));
+
+        let req = Request::builder().method(Method::GET).body(Full::new(Bytes::new())).unwrap();
+        let resp =
+            handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "sess-shutdown", &ctx).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(ctx.sessions.get("sess-shutdown").await.is_none());
+    }
+
     /// stream-up 填充回归（Go hub.go:219-232）：条件满足（has_referer）时响应
     /// body 持续收到 X keepalive 字节——1..=1 配置下首帧即达、次帧 ~1s。
     #[tokio::test]
@@ -1542,6 +1701,55 @@ mod tests {
         let mut body = resp.into_body();
         let frame = tokio::time::timeout(std::time::Duration::from_secs(3), body.frame()).await;
         assert!(matches!(frame, Ok(None)), "empty stream must EOF without frames, got {frame:?}");
+    }
+
+    /// GH #46：stream-up 的 X-padding keepalive 必须**随会话结束而停止**。
+    ///
+    /// 修前：padding 生产者只靠「响应读端被 drop」退出，而客户端的
+    /// `spawn_upload_body_drain` 会持续消费 padding ⇒ 生产者与 drain 都会活过
+    /// 实际上传/连接（Go 用 `httpSC.Wait()` 把 padding 绑到会话上）。
+    ///
+    /// 断言：会话删除（= 逻辑连接结束）⇒ POST 响应体在有限时间内 EOF。
+    #[tokio::test]
+    async fn stream_up_padding_stops_when_session_ends() {
+        use crate::config::RangeConfig;
+        let config = Config {
+            x_padding_bytes: Some(RangeConfig::new(1, 1)),
+            sc_stream_up_server_secs: Some(RangeConfig::new(1, 1)),
+            ..Default::default()
+        };
+        let ctx = make_ctx_with_config(config);
+
+        let req = Request::builder().method(Method::POST).body(Full::new(Bytes::new())).unwrap();
+        let resp = handle_stream_up(req, "sess-stop", &ctx, true, false).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+
+        // 首帧必须到达（keepalive 确实在跑）。
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+            .await
+            .expect("keepalive 首帧必须在 5s 内到达")
+            .expect("body stream must not end while session alive")
+            .expect("frame io ok");
+        assert_eq!(frame.into_data().expect("frame must carry data").as_ref(), b"X");
+
+        // 会话结束（= 逻辑 stream-up 连接终结）⇒ padding 停止 ⇒ 响应体 EOF。
+        let session = ctx.sessions.get("sess-stop").await.expect("stream-up must upsert session");
+        ctx.sessions.remove_if_current("sess-stop", &session).await;
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match body.frame().await {
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => panic!("padding 流不得报错: {e}"),
+                    None => break,
+                }
+            }
+        })
+        .await;
+        assert!(
+            eof.is_ok(),
+            "会话结束后 padding 必须停止、响应体必须 EOF（GH #46：不得活过逻辑连接）"
+        );
     }
 
     // ===== dct2d：packet-up body 限额（收集前拒绝）=====

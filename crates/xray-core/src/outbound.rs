@@ -97,8 +97,8 @@ impl LoopbackSink for DispatcherLoopbackSink {
 /// 出站表句柄：把「谁持有 `SimpleOhm`」这件事收敛成一个能力trait。
 ///
 /// - 生产（`xray-core::functions`）传 `&Arc<SimpleOhm>` ⇒ [`live`](Self::live) 给出
-///   强引用，`DIALER_PROXY_HOOK` 持 `Weak` 跟随实例生命周期（实例 drop ⇒ hook 侧
-///   自然失效，不再有悬垂指针）。
+///   强引用，实例出站表的 dialerProxy 槽（`SimpleOhm::install_dialer_proxy_hook`）持 `Weak`
+///   跟随实例生命周期（实例 drop ⇒ hook 侧自然失效，不再有悬垂指针）。
 /// - 测试/借用面传 `&SimpleOhm`（无所有权）⇒ [`live`](Self::live) 返回 `None`，
 ///   调用方改为持有**安装期快照**（[`SimpleOhm::snapshot`]，handler 全是 `Arc` 共享），
 ///   于是也不需要裸指针。
@@ -133,8 +133,8 @@ impl OutboundTable for Arc<SimpleOhm> {
 /// 包装 `SimpleOhm` 为 `Arc<dyn OutboundHandlerManager>`（弱引用形态）。
 ///
 /// 历史：本件曾是 `*const SimpleOhm` 的裸指针包装 + 手写 `unsafe impl Send/Sync`，
-/// 安全前提只在 `register_outbounds` 的单函数作用域成立；而 `DIALER_PROXY_HOOK`
-/// 是**进程级**全局，`start_full` 返回 `Arc` 后实例可能先 drop 再被拨号 ⇒ 悬垂
+/// 安全前提只在 `register_outbounds` 的单函数作用域成立；而钩子曾挂在**进程级**
+/// 全局槽，`start_full` 返回 `Arc` 后实例可能先 drop 再被拨号 ⇒ 悬垂
 /// 指针 / UAF（bd j7xic）。
 ///
 /// 现在只持 [`Weak`]：实例已销毁时 lookup 失败并留痕（fail-visible，不 UB）。
@@ -309,11 +309,12 @@ pub fn register_outbounds<T: OutboundTable>(
         }
     }
 
-    // DialerProxy（bd enk）：注册全局 transport 层代理拨号钩子。
+    // DialerProxy（bd enk）：注册本实例 transport 层代理拨号钩子。
     // 对应 Go dialer.go:270-279 `obm := outbound.ManagerFromContext(ctx)`——
     // sockopt.dialerProxy 非空时 dial_system 经此重定向到 tag 对应 handler
     // （redirect：pipe + h.Dispatch，dialer.go:111-136）。
-    // ponytail: 进程级单钩子（最后注册生效）；多 Instance 并存场景待需要时再改 per-instance。
+    // bd q1p5z：钩子落本实例出站表（dispatcher 按 dispatch task 作用域消费），
+    // 不再写进程级单槽——多 Instance 并存各走各的出站表。
     // bd j7xic：hook 持 **Weak**（生产路径）或安装期快照（借用路径），不再有裸指针逃逸。
     let (dialer_proxy_ohm, hook_keepalive) = ohm_ref_for_hook(table);
     // §3.5.6 ①类托管：钩子 ctx 的 arm scope 登记进宿主注册表，Instance::close
@@ -326,8 +327,8 @@ pub fn register_outbounds<T: OutboundTable>(
         let _dialerproxy_registration =
             reg.register("dialerproxy", Arc::clone(dialer_proxy_ctx.arm_scope()));
     }
-    xray_transport::system_dialer::set_dialer_proxy_hook(Arc::new(
-        move |tag: &str, dest: &Destination| {
+    let dialer_proxy_hook: xray_transport::system_dialer::DialerProxyHook =
+        Arc::new(move |tag: &str, dest: &Destination| {
             // 借用路径：安装期快照的唯一持有者就是本闭包（闭包全局存活 ⇒ 快照跟着活）；
             // 生产路径为 `None`（Weak 跟随调用方自己的 `Arc<SimpleOhm>`）。本句只捕获。
             let _snapshot_alive = &hook_keepalive;
@@ -367,8 +368,8 @@ pub fn register_outbounds<T: OutboundTable>(
                 Ok(Box::new(xray_transport::connection::DuplexConnection::new(client))
                     as Box<dyn xray_transport::connection::Connection>)
             })
-        },
-    ));
+        });
+    ohm.install_dialer_proxy_hook(Some(dialer_proxy_hook));
 
     for (bridge, via_tag) in mux_bridges {
         use xray_app_dispatcher::OutboundHandlerManager;
@@ -800,7 +801,7 @@ pub(crate) fn build_protocol_handler(
         ));
     }
     // 应用层代理链 tag 恒 None：`proxySettings` 已被上面的门拒启（bd jwg8y），
-    // 唯一幸存的链形态是 `sockopt.dialerProxy`（transport 层，走 DIALER_PROXY_HOOK）。
+    // 唯一幸存的链形态是 `sockopt.dialerProxy`（transport 层，走实例 DialerProxy 钩子）。
     let proxy_chain_tag: Option<String> = None;
     // targetStrategy（bd bqm）：字符串 → 枚举；AsIs（无策略）不包装
     // （Go handler.go:184 `HasStrategy()` 门控）
@@ -3096,13 +3097,21 @@ async fn tuic_frame_relay(
             };
             let resp = match mode {
                 xray_proxy_tuic::UdpRelayMode::Native => {
-                    assoc.send_recv_native(addr.clone(), data, None).await
+                    assoc
+                        .send_native(addr.clone(), data)
+                        .await
+                        .map_err(|e| std::io::Error::other(format!("tuic udp send: {e}")))?;
+                    assoc.recv_native(None).await
                 },
                 xray_proxy_tuic::UdpRelayMode::Quic => {
-                    assoc.send_recv(addr.clone(), data, None).await
+                    assoc
+                        .send(addr.clone(), data)
+                        .await
+                        .map_err(|e| std::io::Error::other(format!("tuic udp send: {e}")))?;
+                    assoc.recv(None).await
                 },
             }
-            .map_err(|e| std::io::Error::other(format!("tuic udp send_recv: {e}")))?;
+            .map_err(|e| std::io::Error::other(format!("tuic udp recv: {e}")))?;
             // 载荷借用 accum：最后一次使用之后再清理已消费字节
             accum.drain(..consumed);
             // 响应帧来源 = 请求目标（dest 若被域名帧改写则用帧内目标）
@@ -3623,10 +3632,12 @@ impl BuildError {
     }
 }
 
-/// DialerProxy 钩子测试共享锁（bd 4esho）：钩子槽是进程级单例——每次
-/// `register_outbounds` 覆写、`Instance::close` 清空——libtest 并行用例必须串行写入，
-/// 否则依赖它的用例会在「写槽 → 拨号读槽」窗口内被兄弟用例接管拨号。
-/// 读槽的用例全程持锁；只写槽的站点经 `with_dialer_proxy_hook_lock` 转调。
+/// DialerProxy 兼容槽测试共享锁（bd 4esho）：钩子槽是**进程级兼容槽**——生产
+/// 实例的钩子走 `SimpleOhm::install_dialer_proxy_hook` + dispatch task-local（bd q1p5z），
+/// 只有显式装槽的用例（`Instance::close` 摘槽 / 直拨 `dial_system` 的
+/// scope 外路径）还会写它 ⇒ libtest 并行用例须串行写入，否则「写槽 → 拨号读槽」
+/// 窗口内被兄弟用例接管。读槽的用例全程持锁；只写槽的站点经
+/// `with_dialer_proxy_hook_lock` 转调。
 /// 锁不可重入：已持锁的用例体内直接调生产函数（`register_outbounds` / `Instance::close`）。
 /// 持锁跨 await 只出现在仅被 `block_on` 的测试体 / helper 里（future 不跨线程 spawn），
 /// 各持锁点为此挂 `#[allow(clippy::await_holding_lock)]`。
@@ -3788,10 +3799,10 @@ mod tests {
         BuiltOutbound { mux_json: Some(mux_json), ..make_outbound("freedom", tag, "{}") }
     }
 
-    /// bd j7xic 最小复现（修复后形态，进程级 hook 的生存期语义）：
+    /// bd j7xic 最小复现（修复后形态，钩子 manager 的生存期语义）：
     ///
-    /// 复现路径 = 生产形态（`Arc<SimpleOhm>` 交给 `register_outbounds` ⇒ 进程级
-    /// `DIALER_PROXY_HOOK` 拿到 manager）→ **先 drop 出站表**（实例关闭）→ 再经
+    /// 复现路径 = 生产形态（`Arc<SimpleOhm>` 交给 `register_outbounds` ⇒ 实例表
+    /// 的 dialerProxy 槽拿到 manager）→ **先 drop 出站表**（实例关闭）→ 再经
     /// manager 查 handler。修前 `OhmRef` 是 `*const SimpleOhm` + `unsafe impl
     /// Send/Sync`，这一步是**悬垂指针解引用**（UB，往往不崩、读到已释放内存，
     /// 所以只能靠结构改掉，不能靠断言覆盖）；修后是 `Weak::upgrade() == None`
@@ -6198,15 +6209,10 @@ mod tests {
     /// 两阶段：① `sockopt.dialerProxy` 直配 ② `proxySettings.transportLayer`
     /// 配置注入（Go xray.go:316-327）。断言：socks5 服务器记录到
     /// CONNECT = trojan 服务器地址（echo 端口），且 payload 经全链路回显。
-    /// 两阶段必须串行（全局钩子，最后注册生效）。
+    /// 钩子随本实例表作用域绑定（bd q1p5z），两轮/并行用例互不干扰。
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // 测试槽锁刻意持有到用例末（bd 4esho，见锁文档）
     async fn dialer_proxy_routes_transport_dial_via_socks_outbound() {
         use xray_buf::multi::MultiBuffer;
-
-        // 两轮各自的「注册写槽 → 拨号读槽」全程持锁（bd 4esho）：槽是进程级单例，
-        // 并行兄弟用例的注册/关闭会接管或清空它。锁内直接调 `register_outbounds`（不可重入）。
-        let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
 
         for use_transport_layer in [false, true] {
             let echo_port = spawn_echo().await;
@@ -6236,7 +6242,12 @@ mod tests {
             let built = cfg.build().unwrap();
 
             let ohm = SimpleOhm::new();
-            register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+            // 质量门 (i) 仍把 `register_outbounds` 归为槽写入站点（历史模型）；实例钩子
+            // 已改挂本表（bd q1p5z），拨号阶段不再依赖这把进程级锁。
+            with_dialer_proxy_hook_lock(|| {
+                register_outbounds(&built, &ohm, None, None, None, None)
+            })
+            .unwrap();
             let handler = ohm.get_handler("trojan-out").expect("trojan-out registered");
 
             let (up_r, mut up_w) =
@@ -6253,7 +6264,10 @@ mod tests {
                 Port::new(80),
                 Network::TCP,
             );
-            let fut = handler.dispatch(&dest, link);
+            // bd q1p5z：本实例钩子经 task-local 作用域绑定（生产 dispatcher 的
+            // 每连接 dispatch scope 同形）——不再依赖进程级单槽，无需测试同锁。
+            let fut = xray_transport::system_dialer::DIALER_PROXY
+                .scope(ohm.dialer_proxy_hook(), handler.dispatch(&dest, link));
             tokio::spawn(async move {
                 let _ = fut.await;
             });
@@ -6302,7 +6316,6 @@ mod tests {
     /// 裸 `proxySettings.tag`（应用层链）形态已移除（bd jwg8y，Go 26.10.17 拒启）——
     /// 只剩 transportLayer 一条链路径。
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // 测试槽锁刻意持有到用例末（bd 4esho，见锁文档）
     async fn freedom_final_rules_ignored_when_chained_via_dialer_proxy() {
         use xray_buf::multi::MultiBuffer;
 
@@ -6311,10 +6324,6 @@ mod tests {
         // 远小于 1 s，无任何「5 s」语义；原 5 s 紧界在全仓并行负载下被调度抖动
         // 打穿（bd 6wqg2/ytx6i）。30 s 取本 crate e2e 的最宽口径（`functions.rs` 上界）。
         const ECHO_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-
-        // 全程持锁（bd 4esho，同 `dialer_proxy_routes_transport_dial_via_socks_outbound`）：
-        // 注册写槽 → 拨号读槽之间不得有兄弟用例覆写/清空进程级钩子槽。
-        let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
 
         for use_transport_layer in [false, true] {
             let echo_port = spawn_echo().await;
@@ -6344,7 +6353,12 @@ mod tests {
             let built = cfg.build().unwrap();
 
             let ohm = SimpleOhm::new();
-            register_outbounds(&built, &ohm, None, None, None, None).unwrap();
+            // 质量门 (i) 仍把 `register_outbounds` 归为槽写入站点（历史模型）；实例钩子
+            // 已改挂本表（bd q1p5z），拨号阶段不再依赖这把进程级锁。
+            with_dialer_proxy_hook_lock(|| {
+                register_outbounds(&built, &ohm, None, None, None, None)
+            })
+            .unwrap();
             let handler = ohm.get_handler("freedom-out").expect("freedom-out registered");
 
             let (up_r, mut up_w) =
@@ -6360,7 +6374,9 @@ mod tests {
                 Port::new(echo_port),
                 Network::TCP,
             );
-            let fut = handler.dispatch(&dest, link);
+            // bd q1p5z：本实例钩子经 task-local 作用域绑定（同生产 dispatch scope）。
+            let fut = xray_transport::system_dialer::DIALER_PROXY
+                .scope(ohm.dialer_proxy_hook(), handler.dispatch(&dest, link));
             tokio::spawn(async move {
                 let _ = fut.await;
             });

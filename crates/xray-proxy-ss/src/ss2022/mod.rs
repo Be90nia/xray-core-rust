@@ -15,5 +15,5 @@ pub use inbound::{
     InboundResult, MultiUserInbound, RelayDestination, RelayInbound, Ss2022Inbound, Ss2022User,
 };
 pub use key::{CipherKind2022, derive_psk, derive_session_subkey, psk_from_base64};
-pub use outbound::{Ss2022Outbound, Ss2022OutboundConfig, UdpOverTcpConfig};
+pub use outbound::{Ss2022Outbound, Ss2022OutboundConfig};
 pub use packet::{ClientUdpSession2022, DecodedClientHeader, ServerUdpSession2022, SlidingWindow};

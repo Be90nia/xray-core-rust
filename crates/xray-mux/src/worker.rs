@@ -24,7 +24,8 @@ use crate::{
     client::{Link, MUX_COOL_ADDRESS},
     frame::{FrameMetadata, MAX_METADATA_LEN, SessionStatus},
     session::{
-        Session, SessionManager, TransferType, XUDP, XUDPManager, XudpStatus, global_xudp_manager,
+        Session, SessionManager, TransferType, XUDPManager, XudpClaim, XudpStatus,
+        global_xudp_manager,
     },
     writer::MuxWriter,
 };
@@ -331,15 +332,32 @@ impl ServerWorker {
         // 写入 New frame 的 data 到 session.output（在 spawn 反向 task 前同步完成，
         // 对齐 Go handleStatusNew 中 `buf.Copy(rr, s.output)` 的语义）
         if !data.is_empty() {
-            output
-                .write_multi_buffer_impl(MultiBuffer::from_buffer(data))
-                .await
-                .map_err(|e| ServerError::DispatchFailed(format!("initial data: {e}")))?;
+            if let Err(e) = output.write_multi_buffer_impl(MultiBuffer::from_buffer(data)).await {
+                // Go server.go handleStatusNew：上游写失败走 `buf.IsWriteError` ⇒
+                // 只关该会话；目标拒收首包不是 carrier/protocol 错误，不得拆整
+                // 条 carrier（GH #66）。会话尚未入册，关掉新建 link 即回收。
+                output.shutdown();
+                session.close().await;
+                if !xray_buf::io::is_write_error(&e) {
+                    return Err(ServerError::DispatchFailed(format!("initial data: {e}")));
+                }
+                warn!(
+                    session = meta.session_id(),
+                    error = %e,
+                    "initial data write failed, closing session"
+                );
+                return Ok(());
+            }
             output.flush().await.ok();
         }
         session.set_output(output).await;
-        let Some(session) = self.session_manager.add(session).await else {
-            return Err(ServerError::SessionAddFailed(meta.session_id()));
+        let session = match self.session_manager.add(session).await {
+            Ok(session) => session,
+            Err(session) => {
+                // Go `s.Close(false)`：注册失败回收该会话的 I/O 再报 carrier 级错误。
+                session.close().await;
+                return Err(ServerError::SessionAddFailed(meta.session_id()));
+            },
         };
         let os = session.clone();
         let ow = link_writer.clone();
@@ -375,58 +393,42 @@ impl ServerWorker {
             .cloned()
             .ok_or_else(|| ServerError::InvalidFrame("XUDP session without target".to_string()))?;
         let xmgr = &self.xudp_manager;
-        let mut xudp = match xmgr.get(&global_id).await {
-            None => {
-                // miss：首次见该 GlobalID，建新条目 → Active
-                let x = XUDP::new(global_id);
-                xmgr.register(x.clone()).await;
-                x
-            },
-            Some(mut ex) => {
-                if ex.status == XudpStatus::Initializing {
-                    // 与 Go 逐字同源（`common/mux/server.go:207-213`）：同一 GlobalID
-                    // 撞上"正在初始化"的条目几乎不可能发生；Go 原文注释
-                    // 「It's not a good idea to return an err here, so just let client
-                    // wait. Client will receive an End frame after sending a Keep frame」
-                    // ⇒ **有意丢弃本帧内联数据并回 Ok**（返回 Err 会整条 mux 连接断，
-                    // 客户端永远收不到 End 帧）。本帧 `data` 随作用域 drop 回缓冲池，
-                    // 无泄漏；bd i43c3 复核结论 = 与 Go 一致，不改行为。
-                    warn!("XUDP conflict {:?}", global_id);
+        // GH #56：查表 + `Initializing` 迁移在注册表单写锁内原子完成（对齐 Go
+        // `common/mux/server.go:203-218` 持 `XUDPManager` 全局锁）。认领不到 =
+        // 其他 carrier 正在初始化同一 GlobalID——与 Go 冲突分支逐字同源：**有意
+        // 丢弃本帧内联数据并回 Ok**（返回 Err 会整条 mux 连接断，客户端永远
+        // 收不到 End 帧）。本帧 `data` 随作用域 drop 回缓冲池，无泄漏。
+        let Some(mut claim) = xmgr.claim(&global_id).await else {
+            warn!("XUDP conflict {:?}", global_id);
+            return Ok(());
+        };
+        if claim.previous_status() == Some(XudpStatus::Active) {
+            // zv9l：hit Active → 对齐 Go server.go:216-260——旧会话 detach 后以
+            // 新 sessionID 重绑旧上游 I/O 注册并重泵。认领已把条目标成
+            // Initializing，故并发的同 GlobalID New 走冲突分支而不是也来抢。
+            // upgrade 失败 = 旧 session 已 Close/Expiring → 重建。
+            if let Some(old_session) = claim.xudp().mux().and_then(|w| w.upgrade()) {
+                if self
+                    .xudp_hit_rebind(&old_session, &mut claim, meta, data.bytes(), link_writer)
+                    .await
+                {
+                    // Go server.go:227 `errors.LogInfoInner(ctx, err, "XUDP hit ",
+                    // meta.GlobalID)`——cone 复用可观测点（同源第二条 mux
+                    // session 同 GlobalID 命中即打点，供互通探针断言）。
+                    info!("XUDP hit {:?}", global_id);
                     return Ok(());
                 }
-                if ex.status == XudpStatus::Active {
-                    // zv9l：hit Active → 对齐 Go server.go:216-260——旧会话
-                    // detach 后以新 sessionID 重绑旧上游 I/O 注册并重泵。旧实现
-                    // 仅写旧 output 就 return：新 sessionID 从未注册，其后所有
-                    // Keep 帧查无此 ID 被静默丢（连 End 回帧都没有）。
-                    // upgrade 失败 = 旧 session 已 Close/Expiring → 重建。
-                    if let Some(old_session) = ex.mux().and_then(|w| w.upgrade()) {
-                        if self
-                            .xudp_hit_rebind(&old_session, meta, data.bytes(), &mut ex, link_writer)
-                            .await
-                        {
-                            // Go server.go:227 `errors.LogInfoInner(ctx, err, "XUDP hit ",
-                            // meta.GlobalID)`——cone 复用可观测点（同源第二条 mux
-                            // session 同 GlobalID 命中即打点，供互通探针断言）。
-                            info!("XUDP hit {:?}", global_id);
-                            return Ok(());
-                        }
-                    }
-                    // 旧 mux 已不可用或重绑失败 → 落回 miss 重建路径
-                }
-                // Expiring 或 hit-but-mux-stale：重置为 Initializing 后走新建路径
-                ex.status = XudpStatus::Initializing;
-                xmgr.register(ex.clone()).await;
-                ex
-            },
-        };
-        let link = match self.dispatcher.dispatch(target.clone()).await {
-            Ok(l) => l,
-            Err(e) => {
-                xmgr.unregister(&global_id).await;
-                return Err(ServerError::DispatchFailed(format!("XUDP dispatch: {}", e)));
-            },
-        };
+            }
+            // 旧 mux 已不可用或重绑失败 → 落回重建路径（认领仍归本 caller）
+        }
+        // miss / Expiring / hit-but-mux-stale：认领条目已是 Initializing，直接重建。
+        // 后续任一失败出口都由 claim 的 Drop 回滚条目（GH #60），不会留下
+        // 卡死的 Initializing。
+        let link = self
+            .dispatcher
+            .dispatch(target.clone())
+            .await
+            .map_err(|e| ServerError::DispatchFailed(format!("XUDP dispatch: {}", e)))?;
         // bd t0ls1：内部 dispatch link 跑 XUDP 帧、mux data 段跑裸载荷。XUDP
         // 会话在边界上转换——否则被派发 outbound（freedom 等按帧解析）拿到裸
         // 报文解帧失败静默丢包（Go 客户端 cone 模式默认走 mux → 上游 0 字节）。
@@ -441,23 +443,49 @@ impl ServerWorker {
             .await
             .map_err(|e| ServerError::DispatchFailed(format!("disable output buffering: {e}")))?;
         if !data.is_empty() {
-            output
-                .write_multi_buffer_impl(MultiBuffer::from_buffer(data))
-                .await
-                .map_err(|e| ServerError::DispatchFailed(format!("XUDP initial data: {e}")))?;
+            if let Err(e) = output.write_multi_buffer_impl(MultiBuffer::from_buffer(data)).await {
+                // GH #67：目标拒收 XUDP 首包是会话级失败——Go XUDP 分支
+                // `link.Writer.WriteMultiBuffer` 不向 carrier 帧处理传播错误。
+                // 关掉刚建的 dispatch link 并中断读端，claim 的 Drop 回滚
+                // Initializing 条目，carrier 继续服务其它会话（与 GH #66 的
+                // normal New 分级一致；只有非写错误才升为 carrier 级错误）。
+                output.shutdown();
+                link.reader.interrupt();
+                if !xray_buf::io::is_write_error(&e) {
+                    return Err(ServerError::DispatchFailed(format!("XUDP initial data: {e}")));
+                }
+                warn!(
+                    session = meta.session_id(),
+                    error = %e,
+                    "XUDP initial data write failed, closing session"
+                );
+                return Ok(());
+            }
         }
         let session = Session::new(meta.session_id(), TransferType::Packet);
         session.set_input(BufferedReader::new(link.reader)).await;
         session.set_output(output).await;
-        let Some(session) = self.session_manager.add(session).await else {
-            return Err(ServerError::SessionAddFailed(meta.session_id()));
+        let session = match self.session_manager.add(session).await {
+            Ok(session) => session,
+            Err(session) => {
+                // Go `x.Mux.Close(false)`：注册失败回收新建会话的 I/O（claim
+                // Drop 仍负责回滚 Initializing 条目，GH #60）。
+                session.close().await;
+                return Err(ServerError::SessionAddFailed(meta.session_id()));
+            },
         };
+        let mut xudp = claim.xudp().clone();
         xudp.set_mux(&session);
         xudp.status = XudpStatus::Active;
-        // 注册表条目与 session 内快照都取 Active+mux（注册表存 clone，需重注册
-        // 写回）：close 时 Active→Expiring，后续同 GlobalID New 可命中复用。
-        session.set_xudp(xudp.clone()).await;
-        xmgr.register(xudp).await;
+        session.set_xudp(xudp.clone(), Arc::clone(xmgr)).await;
+        if session.is_closed() {
+            // add 与发布之间会话已被关（SessionManager::Close 竞态）：不能把
+            // 条目标成 Active，claim Drop 回滚，后续 New 可重试（GH #60）。
+            return Err(ServerError::SessionAddFailed(meta.session_id()));
+        }
+        // 注册表条目与会话内快照都取 Active+mux：close 时 Active→Expiring 发布
+        // 回注册表，后续同 GlobalID New 可命中复用。
+        claim.commit(xudp);
         let os = session.clone();
         let ow = link_writer.clone();
         #[allow(
@@ -470,53 +498,96 @@ impl ServerWorker {
         Ok(())
     }
 
+    /// GH #59：放弃一条已 detach 的 XUDP 上游时回收其 I/O。
+    ///
+    /// [`Session::close`] 对 XUDP 会话**刻意保留** input/output（好让成功重绑
+    /// 转移复用），所以中途放弃重绑时必须显式中断，否则旧上游 reader/writer
+    /// 在会话被摘除后失去清理者——随后的重建失败会 `unregister()` 掉 GlobalID，
+    /// 周期 Expiring 清理再也找不到它。
+    async fn interrupt_session_io(session: &Session) {
+        if let Some(reader) = &mut *session.input().await {
+            reader.interrupt();
+        }
+        if let Some(writer) = { session.output().await.take() } {
+            writer.shutdown();
+            *session.output().await = Some(writer);
+        }
+    }
+
     /// XUDP hit 复用路径（bd zv9l，对齐 Go server.go:216-260）。
     ///
     /// 旧会话 detach → 首包写旧上游 output → 旧 input/output 转移到新
-    /// sessionID 装配注册（manager.add + set_xudp + register）并重泵。
+    /// sessionID 装配注册（manager.add + set_xudp + claim.commit）并重泵。
     /// 返回 `false` = 旧链路不可复用（I/O 已空 / 首包写失败 / manager 已关），
     /// 调用方落回 miss 重建路径（Go :221 写失败 → x.Interrupt 的等价分流）。
+    /// 每条放弃路径都先回收已 detach 的旧 I/O（GH #59），成功路径不做任何清理。
     async fn xudp_hit_rebind(
         &self,
         old_session: &Arc<Session>,
+        claim: &mut XudpClaim,
         meta: &FrameMetadata,
         data: &[u8],
-        xudp: &mut XUDP,
         link_writer: &Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
     ) -> bool {
         // Go :216 x.Mux.Close(false)：detach 旧会话——旧 ID 从 manager 摘除、
         // 旧泵任务退出（对客户端发旧 ID End 帧，Go handle 收尾同型）
         old_session.close().await;
-        // Go :217-226 首包写旧上游 output（cone NAT 下同源多目标共享上游通道）
+        // Go :217-226 首包写旧上游 output（cone NAT 下同源多目标共享上游通道）。
+        // 写失败 / output 已空 ⇒ 放弃旧上游，先 interrupt 再落回重建。
         if !data.is_empty() {
-            let mut guard = old_session.output().await;
-            let Some(writer) = guard.as_mut() else {
-                return false;
+            let failed = {
+                let mut guard = old_session.output().await;
+                match guard.as_mut() {
+                    None => true,
+                    Some(writer) => writer
+                        .write_multi_buffer_impl(MultiBuffer::from_buffer(Buffer::from_vec(
+                            data.to_vec(),
+                        )))
+                        .await
+                        .is_err(),
+                }
             };
-            if writer
-                .write_multi_buffer_impl(MultiBuffer::from_buffer(Buffer::from_vec(data.to_vec())))
-                .await
-                .is_err()
-            {
+            if failed {
+                Self::interrupt_session_io(old_session).await;
                 return false;
             }
         }
         // Go :247-254 重绑：旧 input/output 转移到新 sessionID
         let input = old_session.input().await.take();
         let output = old_session.output().await.take();
-        let (Some(input), Some(output)) = (input, output) else {
-            return false;
+        let (input, output) = match (input, output) {
+            (Some(input), Some(output)) => (input, output),
+            // 半边已被取走：中断剩下的一半，别让已 detach 的 I/O 漏掉（GH #59）。
+            (mut input, mut output) => {
+                if let Some(reader) = input.as_mut() {
+                    reader.interrupt();
+                }
+                if let Some(writer) = output.as_mut() {
+                    writer.shutdown();
+                }
+                return false;
+            },
         };
         let session = Session::new(meta.session_id(), TransferType::Packet);
         session.set_input(input).await;
         session.set_output(output).await;
-        let Some(session) = self.session_manager.add(session).await else {
-            return false;
+        let session = match self.session_manager.add(session).await {
+            Ok(session) => session,
+            Err(session) => {
+                // manager 已关：注册失败会把会话原样交还，回收其转移过来的 I/O。
+                session.close().await;
+                return false;
+            },
         };
+        let mut xudp = claim.xudp().clone();
         xudp.set_mux(&session);
         xudp.status = XudpStatus::Active;
-        session.set_xudp(xudp.clone()).await;
-        self.xudp_manager.register(xudp.clone()).await;
+        session.set_xudp(xudp.clone(), Arc::clone(&self.xudp_manager)).await;
+        if session.is_closed() {
+            Self::interrupt_session_io(&session).await;
+            return false;
+        }
+        claim.commit(xudp);
         let os = session.clone();
         let ow = link_writer.clone();
         #[allow(
@@ -602,7 +673,9 @@ impl ServerWorker {
         };
         match first_read {
             Ok(()) => {},
-            Err(ServerError::InvalidFrame(msg)) if msg.starts_with("EOF") => return Ok(false),
+            // 干净关闭 = 一个前缀字节都没读到的 EOF（offset 0）。已读到部分
+            // 2B length 前缀 = 截断帧，如实上报（GH #120），不得伪装成正常收尾。
+            Err(ServerError::Eof { offset: 0, .. }) => return Ok(false),
             Err(e) => return Err(e),
         }
         let meta_len = u16::from_be_bytes(len_buf) as usize;
@@ -760,25 +833,26 @@ impl ServerWorker {
         Ok(())
     }
 
-    /// 精确读满 `buf`（调用方栈缓冲直读，无中间分配）。EOF 时返回带 "EOF"
-    /// 前缀的 InvalidFrame 错误（process_frame 据此判干净关闭）；底层读错误
-    /// 返回非 "EOF" 前缀消息（fail-visible，不得伪装成干净关闭）。
+    /// 精确读满 `buf`（调用方栈缓冲直读，无中间分配）。EOF 时返回
+    /// [`ServerError::Eof`]（`offset` 0 = 干净边界，>0 = 截断）；底层读错误
+    /// 返回非 Eof 消息（fail-visible，不得伪装成干净关闭）。
     async fn read_exact_slice(
         reader: &mut BufferedReader,
         buf: &mut [u8],
     ) -> Result<(), ServerError> {
         let mut read = 0;
         while read < buf.len() {
-            let r = reader
-                .read(&mut buf[read..])
-                .await
-                .map_err(|e| ServerError::InvalidFrame(e.to_string()))?;
+            let r = match reader.read(&mut buf[read..]).await {
+                Ok(r) => r,
+                // xray-buf 的 EOF 是 `Error::Eof`，不是 Ok(0)：两者都必须按
+                // 已读 offset 区分干净边界与截断（GH #120）。
+                Err(xray_buf::io::Error::Eof) => {
+                    return Err(ServerError::Eof { expected: buf.len(), offset: read });
+                },
+                Err(e) => return Err(ServerError::InvalidFrame(e.to_string())),
+            };
             if r == 0 {
-                return Err(ServerError::InvalidFrame(format!(
-                    "EOF reading {} bytes at offset {}",
-                    buf.len(),
-                    read
-                )));
+                return Err(ServerError::Eof { expected: buf.len(), offset: read });
             }
             read += r;
         }
@@ -786,7 +860,7 @@ impl ServerWorker {
     }
 
     /// 精确读取 n 字节追加进池化 Buffer 可写区（直读无中间 Vec，对齐 Go
-    /// frame.go:126 `ReadFullFrom` 原地读形态）。EOF 错误格式同 read_exact_slice。
+    /// frame.go:126 `ReadFullFrom` 原地读形态）。EOF 错误形态同 read_exact_slice。
     async fn read_exact_into(
         reader: &mut BufferedReader,
         dst: &mut Buffer,
@@ -797,16 +871,15 @@ impl ServerWorker {
             if remaining > dst.free() {
                 return Err(ServerError::InvalidFrame("read exceeds buffer capacity".to_string()));
             }
-            let r = reader
-                .read_into(dst, remaining)
-                .await
-                .map_err(|e| ServerError::InvalidFrame(e.to_string()))?;
+            let r = match reader.read_into(dst, remaining).await {
+                Ok(r) => r,
+                Err(xray_buf::io::Error::Eof) => {
+                    return Err(ServerError::Eof { expected: n, offset: n - remaining });
+                },
+                Err(e) => return Err(ServerError::InvalidFrame(e.to_string())),
+            };
             if r == 0 {
-                return Err(ServerError::InvalidFrame(format!(
-                    "EOF reading {} bytes at offset {}",
-                    n,
-                    n - remaining
-                )));
+                return Err(ServerError::Eof { expected: n, offset: n - remaining });
             }
             remaining -= r;
         }
@@ -818,6 +891,10 @@ impl ServerWorker {
 pub enum ServerError {
     #[error("invalid frame: {0}")]
     InvalidFrame(String),
+    /// 读到流尾。`offset` = 本次读取已得到的字节数：0 表示帧边界上的干净
+    /// EOF，>0 表示帧中途截断（诊断面必须区分两者，不能按错误串前缀判）。
+    #[error("EOF reading {expected} bytes at offset {offset}")]
+    Eof { expected: usize, offset: usize },
     #[error("dispatch failed: {0}")]
     DispatchFailed(String),
     #[error("failed to add session {0}")]
@@ -1532,6 +1609,89 @@ mod tests {
                 .expect("channel open");
             assert_eq!(dest.network(), Network::UDP);
         }
+
+        /// GH #66：上游目标拒收 New 内联首包只关该会话，carrier 继续跑下一帧
+        /// （Go handleStatusNew 的 `buf.IsWriteError` ⇒ close session only）。
+        #[tokio::test]
+        async fn initial_payload_write_failure_keeps_carrier_alive() {
+            struct FailingWriter;
+
+            impl Writer for FailingWriter {
+                fn write_multi_buffer<'a>(
+                    &'a mut self,
+                    _mb: MultiBuffer,
+                ) -> std::pin::Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>>
+                {
+                    Box::pin(async {
+                        Err(xray_buf::io::Error::WriteError("upstream closed".to_string()))
+                    })
+                }
+            }
+
+            struct RejectFirstDispatcher {
+                calls: std::sync::atomic::AtomicUsize,
+                second: parking_lot::Mutex<Option<pipe::Reader>>,
+                keepers: parking_lot::Mutex<Vec<pipe::Writer>>,
+            }
+
+            #[async_trait::async_trait]
+            impl Dispatcher for RejectFirstDispatcher {
+                async fn dispatch(&self, _dest: Destination) -> Result<Link, DispatchError> {
+                    let (ret_r, ret_w) = pipe::new();
+                    self.keepers.lock().push(ret_w);
+                    if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        return Ok(Link {
+                            reader: Box::new(ret_r),
+                            writer: Box::new(FailingWriter),
+                        });
+                    }
+                    let (pay_r, pay_w) = pipe::new();
+                    *self.second.lock() = Some(pay_r);
+                    Ok(Link { reader: Box::new(ret_r), writer: Box::new(pay_w) })
+                }
+            }
+
+            let dispatcher = Arc::new(RejectFirstDispatcher {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                second: parking_lot::Mutex::new(None),
+                keepers: parking_lot::Mutex::new(Vec::new()),
+            });
+            let server = Arc::new(ServerWorker::new(dispatcher.clone()));
+
+            let mut wire =
+                new_frame_with_data(FrameMetadata::new_session(1, tcp_dest()), b"poison");
+            wire.extend(new_frame_with_data(FrameMetadata::new_session(2, tcp_dest()), b"healthy"));
+            let mut reader =
+                BufferedReader::new(xray_buf::io::new_reader(std::io::Cursor::new(wire)));
+            let (_lw_r, lw_w) = pipe::new();
+            let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+            let first = server
+                .process_frame(&mut reader, &link_writer)
+                .await
+                .expect("session-local write failure must not error the carrier");
+            assert!(first, "carrier must continue after a rejected session");
+            assert!(
+                server.session_manager().get(1).await.is_none(),
+                "failed session not registered"
+            );
+            assert_eq!(server.active_connections().await, 0);
+
+            let second = server
+                .process_frame(&mut reader, &link_writer)
+                .await
+                .expect("second session on the same carrier");
+            assert!(second);
+            assert_eq!(server.active_connections().await, 1);
+
+            let mut pay = dispatcher.second.lock().take().expect("second dispatch captured");
+            assert_eq!(
+                read_payload(&mut pay).await,
+                b"healthy",
+                "unrelated session still transfers"
+            );
+        }
     }
 
     /// GH #57 回归：close 必须打断 metadata/payload 中途的阻塞读（Go
@@ -1630,8 +1790,50 @@ mod tests {
 
             let res = server.process_frame(&mut reader, &link_writer).await;
             assert!(
-                matches!(res, Err(ServerError::InvalidFrame(_))),
-                "truncated frame must fail loudly, not look like a clean stop"
+                matches!(res, Err(ServerError::Eof { offset: 3, .. })),
+                "truncated metadata body must fail loudly, not look like a clean stop"
+            );
+        }
+
+        /// GH #120：一个前缀字节都没读到 = 帧边界上的干净 EOF，返回 Ok(false)。
+        #[tokio::test]
+        async fn empty_carrier_before_new_frame_is_clean_eof() {
+            let (r, w) = pipe::new();
+            w.close().expect("close pipe");
+            drop(w);
+
+            let server = ServerWorker::new(Arc::new(MockDispatcher));
+            let mut reader = BufferedReader::new(Box::new(r));
+            let (_lw_r, lw_w) = pipe::new();
+            let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+            let res = server.process_frame(&mut reader, &link_writer).await;
+            assert!(matches!(res, Ok(false)), "zero-byte carrier EOF is an orderly shutdown");
+        }
+
+        /// GH #120：只收到 2B length 前缀的第 1 个字节即 EOF = 截断帧，不得
+        /// 被当作干净关闭（否则协议损坏/传输截断在日志里完全不可见）。
+        #[tokio::test]
+        async fn one_byte_length_prefix_then_eof_is_truncated_frame() {
+            let (r, mut w) = pipe::new();
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(&[0x01u8][..]);
+            w.write_multi_buffer(mb).await.expect("seed one prefix byte");
+            // pipe 写端没有 Drop 即关闭语义，必须显式 close 才能让读端收 EOF。
+            w.close().expect("close pipe");
+            drop(w);
+
+            let server = ServerWorker::new(Arc::new(MockDispatcher));
+            let mut reader = BufferedReader::new(Box::new(r));
+            let (_lw_r, lw_w) = pipe::new();
+            let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+            let res = server.process_frame(&mut reader, &link_writer).await;
+            assert!(
+                matches!(res, Err(ServerError::Eof { expected: 2, offset: 1 })),
+                "partial length prefix must surface as truncation, not clean EOF: {res:?}"
             );
         }
     }
@@ -2032,6 +2234,231 @@ mod tests {
             let bytes = meta.to_bytes().unwrap();
             let (parsed, _) = FrameMetadata::read_from_bytes(&bytes).expect("plain parse ok");
             assert!(parsed.source().is_none(), "plain parse 必须不读 source/local");
+        }
+    }
+
+    /// GH #56/#60：XUDP New 的认领原子性与失败回滚。
+    mod xudp_claim_tests {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use tokio::sync::Mutex as AsyncMutex;
+        use xray_buf::pipe;
+
+        use super::*;
+
+        fn udp_dest() -> Destination {
+            Destination::new(
+                Address::ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+                Port::new(53),
+                Network::UDP,
+            )
+        }
+
+        /// 可切换失败、计数的 dispatcher。
+        struct SwitchDispatcher {
+            fail: AtomicBool,
+            dispatches: AtomicUsize,
+        }
+
+        impl SwitchDispatcher {
+            fn new(fail: bool) -> Self {
+                Self { fail: AtomicBool::new(fail), dispatches: AtomicUsize::new(0) }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Dispatcher for SwitchDispatcher {
+            async fn dispatch(&self, _dest: Destination) -> Result<Link, DispatchError> {
+                self.dispatches.fetch_add(1, Ordering::SeqCst);
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(DispatchError::NoRoute("switch: fail".to_string()));
+                }
+                let (ret_r, _ret_w) = pipe::new();
+                let (_pay_r, pay_w) = pipe::new();
+                Ok(Link { reader: Box::new(ret_r), writer: Box::new(pay_w) })
+            }
+        }
+
+        /// dispatch 成功但上游写端恒失败的 link（首包写失败路径）。
+        struct FailingWriter;
+
+        impl xray_buf::io::Writer for FailingWriter {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> std::pin::Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>>
+            {
+                Box::pin(async { Err(xray_buf::io::Error::WriteError("boom".to_string())) })
+            }
+        }
+
+        struct WriteFailingDispatcher;
+
+        #[async_trait::async_trait]
+        impl Dispatcher for WriteFailingDispatcher {
+            async fn dispatch(&self, _dest: Destination) -> Result<Link, DispatchError> {
+                let (ret_r, _ret_w) = pipe::new();
+                Ok(Link { reader: Box::new(ret_r), writer: Box::new(FailingWriter) })
+            }
+        }
+
+        /// 写恒失败、可观测 shutdown 的旧上游输出（GH #59 失败重绑路径）。
+        struct RecordingWriter {
+            shutdown: Arc<AtomicBool>,
+        }
+
+        impl xray_buf::io::Writer for RecordingWriter {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> std::pin::Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>>
+            {
+                Box::pin(async { Err(xray_buf::io::Error::WriteError("boom".to_string())) })
+            }
+
+            fn shutdown(&self) {
+                self.shutdown.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn xudp_new(gid: [u8; 8], sid: u16) -> (FrameMetadata, Buffer) {
+            let mut meta = FrameMetadata::new_session(sid, udp_dest());
+            meta.set_global_id(gid);
+            (meta, Buffer::from_vec(b"probe".to_vec()))
+        }
+
+        fn link_writer() -> Arc<AsyncMutex<Option<Box<dyn Writer>>>> {
+            let (_r, w) = pipe::new();
+            Arc::new(AsyncMutex::new(Some(Box::new(w))))
+        }
+
+        /// GH #60：dispatch 失败必须回滚认领条目，后续 New 能恢复。
+        #[tokio::test]
+        async fn xudp_dispatch_failure_rolls_back_claim() {
+            let dispatcher = Arc::new(SwitchDispatcher::new(true));
+            let manager = Arc::new(XUDPManager::new());
+            let worker = ServerWorker::new(dispatcher.clone()).with_xudp_manager(manager.clone());
+            let gid = [0x51; 8];
+
+            let (meta, data) = xudp_new(gid, 1);
+            let err = worker.handle_xudp_new(&meta, data, &link_writer(), gid).await;
+            assert!(err.is_err(), "dispatch failure surfaces");
+            assert!(manager.get(&gid).await.is_none(), "dispatch failure must not poison GlobalID");
+
+            dispatcher.fail.store(false, Ordering::SeqCst);
+            let (meta, data) = xudp_new(gid, 1);
+            worker
+                .handle_xudp_new(&meta, data, &link_writer(), gid)
+                .await
+                .expect("retry after rollback");
+            assert_eq!(manager.get(&gid).await.unwrap().status, XudpStatus::Active);
+        }
+
+        /// GH #67（bd mr4dh）：XUDP New 首包写失败 = 会话级失败，不拆 carrier；
+        /// claim 回滚，后续同 GlobalID New 可重试（GH #60 回滚仍成立）。
+        #[tokio::test]
+        async fn xudp_initial_write_failure_is_session_local() {
+            let manager = Arc::new(XUDPManager::new());
+            let worker = ServerWorker::new(Arc::new(WriteFailingDispatcher))
+                .with_xudp_manager(manager.clone());
+            let gid = [0x52; 8];
+
+            let (meta, data) = xudp_new(gid, 2);
+            worker
+                .handle_xudp_new(&meta, data, &link_writer(), gid)
+                .await
+                .expect("initial write failure must not tear down the carrier");
+            assert!(manager.get(&gid).await.is_none(), "write failure must roll the claim back");
+            assert_eq!(
+                worker.active_connections().await,
+                0,
+                "failed XUDP session must not stay registered"
+            );
+        }
+
+        /// GH #59：hit 重绑首包写失败必须回收已 detach 的旧上游——即便随后的
+        /// 重建 dispatch 也失败、GlobalID 条目被回滚 unregister，旧 I/O 不得泄漏。
+        #[tokio::test]
+        async fn failed_hit_rebind_interrupts_old_upstream() {
+            use xray_buf::{reader::BufferedReader, writer::BufferedWriter};
+
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let manager = Arc::new(XUDPManager::new());
+            // dispatcher 恒失败：重建失败 + 条目回滚，正是旧 I/O 泄漏场景。
+            let worker = ServerWorker::new(Arc::new(SwitchDispatcher::new(true)))
+                .with_xudp_manager(manager.clone());
+            let gid = [0x55; 8];
+
+            // Active XUDP 会话：input 可观测中断，output 恒写失败。
+            let (in_r, _in_w) = pipe::new();
+            let old_reader = BufferedReader::new(Box::new(in_r));
+            let interrupt = old_reader.interrupt_handle();
+            let old_session = Arc::new(Session::new(60, TransferType::Packet));
+            old_session.set_input(old_reader).await;
+            old_session
+                .set_output(BufferedWriter::new(Box::new(RecordingWriter {
+                    shutdown: Arc::clone(&shutdown),
+                })))
+                .await;
+
+            let mut claim = manager.claim(&gid).await.expect("claim vacant GlobalID");
+            let mut xudp = claim.xudp().clone();
+            xudp.status = XudpStatus::Active;
+            xudp.set_mux(&old_session);
+            old_session.set_xudp(xudp.clone(), Arc::clone(&manager)).await;
+            claim.commit(xudp);
+
+            let (meta, data) = xudp_new(gid, 60);
+            let _ = worker.handle_xudp_new(&meta, data, &link_writer(), gid).await;
+
+            assert!(interrupt.is_interrupted(), "detached old input must be interrupted");
+            assert!(shutdown.load(Ordering::SeqCst), "detached old output must be shut down");
+            assert!(
+                manager.get(&gid).await.is_none(),
+                "claim rolled back after replacement dispatch failure"
+            );
+        }
+
+        /// GH #60：session 注册失败（manager 已关）回滚认领。
+        #[tokio::test]
+        async fn xudp_session_add_failure_rolls_back_claim() {
+            let manager = Arc::new(XUDPManager::new());
+            let worker = ServerWorker::new(Arc::new(SwitchDispatcher::new(false)))
+                .with_xudp_manager(manager.clone());
+            worker.session_manager().close().await;
+            let gid = [0x53; 8];
+
+            let (meta, data) = xudp_new(gid, 3);
+            let err = worker.handle_xudp_new(&meta, data, &link_writer(), gid).await;
+            assert!(
+                matches!(err, Err(ServerError::SessionAddFailed(_))),
+                "closed session manager must fail the add"
+            );
+            assert!(manager.get(&gid).await.is_none(), "add failure must roll the claim back");
+        }
+
+        /// GH #56：另一 carrier 认领中时本 carrier 走冲突分支——不 dispatch、
+        /// 不建会话、回 Ok（Go server.go:207-213 语义）。
+        #[tokio::test]
+        async fn xudp_new_conflicts_while_another_carrier_initializes() {
+            let dispatcher = Arc::new(SwitchDispatcher::new(false));
+            let manager = Arc::new(XUDPManager::new());
+            let worker = ServerWorker::new(dispatcher.clone()).with_xudp_manager(manager.clone());
+            let gid = [0x54; 8];
+            let (meta, data) = xudp_new(gid, 4);
+
+            let held = manager.claim(&gid).await.expect("other carrier holds the claim");
+            worker
+                .handle_xudp_new(&meta, data, &link_writer(), gid)
+                .await
+                .expect("conflict is not an error (Go semantics)");
+            assert_eq!(
+                dispatcher.dispatches.load(Ordering::SeqCst),
+                0,
+                "conflicting carrier must not dispatch"
+            );
+            assert_eq!(worker.active_connections().await, 0, "conflict must not create a session");
+            drop(held);
         }
     }
 }

@@ -494,7 +494,10 @@ mod tests {
     /// 且 channel 已关 → Read 永久空转，会话挂死。
     #[tokio::test]
     async fn read_discards_stale_duplicate_at_heap_head() {
-        let q = UploadQueue::new(2);
+        // 容量取 64（**非**容量语义）：#850 起 `new(max_packets)` 的 ingress channel
+        // 容量 = max_packets；本用例没有读端、连推 4 个包，容量给小了第 3 个 push
+        // 就会永久阻塞（挂死）。断言只看 stale 丢弃与堆清空，与该值无关。
+        let q = UploadQueue::new(64);
         // 先乱序收到两份 seq=2（重复），再补 0、1
         q.push(Packet::new(b"two".to_vec(), 2)).await.unwrap();
         q.push(Packet::new(b"two".to_vec(), 2)).await.unwrap();
@@ -526,7 +529,8 @@ mod tests {
     /// （Go Read 先 pop 最小项再比较的语义）。
     #[tokio::test]
     async fn stale_heap_head_does_not_block_later_seq() {
-        let q = UploadQueue::new(4);
+        // 同上：连推 5 个包、无读端 ⇒ 容量必须给足（非容量语义）。
+        let q = UploadQueue::new(64);
         q.push(Packet::new(b"three".to_vec(), 3)).await.unwrap();
         q.push(Packet::new(b"three".to_vec(), 3)).await.unwrap();
         for (seq, payload) in [(0u64, &b"zero"[..]), (1, b"one"), (2, b"two")] {

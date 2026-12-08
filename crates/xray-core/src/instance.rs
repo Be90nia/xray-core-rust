@@ -320,11 +320,13 @@ impl Instance {
     /// （#725 第 1 步）：任务先收到取消信号，再停 feature 自有资源。
     pub fn close(&mut self) -> Result<()> {
         let _guard = self.state_lock.lock();
-        // bd krogs：先摘装配期写入的两个进程级全局 dialer 槽（DNS 共享 dialer 由
-        // `functions.rs` 注入、DialerProxy 钩子由 `outbound.rs::register_outbounds`
-        // 注入），再停任务——两槽存的是 `Arc`，摘掉的只是全局那份引用，在途持有者
-        // 各持自己的 clone，不会被抽走；不摘则已关闭实例的 dispatcher 与整张出站表
-        // 被全局钉住，跨实例串扰且任务不随实例关闭而止。幂等：重复 close 再摘一次无害。
+        // bd krogs：先摘装配期写入的进程级全局 dialer 槽（DNS 共享 dialer 由
+        // `functions.rs` 注入、DialerProxy 钩子兼容槽由显式装槽方注入），再停任务——
+        // 槽存的是 `Arc`，摘掉的只是全局那份引用，在途持有者各持自己的 clone，不会
+        // 被抽走；不摘则已关闭实例的 dispatcher 与整张出站表被全局钉住，跨实例串扰
+        // 且任务不随实例关闭而止。幂等：重复 close 再摘一次无害。
+        // 注：实例的 DialerProxy 钩子已改挂本表槽（bd q1p5z，dispatch task-local
+        // 作用域消费），本摘除只清遗留兼容槽。
         xray_app_dns::dial::set_shared_dialer(None);
         xray_transport::system_dialer::clear_dialer_proxy_hook();
         // bd rvvez：第三个装配期全局槽同上——fakeDns 引擎（`register.rs` 的
