@@ -125,11 +125,11 @@ impl Default for BufferPolicy {
     }
 }
 
-/// env 原始串 → MiB 整数；缺失/非数字 → None（Go `GetValueAsInt`：
-/// 解析失败回退「未设置」语义，走 GOARCH 分支）。
+/// env 原始串 → MiB 整数；缺失/非数字/**超出 int32** → None（Go `GetValueAsInt`：
+/// `strconv.ParseInt(s, 10, 32)`，解析失败含溢出回退「未设置」语义，走 GOARCH 分支）。
 #[must_use]
-fn parse_xray_bufsize(raw: Option<&str>) -> Option<i64> {
-    raw.and_then(|v| v.trim().parse::<i64>().ok())
+fn parse_xray_bufsize(raw: Option<&str>) -> Option<i32> {
+    raw.and_then(|v| v.trim().parse::<i32>().ok())
 }
 
 /// `xray.ray.buffer.size` → SessionDefault per-connection buffer，进程级一次读取缓存
@@ -168,54 +168,46 @@ pub struct SystemStats {
     pub buffer: BufferPolicy,
 }
 
-/// `XRAY_BUFSIZE` env 解析 + GOARCH 分支 → 默认 buffer size（字节）。
+/// Go `readDefaultBufferSize` 的「无效/未设置」哨兵（`policy.go:90 defaultValue = -17`）。
 ///
-/// 对应 Go `features/policy/policy.go:87-106 init()` 中 defaultBufferSize 计算。
-/// 这里把 env 读取抽象为参数，调用方（装配层 `xray-app-policy`/`xray-core`）自行读
-/// `XRAY_BUFSIZE`，传入此函数求值。这样测试可独立验证各分支，且不污染 xray-features
-/// 全局状态。
+/// `EnvFlag.GetValueAsInt`（`ParseInt(s, 10, 32)`）解析失败——含 int32 溢出——即返回它；
+/// 显式写下 `-17` 也落到同一分支（Go `switch` 的 `case defaultValue`）。
+const GO_DEFAULT_BUFFER_SENTINEL: i32 = -17;
+
+// Go `readDefaultBufferSize` 的 GOARCH 缺省表（policy.go:94-102）。
+// rustc 架构名映射：Go "arm64" = `aarch64`；mips64/mips64le 同报 `mips64`。
+#[cfg(any(target_arch = "arm", target_arch = "mips"))]
+const ARCH_DEFAULT_BUFFER_SIZE: i32 = 0;
+#[cfg(any(target_arch = "mips64", target_arch = "aarch64"))]
+const ARCH_DEFAULT_BUFFER_SIZE: i32 = 4 * 1024;
+#[cfg(not(any(
+    target_arch = "arm",
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "aarch64"
+)))]
+const ARCH_DEFAULT_BUFFER_SIZE: i32 = 512 * 1024;
+
+/// `xray.ray.buffer.size` env 解析 + GOARCH 分支 → 默认 buffer size（字节）。
 ///
-/// 规则（policy.go:91-105）：
-/// - `env == Some(0)`：映射为 `usize::MAX`（无限缓冲；Go `defaultBufferSize = -1`）。
-/// - `env == Some(n)`：返回 `n * 1024 * 1024`（MiB）。
-/// - `env == None`：按 GOARCH 分支：
-///   - `arm` / `mips` / `mipsle` → `0`（低功耗设备不预分配）
-///   - `arm64` / `mips64` / `mips64el` → `4096`（4 KiB cache）
-///   - 其他 → `524288`（512 KiB）
+/// 对应 Go `features/policy/policy.go:89-105` 的 `readDefaultBufferSize`。env 解析已
+/// 在 `parse_xray_bufsize` 按 Go `GetValueAsInt` 的 int32 界收口（GH #665）。
+///
+/// 规则：
+/// - `None` / 解析失败 / 显式 `-17` → 分架构缺省（`ARCH_DEFAULT_BUFFER_SIZE`）
+/// - `Some(0)` → `-1`（无限缓冲，Go `policy.go:91-93`）
+/// - 其他 → `int32(size) * 1024 * 1024`，**int32 回绕**同 Go 运行期算术
 #[must_use]
-pub fn default_buffer_connection_from_env(env_mb: Option<i64>) -> i32 {
+pub fn default_buffer_connection_from_env(env_mb: Option<i32>) -> i32 {
     match env_mb {
-        Some(0) => -1, // -1 表示无限缓冲（policy.go:91-93 defaultBufferSize = -1）
-        Some(n) if n > 0 => {
-            let bytes = n.saturating_mul(1024 * 1024);
-            // clamp 到 i32 正值上限；超出视为「错误配置 → 0」（与 Go int32 截断语义近似）
-            i32::try_from(bytes.min(i32::MAX as i64)).unwrap_or(0)
-        },
-        // 负数（除 0）、无效输入 → 0（Go defaultBufferSize = int32(负) 截断到 0）
-        Some(_) => 0,
-        None => {
-            #[cfg(any(target_arch = "arm", target_arch = "mips"))]
-            {
-                0
-            }
-            // Go policy.go:97-99 `case "arm64", "mips64", "mips64le": return 4 * 1024`。
-            // rustc 架构名映射：Go "arm64" = `aarch64`；mips64/mips64le 同报 `mips64`。
-            // bd 9utc3（F7）：改前漏 `aarch64`，ARM 小机落 512KB 分支 = Go 缺省的
-            // 128 倍（本专项票已收口，原「维持现状待专项票」注释随之作废）。
-            #[cfg(any(target_arch = "mips64", target_arch = "aarch64"))]
-            {
-                (4 * 1024) as i32
-            }
-            #[cfg(not(any(
-                target_arch = "arm",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "aarch64"
-            )))]
-            {
-                512 * 1024
-            }
-        },
+        // Go `readDefaultBufferSize` 的 `defaultValue` 哨兵：未设置/解析失败/溢出，
+        // 以及显式写 `-17`，都走 GOARCH 缺省表。
+        None | Some(GO_DEFAULT_BUFFER_SENTINEL) => ARCH_DEFAULT_BUFFER_SIZE,
+        // -1 表示无限缓冲（Go `defaultBufferSize = -1`）。
+        Some(0) => -1,
+        // Go `int32(size) * 1024 * 1024`：int32 运行期算术，溢出静默回绕
+        // （如 2147483647 → -1048576、-7 → -7340032，负值即 pipe 无限）。
+        Some(n) => n.wrapping_mul(1024 * 1024),
     }
 }
 
@@ -374,16 +366,28 @@ mod tests {
             std::env::consts::ARCH
         );
     }
-    /// `XRAY_BUFSIZE=N`（N>0）→ N MiB（policy.go:104 `defaultBufferSize = int32(size) * 1024 *
-    /// 1024`）。
+    /// `xray.ray.buffer.size=N`（N>0）→ N MiB（policy.go:104 `defaultBufferSize =
+    /// int32(size) * 1024 * 1024`）。
     #[test]
     fn test_default_buffer_env_n_mb_scales_by_mb() {
         assert_eq!(default_buffer_connection_from_env(Some(1)), 1024 * 1024);
         assert_eq!(default_buffer_connection_from_env(Some(8)), 8 * 1024 * 1024);
         assert_eq!(default_buffer_connection_from_env(Some(64)), 64 * 1024 * 1024);
-        // 负数（除 0）→ 0（与 Go int32(负) 行为近似）；
-        // 巨大值会被 clamp 到 i32::MAX（与 Go int32 溢出不同，但不会 panic）。
-        assert_eq!(default_buffer_connection_from_env(Some(-7)), 0);
+        // GH #665：Go 的乘法是 int32 运行期算术 ⇒ 负值与超大值静默回绕，不回 0 也不 clamp。
+        assert_eq!(default_buffer_connection_from_env(Some(-7)), -7 * 1024 * 1024);
+        assert_eq!(
+            default_buffer_connection_from_env(Some(i32::MAX)),
+            -1024 * 1024,
+            "最大 int32 MiB 值回绕到 -1 MiB（Go 同式）"
+        );
+    }
+
+    /// GH #665：Go `readDefaultBufferSize` 的 -17 哨兵——未设置/解析失败/显式 -17
+    /// 都走 GOARCH 缺省，而不是 0 或负数回绕。
+    #[test]
+    fn test_default_buffer_env_sentinel_uses_arch_default() {
+        assert_eq!(default_buffer_connection_from_env(Some(-17)), ARCH_DEFAULT_BUFFER_SIZE);
+        assert_eq!(default_buffer_connection_from_env(None), ARCH_DEFAULT_BUFFER_SIZE);
     }
     /// 未设 env：按本机 GOARCH 分支取值（policy.go:94-102）。
     /// 本机 Windows x86_64 落入「其他」分支 → 512 KiB。
@@ -416,8 +420,8 @@ mod tests {
         assert_eq!(sys.buffer.connection, default_buffer_connection_from_env(None));
     }
 
-    /// XRAY_BUFSIZE 原始串解析：有效整数/空白容忍/非数字与缺失回退 None
-    /// （Go GetValueAsInt 解析失败 = 未设置语义）。
+    /// buffer size env 原始串解析：有效整数/空白容忍/非数字与缺失回退 None
+    /// （Go GetValueAsInt 解析失败 = 未设置语义）；**int32 越界同样回退**（GH #665）。
     #[test]
     fn test_parse_xray_bufsize_env_raw() {
         assert_eq!(parse_xray_bufsize(Some("4")), Some(4));
@@ -426,6 +430,12 @@ mod tests {
         assert_eq!(parse_xray_bufsize(Some("abc")), None, "非数字必须回退未设置");
         assert_eq!(parse_xray_bufsize(Some("")), None);
         assert_eq!(parse_xray_bufsize(None), None);
+        // Go `strconv.ParseInt(s, 10, 32)`：int32 界内接受，越界即解析失败。
+        assert_eq!(parse_xray_bufsize(Some("2147483647")), Some(i32::MAX));
+        assert_eq!(parse_xray_bufsize(Some("2147483648")), None, "int32 正溢出必须回退缺省");
+        assert_eq!(parse_xray_bufsize(Some("-2147483648")), Some(i32::MIN));
+        assert_eq!(parse_xray_bufsize(Some("-2147483649")), None, "int32 负溢出必须回退缺省");
+        assert_eq!(parse_xray_bufsize(Some("99999999999999999999")), None);
     }
 
     /// env 桥接端到端：BufferPolicy::default().connection 必须等于
