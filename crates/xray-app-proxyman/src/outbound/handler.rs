@@ -311,8 +311,9 @@ impl OutboundHandler for OutboundHandlerEntry {
             // Go: if ob.OriginalTarget != nil { dest = ob.OriginalTarget }
             let session = if session.original_target().is_some() {
                 let mut s = session.clone();
-                if let Some(orig) = s.original_target().cloned() {
-                    s.outbound.target = Some(orig);
+                let original = s.original_target().cloned();
+                if let Some(orig) = original {
+                    s.outbound_mut().target = Some(orig);
                 }
                 s
             } else {
