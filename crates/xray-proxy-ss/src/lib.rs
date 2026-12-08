@@ -44,8 +44,8 @@ pub use outbound::SsOutbound;
 pub use plugin::{SsFace, SsPlugin};
 pub use ss2022::{
     CipherKind2022, Client2022, InboundResult, MultiUserInbound, RelayDestination, RelayInbound,
-    Ss2022Inbound, Ss2022Outbound, Ss2022OutboundConfig, Ss2022User, UdpOverTcpConfig,
-    derive_session_subkey, psk_from_base64,
+    Ss2022Inbound, Ss2022Outbound, Ss2022OutboundConfig, Ss2022User, derive_session_subkey,
+    psk_from_base64,
 };
 pub use validator::Validator;
 

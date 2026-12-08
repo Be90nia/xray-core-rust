@@ -443,6 +443,9 @@ impl XUDP {
                 // output.Close 同样拒新写）。
                 if let Some(mut writer) = { session.output.lock().await.take() } {
                     let _ = writer.flush().await;
+                    // Go XUDP.Interrupt：common.Close(x.Mux.output)。过期清理只
+                    // flush 不关时，等下行 EOF 的任务（dispatcher 桥）永不苏醒。
+                    writer.shutdown();
                     *session.output.lock().await = Some(writer);
                 }
             }
@@ -1115,6 +1118,77 @@ mod tests {
             session.output().await.is_some(),
             "interrupt 后 output 槽必须恢复 Some（put-back）"
         );
+    }
+
+    /// GH #58 夹具：output 接 pipe 的会话（下行读端 = 返回的 pipe Reader）。
+    async fn pipe_backed_session(id: u16) -> (xray_buf::pipe::Reader, Arc<Session>) {
+        let (pipe_reader, pipe_writer) = xray_buf::pipe::new();
+        let session = Arc::new(Session::new(id, TransferType::Packet));
+        session.set_output(BufferedWriter::new(Box::new(pipe_writer))).await;
+        (pipe_reader, session)
+    }
+
+    /// 给会话挂一个 Active XUDP（`Session::close` 才会走 Active→Expiring 分支）。
+    async fn attach_active_xudp(session: &Arc<Session>, global_id: [u8; 8]) {
+        let mut xudp = XUDP::new(global_id);
+        xudp.status = XudpStatus::Active;
+        xudp.set_mux(session);
+        session.set_xudp(xudp).await;
+    }
+
+    /// GH #58：过期清理的 `XUDP::interrupt` 必须关闭 output——下行读端收 EOF
+    /// （pipe 空且 Closed ⇒ `read_multi_buffer` 回 `Error::Eof`）。只 flush 不关时
+    /// 该读永久 Pending，5s 超时即红。
+    #[tokio::test]
+    async fn xudp_interrupt_shuts_down_output_pipe() {
+        let (mut pipe_reader, session) = pipe_backed_session(11).await;
+        let mut xudp = XUDP::new([0xBB; 8]);
+        xudp.set_mux(&session);
+        xudp.interrupt().await;
+        let eof = tokio::time::timeout(Duration::from_secs(5), pipe_reader.read_multi_buffer())
+            .await
+            .expect("interrupt 后下行必须及时收 EOF（只 flush 会永久悬挂）");
+        assert!(matches!(eof, Err(xray_buf::io::Error::Eof)));
+    }
+
+    /// GH #58 端到端：Active→Expiring（output 仍开）→ 到期 → 周期清理回收条目 →
+    /// 下行读端收 EOF（走真实 `start_cleanup` 路径，而非直调 interrupt）。
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::disallowed_methods, reason = "测试：过期截止改写（1 处 Instant::now）")]
+    async fn xudp_periodic_cleanup_closes_expired_session_output() {
+        let (mut pipe_reader, session) = pipe_backed_session(13).await;
+        attach_active_xudp(&session, [0xDD; 8]).await;
+
+        // 会话关闭：Active→Expiring（rebind 窗口，output 必须仍开）。
+        session.close().await;
+        let mut expired = session.xudp().await.expect("session keeps xudp");
+        assert_eq!(expired.status, XudpStatus::Expiring);
+        assert!(!pipe_reader.is_closed(), "Expiring 窗口内 output 必须保持打开");
+
+        // 截止时间改到过去（免等 60s），周期清理回收并 interrupt。
+        expired.expire = Instant::now() - Duration::from_secs(1);
+        let mut manager = XUDPManager::new();
+        manager.register(expired).await;
+        manager.start_cleanup();
+        // 快进 61s 触发清理 tick（同 test_xudp_manager_start_cleanup_reclaims_expired）。
+        tokio::time::advance(Duration::from_secs(61)).await;
+
+        let eof = tokio::time::timeout(Duration::from_secs(5), pipe_reader.read_multi_buffer())
+            .await
+            .expect("周期清理后下行必须及时收 EOF");
+        assert!(matches!(eof, Err(xray_buf::io::Error::Eof)));
+    }
+
+    /// 反向：Active→Expiring（`Session::close`）不得关闭 output——下一 carrier
+    /// 复用它；只有到期清理（`XUDP::interrupt`）才关。
+    #[tokio::test]
+    async fn xudp_active_to_expiring_keeps_output_open() {
+        let (pipe_reader, session) = pipe_backed_session(12).await;
+        attach_active_xudp(&session, [0xCC; 8]).await;
+
+        session.close().await;
+
+        assert!(!pipe_reader.is_closed(), "rebind 窗口内 output 必须保持打开");
     }
 
     // ========== SessionManager 测试 ==========
