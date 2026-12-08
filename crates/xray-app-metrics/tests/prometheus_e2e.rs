@@ -131,3 +131,58 @@ async fn get_metrics_includes_observation_when_collector_provided() {
 
     server.shutdown().await;
 }
+
+/// `tokio::time::timeout` 包裹的 connect：close 后应超时/失败。
+async fn try_connect(addr: std::net::SocketAddr) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
+}
+
+/// 票 #376：停机信号必须是粘性的。current-thread runtime 下 accept-loop 在
+/// `start_http_listen` 返回时尚未被 poll；若用 `Notify::notify_waiters`，这次取消会
+/// 丢失，任务随后永远阻塞在 accept。粘性取消则首次轮询即返回。
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_before_first_poll_cancels_accept_loop() {
+    let (addr, server) = start_server_retrying(Arc::new(ConstStats), None).await;
+    let report = tokio::time::timeout(std::time::Duration::from_secs(3), server.shutdown())
+        .await
+        .expect("persistent cancel must wake a task that never polled before shutdown");
+    assert_eq!(report.timed_out, 0, "graceful drain should not need forced abort");
+    assert!(!try_connect(addr).await, "listener must be closed after shutdown");
+}
+
+/// 票 #388：客户端停止读取大响应时，serve_one 阻塞在 write_all；停机取消必须打断
+/// 写并让 drain 有界返回（旧实现在写阶段无取消分支，停机只能等满超时）。
+#[tokio::test]
+async fn shutdown_interrupts_blocked_response_write() {
+    struct HugeStats;
+    impl StatsCollector for HugeStats {
+        fn collect(&self) -> StatsSnapshot {
+            let mut snap = StatsSnapshot::default();
+            for i in 0..20_000 {
+                snap.inbound.insert(format!("tag_{i}"), TrafficCount { uplink: 1, downlink: 1 });
+            }
+            snap
+        }
+    }
+
+    let (addr, server) = start_server_retrying(Arc::new(HugeStats), None).await;
+    use tokio::io::AsyncWriteExt;
+    let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    client
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("write request");
+    // 不读取响应：请求头读完后 serve_one 阻塞在数 MB 的 write_all。
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let report = tokio::time::timeout(std::time::Duration::from_secs(3), server.shutdown())
+        .await
+        .expect("shutdown must interrupt a blocked response write within grace");
+    assert_eq!(report.timed_out, 0, "cancellation should drain conn tasks cleanly");
+}
