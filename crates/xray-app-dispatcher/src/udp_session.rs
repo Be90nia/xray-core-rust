@@ -49,8 +49,9 @@ use crate::DispatchHandler;
 /// duplex 单方向缓冲上限（单包 65535 + 帧头，留多包裕量）。
 const DUPLEX_BUF: usize = 256 * 1024;
 
-/// 单个 UDP 数据报上限。
-const MAX_DATAGRAM: usize = 65535;
+/// 单个 XUDP 数据报载荷上限：Go `common/xudp/xudp.go:100`
+/// `length+666 > buf.Size`（`buf.Size` = 8192）⇒ 载荷 > 7526 即丢。
+const MAX_XUDP_DATAGRAM: usize = 8192 - 666;
 
 /// 响应读缓冲（会话期常驻）。取池化 Buffer 档 8KiB 而非 64KiB：帧解析走
 /// `accum` 增量重组，大报文天然分多次读入——每会话常驻从 64KiB 降到 8KiB
@@ -198,7 +199,7 @@ impl UdpDispatchSession {
         // 零长/超长静默跳过 = Go xudp PacketWriter 同款（xudp.go:100
         // `length == 0 || length+666 > buf.Size → continue`，iq1o 核对）。
         // 空 datagram 不进 dispatch link，响应侧照发语义不受影响。
-        if payload.is_empty() || payload.len() > MAX_DATAGRAM {
+        if payload.is_empty() || payload.len() > MAX_XUDP_DATAGRAM {
             return Ok(());
         }
         if self.inner.is_none() {
@@ -1201,6 +1202,34 @@ pub(crate) mod tests {
         let report = session.scope.drain(std::time::Duration::from_secs(5)).await;
         assert_eq!(report.timed_out, 0, "可中止的在途任务应能等净");
         assert_eq!(session.scope.in_flight(), 0, "排空后归零（泄漏判据）");
+    }
+
+    /// GH #541：XUDP 单包上限 = Go `xudp.go:100` 的 `length+666 > buf.Size`（8192）
+    /// ⇒ 载荷 7526 通过、7527 丢弃。丢弃发生在 establish 之前（不建 link、不落帧）。
+    #[tokio::test]
+    async fn oversized_datagram_is_dropped_at_go_boundary() {
+        #[derive(Debug)]
+        struct Hanging;
+
+        impl DispatchHandler for Hanging {
+            fn tag(&self) -> &str {
+                "hanging"
+            }
+
+            fn dispatch(&self, _dest: &Destination, _link: Link) -> crate::default::PinFuture<()> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let mut session = UdpDispatchSession::new(Arc::new(Hanging));
+        session
+            .send_packet(&udp_dest([8, 8, 8, 8], 53), &vec![0u8; 7527])
+            .await
+            .expect("超限是静默丢弃（Go 同款），不是错误");
+        assert!(session.inner.is_none(), "超限数据报不得建 link / 落帧");
+
+        session.send_packet(&udp_dest([8, 8, 8, 8], 53), &vec![0u8; 7526]).await.expect("上界发");
+        assert!(session.inner.is_some(), "上界那一档必须发出");
     }
 
     /// bd kol4a：`with_access` 的会话 establish 必须走 `dispatch_with_access`

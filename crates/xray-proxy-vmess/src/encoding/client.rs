@@ -10,6 +10,7 @@
 //! - **留 follow-up**：AuthenticatedLength option + ShakeSizeParser（ChunkMasking）+ async 化
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use xray_common::{
     bitmask::Bitmask,
+    drain::{BehaviorSeedLimitedDrainer, Drainer as _},
     net::address::Address,
     protocol::{
         Command, RequestHeader, ResponseCommand, ResponseHeader, SecurityType, SwitchAccountCommand,
@@ -54,6 +56,8 @@ pub struct ClientSession {
     pub response_body_iv: [u8; 16],
     /// 响应头首字节（1B 随机，用于服务端响应校验）。
     pub response_header: u8,
+    /// 响应头解码失败时的排空器（Go `readDrainer`，抗探测指纹）。
+    pub read_drainer: Arc<BehaviorSeedLimitedDrainer>,
 }
 
 /// 响应头 AEAD length 段的线上长度（2B 长度 + 16B tag）。
@@ -69,9 +73,18 @@ pub(crate) enum ResponseHeaderProgress {
 }
 
 impl ClientSession {
-    /// 创建新会话：生成 33B 随机（16 key + 16 iv + 1 header），派生 body key/IV。
+    /// 创建新会话（无行为种子：排空量按种子 0 派生，等价 Go 测试路径）。
     #[must_use]
     pub fn new() -> Self {
+        Self::with_behavior_seed(0)
+    }
+
+    /// 创建新会话，用 Go `NewClientSession(ctx, behaviorSeed)` 的行为种子初始化排空器。
+    ///
+    /// 种子由出站用户身份派生（HMAC-SHA256("VMessBF", UUID) → crc64.ISO），见
+    /// `dispatcher::behavior_seed`。排空量 = `18 + Intn(3266) + Intn(Intn(64)+1)`。
+    #[must_use]
+    pub fn with_behavior_seed(behavior_seed: i64) -> Self {
         use rand::RngCore;
         let mut buf = [0u8; 33];
         rand::rng().fill_bytes(&mut buf);
@@ -94,7 +107,33 @@ impl ClientSession {
             response_body_key,
             response_body_iv,
             response_header,
+            read_drainer: Arc::new(BehaviorSeedLimitedDrainer::new(behavior_seed, 18, 3266, 64)),
         }
+    }
+
+    /// 响应头阶段已从 wire 读掉的字节记账（Go `readDrainer.AcknowledgeReceive`）。
+    pub fn acknowledge_header_bytes(&self, size: usize) {
+        self.read_drainer.acknowledge_receive(size);
+    }
+
+    /// 响应头解码失败后仍需从连接读掉的字节数（Go `BehaviorSeedLimitedDrainer.Drain`，
+    /// 预算已耗尽 = 0）。调用方必须先 [`Self::acknowledge_header_bytes`]。
+    #[must_use]
+    pub fn header_drain_remaining(&self) -> usize {
+        usize::try_from(self.read_drainer.drain_size()).unwrap_or(0)
+    }
+
+    /// 响应头解码失败后按 Go 口径排空连接，然后原样返回解码错误。
+    async fn drain_after_header_error<R: AsyncRead + Unpin + Send>(
+        &self,
+        reader: &mut R,
+        consumed: usize,
+        err: VmessError,
+    ) -> VmessError {
+        self.acknowledge_header_bytes(consumed);
+        // 排空侧错误不覆盖原始错误（Go `drain.WithError` 也是把原始错误放内层）。
+        let _ = self.read_drainer.drain(reader).await;
+        err
     }
 
     /// 编码请求头（对应 Go `EncodeRequestHeader`）。
@@ -251,6 +290,10 @@ impl ClientSession {
     /// 解码响应头：AEAD 解密响应头 length + payload，返回 ResponseHeader。
     ///
     /// 对应 Go `DecodeResponseHeader`。
+    ///
+    /// **不排空**：本同步入口只有测试在用（生产走
+    /// [`decode_response_header_async`](Self::decode_response_header_async) 或
+    /// dispatcher 的 poll 增量解码，抗探测排空在那边）。
     ///
     /// # 算法
     ///
@@ -552,10 +595,13 @@ impl ClientSession {
     /// 逻辑与 [`decode_response_header`](Self::decode_response_header) 相同，
     /// IO 用 `tokio::io::AsyncRead`。AEAD open 是 CPU 密集型，直接调同步 API。
     ///
+    /// 失败时按 Go `DecodeResponseHeader` 口径先排空连接（行为种子派生的确定性
+    /// 字节量，已读字节从预算中扣除）再返回原始错误——不排空就是探测指纹。
+    ///
     /// # Errors
     ///
     /// 同 [`decode_response_header`](Self::decode_response_header)。
-    pub async fn decode_response_header_async<R: AsyncRead + Unpin>(
+    pub async fn decode_response_header_async<R: AsyncRead + Unpin + Send>(
         &self,
         reader: &mut R,
     ) -> Result<ResponseHeader> {
@@ -564,10 +610,13 @@ impl ClientSession {
         loop {
             let have = buf.len();
             buf.resize(need, 0);
-            reader.read_exact(&mut buf[have..]).await?;
-            match self.decode_response_header_from_buf(&buf)? {
-                ResponseHeaderProgress::Done(header, _) => return Ok(header),
-                ResponseHeaderProgress::Need(n) => need = n,
+            if let Err(e) = reader.read_exact(&mut buf[have..]).await {
+                return Err(self.drain_after_header_error(reader, buf.len(), e.into()).await);
+            }
+            match self.decode_response_header_from_buf(&buf) {
+                Ok(ResponseHeaderProgress::Done(header, _)) => return Ok(header),
+                Ok(ResponseHeaderProgress::Need(n)) => need = n,
+                Err(e) => return Err(self.drain_after_header_error(reader, buf.len(), e).await),
             }
         }
     }
@@ -903,5 +952,55 @@ mod tests {
         assert_eq!(s1.request_body_key, s2.request_body_key);
         assert_eq!(s1.request_body_iv, s2.request_body_iv);
         assert_eq!(s1.response_header, s2.response_header);
+    }
+
+    /// GH #543（Go `DecodeResponseHeader` 的 readDrainer 口径）：长度段 AEAD
+    /// 失败时先把已读的 18B 计入预算，再排空剩余预算字节，最后返回原始错误。
+    #[tokio::test]
+    async fn decode_response_header_async_drains_budget_after_length_failure() {
+        let session = ClientSession::with_behavior_seed(1_967_772_642_352_020_455);
+        let budget = session.header_drain_remaining();
+        assert!((1706..1758).contains(&budget), "drain budget {budget}");
+
+        // 18B 垃圾长度段（tag 必错）+ 足够排空的后续字节。
+        let mut reader = std::io::Cursor::new(vec![0u8; 8192]);
+        let err = session.decode_response_header_async(&mut reader).await.unwrap_err();
+        assert!(matches!(err, VmessError::DecryptResponseHeaderLengthFailed), "{err:?}");
+        assert_eq!(reader.position() as usize, budget, "已读 18B 计入预算，余量须全部排空");
+    }
+
+    /// 排空只发生在失败路径：成功解出的响应头不得吃掉 body 字节。
+    #[tokio::test]
+    async fn decode_response_header_async_does_not_drain_on_success() {
+        use crate::{
+            encoding::server::{ServerSession, SessionHistory},
+            validator::{MemoryUser, TimedUserValidator},
+        };
+
+        let validator = TimedUserValidator::new();
+        let history = SessionHistory::new();
+        let uuid = UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid");
+        validator
+            .add(MemoryUser::new("alice@example.com", crate::account::MemoryAccount::new(uuid)))
+            .expect("add");
+        let session = ClientSession::with_behavior_seed(42);
+        let mut server = ServerSession::new(&validator, &history);
+        server.request_body_key = session.request_body_key;
+        server.request_body_iv = session.request_body_iv;
+        server.response_body_key = session.response_body_key;
+        server.response_body_iv = session.response_body_iv;
+        // 响应头首字节必须回显客户端期望值（Go 服务端 echo RequestHeader.responseHeader）。
+        server.response_header = session.response_header;
+
+        let mut wire: Vec<u8> = Vec::new();
+        server
+            .encode_response_header(&ResponseHeader::new(Command::Tcp), &mut wire)
+            .expect("server encode header");
+        let header_len = wire.len();
+        wire.extend_from_slice(b"body-bytes-must-survive");
+
+        let mut reader = std::io::Cursor::new(wire);
+        session.decode_response_header_async(&mut reader).await.expect("header");
+        assert_eq!(reader.position() as usize, header_len, "成功路径只消费响应头字节");
     }
 }

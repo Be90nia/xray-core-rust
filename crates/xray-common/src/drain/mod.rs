@@ -38,6 +38,7 @@ pub trait Drainer: Send + Sync {
 /// 基于行为种子的有限排空器。
 ///
 /// 对应 Go `drain.BehaviorSeedLimitedDrainer`。
+#[derive(Debug)]
 pub struct BehaviorSeedLimitedDrainer {
     /// 剩余排空字节数（`acknowledge_receive` 可减为负值）。
     drain_size: AtomicI64,
@@ -67,9 +68,11 @@ impl BehaviorSeedLimitedDrainer {
         max_base_drain_size: usize,
         max_rand_drain: usize,
     ) -> Self {
+        // Go `(*DeterministicDice).Roll` = `Rand.Intn`（n < 2^31 走 Int31n 分支），
+        // 不是 `Int63n`——取错分支会导致同种子的排空量错位。
         let mut dice = DeterministicDice::with_seed(behavior_seed.max(1));
-        let base_drain_size = dice.roll_int63n(max_base_drain_size as i64).max(0) as usize;
-        let rand_drain_max = (dice.roll_int63n(max_rand_drain as i64).max(0) as usize) + 1;
+        let base_drain_size = dice.roll(max_base_drain_size as i64).max(0) as usize;
+        let rand_drain_max = (dice.roll(max_rand_drain as i64).max(0) as usize) + 1;
         // Go's dice.Roll uses the global rand source (non-deterministic).
         let rand_drain_rolled = (rand::random::<u64>() % rand_drain_max as u64) as usize;
         let total = drain_foundation + base_drain_size + rand_drain_rolled;
@@ -233,6 +236,17 @@ mod tests {
         let d1 = BehaviorSeedLimitedDrainer::new(42, 0, 3266, 0);
         let d2 = BehaviorSeedLimitedDrainer::new(42, 0, 3266, 0);
         assert_eq!(d1.drain_size(), d2.drain_size());
+    }
+
+    #[test]
+    fn drain_size_matches_go_behavior_seed_vector() {
+        // Go 真值（v26.11.9 proxy/vmess/outbound/outbound.go 的 client 路径）：
+        // UUID 6ba7b810-9dad-11d1-80b4-00c04fd430c8
+        //   → behaviorSeed = 1967772642352020455
+        //   → rand.NewSource(seed): Intn(3266)=1688, Intn(64)=51 ⇒ RandDrainMax=52
+        //   → DrainSize = 18 + 1688 + Rand(52) ∈ [1706, 1758)
+        let d = BehaviorSeedLimitedDrainer::new(1_967_772_642_352_020_455, 18, 3266, 64);
+        assert!((1706..1758).contains(&d.drain_size()), "drain size {}", d.drain_size());
     }
 
     #[test]
