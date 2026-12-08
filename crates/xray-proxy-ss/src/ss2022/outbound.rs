@@ -68,19 +68,6 @@ impl std::fmt::Debug for Ss2022Outbound {
     }
 }
 
-/// SS-2022 UDP 出站配置（支持 UDP-over-TCP 模式）。
-///
-/// Rust 扩展：Go 26.10.17 全仓无 UoT（`proxy/shadowsocks_2022/config.proto` 的
-/// `ClientConfig` 只有 address/port/method/key），故本配置只由 JSON
-/// `uot`/`uotVersion` 承载，不经 proto。
-#[derive(Debug, Clone, Default)]
-pub struct UdpOverTcpConfig {
-    /// 是否启用 UDP-over-TCP。
-    pub enabled: bool,
-    /// UoT 协议版本（0 或 1）。
-    pub version: u32,
-}
-
 /// SS-2022 出站完整配置（对应 proto `ClientConfig`）。
 #[derive(Debug, Clone)]
 pub struct Ss2022OutboundConfig {
@@ -92,8 +79,6 @@ pub struct Ss2022OutboundConfig {
     pub method: String,
     /// PSK 链（base64 段，"iPSK:...:uPSK" 冒号拆分后；chacha 恒单段）。
     pub key_list: Vec<String>,
-    /// UDP-over-TCP 配置。
-    pub udp_over_tcp: UdpOverTcpConfig,
 }
 
 impl Ss2022OutboundConfig {
