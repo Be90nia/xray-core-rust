@@ -252,7 +252,7 @@ fn gate_entry(facet: &str) -> (BuiltOutbound, &'static str) {
         },
         "DialerProxy" => {
             e.stream_settings_json = Some(serde_json::json!({"sockopt": {"dialerProxy": "hop"}}));
-            "DIALER_PROXY_HOOK"
+            "DialerProxy hook"
         },
         "ProxyChainTag" => {
             e = ob("trojan", &format!("gate-{facet}"));

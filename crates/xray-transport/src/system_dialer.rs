@@ -579,6 +579,19 @@ tokio::task_local! {
     pub static DIAL_SRC: Option<IpAddr>;
 }
 
+tokio::task_local! {
+    /// 本次 dispatch 所属 Instance 的 [`DialerProxyHook`]（bd q1p5z）。
+    ///
+    /// 对应 Go 从 ctx 取 `outbound.ManagerFromContext(ctx)`（dialer.go:270-279）：
+    /// dispatcher 在每连接 dispatch future 上 `scope` 本实例钩子，`dial_system`
+    /// 优先读它——多 Instance 并存各走各的出站表。
+    ///
+    /// 作用域内 **Some/None 都是权威**：`None` = 该实例未装钩子，dialerProxy
+    /// 拨号 fail-visible，不得退回进程级槽（那会借到别的实例的表）。不在任何
+    /// dispatch scope 内（测试 / 非实例调用）才退回 `DIALER_PROXY_HOOK` 兼容槽。
+    pub static DIALER_PROXY: Option<DialerProxyHook>;
+}
+
 /// DialerProxy 拨号钩子：`(tag, dest) → 经 tag outbound handler 建立的连接`。
 ///
 /// 对应 Go `transport/internet/dialer.go:270-279`——`DialSystem` 遇到
@@ -597,12 +610,13 @@ pub type DialerProxyHook = Arc<
 static DIALER_PROXY_HOOK: parking_lot::RwLock<Option<DialerProxyHook>> =
     parking_lot::RwLock::new(None);
 
-/// 注册全局 DialerProxy 钩子（xray-core `register_outbounds` 调用）。
+/// 注册**进程级** DialerProxy 钩子（兼容槽：仅 dispatch scope 外的调用方，
+/// 生产实例的面板见 [`DIALER_PROXY`] task-local）。
 pub fn set_dialer_proxy_hook(hook: DialerProxyHook) {
     *DIALER_PROXY_HOOK.write() = Some(hook);
 }
 
-/// 清除钩子（`Instance::close` 停机时摘除全局引用；测试隔离同用）。
+/// 清除进程级钩子（`Instance::close` 停机时摘除兼容槽引用；测试隔离同用）。
 pub fn clear_dialer_proxy_hook() {
     *DIALER_PROXY_HOOK.write() = None;
 }
@@ -984,7 +998,12 @@ pub async fn dial_system(
     // 3. DialerProxy（bd enk）：对应 Go dialer.go:270-279——非空时不直连，经指定 tag 的 outbound
     //    handler 拨号（redirect）。可能已带上步骤 2 解析的 IP。
     if !sockopt.dialer_proxy.is_empty() {
-        let hook = DIALER_PROXY_HOOK.read().clone();
+        // bd q1p5z：dispatch scope 内的实例钩子为权威（多 Instance 不串表）；
+        // scope 外（测试/非实例调用）退回进程级兼容槽 = 迁移前行为。
+        let hook = match DIALER_PROXY.try_with(|h| h.clone()) {
+            Ok(scoped) => scoped,
+            Err(_) => DIALER_PROXY_HOOK.read().clone(),
+        };
         let Some(hook) = hook else {
             return Err(io::Error::other("there is no outbound manager for dialerProxy"));
         };
@@ -1809,6 +1828,63 @@ mod tests {
         clear_dialer_proxy_hook();
     }
 
+    /// bd q1p5z：dispatch scope 的实例钩子优先于进程级兼容槽；scope 内 `None`
+    /// 为权威（不得回退进程级槽——那会借到别的实例的出站表）。scope 外保持
+    /// 迁移前行为（读进程级槽）。
+    #[tokio::test]
+    async fn dial_system_prefers_scoped_hook_over_process_slot() {
+        use std::sync::Arc as StdArc;
+        let _guard = HOOK_TEST_LOCK.lock();
+        let sockopt =
+            SocketOptions { dialer_proxy: "socks-out".into(), ..SocketOptions::default() };
+        let dest = Destination::tcp(
+            xray_common::net::address::Address::from_ipv4_bytes([127, 0, 0, 1]),
+            xray_common::net::port::Port::new(8080),
+        );
+
+        let global_calls = StdArc::new(parking_lot::Mutex::new(0usize));
+        let g = StdArc::clone(&global_calls);
+        set_dialer_proxy_hook(Arc::new(move |_tag: &str, _dest: &Destination| {
+            let g = StdArc::clone(&g);
+            Box::pin(async move {
+                *g.lock() += 1;
+                Err::<Box<dyn Connection>, io::Error>(io::Error::other("process fallback hit"))
+            })
+        }));
+
+        // scope Some：实例钩子生效，进程级槽零触达。
+        let scoped: DialerProxyHook = Arc::new(|_tag: &str, _dest: &Destination| {
+            Box::pin(async {
+                let (client, _server) = tokio::io::duplex(64);
+                Ok(Box::new(crate::connection::DuplexConnection::new(client))
+                    as Box<dyn Connection>)
+            })
+        });
+        DIALER_PROXY
+            .scope(Some(Arc::clone(&scoped)), dial_system(&dest, &sockopt))
+            .await
+            .expect("scoped hook dial ok");
+        assert_eq!(*global_calls.lock(), 0, "scope 内不得触达进程级兼容槽");
+
+        // scope None：权威为空 → fail-visible，不回退进程级槽。
+        let err = match DIALER_PROXY.scope(None, dial_system(&dest, &sockopt)).await {
+            Err(e) => e,
+            Ok(_) => panic!("scoped None must fail instead of borrowing the process slot"),
+        };
+        assert!(err.to_string().contains("no outbound manager"), "unexpected error: {err}");
+        assert_eq!(*global_calls.lock(), 0, "scope 内 None 不得回退进程级兼容槽");
+
+        // scope 外：进程级兼容槽生效（迁移前行为）。
+        let err = match dial_system(&dest, &sockopt).await {
+            Err(e) => e,
+            Ok(_) => panic!("process slot hook must be reached outside any dispatch scope"),
+        };
+        assert!(err.to_string().contains("process fallback hit"), "unexpected error: {err}");
+        assert_eq!(*global_calls.lock(), 1);
+
+        clear_dialer_proxy_hook();
+    }
+
     // ===== LookupForIP / checkAddressPortStrategy（bd 5y8）=====
 
     /// 全局 DNS 客户端测试锁（全局静态需串行设置/清除）。
@@ -2218,8 +2294,9 @@ impl SystemDialer for DnsResolvingDialer {
 ///
 /// - `dns_client`：注入全局 DNS 客户端（`LookupForIP` 数据源）；`None` 时 `LookupForIP` 报 "DNS
 ///   client not initialized"，域名拨号仍走系统 resolver。 outbound manager（`obm`）等价物
-///   [`DIALER_PROXY_HOOK`](set_dialer_proxy_hook) 由 xray-core `register_outbounds` 单独注入（bd
-///   enk）。
+///   [`DIALER_PROXY_HOOK`](set_dialer_proxy_hook) 是**进程级兼容槽**；实例的钩子由 xray-core
+///   `register_outbounds` 装到 `SimpleOhm` 表槽、dispatcher 按 dispatch task-local 作用域绑定，
+///   `dial_system` 优先读它（bd q1p5z）。
 /// - effective dialer 替换为 [`DnsResolvingDialer`]（域名兜底解析）。
 pub fn init_system_dialer(dns_client: Option<Arc<dyn DnsClient>>) {
     set_dns_client(dns_client);
