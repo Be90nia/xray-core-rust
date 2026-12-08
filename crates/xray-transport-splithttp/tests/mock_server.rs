@@ -133,6 +133,7 @@ async fn dial_packet_up_end_to_end_via_mock_http1_server() {
     let conn = dial_packet_up(
         xray_transport_splithttp::mux::wrap_xmux_client(client),
         None,
+        None,
         base_uri,
         session_id,
         1024,
@@ -249,6 +250,7 @@ async fn packet_up_posts_run_concurrently_and_keep_seq_order() {
     ));
     let mut conn = dial_packet_up(
         xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
         None,
         format!("http://127.0.0.1:{}/", addr.port()),
         "conc-sess".into(),
@@ -505,6 +507,7 @@ async fn fingerprint_btls_end_to_end_http1() {
     let mut conn = dial_packet_up(
         xray_transport_splithttp::mux::wrap_xmux_client(client),
         None,
+        None,
         format!("https://127.0.0.1:{port}/"),
         "fp-sess".into(),
         1024,
@@ -547,6 +550,7 @@ async fn fingerprint_btls_end_to_end_http2() {
 
     let mut conn = dial_packet_up(
         xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
         None,
         format!("https://127.0.0.1:{port}/"),
         "fp-sess".into(),
@@ -632,6 +636,7 @@ async fn conn_drop_terminates_all_http_connections() {
 
     let mut conn = dial_packet_up(
         xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
         None,
         base_uri,
         "drop-sess".into(),
@@ -768,6 +773,7 @@ async fn bridge_eof_propagates_without_conn_idle() {
 
     let conn = dial_packet_up(
         xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
         None,
         format!("http://127.0.0.1:{}/", server_addr.port()),
         "bridge-eof-sess".into(),
@@ -977,6 +983,7 @@ async fn hub_h2_echo_session(
         Duration::from_secs(15),
         dial_packet_up(
             xray_transport_splithttp::mux::wrap_xmux_client(client),
+            None,
             None,
             format!("https://127.0.0.1:{}/", server_addr.port()),
             "r2lq-h2-echo-sess".into(),
