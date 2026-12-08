@@ -1270,11 +1270,21 @@ mod tests {
     }
 
     /// 给会话挂一个 Active XUDP（`Session::close` 才会走 Active→Expiring 分支）。
-    async fn attach_active_xudp(session: &Arc<Session>, global_id: [u8; 8]) {
-        let mut xudp = XUDP::new(global_id);
+    ///
+    /// 走生产同源装配（`worker` 的 New 路径）：claim → 置 Active → set_xudp →
+    /// commit，注册表条目与会话快照共享代际号（GH #61 发布前置）；清理任务
+    /// 随注册表启动（GH #58 端到端走真实 `start_cleanup` 路径）。
+    async fn attach_active_xudp(session: &Arc<Session>, global_id: [u8; 8]) -> Arc<XUDPManager> {
+        let mut manager = XUDPManager::new();
+        manager.start_cleanup();
+        let manager = Arc::new(manager);
+        let mut claim = manager.claim(&global_id).await.expect("claim vacant GlobalID");
+        let mut xudp = claim.xudp().clone();
         xudp.status = XudpStatus::Active;
         xudp.set_mux(session);
-        session.set_xudp(xudp).await;
+        session.set_xudp(xudp.clone(), Arc::clone(&manager)).await;
+        claim.commit(xudp);
+        manager
     }
 
     /// GH #58：过期清理的 `XUDP::interrupt` 必须关闭 output——下行读端收 EOF
@@ -1298,19 +1308,17 @@ mod tests {
     #[allow(clippy::disallowed_methods, reason = "测试：过期截止改写（1 处 Instant::now）")]
     async fn xudp_periodic_cleanup_closes_expired_session_output() {
         let (mut pipe_reader, session) = pipe_backed_session(13).await;
-        attach_active_xudp(&session, [0xDD; 8]).await;
+        let manager = attach_active_xudp(&session, [0xDD; 8]).await;
 
         // 会话关闭：Active→Expiring（rebind 窗口，output 必须仍开）。
         session.close().await;
-        let mut expired = session.xudp().await.expect("session keeps xudp");
+        let expired = session.xudp().await.expect("session keeps xudp");
         assert_eq!(expired.status, XudpStatus::Expiring);
         assert!(!pipe_reader.is_closed(), "Expiring 窗口内 output 必须保持打开");
 
-        // 截止时间改到过去（免等 60s），周期清理回收并 interrupt。
-        expired.expire = Instant::now() - Duration::from_secs(1);
-        let mut manager = XUDPManager::new();
-        manager.register(expired).await;
-        manager.start_cleanup();
+        // 截止时间改到过去（免等 60s），周期清理（夹具随注册表启动）回收并 interrupt。
+        manager.entries.write().get_mut(&[0xDD; 8]).expect("registry keeps entry").expire =
+            Instant::now() - Duration::from_secs(1);
         // 快进 61s 触发清理 tick（同 test_xudp_manager_start_cleanup_reclaims_expired）。
         tokio::time::advance(Duration::from_secs(61)).await;
 
