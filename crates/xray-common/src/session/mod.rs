@@ -8,8 +8,10 @@ use std::{collections::HashMap, io, net::SocketAddr, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
+    ctx,
+    errors::Error,
     net::{destination::Destination, network::Network, port::Port},
-    protocol::user::User,
+    protocol::user::MemoryUser,
     signal::ActivityTimer,
     uuid::UUID,
 };
@@ -22,7 +24,7 @@ pub use context::{FullHandler, SessionDispatcher, TrackedRequestErrorFeedback};
 /// 与 Go `net.Conn` 等价的最小 trait object。
 ///
 /// xray-common 不依赖 xray-transport（反向依赖），无法直接引用 `Connection`。
-/// `Session.inbound.conn` / `Session.outbound.conn` 字段需要 type-erased 形式
+/// `Session.inbound.conn` / `Session.outbound().conn` 字段需要 type-erased 形式
 /// 持有原始连接（用于 splice copy 优化）。下游 `xray-transport::Connection`
 /// 可在后续独立 issue 中为本 trait 提供 blanket impl（当前无 call site 触发）。
 ///
@@ -162,8 +164,8 @@ pub struct Inbound {
     pub source: Option<Destination>,
     /// 网关地址（对应 Go session.Gateway）。
     pub gateway: Option<Destination>,
-    /// 认证用户（对应 Go session.User）。
-    pub user: Option<User>,
+    /// 认证用户（Go `*protocol.MemoryUser`，session.go:48-49），持已解析运行时账户。
+    pub user: Option<MemoryUser>,
     /// VLESS 路由字节（Go `VlessRoute net.Port`，session.go:50-51）。
     /// 实义为用户发送 VLESS UUID 的 7th<<8 | 8th 字节。
     pub vless_route: Option<Port>,
@@ -258,7 +260,7 @@ impl Inbound {
     }
 
     /// 设置认证用户（builder 模式）。
-    pub fn with_user(mut self, user: User) -> Self {
+    pub fn with_user(mut self, user: MemoryUser) -> Self {
         self.user = Some(user);
         self
     }
@@ -569,12 +571,14 @@ impl Default for Sockopt {
 /// 对应 Go `common/session` 各子结构体（session.go:36-102）。HTTP 嗅探头已下沉到
 /// [`Content::attributes`]（Go session.go:98）。
 pub struct Session {
-    /// 会话 ID。
+    /// 会话 ID（UUID，Rust 内部唯一性标识）。
     pub id: ID,
+    /// 32 位会话关联 ID（Go `ctx.ID`，session.go:22-24）；恒非零。
+    pub session_id: ctx::ID,
     /// 入站信息。
     pub inbound: Inbound,
-    /// 出站信息。
-    pub outbound: Outbound,
+    /// 出站帧栈，末项为活动帧（Go `ContextWithOutbounds`，context.go:44-50）。
+    pub outbounds: Vec<Outbound>,
     /// 内容信息。
     pub content: Content,
     /// 套接字选项。
@@ -597,14 +601,18 @@ pub struct Session {
     pub full_handler: Option<Arc<dyn FullHandler>>,
     /// observer 回传出站错误的 tracker（Go `trackedConnectionErrorKey`，context.go:115-128）。
     pub error_tracker: Option<Arc<dyn TrackedRequestErrorFeedback>>,
+    /// 有效流设置（Go `streamSettingsKey`，context.go:29）。type-erased 持有
+    /// `xray-transport::StreamSettings`：xray-common 不反向依赖 transport。
+    pub stream_settings: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
             .field("id", &self.id)
+            .field("session_id", &self.session_id)
             .field("inbound", &self.inbound)
-            .field("outbound", &self.outbound)
+            .field("outbounds", &self.outbounds)
             .field("content", &self.content)
             .field("sockopt", &self.sockopt)
             .field("is_reverse_mux", &self.is_reverse_mux)
@@ -618,6 +626,10 @@ impl std::fmt::Debug for Session {
                 "error_tracker",
                 &self.error_tracker.as_ref().map(|_| "<Arc<dyn TrackedRequestErrorFeedback>>"),
             )
+            .field(
+                "stream_settings",
+                &self.stream_settings.as_ref().map(|_| "<Arc<dyn Any + Send + Sync>>"),
+            )
             .finish()
     }
 }
@@ -626,8 +638,9 @@ impl Clone for Session {
     fn clone(&self) -> Self {
         Self {
             id: self.id.clone(),
+            session_id: self.session_id,
             inbound: self.inbound.clone(),
-            outbound: self.outbound.clone(),
+            outbounds: self.outbounds.clone(),
             content: self.content.clone(),
             sockopt: self.sockopt.clone(),
             is_reverse_mux: self.is_reverse_mux,
@@ -638,6 +651,7 @@ impl Clone for Session {
             dispatcher: self.dispatcher.clone(), // Arc<dyn ...>: Clone by Arc bump
             full_handler: self.full_handler.clone(), // Arc<dyn ...>: Clone by Arc bump
             error_tracker: self.error_tracker.clone(), // Arc<dyn ...>: Clone by Arc bump
+            stream_settings: self.stream_settings.clone(), // Arc<dyn ...>: Clone by Arc bump
         }
     }
 }
@@ -647,8 +661,9 @@ impl Session {
     pub fn new() -> Self {
         Self {
             id: ID::new(),
+            session_id: ctx::ID::new(),
             inbound: Inbound::new(),
-            outbound: Outbound::new(),
+            outbounds: vec![Outbound::new()],
             content: Content::new(),
             sockopt: Sockopt::new(),
             is_reverse_mux: false,
@@ -659,7 +674,14 @@ impl Session {
             dispatcher: None,
             full_handler: None,
             error_tracker: None,
+            stream_settings: None,
         }
+    }
+
+    /// 设置 32 位会话关联 ID（Go `ContextWithID`，common/ctx/context.go:14-16）。
+    pub fn with_session_id(mut self, id: ctx::ID) -> Self {
+        self.session_id = id;
+        self
     }
 
     /// 设置入站信息（builder 模式）。
@@ -668,10 +690,51 @@ impl Session {
         self
     }
 
-    /// 设置出站信息（builder 模式）。
+    /// 单帧替换出站栈（既有 API：等价 Go 传单元素 slice）。
     pub fn with_outbound(mut self, outbound: Outbound) -> Self {
-        self.outbound = outbound;
+        self.outbounds = vec![outbound];
         self
+    }
+
+    /// 替换整条出站帧栈（Go `ContextWithOutbounds`，context.go:44-46）。
+    pub fn with_outbounds(mut self, outbounds: Vec<Outbound>) -> Self {
+        self.outbounds = outbounds;
+        self
+    }
+
+    /// 追加一帧，保留既有链路（Go `redirect` 的 `append(outbounds, …)`，
+    /// transport/internet/dialer.go:113-116）；新帧成为活动帧。
+    pub fn push_outbound(&mut self, outbound: Outbound) {
+        self.outbounds.push(outbound);
+    }
+
+    /// 完整出站帧栈（Go `OutboundsFromContext`，context.go:62-67）。
+    pub fn outbounds(&self) -> &[Outbound] {
+        &self.outbounds
+    }
+
+    /// 活动出站帧 = 末项（Go 消费方统一读 `outbounds[len-1]`）。
+    pub fn outbound(&self) -> &Outbound {
+        self.outbounds.last().expect("outbound stack is never empty")
+    }
+
+    /// 活动出站帧的可变引用；栈为空时补一帧（维持 Go 的 `[]*Outbound{{}}` 不变量）。
+    pub fn outbound_mut(&mut self) -> &mut Outbound {
+        if self.outbounds.is_empty() {
+            self.outbounds.push(Outbound::new());
+        }
+        self.outbounds.last_mut().expect("just ensured non-empty")
+    }
+
+    /// 挂有效流设置（Go `ContextWithStreamSettings`，context.go:196-198）。
+    pub fn with_stream_settings(mut self, settings: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.stream_settings = Some(settings);
+        self
+    }
+
+    /// 读有效流设置（Go `StreamSettingsFromContext`，context.go:200-202）；缺省 `None`。
+    pub fn stream_settings(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.stream_settings.as_deref()
     }
 
     /// 设置内容信息（builder 模式）。
@@ -706,7 +769,7 @@ impl Session {
     /// 优先返回 `outbound.destination_override`（如果设置了），
     /// 否则返回 `inbound.destination`。
     pub fn destination(&self) -> Option<&Destination> {
-        self.outbound.destination_override.as_ref().or(self.inbound.destination.as_ref())
+        self.outbound().destination_override.as_ref().or(self.inbound.destination.as_ref())
     }
 
     /// 获取连接来源地址（对应 Go session.Source）。
@@ -714,26 +777,33 @@ impl Session {
         self.inbound.source.as_ref()
     }
 
-    /// 获取认证用户（对应 Go session.User）。
-    pub fn user(&self) -> Option<&User> {
+    /// 获取认证用户（Go `session.Inbound.User`，`*protocol.MemoryUser`）。
+    pub fn user(&self) -> Option<&MemoryUser> {
         self.inbound.user.as_ref()
     }
 
     /// 获取网关地址（对应 Go session.Gateway）。
     pub fn gateway(&self) -> Option<&Destination> {
-        self.outbound.gateway.as_ref()
+        self.outbound().gateway.as_ref()
     }
 
     /// 获取最终目标地址（对应 Go session.Target）。
     /// 优先返回 `outbound.target`，否则回退到 `destination()`。
     pub fn target(&self) -> Option<&Destination> {
-        self.outbound.target.as_ref().or(self.destination())
+        self.outbound().target.as_ref().or(self.destination())
     }
 
     /// 获取原始目标地址（透明代理用，对应 Go session.OriginalTarget）。
     pub fn original_target(&self) -> Option<&Destination> {
-        self.outbound.original_target.as_ref()
+        self.outbound().original_target.as_ref()
     }
+}
+
+/// 把会话的 32 位 ID 灌进错误对象（Go `session.ExportIDToError`，session.go:29-34），
+/// 供日志/诊断按会话关联。
+#[must_use]
+pub fn export_id_to_error(session: &Session, err: Error) -> Error {
+    err.with_session_id(session.session_id.value())
 }
 
 impl Default for Session {
@@ -908,7 +978,7 @@ mod tests {
         let session = Session::new();
         assert!(!session.id.as_uuid().as_bytes().iter().all(|&b| b == 0));
         assert!(session.inbound.tag.is_none());
-        assert!(session.outbound.tag.is_none());
+        assert!(session.outbound().tag.is_none());
         assert!(session.content.attributes.is_empty());
     }
 
@@ -923,7 +993,7 @@ mod tests {
     fn test_session_with_outbound() {
         let outbound = Outbound::new().with_tag("test-out");
         let session = Session::new().with_outbound(outbound.clone());
-        assert_eq!(session.outbound.tag, outbound.tag);
+        assert_eq!(session.outbound().tag, outbound.tag);
     }
 
     #[test]
@@ -982,7 +1052,7 @@ mod tests {
             .with_sockopt(Sockopt::new().with_mark(100));
 
         assert_eq!(session.inbound.tag, Some("in".to_string()));
-        assert_eq!(session.outbound.tag, Some("out".to_string()));
+        assert_eq!(session.outbound().tag, Some("out".to_string()));
         assert_eq!(session.content.protocol, Some("json".to_string()));
         assert_eq!(session.sockopt.mark, Some(100));
     }
@@ -1150,10 +1220,10 @@ mod tests {
         assert!(Arc::ptr_eq(session.inbound.timer.as_ref().unwrap(), &timer));
         assert_eq!(session.inbound.can_splice_copy, 1);
         // Outbound 3 新字段
-        assert_eq!(session.outbound.name.as_deref(), Some("freedom"));
-        assert_eq!(session.outbound.route_target, Some(route_target));
-        assert!(Arc::ptr_eq(session.outbound.conn.as_ref().unwrap(), &conn));
-        assert_eq!(session.outbound.can_splice_copy, 1);
+        assert_eq!(session.outbound().name.as_deref(), Some("freedom"));
+        assert_eq!(session.outbound().route_target, Some(route_target));
+        assert!(Arc::ptr_eq(session.outbound().conn.as_ref().unwrap(), &conn));
+        assert_eq!(session.outbound().can_splice_copy, 1);
         // Content 2 新字段
         assert_eq!(session.content.sniffing_request, sniff);
         assert!(session.content.skip_dns_resolve);
@@ -1161,7 +1231,7 @@ mod tests {
         // Clone 整体保持字段一致
         let cloned = session.clone();
         assert_eq!(cloned.inbound.name, session.inbound.name);
-        assert_eq!(cloned.outbound.name, session.outbound.name);
+        assert_eq!(cloned.outbound().name, session.outbound().name);
         assert_eq!(cloned.content.sniffing_request, session.content.sniffing_request);
         assert!(cloned.content.skip_dns_resolve);
     }
@@ -1183,6 +1253,120 @@ mod tests {
         assert!(!s.content.skip_dns_resolve);
         assert!(!s.content.sniffing_request.enabled);
         assert_eq!(s.inbound.can_splice_copy, 0);
-        assert_eq!(s.outbound.can_splice_copy, 0);
+        assert_eq!(s.outbound().can_splice_copy, 0);
+    }
+
+    // ---- GH #656: StreamSettings context value ----
+
+    #[test]
+    fn test_stream_settings_absent_then_set() {
+        // Go `StreamSettingsFromContext` 缺省 nil。
+        let s = Session::new();
+        assert!(s.stream_settings().is_none());
+
+        // 真实 `xray-transport::StreamSettings` 由下游经 Any 承载；此处用替身证明可往返。
+        let s = s.with_stream_settings(Arc::new("tcp:443".to_string()));
+        assert_eq!(
+            s.stream_settings().and_then(|v| v.downcast_ref::<String>()).map(String::as_str),
+            Some("tcp:443")
+        );
+    }
+
+    // ---- GH #659: outbound metadata stack ----
+
+    #[test]
+    fn test_outbound_stack_nested_redirect_and_isolation() {
+        // Go dispatcher/worker 初始化 `[]*Outbound{{}}`。
+        let mut s = Session::new();
+        assert_eq!(s.outbounds().len(), 1);
+
+        let dest_a = dest("1.1.1.1", 443);
+        let dest_b = dest("2.2.2.2", 443);
+        let dest_c = dest("3.3.3.3", 443);
+        s.push_outbound(Outbound::new().with_tag("A").with_target(dest_a.clone()));
+        s.push_outbound(Outbound::new().with_tag("B").with_target(dest_b.clone()));
+        s.push_outbound(Outbound::new().with_tag("C").with_target(dest_c.clone()));
+
+        // 活动帧 = 末项；历史帧保留（Go `outbounds[len-1]` + 全链可读）。
+        assert_eq!(s.outbounds().len(), 4);
+        assert_eq!(s.outbound().tag.as_deref(), Some("C"));
+        assert_eq!(s.target(), Some(&dest_c));
+        assert_eq!(s.outbounds()[1].tag.as_deref(), Some("A"));
+        assert_eq!(s.outbounds()[2].tag.as_deref(), Some("B"));
+
+        // 兄弟请求互不共享可变栈状态（Clone 深拷贝）。
+        let mut sibling = s.clone();
+        sibling.push_outbound(Outbound::new().with_tag("D"));
+        assert_eq!(s.outbound().tag.as_deref(), Some("C"));
+        assert_eq!(sibling.outbound().tag.as_deref(), Some("D"));
+    }
+
+    // ---- GH #660: Inbound carries runtime MemoryUser ----
+
+    #[derive(Debug)]
+    struct SessionTestAccount {
+        id: u32,
+    }
+
+    impl crate::protocol::account::Account for SessionTestAccount {
+        fn equals(&self, other: &dyn crate::protocol::account::Account) -> bool {
+            other.as_any().downcast_ref::<SessionTestAccount>().is_some_and(|o| o.id == self.id)
+        }
+
+        fn to_proto(&self) -> crate::serial::TypedMessage {
+            crate::serial::TypedMessage::new(
+                "type.googleapis.com/test.Account",
+                self.id.to_be_bytes().to_vec(),
+            )
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn test_inbound_user_is_runtime_memory_user() {
+        let user = MemoryUser::new("user@example.com")
+            .with_level(7)
+            .with_account(Arc::new(SessionTestAccount { id: 42 }));
+        let session = Session::new().with_inbound(Inbound::new().with_user(user));
+
+        let got = session.user().expect("user");
+        assert_eq!(got.email(), "user@example.com");
+        assert_eq!(got.level(), 7);
+        // 已解析运行时账户可直接下转（Go `*protocol.MemoryUser.Account` 语义）。
+        let account = got.account().expect("account");
+        let down = account.as_any().downcast_ref::<SessionTestAccount>().expect("downcast");
+        assert_eq!(down.id, 42);
+        assert!(account.equals(&SessionTestAccount { id: 42 }));
+    }
+
+    // ---- GH #661: 32-bit session ID propagation ----
+
+    #[test]
+    fn test_session_ctx_id_nonzero_and_derived_contexts_inherit() {
+        // Go NewID 非零；ctx IDFromContext 缺失为 0。
+        let s = Session::new();
+        assert_ne!(s.session_id.value(), 0);
+        assert_eq!(ctx::ID::default().value(), 0);
+
+        // 派生上下文（mux 子上下文）沿用同一 32 位关联 ID。
+        let sub = s.sub_context_from_mux_inbound();
+        assert_eq!(sub.session_id, s.session_id);
+
+        // 显式覆盖（ContextWithID 语义）。
+        let s = s.with_session_id(ctx::ID::from(0x1234_5678));
+        assert_eq!(s.session_id.value(), 0x1234_5678);
+    }
+
+    #[test]
+    fn test_export_id_to_error_correlates_session() {
+        let s = Session::new();
+        let err = export_id_to_error(&s, Error::new("boom"));
+        assert_eq!(err.session_id(), Some(s.session_id.value()));
+
+        // 未导出的错误没有关联 ID。
+        assert_eq!(Error::new("plain").session_id(), None);
     }
 }

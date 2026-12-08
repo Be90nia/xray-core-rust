@@ -79,6 +79,8 @@ pub struct Error {
     code: Option<ErrorCode>,
     inner: Option<Box<dyn std::error::Error + Send + Sync>>,
     severity: Severity,
+    /// 32 位会话关联 ID（Go `errors.ExportOptionHolder.SessionID`）。
+    session_id: Option<crate::ctx::SessionID>,
 }
 
 impl Error {
@@ -95,6 +97,7 @@ impl Error {
             code: None,
             inner: None,
             severity: Severity::Info,
+            session_id: None,
         }
     }
 
@@ -108,6 +111,7 @@ impl Error {
             code: None,
             inner: Some(Box::new(source)),
             severity: Severity::Info,
+            session_id: None,
         }
     }
 
@@ -121,6 +125,7 @@ impl Error {
             code: None,
             inner: None,
             severity: Severity::Warning,
+            session_id: None,
         }
     }
 
@@ -134,6 +139,7 @@ impl Error {
             code: None,
             inner: None,
             severity: Severity::Error,
+            session_id: None,
         }
     }
 
@@ -163,6 +169,18 @@ impl Error {
     pub fn with_code(mut self, code: ErrorCode) -> Self {
         self.code = Some(code);
         self
+    }
+
+    /// 附加 32 位会话关联 ID（Go `errors.ExportOptionHolder.SessionID`）。
+    #[must_use]
+    pub fn with_session_id(mut self, id: crate::ctx::SessionID) -> Self {
+        self.session_id = Some(id);
+        self
+    }
+
+    /// 返回会话关联 ID（未经 [`super::session::export_id_to_error`] 导出时 `None`）。
+    pub fn session_id(&self) -> Option<crate::ctx::SessionID> {
+        self.session_id
     }
 
     /// 返回错误消息。
