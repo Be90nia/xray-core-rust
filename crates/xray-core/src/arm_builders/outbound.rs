@@ -558,8 +558,8 @@ pub(crate) fn build_wireguard_outbound(
     // Go handler.go:242 把 Handler 自身作为 internet.Dialer 传给
     // proxy.Process；handler.go:274-302——ProxySettings.Tag 非空时 WG
     // 自身 UDP 经 chained outbound（如 socks）拨号（pipe + Dispatch）。
-    // Rust 经 DIALER_PROXY_HOOK 同构管道：sockopt.dialer_proxy=tag →
-    // dial_system 重定向到 tag 对应 handler（register_outbounds 注册）。
+    // Rust 经实例 DialerProxy 钩子同构管道（dispatch task-local）：sockopt.dialer_proxy=tag
+    // → dial_system 重定向到 tag 对应 handler（register_outbounds 注册）。
     let system_dialer: Option<xray_app_dispatcher::default::DialFn> =
         proxy_chain_tag.as_ref().map(|chain_tag| {
             let tag = chain_tag.clone();

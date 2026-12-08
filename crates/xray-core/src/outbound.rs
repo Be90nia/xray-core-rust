@@ -801,7 +801,7 @@ pub(crate) fn build_protocol_handler(
         ));
     }
     // 应用层代理链 tag 恒 None：`proxySettings` 已被上面的门拒启（bd jwg8y），
-    // 唯一幸存的链形态是 `sockopt.dialerProxy`（transport 层，走 DIALER_PROXY_HOOK）。
+    // 唯一幸存的链形态是 `sockopt.dialerProxy`（transport 层，走实例 DialerProxy 钩子）。
     let proxy_chain_tag: Option<String> = None;
     // targetStrategy（bd bqm）：字符串 → 枚举；AsIs（无策略）不包装
     // （Go handler.go:184 `HasStrategy()` 门控）
