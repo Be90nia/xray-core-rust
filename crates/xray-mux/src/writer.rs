@@ -570,6 +570,10 @@ mod tests {
             "retry must still open with New (the peer sees Keep for an unknown session otherwise)"
         );
         assert!(meta.has_data());
+        // 重试帧携带与配置一致的目标元数据（网络 + 端口；地址的线格式解析归 frame 模块）。
+        let target = meta.target().expect("New frame carries the target");
+        assert_eq!(target.network(), Network::TCP);
+        assert_eq!(target.port(), Port::new(80));
         let off = meta_len + 2;
         let plen = u16::from_be_bytes([bytes[off], bytes[off + 1]]) as usize;
         assert_eq!(&bytes[off + 2..off + 2 + plen], b"hello");
