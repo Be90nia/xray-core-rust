@@ -51,7 +51,20 @@ use crate::{
         server::has_aes_gcm_hardware_support,
     },
     error::VmessError,
+    validator::{CRC64_ISO, crc64_update},
 };
+
+/// Go `proxy/vmess/outbound/outbound.go:127-131` 的 behaviorSeed：
+/// `crc64.Checksum(hmac_sha256("VMessBF", uuid[16]), crc64.ISO)`。
+///
+/// 一次性算好（同一出站 UUID 恒定），供 [`ClientSession::with_behavior_seed`]
+/// 派生响应头解码失败时的确定性排空量。
+fn behavior_seed(uuid: &UUID) -> i64 {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<sha2::Sha256>>::new_from_slice(b"VMessBF").expect("HMAC 接受任意 key 长度");
+    mac.update(uuid.as_bytes());
+    crc64_update(0, &mac.finalize().into_bytes(), CRC64_ISO) as i64
+}
 
 /// VMess outbound 配置。
 #[derive(Debug, Clone)]
@@ -323,7 +336,7 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
             let mut account = MemoryAccount::new(config.user_uuid.clone()).with_security(security);
             account.authenticated_length_experiment = authenticated_length;
             account.no_termination_signal = no_termination_signal;
-            let session = ClientSession::new();
+            let session = ClientSession::with_behavior_seed(behavior_seed(&config.user_uuid));
             // command/network 按 dest.network（Go vmess outbound.go:88-91：
             // UDP 目标 → RequestCommandUDP）。
             let command = if is_udp { Command::Udp } else { Command::Tcp };
@@ -400,6 +413,9 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
 /// 下行 wire 缓冲预留（与旧泵的 `pending.reserve` 同档）。
 const DOWN_RESERVE: usize = 16 * 1024;
 
+/// 响应头解码失败后排空的读块大小（栈上，零分配）。
+const DRAIN_CHUNK: usize = 4 * 1024;
+
 /// VMess outbound 连接：读写两半各自直挂 chunk AEAD wire（**删 duplex 中转层**）。
 ///
 /// 旧实现（`tokio::io::duplex` + `pump_up`/`pump_down` 两个 task）：每方向固定多
@@ -454,6 +470,9 @@ pub struct VmessConn {
     chunk_hdr: Option<(usize, usize)>,
     /// 下行结束（终止 chunk / EOF / 解密失败）。
     down_done: bool,
+    /// 响应头解码失败后仍须从 wire 读掉并丢弃的字节数（Go DecodeResponseHeader
+    /// 的 readDrainer 余量；0 = 不排空）。
+    drain_left: usize,
 }
 
 impl VmessConn {
@@ -498,6 +517,7 @@ impl VmessConn {
             hdr_done: false,
             chunk_hdr: None,
             down_done: false,
+            drain_left: 0,
         }
     }
 
@@ -549,6 +569,10 @@ impl VmessConn {
             Err(e) => {
                 crate::VMESS_LOG.debug(format!("vmess decode response header failed error={e}"));
                 self.down_done = true;
+                // Go DecodeResponseHeader：失败前已读字节计入预算，余量必须读掉
+                // 再关连接（排空量由出站身份派生，不排空即实现指纹，GH #543）。
+                self.session.acknowledge_header_bytes(self.pending.len());
+                self.drain_left = self.session.header_drain_remaining();
                 Ok(false)
             },
         }
@@ -606,6 +630,37 @@ impl VmessConn {
         self.plain = plain;
         Ok(true)
     }
+
+    /// 响应头解码失败后的排空阶段：读掉并丢弃 `drain_left` 字节。
+    ///
+    /// 对应 Go `BehaviorSeedLimitedDrainer.Drain`（`io.CopyN(io.Discard, reader, n)`）：
+    /// 对端提前关（EOF）即视为排空结束，不报错——排空只是把关闭时机拉回 Go 的形状。
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.drain_left == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let mut scratch = [0u8; DRAIN_CHUNK];
+        while self.drain_left > 0 {
+            let want = self.drain_left.min(DRAIN_CHUNK);
+            let mut rb = ReadBuf::new(&mut scratch[..want]);
+            match Pin::new(&mut self.wire).poll_read(cx, &mut rb) {
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        self.drain_left = 0; // 对端已关
+                        break;
+                    }
+                    self.drain_left -= n;
+                },
+                Poll::Ready(Err(e)) => {
+                    self.drain_left = 0;
+                    return Poll::Ready(Err(e));
+                },
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl AsyncRead for VmessConn {
@@ -628,6 +683,7 @@ impl AsyncRead for VmessConn {
                 return Poll::Ready(Ok(()));
             }
             if me.down_done {
+                std::task::ready!(me.poll_drain(cx))?;
                 return Poll::Ready(Ok(())); // EOF
             }
             // ② 增量解帧（响应头 → body chunk）
@@ -737,7 +793,7 @@ struct VmessUdpConn {
     req_padding: bool,
     /// `NoTerminationSignal` 实验：关闭时不写终止 chunk。
     termination_signal: bool,
-    /// 单 chunk 明文容量上限（packet 超限截断；UDP relay 实际包 ≤ MTU）
+    /// 单 chunk 明文容量上限（一个 XUDP 帧必须装得下，否则整帧拒收）
     up_chunk_cap: usize,
     /// 上行剥帧：XUDP 帧流 → 裸载荷
     unframer: XudpUnframer,
@@ -753,6 +809,8 @@ struct VmessUdpConn {
     rpos: usize,
     wpending: Vec<u8>,
     wpos: usize,
+    /// 终止 chunk 已构帧（重入 `poll_shutdown` 不再重复取 nonce / 不再排空在途帧）。
+    term_queued: bool,
     _down_task: Spawned<()>,
 }
 
@@ -839,8 +897,30 @@ impl VmessUdpConn {
             rpos: 0,
             wpending: Vec::with_capacity(up_chunk_cap + 96),
             wpos: 0,
+            term_queued: false,
             _down_task: down_task,
         })
+    }
+
+    /// 推进待落线帧。`Pending` = 底层未就绪（帧留存，后续 poll 续推）。
+    fn poll_out(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        while self.wpos < self.wpending.len() {
+            let n = std::task::ready!(
+                Pin::new(&mut self.inner_w).poll_write(cx, &self.wpending[self.wpos..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "vmess udp: frame write stalled",
+                )));
+            }
+            self.wpos += n;
+        }
+        if !self.wpending.is_empty() {
+            self.wpending.clear();
+            self.wpos = 0;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -851,6 +931,10 @@ impl AsyncWrite for VmessUdpConn {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = &mut *self;
+        // 零长写是 no-op：空明文 chunk 是流终止信号，只能由 poll_shutdown 发（GH #542）。
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         // 上一轮已收下 buf（Pending 重入）→ 只排干，不再重复喂
         if this.fed == 0 {
             // End 之后上行已 EOF 收尾：其后字节不拆帧、不报错（End 前的帧已全部下发）
@@ -871,9 +955,21 @@ impl AsyncWrite for VmessUdpConn {
                         if encode_err.is_some() {
                             return;
                         }
+                        // 一个 XUDP 帧 = 一个 VMess packet：超单 chunk 容量即整帧拒收
+                        // （截断的尾巴会被调用方 write_all 当成**第二个** packet，
+                        // 原始数据报因此裂成两包，GH #541）。
+                        if payload.len() > cap {
+                            encode_err = Some(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "vmess udp: datagram {} bytes exceeds single chunk capacity {cap}",
+                                    payload.len()
+                                ),
+                            ));
+                            return;
+                        }
                         // 一包一 chunk：与 TCP 泵同款持久缓冲 + next_ref + seal_into
-                        // （稳态零分配）。超 chunk 容量时截断（UDP 实际包 ≤ MTU）。
-                        let payload = &payload[..payload.len().min(cap)];
+                        // （稳态零分配）。
                         let nonce = up_nonce.next_ref();
                         if let Err(e) = encode_frame_into(
                             &mut framed,
@@ -889,35 +985,29 @@ impl AsyncWrite for VmessUdpConn {
                     })
                     .err()
             };
-            this.wpending = framed;
             if let Some(e) = encode_err {
+                // 构帧全部失败在落线之前 ⇒ 一个字节都没发（不留半包）。
+                framed.clear();
+                this.wpending = framed;
+                this.wpos = 0;
                 return Poll::Ready(Err(e));
             }
             if let Some(e) = parse_err {
+                framed.clear();
+                this.wpending = framed;
+                this.wpos = 0;
                 return Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("vmess udp: XUDP 帧解析: {e}"),
                 )));
             }
+            this.wpending = framed;
             this.fed = fed;
         }
         // 排干 pending 帧（一包一帧，不可分）
-        while this.wpos < this.wpending.len() {
-            let n = std::task::ready!(
-                Pin::new(&mut this.inner_w).poll_write(cx, &this.wpending[this.wpos..])
-            )?;
-            if n == 0 {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "vmess udp: frame write stalled",
-                )));
-            }
-            this.wpos += n;
-        }
+        std::task::ready!(this.poll_out(cx))?;
         let fed = this.fed;
         this.fed = 0;
-        this.wpending.clear();
-        this.wpos = 0;
         Poll::Ready(Ok(fed))
     }
 
@@ -927,21 +1017,28 @@ impl AsyncWrite for VmessUdpConn {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = &mut *self.get_mut();
-        // 写终止 chunk（seal([])）——服务端 decode 看到空明文即流结束；
-        // `NoTerminationSignal` 实验时省略（Go outbound.go:180）。
-        if this.termination_signal && this.wpos >= this.wpending.len() {
-            let nonce = this.up_nonce.next_ref();
-            encode_frame_into(
-                &mut this.wpending,
-                &[],
-                &this.req_cipher,
-                nonce,
-                this.req_size_parser.lock().as_mut(),
-                this.req_padding,
-            )
-            .map_err(|e| std::io::Error::other(format!("vmess udp termination: {e}")))?;
-            this.wpos = 0;
+        // 三段推进，每段可跨多次 poll：先排空在途帧（半写帧不得丢）→ 构终止 chunk
+        // → flush + 关底层。`NoTerminationSignal` 实验时省略终止 chunk（Go
+        // outbound.go:180）。
+        if !this.term_queued {
+            std::task::ready!(this.poll_out(cx))?;
+            this.term_queued = true;
+            if this.termination_signal {
+                let nonce = this.up_nonce.next_ref();
+                encode_frame_into(
+                    &mut this.wpending,
+                    &[],
+                    &this.req_cipher,
+                    nonce,
+                    this.req_size_parser.lock().as_mut(),
+                    this.req_padding,
+                )
+                .map_err(|e| std::io::Error::other(format!("vmess udp termination: {e}")))?;
+                this.wpos = 0;
+            }
         }
+        std::task::ready!(this.poll_out(cx))?;
+        std::task::ready!(Pin::new(&mut this.inner_w).poll_flush(cx))?;
         Pin::new(&mut this.inner_w).poll_shutdown(cx)
     }
 }
@@ -1693,6 +1790,250 @@ mod tests {
             conn.write_all(&xudp_frame(&[7u8; 1200], false)).await.unwrap();
         }
         assert_eq!(conn.wpending.capacity(), cap, "每包不得重建/扩容帧缓冲");
+    }
+
+    /// GH #543：behaviorSeed = crc64.ISO(HMAC-SHA256("VMessBF", uuid))，
+    /// 真值由 Go `proxy/vmess/outbound/outbound.go` 同一算式生成。
+    #[test]
+    fn behavior_seed_matches_go_vector() {
+        let uuid = UUID::parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8").expect("uuid");
+        assert_eq!(behavior_seed(&uuid), 1_967_772_642_352_020_455);
+        // 同一身份 ⇒ 同一排空预算（18 + Intn(3266) + Intn(Intn(64)+1)）。
+        let budget =
+            ClientSession::with_behavior_seed(behavior_seed(&uuid)).header_drain_remaining();
+        assert!((1706..1758).contains(&budget), "drain budget {budget}");
+    }
+
+    /// GH #541：超单 chunk 容量的数据报必须整帧拒收，且一个字节都不落线
+    /// （截断的尾巴会被调用方当成第二个 packet）。
+    #[tokio::test]
+    async fn vmess_udp_rejects_oversized_datagram_without_partial_frame() {
+        use tokio::io::AsyncWriteExt;
+
+        let wire = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut conn =
+            udp_conn_over(Box::new(TrickleConn { out: wire.clone(), pause: false, shut: false }));
+        let cap = conn.up_chunk_cap;
+        let err = conn.write_all(&xudp_frame(&vec![9u8; cap + 1], false)).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        assert!(wire.lock().is_empty(), "拒收的数据报不得发出任何字节");
+
+        // 上界那一档必须照常一包一发（cap 是明文容量，不是帧长）。
+        conn.write_all(&xudp_frame(&vec![9u8; cap], false)).await.unwrap();
+        assert!(!wire.lock().is_empty());
+    }
+
+    /// GH #542：零长写是 no-op，不得被当成流终止信号。
+    #[tokio::test]
+    async fn vmess_udp_empty_write_is_noop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_side, mut server_side) = tokio::io::duplex(16384);
+        let mut conn =
+            udp_conn_over(Box::new(xray_transport::connection::DuplexConnection::new(client_side)));
+        assert_eq!(conn.write(&[]).await.unwrap(), 0);
+        drop(conn);
+        let mut got = Vec::new();
+        server_side.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty(), "空写不得产出任何 wire 字节");
+    }
+
+    /// GH #542：无在途帧时关闭 → 恰好一个加密空 chunk（终止信号），其后无字节。
+    #[tokio::test]
+    async fn vmess_udp_shutdown_emits_single_termination_chunk() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_side, mut server_side) = tokio::io::duplex(16384);
+        let mut conn =
+            udp_conn_over(Box::new(xray_transport::connection::DuplexConnection::new(client_side)));
+        conn.shutdown().await.unwrap();
+
+        let mut wire = Vec::new();
+        server_side.read_to_end(&mut wire).await.unwrap();
+        // Plain size parser：2B 长度 + 空密文 + 16B tag = 18B。
+        assert_eq!(wire.len(), 18, "只允许一个终止 chunk");
+        let (cipher, mut nonce, mut sp) = udp_decoder();
+        let term = crate::encoding::body_chunk::decode_single_chunk_async(
+            &mut std::io::Cursor::new(wire),
+            &cipher,
+            &mut nonce,
+            sp.as_mut(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(term.is_none(), "终止 chunk 必须是空明文");
+    }
+
+    /// GH #542：帧写到一半时关闭 → 先把该帧写完，再写终止 chunk（顺序 + 完整性）。
+    /// 底层每两次 poll 只接受 1B，覆盖每次写边界都 Pending 的情形。
+    #[tokio::test]
+    async fn vmess_udp_shutdown_completes_pending_frame_before_terminator() {
+        use tokio::io::AsyncWriteExt;
+
+        let wire = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut conn =
+            udp_conn_over(Box::new(TrickleConn { out: wire.clone(), pause: false, shut: false }));
+
+        // 只推一轮 poll：帧只落 1B 就停在 Pending（半写帧留在 wpending）。
+        let frame = xudp_frame(b"ping", true);
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut conn).poll_write(&mut cx, &frame).is_pending());
+        assert_eq!(wire.lock().len(), 1, "只允许落这 1B");
+
+        conn.shutdown().await.unwrap();
+        let out = wire.lock().clone();
+        let mut cur = std::io::Cursor::new(out);
+        let (cipher, mut nonce, mut sp) = udp_decoder();
+        let p1 = crate::encoding::body_chunk::decode_single_chunk_async(
+            &mut cur,
+            &cipher,
+            &mut nonce,
+            sp.as_mut(),
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("包 1 非终止");
+        assert_eq!(p1, b"ping", "半写帧必须补齐成一个完整 packet");
+        let term = crate::encoding::body_chunk::decode_single_chunk_async(
+            &mut cur,
+            &cipher,
+            &mut nonce,
+            sp.as_mut(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(term.is_none(), "终止 chunk 紧随其后");
+        assert_eq!(cur.position() as usize, cur.get_ref().len(), "终止 chunk 之后无字节");
+    }
+
+    /// 测试用 UDP 出站连接（固定 key/IV，便于对端同密钥解密）。
+    fn udp_conn_over(inner: Box<dyn xray_transport::connection::Connection>) -> VmessUdpConn {
+        VmessUdpConn::from_udp_conn(
+            &test_ctx(),
+            inner,
+            udp_dest(),
+            ClientSession::new(),
+            BodyCipher::Aes(Aes128Gcm::new(&[0x42u8; 16]).expect("cipher")),
+            [0xAAu8; 16],
+            Box::new(PlainSizeParser),
+            false,
+            BodyCipher::Aes(Aes128Gcm::new(&[0x43u8; 16]).expect("cipher")),
+            [0xBBu8; 16],
+            Box::new(PlainSizeParser),
+            false,
+            true,
+        )
+        .expect("udp downlink pump spawn")
+    }
+
+    /// 与 [`udp_conn_over`] 的上行密钥（`[0x42u8; 16]` / `[0xAAu8; 16]`）对偶的解码器。
+    fn udp_decoder() -> (Aes128Gcm, ChunkNonceAdapter, Box<dyn SizeParser + Send>) {
+        (
+            Aes128Gcm::new(&[0x42u8; 16]).expect("cipher"),
+            ChunkNonceAdapter::new(&[0xAAu8; 16], 12),
+            Box::new(PlainSizeParser),
+        )
+    }
+
+    /// 每两次 poll 只接受 1B（另一次 Pending + 自唤醒）：把「写边界」摊到多个 poll 上。
+    struct TrickleConn {
+        out: Arc<parking_lot::Mutex<Vec<u8>>>,
+        pause: bool,
+        shut: bool,
+    }
+
+    impl AsyncRead for TrickleConn {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending // 本测试只走上行
+        }
+    }
+
+    impl AsyncWrite for TrickleConn {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.pause {
+                self.pause = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let me = &mut *self;
+            me.pause = true;
+            let n = buf.len().min(1);
+            me.out.lock().extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.get_mut().shut = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl xray_transport::connection::Connection for TrickleConn {
+        fn remote_addr(&self) -> std::io::Result<Option<std::net::SocketAddr>> {
+            Ok(None)
+        }
+
+        fn local_addr(&self) -> std::io::Result<Option<std::net::SocketAddr>> {
+            Ok(None)
+        }
+    }
+
+    /// GH #543：poll 增量解码路径同样按 Go 口径排空——响应头解失败后必须先把
+    /// 剩余预算读掉才 EOF（关闭时机早于 Go 即实现指纹）。
+    #[tokio::test]
+    async fn vmess_conn_header_error_drains_before_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_side, mut server_side) = tokio::io::duplex(16384);
+        let session = ClientSession::with_behavior_seed(1_967_772_642_352_020_455);
+        let budget = session.header_drain_remaining();
+        let mut conn = VmessConn::from_conn(
+            Box::new(xray_transport::connection::DuplexConnection::new(client_side)),
+            session,
+            BodyCipher::Aes(Aes128Gcm::new(&[0x42u8; 16]).expect("cipher")),
+            [0xAAu8; 16],
+            Box::new(PlainSizeParser),
+            false,
+            BodyCipher::Aes(Aes128Gcm::new(&[0x43u8; 16]).expect("cipher")),
+            [0xBBu8; 16],
+            Box::new(PlainSizeParser),
+            false,
+            true,
+        );
+
+        // 18B 垃圾长度段：AEAD tag 必错。排空预算尚未耗尽 ⇒ 读必须挂起等，
+        // 不得立刻返回 EOF。
+        server_side.write_all(&[0u8; 18]).await.unwrap();
+        let mut b = [0u8; 16];
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), conn.read(&mut b))
+                .await
+                .is_err(),
+            "排空预算未耗尽时读不得提前 EOF"
+        );
+        // 补足预算字节 → 排空完成 → EOF。
+        server_side.write_all(&vec![0u8; budget]).await.unwrap();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut b))
+            .await
+            .expect("排空完成不得挂死")
+            .expect("read");
+        assert_eq!(n, 0, "排空结束后是 EOF");
     }
 
     /// decode_single_chunk_async：两个 chunk 的 wire 逐次解出两包；干净 EOF = None。

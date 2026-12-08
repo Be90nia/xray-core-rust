@@ -92,17 +92,21 @@ impl TimedUserValidator {
     }
 }
 
-/// Go `crc64.Update(crc, MakeTable(crc64.ECMA), data)` 逐位等价实现。
+/// Go `crc64.ECMA` 多项式（反射序）——服务端 behavior seed（VMESSBSKDF）。
+pub(crate) const CRC64_ECMA: u64 = 0xC96C_5795_D787_0F42;
+/// Go `crc64.ISO` 多项式（反射序）——客户端 behavior seed（VMessBF）。
+pub(crate) const CRC64_ISO: u64 = 0xD800_0000_0000_0000;
+
+/// Go `crc64.Update(crc, MakeTable(poly), data)` 逐位等价实现。
 ///
-/// 多项式 0xC96C5795D7870F42（反射序，Go crc64.ECMA）。
-/// 对拍向量：`crc64_ecma_update(0, b"123456789") == 0x995dc9bbdf1939fa`（Go Checksum 一致）。
-fn crc64_ecma_update(crc: u64, data: &[u8]) -> u64 {
-    const POLY: u64 = 0xC96C_5795_D787_0F42;
+/// 对拍向量：`crc64_update(0, b"123456789", CRC64_ECMA) == 0x995dc9bbdf1939fa`、
+/// `crc64_update(0, b"123456789", CRC64_ISO) == 0xb90956c775a41001`（Go Checksum 一致）。
+pub(crate) fn crc64_update(crc: u64, data: &[u8], poly: u64) -> u64 {
     let mut crc = !crc;
     for &v in data {
         crc ^= u64::from(v);
         for _ in 0..8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ POLY } else { crc >> 1 };
+            crc = if crc & 1 == 1 { (crc >> 1) ^ poly } else { crc >> 1 };
         }
     }
     !crc
@@ -138,8 +142,7 @@ impl Validator for TimedUserValidator {
             h.update(user.account.id.uuid().as_bytes());
             let sum = h.finalize().into_bytes();
             // Go `crc64.Update(seed, MakeTable(ECMA), sum)` 的逐位等价实现
-            //（多项式 0xC96C5795D7870F42 反射序，与 Go crc64.ECMA 一致）。
-            inner.behavior_seed = crc64_ecma_update(inner.behavior_seed, &sum);
+            inner.behavior_seed = crc64_update(inner.behavior_seed, &sum, CRC64_ECMA);
         }
 
         inner.users.insert(cmd_key, user);
@@ -356,6 +359,13 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(v2.behavior_seed(), 0xfb57_f362_85b0_6841);
+    }
+
+    /// crc64 两条多项式都必须是 Go `crc64.Checksum` 的同值（标准校验向量）。
+    #[test]
+    fn crc64_update_matches_go_checksum_vectors() {
+        assert_eq!(super::crc64_update(0, b"123456789", super::CRC64_ECMA), 0x995d_c9bb_df19_39fa);
+        assert_eq!(super::crc64_update(0, b"123456789", super::CRC64_ISO), 0xb909_56c7_75a4_1001);
     }
 
     fn now_unix() -> i64 {
