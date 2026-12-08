@@ -351,8 +351,13 @@ impl ServerWorker {
             output.flush().await.ok();
         }
         session.set_output(output).await;
-        let Some(session) = self.session_manager.add(session).await else {
-            return Err(ServerError::SessionAddFailed(meta.session_id()));
+        let session = match self.session_manager.add(session).await {
+            Ok(session) => session,
+            Err(session) => {
+                // Go `s.Close(false)`：注册失败回收该会话的 I/O 再报 carrier 级错误。
+                session.close().await;
+                return Err(ServerError::SessionAddFailed(meta.session_id()));
+            },
         };
         let os = session.clone();
         let ow = link_writer.clone();
@@ -438,16 +443,36 @@ impl ServerWorker {
             .await
             .map_err(|e| ServerError::DispatchFailed(format!("disable output buffering: {e}")))?;
         if !data.is_empty() {
-            output
-                .write_multi_buffer_impl(MultiBuffer::from_buffer(data))
-                .await
-                .map_err(|e| ServerError::DispatchFailed(format!("XUDP initial data: {e}")))?;
+            if let Err(e) = output.write_multi_buffer_impl(MultiBuffer::from_buffer(data)).await {
+                // GH #67：目标拒收 XUDP 首包是会话级失败——Go XUDP 分支
+                // `link.Writer.WriteMultiBuffer` 不向 carrier 帧处理传播错误。
+                // 关掉刚建的 dispatch link 并中断读端，claim 的 Drop 回滚
+                // Initializing 条目，carrier 继续服务其它会话（与 GH #66 的
+                // normal New 分级一致；只有非写错误才升为 carrier 级错误）。
+                output.shutdown();
+                link.reader.interrupt();
+                if !xray_buf::io::is_write_error(&e) {
+                    return Err(ServerError::DispatchFailed(format!("XUDP initial data: {e}")));
+                }
+                warn!(
+                    session = meta.session_id(),
+                    error = %e,
+                    "XUDP initial data write failed, closing session"
+                );
+                return Ok(());
+            }
         }
         let session = Session::new(meta.session_id(), TransferType::Packet);
         session.set_input(BufferedReader::new(link.reader)).await;
         session.set_output(output).await;
-        let Some(session) = self.session_manager.add(session).await else {
-            return Err(ServerError::SessionAddFailed(meta.session_id()));
+        let session = match self.session_manager.add(session).await {
+            Ok(session) => session,
+            Err(session) => {
+                // Go `x.Mux.Close(false)`：注册失败回收新建会话的 I/O（claim
+                // Drop 仍负责回滚 Initializing 条目，GH #60）。
+                session.close().await;
+                return Err(ServerError::SessionAddFailed(meta.session_id()));
+            },
         };
         let mut xudp = claim.xudp().clone();
         xudp.set_mux(&session);
@@ -473,12 +498,29 @@ impl ServerWorker {
         Ok(())
     }
 
+    /// GH #59：放弃一条已 detach 的 XUDP 上游时回收其 I/O。
+    ///
+    /// [`Session::close`] 对 XUDP 会话**刻意保留** input/output（好让成功重绑
+    /// 转移复用），所以中途放弃重绑时必须显式中断，否则旧上游 reader/writer
+    /// 在会话被摘除后失去清理者——随后的重建失败会 `unregister()` 掉 GlobalID，
+    /// 周期 Expiring 清理再也找不到它。
+    async fn interrupt_session_io(session: &Session) {
+        if let Some(reader) = &mut *session.input().await {
+            reader.interrupt();
+        }
+        if let Some(writer) = { session.output().await.take() } {
+            writer.shutdown();
+            *session.output().await = Some(writer);
+        }
+    }
+
     /// XUDP hit 复用路径（bd zv9l，对齐 Go server.go:216-260）。
     ///
     /// 旧会话 detach → 首包写旧上游 output → 旧 input/output 转移到新
     /// sessionID 装配注册（manager.add + set_xudp + claim.commit）并重泵。
     /// 返回 `false` = 旧链路不可复用（I/O 已空 / 首包写失败 / manager 已关），
     /// 调用方落回 miss 重建路径（Go :221 写失败 → x.Interrupt 的等价分流）。
+    /// 每条放弃路径都先回收已 detach 的旧 I/O（GH #59），成功路径不做任何清理。
     async fn xudp_hit_rebind(
         &self,
         old_session: &Arc<Session>,
@@ -490,37 +532,59 @@ impl ServerWorker {
         // Go :216 x.Mux.Close(false)：detach 旧会话——旧 ID 从 manager 摘除、
         // 旧泵任务退出（对客户端发旧 ID End 帧，Go handle 收尾同型）
         old_session.close().await;
-        // Go :217-226 首包写旧上游 output（cone NAT 下同源多目标共享上游通道）
+        // Go :217-226 首包写旧上游 output（cone NAT 下同源多目标共享上游通道）。
+        // 写失败 / output 已空 ⇒ 放弃旧上游，先 interrupt 再落回重建。
         if !data.is_empty() {
-            let mut guard = old_session.output().await;
-            let Some(writer) = guard.as_mut() else {
-                return false;
+            let failed = {
+                let mut guard = old_session.output().await;
+                match guard.as_mut() {
+                    None => true,
+                    Some(writer) => writer
+                        .write_multi_buffer_impl(MultiBuffer::from_buffer(Buffer::from_vec(
+                            data.to_vec(),
+                        )))
+                        .await
+                        .is_err(),
+                }
             };
-            if writer
-                .write_multi_buffer_impl(MultiBuffer::from_buffer(Buffer::from_vec(data.to_vec())))
-                .await
-                .is_err()
-            {
+            if failed {
+                Self::interrupt_session_io(old_session).await;
                 return false;
             }
         }
         // Go :247-254 重绑：旧 input/output 转移到新 sessionID
         let input = old_session.input().await.take();
         let output = old_session.output().await.take();
-        let (Some(input), Some(output)) = (input, output) else {
-            return false;
+        let (input, output) = match (input, output) {
+            (Some(input), Some(output)) => (input, output),
+            // 半边已被取走：中断剩下的一半，别让已 detach 的 I/O 漏掉（GH #59）。
+            (mut input, mut output) => {
+                if let Some(reader) = input.as_mut() {
+                    reader.interrupt();
+                }
+                if let Some(writer) = output.as_mut() {
+                    writer.shutdown();
+                }
+                return false;
+            },
         };
         let session = Session::new(meta.session_id(), TransferType::Packet);
         session.set_input(input).await;
         session.set_output(output).await;
-        let Some(session) = self.session_manager.add(session).await else {
-            return false;
+        let session = match self.session_manager.add(session).await {
+            Ok(session) => session,
+            Err(session) => {
+                // manager 已关：注册失败会把会话原样交还，回收其转移过来的 I/O。
+                session.close().await;
+                return false;
+            },
         };
         let mut xudp = claim.xudp().clone();
         xudp.set_mux(&session);
         xudp.status = XudpStatus::Active;
         session.set_xudp(xudp.clone(), Arc::clone(&self.xudp_manager)).await;
         if session.is_closed() {
+            Self::interrupt_session_io(&session).await;
             return false;
         }
         claim.commit(xudp);
@@ -2238,6 +2302,25 @@ mod tests {
             }
         }
 
+        /// 写恒失败、可观测 shutdown 的旧上游输出（GH #59 失败重绑路径）。
+        struct RecordingWriter {
+            shutdown: Arc<AtomicBool>,
+        }
+
+        impl xray_buf::io::Writer for RecordingWriter {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> std::pin::Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>>
+            {
+                Box::pin(async { Err(xray_buf::io::Error::WriteError("boom".to_string())) })
+            }
+
+            fn shutdown(&self) {
+                self.shutdown.store(true, Ordering::SeqCst);
+            }
+        }
+
         fn xudp_new(gid: [u8; 8], sid: u16) -> (FrameMetadata, Buffer) {
             let mut meta = FrameMetadata::new_session(sid, udp_dest());
             meta.set_global_id(gid);
@@ -2271,18 +2354,69 @@ mod tests {
             assert_eq!(manager.get(&gid).await.unwrap().status, XudpStatus::Active);
         }
 
-        /// GH #60：dispatch 后首包写失败同样回滚（旧实现留下卡死的 Initializing）。
+        /// GH #67（bd mr4dh）：XUDP New 首包写失败 = 会话级失败，不拆 carrier；
+        /// claim 回滚，后续同 GlobalID New 可重试（GH #60 回滚仍成立）。
         #[tokio::test]
-        async fn xudp_initial_write_failure_rolls_back_claim() {
+        async fn xudp_initial_write_failure_is_session_local() {
             let manager = Arc::new(XUDPManager::new());
             let worker = ServerWorker::new(Arc::new(WriteFailingDispatcher))
                 .with_xudp_manager(manager.clone());
             let gid = [0x52; 8];
 
             let (meta, data) = xudp_new(gid, 2);
-            let err = worker.handle_xudp_new(&meta, data, &link_writer(), gid).await;
-            assert!(err.is_err(), "initial payload write failure must surface");
+            worker
+                .handle_xudp_new(&meta, data, &link_writer(), gid)
+                .await
+                .expect("initial write failure must not tear down the carrier");
             assert!(manager.get(&gid).await.is_none(), "write failure must roll the claim back");
+            assert_eq!(
+                worker.active_connections().await,
+                0,
+                "failed XUDP session must not stay registered"
+            );
+        }
+
+        /// GH #59：hit 重绑首包写失败必须回收已 detach 的旧上游——即便随后的
+        /// 重建 dispatch 也失败、GlobalID 条目被回滚 unregister，旧 I/O 不得泄漏。
+        #[tokio::test]
+        async fn failed_hit_rebind_interrupts_old_upstream() {
+            use xray_buf::{reader::BufferedReader, writer::BufferedWriter};
+
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let manager = Arc::new(XUDPManager::new());
+            // dispatcher 恒失败：重建失败 + 条目回滚，正是旧 I/O 泄漏场景。
+            let worker = ServerWorker::new(Arc::new(SwitchDispatcher::new(true)))
+                .with_xudp_manager(manager.clone());
+            let gid = [0x55; 8];
+
+            // Active XUDP 会话：input 可观测中断，output 恒写失败。
+            let (in_r, _in_w) = pipe::new();
+            let old_reader = BufferedReader::new(Box::new(in_r));
+            let interrupt = old_reader.interrupt_handle();
+            let old_session = Arc::new(Session::new(60, TransferType::Packet));
+            old_session.set_input(old_reader).await;
+            old_session
+                .set_output(BufferedWriter::new(Box::new(RecordingWriter {
+                    shutdown: Arc::clone(&shutdown),
+                })))
+                .await;
+
+            let mut claim = manager.claim(&gid).await.expect("claim vacant GlobalID");
+            let mut xudp = claim.xudp().clone();
+            xudp.status = XudpStatus::Active;
+            xudp.set_mux(&old_session);
+            old_session.set_xudp(xudp.clone(), Arc::clone(&manager)).await;
+            claim.commit(xudp);
+
+            let (meta, data) = xudp_new(gid, 60);
+            let _ = worker.handle_xudp_new(&meta, data, &link_writer(), gid).await;
+
+            assert!(interrupt.is_interrupted(), "detached old input must be interrupted");
+            assert!(shutdown.load(Ordering::SeqCst), "detached old output must be shut down");
+            assert!(
+                manager.get(&gid).await.is_none(),
+                "claim rolled back after replacement dispatch failure"
+            );
         }
 
         /// GH #60：session 注册失败（manager 已关）回滚认领。

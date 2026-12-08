@@ -625,6 +625,16 @@ impl XudpUnframingReader {
 }
 
 impl Reader for XudpUnframingReader {
+    fn close(&mut self) {
+        // 转发到内层：包装层不透传会让 `common.Close` 的等价语义中断在半路，
+        // 被 detach 的 dispatch link 读端失去回收者（GH #59/#67）。
+        self.inner.close();
+    }
+
+    fn interrupt(&self) {
+        self.inner.interrupt();
+    }
+
     fn read_multi_buffer(
         &mut self,
     ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>> {
