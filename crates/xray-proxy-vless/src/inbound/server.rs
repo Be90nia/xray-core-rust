@@ -499,11 +499,16 @@ where
         fb.dest, fb.xver
     ));
     let mut conn = tokio::io::join(read_half, write_half);
-    let _ = xray_transport::fallback::fallback_to_dest(
-        &mut conn, first, &fb.dest, peer, local, fb.xver,
-    )
-    .await;
-    Ok(())
+    // Go inbound.go:447-521：fallback 的拨号 / PROXY header / 双向拷贝失败全部上抛
+    // （`errors.New("fallback ends").Base(err)`），由连接处理者记录——吞错会让失败
+    // fallback 与正常完成在日志/指标上不可区分（GH #32）。错误种类原样保留；
+    // dest 只进 debug 留痕（拨号失败已由 fallback_to_dest 按窗 warn 记录）。
+    xray_transport::fallback::fallback_to_dest(&mut conn, first, &fb.dest, peer, local, fb.xver)
+        .await
+        .map_err(|e| {
+            INBOUND_LOG.debug(format!("vless fallback dest={} failed error={e}", fb.dest));
+            e
+        })
 }
 
 /// 组合流 marker trait：`dyn AsyncRead + AsyncWrite` 不能有两个主 trait，
@@ -3273,5 +3278,94 @@ mod tests {
             "64KiB 窗口下 16KiB record 必须一批交付（回退 8KiB 则 8192）"
         );
         assert_eq!(first_batch(0).await, 8 * 1024, "缺省 0 必须保持池化 8KiB 批粒度");
+    }
+
+    /// GH #32：fallback 目标不可达 ⇒ `do_fallback` 必须上抛 `fallback_to_dest`
+    /// 的错误（Go `inbound.go` fallback 闭包 `return err` 语义），不得静默报成功。
+    #[tokio::test]
+    async fn do_fallback_propagates_dial_failure() {
+        // 先监听再丢弃 ⇒ 该端口无人监听（should_retry 不重试 ⇒ 快速失败）
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = probe.local_addr().unwrap();
+        drop(probe);
+
+        let mut policy = crate::inbound::handler::FallbackPolicy::new();
+        policy.add("", "", "", crate::inbound::handler::FallbackDest::new(dead.to_string(), 0));
+        let (stream, _client) = tokio::io::duplex(1024);
+        let (rh, wh) = tokio::io::split(stream);
+        let err = do_fallback(
+            rh,
+            wh,
+            b"GET / HTTP/1.1\r\n\r\n",
+            &Arc::new(policy),
+            "127.0.0.1:51000".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+            "",
+            "",
+        )
+        .await
+        .expect_err("unreachable fallback dest must surface as Err");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionRefused,
+            "error kind must be preserved: {err}"
+        );
+    }
+
+    /// GH #32 对照面：可达 dest 的 fallback 正常收场才返回 `Ok(())`（不得把
+    /// 中途失败的拷贝当成功）。
+    #[tokio::test]
+    async fn do_fallback_ok_after_clean_transfer() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest = echo.local_addr().unwrap();
+        let echo_task = xray_common::testing::spawn("vless-fallback-echo", async move {
+            let (mut s, _) = echo.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            loop {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    },
+                }
+            }
+        });
+
+        let mut policy = crate::inbound::handler::FallbackPolicy::new();
+        policy.add("", "", "", crate::inbound::handler::FallbackDest::new(dest.to_string(), 0));
+        let (mut client, stream) = tokio::io::duplex(1024);
+        let (rh, wh) = tokio::io::split(stream);
+        let task = xray_common::testing::spawn("vless-fallback-do-fallback", async move {
+            do_fallback(
+                rh,
+                wh,
+                b"PING",
+                &Arc::new(policy),
+                "127.0.0.1:51001".parse().unwrap(),
+                "127.0.0.1:443".parse().unwrap(),
+                "",
+                "",
+            )
+            .await
+        });
+
+        // first buffer 回放 + 后续双向数据都要回显
+        let mut got = [0u8; 4];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"PING");
+        client.write_all(b"TAIL").await.unwrap();
+        let mut tail = [0u8; 4];
+        client.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"TAIL");
+
+        drop(client);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("fallback must end once the client closes")
+            .unwrap();
+        assert!(res.is_ok(), "clean fallback transfer must return Ok: {res:?}");
+        echo_task.abort();
     }
 }
