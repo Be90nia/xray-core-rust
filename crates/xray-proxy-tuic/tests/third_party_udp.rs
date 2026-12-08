@@ -77,7 +77,7 @@ fn env_or(key: &str, default: &str) -> String {
 }
 
 /// 与第三方（sing-box）TUIC v5 对端的 UDP 往返：quic 模式（uni-stream）走
-/// `send_recv`，native 模式（DATAGRAM）走 `send_recv_native`。
+/// `send` + `recv`，native 模式（DATAGRAM）走 `send_native` + `recv_native`。
 #[test]
 #[ignore = "需要外部第三方对端（sing-box），见 tuic_third_party.sh"]
 fn tuic_udp_third_party_roundtrip() {
@@ -120,18 +120,17 @@ fn tuic_udp_third_party_roundtrip() {
         let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
 
         let resp = if mode == "native" {
-            tokio::time::timeout(
-                Duration::from_secs(15),
-                assoc.send_recv_native(target, &payload, None),
-            )
-            .await
-            .expect("third-party native send_recv timed out")
-            .expect("third-party native send_recv failed")
-        } else {
-            tokio::time::timeout(Duration::from_secs(15), assoc.send_recv(target, &payload, None))
+            assoc.send_native(target, &payload).await.expect("third-party native send failed");
+            tokio::time::timeout(Duration::from_secs(15), assoc.recv_native(None))
                 .await
-                .expect("third-party quic-mode send_recv timed out")
-                .expect("third-party quic-mode send_recv failed")
+                .expect("third-party native recv timed out")
+                .expect("third-party native recv failed")
+        } else {
+            assoc.send(target, &payload).await.expect("third-party quic-mode send failed");
+            tokio::time::timeout(Duration::from_secs(15), assoc.recv(None))
+                .await
+                .expect("third-party quic-mode recv timed out")
+                .expect("third-party quic-mode recv failed")
         };
 
         // 第三方 native 回程按其 buf 池上限（16KB）截断 → 断言「前缀一致 +

@@ -168,8 +168,8 @@ pub struct Session {
     output: Mutex<Option<BufferedWriter>>,
     /// 父管理器的弱引用（关闭时回调移除）。
     parent: Weak<SessionManagerShared>,
-    /// XUDP 扩展（可选）。
-    xudp: Mutex<Option<XUDP>>,
+    /// XUDP 扩展及其注册表（可选；close 时向注册表发布 Active→Expiring）。
+    xudp: Mutex<Option<XudpAttach>>,
     /// 上行字节数（客户端→服务端方向）。
     uplink_bytes: AtomicU64,
     /// 下行字节数（服务端→客户端方向）。
@@ -296,12 +296,15 @@ impl Session {
             let mut xudp_guard = self.xudp.lock().await;
             match xudp_guard.as_mut() {
                 None => false,
-                Some(xudp) => {
+                Some(attach) => {
                     // 有 XUDP：Active 状态转为 Expiring，设置 60 秒过期
-                    if xudp.status == XudpStatus::Active {
-                        xudp.status = XudpStatus::Expiring;
-                        xudp.expire = Instant::now() + Duration::from_secs(60);
-                        debug!("XUDP put: {:?}", xudp.global_id);
+                    if attach.xudp.status == XudpStatus::Active {
+                        attach.xudp.status = XudpStatus::Expiring;
+                        attach.xudp.expire = Instant::now() + Duration::from_secs(60);
+                        // GH #61：注册表存的是独立 clone，必须显式发布；代际
+                        // 守卫保证旧会话改不到新认领的条目。
+                        attach.manager.expire(&attach.xudp);
+                        debug!("XUDP put: {:?}", attach.xudp.global_id);
                     }
                     true
                 },
@@ -338,16 +341,19 @@ impl Session {
         true
     }
 
-    /// 设置 XUDP 扩展。
-    pub async fn set_xudp(&self, xudp: XUDP) {
+    /// 设置 XUDP 扩展及其所属注册表。
+    ///
+    /// `manager` 必须是装配该条目的注册表：`Session::close` 用它把
+    /// Active→Expiring 发布回注册表（GH #61）。
+    pub async fn set_xudp(&self, xudp: XUDP, manager: Arc<XUDPManager>) {
         let mut guard = self.xudp.lock().await;
-        *guard = Some(xudp);
+        *guard = Some(XudpAttach { xudp, manager });
     }
 
     /// 获取 XUDP 扩展。
     pub async fn xudp(&self) -> Option<XUDP> {
         let guard = self.xudp.lock().await;
-        guard.clone()
+        guard.as_ref().map(|attach| attach.xudp.clone())
     }
 
     // ========== 流量统计 ==========
@@ -400,6 +406,11 @@ pub struct XUDP {
     pub expire: Instant,
     /// 关联的会话（弱引用避免循环引用）。
     mux: Option<WeakSession>,
+    /// 领取代际号（registry claim epoch；0 = 未经 [`XUDPManager::claim`] 的条目）。
+    ///
+    /// GH #56/#61：提交与 Active→Expiring 发布都按代际校验，旧代际的会话
+    /// 不得改写在位的新条目。
+    generation: u64,
 }
 
 impl XUDP {
@@ -410,7 +421,13 @@ impl XUDP {
         reason = "XUDP 创建时刻 = 过期锚点（结构体尾表达式，属性挂 fn 位）；Clock 注入待 bd 39hko"
     )]
     pub fn new(global_id: [u8; 8]) -> Self {
-        Self { global_id, status: XudpStatus::Initializing, expire: Instant::now(), mux: None }
+        Self {
+            global_id,
+            status: XudpStatus::Initializing,
+            expire: Instant::now(),
+            mux: None,
+            generation: 0,
+        }
     }
 
     /// 设置关联会话。
@@ -443,11 +460,23 @@ impl XUDP {
                 // output.Close 同样拒新写）。
                 if let Some(mut writer) = { session.output.lock().await.take() } {
                     let _ = writer.flush().await;
+                    // Go XUDP.Interrupt：common.Close(x.Mux.output)。过期清理只
+                    // flush 不关时，等下行 EOF 的任务（dispatcher 桥）永不苏醒。
+                    writer.shutdown();
                     *session.output.lock().await = Some(writer);
                 }
             }
         }
     }
+}
+
+/// 会话持有的 XUDP 绑定：扩展状态 + 装配它的注册表。
+///
+/// 注册表条目与会话内快照是两份 clone（同 Go 的共享指针语义不同），
+/// `Session::close` 经 `manager` 把 Active→Expiring 发布回去（GH #61）。
+struct XudpAttach {
+    xudp: XUDP,
+    manager: Arc<XUDPManager>,
 }
 
 // ========== SessionManager ==========
@@ -570,8 +599,9 @@ impl SessionManager {
         let mut session = Session::new(id, TransferType::Stream);
         session.set_parent(Arc::downgrade(&self.shared));
         let session = Arc::new(session);
-        inner.sessions.insert(session.id, Arc::clone(&session));
-        self.shared.size.fetch_add(1, Ordering::Release);
+        if inner.sessions.insert(session.id, Arc::clone(&session)).is_none() {
+            self.shared.size.fetch_add(1, Ordering::Release);
+        }
         Some(session)
     }
 
@@ -600,8 +630,11 @@ impl SessionManager {
 
         session.set_parent(Arc::downgrade(&self.shared));
         let session = Arc::new(session);
-        inner.sessions.insert(session.id(), Arc::clone(&session));
-        self.shared.size.fetch_add(1, Ordering::Release);
+        // Go session.go:86 `m.sessions[s.ID] = s`；`Size()` = `len(m.sessions)`
+        // ⇒ 替换同名 ID 不改活跃数（GH #54）。无 vacancy 时自增会与表长永久漂移。
+        if inner.sessions.insert(session.id(), Arc::clone(&session)).is_none() {
+            self.shared.size.fetch_add(1, Ordering::Release);
+        }
         Some(session)
     }
 
@@ -713,6 +746,8 @@ impl std::fmt::Debug for SessionManager {
 pub struct XUDPManager {
     /// 条目映射表。
     entries: Arc<parking_lot::RwLock<HashMap<[u8; 8], XUDP>>>,
+    /// 领取代际号发号器（GH #56：每次 claim 递增；提交/过期按代际校验）。
+    next_generation: AtomicU64,
     /// 清理任务句柄。
     cleanup_handle: Option<Spawned<()>>,
     /// B6（bd t975）：清理/中断任务唯一托管口（坑约束 5）。scope 随 manager
@@ -726,6 +761,7 @@ impl XUDPManager {
     pub fn new() -> Self {
         Self {
             entries: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            next_generation: AtomicU64::new(0),
             cleanup_handle: None,
             fx: Arc::new(FxScope::new()),
         }
@@ -796,6 +832,58 @@ impl XUDPManager {
         self.entries.write().insert(xudp.global_id, xudp);
     }
 
+    /// 原子认领 GlobalID（GH #56）。
+    ///
+    /// 单写锁内完成「查表 + 置 `Initializing` + 分配代际号」，等价 Go
+    /// `common/mux/server.go:203-218` 持 `XUDPManager` 全局锁的语义：
+    ///
+    /// - 表内无条目 → 插入 `Initializing` 条目（`previous_status` 为 `None`）；
+    /// - 条目已 `Initializing` → `None`（其他 carrier 正在初始化，Go 冲突分支）；
+    /// - 条目 Active/Expiring → 原子改判 `Initializing`（旧 mux 弱引用保留供 hit
+    ///   复用），`previous_status` 为该状态。
+    ///
+    /// 返回的 [`XudpClaim`] 是唯一认领者：成功路径 [`XudpClaim::commit`] 发布
+    /// 最终条目；未提交即 drop 会回滚本次认领（GH #60）。
+    pub async fn claim(&self, global_id: &[u8; 8]) -> Option<XudpClaim> {
+        // 方法签名仍 async（与其余表操作一致）；实现无 .await 持锁点。
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut guard = self.entries.write();
+        let (xudp, previous) = match guard.get(global_id).cloned() {
+            None => {
+                let mut xudp = XUDP::new(*global_id);
+                xudp.generation = generation;
+                (xudp, None)
+            },
+            Some(existing) => {
+                if existing.status == XudpStatus::Initializing {
+                    return None;
+                }
+                let previous = existing.status;
+                let mut xudp = existing;
+                xudp.status = XudpStatus::Initializing;
+                xudp.generation = generation;
+                (xudp, Some(previous))
+            },
+        };
+        guard.insert(*global_id, xudp.clone());
+        drop(guard);
+        Some(XudpClaim { entries: Arc::clone(&self.entries), xudp, previous, committed: false })
+    }
+
+    /// 发布 Active→Expiring（GH #61）。
+    ///
+    /// 仅当注册表条目代际号与会话快照一致且条目仍 `Active` 时迁移——旧代际
+    /// 会话的 close 不得把新认领/新条目标成 Expiring（否则清理任务会 interrupt
+    /// 正在服务的新会话）。
+    pub fn expire(&self, xudp: &XUDP) {
+        let mut guard = self.entries.write();
+        let Some(entry) = guard.get_mut(&xudp.global_id) else { return };
+        if entry.generation == xudp.generation && entry.status == XudpStatus::Active {
+            entry.status = XudpStatus::Expiring;
+            entry.expire = xudp.expire;
+        }
+    }
+
     /// 注销 XUDP 条目。
     pub async fn unregister(&self, global_id: &[u8; 8]) {
         self.entries.write().remove(global_id);
@@ -829,6 +917,62 @@ impl XUDPManager {
     /// 检查是否为空。
     pub async fn is_empty(&self) -> bool {
         self.entries.read().is_empty()
+    }
+}
+
+/// 一次 GlobalID 认领（GH #56/#60）。
+///
+/// 认领窗口内条目恒为 `Initializing` 且带唯一代际号；其他 carrier 的
+/// [`XUDPManager::claim`] 得到 `None`（冲突）。成功路径必须 [`commit`]；
+/// 未提交即 drop 时回滚本次认领的条目（仅当代际号仍匹配）。
+///
+/// [`commit`]: XudpClaim::commit
+#[derive(Debug)]
+pub struct XudpClaim {
+    entries: Arc<parking_lot::RwLock<HashMap<[u8; 8], XUDP>>>,
+    /// 认领时的条目快照（`Initializing` + 本次代际号；旧条目保留 mux 弱引用）。
+    xudp: XUDP,
+    /// 认领前的状态（`None` = 该 GlobalID 首次出现）。
+    previous: Option<XudpStatus>,
+    committed: bool,
+}
+
+impl XudpClaim {
+    /// 认领前的条目状态（`None` = 该 GlobalID 首次出现）。
+    #[must_use]
+    pub fn previous_status(&self) -> Option<XudpStatus> {
+        self.previous
+    }
+
+    /// 认领的条目快照（含旧会话弱引用，供 hit 复用）。
+    #[must_use]
+    pub fn xudp(&self) -> &XUDP {
+        &self.xudp
+    }
+
+    /// 发布装配完成的条目。
+    ///
+    /// 代际号以本次认领为准（调用方无需自行维护）：若条目已被更新的认领
+    /// 替换，本次提交是 no-op，不覆盖新条目。
+    pub fn commit(&mut self, mut xudp: XUDP) {
+        xudp.generation = self.xudp.generation;
+        let mut guard = self.entries.write();
+        if guard.get(&xudp.global_id).is_some_and(|e| e.generation == self.xudp.generation) {
+            guard.insert(xudp.global_id, xudp);
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for XudpClaim {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut guard = self.entries.write();
+        if guard.get(&self.xudp.global_id).is_some_and(|e| e.generation == self.xudp.generation) {
+            guard.remove(&self.xudp.global_id);
+        }
     }
 }
 
@@ -1117,6 +1261,85 @@ mod tests {
         );
     }
 
+    /// GH #58 夹具：output 接 pipe 的会话（下行读端 = 返回的 pipe Reader）。
+    async fn pipe_backed_session(id: u16) -> (xray_buf::pipe::Reader, Arc<Session>) {
+        let (pipe_reader, pipe_writer) = xray_buf::pipe::new();
+        let session = Arc::new(Session::new(id, TransferType::Packet));
+        session.set_output(BufferedWriter::new(Box::new(pipe_writer))).await;
+        (pipe_reader, session)
+    }
+
+    /// 给会话挂一个 Active XUDP（`Session::close` 才会走 Active→Expiring 分支）。
+    ///
+    /// 走生产同源装配（`worker` 的 New 路径）：claim → 置 Active → set_xudp →
+    /// commit，注册表条目与会话快照共享代际号（GH #61 发布前置）；清理任务
+    /// 随注册表启动（GH #58 端到端走真实 `start_cleanup` 路径）。
+    async fn attach_active_xudp(session: &Arc<Session>, global_id: [u8; 8]) -> Arc<XUDPManager> {
+        let mut manager = XUDPManager::new();
+        manager.start_cleanup();
+        let manager = Arc::new(manager);
+        let mut claim = manager.claim(&global_id).await.expect("claim vacant GlobalID");
+        let mut xudp = claim.xudp().clone();
+        xudp.status = XudpStatus::Active;
+        xudp.set_mux(session);
+        session.set_xudp(xudp.clone(), Arc::clone(&manager)).await;
+        claim.commit(xudp);
+        manager
+    }
+
+    /// GH #58：过期清理的 `XUDP::interrupt` 必须关闭 output——下行读端收 EOF
+    /// （pipe 空且 Closed ⇒ `read_multi_buffer` 回 `Error::Eof`）。只 flush 不关时
+    /// 该读永久 Pending，5s 超时即红。
+    #[tokio::test]
+    async fn xudp_interrupt_shuts_down_output_pipe() {
+        let (mut pipe_reader, session) = pipe_backed_session(11).await;
+        let mut xudp = XUDP::new([0xBB; 8]);
+        xudp.set_mux(&session);
+        xudp.interrupt().await;
+        let eof = tokio::time::timeout(Duration::from_secs(5), pipe_reader.read_multi_buffer())
+            .await
+            .expect("interrupt 后下行必须及时收 EOF（只 flush 会永久悬挂）");
+        assert!(matches!(eof, Err(xray_buf::io::Error::Eof)));
+    }
+
+    /// GH #58 端到端：Active→Expiring（output 仍开）→ 到期 → 周期清理回收条目 →
+    /// 下行读端收 EOF（走真实 `start_cleanup` 路径，而非直调 interrupt）。
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::disallowed_methods, reason = "测试：过期截止改写（1 处 Instant::now）")]
+    async fn xudp_periodic_cleanup_closes_expired_session_output() {
+        let (mut pipe_reader, session) = pipe_backed_session(13).await;
+        let manager = attach_active_xudp(&session, [0xDD; 8]).await;
+
+        // 会话关闭：Active→Expiring（rebind 窗口，output 必须仍开）。
+        session.close().await;
+        let expired = session.xudp().await.expect("session keeps xudp");
+        assert_eq!(expired.status, XudpStatus::Expiring);
+        assert!(!pipe_reader.is_closed(), "Expiring 窗口内 output 必须保持打开");
+
+        // 截止时间改到过去（免等 60s），周期清理（夹具随注册表启动）回收并 interrupt。
+        manager.entries.write().get_mut(&[0xDD; 8]).expect("registry keeps entry").expire =
+            Instant::now() - Duration::from_secs(1);
+        // 快进 61s 触发清理 tick（同 test_xudp_manager_start_cleanup_reclaims_expired）。
+        tokio::time::advance(Duration::from_secs(61)).await;
+
+        let eof = tokio::time::timeout(Duration::from_secs(5), pipe_reader.read_multi_buffer())
+            .await
+            .expect("周期清理后下行必须及时收 EOF");
+        assert!(matches!(eof, Err(xray_buf::io::Error::Eof)));
+    }
+
+    /// 反向：Active→Expiring（`Session::close`）不得关闭 output——下一 carrier
+    /// 复用它；只有到期清理（`XUDP::interrupt`）才关。
+    #[tokio::test]
+    async fn xudp_active_to_expiring_keeps_output_open() {
+        let (pipe_reader, session) = pipe_backed_session(12).await;
+        attach_active_xudp(&session, [0xCC; 8]).await;
+
+        session.close().await;
+
+        assert!(!pipe_reader.is_closed(), "rebind 窗口内 output 必须保持打开");
+    }
+
     // ========== SessionManager 测试 ==========
 
     #[tokio::test]
@@ -1314,23 +1537,139 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_session_xudp_expiring_on_close() {
+    #[allow(clippy::disallowed_methods, reason = "测试：过期截止改写（1 处 Instant::now）")]
+    async fn test_session_xudp_expiring_on_close_publishes_to_manager() {
+        let manager = Arc::new(XUDPManager::new());
         let session = Arc::new(Session::new(10, TransferType::Packet));
-        let mut xudp = XUDP::new([0xAA; 8]);
+        // 经认领装配（注册表条目与会话快照共享代际号）——GH #61 发布前置。
+        let mut claim = manager.claim(&[0xAA; 8]).await.expect("claim vacant GlobalID");
+        let mut xudp = claim.xudp().clone();
         xudp.status = XudpStatus::Active;
         xudp.set_mux(&session);
-        session.set_xudp(xudp).await;
+        session.set_xudp(xudp.clone(), Arc::clone(&manager)).await;
+        claim.commit(xudp);
 
-        // 关闭时 Active → Expiring
+        // 关闭时 Active → Expiring 且必须发布回注册表
         session.close().await;
 
-        let xudp = session.xudp().await;
-        assert!(xudp.is_some());
-        let xudp = xudp.unwrap();
-        assert_eq!(xudp.status, XudpStatus::Expiring);
+        let local = session.xudp().await.expect("session retains xudp");
+        assert_eq!(local.status, XudpStatus::Expiring);
+        let entry = manager.get(&[0xAA; 8]).await.expect("registry entry persists");
+        assert_eq!(
+            entry.status,
+            XudpStatus::Expiring,
+            "close must publish Expiring to the registry (GH #61)"
+        );
+        assert!(entry.expire > Instant::now(), "expiry deadline set ~60s out");
+
+        // 到期后 cleanup 回收该条目（测试同模块可直接改私有截止时间）。
+        manager.entries.write().get_mut(&[0xAA; 8]).unwrap().expire =
+            Instant::now() - Duration::from_secs(1);
+        manager.cleanup().await;
+        assert!(manager.get(&[0xAA; 8]).await.is_none(), "expired entry reclaimed");
     }
 
     // ========== XUDPManager 测试 ==========
+
+    /// GH #56：查表 + Initializing 迁移在单写锁内原子完成——同一 GlobalID 的
+    /// 并发认领只有一个赢家，其余走冲突分支。
+    #[tokio::test]
+    async fn xudp_claim_transition_is_atomic() {
+        let manager = XUDPManager::new();
+        let id = [0x11; 8];
+
+        // 空位认领：唯一赢家；第二个 caller 看到 Initializing → 冲突。
+        let mut first = manager.claim(&id).await.expect("first claim wins");
+        assert_eq!(first.previous_status(), None);
+        assert!(manager.claim(&id).await.is_none(), "concurrent claim must conflict");
+        assert_eq!(manager.get(&id).await.unwrap().status, XudpStatus::Initializing);
+
+        // 不同 GlobalID 互不阻塞。
+        assert!(
+            manager.claim(&[0x12; 8]).await.is_some(),
+            "distinct GlobalIDs claim independently (GH #56)"
+        );
+
+        let mut active = first.xudp().clone();
+        active.status = XudpStatus::Active;
+        first.commit(active);
+        assert_eq!(manager.get(&id).await.unwrap().status, XudpStatus::Active);
+
+        // Active hit：认领者独占 Active→Initializing 迁移。
+        let second = manager.claim(&id).await.expect("Active hit claim");
+        assert_eq!(second.previous_status(), Some(XudpStatus::Active));
+        assert!(manager.claim(&id).await.is_none(), "second claim takes sole ownership");
+        assert_eq!(manager.get(&id).await.unwrap().status, XudpStatus::Initializing);
+    }
+
+    /// GH #60：未提交的认领（setup 失败）在 drop 时回滚，不留下卡死的
+    /// Initializing 条目；后续 New 可重试。
+    #[tokio::test]
+    async fn xudp_claim_drop_rolls_back_initializing_entry() {
+        let manager = XUDPManager::new();
+        let id = [0x22; 8];
+        {
+            let _claim = manager.claim(&id).await.expect("claim");
+            assert!(manager.get(&id).await.is_some());
+        }
+        assert!(manager.get(&id).await.is_none(), "failed setup must not poison the GlobalID");
+        assert!(manager.claim(&id).await.is_some(), "later New can retry");
+    }
+
+    /// GH #56 回归 5：Expiring 条目在 60s 窗口内可被新的 New 认领重建。
+    #[tokio::test]
+    async fn xudp_claim_reuses_expiring_entry() {
+        let manager = XUDPManager::new();
+        let id = [0x44; 8];
+        let mut expiring = XUDP::new(id);
+        expiring.status = XudpStatus::Expiring;
+        manager.register(expiring).await;
+
+        let mut claim = manager.claim(&id).await.expect("Expiring entry is reclaimable");
+        assert_eq!(claim.previous_status(), Some(XudpStatus::Expiring));
+        let mut active = claim.xudp().clone();
+        active.status = XudpStatus::Active;
+        claim.commit(active);
+        assert_eq!(manager.get(&id).await.unwrap().status, XudpStatus::Active);
+    }
+
+    /// GH #61：Active→Expiring 发布按代际校验——旧代际会话的 close 改不到
+    /// 新认领/新条目。
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "测试：过期截止构造（2 处 Instant::now）")]
+    async fn xudp_expire_is_generation_guarded() {
+        let manager = XUDPManager::new();
+        let id = [0x33; 8];
+
+        let mut first = manager.claim(&id).await.expect("claim");
+        let mut gen1 = first.xudp().clone();
+        gen1.status = XudpStatus::Active;
+        first.commit(gen1.clone());
+
+        // 新认领换代并重新发布 Active。
+        let mut second = manager.claim(&id).await.expect("reclaim Active");
+        let mut gen2 = second.xudp().clone();
+        gen2.status = XudpStatus::Active;
+        second.commit(gen2.clone());
+
+        // 旧代际会话 close：注册表仍是 Active，不得被标 Expiring。
+        let mut stale = gen1;
+        stale.status = XudpStatus::Expiring;
+        stale.expire = Instant::now();
+        manager.expire(&stale);
+        assert_eq!(
+            manager.get(&id).await.unwrap().status,
+            XudpStatus::Active,
+            "stale session close must not expire a newer generation (GH #61)"
+        );
+
+        // 当前代际会话 close：正常发布。
+        let mut fresh = gen2;
+        fresh.status = XudpStatus::Expiring;
+        fresh.expire = Instant::now() + Duration::from_secs(60);
+        manager.expire(&fresh);
+        assert_eq!(manager.get(&id).await.unwrap().status, XudpStatus::Expiring);
+    }
 
     #[tokio::test]
     async fn test_xudp_manager_register_and_get() {
@@ -1454,6 +1793,30 @@ mod tests {
         // 已关闭的管理器 add 返回 None
         manager.close().await;
         assert!(manager.add(Session::new(8, TransferType::Stream)).await.is_none());
+    }
+
+    /// GH #54：同名 ID 的 `add` 是替换（Go `m.sessions[s.ID] = s`，`Size()` =
+    /// `len(m.sessions)`）⇒ 活跃数必须跟随表长；旧实现无条件自增，替换后被
+    /// 挤掉的会话 close 移除新条目，活跃数永久停在幽灵值上。
+    #[tokio::test]
+    async fn add_replacing_existing_id_keeps_active_count_equal_len() {
+        let manager = SessionManager::new();
+        let displaced =
+            manager.add(Session::new(7, TransferType::Stream)).await.expect("first add");
+        let current =
+            manager.add(Session::new(7, TransferType::Stream)).await.expect("replace add");
+
+        assert_eq!(manager.active_count(), 1, "replacement must not raise the active count");
+        assert_eq!(manager.active_count(), manager.shared.inner.read().await.sessions.len());
+
+        // 持旧句柄的一方仍按 ID 摘除：摘掉的是表里的新条目。
+        displaced.close().await;
+        assert_eq!(manager.active_count(), 0);
+        assert_eq!(manager.active_count(), manager.shared.inner.read().await.sessions.len());
+
+        // 新条目已被摘除，再关一次不得把计数压成负数（usize 下溢 panic 面）。
+        current.close().await;
+        assert_eq!(manager.active_count(), 0);
     }
 
     // ========== Debug 格式化测试 ==========

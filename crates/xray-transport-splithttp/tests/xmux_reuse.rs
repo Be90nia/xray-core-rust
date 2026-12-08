@@ -401,6 +401,7 @@ async fn h2_bypass_pool_control() {
         let mut conn = dial_packet_up(
             xray_transport_splithttp::mux::wrap_xmux_client(client),
             None,
+            None,
             format!("https://127.0.0.1:{port}/"),
             format!("bypass-{i}"),
             1024,

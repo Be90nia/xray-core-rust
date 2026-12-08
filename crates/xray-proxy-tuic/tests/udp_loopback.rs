@@ -87,17 +87,17 @@ async fn udp_loopback_echo_works() {
     .expect("connect timed out")
     .expect("connect failed");
 
-    // 4. dial_udp + send_recv
+    // 4. dial_udp + send/recv
     let assoc = client.dial_udp(0x0001);
     assert_eq!(assoc.assoc_id(), 0x0001);
 
     let target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
     let payload = b"hello tuic udp!";
-    let resp =
-        tokio::time::timeout(Duration::from_secs(15), assoc.send_recv(target, payload, None))
-            .await
-            .expect("udp send_recv timed out")
-            .expect("udp send_recv failed");
+    assoc.send(target, payload).await.expect("udp send failed");
+    let resp = tokio::time::timeout(Duration::from_secs(15), assoc.recv(None))
+        .await
+        .expect("udp recv timed out")
+        .expect("udp recv failed");
 
     assert_eq!(resp, payload);
 
@@ -147,13 +147,11 @@ async fn udp_loopback_multiple_packets() {
 
     for i in 0..5u8 {
         let payload = vec![i; (i as usize + 1) * 10]; // 10, 20, 30, 40, 50 字节
-        let resp = tokio::time::timeout(
-            Duration::from_secs(15),
-            assoc.send_recv(target.clone(), &payload, None),
-        )
-        .await
-        .expect("udp send_recv timed out")
-        .expect("udp send_recv failed");
+        assoc.send(target.clone(), &payload).await.expect("udp send failed");
+        let resp = tokio::time::timeout(Duration::from_secs(15), assoc.recv(None))
+            .await
+            .expect("udp recv timed out")
+            .expect("udp recv failed");
         assert_eq!(resp, payload);
     }
 
@@ -306,13 +304,14 @@ async fn native_timeout_is_absolute_across_foreign_datagrams() {
 
     let timeout = Duration::from_millis(200);
     let started = xray_frame::deadline::Budget::tokio();
-    let result = probe
-        .send_recv_native(
+    probe
+        .send_native(
             Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), blackhole_addr.port()),
             b"black-hole",
-            Some(timeout),
         )
-        .await;
+        .await
+        .expect("native send failed");
+    let result = probe.recv_native(Some(timeout)).await;
     let elapsed = started.elapsed();
 
     assert!(

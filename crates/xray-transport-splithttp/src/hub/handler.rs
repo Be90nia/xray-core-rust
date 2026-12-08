@@ -420,7 +420,11 @@ where
     });
 
     // H3c：服务端 X 填充流（Go hub.go:219-232）。条件不满足时为空流（行为同旧实现）。
-    let fill_stream = spawn_x_padding_stream(ctx, has_referer, obfs_padding_accepted);
+    //
+    // 生命周期绑会话（GH #46）：会话终结 ⇒ padding 生产者停止 ⇒ 响应 body EOF
+    // （Go `httpSC.Wait()` 语义）。
+    let fill_stream =
+        spawn_x_padding_stream(ctx, has_referer, obfs_padding_accepted, session.terminal_signal());
     let body = StreamBody::new(PushFailGuardedStream {
         inner: fill_stream,
         failed: false,
@@ -561,15 +565,28 @@ where
 /// X 填充 keepalive 流（Go hub.go:219-232）：Referer 非空或 obfs padding 被接受
 /// 且 scStreamUpServerSecs 上界 > 0 时，每 `rand()` 秒产出 `rand()` 个 'X'；
 /// 条件不满足时 tx 立即 drop → 空流（stream-up 响应 body 专用）。
+///
+/// # 生命周期（GH #46）
+///
+/// keepalive 与**上传会话同寿命**：会话终结（`session.terminal_signal()` 置位
+/// ——GET 腿结束 / reap / 客户端断开）或响应读端被丢弃 ⇒ 生产者立即退出，
+/// 响应 body 随之 EOF。旧实现只靠「读端 drop」兜底，而客户端的
+/// `spawn_upload_body_drain` 会**持续消费** padding ⇒ 生产者与 drain 都会
+/// 活过实际上传/连接（Go 用 `httpSC.Wait()` 把它绑到会话上）。
 fn spawn_x_padding_stream(
     ctx: &HandlerContext,
     has_referer: bool,
     obfs_padding_accepted: bool,
+    terminal: tokio::sync::watch::Receiver<bool>,
 ) -> tokio_stream::wrappers::ReceiverStream<io::Result<Frame<Bytes>>> {
     let sc_secs = ctx.config.normalized_sc_stream_up_server_secs();
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
     if (has_referer || obfs_padding_accepted) && sc_secs.to > 0 {
         let range = ctx.config.get_normalized_x_padding_bytes();
+        // 读端 drop 的探测句柄（与 `tx` 分开持一份：避免 `send`（&mut）与
+        // `closed`（&）的借用冲突）。
+        let tx_probe = tx.clone();
+        let mut terminal = terminal;
         // §3.5.6 ①类：keepalive 流归 hub 托管口（流本身随 tx drop 退出；停机
         // 关闸即不上新）。拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime
         // ERROR）与计数归持有件（R3/S7 共享件）；拒发 = 空 padding 流（tx 随
@@ -577,17 +594,41 @@ fn spawn_x_padding_stream(
         let _ = ctx.sessions.scope().spawn(async move {
             loop {
                 let n = range.rand().max(0) as usize;
-                if tx.send(Ok(Frame::data(Bytes::from(vec![b'X'; n])))).await.is_err() {
-                    break;
+                // 会话终结 / 读端已走 ⇒ 立即停止（不等下一帧）。
+                tokio::select! {
+                    _ = wait_terminated(&mut terminal) => break,
+                    _ = tx_probe.closed() => break,
+                    res = tx.send(Ok(Frame::data(Bytes::from(vec![b'X'; n])))) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    },
                 }
                 let secs = sc_secs.rand();
                 if secs > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(secs as u64)).await;
+                    // 睡眠也须可取消：会话终结时不得等到下一帧才退出。
+                    tokio::select! {
+                        _ = wait_terminated(&mut terminal) => break,
+                        _ = tx_probe.closed() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(secs as u64)) => {},
+                    }
                 }
             }
         });
     }
     tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
+/// 等会话终结信号（`true` = 会话已删除）。发送端被丢弃时也视为终结。
+async fn wait_terminated(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// UploadQueue → AsyncWrite（duplex 管道写端）。
@@ -1542,6 +1583,54 @@ mod tests {
         let mut body = resp.into_body();
         let frame = tokio::time::timeout(std::time::Duration::from_secs(3), body.frame()).await;
         assert!(matches!(frame, Ok(None)), "empty stream must EOF without frames, got {frame:?}");
+    }
+
+    /// GH #46：stream-up 的 X-padding keepalive 必须**随会话结束而停止**。
+    ///
+    /// 修前：padding 生产者只靠「响应读端被 drop」退出，而客户端的
+    /// `spawn_upload_body_drain` 会持续消费 padding ⇒ 生产者与 drain 都会活过
+    /// 实际上传/连接（Go 用 `httpSC.Wait()` 把 padding 绑到会话上）。
+    ///
+    /// 断言：会话删除（= 逻辑连接结束）⇒ POST 响应体在有限时间内 EOF。
+    #[tokio::test]
+    async fn stream_up_padding_stops_when_session_ends() {
+        use crate::config::RangeConfig;
+        let config = Config {
+            x_padding_bytes: Some(RangeConfig::new(1, 1)),
+            sc_stream_up_server_secs: Some(RangeConfig::new(1, 1)),
+            ..Default::default()
+        };
+        let ctx = make_ctx_with_config(config);
+
+        let req = Request::builder().method(Method::POST).body(Full::new(Bytes::new())).unwrap();
+        let resp = handle_stream_up(req, "sess-stop", &ctx, true, false).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+
+        // 首帧必须到达（keepalive 确实在跑）。
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+            .await
+            .expect("keepalive 首帧必须在 5s 内到达")
+            .expect("body stream must not end while session alive")
+            .expect("frame io ok");
+        assert_eq!(frame.into_data().expect("frame must carry data").as_ref(), b"X");
+
+        // 会话结束（= 逻辑 stream-up 连接终结）⇒ padding 停止 ⇒ 响应体 EOF。
+        ctx.sessions.remove("sess-stop").await;
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match body.frame().await {
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => panic!("padding 流不得报错: {e}"),
+                    None => break,
+                }
+            }
+        })
+        .await;
+        assert!(
+            eof.is_ok(),
+            "会话结束后 padding 必须停止、响应体必须 EOF（GH #46：不得活过逻辑连接）"
+        );
     }
 
     // ===== dct2d：packet-up body 限额（收集前拒绝）=====

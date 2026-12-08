@@ -78,6 +78,21 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// `now` 与 `ts` 之差是否在容忍窗口内（溢出安全：`abs_diff` 对极端 `ts` 给出
+/// 精确 u64 距离；`now - ts` 会回绕、`i64::MIN.abs()` 会 panic/留负值）。
+fn timestamp_within_tolerance(now: i64, ts: i64) -> bool {
+    now.abs_diff(ts) <= TIMESTAMP_TOLERANCE_SECS as u64
+}
+
+/// UDP 明文时间戳校验（client/server 两个解析器共用，防逻辑漂移）。
+fn check_timestamp(ts: i64) -> Result<()> {
+    let now = now_unix();
+    if !timestamp_within_tolerance(now, ts) {
+        return Err(SsError::Ss2022TimestampCheck(format!("diff {}s", now.abs_diff(ts))));
+    }
+    Ok(())
+}
+
 /// chacha + 多 PSK 硬错（Go outbound.go:48-50 / packet.go NewUDPPacketCodec）。
 fn ensure_psk_list_len(kind: CipherKind2022, psk_list: &[Vec<u8>]) -> Result<()> {
     if kind == CipherKind2022::ChaCha20Poly1305 && psk_list.len() > 1 {
@@ -237,10 +252,7 @@ fn parse_client_plaintext(mut plain: &[u8], payload_out: &mut Vec<u8>) -> Result
     let ts = i64::from_be_bytes(
         plain[1..9].try_into().expect("plain.len() >= MIN_PLAINTEXT checked above"),
     );
-    let diff = (now_unix() - ts).abs();
-    if diff > TIMESTAMP_TOLERANCE_SECS {
-        return Err(SsError::Ss2022TimestampCheck(format!("diff {diff}s")));
-    }
+    check_timestamp(ts)?;
     let pad = u16::from_be_bytes(
         plain[9..11].try_into().expect("plain.len() >= MIN_PLAINTEXT checked above"),
     ) as usize;
@@ -272,10 +284,7 @@ fn parse_server_plaintext(
     let ts = i64::from_be_bytes(
         plain[1..9].try_into().expect("plain.len() >= MIN_PLAINTEXT + 8 checked above"),
     );
-    let diff = (now_unix() - ts).abs();
-    if diff > TIMESTAMP_TOLERANCE_SECS {
-        return Err(SsError::Ss2022TimestampCheck(format!("diff {diff}s")));
-    }
+    check_timestamp(ts)?;
     let csid = u64::from_be_bytes(
         plain[9..17].try_into().expect("plain.len() >= MIN_PLAINTEXT + 8 checked above"),
     );
@@ -1207,5 +1216,46 @@ mod tests {
         assert_eq!(echoed, payload);
 
         server.await.unwrap();
+    }
+
+    // ===== GH #28：溢出安全时间戳校验 =====
+
+    #[test]
+    fn timestamp_tolerance_is_overflow_safe() {
+        let now = 1_700_000_000i64;
+        assert!(timestamp_within_tolerance(now, now), "当前时间");
+        assert!(timestamp_within_tolerance(now, now - 30), "恰好 -30s");
+        assert!(timestamp_within_tolerance(now, now + 30), "恰好 +30s");
+        assert!(!timestamp_within_tolerance(now, now - 31), "刚超出 -30s");
+        assert!(!timestamp_within_tolerance(now, now + 31), "刚超出 +30s");
+        // 极端值：减法会回绕、abs() 对 i64::MIN 会 panic/留负值——必须一律拒绝。
+        assert!(!timestamp_within_tolerance(now, i64::MIN));
+        assert!(!timestamp_within_tolerance(now, i64::MAX));
+        assert!(!timestamp_within_tolerance(i64::MIN, i64::MIN + 31));
+    }
+
+    /// GH #28：AEAD 合法但 ts=i64::MIN 的 client 包必须回 Ss2022TimestampCheck，
+    /// 不 panic、不接受（release/debug 同判）。
+    #[test]
+    fn aead_valid_packet_with_overflow_timestamp_rejected() {
+        let kind = CipherKind2022::Aes128Gcm;
+        let psk = psk16();
+        let session_id = 0x0102_0304_0506_0708u64;
+        let hdr = pk_header(session_id, 0);
+        let mut plain = vec![HEADER_TYPE_CLIENT];
+        plain.extend_from_slice(&i64::MIN.to_be_bytes());
+        plain.extend_from_slice(&0u16.to_be_bytes());
+        plain.extend_from_slice(&[0x01, 1, 2, 3, 4, 0x1f, 0x90]);
+        let mut frame = ecb_block(kind, &psk, &hdr, true).unwrap().to_vec();
+        udp_aead(kind, &psk, &session_id.to_be_bytes())
+            .unwrap()
+            .seal_into(&hdr[4..16], b"", &plain, &mut frame)
+            .unwrap();
+
+        let decoded = server_decode_header(kind, &psk, &[], &frame).unwrap();
+        let session =
+            ServerUdpSession2022::new(kind, decoded.aead_psk.to_vec(), decoded.session_id).unwrap();
+        let err = session.decode_body(&decoded.hdr, decoded.packet_id, &frame[16..]).unwrap_err();
+        assert!(matches!(err, SsError::Ss2022TimestampCheck(_)), "got {err:?}");
     }
 }
