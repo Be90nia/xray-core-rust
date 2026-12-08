@@ -138,7 +138,7 @@ impl SocksUdpClient {
     /// 一个 XUDP 目标 + 载荷 → SOCKS5 UDP 帧（RSV=0 FRAG=0 ATYP/ADDR/PORT）→ relay send。
     /// 帧内域名原样透传（ATYP=Domain），不在本地解析。
     pub async fn send_frame(&self, dest: &Destination, payload: &[u8]) -> Result<()> {
-        let frame = encode_udp_packet(&dest_to_socks(dest), payload);
+        let frame = encode_udp_packet(&dest_to_socks(dest), payload)?;
         self.relay.send(&frame).await?;
         Ok(())
     }
@@ -352,7 +352,10 @@ async fn pump_request(
             let consumed = pkt.consumed;
             let data = pkt.data;
             let dest = pkt.target.unwrap_or_else(|| default_dest.clone());
-            let frame = encode_udp_packet(&dest_to_socks(&dest), data);
+            // GH #513：不可编码的目的地（域名 > 255）终止本链路（fail-visible），
+            // 不发半帧——半帧会让 relay/对端按错位端口解析。
+            let frame = encode_udp_packet(&dest_to_socks(&dest), data)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             relay.send(&frame).await?;
             // 载荷最后一次使用完毕 → 清理已消费字节
             accum.drain(..consumed);
@@ -469,11 +472,11 @@ mod tests {
         let _ = tx.send((dest.clone(), payload.clone()));
         if inject_frag {
             // FRAG != 0 的帧：客户端应丢弃并计数，不影响后续真实帧
-            let mut frag = encode_udp_packet(&dest, b"fragmented");
+            let mut frag = encode_udp_packet(&dest, b"fragmented").unwrap();
             frag[2] = 1;
             let _ = relay.send_to(&frag, peer).await;
         }
-        let resp = encode_udp_packet(&dest, &payload);
+        let resp = encode_udp_packet(&dest, &payload).unwrap();
         let _ = relay.send_to(&resp, peer).await;
         // 保活 relay socket 至回包送达对端
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -564,7 +567,7 @@ mod tests {
                     let mut buf = vec![0u8; 65535];
                     let (n, peer) = relay.recv_from(&mut buf).await.expect("relay recv_from");
                     let (dest, payload) = decode_udp_packet(&buf[..n]).expect("decode");
-                    let _ = relay.send_to(&encode_udp_packet(&dest, payload), peer).await;
+                    let _ = relay.send_to(&encode_udp_packet(&dest, payload).unwrap(), peer).await;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             },
@@ -666,7 +669,7 @@ mod tests {
                 let mut buf = vec![0u8; 2048];
                 let (n, peer) = relay.recv_from(&mut buf).await.expect("relay recv");
                 let (dest, payload) = decode_udp_packet(&buf[..n]).expect("decode");
-                let resp = encode_udp_packet(&dest, payload);
+                let resp = encode_udp_packet(&dest, payload).unwrap();
                 let _ = relay.send_to(&resp, peer).await;
                 eof.await.ok();
             });

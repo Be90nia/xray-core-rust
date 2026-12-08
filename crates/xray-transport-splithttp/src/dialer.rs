@@ -2,7 +2,7 @@
 //!
 //! 翻译自 Go `transport/internet/splithttp/dialer.go` 的 `Dial` 函数。
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use futures_util::TryStreamExt;
 use http::StatusCode;
@@ -107,6 +107,36 @@ pub struct DownloadSide {
 /// 内存账本面（无增量即无账）。
 const MAX_INFLIGHT_POSTS: usize = 4;
 
+/// packet-up 在飞 **响应任务** 上限（issue #39）：与 body 写名额
+/// [`MAX_INFLIGHT_POSTS`] 相互独立。名额在 POST 任务完成（响应头到达 / 超时）时
+/// 释放；body eos 提前释放写名额保持 bd jz351 C4 的吞吐优化（名额周转与 RTT 解耦）。
+/// 取 16 > 4：正常低延迟响应不触顶（保留流水线深度），对端扣住响应时上传泵阻塞
+/// （背压），pending 任务 / HTTP 流 / 请求元数据不再无界增长。
+const MAX_PENDING_POST_RESPONSES: usize = 16;
+
+/// 单 POST 响应头等待上限（issue #39）：对端扣住响应时取消请求 future（h2
+/// RST_STREAM / 断连）并释放在飞名额，避免 JoinSet 任务永久滞留。30s 远高于正常
+/// 200 延迟（服务端 upload_queue push 后即回）。
+const POST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 单 POST 的响应等待包（issue #39）：超时即取消请求 future 并返回 typed 错误。
+/// `deadline` 由调用方给（生产 = [`POST_RESPONSE_TIMEOUT`]，测试用小值）。
+async fn post_with_timeout<F>(fut: F, deadline: Duration) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    match tokio::time::timeout(deadline, fut).await {
+        Ok(result) => result,
+        Err(_) => {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "packet-up POST response timed out after {deadline:?}, cancelling request"
+            );
+            Err(SplitHttpError::PostResponseTimeout(deadline))
+        },
+    }
+}
+
 /// packet-up mode 端到端拨号。
 ///
 /// 翻译自 Go `dialer.go::Dial` 的 packet-up 分支：
@@ -198,6 +228,8 @@ pub async fn dial_packet_up(
         // max_post 的分配账（数据面分配纪律见本 crate clippy.toml）。
         let mut buf = vec![0u8; sc_max_each_post_bytes];
         let in_flight = Arc::new(Semaphore::new(MAX_INFLIGHT_POSTS));
+        // issue #39：响应任务名额（与 body 写名额独立，见 MAX_PENDING_POST_RESPONSES）。
+        let pending_responses = Arc::new(Semaphore::new(MAX_PENDING_POST_RESPONSES));
         let mut posts: JoinSet<Result<()>> = JoinSet::new();
         let mut last_write = std::time::Instant::now();
         'pump: loop {
@@ -258,6 +290,17 @@ pub async fn dial_packet_up(
             }
             last_write = std::time::Instant::now();
 
+            // issue #39：响应任务名额（与 body 写名额独立）。满额 = 对端迟迟不给
+            // 响应头 → 阻塞上传泵（背压），pending POST future / HTTP 流不再无界增长。
+            // 先取响应名额再判轮换：名额可能阻塞，轮换判定须尽量贴近实际投递。
+            let Ok(resp_permit) = pending_responses.clone().acquire_owned().await else {
+                crate::hot_log!(
+                    DEBUG,
+                    "pending POST response semaphore closed, terminating packet-up upload"
+                );
+                break;
+            };
+
             // Go dialer.go:512-515：每个 POST 扣一次 `LeftRequests`；扣到 ≤0 或
             // `UnreusableAt` 已过 ⇒ 为**本次及后续 POST** 换一条同源客户端
             // （GET 下载流仍在原连接上，Go 语义同）。
@@ -281,11 +324,19 @@ pub async fn dial_packet_up(
             let base_uri = base_uri_for_task.clone();
             let session_id = session_id_for_task.clone();
             posts.spawn(async move {
+                // 响应名额持有到任务完成（响应头到达 / 超时取消），与 body eos 即释
+                // 的写名额解耦（bd jz351 C4）。
+                let _response_permit = resp_permit;
                 // 名额装进槽随 body 走：hyper 取走 eos 帧（payload 全部交给编码
                 // 器 ≈ Go WroteRequest）即释，Drop 兜底幂等（bd jz351 C4）——
                 // 名额周转与 RTT 解耦，响应头/收尾不再占名额。
                 let slot: PermitSlot = Arc::new(parking_lot::Mutex::new(Some(permit)));
-                conn.post_packet(&base_uri, &session_id, &seq_str, payload, Some(slot)).await
+                // LeftRequests 的扣减已前移到泵循环（轮换判定需要，见上）。
+                post_with_timeout(
+                    conn.post_packet(&base_uri, &session_id, &seq_str, payload, Some(slot)),
+                    POST_RESPONSE_TIMEOUT,
+                )
+                .await
             });
         }
 
@@ -619,6 +670,8 @@ where
         // 上限语义同 h2 泵（`MAX_INFLIGHT_POSTS`）。旧实现串行 await 整个 POST
         //（含响应收尾）= 每 POST 一个 RTT，高 RTT 腿上行塌到 chunk/RTT。
         let in_flight = Arc::new(Semaphore::new(MAX_INFLIGHT_POSTS));
+        // issue #39：响应任务名额（与 body 写名额独立，见 MAX_PENDING_POST_RESPONSES）。
+        let pending_responses = Arc::new(Semaphore::new(MAX_PENDING_POST_RESPONSES));
         let mut posts: JoinSet<Result<()>> = JoinSet::new();
         let mut last_write = std::time::Instant::now();
         'pump: loop {
@@ -686,6 +739,17 @@ where
             }
             last_write = std::time::Instant::now();
 
+            // issue #39：响应任务名额（与 body 写名额独立）。满额 = 对端迟迟不给
+            // 响应头 → 阻塞上传泵（背压），pending POST future / QUIC 流不再无界增长。
+            // 先取响应名额再判轮换：名额可能阻塞，轮换判定须尽量贴近实际投递。
+            let Ok(resp_permit) = pending_responses.clone().acquire_owned().await else {
+                crate::hot_log!(
+                    DEBUG,
+                    "pending POST response semaphore closed, terminating h3 packet-up upload"
+                );
+                break;
+            };
+
             // Go dialer.go:512-515：每个 POST 扣一次 `LeftRequests`；扣到 ≤0 或
             // `UnreusableAt` 已过 ⇒ 为**本次及后续 POST** 换一条同源客户端
             // （GET 下载流仍在原 QUIC 连接上，Go 语义同）。
@@ -707,13 +771,24 @@ where
             let base_uri = base_uri_for_task.clone();
             let session_id = session_id_for_task.clone();
             posts.spawn(async move {
+                // 响应名额持有到任务完成（响应头/响应体到达或超时取消），与
+                // `finish()` 即释的写名额解耦（bd jz351 C4）。
+                let _response_permit = resp_permit;
                 // 名额装进槽随流走：`finish()`（请求流终结）即释，Drop 兜底幂等
                 // （bd jz351 C4）——响应头/收尾不再占名额。
                 let slot: PermitSlot = Arc::new(parking_lot::Mutex::new(Some(permit)));
-                client_for_post
-                    .conn
-                    .post_packet(&base_uri, &session_id, &seq_str, payload, Some(slot))
-                    .await
+                // LeftRequests 的扣减已前移到泵循环（轮换判定需要，见上）。
+                post_with_timeout(
+                    client_for_post.conn.post_packet(
+                        &base_uri,
+                        &session_id,
+                        &seq_str,
+                        payload,
+                        Some(slot),
+                    ),
+                    POST_RESPONSE_TIMEOUT,
+                )
+                .await
             });
         }
 
@@ -1496,5 +1571,30 @@ mod tests {
         assert_eq!(payloads.len(), 2, "两块数据都必须到达（split 后不 reserve 只到一块）");
         assert_eq!(&payloads[0][..], &[b'A'; CHUNK]);
         assert_eq!(&payloads[1][..], &[b'B'; CHUNK]);
+    }
+
+    /// issue #39：对端扣住响应头 → deadline 到点取消请求 future 并返回 typed 错误
+    /// （`pending` future 永不完成，deadline 必达）。
+    #[tokio::test]
+    async fn post_with_timeout_cancels_stalled_response() {
+        let deadline = Duration::from_millis(10);
+        let result = post_with_timeout(std::future::pending::<Result<()>>(), deadline).await;
+        match result {
+            Err(SplitHttpError::PostResponseTimeout(timeout)) => assert_eq!(timeout, deadline),
+            other => {
+                panic!("stalled response must time out with PostResponseTimeout, got {other:?}")
+            },
+        }
+    }
+
+    /// 对照：正常完成的 POST 不被 deadline 影响（原样透传结果）。
+    #[tokio::test]
+    async fn post_with_timeout_passes_fast_result_through() {
+        let deadline = Duration::from_millis(10);
+        assert!(post_with_timeout(async { Ok(()) }, deadline).await.is_ok());
+        assert!(matches!(
+            post_with_timeout(async { Err(SplitHttpError::BadStatus(500)) }, deadline).await,
+            Err(SplitHttpError::BadStatus(500))
+        ));
     }
 }

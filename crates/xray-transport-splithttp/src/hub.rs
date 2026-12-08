@@ -214,8 +214,8 @@ impl HubListener {
 
     /// 运行 accept 循环（消费 self）。每个 TCP 连接 spawn 一个 hyper http1 服务。
     ///
-    /// 返回条件：listener 被关闭（IO 错误）；或 `scMaxEachPostBytes` 非法
-    /// （[`SplitHttpError::InvalidConfig`]，进循环前即返回）。
+    /// 返回条件：listener 被关闭（IO 错误）；或 `scMaxEachPostBytes` / `scMaxBufferedPosts`
+    /// 非法（[`SplitHttpError::InvalidConfig`]，进循环前即返回）。
     pub async fn serve(self) -> Result<()> {
         // bd imhvg(b)：`serverMaxHeaderBytes` → h1 head 缓冲上限 + h2
         // SETTINGS_MAX_HEADER_LIST_SIZE（与 TLS 路径 serve_http_conn 同源）。
@@ -232,7 +232,7 @@ impl HubListener {
             local_addr: self.local_addr,
             sessions: Arc::clone(&self.sessions),
             conn_handler: Arc::clone(&self.conn_handler),
-            max_buffered_posts: self.config.normalized_sc_max_buffered_posts() as usize,
+            max_buffered_posts: self.config.sc_max_buffered_posts_limit()?,
             sc_max_each_post_bytes: self.config.sc_max_each_post_bytes_limit()?,
         });
         // §3.5.6 ①类：每 TCP 连接的 hyper 服务任务归 hub 托管口（listener close

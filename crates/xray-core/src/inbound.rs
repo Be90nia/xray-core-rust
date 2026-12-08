@@ -659,7 +659,15 @@ async fn handle_udp_associate(
                     }
                 };
                 // 编码响应帧（BND.ADDR = 响应来源地址），回发 expected（客户端）
-                let resp = encode_udp_packet(&destination_to_socks_addr(&source), &payload);
+                // GH #513：域名 > 255 不可编码 → 丢该包（不发半帧）。
+                let resp = match encode_udp_packet(&destination_to_socks_addr(&source), &payload)
+                {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "socks udp response encode failed; dropping");
+                        continue;
+                    },
+                };
                 if relay.send_to_expected(&resp).await.is_err() {
                     tracing::debug!("socks udp send_to client failed");
                 }
@@ -1162,7 +1170,11 @@ where
     if let Some(host) = resolve_request_host(&hs.target, &forward_headers) {
         forward_headers.insert("host".into(), vec![host]);
     }
-    let request_head = build_forwarded_request(&hs.method, &path, &forward_headers);
+    // GH #606：转发头的 TE 由**同一** body 定界判定驱动（`plan_request_framing`
+    // 已按 Go `parseTransferEncoding` 严格拒非法编码），不得二次猜。
+    let request_chunked = matches!(body_plan, RequestBodyPlan::Chunked);
+    let request_head =
+        build_forwarded_request(&hs.method, &path, &forward_headers, request_chunked);
 
     // 2. 创建 pipe 对，dispatch：生产 DefaultDispatcher::dispatch_link 内部 spawn
     //    后台任务后立即返回（link 由后台持有）；no-handler/后台 dial 失败表现为 下行零字节结束 →
@@ -10224,7 +10236,7 @@ mod tests {
         //    socket 已被丢弃，此步超时）
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = SocksAddr { host: Host::Ipv4(Ipv4Addr::new(8, 8, 8, 8)), port: 53 };
-        client.send_to(&encode_udp_packet(&target, b"ping"), relay_addr).await.unwrap();
+        client.send_to(&encode_udp_packet(&target, b"ping").unwrap(), relay_addr).await.unwrap();
 
         let mut rbuf = [0u8; 1500];
         let (n, _) =
@@ -11630,7 +11642,7 @@ mod tests {
 
         // 客户端 → relay socket：SOCKS5 UDP 请求帧（目标仅作路由地址，不打真实包）
         let target = SocksAddr { host: Host::Ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)), port: 53 };
-        client.send_to(&encode_udp_packet(&target, b"ping"), relay_addr).await.unwrap();
+        client.send_to(&encode_udp_packet(&target, b"ping").unwrap(), relay_addr).await.unwrap();
 
         // 响应必须是 MarkerUdpDispatch 写回的标记帧（raw 直连路径给不出）
         let mut rbuf = [0u8; 1500];
@@ -11707,7 +11719,7 @@ mod tests {
 
     fn udp_test_frame(payload: &[u8]) -> Vec<u8> {
         let target = SocksAddr { host: Host::Ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)), port: 53 };
-        encode_udp_packet(&target, payload)
+        encode_udp_packet(&target, payload).expect("socks udp frame encodes")
     }
 
     /// wq16g：relay 只接受客户端源**端口**——同 IP 不同端口的冒充帧必须被丢弃
@@ -11880,7 +11892,7 @@ mod tests {
         let target = SocksAddr { host: Host::Ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)), port: 53 };
         let t0 = std::time::Instant::now();
         while t0.elapsed() < std::time::Duration::from_millis(400) {
-            let _ = client.send_to(&encode_udp_packet(&target, b"ping"), relay_addr).await;
+            let _ = client.send_to(&encode_udp_packet(&target, b"ping").unwrap(), relay_addr).await;
             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         }
         assert!(!task.is_finished(), "active relay must survive beyond one idle window");

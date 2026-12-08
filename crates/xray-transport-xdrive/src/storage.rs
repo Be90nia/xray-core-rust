@@ -23,6 +23,36 @@ pub struct Entry {
     pub inline: Option<Vec<u8>>,
 }
 
+/// 序号窗口列举结果（GH #732 / bd 8da8i）：只带序号落在 `[from, from + limit]`
+/// 的条目，外加「窗口之后还有条目」位（读侧空洞判定用 `ahead`）。
+#[derive(Debug, Default)]
+pub struct SegmentWindow {
+    pub entries: Vec<Entry>,
+    /// 存在序号 > `from + limit` 的条目（列举没有把全部历史/全量目录拉回内存）。
+    pub ahead: bool,
+}
+
+impl SegmentWindow {
+    /// 从全量列举过滤窗口（缺省契约实现；远端分页后端应覆写为 start-after）。
+    #[must_use]
+    pub fn from_listing(listed: Vec<Entry>, from: i64, limit: usize) -> Self {
+        let until = from.saturating_add(i64::try_from(limit).unwrap_or(i64::MAX));
+        let mut window = Self { entries: Vec::new(), ahead: false };
+        for entry in listed {
+            let Some(seq) = crate::wal::parse_entry(&entry.name) else { continue };
+            if seq < from {
+                continue; // 已消费的历史段：不占本轮状态
+            }
+            if seq > until {
+                window.ahead = true;
+                continue;
+            }
+            window.entries.push(entry);
+        }
+        window
+    }
+}
+
 /// 对象存储后端契约（Go `Storage` 接口）。
 ///
 /// 取消语义：Go 每方法带 ctx；Rust 侧取消由任务层的 scope 令牌表达（存储操作
@@ -40,6 +70,20 @@ pub trait Storage: Send + Sync {
     /// 列出 prefix 一级目录下的条目（名不含路径；Go `os.ReadDir` 单级语义，
     /// 名称按字典序）。
     async fn list(&self, prefix: &str) -> io::Result<Vec<Entry>>;
+
+    /// 序号窗口列举（GH #732 / bd 8da8i）：只返回 `[from, from + limit]` 内的
+    /// 条目 +「窗口之后还有条目」位，读侧不必把整段历史拉回内存。
+    ///
+    /// 缺省实现过滤 [`Storage::list`]（local/template/drive 的目录/查询本就单次
+    /// 读取）；分页远端（S3）覆写为 start-after + 提前停页。
+    async fn list_window(
+        &self,
+        prefix: &str,
+        from: i64,
+        limit: usize,
+    ) -> io::Result<SegmentWindow> {
+        Ok(SegmentWindow::from_listing(self.list(prefix).await?, from, limit))
+    }
 
     async fn close(&self) -> io::Result<()>;
 

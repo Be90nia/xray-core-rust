@@ -36,17 +36,16 @@ async fn push_after_completed_close_returns_queue_closed() {
 /// #49 场景 1+2：close 在并发 send 完成前 drain——被 close 丢弃的包必须报错，
 /// 绝不 ack 成功；drain 到的缓冲包必须全部保留。
 ///
-/// 确定性构造：先填满 channel（cap 64，`UploadQueue::new` 硬编码），第 65 个
-/// push 手动 poll 驱动到 Pending（挂起在 send 上，waker 已注册）；随后完整跑完
-/// close（drain 64 缓冲包 → 置位 closed → drop receiver）。racing push 复查时
+/// 确定性构造：先填满 channel（容量 = `UploadQueue::new` 的 max_packets），第
+/// cap+1 个 push 手动 poll 驱动到 Pending（挂起在 send 上，waker 已注册）；随后
+/// 完整跑完 close（drain 缓冲包 → 置位 closed → drop receiver）。racing push 复查时
 /// receiver 已消失：包从未进入缓冲（tokio 把包原样退还调用方）→ 必须
 /// `QueueClosed`。
 #[tokio::test]
 async fn close_drains_buffered_packets_and_rejects_suspended_push() {
-    let q = Arc::new(UploadQueue::new(64));
-    // upload_queue.rs `mpsc::channel(64)`（new() 硬编码；改容量时本测试的
-    // 「Pending 断言」会先红，即维护信号）。
+    // channel 容量与 reorder 堆上限同为 max_packets（GH #570，对齐 Go）。
     const CHANNEL_CAP: u64 = 64;
+    let q = Arc::new(UploadQueue::new(CHANNEL_CAP as usize));
     for i in 0..CHANNEL_CAP {
         q.push(Packet::new(vec![i as u8], i)).await.unwrap();
     }

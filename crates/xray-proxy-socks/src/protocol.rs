@@ -151,11 +151,12 @@ impl SocksAddr {
 ///
 /// 格式：`[ATYP][addr...][port BE 2 字节]`。对应 Go `addrParser.WriteAddressPort`。
 ///
-/// # 返回
+/// # Errors
 ///
-/// 写入的总字节数。
-#[must_use]
-pub fn write_address_port(buf: &mut Vec<u8>, addr: &SocksAddr) -> usize {
+/// `ATYP=Domain` 且域名超过 255 字节（一字节长度字段表达不了）：整帧拒绝、
+/// `buf` **一字节不动**。RFC 1928 §5 要求长度字段后的域名字节数精确匹配——
+/// 截断或钳位会让接收端把域名尾部当端口（GH #513）。
+pub fn write_address_port(buf: &mut Vec<u8>, addr: &SocksAddr) -> Result<usize> {
     let start = buf.len();
     match &addr.host {
         Host::Ipv4(ip) => {
@@ -167,17 +168,23 @@ pub fn write_address_port(buf: &mut Vec<u8>, addr: &SocksAddr) -> usize {
             buf.extend_from_slice(&ip.octets());
         },
         Host::Domain(domain) => {
-            buf.push(ATYP_DOMAIN);
             let bytes = domain.as_bytes();
-            // 域名长度 1 字节（域名最大 255 字节）
-            buf.push(bytes.len().min(255) as u8);
+            // 先校验再落笔：失败不得留半帧（长度字节 1 个 octet，上限 255）。
+            if bytes.len() > usize::from(u8::MAX) {
+                return Err(SocksError::InvalidFrame(format!(
+                    "domain length {} exceeds the one-byte ATYP length limit (255)",
+                    bytes.len()
+                )));
+            }
+            buf.push(ATYP_DOMAIN);
+            buf.push(bytes.len() as u8);
             buf.extend_from_slice(bytes);
         },
     }
     // port BE 2 字节
     buf.push((addr.port >> 8) as u8);
     buf.push((addr.port & 0xFF) as u8);
-    buf.len() - start
+    Ok(buf.len() - start)
 }
 
 /// 从字节切片解析 SOCKS5 addr+port。返回解析后的 [`SocksAddr`] + 消耗的字节数。
@@ -299,18 +306,21 @@ pub fn is_valid_domain_bytes(bytes: &[u8]) -> bool {
 /// 格式：`[RSV(2)][FRAGMENT(1)][addr+port][payload]`。
 ///
 /// `payload` 过大时返回空 payload（与 Go `b.Clear()` 一致，丢弃过大包）。
-#[must_use]
-pub fn encode_udp_packet(addr: &SocksAddr, payload: &[u8]) -> Vec<u8> {
+///
+/// # Errors
+///
+/// 地址无法编码（域名 > 255 字节，GH #513）——此时返回 `Err`，绝不发半帧。
+pub fn encode_udp_packet(addr: &SocksAddr, payload: &[u8]) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(3 + 32 + payload.len());
     // RSV(2) + FRAGMENT=0
     buf.push(0x00);
     buf.push(0x00);
     buf.push(0x00);
-    let _ = write_address_port(&mut buf, addr);
+    write_address_port(&mut buf, addr)?;
     // ponytail: Go 端如果缓冲不足会丢弃数据。Rust 端用 Vec 动态扩展，
     // 不会触发"缓冲不足"丢弃路径。如需限制大小，由调用方在调用前校验。
     buf.extend_from_slice(payload);
-    buf
+    Ok(buf)
 }
 
 /// 解码 SOCKS5 UDP 包。对应 Go `DecodeUDPPacket`。
@@ -354,7 +364,7 @@ mod tests {
     fn write_parse_ipv4_roundtrip() {
         let addr = SocksAddr::ipv4(Ipv4Addr::new(1, 2, 3, 4), 8080);
         let mut buf = Vec::new();
-        let n = write_address_port(&mut buf, &addr);
+        let n = write_address_port(&mut buf, &addr).unwrap();
         assert_eq!(n, 1 + 4 + 2); // ATYP + IPv4 + port
         assert_eq!(buf[0], ATYP_IPV4);
         let (parsed, consumed) = parse_address_port(&buf).unwrap();
@@ -366,18 +376,44 @@ mod tests {
     fn write_parse_ipv6_roundtrip() {
         let addr = SocksAddr::ipv6(Ipv6Addr::LOCALHOST, 443);
         let mut buf = Vec::new();
-        let n = write_address_port(&mut buf, &addr);
+        let n = write_address_port(&mut buf, &addr).unwrap();
         assert_eq!(n, 1 + 16 + 2);
         assert_eq!(buf[0], ATYP_IPV6);
         let (parsed, _) = parse_address_port(&buf).unwrap();
         assert_eq!(parsed, addr);
     }
 
+    /// GH #513：域名 > 255 字节无法用一字节长度字段表达——拒绝且**不留半帧**
+    /// （截断/钳位会让接收端把域名尾部当端口）。
+    #[test]
+    fn write_rejects_domain_longer_than_255() {
+        // 255 字节 = 合法上界，round-trip 逐字节不变。
+        let max = SocksAddr::domain("a".repeat(255), 1080);
+        let mut buf = Vec::new();
+        let n = write_address_port(&mut buf, &max).expect("255-byte domain encodes");
+        assert_eq!(buf[1], 255);
+        assert_eq!(n, 1 + 1 + 255 + 2);
+        let (parsed, consumed) = parse_address_port(&buf).unwrap();
+        assert_eq!(parsed, max);
+        assert_eq!(consumed, n);
+
+        // 256 字节 = 确定性错误；输出缓冲一字节不动（无半帧可被误解）。
+        let too_long = SocksAddr::domain("a".repeat(256), 80);
+        let mut buf = vec![0xAAu8; 3];
+        let err = write_address_port(&mut buf, &too_long).unwrap_err();
+        assert!(matches!(err, SocksError::InvalidFrame(_)), "{err:?}");
+        assert_eq!(buf, vec![0xAAu8; 3], "failed encode must not touch the buffer");
+
+        // UDP 帧编码（RSV/FRAG + addr + payload）同样传播该错误。
+        let err = encode_udp_packet(&too_long, b"payload").unwrap_err();
+        assert!(matches!(err, SocksError::InvalidFrame(_)), "{err:?}");
+    }
+
     #[test]
     fn write_parse_domain_roundtrip() {
         let addr = SocksAddr::domain("example.com", 443);
         let mut buf = Vec::new();
-        let n = write_address_port(&mut buf, &addr);
+        let n = write_address_port(&mut buf, &addr).unwrap();
         assert_eq!(n, 1 + 1 + 11 + 2);
         assert_eq!(buf[0], ATYP_DOMAIN);
         let (parsed, _) = parse_address_port(&buf).unwrap();
@@ -500,7 +536,7 @@ mod tests {
     fn encode_decode_udp_roundtrip_ipv4() {
         let addr = SocksAddr::ipv4(Ipv4Addr::new(10, 0, 0, 1), 51820);
         let payload = b"hello world";
-        let packet = encode_udp_packet(&addr, payload);
+        let packet = encode_udp_packet(&addr, payload).unwrap();
         // 3 header + 7 addr + 11 payload = 21
         assert_eq!(packet.len(), 3 + 7 + payload.len());
         let (parsed_addr, parsed_payload) = decode_udp_packet(&packet).unwrap();
@@ -512,7 +548,7 @@ mod tests {
     fn encode_decode_udp_roundtrip_domain() {
         let addr = SocksAddr::domain("vpn.example.com", 443);
         let payload = [0xDE, 0xAD, 0xBE, 0xEF];
-        let packet = encode_udp_packet(&addr, &payload);
+        let packet = encode_udp_packet(&addr, &payload).unwrap();
         let (parsed_addr, parsed_payload) = decode_udp_packet(&packet).unwrap();
         assert_eq!(parsed_addr, addr);
         assert_eq!(parsed_payload, payload);
@@ -520,7 +556,7 @@ mod tests {
 
     #[test]
     fn decode_udp_rejects_fragment() {
-        let mut packet = encode_udp_packet(&SocksAddr::ipv4(Ipv4Addr::LOCALHOST, 80), &[]);
+        let mut packet = encode_udp_packet(&SocksAddr::ipv4(Ipv4Addr::LOCALHOST, 80), &[]).unwrap();
         packet[2] = 1; // FRAGMENT = 1
         let err = decode_udp_packet(&packet).unwrap_err();
         assert!(matches!(err, SocksError::UdpPacketError(_)));
@@ -535,7 +571,7 @@ mod tests {
     #[test]
     fn encode_udp_empty_payload() {
         let addr = SocksAddr::ipv4(Ipv4Addr::LOCALHOST, 80);
-        let packet = encode_udp_packet(&addr, &[]);
+        let packet = encode_udp_packet(&addr, &[]).unwrap();
         let (_, payload) = decode_udp_packet(&packet).unwrap();
         assert!(payload.is_empty());
     }

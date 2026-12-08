@@ -37,6 +37,11 @@ pub enum SplitHttpError {
     #[error("packet queue too large: max={max}, current={current}")]
     PacketQueueTooLarge { max: usize, current: usize },
 
+    /// 服务端：流式上传请求体在完整结束前读失败（连接重置/截断），不是正常 EOF
+    /// （issue #42——截断上传不得被 dispatcher 当成客户端半关闭）。
+    #[error("splithttp upload stream failed: {0}")]
+    StreamBodyError(String),
+
     /// hyper HTTP 错误（连接、协议、IO）。
     #[error("splithttp hyper error: {0}")]
     Hyper(String),
@@ -44,6 +49,10 @@ pub enum SplitHttpError {
     /// HTTP 状态码非 200（包上传/下载流收到错误响应）。
     #[error("splithttp bad status: {0}")]
     BadStatus(u16),
+
+    /// packet-up POST 在 deadline 内未收到响应头（issue #39）：请求 future 已取消。
+    #[error("splithttp packet-up response timed out after {0:?}")]
+    PostResponseTimeout(std::time::Duration),
 
     /// 无效 URL 构造。
     #[error("invalid url: {0}")]

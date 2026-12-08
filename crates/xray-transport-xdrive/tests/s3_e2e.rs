@@ -133,13 +133,16 @@ fn list_response(st: &mut MockState, params: &BTreeMap<String, String>) -> Respo
     let prefix = params.get("prefix").cloned().unwrap_or_default();
     let delimiter = params.get("delimiter").cloned().unwrap_or_default();
     let token = params.get("continuation-token").cloned().unwrap_or_default();
+    let start_after = params.get("start-after").cloned().unwrap_or_default();
     let requested = params.get("max-keys").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1000);
     st.lists += 1;
     st.list_tokens.push(token.clone());
     let page_size = st.page_size.unwrap_or(1000).min(requested).max(1);
 
     let mut items: Vec<(String, bool)> = Vec::new();
-    for key in st.objects.keys().filter(|k| k.starts_with(&prefix)) {
+    for key in
+        st.objects.keys().filter(|k| k.starts_with(&prefix) && k.as_str() > start_after.as_str())
+    {
         if !delimiter.is_empty() {
             if let Some(idx) = key[prefix.len()..].find(&delimiter) {
                 let group =
@@ -443,6 +446,25 @@ async fn list_objects_v2_pagination_walks_every_page() {
     assert!(st.list_tokens[1..].iter().all(|t| !t.is_empty()), "{:?}", st.list_tokens);
     assert_ne!(st.list_tokens[1], st.list_tokens[2], "the continuation-token must advance");
     assert_eq!(st.unsigned, 0);
+}
+
+/// 窗口列举（GH #732）：`start-after` 跳过历史段、见到窗口后的键即停页。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_window_skips_stale_prefix_and_stops_at_window() {
+    let server = MockServer::start().await;
+    server.state.lock().await.page_size = Some(2);
+    let storage = new_storage(&s3_settings(server.port));
+    for seq in 0..16 {
+        storage.put(&format!("d/{seq:09}.seg"), b"x").await.expect("put");
+    }
+
+    let window = storage.list_window("d", 10, 2).await.expect("list_window");
+    let names: Vec<&str> = window.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["000000010.seg", "000000011.seg", "000000012.seg"]);
+    assert!(window.ahead, "窗口之后仍有键必须报 ahead");
+    let st = server.state.lock().await;
+    assert_eq!(st.list_tokens[0], "", "start-after 不占用 continuation-token");
+    assert!(st.lists <= 2, "窗口列举必须提前停页，实际 {} 页", st.lists);
 }
 
 /// 分页防环（验收②）：服务端恒回同一 NextContinuationToken ⇒ 第二跳即显式失败，

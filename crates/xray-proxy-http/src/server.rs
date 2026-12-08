@@ -232,6 +232,7 @@ pub fn build_forwarded_request(
     method: &str,
     path: &str,
     headers: &HashMap<String, Vec<String>>,
+    chunked: bool,
 ) -> Vec<u8> {
     // 删除集 = hop-by-hop 固定名单 + `Connection` 头点名的其它头。
     let mut named: Vec<String> = Vec::new();
@@ -264,9 +265,8 @@ pub fn build_forwarded_request(
     }
 
     // transferWriter：chunked 优先（`shouldSendContentLength` 在 chunked 时返 false）。
-    let chunked = headers.get("transfer-encoding").is_some_and(|values| {
-        values.len() == 1 && trim_ows(&values[0]).eq_ignore_ascii_case("chunked")
-    });
+    // `chunked` 由调用方按 [`parse_transfer_encoding`] 的**同一判定**传入——
+    // 读体方式与转发头必须同源，否则两侧帧定义分叉（GH #606）。
     if chunked {
         buf.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
     } else if let Some(n) = first("content-length")
@@ -578,11 +578,38 @@ enum PlainOutcome {
 /// 正常慢响应（数据持续到达）不受影响。
 const UPSTREAM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 头里是否声明 chunked 传输编码（请求体/响应体通用判定）。
-fn headers_indicate_chunked(headers: &HashMap<String, Vec<String>>) -> bool {
-    headers
-        .get("transfer-encoding")
-        .is_some_and(|vals| vals.iter().any(|v| v.to_ascii_lowercase().contains("chunked")))
+/// Transfer-Encoding 判定（请求体/响应体共用，GH #606）。
+///
+/// 对齐 Go `net/http` `transferReader.parseTransferEncoding`（transfer.go）：
+/// 只接受**一个** `Transfer-Encoding` 字段且值恰为 `chunked`（OWS 无关）。
+/// 旧实现用子串匹配：`gzip, chunked` 被当 chunked 读体，而转发头侧只认
+/// 恰好 `chunked` → 本端按 chunked 帧读、上游按普通字节读，帧定义分叉
+/// （请求走私 / 响应错位面）。
+///
+/// `Ok(true)` = chunked 定界；`Ok(false)` = 无 TE（含 HTTP/1.0 忽略语义）；
+/// `Err` = Go 同样拒绝的编码（请求侧 = `ReadRequest` 失败断链，响应侧 = 503）。
+pub fn parse_transfer_encoding(
+    headers: &HashMap<String, Vec<String>>,
+    http_version: HttpVersion,
+) -> Result<bool> {
+    let Some(values) = headers.get("transfer-encoding") else {
+        return Ok(false);
+    };
+    // Go `parseTransferEncoding`：`!protoAtLeast(1, 1)`（HTTP/1.0）忽略该头。
+    if http_version == HttpVersion::H10 {
+        return Ok(false);
+    }
+    // Go：支持面刻意最窄（nginx 同款）——多字段/多值一律拒。
+    if values.len() != 1 {
+        return Err(HttpProxyError::Protocol(format!("too many transfer encodings: {values:?}")));
+    }
+    if !trim_ows(&values[0]).eq_ignore_ascii_case("chunked") {
+        return Err(HttpProxyError::Protocol(format!(
+            "unsupported transfer encoding: {:?}",
+            values[0]
+        )));
+    }
+    Ok(true)
 }
 
 /// plain HTTP 转发（对应 Go `handlePlainHTTP`）。
@@ -612,12 +639,16 @@ where
     // 完整转发。本实现同响应侧口径：chunked **帧原样透传**（size 行/数据/CRLF/
     // trailer 逐帧复制，不解码不重编码），终止块即请求体结束（bd yhyjn：此前
     // 直接 400，`curl -T -` 式流式上传必失败）。
-    // TE 在场时 CL 一并剥除——Go `fixLength` chunked 优先，两者并存是请求走私面。
-    let req_chunked = headers_indicate_chunked(&hs.headers);
+    // GH #606：TE 判定与转发头写出共用 [`parse_transfer_encoding`]——非法/组合
+    // 编码整条拒绝（Go `ReadRequest` 失败即断链），不再子串匹配当 chunked。
+    let req_chunked = parse_transfer_encoding(&hs.headers, hs.http_version)?;
+    // Go `fixLength`：CL 校验在 chunked 分支**之前**——TE+非法/矛盾 CL 照样整条拒。
+    let declared_len = parse_content_length(&hs.headers)?;
     if req_chunked {
+        // RFC 9112 §6.3：TE 覆盖 CL——转发的头里剥除 CL（Go `header.Del`）。
         hs.headers.remove("content-length");
     }
-    let req_body_len = parse_content_length(&hs.headers)?;
+    let req_body_len = if req_chunked { None } else { declared_len };
 
     // Go `handlePlainHTTP`：`request.Host = request.URL.Host`（绝对 URI 的 host
     // 优先，origin-form 时即 Host 头）→ 转发请求的 Host 头用同一个值。
@@ -630,7 +661,7 @@ where
     let mut upstream = BufReader::new(dial_destination(&hs.dest).await?);
 
     // requestDone：Connection: close + 请求头（体在下面与响应读取并发泵）
-    let forwarded = build_forwarded_request(&hs.method, &path, &hs.headers);
+    let forwarded = build_forwarded_request(&hs.method, &path, &hs.headers, req_chunked);
     upstream.write_all(&forwarded).await?;
 
     // Go `handlePlainHTTP` 用 `task.Run(requestDone, responseDone)` 并发写请求体与
@@ -682,7 +713,18 @@ where
             Ok(Ok(resp)) => resp,
         };
 
-        let chunked_resp = headers_indicate_chunked(&resp.headers);
+        // GH #606：响应侧同一条严格 TE 判定。Go `ReadResponse` 对非法/组合编码
+        // 报错 → Xray 回 503（与非法状态行/CL 同路），不得按子串猜成 chunked。
+        let resp_version =
+            parse_http_version(resp.status_line.split(' ').next().unwrap_or_default());
+        let chunked_resp = match parse_transfer_encoding(&resp.headers, resp_version) {
+            Ok(chunked) => chunked,
+            Err(_) => {
+                response_started = true;
+                let _ = client_write.write_all(RESPONSE_SERVICE_UNAVAILABLE).await;
+                return Ok::<PlainOutcome, HttpProxyError>(PlainOutcome::WaitAnother);
+            },
+        };
         // 非法 Content-Length 属上游协议错 → 同 503 路径
         let declared_len = match parse_content_length(&resp.headers) {
             Ok(len) => len,
@@ -1706,6 +1748,12 @@ mod tests {
         assert!(parse_content_length(&h).is_err(), "malformed value must error");
         h.insert("content-length".into(), vec!["-1".into()]);
         assert!(parse_content_length(&h).is_err(), "negative must error");
+        // 重复字段（GH #606 的 TE+CL 组合面）：同值折叠接受（Go `fixLength`
+        // dedupe），冲突值拒绝——Go 实测断链。
+        h.insert("content-length".into(), vec!["7".into(), "7".into()]);
+        assert_eq!(parse_content_length(&h).unwrap(), Some(7));
+        h.insert("content-length".into(), vec!["7".into(), "8".into()]);
+        assert!(parse_content_length(&h).is_err(), "conflicting values must error");
     }
 
     #[test]
@@ -2119,7 +2167,7 @@ mod tests {
         headers.insert("host".into(), vec!["h".into()]);
         headers.insert("x-bin".into(), vec!["\u{e9}\u{ff}".into()]);
         headers.insert("x-utf8".into(), vec!["\u{e4}\u{b8}\u{ad}".into()]);
-        let req = build_forwarded_request("GET", "/t2/%E9", &headers);
+        let req = build_forwarded_request("GET", "/t2/%E9", &headers, false);
         // 转发字节本就可能是非法 UTF-8（这正是本票要保真的），故只按字节断言
         assert!(req.starts_with(b"GET /t2/%E9 HTTP/1.1\r\n"), "request line: {req:?}");
         assert!(find_bytes(&req, b"X-Bin: \xe9\xff\r\n"), "非 UTF-8 头值必须原样写上游: {req:?}");
@@ -2161,7 +2209,7 @@ mod tests {
         headers.insert("user-agent".into(), vec!["curl/8.0".into()]);
         headers.insert("proxy-authorization".into(), vec!["Basic abc".into()]);
 
-        let req = build_forwarded_request("GET", "/path", &headers);
+        let req = build_forwarded_request("GET", "/path", &headers, false);
         let req_str = String::from_utf8(req).unwrap();
 
         assert!(req_str.starts_with("GET /path HTTP/1.1\r\n"));
@@ -2178,7 +2226,7 @@ mod tests {
         headers.insert("host".into(), vec!["api.example.com".into()]);
         headers.insert("content-length".into(), vec!["42".into()]);
 
-        let req = build_forwarded_request("POST", "/submit", &headers);
+        let req = build_forwarded_request("POST", "/submit", &headers, false);
         let req_str = String::from_utf8(req).unwrap();
 
         assert!(req_str.starts_with("POST /submit HTTP/1.1\r\n"));
@@ -2198,7 +2246,7 @@ mod tests {
         headers.insert("host".into(), vec!["echo.example".into()]);
         headers.insert("transfer-encoding".into(), vec!["chunked".into()]);
 
-        let req = build_forwarded_request("POST", "/upload", &headers);
+        let req = build_forwarded_request("POST", "/upload", &headers, true);
         let req_str = String::from_utf8(req).unwrap();
 
         assert_eq!(
@@ -2215,7 +2263,7 @@ mod tests {
         headers.insert("host".into(), vec!["api.example.com".into()]);
         headers.insert("cookie".into(), vec!["a=1".into(), "b=2".into()]);
 
-        let req = build_forwarded_request("GET", "/", &headers);
+        let req = build_forwarded_request("GET", "/", &headers, false);
         let req_str = String::from_utf8(req).unwrap();
 
         assert!(req_str.contains("Cookie: a=1\r\n"));
@@ -2239,7 +2287,7 @@ mod tests {
                         X-Mixed-Case: v\r\nZeta: 1\r\n\r\n";
         // 连跑 5 次必须逐字节一致（HashMap 随机种子不得泄到 wire）
         for _ in 0..5 {
-            let req = build_forwarded_request("GET", "/cl", &headers);
+            let req = build_forwarded_request("GET", "/cl", &headers, false);
             assert_eq!(String::from_utf8(req).unwrap(), expected);
         }
     }
@@ -2254,7 +2302,7 @@ mod tests {
         headers.insert("x-custom".into(), vec!["v".into()]);
         headers.insert("x-kept".into(), vec!["v".into()]);
 
-        let req = build_forwarded_request("GET", "/", &headers);
+        let req = build_forwarded_request("GET", "/", &headers, false);
         let req_str = String::from_utf8(req).unwrap();
 
         assert!(!req_str.to_ascii_lowercase().contains("x-custom"), "get: {req_str:?}");
@@ -2270,10 +2318,11 @@ mod tests {
         headers.insert("host".into(), vec!["h".into()]);
         headers.insert("content-length".into(), vec!["0".into()]);
 
-        let get = String::from_utf8(build_forwarded_request("GET", "/", &headers)).unwrap();
+        let get = String::from_utf8(build_forwarded_request("GET", "/", &headers, false)).unwrap();
         assert_eq!(get, "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
 
-        let post = String::from_utf8(build_forwarded_request("POST", "/", &headers)).unwrap();
+        let post =
+            String::from_utf8(build_forwarded_request("POST", "/", &headers, false)).unwrap();
         assert_eq!(
             post,
             "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -2763,6 +2812,129 @@ mod tests {
         .await;
         assert!(client_resp.starts_with("HTTP/1.1 400"), "got: {client_resp}");
         assert_eq!(outcome, PlainOutcome::Close);
+    }
+
+    /// GH #606：TE 判定与 Go `transferReader.parseTransferEncoding` 同语义——
+    /// 只认单个 `chunked`；子串/组合/重复/空值一律拒；HTTP/1.0 忽略该头。
+    #[test]
+    fn parse_transfer_encoding_matches_go() {
+        let mk = |values: &[&str]| -> HashMap<String, Vec<String>> {
+            [("transfer-encoding".to_string(), values.iter().map(|v| (*v).to_string()).collect())]
+                .into_iter()
+                .collect()
+        };
+        assert!(!parse_transfer_encoding(&HashMap::new(), HttpVersion::H11).unwrap());
+        // 精确 chunked（大小写 / OWS 无关）
+        for ok in ["chunked", "CHUNKED", " chunked\t"] {
+            assert!(parse_transfer_encoding(&mk(&[ok]), HttpVersion::H11).unwrap(), "{ok:?}");
+        }
+        // Go 拒绝：子串、组合、空值、identity、重复 coding、重复字段
+        for bad in
+            ["xchunked", "gzip, chunked", "chunked, gzip", "chunked, chunked", "", "identity"]
+        {
+            assert!(
+                parse_transfer_encoding(&mk(&[bad]), HttpVersion::H11).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert!(parse_transfer_encoding(&mk(&["chunked", "chunked"]), HttpVersion::H11).is_err());
+        // HTTP/1.0：忽略 TE（不拒绝、也不按 chunked 定界）
+        assert!(!parse_transfer_encoding(&mk(&["gzip, chunked"]), HttpVersion::H10).unwrap());
+    }
+
+    /// GH #606：非法 TE 的请求在**拨上游之前**整条拒绝（Go `ReadRequest` 失败断链），
+    /// 不再「按 chunked 读体、转发头却不带 TE」造成两侧帧定义分叉。
+    #[tokio::test]
+    async fn plain_http_request_rejects_invalid_transfer_encoding_before_dial() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        for bad in ["gzip, chunked", "xchunked", ""] {
+            let (client_side, _client_keepalive) = tokio::io::duplex(4096);
+            let mut server_stream = tokio::io::BufReader::new(client_side);
+            let mut hs = HandshakeResult {
+                dest: parse_host_port(&format!("127.0.0.1:{}", upstream_addr.port()), 80).unwrap(),
+                method: "POST".into(),
+                target: format!("http://127.0.0.1:{}/up", upstream_addr.port()),
+                http_version: HttpVersion::H11,
+                headers: [
+                    ("host".to_string(), vec!["127.0.0.1".to_string()]),
+                    ("transfer-encoding".to_string(), vec![bad.to_string()]),
+                ]
+                .into_iter()
+                .collect(),
+            };
+            let err = handle_plain_http(&mut server_stream, &mut hs).await.unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported transfer encoding"),
+                "bad={bad:?}: {err}"
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), upstream_listener.accept())
+                .await
+                .is_err(),
+            "invalid TE must be rejected before dialing the upstream"
+        );
+    }
+
+    /// GH #606：上游响应的非法/组合 TE 同样拒（Go `ReadResponse` 报错 → 503），
+    /// 不得按子串误判成 chunked 原样透传。
+    #[tokio::test]
+    async fn plain_http_upstream_invalid_transfer_encoding_returns_503() {
+        for bad in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n"[..],
+        ] {
+            let (_upstream, client_resp, outcome) =
+                run_plain_http_with_response(HttpVersion::H11, &[("host", "127.0.0.1")], b"", bad)
+                    .await;
+            assert!(client_resp.starts_with("HTTP/1.1 503"), "bad={bad:?} got: {client_resp}");
+            assert_eq!(outcome, PlainOutcome::WaitAnother);
+        }
+    }
+
+    /// GH #606：TE+CL 并存 → TE 定界，转发的头里剥除 Content-Length
+    /// （Go `fixLength`：chunked 时 `header.Del("Content-Length")`）。
+    #[tokio::test]
+    async fn plain_http_chunked_request_drops_content_length() {
+        let (upstream, client_resp, _) = run_plain_http(
+            HttpVersion::H11,
+            &[("transfer-encoding", "chunked"), ("content-length", "5"), ("host", "127.0.0.1")],
+            b"5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+        let forwarded = String::from_utf8_lossy(&upstream.await.unwrap()).into_owned();
+        assert!(
+            forwarded.to_ascii_lowercase().contains("transfer-encoding: chunked"),
+            "{forwarded}"
+        );
+        assert!(!forwarded.to_ascii_lowercase().contains("content-length"), "{forwarded}");
+        assert!(client_resp.starts_with("HTTP/1.1 200"), "got: {client_resp}");
+    }
+
+    /// GH #606：TE 不掩盖非法 Content-Length——Go `fixLength` 先校验 CL 再走
+    /// chunked 分支，非法 CL 整条拒绝（旧实现先把 CL 删了，非法值静默放过）。
+    #[tokio::test]
+    async fn plain_http_chunked_request_with_invalid_content_length_rejected() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let (client_side, _client_keepalive) = tokio::io::duplex(4096);
+        let mut server_stream = tokio::io::BufReader::new(client_side);
+        let mut hs = HandshakeResult {
+            dest: parse_host_port(&format!("127.0.0.1:{}", upstream_addr.port()), 80).unwrap(),
+            method: "POST".into(),
+            target: format!("http://127.0.0.1:{}/up", upstream_addr.port()),
+            http_version: HttpVersion::H11,
+            headers: [
+                ("host".to_string(), vec!["127.0.0.1".to_string()]),
+                ("transfer-encoding".to_string(), vec!["chunked".to_string()]),
+                ("content-length".to_string(), vec!["abc".to_string()]),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let err = handle_plain_http(&mut server_stream, &mut hs).await.unwrap_err();
+        assert!(err.to_string().contains("malformed Content-Length"), "{err}");
     }
 
     /// GH #614：上游状态行非法 → 受控 503 + close，非法状态行不得回写给客户端。
