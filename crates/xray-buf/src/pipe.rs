@@ -270,7 +270,7 @@ impl Reader {
     /// 数据/close 到达即真实唤醒读端，而不是等调用方自己的超时轮询（bd 34nk）。
     /// 读就绪即注销票据；Reader drop 时票据随之注销（bd 1iy99）。
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Result<MultiBuffer>> {
-        let poll = Self::poll_read_with(&self.shared, &mut self.idle, &mut self.waiter, cx);
+        let poll = Self::poll_read_with(&self.shared, &mut self.idle, &mut self.waiter, cx, true);
         if poll.is_ready() {
             self.waiter = None;
         }
@@ -279,11 +279,16 @@ impl Reader {
 
     /// 读实现：等待票据由调用方持有——直驱路径住 `self.waiter`，async 路径住
     /// future 体内（取消即注销）。
+    ///
+    /// `consume_error`：普通读消费 `err_slot`；超时读不消费——Go
+    /// `transport/pipe/impl.go::ReadMultiBufferTimeout` 的 select 只含
+    /// readSignal/done/timer，**不含 errChan**（GH #633）。
     fn poll_read_with(
         shared: &Arc<PipeShared>,
         idle: &mut Option<Pin<Box<tokio::time::Sleep>>>,
         waiter: &mut Option<WaiterTicket>,
         cx: &mut Context<'_>,
+        consume_error: bool,
     ) -> Poll<Result<MultiBuffer>> {
         loop {
             // 取 buffered 数据
@@ -317,8 +322,8 @@ impl Reader {
                 }
             }
 
-            // 检查错误槽
-            {
+            // 检查错误槽（超时读不消费：注入错误留给后续普通读，GH #633）
+            if consume_error {
                 let mut slot = shared.err_slot.lock();
                 if let Some(err) = slot.take() {
                     return Poll::Ready(Err(err));
@@ -361,14 +366,22 @@ impl Reader {
     pub async fn read_multi_buffer(&mut self) -> Result<MultiBuffer> {
         let mut waiter = None;
         std::future::poll_fn(|cx| {
-            Self::poll_read_with(&self.shared, &mut self.idle, &mut waiter, cx)
+            Self::poll_read_with(&self.shared, &mut self.idle, &mut waiter, cx, true)
         })
         .await
     }
 
     /// 带超时的读。超时返回 [`Error::TimeoutError`]。
+    ///
+    /// 对齐 Go `transport/pipe/impl.go::ReadMultiBufferTimeout`：它的 select 只含
+    /// readSignal/done/timer、**不含 errChan** ⇒ [`Reader::return_an_error`] 注入的
+    /// 错误不打断超时读（继续等到数据/close/超时），之后的普通读仍会取到它。
     pub async fn read_multi_buffer_timeout(&mut self, timeout: Duration) -> Result<MultiBuffer> {
-        match tokio::time::timeout(timeout, self.read_multi_buffer()).await {
+        let mut waiter = None;
+        let read = std::future::poll_fn(|cx| {
+            Self::poll_read_with(&self.shared, &mut self.idle, &mut waiter, cx, false)
+        });
+        match tokio::time::timeout(timeout, read).await {
             Ok(result) => result,
             Err(_) => Err(Error::TimeoutError),
         }
@@ -397,9 +410,13 @@ impl Reader {
     }
 
     /// 注入一个错误，使下一次 read 返回该错误。
+    ///
+    /// 发布后必须唤醒挂起的读端（GH #631）：读端先查槽、再注册 waker，注入若落在
+    /// 两步之间则只进槽没人醒。先发布后 signal 保证被唤醒的读端一定看得到错误，
+    /// 「signal 落在注册窗口内」由 `CountingNotify::poll_wait` 的双检兜住。
     pub fn return_an_error(&self, err: Error) {
-        let mut slot = self.shared.err_slot.lock();
-        *slot = Some(err);
+        *self.shared.err_slot.lock() = Some(err);
+        self.shared.read_signal.signal();
     }
 
     /// 取出注入的错误（如果有）。
@@ -433,6 +450,12 @@ impl BufReader for Reader {
     /// poll 覆写：waker 持久注册于共享槽（丢唤醒修复的落点）。
     fn poll_read_multi_buffer(&mut self, cx: &mut Context<'_>) -> Poll<Result<MultiBuffer>> {
         Reader::poll_read(self, cx)
+    }
+
+    /// 对应 Go `pipe.Reader.Interrupt`（→ `pipe.Interrupt`）：丢弃 buffered 数据、
+    /// 状态转 errord，让经 `BufferedReader` 包装的中断能按 Go 语义下传（GH #643）。
+    fn interrupt(&self) {
+        Reader::interrupt(self);
     }
 }
 
@@ -807,7 +830,7 @@ mod tests {
         r.return_an_error(Error::ReadError("injected".into()));
         r.return_an_error(Error::ReadError("injected".into()));
         let err = r.read_multi_buffer().await.unwrap_err();
-        assert!(matches!(err, Error::ReadError(ref s) if s == "injected"));
+        assert!(matches!(&err, Error::ReadError(s) if s == "injected"));
     }
 
     #[tokio::test]
@@ -827,6 +850,29 @@ mod tests {
         assert!(r.recover().is_none());
     }
 
+    /// GH #631：读端已挂起（waker 已注册）时注入错误必须唤醒它并交付该错误
+    /// （旧实现只写 err_slot，读端会挂到无关的写/close 事件才醒来）。
+    #[tokio::test]
+    async fn test_return_an_error_wakes_pending_reader() {
+        let (mut r, _w) = new();
+        let injector = r.clone();
+
+        let counter = Arc::new(WakeCounter::default());
+        let waker = std::task::Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let mut read = Box::pin(r.read_multi_buffer());
+        assert!(read.as_mut().poll(&mut cx).is_pending(), "空管道读端应挂起");
+
+        injector.return_an_error(Error::ReadError("injected".into()));
+        assert!(counter.count.load(Ordering::SeqCst) > 0, "注入错误必须唤醒挂起的读");
+
+        match read.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(Error::ReadError(msg))) => assert_eq!(msg, "injected"),
+            other => panic!("期望注入错误，实际 {other:?}"),
+        }
+    }
+
     // ========== 超时 ==========
 
     #[tokio::test]
@@ -834,6 +880,34 @@ mod tests {
         let (mut r, _w) = new();
         let result = r.read_multi_buffer_timeout(Duration::from_millis(50)).await;
         assert!(matches!(result, Err(Error::TimeoutError)));
+    }
+
+    /// GH #633：超时读不消费注入错误（Go `ReadMultiBufferTimeout` 的 select 无
+    /// errChan）⇒ 等满超时，之后的普通读仍能取到该错误。
+    #[tokio::test]
+    async fn test_timeout_read_ignores_injected_error() {
+        let (mut r, _w) = new();
+        r.clone().return_an_error(Error::ReadError("injected".into()));
+
+        let result = r.read_multi_buffer_timeout(Duration::from_millis(50)).await;
+        assert!(matches!(result, Err(Error::TimeoutError)), "超时读不得提前返回注入错误");
+
+        let err = r.read_multi_buffer().await.unwrap_err();
+        assert!(matches!(&err, Error::ReadError(s) if s == "injected"));
+    }
+
+    /// GH #633：超时读等待期间注入错误不打断它（继续等到超时）。
+    #[tokio::test]
+    async fn test_timeout_read_not_interrupted_by_injected_error() {
+        let (mut r, _w) = new();
+        let injector = r.clone();
+        let reader =
+            tokio::spawn(
+                async move { r.read_multi_buffer_timeout(Duration::from_millis(150)).await },
+            );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        injector.return_an_error(Error::ReadError("injected".into()));
+        assert!(matches!(reader.await.unwrap(), Err(Error::TimeoutError)));
     }
 
     #[tokio::test]

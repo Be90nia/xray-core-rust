@@ -124,6 +124,13 @@ pub trait Reader: Send {
     /// 传递关闭；Rust 侧需要关闭资源的读取器覆写本方法（[`crate::reader::BufferedReader`]
     /// 会把关闭传给被包装的 Reader）。
     fn close(&mut self) {}
+
+    /// 中断读取器（对应 Go `common.Interruptible`）。
+    ///
+    /// 默认空操作——与 Go 一致：只有底层实现 interruptible 契约时 `common.Interrupt`
+    /// 才真正传递；[`crate::reader::BufferedReader`] 会把中断传给被包装的 Reader，
+    /// [`crate::pipe::Reader`] 覆写为中断 pipe（丢弃 buffered 数据并转 errord，GH #643）。
+    fn interrupt(&self) {}
 }
 
 // ========== Writer trait ==========
@@ -191,6 +198,10 @@ impl Reader for Box<dyn Reader> {
 
     fn close(&mut self) {
         (**self).close();
+    }
+
+    fn interrupt(&self) {
+        (**self).interrupt();
     }
 }
 

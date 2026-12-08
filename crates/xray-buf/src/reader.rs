@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use tokio::io::AsyncRead;
+use tokio::{io::AsyncRead, sync::Notify};
 
 use crate::{
     alloc,
@@ -75,6 +75,30 @@ impl Reader for SingleReader {
 
 // ========== BufferedReader ==========
 
+/// 可克隆的中断句柄（GH #643）。
+///
+/// [`BufferedReader::interrupt`] 需要持有 `BufferedReader` 的引用，而挂起中的
+/// `read_multi_buffer` 正持有 `&mut BufferedReader`——句柄不借用它，让另一任务
+/// 在读挂起期间也能触发中断（Go 的 `Interrupt` 是并发安全的普通方法调用）。
+#[derive(Clone)]
+pub struct InterruptHandle {
+    interrupted: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl InterruptHandle {
+    /// 触发中断：置标志并唤醒挂起的读。
+    pub fn interrupt(&self) {
+        self.interrupted.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// 是否已中断。
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::Acquire)
+    }
+}
+
 /// 带内部缓存的读取器
 ///
 /// 对应 Go 的 `BufferedReader`，在 Reader 之上添加内部 MultiBuffer 缓存。
@@ -82,13 +106,26 @@ impl Reader for SingleReader {
 pub struct BufferedReader {
     reader: Box<dyn Reader>,
     buffer: MultiBuffer,
-    interrupted: Arc<AtomicBool>,
+    interrupt: InterruptHandle,
 }
 
 impl BufferedReader {
     /// 创建新的 BufferedReader
     pub fn new(reader: Box<dyn Reader>) -> Self {
-        Self { reader, buffer: MultiBuffer::new(), interrupted: Arc::new(AtomicBool::new(false)) }
+        Self {
+            reader,
+            buffer: MultiBuffer::new(),
+            interrupt: InterruptHandle {
+                interrupted: Arc::new(AtomicBool::new(false)),
+                notify: Arc::new(Notify::new()),
+            },
+        }
+    }
+
+    /// 取可克隆的中断句柄：读挂起时由另一任务触发中断（GH #643）。
+    #[must_use]
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.interrupt.clone()
     }
 
     /// 从内部缓存读取数据到 dst
@@ -102,7 +139,7 @@ impl BufferedReader {
         }
 
         if self.buffer.is_empty() {
-            let mb = self.reader.read_multi_buffer().await?;
+            let mb = self.read_underlying().await?;
             if mb.is_empty() {
                 return Ok(0);
             }
@@ -122,7 +159,7 @@ impl BufferedReader {
             return Ok(0);
         }
         if self.buffer.is_empty() {
-            let mb = self.reader.read_multi_buffer().await?;
+            let mb = self.read_underlying().await?;
             if mb.is_empty() {
                 return Ok(0);
             }
@@ -136,11 +173,34 @@ impl BufferedReader {
         Ok(n)
     }
 
+    /// 读底层 Reader；中断可在挂起期间打断在途读，立即返回 [`io::Error::Interrupted`]。
+    ///
+    /// 对应 Go `common/buf/reader.go::BufferedReader.Interrupt` 的语义（打断当前阻塞读，
+    /// 而不只是给后续读打标记）。挂起中的底层读被 `select` 丢弃是安全的：
+    /// `read_multi_buffer` 契约是「就绪才交付」，Pending 时不消费数据
+    /// （pipe / SingleReader 均满足）。
+    async fn read_underlying(&mut self) -> Result<MultiBuffer> {
+        if self.interrupt.is_interrupted() {
+            return Err(io::Error::Interrupted);
+        }
+        let notified = self.interrupt.notify.notified();
+        tokio::pin!(notified);
+        // 先注册再复查标志：interrupt 落在「查标志」与「注册」之间时不丢唤醒。
+        notified.as_mut().enable();
+        if self.interrupt.is_interrupted() {
+            return Err(io::Error::Interrupted);
+        }
+        tokio::select! {
+            result = self.reader.read_multi_buffer() => result,
+            () = notified => Err(io::Error::Interrupted),
+        }
+    }
+
     /// 读取 MultiBuffer（内部实现）
     ///
     /// 优先返回缓存数据，缓存为空时从底层 Reader 读取。
     async fn read_multi_buffer_impl(&mut self) -> Result<MultiBuffer> {
-        if self.interrupted.load(Ordering::Relaxed) {
+        if self.interrupt.is_interrupted() {
             return Err(io::Error::Interrupted);
         }
 
@@ -150,14 +210,14 @@ impl BufferedReader {
             return Ok(result);
         }
 
-        self.reader.read_multi_buffer().await
+        self.read_underlying().await
     }
 
     /// 读取最多 size 字节
     ///
     /// 对应 Go 的 `BufferedReader.ReadAtMost`。
     pub async fn read_at_most(&mut self, size: usize) -> Result<MultiBuffer> {
-        if self.interrupted.load(Ordering::Relaxed) {
+        if self.interrupt.is_interrupted() {
             return Err(io::Error::Interrupted);
         }
 
@@ -170,7 +230,7 @@ impl BufferedReader {
             return Ok(result);
         }
 
-        let mut mb = self.reader.read_multi_buffer().await?;
+        let mut mb = self.read_underlying().await?;
         if mb.len() <= size {
             return Ok(mb);
         }
@@ -194,7 +254,7 @@ impl BufferedReader {
             writer.write_multi_buffer(mb).await?;
         }
         loop {
-            let mb = match self.reader.read_multi_buffer().await {
+            let mb = match self.read_underlying().await {
                 Ok(mb) => mb,
                 Err(io::Error::Eof) => break,
                 Err(e) => return Err(e),
@@ -208,11 +268,15 @@ impl BufferedReader {
         Ok(written)
     }
 
-    /// 发送中断信号
+    /// 中断读取器
     ///
-    /// 设置中断标志，后续读取操作将返回 Interrupted 错误。
-    pub fn interrupt(&mut self) {
-        self.interrupted.store(true, Ordering::Relaxed);
+    /// 置中断标志并唤醒挂起的读（在途读立即返回 [`io::Error::Interrupted`]），
+    /// 并按 Go `common/buf/reader.go::BufferedReader.Interrupt` 的
+    /// `common.Interrupt(r.Reader)` 把中断传给底层 Reader——
+    /// [`crate::pipe::Reader`] 据此丢弃 buffered 数据并转 errord。
+    pub fn interrupt(&self) {
+        self.interrupt.interrupt();
+        self.reader.interrupt();
     }
 
     /// 关闭读取器：释放内部缓存并把关闭传递给底层 Reader
@@ -226,7 +290,7 @@ impl BufferedReader {
 
     /// 检查是否已中断
     pub fn is_interrupted(&self) -> bool {
-        self.interrupted.load(Ordering::Relaxed)
+        self.interrupt.is_interrupted()
     }
 }
 
@@ -442,10 +506,63 @@ mod tests {
     #[tokio::test]
     async fn test_buffered_reader_is_interrupted() {
         let inner = make_cursor_reader(b"hello");
-        let mut reader = BufferedReader::new(inner);
+        let reader = BufferedReader::new(inner);
         assert!(!reader.is_interrupted());
         reader.interrupt();
         assert!(reader.is_interrupted());
+    }
+
+    /// GH #643：挂起中的读必须被 interrupt 立即打断（旧实现只置标志，读仍挂在
+    /// 底层 poll 上，直到数据/close 到来才发现中断）。
+    #[tokio::test]
+    async fn test_interrupt_unblocks_in_flight_read() {
+        use std::task::{Context, Poll, Wake, Waker};
+
+        #[derive(Default)]
+        struct WakeCounter(std::sync::atomic::AtomicU64);
+
+        impl Wake for WakeCounter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (pipe_reader, _pipe_writer) = crate::pipe::new();
+        let mut reader = BufferedReader::new(Box::new(pipe_reader));
+        let handle = reader.interrupt_handle();
+
+        let counter = Arc::new(WakeCounter::default());
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        let mut read = Box::pin(reader.read_multi_buffer());
+        assert!(read.as_mut().poll(&mut cx).is_pending(), "空 pipe 上的读应挂起");
+
+        handle.interrupt();
+        assert!(counter.0.load(Ordering::SeqCst) > 0, "中断必须唤醒挂起的读");
+
+        match read.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(io::Error::Interrupted)) => {},
+            other => panic!("中断后读应立即返回 Interrupted，实际 {other:?}"),
+        }
+    }
+
+    /// GH #643：interrupt 必须按 Go `common.Interrupt(r.Reader)` 下传到 pipe——
+    /// 底层 pipe 转 errord（buffered 数据丢弃、拒写），而不只是置本地标志。
+    #[tokio::test]
+    async fn test_interrupt_propagates_to_underlying_pipe() {
+        let (pipe_reader, mut pipe_writer) = crate::pipe::new();
+        let mut reader = BufferedReader::new(Box::new(pipe_reader));
+
+        reader.interrupt();
+        let err = reader.read_multi_buffer().await.expect_err("本地标志应立即可见");
+        assert!(matches!(err, io::Error::Interrupted));
+
+        let err = pipe_writer
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(b"x".to_vec())))
+            .await
+            .expect_err("底层 pipe 应已 errord");
+        assert!(matches!(err, io::Error::WriteError(_)), "got {err:?}");
     }
 
     #[tokio::test]
