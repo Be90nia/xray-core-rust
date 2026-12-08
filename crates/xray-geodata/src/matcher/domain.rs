@@ -409,13 +409,23 @@ pub trait DomainMatcherFactory: Send + Sync {
 pub struct MphDomainMatcherFactory {
     /// 共享缓存。键为 `rules` 的稳定 hash（见 [`build_domain_rules_key`]）。
     shared: WeakCacheMap<String, MphDomainMatcher>,
+    /// 查缓存 → 构造 → 写缓存 全程闸（Go 工厂级 `sync.Mutex`）。
+    build_gate: Mutex<()>,
+    /// 测试探针：真正走构造的次数。
+    #[cfg(test)]
+    builds: AtomicU64,
 }
 
 impl MphDomainMatcherFactory {
     /// 创建新的 MPH 匹配器工厂。
     #[must_use]
     pub fn new() -> Self {
-        Self { shared: WeakCacheMap::new() }
+        Self {
+            shared: WeakCacheMap::new(),
+            build_gate: Mutex::new(()),
+            #[cfg(test)]
+            builds: AtomicU64::new(0),
+        }
     }
 }
 
@@ -434,9 +444,11 @@ impl std::fmt::Debug for MphDomainMatcherFactory {
 impl DomainMatcherFactory for MphDomainMatcherFactory {
     fn build_matcher(&self, rules: &[DomainRule]) -> Result<Box<dyn DomainMatcher>, MatcherError> {
         let key = build_domain_rules_key(rules);
-        // 先构造 matcher（可能失败），再包装成 Arc 存入缓存。
-        let matcher = MphDomainMatcher::build(rules)?;
-        let arc: Arc<MphDomainMatcher> = self.shared.get_or_insert_with(key, || Arc::new(matcher));
+        let arc = cached_build(&self.shared, &self.build_gate, key, || {
+            #[cfg(test)]
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            MphDomainMatcher::build(rules)
+        })?;
         Ok(Box::new(ArcCloneMatcher(arc)))
     }
 }
@@ -453,13 +465,23 @@ impl DomainMatcherFactory for MphDomainMatcherFactory {
 /// 由 `WeakCacheMap::load` 自动清理。
 pub struct CompactDomainMatcherFactory {
     shared: WeakCacheMap<String, CompactDomainMatcher>,
+    /// 查缓存 → 构造 → 写缓存 全程闸（Go 工厂级 `sync.Mutex`）。
+    build_gate: Mutex<()>,
+    /// 测试探针：真正走构造的次数。
+    #[cfg(test)]
+    builds: AtomicU64,
 }
 
 impl CompactDomainMatcherFactory {
     /// 创建新的 Compact 匹配器工厂。
     #[must_use]
     pub fn new() -> Self {
-        Self { shared: WeakCacheMap::new() }
+        Self {
+            shared: WeakCacheMap::new(),
+            build_gate: Mutex::new(()),
+            #[cfg(test)]
+            builds: AtomicU64::new(0),
+        }
     }
 }
 
@@ -478,10 +500,11 @@ impl std::fmt::Debug for CompactDomainMatcherFactory {
 impl DomainMatcherFactory for CompactDomainMatcherFactory {
     fn build_matcher(&self, rules: &[DomainRule]) -> Result<Box<dyn DomainMatcher>, MatcherError> {
         let key = build_domain_rules_key(rules);
-        // 闭包不能直接用 `?`（返回类型固定 Arc），先构造再插入。
-        let matcher = build_compact_inner(rules)?;
-        let arc: Arc<CompactDomainMatcher> =
-            self.shared.get_or_insert_with(key, || Arc::new(matcher));
+        let arc = cached_build(&self.shared, &self.build_gate, key, || {
+            #[cfg(test)]
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            build_compact_inner(rules)
+        })?;
         Ok(Box::new(ArcCloneMatcher(arc)))
     }
 }
@@ -794,6 +817,29 @@ fn build_with_factory(
 pub static DOMAIN_REG: LazyLock<DomainRegistry> = LazyLock::new(DomainRegistry::new);
 // ===== 工厂辅助：WeakCacheMap 缓存键 + Arc→Box 包装 =====
 
+/// 命中即返回共享 `Arc`，未命中才构造并写缓存（GH #673）。
+///
+/// 闸覆盖「查缓存 → 构造 → 写缓存」全程，对应 Go 在工厂级 `sync.Mutex` 下完成
+/// 同一段：并发未命中的调用（同 key 或异 key）串行化，构造只做一次；失败不上缓存。
+fn cached_build<V, F>(
+    cache: &WeakCacheMap<String, V>,
+    gate: &Mutex<()>,
+    key: String,
+    build: F,
+) -> Result<Arc<V>, MatcherError>
+where
+    V: Send + Sync + 'static,
+    F: FnOnce() -> Result<V, MatcherError>,
+{
+    let _gate = gate.lock();
+    if let Some(arc) = cache.load(&key).and_then(|weak| weak.upgrade()) {
+        return Ok(arc);
+    }
+    let arc = Arc::new(build()?);
+    cache.store(key, Arc::clone(&arc));
+    Ok(arc)
+}
+
 /// 由 [`DomainRule`] 列表派生稳定的字符串缓存键。
 ///
 /// 对齐 Go `common/geodata/domain_matcher.go:buildDomainRulesKey`：
@@ -1067,6 +1113,33 @@ mod tests {
         let matcher = factory.build_matcher(&rules).unwrap();
         assert!(matcher.match_any("example.com"));
         assert!(matcher.match_any("sub.test.org"));
+    }
+
+    /// GH #673：缓存命中不得再走构造，且两次调用复用同一底层 `Arc`。
+    #[test]
+    fn factory_cache_hit_skips_rebuild() {
+        let rules = vec![DomainRule::full("example.com", 1)];
+        let key = build_domain_rules_key(&rules);
+
+        let mph = MphDomainMatcherFactory::new();
+        let first = mph.build_matcher(&rules).unwrap();
+        let before = mph.shared.load(&key).unwrap().upgrade().unwrap();
+        let second = mph.build_matcher(&rules).unwrap();
+        let after = mph.shared.load(&key).unwrap().upgrade().unwrap();
+        assert_eq!(mph.builds.load(Ordering::Relaxed), 1, "MPH 缓存命中不得重新构造");
+        assert!(Arc::ptr_eq(&before, &after), "MPH 命中必须复用同一分配");
+        assert!(first.match_any("example.com"));
+        assert!(second.match_any("example.com"));
+
+        let compact = CompactDomainMatcherFactory::new();
+        let first = compact.build_matcher(&rules).unwrap();
+        let before = compact.shared.load(&key).unwrap().upgrade().unwrap();
+        let second = compact.build_matcher(&rules).unwrap();
+        let after = compact.shared.load(&key).unwrap().upgrade().unwrap();
+        assert_eq!(compact.builds.load(Ordering::Relaxed), 1, "Compact 缓存命中不得重新构造");
+        assert!(Arc::ptr_eq(&before, &after), "Compact 命中必须复用同一分配");
+        assert!(first.match_any("example.com"));
+        assert!(second.match_any("example.com"));
     }
 
     // ----- DomainRegistry 测试 -----
