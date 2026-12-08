@@ -21,14 +21,21 @@ pub struct HttpSession {
     pub upload_queue: Arc<UploadQueue>,
     /// GET 请求是否已到达（到达后会话不再被自动 reap）。
     pub fully_connected: tokio::sync::Notify,
+    /// **会话终结信号**（GH #46）：会话被删除（`SessionMap::remove`）时置位。
+    ///
+    /// 供「与会话同生命周期的后台任务」观察终止——stream-up 的 X-padding
+    /// keepalive（Go `hub.go` 的 `httpSC.Wait()` 语义：padding 活到会话结束）。
+    terminal: tokio::sync::watch::Sender<bool>,
 }
 
 impl HttpSession {
     /// 构造新会话，upload_queue 容量由 `max_buffered_posts` 决定。
     pub fn new(max_buffered_posts: usize) -> Self {
+        let (terminal, _) = tokio::sync::watch::channel(false);
         Self {
             upload_queue: Arc::new(UploadQueue::new(max_buffered_posts)),
             fully_connected: tokio::sync::Notify::new(),
+            terminal,
         }
     }
 
@@ -40,6 +47,20 @@ impl HttpSession {
     /// 等待 GET 请求到达。
     pub async fn wait_fully_connected(&self) {
         self.fully_connected.notified().await;
+    }
+
+    /// 会话终结信号（watch 接收端）——`true` = 会话已被删除。
+    ///
+    /// 语义与 Go `httpSC.Wait()` 对齐：会话结束（GET 腿终结 / reap / 客户端断开）
+    /// ⇒ 与之绑定的后台任务（如 X-padding keepalive）必须停止。
+    #[must_use]
+    pub fn terminal_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.terminal.subscribe()
+    }
+
+    /// 置位会话终结信号（幂等）。
+    pub(crate) fn mark_terminated(&self) {
+        let _ = self.terminal.send(true);
     }
 }
 
@@ -191,6 +212,9 @@ impl SessionMap {
     pub async fn remove(&self, session_id: &str) {
         let session = self.inner.lock().await.remove(session_id);
         if let Some(session) = session {
+            // 会话终结信号先置位（GH #46）：与会话绑定的后台任务（stream-up 的
+            // X-padding keepalive）据此停止——Go 的 `httpSC.Wait()` 同义。
+            session.mark_terminated();
             session.upload_queue.close().await;
         }
     }

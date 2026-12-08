@@ -64,6 +64,39 @@ use crate::{
     error::{Result, SplitHttpError},
 };
 
+/// 每请求的**上行终态**（GH #43）——H3 stream-one 的上行半与下行半共享。
+///
+/// 上行 task（body → `send_data` → `finish`）在结束时发布终态；下行 task
+/// （响应头 → 响应体）据此决定「继续等响应」还是「立即中止并报错」。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UploadTerminal {
+    /// 上行仍在进行。
+    Pending,
+    /// 上行**干净结束**（body EOF + FIN 成功）——**不**取消下行（半关闭语义：
+    /// 响应仍可继续来，Go 同）。
+    Finished,
+    /// 上行失败（错误文本）——下行立即中止，且错误必须交给调用方的读端。
+    Failed(String),
+}
+
+/// 等上行终态：`Some(错误)` = 上行失败（下行须中止）；`None` = 上行**干净结束**。
+///
+/// 上行 task 异常退出（未置终态）⇒ 视为失败——否则下行会永远挂在
+/// `recv_response()` 上，调用方的读端无限期 pending（GH #43 的原始症状）。
+async fn upload_failure(rx: &mut tokio::sync::watch::Receiver<UploadTerminal>) -> Option<String> {
+    loop {
+        let cur: UploadTerminal = (*rx.borrow_and_update()).clone();
+        match cur {
+            UploadTerminal::Failed(msg) => return Some(msg),
+            UploadTerminal::Finished => return None,
+            UploadTerminal::Pending => {},
+        }
+        if rx.changed().await.is_err() {
+            return Some("upload task ended without terminal state".to_string());
+        }
+    }
+}
+
 /// h3 客户端能力面（生产 = [`LazyH3Conn`]；测试 = 已建好的 `Arc<H3Conn>`）。
 ///
 /// h3 拨号函数泛型地接受 `XmuxClient<C>`（`C: H3ClientLike`）：生产路径的池单元
@@ -627,9 +660,34 @@ impl H3Conn {
         }))
     }
 
-    /// 连接是否已关闭。
+    /// 连接是否已关闭（**池可见判据**）。
+    ///
+    /// = 本地 closed 标志 ∨ **QUIC 连接已关闭**（`quinn_conn.close_reason()` 非空：
+    /// 对端 CONNECTION_CLOSE / idle 超时 / 传输故障 / driver 终止）。
+    ///
+    /// 只看本地标志时，远端已关闭的连接会继续留在池里被反复选中（GH #41）——
+    /// 请求接连失败而不是 promptly 剪枝 + 重新拨号。
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
+        self.closed.load(Ordering::Relaxed) || self.quinn_conn.close_reason().is_some()
+    }
+
+    /// 该 h3 错误是否**连接致命**（共享连接已死 ⇒ 池条目须剪枝，GH #41）。
+    ///
+    /// 判据（h3 0.0.8 的 `StreamError` 各变体带 `#[non_exhaustive]`，crate 外
+    /// **不可直接匹配** ⇒ 用「连接状态 + 错误措辞」双判据）：
+    ///
+    /// 1. QUIC 连接已关闭（`close_reason()` 非空）⇒ 致命（权威判据）；
+    /// 2. h3 措辞为连接级（`Connection error` / `Remote is closing`）⇒ 致命 （覆盖「h3
+    ///    已判连接级、quinn 尚未落 close_reason」的窗口）。
+    ///
+    /// 流级错误（RST_STREAM / 应用级流错误 / 本地 body 读失败）⇒ **不**致命：
+    /// 共享连接仍健康，不得因此剪枝池条目。
+    fn is_connection_fatal(&self, err: &h3::error::StreamError) -> bool {
+        if self.quinn_conn.close_reason().is_some() {
+            return true;
+        }
+        let text = err.to_string();
+        text.contains("Connection error") || text.contains("Remote is closing")
     }
 
     /// 显式关闭 QUIC 连接。对齐 Go `dialer.go:229-231`
@@ -698,16 +756,25 @@ impl H3Conn {
 
         let mut send_req = self.send_req.lock().await;
         let mut stream = send_req.send_request(req).await.map_err(|e| {
-            self.mark_closed();
+            if self.is_connection_fatal(&e) {
+                self.mark_closed();
+            }
             SplitHttpError::Hyper(format!("h3 send_request: {e}"))
         })?;
         drop(send_req);
 
-        stream
-            .send_data(payload)
-            .await
-            .map_err(|e| SplitHttpError::Hyper(format!("h3 send_data: {e}")))?;
-        stream.finish().await.map_err(|e| SplitHttpError::Hyper(format!("h3 finish: {e}")))?;
+        stream.send_data(payload).await.map_err(|e| {
+            if self.is_connection_fatal(&e) {
+                self.mark_closed();
+            }
+            SplitHttpError::Hyper(format!("h3 send_data: {e}"))
+        })?;
+        stream.finish().await.map_err(|e| {
+            if self.is_connection_fatal(&e) {
+                self.mark_closed();
+            }
+            SplitHttpError::Hyper(format!("h3 finish: {e}"))
+        })?;
 
         // 请求流已终结 ⇒ 即释名额（`Option::take` 幂等）；失败路径（上方各
         // map_err 早退）未 take，slot 随调用方任务结束 drop 兜底释放——名额守恒。
@@ -715,20 +782,23 @@ impl H3Conn {
             slot.lock().take();
         }
 
-        let resp = stream
-            .recv_response()
-            .await
-            .map_err(|e| SplitHttpError::Hyper(format!("h3 recv_response: {e}")))?;
+        let resp = stream.recv_response().await.map_err(|e| {
+            if self.is_connection_fatal(&e) {
+                self.mark_closed();
+            }
+            SplitHttpError::Hyper(format!("h3 recv_response: {e}"))
+        })?;
         if resp.status() != StatusCode::OK {
             return Err(SplitHttpError::BadStatus(resp.status().as_u16()));
         }
         // drain response body
         #[allow(clippy::redundant_pattern_matching)] // 存量清零批次
-        while let Some(_) = stream
-            .recv_data()
-            .await
-            .map_err(|e| SplitHttpError::Hyper(format!("h3 recv_data drain: {e}")))?
-        {}
+        while let Some(_) = stream.recv_data().await.map_err(|e| {
+            if self.is_connection_fatal(&e) {
+                self.mark_closed();
+            }
+            SplitHttpError::Hyper(format!("h3 recv_data drain: {e}"))
+        })? {}
         Ok(())
     }
 
@@ -759,12 +829,19 @@ impl H3Conn {
         // body 消费给 send_data：Bytes::from 零拷贝接管 Vec 堆（原
         // copy_from_slice 是纯二次拷贝，AUDIT-PERF-006/F2）
         if let Some(b) = body {
-            stream
-                .send_data(Bytes::from(b))
-                .await
-                .map_err(|e| SplitHttpError::Hyper(format!("h3 send_data: {e}")))?;
+            stream.send_data(Bytes::from(b)).await.map_err(|e| {
+                if self.is_connection_fatal(&e) {
+                    self.mark_closed();
+                }
+                SplitHttpError::Hyper(format!("h3 send_data: {e}"))
+            })?;
         }
-        stream.finish().await.map_err(|e| SplitHttpError::Hyper(format!("h3 finish: {e}")))?;
+        stream.finish().await.map_err(|e| {
+            if self.is_connection_fatal(&e) {
+                self.mark_closed();
+            }
+            SplitHttpError::Hyper(format!("h3 finish: {e}"))
+        })?;
 
         let (remote, local) = self.addrs();
         if !has_body {
@@ -780,15 +857,18 @@ impl H3Conn {
         }
 
         // body = Some（一次性 POST）：对齐 Go `PostPacket`，同步等响应。
-        let resp = stream
-            .recv_response()
-            .await
-            .map_err(|e| SplitHttpError::Hyper(format!("h3 recv_response: {e}")))?;
+        let resp = stream.recv_response().await.map_err(|e| {
+            if self.is_connection_fatal(&e) {
+                self.mark_closed();
+            }
+            SplitHttpError::Hyper(format!("h3 recv_response: {e}"))
+        })?;
         if resp.status() != StatusCode::OK {
+            // 非 200 = **应用级**错误（流级）⇒ 不污染共享 QUIC 连接（GH #41）。
             return Err(SplitHttpError::BadStatus(resp.status().as_u16()));
         }
 
-        let reader = spawn_h3_recv_reader(stream);
+        let reader = spawn_h3_recv_reader(self.clone(), stream);
         Ok((reader, remote, local))
     }
 
@@ -799,6 +879,22 @@ impl H3Conn {
     /// - `upload_only = true` → POST 完即弃，返 None（stream-up）
     /// - `upload_only = false` → 额外开 GET 下载流（stream-one；H3 下与 stream-up 等价， 因 H3 无
     ///   REALITY 流量伪装需求）
+    ///
+    /// # 上行 / 下行终态耦合（GH #43）
+    ///
+    /// 上行（body → `send_data` → `finish`）与下行（响应头 → 响应体）由**每请求
+    /// 共享的终态通道**（`UploadTerminal`）耦合：
+    ///
+    /// - 上行 body 读失败 / `send_data` 失败 / `finish` 失败 ⇒ 发布终态错误 ⇒
+    ///   下行任务**立即**中止（不再挂在 `recv_response()` 上），且调用方的下载读端
+    ///   收到**错误**（不是无限期 pending，也不是伪装成正常 EOF）。
+    /// - 上行**干净 EOF**（body 结束 + FIN 成功）⇒ 终态 `Finished`，**不**取消下行
+    ///   （半关闭语义：响应仍可继续来，Go 同）。
+    /// - 调用方丢弃下载读端 ⇒ 下行任务立即退出（不滞留）。
+    ///
+    /// 连接级 / 流级错误分离：**只有** QUIC 连接致命错误才把共享连接标 closed
+    /// （`mark_closed`）；流级错误（RST_STREAM / 非 200 / 本地 body 读失败）不污染
+    /// 共享连接（GH #41）。
     pub async fn open_stream_uploading<S>(
         self: &Arc<Self>,
         base_uri: &str,
@@ -815,7 +911,9 @@ impl H3Conn {
         let post_req = Self::build_h3_request(&post_meta)?;
         let mut send_req = self.send_req.lock().await;
         let upload_stream = send_req.send_request(post_req).await.map_err(|e| {
-            self.mark_closed();
+            if self.is_connection_fatal(&e) {
+                self.mark_closed();
+            }
             SplitHttpError::Hyper(format!("h3 send_request upload: {e}"))
         })?;
         drop(send_req);
@@ -824,6 +922,9 @@ impl H3Conn {
         // 响应即下行。此前 upload_only=false 额外开 GET 流（双 stream），服务端
         // 多出一条连接，语义从 1 连接变 2 连接。
         let (data_tx, data_rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(16);
+
+        // 每请求共享的**上行终态**（GH #43）：上行失败必须能唤醒下行。
+        let (term_tx, term_rx) = tokio::sync::watch::channel(UploadTerminal::Pending);
 
         // **收发并发**（bd 1xfap）：h3 的 `RequestStream` 收发共用 `&mut self`
         // （`send_data`/`recv_response`/`recv_data` 都要 `&mut`）——单 task 顺序两段
@@ -846,56 +947,134 @@ impl H3Conn {
         )]
         tokio::spawn(async move {
             let mut body_stream = Box::pin(body_stream);
+            let mut terminal = UploadTerminal::Pending;
             while let Some(chunk) = body_stream.next().await {
                 match chunk {
                     Ok(b) => {
-                        if send_half
-                            .send_data(b)
-                            .await
-                            .map_err(|e| SplitHttpError::Hyper(format!("upload send_data: {e}")))
-                            .is_err()
-                        {
+                        if let Err(e) = send_half.send_data(b).await {
+                            // 只有连接致命错误才标连接 closed；流级错误不污染共享连接。
                             if let Some(c) = me_for_closed.upgrade() {
-                                c.mark_closed();
+                                if c.is_connection_fatal(&e) {
+                                    c.mark_closed();
+                                }
                             }
-                            return;
+                            terminal = UploadTerminal::Failed(format!("upload send_data: {e}"));
+                            break;
                         }
                     },
-                    Err(_) => {
-                        if let Some(c) = me_for_closed.upgrade() {
-                            c.mark_closed();
-                        }
-                        return;
+                    Err(e) => {
+                        // 本地 body 读失败 = **流级**（本端管道/上游错误）⇒ 不标连接
+                        // closed（GH #41：流级错误不得毒化共享连接）。
+                        terminal = UploadTerminal::Failed(format!("upload body read: {e}"));
+                        break;
                     },
                 }
             }
-            let _ = send_half.finish().await;
+            if matches!(terminal, UploadTerminal::Pending) {
+                // 干净 EOF：必须 FIN 成功才算上行完成。FIN 失败 = 上行侧终态错误
+                // （Go 半关闭语义：写向关闭失败即上传失败），必须通知下行半。
+                match send_half.finish().await {
+                    Ok(()) => terminal = UploadTerminal::Finished,
+                    Err(e) => {
+                        if let Some(c) = me_for_closed.upgrade() {
+                            if c.is_connection_fatal(&e) {
+                                c.mark_closed();
+                            }
+                        }
+                        terminal = UploadTerminal::Failed(format!("upload finish: {e}"));
+                    },
+                }
+            }
+            // 发布终态（下行 task 据此中止或继续）；下行已退出时 send 失败可忽略。
+            let _ = term_tx.send(terminal);
         });
 
         // spawn 下行任务：响应头校验 + 响应体 → 下行流（与上行并发，见上）。
         let this = self.clone();
         let me_for_closed = Arc::downgrade(&this);
+        let mut term_rx = term_rx;
         #[allow(
             clippy::disallowed_methods,
             reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——H3 下行响应读取任务；随响应流 EOF/连接断开自终，停机不拆在途泵，不迁托管口"
         )]
         tokio::spawn(async move {
-            // 响应头校验（对齐 DefaultDialerClient：非 200 → mark_closed + EOF）
-            match recv_half.recv_response().await {
-                Ok(resp) if resp.status() == StatusCode::OK => {},
-                Ok(_) => {
-                    if let Some(c) = me_for_closed.upgrade() {
-                        c.mark_closed();
+            // 读端被丢弃的信号（仅 stream-one 有读端；stream-up 无读端 ⇒ 恒挂起，
+            // 否则 drain 会立刻退出、响应体被 drop）。
+            let tx_probe = data_tx.clone();
+            let reader_gone = async move {
+                if upload_only {
+                    std::future::pending::<()>().await;
+                } else {
+                    tx_probe.closed().await;
+                }
+            };
+            tokio::pin!(reader_gone);
+
+            // 响应头：与上行终态**并发**等待（GH #43）——上行失败必须能唤醒本任务，
+            // 否则 `recv_response()` 永远挂着，调用方的读端无限期 pending。
+            let mut upload_finished = false;
+            let resp = {
+                let resp_fut = recv_half.recv_response();
+                tokio::pin!(resp_fut);
+                loop {
+                    let got = if upload_finished {
+                        // 上行已干净结束：只等响应（半关闭语义）。
+                        tokio::select! {
+                            r = &mut resp_fut => Some(r),
+                            _ = &mut reader_gone => return,
+                        }
+                    } else {
+                        tokio::select! {
+                            r = &mut resp_fut => Some(r),
+                            f = upload_failure(&mut term_rx) => {
+                                match f {
+                                    Some(msg) => {
+                                        let _ = data_tx
+                                            .send(Err(std::io::Error::other(msg)))
+                                            .await;
+                                        return;
+                                    },
+                                    None => {
+                                        upload_finished = true;
+                                        None
+                                    },
+                                }
+                            },
+                            _ = &mut reader_gone => return,
+                        }
+                    };
+                    if let Some(r) = got {
+                        break r;
                     }
+                }
+            };
+            // 响应头校验（对齐 DefaultDialerClient：非 200 → 报错给读端；**不**标
+            // 连接 closed——非 200 是应用级错误，共享连接仍健康，GH #41）。
+            match resp {
+                Ok(resp) if resp.status() == StatusCode::OK => {},
+                Ok(resp) => {
+                    let _ = data_tx
+                        .send(Err(std::io::Error::other(format!(
+                            "unexpected response status: {}",
+                            resp.status()
+                        ))))
+                        .await;
                     return;
                 },
                 Err(e) => {
-                    if let Some(c) = me_for_closed.upgrade() {
-                        c.mark_closed();
+                    if this.is_connection_fatal(&e) {
+                        if let Some(c) = me_for_closed.upgrade() {
+                            c.mark_closed();
+                        }
                     }
-                    let _ = data_tx
-                        .send(Err(std::io::Error::other(format!("h3 recv_response: {e}"))))
-                        .await;
+                    // 上行失败**先于**本流复位发布（终态在 send_half 析构前写入）
+                    // ⇒ 此时读到的多半是「流被复位」的次生错误；优先上报**原始上行
+                    // 错误**（GH #43：调用方须看到真正的失败原因）。
+                    let msg = match &*term_rx.borrow_and_update() {
+                        UploadTerminal::Failed(msg) => msg.clone(),
+                        _ => format!("h3 recv_response: {e}"),
+                    };
+                    let _ = data_tx.send(Err(std::io::Error::other(msg))).await;
                     return;
                 },
             }
@@ -903,8 +1082,34 @@ impl H3Conn {
                 // stream-up：drain 响应（h3 协议要求收完否则连接异常）。无读端可上报
                 // ⇒ 错误只留痕（对齐 Go `io.Copy(io.Discard, resp.Body)` 的同位忽略，
                 // 但不再与干净 EOF 无从区分，bd qetcn）。
+                //
+                // 注：`recv_data()` 是**逐块** future（一次调用取一块）⇒ 每轮新建，
+                // 不可复用同一个 future（复用过 ⇒ h3 侧 "async fn resumed after
+                // completion" panic）。
                 loop {
-                    match recv_half.recv_data().await {
+                    let chunk = if upload_finished {
+                        recv_half.recv_data().await
+                    } else {
+                        tokio::select! {
+                            d = recv_half.recv_data() => d,
+                            f = upload_failure(&mut term_rx) => {
+                                match f {
+                                    Some(msg) => {
+                                        crate::hot_log!(
+                                            tracing::Level::WARN,
+                                            "error={msg} stream-up upload failed, stop draining response"
+                                        );
+                                        return;
+                                    },
+                                    None => {
+                                        upload_finished = true;
+                                        continue;
+                                    },
+                                }
+                            },
+                        }
+                    };
+                    match chunk {
                         Ok(Some(_)) => {},
                         Ok(None) => break,
                         Err(e) => {
@@ -921,7 +1126,33 @@ impl H3Conn {
                 // （对齐 Go `wrc.Set(resp.Body)`：body 读失败 → Read 返错），吞成 EOF
                 // 会把截断的代理流当正常结束（bd qetcn）。
                 loop {
-                    match recv_half.recv_data().await {
+                    let got = if upload_finished {
+                        tokio::select! {
+                            d = recv_half.recv_data() => Some(d),
+                            _ = &mut reader_gone => return,
+                        }
+                    } else {
+                        tokio::select! {
+                            d = recv_half.recv_data() => Some(d),
+                            f = upload_failure(&mut term_rx) => {
+                                match f {
+                                    Some(msg) => {
+                                        let _ = data_tx
+                                            .send(Err(std::io::Error::other(msg)))
+                                            .await;
+                                        return;
+                                    },
+                                    None => {
+                                        upload_finished = true;
+                                        None
+                                    },
+                                }
+                            },
+                            _ = &mut reader_gone => return,
+                        }
+                    };
+                    let Some(chunk) = got else { break };
+                    match chunk {
                         Ok(Some(mut buf)) => {
                             let len = buf.remaining();
                             if data_tx.send(Ok(buf.copy_to_bytes(len))).await.is_err() {
@@ -930,9 +1161,17 @@ impl H3Conn {
                         },
                         Ok(None) => break,
                         Err(e) => {
-                            let _ = data_tx
-                                .send(Err(std::io::Error::other(format!("h3 recv_data: {e}"))))
-                                .await;
+                            if let Some(c) = me_for_closed.upgrade() {
+                                if c.is_connection_fatal(&e) {
+                                    c.mark_closed();
+                                }
+                            }
+                            // 同上：优先上报原始上行错误（GH #43）。
+                            let msg = match &*term_rx.borrow_and_update() {
+                                UploadTerminal::Failed(msg) => msg.clone(),
+                                _ => format!("h3 recv_data: {e}"),
+                            };
+                            let _ = data_tx.send(Err(std::io::Error::other(msg))).await;
                             break;
                         },
                     }
@@ -958,7 +1197,10 @@ impl H3Conn {
 ///
 /// 必须用 channel 是因为 h3 `RequestStream` 的 `send_data`/`recv_data` 都需 `&mut self`，
 /// 不能拆分到两个 task（spawn 单向接收任务 + 主任务发送是安全的）。
-fn spawn_h3_recv_reader<S, B>(mut stream: h3::client::RequestStream<S, B>) -> DownloadBody
+fn spawn_h3_recv_reader<S, B>(
+    this: std::sync::Arc<H3Conn>,
+    mut stream: h3::client::RequestStream<S, B>,
+) -> DownloadBody
 where
     h3::client::RequestStream<S, B>: Send,
     S: h3::quic::RecvStream + 'static,
@@ -981,6 +1223,10 @@ where
                 },
                 Ok(None) => return,
                 Err(e) => {
+                    // 连接致命错误 ⇒ 池条目须剪枝（GH #41）；流级错误不标。
+                    if this.is_connection_fatal(&e) {
+                        this.mark_closed();
+                    }
                     let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                     return;
                 },
@@ -1033,7 +1279,10 @@ where
                         return;
                     }
                     Err(e) => {
-                        this.mark_closed();
+                        // 连接致命错误 ⇒ 池条目须剪枝（GH #41）；流级错误不标。
+                        if this.is_connection_fatal(&e) {
+                            this.mark_closed();
+                        }
                         // GET 失败 = 下载腿死，一次性留痕（任务随即 return；u0pe2）。
                         crate::hot_log!(tracing::Level::WARN, "error={e} GET recv_response failed");
                         return;
@@ -1053,6 +1302,10 @@ where
                                 }
                                 Ok(None) => return,
                                 Err(e) => {
+                                    // 连接致命错误 ⇒ 池条目须剪枝（GH #41）。
+                                    if this.is_connection_fatal(&e) {
+                                        this.mark_closed();
+                                    }
                                     let _ = tx
                                         .send(Err(std::io::Error::other(
                                             e.to_string(),
