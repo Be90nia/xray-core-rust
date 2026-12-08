@@ -35,6 +35,14 @@ impl Destination {
         Self::new(address, port, Network::UDP)
     }
 
+    /// 创建 Unix 目的地（socket 路径无端口）。
+    ///
+    /// 对应 Go `UnixDestination`：端口恒为 0，`Display` 只输出路径。
+    #[must_use]
+    pub fn unix(address: Address) -> Self {
+        Self::new(address, Port::new(0), Network::Unix)
+    }
+
     /// 获取地址的引用。
     #[must_use]
     pub fn address(&self) -> &Address {
@@ -74,7 +82,13 @@ impl Destination {
 
 impl std::fmt::Display for Destination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}:{}", self.network, self.address, self.port)
+        // 对齐 Go `Destination.String()`：Unix 只有 socket 路径，不编造端口。
+        match self.network {
+            Network::Unix => write!(f, "{}:{}", self.network, self.address),
+            Network::TCP | Network::UDP => {
+                write!(f, "{}:{}:{}", self.network, self.address, self.port)
+            },
+        }
     }
 }
 
@@ -169,6 +183,19 @@ mod tests {
     fn test_destination_display_ipv6() {
         let dest = Destination::tcp(Address::ipv6(Ipv6Addr::LOCALHOST), Port::new(443));
         assert_eq!(format!("{dest}"), "tcp:[::1]:443");
+    }
+
+    /// Go `Destination.String()`：Unix 只输出 `unix:` + socket 路径，不带端口。
+    #[test]
+    fn test_destination_display_unix_omits_port() {
+        let dest = Destination::unix(Address::new_domain("/run/xray.sock"));
+        assert_eq!(format!("{dest}"), "unix:/run/xray.sock");
+        assert_eq!(dest.port(), Port::new(0));
+
+        // `new` 传入任意端口也照样省略（格式按 network 分支，不看端口）。
+        let dest =
+            Destination::new(Address::new_domain("/tmp/x.sock"), Port::new(1234), Network::Unix);
+        assert_eq!(format!("{dest}"), "unix:/tmp/x.sock");
     }
 
     #[test]

@@ -235,7 +235,9 @@ fn write_target_to_vec(buf: &mut Vec<u8>, target: &Destination) -> Result<(), Mu
         },
     };
     let mut addr_buf = Buffer::with_capacity(2 + 1 + addr_wire_len);
-    AddressSerializer::write_port_address(&mut addr_buf, target.port(), target.address());
+    // 上面已按 255 上限校验过域名长度，序列化不会失败；仍按错误上抛而非 panic。
+    AddressSerializer::write_port_address(&mut addr_buf, target.port(), target.address())
+        .map_err(|_| MuxError::MetadataTooLong(4 + 3 + addr_wire_len))?;
     buf.extend_from_slice(addr_buf.bytes());
     Ok(())
 }

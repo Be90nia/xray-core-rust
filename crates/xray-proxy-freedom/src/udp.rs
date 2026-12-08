@@ -685,7 +685,8 @@ mod tests {
             Port::new(target.port()),
             [1u8; 8],
         )
-        .write_bytes_into(&mut wire);
+        .write_bytes_into(&mut wire)
+        .expect("encode xudp frame");
         wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         wire.extend_from_slice(&payload);
 

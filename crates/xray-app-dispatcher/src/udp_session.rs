@@ -206,19 +206,20 @@ impl UdpDispatchSession {
         }
         let inner = self.inner.as_mut().expect("established above");
 
-        let meta = if inner.new_sent {
-            FrameMetadata::keep_udp(dest.address().clone(), dest.port())
-        } else {
-            inner.new_sent = true;
+        let first = !inner.new_sent;
+        let meta = if first {
             FrameMetadata::new_udp(dest.address().clone(), dest.port(), inner.global_id)
+        } else {
+            FrameMetadata::keep_udp(dest.address().clone(), dest.port())
         };
         // 帧序列化进会话常驻 scratch（clear 复用容量，免每包一次分配）。
         // bd 1fm1l W5：`write_bytes_into` 直写替代 `write_to`——后者走
         // `to_bytes()`，每包多「临时 Vec + 32B 地址暂存 Buffer」两次分配；
-        // frame 此时为空，clear 语义等价（`Vec` 的 write_all 不可能失败，
-        // 原 map_err 是死分支）。
-        let Inner { frame, req, .. } = inner;
-        meta.write_bytes_into(frame);
+        // frame 此时为空，clear 语义等价。域名为线格式不可表达的超长值时这里
+        // 返回错误（不再 panic），此时 `new_sent` 尚未置位 ⇒ 可原样重试首帧。
+        let Inner { frame, req, new_sent, .. } = inner;
+        meta.write_bytes_into(frame).map_err(io::Error::other)?;
+        *new_sent = true;
         frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         // 帧头与载荷分两次写（bd x6fkn）：duplex 是字节流，读侧按 `accum` 增量
         // 重组，语义与单次写等价；省掉「payload → frame」整载拷贝，与 Go
