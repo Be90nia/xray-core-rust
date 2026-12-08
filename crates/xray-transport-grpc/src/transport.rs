@@ -1689,44 +1689,70 @@ mod tests {
     }
 
     /// GH #700：close 唤醒空闲 accept 并释放端口；accept 循环归 FxScope 托管，
-    /// close 后无任务存活（旧实现脱管 spawn + 无 JoinHandle，任务可跨过 close）。
+    /// close 后无任务存活（旧实现脱管 spawn + 无 JoinHandle，任务可跨过 close）；
+    /// 同址 restart 恰好得到一个在收连接的新 listener。
     #[tokio::test]
     async fn close_wakes_idle_accept_loop_and_releases_port() {
-        use std::net::TcpListener as StdTcpListener;
+        // 与同文件其它 close 轮询断言同取 5s（CI 满载下的调度余量）。
+        const LIMIT: Duration = Duration::from_secs(5);
+
+        async fn wait_idle(fx: &FxScope, what: &str) {
+            let deadline = tokio::time::Instant::now() + LIMIT;
+            while fx.in_flight() != 0 {
+                assert!(tokio::time::Instant::now() < deadline, "{what} survived close");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
 
         let settings = StreamSettings { protocol: "grpc".to_string(), ..StreamSettings::tcp() };
         let handler: ConnHandler = Arc::new(|_conn| {});
-        let listener = listen_inner("127.0.0.1:0".parse().unwrap(), &settings, handler, Vec::new())
-            .await
-            .expect("listen");
+        let listener =
+            listen_inner("127.0.0.1:0".parse().unwrap(), &settings, handler.clone(), Vec::new())
+                .await
+                .expect("listen");
         let addr = listener.local;
 
         listener.close().expect("close");
-
         // 托管面：accept 循环 + 退出监控都随 close 收尾（无任务跨过 close 收据）。
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while listener.fx.in_flight() != 0 {
-            assert!(tokio::time::Instant::now() < deadline, "accept loop survived close");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        wait_idle(&listener.fx, "accept loop").await;
+        drop(listener);
 
-        // socket 只归 accept 循环所有 ⇒ 循环终止即端口可重新 bind（restart 单监听）。
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            match StdTcpListener::bind(addr) {
-                Ok(probe) => {
-                    drop(probe);
-                    break;
-                },
+        // socket 只归 accept 循环所有 ⇒ 循环终止即端口可重新 bind：同址 restart
+        // 成功，且新 listener 真在服务（h2 握手 + 请求 → 200）。
+        let deadline = tokio::time::Instant::now() + LIMIT;
+        let restarted = loop {
+            match listen_inner(addr, &settings, handler.clone(), Vec::new()).await {
+                Ok(l) => break l,
                 Err(e) => {
                     assert!(
                         tokio::time::Instant::now() < deadline,
-                        "port {addr} still bound after close: {e}"
+                        "port {addr} not released for restart: {e}"
                     );
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 },
             }
-        }
+        };
+        let tcp = TcpStream::connect(addr).await.expect("connect after restart");
+        let (mut send_req, conn) =
+            client::handshake(tcp).await.expect("h2 handshake after restart");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/Anything/Goes")
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp, _stream) = send_req.send_request(req, true).unwrap();
+        let resp = tokio::time::timeout(LIMIT, resp)
+            .await
+            .expect("restarted listener must answer gRPC")
+            .unwrap();
+        assert_eq!(resp.status(), 200, "restarted listener must serve gRPC");
+
+        restarted.close().expect("close again");
+        wait_idle(&restarted.fx, "restarted accept loop").await;
     }
 
     /// multiMode 客户端（TunMulti）：上行每帧 MultiHunk；下行多元素 MultiHunk
