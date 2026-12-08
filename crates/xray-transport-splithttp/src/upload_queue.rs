@@ -407,9 +407,10 @@ mod tests {
     /// 确定性判定：手动 poll 一次，channel 满 ⇒ send Pending（无 timing）。
     #[tokio::test]
     async fn push_blocks_at_configured_ingress_capacity() {
-        // 1/2/4 = 显式小值；缺省值走 config 归一化口径（scMaxBufferedPosts 未设 = 30）。
-        let default_cap =
-            crate::config::Config::default().normalized_sc_max_buffered_posts() as usize;
+        // 1/2/4 = 显式小值；缺省值走 hub 同一消费口（scMaxBufferedPosts 未设 = 30）。
+        let default_cap = crate::config::Config::default()
+            .sc_max_buffered_posts_limit()
+            .expect("default config is valid");
         assert_eq!(default_cap, 30);
         for cap in [1usize, 2, 4, default_cap] {
             let q = UploadQueue::new(cap);
