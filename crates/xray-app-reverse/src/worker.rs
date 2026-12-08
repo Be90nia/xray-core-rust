@@ -425,7 +425,18 @@ impl BridgeWorker {
                     }
                 }
                 frame_server.close();
-                monitor_h.abort();
+                // GH #63：停机清理（SessionManager close + 释放 carrier 写端）只活在
+                // monitor 的 done 分支里——立即 abort 会把它砍在半途，会话与 carrier
+                // 写端随剩余持有者泄漏。close 已广播 done，等它跑完再收摊（Go
+                // monitor 独立收尾语义）。
+                if let Err(e) = monitor_h.join().await {
+                    tracing::warn!(
+                        target: "xray_app_reverse",
+                        tag = %frame_tag,
+                        error = ?e,
+                        "bridge worker monitor did not finish cleanly"
+                    );
+                }
             })
             .expect("internal FxScope is never closed");
 
@@ -1085,5 +1096,96 @@ mod entity_tests {
             weak.upgrade().is_none(),
             "BridgeWorker must not be kept alive by its own ServerWorker (reference cycle)"
         );
+    }
+}
+
+#[cfg(test)]
+mod bridge_shutdown_cleanup_tests {
+    use xray_mux::frame::FrameMetadata;
+
+    use super::*;
+
+    /// carrier + mux 子会话两用 dispatcher：port 0 = bridge carrier（写端交给
+    /// 测试喂帧），其余 = mux 子会话 link（input 写端留在 keepers 防自行 EOF）。
+    struct ShutdownDispatch {
+        carrier_writer: Mutex<Option<pipe::Writer>>,
+        keepers: Mutex<Vec<pipe::Writer>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LinkDispatch for ShutdownDispatch {
+        async fn dispatch(
+            &self,
+            dest: &Destination,
+            _inbound_tag: Option<&str>,
+        ) -> Result<TransportLink, ReverseError> {
+            let (r, w) = pipe::new();
+            if dest.port() == Port::new(0) {
+                *self.carrier_writer.lock() = Some(w);
+            } else {
+                self.keepers.lock().push(w);
+            }
+            let (_out_r, out_w) = pipe::new();
+            Ok(TransportLink::new(Box::new(r), Box::new(out_w)))
+        }
+
+        async fn dispatch_link(
+            &self,
+            _dest: &Destination,
+            _link: TransportLink,
+            _inbound_tag: Option<&str>,
+        ) -> Result<(), ReverseError> {
+            Ok(())
+        }
+    }
+
+    /// GH #63 回归：carrier 帧循环退出后必须等 monitor 的停机清理跑完。旧实现
+    /// 立即 `monitor_h.abort()`，在帧循环任务的同一 poll 里砍掉 monitor ⇒
+    /// SessionManager 永不关闭，活跃会话与 carrier 写端泄漏。
+    #[tokio::test]
+    async fn frame_loop_exit_completes_monitor_cleanup() {
+        let dispatcher = Arc::new(ShutdownDispatch {
+            carrier_writer: Mutex::new(None),
+            keepers: Mutex::new(Vec::new()),
+        });
+        let worker = BridgeWorker::new("t.example.com", "bridge-tag", dispatcher.clone())
+            .await
+            .expect("bridge worker");
+        let server = worker.server_worker().expect("server worker");
+
+        // 喂一条 New 帧（非内部域 → 经 dispatcher 建立子会话）。
+        let target = Destination::new(
+            Address::new_domain("service.local".to_string()),
+            Port::new(8080),
+            Network::TCP,
+        );
+        let mut frame = FrameMetadata::new_session(1, target).to_bytes().expect("meta bytes");
+        frame.extend_from_slice(&0u16.to_be_bytes()); // OPTION_DATA：空载荷
+        let mut carrier_writer =
+            dispatcher.carrier_writer.lock().take().expect("carrier writer surfaced");
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&frame);
+        carrier_writer.write_multi_buffer(mb).await.expect("feed new frame");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.active_connections().await != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("New frame must register one active session");
+
+        // 对端 EOF：帧循环退出后 monitor 必须完成会话/写端清理。
+        // pipe 的写端没有 Drop 即关闭语义，必须显式 close（xray_buf::pipe）。
+        carrier_writer.close().expect("close carrier");
+        drop(carrier_writer);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(server.session_manager().is_closed() && server.active_connections().await == 0)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("monitor cleanup must complete after frame-loop exit (GH #63)");
     }
 }
