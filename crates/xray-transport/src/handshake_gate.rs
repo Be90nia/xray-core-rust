@@ -68,6 +68,72 @@ pub fn effective_inflight_limit() -> usize {
     xray_frame::budget::effective_handshake_inflight()
 }
 
+/// 当前生效的每监听**已建立连接**上限（装配期由预算门写入，见
+/// [`xray_frame::budget::effective_established_conns`]）。
+#[must_use]
+pub fn effective_established_limit() -> usize {
+    xray_frame::budget::effective_established_conns()
+}
+
+/// 每监听的**已建立连接**准入闸（与 [`HandshakeGate`] 分离，bd ct2v4 / GH #224）。
+///
+/// 握手闸覆盖「连了不完成握手」的窗内任务；本闸覆盖**握手完成后仍驻留**的连接
+/// 任务（`accept_bi` / H3 auth / UDP 会话 / stream 泵），permit 持有到连接任务退出。
+/// 两闸分离 ⇒ 慢握手不占已建立容量、长连接不占握手容量。
+///
+/// 上限取 [`effective_established_limit`]（预算余量 ÷ 每连接常驻估算
+/// `ESTABLISHED_CONN_EST_BYTES`，每监听一份）；满即 **fail-fast**（不排队，
+/// 调用方关新连接）。
+pub struct ConnectionGate {
+    semaphore: Arc<Semaphore>,
+    limit: usize,
+    rejected: AtomicU64,
+}
+
+impl ConnectionGate {
+    /// 建上限为 `limit` 的闸（夹到 ≥1：0 = 全拒会让服务不可用）。
+    #[must_use]
+    pub fn new(limit: usize) -> Arc<Self> {
+        let limit = limit.max(1);
+        Arc::new(Self {
+            semaphore: Arc::new(Semaphore::new(limit)),
+            limit,
+            rejected: AtomicU64::new(0),
+        })
+    }
+
+    /// 取已建立连接许可：满即 `None`（fail-fast）。许可须持有到连接任务退出。
+    #[must_use]
+    pub fn try_admit(&self) -> Option<OwnedSemaphorePermit> {
+        self.semaphore.clone().try_acquire_owned().ok()
+    }
+
+    /// 当前已建立连接数（诊断/测试观察面）。
+    #[must_use]
+    pub fn active(&self) -> usize {
+        self.limit - self.semaphore.available_permits()
+    }
+
+    /// 因饱和被拒绝的累计连接数。
+    #[must_use]
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
+    }
+
+    /// 记录一次因饱和被丢弃的新连接（调用方随即关连接 = 对端见 close/RST）。
+    ///
+    /// 首条与随后每 `LOG_EVERY` 条打 warn：留可见证据，不随探测流量刷屏。
+    pub fn record_reject(&self, tag: &str) {
+        let n = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % LOG_EVERY == 1 {
+            crate::LOG.warn(format!(
+                "tag={tag} error=established connection limit reached: 已建立连接达上限 {}，已 fail-fast 关闭 {n} 条新连接（不排队）",
+                self.limit
+            ));
+        }
+    }
+}
+
 /// 首字节窗：TCP 建连后首字节必须在此时间内到达。
 ///
 /// 取 1s：探测连接一个字节都不发，1s 内清掉（在途数因此极低，这是"最小内存"
@@ -145,6 +211,23 @@ pub async fn wait_first_byte(stream: &mut TcpStream, within: Duration) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bd ct2v4：已建立连接闸满即拒，关一条恰好归还一个 permit。
+    #[tokio::test]
+    async fn connection_gate_bounds_and_returns_exactly_one_permit() {
+        let gate = ConnectionGate::new(2);
+        assert_eq!(gate.active(), 0);
+        let a = gate.try_admit().expect("1st permit");
+        let b = gate.try_admit().expect("2nd permit");
+        assert_eq!(gate.active(), 2);
+        assert!(gate.try_admit().is_none(), "满额必须立即 None（不排队）");
+        drop(a);
+        assert_eq!(gate.active(), 1, "关一条必须恰好归还 1 个 permit");
+        assert!(gate.try_admit().is_some(), "释放后立即复用");
+        drop(b);
+        assert_eq!(gate.active(), 0, "全关后 active 归零");
+        assert_eq!(gate.rejected(), 0);
+    }
 
     #[tokio::test]
     async fn try_admit_is_fail_fast_at_limit() {

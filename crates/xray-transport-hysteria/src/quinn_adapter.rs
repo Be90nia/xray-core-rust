@@ -411,7 +411,7 @@ pub(crate) fn receive_windows(qc: &QuicConfig) -> (u64, u64) {
 // ===== 切片1b (续): QuinnQuicListener + QuinnListenerFactory =====
 
 use xray_proto::xray::transport::internet::QuicParams;
-use xray_transport::handshake_gate::HandshakeGate;
+use xray_transport::handshake_gate::{ConnectionGate, HandshakeGate};
 use xray_transport_quic::transport::QUIC_HANDSHAKE_TIMEOUT;
 
 use crate::{
@@ -627,6 +627,9 @@ impl HysteriaListenerFactory for QuinnListenerFactory {
             // 见 [`spawn_gated_hysteria_accept`]）。
             let gate =
                 HandshakeGate::new(xray_transport::handshake_gate::effective_inflight_limit());
+            // 已建立连接闸（bd ct2v4）：与握手闸分离，permit 持有到每连接任务退出。
+            let conn_gate =
+                ConnectionGate::new(xray_transport::handshake_gate::effective_established_limit());
             // §3.5.6 ①类托管：每 QUIC 连接任务账本（accept 泵内 spawn + auth 持有任务）。
             let scope = xray_frame::scope::ComponentScope::new(format!(
                 "hysteria-quinn:{}",
@@ -637,6 +640,7 @@ impl HysteriaListenerFactory for QuinnListenerFactory {
             spawn_gated_hysteria_accept(
                 ep,
                 gate,
+                conn_gate,
                 template,
                 qc,
                 validator,
@@ -671,6 +675,7 @@ impl HysteriaListenerFactory for QuinnListenerFactory {
 fn spawn_gated_hysteria_accept(
     ep: quinn::Endpoint,
     gate: Arc<HandshakeGate>,
+    conn_gate: Arc<ConnectionGate>,
     template: quinn::ServerConfig,
     qc: QuicConfig,
     validator: Option<Arc<dyn crate::hub::AuthValidator>>,
@@ -707,6 +712,7 @@ fn spawn_gated_hysteria_accept(
             let masq_handler = masq_handler.clone();
             let static_auth = static_auth.clone();
             let g = Arc::clone(&gate);
+            let cg = Arc::clone(&conn_gate);
             let (tc, cc_slot) = build_hysteria_transport_config(&qc);
             let mut server_config = template.clone();
             server_config.transport_config(Arc::new(tc));
@@ -719,6 +725,15 @@ fn spawn_gated_hysteria_accept(
                         match tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connecting).await {
                             Ok(Ok(conn)) => {
                                 drop(permit); // 握手完成即让位；已建连接活性归 idle 超时管
+                                // 已建立连接闸（bd ct2v4）：许可持有到本连接任务退出。
+                                let Some(conn_permit) = cg.try_admit() else {
+                                    cg.record_reject("hysteria");
+                                    conn.close(
+                                        quinn::VarInt::from_u32(0),
+                                        b"established connection limit reached",
+                                    );
+                                    return;
+                                };
                                 serve_hysteria_connection(
                                     conn,
                                     validator,
@@ -732,6 +747,7 @@ fn spawn_gated_hysteria_accept(
                                     conn_scope,
                                 )
                                 .await;
+                                drop(conn_permit); // 连接任务退出 ⇒ 恰好归还 1 个许可
                             },
                             Ok(Err(e)) => {
                                 crate::LOG
@@ -3061,6 +3077,7 @@ mod tests {
         let _ = spawn_gated_hysteria_accept(
             endpoint.clone(),
             HandshakeGate::new(4),
+            ConnectionGate::new(32),
             template,
             QuicConfig::default_for_hysteria(),
             None,
@@ -3173,6 +3190,7 @@ mod tests {
         let _ = spawn_gated_hysteria_accept(
             endpoint,
             Arc::clone(&gate),
+            ConnectionGate::new(32),
             template,
             QuicConfig::default_for_hysteria(),
             None,
@@ -3306,6 +3324,106 @@ mod tests {
                 rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
             ]
         }
+    }
+
+    /// bd ct2v4：hysteria accept 泵的已建立连接闸——满额新连接被确定性关闭，
+    /// 关一条恰好归还 1 个 permit，停机（endpoint close）后无泄漏。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn established_gate_bounds_and_returns_permits() {
+        ensure_crypto_provider();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let mut server_tls = rustls::server::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let mut template = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+        let (tc, _slot) = build_hysteria_transport_config(&QuicConfig::default_for_hysteria());
+        template.transport_config(Arc::new(tc));
+        let std_sock = xray_transport::sockopt::bind_udp_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+            &xray_transport::sockopt::SocketOptions::default(),
+        )
+        .expect("bind udp endpoint");
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(template.clone()),
+            std_sock,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .expect("server endpoint");
+        let addr = endpoint.local_addr().unwrap();
+        let keepalive = endpoint.clone();
+        let conn_gate = ConnectionGate::new(1); // 容量 1：单名额可观测占用/释放
+        let scope = xray_frame::scope::ComponentScope::new("hysteria-established-gate-test");
+        let _ = spawn_gated_hysteria_accept(
+            endpoint,
+            HandshakeGate::new(8),
+            Arc::clone(&conn_gate),
+            template,
+            QuicConfig::default_for_hysteria(),
+            None,
+            Arc::new(|_| {}),
+            None,
+            Arc::new(xray_proto::xray::transport::internet::QuicParams::default()),
+            crate::hub::MasqType::NotFound.build_handler(),
+            "test-secret".into(),
+            Duration::from_secs(300),
+            &scope,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let mut client_tls = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifier))
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(30_000))));
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+        ));
+        client_cfg.transport_config(Arc::new(transport));
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(client_cfg);
+
+        async fn wait_until(mut f: impl FnMut() -> bool, what: &str) {
+            for _ in 0..250 {
+                if f() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("超时未满足：{what}");
+        }
+
+        let c1 = ep.connect(addr, "localhost").unwrap().await.expect("first handshake");
+        wait_until(|| conn_gate.active() == 1, "first connection admitted").await;
+
+        // 第二条：服务端握手完成后取闸失败 ⇒ 确定性关闭（客户端可能先看到握手成功）。
+        if let Ok(conn) = ep.connect(addr, "localhost").unwrap().await {
+            tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .expect("over-cap connection must be closed by server");
+        }
+        wait_until(|| conn_gate.rejected() == 1, "over-cap connection rejected").await;
+        assert_eq!(conn_gate.active(), 1, "拒绝不得消耗已建立名额");
+
+        // 关一条 ⇒ 恰好归还 1 个 permit。
+        c1.close(0u32.into(), b"done");
+        wait_until(|| conn_gate.active() == 0, "exactly one permit returned").await;
+
+        // 停机竞态：再来一条在途连接，随后关 endpoint ⇒ 任务退出、permit 归零。
+        let c3 = ep.connect(addr, "localhost").unwrap().await.expect("third handshake");
+        wait_until(|| conn_gate.active() == 1, "third connection admitted").await;
+        keepalive.close(0u32.into(), b"shutdown");
+        ep.close(0u32.into(), b"test done");
+        wait_until(|| conn_gate.active() == 0, "shutdown must not leak permits").await;
+        drop(c3);
     }
 
     /// ADR-0004 §2.6 A2（transport 族关闸档，QUIC/h3 listener 站）：`close()`
