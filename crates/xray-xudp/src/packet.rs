@@ -670,15 +670,19 @@ impl<R: Read> PacketReader<R> {
     ///
     /// 返回 `Ok(Some(PacketData))` 表示读到有效数据；`Ok(None)` 表示流结束——
     /// 承载 EOF、读到 End 帧（不读其 data 段）、或零长载荷的 New/Keep 帧。
-    /// KeepAlive 帧被跳过（带 data 段时读走并丢弃）。
+    /// KeepAlive 帧被跳过（带 data 段时读走并丢弃）。帧长头只读到 1 字节即 EOF
+    /// = 截断帧（`Io(UnexpectedEof)`），不是干净 EOF。
     pub fn read_packet(&mut self) -> Result<Option<PacketData>, PacketError> {
         loop {
             let mut len_buf = [0u8; 2];
-            match self.reader.read_exact(&mut len_buf) {
+            // 首字节单独读：对 1 字节缓冲 `read_exact` 的 `UnexpectedEof` 只可能是
+            // 读到 0 字节（干净 EOF）。次字节的 `UnexpectedEof` 则是半截帧头，须上抛。
+            match self.reader.read_exact(&mut len_buf[..1]) {
                 Ok(()) => {},
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
                 Err(e) => return Err(e.into()),
             }
+            self.reader.read_exact(&mut len_buf[1..])?;
             let body_len = u16::from_be_bytes(len_buf) as usize;
             if body_len < MIN_META_LEN {
                 return Err(PacketError::MetadataTooShort(body_len));
@@ -1018,6 +1022,27 @@ mod tests {
         let mut reader = PacketReader::new(Cursor::new(Vec::<u8>::new()));
         let result = reader.read_packet().expect("read");
         assert!(result.is_none());
+    }
+
+    /// GH #675：帧长头只到 1 字节就是截断帧，不得当成干净流结束。
+    #[test]
+    fn one_byte_length_prefix_is_truncation_not_clean_eof() {
+        let mut reader = PacketReader::new(Cursor::new(vec![0x00u8]));
+        assert!(matches!(
+            reader.read_packet(),
+            Err(PacketError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    /// GH #675：帧头完整但声明的 body 不足 = 半帧，`UnexpectedEof` 上抛。
+    #[test]
+    fn truncated_frame_body_is_unexpected_eof() {
+        // 帧长头声明 body 4 字节，只给 2 字节
+        let mut reader = PacketReader::new(Cursor::new(vec![0x00u8, 0x04, 0x00, 0x00]));
+        assert!(matches!(
+            reader.read_packet(),
+            Err(PacketError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
     }
 
     /// bd 1fm1l W5 契约：`write_packet_into_buffer` 与 `PacketWriter` 逐字节同构
@@ -1441,10 +1466,15 @@ mod tests {
         // 流是否结束 → 必须报「需要更多字节」（Io/UnexpectedEof），由调用方按
         // 传输层读到的 EOF 决定终止。三个调用面都已按此接线（accum 为空不解析；
         // 半帧 → 继续读；read==0 → 会话结束），故无悬空等待。
-        for bytes in [&[][..], &[0x00][..], &keepalive_tail[..]] {
-            assert_eq!(old_sem(bytes).0, Sem::NoFrame, "旧路径把耗尽当 EOF");
+        //
+        // GH #675：流式读端只在**帧边界**（读到 0 字节）把耗尽当 EOF；半截帧长头
+        // （只到 1 字节）是截断帧 → IoEof，与缓冲解析端同分类。
+        for bytes in [&[][..], &keepalive_tail[..]] {
+            assert_eq!(old_sem(bytes).0, Sem::NoFrame, "帧边界上的耗尽 = 流结束");
             assert_eq!(new_sem(bytes).0, Sem::IoEof, "新路径把耗尽当「需要更多字节」");
         }
+        assert_eq!(old_sem(&[0x00]).0, Sem::IoEof, "半截帧长头不得当成干净 EOF");
+        assert_eq!(new_sem(&[0x00]).0, Sem::IoEof);
     }
 
     // ── GH #721：End = 流结束；#124：KeepAlive 载荷丢弃 ─────────────────
