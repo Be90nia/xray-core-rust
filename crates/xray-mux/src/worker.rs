@@ -614,7 +614,12 @@ impl ServerWorker {
         // concat Vec 与逐段 alloc）
         let mut board = Buffer::new();
         board.write_from(&len_buf);
-        Self::read_exact_into(reader, &mut board, meta_len).await?;
+        // 2b. metadata body 也可被 done 打断（Go `Interrupt(w.link.Reader)` 等价，
+        // GH #57）：对端只送出 length 前缀就停住时，close 后读方不得滞留在此。
+        tokio::select! {
+            _ = crate::client::wait_done(self.done_rx.clone()) => return Ok(false),
+            r = Self::read_exact_into(reader, &mut board, meta_len) => r?,
+        }
         let parse = if self.read_source_and_local {
             FrameMetadata::read_from_bytes_with_source(board.bytes())
         } else {
@@ -625,12 +630,20 @@ impl ServerWorker {
         // 4. 如有 data，payload 直读进池化 Buffer（免中间 Vec 与下游 from_vec 二次拷贝）
         let data = if meta.has_data() {
             let mut size_buf = [0u8; 2];
-            Self::read_exact_slice(reader, &mut size_buf).await?;
+            // 4a. data-length 前缀同样可被 done 打断（GH #57）。
+            tokio::select! {
+                _ = crate::client::wait_done(self.done_rx.clone()) => return Ok(false),
+                r = Self::read_exact_slice(reader, &mut size_buf) => r?,
+            }
             let size = u16::from_be_bytes(size_buf) as usize;
             // 按声明长度取池块（bd n6jqu F5）：定长 8 KiB 会让 >8 KiB 帧（Packet
             // 方向的 32/64 KiB 读块）在此 Err 并拆掉整条 carrier。
             let mut payload = Buffer::new_pooled(size);
-            Self::read_exact_into(reader, &mut payload, size).await?;
+            // 4b. payload body 同样可被 done 打断（GH #57）。
+            tokio::select! {
+                _ = crate::client::wait_done(self.done_rx.clone()) => return Ok(false),
+                r = Self::read_exact_into(reader, &mut payload, size) => r?,
+            }
             payload
         } else {
             Buffer::with_capacity(0)
@@ -1518,6 +1531,108 @@ mod tests {
                 .expect("dispatch captured")
                 .expect("channel open");
             assert_eq!(dest.network(), Network::UDP);
+        }
+    }
+
+    /// GH #57 回归：close 必须打断 metadata/payload 中途的阻塞读（Go
+    /// `Interrupt(w.link.Reader)` 等价）；截断帧仍走错误而非干净关闭。
+    mod shutdown_interrupt_tests {
+        use tokio::sync::Mutex as AsyncMutex;
+        use xray_buf::{pipe, reader::BufferedReader};
+
+        use super::*;
+
+        fn tcp_dest() -> Destination {
+            Destination::new(
+                Address::new_domain("example.com".to_string()),
+                Port::new(443),
+                Network::TCP,
+            )
+        }
+
+        /// 把种子字节写进 pipe 后起一个持阻塞 carrier 读端的 process_frame 任务。
+        async fn spawn_frame_task(
+            server: &Arc<ServerWorker>,
+            wire: Vec<u8>,
+        ) -> (tokio::task::JoinHandle<Result<bool, ServerError>>, pipe::Writer) {
+            let (r, mut w) = pipe::new();
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(&wire);
+            w.write_multi_buffer(mb).await.expect("seed partial frame");
+            let mut reader = BufferedReader::new(Box::new(r));
+            let (_lw_r, lw_w) = pipe::new();
+            let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+            let worker = Arc::clone(server);
+            (tokio::spawn(async move { worker.process_frame(&mut reader, &link_writer).await }), w)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn close_interrupts_partial_metadata_body_read() {
+            let mut wire = FrameMetadata::new_session(21, tcp_dest()).to_bytes().unwrap();
+            wire.truncate(2 + 3); // 完整 length 前缀 + 3B 部分 metadata body
+
+            let server = Arc::new(ServerWorker::new(Arc::new(MockDispatcher)));
+            let (task, w) = spawn_frame_task(&server, wire).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!task.is_finished(), "partial metadata body keeps process_frame pending");
+
+            server.close();
+            let res = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("close must interrupt the blocked metadata read")
+                .expect("frame task did not panic");
+            assert!(!res.expect("interrupted frame is a clean stop"));
+            drop(w); // 写端活到断言之后：返回来自 done，不是 EOF
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn close_interrupts_partial_payload_read() {
+            let meta = FrameMetadata::new_session(22, tcp_dest());
+            let mut wire = meta.to_bytes().unwrap();
+            let meta_len = wire.len();
+            wire.extend_from_slice(&10u16.to_be_bytes());
+            wire.extend_from_slice(b"0123456789");
+            wire.truncate(meta_len + 2 + 2); // 完整 meta + size 前缀 + 2B 部分 payload
+
+            let server = Arc::new(ServerWorker::new(Arc::new(MockDispatcher)));
+            let (task, w) = spawn_frame_task(&server, wire).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!task.is_finished(), "partial payload keeps process_frame pending");
+
+            server.close();
+            let res = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("close must interrupt the blocked payload read")
+                .expect("frame task did not panic");
+            assert!(!res.expect("interrupted frame is a clean stop"));
+            drop(w);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn truncated_partial_frame_is_error_not_clean_eof() {
+            let mut wire = FrameMetadata::new_session(23, tcp_dest()).to_bytes().unwrap();
+            wire.truncate(2 + 3);
+
+            let (r, mut w) = pipe::new();
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(&wire);
+            w.write_multi_buffer(mb).await.expect("seed partial frame");
+            // pipe 写端没有 Drop 即关闭语义，必须显式 close 才能让读端收 EOF。
+            w.close().expect("close pipe");
+            drop(w); // 对端在 metadata body 中途关闭 → EOF
+
+            let server = ServerWorker::new(Arc::new(MockDispatcher));
+            let mut reader = BufferedReader::new(Box::new(r));
+            let (_lw_r, lw_w) = pipe::new();
+            let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+            let res = server.process_frame(&mut reader, &link_writer).await;
+            assert!(
+                matches!(res, Err(ServerError::InvalidFrame(_))),
+                "truncated frame must fail loudly, not look like a clean stop"
+            );
         }
     }
 
