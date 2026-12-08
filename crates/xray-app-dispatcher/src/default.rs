@@ -455,6 +455,16 @@ pub trait OutboundHandlerManager: Send + Sync + Debug {
     fn select_handler(&self, tag: &str) -> Option<Arc<dyn DispatchHandler>> {
         self.get_handler(tag)
     }
+
+    /// 本表所属实例的 DialerProxy 钩子（bd q1p5z）。
+    ///
+    /// dispatcher 每连接 dispatch future 用
+    /// [`xray_transport::system_dialer::DIALER_PROXY`] 作用域绑定它，`dial_system`
+    /// 据此把 `sockopt.dialerProxy` 重定向到本实例出站表。默认 `None`（该表未装
+    /// 钩子 ⇒ 该实例不做 dialerProxy 重定向，fail-visible）。
+    fn dialer_proxy_hook(&self) -> Option<xray_transport::system_dialer::DialerProxyHook> {
+        None
+    }
 }
 
 /// Boxed future 别名（手写风格，不依赖 `async_trait`）
@@ -1257,6 +1267,9 @@ impl DefaultDispatcher {
         let fdns = self.fdns.clone();
         let stats = self.stats.clone();
         let udp443_policies = self.udp443_policies.clone(); // Arc 浅拷贝（bd xag3①）
+        // bd q1p5z：本实例的 DialerProxy 钩子随 dispatch task 绑定（不再走进程级
+        // 单槽——多 Instance 并存时那会解析到别的实例的出站表）。
+        let dialer_proxy_hook = ohm.dialer_proxy_hook();
         let ohm = Arc::clone(ohm);
         let access_sink = self.access_sink.clone();
         // per-user policy 层级（Go d.policy.ForLevel(user.Level)，default.go:162）：
@@ -1534,6 +1547,9 @@ impl DefaultDispatcher {
             let _ = fut.await;
         });
         let fut = SKIP_DNS_RESOLVE.scope(skip_dns_resolve, fut);
+        // bd q1p5z：dispatch scope 内 `dial_system` 读本实例钩子（Go
+        // `outbound.ManagerFromContext(ctx)` 同构）——scope 外才退回进程级兼容槽。
+        let fut = xray_transport::system_dialer::DIALER_PROXY.scope(dialer_proxy_hook, fut);
 
         // 停机窗内 scope 已关 / 容量触顶：拒发必须回错（否则连接静默挂住等对端
         // 超时）。分流留痕与计数归 ComponentScope::spawn（xray-frame R3 共享件），
@@ -2181,6 +2197,12 @@ pub struct SimpleOhm {
     ///
     /// 锁序纪律：变更闸恒为**第一把**锁（表锁在其内按固定序取）⇒ 无锁序反转。
     mutation: parking_lot::Mutex<()>,
+    /// 本表所属实例的 DialerProxy 钩子（bd q1p5z）：dispatcher 在每连接 dispatch
+    /// future 上作用域绑定，`dial_system` 优先消费——多 Instance 并存不串表。
+    ///
+    /// 快照不复制本槽（见 [`Self::snapshot`]）：钩子权威归 master 表，且借用路径
+    /// 的钩子持有快照 keepalive，复制会在快照上形成 Arc 环。
+    dialer_proxy: parking_lot::RwLock<Option<xray_transport::system_dialer::DialerProxyHook>>,
 }
 
 impl SimpleOhm {
@@ -2190,6 +2212,7 @@ impl SimpleOhm {
             default: parking_lot::RwLock::new(None),
             tagged: parking_lot::RwLock::new(new_handler_registry()),
             mutation: parking_lot::Mutex::new(()),
+            dialer_proxy: parking_lot::RwLock::new(None),
         }
     }
 
@@ -2211,7 +2234,25 @@ impl SimpleOhm {
             tagged: parking_lot::RwLock::new((*self.tagged.read()).clone()),
             // 快照是独立实例：变更闸各自独立（快照的变更不影响源表，反之亦然）。
             mutation: parking_lot::Mutex::new(()),
+            // 钩子权威归 master 表（bd q1p5z）：快照不复制，避免借用路径
+            // keepalive 快照 + 钩子互持成环。
+            dialer_proxy: parking_lot::RwLock::new(None),
         }
+    }
+
+    /// 安装本实例的 DialerProxy 钩子（`register_outbounds` 装配期调用；区别于
+    /// `xray_transport::system_dialer::set_dialer_proxy_hook` 的进程级兼容槽）。
+    pub fn install_dialer_proxy_hook(
+        &self,
+        hook: Option<xray_transport::system_dialer::DialerProxyHook>,
+    ) {
+        *self.dialer_proxy.write() = hook;
+    }
+
+    /// 本实例的 DialerProxy 钩子快照（dispatcher 每连接作用域绑定用）。
+    #[must_use]
+    pub fn dialer_proxy_hook(&self) -> Option<xray_transport::system_dialer::DialerProxyHook> {
+        self.dialer_proxy.read().clone()
     }
 
     /// 对应 Go `outbound.Manager.AddHandler`。生产调用点：
@@ -2297,6 +2338,11 @@ impl OutboundHandlerManager for SimpleOhm {
 
     fn get_default_handler(&self) -> Option<Arc<dyn DispatchHandler>> {
         self.default.read().clone()
+    }
+
+    fn dialer_proxy_hook(&self) -> Option<xray_transport::system_dialer::DialerProxyHook> {
+        // 显式限定：裸 `self.dialer_proxy_hook()` 会命中本 trait 方法自身（无限递归）。
+        SimpleOhm::dialer_proxy_hook(self)
     }
 }
 
@@ -2591,6 +2637,83 @@ mod tests {
     }
 
     // ---- DefaultDispatcher::dispatch ----
+
+    /// bd q1p5z：`dispatch_link` 把本表所属实例的 DialerProxy 钩子绑定进 spawn 的
+    /// dispatch task（Go `outbound.ManagerFromContext(ctx)` 同构）。多 Instance
+    /// 并存时各表各绑各的钩子；未装钩子的表在作用域内为 `None`（fail-visible，
+    /// 不回退进程级兼容槽）。
+    #[tokio::test]
+    async fn dispatch_binds_instance_dialer_proxy_hook_into_handler_task() {
+        use xray_common::net::{address::Address, destination::Destination};
+        use xray_transport::system_dialer::{DIALER_PROXY, DialerProxyHook};
+
+        struct ProbeHandler {
+            tx: tokio::sync::mpsc::Sender<Option<DialerProxyHook>>,
+        }
+        impl std::fmt::Debug for ProbeHandler {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ProbeHandler")
+            }
+        }
+        impl DispatchHandler for ProbeHandler {
+            fn tag(&self) -> &str {
+                "probe"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &xray_common::net::destination::Destination,
+                _link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                let tx = self.tx.clone();
+                Box::pin(async move {
+                    let seen = DIALER_PROXY.try_with(|h| h.clone()).ok().flatten();
+                    let _ = tx.send(seen).await;
+                })
+            }
+        }
+
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(80), Network::TCP);
+        let hooks: Vec<DialerProxyHook> = (0..2)
+            .map(|_| -> DialerProxyHook {
+                Arc::new(|_tag: &str, _dest: &Destination| {
+                    Box::pin(async { Err(std::io::Error::other("probe hook never dials")) })
+                })
+            })
+            .collect();
+
+        async fn dispatch_probe(
+            dest: &Destination,
+            hook: Option<DialerProxyHook>,
+        ) -> Option<DialerProxyHook> {
+            let ohm = SimpleOhm::new();
+            ohm.install_dialer_proxy_hook(hook);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            ohm.set_default(Arc::new(ProbeHandler { tx }));
+            let mut d = DefaultDispatcher::new();
+            d.ohm = Some(Arc::new(ohm));
+            let inbound = d
+                .dispatch(dest, &SniffingRequest::default(), None, None)
+                .expect("dispatch returns inbound Link");
+            drop(inbound);
+            rx.recv().await.expect("handler task must run")
+        }
+
+        // 两实例并发 dispatch：各读各的钩子；未装钩子的表读到 None（不回退
+        // 进程级兼容槽——那会借到别的实例的出站表）。
+        let (a, b, c) = tokio::join!(
+            dispatch_probe(&dest, Some(Arc::clone(&hooks[0]))),
+            dispatch_probe(&dest, Some(Arc::clone(&hooks[1]))),
+            dispatch_probe(&dest, None),
+        );
+        let a = a.expect("instance A hook must be bound");
+        let b = b.expect("instance B hook must be bound");
+        assert!(Arc::ptr_eq(&a, &hooks[0]), "instance A must see its own hook");
+        assert!(Arc::ptr_eq(&b, &hooks[1]), "instance B must see its own hook");
+        assert!(!Arc::ptr_eq(&a, &b), "instances must not share one hook slot");
+        assert!(c.is_none(), "no-hook table must stay authoritatively None");
+    }
 
     #[tokio::test]
     async fn dispatch_creates_pipe_pair_and_spawns_outbound_handler() {
