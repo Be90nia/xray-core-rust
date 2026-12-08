@@ -6872,6 +6872,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "udf-skeleton-infra",
  "xray-buf",
  "xray-common",
  "xray-frame",
