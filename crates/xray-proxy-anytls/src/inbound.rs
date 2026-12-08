@@ -10,7 +10,7 @@
 //! 3. 每个新 TLS conn 经 anytls server session 处理：读 SOCKS5 target → `dispatch = Some` 走
 //!    [`xray_app_dispatcher::DispatchHandler::dispatch`]， `dispatch = None` 保留 mock
 //!    直连（loopback 测试）
-//! 4. `close` 时停止 listener 并清理资源
+//! 4. `close` 时停 listener，取消并排空连接/session 任务（超时 fail-visible）
 //!
 //! 见 bd Xray-core-rust-dax。
 
@@ -163,8 +163,16 @@ impl InboundHandler for AnytlsInboundHandler {
         let slot = self.slot.lock().await.take();
         if let Some(s) = slot {
             s._accept_task.abort();
-            s.server.stop().await;
+            // server.stop 关闸 + abort 在途连接/会话任务并等净（票 GH #601）。
+            let report = s.server.stop().await;
             self.local_port.store(0, Ordering::SeqCst);
+            if report.timed_out > 0 {
+                // 超时 ≠ 已终止：不得当作成功关闭（残留任务仍可能持有 fd）。
+                return Err(InboundError::Closed(format!(
+                    "{}: {} anytls connection/session task(s) unfinished after drain",
+                    self.tag, report.timed_out
+                )));
+            }
             INBOUND_LOG.info(format!("anytls inbound closed tag={}", self.tag));
         }
         Ok(())
@@ -371,5 +379,61 @@ mod tests {
             AnytlsInboundHandler::new("anytls-emptypw", "127.0.0.1:0".parse().unwrap(), acceptor2)
                 .with_password(Some(String::new()));
         assert!(empty.start().await.is_err(), "empty password must also refuse to start");
+    }
+
+    /// GH #601：close 必须取消并排空活跃 session/连接任务。已建立的会话在
+    /// close 后终止（读 EOF/错误），且同一 handler 可重启——新一代监听不被
+    /// 上一代残留任务/闸关状态挡住。
+    #[tokio::test]
+    async fn close_cancels_active_session_and_allows_restart() {
+        use std::time::Duration;
+
+        use crate::socks::SocksAddr;
+
+        let echo = start_echo_server().await;
+        let (acceptor, cert_der) = make_tls_acceptor_with_cert();
+        let handler =
+            AnytlsInboundHandler::new("anytls-stop", "127.0.0.1:0".parse().unwrap(), acceptor)
+                .with_password(Some("pw".into()));
+        handler.start().await.unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], handler.port()));
+        let client = make_client(addr, "pw", &cert_der);
+        let mut conn = client.dial(&SocksAddr::from_socket(echo)).await.expect("dial");
+        conn.write_all(b"ping").await.expect("write");
+        let mut buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut buf))
+            .await
+            .expect("echo timeout")
+            .expect("echo read");
+        assert_eq!(&buf, b"ping");
+
+        tokio::time::timeout(Duration::from_secs(5), handler.close())
+            .await
+            .expect("close must not hang")
+            .expect("close must drain without timeout");
+        assert_eq!(handler.port(), 0, "closed handler must report no port");
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("active session stayed open after close")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "active session must terminate on close");
+
+        // 重启：上一代账本已关，新代必须能起并服务。
+        handler.start().await.unwrap();
+        let addr2 = SocketAddr::from(([127, 0, 0, 1], handler.port()));
+        let client2 = make_client(addr2, "pw", &cert_der);
+        let mut conn2 =
+            client2.dial(&SocksAddr::from_socket(echo)).await.expect("dial after restart");
+        conn2.write_all(b"pong").await.expect("write after restart");
+        let mut buf2 = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), conn2.read_exact(&mut buf2))
+            .await
+            .expect("echo timeout after restart")
+            .expect("echo read after restart");
+        assert_eq!(&buf2, b"pong");
+
+        client.close().await.ok();
+        client2.close().await.ok();
+        handler.close().await.unwrap();
     }
 }

@@ -270,5 +270,5 @@ async fn uot_client_server_udp_roundtrip() {
 
     drop(conn);
     let _ = client.close().await;
-    server.stop().await;
+    let _ = server.stop().await;
 }

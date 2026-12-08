@@ -21,7 +21,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use skeleton_infra::fx::{FxScope, Spawned};
 use tokio::{
     io::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
@@ -32,7 +31,7 @@ use tokio::{
 };
 use xray_common::net::{address::Address, destination::Destination, port::Port};
 use xray_features::inbound::{InboundError, InboundHandler};
-use xray_frame::LogFacade;
+use xray_frame::{LogFacade, scope::ComponentScope};
 
 use crate::{
     config::ServerConfig,
@@ -99,8 +98,8 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
 /// 同一 deadline 覆盖「空闲等待请求头」。
 const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 优雅关闭时读向排空的上限——等客户端关写或超时（防 RST 丢最终响应，
-/// 见 [`graceful_close`]）。
+/// 关闭相关的 500ms 上限：连接优雅关闭的读向排空（[`graceful_close`]），以及
+/// inbound `close` 的 scope 排空（abort 在途任务后的等净上限，票 GH #611）。
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 头解析失败 / 非透明 origin-form 的 400 响应（字节与既有 origin-form 分支一致）。
@@ -310,11 +309,10 @@ pub fn build_forwarded_request(
 pub struct HttpServer {
     tag: String,
     config: ServerConfig,
-    /// 监听器 + accept loop 任务句柄。close 时 abort 任务取消 accept().
-    /// 任务经 FxScope 托管（坑约束 5）；scope 随 handler drop 兜底 abort 在途任务。
-    slot: Mutex<Option<(Arc<TcpListener>, Spawned<()>)>>,
-    /// 组件内自持托管 scope（B6，app 家族同款；不接 close，闸关不可达）。
-    fx: Arc<FxScope>,
+    /// 监听器 + 本代组件账本（accept 环 + 每连接任务同账；ADR-0004 组件自有
+    /// 账本）。`start` 每次新建一本 ⇒ 关闭后可重启（旧账本不会把新代拒之门外）；
+    /// `close` = [`ComponentScope::drain`]：关闸 → abort 在途 → 等净。
+    slot: Mutex<Option<(Arc<TcpListener>, ComponentScope)>>,
     /// 域规范日志门面（nn8os 2b 打回处置，socks SocksServer 同型）：target 钉死
     /// `xray_frame::http` + mask_secrets 过 L3；spawn 任务只持克隆门面。
     log: LogFacade,
@@ -328,7 +326,6 @@ impl HttpServer {
             tag: tag.into(),
             config,
             slot: Mutex::new(None),
-            fx: Arc::new(FxScope::new()),
             log: LogFacade::new("http", vec![]),
         }
     }
@@ -368,25 +365,27 @@ impl InboundHandler for HttpServer {
         let tag = self.tag.clone();
         let config = self.config.clone();
         let listener_clone = Arc::clone(&listener);
-        let fx = Arc::clone(&self.fx);
-        // 预制克隆源：async move 块捕获 fx_conns，避免块自捕获 fx 与 spawn 接收者
-        // 借用冲突（E0505）。
-        let fx_conns = Arc::clone(&fx);
+        // 本代账本（ADR-0004 组件自有账本）：accept 环 + 每连接任务同账（⑧）；
+        // 循环体只持弱引用句柄（破自引用环，§2.2 Q4）——owner 留在 slot。
+        let scope = ComponentScope::new(format!("http-inbound:{}", self.tag));
+        let conns = scope.downgrade();
         // 任务内日志只持克隆门面（spawn 的 future 不得借用 self；socks 同款）。
         let log = self.log.clone();
-        let handle = fx
-            .spawn_tracked(async move {
+        scope
+            .spawn(async move {
                 loop {
                     match listener_clone.accept().await {
                         Ok((stream, peer)) => {
                             let tag = tag.clone();
                             let config = config.clone();
-                            let fx = Arc::clone(&fx_conns);
-                            // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-                            xray_frame::compat::spawn_reaping(&fx, &log, "http conn", async move {
+                            let log_tag = tag.clone();
+                            if let Err(err) = conns.spawn(async move {
                                 handle_connection(stream, config, tag, peer).await;
-                            })
-                            .expect("internal FxScope is never closed");
+                            }) {
+                                log.debug(format!(
+                                    "http conn task rejected tag={log_tag} error={err}"
+                                ));
+                            }
                         },
                         Err(e) => {
                             log.warn(format!("accept failed tag={tag} error={e}"));
@@ -395,16 +394,27 @@ impl InboundHandler for HttpServer {
                     }
                 }
             })
-            .expect("internal FxScope is never closed");
+            .map_err(|err| {
+                InboundError::AcceptError(format!("http accept loop spawn rejected: {err}"))
+            })?;
 
-        *self.slot.lock().await = Some((listener, handle));
+        *self.slot.lock().await = Some((listener, scope));
         Ok(())
     }
 
     async fn close(&self) -> std::result::Result<(), InboundError> {
-        if let Some((_listener, handle)) = self.slot.lock().await.take() {
-            handle.abort();
-            self.log.info(format!("HTTP proxy server closed tag={}", self.tag));
+        let Some((_listener, scope)) = self.slot.lock().await.take() else {
+            return Ok(());
+        };
+        // 排空档（三段：关闸 → abort 在途 → 等净）：accept 环与已 accept 的
+        // 客户端/CONNECT 任务一并取消（票 GH #611）。超时 ≠ 已终止 ⇒ 上报。
+        let report = scope.drain(CLOSE_DRAIN_TIMEOUT).await;
+        self.log.info(format!("HTTP proxy server closed tag={}", self.tag));
+        if report.timed_out > 0 {
+            return Err(InboundError::Closed(format!(
+                "{}: {} task(s) unfinished after drain",
+                self.tag, report.timed_out
+            )));
         }
         Ok(())
     }
@@ -2385,6 +2395,47 @@ mod tests {
         if let Ok(Ok(_)) = result {
             panic!("listener should be closed after close()");
         }
+    }
+
+    /// GH #611：已接受并在跑的连接（CONNECT 隧道）必须在 close 时被取消——
+    /// close 返回后旧连接不得继续承载流量。
+    #[tokio::test]
+    async fn close_cancels_active_connection() {
+        let (echo, _echo_handle) = spawn_echo().await;
+        let (server, port) = start_server(ServerConfig::default()).await;
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(format!("CONNECT {echo} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), read_response_head(&mut client))
+            .await
+            .expect("response timeout");
+        assert!(resp.contains("200"), "got: {resp}");
+        // 隧道活性：echo 往返证明连接任务确实在跑（不是尚未 accept）。
+        client.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut echoed))
+            .await
+            .expect("echo timeout")
+            .expect("echo read");
+        assert_eq!(&echoed, b"ping");
+
+        tokio::time::timeout(Duration::from_secs(5), server.close())
+            .await
+            .expect("close must not hang")
+            .expect("close must drain without timeout");
+        assert_eq!(read_eof(&mut client).await, 0, "CONNECT tunnel must terminate on close");
+    }
+
+    /// 关闭后重启：每次 start 新建本代账本，旧账本闸关不得拒发新代 accept 环。
+    #[tokio::test]
+    async fn restart_after_close_binds_fresh_listener() {
+        let server = HttpServer::new("test-restart", ServerConfig::default());
+        server.start().await.unwrap();
+        assert!(server.bound_port().await > 0);
+        server.close().await.unwrap();
+        assert_eq!(server.bound_port().await, 0, "closed server must release its listener");
+        server.start().await.unwrap();
+        assert!(server.bound_port().await > 0, "restart must bind a fresh listener");
+        server.close().await.unwrap();
     }
 
     // ===== 连接终结性测试（对齐 Go：CONNECT 终结，无 keep-alive 循环）=====
