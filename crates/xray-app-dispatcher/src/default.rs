@@ -4104,6 +4104,162 @@ mod tests {
         assert!(sink.0.lock().is_empty());
     }
 
+    /// GH #568：`dispatch_with_access` 必须先按认证用户 level 解析策略再建两对
+    /// relay pipe——buffer 上限与 idle 超时都取该 level（不得回落 level 0）；
+    /// 同一解析结果同时进 `dispatch_link`（handler 内 `CONN_POLICY` 可见）。
+    /// 无 access（level 0）行为保持不变。
+    #[tokio::test]
+    async fn dispatch_with_access_applies_authenticated_level_to_relay_pipes() {
+        use std::{
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use xray_buf::multi::MultiBuffer;
+        use xray_features::policy::{
+            BufferPolicy, Policy, PolicyManager, SystemStats, TimeoutPolicy,
+        };
+
+        #[derive(Debug)]
+        struct LevelPolicyManager {
+            level0: Policy,
+            level_n: Policy,
+            n: u32,
+        }
+        impl PolicyManager for LevelPolicyManager {
+            fn policy_for_level(&self, level: u32) -> Policy {
+                if level == self.n { self.level_n.clone() } else { self.level0.clone() }
+            }
+
+            fn for_system(&self) -> SystemStats {
+                SystemStats::default()
+            }
+        }
+
+        /// 记录 handler 视界里的 per-connection 策略；不读不写 link，保持 pipe 原地。
+        #[derive(Debug)]
+        struct Probe {
+            seen: Arc<Mutex<Option<Policy>>>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl DispatchHandler for Probe {
+            fn tag(&self) -> &str {
+                "level-probe"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                *self.seen.lock().unwrap() = current_conn_policy();
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    // 持住对端（dn_w 不关）——背压与 idle 只由 pipe 选项决定。
+                    let _held = link;
+                    std::future::pending::<()>().await
+                })
+            }
+        }
+
+        let manager: Arc<dyn PolicyManager> = Arc::new(LevelPolicyManager {
+            level0: Policy {
+                buffer: BufferPolicy { connection: 0, write: 0 },
+                timeout: TimeoutPolicy {
+                    connection_idle: Duration::from_secs(60),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            level_n: Policy {
+                buffer: BufferPolicy { connection: 1024 * 1024, write: 0 },
+                timeout: TimeoutPolicy {
+                    connection_idle: Duration::from_millis(50),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            n: 4,
+        });
+
+        // (access.level, 期望命中的 level)；None = 无认证上下文 ⇒ level 0。
+        for (level, expected) in [(Some(0u32), 0u32), (Some(4), 4), (None, 0)] {
+            let seen = Arc::new(Mutex::new(None));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let ohm = SimpleOhm::new();
+            ohm.set_default(Arc::new(Probe { seen: Arc::clone(&seen), calls: Arc::clone(&calls) }));
+            let mut d = DefaultDispatcher::new();
+            d.ohm = Some(Arc::new(ohm));
+            d.set_policy_manager(Arc::clone(&manager));
+
+            let access = level.map(|level| AccessContext { level, ..Default::default() });
+            let link = d
+                .dispatch_with_access(
+                    &access_dest(),
+                    &SniffingRequest::default(),
+                    None,
+                    None,
+                    access,
+                )
+                .expect("dispatch_with_access ok");
+            let (mut reader, mut writer) = (link.reader, link.writer);
+
+            // handler 在 CONN_POLICY scope 内跑：观测策略必须等于期望 level 的解析结果。
+            for _ in 0..100 {
+                if calls.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "level={level:?}: handler must run");
+            let expected_policy = manager.policy_for_level(expected);
+            let observed = seen.lock().unwrap().clone().expect("handler must see CONN_POLICY");
+            assert_eq!(
+                observed.buffer.connection, expected_policy.buffer.connection,
+                "level={level:?}: handler 策略缓冲上限"
+            );
+            assert_eq!(
+                observed.timeout.connection_idle, expected_policy.timeout.connection_idle,
+                "level={level:?}: handler 策略 idle 超时"
+            );
+
+            // pipe buffer：level 0 的 0 字节上限 ⇒ 第二次写阻塞；level 4 的 1MiB ⇒ 放行。
+            let mut first = MultiBuffer::new();
+            first.merge_bytes(&[0u8; 64]);
+            writer.write_multi_buffer(first).await.unwrap();
+            let mut second = MultiBuffer::new();
+            second.merge_bytes(&[0u8; 64]);
+            let wrote =
+                tokio::time::timeout(Duration::from_millis(200), writer.write_multi_buffer(second))
+                    .await;
+            if expected == 0 {
+                assert!(wrote.is_err(), "level 0 的 bufferSize=0 必须让第二次写入阻塞");
+            } else {
+                assert!(
+                    matches!(wrote, Ok(Ok(()))),
+                    "level {expected}: 1MiB 上限下第二次写入必须放行，got {wrote:?}"
+                );
+            }
+
+            // pipe idle：level 0 的 60s ⇒ 300ms 内不 EOF；level 4 的 50ms ⇒ 2s 内 EOF。
+            let idle_wait =
+                if expected == 0 { Duration::from_millis(300) } else { Duration::from_secs(2) };
+            let read = tokio::time::timeout(idle_wait, reader.read_multi_buffer()).await;
+            if expected == 0 {
+                assert!(read.is_err(), "level 0 的 60s idle 不得在 300ms 内 EOF");
+            } else {
+                let got = read.expect("level 4 的 50ms idle 必须生效");
+                assert!(
+                    matches!(got, Err(xray_buf::io::Error::Eof)),
+                    "idle 超时必须返回 EOF，got {got:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn dispatch_link_records_rejected_when_no_handler() {
         let sink = CapturingSink(Default::default());

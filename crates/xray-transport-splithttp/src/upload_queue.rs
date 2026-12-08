@@ -93,12 +93,14 @@ pub struct UploadQueue {
 impl UploadQueue {
     /// 构造新的 reorder 队列。
     ///
-    /// `max_packets` 是 reorder 缓冲上限。当乱序 packet 累计超过此值时
-    /// `read` 返回 `PacketQueueTooLarge` 错误（对齐 Go 行为：tear down）。
+    /// `max_packets` 同时是 ingress channel 容量与 reorder 堆上限（对齐 Go
+    /// `NewUploadQueue`：`make(chan Packet, maxPackets)` 一份值管两处）。当乱序
+    /// packet 累计超过此值时 `read` 返回 `PacketQueueTooLarge` 错误（对齐 Go
+    /// 行为：tear down）。
     #[must_use]
     pub fn new(max_packets: usize) -> Self {
-        // ponytail: channel buffer 独立于 max_packets（max_packets 是 heap 上限）
-        let (tx, rx) = mpsc::channel(64);
+        // tokio mpsc 不接受 0 容量（panic）⇒ 下界取 1；Go 的 0 即无缓冲 channel。
+        let (tx, rx) = mpsc::channel(max_packets.max(1));
         Self {
             inner: Mutex::new(Inner {
                 heap: BinaryHeap::new(),
@@ -375,19 +377,54 @@ mod tests {
 
     #[tokio::test]
     async fn read_too_large_heap_errors() {
-        // max_packets=2，乱序 push 5 个，触发 PacketQueueTooLarge
-        let q = UploadQueue::new(2);
-        for seq in 1..=4 {
-            q.push(Packet::new(vec![seq as u8], seq)).await.unwrap();
-        }
+        // max_packets=2 同时是 channel 容量（GH #570）⇒ 4 个乱序包必须边 push
+        // 边 read 才能灌满堆（生产形态：push 由 HTTP POST 任务驱动）。
+        let q = std::sync::Arc::new(UploadQueue::new(2));
+        let pusher = {
+            let q = std::sync::Arc::clone(&q);
+            tokio::spawn(async move {
+                for seq in 1..=4u64 {
+                    if q.push(Packet::new(vec![seq as u8], seq)).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
         let mut buf = [0u8; 32];
         let err = q.read(&mut buf).await.unwrap_err();
+        pusher.abort();
         match err {
             SplitHttpError::PacketQueueTooLarge { max, current } => {
                 assert_eq!(max, 2);
                 assert!(current > 2);
             },
             other => panic!("expected PacketQueueTooLarge, got {other:?}"),
+        }
+    }
+
+    /// GH #570：ingress channel 容量必须取 `max_packets`（Go `make(chan Packet,
+    /// maxPackets)`），不是硬编码 64——消费者停摆时第 `cap+1` 个 push 必须挂起。
+    /// 确定性判定：手动 poll 一次，channel 满 ⇒ send Pending（无 timing）。
+    #[tokio::test]
+    async fn push_blocks_at_configured_ingress_capacity() {
+        // 1/2/4 = 显式小值；缺省值走 config 归一化口径（scMaxBufferedPosts 未设 = 30）。
+        let default_cap =
+            crate::config::Config::default().normalized_sc_max_buffered_posts() as usize;
+        assert_eq!(default_cap, 30);
+        for cap in [1usize, 2, 4, default_cap] {
+            let q = UploadQueue::new(cap);
+            for i in 0..cap {
+                q.push(Packet::new(vec![0u8], i as u64)).await.unwrap();
+            }
+            // 消费者停摆：channel 已满，第 cap+1 个 push 必须挂起在 send 上。
+            let mut racing = Box::pin(q.push(Packet::new(vec![1u8], cap as u64)));
+            let waker = futures_util::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(
+                matches!(racing.as_mut().poll(&mut cx), std::task::Poll::Pending),
+                "max_packets={cap}：第 {} 个 push 必须阻塞（旧实现恒允许 64）",
+                cap + 1
+            );
         }
     }
 
