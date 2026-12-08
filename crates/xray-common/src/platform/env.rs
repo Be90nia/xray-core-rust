@@ -28,14 +28,27 @@ impl EnvFlag {
         Self { name, alt_name }
     }
 
+    /// 获取标志值的原始 OS 字符串：每次调用现读环境变量（对齐 Go `GetValue`，
+    /// Go 侧不缓存）。
+    ///
+    /// 用 `var_os` 而非 `var`：Unix 环境变量可以是任意字节串，Go
+    /// `os.LookupEnv` 保留原始字节并视为「已设置」；`var` 遇非 UTF-8 返回
+    /// `NotUnicode`，会把它错当成未设置（GH #694）。原名命中即返回，不看 alt
+    /// 名——对齐 Go 的主名优先级（原名非 UTF-8 时也不得回落到 alt）。
+    pub fn get_value_os(&self) -> Option<std::ffi::OsString> {
+        std::env::var_os(&self.name).or_else(|| std::env::var_os(&self.alt_name))
+    }
+
     /// 获取标志值：每次调用现读环境变量（对齐 Go `GetValue`，Go 侧不缓存）。
     ///
     /// 返回环境变量的字符串值，未设置时返回 `None`。**已设置但为空串**时返回
     /// `Some("")`——对齐 Go `GetValue`（`platform.go:38-50` 用 `os.LookupEnv`，
-    /// 命中即返回，不过滤空串；bd 3317m(c)）。调用方若要把空串当「未设置」自行
-    /// 处理（如 `Option::filter(|v| !v.is_empty())`）。
+    /// 命中即返回，不过滤空串；bd 3317m(c)）。非 UTF-8 值经 lossy 转换后仍算
+    /// 已设置（存在性与原名优先对齐 Go）；需要逐字节路径的消费点用
+    /// [`Self::get_value_os`]。调用方若要把空串当「未设置」自行处理
+    /// （如 `Option::filter(|v| !v.is_empty())`）。
     pub fn get_value(&self) -> Option<String> {
-        std::env::var(&self.name).ok().or_else(|| std::env::var(&self.alt_name).ok())
+        self.get_value_os().map(|v| v.to_string_lossy().into_owned())
     }
 
     /// 获取标志值的布尔形式，默认为 `false`。
@@ -126,7 +139,9 @@ pub fn parse_enabled_env(value: Option<&str>) -> bool {
 /// bd 037f：跨 Go/Rust 迁移时按 Go 文档设置的 env 名必须生效——各 flag 一律
 /// **Go 原名优先、Rust 历史名兜底**（向后兼容），优先级写在各 flag 文档注释。
 pub fn env_first_set(names: &[&str]) -> Option<String> {
-    names.iter().find_map(|n| std::env::var(n).ok())
+    // var_os：非 UTF-8 值仍算「已设置」（GH #694，Go 保留任意字节）；lossy 只影响
+    // 值内容，存在性判断（`.is_some()`）与 Go 一致。
+    names.iter().copied().find_map(std::env::var_os).map(|v| v.to_string_lossy().into_owned())
 }
 
 /// `xray.vmess.padding`（alt `XRAY_VMESS_PADDING`）— VMess outbound 全局 padding 开关。
@@ -139,9 +154,13 @@ pub fn env_first_set(names: &[&str]) -> Option<String> {
 /// 一次（Go 经 RegisterEnvReload 可重载；Rust 无注册机制，变更需重启进程）。
 #[must_use]
 pub fn use_vmess_padding() -> bool {
-    static FLAG: LazyLock<bool> =
-        LazyLock::new(|| env_first_set(&["xray.vmess.padding", "XRAY_VMESS_PADDING"]).is_some());
+    static FLAG: LazyLock<bool> = LazyLock::new(vmess_padding_enabled);
     *FLAG
+}
+
+/// Go `UseVmessPadding` 的 **env 被设置即启用** 判定（存在性，值内容无关）。
+fn vmess_padding_enabled() -> bool {
+    env_first_set(&["xray.vmess.padding", "XRAY_VMESS_PADDING"]).is_some()
 }
 
 /// `xray.xudp.show`（alt `XRAY_XUDP_SHOW`）== 真值时启用 XUDP 协议层日志。
@@ -239,6 +258,78 @@ mod tests {
     fn test_env_flag_get_value_as_int_none() {
         let flag = EnvFlag::new("TEST_XRAY_ENV_FLAG_INT_UNSET");
         assert_eq!(flag.get_value_as_int(), None);
+    }
+
+    /// GH #694：Unix 上非 UTF-8 的环境值仍算「已设置」，且原名优先（不得回落 alt）。
+    ///
+    /// 判别力：实现退回 `std::env::var(...).ok()` 即红——`var` 对非 UTF-8 返回
+    /// `NotUnicode`，存在性会错成「未设置」，vmess padding 之类按存在性判定的 flag
+    /// 随即与 Go 反向。
+    #[cfg(unix)]
+    mod non_utf8_presence {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        use super::super::{EnvFlag, env_first_set, vmess_padding_enabled};
+        use crate::platform::ENV_LOCK;
+
+        /// 保存并清理一组 env 变量，Drop 时恢复（调用方持 [`ENV_LOCK`]）。
+        struct EnvGuard(Vec<(&'static str, Option<OsString>)>);
+
+        impl EnvGuard {
+            fn new(names: &[&'static str]) -> Self {
+                let saved = names.iter().map(|n| (*n, std::env::var_os(n))).collect();
+                // SAFETY: 调用方持进程级 env 锁串行化写窗口
+                unsafe {
+                    for n in names {
+                        std::env::remove_var(n);
+                    }
+                }
+                Self(saved)
+            }
+        }
+
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: 调用方持进程级 env 锁串行化写窗口
+                unsafe {
+                    for (n, v) in &mut self.0 {
+                        match v.take() {
+                            Some(v) => std::env::set_var(n, v),
+                            None => std::env::remove_var(n),
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn non_utf8_value_keeps_go_presence_semantics() {
+            const NAME: &str = "xray.test.2ijwy.nonutf8";
+            const ALT: &str = "XRAY_TEST_2IJWY_NONUTF8";
+            const VMESS: &str = "xray.vmess.padding";
+            const VMESS_ALT: &str = "XRAY_VMESS_PADDING";
+
+            let _g = ENV_LOCK.lock();
+            let _restore = EnvGuard::new(&[NAME, ALT, VMESS, VMESS_ALT]);
+
+            let non_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+            // SAFETY: 测试持进程级 env 锁串行化写窗口
+            unsafe {
+                std::env::set_var(NAME, &non_utf8);
+                std::env::set_var(ALT, "alt");
+                std::env::set_var(VMESS, &non_utf8);
+            }
+
+            // 存在性：非 UTF-8 值算已设置（旧 `var().ok()` 判 None）。
+            assert!(env_first_set(&[NAME, ALT]).is_some(), "非 UTF-8 值必须仍算已设置");
+            // Go `UseVmessPadding`：env 被设置即启用，值内容无关。
+            assert!(vmess_padding_enabled(), "按存在性判定的 flag 必须看到非 UTF-8 值");
+            // 原名优先：不得因为原名非 UTF-8 就回落到 alt（Go LookupEnv 原名命中即返回）。
+            let flag = EnvFlag::new(NAME);
+            let got = flag.get_value().expect("非 UTF-8 原名必须算已设置");
+            assert_ne!(got, "alt", "原名非 UTF-8 时不得回落到 alt");
+            assert!(flag.get_value_os().is_some());
+        }
     }
 
     /// bd 6lw8w：`EnvFlag` 每次现读环境（Go `GetValue`/`os.LookupEnv` 不缓存）。

@@ -42,26 +42,26 @@ fn executable_dir() -> PathBuf {
 /// `xray.location.config`（或 `XRAY_LOCATION_CONFIG`）目录下的 `config.json`，
 /// 未设置时回退可执行文件同目录。
 pub fn get_configuration_path() -> PathBuf {
-    let dir = CONFIG_LOCATION.get_value().map_or_else(executable_dir, PathBuf::from);
+    let dir = CONFIG_LOCATION.get_value_os().map_or_else(executable_dir, PathBuf::from);
     dir.join("config.json")
 }
 
 /// conf 目录（Go `GetConfDirPath`）：`xray.location.confdir`，未设置返回 `None`。
 pub fn get_confdir_path() -> Option<PathBuf> {
-    CONFDIR_LOCATION.get_value().map(PathBuf::from)
+    CONFDIR_LOCATION.get_value_os().map(PathBuf::from)
 }
 
 /// 资源目录（Go `GetAssetLocation` 的目录部分）：`xray.location.asset`
 /// 未设置时回退可执行文件同目录。
 pub fn get_resource_path() -> PathBuf {
-    ASSET_LOCATION.get_value().map_or_else(executable_dir, PathBuf::from)
+    ASSET_LOCATION.get_value_os().map_or_else(executable_dir, PathBuf::from)
 }
 
 /// 资源文件完整路径（Go `GetAssetLocation(file)`，windows.go:13）：资源目录 + `file`。
 ///
 /// 与 Go 一致地每次调用现读环境变量（Go 每次 `NewEnvFlag(...)` 新建、不缓存）。
 fn asset_env_dir() -> PathBuf {
-    EnvFlag::new("xray.location.asset").get_value().map_or_else(executable_dir, PathBuf::from)
+    EnvFlag::new("xray.location.asset").get_value_os().map_or_else(executable_dir, PathBuf::from)
 }
 
 /// 资源文件完整路径（Go `GetAssetLocation(file)`）。
@@ -138,7 +138,7 @@ fn first_geodata_dir(candidates: &[PathBuf]) -> Option<&PathBuf> {
 /// 证书目录 + `file`，每次调用现读环境变量。
 pub fn get_cert_location(file: &str) -> PathBuf {
     EnvFlag::new("xray.location.cert")
-        .get_value()
+        .get_value_os()
         .map_or_else(executable_dir, PathBuf::from)
         .join(file)
 }
