@@ -150,7 +150,7 @@ async fn dispatcher_e2e_anytls_loopback_echo() {
     drop(w);
     drop(r);
     let _ = client.close().await;
-    anytls_server.stop().await;
+    let _ = anytls_server.stop().await;
 }
 
 #[tokio::test]
@@ -219,5 +219,5 @@ async fn dispatcher_e2e_anytls_loopback_large_payload() {
     drop(w);
     drop(r);
     let _ = client.close().await;
-    anytls_server.stop().await;
+    let _ = anytls_server.stop().await;
 }

@@ -122,7 +122,7 @@ async fn loopback_echo_works() {
     assert_eq!(&got, payload);
 
     let _ = client.close().await;
-    anytls_server.stop().await;
+    let _ = anytls_server.stop().await;
 }
 
 #[tokio::test]
@@ -160,5 +160,5 @@ async fn loopback_large_payload() {
     assert_eq!(got, payload);
 
     let _ = client.close().await;
-    anytls_server.stop().await;
+    let _ = anytls_server.stop().await;
 }

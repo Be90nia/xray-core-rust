@@ -23,7 +23,7 @@ use anytls::{
     runtime::DefaultPaddingFactory,
 };
 use sha2::{Digest, Sha256};
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::{FxScope, ShutdownReport, Spawned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -77,6 +77,10 @@ fn handshake_timeout() -> std::time::Duration {
 /// Go 拒。Rust 侧读法不同（read_exact 跨段攒），此处按「客户端可声明上限」
 /// 对齐同一判定值。
 const MAX_PADDING0_LEN: usize = 16 * 1024 - 34;
+
+/// 关闭时排空连接/会话任务的期限（stop 关闸 + abort 在途后的等净上限）。
+/// 超时 ≠ 已终止：报告原样上交，由 handler `close` fail-visible（票 GH #601）。
+const CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// AnyTLS mock 服务端句柄，`stop()` 后 listener 关闭。
 pub struct AnytlsMockServer {
@@ -149,10 +153,16 @@ impl AnytlsMockServer {
         Ok(Self { local_addr, join, stop_tx, fx })
     }
 
-    /// 停止 server 并等待 task 结束。
-    pub async fn stop(self) {
+    /// 停止 server 并等待 task 结束：先停 accept 环（listener 随之释放），再关闸
+    /// + abort 在途连接/会话任务并等净（票 GH #601）。
+    ///
+    /// 旧实现只置 stop 标志：连接任务随最后一个 `Arc<FxScope>` 归零才 abort，
+    /// close 返回时可能仍存活。返回排空报告：`timed_out > 0` = 有任务未在期限内
+    /// 终止（不得当作已停）。
+    pub async fn stop(self) -> ShutdownReport {
         let _ = self.stop_tx.send(());
         let _ = self.join.join().await;
+        self.fx.shutdown_timeout(CLOSE_DRAIN_TIMEOUT).await
     }
 }
 
@@ -747,7 +757,7 @@ mod tests {
             .expect("echo read");
         assert_eq!(&buf, b"ping");
         client.close().await.ok();
-        server.stop().await;
+        let _ = server.stop().await;
     }
 
     /// f17zu 验收④（托管实证·端到端）：dial 泵经 `ctx.spawn` 落 client 持有的
@@ -778,7 +788,7 @@ mod tests {
             .expect("泵未被 FxScope 收掉（读超时挂起）")
             .expect("read after scope drop");
         assert_eq!(n, 0, "EOF = dial 泵已被 FxScope 统一收掉");
-        server.stop().await;
+        let _ = server.stop().await;
     }
 
     /// 带活跃连接计数的 echo server：断言 client 流结束后服务端连接被释放。
@@ -843,7 +853,7 @@ mod tests {
             "server-side echo connection must be released after client stream close"
         );
         client.close().await.ok();
-        server.stop().await;
+        let _ = server.stop().await;
     }
 
     /// 错密码：认证帧比对失败，连接被拒，数据永远到不了 echo。
@@ -870,7 +880,7 @@ mod tests {
             },
         }
         client.close().await.ok();
-        server.stop().await;
+        let _ = server.stop().await;
     }
 
     /// bd 8tfh：padding0_len 由客户端 u16 控制（最大 65535），超上限必须在
@@ -901,7 +911,7 @@ mod tests {
             Ok(Ok(n)) => panic!("server sent {n} byte(s) instead of dropping the connection"),
             Err(_) => panic!("oversized padding0_len connection stayed open (2s timeout)"),
         }
-        server.stop().await;
+        let _ = server.stop().await;
     }
 
     /// bd 2oun8 防回潮：测试构建的握手限时默认值与生产同值。`cfg(test)` 下缩到
@@ -946,6 +956,6 @@ mod tests {
             "close must fire at the injected handshake timeout, took {:?}",
             started.elapsed()
         );
-        server.stop().await;
+        let _ = server.stop().await;
     }
 }

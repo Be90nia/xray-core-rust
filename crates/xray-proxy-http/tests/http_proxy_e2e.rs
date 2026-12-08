@@ -284,11 +284,16 @@ use xray_features::inbound::InboundHandler;
 use xray_proxy_http::server::HttpServer;
 
 /// 起真实 HttpServer（走 handle_connection → handshake → plain 转发的 serve 路径）。
+///
+/// 代理句柄**故意泄漏到测试进程结束**：生产宿主由 inbound 注册表持有 handler，
+/// 句柄随测试函数 drop 会让 accept 环随账本 owner 一并终止（旧自持 `Arc<FxScope>`
+/// 的环恰好掩盖了这一点）。测试关心的是 serve 路径，不是句柄析构。
 async fn spawn_http_proxy(config: ServerConfig) -> SocketAddr {
     let proxy = HttpServer::new("http-plain-e2e", config);
     proxy.start().await.expect("start http proxy");
     let port = proxy.bound_port().await;
     assert!(port > 0, "proxy did not bind");
+    std::mem::forget(proxy);
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 

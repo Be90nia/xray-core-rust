@@ -142,7 +142,7 @@ async fn dial_routes_through_dial_system_and_carries_sockopt() {
     let seen = fake.seen.lock().clone();
     set_dns_client(None);
     let _ = client.close().await;
-    anytls_server.stop().await;
+    let _ = anytls_server.stop().await;
 
     assert!(
         seen.iter().any(|(d, v4, v6)| d == "anytls.test" && *v4 && !*v6),
