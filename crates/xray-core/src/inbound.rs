@@ -68,8 +68,9 @@ use xray_proxy_dns::{Config as DnsConfig, DnsInbound, DnsOutbound, Handler as Dn
 use xray_proxy_http::ServerConfig as HttpServerConfig;
 use xray_proxy_http::server::{
     HandshakeResult, HttpVersion, build_forwarded_request, extract_request_path,
-    http_server_handshake, latin1_decode, latin1_encode, request_keep_alive, resolve_request_host,
-    serialize_go_response_head, trim_ows,
+    http_server_handshake, latin1_decode, latin1_encode, parse_http_version,
+    parse_response_head_block, parse_transfer_encoding, request_keep_alive, resolve_request_host,
+    serialize_go_response_head,
 };
 use xray_proxy_socks::{
     ServerConfig,
@@ -1057,7 +1058,9 @@ fn plan_request_framing(
     if http_version == HttpVersion::H10 {
         forward.remove("transfer-encoding");
     }
-    let chunked = transfer_encoding_chunked(&forward)?;
+    // TE 语法共用 `xray-proxy-http` 的严格判定（Go `parseTransferEncoding`）：
+    // 只认单个 `chunked`；多值 / 编码栈 / 未知编码整条拒（Go 走私敏感面）。
+    let chunked = parse_transfer_encoding(&forward, http_version).map_err(|_| ())?;
     let content_length = framed_content_length(&forward)?;
     if chunked {
         forward.remove("content-length");
@@ -1069,19 +1072,6 @@ fn plan_request_framing(
         values.truncate(1);
     }
     Ok((RequestBodyPlan::Length(length), forward))
-}
-
-/// Transfer-Encoding 是否为 chunked（对齐 Go `parseTransferEncoding`）：只接受
-/// 单个头值且 trim 后等于 `chunked`；多值 / 多编码栈（`gzip, chunked`）/ 未知
-/// 编码 → Err（Go 在该走私敏感面保持严格，报 `unsupportedTEError` 断链）。
-fn transfer_encoding_chunked(headers: &HashMap<String, Vec<String>>) -> Result<bool, ()> {
-    match headers.get("transfer-encoding") {
-        None => Ok(false),
-        Some(values) => match values.as_slice() {
-            [value] if value.trim().eq_ignore_ascii_case("chunked") => Ok(true),
-            _ => Err(()),
-        },
-    }
 }
 
 /// Content-Length 语义值（请求/响应共用）。对齐 Go `parseContentLength`：纯十进制、
@@ -1200,33 +1190,48 @@ where
     let (mut client_read, mut client_write) = tokio::io::split(client);
 
     // 3. requestDone：头 + 请求体边界精确转发
-    if let Err(e) =
-        forward_request_phase(&mut client_read, &mut up_w, &request_head, body_plan).await
-    {
-        // 错误路径也要关上游写向（pipe Writer 裸 drop 不传播 EOF 到 dispatch 桥）。
-        up_w.shutdown();
-        return match e {
+    // GH #607（Go `task.Run(requestDone, responseDone)`）：请求体泵与上游响应读
+    // **并发**——`Expect: 100-continue` 时客户端持 body 等上游 1xx，串行转发会让
+    // 两侧互等（1xx 转发只在响应阶段发生，而响应阶段要等 body 转完）。
+    let mut response_started = false;
+    let mut request_future =
+        Box::pin(forward_request_phase(&mut client_read, &mut up_w, &request_head, body_plan));
+    let mut response_future =
+        Box::pin(relay_response_phase(&mut dn_r, &mut client_write, hs, &mut response_started));
+    let mut request_upstream_failed = false;
+    let outcome = tokio::select! {
+        request = &mut request_future => match request {
+            Ok(()) => response_future.as_mut().await,
             // 客户端侧读失败（body 长度不符 / 客户端断开）→ Go `http.ReadRequest`
             // 失败语义：断链不回响应。
-            RequestForwardError::Client(err) => {
+            Err(RequestForwardError::Client(err)) => {
                 tracing::debug!(error = %err, "http: client request read failed, closing connection");
                 PlainOutcome::Close
             },
-            // 上游侧写失败（上游已断开 / 拨号失败）→ Go `responseDone` 失败语义：
-            // 回 503（Go 的请求写进缓冲区成功，失败发生在读响应阶段）。
-            RequestForwardError::Upstream(err) => {
+            // 上游侧写失败（上游已断开 / 拨号失败）→ 503 收尾：响应泵尚未写出
+            // 任何字节时由下方统一补（已开始写则不污染单响应流）。
+            Err(RequestForwardError::Upstream(err)) => {
                 tracing::debug!(error = %err, "http: upstream write failed, replying 503");
-                let _ = client_write.write_all(RESPONSE_SERVICE_UNAVAILABLE).await;
+                request_upstream_failed = true;
                 PlainOutcome::Close
             },
-        };
+        },
+        // 响应先结束（上游提前回最终响应）：请求体残余仍泵完——Go 的 task.Run
+        // 同样等两侧；响应已可定界且客户端要求 keep-alive 才复用连接。
+        outcome = &mut response_future => match request_future.as_mut().await {
+            Ok(()) => outcome,
+            Err(_) => PlainOutcome::Close,
+        },
+    };
+    // 释放两个泵对 client_write / up_w 的借用后再收尾。
+    drop(request_future);
+    drop(response_future);
+    if request_upstream_failed && !response_started {
+        let _ = client_write.write_all(RESPONSE_SERVICE_UNAVAILABLE).await;
     }
-
-    // 4. responseDone —— 上游写侧的半关**推迟到响应阶段结束之后**（Go `handlePlainHTTP` 写完
-    //    request 不半关；`defer common.Close(link.Writer)` 在响应读完后才关）。请求发完立刻
-    //    `shutdown(SHUT_WR)` 会让不少 CDN 判 "请求未完成"直接关连接不回响应（bd os438：微信图床
-    //    503）。
-    let outcome = relay_response_phase(&mut dn_r, &mut client_write, hs).await;
+    // 4. 上游写侧的半关**推迟到响应阶段结束之后**（Go `handlePlainHTTP` 写完 request 不半关；`defer
+    //    common.Close(link.Writer)` 在响应读完后才关）。请求发完立刻 `shutdown(SHUT_WR)` 会让不少
+    //    CDN 判 "请求未完成"直接关连接不回响应（bd os438：微信图床 503）。
     up_w.shutdown();
     outcome
 }
@@ -1264,18 +1269,23 @@ where
 /// 下行阶段：读响应头（1xx 透传 / 101 切协议）→ 按可定界性与客户端 close 语义
 /// 回写头 + 精确透传 body。零字节断流 / 头非法 / CL·TE 非法 → 503 兜底
 /// （Go responseDone err 分支）。
+///
+/// `response_started` 在任何客户端字节写出前置位——请求泵失败时据此决定还能否
+/// 补 503（单响应流不得被二次响应污染）。
 async fn relay_response_phase<W>(
     dn_r: &mut xray_buf::pipe::Reader,
     client_write: &mut W,
     hs: &HandshakeResult,
+    response_started: &mut bool,
 ) -> PlainOutcome
 where
     W: AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
-    let Some(head) = read_response_head(dn_r, client_write).await else {
+    let Some(head) = read_response_head(dn_r, client_write, response_started).await else {
         // Go `responseDone` err 分支：读响应失败（上游拨号失败/断流/头非法）→ 503。
         tracing::debug!(target = %hs.target, "http: no usable upstream response, replying 503");
+        *response_started = true;
         let _ = client_write.write_all(RESPONSE_SERVICE_UNAVAILABLE).await;
         return PlainOutcome::Close;
     };
@@ -1284,6 +1294,7 @@ where
     // Connection: Upgrade 是切换的必需语义，RFC 7230 §6.7，不得当 hop-by-hop
     // 剥掉），随后是裸隧道字节流直至任一端断开（无 HTTP 定界语义）。
     if head.code == 101 {
+        *response_started = true;
         if client_write.write_all(&serialize_raw_response_head(&head)).await.is_err() {
             return PlainOutcome::Close;
         }
@@ -1291,15 +1302,23 @@ where
         return PlainOutcome::Close;
     }
 
-    let (content_length, chunked) =
-        match (framed_content_length(&head.headers), transfer_encoding_chunked(&head.headers)) {
-            (Ok(content_length), Ok(chunked)) => (content_length, chunked),
-            // 与请求侧同款走私加固：多值 CL 不一致 / 非法值 / 未知 TE → 503
-            _ => {
-                let _ = client_write.write_all(RESPONSE_SERVICE_UNAVAILABLE).await;
-                return PlainOutcome::Close;
-            },
-        };
+    // GH #606：响应侧 TE 与入站/请求侧共用同一严格判定；版本取自响应状态行
+    // ——HTTP/1.0 响应按 Go `parseTransferEncoding` 忽略该头（删头、按 CL/close
+    // 定界），不是拒绝也不是按 chunked 读体。
+    let response_version =
+        parse_http_version(head.status_line.split(' ').next().unwrap_or_default());
+    let (content_length, chunked) = match (
+        framed_content_length(&head.headers),
+        parse_transfer_encoding(&head.headers, response_version),
+    ) {
+        (Ok(content_length), Ok(chunked)) => (content_length, chunked),
+        // 与请求侧同款走私加固：多值 CL 不一致 / 非法值 / 非法 TE → 503
+        _ => {
+            *response_started = true;
+            let _ = client_write.write_all(RESPONSE_SERVICE_UNAVAILABLE).await;
+            return PlainOutcome::Close;
+        },
+    };
 
     // 可定界 = CL 合法声明（含 leftover 不超长——上游超额多发即协议违规不可续）
     // 或无 body（HEAD/204/304）；chunked / close 定界不可续
@@ -1330,6 +1349,7 @@ where
         effective_cl,
         chunked,
     );
+    *response_started = true;
     if client_write.write_all(&head_bytes).await.is_err() {
         return PlainOutcome::Close;
     }
@@ -1463,34 +1483,30 @@ async fn pipe_write_all(up_w: &mut xray_buf::pipe::Writer, data: &[u8]) -> std::
         .map_err(|_| std::io::Error::other("upstream pipe write failed"))
 }
 
-/// 解析头块（不含结尾空行）为 (状态行, 状态码, headers)。状态行非法 / 存在无
-/// 冒号的头行 → None（对齐 Go `textproto` 严格语义：坏头行整条响应作废走 503，
-/// 静默跳过会让 `Transfer-Encoding : chunked` 这类畸形行被忽略而按 CL 定界）。
+/// 解析头块（不含结尾空行）为 (归一化状态行, 状态码, headers)。状态行按 Go
+/// `http.ReadResponse` 严格解析（版本 token + 恰好 3 位状态码），坏头行（无冒号 /
+/// 空名 / 控制字节）整条响应作废走 503——与入站/出站 CONNECT 共用
+/// `xray-proxy-http` 的同一解析器，三处严格度不得分叉（GH #614）。
 ///
 /// 字节→String 走 Latin-1（[`latin1_decode`]）：响应头值可以是任意字节（Go 全程按
 /// 字节），`from_utf8_lossy` 会把非 UTF-8 值换成 U+FFFD 再被回写放大（bd t3lzr 残余）。
 /// 回写侧（[`serialize_go_response_head`] / [`serialize_raw_response_head`]）用
 /// [`latin1_encode`] 原样还原。
 fn parse_head_block(block: &[u8]) -> Option<(String, u16, HashMap<String, Vec<String>>)> {
-    let text = latin1_decode(block);
-    let mut lines = text.split("\r\n");
-    let status_line = lines.next()?.to_string();
-    let code = status_line.split_whitespace().nth(1)?.parse::<u16>().ok()?;
-    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
-    for line in lines {
-        let (k, v) = line.split_once(':')?;
-        headers.entry(trim_ows(k).to_ascii_lowercase()).or_default().push(trim_ows(v).to_string());
-    }
-    Some((status_line, code, headers))
+    parse_response_head_block(&latin1_decode(block)).ok()
 }
 
 /// 从下行 pipe 读响应头（字节精确，头后多余字节随 leftover 返回）。
 /// 1xx 中间响应头块原样透传给客户端后继续读最终响应（对齐 Go
 /// `readResponseAndHandle100Continue`）。零字节断流/头块超限/中途断流/状态行
 /// 非法 → None（调用方 503 兜底）。
+///
+/// 头块预算（含终止符）严格 ≤ [`MAX_RESPONSE_HEAD_BYTES`]：缓冲填满仍未见
+/// `\r\n\r\n` 即容量超限错误，绝不把已有字节当"头结束"（GH #608 类）。
 async fn read_response_head<W>(
     dn_r: &mut xray_buf::pipe::Reader,
     client_write: &mut W,
+    response_started: &mut bool,
 ) -> Option<ResponseHead>
 where
     W: AsyncWrite + Unpin,
@@ -1498,11 +1514,18 @@ where
     use tokio::io::AsyncWriteExt;
     let mut acc: Vec<u8> = Vec::with_capacity(1024);
     loop {
-        if let Some(head_end) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+        // 终止符必须落在预算内（允许跨预算边界被检出的 4 字节窗口，但整块
+        // 含终止符超预算即拒）。
+        let search = acc.len().min(MAX_RESPONSE_HEAD_BYTES + 4);
+        if let Some(head_end) = acc[..search].windows(4).position(|w| w == b"\r\n\r\n") {
+            if head_end + 4 > MAX_RESPONSE_HEAD_BYTES {
+                return None;
+            }
             let (status_line, code, headers) = parse_head_block(&acc[..head_end])?;
             if (100..200).contains(&code) && code != 101 {
                 // 1xx 中间响应（100-continue/102/103）：原样透传头块，继续读最终响应。
                 // 101 是终态协议切换响应，不是中间响应——走上层裸隧道分支。
+                *response_started = true;
                 client_write.write_all(&acc[..head_end + 4]).await.ok()?;
                 acc.drain(..head_end + 4);
                 continue;
@@ -10553,6 +10576,208 @@ mod tests {
         );
     }
 
+    /// GH #607：`Expect: 100-continue` 下客户端持 body 等上游 1xx——请求泵与
+    /// 响应泵必须并发（Go `task.Run(requestDone, responseDone)`），串行会让
+    /// 1xx 永远到不了客户端（两侧互等直到超时）。
+    #[tokio::test]
+    async fn plain_http_expect_100_continue_forwarded_before_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            // 只读请求头，回 100 后等 body——客户端收到 100 才会发送。
+            let mut acc = Vec::new();
+            while !acc.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut b = [0u8; 4096];
+                match sock.read(&mut b).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => acc.extend_from_slice(&b[..n]),
+                }
+            }
+            assert!(sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_ok());
+            let mut body = [0u8; 5];
+            if sock.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            assert_eq!(&body, b"hello", "request body must reach the upstream after 100");
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            let _ = sock.shutdown().await;
+        });
+
+        let proxy_addr = spawn_http_proxy_for_test().await;
+        let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "POST http://127.0.0.1:{}/up HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+             Content-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+            upstream_addr.port(),
+            upstream_addr.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        // 100 必须在客户端发送 body 之前到达（串行实现在此超时）。
+        let mut interim = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut byte = [0u8; 1];
+            while !interim.ends_with(b"\r\n\r\n") {
+                let n = client.read(&mut byte).await.unwrap();
+                assert!(n > 0, "proxy closed before forwarding 100 Continue");
+                interim.push(byte[0]);
+            }
+        })
+        .await
+        .expect("100 Continue must be forwarded while the body is still pending");
+        assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+        client.write_all(b"hello").await.unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut rest))
+            .await
+            .expect("final response within 5s")
+            .unwrap();
+        let text = String::from_utf8_lossy(&rest);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.ends_with("\r\n\r\nok"), "{text}");
+    }
+
+    /// GH #614：上游状态行按 Go `http.ReadResponse` 严格校验（版本 token +
+    /// 恰好 3 位状态码）——畸形状态行整条响应作废走 503，不回写客户端。
+    #[tokio::test]
+    async fn plain_http_malformed_upstream_status_line_returns_503() {
+        for raw in [
+            &b"HTTP/1.1 2000 OK\r\n\r\n"[..],
+            &b"HTTP/1.1 20 OK\r\n\r\n"[..],
+            &b"GARBAGE 200 OK\r\n\r\n"[..],
+        ] {
+            let upstream = spawn_raw_response_upstream_for_test(raw).await;
+            let proxy = spawn_http_proxy_for_test().await;
+            let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+            let req = format!(
+                "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                upstream.port(),
+                upstream.port()
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut resp))
+                .await
+                .expect("503 within 5s")
+                .unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 503"), "raw={raw:?} got: {text}");
+            assert!(
+                !text.contains("2000") && !text.contains("GARBAGE"),
+                "malformed status leaked: {text}"
+            );
+        }
+    }
+
+    /// GH #606：HTTP/1.1 上游的组合/未知 Transfer-Encoding 与请求侧同款严格
+    /// 拒绝 → 503（Go `ReadResponse` 报错，不得按子串猜成 chunked）。
+    #[tokio::test]
+    async fn plain_http_upstream_invalid_transfer_encoding_returns_503() {
+        for raw in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n"[..],
+        ] {
+            let upstream = spawn_raw_response_upstream_for_test(raw).await;
+            let proxy = spawn_http_proxy_for_test().await;
+            let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+            let req = format!(
+                "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                upstream.port(),
+                upstream.port()
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut resp))
+                .await
+                .expect("503 within 5s")
+                .unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 503"), "raw={raw:?} got: {text}");
+        }
+    }
+
+    /// GH #606：HTTP/1.0 上游响应按 Go `parseTransferEncoding` **忽略**
+    /// Transfer-Encoding——删头、按 close 定界（不是 503，也不按 chunked 读体）。
+    #[tokio::test]
+    async fn plain_http_http10_upstream_ignores_transfer_encoding() {
+        let upstream = spawn_raw_response_upstream_for_test(
+            b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nraw-body",
+        )
+        .await;
+        let proxy = spawn_http_proxy_for_test().await;
+        let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            upstream.port(),
+            upstream.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut resp))
+            .await
+            .expect("response within 5s")
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&resp),
+            "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nraw-body",
+            "HTTP/1.0 must drop Transfer-Encoding and close-delimit the body"
+        );
+    }
+
+    /// GH #608 类：响应头块预算（含终止符）严格 64 KiB——终止符恰在界内接受。
+    #[tokio::test]
+    async fn plain_http_response_head_at_byte_limit_is_accepted() {
+        let prefix = b"HTTP/1.1 200 OK\r\nX-Pad: ";
+        let suffix = b"\r\nContent-Length: 2\r\n\r\n";
+        let pad_len = MAX_RESPONSE_HEAD_BYTES - prefix.len() - suffix.len();
+        let mut raw = Vec::with_capacity(MAX_RESPONSE_HEAD_BYTES + 2);
+        raw.extend_from_slice(prefix);
+        raw.extend(std::iter::repeat_n(b'a', pad_len));
+        raw.extend_from_slice(suffix);
+        raw.extend_from_slice(b"ok");
+        assert_eq!(raw.len(), MAX_RESPONSE_HEAD_BYTES + 2);
+
+        let upstream = spawn_owned_raw_response_upstream_for_test(raw).await;
+        let proxy = spawn_http_proxy_for_test().await;
+        let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            upstream.port(),
+            upstream.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let (status, _head, body) = read_http_response_for_test(&mut client).await;
+        assert_eq!(status, 200, "terminator at the byte limit must be accepted");
+        assert_eq!(body, b"ok");
+    }
+
+    /// GH #608 类：缓冲填满仍未见 `\r\n\r\n` 即容量超限错误（绝不把已有字节当
+    /// "头结束"）→ 503。
+    #[tokio::test]
+    async fn plain_http_response_head_over_limit_without_terminator_returns_503() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', MAX_RESPONSE_HEAD_BYTES));
+        let upstream = spawn_owned_raw_response_upstream_for_test(raw).await;
+        let proxy = spawn_http_proxy_for_test().await;
+        let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            upstream.port(),
+            upstream.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut resp))
+            .await
+            .expect("503 within 5s")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 503"), "got: {text}");
+    }
+
     /// bd g3mvq：重复 Host 头必须拒收（Go `http.ReadRequest`："too many Host
     /// headers" → 读请求失败 → **断链不回响应**）。重复 Host 是请求走私面
     /// （首个 Host 决定路由、第二个到达上游）。
@@ -11062,6 +11287,26 @@ mod tests {
                 }
             }
             let _ = sock.write_all(response).await;
+            let _ = sock.shutdown().await;
+        });
+        addr
+    }
+
+    /// [`spawn_raw_response_upstream_for_test`] 的动态长度版本（头块预算边界用例）。
+    async fn spawn_owned_raw_response_upstream_for_test(response: Vec<u8>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut acc: Vec<u8> = Vec::new();
+            while !acc.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut b = [0u8; 4096];
+                match sock.read(&mut b).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => acc.extend_from_slice(&b[..n]),
+                }
+            }
+            let _ = sock.write_all(&response).await;
             let _ = sock.shutdown().await;
         });
         addr
