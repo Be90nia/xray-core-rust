@@ -23,6 +23,17 @@ const ADDR_TYPE_IPV6: u8 = 3;
 /// 地址序列化器：将地址和端口写入缓冲区。
 pub struct AddressSerializer;
 
+/// 地址序列化错误。
+///
+/// 对齐 Go `addressParser.writeAddress` 的 `error` 返回：线格式不可表达的
+/// 地址（域名长度塞不进 u8 长度位）不再 panic，由调用方按正常错误上抛。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AddressSerializeError {
+    /// 域名超过 wire 格式 u8 长度位上限（255 字节）。
+    #[error("Super long domain is not supported: {0} bytes")]
+    DomainTooLong(usize),
+}
+
 /// 写满 `data`：容量不足时 `write_from` 静默少写 ⇒ wire 地址被截断，而调用方
 /// 仍按完整地址的长度切分/前移游标（后续帧体整体错位）。地址串写不满只可能是
 /// 调用方容量算错（不可由对端触发），故用 release 也生效的断言而非返回错误。
@@ -41,30 +52,63 @@ impl AddressSerializer {
     ///
     /// 格式：port(2 bytes BE) + address(variable)
     ///
+    /// # Errors
+    /// 地址为手工构造的 `Domain` 且域名 >255 字节（线格式 u8 长度位容不下）时
+    /// 返回 [`AddressSerializeError::DomainTooLong`]；校验先于任何写入，失败时
+    /// 缓冲区一个字节都不会动（不留半截 wire 输出）。线上解析路径受长度位钳制，
+    /// 只有手工构造 `Address` 可达。
+    ///
     /// # Panics
-    /// 缓冲区剩余空间装不下端口 + 地址（调用方容量算错）时 panic；
-    /// 或地址为手工构造的 `Domain` 且域名 >255 字节时 panic（线格式 u8 长度位
-    /// 容不下——线上解析路径已被长度位钳制，只有手工构造 `Address` 可达）。
-    pub fn write_port_address(buf: &mut Buffer, port: Port, addr: &Address) {
+    /// 缓冲区剩余空间装不下端口 + 地址（调用方容量算错）时 panic。
+    pub fn write_port_address(
+        buf: &mut Buffer,
+        port: Port,
+        addr: &Address,
+    ) -> Result<(), AddressSerializeError> {
+        Self::check_address(addr)?;
         let port_bytes = port.value().to_be_bytes();
         write_all(buf, &port_bytes);
         Self::write_address(buf, addr);
+        Ok(())
     }
 
     /// 将地址和端口写入缓冲区（先地址后端口）。
     ///
     /// 格式：address(variable) + port(2 bytes BE)
     ///
+    /// # Errors
+    /// 同 [`Self::write_port_address`]。
+    ///
     /// # Panics
-    /// 缓冲区剩余空间装不下地址 + 端口（调用方容量算错）时 panic；
-    /// 或地址为手工构造的 `Domain` 且域名 >255 字节时 panic（同 [`Self::write_port_address`]）。
-    pub fn write_address_port(buf: &mut Buffer, addr: &Address, port: Port) {
+    /// 缓冲区剩余空间装不下地址 + 端口（调用方容量算错）时 panic。
+    pub fn write_address_port(
+        buf: &mut Buffer,
+        addr: &Address,
+        port: Port,
+    ) -> Result<(), AddressSerializeError> {
+        Self::check_address(addr)?;
         Self::write_address(buf, addr);
         let port_bytes = port.value().to_be_bytes();
         write_all(buf, &port_bytes);
+        Ok(())
     }
 
-    /// 将地址写入缓冲区（不含端口）。
+    /// 校验地址能否在线格式中表达（域名长度 ≤255）。
+    ///
+    /// 公开写入口与直接写 wire 的调用方（如 XUDP 帧）共用，保证“先校验后写”。
+    ///
+    /// # Errors
+    /// 域名超过 255 字节时返回 [`AddressSerializeError::DomainTooLong`]。
+    pub fn check_address(addr: &Address) -> Result<(), AddressSerializeError> {
+        match addr {
+            Address::Domain(domain) if domain.len() > u8::MAX as usize => {
+                Err(AddressSerializeError::DomainTooLong(domain.len()))
+            },
+            _ => Ok(()),
+        }
+    }
+
+    /// 将地址写入缓冲区（不含端口）。调用前必须已通过 [`Self::check_address`]。
     fn write_address(buf: &mut Buffer, addr: &Address) {
         match addr {
             Address::IPv4(v4) => {
@@ -74,11 +118,8 @@ impl AddressSerializer {
             Address::Domain(domain) => {
                 push_byte(buf, ADDR_TYPE_DOMAIN);
                 let domain_bytes = domain.as_bytes();
-                // 长度位是 u8：截断会让对端按错误长度解析（帧后续整体错位）。
-                // >255 只可能来自调用方手工构造的 Address（线上解析受长度位钳制、
-                // DNS 名上限 253），故与 write_all 同款 fail-visible。
-                let len = u8::try_from(domain_bytes.len())
-                    .expect("域名超过 255 字节：线格式长度位容不下");
+                // 长度位是 u8：>255 由 `check_address` 在写前拦下（此处必可转换）。
+                let len = u8::try_from(domain_bytes.len()).expect("check_address 已拦截 >255 域名");
                 push_byte(buf, len);
                 write_all(buf, domain_bytes);
             },
@@ -201,14 +242,15 @@ mod tests {
     fn test_write_address_panics_when_buffer_too_small() {
         let mut buf = Buffer::with_capacity(4);
         let addr = Address::ipv6(Ipv6Addr::LOCALHOST);
-        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443));
+        let _ = AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443));
     }
 
     #[test]
     fn test_write_read_ipv4() {
         let mut buf = Buffer::with_capacity(64);
         let addr = Address::ipv4(Ipv4Addr::new(192, 168, 1, 1));
-        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443));
+        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443))
+            .expect("write address");
 
         let data = buf.bytes();
         let (parsed_addr, parsed_port, consumed) =
@@ -222,7 +264,8 @@ mod tests {
     fn test_write_read_ipv6() {
         let mut buf = Buffer::with_capacity(64);
         let addr = Address::ipv6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
-        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(8080));
+        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(8080))
+            .expect("write address");
 
         let data = buf.bytes();
         let (parsed_addr, parsed_port, consumed) =
@@ -236,7 +279,8 @@ mod tests {
     fn test_write_read_domain() {
         let mut buf = Buffer::with_capacity(64);
         let addr = Address::new_domain("example.com");
-        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443));
+        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443))
+            .expect("write address");
 
         let data = buf.bytes();
         let (parsed_addr, parsed_port, consumed) =
@@ -250,7 +294,8 @@ mod tests {
     fn test_write_read_port_address_order() {
         let mut buf = Buffer::with_capacity(64);
         let addr = Address::ipv4(Ipv4Addr::new(10, 0, 0, 1));
-        AddressSerializer::write_port_address(&mut buf, Port::new(80), &addr);
+        AddressSerializer::write_port_address(&mut buf, Port::new(80), &addr)
+            .expect("write address");
 
         let data = buf.bytes();
         let (parsed_port, parsed_addr, consumed) =
@@ -264,7 +309,8 @@ mod tests {
     fn test_ipv4_wire_format() {
         let mut buf = Buffer::with_capacity(64);
         let addr = Address::ipv4(Ipv4Addr::new(127, 0, 0, 1));
-        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(80));
+        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(80))
+            .expect("write address");
 
         let data = buf.bytes();
         // type(1) + 4 bytes + port(2) = 7
@@ -278,7 +324,8 @@ mod tests {
     fn test_domain_wire_format() {
         let mut buf = Buffer::with_capacity(64);
         let addr = Address::new_domain("test.com");
-        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443));
+        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443))
+            .expect("write address");
 
         let data = buf.bytes();
         // type(1) + len(1) + 8 bytes + port(2) = 12
@@ -292,7 +339,8 @@ mod tests {
     fn test_ipv6_wire_format() {
         let mut buf = Buffer::with_capacity(64);
         let addr = Address::ipv6(Ipv6Addr::LOCALHOST);
-        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443));
+        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443))
+            .expect("write address");
 
         let data = buf.bytes();
         // type(1) + 16 bytes + port(2) = 19
@@ -355,7 +403,7 @@ mod tests {
         let addr = Address::ipv4(Ipv4Addr::new(8, 8, 8, 8));
         let port = Port::new(53);
 
-        AddressSerializer::write_port_address(&mut buf, port, &addr);
+        AddressSerializer::write_port_address(&mut buf, port, &addr).expect("write address");
         let (p, a, _) = AddressParser::parse_port_address(buf.bytes()).expect("parse");
         assert_eq!(a, addr);
         assert_eq!(p, port);
@@ -367,7 +415,7 @@ mod tests {
         let addr = Address::new_domain("www.google.com");
         let port = Port::new(443);
 
-        AddressSerializer::write_address_port(&mut buf, &addr, port);
+        AddressSerializer::write_address_port(&mut buf, &addr, port).expect("write address");
         let (a, p, _) = AddressParser::parse_address_port(buf.bytes()).expect("parse");
         assert_eq!(a, addr);
         assert_eq!(p, port);
@@ -407,13 +455,37 @@ mod tests {
         assert!(AddressParser::read_address(&[ADDR_TYPE_DOMAIN, 0]).is_none());
     }
 
-    /// 写侧：>255 字节域名必须显式失败，不得 `as u8` 静默截断（截断后对端按
-    /// 错误长度解析 ⇒ 帧后续整体错位）。
+    /// 写侧：>255 字节域名必须是可处理的错误（Go `writeAddress` 同款），不得 panic，
+    /// 也不得留下半截 wire 输出。
     #[test]
-    #[should_panic(expected = "域名超过 255 字节")]
     fn test_write_address_rejects_overlong_domain() {
+        for len in [256usize, 512, 4096] {
+            let addr = Address::new_domain("a".repeat(len));
+
+            let mut buf = Buffer::with_capacity(len + 16);
+            let err = AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443))
+                .expect_err("overlong domain must error");
+            assert_eq!(err, AddressSerializeError::DomainTooLong(len));
+            assert!(buf.bytes().is_empty(), "失败不得写半截输出（write_address_port）");
+
+            let mut buf = Buffer::with_capacity(len + 16);
+            let err = AddressSerializer::write_port_address(&mut buf, Port::new(443), &addr)
+                .expect_err("overlong domain must error");
+            assert_eq!(err, AddressSerializeError::DomainTooLong(len));
+            assert!(buf.bytes().is_empty(), "失败不得写半截输出（write_port_address）");
+        }
+    }
+
+    /// 边界 255 字节域名仍可编码（u8 长度位恰好装下）。
+    #[test]
+    fn test_write_address_accepts_max_domain() {
+        let addr = Address::new_domain("a".repeat(255));
         let mut buf = Buffer::with_capacity(512);
-        let addr = Address::new_domain("a".repeat(256));
-        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443));
+        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443))
+            .expect("255-byte domain must encode");
+        let data = buf.bytes();
+        assert_eq!(data[0], ADDR_TYPE_DOMAIN);
+        assert_eq!(data[1], 255);
+        assert_eq!(data.len(), 1 + 1 + 255 + 2);
     }
 }

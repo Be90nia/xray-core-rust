@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use xray_buf::buffer::Buffer;
 use xray_common::{
     net::{address::Address, destination::Destination, network::Network, port::Port},
-    protocol::address_parser::{AddressParser, AddressSerializer},
+    protocol::address_parser::{AddressParser, AddressSerializeError, AddressSerializer},
 };
 
 const STATUS_NEW: u8 = 1;
@@ -50,6 +50,8 @@ pub enum PacketError {
     InvalidStatus(u8),
     #[error("address parse failed: {0}")]
     AddressParseFailed(String),
+    #[error("address serialize failed: {0}")]
+    AddressSerialize(#[from] AddressSerializeError),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -167,22 +169,29 @@ impl FrameMetadata {
     /// 序列化为字节向量
     ///
     /// 格式：`length(2B) + session_id(2B) + status(1B) + opt(1B) + ...`
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// 目标地址为手工构造的超长域名（>255 字节，线格式不可表达）时返回
+    /// [`PacketError::AddressSerialize`]（不再 panic）。
+    pub fn to_bytes(&self) -> Result<Vec<u8>, PacketError> {
         let mut buf = Vec::with_capacity(64);
-        self.write_bytes_into(&mut buf);
-        buf
+        self.write_bytes_into(&mut buf)?;
+        Ok(buf)
     }
 
     /// 序列化进调用方 scratch（clear + 写入，容量跨包复用，免每包 `Vec` 堆分配）。
     ///
     /// 线格式与 [`Self::to_bytes`] 完全一致。
-    pub fn write_bytes_into(&self, out: &mut Vec<u8>) {
+    ///
+    /// # Errors
+    /// 同 [`Self::to_bytes`]；失败时 `out` 保持空（不留半截帧）。
+    pub fn write_bytes_into(&self, out: &mut Vec<u8>) -> Result<(), PacketError> {
         out.clear();
         out.reserve(64);
         let mut buf = Buffer::new_pooled(64);
-        self.write_into_buffer(&mut buf);
+        self.write_into_buffer(&mut buf)?;
         out.extend_from_slice(buf.bytes());
+        Ok(())
     }
 
     /// 序列化核心：直写进池化 [`Buffer`]（bd 1fm1l W5 零中间分配——`Vec` 版每次
@@ -191,7 +200,14 @@ impl FrameMetadata {
     ///
     /// 要求 `out` 剩余容量 ≥ 帧头全长（不足时 `write_from` 静默截断 → 畸形帧），
     /// 调用方按 [`MAX_FRAME_OVERHEAD`] 取池。
-    pub fn write_into_buffer(&self, out: &mut Buffer) {
+    ///
+    /// # Errors
+    /// 目标地址为手工构造的超长域名（>255 字节）时返回
+    /// [`PacketError::AddressSerialize`]；校验先于 `out.clear()`，失败时 `out` 不动。
+    pub fn write_into_buffer(&self, out: &mut Buffer) -> Result<(), PacketError> {
+        if let Some(t) = &self.target {
+            AddressSerializer::check_address(t.address())?;
+        }
         out.clear();
         // 占位 length(2B) + session_id(2B=0)
         out.write_from(&[0u8; 4]);
@@ -201,7 +217,7 @@ impl FrameMetadata {
         if let Some(t) = &self.target {
             if t.network() == Network::UDP {
                 out.write_from(&[NETWORK_UDP]);
-                AddressSerializer::write_port_address(out, t.port(), t.address());
+                AddressSerializer::write_port_address(out, t.port(), t.address())?;
             }
         }
         // GlobalID（仅 New 帧）
@@ -215,11 +231,12 @@ impl FrameMetadata {
         let bl = body_len.to_be_bytes();
         out.set_byte(0, bl[0]);
         out.set_byte(1, bl[1]);
+        Ok(())
     }
 
     /// 写入到实现 `Write` 的目标
     pub fn write_to(&self, w: &mut impl Write) -> Result<(), PacketError> {
-        w.write_all(&self.to_bytes())?;
+        w.write_all(&self.to_bytes()?)?;
         Ok(())
     }
 
@@ -347,13 +364,16 @@ pub fn write_packet_into_buffer(
             format!("xudp frame buffer too small: free={} need={need}", frame.free()),
         )));
     }
-    let meta = if !*new_sent && dest.network() == Network::UDP {
-        *new_sent = true;
+    let first = !*new_sent && dest.network() == Network::UDP;
+    let meta = if first {
         FrameMetadata::new_udp(dest.address().clone(), dest.port(), global_id)
     } else {
         FrameMetadata::keep_udp(dest.address().clone(), dest.port())
     };
-    meta.write_into_buffer(frame);
+    meta.write_into_buffer(frame)?;
+    if first {
+        *new_sent = true;
+    }
     frame.write_from(&(data.len() as u16).to_be_bytes());
     frame.write_from(data);
     Ok(())
@@ -391,12 +411,12 @@ impl<W: Write> PacketWriter<W> {
         }
 
         if !self.new_sent && self.dest.network() == Network::UDP {
-            self.new_sent = true;
             FrameMetadata::new_udp(self.dest.address().clone(), self.dest.port(), self.global_id)
-                .write_bytes_into(&mut self.scratch);
+                .write_bytes_into(&mut self.scratch)?;
+            self.new_sent = true;
         } else {
             FrameMetadata::keep_udp(self.dest.address().clone(), self.dest.port())
-                .write_bytes_into(&mut self.scratch);
+                .write_bytes_into(&mut self.scratch)?;
         }
         self.writer.write_all(&self.scratch)?;
 
@@ -418,12 +438,12 @@ impl<W: Write> PacketWriter<W> {
         }
 
         if !self.new_sent && self.dest.network() == Network::UDP {
-            self.new_sent = true;
             FrameMetadata::new_udp(self.dest.address().clone(), self.dest.port(), self.global_id)
-                .write_bytes_into(&mut self.scratch);
+                .write_bytes_into(&mut self.scratch)?;
+            self.new_sent = true;
         } else {
             FrameMetadata::keep_udp(udp.address().clone(), udp.port())
-                .write_bytes_into(&mut self.scratch);
+                .write_bytes_into(&mut self.scratch)?;
         }
         self.writer.write_all(&self.scratch)?;
 
@@ -767,7 +787,7 @@ mod tests {
     fn test_metadata_roundtrip_ipv4() {
         let dest = ipv4_dest("127.0.0.1", 1234);
         let meta = FrameMetadata::new_udp(dest.address().clone(), dest.port(), test_global_id());
-        let bytes = meta.to_bytes();
+        let bytes = meta.to_bytes().expect("serialize");
         let (parsed, consumed) = FrameMetadata::from_bytes(&bytes).expect("parse");
 
         assert_eq!(consumed, bytes.len());
@@ -782,7 +802,7 @@ mod tests {
     fn test_metadata_roundtrip_ipv6() {
         let dest = ipv6_dest("::1", 5678);
         let meta = FrameMetadata::new_udp(dest.address().clone(), dest.port(), test_global_id());
-        let bytes = meta.to_bytes();
+        let bytes = meta.to_bytes().expect("serialize");
         let (parsed, consumed) = FrameMetadata::from_bytes(&bytes).expect("parse");
 
         assert_eq!(consumed, bytes.len());
@@ -796,7 +816,7 @@ mod tests {
     fn test_metadata_roundtrip_domain() {
         let dest = domain_dest("example.com", 443);
         let meta = FrameMetadata::keep_udp(dest.address().clone(), dest.port());
-        let bytes = meta.to_bytes();
+        let bytes = meta.to_bytes().expect("serialize");
         let (parsed, consumed) = FrameMetadata::from_bytes(&bytes).expect("parse");
 
         assert_eq!(consumed, bytes.len());
@@ -810,7 +830,7 @@ mod tests {
     #[test]
     fn test_metadata_keep_alive() {
         let meta = FrameMetadata::keep_alive();
-        let bytes = meta.to_bytes();
+        let bytes = meta.to_bytes().expect("serialize");
         let (parsed, consumed) = FrameMetadata::from_bytes(&bytes).expect("parse");
 
         assert_eq!(consumed, bytes.len());
@@ -1207,7 +1227,8 @@ mod tests {
         // 构造一帧 xudp 帧（meta + data_len + data）——与写侧同布局
         let mut wire = Vec::new();
         FrameMetadata::new_udp(dest.address().clone(), dest.port(), test_global_id())
-            .write_bytes_into(&mut wire);
+            .write_bytes_into(&mut wire)
+            .expect("encode frame");
         wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         wire.extend_from_slice(&payload);
 
@@ -1256,7 +1277,8 @@ mod tests {
         let payload = b"slice-parse-payload";
         let mut wire = Vec::new();
         FrameMetadata::new_udp(dest.address().clone(), dest.port(), test_global_id())
-            .write_bytes_into(&mut wire);
+            .write_bytes_into(&mut wire)
+            .expect("encode frame");
         wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         wire.extend_from_slice(payload);
 
@@ -1298,6 +1320,9 @@ mod tests {
                 Err(PacketError::MetadataTooShort(n)) => Sem::TooShort(*n),
                 Err(PacketError::InvalidStatus(b)) => Sem::BadStatus(*b),
                 Err(PacketError::AddressParseFailed(_)) => Sem::BadAddr,
+                Err(PacketError::AddressSerialize(_)) => {
+                    panic!("序列化错误不会出现在读路径")
+                },
                 Err(PacketError::Io(_)) => panic!("非 EOF 的 IO 错误不在对照表内"),
             }
         }
@@ -1332,7 +1357,8 @@ mod tests {
         let payload = b"semantics";
         let mut good = Vec::new();
         FrameMetadata::new_udp(dest.address().clone(), dest.port(), test_global_id())
-            .write_bytes_into(&mut good);
+            .write_bytes_into(&mut good)
+            .expect("encode frame");
         good.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         good.extend_from_slice(payload);
 

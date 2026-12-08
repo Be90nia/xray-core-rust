@@ -19,7 +19,7 @@ use xray_buf::{
     multi::MultiBuffer,
 };
 use xray_common::net::{address::Address, destination::Destination, network::Network};
-use xray_xudp::packet::FrameMetadata;
+use xray_xudp::packet::{FrameMetadata, PacketError};
 
 /// 改写 `buf` 前缀所有完整 XUDP 帧：目标地址 == `from` 的帧改写为 `to`
 /// （端口保留，GlobalID 保留）。输出**直写池化块链**（bd cmtcc：旧实现先把
@@ -27,7 +27,11 @@ use xray_xudp::packet::FrameMetadata;
 /// 对比台 `D:/tmp/cmtcc-sim`（真实帧流 + 逐事件字节级不变断言，7 轮中位）
 /// 实测：每事件堆分配 14→9、拷贝字节 −33%、吞吐 +22~39%）。返回
 /// `(改写后字节块, 已消费字节数)`；尾部不完整帧不消费，由调用方保留。
-fn rewrite_complete_frames(buf: &[u8], from: &Address, to: &Address) -> (MultiBuffer, usize) {
+fn rewrite_complete_frames(
+    buf: &[u8],
+    from: &Address,
+    to: &Address,
+) -> Result<(MultiBuffer, usize), PacketError> {
     // 段写入块链：块满则收块开新块（单帧 ≤ 64KiB+，块链覆盖任意事件长）。
     fn push_seg(blocks: &mut Vec<Buffer>, cur: &mut Option<Buffer>, mut seg: &[u8]) {
         while !seg.is_empty() {
@@ -87,7 +91,7 @@ fn rewrite_complete_frames(buf: &[u8], from: &Address, to: &Address) -> (MultiBu
                 m
             });
         match &rewritten {
-            Some(m) => push_seg(&mut blocks, &mut cur, &m.to_bytes()),
+            Some(m) => push_seg(&mut blocks, &mut cur, &m.to_bytes()?),
             None => push_seg(&mut blocks, &mut cur, &rest[..consumed]),
         }
         if meta.has_data() {
@@ -98,7 +102,7 @@ fn rewrite_complete_frames(buf: &[u8], from: &Address, to: &Address) -> (MultiBu
     if let Some(b) = cur.take() {
         blocks.push(b);
     }
-    (MultiBuffer::from_buffers(blocks), pos)
+    Ok((MultiBuffer::from_buffers(blocks), pos))
 }
 
 /// 上行帧目标改写 Reader（original → override）。
@@ -133,7 +137,9 @@ impl Reader for EndpointOverrideReader {
                     self.pending.extend_from_slice(b.bytes());
                 }
                 let (mut mb_out, consumed) =
-                    rewrite_complete_frames(&self.pending, &self.from, &self.to);
+                    rewrite_complete_frames(&self.pending, &self.from, &self.to).map_err(|e| {
+                        xray_buf::io::Error::ReadError(format!("rewrite xudp frame: {e}"))
+                    })?;
                 self.pending.drain(..consumed);
                 if eof {
                     // EOF：残帧原样冲出（尽力而为）；无残帧时返回空 = EOF 传播
@@ -182,7 +188,10 @@ impl Writer for EndpointOverrideWriter {
             for b in mb.iter() {
                 self.pending.extend_from_slice(b.bytes());
             }
-            let (mb_out, consumed) = rewrite_complete_frames(&self.pending, &self.from, &self.to);
+            let (mb_out, consumed) = rewrite_complete_frames(&self.pending, &self.from, &self.to)
+                .map_err(|e| {
+                xray_buf::io::Error::WriteError(format!("rewrite xudp frame: {e}"))
+            })?;
             self.pending.drain(..consumed);
             if mb_out.is_empty() {
                 return Ok(());
@@ -228,7 +237,7 @@ mod tests {
         let to = Address::new_domain(String::from("sniffed.example.com"));
         let buf = two_frames(&from, 53);
 
-        let (out, consumed) = rewrite_complete_frames(&buf, &from, &to);
+        let (out, consumed) = rewrite_complete_frames(&buf, &from, &to).expect("rewrite");
         assert_eq!(consumed, buf.len(), "all bytes consumed");
 
         // 逐帧验证：目标地址改写为 domain，端口/载荷/顺序保留
@@ -251,7 +260,7 @@ mod tests {
         let to = Address::new_domain(String::from("sniffed.example.com"));
         let buf = two_frames(&addr_v4([1, 2, 3, 4]), 80);
 
-        let (out, consumed) = rewrite_complete_frames(&buf, &from, &to);
+        let (out, consumed) = rewrite_complete_frames(&buf, &from, &to).expect("rewrite");
         assert_eq!(consumed, buf.len());
         assert_eq!(flat_bytes(&out), buf, "non-matching frames pass through byte-identical");
     }
@@ -263,7 +272,7 @@ mod tests {
         let buf = two_frames(&from, 53);
 
         // 只给前 5 字节（帧头都不完整）
-        let (out, consumed) = rewrite_complete_frames(&buf[..5], &from, &to);
+        let (out, consumed) = rewrite_complete_frames(&buf[..5], &from, &to).expect("rewrite");
         assert_eq!(consumed, 0);
         assert!(out.is_empty());
     }
@@ -280,7 +289,7 @@ mod tests {
         let mut buf = vec![0x00, 0x04, 0xFF, 0x00, 0x00, 0x00];
         buf.extend_from_slice(&good);
 
-        let (out, consumed) = rewrite_complete_frames(&buf, &from, &to);
+        let (out, consumed) = rewrite_complete_frames(&buf, &from, &to).expect("rewrite");
         assert_eq!(consumed, buf.len(), "畸形段与后续合法帧都必须消费掉");
 
         let flat = flat_bytes(&out);
@@ -316,7 +325,7 @@ mod tests {
             )
             .unwrap();
         }
-        let (out, consumed) = rewrite_complete_frames(&buf, &from, &to);
+        let (out, consumed) = rewrite_complete_frames(&buf, &from, &to).expect("rewrite");
         assert_eq!(consumed, buf.len());
         let flat = flat_bytes(&out);
         assert!(out.buffer_count() >= 2, "必须跨池块：got {} blocks", out.buffer_count());

@@ -165,23 +165,33 @@ impl std::str::FromStr for Address {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // 尝试解析为 IPv4
-        if let Ok(addr) = s.parse::<Ipv4Addr>() {
-            return Ok(Self::IPv4(addr));
-        }
-
-        // 尝试解析为 IPv6（可能带方括号）
-        let trimmed = s.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(addr) = trimmed.parse::<Ipv6Addr>() {
-            return Ok(Self::IPv6(addr));
-        }
-
-        // 视为域名
         if s.is_empty() {
             return Err("address string is empty".to_string());
         }
 
-        Ok(Self::Domain(s.to_string()))
+        // 对齐 Go `ParseAddress`：只剥一对首尾方括号（`[::1]` → `::1`），
+        // 不是逐字符 trim——`[[::1]]` 剥成 `[::1]` 后解析失败，退回域名而非 loopback。
+        let mut addr = s;
+        if addr.len() > 1 && addr.starts_with('[') && addr.ends_with(']') {
+            addr = &addr[1..addr.len() - 1];
+        }
+
+        // 首/尾非字母数字 ⇒ TrimSpace（Go 同款；普通 `[v6]`/域名不受影响）。
+        if let (Some(first), Some(last)) = (addr.as_bytes().first(), addr.as_bytes().last()) {
+            if !first.is_ascii_alphanumeric() || !last.is_ascii_alphanumeric() {
+                addr = addr.trim();
+            }
+        }
+
+        if let Ok(ip) = addr.parse::<IpAddr>() {
+            return Ok(match ip {
+                IpAddr::V4(v4) => Self::IPv4(v4),
+                IpAddr::V6(v6) => Self::IPv6(v6),
+            });
+        }
+
+        // 解析失败即域名（Go `DomainAddress(addr)`：保留剥括号/trim 后的文本）。
+        Ok(Self::Domain(addr.to_string()))
     }
 }
 
@@ -397,6 +407,34 @@ mod tests {
     fn test_from_str_empty_fails() {
         let result: Result<Address, _> = "".parse();
         assert!(result.is_err());
+    }
+
+    /// Go `ParseAddress` 只剥一对首尾方括号：`[[::1]]` → `[::1]` → IP 解析失败
+    /// ⇒ 域名（不得被逐字符 trim 成 loopback IPv6）。
+    #[test]
+    fn test_from_str_double_bracketed_ipv6_is_domain() {
+        let addr: Address = "[[::1]]".parse().expect("parse should succeed");
+        assert!(addr.is_domain());
+        assert_eq!(addr.as_domain(), Some("[::1]"));
+    }
+
+    #[test]
+    fn test_from_str_unmatched_brackets_are_domains() {
+        for text in ["[::1", "::1]", "[", "]"] {
+            let addr: Address = text.parse().expect("parse should succeed");
+            assert!(addr.is_domain(), "{text:?} should stay a domain, got {addr:?}");
+        }
+    }
+
+    /// 首/尾非字母数字 ⇒ TrimSpace（Go 同款）。
+    #[test]
+    fn test_from_str_trims_surrounding_whitespace() {
+        let domain: Address = "  example.com  ".parse().expect("parse");
+        assert_eq!(domain.as_domain(), Some("example.com"));
+
+        // Go：空格包裹的 `[::1]` 不满足首尾方括号条件 ⇒ trim 后仍带括号 ⇒ 域名。
+        let bracketed: Address = " [::1] ".parse().expect("parse");
+        assert_eq!(bracketed.as_domain(), Some("[::1]"));
     }
 
     #[test]
