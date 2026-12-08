@@ -614,13 +614,14 @@ impl SessionManager {
     /// 缺失，会话关闭时无法从管理器摘除（条目泄漏，size 永不归零，
     /// monitor 空闲判定 `CloseIfNoSessionAndIdle` 永不满足 → worker 不回收）。
     ///
-    /// 返回 `Some(Arc<Session>)` 表示添加成功（新会话的唯一强引用交还调用方），
-    /// `None` 表示管理器已关闭。
-    pub async fn add(&self, mut session: Session) -> Option<Arc<Session>> {
+    /// 返回 `Ok(Arc<Session>)` 表示添加成功（新会话的唯一强引用交还调用方），
+    /// `Err(Session)` 表示管理器已关闭——把会话**原样交还**，让调用方回收它
+    /// 持有的 I/O（drop 不会关闭会话管道，直接丢会泄漏，GH #59）。
+    pub async fn add(&self, mut session: Session) -> Result<Arc<Session>, Session> {
         let mut inner = self.shared.inner.write().await;
 
         if inner.closed {
-            return None;
+            return Err(session);
         }
 
         // Go session.go:85 `m.count++`：uint16 回绕（非饱和，bd gg862）。服务端
@@ -635,7 +636,7 @@ impl SessionManager {
         if inner.sessions.insert(session.id(), Arc::clone(&session)).is_none() {
             self.shared.size.fetch_add(1, Ordering::Release);
         }
-        Some(session)
+        Ok(session)
     }
 
     /// 移除会话。
@@ -895,17 +896,24 @@ impl XUDPManager {
     }
 
     /// 手动清理过期条目。
+    ///
+    /// 与周期路径（`start_cleanup`）同语义：先在表锁内摘除条目，再在锁外
+    /// [`XUDP::interrupt`]。只删表项会让被摘除条目的上游 I/O 失去清理者
+    /// （条目已不可达，后续清理再也看不到它）——GH #62。
     pub async fn cleanup(&self) {
         #[allow(clippy::disallowed_methods, reason = "手动清理墙钟取时；Clock 端口注入待 bd 39hko")]
         let now = Instant::now();
-        let mut guard = self.entries.write();
-        let expired: Vec<[u8; 8]> = guard
-            .iter()
-            .filter(|(_, x)| x.status == XudpStatus::Expiring && now >= x.expire)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in expired {
-            guard.remove(&id);
+        let expired: Vec<XUDP> = {
+            let mut guard = self.entries.write();
+            let ids: Vec<[u8; 8]> = guard
+                .iter()
+                .filter(|(_, x)| x.status == XudpStatus::Expiring && now >= x.expire)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
+        };
+        for xudp in expired {
+            xudp.interrupt().await;
         }
     }
 
@@ -1705,10 +1713,20 @@ mod tests {
     async fn test_xudp_manager_cleanup_expired() {
         let manager = XUDPManager::new();
 
-        // 注册一个已过期的 Expiring 条目
+        // 已过期 Expiring 条目挂 pipe-backed 会话：手动 cleanup 必须像周期清理
+        // 一样 interrupt 其 I/O，而不只是删表项（GH #62）。
+        let (in_r, _in_w) = xray_buf::pipe::new();
+        let reader = BufferedReader::new(Box::new(in_r));
+        let interrupt = reader.interrupt_handle();
+        let (out_r, out_w) = xray_buf::pipe::new();
+        let session = Arc::new(Session::new(20, TransferType::Packet));
+        session.set_input(reader).await;
+        session.set_output(BufferedWriter::new(Box::new(out_w))).await;
+
         let mut xudp1 = XUDP::new([1u8; 8]);
         xudp1.status = XudpStatus::Expiring;
         xudp1.expire = Instant::now() - Duration::from_secs(1); // 已过期
+        xudp1.set_mux(&session);
         manager.register(xudp1).await;
 
         // 注册一个未过期的 Expiring 条目
@@ -1729,6 +1747,10 @@ mod tests {
         assert!(manager.get(&[1u8; 8]).await.is_none());
         assert!(manager.get(&[2u8; 8]).await.is_some());
         assert!(manager.get(&[3u8; 8]).await.is_some());
+
+        // 被摘除条目的上游 I/O 必须已收口（GH #62）
+        assert!(interrupt.is_interrupted(), "manual cleanup must interrupt expired input");
+        assert!(out_r.is_closed(), "manual cleanup must shut down expired output");
     }
 
     /// bd lahx：`start_cleanup` 常驻任务到期回收 Expiring 条目——对应 Go
@@ -1790,9 +1812,9 @@ mod tests {
         assert_eq!(manager.size().await, 0, "entry must be removed on close");
         assert!(manager.get(7).await.is_none());
 
-        // 已关闭的管理器 add 返回 None
+        // 已关闭的管理器 add 把会话原样交还（Err）
         manager.close().await;
-        assert!(manager.add(Session::new(8, TransferType::Stream)).await.is_none());
+        assert!(manager.add(Session::new(8, TransferType::Stream)).await.is_err());
     }
 
     /// GH #54：同名 ID 的 `add` 是替换（Go `m.sessions[s.ID] = s`，`Size()` =
