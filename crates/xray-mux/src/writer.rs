@@ -2,7 +2,7 @@
 //!
 //! 实现 MuxWriter 用于写入 Mux 协议帧数据
 
-use std::{pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use xray_buf::{
     buffer::Buffer,
@@ -31,6 +31,10 @@ pub struct MuxWriter {
     writer: BufferedWriter,
     id: u16,
     followup: bool,
+    /// 上一次 I/O 写失败后禁止复用（GH #711）：失败可能发生在部分字节已落 wire
+    /// 之后，重试会写出 Keep 却没有完整的 New。本地预检失败（payload 超 u16）
+    /// 不置此位——那种失败一个字节都没写，保留初始 New 状态即可重试。
+    failed: bool,
     has_error: bool,
     transfer_type: TransferType,
     global_id: Option<[u8; 8]>,
@@ -59,6 +63,7 @@ impl MuxWriter {
             dest: Some(dest),
             writer: BufferedWriter::new(writer),
             followup: false,
+            failed: false,
             has_error: false,
             transfer_type,
             global_id,
@@ -86,6 +91,7 @@ impl MuxWriter {
             dest: None,
             writer: BufferedWriter::new(writer),
             followup: true,
+            failed: false,
             has_error: false,
             transfer_type,
             global_id: None,
@@ -99,14 +105,12 @@ impl MuxWriter {
         self.global_id = Some(id);
     }
 
-    /// 获取下一帧的元数据
-    fn get_next_frame_meta(&mut self) -> FrameMetadata {
-        let status = if self.followup {
-            SessionStatus::Keep
-        } else {
-            self.followup = true;
-            SessionStatus::New
-        };
+    /// 构造下一帧的元数据（不提交 New→Keep）。
+    ///
+    /// GH #711：`followup` 由写入成功路径提交（[`Self::write_meta_only`] /
+    /// [`Self::write_data`]）——先在构造期提交，会让「本地预检失败」也推进状态。
+    fn next_frame_meta(&self) -> FrameMetadata {
+        let status = if self.followup { SessionStatus::Keep } else { SessionStatus::New };
         let mut meta = FrameMetadata::new(self.id, status, Bitmask::default());
         if let Some(dest) = &self.dest {
             meta.set_target(dest.clone());
@@ -128,7 +132,7 @@ impl MuxWriter {
     /// 仅写入元数据帧。
     /// 整帧单次落盘（Go writer.go:62-69 `WriteMultiBuffer({b})` 同形）。
     async fn write_meta_only(&mut self) -> Result<(), MuxError> {
-        let meta = self.get_next_frame_meta();
+        let meta = self.next_frame_meta();
         self.meta_scratch.clear();
         meta.write_bytes_into(&mut self.meta_scratch)
             .map_err(|e| MuxError::Io(format!("meta: {:?}", e)))?;
@@ -138,21 +142,53 @@ impl MuxWriter {
         let written = frame.write_from(&self.meta_scratch);
         assert_eq!(written, self.meta_scratch.len(), "mux meta exceeds buffer writable capacity");
         let mb = MultiBuffer::from_buffer(frame);
-        self.writer
-            .write_multi_buffer_direct(mb)
-            .await
-            .map_err(|e| MuxError::Io(format!("write: {:?}", e)))
+        match self.writer.write_multi_buffer_direct(mb).await {
+            Ok(()) => {
+                self.followup = true;
+                Ok(())
+            },
+            Err(e) => {
+                self.failed = true;
+                Err(MuxError::Io(format!("write: {:?}", e)))
+            },
+        }
     }
 
     /// 写入元数据+数据帧。
     async fn write_data(&mut self, data: MultiBuffer) -> Result<(), MuxError> {
-        let mut meta = self.get_next_frame_meta();
+        // GH #711：payload 长度是本地可判预检——必须在 New→Keep 提交之前完成，
+        // 否则一次超限失败后的重试会把 Keep 当成首帧写出（对端收到未知会话的 Keep）。
+        let data_len = u16::try_from(data.len()).map_err(|_| {
+            MuxError::Io(format!(
+                "mux frame payload {} exceeds u16 length field max {}",
+                data.len(),
+                u16::MAX
+            ))
+        })?;
+        let mut meta = self.next_frame_meta();
         meta.set_option(OPTION_DATA);
-        write_meta_with_frame(&mut self.writer, meta, data, &mut self.meta_scratch).await
+        let result =
+            write_meta_with_frame(&mut self.writer, meta, data, data_len, &mut self.meta_scratch)
+                .await;
+        match result {
+            Ok(()) => {
+                self.followup = true;
+                Ok(())
+            },
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            },
+        }
     }
 
     /// 写入 MultiBuffer 数据
     pub async fn write(&mut self, mut mb: MultiBuffer) -> Result<(), MuxError> {
+        if self.failed {
+            return Err(MuxError::Io(
+                "mux writer is terminal after a previous write failure".to_string(),
+            ));
+        }
         if mb.is_empty() {
             return self.write_meta_only().await;
         }
@@ -176,6 +212,11 @@ impl MuxWriter {
 
     /// 关闭写入器，发送 End 帧（整帧单次落盘）
     pub async fn close(&mut self) -> Result<(), MuxError> {
+        if self.failed {
+            return Err(MuxError::Io(
+                "mux writer is terminal after a previous write failure".to_string(),
+            ));
+        }
         let mut option = Bitmask::default();
         if self.has_error {
             option.set(OPTION_ERROR);
@@ -227,18 +268,13 @@ async fn write_meta_with_frame(
     writer: &mut BufferedWriter,
     meta: FrameMetadata,
     data: MultiBuffer,
-    scratch: &mut Vec<u8>,
-) -> Result<(), MuxError> {
     // 载荷长度字段是 u16（Go `serial.WriteUint16`，writer.go:82 同样无守卫）——
     // `as u16` 把 65536 静默截成 0，读端把整块载荷当「空数据」后帧序失步、carrier
-    // 静默死亡（bd gfech）。Go 侧同为截断，本仓选择 fail-visible。
-    let Ok(data_len) = u16::try_from(data.len()) else {
-        return Err(MuxError::Io(format!(
-            "mux frame payload {} exceeds u16 length field max {}",
-            data.len(),
-            u16::MAX
-        )));
-    };
+    // 静默死亡（bd gfech）。Go 侧同为截断，本仓选择 fail-visible；预检在
+    // `MuxWriter::write_data` 提交 New→Keep 之前完成（GH #711）。
+    data_len: u16,
+    scratch: &mut Vec<u8>,
+) -> Result<(), MuxError> {
     // 直序进池化 Buffer（wfx8-3，对齐 Go FrameMetadata.WriteTo(buf.Buffer) 直写
     // 形态）：meta 序列化走调用方 scratch（fzir 池化，7681f7cc 范式），免每数据帧
     // 一次 Vec 分配 + Buffer::from_vec 的二次拷贝。
@@ -266,7 +302,7 @@ impl Writer for MuxWriter {
     fn write_multi_buffer<'a>(
         &'a mut self,
         mb: MultiBuffer,
-    ) -> Pin<Box<dyn std::future::Future<Output = buf_io::Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             self.write(mb).await.map_err(|e| match e {
                 MuxError::Io(msg) => buf_io::Error::WriteError(msg),
@@ -331,6 +367,35 @@ mod tests {
         MuxWriter::new_response_writer(1u16, w, tt)
     }
 
+    /// 收集落盘字节的 writer（检帧序 / 首帧状态用）。
+    struct CollectWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Writer for CollectWriter {
+        fn write_multi_buffer<'a>(
+            &'a mut self,
+            mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                for buf in mb.into_buffers() {
+                    self.0.lock().unwrap().extend_from_slice(buf.bytes());
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// 底层写必失败的 writer（终态语义用）。
+    struct FailingWriter;
+
+    impl Writer for FailingWriter {
+        fn write_multi_buffer<'a>(
+            &'a mut self,
+            _mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
+            Box::pin(async { Err(buf_io::Error::WriteError("boom".to_string())) })
+        }
+    }
+
     #[test]
     fn test_writer_new_initial_state() {
         let w = create_mux_writer(TransferType::Stream);
@@ -348,25 +413,26 @@ mod tests {
     }
 
     #[test]
-    fn test_get_next_frame_meta_first_is_new() {
-        let mut w = create_mux_writer(TransferType::Stream);
-        let meta = w.get_next_frame_meta();
+    fn test_next_frame_meta_first_is_new() {
+        let w = create_mux_writer(TransferType::Stream);
+        let meta = w.next_frame_meta();
         assert_eq!(meta.session_status(), SessionStatus::New);
-        assert!(w.is_followup());
+        // GH #711：构造不提交状态（首帧写出成功才推进）。
+        assert!(!w.is_followup());
     }
 
     #[test]
-    fn test_get_next_frame_meta_subsequent_is_keep() {
+    fn test_next_frame_meta_subsequent_is_keep() {
         let mut w = create_mux_writer(TransferType::Stream);
-        let _ = w.get_next_frame_meta();
-        let meta = w.get_next_frame_meta();
+        w.followup = true; // 首帧已成功写出（write_data 成功路径）
+        let meta = w.next_frame_meta();
         assert_eq!(meta.session_status(), SessionStatus::Keep);
     }
 
     #[test]
     fn test_response_writer_first_meta_is_keep() {
-        let mut w = create_response_writer(TransferType::Stream);
-        let meta = w.get_next_frame_meta();
+        let w = create_response_writer(TransferType::Stream);
+        let meta = w.next_frame_meta();
         assert_eq!(meta.session_status(), SessionStatus::Keep);
     }
 
@@ -415,16 +481,16 @@ mod tests {
 
     #[test]
     fn test_meta_contains_dest() {
-        let mut w = create_mux_writer(TransferType::Stream);
-        let meta = w.get_next_frame_meta();
+        let w = create_mux_writer(TransferType::Stream);
+        let meta = w.next_frame_meta();
         assert!(meta.target().is_some());
         assert_eq!(meta.target().unwrap().network(), Network::TCP);
     }
 
     #[test]
     fn test_response_writer_no_dest() {
-        let mut w = create_response_writer(TransferType::Stream);
-        let meta = w.get_next_frame_meta();
+        let w = create_response_writer(TransferType::Stream);
+        let meta = w.next_frame_meta();
         assert!(meta.target().is_none());
     }
 
@@ -466,6 +532,70 @@ mod tests {
         let mut mb = MultiBuffer::new();
         mb.push(Buffer::from_vec(vec![0u8; u16::MAX as usize]));
         w.write(mb).await.expect("65535B payload is representable");
+    }
+
+    /// GH #711 回归：本地预检失败（payload 超 u16）不得推进 New→Keep。
+    ///
+    /// 旧实现先 `get_next_frame_meta()` 提交 followup、再做长度预检——超限失败后
+    /// 重试的首帧写成 Keep，对端收到未知会话的 Keep，整条 Mux 会话不可用。
+    #[tokio::test]
+    async fn payload_preflight_failure_preserves_initial_new_state() {
+        let out = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let mut w = MuxWriter::new(
+            1u16,
+            make_tcp_dest(),
+            Box::new(CollectWriter(Arc::clone(&out))),
+            TransferType::Packet,
+            None,
+        );
+
+        let mut oversized = MultiBuffer::new();
+        oversized.push(Buffer::from_vec(vec![0u8; u16::MAX as usize + 1]));
+        let err = w.write(oversized).await.expect_err("oversized payload must fail preflight");
+        assert!(err.to_string().contains("65536"), "error must name the length, got {err}");
+        assert!(!w.is_followup(), "preflight failure must not commit New→Keep");
+        assert!(out.lock().unwrap().is_empty(), "preflight failure must emit no bytes");
+
+        let mut valid = MultiBuffer::new();
+        valid.push(Buffer::from_vec(b"hello".to_vec()));
+        w.write(valid).await.expect("retry with a valid payload");
+
+        let bytes = out.lock().unwrap().clone();
+        let meta_len = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+        let (meta, _) =
+            FrameMetadata::read_from_bytes(&bytes[..meta_len + 2]).expect("parse first frame meta");
+        assert_eq!(
+            meta.session_status(),
+            SessionStatus::New,
+            "retry must still open with New (the peer sees Keep for an unknown session otherwise)"
+        );
+        assert!(meta.has_data());
+        let off = meta_len + 2;
+        let plen = u16::from_be_bytes([bytes[off], bytes[off + 1]]) as usize;
+        assert_eq!(&bytes[off + 2..off + 2 + plen], b"hello");
+    }
+
+    /// GH #711：真实底层 I/O 失败后 writer 进入终态——失败可能已把部分帧落 wire，
+    /// 重试会写出 Keep 而没有完整 New，因此拒绝后续 write/close。
+    #[tokio::test]
+    async fn io_failure_makes_writer_terminal() {
+        let mut w = MuxWriter::new(
+            1u16,
+            make_tcp_dest(),
+            Box::new(FailingWriter),
+            TransferType::Packet,
+            None,
+        );
+        let mut mb = MultiBuffer::new();
+        mb.push(Buffer::from_vec(b"hello".to_vec()));
+        w.write(mb).await.expect_err("underlying write failure");
+        assert!(!w.is_followup(), "failed I/O must not commit New→Keep");
+
+        let mut mb = MultiBuffer::new();
+        mb.push(Buffer::from_vec(b"hello".to_vec()));
+        let err = w.write(mb).await.expect_err("writer must stay terminal");
+        assert!(err.to_string().contains("terminal"), "got {err}");
+        assert!(w.close().await.is_err(), "terminal writer must not emit an End frame");
     }
 
     /// bd txhn 回归：共享写端上多个 MuxWriter 并发整帧写入必须帧原子。
