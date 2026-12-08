@@ -596,8 +596,9 @@ impl SessionManager {
         let mut session = Session::new(id, TransferType::Stream);
         session.set_parent(Arc::downgrade(&self.shared));
         let session = Arc::new(session);
-        inner.sessions.insert(session.id, Arc::clone(&session));
-        self.shared.size.fetch_add(1, Ordering::Release);
+        if inner.sessions.insert(session.id, Arc::clone(&session)).is_none() {
+            self.shared.size.fetch_add(1, Ordering::Release);
+        }
         Some(session)
     }
 
@@ -626,8 +627,11 @@ impl SessionManager {
 
         session.set_parent(Arc::downgrade(&self.shared));
         let session = Arc::new(session);
-        inner.sessions.insert(session.id(), Arc::clone(&session));
-        self.shared.size.fetch_add(1, Ordering::Release);
+        // Go session.go:86 `m.sessions[s.ID] = s`；`Size()` = `len(m.sessions)`
+        // ⇒ 替换同名 ID 不改活跃数（GH #54）。无 vacancy 时自增会与表长永久漂移。
+        if inner.sessions.insert(session.id(), Arc::clone(&session)).is_none() {
+            self.shared.size.fetch_add(1, Ordering::Release);
+        }
         Some(session)
     }
 
@@ -1707,6 +1711,30 @@ mod tests {
         // 已关闭的管理器 add 返回 None
         manager.close().await;
         assert!(manager.add(Session::new(8, TransferType::Stream)).await.is_none());
+    }
+
+    /// GH #54：同名 ID 的 `add` 是替换（Go `m.sessions[s.ID] = s`，`Size()` =
+    /// `len(m.sessions)`）⇒ 活跃数必须跟随表长；旧实现无条件自增，替换后被
+    /// 挤掉的会话 close 移除新条目，活跃数永久停在幽灵值上。
+    #[tokio::test]
+    async fn add_replacing_existing_id_keeps_active_count_equal_len() {
+        let manager = SessionManager::new();
+        let displaced =
+            manager.add(Session::new(7, TransferType::Stream)).await.expect("first add");
+        let current =
+            manager.add(Session::new(7, TransferType::Stream)).await.expect("replace add");
+
+        assert_eq!(manager.active_count(), 1, "replacement must not raise the active count");
+        assert_eq!(manager.active_count(), manager.shared.inner.read().await.sessions.len());
+
+        // 持旧句柄的一方仍按 ID 摘除：摘掉的是表里的新条目。
+        displaced.close().await;
+        assert_eq!(manager.active_count(), 0);
+        assert_eq!(manager.active_count(), manager.shared.inner.read().await.sessions.len());
+
+        // 新条目已被摘除，再关一次不得把计数压成负数（usize 下溢 panic 面）。
+        current.close().await;
+        assert_eq!(manager.active_count(), 0);
     }
 
     // ========== Debug 格式化测试 ==========

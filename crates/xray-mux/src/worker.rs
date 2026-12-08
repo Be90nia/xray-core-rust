@@ -332,10 +332,22 @@ impl ServerWorker {
         // 写入 New frame 的 data 到 session.output（在 spawn 反向 task 前同步完成，
         // 对齐 Go handleStatusNew 中 `buf.Copy(rr, s.output)` 的语义）
         if !data.is_empty() {
-            output
-                .write_multi_buffer_impl(MultiBuffer::from_buffer(data))
-                .await
-                .map_err(|e| ServerError::DispatchFailed(format!("initial data: {e}")))?;
+            if let Err(e) = output.write_multi_buffer_impl(MultiBuffer::from_buffer(data)).await {
+                // Go server.go handleStatusNew：上游写失败走 `buf.IsWriteError` ⇒
+                // 只关该会话；目标拒收首包不是 carrier/protocol 错误，不得拆整
+                // 条 carrier（GH #66）。会话尚未入册，关掉新建 link 即回收。
+                output.shutdown();
+                session.close().await;
+                if !xray_buf::io::is_write_error(&e) {
+                    return Err(ServerError::DispatchFailed(format!("initial data: {e}")));
+                }
+                warn!(
+                    session = meta.session_id(),
+                    error = %e,
+                    "initial data write failed, closing session"
+                );
+                return Ok(());
+            }
             output.flush().await.ok();
         }
         session.set_output(output).await;
@@ -597,7 +609,9 @@ impl ServerWorker {
         };
         match first_read {
             Ok(()) => {},
-            Err(ServerError::InvalidFrame(msg)) if msg.starts_with("EOF") => return Ok(false),
+            // 干净关闭 = 一个前缀字节都没读到的 EOF（offset 0）。已读到部分
+            // 2B length 前缀 = 截断帧，如实上报（GH #120），不得伪装成正常收尾。
+            Err(ServerError::Eof { offset: 0, .. }) => return Ok(false),
             Err(e) => return Err(e),
         }
         let meta_len = u16::from_be_bytes(len_buf) as usize;
@@ -755,25 +769,26 @@ impl ServerWorker {
         Ok(())
     }
 
-    /// 精确读满 `buf`（调用方栈缓冲直读，无中间分配）。EOF 时返回带 "EOF"
-    /// 前缀的 InvalidFrame 错误（process_frame 据此判干净关闭）；底层读错误
-    /// 返回非 "EOF" 前缀消息（fail-visible，不得伪装成干净关闭）。
+    /// 精确读满 `buf`（调用方栈缓冲直读，无中间分配）。EOF 时返回
+    /// [`ServerError::Eof`]（`offset` 0 = 干净边界，>0 = 截断）；底层读错误
+    /// 返回非 Eof 消息（fail-visible，不得伪装成干净关闭）。
     async fn read_exact_slice(
         reader: &mut BufferedReader,
         buf: &mut [u8],
     ) -> Result<(), ServerError> {
         let mut read = 0;
         while read < buf.len() {
-            let r = reader
-                .read(&mut buf[read..])
-                .await
-                .map_err(|e| ServerError::InvalidFrame(e.to_string()))?;
+            let r = match reader.read(&mut buf[read..]).await {
+                Ok(r) => r,
+                // xray-buf 的 EOF 是 `Error::Eof`，不是 Ok(0)：两者都必须按
+                // 已读 offset 区分干净边界与截断（GH #120）。
+                Err(xray_buf::io::Error::Eof) => {
+                    return Err(ServerError::Eof { expected: buf.len(), offset: read });
+                },
+                Err(e) => return Err(ServerError::InvalidFrame(e.to_string())),
+            };
             if r == 0 {
-                return Err(ServerError::InvalidFrame(format!(
-                    "EOF reading {} bytes at offset {}",
-                    buf.len(),
-                    read
-                )));
+                return Err(ServerError::Eof { expected: buf.len(), offset: read });
             }
             read += r;
         }
@@ -781,7 +796,7 @@ impl ServerWorker {
     }
 
     /// 精确读取 n 字节追加进池化 Buffer 可写区（直读无中间 Vec，对齐 Go
-    /// frame.go:126 `ReadFullFrom` 原地读形态）。EOF 错误格式同 read_exact_slice。
+    /// frame.go:126 `ReadFullFrom` 原地读形态）。EOF 错误形态同 read_exact_slice。
     async fn read_exact_into(
         reader: &mut BufferedReader,
         dst: &mut Buffer,
@@ -792,16 +807,15 @@ impl ServerWorker {
             if remaining > dst.free() {
                 return Err(ServerError::InvalidFrame("read exceeds buffer capacity".to_string()));
             }
-            let r = reader
-                .read_into(dst, remaining)
-                .await
-                .map_err(|e| ServerError::InvalidFrame(e.to_string()))?;
+            let r = match reader.read_into(dst, remaining).await {
+                Ok(r) => r,
+                Err(xray_buf::io::Error::Eof) => {
+                    return Err(ServerError::Eof { expected: n, offset: n - remaining });
+                },
+                Err(e) => return Err(ServerError::InvalidFrame(e.to_string())),
+            };
             if r == 0 {
-                return Err(ServerError::InvalidFrame(format!(
-                    "EOF reading {} bytes at offset {}",
-                    n,
-                    n - remaining
-                )));
+                return Err(ServerError::Eof { expected: n, offset: n - remaining });
             }
             remaining -= r;
         }
@@ -813,6 +827,10 @@ impl ServerWorker {
 pub enum ServerError {
     #[error("invalid frame: {0}")]
     InvalidFrame(String),
+    /// 读到流尾。`offset` = 本次读取已得到的字节数：0 表示帧边界上的干净
+    /// EOF，>0 表示帧中途截断（诊断面必须区分两者，不能按错误串前缀判）。
+    #[error("EOF reading {expected} bytes at offset {offset}")]
+    Eof { expected: usize, offset: usize },
     #[error("dispatch failed: {0}")]
     DispatchFailed(String),
     #[error("failed to add session {0}")]
@@ -1527,6 +1545,89 @@ mod tests {
                 .expect("channel open");
             assert_eq!(dest.network(), Network::UDP);
         }
+
+        /// GH #66：上游目标拒收 New 内联首包只关该会话，carrier 继续跑下一帧
+        /// （Go handleStatusNew 的 `buf.IsWriteError` ⇒ close session only）。
+        #[tokio::test]
+        async fn initial_payload_write_failure_keeps_carrier_alive() {
+            struct FailingWriter;
+
+            impl Writer for FailingWriter {
+                fn write_multi_buffer<'a>(
+                    &'a mut self,
+                    _mb: MultiBuffer,
+                ) -> std::pin::Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>>
+                {
+                    Box::pin(async {
+                        Err(xray_buf::io::Error::WriteError("upstream closed".to_string()))
+                    })
+                }
+            }
+
+            struct RejectFirstDispatcher {
+                calls: std::sync::atomic::AtomicUsize,
+                second: parking_lot::Mutex<Option<pipe::Reader>>,
+                keepers: parking_lot::Mutex<Vec<pipe::Writer>>,
+            }
+
+            #[async_trait::async_trait]
+            impl Dispatcher for RejectFirstDispatcher {
+                async fn dispatch(&self, _dest: Destination) -> Result<Link, DispatchError> {
+                    let (ret_r, ret_w) = pipe::new();
+                    self.keepers.lock().push(ret_w);
+                    if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        return Ok(Link {
+                            reader: Box::new(ret_r),
+                            writer: Box::new(FailingWriter),
+                        });
+                    }
+                    let (pay_r, pay_w) = pipe::new();
+                    *self.second.lock() = Some(pay_r);
+                    Ok(Link { reader: Box::new(ret_r), writer: Box::new(pay_w) })
+                }
+            }
+
+            let dispatcher = Arc::new(RejectFirstDispatcher {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                second: parking_lot::Mutex::new(None),
+                keepers: parking_lot::Mutex::new(Vec::new()),
+            });
+            let server = Arc::new(ServerWorker::new(dispatcher.clone()));
+
+            let mut wire =
+                new_frame_with_data(FrameMetadata::new_session(1, tcp_dest()), b"poison");
+            wire.extend(new_frame_with_data(FrameMetadata::new_session(2, tcp_dest()), b"healthy"));
+            let mut reader =
+                BufferedReader::new(xray_buf::io::new_reader(std::io::Cursor::new(wire)));
+            let (_lw_r, lw_w) = pipe::new();
+            let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+            let first = server
+                .process_frame(&mut reader, &link_writer)
+                .await
+                .expect("session-local write failure must not error the carrier");
+            assert!(first, "carrier must continue after a rejected session");
+            assert!(
+                server.session_manager().get(1).await.is_none(),
+                "failed session not registered"
+            );
+            assert_eq!(server.active_connections().await, 0);
+
+            let second = server
+                .process_frame(&mut reader, &link_writer)
+                .await
+                .expect("second session on the same carrier");
+            assert!(second);
+            assert_eq!(server.active_connections().await, 1);
+
+            let mut pay = dispatcher.second.lock().take().expect("second dispatch captured");
+            assert_eq!(
+                read_payload(&mut pay).await,
+                b"healthy",
+                "unrelated session still transfers"
+            );
+        }
     }
 
     /// GH #57 回归：close 必须打断 metadata/payload 中途的阻塞读（Go
@@ -1625,8 +1726,50 @@ mod tests {
 
             let res = server.process_frame(&mut reader, &link_writer).await;
             assert!(
-                matches!(res, Err(ServerError::InvalidFrame(_))),
-                "truncated frame must fail loudly, not look like a clean stop"
+                matches!(res, Err(ServerError::Eof { offset: 3, .. })),
+                "truncated metadata body must fail loudly, not look like a clean stop"
+            );
+        }
+
+        /// GH #120：一个前缀字节都没读到 = 帧边界上的干净 EOF，返回 Ok(false)。
+        #[tokio::test]
+        async fn empty_carrier_before_new_frame_is_clean_eof() {
+            let (r, w) = pipe::new();
+            w.close().expect("close pipe");
+            drop(w);
+
+            let server = ServerWorker::new(Arc::new(MockDispatcher));
+            let mut reader = BufferedReader::new(Box::new(r));
+            let (_lw_r, lw_w) = pipe::new();
+            let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+            let res = server.process_frame(&mut reader, &link_writer).await;
+            assert!(matches!(res, Ok(false)), "zero-byte carrier EOF is an orderly shutdown");
+        }
+
+        /// GH #120：只收到 2B length 前缀的第 1 个字节即 EOF = 截断帧，不得
+        /// 被当作干净关闭（否则协议损坏/传输截断在日志里完全不可见）。
+        #[tokio::test]
+        async fn one_byte_length_prefix_then_eof_is_truncated_frame() {
+            let (r, mut w) = pipe::new();
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(&[0x01u8][..]);
+            w.write_multi_buffer(mb).await.expect("seed one prefix byte");
+            // pipe 写端没有 Drop 即关闭语义，必须显式 close 才能让读端收 EOF。
+            w.close().expect("close pipe");
+            drop(w);
+
+            let server = ServerWorker::new(Arc::new(MockDispatcher));
+            let mut reader = BufferedReader::new(Box::new(r));
+            let (_lw_r, lw_w) = pipe::new();
+            let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+
+            let res = server.process_frame(&mut reader, &link_writer).await;
+            assert!(
+                matches!(res, Err(ServerError::Eof { expected: 2, offset: 1 })),
+                "partial length prefix must surface as truncation, not clean EOF: {res:?}"
             );
         }
     }
