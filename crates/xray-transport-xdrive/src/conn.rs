@@ -242,13 +242,14 @@ impl AsyncWrite for Conn {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         match &this.pipe {
-            // WAL：写是同步入缓冲（切段上传在后台；Go 同款）。
-            ConnPipe::Wal { writer, .. } => match writer.write(buf) {
-                Ok(n) => {
+            // WAL：写侧按上传闸回压（满段切不动时 Pending，不吞新字节；GH #726）。
+            ConnPipe::Wal { writer, .. } => match writer.poll_write(cx, buf) {
+                Poll::Ready(Ok(n)) => {
                     this.wake_reader();
                     Poll::Ready(Ok(n))
                 },
-                Err(e) => Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
             },
             // 环槽：无空闲槽位即 Pending（读者落后时回压写侧，Go flushLocked 阻塞等价面）。
             ConnPipe::Slots { writer, .. } => match writer.poll_write(cx, buf) {

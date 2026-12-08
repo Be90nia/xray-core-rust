@@ -45,7 +45,7 @@ use crate::{
         xdrive_xmux_config,
     },
     config::Config,
-    storage::{Entry, Storage, not_found},
+    storage::{Entry, SegmentWindow, Storage, not_found},
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -951,6 +951,61 @@ impl Storage for S3Storage {
         })
         .await?;
         Ok(entries)
+    }
+
+    /// 序号窗口列举（GH #732 / bd 8da8i）：`start-after` 让服务端直接跳过历史段，
+    /// 见到窗口之后的键就停页——不把整个会话目录累积成 `Vec`。
+    async fn list_window(
+        &self,
+        prefix: &str,
+        from: i64,
+        limit: usize,
+    ) -> io::Result<SegmentWindow> {
+        let mut key = self.object_key(prefix)?;
+        key.push('/');
+        // 序号定宽 9 位 ⇒ 字典序 = 序；`{from:09}-`（'-' < '.'）落在上一序号之后、
+        // 本序号所有后缀（.end/.err/.seg）之前。
+        let start_after = format!("{key}{from:09}-");
+        let until = from.saturating_add(i64::try_from(limit).unwrap_or(i64::MAX));
+        let mut params: BTreeMap<&str, String> = BTreeMap::from([
+            ("list-type", "2".to_string()),
+            ("prefix", key.clone()),
+            ("max-keys", "1000".to_string()),
+            ("start-after", start_after),
+        ]);
+        let mut window = SegmentWindow::default();
+        loop {
+            let query = encode_query(&params);
+            let (status, payload) =
+                self.do_req(Method::GET, "", &query, bytes::Bytes::new()).await?;
+            if status != 200 {
+                return Err(s3_response_error("LIST", status, &payload));
+            }
+            let page = parse_list_page(&payload)?;
+            for full in &page.keys {
+                if !full.starts_with(key.as_str()) {
+                    return Err(invalid("S3 returned an object outside the requested prefix"));
+                }
+                let Some(rest) = full.strip_prefix(key.as_str()) else { continue };
+                let name = rest.split('/').next().unwrap_or("");
+                let Some(seq) = crate::wal::parse_entry(name) else { continue };
+                if seq < from {
+                    continue;
+                }
+                if seq > until {
+                    window.ahead = true;
+                    return Ok(window);
+                }
+                window.entries.push(Entry { name: name.to_string(), inline: None });
+            }
+            if !page.is_truncated {
+                return Ok(window);
+            }
+            if page.next_token.is_empty() {
+                return Err(invalid("S3 list pagination did not advance"));
+            }
+            params.insert("continuation-token", page.next_token.clone());
+        }
     }
 
     async fn close(&self) -> io::Result<()> {
