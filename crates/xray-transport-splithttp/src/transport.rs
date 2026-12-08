@@ -1234,8 +1234,8 @@ fn parse_h2_params(config: &Config) -> io::Result<Option<Arc<crate::h2_params::H
 ///
 /// `scope` 为 hub 账本 owner（在 listen 入口创建、由 listener 字段持有）；本上下文
 /// 内的 `SessionMap` 只取弱引用句柄（B2 破环：任务不得持账本 owner 强引用）。
-/// `scMaxEachPostBytes` 非法（绕过配置入口直接构造的 `Config`）⇒ `Err`，不回绕成
-/// 巨大上限。
+/// `scMaxEachPostBytes` / `scMaxBufferedPosts` 非法（绕过配置入口直接构造的 `Config`）⇒
+/// `Err`，不回绕成巨大上限。
 fn build_context(
     config: &Arc<Config>,
     local: SocketAddr,
@@ -1251,7 +1251,9 @@ fn build_context(
         local_addr: local,
         sessions: Arc::new(SessionMap::new(scope)),
         conn_handler: Arc::new(ConnHandlerAdapter(handler)),
-        max_buffered_posts: config.normalized_sc_max_buffered_posts() as usize,
+        max_buffered_posts: config
+            .sc_max_buffered_posts_limit()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
         sc_max_each_post_bytes: config
             .sc_max_each_post_bytes_limit()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,

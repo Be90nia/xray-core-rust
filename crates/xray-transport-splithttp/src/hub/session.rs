@@ -287,6 +287,23 @@ mod tests {
         assert!(map.get("reap-me").await.is_none());
     }
 
+    /// GH #570：会话 ingress 队列容量 = `max_buffered_posts`（消费者停摆时第
+    /// max+1 个 push 必须挂起），不再恒 64 ⇒ per-session retained payload 有界。
+    #[tokio::test]
+    async fn session_ingress_bounded_by_max_buffered_posts() {
+        let session = HttpSession::new(4);
+        for i in 0..4u64 {
+            session.upload_queue.push(crate::Packet::new(vec![0u8], i)).await.unwrap();
+        }
+        let mut racing = Box::pin(session.upload_queue.push(crate::Packet::new(vec![1u8], 4)));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            matches!(racing.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "第 5 个 packet 必须阻塞（会话容量 = max_buffered_posts = 4）"
+        );
+    }
+
     #[tokio::test]
     async fn fully_connected_prevents_reap_logic() {
         // Test that mark_fully_connected + wait_fully_completed works.

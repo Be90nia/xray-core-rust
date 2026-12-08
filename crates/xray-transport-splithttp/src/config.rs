@@ -535,6 +535,17 @@ impl Config {
         if self.sc_max_buffered_posts == 0 { 30 } else { self.sc_max_buffered_posts }
     }
 
+    /// 服务端消费口：[`Self::normalized_sc_max_buffered_posts`] 的受校验 `usize` 形态
+    /// （同时是 ingress channel 容量与 reorder 堆上限，GH #570）。`as usize` 会把负值
+    /// 回绕成巨大容量、让 `mpsc::channel` panic（Go `make(chan Packet, -1)` 同样 panic，
+    /// `upload_queue.go:29`）；本仓是 typed Err。
+    pub(crate) fn sc_max_buffered_posts_limit(&self) -> Result<usize> {
+        let posts = self.normalized_sc_max_buffered_posts();
+        usize::try_from(posts).map_err(|_| {
+            SplitHttpError::InvalidConfig(format!("scMaxBufferedPosts={posts} must be >= 0"))
+        })
+    }
+
     /// stream-up 服务端推送周期（秒）范围。None 或 `to=0` 返回默认 `20..=80`。
     #[must_use]
     pub fn normalized_sc_stream_up_server_secs(&self) -> RangeConfig {
@@ -1351,6 +1362,21 @@ mod tests {
     #[test]
     fn sc_max_buffered_posts_default_30() {
         assert_eq!(Config::default().normalized_sc_max_buffered_posts(), 30);
+    }
+
+    /// GH #570：消费口受校验——0 归一为缺省 30，显式值原样；负值 typed Err，不回绕成
+    /// 巨大 channel 容量。
+    #[test]
+    fn sc_max_buffered_posts_limit_rejects_negative() {
+        let config = |n: i64| Config { sc_max_buffered_posts: n, ..Default::default() };
+        assert_eq!(config(0).sc_max_buffered_posts_limit().unwrap(), 30);
+        assert_eq!(config(4).sc_max_buffered_posts_limit().unwrap(), 4);
+        match config(-1).sc_max_buffered_posts_limit() {
+            Err(SplitHttpError::InvalidConfig(msg)) => {
+                assert!(msg.contains("scMaxBufferedPosts=-1"), "{msg}");
+            },
+            other => panic!("负值应 InvalidConfig，得 {other:?}"),
+        }
     }
 
     #[test]
