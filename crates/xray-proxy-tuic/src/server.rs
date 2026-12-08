@@ -64,11 +64,13 @@ fn gen_self_signed(server_name: &str) -> std::result::Result<TlsCert, rcgen::Err
 /// 支持切片1（TCP relay）与切片2（UDP relay，bi-stream 模式）。
 pub struct TuicMockServer {
     endpoint: quinn::Endpoint,
-    expected_uuid: Uuid,
-    password: String,
+    /// 可接受的身份集合（UUID + 口令）——多身份场景用（GH #24）。
+    identities: Vec<(Uuid, String)>,
     cert_der: Vec<u8>,
     /// 已 accept 的 QUIC 连接数（复用断言用：`run()` 消费 self 后仍可读）。
     accepted: Arc<std::sync::atomic::AtomicUsize>,
+    /// 收到的 `Authenticate` 帧计数（**含二次认证**——协议误用须可观测，GH #24）。
+    auth_count: Arc<std::sync::atomic::AtomicUsize>,
     /// 组件内自持托管 scope（B6，bd t975）：accept/per-conn/per-flow/UDP 会话
     /// 任务统一经此 spawn；scope 随 server 释放兜底 abort，不接 close。
     fx: Arc<FxScope>,
@@ -83,6 +85,16 @@ impl TuicMockServer {
         server_name: &str,
         uuid: Uuid,
         password: String,
+    ) -> Result<(Self, Vec<u8>)> {
+        Self::bind_multi(listen, server_name, vec![(uuid, password)]).await
+    }
+
+    /// 同 [`Self::bind`]，但接受**多个**身份（GH #24：不同 UUID/口令必须是
+    /// 独立的已认证连接）。
+    pub async fn bind_multi(
+        listen: SocketAddr,
+        server_name: &str,
+        identities: Vec<(Uuid, String)>,
     ) -> Result<(Self, Vec<u8>)> {
         xray_common::ensure_default_crypto_provider();
 
@@ -122,10 +134,10 @@ impl TuicMockServer {
         Ok((
             Self {
                 endpoint,
-                expected_uuid: uuid,
-                password,
+                identities,
                 cert_der: tls.cert_der.clone(),
                 accepted: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                auth_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 fx: Arc::new(FxScope::new()),
                 assoc_budget: Arc::new(UdpAssocBudget::for_component()),
             },
@@ -156,11 +168,20 @@ impl TuicMockServer {
         Arc::clone(&self.accepted)
     }
 
+    /// 收到的 `Authenticate` 帧计数句柄（`run()` 消费 self 后仍可读）。
+    ///
+    /// 计数含**二次认证**——复用已认证连接时再发 `Authenticate` 是协议误用
+    /// （GH #24），该计数让「不得二次认证」可断言。
+    #[must_use]
+    pub fn auth_count(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.auth_count)
+    }
+
     /// 运行 accept loop（TCP + UDP relay）。
     pub async fn run(self) -> Result<()> {
-        let password = self.password.clone();
-        let uuid = self.expected_uuid;
+        let identities = self.identities.clone();
         let accepted = Arc::clone(&self.accepted);
+        let auth_count = Arc::clone(&self.auth_count);
         // B6（bd t975）：per-conn 任务经组件自持 scope 托管（接收者与被捕获
         // 绑定分离，规避 E0505；scope 随 server 释放兜底 abort）。
         let fx = Arc::clone(&self.fx);
@@ -171,12 +192,15 @@ impl TuicMockServer {
                 break;
             };
             accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let pwd = password.clone();
+            let ids = identities.clone();
+            let auth_count = Arc::clone(&auth_count);
             let fx_task = Arc::clone(&fx);
             let budget = Arc::clone(&budget);
             // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
             xray_frame::compat::spawn_reaping(&fx, &SERVER_LOG, "tuic mock conn", async move {
-                if let Err(e) = handle_connection(incoming, uuid, &pwd, &fx_task, &budget).await {
+                if let Err(e) =
+                    handle_connection(incoming, &ids, &auth_count, &fx_task, &budget).await
+                {
                     SERVER_LOG.warn(format!("tuic mock server connection error: {e:?}"));
                 }
             })
@@ -188,23 +212,31 @@ impl TuicMockServer {
 
 async fn handle_connection(
     incoming: quinn::Incoming,
-    expected_uuid: Uuid,
-    password: &str,
+    identities: &[(Uuid, String)],
+    auth_count: &std::sync::atomic::AtomicUsize,
     fx: &Arc<FxScope>,
     assoc_budget: &Arc<UdpAssocBudget>,
 ) -> Result<()> {
     let conn = incoming.await?;
 
-    // 生成 expected_token (对齐官方 tuic v5: label=UUID 16字节)
-    let mut expected_token = [0u8; TOKEN_LEN];
-    conn.export_keying_material(&mut expected_token, expected_uuid.as_bytes(), password.as_bytes())
-        .map_err(|_| TuicError::KeyingMaterialExport)?;
+    // 生成各身份的 expected_token (对齐官方 tuic v5: label=UUID 16字节)
+    let mut expected: Vec<([u8; 16], [u8; TOKEN_LEN])> = Vec::with_capacity(identities.len());
+    for (uuid, password) in identities {
+        let mut token = [0u8; TOKEN_LEN];
+        conn.export_keying_material(&mut token, uuid.as_bytes(), password.as_bytes())
+            .map_err(|_| TuicError::KeyingMaterialExport)?;
+        expected.push((*uuid.as_bytes(), token));
+    }
     // accept_uni 读 Authenticate
     let mut uni = conn.accept_uni().await?;
     let cmd = read_authenticate(&mut uni).await?;
+    auth_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match cmd {
         crate::protocol::Command::Authenticate { uuid_bytes, token } => {
-            if uuid_bytes != *expected_uuid.as_bytes() || token != expected_token {
+            let ok = expected
+                .iter()
+                .any(|(uuid, expected_token)| *uuid == uuid_bytes && *expected_token == token);
+            if !ok {
                 conn.close(1u32.into(), b"auth failed");
                 return Err(TuicError::Io(std::io::Error::other("auth failed")));
             }
@@ -236,7 +268,7 @@ async fn handle_connection(
                     Err(quinn::ConnectionError::ApplicationClosed(_)) => break,
                     Err(e) => return Err(e.into()),
                 };
-                handle_incoming_uni(uni, &conn, &mut udp_table, "tuic server").await;
+                handle_incoming_uni(uni, &conn, &mut udp_table, "tuic server", Some(auth_count)).await;
             }
             dg = conn.read_datagram() => {
                 match dg {
@@ -386,6 +418,7 @@ pub(crate) async fn handle_incoming_uni(
     conn: &quinn::Connection,
     udp_table: &mut UdpAssocTable,
     ctx: &str,
+    auth_count: Option<&std::sync::atomic::AtomicUsize>,
 ) {
     // bd irtg9：本函数在 connection 级 `select!` 的 arm body 里**内联 await**（未 spawn），
     // 而 `read_uni_frame` 的首个 `read_exact` 原无超时 ⇒ 认证后的客户端只要开一条 uni
@@ -404,6 +437,16 @@ pub(crate) async fn handle_incoming_uni(
         Ok(UniFrame::Command(Command::Heartbeat)) => {},
         Ok(UniFrame::Command(Command::Dissociate { assoc_id })) => {
             udp_table.dissociate(assoc_id);
+        },
+        Ok(UniFrame::Command(Command::Authenticate { .. })) => {
+            // **二次认证**：TUIC 认证是连接作用域的一次性握手——已认证连接上再发
+            // `Authenticate` 属协议误用（客户端复用连接时不得重发，GH #24）。
+            // 计数留痕（mock server 的 auth_count 可断言）。
+            if let Some(counter) = auth_count {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            SERVER_LOG
+                .warn(format!("{ctx}: duplicate Authenticate on an authenticated connection"));
         },
         Ok(UniFrame::Command(_)) => {},
         Ok(UniFrame::Packet(pkt)) => {
@@ -1260,13 +1303,11 @@ mod udp_assoc_tests {
         let target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
         let mut ports = Vec::new();
         for payload in ["first", "second"] {
-            let resp = tokio::time::timeout(
-                Duration::from_secs(10),
-                assoc.send_recv(target.clone(), payload.as_bytes(), None),
-            )
-            .await
-            .expect("send_recv timed out")
-            .expect("send_recv failed");
+            assoc.send(target.clone(), payload.as_bytes()).await.expect("send failed");
+            let resp = tokio::time::timeout(Duration::from_secs(10), assoc.recv(None))
+                .await
+                .expect("recv timed out")
+                .expect("recv failed");
             let resp = String::from_utf8(resp).expect("utf8");
             let (port, echo_payload) = resp.split_once('|').expect("meta echo format");
             assert_eq!(echo_payload, payload);
@@ -1286,13 +1327,11 @@ mod udp_assoc_tests {
         let assoc = client.dial_udp(0x0D11);
         let target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
         let payload = b"native dgram ping";
-        let resp = tokio::time::timeout(
-            Duration::from_secs(10),
-            assoc.send_recv_native(target, payload, None),
-        )
-        .await
-        .expect("native send_recv timed out")
-        .expect("native send_recv failed");
+        assoc.send_native(target, payload).await.expect("native send failed");
+        let resp = tokio::time::timeout(Duration::from_secs(10), assoc.recv_native(None))
+            .await
+            .expect("native recv timed out")
+            .expect("native recv failed");
         assert_eq!(resp, payload);
         client.close(0u32.into(), b"");
     }
@@ -1320,13 +1359,11 @@ mod udp_assoc_tests {
         };
         for &size in sizes {
             let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-            let resp = tokio::time::timeout(
-                Duration::from_secs(10),
-                assoc.send_recv_native(target.clone(), &payload, None),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("native {size}B send_recv timed out"))
-            .unwrap_or_else(|e| panic!("native {size}B send_recv failed: {e:?}"));
+            assoc.send_native(target.clone(), &payload).await.expect("native send failed");
+            let resp = tokio::time::timeout(Duration::from_secs(10), assoc.recv_native(None))
+                .await
+                .unwrap_or_else(|_| panic!("native {size}B recv timed out"))
+                .unwrap_or_else(|e| panic!("native {size}B recv failed: {e:?}"));
             assert_eq!(resp.len(), size, "native {size}B 响应长度必须一致");
             assert_eq!(resp, payload, "native {size}B 响应必须逐字节一致");
         }
@@ -1348,7 +1385,8 @@ mod udp_assoc_tests {
         let assoc = client.dial_udp(0x0DD0);
         let target = Address::Domain("example.invalid".to_string(), 53);
         // 无 echo handler：预期超时，仅验证 dest 送达 dispatch
-        let _ = assoc.send_recv(target, b"dns-q", Some(Duration::from_millis(500))).await;
+        let _ = assoc.send(target, b"dns-q").await;
+        let _ = assoc.recv(Some(Duration::from_millis(500))).await;
 
         for _ in 0..50 {
             #[allow(clippy::len_zero)] // 存量清零批次
@@ -1386,7 +1424,8 @@ mod udp_assoc_tests {
         let assoc_id = 0x0D55;
         let assoc = client.dial_udp(assoc_id);
         let target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), 9);
-        let _ = assoc.send_recv(target.clone(), b"a", Some(Duration::from_millis(500))).await;
+        let _ = assoc.send(target.clone(), b"a").await;
+        let _ = assoc.recv(Some(Duration::from_millis(500))).await;
         for _ in 0..50 {
             #[allow(clippy::len_zero)] // 存量清零批次
             if store.lock().len() >= 1 {
@@ -1405,7 +1444,8 @@ mod udp_assoc_tests {
         let _ = uni.finish();
 
         // 同 assoc 再发包 → 新会话
-        let _ = assoc.send_recv(target, b"b", Some(Duration::from_millis(500))).await;
+        let _ = assoc.send(target, b"b").await;
+        let _ = assoc.recv(Some(Duration::from_millis(500))).await;
         for _ in 0..50 {
             if store.lock().len() >= 2 {
                 break;
@@ -1421,7 +1461,7 @@ mod udp_assoc_tests {
     }
 
     /// 票 d1zr：quic 模式 Packet 走 uni stream（spec uni-stream 模型）。
-    /// ① send_recv echo 成功 = 客户端 open_uni 发送 + server 同模 open_uni 回包；
+    /// ① send/recv echo 成功 = 客户端 open_uni 发送 + server 同模 open_uni 回包；
     /// ② 手动 bi-stream Packet 不再被 server 处理（bi 只承载 Connect）。
     #[tokio::test]
     async fn quic_mode_packet_goes_uni_stream() {
@@ -1434,13 +1474,11 @@ mod udp_assoc_tests {
         // ① quic 模式 echo
         let assoc = client.dial_udp(0x0A11);
         let target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
-        let resp = tokio::time::timeout(
-            Duration::from_secs(10),
-            assoc.send_recv(target.clone(), b"uni ping", None),
-        )
-        .await
-        .expect("send_recv timed out")
-        .expect("send_recv failed");
+        assoc.send(target.clone(), b"uni ping").await.expect("send failed");
+        let resp = tokio::time::timeout(Duration::from_secs(10), assoc.recv(None))
+            .await
+            .expect("recv timed out")
+            .expect("recv failed");
         assert_eq!(resp, b"uni ping");
 
         // ② bi-stream Packet 被忽略（无响应 → 读端超时）

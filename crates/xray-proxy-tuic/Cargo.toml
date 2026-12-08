@@ -15,6 +15,9 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 quinn = { workspace = true }
+# 口令指纹（HMAC-SHA256 + 进程内随机密钥，GH #24）——ring 已在依赖图内
+# （rustls/quinn 的 rustls+ring 特性），无新增构建成本。
+ring = { workspace = true }
 quinn-proto = { workspace = true }
 bytes = { workspace = true }
 uuid = { workspace = true }
