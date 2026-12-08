@@ -171,7 +171,10 @@ struct TrojanUdpFramedConn {
     /// 下行裹帧：裸载荷 → XUDP 帧流
     reframer: XudpReframer,
     rbuf: Vec<u8>,
-    /// 当前帧载荷尚未交付的字节数（载荷留在 rbuf 头部）
+    /// rbuf 中未消费数据的起始偏移：部分读只推进游标，整帧消费完才压实/复用
+    /// （GH #201）。
+    rpos: usize,
+    /// 当前帧载荷尚未交付的字节数（载荷自 `rpos` 起）
     rview: usize,
     /// 待发的 XUDP 帧头（meta + 2B 载荷长度）
     hdr: Vec<u8>,
@@ -192,6 +195,7 @@ impl TrojanUdpFramedConn {
             port,
             unframer: XudpUnframer::new(),
             rbuf: Vec::new(),
+            rpos: 0,
             rview: 0,
             hdr: Vec::with_capacity(64),
             hpos: 0,
@@ -286,24 +290,25 @@ impl AsyncRead for TrojanUdpFramedConn {
                 self.hpos += n;
                 return Poll::Ready(Ok(()));
             }
-            // 2) 当前帧载荷未交付完 → 交付（载荷留在 rbuf 头部）
+            // 2) 当前帧载荷未交付完 → 交付（只推进游标，不搬移未读尾部）
             if self.rview > 0 {
                 let n = self.rview.min(buf.remaining());
-                buf.put_slice(&self.rbuf[..n]);
-                self.rbuf.drain(..n);
+                let end = self.rpos + n;
+                buf.put_slice(&self.rbuf[self.rpos..end]);
+                self.rpos = end;
                 self.rview -= n;
                 return Poll::Ready(Ok(()));
             }
-            // 3) 缓冲里有完整帧 → 剥帧、裹 XUDP 帧头（目标取 wire 自带地址）
-            if !self.rbuf.is_empty() {
-                let parsed = crate::protocol::parse_udp_packet_stream(&self.rbuf);
+            // 3) 游标处有完整帧 → 剥帧、裹 XUDP 帧头（目标取 wire 自带地址）
+            if self.rpos < self.rbuf.len() {
+                let parsed = crate::protocol::parse_udp_packet_stream(&self.rbuf[self.rpos..]);
                 match parsed {
                     Ok(Some((addr, port, payload, consumed))) => {
                         let payload_len = payload.len();
                         let header_len = consumed - payload_len;
                         let target = Destination::udp(addr, Port::new(port));
-                        // 先丢弃 wire 帧头（payload 留在 rbuf 头部），再裹帧头
-                        self.rbuf.drain(..header_len);
+                        // 跳过 wire 帧头（payload 留在游标处），再裹帧头
+                        self.rpos += header_len;
                         if payload_len == 0 {
                             continue;
                         }
@@ -332,7 +337,12 @@ impl AsyncRead for TrojanUdpFramedConn {
                     },
                 }
             }
-            // 缓冲不足一帧 → 从 inner 再读
+            // 缓冲不足一帧 → 先压实已消费前缀（至多一次搬移），再从 inner 读
+            if self.rpos > 0 {
+                let rpos = self.rpos;
+                self.rbuf.drain(..rpos);
+                self.rpos = 0;
+            }
             let mut tmp = [0u8; 8192];
             let mut rb = ReadBuf::new(&mut tmp);
             match Pin::new(&mut *self.inner).poll_read(cx, &mut rb)? {
@@ -398,6 +408,49 @@ mod tests {
         ));
         let _dial = make_dial_fn(Arc::clone(&cfg));
         assert_eq!(Arc::strong_count(&cfg), 2);
+    }
+
+    /// GH #201：下行读路径用游标而非逐次 front-drain —— 1 字节 ReadBuf + 两帧
+    /// 合并进一次 inner 读，载荷逐字节还原、帧边界与来源地址不串。
+    #[tokio::test]
+    async fn udp_framed_conn_bytewise_reads_keep_frame_boundaries() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (client_side, mut server_side) = tokio::io::duplex(4096);
+        let mut framed = TrojanUdpFramedConn::new(
+            Box::new(xray_transport::connection::DuplexConnection::new(client_side)),
+            Address::from_ipv4_bytes([8, 8, 8, 8]),
+            53,
+        );
+
+        // 两帧一次写入（合帧），且第 2 帧地址与请求头目标不同
+        let first_addr = Address::from_ipv4_bytes([1, 1, 1, 1]);
+        let second_addr = Address::from_ipv4_bytes([2, 2, 2, 2]);
+        let mut wire = Vec::new();
+        crate::protocol::write_udp_packet(&mut wire, &first_addr, 53, b"first-payload").unwrap();
+        crate::protocol::write_udp_packet(&mut wire, &second_addr, 5353, b"second").unwrap();
+        server_side.write_all(&wire).await.unwrap();
+
+        let mut unframer = XudpUnframer::new();
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        let mut targets: Vec<(Address, u16)> = Vec::new();
+        let mut one = [0u8; 1];
+        while payloads.len() < 2 {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), framed.read(&mut one))
+                .await
+                .expect("read timed out")
+                .expect("read failed");
+            assert_eq!(n, 1, "1 字节 ReadBuf 每次只交付 1 字节（0 = 提前 EOF）");
+            unframer
+                .feed(&one, |meta, payload| {
+                    let target = xudp_frame_target(meta).expect("meta").expect("per-frame target");
+                    targets.push((target.address().clone(), target.port().value()));
+                    payloads.push(payload.to_vec());
+                })
+                .expect("合法 XUDP 帧");
+        }
+        assert_eq!(payloads, vec![b"first-payload".to_vec(), b"second".to_vec()]);
+        assert_eq!(targets, vec![(first_addr, 53), (second_addr, 5353)], "帧边界与来源地址不串");
     }
 
     /// 构造一帧 XUDP New（link 侧表示；trojan crate 不依赖 xray-xudp，手拼线格式）。

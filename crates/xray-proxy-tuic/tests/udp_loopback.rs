@@ -227,3 +227,103 @@ async fn server_assigns_own_response_pkt_id() {
 
     client.close(0u32.into(), b"");
 }
+
+/// GH #215：native 模式的响应等待用**一次性绝对 deadline**——异己 assoc 的回包
+/// 洪泛只消耗剩余预算，不重置整窗。
+///
+/// 拓扑：本 assoc 请求发往黑洞目标（永不回包）；另一 assoc 持续向 echo 目标
+/// 发请求，其回包（assoc 不同）落进本 assoc 的读循环形成洪泛。修前每个异己包
+/// 都把 deadline 重置为「现在 + timeout」⇒ 洪泛期间永不超时；修后总耗时收敛
+/// 在 timeout 量级。
+#[tokio::test]
+async fn native_timeout_is_absolute_across_foreign_datagrams() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let echo_addr = start_udp_echo_server().await;
+    // 黑洞目标：只 bind 不回包（请求方只能等到 deadline）
+    let blackhole = UdpSocket::bind("127.0.0.1:0").await.expect("bind blackhole");
+    let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
+
+    let uuid = Uuid::new_v4();
+    let password = "udp-native-deadline-test";
+    let (server, cert_der) = TuicMockServer::bind(
+        "127.0.0.1:0".parse().expect("parse addr"),
+        "localhost",
+        uuid,
+        password.to_string(),
+    )
+    .await
+    .expect("mock server bind");
+    let server_addr = server.local_addr();
+    xray_common::testing::spawn("tuic-server", async move {
+        let _ = server.run().await;
+    });
+
+    let client = tokio::time::timeout(
+        Duration::from_secs(10),
+        TuicClient::connect(
+            server_addr,
+            "localhost",
+            uuid,
+            password,
+            make_client_config(&cert_der),
+            QuinnConnectionPool::new(),
+        ),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connect failed");
+
+    let probe = client.dial_udp(0xAAAA);
+    let echo_target = Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), echo_addr.port());
+
+    // 洪泛 1.5s（远长于下方 200ms 超时窗）：直接用连接发 assoc 0xBBBB 的
+    // native 帧（对 0xAAAA 的 probe 恒为异己包），服务端回包写回同连接 ⇒
+    // probe 的读循环必然收到异己回包（无人与它抢读）。
+    let flood_conn = client.quinn_conn().clone();
+    let flood_target = echo_target.clone();
+    let flood_task = xray_common::testing::spawn("tuic-native-flood", async move {
+        use bytes::{BufMut, Bytes, BytesMut};
+        use xray_proxy_tuic::{Packet, VERSION, protocol::command::type_code};
+
+        let window = xray_frame::deadline::Budget::tokio();
+        let mut pkt_id = 0u16;
+        while window.elapsed() < Duration::from_millis(1500) {
+            let meta = Packet::new(0xBBBB, pkt_id, flood_target.clone(), Bytes::new());
+            pkt_id = pkt_id.wrapping_add(1);
+            let mut frame = BytesMut::new();
+            frame.put_u8(VERSION);
+            frame.put_u8(type_code::PACKET);
+            if meta.write_payload_with(&mut frame, b"flood").is_err() {
+                break;
+            }
+            if flood_conn.send_datagram(frame.freeze()).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let timeout = Duration::from_millis(200);
+    let started = xray_frame::deadline::Budget::tokio();
+    let result = probe
+        .send_recv_native(
+            Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1), blackhole_addr.port()),
+            b"black-hole",
+            Some(timeout),
+        )
+        .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(result, Err(xray_proxy_tuic::TuicError::UdpTimeout(_))),
+        "黑洞目标必须超时，得到 {result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "deadline 被异己回包重置：{elapsed:?} 远超 {timeout:?}"
+    );
+
+    flood_task.abort();
+    client.close(0u32.into(), b"");
+}

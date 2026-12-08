@@ -1,6 +1,6 @@
 //! SendingWindow + SendingWorker（对应 Go `sending.go`）。
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use parking_lot::Mutex;
 use xray_buf::buffer::Buffer;
@@ -15,17 +15,19 @@ use crate::{
 
 /// 发送窗口（对应 Go `SendingWindow struct`）。
 pub struct SendingWindow {
-    cache: VecDeque<DataSegment>,
+    /// 序号索引：ACK 精确退窗 O(log n)，不再 `VecDeque` 中间删除的 O(window) 搬移
+    /// （GH #475）。
+    cache: BTreeMap<u32, DataSegment>,
     total_in_flight_size: u32,
 }
 
 impl SendingWindow {
     pub fn new() -> Self {
-        Self { cache: VecDeque::new(), total_in_flight_size: 0 }
+        Self { cache: BTreeMap::new(), total_in_flight_size: 0 }
     }
 
     pub fn release(&mut self) {
-        while let Some(mut seg) = self.cache.pop_front() {
+        for (_, mut seg) in std::mem::take(&mut self.cache) {
             seg.release();
         }
     }
@@ -43,21 +45,19 @@ impl SendingWindow {
     pub fn push(&mut self, number: u32, payload: Buffer) {
         let mut seg = DataSegment::new();
         seg.number = number;
-        seg.payload = Some(payload);
-        self.cache.push_back(seg);
+        seg.payload = Some(Arc::new(payload));
+        self.cache.insert(number, seg);
     }
 
     #[must_use]
     pub fn first_number(&self) -> Option<u32> {
-        self.cache.front().map(|s| s.number)
+        self.cache.first_key_value().map(|(&number, _)| number)
     }
 
     pub fn clear_before(&mut self, una: u32) {
-        while let Some(front) = self.cache.front() {
-            if front.number >= una {
-                break;
-            }
-            let mut seg = self.cache.pop_front().expect("front() returned Some in loop");
+        // split_off 取回 ≥ una 的保留段，旧表整批释放（一次搬移而非逐段前移）。
+        let kept = self.cache.split_off(&una);
+        for (_, mut seg) in std::mem::replace(&mut self.cache, kept) {
             seg.release();
         }
     }
@@ -66,7 +66,7 @@ impl SendingWindow {
         if self.is_empty() {
             return;
         }
-        for seg in &mut self.cache {
+        for seg in self.cache.values_mut() {
             if number == seg.number || number.wrapping_sub(seg.number) > 0x7FFF_FFFF {
                 break;
             }
@@ -77,20 +77,17 @@ impl SendingWindow {
     }
 
     pub fn remove(&mut self, number: u32) -> bool {
-        let pos = self.cache.iter().position(|s| s.number == number);
-        if let Some(idx) = pos {
-            if self.total_in_flight_size > 0 {
-                self.total_in_flight_size -= 1;
-            }
-            let mut seg = self.cache.remove(idx).expect("position() returned Some above");
-            seg.release();
-            true
-        } else {
-            false
+        let Some(mut seg) = self.cache.remove(&number) else {
+            return false;
+        };
+        if self.total_in_flight_size > 0 {
+            self.total_in_flight_size -= 1;
         }
+        seg.release();
+        true
     }
 
-    /// 准备 flush：返回需重发的 segment 克隆 + 统计数据。
+    /// 准备 flush：返回需发送的 segment 快照（载荷与原段共享，零拷贝）+ 统计数据。
     pub(crate) fn prepare_flush(
         &mut self,
         current: u32,
@@ -104,7 +101,7 @@ impl SendingWindow {
         let mut in_flight = 0u32;
         let mut to_send: Vec<DataSegment> = Vec::new();
 
-        for seg in self.cache.iter_mut() {
+        for seg in self.cache.values_mut() {
             if current.wrapping_sub(seg.timeout) >= 0x7FFF_FFFF {
                 continue;
             }
@@ -119,7 +116,7 @@ impl SendingWindow {
             seg.conv = conv;
             seg.option = if state == State::ReadyToClose { SEGMENT_OPTION_CLOSE } else { 0 };
             seg.sending_next = first_unacknowledged;
-            to_send.push(clone_for_send(seg));
+            to_send.push(seg.clone());
 
             in_flight += 1;
             if in_flight >= max_in_flight {
@@ -359,26 +356,6 @@ impl SendingWorker {
     }
 }
 
-fn clone_for_send(seg: &DataSegment) -> DataSegment {
-    DataSegment {
-        conv: seg.conv,
-        option: seg.option,
-        timestamp: seg.timestamp,
-        number: seg.number,
-        sending_next: seg.sending_next,
-        payload: seg.payload.as_ref().map(|b| {
-            // 按源段长度取块：mtu 可配到 > 8KB，沿用默认 8KB 块会静默少写
-            // ⇒ 重传段载荷被截断（线上畸形帧）。new_pooled 保证 free() >= 请求量。
-            let mut new_b = Buffer::new_pooled(b.len());
-            let written = new_b.write_from(b.bytes());
-            assert_eq!(written, b.len(), "重传段载荷块按源长度取块");
-            new_b
-        }),
-        timeout: seg.timeout,
-        transmit: seg.transmit,
-    }
-}
-
 pub fn adjust_control_window(current: u32, loss_rate: u32, config: &Config) -> u32 {
     let mut new_cwnd = current;
     if loss_rate >= 15 {
@@ -461,6 +438,56 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(10, make_buf(b"a"));
         assert!(!w.remove(99));
+    }
+
+    /// GH #475：flush 快照与原段共享同一载荷（零拷贝），不新建 Buffer。
+    #[test]
+    fn flush_snapshot_shares_payload_without_copy() {
+        let mut w = SendingWindow::new();
+        w.push(0, make_buf(b"payload-bytes"));
+        let prep = w.prepare_flush(0, 100, 8, 1, State::Active, 0);
+        assert_eq!(prep.to_send.len(), 1);
+        let cached = w.cache.get(&0).expect("段在窗内").payload.as_ref().expect("载荷");
+        let snapshot = prep.to_send[0].payload.as_ref().expect("载荷");
+        assert!(Arc::ptr_eq(cached, snapshot), "快照必须共享同一载荷（不得拷贝）");
+    }
+
+    /// GH #475：ACK 精确退序号；重传读同一份载荷（首传/重传字节一致）。
+    #[test]
+    fn retransmit_reuses_payload_and_ack_retires_exact_number() {
+        struct Collect {
+            chunks: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl crate::output::UnderlyingWriter for Collect {
+            fn write_all(&self, buf: &[u8]) -> std::io::Result<()> {
+                self.chunks.lock().push(buf.to_vec());
+                Ok(())
+            }
+        }
+
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let writer = SimpleSegmentWriter::new(Collect { chunks: chunks.clone() });
+        let w = make_worker();
+        w.push(make_buf(b"first"), State::Active);
+        w.push(make_buf(b"second"), State::Active);
+
+        w.flush_with_writer(1_000, &writer, State::Active);
+        // 时钟推进到超时之后 → 两段重传
+        w.flush_with_writer(100_000, &writer, State::Active);
+        {
+            let chunks = chunks.lock();
+            assert_eq!(chunks.len(), 4, "2 段 × (首传 + 重传)");
+            // 头部 timestamp 每传更新，载荷（18 字节头之后）必须逐字节一致
+            assert_eq!(chunks[0][18..], chunks[2][18..], "首段重传载荷一致");
+            assert_eq!(chunks[1][18..], chunks[3][18..], "次段重传载荷一致");
+            assert_eq!(chunks[0].len(), crate::segment::DATA_SEGMENT_OVERHEAD + 5);
+            assert_eq!(&chunks[0][crate::segment::DATA_SEGMENT_OVERHEAD..], b"first");
+        }
+        // ACK 退掉中间序号 0（非头部）：窗内只剩 1
+        let mut inner = w.inner.lock();
+        assert!(inner.window.remove(0));
+        assert_eq!(inner.window.len(), 1);
+        assert_eq!(inner.window.first_number(), Some(1));
     }
 
     #[test]

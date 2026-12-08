@@ -493,15 +493,16 @@ impl TuicUdpAssoc {
         let pkt_id = self.pkt_id.fetch_add(1, Ordering::Relaxed);
         self.send_native(&target, data, pkt_id).await?;
 
-        // 循环收响应 datagram，分片收齐即返回（同一超时窗口）
+        // 循环收响应 datagram，分片收齐即返回；整个等待窗 = 一次性绝对 deadline
+        // （收异己包 / 分片未齐只等剩余预算，不重置整窗；GH #215）。
         let to = timeout.unwrap_or(DEFAULT_UDP_TIMEOUT);
+        let deadline = Budget::tokio().deadline(to);
         loop {
             // 先取本 assoc 信箱（别的流读到的、本流的回包已在里面）
             let pkt = match self.take_inbox_packet() {
                 Some(pkt) => pkt,
                 None => {
-                    let resp = Budget::tokio()
-                        .deadline(to)
+                    let resp = deadline
                         .timeout(self.conn.read_datagram())
                         .await
                         .map_err(|_| TuicError::UdpTimeout(to))?
