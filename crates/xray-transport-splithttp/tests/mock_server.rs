@@ -289,6 +289,141 @@ async fn packet_up_posts_run_concurrently_and_keep_seq_order() {
     server.abort();
 }
 
+/// issue #39：对端扣住响应头时，在飞 POST 响应任务必须受**独立的**响应名额约束
+/// （不是 body 写名额 4，也不是无界）。服务端收完 body 后延迟回 200；客户端连续
+/// 写 64 块（每块 ≤ CHUNK）。修前 pending 只受 body eos 即释的写名额影响 → 实测可
+/// 涨到 60+；修后必须收敛在 `MAX_PENDING_POST_RESPONSES`（16）附近。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_post_responses_are_bounded_under_withheld_responses() {
+    const CHUNK: usize = 512;
+    const CHUNKS: usize = 64;
+    const RESPONSE_DELAY: Duration = Duration::from_millis(300);
+    // = `dialer::MAX_PENDING_POST_RESPONSES`（h1 handler 计数口径，给 2 格宽限）。
+    const PENDING_BUDGET: usize = 16;
+
+    ensure_crypto_provider();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let pending = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let received = Arc::new(AtomicUsize::new(0));
+    let recorded: Arc<std::sync::Mutex<Vec<(u64, Vec<u8>)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let (pending_srv, peak_srv, received_srv) = (pending.clone(), peak.clone(), received.clone());
+    let recorded_srv = recorded.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            let io = TokioIo::new(stream);
+            let (pending, peak, received) =
+                (pending_srv.clone(), peak_srv.clone(), received_srv.clone());
+            let recorded = recorded_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let (pending, peak, received) =
+                        (pending.clone(), peak.clone(), received.clone());
+                    let recorded = recorded.clone();
+                    async move {
+                        if req.method() != Method::POST {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
+                        // seq 默认 placement = path（`/{session}/{seq}`）
+                        let seq: u64 = req
+                            .uri()
+                            .path()
+                            .rsplit('/')
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap();
+                        // 收完 body = Go 服务端 push 后回 200；这里故意扣住响应头。
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        recorded.lock().unwrap().push((seq, body.to_vec()));
+                        received.fetch_add(1, Ordering::SeqCst);
+                        let now = pending.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(RESPONSE_DELAY).await;
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let config = Arc::new(Config {
+        host: format!("127.0.0.1:{}", addr.port()),
+        path: "/".into(),
+        ..Default::default()
+    });
+    let client = Arc::new(DefaultDialerClient::new(
+        config,
+        make_tls_config(),
+        DialTarget {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            sni: String::new(),
+            sockopt: Default::default(),
+        },
+        None,
+        None,
+        None,
+    ));
+    let mut conn = dial_packet_up(
+        xray_transport_splithttp::mux::wrap_xmux_client(client),
+        None,
+        format!("http://127.0.0.1:{}/", addr.port()),
+        "bounded-sess".into(),
+        CHUNK,
+        RangeConfig::new(0, 0),
+    )
+    .await
+    .unwrap();
+
+    // 慢响应下的背压：write_all 可能在泵触顶后阻塞，放到独立任务里驱动。
+    let payload: Vec<u8> = (0..(CHUNK * CHUNKS)).map(|i| i as u8).collect();
+    let expected = payload.clone();
+    let writer = tokio::spawn(async move { conn.write_all(&payload).await.map(|()| conn) });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while received.load(Ordering::SeqCst) < CHUNKS && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(received.load(Ordering::SeqCst), CHUNKS, "所有 POST body 最终必须送达");
+
+    let peak_pending = peak.load(Ordering::SeqCst);
+    assert!(
+        peak_pending > 4,
+        "响应任务应能在 body 写名额之外并发（peak = {peak_pending}，疑似退化为 body 名额串行）"
+    );
+    assert!(
+        peak_pending <= PENDING_BUDGET + 2,
+        "扣住响应时 pending POST 任务必须受独立上限约束：peak = {peak_pending} > {PENDING_BUDGET}+2"
+    );
+
+    // 释放延迟响应后上传必须无丢失 / 无重复 / 无乱序（seq 自 0 连续，字节精确）
+    let mut pairs = recorded.lock().unwrap().clone();
+    pairs.sort_by_key(|(seq, _)| *seq);
+    let seqs: Vec<u64> = pairs.iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(seqs, (0..CHUNKS as u64).collect::<Vec<_>>(), "seq 必须自 0 起单调无洞");
+    let reassembled: Vec<u8> = pairs.iter().flat_map(|(_, body)| body.iter().copied()).collect();
+    assert_eq!(reassembled, expected, "按 seq 重排后字节必须与写入逐字节一致");
+
+    let conn = writer.await.expect("writer task panicked").expect("upload write failed");
+    drop(conn);
+    server.abort();
+}
+
 #[tokio::test]
 async fn post_packet_returns_bad_status_on_500() {
     ensure_crypto_provider();

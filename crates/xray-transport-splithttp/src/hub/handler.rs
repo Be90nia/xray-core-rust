@@ -21,7 +21,7 @@ use futures_util::Stream;
 use http::{HeaderMap, HeaderValue};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::{Method, Request, Response, StatusCode, body::Frame};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use super::{
     HubConnHandler, ServerConn, ServerConnCloseSignal, SessionMap,
@@ -385,18 +385,36 @@ where
         use futures_util::TryStreamExt;
         let mut stream = req.into_body().into_data_stream();
         let mut seq = 0u64;
-        while let Ok(Some(chunk)) = stream.try_next().await {
-            // hyper h2 body chunk 本就是 Bytes：零拷贝所有权直入 Packet
-            if queue.push(Packet::new(chunk, seq)).await.is_err() {
-                crate::hot_log!(
-                    tracing::Level::WARN,
-                    "seq={} split stream-up push failed (queue closed), surfacing to response body",
-                    seq
-                );
-                let _ = push_fail_tx.send(()).await;
-                break;
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => {
+                    // hyper h2 body chunk 本就是 Bytes：零拷贝所有权直入 Packet
+                    if queue.push(Packet::new(chunk, seq)).await.is_err() {
+                        crate::hot_log!(
+                            tracing::Level::WARN,
+                            "seq={} split stream-up push failed (queue closed), surfacing to response body",
+                            seq
+                        );
+                        let _ = push_fail_tx.send(()).await;
+                        break;
+                    }
+                    seq += 1;
+                },
+                Ok(None) => break,
+                Err(e) => {
+                    // issue #42：请求体中途读失败 ≠ 正常 EOF。队列记录终止错误
+                    // （下游读侧拿到 Err 而非干净 EOF），同一信号让响应体注错，
+                    // 客户端看到上传 POST 失败。
+                    let e = io::Error::new(io::ErrorKind::ConnectionReset, e);
+                    crate::hot_log!(
+                        tracing::Level::WARN,
+                        "error={e} seq={seq} split stream-up request body failed"
+                    );
+                    queue.fail(format!("stream-up request body failed: {e}")).await;
+                    let _ = push_fail_tx.send(()).await;
+                    break;
+                },
             }
-            seq += 1;
         }
         queue.close().await;
     });
@@ -431,6 +449,8 @@ where
 {
     // 上行管道：reader → dispatcher
     let (upload_tx, upload_rx) = tokio::io::duplex(DUPLEX_BUF);
+    // 上行管道终止错误槽（issue #42）：写端中途失败时记录，读端字节耗尽后呈现 Err。
+    let failure: Arc<std::sync::Mutex<Option<io::Error>>> = Arc::new(std::sync::Mutex::new(None));
     // 下行管道：dispatcher → response body（C3：mpsc<Bytes> 直推，删 64 KiB duplex 环
     // ——原形态每字节 3 次拷贝（聚合 + duplex 环 + PoolStream 池化读），现 1 次）。
     let (dl_tx, dl_rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(
@@ -447,16 +467,18 @@ where
         let queue = Arc::clone(&session.upload_queue);
         let sessions = Arc::clone(&ctx.sessions);
         let sid = session_id.to_string();
+        let failure = Arc::clone(&failure);
         #[allow(
             clippy::disallowed_methods,
             reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——stream-down UploadQueue→上行管道转发任务；随队列关闭/连接断开自终，停机不拆在途泵，不迁托管口"
         )]
         tokio::spawn(async move {
-            forward_queue_to_writer(queue, upload_tx).await;
+            forward_queue_to_writer(queue, upload_tx, failure).await;
             sessions.remove(&sid).await; // 兜底（幂等）：forward 正常结束也清
         });
     } else {
         // stream-one: request body → upload_tx
+        let failure = Arc::clone(&failure);
         #[allow(
             clippy::disallowed_methods,
             reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——stream-one body→上行管道任务；随 body EOF/连接断开自终，停机不拆在途泵，不迁托管口"
@@ -465,9 +487,27 @@ where
             use futures_util::TryStreamExt;
             let mut stream = req.into_body().into_data_stream();
             let mut tx = upload_tx;
-            while let Ok(Some(chunk)) = stream.try_next().await {
-                if tx.write_all(&chunk).await.is_err() {
-                    break;
+            loop {
+                match stream.try_next().await {
+                    Ok(Some(chunk)) => {
+                        if tx.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                    },
+                    // 正常请求体 EOF（客户端半关闭）：保持干净 EOF 语义。
+                    Ok(None) => break,
+                    Err(e) => {
+                        // issue #42：请求体中途失败（连接重置/截断）≠ 干净 EOF。
+                        // Go 直接以 request.Body 作 Reader，读错原样上浮；这里记录
+                        // 终止错误，由 FailureAwareReader 在已收字节耗尽后呈现 Err。
+                        let e = io::Error::new(io::ErrorKind::ConnectionReset, e);
+                        crate::hot_log!(
+                            tracing::Level::WARN,
+                            "error={e} split stream-one request body failed"
+                        );
+                        store_failure(&failure, e);
+                        break;
+                    },
                 }
             }
             let _ = tx.shutdown().await;
@@ -497,7 +537,7 @@ where
 
     // 构造 ServerConn 并交给 dispatcher
     let conn = ServerConn {
-        reader: Box::new(upload_rx),
+        reader: Box::new(FailureAwareReader { inner: upload_rx, failure }),
         writer: Box::new(MpscDownlinkWriter::new(dl_tx)),
         remote_addr: peer_addr,
         local_addr: ctx.local_addr,
@@ -551,9 +591,13 @@ fn spawn_x_padding_stream(
 }
 
 /// UploadQueue → AsyncWrite（duplex 管道写端）。
+///
+/// `failure` 槽：队列在未正常结束时返回的终止错误（issue #42）存入其中，由
+/// [`FailureAwareReader`] 在字节耗尽后以 `Err` 交给 dispatcher——不得吞成 EOF。
 async fn forward_queue_to_writer(
     queue: Arc<crate::UploadQueue>,
     mut writer: tokio::io::DuplexStream,
+    failure: Arc<std::sync::Mutex<Option<io::Error>>>,
 ) {
     // 64KB：对齐 Go uploadQueue.Read 单 packet 全量读；8KB 会把上行拷贝粒度
     // 钉死（packet-up POST body 达 maxEachPostBytes 量级）。
@@ -566,10 +610,60 @@ async fn forward_queue_to_writer(
                     break;
                 }
             },
-            Err(_) => break,
+            Err(e) => {
+                // issue #42：队列终止错误（请求体中途失败 / 重组缓冲超限）必须交给
+                // dispatcher 读侧；修前 `Err(_) => break` + 干净 shutdown 会让截断
+                // 上传伪装成正常半关闭。
+                crate::hot_log!(tracing::Level::WARN, "error={e} split upload queue failed");
+                store_failure(&failure, io::Error::other(e.to_string()));
+                break;
+            },
         }
     }
     let _ = writer.shutdown().await;
+}
+
+/// 把上行管道的终止错误存入共享槽（锁中毒时取回内部值，不 panic）。
+fn store_failure(slot: &std::sync::Mutex<Option<io::Error>>, error: io::Error) {
+    match slot.lock() {
+        Ok(mut slot) => *slot = Some(error),
+        Err(poisoned) => *poisoned.into_inner() = Some(error),
+    }
+}
+
+/// 服务端上行管道读端（issue #42）：pipe 字节耗尽后，若写端记录了请求体终止
+/// 错误，就以 `Err` 呈现而不是干净 EOF——截断上传不得被 dispatcher 当成客户端
+/// 半关闭（对齐 Go stream-one 直接把 `request.Body` 当 Reader 的错误语义）。
+struct FailureAwareReader {
+    inner: tokio::io::DuplexStream,
+    failure: Arc<std::sync::Mutex<Option<io::Error>>>,
+}
+
+impl FailureAwareReader {
+    fn take_failure(&self) -> Option<io::Error> {
+        match self.failure.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+}
+
+impl AsyncRead for FailureAwareReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) if buf.filled().len() == before => match this.take_failure() {
+                Some(error) => Poll::Ready(Err(error)),
+                None => Poll::Ready(Ok(())),
+            },
+            other => other,
+        }
+    }
 }
 
 /// GET 会话删除 guard：响应 body 终结（流结束 / hyper drop body，即客户端断开）
@@ -1768,6 +1862,208 @@ mod tests {
                 },
                 Some(Err(_)) => break, // 上浮的队列关闭错误
                 None => panic!("push 失败必须上浮为响应体错误，got 干净 EOF"),
+            }
+        }
+    }
+
+    // ===== issue #42：请求体中途失败不得伪装成干净 EOF =====
+
+    /// 捕获交给 dispatcher 的 ServerConn（测试当 dispatcher 用）。
+    struct CapturingConnHandler {
+        tx: tokio::sync::mpsc::UnboundedSender<ServerConn>,
+    }
+
+    impl HubConnHandler for CapturingConnHandler {
+        fn add_conn(&self, conn: ServerConn) {
+            let _ = self.tx.send(conn);
+        }
+    }
+
+    /// 构造把 ServerConn 交给测试的 hub ctx（stream-one / stream-down 测试专用）。
+    fn make_capturing_ctx() -> (HandlerContext, tokio::sync::mpsc::UnboundedReceiver<ServerConn>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = HandlerContext {
+            config: Arc::new(Config::default()),
+            h2_params: None,
+            host: String::new(),
+            base_path: "/".into(),
+            local_addr: "127.0.0.1:1".parse().unwrap(),
+            sessions: Arc::new(SessionMap::new(test_owner())),
+            conn_handler: Arc::new(CapturingConnHandler { tx }),
+            max_buffered_posts: 16,
+            sc_max_each_post_bytes: 1024 * 1024,
+        };
+        (ctx, rx)
+    }
+
+    /// issue #42：stream-one 请求体在交付一段合法数据后中途失败 → dispatcher 侧
+    /// 读端必须收到终止错误（而非干净 EOF），且连接终结后下行随之结束。
+    #[tokio::test]
+    async fn stream_one_body_error_surfaces_as_reader_error() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (ctx, mut conn_rx) = make_capturing_ctx();
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
+        let req = Request::builder()
+            .method(Method::GET)
+            .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            .unwrap();
+
+        let resp = handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "", &ctx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut conn =
+            conn_rx.recv().await.expect("stream-one must hand a ServerConn to dispatcher");
+
+        tx.send(Ok(Frame::data(Bytes::from_static(b"abc")))).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("reader must deliver already-buffered bytes")
+            .expect("buffered bytes must not error");
+        assert_eq!(&buf[..n], b"abc");
+
+        tx.send(Err(io::Error::new(io::ErrorKind::ConnectionReset, "body reset"))).await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("reader must resolve with the terminal error, not hang")
+            .expect_err("truncated request body must surface a read error, not clean EOF");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+
+        // dispatcher 收读错误后关闭连接：下行 body 必须随之终结（不滞留）
+        drop(conn);
+        let mut body = resp.into_body();
+        let tail = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("downlink must terminate after conn teardown");
+        assert!(tail.is_none(), "downlink must end with EOF, got {tail:?}");
+    }
+
+    /// issue #42 对照：正常请求体 EOF（客户端半关闭）仍是干净 EOF，已交付字节不变。
+    #[tokio::test]
+    async fn stream_one_clean_eof_stays_clean() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (ctx, mut conn_rx) = make_capturing_ctx();
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
+        let req = Request::builder()
+            .method(Method::GET)
+            .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            .unwrap();
+        let resp = handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "", &ctx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut conn =
+            conn_rx.recv().await.expect("stream-one must hand a ServerConn to dispatcher");
+
+        tx.send(Ok(Frame::data(Bytes::from_static(b"abc")))).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("reader must deliver bytes")
+            .expect("buffered bytes must not error");
+        assert_eq!(&buf[..n], b"abc");
+
+        drop(tx); // 正常请求体 EOF
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("clean EOF must resolve")
+            .expect("clean client half-close must not error");
+        assert_eq!(n, 0, "normal EOF stays EOF");
+        drop((conn, resp));
+    }
+
+    /// issue #42：stream-down（有 session）上行队列中途失败 → dispatcher 读端
+    /// 收到终止错误而非干净 EOF。
+    #[tokio::test]
+    async fn stream_down_queue_failure_surfaces_as_reader_error() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (ctx, mut conn_rx) = make_capturing_ctx();
+        let req = Request::builder().method(Method::GET).body(Full::new(Bytes::new())).unwrap();
+        let resp = handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "sess-fail", &ctx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut conn =
+            conn_rx.recv().await.expect("stream-down must hand a ServerConn to dispatcher");
+        let session = ctx.sessions.get("sess-fail").await.expect("GET must register session");
+
+        session.upload_queue.push(Packet::new(b"abc".to_vec(), 0)).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("forwarder must deliver queued bytes")
+            .expect("queued bytes must not error");
+        assert_eq!(&buf[..n], b"abc");
+
+        session.upload_queue.fail("upload aborted".into()).await;
+        let err = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("reader must resolve with the terminal error, not hang")
+            .expect_err("failed upload queue must surface a read error, not clean EOF");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        drop((conn, resp));
+    }
+
+    /// issue #42：stream-up 请求体中途失败 → 会话队列记录终止错误（读侧 Err，
+    /// 不是干净 EOF），且响应体注错（客户端看到上传 POST 失败）。
+    #[tokio::test]
+    async fn stream_up_body_error_marks_session_failed() {
+        use crate::config::RangeConfig;
+        let config = Config {
+            x_padding_bytes: Some(RangeConfig::new(1, 1)),
+            sc_stream_up_server_secs: Some(RangeConfig::new(1, 1)),
+            ..Default::default()
+        };
+        let ctx = make_ctx_with_config(config);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/sess-body-err")
+            .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            .unwrap();
+        let resp = handle_stream_up(req, "sess-body-err", &ctx, true, false).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let session =
+            ctx.sessions.get("sess-body-err").await.expect("stream-up must upsert session");
+
+        for chunk in [b"A", b"B", b"C"] {
+            tx.send(Ok(Frame::data(Bytes::from_static(chunk)))).await.unwrap();
+        }
+        tx.send(Err(io::Error::new(io::ErrorKind::ConnectionReset, "upload reset"))).await.unwrap();
+        drop(tx);
+
+        // 队列：已 push 的字节可读，耗尽后必须 Err（不是干净 EOF）
+        let mut buf = [0u8; 8];
+        for expected in [b"A", b"B", b"C"] {
+            let n =
+                tokio::time::timeout(Duration::from_secs(2), session.upload_queue.read(&mut buf))
+                    .await
+                    .expect("queued bytes must be readable")
+                    .expect("queued bytes must not error");
+            assert_eq!(&buf[..n], expected);
+        }
+        let err = tokio::time::timeout(Duration::from_secs(2), session.upload_queue.read(&mut buf))
+            .await
+            .expect("queue must resolve with the terminal error, not hang")
+            .expect_err("body failure must surface as StreamBodyError, not clean EOF");
+        assert!(matches!(
+            err,
+            crate::error::SplitHttpError::StreamBodyError(message) if message.contains("stream-up")
+        ));
+
+        // 响应体：填充帧之后必须注错（不得干净 EOF）
+        let mut body = resp.into_body();
+        let mut ok_frames = 0;
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .expect("body must resolve within watchdog (no hang)");
+            match frame {
+                Some(Ok(_)) => {
+                    ok_frames += 1;
+                    assert!(ok_frames <= 5, "body error 未上浮：body 持续正常出帧");
+                },
+                Some(Err(_)) => break,
+                None => panic!("body failure must surface as response body error, got clean EOF"),
             }
         }
     }
