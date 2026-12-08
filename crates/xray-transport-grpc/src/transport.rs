@@ -5,8 +5,9 @@
 // grpc accept 泵、duplex 桥 copy 泵等）+ 测试 echo/handshake 任务。服务端每连接的
 // 任务（RPC 流泵 + keepalive pinger）自 bd #506 起归连接内 `JoinSet` 任务组（不再
 // 裸 spawn；连接结束时由宿主显式 shutdown）。
-// 托管裁决（bd hj3jf）：本 crate 生产依赖图无 PluginContext（ctx 不可达）→ 全部
-// 显式脱管，寿命随所属 h2 连接 / stream 对象。
+// 托管裁决（bd hj3jf）：本 crate 生产依赖图无 PluginContext（ctx 不可达）→ 数据面
+// 任务显式脱管，寿命随所属 h2 连接 / stream 对象。listener 的 accept 循环例外：
+// 归 FxScope 托管（GH #700 / 坑约束 5，照 TcpHubListener 形态）。
 #![allow(
     clippy::disallowed_methods,
     reason = "grpc transport 生产 conn driver（含客户端 keepalive）/accept/duplex 泵等裸 spawn >20 处/文件（含测试任务），按 clippy.toml 分层规则挂文件级；ctx 不可达 + 显式脱管：寿命随 h2 连接/stream 对象（bd hj3jf）"
@@ -23,11 +24,13 @@ use std::{
 use bytes::Bytes;
 use h2::{client, server};
 use http::Request;
+use skeleton_infra::fx::FxScope;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use xray_common::net::destination::Destination;
 #[cfg(unix)]
 use xray_transport::sockopt::SocketOptions;
 use xray_transport::{
+    accept_policy::supervise_accept_loop,
     connection::Connection,
     dialer::StreamSettings,
     listener_registry::{ConnHandler, TransportListener},
@@ -555,6 +558,16 @@ pub async fn listen(
     handler: ConnHandler,
     trusted: Vec<String>,
 ) -> io::Result<Box<dyn TransportListener>> {
+    Ok(Box::new(listen_inner(addr, settings, handler, trusted).await?))
+}
+
+/// [`listen`] 的实体（测试经此拿到具体类型以观察 accept 循环托管面）。
+async fn listen_inner(
+    addr: SocketAddr,
+    settings: &StreamSettings,
+    handler: ConnHandler,
+    trusted: Vec<String>,
+) -> io::Result<GrpcListener> {
     let cfg = parse_config(settings)?;
     // serviceName 校验（Go `RegisterGRPCServiceServerX` 同时注册 Tun + TunMulti 两条
     // stream ⇒ 两条 path 都接受，帧格式由命中 path 决定，见 `server_stream_paths`）；
@@ -601,43 +614,51 @@ pub async fn listen(
     let (close_tx, close_rx) = tokio::sync::watch::channel(false);
     let mut accept_close = close_rx.clone();
     let source = GrpcSource::Tcp(Arc::new(listener));
-    tokio::spawn(async move {
-        loop {
-            let accept_fut = accept_grpc_conn(&source, &tcpmask);
-            tokio::pin!(accept_fut);
-            let accepted = tokio::select! {
-                result = &mut accept_fut => result,
-                // lfrg③：close 即时唤醒（无新连接时也必须生效）。
-                _ = wait_closed(&mut accept_close) => break,
-            };
-            let Some((stream, peer)) = accepted else {
-                continue;
-            };
-            let h = handler.clone();
-            let tls = tls_cfg.clone();
-            let ep = expected_path.clone();
-            let mm = multi_mode;
-            let tr = trusted_for_task.clone();
-            let mut conn_close = close_rx.clone();
-            tokio::spawn(async move {
-                serve_grpc_conn(
-                    stream,
-                    h,
-                    tls,
-                    ep,
-                    mm,
-                    peer,
-                    tr,
-                    ka_time,
-                    ka_timeout,
-                    keepalive_enabled,
-                    &mut conn_close,
-                )
-                .await;
-            });
-        }
-    });
-    Ok(Box::new(GrpcListener { local, close: close_tx }))
+    // GH #700 / 坑约束 5：accept 循环 + 意外退出监控归 FxScope 托管（照
+    // TcpHubListener 形态）——协作停机走 close watch，句柄 drop 时 JoinSet 兜底
+    // abort；socket 只归循环所有 ⇒ 循环终止即端口释放。
+    let fx = Arc::new(FxScope::new());
+    let loop_task = fx
+        .spawn_tracked(async move {
+            loop {
+                let accept_fut = accept_grpc_conn(&source, &tcpmask);
+                tokio::pin!(accept_fut);
+                let accepted = tokio::select! {
+                    result = &mut accept_fut => result,
+                    // lfrg③：close 即时唤醒（无新连接时也必须生效）。
+                    _ = wait_closed(&mut accept_close) => break,
+                };
+                let Some((stream, peer)) = accepted else {
+                    continue;
+                };
+                let h = handler.clone();
+                let tls = tls_cfg.clone();
+                let ep = expected_path.clone();
+                let mm = multi_mode;
+                let tr = trusted_for_task.clone();
+                let mut conn_close = close_rx.clone();
+                tokio::spawn(async move {
+                    serve_grpc_conn(
+                        stream,
+                        h,
+                        tls,
+                        ep,
+                        mm,
+                        peer,
+                        tr,
+                        ka_time,
+                        ka_timeout,
+                        keepalive_enabled,
+                        &mut conn_close,
+                    )
+                    .await;
+                });
+            }
+        })
+        .expect("internal FxScope is never closed");
+    fx.spawn_tracked(supervise_accept_loop("grpc", local.to_string(), loop_task.join()))
+        .expect("internal FxScope is never closed");
+    Ok(GrpcListener { local, close: close_tx, fx })
 }
 
 /// [`listen`] 的底层连接源（Go grpc/hub.go:57-65 + 107-112 `port == net.Port(0)`
@@ -816,43 +837,49 @@ pub async fn listen_unix(
     // bd #506：与 TCP 同一 watch 广播（close → 在途连接/流终止）。
     let (close_tx, close_rx) = tokio::sync::watch::channel(false);
     let mut accept_close = close_rx.clone();
-    tokio::spawn(async move {
-        loop {
-            let accept_fut = accept_grpc_conn(&source, &tcpmask);
-            tokio::pin!(accept_fut);
-            let accepted = tokio::select! {
-                result = &mut accept_fut => result,
-                // lfrg③：close 即时唤醒（同 TCP 分支注释）。
-                _ = wait_closed(&mut accept_close) => break,
-            };
-            let Some((stream, peer)) = accepted else {
-                continue;
-            };
-            let h = handler.clone();
-            let tls = tls_cfg.clone();
-            let ep = expected_path.clone();
-            let mm = multi_mode;
-            let tr = trusted_for_task.clone();
-            let mut conn_close = close_rx.clone();
-            tokio::spawn(async move {
-                serve_grpc_conn(
-                    stream,
-                    h,
-                    tls,
-                    ep,
-                    mm,
-                    peer,
-                    tr,
-                    ka_time,
-                    ka_timeout,
-                    keepalive_enabled,
-                    &mut conn_close,
-                )
-                .await;
-            });
-        }
-    });
-    Ok(Box::new(GrpcListener { local, close: close_tx }))
+    // GH #700 / 坑约束 5：与 TCP 分支同一托管形态（协作停机走 close watch）。
+    let fx = Arc::new(FxScope::new());
+    let loop_task = fx
+        .spawn_tracked(async move {
+            loop {
+                let accept_fut = accept_grpc_conn(&source, &tcpmask);
+                tokio::pin!(accept_fut);
+                let accepted = tokio::select! {
+                    result = &mut accept_fut => result,
+                    // lfrg③：close 即时唤醒（同 TCP 分支注释）。
+                    _ = wait_closed(&mut accept_close) => break,
+                };
+                let Some((stream, peer)) = accepted else {
+                    continue;
+                };
+                let h = handler.clone();
+                let tls = tls_cfg.clone();
+                let ep = expected_path.clone();
+                let mm = multi_mode;
+                let tr = trusted_for_task.clone();
+                let mut conn_close = close_rx.clone();
+                tokio::spawn(async move {
+                    serve_grpc_conn(
+                        stream,
+                        h,
+                        tls,
+                        ep,
+                        mm,
+                        peer,
+                        tr,
+                        ka_time,
+                        ka_timeout,
+                        keepalive_enabled,
+                        &mut conn_close,
+                    )
+                    .await;
+                });
+            }
+        })
+        .expect("internal FxScope is never closed");
+    fx.spawn_tracked(supervise_accept_loop("grpc", local.to_string(), loop_task.join()))
+        .expect("internal FxScope is never closed");
+    Ok(Box::new(GrpcListener { local, close: close_tx, fx }))
 }
 
 #[allow(clippy::too_many_arguments)] // Go 装配 API 参数面直译，打包结构属 API 变更
@@ -1269,10 +1296,12 @@ struct GrpcListener {
     local: SocketAddr,
     // bd #506：单一 close 广播。`true` → accept 循环退出（端口/socket 释放），
     // 在途连接停止收新流并显式 shutdown 各自的任务组（Go `grpc.Server.Stop()`）。
-    // trait 的 `close` 是同步口，不提供等净；「在途归零」发生在各连接任务内的
-    // 显式 shutdown。未显式 close 而 listener 被 drop 时由 Drop 调 close()，属兜底
-    // 的实现事实，非契约保证。
     close: tokio::sync::watch::Sender<bool>,
+    /// GH #700 / 坑约束 5：accept 循环 + 意外退出监控的唯一托管口。协作停机走
+    /// `close` watch；句柄 drop 时 FxScope 的 JoinSet 兜底 abort。生产侧只持不读
+    /// （存活锚），`in_flight` 读回面仅回归测试使用。
+    #[cfg_attr(not(test), allow(dead_code))]
+    fx: Arc<FxScope>,
 }
 
 impl xray_transport::listener_registry::TransportListener for GrpcListener {
@@ -1657,6 +1686,47 @@ mod tests {
             .unwrap();
         let (resp, _stream) = send_req.send_request(req, true).unwrap();
         assert_eq!(resp.await.unwrap().status(), 200);
+    }
+
+    /// GH #700：close 唤醒空闲 accept 并释放端口；accept 循环归 FxScope 托管，
+    /// close 后无任务存活（旧实现脱管 spawn + 无 JoinHandle，任务可跨过 close）。
+    #[tokio::test]
+    async fn close_wakes_idle_accept_loop_and_releases_port() {
+        use std::net::TcpListener as StdTcpListener;
+
+        let settings = StreamSettings { protocol: "grpc".to_string(), ..StreamSettings::tcp() };
+        let handler: ConnHandler = Arc::new(|_conn| {});
+        let listener = listen_inner("127.0.0.1:0".parse().unwrap(), &settings, handler, Vec::new())
+            .await
+            .expect("listen");
+        let addr = listener.local;
+
+        listener.close().expect("close");
+
+        // 托管面：accept 循环 + 退出监控都随 close 收尾（无任务跨过 close 收据）。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while listener.fx.in_flight() != 0 {
+            assert!(tokio::time::Instant::now() < deadline, "accept loop survived close");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // socket 只归 accept 循环所有 ⇒ 循环终止即端口可重新 bind（restart 单监听）。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match StdTcpListener::bind(addr) {
+                Ok(probe) => {
+                    drop(probe);
+                    break;
+                },
+                Err(e) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "port {addr} still bound after close: {e}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                },
+            }
+        }
     }
 
     /// multiMode 客户端（TunMulti）：上行每帧 MultiHunk；下行多元素 MultiHunk
