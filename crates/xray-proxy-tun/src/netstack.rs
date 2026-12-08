@@ -16,7 +16,8 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::atomic::{AtomicU64, Ordering},
+    fmt,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use smoltcp::{
@@ -54,10 +55,28 @@ static TCP_LISTEN_REJECTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 const UDP_META_SLOTS: usize = 32;
 
 /// ICMP socket metadata 槽位数。
-const ICMP_META_SLOTS: usize = 16;
+///
+/// 取 `POLL_RX_BUDGET`：一次 poll 最多把这么多 echo request 交给 ICMP socket，
+/// 槽位更少时 smoltcp 在入队阶段静默丢弃多出的请求（票 152 的 16 槽丢包）；
+/// 回复侧 TX 槽同量，配合 `process_icmp_echo` 的「满即 poll 排空」背压。
+const ICMP_META_SLOTS: usize = POLL_RX_BUDGET;
 
-/// ICMP socket 缓冲大小。
-const ICMP_BUF_SIZE: usize = 16 * 1024;
+/// ICMP TX 满/单包超限被丢弃的回复数（fail-visible 记账）。
+static ICMP_TX_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// 超过按 MTU 定的收缓冲、被 smoltcp 截断的 echo request 数（票 181）。
+static ICMP_TRUNCATED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// IP 分片 identification 生成器（IPv4 16 位取低半、IPv6 32 位全用）。
+static IP_FRAG_IDENT: AtomicU32 = AtomicU32::new(1);
+
+/// ICMP 收/发缓冲容量：按 MTU 定，留 64 字节给最坏 IP 头（60）+ ICMP 头（8）。
+///
+/// 修复前固定 16 KiB（票 181）：MTU > 16 KiB 时满载荷 echo 被 `recv_slice` 判
+/// `Truncated` 丢弃。
+fn icmp_buf_size(mtu: usize) -> usize {
+    mtu.saturating_add(64)
+}
 
 /// 惰性 TCP listen 缓存条目（票 2e47r）：socket 句柄 + 建立时刻（老化判据）。
 struct TcpListen {
@@ -76,6 +95,8 @@ pub struct TunNetStack {
     sockets: SocketSet<'static>,
     /// ICMP socket handle（用于自动回复 echo request）。
     icmp_handle: SocketHandle,
+    /// echo request 读取缓冲（按 MTU 定容，见 [`icmp_buf_size`]）。
+    icmp_buf: Vec<u8>,
     /// 惰性 TCP listen socket 缓存（票 ipb5）：key = SYN 的 dst (addr, port)。
     ///
     /// smoltcp 无通配端口监听（`listen(0)==Err(Unaddressable)`），须按实际包 dst
@@ -133,6 +154,7 @@ impl TunNetStack {
             // ponytail: SocketSet 用 Vec 作 backing storage，'static bound 由 alloc 满足
             sockets: SocketSet::new(Vec::new()),
             icmp_handle: SocketHandle::default(),
+            icmp_buf: vec![0; icmp_buf_size(mtu)],
             tcp_listens: HashMap::new(),
         };
 
@@ -141,7 +163,7 @@ impl TunNetStack {
         // smoltcp 与 gVisor 不同：gVisor 在 netstack 层自动回复 echo request，
         // smoltcp 只通过 ICMP socket 传递，需在 driver loop 中手动构建 echo reply。
         // 详见 inbound::handle_icmp_echo_reply。
-        let icmp_handle = stack.add_icmp_socket();
+        let icmp_handle = stack.add_icmp_socket(mtu);
         stack.icmp_handle = icmp_handle;
 
         stack
@@ -174,15 +196,36 @@ impl TunNetStack {
     /// smoltcp 与 gVisor 不同：gVisor netstack 层自动回复 echo request，
     /// smoltcp 只通过 ICMP socket 传递 echo request 到上层。
     /// 此方法在 poll() 后调用，读取所有待处理的 echo request 并构建 echo reply。
+    ///
+    /// 票 152：TX 槽/缓冲满时先 poll 把已排队的回复写进 tx_queue 再重试，不再
+    /// `let _ = send_slice(...)` 静默丢包；单条仍放不下才丢并计数。
     pub fn process_icmp_echo(&mut self) {
-        let mut buf = [0u8; ICMP_BUF_SIZE];
         loop {
-            let socket = self.sockets.get_mut::<icmp::Socket<'static>>(self.icmp_handle);
-            let (n, remote) = match socket.recv_slice(&mut buf) {
-                Ok(result) => result,
-                Err(_) => break, // 无更多数据
+            // 背压：TX 槽满 → 驱动协议栈排空已排队的回复；仍满说明这一条连
+            // 单个包都放不下（或槽数与请求量失衡），丢并记账，不静默。
+            if !self.sockets.get::<icmp::Socket<'static>>(self.icmp_handle).can_send() {
+                self.iface.poll(Instant::now(), &mut self.device, &mut self.sockets);
+                if !self.sockets.get::<icmp::Socket<'static>>(self.icmp_handle).can_send() {
+                    ICMP_TX_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    crate::TUN_LOG.debug("icmp: tx buffer full, echo reply dropped");
+                    return;
+                }
+            }
+            let (n, remote) = {
+                let socket = self.sockets.get_mut::<icmp::Socket<'static>>(self.icmp_handle);
+                match socket.recv_slice(&mut self.icmp_buf) {
+                    Ok(result) => result,
+                    Err(icmp::RecvError::Truncated) => {
+                        // 单条 request 超出按 MTU 定的收缓冲（票 181：旧实现与
+                        // 「队列空」同分支 break，整批剩余请求一起丢）。
+                        ICMP_TRUNCATED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                        crate::TUN_LOG.debug("icmp: echo request larger than rx buffer, dropped");
+                        continue;
+                    },
+                    Err(icmp::RecvError::Exhausted) => break,
+                }
             };
-            let pkt = &buf[..n];
+            let pkt = &self.icmp_buf[..n];
             if pkt.len() < 8 {
                 continue;
             }
@@ -196,8 +239,22 @@ impl TunNetStack {
             reply[3] = 0;
             let cksum = icmp_checksum(&reply);
             reply[2..4].copy_from_slice(&cksum.to_be_bytes());
-            let socket = self.sockets.get_mut::<icmp::Socket<'static>>(self.icmp_handle);
-            let _ = socket.send_slice(&reply, remote);
+            let mut sent = self
+                .sockets
+                .get_mut::<icmp::Socket<'static>>(self.icmp_handle)
+                .send_slice(&reply, remote);
+            if sent.is_err() {
+                // payload 环满（can_send 只看 metadata）：排空后重试一次
+                self.iface.poll(Instant::now(), &mut self.device, &mut self.sockets);
+                sent = self
+                    .sockets
+                    .get_mut::<icmp::Socket<'static>>(self.icmp_handle)
+                    .send_slice(&reply, remote);
+            }
+            if sent.is_err() {
+                ICMP_TX_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                crate::TUN_LOG.debug("icmp: echo reply enqueue failed, dropped");
+            }
         }
         // poll 一次让 smoltcp 把发送队列的包写进 tx_queue
         self.iface.poll(Instant::now(), &mut self.device, &mut self.sockets);
@@ -219,15 +276,19 @@ impl TunNetStack {
     /// 用于自动回复 ICMP echo request（对应 Go stackGVisor.handleICMPEchoPacket）。
     /// smoltcp 的 ICMP socket 绑定到 `Endpoint::Ident(0)` 后，协议栈收到 echo request
     /// 时会自动生成 echo reply 并放入 TX 队列。
+    ///
+    /// 收发缓冲按 `mtu` 定容（票 181：修复前固定 16 KiB，MTU > 16 KiB 时满载荷
+    /// echo 被截断丢弃）。
     #[must_use]
-    pub fn add_icmp_socket(&mut self) -> SocketHandle {
+    pub fn add_icmp_socket(&mut self, mtu: usize) -> SocketHandle {
+        let buf_size = icmp_buf_size(mtu);
         let rx_buf = icmp::PacketBuffer::new(
             vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
-            vec![0; ICMP_BUF_SIZE],
+            vec![0; buf_size],
         );
         let tx_buf = icmp::PacketBuffer::new(
             vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
-            vec![0; ICMP_BUF_SIZE],
+            vec![0; buf_size],
         );
         let socket = icmp::Socket::new(rx_buf, tx_buf);
         let handle = self.sockets.add(socket);
@@ -823,29 +884,68 @@ fn parse_syn_dst_from_tcp_header(tcp: &[u8], dst_addr: IpAddress) -> Option<IpEn
     Some(IpEndpoint::new(dst_addr, dst_port))
 }
 
-/// 构造 UDP 响应 IP 包（IPv4/IPv6，src/dst 已交换）。
+/// [`build_udp_response`] 拒绝装包的原因（调用方落日志后丢包，fail-visible）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpReplyError {
+    /// src/dst 家族不匹配（v4 TUN 客户端 ↔ v6 上游，或反向）。
+    FamilyMismatch,
+    /// UDP payload 超出该家族的 IP 长度上界。
+    PayloadTooLarge,
+    /// MTU 连一个 8 字节对齐的分片体都放不下。
+    MtuTooSmall,
+}
+
+impl fmt::Display for UdpReplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FamilyMismatch => write!(f, "ip family mismatch"),
+            Self::PayloadTooLarge => write!(f, "udp payload exceeds ip length limit"),
+            Self::MtuTooSmall => write!(f, "mtu too small for ip fragmentation"),
+        }
+    }
+}
+
+/// 构造 UDP 响应 IP 包（IPv4/IPv6，src/dst 已交换），超过 MTU 时按 IP 分片返回多包。
 ///
-/// 对应 Go `stackGVisor.writeRawUDPPacket`：dispatcher 处理完一包后，把响应
-/// payload 装回 IP+UDP 头，src = 原 dst、dst = 原 src，写回 TUN。
+/// 对应 Go `stackGVisor.writeRawUDPPacket` + `stack.sendUDP`：dispatcher 处理完
+/// 一包后，把响应 payload 装回 IP+UDP 头，src = 原 dst、dst = 原 src，写回 TUN；
+/// `len(header)+len(payload) > mtu` 时 Go `write` 调 `writeFragments`
+/// （proxy/tun/packet.go:238）分片，本函数同位实现（票 182）。
 ///
-/// src/dst 家族不匹配（票 x1fz：v4 TUN 客户端 ↔ v6 上游）→ 返回 `None`，
-/// 调用方降级丢包——Go `stack.sendUDP` 对 `srcIP.Is4() != dstIP.Is4()` 同样
-/// 返回 error 丢包不 crash（proxy/tun/stack.go:347-351）。
+/// src/dst 家族不匹配（票 x1fz：v4 TUN 客户端 ↔ v6 上游）→ 返回
+/// [`UdpReplyError::FamilyMismatch`]，调用方降级丢包——Go `stack.sendUDP` 对
+/// `srcIP.Is4() != dstIP.Is4()` 同样返回 error 丢包不 crash（stack.go:347-351）。
 ///
 /// # 参数
 ///
-/// - `src_ip` / `dst_ip`：同族（IPv4 或 IPv6），异族返回 `None`
+/// - `src_ip` / `dst_ip`：同族（IPv4 或 IPv6），异族返回错误
 /// - `src_port` / `dst_port`：UDP 端口
 /// - `payload`：UDP payload
-#[must_use]
+/// - `mtu`：TUN MTU；单包超界时切成每片 ≤ mtu 的 IP 分片
+///
+/// # 错误
+///
+/// - [`UdpReplyError::FamilyMismatch`]：src/dst 异族
+/// - [`UdpReplyError::PayloadTooLarge`]：payload 超出 IP 长度字段上界
+/// - [`UdpReplyError::MtuTooSmall`]：mtu 容不下分片头 + 8 字节对齐分片体
 pub fn build_udp_response(
     src_ip: IpAddress,
     src_port: u16,
     dst_ip: IpAddress,
     dst_port: u16,
     payload: &[u8],
-) -> Option<Vec<u8>> {
-    match (src_ip, dst_ip) {
+    mtu: usize,
+) -> Result<Vec<Vec<u8>>, UdpReplyError> {
+    // IP 长度字段上界（含各自的 IP/UDP 头）。
+    let max_payload = match (src_ip, dst_ip) {
+        (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) => 65_535 - 20 - 8,
+        (IpAddress::Ipv6(_), IpAddress::Ipv6(_)) => 65_535 - 8,
+        _ => return Err(UdpReplyError::FamilyMismatch),
+    };
+    if payload.len() > max_payload {
+        return Err(UdpReplyError::PayloadTooLarge);
+    }
+    let packet = match (src_ip, dst_ip) {
         (IpAddress::Ipv4(s4), IpAddress::Ipv4(d4)) => {
             let udp_repr = UdpRepr { src_port, dst_port };
             let ip_repr = Ipv4Repr {
@@ -872,7 +972,7 @@ pub fn build_udp_response(
                 |buf| buf.copy_from_slice(payload),
                 &caps,
             );
-            Some(buf)
+            buf
         },
         (IpAddress::Ipv6(s6), IpAddress::Ipv6(d6)) => {
             let udp_repr = UdpRepr { src_port, dst_port };
@@ -896,11 +996,68 @@ pub fn build_udp_response(
                 |buf| buf.copy_from_slice(payload),
                 &smoltcp::phy::ChecksumCapabilities::default(),
             );
-            Some(buf)
+            buf
         },
-        // 票 x1fz：家族不匹配降级丢包（Go sendUDP 同位返回 error 不 crash）
-        _ => None,
+        // 上面已按家族排除，此处不可达。
+        _ => unreachable!(),
+    };
+    if packet.len() <= mtu {
+        return Ok(vec![packet]);
     }
+    fragment_udp_packet(packet, mtu)
+}
+
+/// 把已装好的 UDP IP 包按 Go `writeFragments`（proxy/tun/packet.go:238）切成
+/// 每片 ≤ `mtu` 的 IP 分片。
+///
+/// - UDP 头只出现在首片（首片 = IP 头 + UDP 头 + 载荷前段）
+/// - 除末片外每片数据字节数按 8 字节对齐（IP 分片偏移单位）
+/// - IPv4：DF=0、置 MF/offset、重算头校验和、写新 identification
+/// - IPv6：基础头 next_header=44，后接 8 字节 Fragment 头（ident/offset/M）
+fn fragment_udp_packet(packet: Vec<u8>, mtu: usize) -> Result<Vec<Vec<u8>>, UdpReplyError> {
+    let v4 = packet[0] >> 4 == 4;
+    let ip_hdr_len = if v4 { usize::from(packet[0] & 0x0f) * 4 } else { 40 };
+    // IPv4 分片信息在基础头内；IPv6 每片都要带 8 字节 Fragment 头。
+    let per_frag_hdr = ip_hdr_len + if v4 { 0 } else { 8 };
+    let room = mtu.saturating_sub(per_frag_hdr) & !7;
+    if room < 8 {
+        return Err(UdpReplyError::MtuTooSmall);
+    }
+    let body = &packet[ip_hdr_len..]; // UDP 头 + payload
+    let ident = IP_FRAG_IDENT.fetch_add(1, Ordering::Relaxed);
+    let mut frags = Vec::new();
+    let mut offset = 0;
+    while offset < body.len() {
+        let part = room.min(body.len() - offset);
+        let last = offset + part == body.len();
+        let mut frag = Vec::with_capacity(per_frag_hdr + part);
+        frag.extend_from_slice(&packet[..ip_hdr_len]);
+        if v4 {
+            let mut ip = Ipv4Packet::new_unchecked(&mut frag);
+            ip.set_total_len((ip_hdr_len + part) as u16);
+            ip.set_ident(ident as u16);
+            ip.set_more_frags(!last);
+            ip.set_frag_offset(u16::try_from(offset).unwrap_or(u16::MAX));
+            ip.fill_checksum();
+        } else {
+            let mut ip = Ipv6Packet::new_unchecked(&mut frag);
+            ip.set_next_header(IpProtocol::Ipv6Frag);
+            ip.set_payload_len((8 + part) as u16);
+        }
+        if !v4 {
+            // Fragment 头：next header 原为 UDP；offset 字段 = (offset/8)<<3，
+            // 低位 M 标志表示还有后续分片。
+            frag.extend_from_slice(&[0u8; 8]);
+            frag[ip_hdr_len] = u8::from(IpProtocol::Udp);
+            let field = ((offset / 8) as u16) << 3 | u16::from(!last);
+            frag[ip_hdr_len + 2..ip_hdr_len + 4].copy_from_slice(&field.to_be_bytes());
+            frag[ip_hdr_len + 4..ip_hdr_len + 8].copy_from_slice(&ident.to_be_bytes());
+        }
+        frag.extend_from_slice(&body[offset..offset + part]);
+        frags.push(frag);
+        offset += part;
+    }
+    Ok(frags)
 }
 
 /// ICMP 校验和计算（RFC 792，与 IP 校验和算法相同）。
@@ -1011,10 +1168,14 @@ mod tests {
     }
 
     fn make_icmp_echo_request() -> Vec<u8> {
-        // IPv4 header (20) + ICMP header (8)
-        let mut pkt = vec![0u8; 28];
+        make_icmp_echo_request_of_len(28)
+    }
+
+    /// IPv4 + ICMP echo request，`total` 为整包长度（载荷 = total - 28）。
+    fn make_icmp_echo_request_of_len(total: usize) -> Vec<u8> {
+        let mut pkt = vec![0u8; total];
         pkt[0] = 0x45; // version=4, IHL=5
-        pkt[2..4].copy_from_slice(&28u16.to_be_bytes()); // total length
+        pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes()); // total length
         pkt[8] = 64; // TTL
         pkt[9] = 1; // protocol = ICMP
         pkt[12..16].copy_from_slice(&[10, 0, 0, 2]); // src = 外部主机
@@ -1023,12 +1184,44 @@ mod tests {
         pkt
     }
 
+    /// 票 152：一批（>16 条）echo request 必须全部得到回复——修复前 TX/RX
+    /// metadata 只有 16 槽，第 17 条起 `send_slice` 静默失败。
+    #[test]
+    fn icmp_echo_burst_beyond_sixteen_all_replied() {
+        let mut stack = make_stack();
+        let burst = 40;
+        for _ in 0..burst {
+            stack.ingest_rx(make_icmp_echo_request());
+        }
+        stack.poll(Instant::now());
+        stack.process_icmp_echo();
+        let replies =
+            stack.drain_tx().iter().filter(|p| p.len() >= 28 && p[9] == 1 && p[20] == 0).count();
+        assert_eq!(replies, burst, "每个 echo request 都必须有 echo reply（不得静默丢）");
+    }
+
+    /// 票 181：ICMP 收发缓冲按 MTU 定容。修复前固定 16 KiB，MTU 20 KiB 的满
+    /// 载荷 echo request 会 `recv_slice` 判 Truncated 丢弃。
+    #[test]
+    fn icmp_echo_buffer_sized_by_mtu() {
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        let mtu = 20_000;
+        let mut stack = TunNetStack::new(&[local], mtu);
+        stack.ingest_rx(make_icmp_echo_request_of_len(mtu));
+        stack.poll(Instant::now());
+        stack.process_icmp_echo();
+        let tx = stack.drain_tx();
+        assert_eq!(tx.len(), 1, "满 MTU 的 echo request 必须被回复");
+        assert_eq!(tx[0].len(), mtu, "回复与请求同长（整个载荷回显）");
+        assert_eq!(tx[0][20], 0, "回复类型必须是 Echo Reply");
+    }
+
     #[test]
     fn icmp_socket_auto_created_and_bound() {
         // new() 自动创建 ICMP socket 并绑定到 ident 0
         let mut stack = make_stack();
         // add_icmp_socket 返回 handle，绑定成功
-        let handle = stack.add_icmp_socket();
+        let handle = stack.add_icmp_socket(1500);
         // 再次绑定应失败（已绑定）
         let result = stack.icmp_bind(handle);
         assert!(result.is_err(), "re-bind should fail");
@@ -1320,15 +1513,18 @@ mod tests {
         let (req_meta, req_payload) = parse_udp_packet(&req).expect("parse req");
         assert_eq!(req_payload, b"dns-query");
 
-        let reply = build_udp_response(
+        let replies = build_udp_response(
             req_meta.dst.addr,
             req_meta.dst.port,
             req_meta.src.addr,
             req_meta.src.port,
             req_payload,
+            1500,
         )
         .expect("same-family build");
-        let (resp_meta, resp_payload) = parse_udp_packet(&reply).expect("parse resp");
+        assert_eq!(replies.len(), 1, "≤MTU 的包不分片");
+        let reply = &replies[0];
+        let (resp_meta, resp_payload) = parse_udp_packet(reply).expect("parse resp");
         // 响应的 src 应是请求的 dst；响应的 dst 应是请求的 src
         assert_eq!(resp_meta.src.addr, req_meta.dst.addr);
         assert_eq!(resp_meta.src.port, req_meta.dst.port);
@@ -1349,11 +1545,19 @@ mod tests {
         // 构造 IPv6 + UDP 包（简化版：只用 Ipv6Repr emit 路径）
         let s6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
         let d6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
-        let reply =
-            build_udp_response(IpAddress::Ipv6(s6), 53, IpAddress::Ipv6(d6), 33333, b"v6-payload")
-                .expect("same-family build");
+        let replies = build_udp_response(
+            IpAddress::Ipv6(s6),
+            53,
+            IpAddress::Ipv6(d6),
+            33333,
+            b"v6-payload",
+            1500,
+        )
+        .expect("same-family build");
+        assert_eq!(replies.len(), 1, "≤MTU 的包不分片");
+        let reply = &replies[0];
         assert!(reply[0] >> 4 == 6, "not IPv6");
-        let (meta, payload) = parse_udp_packet(&reply).expect("parse v6 reply");
+        let (meta, payload) = parse_udp_packet(reply).expect("parse v6 reply");
         assert_eq!(meta.src.addr, IpAddress::Ipv6(s6));
         assert_eq!(meta.dst.addr, IpAddress::Ipv6(d6));
         assert_eq!(meta.src.port, 53);
@@ -1368,16 +1572,127 @@ mod tests {
         );
     }
 
-    /// 票 x1fz：src/dst 家族不匹配必须降级为 `None`（调用方丢包），不得 panic。
+    /// 票 x1fz：src/dst 家族不匹配必须降级为错误（调用方丢包），不得 panic。
     /// Go 同位：proxy/tun/stack.go:347-351 sendUDP `srcIP.Is4() != dstIP.Is4()`
     /// → 返回 error 丢包。
     #[test]
     fn build_udp_response_family_mismatch_returns_none() {
         let v4 = IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2));
         let v6 = IpAddress::Ipv6(Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
-        // v4 客户端会话收到 v6 上游响应 / 反向，两个方向都必须 None
-        assert!(build_udp_response(v4, 12345, v6, 443, b"x").is_none());
-        assert!(build_udp_response(v6, 443, v4, 12345, b"x").is_none());
+        // v4 客户端会话收到 v6 上游响应 / 反向，两个方向都必须拒绝
+        assert_eq!(
+            build_udp_response(v4, 12345, v6, 443, b"x", 1500),
+            Err(UdpReplyError::FamilyMismatch)
+        );
+        assert_eq!(
+            build_udp_response(v6, 443, v4, 12345, b"x", 1500),
+            Err(UdpReplyError::FamilyMismatch)
+        );
+    }
+
+    /// 票 182：超 MTU 的 IPv4 UDP 回复按 Go `writeFragments` 语义分片——每片
+    /// ≤MTU、偏移连续、仅末片 MF=0、每片头校验和有效；重组体 = UDP 头 + payload，
+    /// UDP 校验和覆盖整段。
+    #[test]
+    fn build_udp_response_ipv4_fragments_above_mtu() {
+        let src = Ipv4Address::new(8, 8, 8, 8);
+        let dst = Ipv4Address::new(10, 0, 0, 2);
+        let payload = vec![0xABu8; 4000];
+        let frags = build_udp_response(
+            IpAddress::Ipv4(src),
+            53,
+            IpAddress::Ipv4(dst),
+            33333,
+            &payload,
+            1500,
+        )
+        .expect("same-family build");
+        assert!(frags.len() > 1, "4000 字节 payload 必须分片");
+        let mut body = Vec::new();
+        let mut next_offset = 0u16;
+        for (i, frag) in frags.iter().enumerate() {
+            assert!(frag.len() <= 1500, "分片 {} 超过 MTU：{}", i, frag.len());
+            let ip = Ipv4Packet::new_checked(&frag[..]).expect("parse fragment");
+            assert!(ip.verify_checksum(), "分片 {i} IPv4 头校验和必须有效");
+            assert_eq!(usize::from(ip.total_len()), frag.len());
+            // smoltcp 的 frag_offset 单位是字节（不是 8 字节偏移单位）
+            assert_eq!(ip.frag_offset(), next_offset, "分片 {i} 偏移必须连续");
+            assert_eq!(ip.frag_offset() % 8, 0, "分片 {i} 偏移按 8 字节对齐");
+            assert_eq!(ip.more_frags(), i + 1 < frags.len(), "仅末片 MF=0");
+            next_offset += u16::try_from(ip.payload().len()).expect("offset fits");
+            body.extend_from_slice(ip.payload());
+        }
+        assert_eq!(body.len(), 8 + payload.len(), "重组体 = UDP 头 + payload");
+        let udp = UdpPacket::new_checked(&body[..]).expect("reassembled UDP");
+        assert_eq!(udp.src_port(), 53);
+        assert_eq!(udp.dst_port(), 33333);
+        assert_eq!(usize::from(udp.len()), 8 + payload.len(), "UDP 长度字段是整段长");
+        assert!(
+            udp.verify_checksum(&IpAddress::Ipv4(src), &IpAddress::Ipv4(dst)),
+            "UDP 校验和必须覆盖整段（分片后仍可验）"
+        );
+        assert_eq!(&body[8..], &payload[..]);
+    }
+
+    /// 票 182：IPv6 超 MTU 回复用 Fragment 头分片，基础头 next_header=44。
+    #[test]
+    fn build_udp_response_ipv6_fragments_above_mtu() {
+        let src = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+        let dst = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let payload = vec![0x5Au8; 4000];
+        let frags = build_udp_response(
+            IpAddress::Ipv6(src),
+            53,
+            IpAddress::Ipv6(dst),
+            33333,
+            &payload,
+            1280,
+        )
+        .expect("same-family build");
+        assert!(frags.len() > 1, "4000 字节 payload 必须分片");
+        let ident = u32::from_be_bytes([frags[0][44], frags[0][45], frags[0][46], frags[0][47]]);
+        let mut body = Vec::new();
+        let mut next_offset = 0u16;
+        for (i, frag) in frags.iter().enumerate() {
+            assert!(frag.len() <= 1280, "分片 {} 超过 MTU：{}", i, frag.len());
+            let ip = Ipv6Packet::new_checked(&frag[..]).expect("parse fragment");
+            assert_eq!(ip.next_header(), IpProtocol::Ipv6Frag);
+            assert_eq!(usize::from(ip.payload_len()), frag.len() - 40);
+            assert_eq!(frag[40], u8::from(IpProtocol::Udp), "Fragment 头指向 UDP");
+            let field = u16::from_be_bytes([frag[42], frag[43]]);
+            assert_eq!((field >> 3) * 8, next_offset, "分片 {i} 偏移必须连续（字节）");
+            assert_eq!(field & 1 == 1, i + 1 < frags.len(), "仅末片 M=0");
+            assert_eq!(
+                u32::from_be_bytes([frag[44], frag[45], frag[46], frag[47]]),
+                ident,
+                "同一包的分片 ident 一致"
+            );
+            next_offset += u16::try_from(frag.len() - 48).expect("offset fits");
+            body.extend_from_slice(&frag[48..]);
+        }
+        assert_eq!(body.len(), 8 + payload.len(), "重组体 = UDP 头 + payload");
+        let udp = UdpPacket::new_checked(&body[..]).expect("reassembled UDP");
+        assert_eq!(usize::from(udp.len()), 8 + payload.len());
+        assert!(
+            udp.verify_checksum(&IpAddress::Ipv6(src), &IpAddress::Ipv6(dst)),
+            "IPv6 UDP 校验和必须覆盖整段"
+        );
+        assert_eq!(&body[8..], &payload[..]);
+    }
+
+    /// 票 182：payload 超出 IP 长度上界 / MTU 容不下分片头时显式拒绝。
+    #[test]
+    fn build_udp_response_rejects_oversize_and_tiny_mtu() {
+        let v4 = IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2));
+        let big = vec![0u8; 65_535];
+        assert_eq!(
+            build_udp_response(v4, 1, v4, 2, &big, 1500),
+            Err(UdpReplyError::PayloadTooLarge)
+        );
+        assert_eq!(
+            build_udp_response(v4, 1, v4, 2, &[0u8; 32], 27),
+            Err(UdpReplyError::MtuTooSmall)
+        );
     }
 
     // ===== parse_tcp_syn_dst（bd ipb5） =====

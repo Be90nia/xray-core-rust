@@ -1172,6 +1172,8 @@ fn spawn_udp_session_task(
     // 票 euv9：reply 侧同样 bounded（下行响应由 owner task 产出、写回 task
     // 消费，device.send 慢时积压），满时丢包计数——见 [`try_enqueue_reply`]。
     let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(UDP_SESSION_QUEUE_CAP);
+    // 票 182：回包装帧按 TUN MTU 分片。
+    let mtu = usize::from(device.mtu());
     // §3.5.6 ①类：会话 task 归 tun 组件托管口（close 三段排空即 abort）。
     let Ok(session) = scope.spawn(run_udp_session(
         dispatch,
@@ -1183,6 +1185,7 @@ fn spawn_udp_session_task(
         sessions,
         entry,
         user_level,
+        mtu,
     )) else {
         // 拒发分流与计数归持有件（闸关 DEBUG / 容量限频 WARN）；站点只消费 Err。
         return;
@@ -1218,6 +1221,8 @@ async fn run_udp_session(
     entry: std::sync::Weak<UdpSessionEntry>,
     // 会话 policy 层级（Go `handler.go:171 ForLevel(config.UserLevel)`）。
     user_level: u32,
+    // 回包装帧的 MTU（票 182：超界按 IP 分片）。
+    mtu: usize,
 ) {
     // bd kol4a：源（TUN 内层源 endpoint）+ 协议名随 relay 下传（GlobalID 白名单族
     // "tun"；Go xudp.go:69-70 白名单含 tun，Source = 内层源地址）。
@@ -1266,26 +1271,38 @@ async fn run_udp_session(
                             .warn("udp: response destination is domain, cannot build IP packet");
                         continue;
                     };
-                    let Some(reply) = build_udp_response(
+                    // 票 182：超 MTU 时返回多片 IP 分片，逐片入队。
+                    let replies = match build_udp_response(
                         resp_ip,
                         resp_src.port().value(),
                         original_src.addr,
                         original_src.port,
                         &payload,
-                    ) else {
-                        // 票 x1fz：家族不匹配（v4 客户端会话 ↔ v6 上游响应等）
-                        // 降级丢包——Go sendUDP 对 `srcIP.Is4() != dstIP.Is4()`
-                        // 返回 error 丢包不 crash（proxy/tun/stack.go:347-351）；
-                        // 旧 panic 会杀死 owner task（单 UDP 会话静默死 +
-                        // cmd_tx 僵尸到 sweep）。
-                        crate::TUN_LOG.warn(format!(
-                            "udp: reply IP family mismatch with client session, packet dropped upstream={} client={}",
-                            resp_src.address(),
-                            original_src
-                        ));
-                        continue;
+                        mtu,
+                    ) {
+                        Ok(replies) => replies,
+                        Err(e) => {
+                            // 家族不匹配（票 x1fz：Go sendUDP 对
+                            // `srcIP.Is4() != dstIP.Is4()` 返回 error 丢包不 crash，
+                            // stack.go:347-351）/ payload 超长 / MTU 过小——均降级
+                            // 丢包并点名原因，旧实现只覆盖家族不匹配。
+                            crate::TUN_LOG.warn(format!(
+                                "udp: reply dropped reason={e} upstream={} client={} bytes={}",
+                                resp_src.address(),
+                                original_src,
+                                payload.len()
+                            ));
+                            continue;
+                        },
                     };
-                    if matches!(try_enqueue_reply(&reply_tx, reply), ReplyEnqueue::Closed) {
+                    let mut closed = false;
+                    for reply in replies {
+                        if matches!(try_enqueue_reply(&reply_tx, reply), ReplyEnqueue::Closed) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if closed {
                         return; // 写回端已退出（device 失败）
                     }
                 }
@@ -2146,6 +2163,7 @@ mod tests {
                 Arc::clone(&sessions),
                 Arc::downgrade(&old_entry),
                 0,
+                1500,
             ),
         );
         let (cmd_tx_new, _cmd_rx_new) = mpsc::channel(UDP_SESSION_QUEUE_CAP);
@@ -2260,6 +2278,7 @@ mod tests {
                 sessions,
                 Arc::downgrade(&entry),
                 0,
+                1500,
             ),
         );
 
@@ -2386,6 +2405,7 @@ mod tests {
                 sessions,
                 Arc::downgrade(&entry),
                 0,
+                1500,
             ),
         );
 
@@ -3153,6 +3173,7 @@ mod tests {
                 sessions,
                 Arc::downgrade(&entry),
                 4,
+                1500,
             ),
         );
 
