@@ -83,6 +83,13 @@ pub struct VisionConn<C> {
     /// unpadding 后待返回的 content。
     downlink_pending: Vec<u8>,
     downlink_pending_pos: usize,
+    /// 初始 Vision 头（uuid16 + 5 字节 header）的跨 read 暂存长度（GH #36）。
+    /// AsyncRead 只保证 ≥1 字节：不足 16 无法判 uuid、不足 21 无法解 header。
+    /// 暂存字节留在 `read_tmp` 头部，长度记本字段（上限 21）。
+    prefix_stage_len: usize,
+    /// 初始前缀已判定非 Vision（前 16 字节 ≠ uuid）：此后直通不再暂存
+    /// （否则非 Vision 流的每次短 read 都会被无谓扣留到 16 字节）。
+    prefix_not_vision: bool,
     /// padding 块待写入底层（padded, sent_in_padded, original_buf_len）。
     uplink_pending: VecDeque<UpFrame>,
     /// 在途批次（`uplink_pending` 所属那一次 write 的全部字节数）：帧逐帧出队后
@@ -194,6 +201,8 @@ where
             downlink_state: DirectionState::default(),
             downlink_pending: Vec::new(),
             downlink_pending_pos: 0,
+            prefix_stage_len: 0,
+            prefix_not_vision: false,
             uplink_pending: VecDeque::new(),
             uplink_batch_total: 0,
             uplink_padding: true,
@@ -272,6 +281,8 @@ where
             downlink_state: DirectionState::default(),
             downlink_pending: Vec::new(),
             downlink_pending_pos: 0,
+            prefix_stage_len: 0,
+            prefix_not_vision: false,
             uplink_pending: VecDeque::new(),
             uplink_batch_total: 0,
             uplink_padding: true,
@@ -367,13 +378,45 @@ where
             }
             // ReadBuf::new 接收可变借用，poll_read 期间独占 read_tmp 切片。
             // borrow 结束后 n = rb.filled().len() 可读回已填充字节。
-            let mut rb = ReadBuf::new(&mut this.read_tmp[..]);
+            // GH #36：初始 Vision 头可跨多次 read（AsyncRead 只保证 ≥1 字节）。
+            // 未决前缀留在 read_tmp 头部（长度 = prefix_stage_len），内层续读其
+            // 后空间 ⇒ read_tmp[..staged + 新读] 仍是「暂存 + 新读」连续切片。
+            let staged = this.prefix_stage_len;
+            let mut rb = ReadBuf::new(&mut this.read_tmp[staged..]);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                 Poll::Ready(Ok(())) => {
-                    let n = rb.filled().len();
-                    if n == 0 {
+                    let new = rb.filled().len();
+                    if new == 0 {
+                        // 无新字节 = EOF。初始前缀未决即断流：半截 uuid/header
+                        // 绝不当明文吐给上层（GH #36）；已决流正常 EOF。
+                        if staged > 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "vision: EOF inside initial header prefix",
+                            )));
+                        }
                         return Poll::Ready(Ok(()));
                     }
+                    let n = staged + new;
+                    // 初始状态：不足 16 字节无法判 uuid；命中 uuid 后不足 21 字节
+                    // 不得解析（header 会截断）。暂存不外泄，直到能判定。
+                    let initial = this.downlink_state.remaining_command == -1
+                        && this.downlink_state.remaining_content == -1
+                        && this.downlink_state.remaining_padding == -1;
+                    if initial && this.user_uuid.len() == 16 && !this.prefix_not_vision {
+                        if n < 16 {
+                            this.prefix_stage_len = n;
+                            continue;
+                        }
+                        if this.read_tmp[..16] != this.user_uuid[..] {
+                            // 非 Vision 流：已判定，此后直通（不等第 21 字节）。
+                            this.prefix_not_vision = true;
+                        } else if n < 21 {
+                            this.prefix_stage_len = n;
+                            continue;
+                        }
+                    }
+                    this.prefix_stage_len = 0;
                     // unpadding 直写 downlink_pending（scratch 复用：消费完
                     // clear 保留容量，跨帧零分配）。
                     this.downlink_pending.clear();
@@ -3095,5 +3138,101 @@ mod tests {
         xtls_unpadding(&conn.inner.out, &mut st, &uuid, &mut got);
         assert_eq!(got, payload, "every accepted byte must precede the half-close");
         assert_eq!(st.current_command, COMMAND_PADDING_END as i32);
+    }
+
+    /// GH #36：模拟 AsyncRead 的任意短读——每次 poll 最多吐 `chunk` 字节。
+    struct ShortReadMock {
+        data: Vec<u8>,
+        pos: usize,
+        chunk: usize,
+    }
+    impl AsyncRead for ShortReadMock {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let n = (this.data.len() - this.pos).min(this.chunk).min(buf.remaining());
+            buf.put_slice(&this.data[this.pos..this.pos + n]);
+            this.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for ShortReadMock {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl InnerRawClone for ShortReadMock {}
+
+    /// 首帧线上字节：`uuid + cmd + content_len + padding_len(0) + content`。
+    fn vision_first_frame(uuid: &[u8], command: u8, content: &[u8]) -> Vec<u8> {
+        let mut v = uuid.to_vec();
+        v.push(command);
+        v.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        v.extend_from_slice(&0u16.to_be_bytes());
+        v.extend_from_slice(content);
+        v
+    }
+
+    /// GH #36：首个 poll_read 只拿到 1..20 字节（TCP/TLS 分片）时，初始
+    /// uuid+header 前缀必须暂存，不得先当明文外泄。1..=20 每个切分点都要
+    /// 解出与整片读取逐字节相同的 content。
+    #[tokio::test]
+    async fn initial_vision_prefix_survives_short_reads() {
+        let uuid = vec![0xABu8; 16];
+        let content: Vec<u8> = (0u8..=255).cycle().take(300).collect();
+        let wire = vision_first_frame(&uuid, COMMAND_PADDING_CONTINUE, &content);
+        for chunk in 1..=20usize {
+            let mut conn =
+                VisionConn::new(ShortReadMock { data: wire.clone(), pos: 0, chunk }, uuid.clone());
+            let mut got = vec![0u8; content.len()];
+            conn.read_exact(&mut got)
+                .await
+                .unwrap_or_else(|e| panic!("chunk={chunk}: initial header must decode: {e}"));
+            assert_eq!(got, content, "chunk={chunk}: fragmented prefix must not corrupt/leak");
+        }
+    }
+
+    /// GH #36：前 16 字节已与 uuid 不符 ⇒ 立即判定非 Vision 直通，不得为凑
+    /// 21 字节继续扣留（后续流也不再暂存）。
+    #[tokio::test]
+    async fn initial_non_vision_prefix_passes_through_at_uuid_mismatch() {
+        let uuid = vec![0xABu8; 16];
+        let mut data = vec![0xCDu8; 16];
+        data.extend_from_slice(b"tail");
+        let mut conn = VisionConn::new(ShortReadMock { data, pos: 0, chunk: 16 }, uuid);
+        let mut got = vec![0u8; 20];
+        tokio::time::timeout(std::time::Duration::from_secs(5), conn.read_exact(&mut got))
+            .await
+            .expect("non-vision passthrough must not wait for byte 21")
+            .unwrap();
+        assert_eq!(&got[..16], &[0xCDu8; 16][..]);
+        assert_eq!(&got[16..], b"tail");
+    }
+
+    /// GH #36：uuid 命中但连接在 21 字节 header 前关闭 ⇒ 明确报错，半截前缀
+    /// 绝不当明文吐给上层。
+    #[tokio::test]
+    async fn initial_vision_prefix_truncated_before_21_is_error() {
+        let uuid = vec![0xABu8; 16];
+        let mut conn =
+            VisionConn::new(ShortReadMock { data: uuid.clone(), pos: 0, chunk: 8 }, uuid);
+        let mut got = [0u8; 32];
+        let err = conn.read(&mut got).await.expect_err("truncated header must not become payload");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }
