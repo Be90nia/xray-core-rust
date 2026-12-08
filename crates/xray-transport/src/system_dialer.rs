@@ -2295,8 +2295,8 @@ impl SystemDialer for DnsResolvingDialer {
 /// - `dns_client`：注入全局 DNS 客户端（`LookupForIP` 数据源）；`None` 时 `LookupForIP` 报 "DNS
 ///   client not initialized"，域名拨号仍走系统 resolver。 outbound manager（`obm`）等价物
 ///   [`DIALER_PROXY_HOOK`](set_dialer_proxy_hook) 是**进程级兼容槽**；实例的钩子由 xray-core
-///   `register_outbounds` 装到 `SimpleOhm` 表槽、dispatcher 按 dispatch task-local 作用域绑定
-///   （bd q1p5z），`dial_system` 优先读它。
+///   `register_outbounds` 装到 `SimpleOhm` 表槽、dispatcher 按 dispatch task-local 作用域绑定，
+///   `dial_system` 优先读它（bd q1p5z）。
 /// - effective dialer 替换为 [`DnsResolvingDialer`]（域名兜底解析）。
 pub fn init_system_dialer(dns_client: Option<Arc<dyn DnsClient>>) {
     set_dns_client(dns_client);
