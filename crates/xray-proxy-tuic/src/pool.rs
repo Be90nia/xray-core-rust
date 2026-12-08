@@ -25,10 +25,20 @@
 //! 池表用 `parking_lot::RwLock`（临界区零 await，bd 4zjf）；per-key 拨号锁用
 //! [`tokio::sync::Mutex`]（single-flight，跨 await 持有）。
 //!
-//! ## 生命周期
+//! ## 生命周期（GH #25）
 //!
-//! - 池内连接：强引用计数归零时从池中移除
-//! - 池本身：[`Arc`] 持有，drop 时关闭所有连接
+//! - 池条目受 [`PoolLimits::max_entries`] 约束：插入时超限先淘汰**最老的无租约**条目
+//!   （条目全被活跃客户端租用时允许暂时超出，客户端释放后下次插入即回收）。
+//! - 空闲淘汰：仅淘汰**无外部租约**（[`PooledConnection::is_leased`] 为 false，即没有
+//!   调用方持有该连接）且建链超过 [`PoolLimits::idle_ttl`] 的条目——活跃客户端持有的
+//!   连接不会被淘汰。淘汰与 `remove`/`clear` 都**显式关闭**连接与 endpoint。
+//! - per-key 拨号锁按使用者计数自退役：最后一名使用方（等待者或拨号者）释放时摘除，
+//!   且先做身份校验（`Arc::ptr_eq`）——替换后的新槽不会被旧守卫摘掉。
+//! - [`TuicClient::close`](crate::client::TuicClient::close) 语义 = **关闭共享池连接并从池中
+//!   摘除**：同 key 的其他客户端随之断开，下一次 dial 重新建链（共享关闭语义，非按客户端
+//!   租约释放）。
+//!
+//! 证伪记录：旧文档声称「强引用计数归零时从池中移除」，实现从未如此（GH #25）。
 
 use std::{
     collections::HashMap,
@@ -37,7 +47,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -51,6 +61,13 @@ use crate::error::{Result, TuicError};
 
 /// 拨号超时兜底（对齐 dispatcher 拨号 30s；connector 自带超时时无感）。
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 缺省池条目上限（GH #25）。生产形态每个出站一个池、每个身份一个 key，
+/// 64 对配置重载/多目标等高 key churn 场景是硬上界。
+const DEFAULT_MAX_POOL_ENTRIES: usize = 64;
+
+/// 缺省空闲淘汰阈值（GH #25）：无外部租约且建链超过该时长的条目在建链时回收。
+const DEFAULT_POOL_IDLE_TTL: Duration = Duration::from_secs(300);
 
 /// 口令指纹用的进程内随机密钥（每次进程启动重新生成）。
 ///
@@ -233,6 +250,11 @@ pub struct PooledConnection {
     /// AtomicBool（wfx8-2）：is_alive/mark_closed 同步化，消除 tokio 异步
     /// 锁面——4zjf 类「alive 检查持锁跨 await」的结构性宿主随之消失。
     pub is_closed: Arc<AtomicBool>,
+    /// 租约标记（GH #25）：池表自持一份，调用方每 clone 一份。
+    ///
+    /// 强引用计数 > 1 ⇒ 有调用方仍持有该连接（活跃使用中），空闲淘汰不得回收；
+    /// 仅池表自持（计数 == 1）⇒ 无租约，可安全淘汰。
+    lease: Arc<()>,
 }
 
 impl PooledConnection {
@@ -255,7 +277,14 @@ impl PooledConnection {
             )]
             created_at: Instant::now(),
             is_closed: Arc::new(AtomicBool::new(false)),
+            lease: Arc::new(()),
         }
+    }
+
+    /// 是否有外部租约（调用方仍持有该连接句柄）。无租约的条目才允许空闲淘汰。
+    #[must_use]
+    pub fn is_leased(&self) -> bool {
+        Arc::strong_count(&self.lease) > 1
     }
 
     /// 检查连接是否仍活跃。
@@ -266,6 +295,72 @@ impl PooledConnection {
     /// 标记连接已关闭。
     pub fn mark_closed(&self) {
         self.is_closed.store(true, Ordering::Release);
+    }
+}
+
+/// 连接池容量与空闲淘汰参数（GH #25）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolLimits {
+    /// 池条目上限。插入超限时先淘汰最老的无租约条目。
+    pub max_entries: usize,
+    /// 空闲淘汰阈值：无租约条目建链超过该时长即回收（在建链/显式 prune 时执行）。
+    pub idle_ttl: Duration,
+}
+
+impl Default for PoolLimits {
+    fn default() -> Self {
+        Self { max_entries: DEFAULT_MAX_POOL_ENTRIES, idle_ttl: DEFAULT_POOL_IDLE_TTL }
+    }
+}
+
+/// 池状态读数（GH #25：观测面——协议 crate 不反向依赖应用指标面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolStats {
+    /// 池条目数。
+    pub entries: usize,
+    /// per-key 拨号锁表项数（无等待者/拨号者时应为 0）。
+    pub dial_locks: usize,
+    /// 被外部租用的条目数。
+    pub active_leases: usize,
+    /// 累计淘汰数（空闲 TTL / 容量超限）。
+    pub evictions: u64,
+    /// 累计陈旧条目替换数（连接已死 / 同 key 重建）。
+    pub stale_evictions: u64,
+}
+
+/// per-key 拨号锁槽（single-flight）+ 使用者计数（GH #25）。
+///
+/// 使用者在**同一把表锁内**加计数后才允许等待锁；最后一名释放时把表项摘除，
+/// 故高 key churn 下 `dial_locks` 不会单调增长。
+struct DialSlot {
+    lock: Mutex<()>,
+    users: AtomicUsize,
+}
+
+impl DialSlot {
+    fn new() -> Self {
+        Self { lock: Mutex::new(()), users: AtomicUsize::new(0) }
+    }
+}
+
+/// 拨号锁槽的租约守卫：Drop 归还使用者计数，最后一名负责摘除表项。
+///
+/// 同步 Drop（表锁为 parking_lot，临界区不 await）；摘除前校验身份
+/// （`Arc::ptr_eq`）——同 key 已建立替换槽时不得误摘。
+struct DialSlotGuard {
+    locks: Arc<parking_lot::Mutex<HashMap<PoolKey, Arc<DialSlot>>>>,
+    key: PoolKey,
+    slot: Arc<DialSlot>,
+}
+
+impl Drop for DialSlotGuard {
+    fn drop(&mut self) {
+        let mut locks = self.locks.lock();
+        if self.slot.users.fetch_sub(1, Ordering::AcqRel) == 1
+            && locks.get(&self.key).is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+        {
+            locks.remove(&self.key);
+        }
     }
 }
 
@@ -285,16 +380,54 @@ pub struct QuinnConnectionPool {
     inner: Arc<parking_lot::RwLock<HashMap<PoolKey, PooledConnection>>>,
     /// per-key 拨号锁（single-flight）：同 key 并发 get_or_connect 只有一个
     /// leader 真正拨号，其余在锁上排队，拿到锁后 double-check 池直接复用，
-    /// 消除 N-1 条孤儿连接（票 5poj）。
-    dial_locks: Arc<Mutex<HashMap<PoolKey, Arc<Mutex<()>>>>>,
+    /// 消除 N-1 条孤儿连接（票 5poj）。表锁是 parking_lot（同步 Drop 可摘项）。
+    dial_locks: Arc<parking_lot::Mutex<HashMap<PoolKey, Arc<DialSlot>>>>,
+    /// 容量/空闲淘汰参数（GH #25）。
+    limits: PoolLimits,
+    /// 累计淘汰数。
+    evictions: Arc<AtomicU64>,
+    /// 累计陈旧条目替换数。
+    stale_evictions: Arc<AtomicU64>,
 }
 
 impl QuinnConnectionPool {
-    /// 创建空连接池。
+    /// 创建空连接池（缺省 [`PoolLimits`]）。
     pub fn new() -> Self {
+        Self::with_limits(PoolLimits::default())
+    }
+
+    /// 创建空连接池并指定容量/空闲淘汰参数（测试与运维调参入口，GH #25）。
+    pub fn with_limits(limits: PoolLimits) -> Self {
         Self {
             inner: Arc::new(parking_lot::RwLock::new(HashMap::new())),
-            dial_locks: Arc::new(Mutex::new(HashMap::new())),
+            dial_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            limits,
+            evictions: Arc::new(AtomicU64::new(0)),
+            stale_evictions: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// 当前容量/空闲淘汰参数。
+    #[must_use]
+    pub fn limits(&self) -> PoolLimits {
+        self.limits
+    }
+
+    /// 池状态读数（条目数/拨号锁数/活跃租约/淘汰计数，GH #25 观测面）。
+    #[must_use]
+    pub fn stats(&self) -> PoolStats {
+        // 两把表锁分时获取（不嵌套），杜绝与拨号路径的锁序倒置。
+        let dial_locks = {
+            let locks = self.dial_locks.lock();
+            locks.len()
+        };
+        let entries = self.inner.read();
+        PoolStats {
+            entries: entries.len(),
+            dial_locks,
+            active_leases: entries.values().filter(|e| e.is_leased()).count(),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            stale_evictions: self.stale_evictions.load(Ordering::Relaxed),
         }
     }
 
@@ -342,14 +475,27 @@ impl QuinnConnectionPool {
             if entry.is_alive() {
                 return Ok(entry);
             }
+            // 陈旧条目（连接已死）就地摘除并显式关闭 endpoint——否则要等同 key
+            // 下次建链才被替换，拨号再失败就永久滞留（GH #25）。
+            self.remove(&key);
+            self.stale_evictions.fetch_add(1, Ordering::Relaxed);
         }
 
         // 取/建 per-key 拨号锁（锁获取顺序恒为 dial_locks → key lock → inner）。
-        let key_lock = {
-            let mut locks = self.dial_locks.lock().await;
-            locks.entry(key.clone()).or_default().clone()
+        // 使用者计数在同一把表锁内递增；最后一名释放时自退役（GH #25）。
+        let (slot, _slot_guard) = {
+            let mut locks = self.dial_locks.lock();
+            let slot =
+                locks.entry(key.clone()).or_insert_with(|| Arc::new(DialSlot::new())).clone();
+            slot.users.fetch_add(1, Ordering::AcqRel);
+            let guard = DialSlotGuard {
+                locks: Arc::clone(&self.dial_locks),
+                key: key.clone(),
+                slot: Arc::clone(&slot),
+            };
+            (slot, guard)
         };
-        let _guard = key_lock.lock().await;
+        let _guard = slot.lock.lock().await;
 
         // double-check：leader 拨号期间同 key 连接可能已入池（锁外，同上）
         let cached = {
@@ -372,26 +518,101 @@ impl QuinnConnectionPool {
             })??;
         let pooled = PooledConnection::from_owner(owner);
 
-        self.inner.write().insert(key, pooled.clone());
+        self.insert(key, pooled.clone());
         Ok(pooled)
+    }
+
+    /// 入池（容量/空闲淘汰在此执行，GH #25）。
+    ///
+    /// 淘汰顺序：先回收过期无租约条目，再在超限时淘汰最老的无租约条目；
+    /// 全被租用（活跃客户端）时允许暂时超出上限——客户端释放后下次插入即回收。
+    fn insert(&self, key: PoolKey, pooled: PooledConnection) {
+        let mut map = self.inner.write();
+        self.prune_expired(&mut map);
+        while map.len() >= self.limits.max_entries {
+            let victim = map
+                .iter()
+                .filter(|(_, entry)| !entry.is_leased())
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else { break };
+            if let Some(entry) = map.remove(&victim) {
+                Self::close_entry(&entry, b"pool capacity eviction");
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if let Some(previous) = map.insert(key, pooled) {
+            // 同 key 陈旧条目被重建的连接替换：显式关闭旧连接与 endpoint。
+            Self::close_entry(&previous, b"pool entry replaced");
+            self.stale_evictions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 回收**无外部租约**且建链超过 [`PoolLimits::idle_ttl`] 的条目，返回回收数。
+    ///
+    /// 活跃客户端持有的连接（有租约）不会被回收。
+    pub fn prune_idle(&self) -> usize {
+        let mut map = self.inner.write();
+        self.prune_expired(&mut map)
+    }
+
+    fn prune_expired(
+        &self,
+        map: &mut std::collections::HashMap<PoolKey, PooledConnection>,
+    ) -> usize {
+        let victims: Vec<PoolKey> = map
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.is_leased() && entry.created_at.elapsed() > self.limits.idle_ttl
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &victims {
+            if let Some(entry) = map.remove(key) {
+                Self::close_entry(&entry, b"pool idle eviction");
+            }
+        }
+        if !victims.is_empty() {
+            self.evictions.fetch_add(victims.len() as u64, Ordering::Relaxed);
+        }
+        victims.len()
+    }
+
+    /// 显式关闭连接与 endpoint（drop ≠ close，GH #23）。
+    fn close_entry(entry: &PooledConnection, reason: &[u8]) {
+        entry.conn.close(0u32.into(), reason);
+        entry.endpoint.close(0u32.into(), reason);
     }
 
     /// 移除指定 key 的连接（通常由重连逻辑调用）。
     ///
     /// 移除即**显式关闭**连接与 endpoint（drop ≠ close）：否则 socket 与
     /// driver 的释放时机取决于 quinn 内部引用计数（未文档化行为）。
+    /// 同 key 拨号锁由使用者守卫自行退役，此处只清无使用者的残留表项。
     pub fn remove(&self, key: &PoolKey) {
         if let Some(entry) = self.inner.write().remove(key) {
-            entry.conn.close(0u32.into(), b"pool entry removed");
-            entry.endpoint.close(0u32.into(), b"pool entry removed");
+            Self::close_entry(&entry, b"pool entry removed");
         }
+        self.retire_unused_dial_lock(key);
     }
 
     /// 关闭池中所有连接并清空。
+    ///
+    /// 并发进行中的拨号不受影响（其守卫保留），可能在 `clear` 之后把新连接重新入池；
+    /// 无使用者的拨号锁表项一并摘除，有使用者的由各自守卫在释放时摘除（身份校验）。
     pub fn clear(&self) {
         for (_, entry) in self.inner.write().drain() {
-            entry.conn.close(0u32.into(), b"pool cleared");
-            entry.endpoint.close(0u32.into(), b"pool cleared");
+            Self::close_entry(&entry, b"pool cleared");
+        }
+        // 无使用者的表项摘除；有等待者/拨号者的由各自守卫在释放时摘除（身份校验）。
+        self.dial_locks.lock().retain(|_, slot| slot.users.load(Ordering::Acquire) > 0);
+    }
+
+    /// 摘除无使用者的拨号锁表项（有使用者时保留，由守卫自退役）。
+    fn retire_unused_dial_lock(&self, key: &PoolKey) {
+        let mut locks = self.dial_locks.lock();
+        if locks.get(key).is_some_and(|slot| slot.users.load(Ordering::Acquire) == 0) {
+            locks.remove(key);
         }
     }
 

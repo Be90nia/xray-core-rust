@@ -18,8 +18,9 @@ use std::{
 
 use uuid::Uuid;
 use xray_proxy_tuic::{
+    Address, TuicError,
     client::{CongestionControl, TuicClient, TuicConnectOptions},
-    pool::{ConnectionIdentity, PoolKey, QuinnConnectionPool, TransportIdentity},
+    pool::{ConnectionIdentity, PoolKey, PoolLimits, QuinnConnectionPool, TransportIdentity},
     server::TuicMockServer,
 };
 
@@ -425,4 +426,224 @@ async fn connection_survives_runtime_yield_after_dial() {
     conn.send.write_all(b"ping").await.expect("write after yield");
 
     client.close(0u32.into(), b"");
+}
+
+/// 用给定池连接 mock server（同身份；默认选项）。
+async fn connect_via_pool(
+    server_addr: SocketAddr,
+    uuid: Uuid,
+    password: &str,
+    tls: &Arc<rustls::ClientConfig>,
+    options: TuicConnectOptions,
+    pool: &QuinnConnectionPool,
+) -> TuicClient {
+    TuicClient::connect_with(
+        server_addr,
+        "localhost",
+        uuid,
+        password,
+        Arc::clone(tls),
+        options,
+        pool.clone(),
+    )
+    .await
+    .expect("connect failed")
+}
+
+/// GH #25：高 key churn 下 per-key 拨号锁不单调增长——1000 个唯一 key 全部拨号失败后
+/// 池表与拨号锁表都归零。
+#[tokio::test]
+async fn dial_lock_entries_retire_after_failed_dials() {
+    let pool = QuinnConnectionPool::new();
+    let addr: SocketAddr = "127.0.0.1:1".parse().expect("addr");
+
+    for i in 0..1000u32 {
+        let key = PoolKey::new(
+            addr,
+            "localhost",
+            &[b"tuic".to_vec()],
+            ConnectionIdentity {
+                uuid: Uuid::from_u128(u128::from(i)),
+                credential_tag: xray_proxy_tuic::pool::credential_tag("pw"),
+                tls_policy_tag: i as usize,
+                transport: TransportIdentity {
+                    congestion_tag: 0,
+                    brutal_up_bps: 0,
+                    sockopt_tag: u64::from(i),
+                },
+            },
+        );
+        let result = pool
+            .get_or_connect(key, || async {
+                Err(TuicError::Io(std::io::Error::other("dial refused")))
+            })
+            .await;
+        assert!(result.is_err(), "connector 失败必须透传 Err");
+    }
+
+    let stats = pool.stats();
+    assert_eq!(stats.entries, 0, "失败拨号不得留下池条目");
+    assert_eq!(stats.dial_locks, 0, "无使用者后拨号锁表必须归零，实际 {}", stats.dial_locks);
+}
+
+/// GH #25：池容量上限——超限淘汰最老的无租约条目，池大小收敛到 `max_entries`。
+#[tokio::test]
+async fn pool_capacity_evicts_oldest_unleased_entries() {
+    let identities: Vec<(Uuid, String)> =
+        (0..6).map(|i| (Uuid::new_v4(), format!("pw-cap-{i}"))).collect();
+    let (server_addr, cert_der, _accepted, _auth) = start_mock(identities.clone()).await;
+    let tls = make_client_config(&cert_der);
+    let pool = QuinnConnectionPool::with_limits(PoolLimits {
+        max_entries: 2,
+        idle_ttl: Duration::from_secs(300),
+    });
+
+    for (uuid, password) in &identities {
+        // 每个身份一条独立 key；客户端释放后条目无租约。
+        let client = connect_via_pool(
+            server_addr,
+            *uuid,
+            password,
+            &tls,
+            TuicConnectOptions::default(),
+            &pool,
+        )
+        .await;
+        drop(client);
+    }
+
+    assert!(pool.len() <= 2, "池条目必须收敛到上限，实际 {}", pool.len());
+    let stats = pool.stats();
+    assert!(stats.evictions >= 4, "应有容量淘汰，stats={stats:?}");
+    assert_eq!(stats.dial_locks, 0, "拨号结束后锁表必须归零，stats={stats:?}");
+}
+
+/// GH #25：空闲 TTL 淘汰只回收**无租约**条目，并显式关闭连接与 endpoint。
+#[tokio::test]
+async fn idle_ttl_eviction_closes_connection() {
+    let uuid = Uuid::new_v4();
+    let (server_addr, cert_der, _accepted, _auth) =
+        start_mock(vec![(uuid, "pw-idle".to_string())]).await;
+    let tls = make_client_config(&cert_der);
+    let pool = QuinnConnectionPool::with_limits(PoolLimits {
+        max_entries: 8,
+        idle_ttl: Duration::from_millis(50),
+    });
+
+    let client =
+        connect_via_pool(server_addr, uuid, "pw-idle", &tls, TuicConnectOptions::default(), &pool)
+            .await;
+    // 只留 quinn 连接句柄（不占池条目租约），用于观察显式关闭。
+    let conn = client.quinn_conn().clone();
+    assert_eq!(pool.stats().active_leases, 1, "在持有客户端时条目应有租约");
+
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    assert_eq!(pool.prune_idle(), 1, "无租约且超过 TTL 的条目必须被淘汰");
+    assert!(pool.is_empty(), "淘汰后池必须为空");
+    assert!(conn.close_reason().is_some(), "淘汰必须显式关闭连接（drop ≠ close）");
+    assert!(pool.stats().evictions >= 1);
+}
+
+/// GH #25：`remove` 摘除条目并让同 key 重新拨号；`clear` 清空池条目与拨号锁表。
+#[tokio::test]
+async fn remove_and_clear_reset_pool_and_dial_locks() {
+    let uuid = Uuid::new_v4();
+    let (server_addr, cert_der, _accepted, _auth) =
+        start_mock(vec![(uuid, "pw-rm".to_string())]).await;
+    let tls = make_client_config(&cert_der);
+    let options = TuicConnectOptions::default();
+    let pool = QuinnConnectionPool::new();
+
+    let client = connect_via_pool(server_addr, uuid, "pw-rm", &tls, options.clone(), &pool).await;
+    let key = key_for(server_addr, uuid, "pw-rm", &tls, &options);
+    assert_eq!(pool.len(), 1);
+    drop(client);
+
+    pool.remove(&key);
+    assert!(pool.is_empty(), "remove 后池必须为空");
+    assert_eq!(pool.stats().dial_locks, 0, "remove 后拨号锁表必须为空");
+
+    // remove 之后再取同 key 必须重新拨号（不得复活旧条目）。
+    let dialed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dialed_in = Arc::clone(&dialed);
+    let result = pool
+        .get_or_connect(key.clone(), move || async move {
+            dialed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(TuicError::Io(std::io::Error::other("redial probe")))
+        })
+        .await;
+    assert!(result.is_err());
+    assert!(dialed.load(std::sync::atomic::Ordering::SeqCst), "remove 后同 key 必须重新拨号");
+
+    // clear：显式关闭连接并清空两侧记账。
+    let client = connect_via_pool(server_addr, uuid, "pw-rm", &tls, options, &pool).await;
+    let conn = client.quinn_conn().clone();
+    assert_eq!(pool.len(), 1);
+    pool.clear();
+    assert!(pool.is_empty(), "clear 后池必须为空");
+    assert_eq!(pool.stats().dial_locks, 0, "clear 后拨号锁表必须为空");
+    assert!(conn.close_reason().is_some(), "clear 必须显式关闭连接");
+}
+
+/// GH #25：释放一个共享池连接的客户端不得打断另一个；显式 `close` 是**共享关闭**语义
+/// （连接与池条目一并摘除——API 文档已定义）。
+#[tokio::test]
+async fn releasing_one_shared_client_keeps_the_other_alive() {
+    let uuid = Uuid::new_v4();
+    let (server_addr, cert_der, _accepted, _auth) =
+        start_mock(vec![(uuid, "pw-share".to_string())]).await;
+    let tls = make_client_config(&cert_der);
+    let pool = QuinnConnectionPool::new();
+
+    let client_a =
+        connect_via_pool(server_addr, uuid, "pw-share", &tls, TuicConnectOptions::default(), &pool)
+            .await;
+    let client_b =
+        connect_via_pool(server_addr, uuid, "pw-share", &tls, TuicConnectOptions::default(), &pool)
+            .await;
+    assert_eq!(pool.len(), 1, "同身份共用一条连接");
+    assert_eq!(pool.stats().active_leases, 1, "一条被租用的池条目");
+
+    // 释放 A：B 仍能在这条共享连接上开流。
+    drop(client_a);
+    let mut conn = client_b
+        .dial(Address::Ipv4(Ipv4Addr::LOCALHOST, 9))
+        .await
+        .expect("peer release must not break the shared connection");
+    conn.send.write_all(b"ping").await.expect("write on shared connection");
+
+    // 显式 close = 共享关闭（文档语义）。
+    client_b.close(0u32.into(), b"shared close");
+    assert!(pool.is_empty(), "close 必须摘除共享池条目");
+}
+
+/// GH #25：并发同 key 拨号 single-flight——只建一条连接，拨号锁表最终归零。
+#[tokio::test]
+async fn concurrent_same_key_dials_share_one_connection() {
+    let uuid = Uuid::new_v4();
+    let (server_addr, cert_der, accepted, _auth) =
+        start_mock(vec![(uuid, "pw-conc".to_string())]).await;
+    let tls = make_client_config(&cert_der);
+    let pool = QuinnConnectionPool::new();
+    let options = TuicConnectOptions::default();
+
+    let dial = || {
+        let pool = pool.clone();
+        let tls = Arc::clone(&tls);
+        let options = options.clone();
+        async move {
+            TuicClient::connect_with(server_addr, "localhost", uuid, "pw-conc", tls, options, pool)
+                .await
+        }
+    };
+    let (a, b, c, d) = tokio::join!(dial(), dial(), dial(), dial());
+    for (i, result) in [a, b, c, d].into_iter().enumerate() {
+        result.unwrap_or_else(|e| panic!("concurrent dial {i} failed: {e}"));
+    }
+
+    assert_eq!(pool.len(), 1, "同 key 并发拨号只允许一条连接");
+    assert_eq!(pool.stats().dial_locks, 0, "拨号结束后锁表必须归零");
+    assert_eq!(settled_count(&accepted, 1).await, 1, "服务端只应见一条连接（single-flight）");
 }

@@ -17,7 +17,7 @@ use tokio::net::UdpSocket;
 use uuid::Uuid;
 use xray_proxy_tuic::{
     TuicError, client::TuicClient, pool::QuinnConnectionPool, protocol::Address,
-    server::TuicMockServer,
+    server::TuicMockServer, udp::UNI_INBOX_CAP,
 };
 
 /// UDP echo server：收到什么回什么，可选延迟（延迟用于制造乱序/迟到回包）。
@@ -183,5 +183,74 @@ async fn concurrent_requests_each_response_delivered_exactly_once() {
     assert!(got.contains(&b"txn-0002".to_vec()), "txn2 回包必须送达");
     assert_ne!(got[0], got[1], "两个回包不得互投（同一包交付两次）");
 
+    client.close(0u32.into(), b"");
+}
+
+/// GH #26：失败/取消路径不残留等待状态；关联句柄释放后路由登记归零。
+#[tokio::test]
+async fn failed_or_cancelled_udp_operations_leave_no_stale_state() {
+    let (client, _addr) = start_client().await;
+    let assoc = client.dial_udp(0x0042);
+    assert_eq!(client.registered_assocs(), 1, "关联句柄注册一个信箱");
+
+    // 调用方取消：反复在 recv 的 await 点丢弃 future（无回包 ⇒ 每次都停在等待上）。
+    for _ in 0..200 {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), assoc.recv(None)).await.is_err(),
+            "无回包时 recv 必须被外层取消"
+        );
+    }
+    assert_eq!(client.registered_assocs(), 1, "取消不得新增/残留登记");
+    assert_eq!(assoc.queued_responses(), 0, "取消不得残留队列条目");
+
+    // 流错误：连接关闭后每包 open_uni/write 都失败。
+    client.close(0u32.into(), b"test close");
+    for _ in 0..100 {
+        let result = assoc.send(Address::Ipv4(std::net::Ipv4Addr::LOCALHOST, 9), b"x").await;
+        assert!(result.is_err(), "连接关闭后发送必须失败");
+    }
+    assert_eq!(client.registered_assocs(), 1, "发送失败不得新增/残留登记");
+    assert_eq!(assoc.queued_responses(), 0, "发送失败不得残留队列条目");
+
+    drop(assoc);
+    assert_eq!(client.registered_assocs(), 0, "关联句柄释放后路由登记必须归零");
+}
+
+/// GH #26：无读方时信箱队列有硬上界（满则丢最旧），不随发送量增长。
+#[tokio::test]
+async fn inbox_queue_depth_is_bounded_without_reader() {
+    let echo = start_udp_echo_server(Duration::ZERO).await;
+    let (client, _addr) = start_client().await;
+    let assoc = client.dial_udp(0x0043);
+    let target = Address::Ipv4(std::net::Ipv4Addr::LOCALHOST, echo.port());
+
+    // 灌到上限：队列长度只能到达 UNI_INBOX_CAP。
+    let mut filled = false;
+    for _ in 0..(UNI_INBOX_CAP * 4) {
+        if assoc.queued_responses() >= UNI_INBOX_CAP {
+            filled = true;
+            break;
+        }
+        tokio::time::timeout(Duration::from_secs(10), assoc.send(target.clone(), b"fill"))
+            .await
+            .expect("fill send timed out")
+            .expect("fill send failed");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(filled, "回包未填满信箱（上限 {UNI_INBOX_CAP}）");
+
+    // 再灌 50 包（不读）：深度不得增长（丢最旧），登记数不变。
+    for _ in 0..50 {
+        tokio::time::timeout(Duration::from_secs(10), assoc.send(target.clone(), b"overflow"))
+            .await
+            .expect("overflow send timed out")
+            .expect("overflow send failed");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(assoc.queued_responses(), UNI_INBOX_CAP, "信箱必须是有界的");
+    assert_eq!(client.registered_assocs(), 1);
+
+    drop(assoc);
+    assert_eq!(client.registered_assocs(), 0);
     client.close(0u32.into(), b"");
 }
