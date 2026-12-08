@@ -115,18 +115,14 @@ impl ChunkSizeDecoder for AEADChunkSizeParser {
             return Err(CryptoError::EncryptionError("decrypted chunk size too short".into()));
         }
         let plain = u16::from_be_bytes([decrypted[0], decrypted[1]]);
-        // wire 契约：size 字段 = total − overhead，而写侧的 total 是 uint16
-        // ⇒ 合法 plain ≤ u16::MAX − overhead。越界 plain 只可能来自畸形/越界尺寸头：
-        // Go 读侧按 uint16 回绕成 0..15、再在后续 AEAD 校验处失败；这里在算术处用
-        // u32 中间量显式判定上界并拒绝（debug/release 同结果，不回绕成短 chunk，
-        // 否则畸形尺寸会被当成正常小帧造成流解析 desync）。
-        let overhead = self.auth.overhead();
-        let total = u32::from(plain) + overhead as u32;
-        u16::try_from(total).map_err(|_| {
-            CryptoError::EncryptionError(format!(
-                "chunk size field overflow: plain {plain} + overhead {overhead} exceeds u16"
-            ))
-        })
+        // wire 契约（Go `AEADChunkSizeParser.Decode` = uint16 回绕）：size 字段存
+        // `payload − overhead`，读侧按 uint16 模加还原 payload。映射是 u16 上的
+        // 加减常量双射 ⇒ payload 0..=65535 全部合法（0..15 与 65520..65535 编码后
+        // 落在 plain 0xFFF0..=0xFFFF；payload 0 = terminator (终止帧)）。这里用 wrapping_add
+        // 显式复刻 Go 的模语义，debug/release 同结果（普通加法在 debug 会 panic）。
+        // 拒绝越界会把 Go 的 0..15 字节小帧和终止帧判成畸形 ⇒ 流 desync，故不 reject。
+        let total = plain.wrapping_add(self.auth.overhead() as u16);
+        Ok(total)
     }
 }
 
@@ -136,10 +132,10 @@ impl ChunkSizeEncoder for AEADChunkSizeParser {
     }
 
     fn encode(&self, size: u16, b: &mut [u8]) {
-        // Go `/common/crypto/chunk.go` 是 `size - uint16(overhead)`：写侧可能传入
-        // 小于 overhead 的 size（`ChunkStreamWriter` 传裸载荷长度，0/1 字节 chunk
-        // 即如此），Go 回绕后由读侧同域加回。这里用 wrapping_sub 逐字节复刻 Go，
-        // 而不是在 debug 构建里 panic；生产 auth 写侧的 size 恒 ≥ overhead。
+        // Go `/common/crypto/chunk.go` 是 `size - uint16(overhead)`：写侧传裸载荷
+        // 长度（`ChunkStreamWriter` 传 slice.Len()），0..15 字节小帧与终止帧的
+        // size < overhead，Go 回绕成 0xFFF0..=0xFFFF 再封。这里用 wrapping_sub
+        // 逐字节复刻（不是 debug panic），读侧 wrapping_add 是同一双射的逆。
         let plain_size = size.wrapping_sub(self.auth.overhead() as u16);
         let bytes = plain_size.to_be_bytes();
         // Go 同款 `common.Must(err)`：seal 失败只可能是 nonce 长度配置错误
@@ -648,40 +644,66 @@ mod tests {
     }
 
     #[test]
-    fn aead_size_field_rejects_wrapped_overflow() {
-        // plain 0xFFF0 / 0xFFF1 / 0xFFFF 在 Go 读侧按 uint16 回绕成 0 / 1 / 15。
-        // 写侧 total 存 uint16 ⇒ plain ≤ 65519，越界值只可能是畸形尺寸头：Rust 在
-        // 算术处显式拒绝（checked 中间量，debug/release 同结果），不回绕成短 chunk
-        // （否则畸形尺寸会被当成正常小帧，造成流解析 desync）。
+    fn aead_size_field_wrapped_payloads_match_go_kat() {
+        // Go 基准（`AEADChunkSizeParser` + AES-128-GCM 零 key/静态零 nonce，同
+        // `make_aead_parser`）逐字节生成的 wire：payload 0..=15 < overhead ⇒ 写侧
+        // uint16 回绕成 0xFFF0..=0xFFFF，读侧同域回绕还原；payload 0 = 终止帧。
+        // 拒绝这些值会把 Go 的小帧/终止帧判成畸形（GH #668 修正）。
         let parser = make_aead_parser();
-        for (wire_hex, go_wraps_to) in [
-            ("fc78509899da2e6dbdc9ddb3de89558b950d", 0u16),
-            ("fc79682967090e5ad4aacfbe34826fc319b4", 1),
-            ("fc77fc02977acf52e8f833fd18e1203457eb", 15),
-        ] {
-            let err = ChunkSizeDecoder::decode(&parser, &hex_bytes(wire_hex)).unwrap_err();
-            assert!(
-                err.to_string().contains("overflow"),
-                "plain -> Go wraps to {go_wraps_to}, Rust must reject with overflow: {err}"
+        let sb = ChunkSizeEncoder::size_bytes(&parser) as usize;
+        let vectors: [(u16, &str); 17] = [
+            (0, "fc78509899da2e6dbdc9ddb3de89558b950d"),
+            (1, "fc79682967090e5ad4aacfbe34826fc319b4"),
+            (2, "fc7a21fb647c6e036f0ff9a80a9f211a8c7f"),
+            (3, "fc7b194a9aaf4e34066ceba5e0941b5200c6"),
+            (4, "fc7cb25f6296aeb01845958476a5bca9a7e9"),
+            (5, "fc7d8aee9c458e87712687899cae86e12b50"),
+            (6, "fc7ec33c9f30eedeca83b19fa2b3c838be9b"),
+            (7, "fc7ffb8d61e3cee9a3e0a39248b8f2703222"),
+            (8, "fc7057176f432fd6f6d14ddc8ed087cff0c4"),
+            (9, "fc716fa691900fe19fb25fd164dbbd877c7d"),
+            (10, "fc72267492e56fb8241769c75ac6f35ee9b6"),
+            (11, "fc731ec56c364f8f4d747bcab0cdc916650f"),
+            (12, "fc74b5d0940faf0b535d05eb26fc6eedc220"),
+            (13, "fc758d616adc8f3c3a3e17e6ccf754a54e99"),
+            (14, "fc76c4b369a9ef65819b21f0f2ea1a7cdb52"),
+            (15, "fc77fc02977acf52e8f833fd18e1203457eb"),
+            (65519, "fc57e23d4d1ec9bfc49a724059866925c0cf"),
+        ];
+        for (size, wire_hex) in vectors {
+            let wire = hex_bytes(wire_hex);
+            let mut buf = vec![0u8; sb];
+            ChunkSizeEncoder::encode(&parser, size, &mut buf);
+            assert_eq!(to_hex(&buf), wire_hex, "encode(size={size})");
+            assert_eq!(
+                ChunkSizeDecoder::decode(&parser, &wire).unwrap(),
+                size,
+                "decode(size={size})"
             );
         }
     }
 
-    #[test]
-    fn aead_size_field_encode_wraps_like_go_chunk_writer() {
-        // `ChunkStreamWriter` 传裸载荷长度（0/1 字节 chunk < overhead）：Go 写侧按
-        // uint16 回绕成 0xFFF0/0xFFF1 再封，字节必须一致（读侧同域加回）。生产
-        // auth 写侧的 size 恒 ≥ overhead，不触发回绕。
-        let parser = make_aead_parser();
-        let sb = ChunkSizeEncoder::size_bytes(&parser) as usize;
-        for (size, wire_hex) in [
-            (0u16, "fc78509899da2e6dbdc9ddb3de89558b950d"),
-            (1, "fc79682967090e5ad4aacfbe34826fc319b4"),
-        ] {
-            let mut buf = vec![0u8; sb];
-            ChunkSizeEncoder::encode(&parser, size, &mut buf);
-            assert_eq!(to_hex(&buf), wire_hex, "encode(size={size}) must match Go wrap");
-        }
+    /// 空 MultiBuffer 写一轮 size=0 终止帧（Go `WriteMultiBuffer` 同）；AEAD 写侧
+    /// 回绕封 0xFFF0，Rust 读侧回绕还原 0 → 干净 EOF（debug/release 一致，GH #668）。
+    #[tokio::test]
+    async fn aead_empty_stream_writes_terminal_frame_and_reads_as_eof() {
+        let (encoder, decoder) = make_aead_parser_pair();
+        let mut out = VecWriter { data: Vec::new() };
+        ChunkStreamWriter::new(Box::new(encoder), &mut out)
+            .write_multi_buffer(MultiBuffer::new())
+            .await
+            .unwrap();
+        assert_eq!(to_hex(&out.data), "fc78509899da2e6dbdc9ddb3de89558b950d");
+
+        let (pipe_r, mut pipe_w) = xray_buf::pipe::new();
+        pipe_w
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(out.data)))
+            .await
+            .unwrap();
+        pipe_w.shutdown();
+        let mut br = BufferedReader::new(Box::new(pipe_r));
+        let mut reader = ChunkStreamReader::new(Box::new(decoder), &mut br);
+        assert!(matches!(reader.read_multi_buffer().await, Err(io::Error::Eof)));
     }
 
     #[test]

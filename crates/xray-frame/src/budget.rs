@@ -288,11 +288,13 @@ pub const TOKIO_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 /// xmc 池**单列分账，不入本条款**。
 pub const NEW_POOLS_TOTAL_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// xray-buf 分层池**进程级**字节预算（**已落地**：`xray_buf::alloc::POOL_BYTE_BUDGET`
+/// xray-buf **分片池**字节预算（**已落地**：`xray_buf::alloc::SHARD_POOL_BYTE_BUDGET`
 /// = 8MiB，交叉断言钉住；xray-buf 常量本体属另一票，本簿只登记不改值）。
 ///
 /// 全局面 = 本值 + **核数 × 128KiB thread_local**（`xray_buf::alloc::TLS_BYTE_BUDGET`，
-/// PM-07 公式口径；预算门按 `available_parallelism()` 折算）。
+/// PM-07 公式口径；预算门按 `available_parallelism()` 折算）。分片池与 TLS 缓存是
+/// 两本独立账（GH #681 契约：8MiB 只钉分片；TLS 按参与线程数线性叠加），
+/// 二者之和 = [`xray_buf::alloc::max_retention_bytes`]。
 pub const XRAY_BUF_POOL_TOTAL_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// splithttp 进程级共享块池字节预算（**已落地**：

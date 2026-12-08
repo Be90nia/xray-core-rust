@@ -208,17 +208,19 @@ fn release_slots(bufs: &mut [Option<Buffer>; MAX_READV]) {
 // ========== ReadVReader（Go readv_reader.go:53-145） ==========
 
 /// k16um A3 升窗状态转移（纯函数）：给定当前 `(block_size, full_streak)` 与本轮
-/// 观测 `(n, total_cap, count)`，返回新 `(block_size, full_streak)`。
+/// 观测 `(n, total_cap, observed)`，返回新 `(block_size, full_streak)`。
+/// `observed` = 本轮**实际填满的缓冲数**（不是下一轮分配策略 [`AllocStrategy::current`]，
+/// 见 GH #649：`current==4` 的一轮读满 4 缓冲时，调整后的策略 8 不等于观测 4）。
 /// [`ReadVReader::note_round`] 是它在 reader 状态上的薄封装。
 fn next_read_block(
     block_size: usize,
     full_streak: u32,
     n: usize,
     total_cap: usize,
-    count: u32,
+    observed: u32,
 ) -> (usize, u32) {
     if n == total_cap {
-        if count as usize >= MAX_READV {
+        if observed as usize >= MAX_READV {
             let streak = full_streak + 1;
             let bs = if streak >= FULL_STREAK_TO_UPGRADE && block_size < READ_BLOCK_MAX {
                 READ_BLOCK_MAX
@@ -336,13 +338,16 @@ impl ReadVReader {
 
     /// 一轮读取结束后的块尺寸升降窗判定（k16um A3）。
     ///
-    /// - 顶格满载（`count == MAX_READV` 且 `n == total_cap`）连续 [`FULL_STREAK_TO_UPGRADE`] 轮 →
-    ///   块升 [`READ_BLOCK_MAX`]；
+    /// - 顶格满载（`observed == MAX_READV` 且 `n == total_cap`）连续 [`FULL_STREAK_TO_UPGRADE`] 轮
+    ///   → 块升 [`READ_BLOCK_MAX`]；
     /// - 显著欠载（`n < total_cap / 2`）→ 回落 [`alloc::DEFAULT_SIZE`]；
     /// - 其余（爬升期满载 / 半载以上欠载）维持现状。
-    fn note_round(&mut self, n: usize, total_cap: usize, count: u32) {
+    ///
+    /// `observed` 是本轮**实际填满的缓冲数**（观测值），与本轮结束后为下一轮选定的
+    /// 分配策略无关——两者混用会让「4 缓冲读满」冒充 8 缓冲顶格轮（GH #649）。
+    fn note_round(&mut self, n: usize, total_cap: usize, observed: u32) {
         let (block_size, full_streak) =
-            next_read_block(self.block_size, self.full_streak, n, total_cap, count);
+            next_read_block(self.block_size, self.full_streak, n, total_cap, observed);
         self.block_size = block_size;
         self.full_streak = full_streak;
     }
@@ -400,11 +405,14 @@ impl ReadVReader {
         }
 
         let mb = distribute_slots(n, &mut bufs, &lens, n_iov);
-        // Go :143：多缓冲读按实填缓冲数调整。
-        self.alloc.adjust(mb.buffer_count() as u32);
+        // 本轮观测 = 实际填满的缓冲数（distribute 已释放尾部空槽）。
+        let observed = mb.buffer_count() as u32;
+        // Go :143：多缓冲读按实填缓冲数调整**下一轮**分配策略。
+        self.alloc.adjust(observed);
         // 块尺寸升窗判定：顶格满载连续命中 → 升 64KB；显著欠载 → 回落（k16um A3）。
+        // 观测值（本轮的 observed）与策略（下一轮的 alloc.current）分开传入（GH #649）。
         let total_cap = n_bufs * self.block_size;
-        self.note_round(n, total_cap, self.alloc.current());
+        self.note_round(n, total_cap, observed);
         Ok(mb)
     }
 
@@ -429,9 +437,9 @@ impl ReadVReader {
         if n >= cap {
             self.alloc.adjust(1);
         }
-        // 块尺寸升窗判定与多缓冲路径同源；count==1 时升窗分支天然不触发，
-        // 只保留显著欠载回落语义（k16um A3）。
-        self.note_round(n, cap, self.alloc.current());
+        // 块尺寸升窗判定与多缓冲路径同源；本轮观测恒为 1 个缓冲 ⇒ 升窗分支天然
+        // 不触发，只保留显著欠载回落语义（k16um A3）。
+        self.note_round(n, cap, 1);
         let mut mb = MultiBuffer::with_capacity(1);
         mb.push(buf);
         Ok(mb)
@@ -833,5 +841,70 @@ mod tests {
         );
         // 显著欠载：回落 8KB + streak 清零
         assert_eq!(next_read_block(READ_BLOCK_MAX, 2, 4, cap64, 1), (base, 0));
+    }
+
+    /// GH #649：观测值（本轮填满的缓冲数）不得用「下一轮分配策略」冒充。
+    #[test]
+    fn note_round_observed_differs_from_next_strategy() {
+        let base = alloc::DEFAULT_SIZE;
+        // current==4 的一轮读满 4 缓冲：策略将翻到 8，但观测只有 4 ⇒ 不计 streak。
+        let cap4 = 4 * base;
+        assert_eq!(next_read_block(base, 0, cap4, cap4, 4), (base, 0));
+        // 随后一轮真 8 缓冲满载：streak 只到 1（两轮里只有一轮真顶格），不升窗。
+        let cap8 = MAX_READV * base;
+        assert_eq!(next_read_block(base, 0, cap8, cap8, 8), (base, 1));
+        // 再一轮真顶格才升窗。
+        assert_eq!(next_read_block(base, 1, cap8, cap8, 8), (READ_BLOCK_MAX, 2));
+        // 策略 8 但只读满 6 缓冲：不升窗、streak 不前进（半载以上欠载维持）。
+        assert_eq!(next_read_block(base, 1, cap8 * 3 / 4, cap8, 6), (base, 1));
+    }
+
+    /// GH #649 端到端：预置 1/2/4/8/8 个满缓冲的字节流（每轮最多读走本轮 iovec
+    /// 容量）。第 4 轮（8 缓冲满载）之前只有「4 缓冲满载」一轮 ⇒ 不得升窗；
+    /// 旧实现把第 3 轮的策略 8 当观测，会在第 4 轮凑满 streak 提前升 64KB。
+    #[tokio::test]
+    async fn read_block_ignores_promoted_strategy_as_observation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let per_round = [8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024, 64 * 1024];
+        let total: usize = per_round.iter().sum();
+        use tokio::io::AsyncWriteExt;
+        let writer = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(&vec![0x5Au8; total]).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let (sock, _) = listener.accept().await.unwrap();
+        let (rd, _wr) = sock.into_split();
+        let mut reader = ReadVReader::new(rd);
+        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+            .await
+            .expect("writer finished")
+            .unwrap();
+
+        for (i, want) in per_round.iter().enumerate() {
+            let mb = tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_multi())
+                .await
+                .expect("read timeout")
+                .expect("read ok");
+            assert_eq!(mb.len(), *want, "round {i} 必须按本轮 iovec 容量读满");
+            if i < 4 {
+                assert_eq!(
+                    reader.read_block_size(),
+                    alloc::DEFAULT_SIZE,
+                    "round {i} 后不得升窗（4 缓冲满载不是 8 缓冲顶格轮）"
+                );
+            }
+        }
+        // 第 5 轮真顶格（block 仍 8KB → 8×8KB）才满足两连顶格。
+        assert_eq!(reader.read_block_size(), READ_BLOCK_MAX, "两轮真顶格后升 64KB");
+
+        let mb = tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_multi())
+            .await
+            .expect("read timeout")
+            .expect("read ok");
+        assert!(mb.is_empty(), "EOF 应产出空 MultiBuffer");
     }
 }

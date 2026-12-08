@@ -32,33 +32,49 @@ pub const SHARD_COUNT: usize = 8;
 
 /// 全局池每分片每层上限：超出直接丢弃，防高水位无限堆积。
 /// 8 分片 × 64 块：tier0 上限 1MB、tier3 上限 32MB、tier4 上限 64MB。
-/// **总字节仍由 [`POOL_BYTE_BUDGET`] 统收**（跨层跨分片的合计上界，8 MB）。
+/// **总字节仍由 [`SHARD_POOL_BYTE_BUDGET`] 统收**（跨层跨分片的合计上界，8 MB；
+/// TLS 线程缓存不计入该账，见该常量文档）。
 pub const SHARD_MAX_PER_TIER: usize = 64;
 
 /// 惰性收缩间隔（近似 Go sync.Pool 被 GC 周期性清池的节奏）。
 const SWEEP_INTERVAL_MS: u64 = 60_000;
 
-/// 池**常驻总字节**预算（bd f516k）：按件上限（[`SHARD_MAX_PER_TIER`] × 8 分片，
-/// 再叠加各线程 TLS 缓存）理论可达 ~116 MB，与 256 MB 小机场的 96 MB xray 预算
-/// 无关（`reports/audit-2026-11-04/MEMORY-BUDGET-256MB.md` §1）。本常量把 TLS 缓存
-/// 与全部分片的字节总和钉死，**超限归还即丢弃**（块归还系统，不累积）。
-/// 实测稳态 0.3–0.7 MB，远低于本上界 ⇒ 热路径复用率不受影响。
-pub const POOL_BYTE_BUDGET: usize = 8 * 1024 * 1024;
+/// **分片池**常驻字节预算（bd f516k；契约口径见 GH #681）：8 个全局分片的
+/// **合计**常驻上界，超限归还即丢弃（块归还系统，不累积）。
+///
+/// **口径（纠正旧文档）**：本值**只钉分片**，不含各线程 TLS 缓存——TLS 缓存的
+/// 128 KiB/线程配额在 [`TLS_BYTE_BUDGET`] 里独立执行（thread_local 计数、无全局
+/// 原子，见 [`SHARD_BYTE_BUDGET`] 的 why 注释）。因此**进程常驻上界** =
+/// `SHARD_POOL_BYTE_BUDGET + TLS_BYTE_BUDGET × 参与线程数`（参与线程 = 调用过
+/// alloc/release 的 OS 线程：tokio worker + spawn_blocking + 调用方线程）。线程
+/// 退出时 thread_local 随之 drop，其 TLS 块即时还给系统。
+/// 台账口径见 `xray_frame::budget::XRAY_BUF_POOL_TOTAL_MAX_BYTES`（按核数折算
+/// 全局面并逐项上报）。实测稳态 0.3–0.7 MB 分片 + 每线程 ≤128 KiB。
+pub const SHARD_POOL_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 
-/// 每分片字节预算 = [`POOL_BYTE_BUDGET`] / [`SHARD_COUNT`]（静态均分，8 MiB / 8 = 1 MiB）。
+/// 每分片字节预算 = [`SHARD_POOL_BYTE_BUDGET`] / [`SHARD_COUNT`]（静态均分，8 MiB / 8 = 1 MiB）。
 ///
 /// **为什么记账放在分片内、不在全局**（别改回全局原子——审计裁定过的形态，bd f516k）：
 /// 全局单一原子会让所有线程的借还打同一条 cache line ⇒ 跨核乒乓；且 CAS 形态的
 /// `fetch_update` 是重试循环，不是单条指令。分片计数住在 `Shard` 里，借还本来就取
 /// 该分片的锁 ⇒ 记账是**锁内一拍普通加减**，零共享写、零 CAS、零额外同步。
-/// 上界仍硬：各分片 ≤ 1 MiB ⇒ 合计 ≤ [`POOL_BYTE_BUDGET`]（静态均分只会更保守）。
+/// 上界仍硬：各分片 ≤ 1 MiB ⇒ 分片合计 ≤ [`SHARD_POOL_BYTE_BUDGET`]（静态均分只会更保守）。
 /// 代价：单分片偏热时可能先撞自己的 1 MiB 而别的分片有空余（轻微利用率损失），
 /// 稳态总量 0.3–0.7 MB ⇒ 远达不到。全局合计只按需读侧求和（不进热路径）。
-pub const SHARD_BYTE_BUDGET: usize = POOL_BYTE_BUDGET / SHARD_COUNT;
+pub const SHARD_BYTE_BUDGET: usize = SHARD_POOL_BYTE_BUDGET / SHARD_COUNT;
 
-/// TLS 缓存单线程字节预算（thread_local 计数，无原子）：128 KiB/线程。超限的归还
-/// 不进 TLS（还会继续试分片）；全局影响 = 每线程至多占 [`TLS_BYTE_BUDGET`]。
+/// TLS 缓存**单线程**字节预算（thread_local 计数，无全局原子）：128 KiB/线程。
+/// 超限的归还跳过 TLS（继续试分片）。进程常驻上界因而按线程数线性叠加：
+/// `SHARD_POOL_BYTE_BUDGET + TLS_BYTE_BUDGET × 参与线程数`（见前者的口径注释）。
 pub const TLS_BYTE_BUDGET: usize = 128 * 1024;
+
+/// 进程常驻池内存的最坏上界（诊断/台账用，GH #681）：分片预算 + 每线程 TLS 配额 ×
+/// 参与线程数。`threads` = 实际可能触碰池的 OS 线程数（tokio worker + blocking +
+/// 调用方线程）；缺省台账按核数折算（`xray_frame::budget`）。
+#[must_use]
+pub const fn max_retention_bytes(threads: usize) -> usize {
+    SHARD_POOL_BYTE_BUDGET + TLS_BYTE_BUDGET * threads
+}
 
 /// 因字节上界而丢弃的归还款（可观测：上界拒绝不得静默）。**只挂在丢弃分支**
 /// （罕见路径），成功路径零触碰；`clear()` 不归零（单向事实计数，归零会让并行
@@ -307,13 +323,17 @@ pub fn clear() {
 ///
 /// **读侧逐分片求和**（8 分片 ≤ O(8) 逐片取锁，非热路径、零分配）——诊断/巡检
 /// 面专用，**禁进借还热路径**（热路径的分片字节记账见 [`SHARD_BYTE_BUDGET`]）。
+///
+/// 两项字节面分开报（GH #681）：[`Self::shard_bytes`] 是全局硬掌管的预算，
+/// [`Self::tls_bytes`] 是**本线程**的 TLS 配额（无全局账本）；进程上界按
+/// [`max_retention_bytes`] 折算。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolStats {
     /// 全局分片常驻字节合计（`Σ shard.bytes`——只统计经 `release` 入池的标准
     /// 容量块；TLS 缓存不计入，见 [`PoolStats::tls_bytes`]）。
-    pub resident_bytes: u64,
+    pub shard_bytes: u64,
     /// 全局分片常驻块数合计。
-    pub resident_blocks: u64,
+    pub shard_blocks: u64,
     /// **本线程** TLS 缓存字节（thread_local 各线程私有；其他线程的 TLS 不在
     /// 本读数——进程级 TLS 合计 = 各线程自报求和，无全局账本）。
     pub tls_bytes: u64,
@@ -324,16 +344,16 @@ pub struct PoolStats {
 
 /// 池状态快照（诊断读口）：调用即取各分片锁求和 + 读本线程 TLS 计数。
 pub fn stats() -> PoolStats {
-    let mut resident_bytes = 0u64;
-    let mut resident_blocks = 0u64;
+    let mut shard_bytes = 0u64;
+    let mut shard_blocks = 0u64;
     for shard_mutex in &SHARDS {
         let shard = shard_mutex.lock();
-        resident_bytes += shard.bytes as u64;
-        resident_blocks += shard.tiers.iter().map(Vec::len).sum::<usize>() as u64;
+        shard_bytes += shard.bytes as u64;
+        shard_blocks += shard.tiers.iter().map(Vec::len).sum::<usize>() as u64;
     }
     PoolStats {
-        resident_bytes,
-        resident_blocks,
+        shard_bytes,
+        shard_blocks,
         tls_bytes: TLS_CACHE_BYTES.get() as u64,
         dropped_over_budget: DROPPED_OVER_BUDGET.load(Ordering::Relaxed),
     }
@@ -547,7 +567,7 @@ mod tests {
     }
 
     /// 总字节上界（bd f516k，分片记账形态）：每分片常驻 ≤ [`SHARD_BYTE_BUDGET`]
-    /// （合计 ⇒ [`POOL_BYTE_BUDGET`]），超限归还**被丢弃且计数可见**（禁静默累积）。
+    /// （合计 ⇒ [`SHARD_POOL_BYTE_BUDGET`]），超限归还**被丢弃且计数可见**（禁静默累积）。
     /// **反向自检锚点**：删掉 `release` 里的 `shard.bytes + capacity <= SHARD_BYTE_BUDGET`
     /// 闸，本断言必红（驻留会越过每分片 1 MB）。
     ///
@@ -579,8 +599,8 @@ mod tests {
             shard_bytes_total += bytes;
         }
         assert!(
-            shard_bytes_total <= POOL_BYTE_BUDGET,
-            "分片合计 {shard_bytes_total} 字节超总预算 {POOL_BYTE_BUDGET}"
+            shard_bytes_total <= SHARD_POOL_BYTE_BUDGET,
+            "分片合计 {shard_bytes_total} 字节超分片总预算 {SHARD_POOL_BYTE_BUDGET}"
         );
         assert!(
             DROPPED_OVER_BUDGET.load(Ordering::Relaxed) > dropped_before,
@@ -623,7 +643,7 @@ mod tests {
     // ── 池可观测性（bd a7snv）：stats() 读数与归还状态配平 ────────────────
 
     /// TLS 收满预算后余量落分片：`stats()` 的 `tls_bytes`（本线程精确）与
-    /// `resident_bytes`（全局下界——分片会被并行测试归还污染，只断言增量下界）
+    /// `shard_bytes`（全局下界——分片会被并行测试归还污染，只断言增量下界）
     /// 各归其位；`dropped_over_budget` 走增量口径（`clear()` 不归零）。
     #[test]
     fn stats_reports_tls_and_resident_ledger() {
@@ -631,7 +651,7 @@ mod tests {
         clear();
         // 冻结 sweep（同 `test_shard_release_cap`：真实墙钟中途减半会破坏读数）
         LAST_SWEEP_MS.store(u64::MAX - 1, Ordering::Relaxed);
-        let resident_before = stats().resident_bytes;
+        let resident_before = stats().shard_bytes;
 
         // 3 块 64 KiB：TLS 预算 128 KiB 收前 2 块，第 3 块落分片（远低于分片
         // 字节预算 ⇒ 零丢弃）。
@@ -643,12 +663,12 @@ mod tests {
         let s = stats();
         assert_eq!(s.tls_bytes, 2 * TIER_SIZES[3] as u64, "本线程 TLS 收 2 块（128 KiB 预算内）");
         assert!(
-            s.resident_bytes >= resident_before + TIER_SIZES[3] as u64,
+            s.shard_bytes >= resident_before + TIER_SIZES[3] as u64,
             "第 3 块必须落分片（resident {} ≥ {} + 64 KiB）",
-            s.resident_bytes,
+            s.shard_bytes,
             resident_before
         );
-        assert!(s.resident_blocks >= 1, "分片常驻块数随归还增长");
+        assert!(s.shard_blocks >= 1, "分片常驻块数随归还增长");
         assert_eq!(
             s.dropped_over_budget,
             DROPPED_OVER_BUDGET.load(Ordering::Relaxed),
@@ -656,7 +676,53 @@ mod tests {
         );
 
         clear();
-        assert_eq!(stats().resident_bytes, 0, "clear 后分片常驻归零");
-        assert_eq!(stats().resident_blocks, 0, "clear 后分片块数归零");
+        assert_eq!(stats().shard_bytes, 0, "clear 后分片常驻归零");
+        assert_eq!(stats().shard_blocks, 0, "clear 后分片块数归零");
+    }
+
+    /// GH #681：多 OS 线程归还最大档块，进程聚合常驻（分片 + 各线程 TLS）不得越过
+    /// 「分片预算 + 每线程 TLS 配额 × 线程数」；线程退出后其 TLS 不计入。
+    /// **反向自检锚点**：把 TLS 收块也计入分片账、或放宽 TLS 配额，本断言必红。
+    #[test]
+    fn aggregate_retention_bounded_across_threads() {
+        let _g = POOL_TEST_LOCK.lock();
+        clear();
+        // 冻结 sweep（真实墙钟中途减半会破坏上界读数）
+        LAST_SWEEP_MS.store(u64::MAX - 1, Ordering::Relaxed);
+        const THREADS: usize = 8;
+        // 每线程 2 MiB：TLS 只收 1 块（128 KiB 配额 / 128 KiB 层），余量进分片。
+        const BLOCKS: usize = 16;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..BLOCKS {
+                        release(alloc(TIER_SIZES[4]));
+                    }
+                    TLS_CACHE_BYTES.with(|b| b.get())
+                })
+            })
+            .collect();
+        let tls_total: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+
+        assert!(
+            tls_total <= THREADS * TLS_BYTE_BUDGET,
+            "各线程 TLS 合计 {tls_total} 超 {THREADS} × 128 KiB 配额"
+        );
+        let s = stats();
+        assert!(
+            s.shard_bytes as usize <= SHARD_POOL_BYTE_BUDGET,
+            "分片常驻 {} 超分片预算 {SHARD_POOL_BYTE_BUDGET}",
+            s.shard_bytes
+        );
+        assert!(
+            s.shard_bytes as usize + tls_total <= max_retention_bytes(THREADS),
+            "进程聚合常驻 {} 超台账上界 {}",
+            s.shard_bytes as usize + tls_total,
+            max_retention_bytes(THREADS)
+        );
+        // 线程退出即 drop 其 TLS 缓存；当前线程从未归还 ⇒ 本线程读数 0。
+        assert_eq!(s.tls_bytes, 0, "主线程未归还，TLS 读数应为 0");
+        clear();
+        assert_eq!(stats().shard_bytes, 0, "clear 后分片常驻归零");
     }
 }
