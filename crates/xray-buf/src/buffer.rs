@@ -830,7 +830,7 @@ mod tests {
         buf.release();
         drop(buf);
         let after = alloc::stats();
-        assert_eq!(after.resident_blocks, before.resident_blocks, "外部块不得入全局分片池");
+        assert_eq!(after.shard_blocks, before.shard_blocks, "外部块不得入全局分片池");
         assert_eq!(after.tls_bytes, before.tls_bytes, "外部块不得入 TLS 缓存");
     }
 

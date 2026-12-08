@@ -2500,17 +2500,22 @@ mod tests {
         );
     }
 
-    /// xray-buf 分层池进程级预算与实现**同一常量**（bd sgdwm/PM-04「宪法破」的
-    /// 主体：8MiB 单列分账）；thread_local 单线程配额 128KiB 一并钉（PM-07
-    /// 公式口径的成员）。
+    /// xray-buf 分层池分片预算与实现**同一常量**（bd sgdwm/PM-04「宪法破」的
+    /// 主体：8MiB 单列分账；GH #681 起口径明确为「分片池」）；thread_local
+    /// 单线程配额 128KiB 一并钉（PM-07 公式口径的成员），并钉进程上界算式。
     #[test]
     fn xray_buf_pool_ledger_matches_impl() {
         assert_eq!(
             XRAY_BUF_POOL_TOTAL_MAX_BYTES,
-            xray_buf::alloc::POOL_BYTE_BUDGET,
-            "xray-buf 池进程级预算与本登记簿不一致：两处同步改（bd sgdwm）"
+            xray_buf::alloc::SHARD_POOL_BYTE_BUDGET,
+            "xray-buf 分片池预算与本登记簿不一致：两处同步改（bd sgdwm）"
         );
         assert_eq!(xray_buf::alloc::TLS_BYTE_BUDGET, 128 * 1024, "PM-07 公式成员");
+        assert_eq!(
+            xray_buf::alloc::max_retention_bytes(4),
+            XRAY_BUF_POOL_TOTAL_MAX_BYTES + 4 * xray_buf::alloc::TLS_BYTE_BUDGET,
+            "GH #681：进程上界 = 分片预算 + 每线程 TLS × 线程数"
+        );
     }
 
     /// splithttp 进程级共享块池与实现**同一常量**（bd sgdwm：pub(super)→pub
