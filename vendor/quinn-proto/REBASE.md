@@ -41,6 +41,29 @@
 **已知冲突（不影响 CI）**：上游单测 `src/tests/mod.rs::datagram_unsupported` 断言「对端未广告
 ⇒ `max_size() == None`」，与本 patch 语义相反 —— 0.11.18 起即如此，vendor 单测不进本仓测试面。
 
+## 第二个 patch 面（GH #231，2026-12-09）：DATAGRAM 单帧上限 ⊥ 收包队列预算
+
+上游把**同一个** `TransportConfig::datagram_receive_buffer_size` 同时用作：
+
+1. TP `max_datagram_frame_size` 广告值（`src/transport_parameters.rs`），决定对端单帧上限；
+2. 本地单帧准入判据 + 入站队列字节窗口（`src/connection/datagrams.rs::DatagramState::received`），
+   超窗即丢最旧。
+
+hysteria 需要「单帧 = 对端物理上限（≈1474B，bd x8vsd）」而「队列预算 = 多包突发（64 KiB，
+GH #231）」——两用同一个值 ⇒ 单帧窗口下背靠背两包必丢先到的那个。故新增**独立旋钮**：
+
+| 文件 | hunk |
+|---|---|
+| `src/config/transport.rs` | 新字段 `max_datagram_frame_size: Option<usize>` + `pub fn max_datagram_frame_size(Option<usize>)` setter + `Default::default()` 置 `None` + `Debug` 输出一项 |
+| `src/transport_parameters.rs` | 广告值 = `datagram_receive_buffer_size.map(|x| max_datagram_frame_size.unwrap_or(x))`（datagrams 关闭时 TP 仍缺席） |
+| `src/connection/datagrams.rs` | `received(.., window, max_frame_size)`: 单帧准入按 `max_frame_size.unwrap_or(window)`，队列循环仍按 `window` |
+| `src/connection/mod.rs` | 唯一调用点补传 `self.config.max_datagram_frame_size` |
+
+`None` 时逐字节等价上游行为（frame 上限 = 队列预算）。守卫测试：
+`crates/xray-transport-hysteria/src/quinn_adapter.rs::datagram_burst_survives_receive_queue_budget`
+（8 包混排突发整批到达）与 `transport_config_datagram_frame_and_queue_are_split`（两旋钮独立、
+队列预算 ≥ 单帧上限）。上游若将来自己拆出两个旋钮，按名对齐后删本 patch。
+
 ## 升级流程（上游发新版时）
 
 1. 下载并校验：
@@ -67,8 +90,10 @@
 
 ## 禁止事项
 
-- **不要**改 `vendor/quinn-proto` 里 `src/connection/datagrams.rs` 之外的任何文件（patch 面保持最小，
-  升级时 diff 才能一眼看完）。
+- **不要**在已登记的 patch 面之外改 vendor 文件。已登记面 = `src/connection/datagrams.rs`
+  （assume-peer + 队列/帧分离）+ `src/config/transport.rs` + `src/transport_parameters.rs`
+  （#231 单帧旋钮）+ `src/connection/mod.rs`（#231 调用点）。新增 patch 先在本文件登记再改，
+  升级 diff 才能一眼看完。
 - **不要**在 vendor 目录跑 `cargo fmt`（上游排版不改，避免升级 diff 爆炸）。
 - **不要**把 vendor 单测接进本仓测试面（会撞上面「已知冲突」，且拉进一堆 dev-deps）。
 - **不要**为了「看起来更接近上游」删本 patch —— 删了 hysteria2 UDP 下行对 Go 客户端直接断流。

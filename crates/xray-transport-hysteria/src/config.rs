@@ -105,6 +105,19 @@ pub const PEER_MAX_DATAGRAM_PAYLOAD: usize = 1500 - 29 - 9;
 /// 上限恰好等于对端物理上限，判据永不误伤。
 pub const DATAGRAM_RECEIVE_WINDOW: usize = PEER_MAX_DATAGRAM_PAYLOAD + QUINN_DATAGRAM_RX_OVERHEAD;
 
+/// quinn DATAGRAM 接收**队列总预算**（每 QUIC 连接，字节；GH #231）。
+///
+/// 与 [`DATAGRAM_RECEIVE_WINDOW`]（单帧上限，经 vendor patch 的
+/// `TransportConfig::max_datagram_frame_size` 独立下发给 quinn）分离：单帧上限必须
+/// 恰好覆盖对端物理满帧，而队列预算要容纳「应用接收泵两次调度之间到达的突发」。
+/// 上游 quinn 两用同一个值 ⇒ 单帧窗口下一个 GRO 批次/背靠背两包就会把先到的包挤掉
+/// （`DatagramState::received` 丢最旧），故审批票据要求拆成两个旋钮。
+///
+/// 64 KiB ≈ 44 个满帧（1462B payload）或 1024 个最小帧（含每帧 32B 记账）；quinn 按
+/// 实际入队字节惰性占用，常态远小于此值。hysteria 的 UDP 下行本就是有损语义
+/// （UDP relay），该预算只保证「一次突发不被应用泵调度延迟误杀」。
+pub const DATAGRAM_RECEIVE_QUEUE_BUDGET: usize = 64 * 1024;
+
 /// UDP session channel 缓冲大小（对应 Go `udpMessageChanSize = 1024`）。
 #[allow(non_upper_case_globals)] // 对齐 Go 协议字面命名
 pub const UDP_MESSAGE_CHAN_SIZE: usize = 1024;

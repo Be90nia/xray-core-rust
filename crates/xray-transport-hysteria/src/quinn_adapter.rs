@@ -353,13 +353,22 @@ pub(crate) fn build_hysteria_transport_config(
     // 注释内默认 10s 是死代码；bd c1qh 回滚 u9um 的 15s 有意偏离。NAT 场景用户显式配
     // keepAlivePeriod 找回）。
     if qc.enable_datagrams {
-        // 参数化（rjo9）：取 QuicConfig.max_datagram_frame_size = DATAGRAM_RECEIVE_WINDOW。
-        // 注意 quinn 中该值同时是 TP 广告（transport_parameters.rs:170 取 min(x,65535)）
-        // 与本地收包判据窗口（datagrams.rs:145-149 判 `payload + size_of::<Datagram>()`）。
-        // bd x8vsd：照抄 Go 的 1200 会让实际可收 payload 只有 1168，对端（Go 按
-        // AssumePeerMaxDatagramFrameSize=1200 发满）发 1169B 即被 PROTOCOL_VIOLATION
-        // 拆连——故窗口取「对端单包 payload 物理上限 + 记账开销」，见 config 常量注释。
-        t.datagram_receive_buffer_size(Some(qc.max_datagram_frame_size as usize));
+        // GH #231：单帧上限与收包队列预算分离（vendor patch 的
+        // `TransportConfig::max_datagram_frame_size`）。
+        //
+        // - 单帧上限 = QuicConfig.max_datagram_frame_size（= DATAGRAM_RECEIVE_WINDOW）： bd x8vsd
+        //   起的口径——照抄 Go 的 1200 会让实际可收 payload 只有 1168，对端 （Go 按
+        //   AssumePeerMaxDatagramFrameSize=1200 发满）发 1169B 即被 PROTOCOL_VIOLATION 拆连，故取值
+        //   = 对端单包 payload 物理上限 + 记账开销。 该值**同时**是 TP
+        //   广告（对端发送上限）与本地单帧准入判据。
+        // - 队列预算 = DATAGRAM_RECEIVE_QUEUE_BUDGET（64 KiB）：上游 quinn 两用同一值 ⇒
+        //   单帧窗口下背靠背两包必丢先到的一个；拆开后突发可排队等应用泵取走。
+        //   预算永不低于单帧上限（否则满帧被队列循环瞬间挤掉）。
+        let frame = qc.max_datagram_frame_size as usize;
+        t.max_datagram_frame_size(Some(frame));
+        t.datagram_receive_buffer_size(Some(
+            crate::config::DATAGRAM_RECEIVE_QUEUE_BUDGET.max(frame),
+        ));
     }
     // bd b7vs1：只在 > 0 时下发（Go `MaxIncomingStreams > 0` 语义）。曾判 `>= 0` 把 0
     // 原样下发（= 宣告不许开流、对端一开流即自断流），且超大值 `unwrap_or(VarInt::MAX)`
@@ -1606,26 +1615,48 @@ mod tests {
         assert_eq!(qc.keep_alive_period_ms, 0, "Go keep-alive 默认关闭（dialer.go:113-115 注释）");
     }
 
-    /// rjo9 + bd x8vsd：datagram 接收窗口随 QuicConfig.max_datagram_frame_size 参数化，
-    /// 默认 = DATAGRAM_RECEIVE_WINDOW（对端 payload 物理上限 + quinn 记账开销）；
-    /// 直接取 Go 的 1200 会让实际可收 payload 只剩 1168（见 config 常量注释）。
+    /// rjo9 + bd x8vsd + GH #231：单帧上限（TP 广告 + 准入判据）与收包队列预算
+    /// 是两个独立旋钮。
+    ///
+    /// - 单帧 = DATAGRAM_RECEIVE_WINDOW（对端 payload 物理上限 + quinn 记账开销）； 直接取 Go 的
+    ///   1200 会让实际可收 payload 只剩 1168（见 config 常量注释）。
+    /// - 队列预算 = DATAGRAM_RECEIVE_QUEUE_BUDGET，且**永不低于**单帧上限
+    ///   （低于时满帧会被队列循环瞬间挤掉）。
     #[test]
-    fn transport_config_datagram_buffer_follows_config() {
+    fn transport_config_datagram_frame_and_queue_are_split() {
         let window = crate::config::DATAGRAM_RECEIVE_WINDOW;
+        let budget = crate::config::DATAGRAM_RECEIVE_QUEUE_BUDGET;
         let qc = QuicConfig::default_for_hysteria();
         let (t, _) = build_hysteria_transport_config(&qc);
+        let dbg = format!("{t:?}");
         assert!(
-            format!("{t:?}").contains(&format!("datagram_receive_buffer_size: Some({window})")),
-            "默认必须为 DATAGRAM_RECEIVE_WINDOW，实际: {t:?}"
+            dbg.contains(&format!("max_datagram_frame_size: Some({window})")),
+            "单帧上限必须为 DATAGRAM_RECEIVE_WINDOW，实际: {dbg}"
+        );
+        assert!(
+            dbg.contains(&format!("datagram_receive_buffer_size: Some({budget})")),
+            "队列预算必须为 DATAGRAM_RECEIVE_QUEUE_BUDGET（独立于单帧上限），实际: {dbg}"
         );
 
-        // 参数化：自定义值直通 builder
+        // 参数化：自定义单帧上限只改 frame 旋钮，队列预算不动
         let mut qc2 = qc.clone();
         qc2.max_datagram_frame_size = 1500;
         let (t2, _) = build_hysteria_transport_config(&qc2);
+        let dbg2 = format!("{t2:?}");
+        assert!(dbg2.contains("max_datagram_frame_size: Some(1500)"), "实际: {dbg2}");
         assert!(
-            format!("{t2:?}").contains("datagram_receive_buffer_size: Some(1500)"),
-            "自定义值应直通，实际: {t2:?}"
+            dbg2.contains(&format!("datagram_receive_buffer_size: Some({budget})")),
+            "队列预算不得随单帧上限变化，实际: {dbg2}"
+        );
+
+        // 单帧上限超过队列预算时，预算抬到单帧之上（否则满帧被瞬间挤掉）
+        let mut qc3 = qc.clone();
+        qc3.max_datagram_frame_size = (budget + 4096) as u64;
+        let (t3, _) = build_hysteria_transport_config(&qc3);
+        assert!(
+            format!("{t3:?}")
+                .contains(&format!("datagram_receive_buffer_size: Some({})", budget + 4096)),
+            "实际: {t3:?}"
         );
     }
 
@@ -1916,6 +1947,120 @@ mod tests {
             assert_eq!(got.len(), payload.len(), "payload must arrive intact");
             assert_eq!(&got[..], &payload[..]);
         }
+    }
+
+    /// GH #231：单帧上限与队列预算分离后，应用泵未取走前到达的**突发**不得被
+    /// quinn 丢最旧。上游把两个角色压成同一个值（= 一帧）⇒ 背靠背两包必丢先到的
+    /// 那个；本仓的 64 KiB 队列预算必须整批保住（含满帧与小帧混排，FIFO 顺序）。
+    #[tokio::test]
+    async fn datagram_burst_survives_receive_queue_budget() {
+        // 服务端 = 生产 builder（队列预算来源）
+        let (server_tc, _slot) =
+            build_hysteria_transport_config(&QuicConfig::default_for_hysteria());
+        // 客户端 initial_mtu 抬到 1452 才发得出满帧；接收侧不参与本断言
+        let mut client_tc = quinn::TransportConfig::default();
+        client_tc.initial_mtu(1452);
+        client_tc.max_datagram_frame_size(Some(4096));
+        client_tc.datagram_receive_buffer_size(Some(4096));
+
+        let (client, server, _ep) =
+            make_loopback_conn_pair_cfg(Some(Arc::new(server_tc)), Some(Arc::new(client_tc))).await;
+
+        // 满帧 / 小帧混排：任何一包被挤掉都会让后续断言错位（FIFO）。
+        let sizes = [1414usize, 1, 1414, 3, 1414, 64, 1200, 1414];
+        for (i, len) in sizes.iter().enumerate() {
+            let payload = vec![i as u8; *len];
+            client.send_datagram(Bytes::from(payload)).await.expect("send burst datagram");
+        }
+        // 全部入队后再开始取：应用泵调度延迟期间的突发必须整批存活。
+        for (i, len) in sizes.iter().enumerate() {
+            let got =
+                tokio::time::timeout(std::time::Duration::from_secs(10), server.receive_datagram())
+                    .await
+                    .unwrap_or_else(|_| panic!("burst datagram #{i} ({len}B) was dropped"))
+                    .expect("receive burst datagram");
+            assert_eq!(got.len(), *len, "burst datagram #{i} length");
+            assert!(got.iter().all(|b| *b == i as u8), "burst datagram #{i} payload");
+        }
+    }
+
+    /// GH #251：`finalmask.udp` 链（salamander → mkcp-legacy）包在 socket 上后，
+    /// 真实 QUIC 握手 + DATAGRAM 双向往返必须成立——这是「整条链按配置顺序、
+    /// 双向对称地接到 hysteria QUIC 端点」的端到端证据（桥接泵 / 写就绪唤醒 /
+    /// 客户端源地址归一化全在内；链路单测见 `masked_socket::tests`）。
+    #[tokio::test]
+    async fn obfs_chain_carries_quic_handshake_and_datagrams() {
+        use crate::salamander_socket::{UdpObfs, parse_udp_obfs};
+
+        ensure_crypto_provider();
+        let fm: serde_json::Value = serde_json::from_str(
+            r#"{"udp":[{"type":"salamander","settings":{"password":"obfs-secret-1"}},{"type":"mkcp-legacy","settings":{}}]}"#,
+        )
+        .unwrap();
+        let client_obfs = parse_udp_obfs(Some(&fm)).unwrap().expect("chain");
+        let server_obfs = parse_udp_obfs(Some(&fm)).unwrap().expect("chain");
+        assert!(matches!(client_obfs, UdpObfs::Chain(_)), "多条目必须走通用链");
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let server_crypto = rustls::server::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec())],
+                rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto).unwrap(),
+        ));
+        let mut server_tc = quinn::TransportConfig::default();
+        server_tc.datagram_receive_buffer_size(Some(64 * 1024));
+        server_config.transport_config(Arc::new(server_tc));
+
+        let sockopt = xray_transport::sockopt::SocketOptions::default();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server_ep = server_obfs.server_endpoint(server_config, any, &sockopt).await.unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let mut client_ep = client_obfs.client_endpoint(any, &sockopt).await.unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let client_crypto =
+            rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let mut client_config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto).unwrap(),
+        ));
+        let mut client_tc = quinn::TransportConfig::default();
+        client_tc.datagram_receive_buffer_size(Some(64 * 1024));
+        client_config.transport_config(Arc::new(client_tc));
+        client_ep.set_default_client_config(client_config);
+
+        #[allow(clippy::disallowed_methods, reason = "测试：QUIC server 握手任务")]
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.expect("accept");
+            incoming.await.expect("handshake")
+        });
+        let client = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client_ep.connect(server_addr, "localhost").unwrap(),
+        )
+        .await
+        .expect("握手超时（链上 QUIC 不通）")
+        .expect("握手失败");
+        let server = server_task.await.unwrap();
+
+        client.send_datagram(Bytes::from_static(b"chain-up")).unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), server.read_datagram())
+            .await
+            .expect("上行 datagram 超时")
+            .expect("读上行 datagram");
+        assert_eq!(&got[..], b"chain-up");
+
+        server.send_datagram(Bytes::from_static(b"chain-down")).unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), client.read_datagram())
+            .await
+            .expect("下行 datagram 超时")
+            .expect("读下行 datagram");
+        assert_eq!(&got[..], b"chain-down");
     }
 
     /// vendor/quinn-proto 的 assume-peer patch 守卫（bd nza5s）：对端不广告

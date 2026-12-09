@@ -136,6 +136,7 @@ impl DatagramState {
         &mut self,
         datagram: Datagram,
         window: &Option<usize>,
+        max_frame_size: Option<usize>,
     ) -> Result<bool, TransportError> {
         let window = match window {
             None => {
@@ -145,10 +146,13 @@ impl DatagramState {
             }
             Some(x) => *x,
         };
+        // Xray-core-rust vendored patch (GH #231): 单帧准入按 frame cap 判，队列按
+        // window 判（两者可独立配置；None = 沿用 window，上游行为）。
+        let max_frame_size = max_frame_size.unwrap_or(window);
 
         let size_with_overhead = datagram.data.len() + size_of::<Datagram>();
 
-        if size_with_overhead > window {
+        if size_with_overhead > max_frame_size {
             return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
         }
 

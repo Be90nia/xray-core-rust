@@ -34,7 +34,9 @@ use quinn::{
     udp::{RecvMeta, Transmit},
 };
 use tokio::net::UdpSocket;
-use xray_transport::finalmask::{salamander::SalamanderObfuscator, salamander_gecko::GeckoConfig};
+use xray_transport::finalmask::{
+    UdpmaskManager, salamander::SalamanderObfuscator, salamander_gecko::GeckoConfig,
+};
 
 /// 单个 wire datagram 缓冲上限：QUIC `max_udp_payload_size` 上限 64KiB + salt。
 const MAX_WIRE_DATAGRAM: usize = 64 * 1024 + 8;
@@ -43,22 +45,28 @@ const MAX_WIRE_DATAGRAM: usize = 64 * 1024 + 8;
 #[allow(dead_code)] // Go smSaltLen 文档锚点，短包判定注释引用
 const SALT_LEN: usize = 8;
 
-/// Hysteria QUIC 路径的 UDP 混淆配置（对应 Go `udpmaskManager` 包裹的 mask，
-/// 当前支持 salamander 与其 Gecko 分片子模式）。
+/// Hysteria QUIC 路径的 UDP 掩码配置（对应 Go `udpmaskManager` 包裹的 mask 链）。
+///
+/// GH #251：`Chain` 承载通用 finalmask UDP 链（`udphop` / 多条目 / 其它类型）；
+/// 单条目 `salamander`（含 Gecko 分片）保留专用零分配快路径。
 #[derive(Clone)]
 pub enum UdpObfs {
     /// Salamander XOR（对应 Go `salamander.Config`）。
     Salamander(Arc<SalamanderObfuscator>),
     /// Gecko 分片模式（对应 Go `salamander.GeckoConfig`，`packetSize` 配置切换）。
     Gecko(GeckoConfig),
+    /// 通用 finalmask UDP 链（[`UdpmaskManager`]，与 Go `FinalMask.DialUDP/
+    /// ListenPacket` 同源；wrapper 顺序 = `udp[]` 配置顺序，`masks[0]` 最外层）。
+    Chain(Arc<UdpmaskManager>),
 }
 
-/// 手动 Debug（`SalamanderObfuscator` 未实现 Debug；只打印变体名与 Gecko 参数）。
+/// 手动 Debug（`SalamanderObfuscator` / `UdpmaskManager` 未实现 Debug；只打印变体名）。
 impl std::fmt::Debug for UdpObfs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UdpObfs::Salamander(_) => f.write_str("Salamander(..)"),
             UdpObfs::Gecko(cfg) => f.debug_tuple("Gecko").field(cfg).finish(),
+            UdpObfs::Chain(_) => f.write_str("Chain(..)"),
         }
     }
 }
@@ -67,7 +75,8 @@ impl UdpObfs {
     /// client 侧构造 quinn endpoint（socket 已包混淆，等价 `Endpoint::client`）。
     ///
     /// # Errors
-    /// socket bind 失败 / 混淆参数非法（Gecko 的 PSK 与分片参数在 bind 时校验）。
+    /// socket bind 失败 / 混淆参数非法（Gecko 的 PSK 与分片参数在 bind 时校验 /
+    /// 链里含 client-only 以外的不可用组合）。
     pub async fn client_endpoint(
         &self,
         bind_addr: SocketAddr,
@@ -80,13 +89,17 @@ impl UdpObfs {
             UdpObfs::Gecko(cfg) => crate::gecko_socket::GeckoSocket::bind(cfg, bind_addr, sockopt)
                 .await?
                 .client_endpoint(),
+            UdpObfs::Chain(manager) => {
+                crate::masked_socket::client_endpoint(manager, bind_addr, sockopt).await
+            },
         }
     }
 
     /// server 侧构造 quinn endpoint（socket 已包混淆，等价 `Endpoint::server`）。
     ///
     /// # Errors
-    /// 同 [`UdpObfs::client_endpoint`]。
+    /// 同 [`UdpObfs::client_endpoint`]；链里含 client-only 掩码（`udphop`）时
+    /// 配置期即 Err（不静默退化成明文、不丢配置）。
     pub async fn server_endpoint(
         &self,
         server_config: quinn::ServerConfig,
@@ -100,6 +113,10 @@ impl UdpObfs {
             UdpObfs::Gecko(cfg) => crate::gecko_socket::GeckoSocket::bind(cfg, bind_addr, sockopt)
                 .await?
                 .server_endpoint(server_config),
+            UdpObfs::Chain(manager) => {
+                crate::masked_socket::server_endpoint(manager, server_config, bind_addr, sockopt)
+                    .await
+            },
         }
     }
 }
@@ -306,73 +323,86 @@ impl std::fmt::Debug for WritablePoller {
     }
 }
 
-/// 从 `streamSettings.finalmask` JSON 提取 UDP 混淆配置（hysteria QUIC 路径）。
+/// 从 `streamSettings.finalmask` JSON 提取 UDP 掩码配置（hysteria QUIC 路径）。
 ///
-/// 对应 Go `infra/conf`：`finalmask.udp[]` 每项 `{"type", "settings"}`，
-/// `type == "salamander"` → `Salamander.Build()`（transport_finalmask.go:638-652）：
-/// `settings.packetSize` 缺省/`To == 0` → [`UdpObfs::Salamander`]；
-/// `To > 0` → Gecko 分片模式 [`UdpObfs::Gecko`]（校验 `From > 0 && To <= 2048`）。
+/// 对应 Go `dialer.go:127` / `hub.go:322`：**整条** `finalmask.udp[]` 链经
+/// `FinalMask.DialUDP/ListenPacket` 包在 socket 上（wrapper 顺序 = 配置顺序）。
 ///
+/// 分派规则（GH #251）：
 /// - 无 `finalmask` / 无 `udp` 数组 / 空数组 → `Ok(None)`（不包装，行为不变）
-/// - `settings.password`（≥4 字节，两种模式同要求）提前构造校验
-/// - 其它 mask type：报错（不静默丢配置，与 `parse_finalmask_udp_chain` 策略一致）
+/// - **单条目 `salamander`** → 专用零分配快路径： `packetSize` 缺省/`To == 0` →
+///   [`UdpObfs::Salamander`]； `To > 0` → Gecko 分片模式 [`UdpObfs::Gecko`]（校验 `From > 0 && To
+///   <= 2048`）
+/// - **其余一切**（单 `udphop` / 多条目链 / `noise` / `header-custom` …）→
+///   [`UdpObfs::Chain`]，由通用 [`xray_transport::finalmask::build_udpmask_manager_from_json`] 构造
+///   [`UdpmaskManager`]（与 Go `udpmaskLoader` 同一支持矩阵与顺序）。
+///
+/// **支持矩阵**（显式）：`Chain` 路支持通用 Manager 的全部类型
+/// （`mkcp-legacy` / `salamander`(plain) / `noise` / `sudoku` / `xdns` / `xicmp` /
+/// `realm` / `header-custom` / `filter` / `udphop`），但：
+/// - `salamander` 带 `packetSize`（Gecko）**只在单条目**时支持；多条目链里出现 Gecko 由通用 builder
+///   显式拒绝（"gecko mode is not supported by this build"） ——不静默降级成 plain salamander（wire
+///   不同）。
+/// - `udphop` 是 client-only：服务端 endpoint 构造期由 `wrap_packet_conn_server` 返回 `udphop:
+///   client only`（配置期拒起）。
 ///
 /// # Errors
-/// `InvalidInput`：未知 type / packetSize 非法 / 多条目 / PSK 过短。
+/// `InvalidInput`：未知 type / packetSize 非法 / PSK 过短 / 链内不可用组合。
 pub fn parse_udp_obfs(finalmask_json: Option<&serde_json::Value>) -> io::Result<Option<UdpObfs>> {
     let Some(v) = finalmask_json else { return Ok(None) };
     let Some(udp) = v.get("udp").and_then(|u| u.as_array()) else {
         return Ok(None);
     };
-    let mut result: Option<UdpObfs> = None;
-    for entry in udp {
-        let ty = entry.get("type").and_then(|t| t.as_str()).unwrap_or_default();
-        if ty != "salamander" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "hysteria finalmask: unsupported udp mask type {ty:?} \
-                     (supported: salamander)"
-                ),
-            ));
-        }
-        let settings = entry.get("settings").cloned().unwrap_or_default();
-        let password = settings.get("password").and_then(|p| p.as_str()).unwrap_or_default();
-        // PSK 校验（Go Build 两种模式共享 SalamanderObfuscator 前置条件 ≥4B）
-        let obfs = SalamanderObfuscator::new(password.as_bytes()).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("hysteria finalmask salamander: {e}"),
-            )
-        })?;
-        let kind = match packet_size_range(settings.get("packetSize"))? {
-            // Go transport_finalmask.go:639：`To > 0` 才切 Gecko；To <= 0（含缺省/""）
-            // 短路回 plain salamander，不做区间校验
-            Some((from, to)) if to > 0 => {
-                // Go transport_finalmask.go:640-642
-                if from <= 0 || to > 2048 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "hysteria finalmask: gecko: invalid min/max packet size",
-                    ));
-                }
-                UdpObfs::Gecko(GeckoConfig {
-                    password: password.to_owned(),
-                    min_packet_size: from as u32,
-                    max_packet_size: to as u32,
-                })
-            },
-            _ => UdpObfs::Salamander(Arc::new(obfs)),
-        };
-        if result.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "hysteria finalmask: multiple salamander entries unsupported",
-            ));
-        }
-        result = Some(kind);
+    if udp.is_empty() {
+        return Ok(None);
     }
-    Ok(result)
+    // 单条目 salamander：保留专用 socket（salamander XOR / Gecko 分片）。
+    if udp.len() == 1 {
+        if let Some(obfs) = parse_single_salamander(&udp[0])? {
+            return Ok(Some(obfs));
+        }
+    }
+    // 其余走通用 finalmask 链（Go `udpmaskLoader`：类型矩阵与 wrap 顺序同源）。
+    let manager =
+        xray_transport::finalmask::build_udpmask_manager_from_json(Some(v)).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria finalmask: {e}"))
+        })?;
+    Ok(Some(UdpObfs::Chain(Arc::new(manager))))
+}
+
+/// 单条 `salamander` → 专用 socket；`type != "salamander"` 返回 `Ok(None)`
+/// （交给通用链解析），salamander 自身参数非法仍报错。
+fn parse_single_salamander(entry: &serde_json::Value) -> io::Result<Option<UdpObfs>> {
+    let ty = entry.get("type").and_then(|t| t.as_str()).unwrap_or_default();
+    if ty != "salamander" {
+        return Ok(None);
+    }
+    let settings = entry.get("settings").cloned().unwrap_or_default();
+    let password = settings.get("password").and_then(|p| p.as_str()).unwrap_or_default();
+    // PSK 校验（Go Build 两种模式共享 SalamanderObfuscator 前置条件 ≥4B）
+    let obfs = SalamanderObfuscator::new(password.as_bytes()).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria finalmask salamander: {e}"))
+    })?;
+    let kind = match packet_size_range(settings.get("packetSize"))? {
+        // Go transport_finalmask.go:639：`To > 0` 才切 Gecko；To <= 0（含缺省/""）
+        // 短路回 plain salamander，不做区间校验
+        Some((from, to)) if to > 0 => {
+            // Go transport_finalmask.go:640-642
+            if from <= 0 || to > 2048 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "hysteria finalmask: gecko: invalid min/max packet size",
+                ));
+            }
+            UdpObfs::Gecko(GeckoConfig {
+                password: password.to_owned(),
+                min_packet_size: from as u32,
+                max_packet_size: to as u32,
+            })
+        },
+        _ => UdpObfs::Salamander(Arc::new(obfs)),
+    };
+    Ok(Some(kind))
 }
 
 /// Go `Int32Range`（common.go:316-341 + ParseRangeString）：仅接受整数或
@@ -746,9 +776,9 @@ mod tests {
 
     #[test]
     fn parse_udp_obfs_rejects_bad_config() {
-        // 未知 type
+        // 未知 type（通用 builder 同样是显式 Err，不静默丢 mask）
         let v: serde_json::Value =
-            serde_json::from_str(r#"{"udp":[{"type":"noise","settings":{}}]}"#).unwrap();
+            serde_json::from_str(r#"{"udp":[{"type":"bogus","settings":{}}]}"#).unwrap();
         assert!(parse_udp_obfs(Some(&v)).is_err());
         // PSK 过短（< 4 字节）
         let v: serde_json::Value =
@@ -769,11 +799,34 @@ mod tests {
             .unwrap();
             assert!(parse_udp_obfs(Some(&v)).is_err(), "ps={ps}");
         }
-        // 多条 salamander
+        // 多条目链里的 Gecko：显式拒绝（通用 builder 不实现 gecko，禁静默降级成 plain）
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"udp":[{"type":"salamander","settings":{"password":"obfs-secret-1","packetSize":"512-1200"}},{"type":"mkcp-legacy","settings":{}}]}"#,
+        )
+        .unwrap();
+        let err = parse_udp_obfs(Some(&v)).unwrap_err();
+        assert!(err.to_string().contains("gecko"), "实际: {err}");
+    }
+
+    /// GH #251：`finalmask.udp[{type:"udphop"}]`（单条目、非 salamander）必须被接受
+    /// 并走通用链——此前 hysteria 专属解析器只认 salamander，整条配置被拒。
+    #[test]
+    fn parse_udp_obfs_single_udphop_builds_chain() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"udp":[{"type":"udphop","settings":{"mode":"intervalremote","interval":30,"remotePorts":[443,8443]}}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(parse_udp_obfs(Some(&v)).unwrap(), Some(UdpObfs::Chain(_))));
+    }
+
+    /// GH #251：多条 `salamander` 链（Go 合法：逐层 XOR，wire 与单条不同）不再被拒，
+    /// 且按配置顺序构成链（masks[0] 最外层）。
+    #[test]
+    fn parse_udp_obfs_multi_entry_chain() {
         let v: serde_json::Value = serde_json::from_str(
             r#"{"udp":[{"type":"salamander","settings":{"password":"obfs-secret-1"}},{"type":"salamander","settings":{"password":"obfs-secret-2"}}]}"#,
         )
         .unwrap();
-        assert!(parse_udp_obfs(Some(&v)).is_err());
+        assert!(matches!(parse_udp_obfs(Some(&v)).unwrap(), Some(UdpObfs::Chain(_))));
     }
 }

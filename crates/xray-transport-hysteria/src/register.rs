@@ -88,10 +88,11 @@ async fn listen_hysteria(
         )
     })?;
 
-    // UDP 混淆 salamander/gecko（Go hysteria/hub.go:301-306：`UdpmaskManager.
+    // UDP 掩码链（Go hysteria/hub.go:301-306：`UdpmaskManager.
     // WrapPacketConnServer` 包装 pktConn 后再交给 quic.Transport.Listen；
-    // Rust 经 quinn AsyncUdpSocket 注入，finalmask_json.udp[].salamander 配置，
-    // settings.packetSize 切 Gecko 分片模式）。
+    // Rust 经 quinn AsyncUdpSocket 注入，`finalmask_json.udp[]` 整条链——
+    // 单条目 salamander 走专用快路径（`packetSize` 切 Gecko 分片），其余
+    // （udphop / 多条目 / 其它类型）走通用链，GH #251）。
     let factory = QuinnListenerFactory::new(tls_cfg)
         .with_sockopt(sockopt)
         .with_obfs(crate::salamander_socket::parse_udp_obfs(settings.finalmask_json.as_ref())?);
@@ -345,8 +346,9 @@ async fn dial_hysteria(
     let bind_addr: SocketAddr = "0.0.0.0:0".parse().map_err(|e: std::net::AddrParseError| {
         io::Error::other(format!("invalid bind addr: {e}"))
     })?;
-    // UDP 混淆 salamander/gecko（Go hysteria/dialer.go:170-175：`UdpmaskManager.
-    // WrapPacketConnClient` 包装 pktConn 后再交给 quic.Transport.DialEarly）。
+    // UDP 掩码链（Go hysteria/dialer.go:170-175：`UdpmaskManager.
+    // WrapPacketConnClient` 包装 pktConn 后再交给 quic.Transport.DialEarly；
+    // 单条目 salamander/Gecko 走专用快路径，其余走通用链，GH #251）。
     let transport = QuinnHysteriaTransport::new(tls_client_config, bind_addr)?
         .with_sockopt(sockopt.clone())
         .with_obfs(crate::salamander_socket::parse_udp_obfs(settings.finalmask_json.as_ref())?);

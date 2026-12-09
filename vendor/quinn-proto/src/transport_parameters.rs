@@ -167,9 +167,13 @@ impl TransportParameters {
                 CidQueue::LEN as u32
             }
             .into(),
-            max_datagram_frame_size: config
-                .datagram_receive_buffer_size
-                .map(|x| (x.min(u16::MAX.into()) as u16).into()),
+            // Xray-core-rust vendored patch (GH #231): 单帧上限可独立于收包队列预算。
+            // None 时沿用 datagram_receive_buffer_size（上游行为）；datagrams 关闭
+            // （buffer size = None）时 TP 仍然缺席。
+            max_datagram_frame_size: config.datagram_receive_buffer_size.map(|x| {
+                let frame = config.max_datagram_frame_size.unwrap_or(x);
+                (frame.min(u16::MAX.into()) as u16).into()
+            }),
             grease_quic_bit: endpoint_config.grease_quic_bit,
             min_ack_delay: Some(
                 VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap(),
