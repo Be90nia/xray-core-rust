@@ -1688,6 +1688,13 @@ impl DispatchHandler for StubDispatchBridge {
 
 // ========== DnsDispatchBridge：DNS 查询拦截 + 规则匹配 + 转发 ==========
 
+/// DNS 上游写半连接（实例 dialer 返回流的写半边）。
+type DnsUpstreamWriter = tokio::io::WriteHalf<Box<dyn xray_proxy_dns::DnsUpstreamStream>>;
+/// DNS 上游读半连接（移交 response loop）。
+type DnsUpstreamReader = tokio::io::ReadHalf<Box<dyn xray_proxy_dns::DnsUpstreamStream>>;
+/// lazy 上游写槽（首拨安装，坏写端随会话收尾）。
+type DnsUpstreamSlot = Arc<tokio::sync::Mutex<Option<DnsUpstreamWriter>>>;
+
 #[allow(clippy::doc_lazy_continuation)] // 存量清零批次
 /// DNS outbound handler：拦截 dispatcher 转发的 DNS 查询 → 规则匹配 → 转发/丢弃/返回/劫持。
 ///
@@ -1705,6 +1712,9 @@ pub(crate) struct DnsDispatchBridge {
     dns_service: Option<Arc<xray_app_dns::server::DnsService>>,
     /// §3.5.6 ①类托管：Hijack 应答 spawn 的 ctx（arm scope，停机关闸拒新）。
     plugin_ctx: Arc<xray_frame::PluginContext>,
+    /// 上游拨号（GH #279）：DNS 出站条目的 sockopt/sendThrough 经实例
+    /// SystemDialer 拨号，与普通 direct 出站同一条 controller 链。
+    dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer>,
 }
 
 impl DnsDispatchBridge {
@@ -1713,8 +1723,9 @@ impl DnsDispatchBridge {
         handler: xray_proxy_dns::Handler,
         dns_service: Option<Arc<xray_app_dns::server::DnsService>>,
         plugin_ctx: Arc<xray_frame::PluginContext>,
+        dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer>,
     ) -> Self {
-        Self { tag: tag.into(), handler, dns_service, plugin_ctx }
+        Self { tag: tag.into(), handler, dns_service, plugin_ctx, dialer }
     }
 
     /// Go `isOwnLink`（dns.go:118-120）：DnsService 实现 ownLinkVerifier。
@@ -1753,16 +1764,126 @@ impl DnsFrameDecoder {
     }
 }
 
+/// 生产 DNS 上游拨号器（GH #279）。
+///
+/// 把 DNS 出站条目的 `streamSettings.sockopt` 与 `sendThrough` 送进实例
+/// SystemDialer（[`xray_transport::system_dialer::dial_system`]），与普通
+/// direct 出站共享 controller 链（mark / interface / dialerProxy 等）。
+pub(crate) struct SystemDnsDialer {
+    sockopt: xray_transport::sockopt::SocketOptions,
+    send_through: Option<xray_transport::system_dialer::SendThroughSpec>,
+}
+
+impl SystemDnsDialer {
+    pub(crate) fn new(
+        sockopt: xray_transport::sockopt::SocketOptions,
+        send_through: Option<xray_transport::system_dialer::SendThroughSpec>,
+    ) -> Self {
+        Self { sockopt, send_through }
+    }
+
+    /// UDP 目标解析：域名在**拨号层**解析（DNS crate 不提前解析，#284），
+    /// 与拨号共同消费调用方 deadline。
+    async fn udp_socket_addr(
+        dest: &Destination,
+        deadline: &xray_frame::deadline::BudgetDeadline,
+    ) -> std::io::Result<std::net::SocketAddr> {
+        let port = dest.port().value();
+        if let Some(ip) = dest.address().ip() {
+            return Ok(std::net::SocketAddr::new(ip, port));
+        }
+        let host = dest
+            .address()
+            .as_domain()
+            .ok_or_else(|| std::io::Error::other("dns upstream: unsupported destination address"))?
+            .to_string();
+        let addrs = deadline
+            .timeout(tokio::net::lookup_host((host.as_str(), port)))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "dns upstream resolve timeout")
+            })?
+            .map_err(std::io::Error::other)?;
+        addrs
+            .into_iter()
+            .next()
+            .ok_or_else(|| std::io::Error::other(format!("dns upstream: no address for {host}")))
+    }
+}
+
+impl xray_proxy_dns::DnsUpstreamDialer for SystemDnsDialer {
+    fn dial_tcp<'a>(
+        &'a self,
+        dest: &'a Destination,
+        deadline: &'a xray_frame::deadline::BudgetDeadline,
+    ) -> xray_proxy_dns::DnsDialFuture<'a, Box<dyn xray_proxy_dns::DnsUpstreamStream>> {
+        Box::pin(async move {
+            let src = self.send_through.as_ref().and_then(|s| s.resolve());
+            let dial = async {
+                let conn = xray_transport::system_dialer::dial_system(dest, &self.sockopt).await?;
+                Ok(Box::new(conn) as Box<dyn xray_proxy_dns::DnsUpstreamStream>)
+            };
+            let dial = async move {
+                match src {
+                    // sendThrough → Go `ob.Gateway`（dial_system 读 DIAL_SRC）。
+                    Some(ip) => xray_transport::system_dialer::DIAL_SRC.scope(Some(ip), dial).await,
+                    None => dial.await,
+                }
+            };
+            match deadline.timeout(dial).await {
+                Ok(r) => r,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "dns upstream dial timeout",
+                )),
+            }
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        dest: &'a Destination,
+        deadline: &'a xray_frame::deadline::BudgetDeadline,
+    ) -> xray_proxy_dns::DnsDialFuture<'a, tokio::net::UdpSocket> {
+        Box::pin(async move {
+            let addr = Self::udp_socket_addr(dest, deadline).await?;
+            let bind = match self.send_through.as_ref().and_then(|s| s.resolve()) {
+                Some(ip) => std::net::SocketAddr::new(ip, 0),
+                None if addr.is_ipv4() => std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                None => std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+            };
+            // 与 freedom UDP 同一拨号口（controllers + Windows ICMP-unreachable 关闭）。
+            let sock = deadline
+                .timeout(xray_transport::system_dialer::dial_udp_packet_conn(bind, addr))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "dns upstream udp dial timeout",
+                    )
+                })??;
+            deadline.timeout(sock.connect(addr)).await.map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "dns upstream udp connect timeout",
+                )
+            })??;
+            Ok(sock)
+        })
+    }
+}
+
 /// 按上游网络类型原样转发（Go outboundConn + connWriter）。
 async fn forward_raw(
     query: &[u8],
     upstream: &Destination,
     timeout: std::time::Duration,
+    dialer: &dyn xray_proxy_dns::DnsUpstreamDialer,
 ) -> Option<Vec<u8>> {
     let r = if upstream.is_tcp() {
-        xray_proxy_dns::forward_tcp_raw(query, upstream, timeout).await
+        xray_proxy_dns::forward_tcp_raw(query, upstream, timeout, dialer).await
     } else {
-        xray_proxy_dns::forward_udp_raw(query, upstream, timeout).await
+        xray_proxy_dns::forward_udp_raw(query, upstream, timeout, dialer).await
     };
     match r {
         Ok(resp) => Some(resp),
@@ -1836,6 +1957,7 @@ impl DispatchHandler for DnsDispatchBridge {
             self.dns_service.clone(),
             self.plugin_ctx.clone(),
         );
+        let dialer = Arc::clone(&self.dialer);
         let upstream = handler.rewrite_dest(dest);
         let timeout = handler.timeout;
         let own_link = self.is_own_link("");
@@ -1849,6 +1971,7 @@ impl DispatchHandler for DnsDispatchBridge {
                 handler,
                 dns_service,
                 plugin_ctx,
+                dialer,
                 upstream,
                 timeout,
                 own_link,
@@ -1873,6 +1996,7 @@ impl DispatchHandler for DnsDispatchBridge {
             self.dns_service.clone(),
             self.plugin_ctx.clone(),
         );
+        let dialer = Arc::clone(&self.dialer);
         let upstream = handler.rewrite_dest(dest);
         let timeout = handler.timeout;
         let client_is_udp = !dest.is_tcp();
@@ -1882,6 +2006,7 @@ impl DispatchHandler for DnsDispatchBridge {
                 handler,
                 dns_service,
                 plugin_ctx,
+                dialer,
                 upstream,
                 timeout,
                 own_link,
@@ -1918,6 +2043,7 @@ async fn dispatch_dns_link(
     handler: xray_proxy_dns::Handler,
     dns_service: Option<Arc<xray_app_dns::server::DnsService>>,
     plugin_ctx: Arc<xray_frame::PluginContext>,
+    dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer>,
     upstream: Destination,
     timeout: std::time::Duration,
     own_link: bool,
@@ -1986,13 +2112,13 @@ async fn dispatch_dns_link(
 
                 let response = if own_link {
                     // Go dns.go:242-247：自身流量原样转发，不做规则处理（防环）。
-                    forward_raw(&query, &upstream, timeout).await
+                    forward_raw(&query, &upstream, timeout, dialer.as_ref()).await
                 } else {
                     match handler.process(&query).await {
                         Ok(xray_proxy_dns::ProcessOutcome::Drop) => None,
                         Ok(xray_proxy_dns::ProcessOutcome::Respond { response }) => Some(response),
                         Ok(xray_proxy_dns::ProcessOutcome::Forward { query }) => {
-                            forward_raw(&query, &upstream, timeout).await
+                            forward_raw(&query, &upstream, timeout, dialer.as_ref()).await
                         },
                         Ok(xray_proxy_dns::ProcessOutcome::Hijack { query }) => {
                             match &dns_service {
@@ -2073,9 +2199,8 @@ async fn dispatch_dns_link(
     };
     // lazy 上游写半连接（Go outboundConn：Write 首拨）。读半连接经 channel
     // 移交 response loop（Go connReady channel 的等价物）。
-    let write_slot: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
-    let (read_tx, mut read_rx) = tokio::sync::mpsc::channel::<tokio::net::tcp::OwnedReadHalf>(1);
+    let write_slot: DnsUpstreamSlot = Arc::new(tokio::sync::Mutex::new(None));
+    let (read_tx, mut read_rx) = tokio::sync::mpsc::channel::<DnsUpstreamReader>(1);
 
     // response loop：读上游 TCP 帧 → 回写客户端（Go response()，dns.go:286-304）。
     let response_loop = {
@@ -2149,6 +2274,7 @@ async fn dispatch_dns_link(
                         &upstream,
                         &query,
                         timeout,
+                        dialer.as_ref(),
                     )
                     .await
                     {
@@ -2179,6 +2305,7 @@ async fn dispatch_dns_link(
                             &upstream,
                             &query,
                             timeout,
+                            dialer.as_ref(),
                         )
                         .await
                         {
@@ -2278,18 +2405,22 @@ async fn write_client_frame(
 /// slot 里，吞错续用 = 后续查询全走死写端；Go request 臂 `WriteMessage` 出错
 /// 即 return err 终结会话）、客户端回写背压超窗（GH #280，同
 /// `write_client_frame`），或查询帧编码失败（无法转发）。
+#[allow(clippy::too_many_arguments)] // 既有 7 参 + #279 注入 dialer
 async fn write_or_inline_upstream(
-    write_slot: &Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
-    read_tx: &tokio::sync::mpsc::Sender<tokio::net::tcp::OwnedReadHalf>,
+    write_slot: &DnsUpstreamSlot,
+    read_tx: &tokio::sync::mpsc::Sender<DnsUpstreamReader>,
     client_tx: &tokio::sync::mpsc::Sender<ClientWrite>,
     tag: &str,
     upstream: &Destination,
     query: &[u8],
     timeout: std::time::Duration,
+    dialer: &dyn xray_proxy_dns::DnsUpstreamDialer,
 ) -> bool {
+    // GH #275：本查询唯一绝对截止点——拨号/写帧/取锁共享，不按段重置。
+    let deadline = xray_frame::deadline::Budget::tokio().deadline(timeout);
     if !upstream.is_tcp() {
         // UDP 上游：内联往返（等价 Go UDPWriter/connReader 单包语义）。
-        if let Some(resp) = forward_raw(query, upstream, timeout).await {
+        if let Some(resp) = forward_raw(query, upstream, timeout, dialer).await {
             return write_client_frame(client_tx, tag, &resp, timeout).await;
         }
         return false;
@@ -2301,12 +2432,13 @@ async fn write_or_inline_upstream(
     };
 
     // ① 快路径：已有连接 ⇒ 持锁短写（写者半部的独占访问就是这层锁的语义）。
+    // 锁等待由其他查询的短写（均受各自 deadline 约束）封顶；写本体共享本查询 deadline。
     {
         let mut guard = write_slot.lock().await;
         // 无连接 ⇒ 落到锁外拨号（bd pzxvn：resolve + connect 曾整段在临界区内，
         // 一个慢/挂的上游会把同链路后续查询全排在锁上）。
         if let Some(wh) = guard.as_mut() {
-            if write_dns_frame(wh, &framed, upstream, tag).await.is_err() {
+            if write_dns_frame(wh, &framed, upstream, tag, &deadline).await.is_err() {
                 // GH #285：写失败即收尾——报错留痕在 write_dns_frame 内
                 // （带 upstream + tag）。
                 return true;
@@ -2317,24 +2449,17 @@ async fn write_or_inline_upstream(
         }
     }
 
-    // ② 慢路径：**锁外** resolve + connect（可能数十毫秒到 timeout）。
-    let addr = match xray_proxy_dns::resolve_dest_socket_addr(upstream).await {
-        Ok(a) => a,
+    // ② 慢路径：**锁外**拨号（GH #279：经实例 SystemDialer，域名不提前解析；
+    // 拨号与本查询写帧共享同一个 deadline）。
+    let conn = match dialer.dial_tcp(upstream, &deadline).await {
+        Ok(conn) => conn,
         Err(e) => {
-            // bd c43mw：同上（DNS 出站上游失败必须默认可见）。
-            tracing::warn!(upstream = %upstream, error = %e, "dns upstream resolve failed");
+            // bd c43mw：DNS 出站上游拨号失败/超时必须默认可见。
+            tracing::warn!(upstream = %upstream, error = %e, "dns upstream dial failed/timeout");
             return false;
         },
     };
-    let conn = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
-        Ok(Ok(conn)) => conn,
-        _ => {
-            // bd c43mw：DNS 上游拨号失败/超时必须默认可见。
-            tracing::warn!(upstream = %upstream, "dns upstream dial failed/timeout");
-            return false;
-        },
-    };
-    let (rh, wh) = conn.into_split();
+    let (rh, wh) = tokio::io::split(conn);
 
     // ③ 安装期二次检查：并发拨号者可能已先装上连接 ⇒ 本次连接作废（两半随 drop 关闭），
     //    不覆盖先到者（先到者的 read 半边已在 response loop 里）。
@@ -2350,28 +2475,42 @@ async fn write_or_inline_upstream(
     // ④ 装好后立刻写本帧（再取一次锁，仍只包一次短写）。
     let mut guard = write_slot.lock().await;
     if let Some(wh) = guard.as_mut() {
-        if write_dns_frame(wh, &framed, upstream, tag).await.is_err() {
+        if write_dns_frame(wh, &framed, upstream, tag, &deadline).await.is_err() {
             return true;
         }
     }
     false
 }
 
-/// 往上游写一帧。持锁调用——临界区只有这一次短写。
+/// 往上游写一帧。持锁调用——临界区只有这一次短写（共享本查询 deadline）。
 /// 失败上抛（GH #285）：写失败 = 本查询丢失且 writer 已坏，调用方必须终结
 /// 会话；禁吞错后把坏 writer 留在 slot 里继续接查询。日志带 upstream 与
 /// session tag（验收要求）。
-async fn write_dns_frame(
-    wh: &mut tokio::net::tcp::OwnedWriteHalf,
+async fn write_dns_frame<W>(
+    wh: &mut W,
     framed: &[u8],
     upstream: &Destination,
     tag: &str,
-) -> std::io::Result<()> {
+    deadline: &xray_frame::deadline::BudgetDeadline,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::AsyncWriteExt;
-    wh.write_all(framed).await.map_err(|e| {
-        tracing::warn!(upstream = %upstream, tag = %tag, error = %e, "dns upstream write failed");
-        e
-    })
+    let write = async {
+        wh.write_all(framed).await.map_err(|e| {
+            tracing::warn!(upstream = %upstream, tag = %tag, error = %e, "dns upstream write failed");
+            e
+        })
+    };
+    match deadline.timeout(write).await {
+        Ok(r) => r,
+        Err(_) => {
+            let e = std::io::Error::new(std::io::ErrorKind::TimedOut, "dns upstream write timeout");
+            tracing::warn!(upstream = %upstream, tag = %tag, error = %e, "dns upstream write failed");
+            Err(e)
+        },
+    }
 }
 
 // ========== DNS Outbound 配置解析 ==========
@@ -3739,6 +3878,85 @@ mod tests {
     use xray_conf::{BuiltConfig, BuiltEntry, BuiltOutbound};
 
     use super::*;
+
+    /// 测试用直连 dialer（GH #279 的注入缝）。
+    ///
+    /// 生产路径由 [`SystemDnsDialer`] 经实例 SystemDialer 拨号；DNS 帧/规则
+    /// 语义测试只需 loopback 原生 socket，但仍消费同一条 deadline（#275）。
+    pub(super) fn local_dialer() -> Arc<dyn xray_proxy_dns::DnsUpstreamDialer> {
+        struct LocalDialer;
+
+        async fn sock_addr(
+            dest: &Destination,
+            deadline: &xray_frame::deadline::BudgetDeadline,
+        ) -> std::io::Result<std::net::SocketAddr> {
+            let port = dest.port().value();
+            if let Some(ip) = dest.address().ip() {
+                return Ok(std::net::SocketAddr::new(ip, port));
+            }
+            let host = dest
+                .address()
+                .as_domain()
+                .ok_or_else(|| std::io::Error::other("test dialer: unsupported address"))?
+                .to_string();
+            let addrs =
+                deadline.timeout(tokio::net::lookup_host((host, port))).await.map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "test resolve timeout")
+                })??;
+            addrs.into_iter().next().ok_or_else(|| std::io::Error::other("test dialer: no addr"))
+        }
+
+        impl xray_proxy_dns::DnsUpstreamDialer for LocalDialer {
+            fn dial_tcp<'a>(
+                &'a self,
+                dest: &'a Destination,
+                deadline: &'a xray_frame::deadline::BudgetDeadline,
+            ) -> xray_proxy_dns::DnsDialFuture<'a, Box<dyn xray_proxy_dns::DnsUpstreamStream>>
+            {
+                Box::pin(async move {
+                    let addr = sock_addr(dest, deadline).await?;
+                    let conn = deadline
+                        .timeout(tokio::net::TcpStream::connect(addr))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "test tcp dial timeout",
+                            )
+                        })??;
+                    Ok(Box::new(conn) as Box<dyn xray_proxy_dns::DnsUpstreamStream>)
+                })
+            }
+
+            fn dial_udp<'a>(
+                &'a self,
+                dest: &'a Destination,
+                deadline: &'a xray_frame::deadline::BudgetDeadline,
+            ) -> xray_proxy_dns::DnsDialFuture<'a, tokio::net::UdpSocket> {
+                Box::pin(async move {
+                    let addr = sock_addr(dest, deadline).await?;
+                    let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+                    let sock = deadline.timeout(tokio::net::UdpSocket::bind(bind)).await.map_err(
+                        |_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "test udp bind timeout",
+                            )
+                        },
+                    )??;
+                    deadline.timeout(sock.connect(addr)).await.map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "test udp connect timeout",
+                        )
+                    })??;
+                    Ok(sock)
+                })
+            }
+        }
+
+        Arc::new(LocalDialer)
+    }
 
     /// bd ucjcl（DC-2）：`AddOutbound` 的 `senderSettings` 除 streamSettings 外的字段
     /// 必须全部映射（此前硬写 None → sendThrough 不生效 = 绑定地址泄漏面）。
@@ -6987,6 +7205,7 @@ mod tests {
             handler,
             None,
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
         );
         let dest =
             Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(addr.port()));
@@ -7013,6 +7232,7 @@ mod tests {
             handler,
             Some(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
         );
         // dest 无所谓（Hijack 不转发）。
         let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
@@ -7300,6 +7520,7 @@ mod tests {
             handler,
             Some(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
         );
         let dest =
             Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(addr.port()));
@@ -7332,6 +7553,7 @@ mod tests {
             handler,
             None,
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
         );
         let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
         let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
@@ -7379,6 +7601,7 @@ mod tests {
             handler,
             None,
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
         );
         let dest = Destination::udp(
             Address::from_ipv4_bytes([127, 0, 0, 1]),
@@ -7416,6 +7639,7 @@ mod tests {
             handler,
             Some(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
         );
         let dest = Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(53));
 
@@ -7485,6 +7709,7 @@ mod tests {
             handler,
             None,
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
         );
         let dest =
             Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port));
@@ -7901,7 +8126,7 @@ mod dns_client_writer_queue {
 
     use xray_buf::{buffer::Buffer, io, multi::MultiBuffer, pipe};
 
-    use super::*;
+    use super::{tests::local_dialer, *};
 
     /// 客户端 TCP 长度前缀查询帧（`Return` 规则命中 → 规则应答，不碰上游）。
     fn query_frame() -> Vec<u8> {
@@ -7963,6 +8188,7 @@ mod dns_client_writer_queue {
             respond_handler(idle),
             None,
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
             stalled_dest(),
             idle,
             false,
@@ -8005,6 +8231,7 @@ mod dns_client_writer_queue {
             respond_handler(idle),
             None,
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
             stalled_dest(),
             idle,
             false,
@@ -8055,7 +8282,7 @@ mod dns_tcp_failure_policy {
 
     use xray_buf::{buffer::Buffer, io, multi::MultiBuffer, pipe};
 
-    use super::*;
+    use super::{tests::local_dialer, *};
 
     /// 客户端 TCP 长度前缀查询帧（可带自定义 id 便于多帧连发）。
     fn query_frame(id: u16) -> Vec<u8> {
@@ -8157,6 +8384,7 @@ mod dns_tcp_failure_policy {
             respond_handler(idle),
             None,
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
             Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
             idle,
             false,
@@ -8201,6 +8429,7 @@ mod dns_tcp_failure_policy {
             respond_handler(idle),
             None,
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
             Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
             idle,
             false,
@@ -8274,6 +8503,7 @@ mod dns_tcp_failure_policy {
             respond_handler(idle),
             None,
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
             Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
             idle,
             false,
@@ -8339,7 +8569,8 @@ mod dns_tcp_failure_policy {
         });
 
         let conn = tokio::net::TcpStream::connect(("127.0.0.1", upstream_port)).await.unwrap();
-        let (_rh, mut wh) = conn.into_split();
+        let (_rh, mut wh) =
+            tokio::io::split(Box::new(conn) as Box<dyn xray_proxy_dns::DnsUpstreamStream>);
         server.await.unwrap();
 
         use tokio::io::AsyncWriteExt as _;
@@ -8369,6 +8600,7 @@ mod dns_tcp_failure_policy {
             &upstream,
             &query_frame(0x4242),
             Duration::from_secs(5),
+            local_dialer().as_ref(),
         )
         .await;
         assert!(fatal, "上游写失败必须上抛为会话收尾旗（GH #285）");
@@ -8395,6 +8627,7 @@ mod dns_tcp_failure_policy {
             respond_handler(idle),
             None,
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
             Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port)),
             idle,
             true, // own_link：查询原样转发上游（Go dns.go:242-247 防环路径）

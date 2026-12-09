@@ -4,9 +4,9 @@
 Go 在 `netFD.init`（D:/Go/src/net/fd_windows.go:60-78，只读裁定基准）对**全部**
 UDP socket 打 `SIO_UDP_CONNRESET`/`SIO_UDP_NETRESET`，任何 UDP socket 都收不到
 伪造 ICMP 假错误（WSAECONNRESET 10054）。Rust 侧同口径：所有生产 UDP bind 必须
-经 `xray_transport::udp::bind_udp_no_connreset` 族（std 版 / socket2 ioctl 直调 /
-xray-proxy-dns crate 内薄转调）。本门把守：**生产代码出现裸 `UdpSocket::bind`
-即红**（测试代码与两个 bind 机制本体白名单除外）。
+经 `xray_transport::udp::bind_udp_no_connreset` 族（std 版 / socket2 ioctl 直调）。
+本门把守：**生产代码出现裸 `UdpSocket::bind`
+即红**（测试代码与 bind 机制本体白名单除外）。
 
 用法：
     python tools/check_udp_binds.py             # 门：违规 exit 1
@@ -25,7 +25,6 @@ xray-proxy-dns crate 内薄转调）。本门把守：**生产代码出现裸 `U
        该路径绕开第一规则的构造点，必须有 ioctl 转调/机制本体白名单背书。
 - 白名单（bind/组装机制本体，禁在此之外新增）：
     crates/xray-transport/src/udp/mod.rs      —— bind helper 正本
-    crates/xray-proxy-dns/src/udp_connreset.rs —— proxy-dns 薄转调本体
     crates/xray-transport/src/sockopt/mod.rs   —— bind_udp_endpoint 正本（QUIC endpoint 组装）
     crates/xray-transport/src/system_dialer.rs —— system dialer UDP 组装本体（手工接 dialer controllers）
     crates/xray-transport/src/udp/hub.rs       —— TPROXY Linux 分支本体（Linux-only，Windows ioctl 不适用）
@@ -59,7 +58,6 @@ RULES = [
 
 WHITELIST: dict[str, str] = {
     "crates/xray-transport/src/udp/mod.rs": "bind 机制本体（helper 正本，d597w）",
-    "crates/xray-proxy-dns/src/udp_connreset.rs": "proxy-dns 薄转调本体（依赖图不含 xray-transport，d597w）",
     "crates/xray-transport/src/sockopt/mod.rs": "bind_udp_endpoint 正本（QUIC endpoint 组装，jcnjb④）",
     "crates/xray-transport/src/system_dialer.rs": "system dialer UDP 组装本体（dialer controllers 接 ioctl，jcnjb④）",
     "crates/xray-transport/src/udp/hub.rs": "TPROXY Linux 分支本体（Linux-only，Windows ioctl 不适用，jcnjb④）",

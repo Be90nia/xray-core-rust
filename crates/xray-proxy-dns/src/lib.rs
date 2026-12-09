@@ -31,7 +31,6 @@ pub mod handler;
 pub mod inbound;
 pub mod outbound;
 pub mod plugin;
-mod udp_connreset;
 
 // 顶层 re-export。
 pub use config::{Config, DnsRule, DnsRuleConfig, RuleAction};
@@ -44,5 +43,8 @@ pub use handler::{
     encode_tcp_dns_message,
 };
 pub use inbound::DnsInbound;
-pub use outbound::{DnsOutbound, forward_tcp_raw, forward_udp_raw, resolve_dest_socket_addr};
+pub use outbound::{
+    DnsDialFuture, DnsOutbound, DnsUpstreamDialer, DnsUpstreamStream, forward_tcp_raw,
+    forward_udp_raw,
+};
 pub use plugin::DnsPlugin;

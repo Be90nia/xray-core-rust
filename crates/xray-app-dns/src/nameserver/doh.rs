@@ -41,11 +41,14 @@ use std::{
 use bytes::Bytes;
 use h2::client::{self, SendRequest};
 use hickory_proto::rr::RecordType;
-use http::{Method, Request, StatusCode, header::CONTENT_TYPE};
+use http::{
+    Method, Request, StatusCode,
+    header::{CONTENT_TYPE, LOCATION},
+};
 use parking_lot::Mutex;
 use skeleton_infra::fx::{FxScope, ScopeClosed};
 use tokio_rustls::rustls::ClientConfig;
-use xray_common::net::{destination::Destination, port::Port};
+use xray_common::net::{address::Address, destination::Destination, port::Port};
 use xray_frame::deadline::{Budget, BudgetDeadline, BudgetTimer};
 use xray_tls::utls::client as tls_client;
 
@@ -68,6 +71,140 @@ const DOH_RECV_MAX: usize = 65535;
 
 /// DoH 默认 URL 路径（RFC 8484）。
 const DEFAULT_DOH_PATH: &str = "/dns-query";
+
+/// 重定向上限：Go `http.Client` 默认 `CheckRedirect` = 10 跳（net/http/client.go）。
+const DOH_MAX_REDIRECTS: usize = 10;
+
+/// 一跳重定向的判定结果（GH #283）。
+enum DohExchangeOutcome {
+    Record(IpRecord),
+    Redirect { status: StatusCode, location: String },
+}
+
+/// DoH 请求 URL 状态（重定向逐跳演进）。
+#[derive(Debug, Clone)]
+struct DohRequestUrl {
+    scheme: &'static str,
+    host: String,
+    port: u16,
+    /// path + query，恒以 `/` 开头。
+    path: String,
+}
+
+impl DohRequestUrl {
+    fn initial(server_name: &str, port: u16) -> Self {
+        Self {
+            scheme: "https",
+            host: server_name.to_string(),
+            port,
+            path: DEFAULT_DOH_PATH.to_string(),
+        }
+    }
+
+    fn default_port(&self) -> u16 {
+        if self.scheme == "http" { 80 } else { 443 }
+    }
+
+    fn authority(&self) -> String {
+        let host =
+            if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        if self.port == self.default_port() { host } else { format!("{host}:{}", self.port) }
+    }
+
+    fn uri(&self) -> String {
+        format!("{}://{}{}", self.scheme, self.authority(), self.path)
+    }
+
+    /// Go `url.URL.ResolveReference` 的最小等价：绝对/协议相对/根相对/路径相对。
+    ///
+    /// `allow_http`：只有 h2c（明文）允许 http scheme，TLS 形态拒绝降级。
+    fn resolve(current: &Self, location: &str, allow_http: bool) -> Result<Self, DnsError> {
+        let loc = location.trim();
+        if loc.is_empty() {
+            return Err(DnsError::WireFormat("doh redirect: empty Location".to_string()));
+        }
+        let (scheme, rest, default_port, absolute) =
+            if let Some((scheme, rest)) = loc.split_once("://") {
+                match scheme.to_ascii_lowercase().as_str() {
+                    "https" => ("https", rest, 443u16, true),
+                    "http" if allow_http => ("http", rest, 80u16, true),
+                    other => {
+                        return Err(DnsError::WireFormat(format!(
+                            "doh redirect: unsupported scheme {other}"
+                        )));
+                    },
+                }
+            } else {
+                (current.scheme, loc, current.default_port(), false)
+            };
+        let (authority, path) = if absolute {
+            split_authority_path(rest)
+        } else if let Some(rest) = rest.strip_prefix("//") {
+            split_authority_path(rest)
+        } else if rest.starts_with('/') {
+            (current.authority(), rest.to_string())
+        } else if rest.starts_with('?') || rest.starts_with('#') {
+            (current.authority(), format!("/{rest}"))
+        } else {
+            let dir = current.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            (current.authority(), format!("{dir}/{rest}"))
+        };
+        let (host, port) = split_host_port(&authority, default_port)?;
+        let path = path.split('#').next().unwrap_or("/");
+        let path = if path.is_empty() {
+            "/".to_string()
+        } else if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
+        Ok(Self { scheme, host, port, path })
+    }
+}
+
+/// `authority[/path][?query][#frag]` → (authority, path-or-"/")。
+fn split_authority_path(rest: &str) -> (String, String) {
+    let idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest[..idx].to_string();
+    let tail = &rest[idx..];
+    let path = if tail.is_empty() {
+        "/".to_string()
+    } else if tail.starts_with('/') {
+        tail.to_string()
+    } else {
+        format!("/{tail}")
+    };
+    (authority, path)
+}
+
+/// 解析 authority（禁 userinfo；支持 `[v6]:port`）。
+fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), DnsError> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err(DnsError::WireFormat("doh redirect: invalid authority".to_string()));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(DnsError::WireFormat("doh redirect: malformed IPv6 authority".to_string()));
+        };
+        let port = match tail {
+            "" => default_port,
+            tail => tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .ok_or_else(|| DnsError::WireFormat("doh redirect: invalid port".to_string()))?,
+        };
+        return Ok((host.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !port.is_empty() => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| DnsError::WireFormat("doh redirect: invalid port".to_string()))?;
+            Ok((host.to_string(), port))
+        },
+        _ => Ok((authority.to_string(), default_port)),
+    }
+}
 
 /// DoH 热会话全局上限（显式常量，非内存推导）：8 条 h2 连接。
 ///
@@ -377,6 +514,18 @@ impl DohNameServer {
         fx: &FxScope,
         deadline: &BudgetDeadline,
     ) -> Result<DohSession, DnsError> {
+        self.open_session_for(&self.dest, &self.server_name, self.plain_h2c, fx, deadline).await
+    }
+
+    /// 为任意 hop 目标建会话（GH #283：重定向到新 host/port 时用；不落热会话槽）。
+    async fn open_session_for(
+        &self,
+        dest: &Destination,
+        server_name: &str,
+        plain_h2c: bool,
+        fx: &FxScope,
+        deadline: &BudgetDeadline,
+    ) -> Result<DohSession, DnsError> {
         // 名额先占：满额则本次查询照常进行，但会话不落槽（用完即关）。
         let lease = SessionLease::try_acquire();
 
@@ -385,7 +534,7 @@ impl DohNameServer {
         // 总量由外层整查询 deadline 封顶。
         let stream = deadline
             .timeout(crate::dial::connect_stream(
-                &self.dest,
+                dest,
                 self.resolver.as_ref(),
                 self.query_timeout,
                 "doh",
@@ -399,7 +548,7 @@ impl DohNameServer {
 
         // TLS 握手（h2c 明文跳过）+ HTTP/2 handshake。
         tracing::debug!(target: "xray.dns.doh", "doh: stream connected");
-        let (h2, h2_conn): (_, Pin<Box<dyn Future<Output = ()> + Send>>) = if self.plain_h2c {
+        let (h2, h2_conn): (_, Pin<Box<dyn Future<Output = ()> + Send>>) = if plain_h2c {
             let (h2, conn) = deadline
                 .timeout(client::handshake(stream))
                 .await
@@ -413,7 +562,7 @@ impl DohNameServer {
             )
         } else {
             let tls_stream = deadline
-                .timeout(tls_client(stream, &self.server_name, Arc::clone(&self.tls_config)))
+                .timeout(tls_client(stream, server_name, Arc::clone(&self.tls_config)))
                 .await
                 .map_err(|_| {
                     tracing::debug!(target: "xray.dns.doh", "doh: TLS handshake TIMEOUT");
@@ -464,17 +613,21 @@ impl DohNameServer {
         Ok(DohSession { send: h2, idle: Budget::tokio().arm_timer(DOH_IDLE_TIMEOUT), lease })
     }
 
-    /// 在给定会话上完成一次 RFC 8484 POST（复用与新建共用同一实现）。
+    /// 在给定会话上完成一跳 RFC 8484 请求。
     ///
-    /// 复用失败（对端关闭/半开/GOAWAY）由调用方丢弃会话并回退新建，不在此重试。
+    /// `payload=None` 表示按 Go `http.Client` 的 301/302/303 语义以 GET 重放
+    /// （无 body）；307/308 保留 POST + body。
+    #[allow(clippy::too_many_arguments)] // 一跳请求的全部上下文（会话/URL/方法/body/id/类型/deadline）
     async fn exchange(
         &self,
         send: &SendRequest<Bytes>,
-        payload: &[u8],
+        url: &DohRequestUrl,
+        method: &Method,
+        payload: Option<&[u8]>,
         req_id: u16,
         record_type: RecordType,
         deadline: &BudgetDeadline,
-    ) -> Result<IpRecord, DnsError> {
+    ) -> Result<DohExchangeOutcome, DnsError> {
         // 复用：从槽里取出的发送端每次请求前重新 ready（连接已死则此处报错）。
         let mut h2 = deadline
             .timeout(send.clone().ready())
@@ -489,27 +642,29 @@ impl DohNameServer {
         // bd ypsl：h2 HEADERS 必须带 :authority——相对形式 uri("/dns-query") 发出的
         // 请求无 authority，真实 DoH server（cloudflare/alidns 实测）收到后不响应
         // （resp 4s 超时）。完整 URL 让 h2 拆出 :scheme/:authority/:path。
+        let has_body = payload.is_some() && *method != Method::GET;
         let request = Request::builder()
-            .method(Method::POST)
-            .uri(format!("https://{}{}", self.server_name, DEFAULT_DOH_PATH))
+            .method(method.clone())
+            .uri(url.uri())
             .header(CONTENT_TYPE, "application/dns-message")
             .body(())
             .map_err(|e| DnsError::WireFormat(format!("doh build request: {e}")))?;
 
-        // bd ypsl 追查（临时）：真实环境 4s 无响应，定位请求是否发出/响应是否到达
         tracing::debug!(target: "xray.dns.doh", uri = ?request.uri(),
             headers = ?request.headers(), "doh: request built");
 
         let (resp_future, mut send_stream) = h2
-            .send_request(request, false)
+            .send_request(request, !has_body)
             .map_err(|e| DnsError::WireFormat(format!("doh send_request: {e}")))?;
         tracing::debug!(target: "xray.dns.doh", "doh: send_request ok");
 
-        // 发送 DNS query body + end_of_stream。
-        send_stream
-            .send_data(Bytes::copy_from_slice(payload), true)
-            .map_err(|e| DnsError::WireFormat(format!("doh send_data: {e}")))?;
-        tracing::debug!(target: "xray.dns.doh", "doh: body sent");
+        if let Some(payload) = payload.filter(|_| has_body) {
+            // 发送 DNS query body + end_of_stream。
+            send_stream
+                .send_data(Bytes::copy_from_slice(payload), true)
+                .map_err(|e| DnsError::WireFormat(format!("doh send_data: {e}")))?;
+            tracing::debug!(target: "xray.dns.doh", "doh: body sent");
+        }
 
         // 读 HTTP 响应。
         let response = deadline
@@ -521,11 +676,20 @@ impl DohNameServer {
                 DnsError::WireFormat("doh response timeout".to_string())
             })?
             .map_err(|e| DnsError::WireFormat(format!("doh response: {e}")))?;
-        tracing::debug!(target: "xray.dns.doh", status = ?response.status(),
-            "doh: response headers received");
+        let status = response.status();
+        tracing::debug!(target: "xray.dns.doh", ?status, "doh: response headers received");
 
-        if response.status() != StatusCode::OK {
-            return Err(DnsError::WireFormat(format!("doh http status: {}", response.status())));
+        // GH #283：Go http.Client 默认跟随 301/302/303/307/308（上限 10 跳）。
+        if matches!(status.as_u16(), 301..=303 | 307..=308) {
+            if let Some(location) = response.headers().get(LOCATION) {
+                let location = location.to_str().map_err(|_| {
+                    DnsError::WireFormat("doh redirect: non-UTF-8 Location".to_string())
+                })?;
+                return Ok(DohExchangeOutcome::Redirect { status, location: location.to_string() });
+            }
+        }
+        if status != StatusCode::OK {
+            return Err(DnsError::WireFormat(format!("doh http status: {status}")));
         }
 
         // 读 body（DNS wire format，无长度前缀）。
@@ -558,7 +722,7 @@ impl DohNameServer {
         // 713x6：解析时刻取自注入时钟（CacheController P1-12 单钟语义）。
         let now = self.cache.clock().now_instant();
         let parsed = parse_dns_response(&buf, req_id, record_type, now)?;
-        Ok(parsed_to_ip_record(&parsed, now))
+        Ok(DohExchangeOutcome::Record(parsed_to_ip_record(&parsed, now)))
     }
 
     /// 单族查询（族未启用返回 `None`，不建连）。
@@ -597,29 +761,86 @@ impl DohNameServer {
         let deadline = Budget::tokio().deadline(self.query_timeout);
 
         // bd yzhb4：热会话复用（同 NS 1 条 h2 承载全部查询），握手成本只在重建时付。
-        if let Some(send) = self.session_sender() {
-            match self.exchange(&send, &payload, req_id, record_type, &deadline).await {
-                Ok(rec) => return Ok(rec),
-                Err(e) => {
-                    // 对端已关/半开/GOAWAY：丢弃会话，回退新建（同一 deadline 封顶）。
-                    tracing::debug!(target: "xray.dns.doh", server = %self.name, error = %e,
-                        "doh: 热会话失效，重建连接");
-                    if deadline.is_expired() {
-                        // 预算已尽：原错误即结论（重建只会立即超时）。
-                        return Err(e);
+        // GH #283：重定向逐跳演进 URL，每跳共享同一个绝对 deadline；新 authority
+        // 走临时会话（仍经实例 dialer/路由），不污染本 NS 的热会话槽。
+        let mut url = DohRequestUrl::initial(&self.server_name, self.dest.port().value());
+        let mut method = Method::POST;
+        let mut body: Option<&[u8]> = Some(payload.as_slice());
+        let mut hop_session = self.session_sender();
+        let mut hot_retried = false;
+        let mut redirects = 0usize;
+
+        loop {
+            let same_authority =
+                url.host == self.server_name && url.port == self.dest.port().value();
+            let had_hot = same_authority && hop_session.is_some();
+            let mut ephemeral: Option<DohSession> = None;
+            let send = if same_authority {
+                match hop_session.clone() {
+                    Some(send) => send,
+                    None => {
+                        // 冷启动或失效后重建：建连门内建档，并发 A/AAAA 只建一条连接。
+                        let send = self.ensure_session(fx, &deadline).await?;
+                        hop_session = Some(send.clone());
+                        send
+                    },
+                }
+            } else {
+                let address = match url.host.parse::<IpAddr>() {
+                    Ok(ip) => Address::from(ip),
+                    Err(_) => Address::Domain(url.host.clone()),
+                };
+                let dest = Destination::tcp(address, Port::new(url.port));
+                let session =
+                    self.open_session_for(&dest, &url.host, self.plain_h2c, fx, &deadline).await?;
+                let send = session.send.clone();
+                ephemeral = Some(session);
+                send
+            };
+
+            let outcome =
+                self.exchange(&send, &url, &method, body, req_id, record_type, &deadline).await;
+            // 本跳临时会话在响应读完后收尾；热会话留在槽里复用。
+            drop(ephemeral);
+
+            match outcome {
+                Ok(DohExchangeOutcome::Record(rec)) => return Ok(rec),
+                Ok(DohExchangeOutcome::Redirect { status, location }) => {
+                    redirects += 1;
+                    if redirects > DOH_MAX_REDIRECTS {
+                        return Err(DnsError::WireFormat(format!(
+                            "doh redirect: stopped after {DOH_MAX_REDIRECTS} redirects"
+                        )));
                     }
-                    self.drop_session();
+                    let next = DohRequestUrl::resolve(&url, &location, self.plain_h2c)?;
+                    // Go http.Client：301/302/303 把 POST 改 GET 且不带 body；
+                    // 307/308 保留方法与 body（本查询 body 恒可重放）。
+                    if matches!(status.as_u16(), 301..=303) {
+                        method = Method::GET;
+                        body = None;
+                    }
+                    tracing::debug!(target: "xray.dns.doh", server = %self.name,
+                        from = %url.uri(), to = %next.uri(), ?status,
+                        "doh: following redirect");
+                    url = next;
+                },
+                Err(e) => {
+                    if same_authority {
+                        if had_hot && !hot_retried && !deadline.is_expired() {
+                            // 对端已关/半开/GOAWAY：丢弃会话，回退新建（同一 deadline 封顶）。
+                            tracing::debug!(target: "xray.dns.doh", server = %self.name, error = %e,
+                                "doh: 热会话失效，重建连接");
+                            hot_retried = true;
+                            self.drop_session();
+                            hop_session = None;
+                            continue;
+                        }
+                        self.drop_session();
+                    }
+                    return Err(e);
                 },
             }
         }
-
-        // 冷启动或失效后重建：建连门内建档，并发 A/AAAA 只建一条连接。
-        let send = self.ensure_session(fx, &deadline).await?;
-        let result = self.exchange(&send, &payload, req_id, record_type, &deadline).await;
-        if result.is_err() {
-            self.drop_session();
-        }
-        result
     }
 }
 
@@ -1461,5 +1682,181 @@ mod tests {
         }
         assert!(ns.session.current.lock().is_none(), "空闲到期后热会话必须关闭");
         let _ = fx.shutdown().await;
+    }
+
+    // ---- GH #283：HTTP 重定向（Go http.Client 语义） ----
+
+    /// 重定向 mock：前 `redirects` 个请求回 3xx + Location，之后回 DNS 应答。
+    /// 返回 (addr, client tls config, 请求记录 (method, body_len))。
+    async fn spawn_redirect_doh_server(
+        status: StatusCode,
+        location: &'static str,
+        redirects: usize,
+        fqdn: &str,
+        ips: Vec<Ipv4Addr>,
+        ttl: u32,
+    ) -> (SocketAddr, Arc<ClientConfig>, Arc<Mutex<Vec<(Method, usize)>>>) {
+        ensure_crypto_provider();
+        let cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = cert_params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().to_vec();
+        let key_der = key_pair.serialize_der();
+        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(key_der).unwrap();
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(cert_der.clone())],
+                key,
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<(Method, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_conn = Arc::clone(&seen);
+        let fqdn = fqdn.to_string();
+
+        xray_common::testing::spawn("redirect-doh-accept", async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { return };
+                let acceptor = acceptor.clone();
+                let seen = Arc::clone(&seen_conn);
+                let fqdn = fqdn.clone();
+                let ips = ips.clone();
+                xray_common::testing::spawn("redirect-doh-conn", async move {
+                    let Ok(tls) = acceptor.accept(TcpConnection::new(sock)).await else { return };
+                    let Ok(mut h2_conn) = server::handshake(tls).await else { return };
+                    let mut served = 0usize;
+                    // 302/303 的无 body GET 没有 DNS id：复用首个 POST 的 query。
+                    let first_query: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+                    while let Some(req_result) = h2_conn.accept().await {
+                        let Ok((req, mut respond)) = req_result else { break };
+                        served += 1;
+                        let redirect_now = served <= redirects;
+                        let seen = Arc::clone(&seen);
+                        let fqdn = fqdn.clone();
+                        let ips = ips.clone();
+                        let first_query = Arc::clone(&first_query);
+                        // 请求体排空 + 应答放独立任务（accept 环是 h2 连接驱动者）。
+                        xray_common::testing::spawn("redirect-doh-answer", async move {
+                            let method = req.method().clone();
+                            let mut body = req.into_body();
+                            let mut query_buf = Vec::new();
+                            while let Some(chunk) = body.data().await {
+                                let Ok(chunk) = chunk else { return };
+                                query_buf.extend_from_slice(&chunk);
+                            }
+                            seen.lock().push((method, query_buf.len()));
+                            if redirect_now {
+                                if !query_buf.is_empty() {
+                                    *first_query.lock() = Some(query_buf);
+                                }
+                                let resp = Response::builder()
+                                    .status(status)
+                                    .header(http::header::LOCATION, location)
+                                    .body(())
+                                    .unwrap();
+                                // 3xx 无 body：send_response(end_of_stream=true) 即完整。
+                                let _ = respond.send_response(resp, true);
+                                return;
+                            }
+                            let query = if query_buf.is_empty() {
+                                first_query.lock().clone().unwrap_or_default()
+                            } else {
+                                query_buf
+                            };
+                            let id = Message::from_vec(&query).map(|m| m.metadata.id).unwrap_or(0);
+                            let payload = make_a_response(id, &fqdn, ips, ttl);
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/dns-message")
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let _ = send.send_data(Bytes::from(payload), true);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
+        root_store.add(tokio_rustls::rustls::pki_types::CertificateDer::from(cert_der)).unwrap();
+        let client_config = Arc::new(
+            ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth(),
+        );
+        (addr, client_config, seen)
+    }
+
+    async fn redirect_query(
+        status: StatusCode,
+        location: &'static str,
+        redirects: usize,
+    ) -> (Result<Vec<IpAddr>, DnsError>, Vec<(Method, usize)>) {
+        let (addr, tls_config, seen) = spawn_redirect_doh_server(
+            status,
+            location,
+            redirects,
+            "redirect.com.",
+            vec![Ipv4Addr::new(10, 4, 4, 4)],
+            60,
+        )
+        .await;
+        let ns = counting_ns(addr, tls_config);
+        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        ns.cache.attach_scope(&fx);
+        let result = ns.query_once("redirect.com.", RecordType::A).await.map(|r| r.ips);
+        let seen = seen.lock().clone();
+        let _ = fx.shutdown().await;
+        (result, seen)
+    }
+
+    /// 302：跟随并在第二跳把 POST 改成无 body GET（Go `http.Client` 语义）。
+    #[tokio::test]
+    async fn redirect_302_replays_as_get_without_body() {
+        let (result, seen) = redirect_query(StatusCode::FOUND, "/final", 1).await;
+        assert_eq!(result.expect("must follow 302"), vec![IpAddr::V4(Ipv4Addr::new(10, 4, 4, 4))]);
+        assert_eq!(seen.len(), 2, "必须发生第二跳");
+        assert_eq!(seen[0].0, Method::POST);
+        assert!(seen[0].1 > 0, "首跳带 DNS body");
+        assert_eq!(seen[1].0, Method::GET, "301/302/303: POST→GET");
+        assert_eq!(seen[1].1, 0, "GET 不带 body");
+    }
+
+    /// 307：保留方法与 body 重放。
+    #[tokio::test]
+    async fn redirect_307_preserves_post_body() {
+        let (result, seen) = redirect_query(StatusCode::TEMPORARY_REDIRECT, "/final", 1).await;
+        assert!(result.is_ok(), "must follow 307: {result:?}");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, Method::POST);
+        assert_eq!(seen[1].0, Method::POST, "307 保留方法");
+        assert!(seen[1].1 > 0, "307 保留 body");
+    }
+
+    /// 重定向次数有界（Go 默认 10 跳）。
+    #[tokio::test]
+    async fn redirect_limit_is_bounded() {
+        let (result, seen) = redirect_query(StatusCode::FOUND, "/loop", usize::MAX).await;
+        let err = result.expect_err("无限重定向必须失败");
+        assert!(format!("{err}").contains("stopped after 10 redirects"), "实得 {err}");
+        assert_eq!(seen.len(), DOH_MAX_REDIRECTS + 1, "首跳 + 10 次跟随后停");
+    }
+
+    /// Location 解析：相对/绝对/根相对路径、scheme 拒绝。
+    #[test]
+    fn redirect_url_resolution_matches_url_semantics() {
+        let cur = DohRequestUrl::initial("dns.example", 443);
+        let rel = DohRequestUrl::resolve(&cur, "/canonical?x=1#frag", false).unwrap();
+        assert_eq!(rel.uri(), "https://dns.example/canonical?x=1");
+        let abs =
+            DohRequestUrl::resolve(&cur, "https://other.example:8443/dns-query", false).unwrap();
+        assert_eq!((abs.host.as_str(), abs.port), ("other.example", 8443));
+        let path_rel = DohRequestUrl::resolve(&cur, "alt", false).unwrap();
+        assert_eq!(path_rel.path, "/alt");
+        assert!(DohRequestUrl::resolve(&cur, "http://plain.example/dns-query", false).is_err());
+        assert!(DohRequestUrl::resolve(&cur, "ftp://x/y", false).is_err());
     }
 }
