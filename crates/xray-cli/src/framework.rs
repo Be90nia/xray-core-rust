@@ -229,13 +229,13 @@ struct DeferredLoopbackSink {
 impl LoopbackSink for DeferredLoopbackSink {
     fn dispatch_loopback(
         &self,
-        inbound_tag: String,
         destination: xray_common::net::destination::Destination,
         sniffing: SniffingRequest,
         link: xray_transport::link::Link,
+        access: xray_app_dispatcher::AccessContext,
     ) -> xray_proxy_loopback::LoopbackFuture<std::result::Result<(), LoopbackError>> {
         match self.slot.get() {
-            Some(sink) => sink.dispatch_loopback(inbound_tag, destination, sniffing, link),
+            Some(sink) => sink.dispatch_loopback(destination, sniffing, link, access),
             None => Box::pin(async move { Err(LoopbackError::SinkNotInjected) }),
         }
     }

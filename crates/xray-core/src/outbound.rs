@@ -78,16 +78,17 @@ impl DispatcherLoopbackSink {
 impl LoopbackSink for DispatcherLoopbackSink {
     fn dispatch_loopback(
         &self,
-        inbound_tag: String,
         destination: xray_common::net::destination::Destination,
         sniffing: SniffingRequest,
         link: xray_transport::link::Link,
+        access: xray_app_dispatcher::AccessContext,
     ) -> LoopbackFuture<std::result::Result<(), LoopbackError>> {
-        // Go loopback.go:32-36：content.SniffingRequest = l.sniffingRequest 注入重分发；
-        // loopback.go:37-44：新 Inbound{Tag: l.inboundTag} 进 ctx——Rust 经
-        // access.inbound_tag 供 inboundTag 路由规则匹配（from/email 留空）。
-        let access = Some(xray_app_dispatcher::AccessContext { inbound_tag, ..Default::default() });
-        match self.inner.dispatch_link(&destination, link, &sniffing, access, None) {
+        // Go loopback.go:26-44（inbound 浅拷贝只换 Tag + content.SkipDNSResolve=
+        // true + SniffingRequest 注入）已由 LoopbackHandler::process 整形完毕，
+        // 这里原样下传 dispatch_link——不再自造 `{inbound_tag, ..Default}` 丢源
+        // 上下文（GH #435：source-IP/user 路由、per-user policy、access log
+        // 身份、raw/splice 资格全靠它）。
+        match self.inner.dispatch_link(&destination, link, &sniffing, Some(access), None) {
             Ok(()) => Box::pin(async { Ok(()) }),
             Err(e) => Box::pin(async move { Err(LoopbackError::DispatchFailed(e.to_string())) }),
         }

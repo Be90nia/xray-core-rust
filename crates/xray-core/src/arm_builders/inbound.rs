@@ -355,6 +355,7 @@ pub(crate) async fn build_trojan_inbound(
                     fallbacks,
                     reality,
                     handshake_timeout_for(&policy, 0),
+                    policy,
                 )
                 .await
             }
@@ -380,6 +381,7 @@ pub(crate) async fn build_trojan_inbound(
                     fallbacks,
                     tls,
                     handshake_timeout_for(&policy, 0),
+                    policy,
                 )
                 .await
             }
@@ -1230,11 +1232,15 @@ pub(crate) fn trojan_transport_on_conn(
         .ok_or_else(|| std::io::Error::other("no default outbound handler registered"))?;
     tracing::info!(tag = %ib.tag, addr = %ident, network = %settings.protocol, security = %settings.security, users = validator.get_key_count(), "trojan transport inbound listening");
     let hs_timeout = handshake_timeout_for(policy, 0);
+    // GH #582：policy manager 随连接闭包 move（UDP relay 按认证用户 level 取
+    // ConnectionIdle）。
+    let udp_policy = policy.clone();
     let plugin_ctx = Arc::clone(plugin_ctx);
     Ok(Arc::new(move |conn| {
         let validator = Arc::clone(&validator);
         let handler = Arc::clone(&handler);
         let fb_policy = fallbacks.clone();
+        let policy = udp_policy.clone();
         let (peer, local) = transport_conn_addrs(conn.as_ref(), fallback_addr);
         // §3.5.6 ①类：连接任务归本 inbound 的 arm scope，停机随 scope 取消。
         // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
@@ -1251,6 +1257,7 @@ pub(crate) fn trojan_transport_on_conn(
                 String::new(),
                 String::new(),
                 hs_timeout,
+                policy,
             )
             .await;
         });
@@ -1501,12 +1508,15 @@ pub(crate) fn unix_trojan_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<Unix
     }
     tracing::info!(tag = %ib.tag, "trojan (uds) inbound listening");
     let hs_timeout = handshake_timeout_for(policy, 0);
+    // GH #582：policy manager 随连接闭包 move（同 trojan_transport_on_conn）。
+    let udp_policy = policy.clone();
     Ok(Box::pin(serve_unix_listener(listener, {
         let handler = Arc::clone(&handler);
         Arc::new(move |conn| {
             let handler = Arc::clone(&handler);
             let validator = Arc::clone(&validator);
             let fallbacks = fallbacks.clone();
+            let policy = udp_policy.clone();
             // scope 生命周期锚：连接任务存活期间 arm scope 不 drop
             let task_ctx = Arc::clone(&plugin_ctx);
             plugin_ctx
@@ -1523,6 +1533,7 @@ pub(crate) fn unix_trojan_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<Unix
                         String::new(),
                         String::new(),
                         hs_timeout,
+                        policy,
                     )
                     .await;
                 })

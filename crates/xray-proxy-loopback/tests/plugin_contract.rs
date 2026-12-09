@@ -122,12 +122,12 @@ struct CaptureSink {
 impl LoopbackSink for CaptureSink {
     fn dispatch_loopback(
         &self,
-        inbound_tag: String,
         _destination: Destination,
         sniffing: SniffingRequest,
         mut link: Link,
+        access: xray_app_dispatcher::AccessContext,
     ) -> LoopbackFuture<Result<(), LoopbackError>> {
-        self.tags.lock().expect("tags lock").push(inbound_tag);
+        self.tags.lock().expect("tags lock").push(access.inbound_tag);
         self.sniffings.lock().expect("sniffings lock").push(sniffing);
         let bytes = Arc::clone(&self.bytes);
         Box::pin(async move {
