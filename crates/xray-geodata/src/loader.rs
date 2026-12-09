@@ -27,6 +27,16 @@ pub enum LoaderError {
     /// Varint 溢出
     #[error("varint 溢出")]
     VarintOverflow,
+
+    /// dat 文件结构非法（GH #420）：body 长度为零/超出剩余文件、或该有结构处
+    /// 的 tag 不是 0x0a。fail-visible：坏文件不得当成 NotFound/空结果。
+    #[error("geodata 文件结构非法: {reason}")]
+    Malformed { reason: String },
+
+    /// 池任务在发布结果前 panic（GH #412）：worker panic 被隔离后的结构化错误，
+    /// 调用线程不崩。
+    #[error("geodata 加载任务 panic: {message}")]
+    WorkerPanicked { message: String },
 }
 
 // 手动 Clone：`io::Error` 不可 Clone，按 kind + 消息重建（同类型、同展示文本），
@@ -38,22 +48,26 @@ impl Clone for LoaderError {
             Self::NotFound { code } => Self::NotFound { code: code.clone() },
             Self::Decode(err) => Self::Decode(err.clone()),
             Self::VarintOverflow => Self::VarintOverflow,
+            Self::Malformed { reason } => Self::Malformed { reason: reason.clone() },
+            Self::WorkerPanicked { message } => Self::WorkerPanicked { message: message.clone() },
         }
     }
 }
 
 // ── Varint 解码 ─────────────────────────────────────────────────
 
-/// 从读取器解码 protobuf varint。
+/// 从读取器解码 protobuf varint，同时返回消耗的字节数。
 ///
 /// 对应 Go 版本 `decodeVarint`，读取变长整数，
-/// 当移位超过 64 位时返回溢出错误。
-fn decode_varint<R: Read>(reader: &mut R) -> Result<u64, LoaderError> {
+/// 当移位超过 64 位时返回溢出错误。字节数用于 `find` 记账剩余文件长度。
+fn decode_varint<R: Read>(reader: &mut R) -> Result<(u64, usize), LoaderError> {
     let mut x: u64 = 0;
     let mut shift: u32 = 0;
+    let mut read = 0usize;
     loop {
         let mut buf = [0u8; 1];
         reader.read_exact(&mut buf)?;
+        read += 1;
         let b = buf[0];
         if shift >= 64 {
             return Err(LoaderError::VarintOverflow);
@@ -61,7 +75,7 @@ fn decode_varint<R: Read>(reader: &mut R) -> Result<u64, LoaderError> {
         x |= ((b & 0x7f) as u64) << shift;
         shift += 7;
         if (b & 0x80) == 0 {
-            return Ok(x);
+            return Ok((x, read));
         }
     }
 }
@@ -92,66 +106,89 @@ pub fn find<R: Read + Seek>(
     let code_bytes = code.as_bytes();
     let code_len = code_bytes.len();
 
-    // 前缀长度：1 byte tag + 1 byte code_len + code_bytes
+    // 前缀长度：内层 code 字段 tag(1) + code 长度(1) + code 字节
     let prefix_len = 2 + code_len;
 
+    // body 长度校验基准 = 当前位置到文件末尾的字节数（Go seek 的 `size` 口径）。
+    let start = reader.stream_position()?;
+    let end = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(start))?;
+    let mut remaining = end - start;
+
+    let malformed = |reason: String| LoaderError::Malformed { reason };
+
     loop {
-        // 读取 tag byte
+        if remaining == 0 {
+            return Err(LoaderError::NotFound { code: code.to_string() });
+        }
+        // 读取外层 entry tag
         let mut tag_buf = [0u8; 1];
         match reader.read_exact(&mut tag_buf) {
             Ok(()) => {},
-            Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 return Err(LoaderError::NotFound { code: code.to_string() });
             },
             Err(e) => return Err(LoaderError::Io(e)),
         }
+        remaining -= 1;
 
-        // 解码 body 长度
-        let body_len = decode_varint(reader)? as usize;
+        // 解码 body 长度（同时记账 varint 字节数）
+        let (body_len, varint_len) = decode_varint(reader)?;
+        remaining = remaining.checked_sub(varint_len as u64).ok_or_else(|| {
+            malformed(format!("body length varint exceeds file size: {body_len}"))
+        })?;
 
-        if body_len < prefix_len {
-            // body 太短，跳过
-            let skip = body_len as u64;
-            reader.seek(SeekFrom::Current(skip as i64))?;
+        // Go seek 的长度校验：0、超出剩余文件、超出 i64（seek 口径）均为坏文件。
+        if body_len == 0 || body_len > remaining {
+            return Err(malformed(format!("invalid body length: {body_len}")));
+        }
+        let body_len = i64::try_from(body_len)
+            .map_err(|_| malformed(format!("invalid body length: {body_len}")))?;
+
+        if (body_len as u64) < prefix_len as u64 {
+            // body 太短，不可能是目标条目：整条跳过。
+            reader.seek(SeekFrom::Current(body_len))?;
+            remaining -= body_len as u64;
             continue;
         }
 
-        // 读取前缀部分
+        // 读取前缀部分（body 长度已校验，必在文件内）
         let mut prefix = vec![0u8; prefix_len];
         reader.read_exact(&mut prefix)?;
+        remaining -= prefix_len as u64;
 
-        // 检查前缀是否匹配
-        // prefix[0] 是 code 字段的 tag byte
-        // prefix[1] 是 code 字符串的长度
-        // prefix[2..] 是 code 字符串内容
-        let matched =
-            prefix.len() > 1 && prefix[1] as usize == code_len && prefix[2..] == code_bytes[..];
+        // Go seek 匹配谓词：外层 entry tag 与内层 code 字段 tag 都必须是 0x0a。
+        // prefix[0] 是内层 code 字段 tag，prefix[1] 是 code 字符串长度，prefix[2..] 是 code。
+        let matched = tag_buf[0] == 0x0a
+            && prefix[0] == 0x0a
+            && prefix[1] as usize == code_len
+            && prefix[2..] == code_bytes[..];
 
-        let remain_len = body_len - prefix_len;
+        let remain_len = body_len - prefix_len as i64;
 
         if matched {
             if read_body {
                 // 返回完整的 body 字节（prefix + remain）
                 // prost::Message::decode 期望 body 内容，不含外层 tag+varint
-                let mut body = Vec::with_capacity(body_len);
+                let capacity = usize::try_from(body_len)
+                    .map_err(|_| malformed(format!("invalid body length: {body_len}")))?;
+                let mut body = Vec::with_capacity(capacity);
                 body.extend_from_slice(&prefix);
                 if remain_len > 0 {
-                    let mut remain = vec![0u8; remain_len];
+                    let mut remain = vec![0u8; remain_len as usize];
                     reader.read_exact(&mut remain)?;
                     body.extend_from_slice(&remain);
                 }
                 return Ok(body);
             } else {
-                // 仅验证存在性，跳过剩余
-                if remain_len > 0 {
-                    reader.seek(SeekFrom::Current(remain_len as i64))?;
-                }
+                // 仅验证存在性，无需读 body
                 return Ok(Vec::new());
             }
         } else {
             // 不匹配，跳过剩余
             if remain_len > 0 {
-                reader.seek(SeekFrom::Current(remain_len as i64))?;
+                reader.seek(SeekFrom::Current(remain_len))?;
+                remaining -= remain_len as u64;
             }
         }
     }
@@ -355,8 +392,8 @@ mod tests {
     fn decode_varint_single_byte() {
         let data = [0x01];
         let mut cursor = io::Cursor::new(&data[..]);
-        let val = decode_varint(&mut cursor).unwrap();
-        assert_eq!(val, 1);
+        let (val, used) = decode_varint(&mut cursor).unwrap();
+        assert_eq!((val, used), (1, 1));
     }
 
     #[test]
@@ -365,8 +402,8 @@ mod tests {
         // 编码为: 10010110 00000001 = 0x96 0x01
         let data = [0x96, 0x01];
         let mut cursor = io::Cursor::new(&data[..]);
-        let val = decode_varint(&mut cursor).unwrap();
-        assert_eq!(val, 150);
+        let (val, used) = decode_varint(&mut cursor).unwrap();
+        assert_eq!((val, used), (150, 2));
     }
 
     #[test]
@@ -375,8 +412,8 @@ mod tests {
         // 编码: 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0xFF 0x01
         let data = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
         let mut cursor = io::Cursor::new(&data[..]);
-        let val = decode_varint(&mut cursor).unwrap();
-        assert_eq!(val, u64::MAX);
+        let (val, used) = decode_varint(&mut cursor).unwrap();
+        assert_eq!((val, used), (u64::MAX, 10));
     }
 
     // ── find() 测试 ─────────────────────────────────────────
@@ -427,6 +464,60 @@ mod tests {
         let data = prost::Message::encode_to_vec(&list);
         let result = check_code(&data, "CN");
         assert!(result.unwrap());
+    }
+
+    // ── GH #420：seek 谓词 / 长度校验与 Go 对齐 ──────────────
+
+    /// 外层 entry tag 不是 0x0a：payload 恰好以 `0x0a <len> CODE` 开头也不得匹配。
+    #[test]
+    fn unknown_outer_field_with_code_prefix_does_not_match() {
+        let data = [0x12, 0x04, 0x0a, 0x02, b'C', b'N'];
+        assert!(!check_code(&data, "CN").unwrap());
+        assert!(matches!(find_geo_ip(&data, "CN"), Err(LoaderError::NotFound { .. })));
+    }
+
+    /// 内层 code 字段 tag 不是 0x0a：长度与值都对得上也不得匹配。
+    #[test]
+    fn inner_code_tag_must_be_0x0a() {
+        let data = [0x0a, 0x04, 0x12, 0x02, b'C', b'N'];
+        assert!(!check_code(&data, "CN").unwrap());
+    }
+
+    /// 外层与内层 tag 都为 0x0a：照常命中，read_body 返回内层码流。
+    #[test]
+    fn exact_outer_and_inner_tags_match() {
+        let data = [0x0a, 0x04, 0x0a, 0x02, b'C', b'N'];
+        let ip = find_geo_ip(&data, "CN").unwrap();
+        assert_eq!(ip.code, "CN");
+        let mut cursor = io::Cursor::new(&data[..]);
+        assert_eq!(find(&mut cursor, "CN", false).unwrap(), Vec::<u8>::new());
+    }
+
+    /// 长度 0 / 超出剩余文件 / 截断 → Malformed（fail-visible，不是 NotFound）。
+    #[test]
+    fn invalid_body_lengths_are_malformed_not_not_found() {
+        let cases: [&[u8]; 3] = [
+            &[0x0a, 0x00],             // body 长度为零
+            &[0x0a, 0x05, 0x0a],       // 声明 5 字节，剩余不足
+            &[0x0a, 0x04, 0x0a, 0x02], // body 被截断
+        ];
+        for data in cases {
+            let err = find_geo_ip(data, "CN").unwrap_err();
+            assert!(matches!(err, LoaderError::Malformed { .. }), "{data:?} → {err:?}");
+            let err = check_code(data, "CN").unwrap_err();
+            assert!(matches!(err, LoaderError::Malformed { .. }), "{data:?} → {err:?}");
+        }
+    }
+
+    /// 跳过合法但不匹配的记录（含 body 短于 code 前缀的条目）后仍能命中目标。
+    #[test]
+    fn skips_nonmatching_records_then_matches() {
+        let mut data = vec![0x0a, 0x02, 0x0a, 0x00]; // code 为空：body 短于目标前缀
+        data.extend_from_slice(&[0x0a, 0x04, 0x0a, 0x02, b'U', b'S']);
+        data.extend_from_slice(&[0x0a, 0x04, 0x0a, 0x02, b'C', b'N']);
+        let ip = find_geo_ip(&data, "CN").unwrap();
+        assert_eq!(ip.code, "CN");
+        assert!(!check_code(&data, "XX").unwrap());
     }
 
     // ── AttributeMatcher 测试 ────────────────────────────────

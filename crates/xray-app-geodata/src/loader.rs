@@ -20,6 +20,7 @@
 
 use std::{
     io::Read,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{Arc, OnceLock, mpsc},
 };
@@ -203,11 +204,24 @@ impl GeodataLoadPool {
     /// 进借来的缓冲 → 原样调用 xray-geodata 解码）→ **串行收集**。
     ///
     /// - 提交侧队列满 = 该请求在本线程内联执行（CallerRuns 等价，有界不 panic）；
-    /// - 单请求失败（文件缺/解码坏）不影响其他请求，按请求序返回各自结果。
+    /// - 单请求失败（文件缺/解码坏）不影响其他请求，按请求序返回各自结果；
+    /// - 任务 panic 在池边界转成 [`LoaderError::WorkerPanicked`]（GH #412）：每个
+    ///   被受理的任务恰好发布一个终态结果，调用线程不崩，其余任务照常收集。
     pub fn load_parallel(
         &self,
         datadir: &Path,
         reqs: &[LoadRequest],
+    ) -> Vec<Result<LoadedEntry, LoaderError>> {
+        self.load_parallel_with(datadir, reqs, Arc::new(run_load))
+    }
+
+    /// [`Self::load_parallel`] 的可注入内核：panic 回归测试注入会 panic 的 loader，
+    /// 验证隔离与结果收集（生产调用方只用 `run_load`）。
+    fn load_parallel_with(
+        &self,
+        datadir: &Path,
+        reqs: &[LoadRequest],
+        load: Arc<LoadFn>,
     ) -> Vec<Result<LoadedEntry, LoaderError>> {
         let (tx, rx) = mpsc::channel();
         let mut queued = 0usize;
@@ -215,10 +229,11 @@ impl GeodataLoadPool {
         for (idx, req) in reqs.iter().enumerate() {
             let submitted = self.submit({
                 let tx = tx.clone();
+                let load = Arc::clone(&load);
                 let datadir = datadir.to_path_buf();
                 let req = req.clone();
                 move |buf: &mut Vec<u8>| {
-                    let _ = tx.send((idx, run_load(&datadir, &req, buf)));
+                    let _ = tx.send((idx, catch_load(load.as_ref(), &datadir, &req, buf)));
                 }
             });
             match submitted {
@@ -227,13 +242,14 @@ impl GeodataLoadPool {
                     // RejectedTask 已退还（此处置即不执行池内副本）：
                     // CallerRuns 等价，本线程自带 scratch 内联补位。
                     let mut scratch = Vec::new();
-                    inline.push((idx, run_load(datadir, req, &mut scratch)));
+                    inline.push((idx, catch_load(load.as_ref(), datadir, req, &mut scratch)));
                 },
             }
         }
         drop(tx);
         let mut slots: Vec<Option<_>> = (0..reqs.len()).map(|_| None).collect();
         for _ in 0..queued {
+            // 通道提前关闭 = 有任务未发布终态（GH #412）：不 panic，缺项按结构化错误填。
             if let Ok((idx, r)) = rx.recv() {
                 slots[idx] = Some(r);
             }
@@ -241,7 +257,16 @@ impl GeodataLoadPool {
         for (idx, r) in inline {
             slots[idx] = Some(r);
         }
-        slots.into_iter().map(|s| s.expect("every request produced a result")).collect()
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    Err(LoaderError::WorkerPanicked {
+                        message: "load task published no result".into(),
+                    })
+                })
+            })
+            .collect()
     }
 }
 
@@ -271,6 +296,10 @@ pub enum LoadedEntry {
     Site(GeoSite),
 }
 
+/// 单条加载函数签名（[`GeodataLoadPool::load_parallel`] 的可注入内核，GH #412 测试用）。
+type LoadFn =
+    dyn Fn(&Path, &LoadRequest, &mut Vec<u8>) -> Result<LoadedEntry, LoaderError> + Send + Sync;
+
 /// 单条加载：读 dat 文件字节进（借来的）缓冲 → 原样调用 xray-geodata 内存解码。
 /// `buf` 由 PooledThreadPool worker 借出（RAII 自动还）或调用线程自带 scratch。
 fn run_load(
@@ -284,6 +313,40 @@ fn run_load(
     match req.kind {
         LoadKind::Ip => find_geo_ip(buf, &req.code).map(LoadedEntry::Ip),
         LoadKind::Site => find_geo_site(buf, &req.code).map(LoadedEntry::Site),
+    }
+}
+
+/// 池任务 panic 隔离（GH #412）：在任务边界把 panic 转成 typed 错误，保证每个
+/// 被受理的任务恰好发布一个终态结果（Ok / Err / Panicked）。
+fn catch_load(
+    load: &LoadFn,
+    datadir: &Path,
+    req: &LoadRequest,
+    buf: &mut Vec<u8>,
+) -> Result<LoadedEntry, LoaderError> {
+    catch_unwind(AssertUnwindSafe(|| load(datadir, req, buf))).unwrap_or_else(|payload| {
+        Err(LoaderError::WorkerPanicked { message: panic_message(payload.as_ref()) })
+    })
+}
+
+/// 下载任务的 panic 隔离（GH #412）：同 [`catch_load`]，转成 [`GeodataError`]。
+fn catch_stage(
+    downloader: &dyn AssetDownloader,
+    asset: &GeodataAsset,
+) -> Result<Stage, GeodataError> {
+    catch_unwind(AssertUnwindSafe(|| download_stage(downloader, asset))).unwrap_or_else(|payload| {
+        Err(GeodataError::WorkerPanicked { message: panic_message(payload.as_ref()) })
+    })
+}
+
+/// panic 载荷转可读消息（`panic!("…")` 的 `&str` / `String` 两种形态）。
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
     }
 }
 
@@ -307,13 +370,13 @@ pub fn download_assets_parallel(
             let asset = asset.clone();
             move |_buf: &mut Vec<u8>| {
                 // 下载走流式落盘，借来的缓冲闲置即还（factory 为空 Vec，零成本）。
-                let _ = tx.send((idx, download_stage(downloader.as_ref(), &asset)));
+                let _ = tx.send((idx, catch_stage(downloader.as_ref(), &asset)));
             }
         });
         match submitted {
             Ok(()) => queued += 1,
             Err(_) => {
-                let r = download_stage(downloader.as_ref(), asset);
+                let r = catch_stage(downloader.as_ref(), asset);
                 inline.push((idx, r));
             },
         }
@@ -330,8 +393,20 @@ pub fn download_assets_parallel(
     }
     let mut staged: Vec<Stage> = Vec::with_capacity(assets.len());
     for (idx, slot) in slots.into_iter().enumerate() {
-        match slot.expect("every asset produced a result") {
+        // 缺项 = 任务未发布终态（GH #412）：结构化错误，不 expect panic。
+        let result = slot.unwrap_or_else(|| {
+            Err(GeodataError::WorkerPanicked {
+                message: "download task published no result".into(),
+            })
+        });
+        match result {
             Ok(stage) => staged.push(stage),
+            Err(GeodataError::WorkerPanicked { message }) => {
+                swap::clean(&staged);
+                return Err(GeodataError::WorkerPanicked {
+                    message: format!("asset[{idx}] {:?}: {message}", assets[idx].file),
+                });
+            },
             Err(e) => {
                 swap::clean(&staged);
                 return Err(GeodataError::Other(
@@ -354,7 +429,12 @@ fn download_stage(
     let target = downloader.resolve_target(&asset.file)?;
     let (_file, temp) = swap::temp_file(&target, ".tmp")?;
     drop(_file); // path 模式：下载 trait 自管 fd
-    if let Err(e) = downloader.download_to(&asset.url, &temp) {
+    // 下载器 panic 也按失败处理：已建 temp 必须删（GH #412）。
+    let outcome = catch_unwind(AssertUnwindSafe(|| downloader.download_to(&asset.url, &temp)))
+        .unwrap_or_else(|payload| {
+            Err(GeodataError::WorkerPanicked { message: panic_message(payload.as_ref()) })
+        });
+    if let Err(e) = outcome {
         let _ = std::fs::remove_file(&temp);
         return Err(e);
     }
@@ -543,6 +623,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// GH #412：注入会 panic 的加载任务——批量不崩，panic 那条返回 typed
+    /// `WorkerPanicked`，其余请求照常收集。
+    #[test]
+    fn load_parallel_converts_task_panic_to_typed_error() {
+        let dir = fixture_dir("load-panic", 4, 20, 20);
+        let pool = GeodataLoadPool::new(2, 2, 8);
+        let reqs = reqs_per_file(4, 4);
+        let load: Arc<LoadFn> = Arc::new(|datadir, req, buf| {
+            if req.code == "c002" {
+                panic!("deliberate loader panic");
+            }
+            run_load(datadir, req, buf)
+        });
+        let results = pool.load_parallel_with(&dir, &reqs, load);
+        assert_eq!(results.len(), reqs.len());
+        let mut panicked = 0;
+        for (i, r) in results.iter().enumerate() {
+            if reqs[i].code == "c002" {
+                assert!(
+                    matches!(
+                        r,
+                        Err(LoaderError::WorkerPanicked { message })
+                            if message.contains("deliberate loader panic")
+                    ),
+                    "req[{i}] must be WorkerPanicked, got {r:?}"
+                );
+                panicked += 1;
+            } else {
+                assert!(r.is_ok(), "req[{i}] must still succeed: {r:?}");
+            }
+        }
+        assert_eq!(panicked, 2, "c002 出现在两个文件里（geoip + geosite）");
+        pool.shutdown_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn task_panic_does_not_poison_pool_or_leak_buffer() {
         // ② 单任务 panic 不影响其他任务，RAII 归还仍发生（udf 侧已钉 guard
@@ -659,6 +775,53 @@ mod tests {
         pool.shutdown_join();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// GH #412：下载器 panic → 返回 typed `WorkerPanicked`，且已 stage 的 temp 全清。
+    #[test]
+    fn download_assets_parallel_converts_panicking_downloader_and_cleans_staged() {
+        struct PanicDownloader {
+            root: PathBuf,
+        }
+        impl AssetDownloader for PanicDownloader {
+            fn download_to(&self, url: &str, temp: &Path) -> Result<(), GeodataError> {
+                if url == "panic" {
+                    panic!("deliberate downloader panic");
+                }
+                std::fs::write(temp, url.as_bytes()).unwrap();
+                Ok(())
+            }
+
+            fn resolve_target(&self, file: &str) -> Result<PathBuf, GeodataError> {
+                Ok(self.root.join(file))
+            }
+        }
+
+        let dir = unique_dir("dl-panic");
+        let pool = GeodataLoadPool::new(2, 2, 8);
+        let dl: Arc<dyn AssetDownloader> = Arc::new(PanicDownloader { root: dir.clone() });
+        let assets = vec![
+            GeodataAsset { url: "u1".into(), file: "a.dat".into() },
+            GeodataAsset { url: "panic".into(), file: "b.dat".into() },
+        ];
+        let err = download_assets_parallel(&pool, dl, &assets).expect_err("panic must not escape");
+        assert!(
+            matches!(
+                &err,
+                GeodataError::WorkerPanicked { message }
+                    if message.contains("deliberate downloader panic")
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("b.dat"), "错误必须带 asset 定位: {err}");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "failed run must clean staged temps: {leftovers:?}");
+        pool.shutdown_join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 测试下载器：写 url 内容到 temp；url 含 "boom" 则失败。
