@@ -2240,8 +2240,8 @@ async fn dispatch_dns_link(
 /// 该请求永久等不到应答）。阻塞上限 = 会话空闲窗 `timeout`：Go 的
 /// `CancelAfterInactivity` 在阻塞写期间不再被 `Update`，到点 `terminate`，
 /// 与这里的超窗收尾同语义（也保住 uwq9n「客户端不读不许挂死」）。
-/// 返回 `true` = 会话必须收尾：响应编码失败（已无法投递）或背压超空闲窗。
-/// `false` = 已入队，或队列已关（会话收尾中）。
+/// 返回 `true` = 会话必须收尾：响应编码失败（已无法投递）、队列已关（写者
+/// 任务已退，之后每帧都送不出去）或背压超空闲窗。`false` = 已入队。
 async fn write_client_frame(
     tx: &tokio::sync::mpsc::Sender<ClientWrite>,
     tag: &str,
@@ -8040,9 +8040,9 @@ mod dns_client_writer_queue {
 /// GH #285 / GH #280：DNS proxy TCP 失败策略。
 ///
 /// - GH #285：上游写失败必须上抛为「会话收尾」旗（Go request 臂 `connWriter.WriteMessage` 出错即
-///   return err → task.Run 终结）；修前吞错 返回 `()`，坏 writer 留在 slot 里，后续查询全走死写端。
-/// - GH #280：客户端回写必须**背压**而非丢弃（Go `writer.WriteMessage` 是阻塞 写）；阻塞上限 =
-///   会话空闲窗（Go `CancelAfterInactivity` 到点 `terminate`）。 修前 `try_send`
+///   return err → task.Run 终结）；修前吞错返回 `()`，坏 writer 留在 slot 里， 后续查询全走死写端。
+/// - GH #280：客户端回写必须**背压**而非丢弃（Go `writer.WriteMessage` 是阻塞写）；阻塞 上限 =
+///   会话空闲窗（Go `CancelAfterInactivity` 到点 `terminate`）。修前 `try_send`
 ///   失败仅告警、会话继续接查询，被丢响应的请求永久无应答。
 #[cfg(test)]
 mod dns_tcp_failure_policy {
