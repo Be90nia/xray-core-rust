@@ -488,11 +488,23 @@ fn observatory_factory() -> FeatureFactory {
                 .or_else(|| json_cfg.subject_outbound.clone().map(|s| vec![s]))
                 .unwrap_or_default(),
             probe_url: json_cfg.probe_url.unwrap_or_default(),
-            probe_interval: json_cfg
-                .probe_interval
-                .as_deref()
-                .and_then(parse_go_duration_ms)
-                .unwrap_or(0),
+            probe_interval: match json_cfg.probe_interval.as_deref() {
+                // GH #512：Go `duration.Duration`（cfgcommon/duration.go）只收
+                // 字符串并走 `time.ParseDuration`，解析失败 = JSON 解码硬错
+                // → 配置拒启；此前 `unwrap_or(0)` 把非法输入静默换成 10s 默认。
+                // 单位 = 纳秒（Go proto `Config.probe_interval` 即 ns；
+                // `int64(o.ProbeInterval)` 原样透传）。0（含 `"0"`）→ 10s
+                // 默认的语义保留在调度边界（observer.rs）。
+                Some(s) => xray_common::go_duration::parse_duration_ns(s).ok_or_else(|| {
+                    FeatureError::ConfigInvalid {
+                        name: "observatory",
+                        message: format!(
+                            "invalid probeInterval {s:?}: expect a Go duration string like \"30s\""
+                        ),
+                    }
+                })?,
+                None => 0,
+            },
             enable_concurrency: json_cfg.enable_concurrency.unwrap_or(false),
         };
 
@@ -650,18 +662,6 @@ fn policy_system_to_proto(
         }),
     }
 }
-/// 解析 Go duration 字符串（如 `"1m"`、`"30s"`、`"1m30s"`）为毫秒。
-///
-/// 走 [`crate::wiring::parse_go_duration_str`]（Go `duration.Duration` 语法全集：
-/// 复合段 `"1m30s"` / `"2h45m"`、小数、`ns/us/ms/s/m/h`）——本函数此前只认单段
-/// 数字+单位，`"1m30s"` 静默回落默认 50s（bd x0f0r）。
-fn parse_go_duration_ms(s: &str) -> Option<i64> {
-    let ns = crate::wiring::parse_go_duration_str(s)?;
-    // 亚毫秒（Go 接受 `"500us"`）向上取 1ms：截断成 0 会被上层当成「未配置 →
-    // 默认 50s」，正是本票要修的静默回落。
-    Some(if ns > 0 && ns < 1_000_000 { 1 } else { ns / 1_000_000 })
-}
-
 /// 为 routing/stats 创建 Default*Feature 工厂。
 ///
 /// routing 是 xray-features 占位实现（路由由 dispatcher 直接匹配）；
@@ -1694,7 +1694,8 @@ mod tests {
         let cfg = f.observer().config();
         assert_eq!(cfg.subject_selector, vec!["proxy".to_string(), "warp".to_string()]);
         assert!(cfg.enable_concurrency);
-        assert_eq!(cfg.probe_interval, 30_000);
+        // GH #512：probe_interval 单位 = 纳秒（Go proto int64 ns）。
+        assert_eq!(cfg.probe_interval, 30_000_000_000);
 
         // 单值方言兜底：Go 数组键缺失时取 subjectOutbound 单值。
         let feat2 = registry::create_feature("observatory", br#"{"subjectOutbound": "p1"}"#)
@@ -1830,19 +1831,54 @@ mod tests {
             .expect("empty tags must build");
     }
 
+    /// GH #512：probeInterval 差分对拍——合法 Go duration 全集按**纳秒**落进
+    /// config（Go proto 即 ns，旧实现 ms + 亚毫秒凑 1ms 丢失精度）；非法输入
+    /// 必须 ConfigInvalid 拒启，不再静默换 10s 默认。
     #[test]
-    fn parse_go_duration_ms_handles_common_units() {
-        assert_eq!(parse_go_duration_ms("30s"), Some(30_000));
-        assert_eq!(parse_go_duration_ms("1m"), Some(60_000));
-        assert_eq!(parse_go_duration_ms("1h"), Some(3_600_000));
-        assert_eq!(parse_go_duration_ms("500ms"), Some(500));
-        // bd x0f0r：复合段 / 亚毫秒 / 负值（Go `duration.Duration` 全集）
-        assert_eq!(parse_go_duration_ms("1m30s"), Some(90_000));
-        assert_eq!(parse_go_duration_ms("2h45m"), Some(9_900_000));
-        assert_eq!(parse_go_duration_ms("1.5h"), Some(5_400_000));
-        assert_eq!(parse_go_duration_ms("500us"), Some(1), "亚毫秒不得截断成 0（0=回落默认）");
-        assert_eq!(parse_go_duration_ms(""), None);
-        assert_eq!(parse_go_duration_ms("invalid"), None);
+    fn observatory_probe_interval_go_duration_parity() {
+        use std::{any::Any, sync::Arc as StdArc};
+
+        register_all_features();
+        let build = |s: &str| {
+            let json = format!(r#"{{"subjectOutbound": "p1", "probeInterval": "{s}"}}"#);
+            match registry::create_feature("observatory", json.as_bytes()) {
+                Ok(feat) => {
+                    let any_arc: StdArc<dyn Any + Send + Sync> = feat;
+                    let f = StdArc::downcast::<xray_app_observatory::ObservatoryFeature>(any_arc)
+                        .expect("feature is ObservatoryFeature");
+                    f.observer().config().probe_interval
+                },
+                Err(e) => panic!("valid Go duration {s:?} must build, got: {e}"),
+            }
+        };
+        // 与 Go time.ParseDuration 对拍（crates/xray-common/src/go_duration.rs
+        // 的单元测试含全集向量；此处钉 factory 接线 + ns 单位）。
+        assert_eq!(build("30s"), 30_000_000_000);
+        assert_eq!(build("1m30s"), 90_000_000_000);
+        assert_eq!(build("500us"), 500_000, "亚毫秒精度保留（Go proto = ns）");
+        assert_eq!(build("1.5ms"), 1_500_000);
+        assert_eq!(build("-1s"), -1_000_000_000, "负值解析成功（语义对齐 Go）");
+        assert_eq!(build("0"), 0, "显式 0 = 未配置，调度边界走 10s 默认");
+    }
+
+    /// GH #512：非法 probeInterval = 配置硬错（拒启），不静默回落默认。
+    #[test]
+    fn observatory_probe_interval_rejects_invalid_input() {
+        register_all_features();
+        for bad in ["abc", "1m30", " 30s", "30s ", "1.5", "1x", ""] {
+            let json = format!(r#"{{"subjectOutbound": "p1", "probeInterval": "{bad}"}}"#);
+            let err = match registry::create_feature("observatory", json.as_bytes()) {
+                Ok(_) => panic!("malformed probeInterval {bad:?} must be a config error"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(
+                    err,
+                    xray_features::FeatureError::ConfigInvalid { name: "observatory", .. }
+                ),
+                "expected ConfigInvalid for {bad:?}, got: {err:?}"
+            );
+        }
     }
 
     /// log 配置块解析（bd 4uu，对齐 Go infra/conf/log.go Build 语义）。

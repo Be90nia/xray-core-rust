@@ -250,7 +250,11 @@ impl Observer {
         g.cancel_tx = Some(cancel_tx);
         drop(g);
 
-        let interval_ms = self.config.effective_probe_interval_ms() as u64;
+        // GH #512：probe_interval 与 Go 同单位（ns）；0 → 10s 默认在这里解析
+        // （Go observer.go:66-69 `ProbeInterval != 0` 分支）。负值在调度边界
+        // 钳为 0：Go `time.Sleep(负值)` 立即返回，等价「零间隔继续」；完整
+        // 负间隔语义归 #463。
+        let interval_ns = self.config.effective_probe_interval_nanos().max(0) as u64;
         let subject_selector = self.config.subject_selector.clone();
         let status = self.status.clone();
         let enable_concurrency = self.config.enable_concurrency;
@@ -300,8 +304,9 @@ impl Observer {
                 };
 
                 fail_streak = if round_failed { fail_streak.saturating_add(1) } else { 0 };
-                let delay =
-                    Duration::from_millis(interval_ms * backoff_multiplier(fail_streak) as u64);
+                let delay = Duration::from_nanos(
+                    interval_ns.saturating_mul(u64::from(backoff_multiplier(fail_streak))),
+                );
                 tokio::select! {
                     // biased：cancel 恒优先——否则 cancel 与 sleep 同时 ready 时
                     // select 随机选 sleep 分支会多 probe 一轮（close 语义破坏）。
@@ -533,7 +538,7 @@ mod tests {
     fn fast_cfg() -> ObservatoryConfig {
         ObservatoryConfig {
             subject_selector: vec!["a".into()],
-            probe_interval: 50,
+            probe_interval: 50_000_000, // 50ms（单位 ns，GH #512）
             ..Default::default()
         }
     }

@@ -131,8 +131,11 @@ impl ProbeResult {
 /// 默认 probe URL（Google 204 endpoint）。
 pub const DEFAULT_PROBE_URL: &str = "https://www.google.com/generate_204";
 
-/// 默认 probe interval（10 秒，单位 ms）。
-pub const DEFAULT_PROBE_INTERVAL_MS: i64 = 10_000;
+/// 默认 probe interval（10 秒，单位 ns）。
+///
+/// GH #512：`probe_interval` 与 Go proto `Config.probe_interval` 同单位
+/// （`int64` ns，`int64(o.ProbeInterval)` 原样透传）；0 → 本值。
+pub const DEFAULT_PROBE_INTERVAL_NANOS: i64 = 10_000_000_000;
 
 /// 探测失败时的占位 delay（与 Go 版 magic number 一致）。
 pub const DEAD_DELAY_MS: i64 = 99_999_999;
@@ -142,6 +145,7 @@ pub const DEAD_DELAY_MS: i64 = 99_999_999;
 pub struct ObservatoryConfig {
     pub subject_selector: Vec<String>,
     pub probe_url: String,
+    /// probe 间隔，单位纳秒（Go proto `Config.probe_interval` = ns）。0 = 未配置。
     pub probe_interval: i64,
     pub enable_concurrency: bool,
 }
@@ -171,9 +175,9 @@ impl ObservatoryConfig {
         if self.probe_url.is_empty() { DEFAULT_PROBE_URL } else { &self.probe_url }
     }
 
-    /// 解析后的 probe interval（0 则用默认）。
-    pub fn effective_probe_interval_ms(&self) -> i64 {
-        if self.probe_interval == 0 { DEFAULT_PROBE_INTERVAL_MS } else { self.probe_interval }
+    /// 解析后的 probe interval（0 则用默认；单位 ns）。
+    pub fn effective_probe_interval_nanos(&self) -> i64 {
+        if self.probe_interval == 0 { DEFAULT_PROBE_INTERVAL_NANOS } else { self.probe_interval }
     }
 }
 
@@ -287,7 +291,7 @@ mod tests {
         let c = ObservatoryConfig {
             subject_selector: vec!["a".into(), "b".into()],
             probe_url: "https://x.test/204".into(),
-            probe_interval: 5000,
+            probe_interval: 5_000_000_000,
             enable_concurrency: true,
         };
         let p = c.to_proto();
@@ -309,13 +313,13 @@ mod tests {
     #[test]
     fn config_effective_probe_interval_default_when_zero() {
         let c = ObservatoryConfig::default();
-        assert_eq!(c.effective_probe_interval_ms(), DEFAULT_PROBE_INTERVAL_MS);
+        assert_eq!(c.effective_probe_interval_nanos(), DEFAULT_PROBE_INTERVAL_NANOS);
     }
 
     #[test]
     fn config_effective_probe_interval_custom() {
-        let c = ObservatoryConfig { probe_interval: 30_000, ..Default::default() };
-        assert_eq!(c.effective_probe_interval_ms(), 30_000);
+        let c = ObservatoryConfig { probe_interval: 30_000_000_000, ..Default::default() };
+        assert_eq!(c.effective_probe_interval_nanos(), 30_000_000_000);
     }
 
     #[test]

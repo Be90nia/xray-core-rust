@@ -147,7 +147,7 @@ mod tests {
     fn fast_cfg() -> ObservatoryConfig {
         ObservatoryConfig {
             subject_selector: vec!["a".into()],
-            probe_interval: 50,
+            probe_interval: 50_000_000, // 50ms（单位 ns，GH #512）
             ..Default::default()
         }
     }
@@ -213,10 +213,11 @@ mod tests {
 
         // probe_url 走 127.0.0.1 测试端口（start 之前 listener 可能未就绪，
         // 探测失败不算回归；只验 selector 路径被调用过）。
+        // 60s（ns）长间隔防探测（仅验 selector 路径）
         let cfg = ObservatoryConfig {
             subject_selector: vec!["node1".into()],
             probe_url: "http://127.0.0.1:1/".into(), // 必连失败
-            probe_interval: 60_000,                  // 长间隔防止探测跑（仅验 selector 路径）
+            probe_interval: 60_000_000_000,
             ..Default::default()
         };
         let f = ObservatoryFeature::new(cfg);
@@ -270,7 +271,7 @@ mod tests {
     #[tokio::test]
     async fn feature_start_empty_subject_selector_noop() {
         // Go observer.go:50：SubjectSelector 空 → 不启动 background
-        let cfg = ObservatoryConfig { probe_interval: 50, ..Default::default() };
+        let cfg = ObservatoryConfig { probe_interval: 50_000_000, ..Default::default() };
         let f = ObservatoryFeature::new(cfg);
         let executor = Arc::new(CountingProbeExecutor::new(true));
         f.set_io(Arc::new(NoopOutboundSelector::new(vec!["a".into()])), executor.clone());

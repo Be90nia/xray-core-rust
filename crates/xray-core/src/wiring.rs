@@ -1364,42 +1364,12 @@ fn parse_duration_ns(v: &serde_json::Value) -> Option<i64> {
     }
 }
 
-#[allow(clippy::question_mark)] // 存量清零批次
 pub(crate) fn parse_go_duration_str(s: &str) -> Option<i64> {
-    let neg = s.trim_start().starts_with('-');
-    let s = s.trim().trim_start_matches(['-', '+']);
-    let mut total: f64 = 0.0;
-    let mut rest = s;
-    while !rest.is_empty() {
-        let idx = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
-        if idx == 0 {
-            return None;
-        }
-        let num: f64 = rest[..idx].parse().ok()?;
-        rest = &rest[idx..];
-        let (mult, next) = if let Some(r) = rest.strip_prefix("ns") {
-            (1.0, r)
-        } else if let Some(r) = rest.strip_prefix("us") {
-            (1e3, r)
-        } else if let Some(r) = rest.strip_prefix("ms") {
-            (1e6, r)
-        } else if let Some(r) = rest.strip_prefix('s') {
-            (1e9, r)
-        } else if let Some(r) = rest.strip_prefix('m') {
-            (6e10, r)
-        } else if let Some(r) = rest.strip_prefix('h') {
-            (3.6e12, r)
-        } else {
-            return None;
-        };
-        total += num * mult;
-        rest = next;
-    }
-    if s.is_empty() {
-        return None;
-    }
-    let v = total as i64;
-    Some(if neg { -v } else { v })
+    // GH #512：此前是本仓方言实现（f64 累加 + trim 空白 + 宽松符号）——
+    // `" 1s"` Go 拒绝它接受、`"0.3s"` 得 299999999ns。全仓统一收敛到
+    // [`xray_common::go_duration::parse_duration_ns`]（Go time.ParseDuration
+    // 字节级移植，整数算术）。
+    xray_common::go_duration::parse_duration_ns(s)
 }
 
 /// 接线错误。
