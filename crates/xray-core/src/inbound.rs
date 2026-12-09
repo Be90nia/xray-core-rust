@@ -1785,7 +1785,7 @@ pub async fn serve_dokodemo(
     let listener_local = listener.local_addr().ok();
     loop {
         // finalmask.tcp：accept 后立即套上（mask 在 TLS 握手之前）
-        let (stream, _peer) = match listener.accept_masked().await {
+        let (stream, peer) = match listener.accept_masked().await {
             Ok(v) => v,
             Err(e) => {
                 log_and_backoff_accept("dokodemo accept failed", &e).await;
@@ -1794,8 +1794,12 @@ pub async fn serve_dokodemo(
         };
         let handler = Arc::clone(&handler);
         let opts = opts.clone();
-        // per-connection access（level 来自 settings.userLevel，Go `inbound.User`）
-        let access = access.clone();
+        // per-connection access（level 来自 settings.userLevel，Go `inbound.User`；
+        // from = accept 的对端源地址——Go dokodemo.go:139-144 `inbound.Name` +
+        // access msg `From: conn.RemoteAddr()`（GH #583：此前 UDP 路径专有，
+        // TCP 两条分支 TLS/裸流共用本上下文）。
+        let access =
+            xray_app_dispatcher::AccessContext { from: peer.to_string(), ..access.clone() };
         // scope 生命周期锚（裸 spawn detach 语义等价）
         let task_ctx = Arc::clone(&plugin_ctx);
         plugin_ctx
@@ -4755,6 +4759,8 @@ pub(crate) async fn serve_reality_trojan(
     fb_policy: Option<Arc<FallbackPolicy>>,
     cfg: RealityInboundConfig,
     handshake_timeout: std::time::Duration,
+    // GH #582：policy manager——trojan UDP relay 按认证用户 level 取 ConnectionIdle。
+    policy: Option<Arc<dyn xray_features::policy::PolicyManager>>,
 ) -> std::io::Result<()> {
     use xray_reality::server::{RealityServerOutcome, fallback_to_dest, server_tls};
 
@@ -4808,6 +4814,8 @@ pub(crate) async fn serve_reality_trojan(
         let validator = Arc::clone(&validator);
         let fb_policy = fb_policy.clone();
         let header = header.clone();
+        // GH #582：policy 每连接克隆（async move 块消费）。
+        let policy = policy.clone();
         let key = cfg.server_private_key;
         let names = cfg.server_names.clone();
         let ids = cfg.short_ids.clone();
@@ -4881,6 +4889,7 @@ pub(crate) async fn serve_reality_trojan(
                         String::new(),
                         String::new(),
                         handshake_timeout,
+                        policy,
                     )
                     .await;
                 },
@@ -10107,6 +10116,7 @@ mod tests {
                 None,
                 reality_cfg,
                 std::time::Duration::from_secs(30),
+                None,
             )
             .await;
         });
@@ -13032,6 +13042,235 @@ mod tests {
         client.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ok");
         assert_eq!(*capture.level.lock(), Some(7), "userLevel 必须进 dispatch access.level");
+    }
+
+    /// 捕获 dispatch_with_access 的完整 AccessContext（GH #583）。
+    #[derive(Debug)]
+    struct AccessCtxCapture {
+        seen: parking_lot::Mutex<Option<xray_app_dispatcher::AccessContext>>,
+    }
+
+    impl xray_app_dispatcher::DispatchHandler for AccessCtxCapture {
+        fn tag(&self) -> &str {
+            "access-ctx-capture"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            _link: Link,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            // 旧路径不得再被 dokodemo TCP 走：漏 access 即测试红。
+            Box::pin(async move {
+                panic!("dokodemo tcp must dispatch via dispatch_with_access");
+            })
+        }
+
+        fn dispatch_with_access(
+            &self,
+            _dest: &Destination,
+            link: Link,
+            access: xray_app_dispatcher::AccessContext,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            *self.seen.lock() = Some(access);
+            Box::pin(async move {
+                let Link { mut writer, mut reader } = link;
+                let mut mb = xray_buf::multi::MultiBuffer::new();
+                mb.merge_bytes(b"ok");
+                let _ = writer.write_multi_buffer(mb).await;
+                // drain 入站：socket 带未读数据关闭会触发 RST
+                loop {
+                    match reader.read_multi_buffer().await {
+                        Ok(mb) if mb.is_empty() => break,
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+        }
+    }
+
+    /// 对 capture 回 "ok" 并断言 access 上下文（裸 TCP / TLS 两个用例共用）。
+    async fn assert_dokodemo_peer_source(capture: &Arc<AccessCtxCapture>, port: u16) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let client_port = client.local_addr().unwrap().port();
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 2];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let snapshot = capture.seen.lock();
+                if let Some(access) = snapshot.as_ref() {
+                    assert_eq!(
+                        access.from,
+                        format!("127.0.0.1:{client_port}"),
+                        "TCP dokodemo 必须携带 accept 的对端源地址（GH #583）"
+                    );
+                    assert_eq!(access.level, 5, "userLevel 必须随 access 下传");
+                    assert_eq!(access.inbound_name, "dokodemo-door");
+                    return;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "dispatch 未在 5s 内携带 access 上下文");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// GH #583 回归（裸 TCP）：accept 的对端源地址必须进 AccessContext.from
+    /// （Go dokodemo.go access msg `From: conn.RemoteAddr()`；UDP 路径此前
+    /// 已带，TCP 缺失导致透明代理场景丢源）。
+    #[tokio::test]
+    async fn dokodemo_tcp_peer_source_reaches_dispatch() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let capture = Arc::new(AccessCtxCapture { seen: parking_lot::Mutex::new(None) });
+        ohm.set_default(Arc::clone(&capture) as Arc<dyn DispatchHandler>);
+
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut opts = tcp_opts();
+        opts.user_level = 5;
+        tokio::spawn(async move {
+            let _ = serve_dokodemo(listener, ohm, opts, test_plugin_ctx("dokodemo")).await;
+        });
+
+        assert_dokodemo_peer_source(&capture, port).await;
+    }
+
+    /// GH #583 回归（TLS 包装 TCP）：TLS 分支与裸流分支同源 access——源地址
+    /// 与 userLevel 不得在 TLS 握手包装处丢失。
+    #[tokio::test]
+    async fn dokodemo_tls_peer_source_reaches_dispatch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        static PROVIDER_TLS_SRC: std::sync::Once = std::sync::Once::new();
+        PROVIDER_TLS_SRC.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+
+        #[derive(Debug)]
+        struct NoVerify;
+        impl rustls::client::danger::ServerCertVerifier for NoVerify {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &rustls::pki_types::CertificateDer<'_>,
+                _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+                _server_name: &rustls::pki_types::ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: rustls::pki_types::UnixTime,
+            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls::pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+                )
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls::pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+                )
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                rustls::crypto::ring::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let capture = Arc::new(AccessCtxCapture { seen: parking_lot::Mutex::new(None) });
+        ohm.set_default(Arc::clone(&capture) as Arc<dyn DispatchHandler>);
+
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let stream_settings = serde_json::json!({
+            "security": "tls",
+            "tlsSettings": { "cert": cert.pem(), "key": key_pair.serialize_pem() }
+        });
+        let tls = super::build_tls_acceptor(Some(&stream_settings)).unwrap().expect("tls acceptor");
+
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut opts = tcp_opts();
+        opts.user_level = 5;
+        opts.tls = Some(tls);
+        tokio::spawn(async move {
+            let _ = serve_dokodemo(listener, ohm, opts, test_plugin_ctx("dokodemo")).await;
+        });
+
+        let client_cfg = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut tls_client = connector
+            .connect("localhost".to_string().try_into().expect("dns name"), tcp)
+            .await
+            .expect("tls handshake");
+        let client_port = tls_client.get_ref().0.local_addr().unwrap().port();
+        tls_client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 2];
+        tls_client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let snapshot = capture.seen.lock();
+                if let Some(access) = snapshot.as_ref() {
+                    assert_eq!(
+                        access.from,
+                        format!("127.0.0.1:{client_port}"),
+                        "TLS 分支必须保留 accept 的对端源地址（GH #583）"
+                    );
+                    assert_eq!(access.level, 5, "TLS 分支 userLevel 必须随 access 下传");
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "TLS dispatch 未在 5s 内携带 access 上下文"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// i09 e2e：dokodemo + TLS + followRedirect——客户端 SNI 覆盖 dest.address

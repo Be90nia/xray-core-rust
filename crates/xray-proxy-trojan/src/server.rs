@@ -31,7 +31,7 @@ use xray_common::net::{
     address::Address, destination::Destination, network::Network as CommonNetwork, port::Port,
 };
 use xray_features::inbound::{InboundError, InboundHandler};
-use xray_frame::LogFacade;
+use xray_frame::{LogFacade, deadline::Budget};
 use xray_transport::{
     link::Link,
     system_listener::InboundTcpListener,
@@ -457,6 +457,7 @@ where
 ///
 /// bd hl8q6：`validator` 由装配层构造并共享（用户热更 gRPC 句柄）；用户集合与
 /// add 顺序仍由装配层按配置决定，serve 不再自建 validator。
+#[allow(clippy::too_many_arguments)] // 与装配层 inbound 参数集一一对应（policy 为 GH #582 新增）
 pub async fn serve_trojan(
     ctx: std::sync::Arc<xray_frame::PluginContext>,
     listener: InboundTcpListener,
@@ -466,6 +467,9 @@ pub async fn serve_trojan(
     tls: Option<Arc<xray_tls::inbound_acceptor::InboundTlsAcceptor>>,
     // sm80④：装配层传 policy_for_level(level).timeout.handshake；测试可传短值。
     handshake_timeout: std::time::Duration,
+    // GH #582：policy manager（Go `s.policyManager`）——UDP relay 按**认证用户**
+    // level 取 ConnectionIdle（Go server.go:229 `ForLevel(user.Level)`）。
+    policy: Option<Arc<dyn xray_features::policy::PolicyManager>>,
 ) -> std::io::Result<()> {
     let handler = ohm
         .get_default_handler()
@@ -495,6 +499,8 @@ pub async fn serve_trojan(
         let fb_policy = fallbacks.clone();
         let tls = tls.clone();
         let header = header.clone();
+        // GH #582：policy 每连接克隆（两条分支各自消费）。
+        let policy = policy.clone();
         // 停机竞态（A1，audit 2026-11-15）：arm scope 闸已关 = 预期拒发；
         // 旧 `.expect` 会在「accept 已出连接 + 闸刚关」窗口炸掉整个 accept 循环。
         // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
@@ -533,6 +539,7 @@ pub async fn serve_trojan(
                             alpn,
                             handshake_timeout,
                             readbuf,
+                            policy,
                         )
                         .await;
                     },
@@ -564,6 +571,7 @@ pub async fn serve_trojan(
                     String::new(),
                     handshake_timeout,
                     0,
+                    policy,
                 )
                 .await;
             }
@@ -588,6 +596,8 @@ pub async fn serve_trojan_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     tls_alpn: String,
     // sm80④：policy Timeouts.Handshake
     handshake_timeout: std::time::Duration,
+    // GH #582：同 serve_trojan——UDP relay 按认证用户 level 取 ConnectionIdle。
+    policy: Option<Arc<dyn xray_features::policy::PolicyManager>>,
 ) {
     let recorder = RecordingStream { inner: stream, buf: Vec::with_capacity(256) };
     handle_trojan_connection(
@@ -602,6 +612,7 @@ pub async fn serve_trojan_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         handshake_timeout,
         // transport 层已终结 TLS（读批由 transport hub 决定）⇒ 池化 8KiB。
         0,
+        policy,
     )
     .await;
 }
@@ -620,12 +631,25 @@ async fn handle_trojan_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     handshake_timeout: std::time::Duration,
     // 入站 TLS 读批窗口（bd 2bw8f）：16KiB record 一批交付；0 = 池化 8KiB。
     readbuf: usize,
+    // GH #582：policy manager（UDP relay 按认证用户 level 取 ConnectionIdle）。
+    policy: Option<Arc<dyn xray_features::policy::PolicyManager>>,
 ) {
     match trojan_server_handshake(&mut recorder, &validator, handshake_timeout).await {
         Ok((network, addr, port, user)) => {
             if matches!(network, Network::Udp) {
                 SERVER_LOG.debug(format!("trojan UDP relay start peer={peer} user={}", user.email));
-                handle_trojan_udp_relay(recorder.inner, handler).await;
+                // GH #582：认证后的 access 上下文随 UDP relay 下传（此前只有 TCP
+                // 路径携带）——Go server.go:226-232：inbound.Name/Source/User 进
+                // ctx，access msg `From: inbound.Source / Email: user.Email`。
+                let access = xray_app_dispatcher::AccessContext {
+                    from: peer.to_string(),
+                    email: user.email.clone(),
+                    level: user.level,
+                    inbound_name: "trojan".to_string(),
+                    ..Default::default()
+                };
+                let idle = udp_idle_for_level(&policy, user.level);
+                handle_trojan_udp_relay(recorder.inner, handler, access, idle).await;
                 return;
             }
             let dest = Destination::new(addr, Port::new(port), CommonNetwork::TCP);
@@ -682,17 +706,33 @@ async fn handle_trojan_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
 async fn handle_trojan_udp_relay<S>(
     stream: S,
     handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
+    // GH #582：认证后的 access 上下文（from/email/level/inbound_name）——首包
+    // establish 前装填，随 dispatch link 下传 dispatcher。
+    access: xray_app_dispatcher::AccessContext,
+    // Go server.go:250 `CancelAfterInactivity(ConnectionIdle)`。
+    idle: std::time::Duration,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let log = &*SERVER_LOG;
     let (mut read_half, mut write_half) = tokio::io::split(stream);
-    let mut session = xray_app_dispatcher::UdpDispatchSession::new(handler);
+    let mut session = xray_app_dispatcher::UdpDispatchSession::new(handler).with_access(access);
     let mut buf: Vec<u8> = Vec::with_capacity(16_384);
     let mut chunk = [0u8; 8192];
+    // GH #582：单窗双向空闲超时（Go handleUDPPayload：请求报文被接受
+    // `timer.Update()` / 响应包成功写出 `timer.Update()`，超时 cancel 会话）。
+    // W4 面 3：取时统一走 Budget::tokio()（与 socks udp associate 同款）。
+    let mut idle_deadline = Budget::tokio().deadline(idle);
 
     loop {
         tokio::select! {
+            _ = xray_frame::deadline::timeout(
+                std::future::pending::<()>(),
+                idle_deadline.remaining(),
+            ) => {
+                log.debug(format!("trojan udp relay idle timeout ({idle:?})"));
+                break;
+            }
             r = read_half.read(&mut chunk) => {
                 match r {
                     Ok(0) | Err(_) => break,
@@ -704,6 +744,9 @@ async fn handle_trojan_udp_relay<S>(
                     match parse_udp_packet_stream(&buf[consumed..]) {
                         Ok(Some((addr, port, payload, used))) => {
                             consumed += used;
+                            // 被接受的请求报文续期（Go `timer.Update()`，只在
+                            // 成功读到报文时；不完整帧/解析失败不续）。
+                            idle_deadline = Budget::tokio().deadline(idle);
                             let dest = Destination::new(addr, Port::new(port), CommonNetwork::UDP);
                             if let Err(e) = session.send_packet(&dest, payload).await {
                                 log.warn(format!(
@@ -743,12 +786,27 @@ async fn handle_trojan_udp_relay<S>(
                         if write_half.write_all(&packet).await.is_err() {
                             break;
                         }
+                        // 响应包成功送达客户端续期（Go `timer.Update()`）。
+                        idle_deadline = Budget::tokio().deadline(idle);
                     }
                     Ok(None) | Err(_) => break, // outbound 关闭 / 错误
                 }
             }
         }
     }
+}
+
+/// GH #582：UDP relay 空闲时限（Go server.go:229
+/// `s.policyManager.ForLevel(user.Level).Timeouts.ConnectionIdle`）——按
+/// **认证用户** level 查档；无 policy manager 回退 SessionDefault（300s）。
+fn udp_idle_for_level(
+    policy: &Option<Arc<dyn xray_features::policy::PolicyManager>>,
+    level: u32,
+) -> std::time::Duration {
+    policy
+        .as_ref()
+        .map(|pm| pm.policy_for_level(level).timeout.connection_idle)
+        .unwrap_or(xray_features::policy::TimeoutPolicy::default().connection_idle)
 }
 
 #[cfg(test)]
@@ -1082,6 +1140,8 @@ mod tests {
                 None,
                 None,
                 xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT,
+                // 测试无 policy 配置：UDP idle 走 SessionDefault 兜底。
+                None,
             )
             .await;
         });
@@ -1187,6 +1247,8 @@ mod tests {
                 None,
                 None,
                 xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT,
+                // 测试无 policy 配置：UDP idle 走 SessionDefault 兜底。
+                None,
             )
             .await;
         });
@@ -1294,6 +1356,8 @@ mod tests {
                 None,
                 Some(acceptor),
                 xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT,
+                // 测试无 policy 配置：UDP idle 走 SessionDefault 兜底。
+                None,
             )
             .await;
         });
@@ -1373,6 +1437,7 @@ mod tests {
                 String::new(),
                 xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT,
                 readbuf,
+                None,
             )
             .await;
             drop(client);
@@ -1385,5 +1450,303 @@ mod tests {
             "64KiB 窗口下 16KiB record 必须一批交付（回退 8KiB 则 8192）"
         );
         assert_eq!(first_batch(0).await, 8 * 1024, "缺省 0 必须保持池化 8KiB 批粒度");
+    }
+
+    // ========================================================================
+    // GH #582：UDP relay 认证上下文 + ConnectionIdle
+    // ========================================================================
+
+    /// 测试桩 policy manager：level → 自定义 ConnectionIdle（其余 SessionDefault）。
+    struct LevelIdlePolicy {
+        /// level 7 的 ConnectionIdle（测试观测档）。
+        level7_idle: std::time::Duration,
+    }
+
+    impl std::fmt::Debug for LevelIdlePolicy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LevelIdlePolicy")
+        }
+    }
+
+    impl xray_features::policy::PolicyManager for LevelIdlePolicy {
+        fn policy_for_level(&self, level: u32) -> xray_features::policy::Policy {
+            let mut p = xray_features::policy::Policy::default();
+            if level == 7 {
+                p.timeout.connection_idle = self.level7_idle;
+            }
+            p
+        }
+
+        fn for_system(&self) -> xray_features::policy::SystemStats {
+            xray_features::policy::SystemStats::default()
+        }
+    }
+
+    /// GH #582 回归 2：ConnectionIdle 按**认证用户** level 查档（Go
+    /// server.go:229 `ForLevel(user.Level)`）；无 manager 回退 SessionDefault。
+    #[test]
+    fn udp_idle_for_level_resolves_per_user_level() {
+        let pm: Option<Arc<dyn xray_features::policy::PolicyManager>> =
+            Some(Arc::new(LevelIdlePolicy { level7_idle: std::time::Duration::from_secs(9) }));
+        assert_eq!(
+            udp_idle_for_level(&pm, 7),
+            std::time::Duration::from_secs(9),
+            "level 7 必须取到该档的 ConnectionIdle"
+        );
+        assert_eq!(
+            udp_idle_for_level(&pm, 0),
+            xray_features::policy::TimeoutPolicy::default().connection_idle,
+            "未配置档回退 SessionDefault"
+        );
+        assert_eq!(
+            udp_idle_for_level(&None, 7),
+            xray_features::policy::TimeoutPolicy::default().connection_idle,
+            "无 policy manager 回退 SessionDefault"
+        );
+    }
+
+    /// 捕获 dispatch_with_access 的 AccessContext（GH #582 回归 1）。
+    #[derive(Debug)]
+    struct AccessCapture {
+        seen: parking_lot::Mutex<Option<xray_app_dispatcher::AccessContext>>,
+    }
+
+    impl DispatchHandler for AccessCapture {
+        fn tag(&self) -> &str {
+            "access-capture"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            _link: Link,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            // 旧路径不得再被 trojan UDP 走：漏 access 即测试红。
+            Box::pin(async move {
+                panic!("trojan udp relay must dispatch via dispatch_with_access");
+            })
+        }
+
+        fn dispatch_with_access(
+            &self,
+            _dest: &Destination,
+            _link: Link,
+            access: xray_app_dispatcher::AccessContext,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            *self.seen.lock() = Some(access);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// GH #582 回归 1：认证用户的 email/level/源地址/inbound 名随 UDP dispatch
+    /// 下传（此前 TCP 路径专有）。
+    #[tokio::test]
+    async fn serve_trojan_udp_carries_authenticated_access() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let capture = Arc::new(AccessCapture { seen: parking_lot::Mutex::new(None) });
+        ohm.set_default(capture.clone() as Arc<dyn DispatchHandler>);
+
+        let account = MemoryAccount::new("password");
+        let user = MemoryUser::new("udp-ctx@example.com", 7, account.clone());
+        let validator = Arc::new(Validator::new());
+        validator.add(user).unwrap();
+
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let trojan_addr = listener.local_addr().unwrap();
+        xray_common::testing::spawn("trojan-udp-auth-access-ctx", async move {
+            let _ = serve_trojan(
+                Arc::new(xray_frame::PluginContext::for_plugin("trojan")),
+                listener,
+                ohm,
+                validator,
+                None,
+                None,
+                xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT,
+                None,
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(trojan_addr).await.unwrap();
+        let mut req = Vec::new();
+        write_request_header(
+            &mut req,
+            &account,
+            TrojanNetwork::Udp,
+            &Address::IPv4(std::net::Ipv4Addr::new(1, 2, 3, 4)),
+            53,
+        )
+        .unwrap();
+        write_udp_packet(&mut req, &Address::IPv4(std::net::Ipv4Addr::new(1, 2, 3, 4)), 53, b"q")
+            .unwrap();
+        client.write_all(&req).await.unwrap();
+
+        let access = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(access) = capture.seen.lock().clone() {
+                    return access;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("UDP dispatch 未在 5s 内携带 access 上下文");
+        assert_eq!(access.email, "udp-ctx@example.com", "认证 email 必须下传");
+        assert_eq!(access.level, 7, "认证用户 level 必须下传");
+        assert_eq!(
+            access.from,
+            format!("127.0.0.1:{}", client.local_addr().unwrap().port()),
+            "源地址必须是对端 accept 地址"
+        );
+        assert_eq!(access.inbound_name, "trojan", "入站协议名必须下传");
+    }
+
+    /// 持链接的 dispatch 探针：会话存活期间保持 link（req/resp 管道）打开，
+    /// 记录 access、并在会话 scope 释放（任务被 abort）时置位 `task_dropped`。
+    #[derive(Debug, Default)]
+    struct LiveSessionProbe {
+        seen: parking_lot::Mutex<Option<xray_app_dispatcher::AccessContext>>,
+        task_dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl DispatchHandler for LiveSessionProbe {
+        fn tag(&self) -> &str {
+            "live-session-probe"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            _link: Link,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            Box::pin(async move {
+                panic!("trojan udp relay must dispatch via dispatch_with_access");
+            })
+        }
+
+        fn dispatch_with_access(
+            &self,
+            _dest: &Destination,
+            link: Link,
+            access: xray_app_dispatcher::AccessContext,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            *self.seen.lock() = Some(access);
+            let dropped = std::sync::Arc::clone(&self.task_dropped);
+            Box::pin(async move {
+                struct Guard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                // 保持 link 存活 = 会话 link 打开（send/recv 均正常工作）。
+                let _link = link;
+                let _guard = Guard(dropped);
+                std::future::pending::<()>().await;
+            })
+        }
+    }
+
+    /// 轮询等到 `cond` 为真（超时即断言失败）。
+    async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !cond() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}（2s 未达成）"));
+    }
+
+    /// GH #582 回归 3 + 5：空闲超时关会话——TCP 客户端保持打开、无任何报文时
+    /// relay 自退（旧实现永久挂起），且会话释放连带终止 dispatch 任务。
+    #[tokio::test]
+    async fn trojan_udp_relay_idle_timeout_closes_session() {
+        let (mut client, server_io) = tokio::io::duplex(65_536);
+        let probe = Arc::new(LiveSessionProbe::default());
+        let handler: Arc<dyn DispatchHandler> = Arc::clone(&probe) as Arc<dyn DispatchHandler>;
+        let access = xray_app_dispatcher::AccessContext {
+            from: "127.0.0.1:1".to_string(),
+            email: "idle@example.com".to_string(),
+            level: 0,
+            inbound_name: "trojan".to_string(),
+            ..Default::default()
+        };
+        let idle = std::time::Duration::from_millis(200);
+        let relay = xray_common::testing::spawn("trojan-udp-idle-timeout", async move {
+            handle_trojan_udp_relay(server_io, handler, access, idle).await;
+        });
+
+        // 首包建立 dispatch link（access 被装填到 link）。
+        let mut frame = Vec::new();
+        write_udp_packet(
+            &mut frame,
+            &Address::IPv4(std::net::Ipv4Addr::new(1, 2, 3, 4)),
+            53,
+            b"probe",
+        )
+        .unwrap();
+        client.write_all(&frame).await.unwrap();
+        wait_until(|| probe.seen.lock().is_some(), "dispatch 会话未建立").await;
+
+        // TCP 保持打开、无任何报文：idle 窗尾 relay 必须自退。
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), relay)
+            .await
+            .expect("空闲超时必须关会话（2s 内未退出）");
+        // 会话释放 ⇒ 自持 scope 终止 dispatch 任务（§3.5.6 ①类托管）。
+        wait_until(
+            || probe.task_dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "会话释放后 dispatch 任务未终止",
+        )
+        .await;
+    }
+
+    /// GH #582 回归 4：任一方向的活动都续期——仅入站报文持续到达时，会话存活
+    /// 远超单个 idle 窗；停止活动后才超时退出。
+    #[tokio::test]
+    async fn trojan_udp_relay_inbound_activity_refreshes_idle_window() {
+        let (mut client, server_io) = tokio::io::duplex(65_536);
+        let probe = Arc::new(LiveSessionProbe::default());
+        let handler: Arc<dyn DispatchHandler> = Arc::clone(&probe) as Arc<dyn DispatchHandler>;
+        let access = xray_app_dispatcher::AccessContext {
+            from: "127.0.0.1:2".to_string(),
+            email: "active@example.com".to_string(),
+            level: 0,
+            inbound_name: "trojan".to_string(),
+            ..Default::default()
+        };
+        let idle = std::time::Duration::from_millis(300);
+        let relay = xray_common::testing::spawn("trojan-udp-idle-refresh", async move {
+            handle_trojan_udp_relay(server_io, handler, access, idle).await;
+        });
+
+        let mut frame = Vec::new();
+        write_udp_packet(
+            &mut frame,
+            &Address::IPv4(std::net::Ipv4Addr::new(1, 2, 3, 4)),
+            53,
+            b"probe",
+        )
+        .unwrap();
+        // 每 150ms 一帧（< idle 窗），共 4 帧 = 600ms > idle(300ms)：纯入站活动
+        // 必须把会话续命过单个窗。
+        for _ in 0..4 {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            client.write_all(&frame).await.unwrap();
+        }
+        // 活动期内 relay 不得退出
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!relay.is_finished(), "持续入站活动必须续期（会话不得超时退出）");
+
+        // 停止活动：≤ idle + 余量内退出
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), relay)
+            .await
+            .expect("停止活动后必须超时退出（1s 内未退出）");
     }
 }

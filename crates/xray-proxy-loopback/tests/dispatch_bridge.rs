@@ -42,13 +42,12 @@ struct CaptureSink {
 impl LoopbackSink for CaptureSink {
     fn dispatch_loopback(
         &self,
-        inbound_tag: String,
         destination: Destination,
         _sniffing: xray_app_dispatcher::default::SniffingRequest,
         link: xray_transport::link::Link,
+        access: xray_app_dispatcher::AccessContext,
     ) -> LoopbackFuture<std::result::Result<(), xray_proxy_loopback::LoopbackError>> {
         let captured = Arc::clone(&self.received);
-        let tag = inbound_tag.clone();
         let dest = destination.clone();
         Box::pin(async move {
             let mut link = link;
@@ -62,7 +61,7 @@ impl LoopbackSink for CaptureSink {
             .and_then(|r| r.ok())
             .map(|mb| mb.to_vec())
             .unwrap_or_default();
-            captured.lock().push((tag, dest, read));
+            captured.lock().push((access.inbound_tag, dest, read));
             link.writer.shutdown();
             Ok(())
         })
