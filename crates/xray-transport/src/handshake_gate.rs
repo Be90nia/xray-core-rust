@@ -148,6 +148,7 @@ const LOG_EVERY: u64 = 256;
 /// 每监听的握手闸（`Arc` 供 accept 循环与各握手任务共享）。
 pub struct HandshakeGate {
     semaphore: Arc<Semaphore>,
+    limit: usize,
     rejected: AtomicU64,
     failed: AtomicU64,
 }
@@ -158,6 +159,7 @@ impl HandshakeGate {
     pub fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             semaphore: Arc::new(Semaphore::new(limit)),
+            limit,
             rejected: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         })
@@ -167,6 +169,18 @@ impl HandshakeGate {
     #[must_use]
     pub fn try_admit(&self) -> Option<OwnedSemaphorePermit> {
         self.semaphore.clone().try_acquire_owned().ok()
+    }
+
+    /// 当前在飞握手数（诊断/测试观察面，口径同 [`ConnectionGate::active`]）。
+    #[must_use]
+    pub fn active(&self) -> usize {
+        self.limit.saturating_sub(self.semaphore.available_permits())
+    }
+
+    /// 因饱和被拒绝的累计握手连接数。
+    #[must_use]
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
     }
 
     /// 记录一次因饱和被丢弃的连接（调用方随即 drop 连接 = 对端见 RST/FIN）。

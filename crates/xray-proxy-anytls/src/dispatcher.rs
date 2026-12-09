@@ -37,43 +37,47 @@ use crate::{
 ///
 /// `remote_addr` / `local_addr` 返 `None`：anytls session 池不暴露底层
 /// socket 地址，dispatcher bridge 不依赖这两个字段做转发。
+///
+/// `inner` 用 `Mutex` 包一层：`Connection` 要求 `Sync`，而 `AnytlsConn` 的
+/// 在途-future 槽位（`Pin<Box<dyn Future + Send>>`）只保证 `Send`。锁只在
+/// `poll_*` 的一瞬间持有（不跨 await、无嵌套），8 KiB 块粒度下开销可忽略。
 pub struct AnytlsConnection {
-    inner: AnytlsConn,
+    inner: parking_lot::Mutex<AnytlsConn>,
 }
 
 impl AnytlsConnection {
     /// 包装已有 AnytlsConn。
     #[must_use]
     pub fn new(inner: AnytlsConn) -> Self {
-        Self { inner }
+        Self { inner: parking_lot::Mutex::new(inner) }
     }
 }
 
 impl AsyncRead for AnytlsConnection {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        Pin::new(&mut *self.get_mut().inner.lock()).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for AnytlsConnection {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        Pin::new(&mut *self.get_mut().inner.lock()).poll_write(cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().inner.lock()).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().inner.lock()).poll_shutdown(cx)
     }
 }
 

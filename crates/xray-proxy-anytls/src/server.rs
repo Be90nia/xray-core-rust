@@ -38,7 +38,7 @@ use xray_frame::LogFacade;
 // 入站 TLS acceptor 后端二选一（rustls / btls，bd ozgh9）：握手与后续读都走
 // `InboundTlsStream` 的统一访问器，本文件不再直接摸 rustls 类型。
 use xray_tls::inbound_acceptor::{InboundTlsAcceptor, InboundTlsStream};
-use xray_transport::link::Link;
+use xray_transport::{handshake_gate::HandshakeGate, link::Link};
 
 use crate::{
     error::Result,
@@ -82,6 +82,12 @@ const MAX_PADDING0_LEN: usize = 16 * 1024 - 34;
 /// 超时 ≠ 已终止：报告原样上交，由 handler `close` fail-visible（票 GH #601）。
 const CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// 会话收尾时等 FIN（及此前排队的 PSH）写穿 TLS 的期限（GH #599/#204）。
+///
+/// 超时即放弃有序收尾直接 shutdown socket——对端不读（背压）时不能让会话
+/// 任务永久挂住；正常路径远小于该值（单 FIN 帧 flush）。
+const FINISH_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// AnyTLS mock 服务端句柄，`stop()` 后 listener 关闭。
 pub struct AnytlsMockServer {
     pub local_addr: SocketAddr,
@@ -92,6 +98,10 @@ pub struct AnytlsMockServer {
     #[allow(dead_code)]
     // 仅经 drop glue 生效（JoinSet 随 drop abort），无直接读取——app 家族 B6 先例
     fx: Arc<FxScope>,
+    /// 未认证 TLS 握手并发闸（GH #245）：每监听一份，满即 fail-fast 丢弃。
+    gate: Arc<HandshakeGate>,
+    /// 本监听握手闸容量（= 预算门每监听派生值，观测/账本断言用）。
+    handshake_limit: usize,
 }
 
 impl AnytlsMockServer {
@@ -133,12 +143,37 @@ impl AnytlsMockServer {
         password: Option<&str>,
         handshake_timeout: std::time::Duration,
     ) -> Result<Self> {
+        Self::start_with_limits(
+            bind_addr,
+            tls_acceptor,
+            dispatch,
+            password,
+            handshake_timeout,
+            xray_transport::handshake_gate::effective_inflight_limit(),
+        )
+        .await
+    }
+
+    /// 同 [`Self::start_with_deadline`]，握手闸容量显式注入（GH #245 测试缝）。
+    ///
+    /// 生产容量必须与预算门同源（`effective_handshake_inflight`）：预算按
+    /// `listeners × 每监听在飞握手 × HANDSHAKE_TASK_EST_BYTES` 入账，闸按同一值
+    /// fail-fast 才不会超卖。
+    async fn start_with_limits(
+        bind_addr: SocketAddr,
+        tls_acceptor: Arc<InboundTlsAcceptor>,
+        dispatch: Option<Arc<dyn DispatchHandler>>,
+        password: Option<&str>,
+        handshake_timeout: std::time::Duration,
+        handshake_limit: usize,
+    ) -> Result<Self> {
         let expected_password_sha256: Option<[u8; 32]> =
             password.map(|p| Sha256::digest(p.as_bytes()).into());
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let fx = Arc::new(FxScope::new());
+        let gate = HandshakeGate::new(handshake_limit);
         let join = fx
             .spawn_tracked(serve_loop(
                 listener,
@@ -147,10 +182,10 @@ impl AnytlsMockServer {
                 expected_password_sha256,
                 stop_rx,
                 Arc::clone(&fx),
-                handshake_timeout,
+                HandshakeAdmission { timeout: handshake_timeout, gate: Arc::clone(&gate) },
             ))
             .expect("internal FxScope is never closed");
-        Ok(Self { local_addr, join, stop_tx, fx })
+        Ok(Self { local_addr, join, stop_tx, fx, gate, handshake_limit })
     }
 
     /// 停止 server 并等待 task 结束：先停 accept 环（listener 随之释放），再关闸
@@ -164,6 +199,30 @@ impl AnytlsMockServer {
         let _ = self.join.join().await;
         self.fx.shutdown_timeout(CLOSE_DRAIN_TIMEOUT).await
     }
+
+    /// 当前在飞握手连接数（TLS 握手 + 认证 + session 建立；GH #245 观测面）。
+    #[must_use]
+    pub fn handshake_active(&self) -> usize {
+        self.gate.active()
+    }
+
+    /// 因握手并发达上限被 fail-fast 丢弃的累计连接数（GH #245）。
+    #[must_use]
+    pub fn handshake_rejected(&self) -> u64 {
+        self.gate.rejected()
+    }
+
+    /// 每监听握手并发上限（预算门派生值；账本断言与运维读数用）。
+    #[must_use]
+    pub fn handshake_limit(&self) -> usize {
+        self.handshake_limit
+    }
+}
+
+/// accept 环的握手限时 + 并发闸（成组传入：单函数参数过多触发 clippy）。
+struct HandshakeAdmission {
+    timeout: std::time::Duration,
+    gate: Arc<HandshakeGate>,
 }
 
 async fn serve_loop(
@@ -173,17 +232,26 @@ async fn serve_loop(
     expected_password_sha256: Option<[u8; 32]>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     fx: Arc<FxScope>,
-    handshake_timeout: std::time::Duration,
+    admission: HandshakeAdmission,
 ) {
     loop {
         tokio::select! {
             _ = &mut stop_rx => break,
             res = listener.accept() => {
                 let Ok((tcp, _peer)) = res else { continue };
+                // GH #245：未认证 TLS 握手并发闸。满即 fail-fast 丢弃（不排队：
+                // 半开连接的 socket/任务内存不随 accept 速率线性涨）。TLS 握手
+                // 仍受 handle_conn 内的绝对 deadline 约束，本闸只封并发数。
+                let Some(permit) = admission.gate.try_admit() else {
+                    admission.gate.record_reject("anytls");
+                    drop(tcp); // 对端立即见 FIN/RST
+                    continue;
+                };
                 let tls_acceptor = tls_acceptor.clone();
                 let dispatch = dispatch.clone();
                 // 预制克隆传入 handle_conn：避免参数 move 与 spawn 接收者借用冲突（E0505）
                 let fx_conn = Arc::clone(&fx);
+                let handshake_timeout = admission.timeout;
                 // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
                 xray_frame::compat::spawn_reaping(
                     &fx,
@@ -196,6 +264,7 @@ async fn serve_loop(
                         expected_password_sha256,
                         fx_conn,
                         handshake_timeout,
+                        permit,
                     ),
                 )
                 .expect("internal FxScope is never closed");
@@ -211,6 +280,8 @@ async fn handle_conn(
     expected_password_sha256: Option<[u8; 32]>,
     fx: Arc<FxScope>,
     handshake_timeout: std::time::Duration,
+    // 握手闸许可：随本任务终局（成功/失败/取消/abort）自动归还，无需手工 release。
+    _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     // socket kill 通道：anytls-rs Session 不暴露底层连接，其 terminate() 是纯
     // 本地标记（不关 TLS socket、不唤醒阻塞在 TLS read 的 recv_loop）——没有它
@@ -449,10 +520,26 @@ async fn read_uot_request<R: AsyncRead + Unpin>(
 ///
 /// SOCKS5 target 首包受 `first_packet_deadline` 限时（与握手段共用的绝对
 /// deadline）：对端认证通过后不发首包，到期发 FIN + shutdown 关闭连接（bd v57c）。
+///
+/// GH #599：**每条退出路径都收尾**——主体拆入 [`run_session`]，无论从哪个分支
+/// （首包超时 / 首包读错 / EOF / 畸形目标 / 直连失败 / 额外载荷写失败 / 正常
+/// 完成）返回，本函数都恰好调用一次 [`finish_session`]（FIN + 本地半关 +
+/// shutdown socket）。旧实现若干早退分支只 drop `kill_tx`，而 kill 任务仅收到
+/// 信号才 shutdown ⇒ 流留在 session 表里且 TLS fd 不释放。
 async fn handle_session(
     session: Arc<Session>,
     dispatch: Option<Arc<dyn DispatchHandler>>,
     kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    first_packet_deadline: xray_frame::deadline::BudgetDeadline,
+) {
+    run_session(session.clone(), dispatch, first_packet_deadline).await;
+    finish_session(&session, kill_tx).await;
+}
+
+/// [`handle_session`] 的主体：只做读与分发，收尾统一由调用方执行（GH #599）。
+async fn run_session(
+    session: Arc<Session>,
+    dispatch: Option<Arc<dyn DispatchHandler>>,
     first_packet_deadline: xray_frame::deadline::BudgetDeadline,
 ) {
     // 1. 读 SOCKS5 target（首帧 application data）——碎片化累积再解码（GH #598）。
@@ -465,7 +552,6 @@ async fn handle_session(
                     "anytls mock server: first packet timeout, closing silent connection \
                      (deadline elapsed)",
                 );
-                finish_session(&session, kill_tx).await;
                 return;
             },
             Err(e) => {
@@ -481,23 +567,15 @@ async fn handle_session(
             // v1 wire **没有** Request 头（sing `uot/server.go` 只在 version==2
             // 读 Request），按 v2 解析会把首帧长度前缀当 isConnect+atyp 读成垃圾。
             SERVER_LOG.warn("anytls uot: v1 (legacy) magic unsupported, closing session");
-            finish_session(&session, kill_tx).await;
             return;
         }
         if crate::uot::is_magic(host) {
             let Some(handler) = dispatch else {
                 SERVER_LOG.warn("anytls uot: inbound without dispatcher cannot serve UDP");
-                finish_session(&session, kill_tx).await;
                 return;
             };
-            serve_uot_session(
-                session,
-                handler,
-                kill_tx,
-                first_packet_deadline,
-                buf[consumed..n].to_vec(),
-            )
-            .await;
+            serve_uot_session(session, handler, first_packet_deadline, buf[consumed..n].to_vec())
+                .await;
             return;
         }
     }
@@ -515,8 +593,6 @@ async fn handle_session(
         let writer = new_writer(SessionWriter::new(session.clone()));
         let link = Link::new(reader, writer);
         handler.dispatch(&dest, link).await;
-        // 按 FIN + shutdown 收尾释放会话（同 mock 直连分支）。
-        finish_session(&session, kill_tx).await;
     } else {
         // mock/直连路径（loopback 测试）。
         let target_str = match &target {
@@ -543,7 +619,6 @@ async fn handle_session(
         if let Err(e) = bridge(session.clone(), outbound).await {
             SERVER_LOG.debug(format!("anytls mock server: bridge ended: {e}"));
         }
-        finish_session(&session, kill_tx).await;
     }
 }
 
@@ -553,15 +628,17 @@ async fn handle_session(
 /// 单目标形态。内部 link 是 XUDP 帧（freedom 等消费者按帧解析），转换统一走
 /// `XudpWireConn`——与客户端 [`crate::dispatcher::make_dial_fn`] 用同一个件，
 /// 两侧线格式因此不会漂移。
+///
+/// GH #599：本函数**不做收尾**——任何分支返回后由 [`handle_session`] 统一
+/// `finish_session`（FIN 恰好一次，不重复发帧）。
 async fn serve_uot_session(
     session: Arc<Session>,
     handler: Arc<dyn DispatchHandler>,
-    kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
     first_packet_deadline: xray_frame::deadline::BudgetDeadline,
     mut pre: Vec<u8>,
 ) {
     // 初始 Request 读取受同一绝对握手 deadline（GH #600）：半截 Request 不再无限
-    // 占住会话任务；EOF/超时同走 FIN + kill 清理（finish_session 单次触发）。
+    // 占住会话任务；EOF/超时同样由调用方统一收尾。
     let mut head =
         InitialedReader::new(std::mem::take(&mut pre), SessionReader::new(session.clone()));
     let (is_connect, uot_dest, used, pre_full) =
@@ -569,7 +646,6 @@ async fn serve_uot_session(
             Ok(v) => v,
             Err(e) => {
                 SERVER_LOG.debug(format!("anytls uot: request head EOF or deadline elapsed: {e}"));
-                finish_session(&session, kill_tx).await;
                 return;
             },
         };
@@ -577,7 +653,6 @@ async fn serve_uot_session(
         // ponytail: 每包自带目标（cone 语义）需要逐包路由决策；本实现按单目标
         // 会话处理。要支持 cone 时改为按包目标分发（sing 的 isConnect=false 形态）。
         SERVER_LOG.warn("anytls uot: isConnect=false (per-packet destination) unsupported");
-        finish_session(&session, kill_tx).await;
         return;
     }
 
@@ -602,7 +677,6 @@ async fn serve_uot_session(
     let (rh, wh) = tokio::io::split(XudpWireConn::new(stream, dest.clone()));
     let link = Link::new(new_reader(rh), new_writer(wh));
     handler.dispatch(&dest, link).await;
-    finish_session(&session, kill_tx).await;
 }
 
 /// 会话流结束收尾：按协议发 FIN + 标记本地半关，然后 shutdown 底层 TCP。
@@ -611,8 +685,14 @@ async fn serve_uot_session(
 /// recv_loop 退出 → `run()` 结束 → Arc<Session> 全量 drop → TLS fd 释放。
 /// anytls-rs 的 terminate() 做不到后者（纯本地标记），单流会话里它是 fd
 /// 挂死的根因（s9 压测）。
+///
+/// **写穿有序**：FIN 走 `write_frame_sync`（等 writer task 写+flush 完才返回），
+/// 否则紧接的 socket shutdown 会截断仍在发送队列里的尾帧——大载荷末段在客户端
+/// 表现为提前 EOF（GH #204/#599 并发读写用例实证）。发送端被对端背压卡住时
+/// 有界等待，超时即放弃有序收尾直接关（不挂死会话任务）。
 async fn finish_session(session: &Session, kill_tx: Option<tokio::sync::oneshot::Sender<()>>) {
-    let _ = session.write_frame(Frame::new(Command::Fin, DEFAULT_SID)).await;
+    let deadline = xray_frame::deadline::Budget::tokio().deadline(FINISH_FLUSH_TIMEOUT);
+    let _ = deadline.timeout(session.write_frame_sync(Frame::new(Command::Fin, DEFAULT_SID))).await;
     let _ = session.mark_local_stream_closed(DEFAULT_SID).await;
     if let Some(kill_tx) = kill_tx {
         let _ = kill_tx.send(());
@@ -634,7 +714,6 @@ struct InitialedReader<R> {
     initial: std::io::Cursor<Vec<u8>>,
     inner: R,
 }
-
 impl<R> InitialedReader<R> {
     fn new(initial: Vec<u8>, inner: R) -> Self {
         Self { initial: std::io::Cursor::new(initial), inner }
@@ -998,6 +1077,84 @@ mod tests {
         (server, cert_der)
     }
 
+    /// 显式限时 + 握手闸容量（GH #245 用例；生产容量走预算派生值）。
+    async fn start_server_with_limit(
+        password: Option<&str>,
+        handshake_timeout: Duration,
+        handshake_limit: usize,
+    ) -> (AnytlsMockServer, Vec<u8>) {
+        let (cfg, cert_der) = make_server_config();
+        let server = AnytlsMockServer::start_with_limits(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(InboundTlsAcceptor::Rustls(Arc::new(cfg).into())),
+            None,
+            password,
+            handshake_timeout,
+            handshake_limit,
+        )
+        .await
+        .expect("start server");
+        (server, cert_der)
+    }
+
+    /// 轮询等条件成立（最多 ~5s）——不用墙钟，避免测试时钟 lint。
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition not met within ~5s");
+    }
+
+    /// 裸 TLS 直连 + 有效认证帧（绕开 AnytlsClient 才能送畸形首包，GH #599）。
+    async fn raw_tls_with_auth(
+        server_addr: SocketAddr,
+        cert_der: &[u8],
+        password: &[u8],
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(cert_der.to_vec().into()).unwrap();
+        let tls = Arc::new(
+            RustlsClientConfig::builder().with_root_certificates(root_store).with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(tls);
+        let tcp = TcpStream::connect(server_addr).await.expect("tcp connect");
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls_stream = connector.connect(server_name, tcp).await.expect("tls handshake");
+        // sha256(password) || padding0_len = 0
+        let mut frame = Vec::with_capacity(34);
+        frame.extend_from_slice(&Sha256::digest(password));
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        tls_stream.write_all(&frame).await.expect("write auth head");
+        tls_stream
+    }
+
+    /// 构造一条 PSH 帧（cmd=2 / sid=1 / BE len）：裸 TLS 用例须按 wire 帧格式
+    /// 送载荷（否则字节被解析成帧头，见 anytls `Frame::from_bytes`）。
+    fn psh_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(7 + payload.len());
+        frame.push(2);
+        frame.extend_from_slice(&1u32.to_be_bytes());
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// 读到 EOF/RST 才算服务端关闭（FIN 是帧，会先送达字节，不能假设首读即 0）。
+    async fn wait_peer_closed<R: AsyncRead + Unpin>(mut io: R, ctx: &str) {
+        let mut buf = [0u8; 64];
+        for _ in 0..64 {
+            match tokio::time::timeout(Duration::from_secs(5), io.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => return,
+                Ok(Ok(_)) => {},
+                Err(_) => panic!("{ctx}: peer stayed open"),
+            }
+        }
+        panic!("{ctx}: peer stayed open");
+    }
+
     fn make_client(
         server_addr: SocketAddr,
         password: &str,
@@ -1032,37 +1189,6 @@ mod tests {
             .expect("echo read");
         assert_eq!(&buf, b"ping");
         client.close().await.ok();
-        let _ = server.stop().await;
-    }
-
-    /// f17zu 验收④（托管实证·端到端）：dial 泵经 `ctx.spawn` 落 client 持有的
-    /// FxScope（`AnytlsClient` 是 `Arc<PluginContext>` 唯一持有方）——drop client
-    /// = scope drop = JoinSet abort → 泵 abort → 其 duplex server 端 drop →
-    /// 存活 conn 读到 EOF。泵阻塞在字节搬运（无 EOF 诱导），scope 收割是唯一
-    /// 退出路径。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dial_pump_collected_when_client_scope_drops() {
-        let echo = start_echo_server().await;
-        let (server, cert_der) = start_server_with_password(None).await;
-        let client = make_client(server.local_addr, "", &cert_der);
-        let mut conn = client.dial(&SocksAddr::from_socket(echo)).await.expect("dial");
-        // 泵活性：echo 往返（迁移后行为不变）
-        conn.write_all(b"ping").await.expect("write");
-        let mut buf = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut buf))
-            .await
-            .expect("read within timeout")
-            .expect("echo read");
-        assert_eq!(&buf, b"ping");
-
-        // scope 关停：drop client（最后 Arc<PluginContext>）→ 泵 abort → conn EOF
-        drop(client);
-        let mut eof = [0u8; 1];
-        let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut eof))
-            .await
-            .expect("泵未被 FxScope 收掉（读超时挂起）")
-            .expect("read after scope drop");
-        assert_eq!(n, 0, "EOF = dial 泵已被 FxScope 统一收掉");
         let _ = server.stop().await;
     }
 
@@ -1231,6 +1357,173 @@ mod tests {
             "close must fire at the injected handshake timeout, took {:?}",
             started.elapsed()
         );
+        let _ = server.stop().await;
+    }
+
+    /// GH #599：畸形 SOCKS5 目标（未知 ATYP）→ 服务端发 FIN 并关闭连接。
+    ///
+    /// 修复前该早退分支只 drop `kill_tx`：流留在 session 表、TLS fd 不释放，
+    /// 客户端永远等不到 FIN。
+    #[tokio::test]
+    async fn malformed_socks_target_closes_connection() {
+        let (server, cert_der) = start_server_with_password(Some("s3cret")).await;
+        let mut tls = raw_tls_with_auth(server.local_addr, &cert_der, b"s3cret").await;
+        // ATYP=0x09 非法（合法仅 1/3/4）⇒ decode_prefix 结构性错误，继续读也不会变完整。
+        tls.write_all(&psh_frame(&[0x09, 0x01, 0x02, 0x03, 0x04, 0x00, 0x50]))
+            .await
+            .expect("garbage socks");
+        wait_peer_closed(tls, "malformed socks target").await;
+        let _ = server.stop().await;
+    }
+
+    /// GH #599：首包半截地址后对端 EOF（close_notify）→ 服务端收尾关连接。
+    #[tokio::test]
+    async fn truncated_socks_target_eof_closes_connection() {
+        let (server, cert_der) = start_server_with_password(Some("s3cret")).await;
+        let mut tls = raw_tls_with_auth(server.local_addr, &cert_der, b"s3cret").await;
+        // 域名地址声明 9 字节主机名，只给前缀即 EOF。
+        tls.write_all(&psh_frame(&[0x03, 0x09, b'h', b'a'])).await.expect("partial socks");
+        tls.shutdown().await.expect("client close_notify");
+        wait_peer_closed(tls, "truncated socks target").await;
+        let _ = server.stop().await;
+    }
+
+    /// GH #599：直连目标拨号失败 → 会话收尾（FIN + 关连接），客户端读到 EOF。
+    #[tokio::test]
+    async fn direct_dial_failure_closes_stream() {
+        let (server, cert_der) = start_server_with_password(Some("s3cret")).await;
+        // 取一个必然拒绝的本地端口：绑定后立即释放（loopback 上 connect 即 ECONNREFUSED）。
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let client = make_client(server.local_addr, "s3cret", &cert_der);
+        let mut conn = client.dial(&SocksAddr::from_socket(dead)).await.expect("dial");
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
+            .await
+            .expect("stream must be finished after direct dial failure")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "server must send FIN after direct dial failure");
+        client.close().await.ok();
+        let _ = server.stop().await;
+    }
+
+    /// GH #245：未认证握手并发上限——超额连接立即 fail-fast 丢弃（不排队）。
+    #[tokio::test]
+    async fn handshake_gate_rejects_excess_silent_connections() {
+        let (server, _cert) =
+            start_server_with_limit(Some("s3cret"), Duration::from_secs(30), 2).await;
+        assert_eq!(server.handshake_limit(), 2);
+        let mut socks = Vec::new();
+        for _ in 0..3 {
+            socks.push(TcpStream::connect(server.local_addr).await.expect("tcp connect"));
+        }
+        // 前两条被准入（仍在等 TLS ClientHello），第三条无许可即被丢弃。
+        wait_until(|| server.handshake_active() == 2).await;
+        wait_until(|| server.handshake_rejected() >= 1).await;
+        // 记录与 drop 之间隔一个调度点，读到 EOF 前给 accept 环一点时间。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 三条里恰有一条被关（被拒者）；准入的两条保持到 deadline。
+        let mut closed = 0;
+        for sock in &mut socks {
+            let mut buf = [0u8; 1];
+            match tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => closed += 1,
+                Ok(Ok(n)) => panic!("server sent {n} byte(s) before ClientHello"),
+                Err(_) => {}, // 仍打开 = 已准入、等 TLS 握手
+            }
+        }
+        assert_eq!(closed, 1, "exactly the over-cap connection must be dropped");
+        drop(socks);
+        let _ = server.stop().await;
+    }
+
+    /// GH #245：绝对握手 deadline 到期后许可归还（静默连接被清，闸不泄漏）。
+    #[tokio::test]
+    async fn handshake_gate_releases_permits_on_deadline() {
+        let (server, _cert) =
+            start_server_with_limit(Some("s3cret"), Duration::from_millis(200), 2).await;
+        let mut socks = Vec::new();
+        for _ in 0..2 {
+            socks.push(TcpStream::connect(server.local_addr).await.expect("tcp connect"));
+        }
+        wait_until(|| server.handshake_active() == 2).await;
+        // 200ms 绝对窗到期 → handle_conn 关连接返回 → 许可归还。
+        wait_until(|| server.handshake_active() == 0).await;
+        // 归还后新连接可再准入（闸未永久占满）。
+        let fresh = TcpStream::connect(server.local_addr).await.expect("tcp connect");
+        wait_until(|| server.handshake_active() == 1).await;
+        drop(fresh);
+        drop(socks);
+        let _ = server.stop().await;
+    }
+
+    /// GH #245 账本：生产启动的闸容量 = 预算门每监听派生值（同源，不超卖）。
+    #[tokio::test]
+    async fn handshake_gate_capacity_matches_budget_ledger() {
+        let (server, _cert) = start_server_with_password(Some("s3cret")).await;
+        assert_eq!(
+            server.handshake_limit(),
+            xray_transport::handshake_gate::effective_inflight_limit(),
+            "握手闸容量必须与预算门每监听入账值同源"
+        );
+        let _ = server.stop().await;
+    }
+
+    /// GH #204：显式 half-close（poll_shutdown）发 FIN → 服务端流与 echo 连接释放。
+    #[tokio::test]
+    async fn conn_shutdown_sends_fin_and_releases_server_connection() {
+        let (echo, active) = start_tracked_echo_server().await;
+        let (server, cert_der) = start_server_with_password(Some("s3cret")).await;
+        let client = make_client(server.local_addr, "s3cret", &cert_der);
+        let mut conn = client.dial(&SocksAddr::from_socket(echo)).await.expect("dial");
+        conn.write_all(b"ping").await.expect("write");
+        let mut buf = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut buf[..4]))
+            .await
+            .expect("read within timeout")
+            .expect("echo read");
+        assert_eq!(&buf[..4], b"ping");
+
+        conn.shutdown().await.expect("half-close");
+        wait_until(|| active.load(std::sync::atomic::Ordering::SeqCst) == 0).await;
+        let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
+            .await
+            .expect("client must observe EOF after FIN")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "server must close the stream after client FIN");
+        drop(conn);
+        client.close().await.ok();
+        let _ = server.stop().await;
+    }
+
+    /// GH #204：直连适配器下并发读写（双方向同时推进）内容不丢、不失序。
+    ///
+    /// 读满前不 half-close：本仓服务端单流实现收到 FIN 就关整条 TLS 连接，
+    /// 而 anytls-rs 客户端把 TCP EOF 当**中止**（`terminate` 丢弃管道中未读
+    /// 数据）——那是库侧收尾语义，与本票（替换 duplex 泵）无关；FIN 传播与
+    /// 半关另有专项用例（`conn_shutdown_sends_fin_and_releases_server_connection`）。
+    #[tokio::test]
+    async fn concurrent_read_write_roundtrip() {
+        let echo = start_echo_server().await;
+        let (server, cert_der) = start_server_with_password(Some("s3cret")).await;
+        let client = make_client(server.local_addr, "s3cret", &cert_der);
+        let conn = client.dial(&SocksAddr::from_socket(echo)).await.expect("dial");
+        let (mut rd, mut wr) = tokio::io::split(conn);
+        let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        let expect = payload.clone();
+        let expect_len = expect.len();
+        let writer = async move {
+            wr.write_all(&payload).await.expect("write");
+            wr.flush().await.expect("flush");
+        };
+        let reader = async move {
+            let mut got = vec![0u8; expect_len];
+            rd.read_exact(&mut got).await.expect("read echo");
+            got
+        };
+        let (_, got) = tokio::join!(writer, reader);
+        assert_eq!(got, expect, "echo bytes must match under concurrent read/write");
+        client.close().await.ok();
         let _ = server.stop().await;
     }
 }
