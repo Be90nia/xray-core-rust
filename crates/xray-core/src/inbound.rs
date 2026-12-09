@@ -6255,8 +6255,14 @@ pub(crate) fn build_vmess_validator(
         .map_err(|e| std::io::Error::other(format!("vmess inbound settings JSON: {e}")))?;
     let validator = VmessTimedUserValidator::new();
     // Go VMessDefaultConfig：{"default":{"level":N}}，user 未显式给 level 时的默认值。
-    let default_level =
-        v.get("default").and_then(|d| d.get("level")).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    // `Level` 是 **byte**（uint8，infra/conf/vmess.go:57-59）⇒ >255 即配置错（此前
+    // `as u32` 静默接受，GitHub #545）。
+    let default_level = xray_proxy_vmess::json_uint::<u8>(
+        v.get("default").and_then(|d| d.get("level")),
+        "default.level",
+    )
+    .map_err(std::io::Error::other)?
+    .unwrap_or(0);
     // users/clients 双读（FieldAudit P1：Go vmess.go:73-75 `if c.Clients != nil
     // { c.Users = c.Clients }`——clients 键在场（非 null，含空数组）完全覆盖
     // users，否则 users 为合法别名。只读 clients → users 形态 0 用户全拒）。
@@ -6269,8 +6275,11 @@ pub(crate) fn build_vmess_validator(
         for c in clients {
             let id = c.get("id").and_then(|x| x.as_str()).unwrap_or("");
             let email = c.get("email").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let level =
-                c.get("level").and_then(|x| x.as_u64()).unwrap_or(u64::from(default_level)) as u32;
+            // Go `protocol.User.Level uint32`（infra/conf/vmess.go:82-86 直接 unmarshal
+            // 进 protocol.User）：越界 / 负数 / 小数 / 字符串即整入站拒启，不得回绕。
+            let level = xray_proxy_vmess::json_uint::<u32>(c.get("level"), "clients[].level")
+                .map_err(std::io::Error::other)?
+                .unwrap_or(u32::from(default_level));
             // alterId≠0 = legacy VMess 配置残留。Go `infra/conf/vmess.go:20-24` 的
             // VMessAccount 没有 alterId 字段 ⇒ encoding/json 忽略未知键、照常启动
             // （AEAD 本就不用 alterId）。这里同口径：只 warn 不拒启——旧 v2rayN 配置
@@ -14302,6 +14311,34 @@ mod tests {
         let validator = super::build_vmess_validator(&data).unwrap();
         use xray_proxy_vmess::Validator as VmessValidatorTrait;
         assert_eq!(VmessValidatorTrait::count(&*validator), 1);
+    }
+
+    /// GH #545：`default.level` 是 Go `byte`（≤255），user `level` 是 `uint32`；
+    /// 越界即拒启（此前 `as u32` 把 4294967296 静默折成 0、256 被接受）。
+    #[test]
+    fn build_vmess_validator_level_bounds_match_go() {
+        let build = |settings: serde_json::Value| {
+            super::build_vmess_validator(&serde_json::to_vec(&settings).expect("encode"))
+        };
+        let uuid = "66ad4540-b58c-4ad2-9926-ea63445a9b57";
+        assert!(
+            build(serde_json::json!({
+                "default": { "level": 255 },
+                "clients": [{ "id": uuid, "level": u32::MAX }]
+            }))
+            .is_ok(),
+            "255 / u32::MAX 必须接受"
+        );
+        assert!(
+            build(serde_json::json!({ "default": { "level": 256 } })).is_err(),
+            "default.level=256 必须拒启（Go byte）"
+        );
+        for bad in [u64::from(u32::MAX) + 1, 4294967296] {
+            assert!(
+                build(serde_json::json!({ "clients": [{ "id": uuid, "level": bad }] })).is_err(),
+                "level={bad} 必须拒启（不得回绕）"
+            );
+        }
     }
 
     /// k873k G-11：入站 user 的 `experiments` 必须落进账户（Go

@@ -33,7 +33,7 @@ use xray_frame::{
 
 use crate::{
     account::MemoryAccount,
-    dispatcher::{VmessOutboundConfig, make_vmess_dial_fn, parse_vmess_config},
+    dispatcher::{VmessOutboundConfig, json_uint, make_vmess_dial_fn, parse_vmess_config},
     validator::{MemoryUser, TimedUserValidator, Validator},
 };
 
@@ -205,11 +205,11 @@ fn parse_inbound_validator(
     settings: &serde_json::Value,
 ) -> Result<Arc<TimedUserValidator>, PluginError> {
     let validator = TimedUserValidator::new();
-    let default_level = settings
-        .get("default")
-        .and_then(|d| d.get("level"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u32;
+    // Go `VMessDefaultConfig.Level byte`（uint8）：>255 / 负数 / 小数 / 字符串即拒启。
+    let default_level =
+        json_uint::<u8>(settings.get("default").and_then(|d| d.get("level")), "default.level")
+            .map_err(|e| PluginError::Other(e.into()))?
+            .unwrap_or(0);
     let clients = settings
         .get("clients")
         .filter(|c| !c.is_null())
@@ -219,10 +219,10 @@ fn parse_inbound_validator(
         for c in clients {
             let id = c.get("id").and_then(|x| x.as_str()).unwrap_or("");
             let email = c.get("email").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let level = c
-                .get("level")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(u64::from(default_level)) as u32;
+            // Go `protocol.User.Level uint32`：越界/非无符号整数即拒启（不得回绕）。
+            let level = json_uint::<u32>(c.get("level"), "clients[].level")
+                .map_err(|e| PluginError::Other(e.into()))?
+                .unwrap_or(u32::from(default_level));
             let alter_id = c
                 .get("alterId")
                 .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse::<i64>().ok())))
@@ -277,6 +277,32 @@ mod tests {
             panic!("入站段必须解析为 Inbound")
         };
         assert_eq!(Validator::count(&*validator), 2);
+    }
+
+    /// GH #545：default.level 是 Go `byte`（≤255）、user level 是 `uint32`，
+    /// 越界即拒启（此前 `as u32` 回绕到 0 / 静默接受 256）。
+    #[test]
+    fn inbound_level_bounds_match_go() {
+        let inbound = |default: Option<u32>, level: Option<u64>| {
+            let mut settings = json!({ "clients": [{ "id": UUID_A }] });
+            if let Some(level) = level {
+                settings["clients"][0]["level"] = json!(level);
+            }
+            if let Some(default) = default {
+                settings["default"] = json!({ "level": default });
+            }
+            parse_section(&json!({ "protocol": "vmess", "settings": settings }))
+        };
+        for default in [0, 255] {
+            assert!(inbound(Some(default), None).is_ok(), "default.level={default} 合法");
+        }
+        assert!(inbound(Some(256), None).is_err(), "default.level=256 必须拒启（Go byte）");
+        assert!(inbound(None, Some(u64::from(u32::MAX))).is_ok(), "user level=u32::MAX 合法");
+        assert!(
+            inbound(None, Some(u64::from(u32::MAX) + 1)).is_err(),
+            "user level=u32::MAX+1 必须拒启（不得回绕）"
+        );
+        assert!(inbound(None, Some(1)).is_ok());
     }
 
     #[test]

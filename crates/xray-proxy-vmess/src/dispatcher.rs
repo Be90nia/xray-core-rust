@@ -156,11 +156,35 @@ impl VmessOutboundConfig {
 /// `"aes-128-gcm"` / `"chacha20-poly1305"` / `"auto"`，**其余一律 AUTO**（含
 /// 空串与未知名）。`"none"` / `"zero"` 已被 Go 上游移除（v26.7.28）。
 fn parse_security(s: &str) -> SecurityType {
-    match s.to_lowercase().as_str() {
-        "aes-128-gcm" => SecurityType::Aes128Gcm,
-        "chacha20-poly1305" => SecurityType::Chacha20Poly1305,
-        // "auto" 与未知名同落 Auto（Go `default:` 分支）
-        _ => SecurityType::Auto,
+    // Go `strings.ToLower` + 精确匹配：ASCII 大小写不敏感；其余（含 "auto"、
+    // 空串、`aes-128-gcm@shadowsocks.org` 之类别名）一律落 Auto。
+    if s.eq_ignore_ascii_case("aes-128-gcm") {
+        SecurityType::Aes128Gcm
+    } else if s.eq_ignore_ascii_case("chacha20-poly1305") {
+        SecurityType::Chacha20Poly1305
+    } else {
+        SecurityType::Auto
+    }
+}
+
+/// 解析 Go 有类型整数配置字段（vmess 的 level 类字段）。
+///
+/// Go 把它们声明为定宽无符号整数（`vmess.Account.Level uint32`、
+/// `VMessDefaultConfig.Level byte`），`encoding/json` 对越界 / 负数 / 小数 /
+/// 字符串一律报 unmarshal 错误，对 `null` 不赋值。`Ok(None)` = 字段缺省或 `null`。
+pub fn json_uint<T>(value: Option<&serde_json::Value>, field: &str) -> Result<Option<T>, String>
+where
+    T: TryFrom<u64>,
+    T::Error: std::fmt::Display,
+{
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                format!(r#"vmess "{field}": expected a non-negative integer, got {v}"#)
+            })?;
+            Ok(Some(T::try_from(n).map_err(|e| format!(r#"vmess "{field}": {e}"#))?))
+        },
     }
 }
 
@@ -222,8 +246,16 @@ pub fn parse_vmess_config(data: &[u8]) -> Result<VmessOutboundConfig, String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| "missing vnext[0].users[0].id".to_string())?;
     let uuid = UUID::from_str(user_id)?;
-    let security_str = user.get("security").and_then(|v| v.as_str()).unwrap_or("auto");
-    let level = user.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    // Go `VMessAccount.Security string`：`null` 视同缺省（encoding/json 不赋值），
+    // 非字符串类型即 unmarshal 错（此前静默落 Auto）。
+    let security = match user.get("security") {
+        None | Some(serde_json::Value::Null) => SecurityType::Auto,
+        Some(serde_json::Value::String(s)) => parse_security(s),
+        Some(other) => {
+            return Err(format!(r#"vmess "users[0].security" must be a string, got {other}"#));
+        },
+    };
+    let level = json_uint::<u32>(user.get("level"), "users[0].level")?.unwrap_or(0);
     let email = user.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
     // Go infra/conf/vmess.go:42/164：flat 形态取顶层 `experiments`，vnext 形态取
     // `users[].experiments`（本函数扁平化时只搬 id/security/level/email，故回落顶层）。
@@ -248,12 +280,17 @@ pub fn parse_vmess_config(data: &[u8]) -> Result<VmessOutboundConfig, String> {
         crate::VMESS_LOG
             .warn(format!("vmess outbound: ignoring legacy alterId={alter_id} (AEAD-only)"));
     }
+    // Go `infra/conf/common.go:67` `Address.Build` → `net.ParseAddress`（= 本仓
+    // `Address::from_str`）：IP 字面量归一成 IPv4/IPv6 变体（wire 走二进制地址
+    // 字段），其余为域名。空串 Go 归 DomainAddress("")，同口径保留。
+    let address =
+        if address.is_empty() { Address::new_domain("") } else { address.parse::<Address>()? };
     Ok(VmessOutboundConfig::new(
         uuid,
-        Address::Domain(address.to_string()),
+        address,
         Port::new(u16::try_from(port).map_err(|_| "port out of range")?),
     )
-    .with_security(parse_security(security_str))
+    .with_security(security)
     .with_level(level)
     .with_email(email)
     .with_experiments(experiments))
@@ -1440,6 +1477,106 @@ mod tests {
         ));
         assert!(matches!(super::parse_security("auto"), SecurityType::Auto));
         assert!(matches!(super::parse_security("unknown"), SecurityType::Auto));
+    }
+
+    /// GH #544：Go `strings.ToLower` 后精确匹配（大小写不敏感），别名一律 Auto。
+    #[test]
+    fn parse_security_is_ascii_case_insensitive_without_aliases() {
+        assert!(matches!(super::parse_security("AES-128-GCM"), SecurityType::Aes128Gcm));
+        assert!(matches!(super::parse_security("Aes-128-Gcm"), SecurityType::Aes128Gcm));
+        assert!(matches!(
+            super::parse_security("CHACHA20-POLY1305"),
+            SecurityType::Chacha20Poly1305
+        ));
+        assert!(matches!(super::parse_security("AUTO"), SecurityType::Auto));
+        // Go 不认识的别名落 Auto（不得被当成 AES）
+        assert!(matches!(super::parse_security("aes-128-gcm@shadowsocks.org"), SecurityType::Auto));
+    }
+
+    fn vmess_outbound(settings: serde_json::Value) -> Result<VmessOutboundConfig, String> {
+        parse_vmess_config(&serde_json::to_vec(&settings).expect("encode settings"))
+    }
+
+    /// GH #544：security 大小写不敏感；非字符串类型即拒启（Go 有类型 string 字段）。
+    #[test]
+    fn parse_vmess_config_security_case_and_type() {
+        let user = |security: serde_json::Value| {
+            serde_json::json!({
+                "vnext": [{
+                    "address": "server.example.com",
+                    "port": 8443,
+                    "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "security": security }]
+                }]
+            })
+        };
+        for (value, want) in [
+            ("AES-128-GCM", SecurityType::Aes128Gcm),
+            ("ChaCha20-Poly1305", SecurityType::Chacha20Poly1305),
+            ("unknown", SecurityType::Auto),
+            ("aes-128-gcm@shadowsocks.org", SecurityType::Auto),
+        ] {
+            let cfg = vmess_outbound(user(serde_json::json!(value))).expect("string security");
+            assert_eq!(cfg.security, want, "security {value:?}");
+        }
+        let err = vmess_outbound(user(serde_json::json!(1))).expect_err("数字 security 必须拒启");
+        assert!(err.contains("security"), "unexpected error: {err}");
+    }
+
+    /// GH #545：outbound user level 是 uint32，越界/负数/小数/字符串即拒启（不得回绕）。
+    #[test]
+    fn parse_vmess_config_rejects_out_of_range_level() {
+        let with_level = |level: serde_json::Value| {
+            serde_json::json!({
+                "vnext": [{
+                    "address": "server.example.com",
+                    "port": 8443,
+                    "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "level": level }]
+                }]
+            })
+        };
+        assert_eq!(vmess_outbound(with_level(serde_json::json!(0))).unwrap().level, 0);
+        assert_eq!(
+            vmess_outbound(with_level(serde_json::json!(u32::MAX))).unwrap().level,
+            u32::MAX
+        );
+        for bad in [
+            serde_json::json!(u64::from(u32::MAX) + 1),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("7"),
+        ] {
+            assert!(
+                vmess_outbound(with_level(bad.clone())).is_err(),
+                "level {bad} 必须拒启（Go uint32 溢出/类型错）"
+            );
+        }
+    }
+
+    /// GH #559：server 地址按 Go `net.ParseAddress` 分类——IP 字面量 → IP 变体
+    /// （wire 走二进制地址字段），域名/空串 → Domain，`[v6]` 剥括号。
+    #[test]
+    fn parse_vmess_config_classifies_server_address() {
+        let with_address = |address: &str| {
+            parse_vmess_config(
+                serde_json::to_vec(&serde_json::json!({
+                    "address": address,
+                    "port": 8443,
+                    "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+                }))
+                .expect("encode")
+                .as_slice(),
+            )
+            .expect("flat config")
+            .server_address
+        };
+        assert_eq!(with_address("192.0.2.7"), Address::IPv4(std::net::Ipv4Addr::new(192, 0, 2, 7)));
+        assert_eq!(
+            with_address("[2001:db8::1]"),
+            Address::IPv6("2001:db8::1".parse().expect("v6"))
+        );
+        assert_eq!(with_address("2001:db8::1"), Address::IPv6("2001:db8::1".parse().expect("v6")));
+        assert_eq!(with_address("server.example.com"), Address::new_domain("server.example.com"));
+        assert!(matches!(with_address(""), Address::Domain(d) if d.is_empty()));
     }
 
     #[test]

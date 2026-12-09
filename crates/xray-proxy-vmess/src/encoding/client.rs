@@ -58,6 +58,10 @@ pub struct ClientSession {
     pub response_header: u8,
     /// 响应头解码失败时的排空器（Go `readDrainer`，抗探测指纹）。
     pub read_drainer: Arc<BehaviorSeedLimitedDrainer>,
+    /// `NoTerminationSignal` 实验（Go `MemoryAccount.NoTerminationSignal`）：客户端
+    /// **本地**开关，不占 wire option 字节（Go `common/protocol` 没有该位）。仅决定
+    /// [`Self::encode_request_body`] 是否写请求侧终止 chunk（Go `outbound.go:180`）。
+    pub no_termination_signal: bool,
 }
 
 /// 响应头 AEAD length 段的线上长度（2B 长度 + 16B tag）。
@@ -108,6 +112,7 @@ impl ClientSession {
             response_body_iv,
             response_header,
             read_drainer: Arc::new(BehaviorSeedLimitedDrainer::new(behavior_seed, 18, 3266, 64)),
+            no_termination_signal: false,
         }
     }
 
@@ -283,7 +288,7 @@ impl ClientSession {
             &mut nonce_gen,
             size_parser.as_mut(),
             request.option.has(request_option::GLOBAL_PADDING),
-            request.option.has(request_option::NO_TERMINATION_SIGNAL),
+            self.no_termination_signal,
         )?;
         Ok(())
     }
@@ -585,7 +590,7 @@ impl ClientSession {
             &mut nonce_gen,
             size_parser.as_mut(),
             request.option.has(request_option::GLOBAL_PADDING),
-            request.option.has(request_option::NO_TERMINATION_SIGNAL),
+            self.no_termination_signal,
         )
         .await?;
         Ok(())
@@ -733,6 +738,18 @@ mod tests {
         let mut expected = [0u8; 16];
         expected.copy_from_slice(&hash[..16]);
         assert_eq!(s.response_body_iv, expected);
+    }
+
+    /// GH #556：`NoTerminationSignal` 是客户端本地开关，只吞掉请求侧终止 chunk。
+    #[test]
+    fn encode_request_body_no_termination_signal_skips_request_terminator() {
+        let mut session = ClientSession::new();
+        session.no_termination_signal = true;
+        let header = sample_request_header_tcp();
+        let mut out = Vec::new();
+        session.encode_request_body(&header, b"abc", &mut out).expect("encode");
+        // 只有数据 chunk：[2B plain size][3B 明文 + 16B AEAD tag]；无 18B 空终止 chunk。
+        assert_eq!(out.len(), 2 + 3 + 16);
     }
 
     #[test]

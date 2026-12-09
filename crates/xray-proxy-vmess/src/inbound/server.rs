@@ -366,10 +366,10 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         };
     let global_padding = header.option.has(request_option::GLOBAL_PADDING);
     // Go `proxy/vmess/inbound/inbound.go:217`：`request.Option.Has(ChunkStream) &&
-    // !account.NoTerminationSignal` —— 客户端 option 位**与**服务端账户开关都要
-    // 放行才写终止 chunk（账户侧来自 config `users[].experiments`，k873k G-11）。
-    let no_termination = header.option.has(request_option::NO_TERMINATION_SIGNAL)
-        || user.account.no_termination_signal;
+    // !account.NoTerminationSignal` —— 只看**服务端账户**（config `users[].experiments`，
+    // k873k G-11）；请求 option 字节没有该位（GH #556：0x80 是本仓自造，Go 对保留位
+    // 无语义，对端置位不得改变服务端响应帧）。
+    let no_termination = user.account.no_termination_signal;
 
     // 5. 发送响应头（客户端收到后开始 body 流）
     let resp_header = ResponseHeader {
