@@ -192,6 +192,10 @@ impl<S: Connection + Unpin> Connection for Conn<S> {
         // 64KB 调用方读缓冲减少 poll 往返（harness chain 148→332 MB/s）。
         64 * 1024
     }
+
+    fn negotiated_alpn(&self) -> Option<&[u8]> {
+        self.alpn_protocol()
+    }
 }
 
 impl<S: Connection + Unpin> ConnInterface for Conn<S> {
@@ -371,6 +375,10 @@ impl<S: Connection + Unpin> Connection for UConn<S> {
 
     fn tls_readbuf_size(&self) -> usize {
         self.inner.tls_readbuf_size()
+    }
+
+    fn negotiated_alpn(&self) -> Option<&[u8]> {
+        self.inner.alpn_protocol()
     }
 }
 

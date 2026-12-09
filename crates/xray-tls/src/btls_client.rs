@@ -1191,6 +1191,13 @@ impl<S: Connection + Unpin> BtlsConn<S> {
         }
     }
 
+    /// 协商出的 ALPN 应用协议（btls `SSL_get0_alpn_selected`）。
+    /// 未提供 ALPN 或服务端未选择 → `None`（HTTP 出站据此分流 h1/h2，GH #629）。
+    #[must_use]
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.stream.ssl().selected_alpn_protocol()
+    }
+
     /// 进入拒绝重发路径：reset SSL 0-RTT 状态，把已写 early 字节转入待重发队列。
     fn begin_replay(&mut self) {
         let EarlyData::Offering { written } = std::mem::take(&mut self.early) else {
