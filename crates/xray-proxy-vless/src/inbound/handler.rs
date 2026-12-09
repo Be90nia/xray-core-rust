@@ -80,15 +80,30 @@ impl FallbackPolicy {
     /// 6. ("", alpn, "")
     /// 7. ("", "", path)
     /// 8. ("", "", "")
+    ///
+    /// `name`/`alpn` 先 ASCII 小写（Go `strings.ToLower`）。name 精确未命中时按
+    /// Go 语义扫配置名做**最长子串匹配**（SNI `www.example.com` 命中配置
+    /// `example.com`；多个命中取最长），全落空才转空名通配。
     #[must_use]
     pub fn find_with_fallback(&self, name: &str, alpn: &str, path: &str) -> Option<&FallbackDest> {
+        let name = name.to_ascii_lowercase();
+        let alpn = alpn.to_ascii_lowercase();
+        let name: &str = if name.is_empty() || self.entries.contains_key(&name) {
+            &name
+        } else {
+            self.entries
+                .keys()
+                .filter(|n| !n.is_empty() && name.contains(n.as_str()))
+                .max_by_key(|n| n.len())
+                .map_or("", String::as_str)
+        };
         for (n, a, p) in [
-            (name, alpn, path),
-            (name, alpn, ""),
+            (name, alpn.as_str(), path),
+            (name, alpn.as_str(), ""),
             (name, "", path),
             (name, "", ""),
-            ("", alpn, path),
-            ("", alpn, ""),
+            ("", alpn.as_str(), path),
+            ("", alpn.as_str(), ""),
             ("", "", path),
             ("", "", ""),
         ] {
@@ -229,5 +244,42 @@ mod tests {
         let bytes = b"GET /longpath";
         let path = extract_path_from_first_bytes(bytes).unwrap();
         assert_eq!(path, "/longpath");
+    }
+
+    /// GH #50：Go `inbound.go` 的 SNI 选择 = 精确优先，未命中时取配置名的
+    /// **最长子串**（`strings.Contains(name, n)` + `len(n) > len(match)`）。
+    #[test]
+    fn fallback_policy_sni_substring_longest_match() {
+        let mut p = FallbackPolicy::new();
+        p.add("example.com", "", "", sample_dest("long.local", 1));
+        p.add("ample.com", "", "", sample_dest("short.local", 2));
+        p.add("", "", "", sample_dest("default.local", 3));
+
+        // 精确键优先于任何子串候选
+        assert_eq!(p.find_with_fallback("example.com", "", "").unwrap().dest, "long.local:1");
+        // www.example.com 同时含 example.com / ample.com → 最长者胜
+        assert_eq!(p.find_with_fallback("www.example.com", "", "").unwrap().dest, "long.local:1");
+        // 接收侧 SNI 归一化为小写（Go strings.ToLower）
+        assert_eq!(p.find_with_fallback("WWW.EXAMPLE.COM", "", "").unwrap().dest, "long.local:1");
+        // 只含短候选
+        assert_eq!(p.find_with_fallback("a.ample.com", "", "").unwrap().dest, "short.local:2");
+        // 无子串命中 → 空名通配
+        assert_eq!(p.find_with_fallback("other.net", "", "").unwrap().dest, "default.local:3");
+    }
+
+    /// GH #50：无子串命中且无空名条目 → 未命中（Go `napfb[""]` 缺失报错）；
+    /// alpn 同样按 Go 小写化后再查。
+    #[test]
+    fn fallback_policy_sni_no_match_and_alpn_case() {
+        let mut p = FallbackPolicy::new();
+        p.add("example.com", "h2", "", sample_dest("h2.local", 1));
+        assert!(p.find_with_fallback("other.net", "h2", "").is_none());
+        assert_eq!(p.find_with_fallback("www.example.com", "H2", "").unwrap().dest, "h2.local:1");
+
+        // 配置项本身比 SNI 更长的精确键仍然优先（非子串路径）
+        let mut q = FallbackPolicy::new();
+        q.add("x.example.com", "", "", sample_dest("exact.local", 1));
+        q.add("example.com", "", "", sample_dest("sub.local", 2));
+        assert_eq!(q.find_with_fallback("x.example.com", "", "").unwrap().dest, "exact.local:1");
     }
 }

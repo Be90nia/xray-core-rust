@@ -1644,8 +1644,22 @@ mod tests {
         .unwrap();
         decode_response_header(&mut client, VERSION).await.unwrap();
 
-        // 裸发 ping（inbound 对非 Vision 块是透传语义，无需客户端 padding）
-        client.write_all(b"ping").await.unwrap();
+        // 上行发合法 XRV 首块：Vision padding 帧（uuid 打头）。GH #36 起
+        // 半截 uuid 前缀不再当明文透传（真实客户端总是发合法帧），裸 "ping"
+        // 会被按未决前缀暂存等待后续字节。
+        use rand::SeedableRng;
+
+        let mut padded = Vec::new();
+        crate::encryption::vision::xtls_padding(
+            Some(b"ping"),
+            COMMAND_PADDING_CONTINUE,
+            &mut Some(uuid.as_bytes().to_vec()),
+            false,
+            &crate::encryption::vision::DEFAULT_PADDING_SEED,
+            &mut rand::rngs::StdRng::from_os_rng(),
+            &mut padded,
+        );
+        client.write_all(&padded).await.unwrap();
         client.flush().await.unwrap();
 
         // 裸读下行：uuid(16)+command(1)+content_len(2)+padding_len(2)+"ping"(4) = 25
@@ -2271,6 +2285,87 @@ mod tests {
     #[test]
     fn handshake_timeout_default_is_not_shrunk_in_test_build() {
         assert_eq!(handshake_timeout(), xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT);
+    }
+
+    /// GH #50：fallback 按 Go 语义用 SNI 最长子串选配置名。走真实 fallback
+    /// 分支（非 VLESS 首字节）验证：SNI `www.example.com` 命中最长配置名
+    /// `example.com` 的 dest（更短的 `ample.com` 指向必然拒绝的端口，选错即收
+    /// 不到字节）。
+    #[tokio::test]
+    async fn fallback_selects_longest_sni_substring_end_to_end() {
+        let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fb_listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        xray_common::testing::spawn("vless-fallback-sni-substring-dest", async move {
+            let (mut sock, _) = fb_listener.accept().await.unwrap();
+            let mut five = [0u8; 5];
+            let got =
+                tokio::time::timeout(std::time::Duration::from_secs(5), sock.read_exact(&mut five))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "fallback dest read timeout",
+                        ))
+                    })
+                    .map(|_| five);
+            let _ = tx.send(got);
+        });
+
+        let mut policy = crate::inbound::handler::FallbackPolicy::new();
+        policy.add(
+            "example.com",
+            "",
+            "",
+            crate::inbound::handler::FallbackDest::new(fb_addr.to_string(), 0),
+        );
+        policy.add(
+            "ample.com",
+            "",
+            "",
+            crate::inbound::handler::FallbackDest::new("127.0.0.1:1", 0),
+        );
+
+        let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inbound_addr = inbound.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(inbound_addr).await.unwrap();
+        let (server_stream, peer) = inbound.accept().await.unwrap();
+        let local = server_stream.local_addr().unwrap();
+        let capture = std::sync::Arc::new(CaptureDispatchHandler::new());
+        let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> = capture;
+        let (_, validator) = make_validator_with_user();
+        let task = xray_common::testing::spawn("vless-fallback-sni-substring", {
+            let handler = handler.clone();
+            let validator = validator.clone();
+            async move {
+                handle_connection_with_fallback(
+                    server_stream,
+                    &handler,
+                    &validator,
+                    Some(Arc::new(policy)),
+                    peer,
+                    local,
+                    "www.example.com".to_string(),
+                    "h2".to_string(),
+                    None,
+                    None,
+                    &test_plugin_ctx(),
+                )
+                .await
+            }
+        });
+
+        // 非 VLESS 首字节（'G' != VERSION）⇒ 直进 fallback
+        client.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("fallback dest must receive replayed bytes")
+            .expect("dest task dropped")
+            .expect("dest read");
+        assert_eq!(&got, b"GET /");
+
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
     }
 
     /// 捕获 Mux dispatch 的 FrameCapture：dest + 透传字节。
