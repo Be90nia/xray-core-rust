@@ -23,9 +23,8 @@ use tokio::{
 use crate::{
     error::{Result, SocksError},
     protocol::{
-        ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, AUTH_NO_MATCHING_METHOD, AUTH_NOT_REQUIRED,
-        AUTH_PASSWORD, CMD_TCP_CONNECT, SOCKS5_VERSION, STATUS_SUCCESS, SocksAddr,
-        write_address_port,
+        ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, AUTH_NOT_REQUIRED, AUTH_PASSWORD, CMD_TCP_CONNECT,
+        SOCKS5_VERSION, STATUS_SUCCESS, SocksAddr, write_address_port,
     },
 };
 
@@ -177,27 +176,25 @@ pub(crate) async fn negotiate(stream: &mut TcpStream, config: &ClientConfig) -> 
         )));
     }
 
-    match resp[1] {
-        AUTH_NOT_REQUIRED => {},
-        AUTH_PASSWORD => {
-            let (u, p) = match (&config.username, &config.password) {
-                (Some(u), Some(p)) => (u.as_str(), p.as_str()),
-                _ => {
-                    return Err(SocksError::AuthFailed(
-                        "server picked password auth but client provided no credentials".into(),
-                    ));
-                },
-            };
-            auth_password(stream, u, p).await?;
-        },
-        AUTH_NO_MATCHING_METHOD => {
-            return Err(SocksError::AuthFailed("server returned no matching method".into()));
-        },
-        other => {
-            return Err(SocksError::HandshakeFailed(format!(
-                "server picked unknown method: {other:#x}"
-            )));
-        },
+    // Go `ClientHandshake`（protocol.go:443-455）：server 选中的 method 必须等于
+    // 客户端**唯一**提供的那个（`b.Byte(1) != authByte` 即拒）。只按「是否认得」
+    // 分支会让带凭据客户端被降级到 0x00 no-auth（GH #519）。
+    if resp[1] != auth_method {
+        return Err(SocksError::HandshakeFailed(format!(
+            "server selected method {:#x}, expected {auth_method:#x}",
+            resp[1]
+        )));
+    }
+    if auth_method == AUTH_PASSWORD {
+        let (u, p) = match (&config.username, &config.password) {
+            (Some(u), Some(p)) => (u.as_str(), p.as_str()),
+            _ => {
+                return Err(SocksError::AuthFailed(
+                    "client configured with username but missing password".into(),
+                ));
+            },
+        };
+        auth_password(stream, u, p).await?;
     }
     Ok(())
 }
@@ -468,6 +465,46 @@ mod tests {
         let _ = client.dial(&target).await;
         let first = acceptor.await.unwrap();
         assert_eq!(first, [SOCKS5_VERSION, 0x01, AUTH_PASSWORD]);
+    }
+
+    /// GH #519：server 选中的 method 必须等于客户端唯一提供的那个（Go
+    /// `ClientHandshake` 的 `b.Byte(1) != authByte` 即拒）。带凭据客户端被降级到
+    /// no-auth 必须在发 CONNECT 前失败。
+    #[tokio::test]
+    async fn dial_rejects_server_selected_method_not_offered() {
+        for (with_credentials, selected) in [
+            (true, AUTH_NOT_REQUIRED), // 降级面
+            (false, AUTH_PASSWORD),    // 反向
+            (false, 0xff),             // no acceptable
+            (true, 0x03),              // 未知
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server_addr = listener.local_addr().unwrap();
+            let acceptor = xray_common::testing::spawn(
+                "dial-rejects-server-selected-method-not-offered",
+                async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut greet = [0u8; 3];
+                    sock.read_exact(&mut greet).await.unwrap();
+                    sock.write_all(&[SOCKS5_VERSION, selected]).await.unwrap();
+                    // 客户端应直接断链（不发 RFC1929/CONNECT）；读到 EOF 保持连接。
+                    let mut rest = [0u8; 8];
+                    let _ = sock.read(&mut rest).await;
+                },
+            );
+            let client = if with_credentials {
+                SocksClient::new(ClientConfig::new_with_auth(server_addr.to_string(), "u", "p"))
+            } else {
+                SocksClient::new(ClientConfig::new_noauth(server_addr.to_string()))
+            };
+            let err =
+                client.dial(&SocksAddr::ipv4(std::net::Ipv4Addr::LOCALHOST, 80)).await.unwrap_err();
+            assert!(
+                matches!(err, SocksError::HandshakeFailed(_)),
+                "with_credentials={with_credentials} selected={selected:#x}: {err:?}"
+            );
+            acceptor.await.unwrap();
+        }
     }
 
     #[tokio::test(start_paused = true)]
