@@ -22,7 +22,10 @@ use xray_buf::{
 use xray_crypto::aead::AeadCipher;
 
 use crate::{
-    encoding::{ChunkNonceGenerator, body_chunk::SizeParser},
+    encoding::{
+        ChunkNonceGenerator,
+        body_chunk::{SizeParser, read_size_field_or_eof_async},
+    },
     inbound::server::BodyCipher,
 };
 
@@ -67,8 +70,12 @@ impl<R: AsyncRead + Unpin + Send> Reader for ChunkReader<R> {
             // 1. size 字段（Plain/Shake=2B，AuthenticatedLength=18B）
             let sb = self.size_parser.size_bytes();
             self.size_field.resize(sb, 0);
-            if self.stream.read_exact(&mut self.size_field).await.is_err() {
-                // EOF：交空 MultiBuffer（对齐 `SingleReader` 的 EOF 语义）
+            // 0 字节 = chunk 边界干净 EOF（交空 MultiBuffer，对齐 `SingleReader`）；
+            // 半截 = 截断，必须上报（GH #537）。
+            if !read_size_field_or_eof_async(&mut self.stream, &mut self.size_field)
+                .await
+                .map_err(Error::ReadIo)?
+            {
                 return Ok(MultiBuffer::new());
             }
             // SHAKE128 流消费顺序：next_padding_len → decode（与 encode 侧对称）
@@ -77,16 +84,21 @@ impl<R: AsyncRead + Unpin + Send> Reader for ChunkReader<R> {
             } else {
                 0
             };
-            let total = usize::from(self.size_parser.decode(&self.size_field));
+            // 认证失败/长度不足必须上报，不得折成 size 0（0 = 已认证的终止信号）
+            let total =
+                usize::from(self.size_parser.decode(&self.size_field).map_err(Error::ReadIo)?);
             if total == 0 {
                 return Ok(MultiBuffer::new());
             }
             let ct_len = total.saturating_sub(padding);
             // 2. 密文（含 tag）直落池化块 → 原地解密 → 明文即该块数据区（0 遍 memcpy）
             let mut buf = Buffer::new_pooled(ct_len.max(1));
-            if buf.free() < ct_len || buf.read_exact_from(&mut self.stream, ct_len).await.is_err() {
-                return Ok(MultiBuffer::new());
+            if buf.free() < ct_len {
+                return Err(Error::ReadError(format!(
+                    "vmess chunk ciphertext {ct_len} exceeds pooled buffer"
+                )));
             }
+            buf.read_exact_from(&mut self.stream, ct_len).await.map_err(Error::ReadIo)?;
             let nonce = self.nonce_gen.next_ref();
             let plaintext_len =
                 match self.cipher.open_in_place(nonce, &[], &mut buf.as_mut()[..ct_len]) {
@@ -94,7 +106,9 @@ impl<R: AsyncRead + Unpin + Send> Reader for ChunkReader<R> {
                     Err(e) => {
                         crate::VMESS_LOG
                             .debug(format!("vmess request body chunk open failed error={e}"));
-                        return Ok(MultiBuffer::new());
+                        return Err(Error::ReadError(format!(
+                            "vmess request body chunk authentication failed: {e}"
+                        )));
                     },
                 };
             if plaintext_len == 0 {
@@ -106,7 +120,7 @@ impl<R: AsyncRead + Unpin + Send> Reader for ChunkReader<R> {
             if padding > 0 {
                 let mut pad = [0u8; 64];
                 let n = padding.min(pad.len());
-                let _ = self.stream.read_exact(&mut pad[..n]).await;
+                self.stream.read_exact(&mut pad[..n]).await.map_err(Error::ReadIo)?;
             }
             Ok(MultiBuffer::from_buffer(buf))
         })
@@ -235,6 +249,11 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
         self.stream.write_all(&self.batch).await.map_err(|e| Error::WriteError(e.to_string()))?;
         self.batch.clear();
         Ok(())
+    }
+
+    /// 错误路径收尾：不写终止 chunk（只有干净 EOF 才允许补终止），只关底层。
+    pub(crate) async fn abort(&mut self) {
+        let _ = self.stream.shutdown().await;
     }
 }
 

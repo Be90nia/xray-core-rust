@@ -64,7 +64,12 @@ pub trait SizeParser {
     fn encode(&mut self, size: u16, out: &mut [u8]);
 
     /// 从 input 解码 size（长度 ≥ `size_bytes()`）。
-    fn decode(&mut self, input: &[u8]) -> u16;
+    ///
+    /// # Errors
+    ///
+    /// 长度不足，或 AEAD（AuthenticatedLength）认证失败。**不得**折成 0——
+    /// 0 是**已认证**的终止信号，折成 0 会把篡改/截断当成干净 EOF（GH #503）。
+    fn decode(&mut self, input: &[u8]) -> std::io::Result<u16>;
 
     /// 下一个 padding 长度（0 表示无 padding）。
     fn next_padding_len(&mut self) -> u16 {
@@ -83,8 +88,14 @@ impl SizeParser for PlainSizeParser {
         }
     }
 
-    fn decode(&mut self, input: &[u8]) -> u16 {
-        if input.len() >= 2 { u16::from_be_bytes([input[0], input[1]]) } else { 0 }
+    fn decode(&mut self, input: &[u8]) -> std::io::Result<u16> {
+        if input.len() < 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "vmess chunk size field shorter than 2 bytes",
+            ));
+        }
+        Ok(u16::from_be_bytes([input[0], input[1]]))
     }
 }
 
@@ -108,13 +119,15 @@ impl SizeParser for ShakeSizeParserAdapter {
         }
     }
 
-    fn decode(&mut self, input: &[u8]) -> u16 {
-        if input.len() >= 2 {
-            let buf = [input[0], input[1]];
-            self.inner.decode_mut(&buf)
-        } else {
-            0
+    fn decode(&mut self, input: &[u8]) -> std::io::Result<u16> {
+        if input.len() < 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "vmess chunk size field shorter than 2 bytes",
+            ));
         }
+        let buf = [input[0], input[1]];
+        Ok(self.inner.decode_mut(&buf))
     }
 
     fn next_padding_len(&mut self) -> u16 {
@@ -152,8 +165,9 @@ impl SizeParser for AEADSizeParserAdapter {
         ChunkSizeEncoder::encode(&self.inner, size, out);
     }
 
-    fn decode(&mut self, input: &[u8]) -> u16 {
-        ChunkSizeDecoder::decode(&self.inner, input).unwrap_or(0)
+    fn decode(&mut self, input: &[u8]) -> std::io::Result<u16> {
+        ChunkSizeDecoder::decode(&self.inner, input)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
 }
 
@@ -347,7 +361,7 @@ fn read_size_field_or_eof<R: Read>(reader: &mut R, size_field: &mut [u8]) -> std
 }
 
 /// [`read_size_field_or_eof`] 的 async 版。
-async fn read_size_field_or_eof_async<R: AsyncRead + Unpin>(
+pub(crate) async fn read_size_field_or_eof_async<R: AsyncRead + Unpin>(
     reader: &mut R,
     size_field: &mut [u8],
 ) -> std::io::Result<bool> {
@@ -419,7 +433,7 @@ pub fn decode_chunk_stream<R: Read>(
             },
             Err(e) => return Err(e),
         }
-        let total_size = size_parser.decode(&size_field);
+        let total_size = size_parser.decode(&size_field)?;
 
         // ponytail: PlainChunkSizeParser 不会输出 size==0，但 Go 端 AuthenticationReader
         // 也检查 size==0 → EOF，这里保持一致
@@ -680,7 +694,7 @@ pub async fn decode_single_chunk_async<R: AsyncRead + Unpin + Send>(
         Ok(false) => return Ok(None), // 干净 EOF = 流结束
         Err(e) => return Err(e),
     }
-    let total_size = size_parser.decode(&size_field);
+    let total_size = size_parser.decode(&size_field)?;
     if total_size == 0 {
         return Ok(None); // 终止信号（对齐 Go AuthenticationReader size==0）
     }
@@ -860,7 +874,7 @@ pub async fn decode_chunk_stream_async<R: AsyncRead + Unpin>(
             },
             Err(e) => return Err(e),
         }
-        let total_size = size_parser.decode(&size_field);
+        let total_size = size_parser.decode(&size_field)?;
 
         if total_size == 0 {
             return Ok(output);
@@ -1138,9 +1152,45 @@ mod tests {
         sp.encode(100 + 16, &mut out); // size 含 overhead（100 payload + 16 tag）
 
         // 解码验证 round-trip
-        let decoded = sp.decode(&out);
+        let decoded = sp.decode(&out).expect("authenticated size decodes");
         assert_eq!(decoded, 100 + 16);
         assert_eq!(sp.size_bytes(), 18);
+    }
+
+    /// GH #503：AuthenticatedLength size 字段任一位被改 → AEAD 认证失败必须上报
+    /// 错误，不得折成 size 0（0 是已认证的终止信号 = 干净 EOF）。
+    #[test]
+    fn aead_size_parser_rejects_tampered_field() {
+        use xray_crypto::{
+            aead::Aes128Gcm as CryptoAes128Gcm,
+            authenticator::{AEADAuthenticator, generate_static_bytes},
+        };
+
+        fn make_aead_sp() -> AEADSizeParserAdapter {
+            let cipher = CryptoAes128Gcm::new(&[0u8; 16]).expect("aes");
+            let auth: Box<dyn Authenticator> = Box::new(AEADAuthenticator::new(
+                cipher,
+                generate_static_bytes(vec![0u8; 12]),
+                None,
+            ));
+            AEADSizeParserAdapter::new(auth)
+        }
+
+        let mut sp = make_aead_sp();
+        let mut wire = vec![0u8; sp.size_bytes()];
+        sp.encode(100, &mut wire);
+        sp.decode(&wire).expect("authentic size field decodes");
+
+        for i in 0..wire.len() {
+            let mut tampered = wire.clone();
+            tampered[i] ^= 0x01;
+            let err = make_aead_sp().decode(&tampered).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidData,
+                "tampered byte {i} must fail authentication, never decode as size 0"
+            );
+        }
     }
 
     #[test]

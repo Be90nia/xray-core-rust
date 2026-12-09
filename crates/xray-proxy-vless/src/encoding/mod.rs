@@ -134,7 +134,22 @@ pub fn empty_addons() -> Addons {
 /// 把地址 + 端口按 VLESS 格式写入 `out`（2B BE port + 1B type + data）。
 ///
 /// 对应 Go 的 `addrParser.WriteAddressPort`（采用 `PortThenAddress` 顺序）。
-pub fn write_address_port(out: &mut Vec<u8>, address: &Address, port: u16) {
+///
+/// # Errors
+///
+/// 域名超过 1 字节线长上限（>255 字节）时返回 [`VlessError::DomainTooLong`]
+/// 且不写任何字节——对齐 Go `isDomainTooLong` 拒绝（GH #502）。旧行为静默
+/// 截断，会把流量发往被截断的错误主机。
+pub fn write_address_port(
+    out: &mut Vec<u8>,
+    address: &Address,
+    port: u16,
+) -> crate::error::Result<()> {
+    if let Address::Domain(domain) = address {
+        if domain.len() > u8::MAX as usize {
+            return Err(VlessError::DomainTooLong(domain.len()));
+        }
+    }
     out.extend_from_slice(&port.to_be_bytes());
     match address {
         Address::IPv4(v4) => {
@@ -144,16 +159,16 @@ pub fn write_address_port(out: &mut Vec<u8>, address: &Address, port: u16) {
         Address::Domain(domain) => {
             out.push(addr_type::DOMAIN);
             let bytes = domain.as_bytes();
-            // 域名长度上限是 255，超过应在上层拒绝
-            let len = u8::try_from(bytes.len()).unwrap_or(255);
-            out.push(len);
-            out.extend_from_slice(&bytes[..len as usize]);
+            // 长度已前置校验 ≤255，此处必可转换。
+            out.push(u8::try_from(bytes.len()).expect("domain length pre-checked"));
+            out.extend_from_slice(bytes);
         },
         Address::IPv6(v6) => {
             out.push(addr_type::IPV6);
             out.extend_from_slice(&v6.octets());
         },
     }
+    Ok(())
 }
 
 /// 从 `reader` 读取地址 + 端口。
@@ -329,7 +344,7 @@ mod tests {
     fn test_write_then_read_address_ipv4() {
         let addr = sample_address_ipv4();
         let mut buf = Vec::new();
-        write_address_port(&mut buf, &addr, 443);
+        write_address_port(&mut buf, &addr, 443).expect("ipv4 encodes");
         // 2 port + 1 type + 4 = 7
         assert_eq!(buf.len(), 7);
         assert_eq!(&buf[0..2], &[0x01, 0xBB]); // port 443 BE
@@ -350,7 +365,7 @@ mod tests {
     fn test_write_then_read_address_domain() {
         let addr = sample_address_domain();
         let mut buf = Vec::new();
-        write_address_port(&mut buf, &addr, 8080);
+        write_address_port(&mut buf, &addr, 8080).expect("domain encodes");
         let expected_len = 2 + 1 + 1 + "www.example.com".len();
         assert_eq!(buf.len(), expected_len);
 
@@ -397,11 +412,28 @@ mod tests {
         assert_eq!(addr, Address::Domain("www.example.com".to_string()));
     }
 
+    /// GH #502：>255 字节域名写侧必须拒绝（Go `isDomainTooLong` 同语义），
+    /// 不得静默截断成错误主机；255 字节是合法上限。
+    #[test]
+    fn write_address_port_rejects_domain_over_255() {
+        let mut buf = Vec::new();
+        let too_long = Address::Domain("a".repeat(256));
+        let err = write_address_port(&mut buf, &too_long, 443).unwrap_err();
+        assert!(matches!(err, crate::error::VlessError::DomainTooLong(256)));
+        assert!(buf.is_empty(), "rejection must not write any byte");
+
+        let mut buf = Vec::new();
+        let ok = Address::Domain("a".repeat(255));
+        write_address_port(&mut buf, &ok, 443).expect("255-byte domain is legal");
+        assert_eq!(buf.len(), 2 + 1 + 1 + 255);
+        assert_eq!(buf[3], 255);
+    }
+
     #[test]
     fn test_write_then_read_address_ipv6() {
         let addr = sample_address_ipv6();
         let mut buf = Vec::new();
-        write_address_port(&mut buf, &addr, 443);
+        write_address_port(&mut buf, &addr, 443).expect("ipv6 encodes");
         // 2 + 1 + 16 = 19
         assert_eq!(buf.len(), 19);
 

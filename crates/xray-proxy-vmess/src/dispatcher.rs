@@ -470,6 +470,8 @@ pub struct VmessConn {
     chunk_hdr: Option<(usize, usize)>,
     /// 下行结束（终止 chunk / EOF / 解密失败）。
     down_done: bool,
+    /// 下行失败原因：排空（若需）后必须上抛，不得折成干净 EOF。
+    down_err: Option<std::io::Error>,
     /// 响应头解码失败后仍须从 wire 读掉并丢弃的字节数（Go DecodeResponseHeader
     /// 的 readDrainer 余量；0 = 不排空）。
     drain_left: usize,
@@ -517,6 +519,7 @@ impl VmessConn {
             hdr_done: false,
             chunk_hdr: None,
             down_done: false,
+            down_err: None,
             drain_left: 0,
         }
     }
@@ -573,6 +576,11 @@ impl VmessConn {
                 // 再关连接（排空量由出站身份派生，不排空即实现指纹，GH #543）。
                 self.session.acknowledge_header_bytes(self.pending.len());
                 self.drain_left = self.session.header_drain_remaining();
+                // Go DecodeResponseHeader：排空后仍返回错误——不得当干净 EOF。
+                self.down_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("vmess response header: {e}"),
+                ));
                 Ok(false)
             },
         }
@@ -591,7 +599,7 @@ impl VmessConn {
                 }
                 // SHAKE128 流消费顺序：next_padding_len → decode（与 encode 侧对称）
                 let padding = if *resp_padding { usize::from(sp.next_padding_len()) } else { 0 };
-                let total = usize::from(sp.decode(&pending[..sb]));
+                let total = usize::from(sp.decode(&pending[..sb])?);
                 if total == 0 {
                     // 兼容 Go AuthenticationReader 的 size==0 → EOF 语义
                     self.down_done = true;
@@ -614,8 +622,10 @@ impl VmessConn {
                 Ok(pt) => pt.len(),
                 Err(e) => {
                     crate::VMESS_LOG.debug(format!("vmess down body chunk open failed error={e}"));
-                    self.down_done = true;
-                    return Ok(true);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("vmess response body chunk authentication failed: {e}"),
+                    ));
                 },
             };
         self.chunk_hdr = None;
@@ -684,6 +694,9 @@ impl AsyncRead for VmessConn {
             }
             if me.down_done {
                 std::task::ready!(me.poll_drain(cx))?;
+                if let Some(e) = me.down_err.take() {
+                    return Poll::Ready(Err(e));
+                }
                 return Poll::Ready(Ok(())); // EOF
             }
             // ② 增量解帧（响应头 → body chunk）
@@ -704,6 +717,14 @@ impl AsyncRead for VmessConn {
                 }
             };
             if n == 0 {
+                // 干净 EOF 只允许落在 chunk 边界且响应头已解完；否则是截断
+                // （半截响应头 / 半截帧）——不得当对端正常结束（GH #537）。
+                if !me.hdr_done || me.chunk_hdr.is_some() || !me.pending.is_empty() {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "vmess response truncated mid-frame",
+                    )));
+                }
                 me.down_done = true;
                 return Poll::Ready(Ok(()));
             }
@@ -722,16 +743,26 @@ impl AsyncWrite for VmessConn {
     ) -> Poll<std::io::Result<usize>> {
         let me = self.get_mut();
         // ① 待落线帧先冲刷（wire 未就绪 → 背压，未消费任何明文）
-        std::task::ready!(me.poll_out(cx))?;
+        match me.poll_out(cx) {
+            Poll::Ready(Ok(())) => {},
+            Poll::Ready(Err(e)) => {
+                // 写失败后连接已坏：`poll_shutdown` 不得再补发终止 chunk（GH #537）。
+                me.up_done = true;
+                return Poll::Ready(Err(e));
+            },
+            Poll::Pending => return Poll::Pending,
+        }
         // ② 明文进暂存 → 构帧（一次 poll_write 一个 chunk，对齐 Go AuthenticationWriter）
         let n = buf.len().min(me.up_cap.saturating_sub(me.stage.len()));
         me.stage.extend_from_slice(&buf[..n]);
         if n > 0 {
             if let Err(e) = me.seal_frame(false) {
+                me.up_done = true;
                 return Poll::Ready(Err(std::io::Error::other(format!("vmess chunk frame: {e}"))));
             }
-            // ③ 立刻落线（wire Pending 时帧留存，后续 poll_read/poll_write 续推）
+            // ③ 立刻落线；wire Pending 时帧留存、本轮已收下的明文照常返回
             if let Poll::Ready(Err(e)) = me.poll_out(cx) {
+                me.up_done = true;
                 return Poll::Ready(Err(e));
             }
         }
@@ -1157,7 +1188,7 @@ impl SizeParser for AuthLenSizeParser {
         self.len.encode(size, out);
     }
 
-    fn decode(&mut self, input: &[u8]) -> u16 {
+    fn decode(&mut self, input: &[u8]) -> std::io::Result<u16> {
         self.len.decode(input)
     }
 
@@ -1995,7 +2026,8 @@ mod tests {
     }
 
     /// GH #543：poll 增量解码路径同样按 Go 口径排空——响应头解失败后必须先把
-    /// 剩余预算读掉才 EOF（关闭时机早于 Go 即实现指纹）。
+    /// 剩余预算读掉才收尾（关闭时机早于 Go 即实现指纹）；GH #537：排空结束后
+    /// 上抛响应头错误，不得折成干净 EOF。
     #[tokio::test]
     async fn vmess_conn_header_error_drains_before_eof() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2027,13 +2059,13 @@ mod tests {
                 .is_err(),
             "排空预算未耗尽时读不得提前 EOF"
         );
-        // 补足预算字节 → 排空完成 → EOF。
+        // 补足预算字节 → 排空完成 → 上抛响应头错误（GH #537：不得折成干净 EOF）。
         server_side.write_all(&vec![0u8; budget]).await.unwrap();
-        let n = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut b))
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut b))
             .await
             .expect("排空完成不得挂死")
-            .expect("read");
-        assert_eq!(n, 0, "排空结束后是 EOF");
+            .expect_err("响应头解密失败必须上抛，不得当 EOF");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     /// decode_single_chunk_async：两个 chunk 的 wire 逐次解出两包；干净 EOF = None。
