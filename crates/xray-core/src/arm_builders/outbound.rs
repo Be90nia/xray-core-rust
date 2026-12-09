@@ -16,8 +16,8 @@ use xray_proxy_hysteria::HysteriaConfig;
 use xray_proxy_loopback::LoopbackSink;
 
 use crate::outbound::{
-    BuildError, DnsDispatchBridge, MuxBridge, SocksUdpDispatch, TuicUdpDispatch, TuicUdpParams,
-    build_dns_outbound_config, build_hysteria_tls_config, build_tuic_rustls_config,
+    BuildError, DnsDispatchBridge, MuxBridge, SocksUdpDispatch, SystemDnsDialer, TuicUdpDispatch,
+    TuicUdpParams, build_dns_outbound_config, build_hysteria_tls_config, build_tuic_rustls_config,
     dns_idle_timeout_for, parse_anytls_config, parse_blackhole_response, parse_dokodemo_config,
     parse_freedom_config, parse_hysteria_config, parse_loopback_config, parse_mux_config,
     parse_naive_config, parse_socks_outbound_config, parse_stream_settings, parse_trojan_config,
@@ -674,6 +674,7 @@ pub(crate) fn build_dns_outbound(
     dns: Option<&Arc<xray_app_dns::DnsService>>,
     policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
     plugin_ctx: Arc<xray_frame::PluginContext>,
+    send_through: Option<&xray_transport::system_dialer::SendThroughSpec>,
 ) -> std::result::Result<
     (Arc<dyn DispatchHandler>, Option<Arc<DialBridge>>, Option<String>),
     BuildError,
@@ -683,7 +684,14 @@ pub(crate) fn build_dns_outbound(
     // .Timeouts.ConnectionIdle——超时 policy 驱动，无 manager 显式回退 + warn。
     let dns_idle = dns_idle_timeout_for(policy_manager, cfg.user_level);
     let handler = xray_proxy_dns::Handler::init(&cfg, dns_idle);
-    let bridge = DnsDispatchBridge::new(ob.tag.clone(), handler, dns.cloned(), plugin_ctx);
+    // GH #279：raw 上游拨号走实例 SystemDialer（Go `d.Dial(ctx, dest)` = DNS
+    // 出站条目自身 sockopt + Via），不再自建 tokio socket。
+    let sockopt = parse_stream_settings(&ob.stream_settings_json)
+        .map(|s| s.socket_options())
+        .unwrap_or_default();
+    let dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer> =
+        Arc::new(SystemDnsDialer::new(sockopt, send_through.cloned()));
+    let bridge = DnsDispatchBridge::new(ob.tag.clone(), handler, dns.cloned(), plugin_ctx, dialer);
     Ok((Arc::new(bridge) as Arc<dyn DispatchHandler>, None, None))
 }
 
@@ -966,9 +974,9 @@ pub(crate) fn wireguard_entry<'a, 'b>(ctx: OutboundCtx<'a, 'b>) -> OutboundResul
 }
 
 pub(crate) fn dns_entry<'a, 'b>(ctx: OutboundCtx<'a, 'b>) -> OutboundResult {
-    let OutboundCtx { ob, dns, policy_manager, plugin_ctx, .. } = ctx;
+    let OutboundCtx { ob, dns, policy_manager, plugin_ctx, send_through, .. } = ctx;
     // §3.5.6 ①类托管：Hijack 应答 spawn 面随 ctx 注入（DnsDispatchBridge 持有）。
-    build_dns_outbound(ob, dns, policy_manager, Arc::new(plugin_ctx))
+    build_dns_outbound(ob, dns, policy_manager, Arc::new(plugin_ctx), send_through)
 }
 
 pub(crate) fn loopback_entry<'a, 'b>(ctx: OutboundCtx<'a, 'b>) -> OutboundResult {
