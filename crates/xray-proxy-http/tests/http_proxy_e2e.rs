@@ -349,6 +349,37 @@ async fn read_to_eof(sock: &mut TcpStream) -> Vec<u8> {
     }
 }
 
+/// GH #526：非法/组合 Transfer-Encoding 的请求在**拨上游之前**被拒——目标收不到
+/// 任何连接，客户端连接被代理直接关闭（Go `ReadRequest` 失败语义，不回响应）。
+#[tokio::test]
+async fn plain_http_unsupported_transfer_encoding_rejected_before_upstream() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let proxy_addr = spawn_http_proxy(ServerConfig::default()).await;
+
+    for te in [
+        "Transfer-Encoding: gzip",
+        "Transfer-Encoding: gzip, chunked",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+    ] {
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let req = format!(
+            "POST http://{target_addr}/upload HTTP/1.1\r\nHost: {target_addr}\r\n{te}\r\n\r\n0\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let resp = read_to_eof(&mut client).await;
+        assert!(
+            resp.is_empty(),
+            "TE {te:?}: proxy must close without a response, got {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), target.accept()).await.is_err(),
+            "TE {te:?}: upstream must not be dialed before TE validation"
+        );
+    }
+}
+
 /// 场景 A：同一连接 2 个 plain HTTP 请求且带 `Proxy-Connection: keep-alive`
 /// → 两个都 200（抓包证明同一四元组，见 tmp/ 捕获报告）。
 #[tokio::test]

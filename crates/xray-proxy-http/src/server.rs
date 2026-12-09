@@ -138,13 +138,16 @@ fn authority_end(rest: &str) -> usize {
     rest.find(['/', '?', '#']).unwrap_or(rest.len())
 }
 
-/// origin-form path（去掉 fragment、保留 query）。空 path → `/`（Go
+/// origin-form path（保留 query，**不**切 fragment）。空 path → `/`（Go
 /// `URL.RequestURI`：`EscapedPath` 为空时补 `/`，`ForceQuery`/RawQuery 保留）。
+///
+/// Go `ReadRequest`（`url.ParseRequestURI` viaRequest 模式）只在第一个 `?` 切
+/// query，`#` 留在 path 里由 `EscapedPath` 转义成 `%23`（与 Go 1.25 实测一致：
+/// `/path#section` → `/path%23section`）；`?` 之后的 `#` 属 RawQuery，原样写出。
 fn path_from_origin(origin: &str) -> String {
-    let before_fragment = origin.split_once('#').map_or(origin, |(path, _)| path);
-    let (path, query) = match before_fragment.split_once('?') {
+    let (path, query) = match origin.split_once('?') {
         Some((path, query)) => (path, Some(query)),
-        None => (before_fragment, None),
+        None => (origin, None),
     };
     let mut out = if path.is_empty() { "/".to_string() } else { escape_path(path) };
     if let Some(query) = query {
@@ -156,15 +159,19 @@ fn path_from_origin(origin: &str) -> String {
 
 /// 从请求行 target 提取 path（含 query），对齐 Go `http.Request.Write` 的
 /// `URL.RequestURI()`：绝对 URI 的大小写混合 scheme 一样剥除 authority，空 path
-/// 补 `/`，query 保留（含空 query 的 `?`），fragment 丢弃（不进 origin request line）。
+/// 补 `/`，query 保留（含空 query 的 `?`），path 内 `#` 按 EscapedPath 转义。
 ///
 /// `http://example.com/path?q=1` → `/path?q=1`
 /// `HTTP://example.com?x=1` → `/?x=1`
-/// `http://example.com/path#section` → `/path`
+/// `http://example.com/path#section` → `/path%23section`
 /// `/path` → `/path`（透明代理）
 /// `example.com:8080/path` → `/path`（无 scheme）
 /// `example.com` → `/`（无 path，既有行为）
+/// `*` → `*`（OPTIONS 星号形态；Go `URL.RequestURI` 对 `Path == "*"` 原样写）
 pub fn extract_request_path(target: &str) -> String {
+    if target == "*" {
+        return "*".to_string();
+    }
     match absolute_form_rest(target) {
         Some(rest) => path_from_origin(&rest[authority_end(rest)..]),
         None => match target.find('/') {
@@ -187,32 +194,110 @@ pub fn trim_ows(s: &str) -> &str {
     s.trim_matches(|c| c == ' ' || c == '\t')
 }
 
-/// 路径段里的非 ASCII 字节 → `%XX`（Go `url.URL.EscapedPath`：`URL.Path` 按字节
-/// 重新转义，≥0x80 不在 `encodePath` 允许集内，实测锚点 `/t2/\xe9` → `/t2/%E9`）。
-///
-/// query（`?` 之后）在 Go 侧走 `RawQuery` 原样写出，故保持原字节不动。
-///
-/// shortcut: 只转义 ≥0x80 字节——Go `encodePath` 还会转义 `" < > [ ] { } | \ ^ \``
-/// 这类可打印 ASCII（客户端本就会先转义，实测对拍未覆盖）；需要逐字符对齐 Go 转义集
-/// 时再扩。
-fn escape_path(path_and_query: &str) -> String {
-    let (path, query) = match path_and_query.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (path_and_query, None),
-    };
-    let mut out = String::with_capacity(path_and_query.len());
-    for b in latin1_encode(path) {
-        if b < 0x80 {
+/// Go `url.encodePath` 模式下**不转义**的字节：unreserved + reserved 里
+/// RFC 允许原样留在 path 的那些（`shouldEscape(c, encodePath)` 的补集）。
+/// `?` 会转义，但 query 已完成切分，path 段不会出现 `?`。
+fn encode_path_keeps(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'_'
+                | b'.'
+                | b'~'
+                | b'$'
+                | b'&'
+                | b'+'
+                | b','
+                | b'/'
+                | b':'
+                | b';'
+                | b'='
+                | b'@'
+        )
+}
+
+/// Go `url.validEncoded(s, encodePath)`：`%XX` 结构性合法，其余字节要么在
+/// `encodePath` 保留集内，要么命中 Go 显式放行的 sub-delims / `[` `]`
+/// （RFC 3986 pchar 宽松集，`!` `'` `(` `)` `*` 等原样保留）。
+fn is_valid_encoded_path(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        let kept =
+            encode_path_keeps(b) || matches!(b, b'!' | b'\'' | b'(' | b')' | b'*' | b'[' | b']');
+        if !kept {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn hex_value(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        _ => b - b'A' + 10,
+    }
+}
+
+/// Go `url.unescape(s, encodePath)`。非法 `%` 保留字面量：Go 在更早的
+/// `ReadRequest` 已因非法转义拒绝整条请求，本仓读头未做该校验，这里退化为把
+/// `%` 原样转义成 `%25`（不放大、不丢字节）。
+fn percent_decode(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push(hex_value(bytes[i + 1]) * 16 + hex_value(bytes[i + 2]));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Go `url.escape(path, encodePath)`：保留集之外逐字节 `%XX`（大写十六进制）。
+fn percent_encode_path(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if encode_path_keeps(b) {
             out.push(char::from(b));
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
     }
-    if let Some(q) = query {
-        out.push('?');
-        out.push_str(q);
-    }
     out
+}
+
+/// Go `url.URL.EscapedPath`：请求行原始 path 已是合法 `encodePath` 编码
+/// （Go `validEncoded`）→ 原样保留（Go 保留 `RawPath`，含 `%41` 的小写/大写原形）；
+/// 否则丢弃原编码，`unescape → escape` 归一化——`%41` 变 `A`、`%2F` 变 `/`，并把
+/// `\` `^` 反引号 `{` `|` `}` `"` `<` `>` `#` 这类 Go path 模式要转义的字节转成 `%XX`。
+///
+/// query（`?` 之后）走 Go `RawQuery` 原样写出，不经过本函数。
+fn escape_path(raw_path: &str) -> String {
+    let bytes = latin1_encode(raw_path);
+    if is_valid_encoded_path(&bytes) {
+        return raw_path.to_string();
+    }
+    percent_encode_path(&percent_decode(&bytes))
 }
 
 /// 构建转发给目标服务器的 HTTP 请求（request line + headers）。
@@ -1724,11 +1809,6 @@ pub fn parse_response_head_block(text: &str) -> std::result::Result<ParsedRespon
     Ok((normalized, code, headers))
 }
 
-/// [`parse_response_head_block`] 的状态行子集（出站 CONNECT 只校验语法与码值）。
-pub(crate) fn parse_response_head(text: &str) -> std::result::Result<(u16, String), String> {
-    parse_response_head_block(text).map(|(normalized, code, _)| (code, normalized))
-}
-
 /// Go `net.SplitHostPort` 的失败分类（`ParseHost` 只对「missing port」回退）。
 enum SplitHostPortError {
     /// "missing port in address"：Go `ParseHost` 回退「整串作为 host + 默认端口」。
@@ -2437,16 +2517,22 @@ mod tests {
         assert_eq!(trim_ows(" \tv \t"), "v");
     }
 
-    /// GH #605：query-only 绝对目标保留 query，fragment 不进请求行。
+    /// Go 1.25 实测：`ReadRequest` 只在第一个 `?` 切 query；path 内 `#` 按
+    /// EscapedPath 转成 `%23`（不是丢弃），`?` 之后的 `#` 属 RawQuery 原样保留。
     #[test]
     fn extract_request_path_query_only_and_fragment() {
         assert_eq!(extract_request_path("http://example.com?x=1"), "/?x=1");
         assert_eq!(extract_request_path("https://example.com?x=1&y=2"), "/?x=1&y=2");
-        assert_eq!(extract_request_path("http://example.com/path#section"), "/path");
-        assert_eq!(extract_request_path("http://example.com/path?q=1#section"), "/path?q=1");
+        assert_eq!(extract_request_path("http://example.com/path#section"), "/path%23section");
+        assert_eq!(
+            extract_request_path("http://example.com/path?q=1#section"),
+            "/path?q=1#section"
+        );
         assert_eq!(extract_request_path("http://example.com?"), "/?");
-        // origin-form 的 fragment 同样丢弃（Go url.URL.RequestURI 不写 Fragment）
-        assert_eq!(extract_request_path("/path#section"), "/path");
+        assert_eq!(extract_request_path("/path#section"), "/path%23section");
+        assert_eq!(extract_request_path("/path?q=1#section"), "/path?q=1#section");
+        // OPTIONS 星号形态：Go `URL.RequestURI` 对 `Path == "*"` 原样写
+        assert_eq!(extract_request_path("*"), "*");
     }
 
     /// GH #604：绝对 URI 的 scheme 大小写不敏感，authority 不得漏进 path。
@@ -2490,14 +2576,14 @@ mod tests {
     /// GH #628：完整响应头块逐行校验（缺冒号/空名/控制字节/首行续行即拒）。
     #[test]
     fn parse_response_head_validates_all_header_lines() {
-        assert_eq!(parse_response_head("HTTP/1.1 200 OK\r\nX: y\r\nX: z").unwrap().0, 200);
+        assert_eq!(parse_response_head_block("HTTP/1.1 200 OK\r\nX: y\r\nX: z").unwrap().1, 200);
         for bad in [
             "HTTP/1.1 200 OK\r\nBadHeader",
             "HTTP/1.1 200 OK\r\n: v",
             "HTTP/1.1 200 OK\r\nX: a\x01b",
             "HTTP/1.1 200 OK\r\n cont",
         ] {
-            assert!(parse_response_head(bad).is_err(), "{bad:?} must be rejected");
+            assert!(parse_response_head_block(bad).is_err(), "{bad:?} must be rejected");
         }
     }
 
@@ -2510,6 +2596,43 @@ mod tests {
         assert_eq!(extract_request_path("/t2/\u{e9}?q=\u{ff}"), "/t2/%E9?q=\u{ff}");
         assert_eq!(extract_request_path("/t2/%E9"), "/t2/%E9"); // 已转义原样保留
         assert_eq!(extract_request_path("/t2/\u{e9}\u{ff}"), "/t2/%E9%FF");
+    }
+
+    /// GH #603：Go `url.EscapedPath(encodePath)` 对 reserved/非法 ASCII 的转义
+    /// 矩阵（Go 1.25 `http.ReadRequest` + `Request.Write` 实测锚点）。
+    ///
+    /// - `!$&'()*+,;=:@[]` 保留（`validEncoded` 的 RFC 3986 pchar 宽松集）；
+    /// - `\ ^ { | } " < > #` 转 `%XX`（大写）；
+    /// - 原文含非法字节时丢弃 RawPath：`unescape → escape` 归一化（`%41`→`A`）。
+    #[test]
+    fn extract_request_path_escapes_reserved_ascii_like_go() {
+        for kept in ["/a!b", "/a'b", "/a(b", "/a)b", "/a*b", "/a[b", "/a]b", "/a$b", "/a&b"] {
+            assert_eq!(extract_request_path(kept), kept, "Go keeps {kept:?} raw");
+        }
+        for (raw, want) in [
+            ("/a\\b", "/a%5Cb"),
+            ("/a^b", "/a%5Eb"),
+            ("/a`b", "/a%60b"),
+            ("/a{b", "/a%7Bb"),
+            ("/a|b", "/a%7Cb"),
+            ("/a}b", "/a%7Db"),
+            ("/a\"b", "/a%22b"),
+            ("/a<b", "/a%3Cb"),
+            ("/a>b", "/a%3Eb"),
+            ("/a#b", "/a%23b"),
+            ("http://h/a\\b", "/a%5Cb"),
+        ] {
+            assert_eq!(extract_request_path(raw), want, "raw {raw:?}");
+        }
+        // 非法编码使 RawPath 失效 → 先 unescape 再 escape（Go 实测同款）
+        assert_eq!(extract_request_path("/a%41\\b"), "/aA%5Cb");
+        assert_eq!(extract_request_path("/a%2Fb\\c"), "/a/b%5Cc");
+        // 合法编码原样保留（`!` 在宽松集内，RawPath 不被丢弃）
+        assert_eq!(extract_request_path("/a%41!b"), "/a%41!b");
+        assert_eq!(extract_request_path("/a%25b"), "/a%25b");
+        // query（RawQuery）完全不经转义
+        assert_eq!(extract_request_path("/p?q=a\\b"), "/p?q=a\\b");
+        assert_eq!(extract_request_path("/p?q=%41"), "/p?q=%41");
     }
 
     #[test]

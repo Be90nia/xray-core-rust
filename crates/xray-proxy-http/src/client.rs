@@ -351,11 +351,20 @@ pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext
                             "http CONNECT proxy returned an incomplete response header".to_string()
                         })?;
                     let head_text = crate::server::latin1_decode(&head[..header_end - 4]);
-                    let (status, status_line) = crate::server::parse_response_head(&head_text)
-                        .map_err(|e| format!("http CONNECT proxy response: {e}"))?;
+                    let (status_line, status, resp_headers) =
+                        crate::server::parse_response_head_block(&head_text)
+                            .map_err(|e| format!("http CONNECT proxy response: {e}"))?;
                     if status != 200 {
                         return Err(format!("http CONNECT proxy returned non-200: {status_line}"));
                     }
+                    // Go `http.ReadResponse` 对非法/组合 Transfer-Encoding 一律报错，
+                    // 200 CONNECT 响应同样不放行（GH #526）——与入站/plain 转发共用
+                    // 同一严格判定，否则 Rust 会把 Go 拒掉的隧道当成功建立。
+                    let resp_version = crate::server::parse_http_version(
+                        status_line.split(' ').next().unwrap_or_default(),
+                    );
+                    crate::server::parse_transfer_encoding(&resp_headers, resp_version)
+                        .map_err(|e| format!("http CONNECT proxy response: {e}"))?;
                     // Go client.go:253-260 + 391-402（earlyDataConn）：隧道字节可能与
                     // 200 响应同批到达（服务端先发言的协议：SMTP/FTP/MySQL 问候）——
                     // 头之后的残留必须前置回灌，否则服务端首个数据被吞成"永久静默"。
@@ -1597,6 +1606,30 @@ mod tests {
     #[tokio::test]
     async fn connect_accepts_valid_h10_200() {
         dial_against_response(b"HTTP/1.0 200 OK\r\n\r\n").await.expect("valid 200 must connect");
+    }
+
+    /// GH #526：Go `http.ReadResponse` 对非法/组合 Transfer-Encoding 报错
+    /// （200 CONNECT 响应也不放行）——Rust 不得把该隧道当成功建立。
+    #[tokio::test]
+    async fn connect_rejects_unsupported_transfer_encoding() {
+        for resp in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+                [..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n\r\n"[..],
+        ] {
+            let err = dial_against_response(resp).await.unwrap_err();
+            assert!(
+                err.contains("transfer encoding"),
+                "{:?}: {err}",
+                String::from_utf8_lossy(resp)
+            );
+        }
+        // Go 接受单个 `chunked`（CONNECT 200 的 body 仍是隧道字节，不按 chunk 解码）。
+        dial_against_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .expect("single chunked TE must still connect");
     }
 
     /// GH #608：可重连的假代理——重试环每次重连都拿到同一段响应字节后对端关闭。
