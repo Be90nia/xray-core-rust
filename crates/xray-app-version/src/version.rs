@@ -119,7 +119,9 @@ impl xray_features::Feature for VersionFeature {
 /// - `Ok(0)`：`v1 == v2`
 /// - `Ok(1)`：`v1 > v2`
 ///
-/// 较短版本用 `0` 补齐对齐。版本组件按 `u64` 解析，超出范围或非数字返回错误。
+/// 较短版本用 `0` 补齐对齐。版本组件按 `i64` 解析（GH #566：Go `strconv.Atoi`
+/// 64 位平台 `int` 的有符号语义——负分量按有符号数比较、`i64::MIN..=i64::MAX`
+/// 之外越界报错），非数字返回错误。
 ///
 /// # 例子
 ///
@@ -144,11 +146,11 @@ pub fn compare_versions(v1: &str, v2: &str) -> Result<i8, VersionError> {
     }
 
     for (a, b) in p1.iter().zip(p2.iter()) {
-        let n1: u64 = a.parse().map_err(|_| VersionError::InvalidComponent {
+        let n1: i64 = a.parse().map_err(|_| VersionError::InvalidComponent {
             component: (*a).to_string(),
             version: v1.to_string(),
         })?;
-        let n2: u64 = b.parse().map_err(|_| VersionError::InvalidComponent {
+        let n2: i64 = b.parse().map_err(|_| VersionError::InvalidComponent {
             component: (*b).to_string(),
             version: v2.to_string(),
         })?;
@@ -230,6 +232,42 @@ mod tests {
         // u64::MAX + 1 应当被解析拒绝。
         let huge = format!("{}", u128::from(u64::MAX) + 1);
         assert!(compare_versions(&huge, "1.0").is_err());
+    }
+
+    /// GH #566：Go `strconv.Atoi` 有符号分量语义——负分量按有符号数比较。
+    #[test]
+    fn compare_negative_component_signed_semantics() {
+        assert_eq!(compare_versions("1.-1", "1.0").unwrap(), -1);
+        assert_eq!(compare_versions("1.0", "1.-1").unwrap(), 1);
+        assert_eq!(compare_versions("1.-1", "1.-1").unwrap(), 0);
+        assert_eq!(compare_versions("-1", "0").unwrap(), -1);
+    }
+
+    /// GH #566：Go `strconv.Atoi` 接受前导 `+` 与前导 0（十进制 ParseInt 语义）。
+    #[test]
+    fn compare_leading_plus_and_zeros_accepted() {
+        assert_eq!(compare_versions("1.+2", "1.2").unwrap(), 0);
+        assert_eq!(compare_versions("1.007", "1.7").unwrap(), 0);
+    }
+
+    /// GH #566：分量合法域 = 64 位平台 `int`（i64）；界内接受、界外 Atoi 失败。
+    #[test]
+    fn compare_i64_bounds_accepted_out_of_range_rejected() {
+        let max = i64::MAX.to_string();
+        let min = i64::MIN.to_string();
+        assert_eq!(compare_versions(&max, &max).unwrap(), 0);
+        assert_eq!(compare_versions(&min, &min).unwrap(), 0);
+        let above_max = format!("{}", i128::from(i64::MAX) + 1);
+        let below_min = format!("{}", i128::from(i64::MIN) - 1);
+        assert!(compare_versions(&above_max, "1.0").is_err());
+        assert!(compare_versions(&below_min, "1.0").is_err());
+    }
+
+    /// GH #566：Go 循环逐分量比较——先决分量不等即返回，后续非法分量不再解析。
+    #[test]
+    fn compare_short_circuits_before_later_invalid_component() {
+        assert_eq!(compare_versions("2.x", "1.y").unwrap(), 1);
+        assert_eq!(compare_versions("1.x", "2.y").unwrap(), -1);
     }
 
     // ---- Version::new ----
