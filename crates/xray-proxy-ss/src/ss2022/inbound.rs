@@ -162,6 +162,12 @@ impl Ss2022Inbound {
     pub fn level(&self) -> u32 {
         self.level
     }
+
+    /// 返回配置的用户 email（UDP relay 会话 identity 用，GH #524）。
+    #[must_use]
+    pub fn email(&self) -> &str {
+        &self.email
+    }
 }
 
 // ============================================================================
@@ -300,10 +306,15 @@ impl MultiUserInbound {
         &self.psk
     }
 
-    /// 返回用户 (identity, psk) 表快照（UDP relay 的 EIH 用户识别）。
+    /// 返回用户 (identity, psk, email, level) 表快照（UDP relay 的 EIH 用户
+    /// 识别 + 会话 identity：Go `sessionItem.User`，GH #524）。
     #[must_use]
-    pub fn udp_user_table(&self) -> Vec<([u8; 16], Vec<u8>)> {
-        self.users.read().iter().map(|(u, identity)| (*identity, u.psk.clone())).collect()
+    pub fn udp_user_table(&self) -> Vec<([u8; 16], Vec<u8>, String, u32)> {
+        self.users
+            .read()
+            .iter()
+            .map(|(u, identity)| (*identity, u.psk.clone(), u.email.clone(), u.level))
+            .collect()
     }
 
     /// 当前用户数。
@@ -389,10 +400,11 @@ impl RelayInbound {
     /// - identitySubkey = blake3::derive_key("shadowsocks 2022 identity subkey", serverPSK||salt)
     ///
     /// 匹配 destination 后**剥掉 16B identity_header**，返回
-    /// `(dest地址, dest端口, salt前缀, dest 策略层级, 剩余连接)`——转发字节 =
+    /// `(dest地址, dest端口, salt前缀, dest email, dest 策略层级, 剩余连接)`——转发字节 =
     /// `[salt] ++ 剩余原始字节`，内层是端到端 EISS 加密，中继不解不改（回程同样原样）。
-    /// 层级随结果回传：Go `inbound_relay.go:202 ForLevel(targetDest.level)` 决定
-    /// 会话 policy，中继自己不解代码也就读不到 level。
+    /// email/层级随结果回传：Go `inbound_relay.go:171-174` 把 `{Email, Level}` 挂上
+    /// `session.Inbound.User`（access log / stats / policy 消费同一身份，GH #524/#525），
+    /// `:202 ForLevel(targetDest.level)` 决定会话 policy，中继自己不解代码也就读不到 level。
     ///
     /// # Errors
     /// - [`SsError::Ss2022NoUserMatched`]：无 destination 身份匹配。
@@ -400,7 +412,7 @@ impl RelayInbound {
     pub async fn handle_conn_relay<C>(
         &self,
         mut conn: C,
-    ) -> io::Result<(Address, u16, Vec<u8>, u32, C)>
+    ) -> io::Result<(Address, u16, Vec<u8>, String, u32, C)>
     where
         C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
@@ -421,7 +433,7 @@ impl RelayInbound {
             .iter()
             .find(|d| crate::ss2022::key::psk_identity(&d.key) == decrypted[..])
             .ok_or_else(|| io::Error::other(SsError::Ss2022NoUserMatched.to_string()))?;
-        Ok((dest.address.clone(), dest.port, salt, dest.level, conn))
+        Ok((dest.address.clone(), dest.port, salt, dest.email.clone(), dest.level, conn))
     }
 
     /// 中继入站 UDP 帧改写（Go `RelayInbound.processUDP`）。
@@ -433,12 +445,18 @@ impl RelayInbound {
     /// 回程不需要改写：下一跳以 destPSK 加密回包，而客户端链尾 PSK 就是 destPSK，
     /// 中继原样回送即可（Go `EnsureLink(..., nil)` 的 nil 编码器语义）。
     ///
-    /// 返回 (client sessionId, 下一跳地址, 端口)。
+    /// 返回 (client sessionId, 下一跳地址, 端口, 命中 destination email, 策略层级)。
+    /// email/层级供会话 identity（Go `sessionItem.User = {Email, Level}`，
+    /// inbound_relay.go:249-252，GH #524/#525）。
     ///
     /// # Errors
     /// - [`SsError::InsufficientData`]：包不足两个 AES 块。
     /// - [`SsError::Ss2022NoUserMatched`]：destinations 表无匹配身份。
-    pub fn relay_udp_packet(&self, pkt: &[u8], out: &mut Vec<u8>) -> Result<(u64, Address, u16)> {
+    pub fn relay_udp_packet(
+        &self,
+        pkt: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(u64, Address, u16, String, u32)> {
         const BLOCK: usize = crate::ss2022::key::IDENTITY_HEADER_LEN;
         if pkt.len() < 2 * BLOCK {
             return Err(SsError::InsufficientData(pkt.len()));
@@ -473,7 +491,7 @@ impl RelayInbound {
         out.extend_from_slice(&pkt[2 * BLOCK..]);
         let session_id =
             u64::from_be_bytes(hdr[..8].try_into().expect("hdr is the 16B ecb_block output"));
-        Ok((session_id, dest.address.clone(), dest.port))
+        Ok((session_id, dest.address.clone(), dest.port, dest.email.clone(), dest.level))
     }
 
     /// 目标数量。
@@ -1233,7 +1251,7 @@ mod tests {
                 let Ok((conn, _)) = relay_listener.accept().await else { break };
                 let relay = std::sync::Arc::clone(&relay);
                 xray_common::testing::spawn("test-task", async move {
-                    let Ok((_addr, _port, salt, _level, client)) =
+                    let Ok((_addr, _port, salt, _email, _level, client)) =
                         relay.handle_conn_relay(conn).await
                     else {
                         return;
@@ -1340,10 +1358,13 @@ mod tests {
 
         // 1. relay 剥 relay 层，换成下一跳可见的 [ECB(destPSK,hdr)][body]
         let mut fwd = Vec::new();
-        let (sid, address, port) = relay.relay_udp_packet(&pkt, &mut fwd).expect("relay rewrite");
+        let (sid, address, port, email, level) =
+            relay.relay_udp_packet(&pkt, &mut fwd).expect("relay rewrite");
         assert_eq!(sid, client.session_id());
         assert_eq!(address, Address::IPv4(std::net::Ipv4Addr::LOCALHOST));
         assert_eq!(port, 8388);
+        // 命中 destination 的 identity 随包回传（GH #524/#525：会话 identity 源）
+        assert_eq!((email.as_str(), level), ("dest@relay", 0));
         // 剥掉 relay 的 EIH 块（Go `b.Advance(AESBlockSize)`）：长度 -16，
         // 剩余 = [ECB(destPSK,hdr)][端到端 AEAD body]
         assert_eq!(fwd.len(), pkt.len() - 16, "relay 剥掉一个 16B 身份块");

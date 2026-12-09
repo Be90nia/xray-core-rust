@@ -2323,7 +2323,10 @@ pub async fn serve_ss(
         Ss2022 {
             kind: xray_proxy_ss::ss2022::key::CipherKind2022,
             server_psk: Vec<u8>,
-            users: Vec<([u8; 16], Vec<u8>)>,
+            users: Vec<([u8; 16], Vec<u8>, String, u32)>,
+            /// 单用户模式（`users` 空）的会话 identity：配置的 email/level
+            /// （Go `sessionItem.User = i.user`，inbound.go:172-176，GH #524）。
+            single_identity: (String, u32),
         },
         Relay(Arc<xray_proxy_ss::ss2022::RelayInbound>),
     }
@@ -2333,11 +2336,13 @@ pub async fn serve_ss(
             kind: ib.kind(),
             server_psk: ib.psk().to_vec(),
             users: Vec::new(),
+            single_identity: (ib.email().to_string(), ib.level()),
         }),
         SsInboundMode::Ss2022Multi(ib) => Some(SsUdpFlavor::Ss2022 {
             kind: ib.kind(),
             server_psk: ib.server_psk().to_vec(),
             users: ib.udp_user_table(),
+            single_identity: (String::new(), 0),
         }),
         // 中继模式 Go 走 RelayInbound.Process(UDP)：同端口 UDP 监听 +
         // 按 sessionId 的 PacketConn 中继（proto 默认 network = TCP+UDP）。
@@ -2354,9 +2359,17 @@ pub async fn serve_ss(
                     SsUdpFlavor::Legacy(ib) => {
                         serve_ss_udp(udp, ib, handler, Arc::clone(&ctx)).await
                     },
-                    SsUdpFlavor::Ss2022 { kind, server_psk, users } => {
-                        serve_ss2022_udp(udp, kind, server_psk, users, handler, Arc::clone(&ctx))
-                            .await
+                    SsUdpFlavor::Ss2022 { kind, server_psk, users, single_identity } => {
+                        serve_ss2022_udp(
+                            udp,
+                            kind,
+                            server_psk,
+                            users,
+                            single_identity,
+                            handler,
+                            Arc::clone(&ctx),
+                        )
+                        .await
                     },
                     SsUdpFlavor::Relay(ib) => {
                         serve_ss2022_relay_udp(udp, ib, handler, Arc::clone(&ctx)).await
@@ -2458,12 +2471,13 @@ pub(crate) async fn ss_mode_conn_pipeline<C>(
                     return;
                 },
             };
-            let Ok((_addr, port, prefix, level, tcp)) = handshake else {
+            let Ok((_addr, port, prefix, email, level, tcp)) = handshake else {
                 tracing::debug!("ss2022 relay inbound handshake failed");
                 return;
             };
-            // Go inbound_relay.go:202：会话 policy 取命中目标的 level。
-            let access = xray_app_dispatcher::AccessContext { level, ..Default::default() };
+            // Go inbound_relay.go:171-174：命中 destination 的 {Email, Level} 挂
+            // session.Inbound.User；:202 会话 policy 取命中目标的 level。
+            let access = xray_app_dispatcher::AccessContext { email, level, ..Default::default() };
             let dest = Destination::new(_addr, Port::new(port), Network::TCP);
             let (r, w) = tokio::io::split(tcp);
             let link = Link::new(new_reader(SsRelayReader::new(prefix, r)), new_writer(w));
@@ -2621,11 +2635,23 @@ pub async fn serve_ss_udp(
             let relay_handler = Arc::clone(&handler);
             let ctx_pin = Arc::clone(&plugin_ctx);
             let relay_failures = Arc::clone(&establish_failures);
+            // 会话 identity 取首包认证用户（Go `sessionItem.User` 置一次即定，
+            // server.go handleUDPPayload；后续同源地址异用户不换 identity——GH #524）。
+            let (email, level) = (header.user.email.clone(), header.user.level);
             plugin_ctx
                 .spawn(async move {
                     // scope 生命周期锚：client 会话任务存活期间 arm scope 不 drop
                     let _ctx = ctx_pin;
-                    ss_udp_client_relay(relay_udp, client, rx, relay_handler, relay_failures).await;
+                    ss_udp_client_relay(
+                        relay_udp,
+                        client,
+                        email,
+                        level,
+                        rx,
+                        relay_handler,
+                        relay_failures,
+                    )
+                    .await;
                 })
                 .at_shutdown("ss udp client relay");
             tx
@@ -2647,6 +2673,10 @@ pub async fn serve_ss_udp(
 async fn ss_udp_client_relay(
     udp: Arc<dyn xray_transport::finalmask::UdpIo>,
     client: SocketAddr,
+    // 会话 identity：首包认证用户的 email/level（Go inbound.User =
+    // request.User → access log / stats / per-level policy 同源，GH #524）。
+    email: String,
+    level: u32,
     mut rx: tokio::sync::mpsc::Receiver<SsUdpItem>,
     handler: Arc<dyn DispatchHandler>,
     establish_failures: Arc<AtomicU64>,
@@ -2657,6 +2687,8 @@ async fn ss_udp_client_relay(
         UdpDispatchSession::new(handler).with_access(xray_app_dispatcher::AccessContext {
             from: client.to_string(),
             inbound_name: "shadowsocks".to_string(),
+            email,
+            level,
             ..xray_app_dispatcher::AccessContext::default()
         });
     // 回包加密 account：跟随最近请求的用户（Go 按 client NAT entry 记 user）
@@ -2733,12 +2765,14 @@ async fn ss_udp_client_relay(
 /// `ss2022_udp_client_relay`，Go `udpNat` cone 会话模型）。回包由 relay
 /// task 用该会话的 server sessionId/cipher `encode` 后 send_to 客户端。
 ///
-/// `users` 空 = 单用户（AEAD key 直接从 server PSK 派生）。
+/// `users` = (identity, psk, email, level) 行（多用户）；空 = 单用户，会话
+/// identity 取 `single_identity`（Go `sessionItem.User = i.user`，GH #524）。
 pub async fn serve_ss2022_udp(
     udp: Arc<dyn xray_transport::finalmask::UdpIo>,
     kind: xray_proxy_ss::ss2022::key::CipherKind2022,
     server_psk: Vec<u8>,
-    users: Vec<([u8; 16], Vec<u8>)>,
+    users: Vec<([u8; 16], Vec<u8>, String, u32)>,
+    single_identity: (String, u32),
     handler: Arc<dyn DispatchHandler>,
     plugin_ctx: Arc<PluginContext>,
 ) -> std::io::Result<()> {
@@ -2747,6 +2781,9 @@ pub async fn serve_ss2022_udp(
     tracing::info!(addr = %udp.local_addr()?, "ss2022 udp relay listening");
     let mut buf = vec![0u8; 65_536];
     type Item = (Destination, Vec<u8>, SocketAddr);
+    // EIH 识别表一次性建好（每包零重建）：identity → psk。
+    let eih_rows: Vec<([u8; 16], Vec<u8>)> =
+        users.iter().map(|(id, psk, _, _)| (*id, psk.clone())).collect();
     let mut sessions: HashMap<u64, tokio::sync::mpsc::Sender<Item>> = HashMap::new();
     let mut server_sessions: HashMap<u64, (Arc<ServerUdpSession2022>, std::time::Instant)> =
         HashMap::new();
@@ -2778,7 +2815,7 @@ pub async fn serve_ss2022_udp(
         sweep_expired_ss2022_sessions(&mut server_sessions, now);
         // 1. ECB 解头 + EIH 用户识别（chacha：整包一次 XChaCha 解开， body 明文随 hdr.chacha_plain
         //    交付）
-        let hdr = match server_decode_header(kind, &server_psk, &users, &buf[..n]) {
+        let hdr = match server_decode_header(kind, &server_psk, &eih_rows, &buf[..n]) {
             Ok(h) => h,
             Err(e) => {
                 tracing::debug!(error = %e, "ss2022 udp decode header failed (unknown user?)");
@@ -2826,6 +2863,13 @@ pub async fn serve_ss2022_udp(
             let relay_session = Arc::clone(&session);
             let ctx_pin = Arc::clone(&plugin_ctx);
             let relay_failures = Arc::clone(&establish_failures);
+            // 会话 identity：命中用户（多用户）/ 配置 identity（单用户）——首包定，
+            // Go `sessionItem.User` 置一次即定（inbound.go:172-176 / inbound_multi.go，
+            // GH #524）。
+            let (email, level) = match hdr.user_index {
+                Some(i) => (users[i].2.clone(), users[i].3),
+                None => single_identity.clone(),
+            };
             plugin_ctx
                 .spawn(async move {
                     // scope 生命周期锚：session relay 存活期间 arm scope 不 drop
@@ -2834,6 +2878,7 @@ pub async fn serve_ss2022_udp(
                         relay_udp,
                         client,
                         Some(relay_session),
+                        (email, level),
                         rx,
                         relay_handler,
                         relay_failures,
@@ -2881,7 +2926,8 @@ pub async fn serve_ss2022_relay_udp(
         // O(sessions)/包，海量并发 UDP 客户端时换后台定时清扫
         sessions.retain(|_, tx| !tx.is_closed());
         let mut frame = Vec::new();
-        let (sid, address, port) = match relay.relay_udp_packet(&buf[..n], &mut frame) {
+        let (sid, address, port, email, level) = match relay.relay_udp_packet(&buf[..n], &mut frame)
+        {
             Ok(v) => v,
             Err(e) => {
                 // Go 同款：身份不匹配/坏帧静默丢弃（不产生回包，只在 debug 留痕）
@@ -2904,6 +2950,7 @@ pub async fn serve_ss2022_relay_udp(
                         relay_udp,
                         client,
                         None,
+                        (email, level),
                         rx,
                         relay_handler,
                         relay_failures,
@@ -2926,21 +2973,28 @@ pub async fn serve_ss2022_relay_udp(
 /// - down：`recv_packet` 回包 → `session.encode_into` → send_to 客户端
 ///   （最新源地址，随每包更新）；`session = None`（中继）时回包原样透传
 ///
+/// `identity` = 会话 identity `(email, level)`（命中用户 / 命中 relay destination；
+/// Go `sessionItem.User`，inbound.go:172-176 / inbound_relay.go:249-252，GH #524/#525）。
+///
 /// 60s 双向无活动自动退出。
 async fn ss2022_udp_client_relay(
     udp: Arc<dyn xray_transport::finalmask::UdpIo>,
     mut client: SocketAddr,
     session: Option<Arc<xray_proxy_ss::ss2022::packet::ServerUdpSession2022>>,
+    identity: (String, u32),
     mut rx: tokio::sync::mpsc::Receiver<(Destination, Vec<u8>, SocketAddr)>,
     handler: Arc<dyn DispatchHandler>,
     establish_failures: Arc<AtomicU64>,
 ) {
     // bd kol4a：源 + 协议名随 relay 下传（GlobalID 白名单族 "shadowsocks"）。
     // client 随每包更新（最新源地址），会话建立取首包源——Go udpNat entry 同语义。
+    let (email, level) = identity;
     let mut dispatch =
         UdpDispatchSession::new(handler).with_access(xray_app_dispatcher::AccessContext {
             from: client.to_string(),
             inbound_name: "shadowsocks".to_string(),
+            email,
+            level,
             ..xray_app_dispatcher::AccessContext::default()
         });
     // 回包帧编码 scratch（每包复用，AUDIT-PERF-003）
@@ -6050,27 +6104,38 @@ fn parse_network_list(v: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// SS 入站是否应监听 UDP（对齐 Go `Server.Network()`，`proxy/shadowsocks/server.go:81-87`：
-/// `NetworkList` 为空则兜底 `[TCP]`；UDP 不在列表 → inbound manager 不建 UDP worker）。
+/// SS 入站是否应监听 UDP（两类缺省不同）：
+/// - legacy `Server.Network()`（`proxy/shadowsocks/server.go:81-87`）：空列表兜底 `[TCP]`；
+/// - SS-2022 全部形态（`NewServer`/`NewMultiServer`/`NewRelayServer`，各 40-45 行）： 空列表兜底
+///   `[TCP, UDP]`（GH #525）。
 ///
-/// 口径：
+/// 口径（`ss2022_default_udp` = 是否 SS-2022 面）：
 /// - `network` **显式在场且不含 `udp`** → `false`（配置说只开 TCP 就不再收 UDP： 此前无条件 bind
 ///   UDP，`"network":"tcp"` 的配置在本仓仍开 UDP 口 = 半开放面，k873k G-7）；
-/// - `network` **缺省（含空串/空数组）** → `false`：Go 缺省兜底 `[TCP]`。 bd p9gyj 起与 Go
-///   对齐——旧实现"缺省双栈 bind"是**独有偏差**（同一份配置在 Go 只开 TCP、在本仓多开一个 UDP
-///   口）；关掉后受影响配置需显式写 `"network":"tcp,udp"` （装配期 INFO 行会提示 `network excludes
-///   udp`）；
+/// - `network` **缺省（含空串/空数组）** → SS-2022 面 `true`（Go 默认 TCP+UDP，GH #525）、 legacy
+///   面 `false`（Go 缺省兜底 `[TCP]`，bd p9gyj——旧实现"缺省双栈 bind"是
+///   **独有偏差**；关掉后受影响配置需显式写 `"network":"tcp,udp"` （装配期 INFO 行会提示 `network
+///   excludes udp`）；
 /// - 非法 JSON → `Err`（装配期拒启）。
-pub(crate) fn ss_udp_listen_allowed(data: &[u8]) -> std::io::Result<bool> {
+pub(crate) fn ss_udp_listen_allowed(
+    data: &[u8],
+    ss2022_default_udp: bool,
+) -> std::io::Result<bool> {
     if data.is_empty() {
         return Ok(false);
     }
     let v: serde_json::Value = serde_json::from_slice(data)
         .map_err(|e| std::io::Error::other(format!("ss inbound settings JSON: {e}")))?;
     let Some(net) = v.get("network") else {
-        return Ok(false);
+        return Ok(ss2022_default_udp);
     };
-    Ok(parse_network_list(net).iter().any(|n| n == "udp"))
+    // Go `NetworkList.Build()` + `len(networks)==0` 口径：空数组 = 未配置 → 走缺省
+    // 网络面（显式空串在本仓按同一"空列表"语义收口）。
+    let networks = parse_network_list(net);
+    if networks.is_empty() {
+        return Ok(ss2022_default_udp);
+    }
+    Ok(networks.iter().any(|n| n == "udp"))
 }
 
 /// 从 inbound entry.data（JSON）解析完整 dokodemo 设置。
@@ -6300,9 +6365,11 @@ pub(crate) fn parse_ss_inbound_config(data: &[u8]) -> std::io::Result<SsInboundM
     };
     let account = SsConfigMemoryAccount::from_proto(&proto)
         .map_err(|e| std::io::Error::other(format!("ss account parse: {e}")))?;
-    // 单用户形态的顶层 `level`（Go shadowsocks.go:99 `Level: uint32(v.Level)`）。
+    // 单用户形态的顶层 `level`（Go shadowsocks.go:99 `Level: uint32(v.Level)`）与
+    // 顶层 `email`（`Email: v.Email`，缺省空串，不再造合成名——GH #524）。
     let level = v.get("level").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let user = xray_proxy_ss::validator::MemoryUser::new("u@ss.local", account).with_level(level);
+    let email = v.get("email").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let user = xray_proxy_ss::validator::MemoryUser::new(email, account).with_level(level);
     Ok(SsInboundMode::Legacy(Arc::new(SsInbound::with_users(vec![user]))))
 }
 
@@ -6423,9 +6490,11 @@ fn parse_ss2022_inbound_config(
     }
 
     // 单用户模式（顶层 `level` → 会话 policy，Go buildShadowsocks2022
-    // `config.Level = int32(v.Level)` + inbound.go:145 ForLevel(user.Level)）。
+    // `config.Level = int32(v.Level)` + inbound.go:145 ForLevel(user.Level)；
+    // 顶层 `email` → `config.Email`，缺省空串——GH #524）。
     let level = v.get("level").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let single = Ss2022Inbound::new(method, server_psk, "u@ss2022.local")
+    let email = v.get("email").and_then(|x| x.as_str()).unwrap_or("");
+    let single = Ss2022Inbound::new(method, server_psk, email)
         .map_err(|e| std::io::Error::other(format!("ss2022 single: {e}")))?
         .with_level(level);
     Ok(SsInboundMode::Ss2022(Arc::new(single)))
@@ -7237,6 +7306,259 @@ mod tests {
                     assert_eq!(snapshot.len(), 1, "dispatch 必须恰好投递一次 access");
                     assert_eq!(snapshot[0].level, 6, "用户 level 必须进会话 policy 层级");
                     assert_eq!(snapshot[0].email, "lv@ss.test");
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// GH #524：SS legacy UDP relay 会话 identity = 首包认证用户的 email/level
+    /// （Go `inbound.User = request.User`，server.go handleUDPPayload；
+    /// `EnsureLink` 里 `ForLevel(User.Level)` + AccessMessage.Email）。
+    /// 变异 = 会话 AccessContext 回退到只有 from/inbound_name → 断言失败。
+    #[tokio::test]
+    async fn ss_udp_relay_passes_user_identity_to_dispatch() {
+        #[derive(Debug)]
+        struct AccessCapture(Arc<parking_lot::Mutex<Vec<xray_app_dispatcher::AccessContext>>>);
+        impl DispatchHandler for AccessCapture {
+            fn tag(&self) -> &str {
+                "ss-udp-identity-probe"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                _link: Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                Box::pin(async move {})
+            }
+
+            fn dispatch_with_access(
+                &self,
+                _dest: &Destination,
+                _link: Link,
+                access: xray_app_dispatcher::AccessContext,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                self.0.lock().push(access);
+                Box::pin(async move {})
+            }
+        }
+
+        let account =
+            SsConfigMemoryAccount::from_proto(&xray_proto::xray::proxy::shadowsocks::Account {
+                password: "udp-identity-pw".to_string(),
+                cipher_type: SsCipherType::Aes128Gcm.as_i32(),
+                iv_check: false,
+            })
+            .expect("ss account");
+        let ib = Arc::new(SsInbound::with_users(vec![
+            xray_proxy_ss::validator::MemoryUser::new("udp@ss.test", account.clone()).with_level(4),
+        ]));
+
+        let server_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let handler: Arc<dyn DispatchHandler> = Arc::new(AccessCapture(Arc::clone(&seen)));
+        tokio::spawn(serve_ss_udp(
+            Arc::new(server_sock),
+            ib,
+            handler,
+            test_plugin_ctx("shadowsocks"),
+        ));
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server_addr).await.unwrap();
+        let frame = xray_proxy_ss::protocol::encode_udp_packet(
+            &account,
+            &Address::Domain("udp-echo.test".into()),
+            53,
+            b"udp-identity-payload",
+        )
+        .expect("encode udp packet");
+        client.send(&frame).await.unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            {
+                // 内层块：MutexGuard 不得跨 await（clippy await_holding_lock）
+                let snapshot = seen.lock();
+                if !snapshot.is_empty() || std::time::Instant::now() > deadline {
+                    assert_eq!(snapshot.len(), 1, "dispatch 必须恰好投递一次 access");
+                    assert_eq!(snapshot[0].email, "udp@ss.test", "UDP 会话 identity.email");
+                    assert_eq!(snapshot[0].level, 4, "UDP 会话 identity.level");
+                    assert_eq!(snapshot[0].inbound_name, "shadowsocks");
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// GH #524：SS-2022 多用户 UDP 会话 identity = EIH 命中用户的 email/level
+    /// （Go MultiService `sessionItem.User = user`）。变异 = identity 回退
+    /// single/默认 → 断言失败。
+    #[tokio::test]
+    async fn ss2022_udp_relay_passes_matched_user_identity() {
+        use xray_proxy_ss::ss2022::{
+            key::{CipherKind2022, psk_identity},
+            packet::ClientUdpSession2022,
+        };
+
+        #[derive(Debug)]
+        struct AccessCapture(Arc<parking_lot::Mutex<Vec<xray_app_dispatcher::AccessContext>>>);
+        impl DispatchHandler for AccessCapture {
+            fn tag(&self) -> &str {
+                "ss2022-udp-identity-probe"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                _link: Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                Box::pin(async move {})
+            }
+
+            fn dispatch_with_access(
+                &self,
+                _dest: &Destination,
+                _link: Link,
+                access: xray_app_dispatcher::AccessContext,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                self.0.lock().push(access);
+                Box::pin(async move {})
+            }
+        }
+
+        let ipsk: Vec<u8> = (0..32u8).collect();
+        let upsk: Vec<u8> = (32..64u8).collect();
+        let users = vec![(psk_identity(&upsk), upsk.clone(), String::from("hit@ss"), 3u32)];
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = sock.local_addr().unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let handler: Arc<dyn DispatchHandler> = Arc::new(AccessCapture(Arc::clone(&seen)));
+        tokio::spawn(serve_ss2022_udp(
+            Arc::new(sock),
+            CipherKind2022::Aes256Gcm,
+            ipsk.clone(),
+            users,
+            (String::from("not-this"), 0),
+            handler,
+            test_plugin_ctx("shadowsocks"),
+        ));
+
+        let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_sock.connect(server_addr).await.unwrap();
+        let client =
+            ClientUdpSession2022::new(CipherKind2022::Aes256Gcm, vec![ipsk, upsk]).unwrap();
+        let frame = client
+            .encode(&Address::Domain("e.test".into()), 443, b"hit-payload")
+            .expect("client encode");
+        client_sock.send(&frame).await.unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            {
+                let snapshot = seen.lock();
+                if !snapshot.is_empty() || std::time::Instant::now() > deadline {
+                    assert_eq!(snapshot.len(), 1, "dispatch 必须恰好投递一次 access");
+                    assert_eq!(snapshot[0].email, "hit@ss", "命中用户的 email 必须进会话 identity");
+                    assert_eq!(snapshot[0].level, 3, "命中用户的 level 必须进会话 identity");
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// GH #525/#524：SS-2022 中继 UDP 会话 identity = 命中 destination 的
+    /// email/level（Go `sessionItem.User = {Email, Level}`，inbound_relay.go:249-252）。
+    #[tokio::test]
+    async fn ss2022_relay_udp_passes_destination_identity_to_dispatch() {
+        use base64::Engine as _;
+        use xray_proxy_ss::ss2022::{
+            RelayDestination, RelayInbound, key::CipherKind2022, packet::ClientUdpSession2022,
+        };
+
+        #[derive(Debug)]
+        struct AccessCapture(Arc<parking_lot::Mutex<Vec<xray_app_dispatcher::AccessContext>>>);
+        impl DispatchHandler for AccessCapture {
+            fn tag(&self) -> &str {
+                "relay-udp-identity-probe"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                _link: Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                Box::pin(async move {})
+            }
+
+            fn dispatch_with_access(
+                &self,
+                _dest: &Destination,
+                _link: Link,
+                access: xray_app_dispatcher::AccessContext,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                self.0.lock().push(access);
+                Box::pin(async move {})
+            }
+        }
+
+        let kind = CipherKind2022::Aes128Gcm;
+        let relay_psk = [0x11u8; 16];
+        let dest_psk = [0x22u8; 16];
+        let b64 = |p: &[u8]| base64::engine::general_purpose::STANDARD.encode(p);
+        let relay = RelayInbound::new(
+            "2022-blake3-aes-128-gcm",
+            &b64(&relay_psk),
+            vec![RelayDestination {
+                key: dest_psk.to_vec(),
+                address: Address::IPv4(std::net::Ipv4Addr::LOCALHOST),
+                port: 8388,
+                email: "dest@relay".into(),
+                level: 7,
+            }],
+        )
+        .expect("relay inbound");
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = sock.local_addr().unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let handler: Arc<dyn DispatchHandler> = Arc::new(AccessCapture(Arc::clone(&seen)));
+        tokio::spawn(serve_ss2022_relay_udp(
+            Arc::new(sock),
+            Arc::new(relay),
+            handler,
+            test_plugin_ctx("shadowsocks"),
+        ));
+
+        let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_sock.connect(server_addr).await.unwrap();
+        let client =
+            ClientUdpSession2022::new(kind, vec![relay_psk.to_vec(), dest_psk.to_vec()]).unwrap();
+        let frame = client
+            .encode(&Address::Domain("e.test".into()), 443, b"relay-identity")
+            .expect("client encode");
+        client_sock.send(&frame).await.unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            {
+                let snapshot = seen.lock();
+                if !snapshot.is_empty() || std::time::Instant::now() > deadline {
+                    assert_eq!(snapshot.len(), 1, "dispatch 必须恰好投递一次 access");
+                    assert_eq!(
+                        snapshot[0].email, "dest@relay",
+                        "命中 destination 的 email 必须进会话 identity"
+                    );
+                    assert_eq!(
+                        snapshot[0].level, 7,
+                        "命中 destination 的 level 必须进会话 identity"
+                    );
                     break;
                 }
             }
@@ -8272,7 +8594,7 @@ mod tests {
         // 1. PSK（多用户：server iPSK + user uPSK）+ serve_ss2022_udp
         let ipsk: Vec<u8> = (0..32u8).collect();
         let upsk: Vec<u8> = (32..64u8).collect();
-        let users = vec![(psk_identity(&upsk), upsk.clone())];
+        let users = vec![(psk_identity(&upsk), upsk.clone(), String::from("up@ss"), 0u32)];
         let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay.local_addr().unwrap();
         let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> =
@@ -8282,6 +8604,7 @@ mod tests {
             CipherKind2022::Aes256Gcm,
             ipsk.clone(),
             users,
+            (String::new(), 0),
             handler,
             test_plugin_ctx("shadowsocks"),
         ));
@@ -8366,7 +8689,7 @@ mod tests {
         // 2. PSK（多用户）+ serve_ss2022_udp + FreedomDispatchBridge
         let ipsk: Vec<u8> = (0..32u8).collect();
         let upsk: Vec<u8> = (32..64u8).collect();
-        let users = vec![(psk_identity(&upsk), upsk.clone())];
+        let users = vec![(psk_identity(&upsk), upsk.clone(), String::from("up@ss"), 0u32)];
         let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay.local_addr().unwrap();
         let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> =
@@ -8379,6 +8702,7 @@ mod tests {
             CipherKind2022::Aes256Gcm,
             ipsk.clone(),
             users,
+            (String::new(), 0),
             handler,
             test_plugin_ctx("shadowsocks"),
         ));
@@ -8448,6 +8772,7 @@ mod tests {
             CipherKind2022::Aes256Gcm,
             dest_psk.clone(),
             Vec::new(),
+            (String::new(), 0),
             Arc::clone(&echo_handler),
             test_plugin_ctx("shadowsocks"),
         ));
@@ -8535,7 +8860,7 @@ mod tests {
         // 2. SS-2022 server（inbound 侧，多用户）
         let ipsk: Vec<u8> = (0..32u8).collect();
         let upsk: Vec<u8> = (32..64u8).collect();
-        let users = vec![(psk_identity(&upsk), upsk.clone())];
+        let users = vec![(psk_identity(&upsk), upsk.clone(), String::from("up@ss"), 0u32)];
         let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_port = relay.local_addr().unwrap().port();
         let echo_handler: Arc<dyn xray_app_dispatcher::DispatchHandler> =
@@ -8548,6 +8873,7 @@ mod tests {
             CipherKind2022::Aes256Gcm,
             ipsk.clone(),
             users,
+            (String::new(), 0),
             echo_handler,
             test_plugin_ctx("shadowsocks"),
         ));
@@ -8654,6 +8980,7 @@ mod tests {
             xray_proxy_ss::ss2022::key::CipherKind2022::ChaCha20Poly1305,
             psk.clone(),
             Vec::new(),
+            (String::new(), 0),
             echo_handler,
             test_plugin_ctx("shadowsocks"),
         ));
@@ -13883,21 +14210,66 @@ mod tests {
     }
 
     /// k873k G-7 + bd p9gyj：SS 入站 `network` 决定是否 bind UDP（Go
-    /// `proxy/shadowsocks/server.go:81-87` `Server.Network()`）。**缺省 = TCP-only**
-    /// （Go 空列表兜底 `[TCP]`）——旧实现"缺省双栈"是本仓独有偏差，已对齐。
+    /// `proxy/shadowsocks/server.go:81-87` `Server.Network()`）——legacy **缺省 =
+    /// TCP-only**（Go 空列表兜底 `[TCP]`），旧实现"缺省双栈"是本仓独有偏差，已对齐。
+    /// SS-2022 全部形态（单/多/中继）对齐 `NewServer`/`NewMultiServer`/`NewRelayServer`
+    /// **缺省 = TCP+UDP**（GH #525）；显式 `network` 仍在场必胜。
     #[test]
     fn ss_udp_listen_allowed_follows_network() {
-        let allowed = |json: serde_json::Value| {
-            super::ss_udp_listen_allowed(&serde_json::to_vec(&json).unwrap()).unwrap()
+        let allowed = |json: serde_json::Value, ss2022: bool| {
+            super::ss_udp_listen_allowed(&serde_json::to_vec(&json).unwrap(), ss2022).unwrap()
         };
-        // 缺省（无 network 键）= TCP-only，与 Go 一致。
-        assert!(!allowed(serde_json::json!({"method": "aes-128-gcm", "password": "p"})));
-        assert!(!allowed(serde_json::json!({"network": ""})));
-        assert!(!allowed(serde_json::json!({"network": []})));
-        assert!(allowed(serde_json::json!({"network": "tcp,udp"})));
-        assert!(allowed(serde_json::json!({"network": ["udp"]})));
-        assert!(!allowed(serde_json::json!({"network": "tcp"})));
-        assert!(!allowed(serde_json::json!({"network": ["tcp"]})));
+        let legacy_cfg = serde_json::json!({"method": "aes-128-gcm", "password": "p"});
+        // 缺省（无 network 键）= TCP-only，与 Go legacy 一致。
+        assert!(!allowed(legacy_cfg.clone(), false));
+        assert!(!allowed(serde_json::json!({"network": ""}), false));
+        assert!(!allowed(serde_json::json!({"network": []}), false));
+        assert!(allowed(serde_json::json!({"network": "tcp,udp"}), false));
+        assert!(allowed(serde_json::json!({"network": ["udp"]}), false));
+        assert!(!allowed(serde_json::json!({"network": "tcp"}), false));
+        assert!(!allowed(serde_json::json!({"network": ["tcp"]}), false));
+        // SS-2022 面：缺省 = TCP+UDP（Go NewServer/NewMultiServer/NewRelayServer
+        // 默认双栈，GH #525）；显式 network 缺 udp → 仍 TCP-only（显式配置必胜）。
+        assert!(allowed(legacy_cfg, true));
+        assert!(allowed(serde_json::json!({"network": ""}), true));
+        assert!(allowed(serde_json::json!({"network": []}), true));
+        assert!(!allowed(serde_json::json!({"network": "tcp"}), true));
+        assert!(allowed(serde_json::json!({"network": ["tcp", "udp"]}), true));
+    }
+
+    /// GH #525：SS-2022 入站缺省 `network` = TCP+UDP（Go `NewServer`/
+    /// `NewMultiServer`/`NewRelayServer`）——装配期即绑 UDP（bd zhjhv），不再
+    /// 「配置接受但 UDP 静默缺失」。变异 = `ss2022_face` 判错（回到仅 relay）⇒
+    /// 端口只剩 TCP，下面的 UDP bind 会成功。
+    #[tokio::test]
+    async fn ss2022_inbound_default_network_binds_udp() {
+        use base64::Engine as _;
+        let psk = base64::engine::general_purpose::STANDARD.encode([0x11u8; 16]);
+        let settings = format!(r#"{{"method":"2022-blake3-aes-128-gcm","password":"{psk}"}}"#);
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(Arc::new(MarkerUdpDispatch { marker: b"ss2022-default-udp" })
+            as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        let (port, handle) = spawn_one_inbound_retrying(
+            |port| BuiltInbound {
+                entry: xray_conf::BuiltEntry {
+                    kind: "shadowsocks".into(),
+                    data: settings.clone().into_bytes(),
+                },
+                tag: "ss2022-default-udp".into(),
+                ports: vec![port],
+                listen: Some("127.0.0.1".into()),
+                stream_settings_json: None,
+                sniffing_json: None,
+            },
+            ohm,
+        )
+        .await;
+        let second = tokio::net::UdpSocket::bind(("127.0.0.1", port)).await;
+        assert!(
+            second.is_err(),
+            "SS-2022 缺省网络必须绑 UDP 监听（GH #525）；port {port} 仍可 bind"
+        );
+        handle.abort();
     }
 
     #[test]

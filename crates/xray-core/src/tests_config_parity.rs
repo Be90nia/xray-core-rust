@@ -756,16 +756,18 @@ async fn relay_target(
     let (mut client, server) = tokio::io::duplex(64);
     client.write_all(&wire).await.expect("write relay wire");
     drop(client);
-    let (addr, port, _, _, _) =
+    let (addr, port, _, _, _, _) =
         relay.handle_conn_relay(server).await.expect("relay identity match");
     (addr, port)
 }
 
 #[test]
 fn ss_parity_legacy_single_user() {
-    // 扁平 password + method：两侧都产 Legacy 单用户，email 同缺省 `u@ss.local`。
-    // `level` 顶层（Go shadowsocks.go:99）两套解析必须同值——会话 policy 层级来源。
-    let settings = json!({"method": "aes-256-gcm", "password": "pw-single", "level": 3});
+    // 扁平 password + method：两侧都产 Legacy 单用户；顶层 `email`/`level` 进
+    // 用户记录（Go shadowsocks.go:99 `Email: v.Email, Level: uint32(v.Level)`，
+    // GH #524）。`level` 是会话 policy 层级来源。
+    let settings =
+        json!({"method": "aes-256-gcm", "password": "pw-single", "email": "op@ss", "level": 3});
     let core = crate::inbound::parse_ss_inbound_config(&serde_json::to_vec(&settings).unwrap())
         .expect("core parse");
     let plugin = build_ss_plugin(&settings);
@@ -776,7 +778,20 @@ fn ss_parity_legacy_single_user() {
         panic!("plugin 面应为 LegacyInbound");
     };
     assert_legacy_users_eq(&core_in, plugin_in);
-    assert_eq!(core_in.validator().get_all()[0].email, "u@ss.local");
+    assert_eq!(core_in.validator().get_all()[0].email, "op@ss");
+    assert_eq!(core_in.validator().get_all()[0].level, 3);
+}
+
+/// GH #524：顶层 `email` 缺省 = 空串（Go `Email: v.Email` 零值），不再造合成名。
+#[test]
+fn ss_parity_legacy_single_user_default_email_empty() {
+    let settings = json!({"method": "aes-128-gcm", "password": "pw"});
+    let core = crate::inbound::parse_ss_inbound_config(&serde_json::to_vec(&settings).unwrap())
+        .expect("core parse");
+    let crate::inbound::SsInboundMode::Legacy(core_in) = core else {
+        panic!("core 面应为 Legacy");
+    };
+    assert_eq!(core_in.validator().get_all()[0].email, "");
 }
 
 #[test]
@@ -806,9 +821,10 @@ fn ss_parity_legacy_multi_users_and_clients_alias() {
 
 #[test]
 fn ss_parity_ss2022_single_user() {
-    // 顶层 `level`（Go buildShadowsocks2022 `config.Level`）两套解析必须同值。
-    let settings =
-        json!({"method": "2022-blake3-aes-128-gcm", "password": b64_psk(0x11), "level": 5});
+    // 顶层 `level`（Go buildShadowsocks2022 `config.Level`）与顶层 `email`
+    // （`config.Email`，GH #524）两套解析必须同值。
+    let settings = json!(
+        {"method": "2022-blake3-aes-128-gcm", "password": b64_psk(0x11), "email": "op@2022", "level": 5});
     let core = crate::inbound::parse_ss_inbound_config(&serde_json::to_vec(&settings).unwrap())
         .expect("core parse");
     let plugin = build_ss_plugin(&settings);
@@ -822,6 +838,7 @@ fn ss_parity_ss2022_single_user() {
     assert!(plugin_in.psk() == core_in.psk(), "server PSK");
     assert_eq!(plugin_in.level(), 5, "plugin 侧 level");
     assert_eq!(core_in.level(), 5, "core 侧 level");
+    assert_eq!(core_in.email(), "op@2022", "core 侧顶层 email（GH #524）");
 }
 
 #[test]

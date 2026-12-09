@@ -647,7 +647,13 @@ pub(crate) async fn build_shadowsocks_inbound(
     // bd zhjhv：bind + mask 包装在**装配期**完成——地址取 TCP listener 的实际
     // 绑定地址（= 配置 `listen`，Go worker.go:413 `udp.ListenUDP(ctx, w.address,
     // w.port)`），失败即 `?` 拒启（Go udpWorker.Start() 返回 err）。
-    let inbound_udp = if ss_udp_listen_allowed(&ib.entry.data)? {
+    // Go 缺省网络面：legacy `Server.Network()` 兜底 `[TCP]`；SS-2022 单/多/中继
+    // （`NewServer`/`NewMultiServer`/`NewRelayServer`）兜底 `[TCP, UDP]`（GH #525）。
+    let ss2022_face = matches!(
+        inbound,
+        SsInboundMode::Ss2022(_) | SsInboundMode::Ss2022Multi(_) | SsInboundMode::Ss2022Relay(_)
+    );
+    let inbound_udp = if ss_udp_listen_allowed(&ib.entry.data, ss2022_face)? {
         Some(bind_ss_udp(&listener, inbound_udpmask(&settings)?).await?)
     } else {
         // `network` 显式排除 udp（Go server.go:81-87 `Server.Network()`）→ 不 bind UDP。

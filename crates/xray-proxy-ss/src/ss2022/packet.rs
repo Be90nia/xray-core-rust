@@ -639,6 +639,10 @@ pub struct DecodedClientHeader<'a> {
     /// chacha 模式：整包解出的明文体（sessionId/packetId 之后），
     /// 供 [`ServerUdpSession2022::decode_chacha_body`] 做窗口检查 + 解析。
     pub chacha_plain: Option<Vec<u8>>,
+    /// 命中的用户在 `users` 表中的下标（多用户模式；单用户/chacha 无 EIH
+    /// 识别 → `None`）。调用方据此取该用户的 email/level 进会话 identity
+    /// （Go `sessionItem.User = user`，GH #524）。
+    pub user_index: Option<usize>,
 }
 
 /// server 侧解 client 包第一步：ECB 解包头 + EIH 识别用户。
@@ -685,6 +689,7 @@ pub fn server_decode_header<'a>(
             eih_len: 0,
             aead_psk: server_psk,
             chacha_plain: Some(plain[PACKET_HEADER_LEN..].to_vec()),
+            user_index: None,
         });
     }
 
@@ -705,6 +710,7 @@ pub fn server_decode_header<'a>(
     let packet_id =
         u64::from_be_bytes(hdr[8..].try_into().expect("hdr is the 16B ecb_block output"));
 
+    let mut matched_user_index = None;
     let aead_psk = if users.is_empty() {
         server_psk
     } else {
@@ -721,14 +727,24 @@ pub fn server_decode_header<'a>(
         for (b, h) in ident.iter_mut().zip(hdr.iter()) {
             *b ^= h;
         }
-        let (_, psk) = users
+        let (idx, (_, psk)) = users
             .iter()
-            .find(|(identity, _)| identity == &ident)
+            .enumerate()
+            .find(|(_, (identity, _))| identity == &ident)
             .ok_or(SsError::Ss2022NoUserMatched)?;
+        matched_user_index = Some(idx);
         psk.as_slice()
     };
 
-    Ok(DecodedClientHeader { session_id, packet_id, hdr, eih_len, aead_psk, chacha_plain: None })
+    Ok(DecodedClientHeader {
+        session_id,
+        packet_id,
+        hdr,
+        eih_len,
+        aead_psk,
+        chacha_plain: None,
+        user_index: matched_user_index,
+    })
 }
 
 /// SS-2022 UDP server 会话（per client sessionId 的 NAT entry，
