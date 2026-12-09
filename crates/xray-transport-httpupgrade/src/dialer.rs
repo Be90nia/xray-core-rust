@@ -27,7 +27,10 @@
 //! `Connection: upgrade`（小写比较）。
 
 use base64::Engine;
-use xray_common::browser::{set_header, try_default_headers_with};
+use xray_common::{
+    browser::{set_header, try_default_headers_with},
+    text::latin1_decode,
+};
 
 use crate::{
     config::Config,
@@ -153,75 +156,131 @@ fn write_header(buf: &mut Vec<u8>, key: &str, value: &str) {
     buf.extend_from_slice(b"\r\n");
 }
 
+/// Go `net/http.ParseHTTPVersion`：`HTTP/1.1`/`HTTP/1.0` 之外只认恰好 8 字节的
+/// `HTTP/<digit>.<digit>`（`HTTP/2.0`/`HTTP/9.9` 合法，`HTTP/abc`、`HTTP/1` 非法）。
+fn is_http_version_token(version: &str) -> bool {
+    let b = version.as_bytes();
+    b.len() == 8
+        && &b[..5] == b"HTTP/"
+        && b[5].is_ascii_digit()
+        && b[6] == b'.'
+        && b[7].is_ascii_digit()
+}
+
+/// Go `http.ReadResponse` 的状态码规则：第二段必须恰好 3 字符且
+/// `strconv.Atoi` 可解析为非负（`+01` → 1；`-01` 拒绝）。
+fn parse_status_code(token: &str) -> Option<u16> {
+    if token.len() != 3 {
+        return None;
+    }
+    let digits = token.strip_prefix('+').unwrap_or(token);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u16>().ok()
+}
+
+/// 逐行解析响应头（Go `net/textproto.readMIMEHeader` 语义）。
+///
+/// 每物理行去掉首尾 SP/HTAB；行首 SP/HTAB 是续行，按 Go 的「单空格 + 折后内容」
+/// 折进上一个头的值。缺冒号 / 空头名 / 头名含 tchar 与空格之外字节 / 值含 CTL
+/// 一律报错——旧实现把无冒号行静默丢弃，畸形响应可被当合法 upgrade。
+///
+/// 头名**不** canonical/大小写归一：Go 对含空格的非法头名不 canonicalize，这类
+/// key 匹配不到 `Upgrade`/`Connection`（Go 1.25 实测）。
+fn parse_mime_headers<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<(String, String)>> {
+    let malformed = |line: &str| {
+        HttpUpgradeError::InvalidHttpFormat(format!("malformed MIME header line: {line:?}"))
+    };
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut last: Option<usize> = None;
+    for raw in lines {
+        if raw.starts_with([' ', '\t']) {
+            let Some(idx) = last else {
+                return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                    "malformed MIME header initial line: {raw:?}"
+                )));
+            };
+            if !valid_header_value(raw) {
+                return Err(malformed(raw));
+            }
+            headers[idx].1.push(' ');
+            headers[idx].1.push_str(raw.trim_matches([' ', '\t']));
+            continue;
+        }
+        let line = raw.trim_matches([' ', '\t']);
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or_else(|| malformed(line))?;
+        if name.is_empty() || !name.bytes().all(|c| is_tchar(c) || c == b' ') {
+            return Err(malformed(line));
+        }
+        if !valid_header_value(value) {
+            return Err(malformed(line));
+        }
+        headers.push((name.to_string(), value.trim_start_matches([' ', '\t']).to_string()));
+        last = Some(headers.len() - 1);
+    }
+    Ok(headers)
+}
+
 /// 解析 HTTP/1.1 响应状态行 + 必需 header，校验是否为合法 101 upgrade 响应。
 ///
 /// 入参 `bytes` 应包含至少一个完整响应头（`\r\n\r\n` 结束）。
 /// 解析后返回 header 末尾位置（`\r\n\r\n` 之后），让调用方知道从哪里开始
 /// 是 raw payload。
 ///
-/// 对应 Go `dialer.go::ConnRF.Read` 首次调用：用 `http.ReadResponse` 解析 +
-/// 校验 `resp.Status` / `Upgrade` / `Connection`。
+/// 对应 Go `dialer.go::ConnRF.Read` 首次调用：用 `http.ReadResponse` 解析
+/// （状态行按 `ParseHTTPVersion` + 3 位状态码校验，头行按 `readMIMEHeader`
+/// 严格校验/折行）再校验 `resp.Status` / `Upgrade` / `Connection`。
 pub fn parse_upgrade_response(bytes: &[u8]) -> Result<usize> {
     // 找 \r\n\r\n 分隔头与 body。
     let sep = find_header_end(bytes).ok_or_else(|| {
         HttpUpgradeError::InvalidHttpFormat("missing \\r\\n\\r\\n terminator".into())
     })?;
-    let head = std::str::from_utf8(&bytes[..sep])
-        .map_err(|e| HttpUpgradeError::InvalidHttpFormat(format!("non-utf8 header: {e}")))?;
+    // 头按字节处理（obs-text ≥0x80 合法）；Latin-1 保证非 UTF-8 字节零丢失。
+    let head = latin1_decode(&bytes[..sep]);
     let mut lines = head.split("\r\n");
     let status_line =
         lines.next().ok_or_else(|| HttpUpgradeError::InvalidHttpFormat("empty response".into()))?;
-    // 状态行形如 "HTTP/1.1 101 Switching Protocols"
-    if !status_line.starts_with("HTTP/") {
+    // Go `ReadResponse`：首个空格切 proto/status；status 只左剥空格（尾空格保留，
+    // 因为 dialer.go 用 `resp.Status` 做精确比较）。
+    let (proto, rest) = status_line.split_once(' ').ok_or_else(|| {
+        HttpUpgradeError::InvalidHttpFormat(format!("malformed HTTP response: {status_line:?}"))
+    })?;
+    let status = rest.trim_start_matches(' ');
+    let code_token = status.split(' ').next().unwrap_or_default();
+    if parse_status_code(code_token).is_none() {
         return Err(HttpUpgradeError::InvalidHttpFormat(format!(
-            "not a status line: {status_line:?}"
+            "malformed HTTP status code: {code_token:?}"
         )));
     }
-    let status = status_line
-        .split_once(' ')
-        .map(|x| x.1)
-        .ok_or_else(|| {
-            HttpUpgradeError::InvalidHttpFormat(format!("malformed status: {status_line:?}"))
-        })?
-        .trim();
-    // 收集 Connection / Upgrade header（大小写不敏感比较值）
-    let mut connection_value = String::new();
-    let mut upgrade_value = String::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key_lower = k.trim().to_ascii_lowercase();
-            let value = v.trim();
-            match key_lower.as_str() {
-                "connection" => {
-                    if !connection_value.is_empty() {
-                        connection_value.push(',');
-                    }
-                    connection_value.push_str(value);
-                },
-                "upgrade" => {
-                    if !upgrade_value.is_empty() {
-                        upgrade_value.push(',');
-                    }
-                    upgrade_value.push_str(value);
-                },
-                _ => {},
-            }
-        }
+    if !is_http_version_token(proto) {
+        return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+            "malformed HTTP version: {proto:?}"
+        )));
     }
-    let upgrade_lower = upgrade_value.to_ascii_lowercase();
-    let connection_lower = connection_value.to_ascii_lowercase();
-    // H15：对齐 Go dialer.go:22-33 精确比对（lowercase 后 ==）——此前 contains
-    // 宽于 Go（`Upgrade: not-websocket` / `Connection: keep-alive, upgrade` 会被
-    // Go 拒绝而 Rust 误接受）。多值逗号拼接形态已不可绕过：Go 侧 header 多值
-    // 也会拼逗号再整体比较。
-    let status_ok = status.eq_ignore_ascii_case("101 Switching Protocols");
-    let upgrade_ok = upgrade_lower == "websocket";
-    let connection_ok = connection_lower == "upgrade";
-    if !status_ok || !upgrade_ok || !connection_ok {
+    let headers = parse_mime_headers(lines)?;
+    // Go `Header.Get`：取该 key 的**首个**值（不是逗号拼接全部值）。
+    let first = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map_or("", |(_, value)| value.as_str())
+    };
+    let upgrade = first("upgrade");
+    let connection = first("connection");
+    // Go dialer.go:35-40：`resp.Status != "101 Switching Protocols"`（精确）+
+    // `ToLower(Header.Get(...))`（首个值、大小写不敏感）。
+    if status != "101 Switching Protocols"
+        || !upgrade.eq_ignore_ascii_case("websocket")
+        || !connection.eq_ignore_ascii_case("upgrade")
+    {
         return Err(HttpUpgradeError::UnrecognizedReply {
             status: status.to_string(),
-            upgrade: upgrade_value,
-            connection: connection_value,
+            upgrade: upgrade.to_string(),
+            connection: connection.to_string(),
         });
     }
     // 返回 header 后第一个字节位置（payload 起始）。
@@ -464,6 +523,87 @@ mod tests {
         let resp = b"NOT-HTTP\r\n\r\n";
         let err = parse_upgrade_response(resp).unwrap_err();
         assert!(matches!(err, HttpUpgradeError::InvalidHttpFormat(_)));
+    }
+
+    /// GH #532：状态行按 Go `ParseHTTPVersion` + 3 位状态码校验（Go 1.25
+    /// `http.ReadResponse` 实测矩阵）；`Status` 与 dialer 精确比较（尾空格不 trim）。
+    #[test]
+    fn parse_response_validates_http_version_and_status_line() {
+        for bad in [
+            &b"HTTP/abc 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"[..],
+            &b"HTTP/1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"[..],
+            &b"http/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"[..],
+            &b"HTTP/1.1 20 OK\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"[..],
+            &b"HTTP/1.1 1010 OK\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"[..],
+        ] {
+            let err = parse_upgrade_response(bad).unwrap_err();
+            assert!(matches!(err, HttpUpgradeError::InvalidHttpFormat(_)), "{:?}", err);
+        }
+        // Go 接受 `HTTP/2.0`（ParseHTTPVersion 只校验形态）与双空格状态行。
+        for ok in [
+            &b"HTTP/2.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"[..],
+            &b"HTTP/1.1  101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"[..],
+        ] {
+            parse_upgrade_response(ok).unwrap();
+        }
+        // Go dialer 用 `resp.Status` 精确比较：尾空格使 Status 不相等 → 拒绝。
+        let trailing =
+            b"HTTP/1.1 101 Switching Protocols \r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n";
+        let err = parse_upgrade_response(trailing).unwrap_err();
+        assert!(matches!(err, HttpUpgradeError::UnrecognizedReply { .. }), "{err:?}");
+    }
+
+    /// GH #532：畸形头行一律拒绝（旧实现静默丢弃无冒号行，可被当合法 upgrade）。
+    #[test]
+    fn parse_response_rejects_malformed_header_lines() {
+        for bad in [
+            &b"HTTP/1.1 101 Switching Protocols\r\nBadHeader\r\n\r\n"[..],
+            &b"HTTP/1.1 101 Switching Protocols\r\n: v\r\n\r\n"[..],
+            &b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: web\x01socket\r\nConnection: upgrade\r\n\r\n"[..],
+            &b"HTTP/1.1 101 Switching Protocols\r\nUpgra\x01ade: websocket\r\n\r\n"[..],
+            &b"HTTP/1.1 101 Switching Protocols\r\n Upgrade: websocket\r\n\r\n"[..],
+        ] {
+            let err = parse_upgrade_response(bad).unwrap_err();
+            assert!(matches!(err, HttpUpgradeError::InvalidHttpFormat(_)), "{:?}", err);
+        }
+    }
+
+    /// GH #532：obs-fold 续行折进上一头的值（Go 以单空格连接），头名含空格不
+    /// canonicalize（匹配不到 Upgrade），多值头 `Get` 只取首个值。
+    #[test]
+    fn parse_response_header_folding_and_lookup_match_go() {
+        let folded = b"HTTP/1.1 101 Switching Protocols\r\n\
+                       Upgrade: websocket\r\n  junk\r\n\
+                       Connection: upgrade\r\n\r\n";
+        let err = parse_upgrade_response(folded).unwrap_err();
+        assert!(matches!(err, HttpUpgradeError::UnrecognizedReply { .. }), "{err:?}");
+
+        let spaced = b"HTTP/1.1 101 Switching Protocols\r\n\
+                       Upgrade : websocket\r\n\
+                       Connection: upgrade\r\n\r\n";
+        let err = parse_upgrade_response(spaced).unwrap_err();
+        assert!(matches!(err, HttpUpgradeError::UnrecognizedReply { .. }), "{err:?}");
+
+        let first_ok = b"HTTP/1.1 101 Switching Protocols\r\n\
+                         Upgrade: websocket\r\nUpgrade: junk\r\n\
+                         Connection: upgrade\r\n\r\n";
+        parse_upgrade_response(first_ok).unwrap();
+
+        let second_ok = b"HTTP/1.1 101 Switching Protocols\r\n\
+                          Upgrade: junk\r\nUpgrade: websocket\r\n\
+                          Connection: upgrade\r\n\r\n";
+        let err = parse_upgrade_response(second_ok).unwrap_err();
+        assert!(matches!(err, HttpUpgradeError::UnrecognizedReply { .. }), "{err:?}");
+    }
+
+    /// Go HTTP 值允许 obs-text（≥0x80）字节；Latin-1 承载不得因非 UTF-8 拒绝。
+    #[test]
+    fn parse_response_allows_obs_text_header_value() {
+        let resp = b"HTTP/1.1 101 Switching Protocols\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: upgrade\r\n\
+                     X-Obs: \xe9\xff\r\n\r\n";
+        parse_upgrade_response(resp).unwrap();
     }
 
     #[test]
