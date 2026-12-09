@@ -18,6 +18,14 @@
 //! 修前用「同 assoc 内 FIFO 配对」模拟请求-响应：并发请求在乱序回包时会互投，
 //! 且「A 超时后迟到的 A 回包」会被投给随后发起的 B——静默返回错包。
 //!
+//! ## 等待者生命周期（GH #26）
+//!
+//! 逐请求等待槽已随 #27 的到达序信箱整体删除：现在唯一的登记是 **per-assoc
+//! 收包信箱**（`UniRespRouter::register`），由 RAII 句柄 `UniInboxHandle`
+//! 持有——句柄析构即从路由表摘除（引用计数归零才真正移除）。因此 open_uni /
+//! write 失败、调用方取消、超时、连接关闭都**没有待清理的槽**；信箱队列本身
+//! 以 [`UNI_INBOX_CAP`] 硬上界（满则丢最旧，UDP 有损语义）。
+//!
 //! ## 限制（ponytail）
 //!
 //! - quic 模式响应无分片（stream 可靠有序，frag_total 恒 1）
@@ -200,7 +208,7 @@ pub struct TuicUdpAssoc {
 }
 
 /// 单 assoc 收包信箱积压上限（UDP 有损语义：超限丢最旧，读方永不被信箱阻塞）。
-const UNI_INBOX_CAP: usize = 64;
+pub const UNI_INBOX_CAP: usize = 64;
 
 /// quic 模式（uni-stream）收包信箱 —— **到达序**数据报流（GH #27）。
 ///
@@ -230,6 +238,11 @@ impl UniInbox {
     /// 弹出队首回包。
     fn pop(&self) -> Option<Packet> {
         self.queue.lock().pop_front()
+    }
+
+    /// 当前排队回包数（有界：≤ [`UNI_INBOX_CAP`]；诊断/测试探针）。
+    pub(crate) fn depth(&self) -> usize {
+        self.queue.lock().len()
     }
 
     /// 等下一个回包（绝对 deadline：整窗预算，不因异己包重置）。
@@ -368,6 +381,11 @@ impl UniRespRouter {
             map.remove(&assoc_id);
         }
     }
+
+    /// 当前登记的信箱数（活跃关联数；诊断/测试探针，GH #26）。
+    pub(crate) fn registered(&self) -> usize {
+        self.inboxes.lock().len()
+    }
 }
 
 /// 将 Packet 帧序列化为 wire 格式（VER + TYPE + payload）——client/server 共用
@@ -453,6 +471,15 @@ impl TuicUdpAssoc {
     #[must_use]
     pub fn assoc_id(&self) -> u16 {
         self.assoc_id
+    }
+
+    /// 本 assoc 信箱当前排队的回包数（有界：≤ [`UNI_INBOX_CAP`]）。
+    ///
+    /// 诊断/测试探针（GH #26：验证失败/取消路径不残留队列增长）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn queued_responses(&self) -> usize {
+        self.inbox.inbox.depth()
     }
 
     /// 发送一个 UDP 包（quic 模式，uni-stream）。

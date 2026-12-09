@@ -173,11 +173,9 @@ impl Default for TuicConnectOptions {
 pub struct TuicClient {
     /// 复用的 QUIC 连接（通过连接池管理）。
     multiplexed: MultiplexedConnection,
-    /// 连接池引用（用于后续重连）。
-    #[allow(dead_code)] // 连接池引用保活防 drop 关连接，重连批接线源
+    /// 连接池引用（close 摘除池条目 / 重连接线源）。
     pool: QuinnConnectionPool,
-    /// 连接参数（用于重连时重建）。
-    #[allow(dead_code)] // Go 对齐配置面字段
+    /// 连接参数（用于重连/摘除池条目时重建 key）。
     key: PoolKey,
     /// UUID（认证用）。
     #[allow(dead_code)] // Go 对齐配置面字段
@@ -439,9 +437,15 @@ impl TuicClient {
             .expect("internal FxScope is never closed")
     }
 
-    /// 关闭底层 QUIC 连接。
+    /// 关闭共享池连接并从池中摘除（GH #25 共享关闭语义）。
+    ///
+    /// TUIC 连接是**共享**的池资源：同 key 的其他 [`TuicClient`] 用的是同一条
+    /// QUIC 连接——本调用会一并断开它们，下一次 dial 重新建链。需要「只释放本
+    /// 客户端」时不要调用本方法（drop 客户端的租约即可，池条目在空闲 TTL 后
+    /// 被淘汰）。
     pub fn close(&self, error_code: quinn::VarInt, reason: &[u8]) {
         self.multiplexed.close(error_code, reason);
+        self.pool.remove(&self.key);
     }
 
     /// 共享底层 quinn 连接（高级用户可用）。
@@ -464,6 +468,15 @@ impl TuicClient {
             self.router.clone(),
             Arc::clone(&self.dgram_inbox),
         )
+    }
+
+    /// 本连接上已注册的 assoc 收包信箱数（活跃关联数）。
+    ///
+    /// 诊断/测试探针（GH #26：关联句柄释放后必须归零）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn registered_assocs(&self) -> usize {
+        self.router.registered()
     }
 
     /// 发送 QUIC DATAGRAM（native UDP 模式）。
