@@ -129,6 +129,13 @@ impl Instance {
     /// - factory 内部错误：立即返回（如 prost decode 失败）
     pub fn new_from_built(built: &xray_conf::BuiltConfig) -> Result<Self> {
         install_panic_hook();
+        // GH #569：Go `core/xray.go:192 initInstanceWithConfig` 首步
+        // `platform.ReloadEnvSettings()`——环境派生默认值在**每次**实例初始化
+        // 时重新解析。Rust 对应两处：既有 env 闸门（splice 等）+ policy 的
+        // SessionDefault per-connection buffer（`reload_default_buffer_connection`，
+        // 对应 Go features/policy `reloadEnvSettings` 的 defaultBufferSize 刷新）。
+        xray_common::platform::env::reload_env_settings();
+        xray_features::policy::reload_default_buffer_connection();
         let mut inst = Self::new();
         for entry in &built.apps {
             match xray_features::registry::create_feature(&entry.kind, &entry.data) {

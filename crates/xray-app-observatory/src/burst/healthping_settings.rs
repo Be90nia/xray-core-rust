@@ -29,7 +29,10 @@ pub struct HealthPingConfig {
 }
 
 /// Go `duration.Duration` JSON 双形态反序列化：整数 = 纳秒；
-/// 字符串 = Go duration（`time.ParseDuration` 正数子集：`ns|us|µs|ms|s|m|h` 单位序列）。
+/// 字符串 = Go duration（统一走 [`xray_common::go_duration::parse_duration_ns`]，
+/// `time.ParseDuration` 字节级移植——GH #512：此前是本文件私有的 f64 方言
+/// 解析器（trim 空白、无 µs/μs 微符号、`checked_add` 截断），与 Go 分歧且与
+/// Plain observatory 不是同一个实现）。
 mod duration_nanos {
     use serde::{Deserialize, Deserializer};
 
@@ -52,36 +55,7 @@ mod duration_nanos {
 
     /// `"300ms"` / `"1.5h"` / `"2h45m"` → 纳秒。非法输入返回 `None`。
     pub(super) fn parse_go_duration(s: &str) -> Option<i64> {
-        let s = s.trim();
-        if s.is_empty() {
-            return None;
-        }
-        let mut total: i64 = 0;
-        let mut rest = s;
-        while !rest.is_empty() {
-            let num_end =
-                rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
-            if num_end == 0 {
-                return None;
-            }
-            let num: f64 = rest[..num_end].parse().ok()?;
-            rest = &rest[num_end..];
-            // 单位最长匹配在前（"ms" 先于 "m"）
-            let (unit, mult): (&str, i64) = [
-                ("ns", 1),
-                ("us", 1_000),
-                ("µs", 1_000),
-                ("ms", 1_000_000),
-                ("s", 1_000_000_000),
-                ("m", 60_000_000_000),
-                ("h", 3_600_000_000_000),
-            ]
-            .into_iter()
-            .find(|(u, _)| rest.starts_with(u))?;
-            rest = &rest[unit.len()..];
-            total = total.checked_add((num * mult as f64) as i64)?;
-        }
-        Some(total)
+        xray_common::go_duration::parse_duration_ns(s)
     }
 }
 

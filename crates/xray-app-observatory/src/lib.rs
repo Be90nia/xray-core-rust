@@ -44,7 +44,7 @@ pub use command::{
     ObservatoryService, ObservatoryServiceDescriptor, ObservatoryServiceRegistrar,
 };
 pub use config::{
-    DEAD_DELAY_MS, DEFAULT_PROBE_INTERVAL_MS, DEFAULT_PROBE_URL, HealthPingMeasurement,
+    DEAD_DELAY_MS, DEFAULT_PROBE_INTERVAL_NANOS, DEFAULT_PROBE_URL, HealthPingMeasurement,
     ObservationResult, ObservatoryConfig, OutboundStatus, ProbeResult,
 };
 pub use error::{ObservatoryError, at_error, at_warning};

@@ -121,7 +121,7 @@ pub struct BufferPolicy {
 
 impl Default for BufferPolicy {
     fn default() -> Self {
-        Self { connection: *DEFAULT_BUFFER_CONNECTION_FROM_ENV, write: DEFAULT_BUFFER_WRITE }
+        Self { connection: default_buffer_connection(), write: DEFAULT_BUFFER_WRITE }
     }
 }
 
@@ -132,19 +132,46 @@ fn parse_xray_bufsize(raw: Option<&str>) -> Option<i32> {
     raw.and_then(|v| v.trim().parse::<i32>().ok())
 }
 
-/// `xray.ray.buffer.size` → SessionDefault per-connection buffer，进程级一次读取缓存
-/// （对齐 Go `defaultBufferSize atomic.Int32` init 时填充；Rust 无 SIGHUP
-/// reload 机制，进程生命周期内取一次值）。
+/// `xray.ray.buffer.size` → SessionDefault per-connection buffer。
 ///
 /// env 名优先级（bd 037f）：Go 原名 `xray.ray.buffer.size` /
 /// `XRAY_RAY_BUFFER_SIZE` 优先，Rust 历史名 `XRAY_BUFSIZE` 兜底（向后兼容；
 /// Go 部署脚本按 Go 文档设名直接生效）。
-static DEFAULT_BUFFER_CONNECTION_FROM_ENV: std::sync::LazyLock<i32> =
+///
+/// GH #569：Go `features/policy/policy.go:86` 的 `defaultBufferSize` 是
+/// `atomic.Int32` + `reloadEnvSettings`（经 `platform.RegisterEnvReload` 注册，
+/// `core/xray.go:192 initInstanceWithConfig` 每次实例初始化重跑）——环境值
+/// **可刷新**。此前 Rust 用不可变 `LazyLock<i32>` 首访问后永久冻结，晚初始化
+/// 的实例拿到的还是首读快照。现为 `LazyLock<AtomicI32>`：首访问读 env（热路径
+/// 一次 atomic load，零 env 查询/零分配），后续经
+/// [`reload_default_buffer_connection`] 刷新（xray-core `Instance::new_from_built`
+/// 在 Go 同一生命周期点调用）。已构造的 Policy 快照保持旧值（Go 同语义：
+/// `SessionPolicy` 构造时拷走 `PerConnection`）。
+static DEFAULT_BUFFER_CONNECTION_FROM_ENV: std::sync::LazyLock<std::sync::atomic::AtomicI32> =
     std::sync::LazyLock::new(|| {
-        default_buffer_connection_from_env(parse_xray_bufsize(
+        std::sync::atomic::AtomicI32::new(default_buffer_connection_from_env(parse_xray_bufsize(
             xray_common::platform::env::env_first_set(BUFFER_SIZE_ENV_NAMES).as_deref(),
-        ))
+        )))
     });
+
+/// SessionDefault per-connection buffer 当前值（热路径：一次 atomic load）。
+#[must_use]
+pub fn default_buffer_connection() -> i32 {
+    DEFAULT_BUFFER_CONNECTION_FROM_ENV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 重新解析 env → 刷新 SessionDefault per-connection buffer。
+///
+/// 对应 Go `features/policy/policy.go:88-90 reloadEnvSettings`
+/// （`defaultBufferSize.Store(readDefaultBufferSize())`）。调用点 =
+/// xray-core `Instance::new_from_built`（Go `initInstanceWithConfig` →
+/// `platform.ReloadEnvSettings()` 的等价生命周期点）。
+pub fn reload_default_buffer_connection() {
+    let fresh = default_buffer_connection_from_env(parse_xray_bufsize(
+        xray_common::platform::env::env_first_set(BUFFER_SIZE_ENV_NAMES).as_deref(),
+    ));
+    DEFAULT_BUFFER_CONNECTION_FROM_ENV.store(fresh, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// buffer size env 候选名，按优先级排列（Go 名在前，历史名兜底）。
 const BUFFER_SIZE_ENV_NAMES: &[&str] =
@@ -441,7 +468,6 @@ mod tests {
     /// env 桥接端到端：BufferPolicy::default().connection 必须等于
     /// `default_buffer_connection_from_env(parse(env))`（sm80⑤ 接线：
     /// 此前 default 恒 512 KiB，buffer size env 零消费）。
-    /// 不 set_var：LazyLock 进程级缓存 + 测试并行会互相污染。
     /// 期望值按 BUFFER_SIZE_ENV_NAMES 顺序解析（bd 037f：Go 名优先），
     /// 与静态消费点同源。
     #[test]
@@ -454,6 +480,62 @@ mod tests {
             default_buffer_connection_from_env(env),
             "BufferPolicy::default must consume buffer size env via bridge"
         );
+    }
+
+    /// GH #569 回归：env 变更 → [`reload_default_buffer_connection`] →
+    /// 新建 `Policy::default()` / `BufferPolicy::default()` 使用新值；
+    /// reload 前已构造的 Policy 快照保持旧值（一致性规则 = 拷贝语义，Go 同：
+    /// `SessionPolicy` 构造时拷走 `PerConnection`，之后 `defaultBufferSize.Store`
+    /// 不回溯已建实例）。未 reload 不翻转（热路径一次 atomic load，零 env 查询）。
+    /// env 是进程全局：持锁串行化 + 结束恢复原值并重解析（惯例同 xray-common
+    /// env.rs 测试）。
+    #[test]
+    fn reload_refreshes_default_buffer_connection() {
+        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _g = LOCK.lock();
+
+        const NAME: &str = "xray.ray.buffer.size"; // 优先级最高（bd 037f）
+        let saved = std::env::var_os(NAME);
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: 测试持全局锁串行化 env 访问，set_var 窗口封闭。
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var(NAME, v),
+                        None => std::env::remove_var(NAME),
+                    }
+                }
+                // 按恢复后的 env 重解析，不把测试值泄漏给同进程其它测试。
+                reload_default_buffer_connection();
+            }
+        }
+        // SAFETY: 同上
+        unsafe { std::env::remove_var(NAME) };
+        let _restore = Restore(saved);
+
+        reload_default_buffer_connection();
+        let before = default_buffer_connection();
+        let snapshot = Policy::default(); // 旧值快照
+
+        // SAFETY: 同上
+        unsafe { std::env::set_var(NAME, "2") };
+        // 未 reload：缓存语义不翻转（Go defaultBufferSize.Load 同）。
+        assert_eq!(default_buffer_connection(), before);
+        reload_default_buffer_connection();
+        assert_eq!(default_buffer_connection(), 2 * 1024 * 1024);
+        assert_eq!(BufferPolicy::default().connection, 2 * 1024 * 1024);
+        assert_eq!(Policy::default().buffer.connection, 2 * 1024 * 1024);
+        // reload 幂等：env 未变，重复 reload 不漂移。
+        reload_default_buffer_connection();
+        assert_eq!(default_buffer_connection(), 2 * 1024 * 1024);
+        // 快照一致性：reload 前构造的 Policy 保持旧值，不回溯。
+        assert_eq!(snapshot.buffer.connection, before);
+        // 非法值 → readDefaultBufferSize 哨兵路径 → GOARCH 缺省。
+        // SAFETY: 同上
+        unsafe { std::env::set_var(NAME, "abc") };
+        reload_default_buffer_connection();
+        assert_eq!(default_buffer_connection(), default_buffer_connection_from_env(None));
     }
 
     /// bd 037f：env 名优先级——Go 原名在前、Rust 历史名兜底（顺序即契约）。
