@@ -199,6 +199,8 @@ async fn detect_one_inner(
         fp,
         None,
         None,
+        // 探测无 tlsSettings：策略摘要 0（独立缓存域）
+        0,
         alpn_wire,
         false,
         false,
@@ -392,6 +394,8 @@ async fn detect_one_record_lens_inner(
         fp,
         None,
         None,
+        // 探测无 tlsSettings：策略摘要 0（独立缓存域）
+        0,
         alpn_wire(alpn),
         false,
         false,

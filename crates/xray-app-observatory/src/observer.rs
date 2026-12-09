@@ -1151,7 +1151,8 @@ impl HttpProbeExecutor {
         if use_tls {
             // soqc：rustls 完整握手。此前仅 TCP 建连即返回 alive——443 有
             // SYN-ACK 但 TLS 层故障（中间盒）的目标被误报 alive。根证书 =
-            // webpki-roots（Go nil RootCAs 用系统根的既有 Rust 等价决策）。
+            // 平台系统根 ∪ webpki（xray-common::tls_roots，对齐 Go nil RootCAs
+            // 的系统根池，GH #346）。
             let tls = tokio::time::timeout_at(
                 deadline,
                 xray_tls::utls::client(
@@ -1437,8 +1438,8 @@ impl Connection for LinkConn {
 /// URL 并完成完整 HTTP(S) GET 的 [`ProbeExecutor`]。
 ///
 /// - tag 未注册 → dispatch 同步 Err → dead（对齐 Go default.go:443-454 "tag 不存在直接丢弃链路"）。
-/// - https 目标 → rustls 完整握手（webpki-roots），TLS 层故障判 dead—— 修复此前"443 SYN-ACK 即
-///   alive"的误报。
+/// - https 目标 → rustls 完整握手（平台系统根 ∪ webpki，对齐 Go 系统根池）， TLS 层故障判 dead——
+///   修复此前"443 SYN-ACK 即 alive"的误报。
 /// - alive 判定 = 收到合法 HTTP 状态行（Go observer.go:175-186，不查状态码）。
 pub struct RealOutboundProbeExecutor {
     dispatcher: Arc<DefaultDispatcher>,

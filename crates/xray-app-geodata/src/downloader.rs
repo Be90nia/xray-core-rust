@@ -774,7 +774,8 @@ fn copy_body<R: std::io::Read>(
 
 /// rustls 0.23 同步 TLS 握手：吃 std TCP，包成 `rustls::Stream<ClientConnection, TcpStream>`。
 ///
-/// 使用 webpki-roots 默认信任根（覆盖 GitHub 等常规 https 源）。SNI 取 host。
+/// 默认信任根 = 平台系统根 ∪ webpki（`xray_common::tls_roots`，对齐 Go 系统根池，
+/// GH #346）；`extra_roots` 追加其上。SNI 取 host。
 /// 握手循环到 `is_handshaking=false` 为止（rustls 0.23 同步 API）。
 /// rustls 0.23 同步 TLS 握手：构造 ClientConnection + 同步握手 + 返回借用 conn/tcp 的 Stream。
 ///
@@ -782,7 +783,8 @@ fn copy_body<R: std::io::Read>(
 /// `tcp` 来自 caller 拥有的 TcpStream（也需 caller 在 stream 使用期间存活）。
 /// 返回的 Stream 借用两者，caller 在该 scope 内消费完毕后 conn/tcp 顺序 drop。
 ///
-/// 使用 webpki-roots 默认信任根（覆盖 GitHub 等常规 https 源）。SNI 取 host。
+/// 默认信任根 = 平台系统根 ∪ webpki（`xray_common::tls_roots`，对齐 Go 系统根池，
+/// GH #346）；`extra_roots` 追加其上。SNI 取 host。
 ///
 /// 握手推进用 [`rustls::ClientConnection::complete_io`]（bd vfu5l）：阻塞 socket +
 /// `SO_RCVTIMEO` 下由墙钟 deadline 兜底，无热旋。
@@ -799,8 +801,9 @@ fn https_handshake<'a>(
 
     xray_common::ensure_default_crypto_provider();
 
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // 默认信任根 = 平台系统根 ∪ webpki（与 xray-tls 默认 config / Router webhook
+    // 同一策略，GH #346）；`extra_roots` 在其上追加（显式定制根优先）。
+    let mut roots = xray_common::tls_roots::default_client_root_store();
     for cert in extra_roots {
         roots.add(cert.clone()).map_err(|e| GeodataError::DownloadFailed {
             url: host.to_string(),

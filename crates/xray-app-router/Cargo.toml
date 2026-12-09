@@ -32,7 +32,6 @@ sysinfo = { workspace = true }
 # HTTPS webhook (TLS client handshake for `https://` URLs)
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
-webpki-roots = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

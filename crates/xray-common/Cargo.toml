@@ -24,6 +24,9 @@ if-addrs = { git = "https://github.com/messense/if-addrs", rev = "3cdbc8b7cfc70a
 parking_lot = { workspace = true }
 xray-buf = { path = "../xray-buf" }
 rustls = { workspace = true }
+# GH #346：默认客户端信任根 = 平台系统根 ∪ webpki（webhook/geodata/xray-tls 共用策略）
+webpki-roots = { workspace = true }
+rustls-native-certs = "0.8"
 # P1-10-b 日志分发收敛：log::Level/LevelFilter 仅是类型轴引用——log crate 已在
 # 树内（tracing 依赖），零新第三方（同 xray-frame B6 取证口径）。
 log = "0.4"
