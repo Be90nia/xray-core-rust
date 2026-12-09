@@ -911,6 +911,39 @@ impl Drop for OnlineIpGuard {
 // udf `FxScope`）：生命周期集、拒发闸、排空/超时全部归框架件，本 crate 不再自持
 // JoinSet 账本（双份账本 = 两套停机语义，已删）。
 
+// ========== 出站选择原因（GH #323） ==========
+
+/// 出站选择原因——Go `routedDispatch` 的 `isPickRoute` 三态（`app/dispatcher/default.go:442-502`）。
+///
+/// Access log 的 detour 组合按它区分，**只在本类型里拼串**：新增选择路径必须给出
+/// 原因，不得自行拼 detour（否则 forced/rule/default 三态又会塌成一个布尔）。
+#[derive(Debug, Clone, Copy)]
+enum RoutePick {
+    /// 平台初始化定向（Go `isPickRoute=1`）：`in ==> out`。
+    ForcedTag,
+    /// 路由规则命中（Go `isPickRoute=2`）：`in -> out`。
+    RuleRoute,
+    /// 兜底默认出站（Go `isPickRoute=0`）：`in >> out`。
+    Default,
+}
+
+impl RoutePick {
+    /// 组合 access log detour（Go `default.go:488-502`）：无入站 tag 只记出站 tag。
+    fn detour(self, inbound_tag: &str, outbound_tag: &str) -> String {
+        if outbound_tag.is_empty() {
+            return String::new();
+        }
+        if inbound_tag.is_empty() {
+            return outbound_tag.to_string();
+        }
+        match self {
+            Self::ForcedTag => format!("{inbound_tag} ==> {outbound_tag}"),
+            Self::RuleRoute => format!("{inbound_tag} -> {outbound_tag}"),
+            Self::Default => format!("{inbound_tag} >> {outbound_tag}"),
+        }
+    }
+}
+
 // ========== DefaultDispatcher ==========
 
 /// 默认分发器
@@ -937,6 +970,11 @@ pub struct DefaultDispatcher {
     ///
     /// None = 不记 access log（等价 Go ctx 无 AccessMessage → 不 Record）。
     pub access_sink: Option<Arc<dyn AccessLogSink>>,
+    /// 活跃 dispatch link 准入预算（GH #254）：条数上界 + 每连接 pipe 字节聚合。
+    ///
+    /// 默认按档位内存计划派生（[`DispatchLinkBudget::from_memory_plan`]）；
+    /// 许可在 `dispatch_link` 入口取得、随 dispatch future 终止归还。
+    link_budget: Arc<crate::admission::DispatchLinkBudget>,
     /// 后台 dispatch task 收口（bd 4a1zy）：dispatch_link spawn 的处理 task 全部
     /// 归框架托管 scope（`in_flight` 计数 + 停机排空）。
     ///
@@ -982,8 +1020,21 @@ impl DefaultDispatcher {
             policy_manager: None,
             udp443_policies: std::sync::Arc::new(HashMap::new()),
             access_sink: None,
+            link_budget: crate::admission::DispatchLinkBudget::from_memory_plan(),
             scope: ComponentScope::new("dispatcher"),
         }
+    }
+
+    /// 活跃 dispatch link 准入预算（观测面：`active_links` / `reserved_bytes` /
+    /// `rejected` / 峰值）。
+    #[must_use]
+    pub fn link_budget(&self) -> &Arc<crate::admission::DispatchLinkBudget> {
+        &self.link_budget
+    }
+
+    /// 替换准入预算（测试用确定值；生产走 [`Self::new`] 的档位派生）。
+    pub fn set_link_budget(&mut self, budget: Arc<crate::admission::DispatchLinkBudget>) {
+        self.link_budget = budget;
     }
 
     /// 后台任务托管 scope（宿主停机编排面：`drain` 排空在途 dispatch task，
@@ -1299,6 +1350,21 @@ impl DefaultDispatcher {
             "dispatch_link: per-level policy bound to connection"
         );
         let conn_policy = policy.clone();
+        // GH #254：活跃 dispatch link 准入——条数 + 每连接 pipe 字节（满载上界）聚合。
+        // 许可移入 dispatch future，任何终态（路由失败/出站失败/取消/停机）随 Drop 归还。
+        // pipe 本身惰性分配（建 `new_with_option` 不占缓冲），故此处拒绝时内存尚未分配。
+        let Some(link_permit) = self
+            .link_budget
+            .try_acquire(crate::admission::link_reservation_bytes(policy.buffer.connection))
+        else {
+            return Err(DispatcherError::Other(format!(
+                "dispatch link admission rejected: {}/{} active links, {}/{} pipe bytes reserved",
+                self.link_budget.active_links(),
+                self.link_budget.max_links(),
+                self.link_budget.reserved_bytes(),
+                self.link_budget.max_bytes()
+            )));
+        };
         // DNS 上游查询自身不再解析目标（Go `Content.SkipDNSResolve`）：`DialFn` 无
         // ctx 参数，与 `CONN_POLICY` 同款 task-local 是跨进 outbound 的唯一通道。
         let skip_dns_resolve = access.as_ref().is_some_and(|a| a.skip_dns_resolve);
@@ -1307,6 +1373,8 @@ impl DefaultDispatcher {
         let outbound_reader = outbound.reader;
         let outbound_writer = outbound.writer;
         let fut = CONN_POLICY.scope(conn_policy, async move {
+            // GH #254：许可持有到本 future 结束（含所有早退路径）。
+            let _link_permit = link_permit;
             // ---- Phase 1: Sniffing ----
             let mut cr = CachedReader::with_inner(outbound_reader);
             let (final_dest, sniffed_protocol, route_target) = if let Some(sniff_req) = &sniff_req {
@@ -1321,12 +1389,12 @@ impl DefaultDispatcher {
                 (dest.clone(), None, None)
             };
             // ---- Phase 2: Forced tag 旁路（Go default.go:443-454）----
-            let (handler, routed_pick) = if !forced_tag.as_deref().unwrap_or_default().is_empty() {
+            let (handler, pick) = if !forced_tag.as_deref().unwrap_or_default().is_empty() {
                 let tag = forced_tag.clone().unwrap_or_default();
                 match ohm.select_handler(&tag) {
                     Some(h) => {
                         tracing::debug!(tag = %tag, "taking platform initialized detour for [%final_dest]");
-                        (Some(h), false)
+                        (Some(h), RoutePick::ForcedTag)
                     },
                     None => {
                         // Go DO NOT CHANGE 注释：指定 tag 不存在时不得落到默认出站
@@ -1380,7 +1448,7 @@ impl DefaultDispatcher {
                 match r.pick_route_resolved(&ctx).await {
                     Ok(route) => {
                         match ohm.select_handler(&route.outbound_tag) {
-                            Some(h) => (Some(h), true),
+                            Some(h) => (Some(h), RoutePick::RuleRoute),
                             None => {
                                 // Go default.go:469-470 DO NOT CHANGE：路由指定的 outboundTag
                                 // 不存在时不得落默认出站（如 VLESS Reverse Proxy）。
@@ -1391,10 +1459,10 @@ impl DefaultDispatcher {
                             },
                         }
                     },
-                    Err(_) => (ohm.get_default_handler(), false),
+                    Err(_) => (ohm.get_default_handler(), RoutePick::Default),
                 }
             } else {
-                (ohm.get_default_handler(), false)
+                (ohm.get_default_handler(), RoutePick::Default)
             };
 
             let Some(handler) = handler else {
@@ -1416,19 +1484,9 @@ impl DefaultDispatcher {
             };
 
             // ---- Access log（对应 Go default.go:488-502 routedDispatch 记录点） ----
-            // Go: Record 发生在 handler.Dispatch 之前，detour 组合规则：
-            //   inTag 空 → tag；isPickRoute=2（路由命中）→ "in -> tag"；其余 → "in >> tag"。
+            // Go: Record 发生在 handler.Dispatch 之前；detour 三态由 `RoutePick` 统一映射。
             if let (Some(sink), Some(ctx)) = (&access_sink, &access) {
-                let out_tag_early = handler.tag();
-                let detour = if out_tag_early.is_empty() {
-                    String::new()
-                } else if ctx.inbound_tag.is_empty() {
-                    out_tag_early.to_string()
-                } else if routed_pick {
-                    format!("{} -> {}", ctx.inbound_tag, out_tag_early)
-                } else {
-                    format!("{} >> {}", ctx.inbound_tag, out_tag_early)
-                };
+                let detour = pick.detour(&ctx.inbound_tag, handler.tag());
                 sink.record_access(&AccessLogEntry {
                     from: ctx.from.clone(),
                     to: final_dest.to_string(),
@@ -2367,10 +2425,18 @@ impl OutboundHandlerManager for SimpleOhm {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use xray_common::net::{destination::Destination, network::Network};
 
     use super::*;
-    use crate::sniffer::SniffResult;
+    use crate::{
+        admission::{DispatchLinkBudget, link_reservation_bytes},
+        sniffer::SniffResult,
+    };
 
     /// sm80① 测试 mock：`for_system` 四门全开（tag counter 门控路径）。
     #[derive(Debug)]
@@ -4205,10 +4271,276 @@ mod tests {
         assert_eq!(e.detour, "socks-in >> direct");
     }
 
+    /// GH #323：forced tag（Go `isPickRoute=1` 平台初始化定向）→ `in ==> out`。
+    #[tokio::test]
+    async fn dispatch_link_forced_tag_records_go_forced_detour() {
+        use xray_buf::pipe;
+
+        let sink = CapturingSink(Default::default());
+        let called = Arc::new(AtomicUsize::new(0));
+
+        let ohm = SimpleOhm::new();
+        ohm.add(
+            "forced-out",
+            Arc::new(SignalingHandler { tag: "forced-out".into(), signal: called.clone() }),
+        );
+
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            None,
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        d.access_sink = Some(Arc::new(sink.clone()));
+
+        let (_r, _w) = pipe::new();
+        let link = xray_transport::link::Link::new(
+            Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+            Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+        );
+        let access = AccessContext { inbound_tag: "socks-in".into(), ..Default::default() };
+        d.dispatch_link(
+            &access_dest(),
+            link,
+            &SniffingRequest::default(),
+            Some(access),
+            Some("forced-out"),
+        )
+        .expect("dispatch_link ok");
+
+        for _ in 0..100 {
+            if called.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink.0.lock()[0].detour, "socks-in ==> forced-out", "Go isPickRoute=1");
+    }
+
+    /// GH #323：路由规则命中（Go `isPickRoute=2`）→ `in -> out`。
+    #[tokio::test]
+    async fn dispatch_link_rule_route_records_go_rule_detour() {
+        use xray_buf::pipe;
+
+        #[derive(Debug)]
+        struct FixedRouter;
+
+        impl RoutingRouter for FixedRouter {
+            fn pick_route(&self, _ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                Ok(Route::new("rule-out"))
+            }
+        }
+
+        let sink = CapturingSink(Default::default());
+        let called = Arc::new(AtomicUsize::new(0));
+        let ohm = SimpleOhm::new();
+        ohm.add(
+            "rule-out",
+            Arc::new(SignalingHandler { tag: "rule-out".into(), signal: called.clone() }),
+        );
+
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            Some(Arc::new(FixedRouter)),
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        d.access_sink = Some(Arc::new(sink.clone()));
+
+        let (_r, _w) = pipe::new();
+        let link = xray_transport::link::Link::new(
+            Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+            Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+        );
+        let access = AccessContext { inbound_tag: "socks-in".into(), ..Default::default() };
+        d.dispatch_link(&access_dest(), link, &SniffingRequest::default(), Some(access), None)
+            .expect("dispatch_link ok");
+
+        for _ in 0..100 {
+            if called.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink.0.lock()[0].detour, "socks-in -> rule-out", "Go isPickRoute=2");
+    }
+
+    /// GH #323：入站 tag 为空只记出站 tag（Go `default.go:490-491`）。
+    #[tokio::test]
+    async fn dispatch_link_empty_inbound_tag_records_outbound_tag_only() {
+        use xray_buf::pipe;
+
+        let sink = CapturingSink(Default::default());
+        let called = Arc::new(AtomicUsize::new(0));
+        let ohm = SimpleOhm::new();
+        ohm.set_default(Arc::new(SignalingHandler {
+            tag: "direct".into(),
+            signal: called.clone(),
+        }));
+
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            None,
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        d.access_sink = Some(Arc::new(sink.clone()));
+
+        let (_r, _w) = pipe::new();
+        let link = xray_transport::link::Link::new(
+            Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+            Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+        );
+        d.dispatch_link(
+            &access_dest(),
+            link,
+            &SniffingRequest::default(),
+            Some(AccessContext::default()),
+            None,
+        )
+        .expect("dispatch_link ok");
+
+        for _ in 0..100 {
+            if called.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink.0.lock()[0].detour, "direct");
+    }
+
+    /// GH #254：活跃 dispatch link 触顶时**在建 pipe 前**就 fail-fast 回错，
+    /// 且许可随 dispatch future 终止归还（active/reserved 回基线）。
+    ///
+    /// pipe 上限与准入预算都由本测试显式固定：缺省 buffer 按架构变（x86_64
+    /// 512KiB / aarch64 4KiB，Go GOARCH 表）且可被 env 覆写，断言不得依赖它。
+    #[tokio::test]
+    async fn dispatch_link_rejects_over_admission_cap_and_releases_permit() {
+        use xray_buf::pipe;
+        use xray_features::policy::BufferPolicy;
+
+        const PIPE_LIMIT: i32 = 64 * 1024;
+
+        let ohm = SimpleOhm::new();
+        let called = Arc::new(AtomicUsize::new(0));
+        ohm.set_default(Arc::new(SignalingHandler {
+            tag: "direct".into(),
+            signal: called.clone(),
+        }));
+
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            None,
+            xray_features::policy::Policy {
+                buffer: BufferPolicy { connection: PIPE_LIMIT, ..BufferPolicy::default() },
+                ..xray_features::policy::Policy::default()
+            },
+            None,
+        );
+        // 1 条上限，字节充足：第二条必须被拒。
+        let budget = DispatchLinkBudget::new(1, usize::MAX);
+        d.set_link_budget(Arc::clone(&budget));
+
+        let make_link = || {
+            let (_r, _w) = pipe::new();
+            xray_transport::link::Link::new(
+                Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+                Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+            )
+        };
+        d.dispatch_link(&access_dest(), make_link(), &SniffingRequest::default(), None, None)
+            .expect("first link admitted");
+        assert_eq!(budget.active_links(), 1);
+        assert_eq!(budget.reserved_bytes(), link_reservation_bytes(PIPE_LIMIT));
+
+        let err = d
+            .dispatch_link(&access_dest(), make_link(), &SniffingRequest::default(), None, None)
+            .expect_err("second link must be rejected");
+        assert!(
+            err.to_string().contains("admission rejected"),
+            "rejection must be visible to the inbound protocol: {err}"
+        );
+        assert_eq!(budget.rejected(), 1);
+        assert_eq!(budget.active_links(), 1, "被拒的连接不占许可");
+
+        // 停机排空 → 在途 future 中止 → 许可恰好归还一次。
+        let _ = d.scope().drain(std::time::Duration::from_secs(5)).await;
+        assert_eq!(budget.active_links(), 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    /// GH #254：正常终态（出站 future 结束）同样归还许可，容量可复用。
+    #[tokio::test]
+    async fn dispatch_link_returns_permit_when_dispatch_finishes() {
+        use xray_buf::pipe;
+
+        /// 立即结束的出站（模拟拨号失败/连接关闭的终态）。
+        #[derive(Debug)]
+        struct DoneHandler;
+
+        impl DispatchHandler for DoneHandler {
+            fn tag(&self) -> &str {
+                "direct"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                Box::pin(async move {
+                    let _ = link;
+                })
+            }
+        }
+
+        let ohm = SimpleOhm::new();
+        ohm.set_default(Arc::new(DoneHandler));
+
+        let mut d = DefaultDispatcher::new();
+        d.init(
+            &crate::Config::default(),
+            Arc::new(ohm),
+            None,
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        let budget = DispatchLinkBudget::new(1, usize::MAX);
+        d.set_link_budget(Arc::clone(&budget));
+
+        let make_link = || {
+            let (_r, _w) = pipe::new();
+            xray_transport::link::Link::new(
+                Box::new(_r) as Box<dyn xray_buf::io::Reader>,
+                Box::new(_w) as Box<dyn xray_buf::io::Writer>,
+            )
+        };
+        d.dispatch_link(&access_dest(), make_link(), &SniffingRequest::default(), None, None)
+            .expect("first link admitted");
+        for _ in 0..100 {
+            if budget.active_links() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(budget.active_links(), 0, "终态必须恰好归还一次");
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.rejected(), 0, "正常终态不是拒绝");
+        d.dispatch_link(&access_dest(), make_link(), &SniffingRequest::default(), None, None)
+            .expect("admission reused after release");
+    }
+
     #[tokio::test]
     async fn dispatch_link_without_access_ctx_records_nothing() {
         use xray_buf::pipe;
-
         let sink = CapturingSink(Default::default());
         let called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
