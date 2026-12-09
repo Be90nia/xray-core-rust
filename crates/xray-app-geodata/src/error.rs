@@ -81,6 +81,11 @@ pub enum GeodataError {
     #[error("instance not running")]
     NotRunning,
 
+    /// 池任务在发布结果前 panic（GH #412）：worker panic 被隔离后的结构化错误，
+    /// 调用线程不崩。
+    #[error("geodata worker panicked: {message}")]
+    WorkerPanicked { message: String },
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
