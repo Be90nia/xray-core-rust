@@ -512,11 +512,7 @@ async fn vmess_no_termination_signal_is_client_local() {
         .decode_response_header_async(&mut client)
         .await
         .expect("decode response header");
-    assert_eq!(
-        resp.option.bits(),
-        0,
-        "NoTerminationSignal 不得占用 wire option 字节（GH #556）"
-    );
+    assert_eq!(resp.option.bits(), 0, "NoTerminationSignal 不得占用 wire option 字节（GH #556）");
 
     // 请求 body：本地实验开着 ⇒ 不写终止 chunk，读完即 FIN。
     client_session
@@ -546,10 +542,7 @@ async fn vmess_inbound_ignores_reserved_option_bit_0x80() {
     let sealed_header =
         client_session.encode_request_header(&header, &cmd_key).expect("encode header");
     client.write_all(&sealed_header).await.unwrap();
-    client_session
-        .decode_response_header_async(&mut client)
-        .await
-        .expect("decode response header");
+    client_session.decode_response_header_async(&mut client).await.expect("decode response header");
 
     client_session
         .encode_request_body_async(&header, PAYLOAD, &mut client)
