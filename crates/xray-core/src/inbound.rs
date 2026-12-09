@@ -67,10 +67,10 @@ use xray_proxy_dns::{Config as DnsConfig, DnsInbound, DnsOutbound, Handler as Dn
 // tdy: http + dokodemo inbound 集成
 use xray_proxy_http::ServerConfig as HttpServerConfig;
 use xray_proxy_http::server::{
-    HandshakeResult, HttpVersion, build_forwarded_request, extract_request_path,
-    http_server_handshake, latin1_decode, latin1_encode, parse_http_version,
-    parse_response_head_block, parse_transfer_encoding, request_keep_alive, resolve_request_host,
-    serialize_go_response_head,
+    ChunkSink, ChunkSource, HandshakeResult, HttpVersion, build_forwarded_request,
+    extract_request_path, http_server_handshake, latin1_decode, latin1_encode, parse_http_version,
+    parse_response_head_block, parse_transfer_encoding, relay_chunked_frames, request_keep_alive,
+    resolve_request_host, serialize_go_response_head,
 };
 use xray_proxy_socks::{
     ServerConfig,
@@ -1252,8 +1252,8 @@ enum RequestForwardError {
     Upstream(std::io::Error),
 }
 
-/// 上行阶段：转发请求头 + 请求体（CL 定长 / chunked 逐帧，到边界即止）。
-/// 客户端中途断开/帧错位 → [`RequestForwardError::Client`]；上游写失败 →
+/// 上行阶段：转发请求头 + 请求体（CL 定长 / chunked 逐帧校验，到边界即止）。
+/// 客户端中途断开/坏帧 → [`RequestForwardError::Client`]；上游写失败 →
 /// [`RequestForwardError::Upstream`]（两者处置不同：断链 vs 503）。
 async fn forward_request_phase<R>(
     client_read: &mut R,
@@ -1268,7 +1268,18 @@ where
     match body_plan {
         RequestBodyPlan::None => {},
         RequestBodyPlan::Length(n) => relay_exact_request_body(client_read, up_w, n).await?,
-        RequestBodyPlan::Chunked => relay_chunked_request_body(client_read, up_w).await?,
+        RequestBodyPlan::Chunked => {
+            // GH #613：chunk 帧语法与 `xray-proxy-http` 入站共用同一 relay，严格度
+            // 不得分叉。写失败归上游侧（503），其余（客户端断流 / 坏帧）归客户端侧。
+            let mut sink = PipeChunkSink { pipe: up_w, failed: false };
+            if let Err(e) = relay_chunked_frames(client_read, &mut sink).await {
+                return Err(if sink.failed {
+                    RequestForwardError::Upstream(e)
+                } else {
+                    RequestForwardError::Client(e)
+                });
+            }
+        },
     }
     Ok(())
 }
@@ -1366,9 +1377,22 @@ where
     } else if let (false, Some(n)) = (chunked, content_length) {
         // CL 定界：精确转发 n 字节（Go `response.Body` = LimitReader(r, n)）
         copy_exact_n_from_pipe(dn_r, client_write, n, head.leftover).await.is_ok()
+    } else if chunked {
+        // chunked：逐帧校验后转发到终止块（Go 经 chunkedReader 读 body，坏帧 →
+        // io.Copy 失败断链）；终止块之后的字节不属于本响应，不下发。
+        let mut source = PipeChunkSource { buf: head.leftover, pos: 0, pipe: &mut *dn_r };
+        match relay_chunked_frames(&mut source, client_write).await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "http: malformed upstream chunked body, closing connection"
+                );
+                false
+            },
+        }
     } else {
-        // chunked / close 定界：转发头已带 connection: close，上游回完即关，
-        // 透传到断流为止（chunked 帧原样到达，客户端按 transfer-encoding 解析）
+        // close 定界：转发头已带 connection: close，上游回完即关，透传到断流为止
         copy_until_eof_from_pipe(dn_r, client_write, head.leftover).await.is_ok()
     };
     if body_ok && reuse_connection { PlainOutcome::NextRequest } else { PlainOutcome::Close }
@@ -1400,84 +1424,48 @@ where
     Ok(())
 }
 
-/// chunked 请求体逐帧转发（帧字节原样透传，不解码重编码——转发头保留
-/// transfer-encoding，与 Go ReadRequest 解码 + request.Write 重编码线路上等价）。
-/// 到终止块为止，不多读一字节：多余字节属流水线上的下一请求。
-async fn relay_chunked_request_body<R>(
-    client_read: &mut R,
-    up_w: &mut xray_buf::pipe::Writer,
-) -> Result<(), RequestForwardError>
-where
-    R: AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-    loop {
-        let size_line = read_client_line(client_read).await.map_err(RequestForwardError::Client)?;
-        let size = u64::from_str_radix(size_line.split(';').next().unwrap_or_default().trim(), 16)
-            .map_err(|_| {
-                RequestForwardError::Client(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "malformed chunk size",
-                ))
-            })?;
-        pipe_write_all(up_w, &latin1_encode(&size_line))
-            .await
-            .map_err(RequestForwardError::Upstream)?;
-        pipe_write_all(up_w, b"\r\n").await.map_err(RequestForwardError::Upstream)?;
-        if size == 0 {
-            // trailer 段透传到空行
-            loop {
-                let line =
-                    read_client_line(client_read).await.map_err(RequestForwardError::Client)?;
-                pipe_write_all(up_w, &latin1_encode(&line))
-                    .await
-                    .map_err(RequestForwardError::Upstream)?;
-                pipe_write_all(up_w, b"\r\n").await.map_err(RequestForwardError::Upstream)?;
-                if line.is_empty() {
-                    return Ok(());
-                }
-            }
-        }
-        relay_exact_request_body(client_read, up_w, size).await?;
-        let mut crlf = [0u8; 2];
-        client_read.read_exact(&mut crlf).await.map_err(RequestForwardError::Client)?;
-        pipe_write_all(up_w, &crlf).await.map_err(RequestForwardError::Upstream)?;
+/// chunked 帧 relay 的上游 pipe 写侧适配（`xray-proxy-http` 的 [`ChunkSink`]）：
+/// `xray_buf::pipe::Writer` 不实现 `AsyncWrite`，经 [`pipe_write_all`] 写入。
+/// `failed` 标记写失败的归属——上游侧（503 收尾），区别于客户端断流 / 坏帧
+/// （断链）。
+struct PipeChunkSink<'a> {
+    pipe: &'a mut xray_buf::pipe::Writer,
+    failed: bool,
+}
+
+impl ChunkSink for PipeChunkSink<'_> {
+    async fn write_chunk(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        pipe_write_all(self.pipe, bytes).await.inspect_err(|_| self.failed = true)
     }
 }
 
-/// 读一行（到 CRLF，不含 CRLF）。请求体阶段 EOF 一律错误（半途断开 = 协议失败）。
-///
-/// 字节→String 走 Latin-1（[`latin1_decode`]），回写用 [`latin1_encode`]：chunked
-/// trailer 值可以是任意字节（Go 按字节透传），lossy 解码会把非 UTF-8 trailer 变形
-/// （bd t3lzr 残余）。
-async fn read_client_line<R>(client_read: &mut R) -> std::io::Result<String>
-where
-    R: AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-    const MAX_LINE_BYTES: usize = 16 * 1024;
-    let mut buf: Vec<u8> = Vec::with_capacity(64);
-    let mut byte = [0u8; 1];
-    loop {
-        if client_read.read(&mut byte).await? == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "client closed mid request body",
-            ));
-        }
-        if byte[0] == b'\n' {
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
+/// chunked 帧 relay 的下行 pipe 读侧适配（[`ChunkSource`]）：响应头块捎带的
+/// `leftover` 先行耗尽，其后按块读下行 pipe；块内多读的字节留在 `buf` 供后续读取。
+/// pipe 关闭后读完 / 中断一律按 EOF（`Ok(0)`）上抛，由 relay 判定是否截断。
+struct PipeChunkSource<'a> {
+    buf: Vec<u8>,
+    pos: usize,
+    pipe: &'a mut xray_buf::pipe::Reader,
+}
+
+impl ChunkSource for PipeChunkSource<'_> {
+    async fn read_chunk_data(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            if let Ok(mb) = self.pipe.read_multi_buffer().await {
+                for b in mb.iter() {
+                    self.buf.extend_from_slice(b.bytes());
+                }
             }
-            return Ok(latin1_decode(&buf));
+            if self.buf.is_empty() {
+                return Ok(0);
+            }
         }
-        if buf.len() >= MAX_LINE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "chunk size line too long",
-            ));
-        }
-        buf.push(byte[0]);
+        let take = out.len().min(self.buf.len() - self.pos);
+        out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+        self.pos += take;
+        Ok(take)
     }
 }
 
@@ -1614,8 +1602,9 @@ where
     Ok(())
 }
 
-/// close/chunked 定界响应透传：leftover 前缀 + 读到断流为止
-/// （转发头已带 connection: close，上游回完即关，EOF 即响应终点）。
+/// close 定界响应透传：leftover 前缀 + 读到断流为止
+/// （转发头已带 connection: close，上游回完即关，EOF 即响应终点）。chunked 响应
+/// 不走这里——逐帧校验见 [`relay_response_phase`]。
 async fn copy_until_eof_from_pipe<W>(
     dn_r: &mut xray_buf::pipe::Reader,
     client_write: &mut W,
@@ -11662,6 +11651,108 @@ mod tests {
         assert_eq!(body, b"/after-chunked");
     }
 
+    /// GH #613（生产主路 `handle_plain_http`）：请求体 chunk 数据后的定界不是 CRLF
+    /// → 断链不回响应；坏定界不得以「合法 framing」过境到上游。
+    #[tokio::test]
+    async fn http_bad_request_chunk_delimiter_closes_without_forwarding() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            // 收到 EOF 为止全量捕获（坏帧下代理不会发完请求，上游不该回任何东西）
+            let mut acc = Vec::new();
+            let mut b = [0u8; 1024];
+            loop {
+                match sock.read(&mut b).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => acc.extend_from_slice(&b[..n]),
+                }
+            }
+            let _ = tx.send(acc);
+        });
+        let proxy = spawn_http_proxy_for_test().await;
+        let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        let port = upstream.port();
+        client
+            .write_all(
+                format!(
+                    "POST http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                     Transfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let mut resp = Vec::new();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut resp))
+                .await
+                .expect("connection must close after the bad chunk frame");
+        assert!(resp.is_empty(), "no response bytes on bad chunk frame: {resp:?}");
+        let forwarded = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("upstream must observe EOF")
+            .unwrap();
+        assert!(forwarded.ends_with(b"5\r\nhello"), "forwarded: {forwarded:?}");
+        assert!(
+            !forwarded.windows(2).any(|w| w == b"XX"),
+            "bad delimiter reached upstream: {forwarded:?}"
+        );
+    }
+
+    /// GH #613：上游 chunked 响应逐帧校验后转发——合法帧（含 trailer）逐字节到达；
+    /// 坏定界（`XX`）到客户端即断流，不得把坏 framing 原样下发。
+    #[tokio::test]
+    async fn http_upstream_chunked_body_is_validated_frame_by_frame() {
+        let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let proxy = spawn_http_proxy_for_test().await;
+
+        let frames = &b"4\r\nWiki\r\n0\r\nX-Trailer: yes\r\n\r\n"[..];
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        raw.extend_from_slice(frames);
+        let upstream = spawn_owned_raw_response_upstream_for_test(raw).await;
+        let port = upstream.port();
+        let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(
+                format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut resp))
+            .await
+            .expect("chunked response must complete")
+            .unwrap();
+        let mut expected = head.to_vec();
+        expected.extend_from_slice(frames);
+        assert_eq!(resp, expected, "valid frames + trailer must arrive verbatim");
+
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        raw.extend_from_slice(b"5\r\nhelloXX0\r\n\r\n");
+        let upstream = spawn_owned_raw_response_upstream_for_test(raw).await;
+        let port = upstream.port();
+        let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(
+                format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut resp))
+                .await
+                .expect("connection must close after the bad chunk frame");
+        let mut expected = head.to_vec();
+        expected.extend_from_slice(b"5\r\nhello");
+        assert_eq!(resp, expected, "bad delimiter must not reach the client");
+    }
+
     /// 构造 header map（同名多值逐条 push，模拟线上重复头）。
     fn framing_headers(pairs: &[(&str, &str)]) -> HashMap<String, Vec<String>> {
         let mut headers: HashMap<String, Vec<String>> = HashMap::new();
@@ -11810,14 +11901,49 @@ mod tests {
         assert!(!head.windows(3).any(|w| w == "\u{fffd}".as_bytes()), "回写出现 U+FFFD: {head:?}");
     }
 
-    /// bd t3lzr 残余：chunked trailer 行（`read_client_line`）同款字节保真——
-    /// 非 ASCII trailer 值不得在转发中变形。
+    /// bd t3lzr 残余 + GH #613：下行 pipe 读侧适配（[`PipeChunkSource`]）经共享
+    /// relay 转发 chunked body——响应头块捎带的 leftover、非 UTF-8 trailer 值逐字节
+    /// 保真，终止块之后的字节不属于本响应（不下发）。
     #[tokio::test]
-    async fn read_client_line_keeps_non_utf8_trailer_bytes() {
-        let mut src = &b"X-Trail: \xe9\xff\r\nnext\r\n"[..];
-        let line = read_client_line(&mut src).await.unwrap();
-        assert_eq!(latin1_encode(&line), b"X-Trail: \xe9\xff");
-        assert_eq!(read_client_line(&mut src).await.unwrap(), "next");
+    async fn pipe_chunk_source_relays_chunked_body_verbatim() {
+        let body = &b"4\r\nWiki\r\n0\r\nX-Trail: \xe9\xff\r\n\r\n"[..];
+        let (mut dn_r, mut dn_w) = xray_buf::pipe::new();
+        // 头块之后多读到的 3 字节是 leftover，其余在 pipe 里；终止块后再塞一段
+        // 不属于本响应的字节。
+        let mut mb = xray_buf::multi::MultiBuffer::new();
+        mb.merge_bytes(&body[3..]);
+        mb.merge_bytes(b"not-part-of-the-response");
+        dn_w.write_multi_buffer(mb).await.unwrap();
+        dn_w.close().unwrap();
+        let mut out = Vec::new();
+        let mut source = PipeChunkSource { buf: body[..3].to_vec(), pos: 0, pipe: &mut dn_r };
+        relay_chunked_frames(&mut source, &mut out).await.unwrap();
+        assert_eq!(out, body, "非 UTF-8 trailer 与帧字节必须逐字节到达");
+    }
+
+    /// GH #613：pipe 读侧走同一套帧校验——坏定界 / 截断都不得下发。
+    #[tokio::test]
+    async fn pipe_chunk_source_rejects_bad_chunk_delimiter_and_truncation() {
+        let (mut dn_r, mut dn_w) = xray_buf::pipe::new();
+        let mut mb = xray_buf::multi::MultiBuffer::new();
+        mb.merge_bytes(b"4\r\nWikiXX0\r\n\r\n");
+        dn_w.write_multi_buffer(mb).await.unwrap();
+        dn_w.close().unwrap();
+        let mut out = Vec::new();
+        let mut source = PipeChunkSource { buf: Vec::new(), pos: 0, pipe: &mut dn_r };
+        let err = relay_chunked_frames(&mut source, &mut out).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(out, b"4\r\nWiki", "bad delimiter must not be forwarded");
+
+        let (mut dn_r, mut dn_w) = xray_buf::pipe::new();
+        let mut mb = xray_buf::multi::MultiBuffer::new();
+        mb.merge_bytes(b"4\r\nWik");
+        dn_w.write_multi_buffer(mb).await.unwrap();
+        dn_w.close().unwrap();
+        let mut out = Vec::new();
+        let mut source = PipeChunkSource { buf: Vec::new(), pos: 0, pipe: &mut dn_r };
+        let err = relay_chunked_frames(&mut source, &mut out).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     /// F8：多值 CL 不一致的请求直接被拒——客户端读到 EOF、零响应字节，且不
