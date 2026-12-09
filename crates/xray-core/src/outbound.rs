@@ -8163,17 +8163,17 @@ mod dns_tcp_failure_policy {
             Link::new(Box::new(link_reader), Box::new(FailingWriter)),
         ));
 
-        // 第 1 帧入队成功 → 写者任务写失败退出 → 队列关闭。
-        client_query_tx
-            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x5151))))
-            .await
-            .expect("feed query");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // 第 2 帧的响应已无接收方 ⇒ 必须收尾，不得静默丢。
-        client_query_tx
-            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x5252))))
-            .await
-            .expect("feed query");
+        // 持续喂查询：写者任务写失败退出后，之后每个响应都撞「队列已关」⇒
+        // 必须收尾（预算 2s ≪ 空闲窗 5s，排除读超时收尾）。
+        let pump = tokio::spawn(async move {
+            for i in 0u16..200 {
+                let mb = MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x5000 + i)));
+                if client_query_tx.write_multi_buffer(mb).await.is_err() {
+                    break; // 会话已收尾（读端 drop → pipe 关闭）
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
 
         let start = std::time::Instant::now();
         let budget = Duration::from_secs(2);
@@ -8185,6 +8185,7 @@ mod dns_tcp_failure_policy {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         session.await.expect("dns session task must not panic");
+        pump.abort();
     }
 
     /// GH #280：客户端不读 → 写者卡死 → 请求循环在背压上等满空闲窗 ⇒ 会话
