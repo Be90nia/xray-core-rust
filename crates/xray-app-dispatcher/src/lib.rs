@@ -33,6 +33,7 @@
 // 断言扁平化属测试便利；生产代码禁令不受影响。
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+pub mod admission;
 pub mod config;
 pub mod default;
 pub mod endpoint_override;
@@ -42,6 +43,7 @@ pub mod sniffer;
 pub mod stats;
 pub mod udp_session;
 
+pub use admission::{DispatchLinkBudget, DispatchLinkPermit, link_reservation_bytes};
 pub use config::{Config, SessionConfig};
 pub use default::{
     AccessContext, AccessLogEntry, AccessLogSink, CachedReader, DefaultDispatcher, DialBridge,

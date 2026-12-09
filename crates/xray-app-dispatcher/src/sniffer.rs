@@ -163,11 +163,18 @@ impl Sniffer {
         Err(SniffError::UnknownContent)
     }
 
-    /// 按 pending 索引收缩探测器集合（Go sniffer.go:71,81）：pending 始终是
-    /// 真实探测器（索引升序，nth 跳过的中间项随迭代器丢弃）。
+    /// 按 pending 索引收缩探测器集合（Go sniffer.go:71,81）：索引是探测器的
+    /// **绝对位置**（升序），不是迭代器相对步进（`nth` 会二次前进而丢项）。
     fn retain_at(sniffers: &mut Vec<Box<dyn ProtocolSniffer>>, indices: &[usize]) {
-        let mut it = std::mem::take(sniffers).into_iter();
-        *sniffers = indices.iter().filter_map(|&i| it.nth(i)).collect();
+        let mut pending = indices.iter().copied().peekable();
+        let mut kept = Vec::with_capacity(indices.len());
+        for (idx, sniffer) in std::mem::take(sniffers).into_iter().enumerate() {
+            if pending.peek() == Some(&idx) {
+                pending.next();
+                kept.push(sniffer);
+            }
+        }
+        *sniffers = kept;
     }
 }
 
@@ -1010,6 +1017,8 @@ pub fn new_default_sniffer_set() -> Sniffer {
 }
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
     /// 测试用嗅探结果
@@ -1245,6 +1254,127 @@ mod tests {
         // 第二轮：同一探测器（非死占位）正常命中
         let r = s.sniff(b"not-http", Network::TCP).expect("hit");
         assert_eq!(r.domain(), "retry.example.com");
+    }
+
+    /// GH #330：可辨识的探测替身——按名字记录每次被调用的次序（身份 + 顺序断言用）。
+    #[derive(Debug)]
+    struct RecordingSniffer {
+        name: &'static str,
+        /// `true` = 本轮 `Err(NoClue)`（进 pending）；`false` = `Ok(None)`（丢弃）。
+        noclue: bool,
+        metadata: bool,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl ProtocolSniffer for RecordingSniffer {
+        fn sniff(&self, _payload: &[u8]) -> Result<Option<Box<dyn SniffResult>>, SniffError> {
+            self.calls.lock().unwrap().push(self.name);
+            if self.noclue { Err(SniffError::NoClue) } else { Ok(None) }
+        }
+
+        fn metadata_only(&self) -> bool {
+            self.metadata
+        }
+
+        fn network(&self) -> Network {
+            Network::TCP
+        }
+    }
+
+    fn recording(
+        name: &'static str,
+        noclue: bool,
+        metadata: bool,
+        log: &Arc<Mutex<Vec<&'static str>>>,
+    ) -> Box<dyn ProtocolSniffer> {
+        Box::new(RecordingSniffer { name, noclue, metadata, calls: Arc::clone(log) })
+    }
+
+    fn drained(log: &Arc<std::sync::Mutex<Vec<&'static str>>>) -> Vec<&'static str> {
+        std::mem::take(&mut *log.lock().unwrap())
+    }
+
+    /// GH #330：全员 NoClue 时不得丢任何探测器（原 `nth(i)` 相对步进会跳项）。
+    #[test]
+    fn sniff_retains_all_noclue_sniffers_in_order() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut s = Sniffer::from_sniffers(vec![
+            recording("a", true, false, &log),
+            recording("b", true, false, &log),
+            recording("c", true, false, &log),
+        ]);
+        assert!(matches!(s.sniff(b"x", Network::TCP).unwrap_err(), SniffError::NoClue));
+        assert_eq!(s.len(), 3, "三枚 NoClue 探测器全部保留");
+        assert_eq!(drained(&log), ["a", "b", "c"]);
+        // 第二轮逐枚被调用（身份 + 次序）
+        assert!(matches!(s.sniff(b"x", Network::TCP).unwrap_err(), SniffError::NoClue));
+        assert_eq!(drained(&log), ["a", "b", "c"]);
+    }
+
+    /// GH #330：pending 索引是**绝对位置** —— `[0, 2]` 保留原 0/2 号，中间项丢弃。
+    #[test]
+    fn retain_at_keeps_absolute_pending_indices() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut s = Sniffer::from_sniffers(vec![
+            recording("a", true, false, &log),
+            recording("drop", false, false, &log),
+            recording("c", true, false, &log),
+        ]);
+        assert!(matches!(s.sniff(b"x", Network::TCP).unwrap_err(), SniffError::NoClue));
+        assert_eq!(s.len(), 2);
+        assert!(matches!(s.sniff(b"x", Network::TCP).unwrap_err(), SniffError::NoClue));
+        drained(&log); // 第一轮调用记录
+        assert!(matches!(s.sniff(b"x", Network::TCP).unwrap_err(), SniffError::NoClue));
+        assert_eq!(drained(&log), ["a", "c"], "pending [0,2] 保留原 0/2 号");
+
+        let log2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut s2 = Sniffer::from_sniffers(vec![
+            recording("drop0", false, false, &log2),
+            recording("b", true, false, &log2),
+            recording("c", true, false, &log2),
+        ]);
+        assert!(matches!(s2.sniff(b"x", Network::TCP).unwrap_err(), SniffError::NoClue));
+        assert_eq!(s2.len(), 2);
+        drained(&log2);
+        assert!(matches!(s2.sniff(b"x", Network::TCP).unwrap_err(), SniffError::NoClue));
+        assert_eq!(drained(&log2), ["b", "c"], "pending [1,2] 保留原 1/2 号");
+    }
+
+    /// GH #330：metadata 轮只丢「metadata 探测器返回 Ok(None)」的项——非 metadata
+    /// 探测器一律保留，metadata NoClue 也保留（Go sniffer.go:92-94）。
+    #[test]
+    fn sniff_metadata_retains_content_and_noclue_metadata() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut s = Sniffer::from_sniffers(vec![
+            recording("meta-drop", false, true, &log),
+            recording("meta-keep", true, true, &log),
+            recording("content", true, false, &log),
+        ]);
+        assert!(matches!(s.sniff_metadata().unwrap_err(), SniffError::NoClue));
+        assert_eq!(s.len(), 2, "content + metadata-NoClue 保留，metadata-Ok(None) 丢弃");
+        assert_eq!(drained(&log), ["meta-drop", "meta-keep"]);
+        // 第二轮：只剩 meta-keep 是 metadata 探测器（content 不被 metadata 轮调用）
+        assert!(matches!(s.sniff_metadata().unwrap_err(), SniffError::NoClue));
+        assert_eq!(drained(&log), ["meta-keep"]);
+        assert_eq!(s.len(), 2);
+    }
+
+    /// GH #330：分段首包（HTTP 部分请求 / TLS <5B）都只是 NoClue——后续分段带上
+    /// 决定性字节时，TLS 探测器必须还在集合里。
+    #[test]
+    fn fragmented_tls_clienthello_matches_after_partial_probe() {
+        let mut s = Sniffer::from_sniffers(vec![Box::new(HttpSniffer), Box::new(TlsSniffer)]);
+        // 首分段 3 字节：Http 短于方法名 → NoClue；Tls <5B → NoClue
+        assert!(matches!(s.sniff(b"GET", Network::TCP).unwrap_err(), SniffError::NoClue));
+        assert_eq!(s.len(), 2, "两枚探测器都必须保留（旧实现会静默丢第 2 枚）");
+
+        let hello = build_minimal_client_hello(b"frag.example.com");
+        let mut payload = vec![0x16, 0x03, 0x01];
+        payload.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&hello);
+        let r = s.sniff(&payload, Network::TCP).expect("tls hit after partial probe");
+        assert_eq!(r.protocol(), "tls");
+        assert_eq!(r.domain(), "frag.example.com");
     }
 
     #[test]
