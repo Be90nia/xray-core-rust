@@ -2116,6 +2116,12 @@ async fn dispatch_dns_link(
         }
     };
 
+    // Hijack 应答回写失败的中止旗（GH #280）：应答任务在 request loop 之外，
+    // 置旗让下面的 select 臂终结整会话。初始 false；发送端随 request_loop
+    // future 存活（select 轮询期间不 drop）——`changed()` 的 Err（发送端全灭）
+    // 在 select 期间不可达。
+    let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(false);
+
     // request loop：读客户端帧 → 决策（Go request()，dns.go:229-284）。
     let client_tx_for_req = client_tx.clone();
     let request_loop = async move {
@@ -2135,7 +2141,7 @@ async fn dispatch_dns_link(
             for query in frames.drain(..) {
                 if own_link {
                     // Go dns.go:242-247：自身流量原样转发（防环）。
-                    write_or_inline_upstream(
+                    if write_or_inline_upstream(
                         &write_slot,
                         &read_tx,
                         &client_tx_for_req,
@@ -2144,7 +2150,13 @@ async fn dispatch_dns_link(
                         &query,
                         timeout,
                     )
-                    .await;
+                    .await
+                    {
+                        // GH #285：上游写失败 → Go request 臂 `WriteMessage`
+                        // 出错即 return err → task.Run 终结会话；坏 writer 随
+                        // 会话销毁，不再被后续查询复用。
+                        return;
+                    }
                     continue;
                 }
                 match handler.process(&query).await {
@@ -2152,10 +2164,14 @@ async fn dispatch_dns_link(
                         tracing::debug!(tag = %tag, "dns tcp query dropped by rule");
                     },
                     Ok(xray_proxy_dns::ProcessOutcome::Respond { response }) => {
-                        write_client_frame(&client_tx_for_req, &tag, &response);
+                        if write_client_frame(&client_tx_for_req, &tag, &response, timeout).await {
+                            // GH #280：客户端不读至空闲窗 ⇒ 确定性收尾，客户端
+                            // 重连重试；丢单帧续会话才是缺陷形态。
+                            return;
+                        }
                     },
                     Ok(xray_proxy_dns::ProcessOutcome::Forward { query }) => {
-                        write_or_inline_upstream(
+                        if write_or_inline_upstream(
                             &write_slot,
                             &read_tx,
                             &client_tx_for_req,
@@ -2164,13 +2180,18 @@ async fn dispatch_dns_link(
                             &query,
                             timeout,
                         )
-                        .await;
+                        .await
+                        {
+                            // GH #285：同 own_link 臂——上游写失败即收尾会话。
+                            return;
+                        }
                     },
                     Ok(xray_proxy_dns::ProcessOutcome::Hijack { query }) => {
                         // Go: go h.handleIPQuery(...)——异步不阻塞请求循环。
                         if let Some(svc) = dns_service.clone() {
                             let w = client_tx_for_req.clone();
                             let t = tag.clone();
+                            let abort = abort_tx.clone();
                             // §3.5.6 ①类：应答任务归 DNS outbound 托管 ctx（arm
                             // scope，停机关闸拒新）。拒发分流（预期停机 DEBUG /
                             // 容量限频 WARN / NoRuntime ERROR）与计数归
@@ -2179,7 +2200,12 @@ async fn dispatch_dns_link(
                             // 复述「scope closed」，容量拒绝不是停机）。
                             let _ = plugin_ctx.spawn(async move {
                                 if let Some(resp) = handle_ip_query(&query, &svc).await {
-                                    write_client_frame(&w, &t, &resp);
+                                    if write_client_frame(&w, &t, &resp, timeout).await {
+                                        // GH #280：Hijack 应答在 request loop 之外，
+                                        // 无法直接 return——置旗收尾整会话（背压
+                                        // 超窗同理，同 `write_client_frame`）。
+                                        let _ = abort.send(true);
+                                    }
                                 }
                             });
                         }
@@ -2192,10 +2218,12 @@ async fn dispatch_dns_link(
         }
     };
 
-    // Go task.Run：任一 loop 结束即整体结束。
+    // Go task.Run：任一 loop 结束即整体结束（abort 旗 = Hijack 应答回写失败/
+    // 背压超窗，GH #280）。
     tokio::select! {
         _ = request_loop => {},
         _ = response_loop => {},
+        _ = abort_rx.changed() => {},
     }
     // 收尾（Go `terminate`）：Shutdown 排在已入队帧之后 → 正常路径排空后
     // `shutdown()`；客户端不读时写者卡在不可取消的写里，最多再等一个空闲窗
@@ -2208,21 +2236,48 @@ async fn dispatch_dns_link(
 
 /// 入队一个客户端回写帧（TCP 帧编码）。
 ///
-/// **不持锁、不阻塞**（uwq9n）：写者归单 owner 任务，这里只入队；队满（= 写者
-/// 卡在不可取消的写里，即客户端不读）丢帧留痕，绝不反压读循环——反压会让本
-/// loop 的读超时不再被 poll，正是本票的挂死形态。
-fn write_client_frame(tx: &tokio::sync::mpsc::Sender<ClientWrite>, tag: &str, msg: &[u8]) {
+/// 不持锁（uwq9n：写者归单 owner 任务，这里只入队）；队满即**背压**
+/// （`send().await` ≈ Go `writer.WriteMessage` 的阻塞写，GH #280——丢一帧 =
+/// 该请求永久等不到应答）。阻塞上限 = 会话空闲窗 `timeout`：Go 的
+/// `CancelAfterInactivity` 在阻塞写期间不再被 `Update`，到点 `terminate`，
+/// 与这里的超窗收尾同语义（也保住 uwq9n「客户端不读不许挂死」）。
+/// 返回 `true` = 会话必须收尾：响应编码失败（已无法投递）、队列已关（写者
+/// 任务已退，之后每帧都送不出去）或背压超空闲窗。`false` = 已入队。
+async fn write_client_frame(
+    tx: &tokio::sync::mpsc::Sender<ClientWrite>,
+    tag: &str,
+    msg: &[u8],
+    timeout: std::time::Duration,
+) -> bool {
     let Ok(framed) = xray_proxy_dns::encode_tcp_dns_message(msg) else {
-        return;
+        tracing::warn!(tag = %tag, "dns client response encode failed, closing session");
+        return true;
     };
     let mb = xray_buf::multi::MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_vec(framed));
-    if let Err(e) = tx.try_send(ClientWrite::Frame(mb)) {
-        tracing::warn!(tag = %tag, "dns client write queue full/closed, response dropped: {e}");
+    match tokio::time::timeout(timeout, tx.send(ClientWrite::Frame(mb))).await {
+        Ok(Ok(())) => false,
+        Ok(Err(_)) => {
+            // 队列已关 = 写者任务已退（客户端写失败或已 shutdown）⇒ 后续响应
+            // 一个都送不出去，同一「不丢帧」政策下必须收尾会话。
+            tracing::warn!(tag = %tag, "dns client writer gone, closing session");
+            true
+        },
+        Err(_) => {
+            tracing::warn!(
+                tag = %tag,
+                "dns client write stalled past idle window, closing session"
+            );
+            true
+        },
     }
 }
 
 /// Direct/ownLink 写上游：TCP 上游经 lazy 连接（response loop 回流）；
 /// UDP 上游内联往返直接回写客户端。
+/// 返回 `true` = 会话必须立即收尾：TCP 上游写失败（GH #285——坏 writer 留在
+/// slot 里，吞错续用 = 后续查询全走死写端；Go request 臂 `WriteMessage` 出错
+/// 即 return err 终结会话）、客户端回写背压超窗（GH #280，同
+/// `write_client_frame`），或查询帧编码失败（无法转发）。
 async fn write_or_inline_upstream(
     write_slot: &Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
     read_tx: &tokio::sync::mpsc::Sender<tokio::net::tcp::OwnedReadHalf>,
@@ -2231,17 +2286,18 @@ async fn write_or_inline_upstream(
     upstream: &Destination,
     query: &[u8],
     timeout: std::time::Duration,
-) {
+) -> bool {
     if !upstream.is_tcp() {
         // UDP 上游：内联往返（等价 Go UDPWriter/connReader 单包语义）。
         if let Some(resp) = forward_raw(query, upstream, timeout).await {
-            write_client_frame(client_tx, tag, &resp);
+            return write_client_frame(client_tx, tag, &resp, timeout).await;
         }
-        return;
+        return false;
     }
 
     let Ok(framed) = xray_proxy_dns::encode_tcp_dns_message(query) else {
-        return;
+        tracing::warn!(tag = %tag, upstream = %upstream, "dns upstream query encode failed");
+        return true;
     };
 
     // ① 快路径：已有连接 ⇒ 持锁短写（写者半部的独占访问就是这层锁的语义）。
@@ -2250,10 +2306,14 @@ async fn write_or_inline_upstream(
         // 无连接 ⇒ 落到锁外拨号（bd pzxvn：resolve + connect 曾整段在临界区内，
         // 一个慢/挂的上游会把同链路后续查询全排在锁上）。
         if let Some(wh) = guard.as_mut() {
-            write_dns_frame(wh, &framed, upstream).await;
+            if write_dns_frame(wh, &framed, upstream, tag).await.is_err() {
+                // GH #285：写失败即收尾——报错留痕在 write_dns_frame 内
+                // （带 upstream + tag）。
+                return true;
+            }
         }
         if guard.is_some() {
-            return;
+            return false;
         }
     }
 
@@ -2263,7 +2323,7 @@ async fn write_or_inline_upstream(
         Err(e) => {
             // bd c43mw：同上（DNS 出站上游失败必须默认可见）。
             tracing::warn!(upstream = %upstream, error = %e, "dns upstream resolve failed");
-            return;
+            return false;
         },
     };
     let conn = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
@@ -2271,7 +2331,7 @@ async fn write_or_inline_upstream(
         _ => {
             // bd c43mw：DNS 上游拨号失败/超时必须默认可见。
             tracing::warn!(upstream = %upstream, "dns upstream dial failed/timeout");
-            return;
+            return false;
         },
     };
     let (rh, wh) = conn.into_split();
@@ -2281,7 +2341,7 @@ async fn write_or_inline_upstream(
     {
         let mut guard = write_slot.lock().await;
         if guard.is_some() {
-            return;
+            return false;
         }
         *guard = Some(wh);
     }
@@ -2290,21 +2350,28 @@ async fn write_or_inline_upstream(
     // ④ 装好后立刻写本帧（再取一次锁，仍只包一次短写）。
     let mut guard = write_slot.lock().await;
     if let Some(wh) = guard.as_mut() {
-        write_dns_frame(wh, &framed, upstream).await;
+        if write_dns_frame(wh, &framed, upstream, tag).await.is_err() {
+            return true;
+        }
     }
+    false
 }
 
-/// 往上游写一帧（失败留痕不打断 loop）。持锁调用——临界区只有这一次短写。
+/// 往上游写一帧。持锁调用——临界区只有这一次短写。
+/// 失败上抛（GH #285）：写失败 = 本查询丢失且 writer 已坏，调用方必须终结
+/// 会话；禁吞错后把坏 writer 留在 slot 里继续接查询。日志带 upstream 与
+/// session tag（验收要求）。
 async fn write_dns_frame(
     wh: &mut tokio::net::tcp::OwnedWriteHalf,
     framed: &[u8],
     upstream: &Destination,
-) {
+    tag: &str,
+) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    if let Err(e) = wh.write_all(framed).await {
-        // bd c43mw：上游写失败 = 该查询丢失，默认可见。
-        tracing::warn!(upstream = %upstream, error = %e, "dns upstream write failed");
-    }
+    wh.write_all(framed).await.map_err(|e| {
+        tracing::warn!(upstream = %upstream, tag = %tag, error = %e, "dns upstream write failed");
+        e
+    })
 }
 
 // ========== DNS Outbound 配置解析 ==========
@@ -7968,6 +8035,390 @@ mod dns_client_writer_queue {
 
         healthy.abort();
         stalled.abort();
+    }
+}
+
+/// GH #285 / GH #280：DNS proxy TCP 失败策略。
+///
+/// - GH #285：上游写失败必须上抛为「会话收尾」旗（Go request 臂 `connWriter.WriteMessage` 出错即
+///   return err → task.Run 终结）；修前吞错返回 `()`，坏 writer 留在 slot 里， 后续查询全走死写端。
+/// - GH #280：客户端回写必须**背压**而非丢弃（Go `writer.WriteMessage` 是阻塞写）；阻塞 上限 =
+///   会话空闲窗（Go `CancelAfterInactivity` 到点 `terminate`）。修前 `try_send`
+///   失败仅告警、会话继续接查询，被丢响应的请求永久无应答。
+#[cfg(test)]
+mod dns_tcp_failure_policy {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "测试面批量豁免（bd 1z3pl ARCH-10）：spawn 起测试会话/上游泵、std Instant 为测试超时预算墙钟读数（uwq9n 同款）；生产禁令不松"
+    )]
+    use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+    use xray_buf::{buffer::Buffer, io, multi::MultiBuffer, pipe};
+
+    use super::*;
+
+    /// 客户端 TCP 长度前缀查询帧（可带自定义 id 便于多帧连发）。
+    fn query_frame(id: u16) -> Vec<u8> {
+        let mut query =
+            vec![(id >> 8) as u8, (id & 0xFF) as u8, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        for label in ["example", "com"] {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        let mut frame = vec![(query.len() >> 8) as u8, query.len() as u8];
+        frame.extend_from_slice(&query);
+        frame
+    }
+
+    /// `Return` 规则 → 规则应答（不碰上游），与 uwq9n 测试同款。
+    fn respond_handler(idle: Duration) -> xray_proxy_dns::Handler {
+        let cfg = xray_proxy_dns::Config {
+            rule: vec![xray_proxy_dns::DnsRuleConfig {
+                action: xray_proxy_dns::RuleAction::Return,
+                q_type: vec![1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        xray_proxy_dns::Handler::init(&cfg, idle)
+    }
+
+    /// 永不完成的写端 = 客户端不读响应（uwq9n 同款替身）。
+    struct StalledWriter;
+
+    impl io::Writer for StalledWriter {
+        fn write_multi_buffer(
+            &mut self,
+            _mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// GH #280（单元）：队列填满时 `write_client_frame` 必须**背压等待**，既不
+    /// 丢帧也不立返致命。修前 `try_send` 立返 `true`（帧丢 + 会话被关）。
+    #[tokio::test]
+    async fn full_queue_backpressures_instead_of_dropping() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ClientWrite>(1);
+        tx.try_send(ClientWrite::Frame(MultiBuffer::from_buffer(Buffer::from_vec(vec![0u8; 1]))))
+            .expect("先占满 1 容量队列");
+
+        let idle = Duration::from_secs(5);
+        let waiter = tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                write_client_frame(&tx, "gh280-backpressure", &query_frame(0x2222), idle).await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "队满必须背压等待，不得立即返回");
+
+        assert!(matches!(rx.recv().await.expect("取走占位帧"), ClientWrite::Frame(_)));
+        let fatal = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("占位帧被消费后背压必须放行")
+            .expect("task must not panic");
+        assert!(!fatal, "背压成功后不得判会话收尾");
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .expect("响应必须真的入队（GH #280：不得丢）")
+                    .expect("队列未关"),
+                ClientWrite::Frame(_)
+            ),
+            "队里必须是被背压的那一帧响应"
+        );
+    }
+
+    /// 客户端写永久失败 ⇒ 写者任务退出、队列关闭 ⇒ 后续响应一个都送不出去，
+    /// 会话必须收尾（同「不丢帧」政策），不得丢帧后继续接查询。
+    struct FailingWriter;
+
+    impl io::Writer for FailingWriter {
+        fn write_multi_buffer(
+            &mut self,
+            _mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(async { Err(io::Error::WriteError("peer gone".into())) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn client_write_failure_ends_session_instead_of_dropping() {
+        // 空闲窗远离预算 ⇒ 会话只可能因写失败收尾，而不是等读超时。
+        let idle = Duration::from_secs(5);
+        let (link_reader, mut client_query_tx) = pipe::new();
+        let session = tokio::spawn(dispatch_dns_link(
+            "gh280-client-gone".into(),
+            respond_handler(idle),
+            None,
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
+            idle,
+            false,
+            false,
+            Link::new(Box::new(link_reader), Box::new(FailingWriter)),
+        ));
+
+        // 持续喂查询：写者任务写失败退出后，之后每个响应都撞「队列已关」⇒
+        // 必须收尾（预算 2s ≪ 空闲窗 5s，排除读超时收尾）。
+        let pump = tokio::spawn(async move {
+            for i in 0u16..200 {
+                let mb = MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x5000 + i)));
+                if client_query_tx.write_multi_buffer(mb).await.is_err() {
+                    break; // 会话已收尾（读端 drop → pipe 关闭）
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let start = std::time::Instant::now();
+        let budget = Duration::from_secs(2);
+        while !session.is_finished() {
+            assert!(
+                start.elapsed() < budget,
+                "客户端写失败后会话必须收尾（GH #280），{budget:?} 内未结束"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.await.expect("dns session task must not panic");
+        pump.abort();
+    }
+
+    /// GH #280：客户端不读 → 写者卡死 → 请求循环在背压上等满空闲窗 ⇒ 会话
+    /// 确定性收尾（Go `CancelAfterInactivity` 同语义）。持续喂查询不得让它永活
+    /// （Go 此形态会泄漏阻塞写 goroutine，这里取有界收尾）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_client_with_continuous_queries_ends_after_idle_window() {
+        let idle = Duration::from_millis(300);
+        let (link_reader, mut client_query_tx) = pipe::new();
+        let session = tokio::spawn(dispatch_dns_link(
+            "gh280-stalled".into(),
+            respond_handler(idle),
+            None,
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
+            idle,
+            false,
+            false,
+            Link::new(Box::new(link_reader), Box::new(StalledWriter)),
+        ));
+
+        let pump = tokio::spawn(async move {
+            for i in 0u16..200 {
+                let mb = MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x1000 + i)));
+                if client_query_tx.write_multi_buffer(mb).await.is_err() {
+                    break; // 会话已收尾（读端 drop → pipe 关闭）
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let start = std::time::Instant::now();
+        let budget = idle * 3 + Duration::from_millis(700);
+        while !session.is_finished() {
+            assert!(
+                start.elapsed() < budget,
+                "客户端不读时背压必须在空闲窗内收尾会话（GH #280），{budget:?} 内未结束"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.await.expect("dns session task must not panic");
+        pump.abort();
+    }
+
+    /// 写端先卡住、由测试放行后正常收字节（= 客户端短暂不读）。
+    struct GatedWriter {
+        release: tokio::sync::watch::Receiver<bool>,
+        out: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl io::Writer for GatedWriter {
+        fn write_multi_buffer(
+            &mut self,
+            mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(async move {
+                let mut release = self.release.clone();
+                while !*release.borrow() {
+                    if release.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let out = self.out.clone();
+                let mut buf = out.lock().expect("gate buffer");
+                for b in mb.iter() {
+                    buf.extend_from_slice(b.bytes());
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// GH #280（e2e）：客户端短暂不读（写端卡住）⇒ 会话必须活着背压等待，
+    /// 放行后 **40 个响应全部送达**且 ID 一个不少。修前 `try_send` 只送前 17 个
+    /// 就把会话关了，其余请求永久无应答。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn responses_survive_transient_write_stall() {
+        const QUERIES: u16 = 40;
+        let idle = Duration::from_secs(5);
+        let (link_reader, mut client_query_tx) = pipe::new();
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = tokio::spawn(dispatch_dns_link(
+            "gh280-no-drop".into(),
+            respond_handler(idle),
+            None,
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
+            idle,
+            false,
+            false,
+            Link::new(
+                Box::new(link_reader),
+                Box::new(GatedWriter { release: release_rx, out: out.clone() }),
+            ),
+        ));
+
+        for i in 0..QUERIES {
+            client_query_tx
+                .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(query_frame(
+                    0x3000 + i,
+                ))))
+                .await
+                .expect("feed query frame");
+        }
+        // 16 帧队列填满后请求循环在背压上等；客户端此时仍未读。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!session.is_finished(), "写端短暂卡住不得关会话（GH #280：背压而非丢弃）");
+        release_tx.send(true).expect("放行写端");
+
+        let start = std::time::Instant::now();
+        let budget = Duration::from_secs(3);
+        let mut ids = std::collections::BTreeSet::new();
+        while ids.len() < QUERIES as usize {
+            assert!(
+                start.elapsed() < budget,
+                "放行后 {QUERIES} 个响应必须全部送达，实到 {} 个",
+                ids.len()
+            );
+            let bytes = out.lock().expect("gate buffer").clone();
+            ids.clear();
+            let mut rest = &bytes[..];
+            while rest.len() >= 2 {
+                let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+                if rest.len() < 2 + len {
+                    break;
+                }
+                if len >= 2 {
+                    ids.insert(u16::from_be_bytes([rest[2], rest[3]]));
+                }
+                rest = &rest[2 + len..];
+            }
+            if ids.len() < QUERIES as usize {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        session.abort();
+    }
+
+    /// GH #285（单元）：slot 里缓存的 writer 写失败 ⇒ `write_or_inline_upstream`
+    /// 必须返回「会话须收尾」。上游 accept 后立刻断开（RST），轮询写直到写端
+    /// 确认坏（首写可能被内核缓冲吞掉，RST 未到时 Ok 属预期）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn upstream_write_failure_reports_session_fatal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            // 立刻 drop ⇒ RST（回环毫秒级到达）
+        });
+
+        let conn = tokio::net::TcpStream::connect(("127.0.0.1", upstream_port)).await.unwrap();
+        let (_rh, mut wh) = conn.into_split();
+        server.await.unwrap();
+
+        use tokio::io::AsyncWriteExt as _;
+        let mut broken = false;
+        for _ in 0..40 {
+            match wh.write(&[0u8; 16]).await {
+                Err(_) => {
+                    broken = true;
+                    break;
+                },
+                Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        assert!(broken, "上游断开后写端必须在 2s 内报错");
+
+        let write_slot = Arc::new(tokio::sync::Mutex::new(Some(wh)));
+        let (read_tx, _read_rx) = tokio::sync::mpsc::channel(1);
+        let (client_tx, _client_rx) = tokio::sync::mpsc::channel::<ClientWrite>(16);
+        let upstream =
+            Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port));
+
+        let fatal = write_or_inline_upstream(
+            &write_slot,
+            &read_tx,
+            &client_tx,
+            "gh285-unit",
+            &upstream,
+            &query_frame(0x4242),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(fatal, "上游写失败必须上抛为会话收尾旗（GH #285）");
+    }
+
+    /// GH #285（e2e）：上游连接被对端断开 ⇒ 会话必须终结，客户端 link 全程
+    /// 不关（无 EOF、空闲窗远未到）——回归钉「上游坏连接不得续会话」。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn upstream_breakage_terminates_session() {
+        // 上游：accept → 250ms 后断开（查询已留在对端缓冲 ⇒ RST）。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(sock);
+        });
+
+        let idle = Duration::from_secs(5);
+        let (link_reader, mut client_query_tx) = pipe::new();
+        let (client_resp_reader, link_writer) = pipe::new();
+        let session = tokio::spawn(dispatch_dns_link(
+            "gh285-e2e".into(),
+            respond_handler(idle),
+            None,
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port)),
+            idle,
+            true, // own_link：查询原样转发上游（Go dns.go:242-247 防环路径）
+            false,
+            Link::new(Box::new(link_reader), Box::new(link_writer)),
+        ));
+
+        client_query_tx
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x0101))))
+            .await
+            .expect("write query frame");
+        // 保活响应读端（不读）：客户端 link 两侧都在，会话只能因上游故障收尾。
+
+        let start = std::time::Instant::now();
+        let budget = Duration::from_secs(2);
+        while !session.is_finished() {
+            assert!(
+                start.elapsed() < budget,
+                "上游断开后会话必须终结（GH #285），空闲窗 {idle:?} 远未到"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.await.expect("dns session task must not panic");
+        let _ = client_resp_reader; // 保活到会话结束之后
     }
 }
 
