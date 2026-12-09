@@ -98,6 +98,19 @@ pub trait Connection: AsyncRead + AsyncWrite + Send + Sync + Unpin {
         0
     }
 
+    /// TLS 层协商出的 ALPN 应用协议名（如 `b"h2"` / `b"http/1.1"`）。
+    ///
+    /// 非 TLS 连接、无 ALPN 扩展或服务端未选择 → `None`。对应 Go
+    /// `tlsConn.ConnectionState().NegotiatedProtocol`（proxy/http/client.go
+    /// `setUpHTTPTunnel` 据此在 HTTP/1.1 与 HTTP/2 CONNECT 间分流，GH #629）。
+    ///
+    /// 默认 `None`：只有真正的 TLS 客户端连接（btls `UConn` / rustls `Conn`）
+    /// 覆写；REALITY/ws/header 等外层包装不转发——Go 的类型断言
+    /// （`*tls.Conn` / `*tls.UConn`）同样拿不到这些包装的内层协商结果。
+    fn negotiated_alpn(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// 下行零拷贝读腿钩子（bd oarfu）：连接能直接把收到的 `Bytes` 块作为
     /// 只读缓冲交出时返回 `Some`（h2/h3 等"数据到达即 `Bytes` 所有权"的传输）。
     ///
@@ -514,6 +527,13 @@ impl Connection for Box<dyn Connection> {
     fn tls_readbuf_size(&self) -> usize {
         // Box 透传：装箱的 TLS 连接（UConn 等）信号到达桥层（F3）。
         (**self).tls_readbuf_size()
+    }
+
+    fn negotiated_alpn(&self) -> Option<&[u8]> {
+        // Box 透传：装箱的 TLS 连接（dial() 返回形态）的 ALPN 协商结果必须到达
+        // HTTP 出站选路口（GH #629）——不转发会恒落缺省 None（h1），TLS 协商出
+        // h2 也被静默吞掉。
+        (**self).negotiated_alpn()
     }
 
     fn frozen_reader(&mut self) -> Option<Box<dyn xray_buf::io::Reader>> {

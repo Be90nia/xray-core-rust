@@ -1302,6 +1302,8 @@ impl DefaultDispatcher {
         // DNS 上游查询自身不再解析目标（Go `Content.SkipDNSResolve`）：`DialFn` 无
         // ctx 参数，与 `CONN_POLICY` 同款 task-local 是跨进 outbound 的唯一通道。
         let skip_dns_resolve = access.as_ref().is_some_and(|a| a.skip_dns_resolve);
+        // GH #625：入站客户端源端点随 dispatch 作用域下发（HTTP 出站 {{.Source}} 消费）。
+        let inbound_source = access.as_ref().map_or(String::new(), |a| a.from.clone());
         let outbound_reader = outbound.reader;
         let outbound_writer = outbound.writer;
         let fut = CONN_POLICY.scope(conn_policy, async move {
@@ -1547,6 +1549,10 @@ impl DefaultDispatcher {
             let _ = fut.await;
         });
         let fut = SKIP_DNS_RESOLVE.scope(skip_dns_resolve, fut);
+        // GH #625：`{{.Source}}` 消费面（HTTP 出站）在 outbound 侧读，scope 与
+        // `SKIP_DNS_RESOLVE` 同层——整个 dispatch（含 handler.dispatch_with_access）
+        // 都能看到。
+        let fut = INBOUND_SOURCE.scope(inbound_source, fut);
         // bd q1p5z：dispatch scope 内 `dial_system` 读本实例钩子（Go
         // `outbound.ManagerFromContext(ctx)` 同构）——scope 外才退回进程级兼容槽。
         let fut = xray_transport::system_dialer::DIALER_PROXY.scope(dialer_proxy_hook, fut);
@@ -1819,6 +1825,19 @@ tokio::task_local! {
     /// 那两处都拿不到 `AccessContext`（`DialFn` 签名只带 dest），`CONN_POLICY`
     /// 同款 task-local 是唯一不新增中间层的通道。
     static SKIP_DNS_RESOLVE: bool;
+}
+
+tokio::task_local! {
+    /// 当前连接的入站客户端源端点（Go `session.InboundFromContext(ctx).Source`，
+    /// `SocketAddr` Display 形态：`192.0.2.10:54321` / `[2001:db8::5]:54321`）。
+    ///
+    /// 设置点 = [`DefaultDispatcher::dispatch_link`]（取 `access.from`）；消费点 =
+    /// HTTP 出站 header 模板 `{{.Source}}`（GH #625：Go `fillRequestHeader` 用
+    /// inbound.Source 渲染，此前误用 sendThrough 源 IP `DIAL_SRC`——那是本端
+    /// socket bind 语义，不是对端元数据）。`DialFn` 签名只带 dest，task-local
+    /// 是跨进 outbound 的唯一通道（`CONN_POLICY` 同款）。未 scope（内部 tagged
+    /// dispatch / 直连调用）= 空串，消费方降级 Go fallback `tcp:0.0.0.0:0`。
+    pub static INBOUND_SOURCE: String;
 }
 
 /// 当前连接的 per-level 策略；不在 dispatch 内（直连调用/测试）时 `None`。
