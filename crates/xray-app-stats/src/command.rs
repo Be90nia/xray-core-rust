@@ -698,7 +698,14 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let s = svc.get_sys_stats().unwrap();
         assert!(s.uptime_seconds == 0 || s.uptime_seconds >= 1); // < 1 秒时为 0
-        assert!(s.num_threads >= 1);
+        // 线程数断言随能力位走：有免依赖线程计数 API 的平台实测 ≥1；
+        // 其余平台（macOS/BSD）必须显式降级为 0 + 能力位 false，而不是伪造值。
+        if s.capabilities.os_threads {
+            assert!(s.num_threads >= 1);
+        } else {
+            assert!(!s.capabilities.os_threads, "降级路径必须由能力位显式声明");
+            assert_eq!(s.num_threads, 0, "不可测平台的线程数必须为 0");
+        }
     }
 
     // --- SysStatsProvider ---
