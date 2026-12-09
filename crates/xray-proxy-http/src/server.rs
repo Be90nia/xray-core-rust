@@ -15,6 +15,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, LazyLock},
     time::Duration,
@@ -670,9 +671,9 @@ where
     // client，`try_join!` 任一失败即取消另一侧（Go task.Run 的取消语义）。
     //
     // `ReadHalf` 不实现 `AsyncBufRead`，且对 client 侧预读会把 keep-alive 下一请求
-    // 的字节吞进临时缓冲——故 client 侧用不预读的 [`read_http_line_exact`]（仅
-    // chunk size/trailer 短行；定长体走精确长度 `copy_exact_n`）。上游连接一次性
-    // 使用（请求带 Connection: close），可包 `BufReader` 块读。
+    // 的字节吞进临时缓冲——故请求侧经 [`ChunkSource`] 的 blanket 实现逐字节读
+    // framing 行（见 [`relay_chunked_frames`]）；上游连接一次性使用（请求带
+    // Connection: close），可包 `BufReader` 块读。
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (upstream_read, upstream_write) = tokio::io::split(upstream);
     let mut upstream_write = upstream_write;
@@ -683,11 +684,9 @@ where
 
     let request_done = async {
         if req_chunked {
-            if let Err(e) =
-                forward_request_chunked_frames(&mut client_read, &mut upstream_write).await
-            {
+            if let Err(e) = relay_chunked_frames(&mut client_read, &mut upstream_write).await {
                 chunked_failed = true;
-                return Err(e);
+                return Err(HttpProxyError::Io(e));
             }
         } else if let Some(n) = req_body_len {
             copy_exact_n(&mut client_read, &mut upstream_write, n)
@@ -768,7 +767,7 @@ where
         // Go: response.Close = true; result = nil —— chunked / close-delimited 不循环
         if !bodyless {
             if chunked_resp {
-                forward_chunked_frames(&mut upstream_read, &mut client_write).await?;
+                relay_chunked_frames(&mut upstream_read, &mut client_write).await?;
             } else if declared_len.is_none() {
                 // close-delimited：透传到上游 EOF
                 let mut buf = [0u8; 8192];
@@ -1074,109 +1073,237 @@ where
     Ok(())
 }
 
-/// chunked 帧透传（请求体/响应体通用）：逐帧 size 行/数据/CRLF/trailer 原样转发，
-/// 到终止块（size 0 + trailer 结束）为止，不等 EOF——close-delimited 兜底路径才有
-/// EOF 语义。帧字节原样透传（不解码重编码），对端按原 transfer-encoding 解析。
-async fn forward_chunked_frames<R, W>(from: &mut R, to: &mut W) -> Result<()>
-where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    loop {
-        let size_line = read_http_line(from).await?;
-        let size =
-            usize::from_str_radix(size_line.split(';').next().unwrap_or_default().trim(), 16)
-                .map_err(|_| {
-                    HttpProxyError::InvalidRequest(format!("malformed chunk size: {size_line:?}"))
-                })?;
-        to.write_all(&latin1_encode(&size_line)).await?;
-        to.write_all(b"\r\n").await?;
-        if size == 0 {
-            // trailer 段透传到空行（无 trailer 时首行即空）
-            loop {
-                let line = read_http_line(from).await?;
-                to.write_all(&latin1_encode(&line)).await?;
-                to.write_all(b"\r\n").await?;
-                if line.is_empty() {
-                    return Ok(());
-                }
-            }
-        }
-        copy_exact_n(from, to, size as u64).await?;
-        // 数据帧分隔 CRLF：读侧消费后原样转发（写侧帧完整性）
-        let mut crlf = [0u8; 2];
-        from.read_exact(&mut crlf).await?;
-        to.write_all(&crlf).await?;
-    }
+/// chunked trailer 段总字节上限：Go `body.readTrailer` 要求终止的 `\r\n\r\n` 落在
+/// bufio 默认 4KB 缓冲内，否则报 "suspiciously long trailer"。
+const MAX_CHUNK_TRAILER_BYTES: usize = 4096;
+
+/// 坏帧错误（Go `net/http/internal/chunked.go` 各解析错误的统一归宿）。
+fn chunk_malformed(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
 }
 
-/// 逐字节读一行（不预读）——供 `tokio::io::split` 出的读半使用：`ReadHalf` 不实现
-/// `AsyncBufRead`，而包一层 `BufReader` 会把 keep-alive 下一请求的字节吞进临时缓冲。
-/// 仅用于请求体的 chunk size / trailer 短行；定长体走 [`copy_exact_n`]。
-async fn read_http_line_exact<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
-    let mut buf = Vec::with_capacity(128);
-    let mut byte = [0u8; 1];
-    loop {
-        match reader.read(&mut byte).await {
-            Ok(0) => {
-                if buf.is_empty() {
-                    return Err(HttpProxyError::Io(std::io::Error::new(
+/// chunked 帧 relay 的读侧。socket 读半走 blanket 实现；`xray-core` 内联 plain HTTP
+/// 转发的下行 pipe 只需实现 [`ChunkSource::read_chunk_data`]——framing 行 / 精确读
+/// 是 provided method，帧语法只在 [`relay_chunked_frames`] 一处。
+///
+/// 实现约束：**不得预读** `out` 之外的字节。请求方向终止块之后是流水线上的下一
+/// 请求，多读一字节即错位（需要内部缓冲的实现自行留存余量）。
+pub trait ChunkSource {
+    /// framing 行上限（Go `net/http/internal` `maxLineLength`）：含行尾 CRLF 在内
+    /// 第 4096 字节仍未见 LF 即拒绝（Go `bufio.ReadSlice` 缓冲上限）。
+    const MAX_LINE_BYTES: usize = 4096;
+
+    /// 读至多 `out.len()` 字节；EOF → `Ok(0)`，其余 I/O 错误原样上抛。
+    fn read_chunk_data(&mut self, out: &mut [u8]) -> impl Future<Output = std::io::Result<usize>>;
+
+    /// 读满 `out`；提前 EOF → `UnexpectedEof`。
+    fn read_chunk_exact(&mut self, out: &mut [u8]) -> impl Future<Output = std::io::Result<()>> {
+        async {
+            let mut filled = 0;
+            while filled < out.len() {
+                let read = self.read_chunk_data(&mut out[filled..]).await?;
+                if read == 0 {
+                    return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
-                        "connection closed before request",
-                    )));
+                        "peer closed mid chunk frame",
+                    ));
                 }
-                break;
-            },
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                buf.push(byte[0]);
-                if buf.len() > MAX_HTTP_HEAD_BYTES {
-                    return Err(HttpProxyError::Protocol(format!(
-                        "http header line exceeds {MAX_HTTP_HEAD_BYTES} bytes"
-                    )));
-                }
-            },
-            Err(e) => return Err(HttpProxyError::Io(e)),
+                filled += read;
+            }
+            Ok(())
         }
     }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    Ok(latin1_decode(&buf))
-}
 
-/// 请求体 chunked 帧透传（[`forward_chunked_frames`] 的不预读变体，供 split 读半）：
-/// 帧字节原样转发，终止块即请求体结束。
-async fn forward_request_chunked_frames<R, W>(from: &mut R, to: &mut W) -> Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    loop {
-        let size_line = read_http_line_exact(from).await?;
-        let size =
-            usize::from_str_radix(size_line.split(';').next().unwrap_or_default().trim(), 16)
-                .map_err(|_| {
-                    HttpProxyError::InvalidRequest(format!("malformed chunk size: {size_line:?}"))
-                })?;
-        to.write_all(&latin1_encode(&size_line)).await?;
-        to.write_all(b"\r\n").await?;
-        if size == 0 {
+    /// 读一行 framing 行（size 行 / trailer 行），返回**不含行尾 LF** 的原始字节
+    /// （行尾 CR 是否合规由 relay 判定）。EOF → `UnexpectedEof`；`MAX_LINE_BYTES`
+    /// 字节内未见 LF → `InvalidData`。
+    fn read_chunk_line_raw(&mut self) -> impl Future<Output = std::io::Result<Vec<u8>>> {
+        // 逐字节读到 LF：socket 读半因此绝不预读（`tokio::io::split` 的读半不能包
+        // `BufReader`，会把 keep-alive 下一请求的字节吞进临时缓冲）；读半背后已是
+        // `BufReader` 时，单字节读只是一次缓冲内拷贝。
+        async {
+            let mut line = Vec::with_capacity(16);
+            let mut byte = [0u8; 1];
             loop {
-                let line = read_http_line_exact(from).await?;
-                to.write_all(&latin1_encode(&line)).await?;
-                to.write_all(b"\r\n").await?;
-                if line.is_empty() {
-                    return Ok(());
+                if self.read_chunk_data(&mut byte).await? == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "chunked encoding ends inside a chunk line",
+                    ));
+                }
+                if byte[0] == b'\n' {
+                    return Ok(line);
+                }
+                line.push(byte[0]);
+                if line.len() >= Self::MAX_LINE_BYTES {
+                    return Err(chunk_malformed(format!(
+                        "chunk line exceeds {} bytes",
+                        Self::MAX_LINE_BYTES
+                    )));
                 }
             }
         }
-        copy_exact_n(from, to, size as u64).await?;
+    }
+}
+
+impl<R: AsyncRead + Unpin> ChunkSource for R {
+    async fn read_chunk_data(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.read(out).await
+    }
+}
+
+/// chunked 帧 relay 的写侧。socket 写半走 blanket 实现；pipe 写端在 `xray-core` 适配。
+pub trait ChunkSink {
+    /// 写出全部 `bytes`。
+    fn write_chunk(&mut self, bytes: &[u8]) -> impl Future<Output = std::io::Result<()>>;
+}
+
+impl<W: AsyncWrite + Unpin> ChunkSink for W {
+    async fn write_chunk(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.write_all(bytes).await
+    }
+}
+
+/// chunk-size 行解析（Go `chunkedReader.beginChunk`）。
+///
+/// 顺序固定：先剥行尾 OWS，再丢弃 `;` 起的扩展（Go `removeChunkExtension` 不校验
+/// 扩展语法），最后按 `parseHexUint` 严判十六进制段——非空、全 hex、位数 ≤ 16
+/// （Go 在第 17 位报 "chunk length too large"）。不做前置空白容忍：`" 4"`、`"+4"`
+/// 与 Go 一致拒绝。
+fn parse_chunk_size_line(line: &str) -> std::io::Result<u64> {
+    let line = line.trim_end_matches([' ', '\t']);
+    let size_token = line.split(';').next().unwrap_or_default();
+    if size_token.is_empty() {
+        return Err(chunk_malformed(format!("empty chunk size: {line:?}")));
+    }
+    if size_token.len() > 16 {
+        return Err(chunk_malformed(format!("chunk size too large: {size_token:?}")));
+    }
+    let mut size: u64 = 0;
+    for byte in size_token.bytes() {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => {
+                return Err(chunk_malformed(format!("invalid byte in chunk size: {size_token:?}")));
+            },
+        };
+        size = (size << 4) | u64::from(digit);
+    }
+    Ok(size)
+}
+
+/// chunk framing 行的行尾判定（Go `readChunkLine`）：裸 LF / 行内 CR 都拒。
+fn parse_chunk_line(mut raw: Vec<u8>) -> std::io::Result<String> {
+    if raw.last() != Some(&b'\r') {
+        return Err(chunk_malformed("chunked line ends with bare LF"));
+    }
+    raw.pop();
+    if raw.contains(&b'\r') {
+        return Err(chunk_malformed("invalid CR in chunked line"));
+    }
+    Ok(latin1_decode(&raw))
+}
+
+/// trailer 行校验（与普通头共用 Go `textproto.ReadMIMEHeader` 校验器）：无冒号 /
+/// 非法字段名 / 值含 CTL / 首行即续行 → 拒。名字里的空格是 Go 刻意容忍
+/// （go.dev/issue/34540）。Go **不**禁止 CL/TE/Host 出现在 trailer（pinned 行为
+/// 实测接受），故这里不额外禁止，避免与对拍基准分叉。
+fn validate_chunk_trailer_line(line: &str, first: bool) -> std::io::Result<()> {
+    let malformed = |reason: &str| chunk_malformed(format!("{reason}: {line:?}"));
+    if line.starts_with([' ', '\t']) {
+        if first {
+            return Err(malformed("malformed MIME header initial line in chunked trailer"));
+        }
+        return if header_value_is_valid(line) {
+            Ok(())
+        } else {
+            Err(malformed("malformed MIME header line in chunked trailer"))
+        };
+    }
+    parse_header_line(line).map(|_| ()).map_err(|e| chunk_malformed(e.to_string()))
+}
+
+/// trailer 段整块读取 + 校验（到空行为止），返回不含终止空行的各行。
+async fn read_chunk_trailers<S: ChunkSource>(from: &mut S) -> std::io::Result<Vec<String>> {
+    let mut trailers = Vec::new();
+    let mut trailer_bytes = 0usize;
+    let mut first = true;
+    loop {
+        let line = parse_chunk_line(from.read_chunk_line_raw().await?)?;
+        // Latin-1 承载：char 数即原始字节数；+2 是行尾 CRLF。
+        trailer_bytes += line.chars().count() + 2;
+        if trailer_bytes > MAX_CHUNK_TRAILER_BYTES {
+            return Err(chunk_malformed("chunked trailer too large"));
+        }
+        if line.is_empty() {
+            return Ok(trailers);
+        }
+        validate_chunk_trailer_line(&line, first)?;
+        first = false;
+        trailers.push(line);
+    }
+}
+
+/// chunked 帧校验 + 原样转发（请求体 / 响应体、socket / pipe 通用，GH #613）。
+///
+/// 对齐 Go `net/http` 的 `chunkedReader`（`net/http/internal/chunked.go`）——帧先
+/// 校验后转发，坏帧不会以「合法 framing」的身份过境：
+/// - size 行：严格 CRLF（裸 LF / 行内 CR 拒），剥行尾 OWS、丢弃 `;` 扩展后按 `parseHexUint`
+///   严判十六进制（非空 / 全 hex / ≤ 16 位；`" 4"`、`"+4"` 拒）；
+/// - 数据后定界必须是精确 `\r\n`（Go `malformed chunked encoding`）；
+/// - trailer：逐行走与普通头同一套 MIME header 校验器（缺冒号 / 非法字段名 / 值含 CTL / 首行即续行
+///   → 拒），整块（≤ 4 KiB）校验通过后才连同终止块一起 写出——Go 的 body 读失败时连 `0\r\n` 都不发。
+///
+/// 合法帧逐字节原样转发（不解码重编码），到终止块为止、不等 EOF；终止块之后的
+/// 字节不属于本消息。错误统一为 `io::Error`：坏帧 `InvalidData`、截断
+/// `UnexpectedEof`，其余为底层 I/O 错误。
+pub async fn relay_chunked_frames<S, K>(from: &mut S, to: &mut K) -> std::io::Result<()>
+where
+    S: ChunkSource,
+    K: ChunkSink,
+{
+    // chunk 数据的流式拷贝缓冲：随帧循环复用，不逐帧分配。
+    let mut buf = [0u8; 8192];
+    loop {
+        let size_line = parse_chunk_line(from.read_chunk_line_raw().await?)?;
+        let size = parse_chunk_size_line(&size_line)?;
+        if size == 0 {
+            let trailers = read_chunk_trailers(from).await?;
+            to.write_chunk(&latin1_encode(&size_line)).await?;
+            to.write_chunk(b"\r\n").await?;
+            for line in &trailers {
+                to.write_chunk(&latin1_encode(line)).await?;
+                to.write_chunk(b"\r\n").await?;
+            }
+            to.write_chunk(b"\r\n").await?;
+            return Ok(());
+        }
+        to.write_chunk(&latin1_encode(&size_line)).await?;
+        to.write_chunk(b"\r\n").await?;
+        let mut remaining = size;
+        while remaining > 0 {
+            let want = buf.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+            let read = from.read_chunk_data(&mut buf[..want]).await?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("peer closed with {remaining} chunk data bytes remaining"),
+                ));
+            }
+            to.write_chunk(&buf[..read]).await?;
+            remaining -= read as u64;
+        }
+        // 数据后定界必须是精确 CRLF——坏定界不得当数据转发。
         let mut crlf = [0u8; 2];
-        from.read_exact(&mut crlf).await?;
-        to.write_all(&crlf).await?;
+        from.read_chunk_exact(&mut crlf).await?;
+        if crlf != *b"\r\n" {
+            return Err(chunk_malformed(
+                "malformed chunked encoding: chunk data not followed by CRLF",
+            ));
+        }
+        to.write_chunk(&crlf).await?;
     }
 }
 
@@ -1270,7 +1397,11 @@ where
     let dest = if method.eq_ignore_ascii_case("CONNECT") {
         // CONNECT 的 target 是 authority-form：`http.ReadRequest` 把它包成
         // `http://host:port` 再剥掉 scheme → URL.Host = authority → 同一条规则。
-        parse_host_port(&target, default_port)?
+        // `user:pass@` 归 URL.User（net/url `parseAuthority` 按 LastIndex('@') 切），
+        // 路由只认 `@` 之后——不剥会让 `user:pass@h:443` 命中 too-many-colons 断链，
+        // 而 Go 能通（GH #520）。
+        let authority = target.rsplit_once('@').map_or(target.as_str(), |(_, host)| host);
+        parse_host_port(authority, default_port)?
     } else {
         let host = resolve_request_host(&target, &headers)
             .ok_or_else(|| HttpProxyError::Protocol("missing Host header".into()))?;
@@ -1337,6 +1468,13 @@ where
                     "malformed MIME header initial line: {line:?}"
                 )));
             };
+            // 续行字节与普通值同一校验器（Go 把续行折进值后逐字节判
+            // `validHeaderValueByte`）：NUL/CTL 不得借 obs-fold 混入值（GH #527）。
+            if !header_value_is_valid(&line) {
+                return Err(HttpProxyError::Protocol(format!(
+                    "malformed MIME header line: {line:?}"
+                )));
+            }
             if let Some(value) = headers.get_mut(name).and_then(|values| values.last_mut()) {
                 value.push(' ');
                 value.push_str(trim_ows(&line));
@@ -1591,43 +1729,94 @@ pub(crate) fn parse_response_head(text: &str) -> std::result::Result<(u16, Strin
     parse_response_head_block(text).map(|(normalized, code, _)| (code, normalized))
 }
 
-/// 解析 `host:port` 字符串为 [`Destination`]。无端口时用 `default_port`。
-fn parse_host_port(host_port: &str, default_port: u16) -> Result<Destination> {
-    // 处理 IPv6 [::1]:443 格式
-    if let Some(rest) = host_port.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            let ipv6_str = &rest[..end];
-            let ip: Ipv6Addr = ipv6_str
-                .parse()
-                .map_err(|_| HttpProxyError::InvalidRequest(format!("invalid IPv6: {ipv6_str}")))?;
-            let port = rest[end + 1..]
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(default_port);
-            return Ok(Destination::tcp(Address::IPv6(ip), Port::new(port)));
-        }
-    }
-
-    // 普通 host:port
-    let (host, port) = match host_port.rfind(':') {
-        Some(idx) => {
-            let h = &host_port[..idx];
-            let p_str = &host_port[idx + 1..];
-            // p_str 可能是端口号，也可能是 IPv6 的一部分（如 ::1 无方括号）
-            match p_str.parse::<u16>() {
-                Ok(port) => (h, port),
-                Err(_) => (host_port, default_port),
-            }
-        },
-        None => (host_port, default_port),
-    };
-
-    let address = parse_host_to_address(host)?;
-    Ok(Destination::tcp(address, Port::new(port)))
+/// Go `net.SplitHostPort` 的失败分类（`ParseHost` 只对「missing port」回退）。
+enum SplitHostPortError {
+    /// "missing port in address"：Go `ParseHost` 回退「整串作为 host + 默认端口」。
+    MissingPort,
+    /// 其余失败（too many colons / missing ']' / unexpected bracket）：整条拒绝。
+    Other,
 }
 
-/// 把 host 字符串转换为 [`Address`]。按 IPv4 → IPv6 → Domain 顺序尝试。
+/// Go `net.SplitHostPort`（`net/ipsock.go`）：按**最后一个** `:` 切分。
+///
+/// host/port 用 Latin-1 字节承载——Go 全程按字节处理，非 ASCII 字节不能按
+/// UTF-8 索引切（会切在字符中间）。
+fn split_host_port(host_port: &str) -> std::result::Result<(String, String), SplitHostPortError> {
+    let bytes = latin1_encode(host_port);
+    let Some(colon) = bytes.iter().rposition(|&b| b == b':') else {
+        return Err(SplitHostPortError::MissingPort);
+    };
+    let (host, port);
+    if bytes.first() == Some(&b'[') {
+        let Some(end) = bytes.iter().position(|&b| b == b']') else {
+            return Err(SplitHostPortError::Other);
+        };
+        match end + 1 {
+            after if after == bytes.len() => return Err(SplitHostPortError::MissingPort),
+            after if after == colon => {},
+            after => {
+                return Err(if bytes[after] == b':' {
+                    SplitHostPortError::Other
+                } else {
+                    SplitHostPortError::MissingPort
+                });
+            },
+        }
+        if bytes[1..].contains(&b'[') || bytes[end + 1..].contains(&b']') {
+            return Err(SplitHostPortError::Other);
+        }
+        host = latin1_decode(&bytes[1..end]);
+        port = latin1_decode(&bytes[colon + 1..]);
+    } else {
+        if bytes[..colon].contains(&b':') {
+            return Err(SplitHostPortError::Other);
+        }
+        if bytes.contains(&b'[') || bytes.contains(&b']') {
+            return Err(SplitHostPortError::Other);
+        }
+        host = latin1_decode(&bytes[..colon]);
+        port = latin1_decode(&bytes[colon + 1..]);
+    }
+    Ok((host, port))
+}
+
+/// Go `strconv.Atoi` + `net.Port`（uint16）截断语义：`-1`→65535、`65536`→0、
+/// 超出 i64 → 拒。`+80`/前导零合法，空白/非十进制 → 拒。
+fn parse_port_suffix(raw: &str) -> Result<u16> {
+    raw.parse::<i64>()
+        .map(|port| port as u16)
+        .map_err(|_| HttpProxyError::InvalidRequest(format!("invalid port: {raw:?}")))
+}
+
+/// 解析 `host:port` 字符串为 [`Destination`]。无端口时用 `default_port`。
+///
+/// 对齐 Go Xray `http_proto.ParseHost`：默认端口由调用方给（CONNECT authority-form
+/// 无 scheme ⇒ 80）；显式端口非法**整条拒绝**（不再把整串降级成域名）；无方括号的
+/// IPv6（`::1:443`）按 Go `SplitHostPort` 的 too-many-colons 拒绝。
+fn parse_host_port(host_port: &str, default_port: u16) -> Result<Destination> {
+    let (host, raw_port) = match split_host_port(host_port) {
+        Ok(split) => split,
+        Err(SplitHostPortError::MissingPort) => {
+            // Go `ParseHost`：SplitHostPort 报 missing port → host = 原始整串。
+            let address = parse_host_to_address(host_port)?;
+            return Ok(Destination::tcp(address, Port::new(default_port)));
+        },
+        Err(SplitHostPortError::Other) => {
+            return Err(HttpProxyError::InvalidRequest(format!(
+                "invalid host:port authority: {host_port:?}"
+            )));
+        },
+    };
+    let port = if raw_port.is_empty() { default_port } else { parse_port_suffix(&raw_port)? };
+    Ok(Destination::tcp(parse_host_to_address(&host)?, Port::new(port)))
+}
+
+/// 把 host 字符串转换为 [`Address`]（Go `net.ParseAddress` 语义）。
+///
+/// 成对 `[...]` 先剥括号（`[::1]` → IPv6）；未成对括号原样留作域名
+/// （Go 侧 `[::1]x` 是 Domain）。IP → Domain 顺序与 Go 一致。
 fn parse_host_to_address(host: &str) -> Result<Address> {
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         return Ok(Address::IPv4(ip));
     }
@@ -1652,26 +1841,81 @@ fn parse_basic_auth(header_value: &str) -> Option<(String, String)> {
     Some((decoded_str[..sep].to_string(), decoded_str[sep + 1..].to_string()))
 }
 
-/// 手写 base64 解码（标准编码，含 padding）。对应 Go `base64.StdEncoding.DecodeString`。
+/// 手写 base64 解码，语义对齐 Go `base64.StdEncoding.DecodeString`（GH #623）。
 ///
-/// 避免 crate 级 base64 依赖（ponytail：15 行手写 < 加 Cargo.toml 依赖）。
+/// udf 为什么不适用：`std_ext::encode::base64_decode` 是 RFC 4648 规范语义（收
+/// no-pad、拒非规范尾位、拒 `\r\n`），与 Go `StdEncoding` 非 strict 语义三处相反
+/// ——直接用会把 Go 接受的凭据判成 407。Go 兼容语义属 Xray 语义（CLAUDE.md
+/// §3.5.1），不上浮 udf，归最近消费方。主仓其余 base64 用点（`base64` crate 的
+/// `STANDARD` engine）同样不是 Go 语义，无可直接复用件。
+///
+/// Go 非 strict 模式的确切规则（`encoding/base64` `decodeQuantum`）：
+/// - `\r`/`\n` 在任意位置跳过；
+/// - padding 必需且只在末尾：`j==2` 的第一个 `=` 后必须再来一个 `=`（跳换行）， `j==3` 的单个 `=`
+///   合法；padding 之后只剩换行，否则 trailing garbage；
+/// - 缺 padding 的 1/2/3 字符尾段一律拒；多余/四元组内 padding 拒；
+/// - 非 strict：末段零填充位非零也接受（与 Go 一致，勿加 strict 校验）。
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let input = input.trim_end_matches('=');
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for c in input.bytes() {
-        let val = TABLE.iter().position(|&t| t == c)? as u32;
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
+    let src = input.as_bytes();
+    let mut out = Vec::with_capacity(src.len() / 4 * 3);
+    let mut si = 0;
+    loop {
+        let mut quantum = [0u8; 4];
+        let mut dlen = 4;
+        let mut j = 0;
+        while j < 4 {
+            let Some(&byte) = src.get(si) else {
+                // 无 padding 收尾：只有四元组边界（j==0）是合法结束。
+                return if j == 0 { Some(out) } else { None };
+            };
+            si += 1;
+            if let Some(value) = TABLE.iter().position(|&t| t == byte) {
+                quantum[j] = value as u8;
+                j += 1;
+                continue;
+            }
+            if byte == b'\r' || byte == b'\n' {
+                continue;
+            }
+            if byte != b'=' {
+                return None;
+            }
+            match j {
+                0 | 1 => return None,
+                2 => {
+                    // 第一个 '=' 后必须再有一个 '='（Go 允许中间夹换行）。
+                    while matches!(src.get(si), Some(b'\r' | b'\n')) {
+                        si += 1;
+                    }
+                    if src.get(si) != Some(&b'=') {
+                        return None;
+                    }
+                    si += 1;
+                },
+                _ => {},
+            }
+            while matches!(src.get(si), Some(b'\r' | b'\n')) {
+                si += 1;
+            }
+            if si < src.len() {
+                return None; // trailing garbage
+            }
+            dlen = j;
+            break;
+        }
+        let val = u32::from(quantum[0]) << 18
+            | u32::from(quantum[1]) << 12
+            | u32::from(quantum[2]) << 6
+            | u32::from(quantum[3]);
+        out.push((val >> 16) as u8);
+        if dlen > 2 {
+            out.push((val >> 8) as u8);
+        }
+        if dlen > 3 {
+            out.push(val as u8);
         }
     }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -1693,6 +1937,33 @@ mod tests {
         assert_eq!(base64_decode("YWJjZA=="), Some(b"abcd".to_vec()));
         assert_eq!(base64_decode(""), Some(vec![]));
         assert_eq!(base64_decode("!!!"), None);
+        // GH #623：与 Go 1.27 `base64.StdEncoding.DecodeString` 实测逐条对齐
+        // （D:/tmp/goprobe）。padding 1/2/3 字节、换行容忍、tail bits 非 strict。
+        assert_eq!(base64_decode("YQ=="), Some(b"a".to_vec()));
+        assert_eq!(base64_decode("AB=="), Some(vec![0x00]));
+        assert_eq!(base64_decode("ABC="), Some(vec![0x00, 0x10]));
+        assert_eq!(base64_decode("dXNlcjpwYXN="), Some(b"user:pas".to_vec()));
+        assert_eq!(base64_decode("YWJjZA==\r\n"), Some(b"abcd".to_vec()));
+        assert_eq!(base64_decode("YWJj\r\nZA=="), Some(b"abcd".to_vec()));
+        // Go 拒绝：缺 padding、多余 padding、四元组内 padding、尾段 1 字符、trailing garbage
+        for bad in [
+            "YWJjZA=",
+            "YWJjZA",
+            "YWJjZ===",
+            "YWJjZA===",
+            "YW=j=",
+            "YWJjZA ==",
+            "dXNlcjpwYXNz====",
+            "dXNlcjpwYXNz=",
+            "====",
+            "aGVsbG8",
+            "aGVsbG8===",
+            "YWJjZA==YWJjZA==",
+            "YQ=",
+            "YQ",
+        ] {
+            assert!(base64_decode(bad).is_none(), "{bad:?} must be rejected like Go");
+        }
     }
 
     #[test]
@@ -1721,6 +1992,40 @@ mod tests {
         assert_eq!(d.port().value(), 443);
 
         assert!(parse_host_port("", 80).is_err());
+    }
+
+    /// GH #520：与 Go 1.27 + Xray v26.11.9 `http_proto.ParseHost` 实测逐条对齐
+    /// （D:/tmp/goprobe）。空端口走默认；显式端口按 `Atoi` + uint16 截断；
+    /// 非法端口整条拒；无方括号 IPv6 按 too-many-colons 拒。
+    #[test]
+    fn parse_host_port_matches_go_parse_host() {
+        let port = |authority: &str, default_port: u16| {
+            parse_host_port(authority, default_port).unwrap().port().value()
+        };
+        assert_eq!(port("example.com:", 8080), 8080, "Go: empty port -> default");
+        assert_eq!(port("example.com:+80", 1), 80, "Go Atoi accepts leading '+'");
+        assert_eq!(port("example.com:00080", 1), 80);
+        assert_eq!(port("example.com:-1", 1), 65535, "Go: Atoi(-1) -> Port(uint16) -1");
+        assert_eq!(port("example.com:65536", 1), 0, "Go: Port(uint16) truncates");
+
+        for bad in [
+            "example.com:abc",
+            "example.com: 80",
+            "example.com:99999999999999999999",
+            "example.com:80:90",
+            "::1",
+            "::1:443",
+            "[::1]:abc",
+            "user:pass@example.com:443",
+        ] {
+            assert!(parse_host_port(bad, 80).is_err(), "{bad:?} must be rejected like Go");
+        }
+
+        // Go `ParseAddress`：成对括号剥掉（[::1] → IPv6），未成对留作 Domain。
+        let d = parse_host_port("[::1]", 80).unwrap();
+        assert!(matches!(d.address(), Address::IPv6(_)), "port-less bracketed IPv6 stays IPv6");
+        let d = parse_host_port("[::1]x", 80).unwrap();
+        assert!(matches!(d.address(), Address::Domain(_)), "Go keeps '[::1]x' as a domain");
     }
 
     // ===== plain HTTP 转发辅助函数测试 =====
@@ -1971,6 +2276,53 @@ mod tests {
         let (_resp, result) = tcp_handshake(req, ServerConfig::default()).await;
         let hs = result.unwrap();
         assert_eq!(hs.headers.get("x-a").unwrap()[0], "v more");
+    }
+
+    /// GH #527：续行字节与普通值同校验器——CTL（如 NUL）不得借 obs-fold 混入值。
+    #[tokio::test]
+    async fn handshake_rejects_control_bytes_in_continuation() {
+        let req =
+            b"GET http://example.com/p HTTP/1.1\r\nHost: example.com\r\nX-A: v\r\n a\x00b\r\n\r\n";
+        let (_, result) = tcp_handshake(req, ServerConfig::default()).await;
+        assert!(result.is_err(), "control byte in obs-fold continuation must be rejected");
+    }
+
+    /// GH #527：无冒号行 / 非法字段名 / 值含 CTL 一律断链（Go ReadRequest 失败，
+    /// 不回响应），不得静默丢弃后继续转发。
+    #[tokio::test]
+    async fn handshake_rejects_malformed_header_lines() {
+        for req in [
+            &b"GET http://example.com/p HTTP/1.1\r\nHost: example.com\r\nNoColonLine\r\n\r\n"[..],
+            &b"GET http://example.com/p HTTP/1.1\r\nHost: example.com\r\nHo\tst: x\r\n\r\n"[..],
+            &b"GET http://example.com/p HTTP/1.1\r\nHost: example.com\r\nX: a\x7fb\r\n\r\n"[..],
+        ] {
+            let (resp, result) = tcp_handshake(req, ServerConfig::default()).await;
+            assert!(result.is_err(), "{req:?} must be rejected like Go");
+            assert!(resp.is_empty(), "Go closes without a response: {resp:?}");
+        }
+    }
+
+    /// GH #520：CONNECT authority 的 `user:pass@` 归 URL.User（Go `url.Parse`），
+    /// 路由只认 `@` 之后的 host:port。
+    #[tokio::test]
+    async fn handshake_connect_strips_userinfo_like_go() {
+        let req =
+            b"CONNECT user:pass@example.com:443 HTTP/1.1\r\nHost: user:pass@example.com:443\r\n\r\n";
+        let (resp, result) = tcp_handshake(req, ServerConfig::default()).await;
+        let hs = result.unwrap();
+        assert_eq!(hs.dest.address().as_domain(), Some("example.com"));
+        assert_eq!(hs.dest.port().value(), 443);
+        assert!(resp.contains("200 Connection established"), "got: {resp}");
+    }
+
+    /// GH #520：显式非法端口整条拒绝（Go `url.Parse`/`ParseHost` 失败 → 断链无响应），
+    /// 不再把 `example.com:abc` 当域名转发。
+    #[tokio::test]
+    async fn handshake_connect_rejects_invalid_port_like_go() {
+        let req = b"CONNECT example.com:abc HTTP/1.1\r\n\r\n";
+        let (resp, result) = tcp_handshake(req, ServerConfig::default()).await;
+        assert!(result.is_err());
+        assert!(resp.is_empty(), "Go closes without a response: {resp:?}");
     }
 
     #[tokio::test]
@@ -2812,6 +3164,87 @@ mod tests {
         .await;
         assert!(client_resp.starts_with("HTTP/1.1 400"), "got: {client_resp}");
         assert_eq!(outcome, PlainOutcome::Close);
+    }
+
+    /// GH #613：坏数据定界不得被当数据转发——整条走 400 路径。
+    #[tokio::test]
+    async fn plain_http_h11_bad_chunk_delimiter_returns_400() {
+        let (_upstream, client_resp, outcome) = run_plain_http(
+            HttpVersion::H11,
+            &[("transfer-encoding", "chunked"), ("host", "127.0.0.1")],
+            b"5\r\nhelloXX0\r\n\r\n",
+        )
+        .await;
+        assert!(client_resp.starts_with("HTTP/1.1 400"), "got: {client_resp}");
+        assert_eq!(outcome, PlainOutcome::Close);
+    }
+
+    /// GH #613：chunk 帧语法对齐 Go `net/http/internal` chunkedReader——size 行
+    /// 严格十六进制（扩展丢弃、行尾 OWS 容忍）、数据后必须精确 CRLF、trailer
+    /// 行走 MIME header 校验器。读侧两种形态（`BufReader` / 裸 `AsyncRead`）与
+    /// 请求/响应方向共用同一 [`relay_chunked_frames`]。
+    #[tokio::test]
+    async fn relay_chunked_frames_matches_go_chunk_grammar() {
+        async fn run_buffered(input: &[u8]) -> (std::io::Result<()>, Vec<u8>) {
+            let mut from = BufReader::new(input);
+            let mut out = Vec::new();
+            (relay_chunked_frames(&mut from, &mut out).await, out)
+        }
+        async fn run_unbuffered(input: &[u8]) -> (std::io::Result<()>, Vec<u8>) {
+            let mut from = input;
+            let mut out = Vec::new();
+            (relay_chunked_frames(&mut from, &mut out).await, out)
+        }
+
+        for input in [
+            &b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"[..],
+            &b"4;foo=bar\r\nWiki\r\n0;ext\r\n\r\n"[..],
+            &b"4 \r\nWiki\r\n0\r\n\r\n"[..],
+            &b"004\r\nWiki\r\n0\r\n\r\n"[..],
+            &b"4\r\nWiki\r\n0\r\nX-Trailer: yes\r\n\r\n"[..],
+            &b"4\r\nWiki\r\n0\r\nBad Name: x\r\n\r\n"[..],
+            &b"4\r\nWiki\r\n0\r\nContent-Length: 5\r\n\r\n"[..],
+            // 非 UTF-8 trailer 值逐字节保真（Latin-1 往返，bd t3lzr）
+            &b"4\r\nWiki\r\n0\r\nX-Trailer: caf\xe9\r\n\r\n"[..],
+        ] {
+            for (result, out) in [run_buffered(input).await, run_unbuffered(input).await] {
+                assert!(result.is_ok(), "{input:?} -> {result:?}");
+                assert_eq!(out, input, "valid frames must be relayed verbatim");
+            }
+        }
+
+        for input in [
+            &b"4\r\nWikiXX0\r\n\r\n"[..],
+            &b"4\r\nWiki\n\r0\r\n\r\n"[..],
+            &b"4\r\nWiki\r\n0\r\nBadTrailer\r\n\r\n"[..],
+            &b"4\r\nWiki\r\n0\r\nX: a\x01b\r\n\r\n"[..],
+            &b"4\r\nWiki\r\n0\r\n bad: fold\r\n\r\n"[..],
+            &b"+4\r\nWiki\r\n0\r\n\r\n"[..],
+            &b" 4\r\nWiki\r\n0\r\n\r\n"[..],
+            &b"zz\r\nWiki\r\n0\r\n\r\n"[..],
+            &b"4\nWiki\r\n0\r\n\r\n"[..],
+            &b"FFFFFFFFFFFFFFFFF\r\nWiki\r\n0\r\n\r\n"[..],
+        ] {
+            for (result, out) in [run_buffered(input).await, run_unbuffered(input).await] {
+                assert!(result.is_err(), "{input:?} must be rejected");
+                assert!(!out.ends_with(b"XX"), "bad delimiter must not be forwarded: {out:?}");
+                assert!(!out.ends_with(b"BadTrailer\r\n"), "bad trailer must not be forwarded");
+            }
+        }
+
+        // 任意边界截断（size 行 / 数据 / 定界 / 终止块 / trailer）都是错误，不得静默补齐。
+        let full = b"4\r\nWiki\r\n0\r\nX: y\r\n\r\n";
+        for cut in 1..full.len() {
+            let (result, _) = run_unbuffered(&full[..cut]).await;
+            assert!(result.is_err(), "truncated at byte {cut} must be rejected");
+        }
+
+        // 不预读：终止块之后的字节（流水线上的下一请求）必须原封不动留在读侧。
+        let mut from = &b"4\r\nWiki\r\n0\r\n\r\nGET /next HTTP/1.1\r\n"[..];
+        let mut out = Vec::new();
+        relay_chunked_frames(&mut from, &mut out).await.unwrap();
+        assert_eq!(out, b"4\r\nWiki\r\n0\r\n\r\n");
+        assert_eq!(from, b"GET /next HTTP/1.1\r\n");
     }
 
     /// GH #606：TE 判定与 Go `transferReader.parseTransferEncoding` 同语义——
