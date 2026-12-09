@@ -34,6 +34,39 @@ use crate::{
     error::{HttpUpgradeError, Result},
 };
 
+/// RFC 9110 `tchar`（Go `net/http` header field-name token 集）。
+pub(crate) fn is_tchar(c: u8) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Go `httpguts.ValidHeaderFieldName`：非空 token。
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_tchar)
+}
+
+/// Go `httpguts.ValidHeaderFieldValue`：HTAB / SP / VCHAR / obs-text 之外一律非法
+/// （CR/LF/NUL 等 CTL 与 DEL 被拒）。CRLF 注入面在序列化前拦下（GH #514）。
+pub(crate) fn valid_header_value(value: &str) -> bool {
+    !value.bytes().any(|c| c != b'\t' && (c < 0x20 || c == 0x7f))
+}
+
 /// 构造 HTTP/1.1 GET upgrade 请求字节流。
 ///
 /// - `host`：HTTP `Host` header 值（不可空，由调用方保证，三级回退见
@@ -46,11 +79,25 @@ use crate::{
 /// → 浏览器伪装（`TryDefaultHeadersWith(header, "ws")`，"ws" 是 variant 名）
 /// → `Connection`/`Upgrade` Set 覆盖 → `Sec-WebSocket-*` 缺省时补齐
 /// （Go 0fc37920 dialer.go:102-110）。
-#[must_use]
-pub fn build_upgrade_request(host: &str, config: &Config) -> Vec<u8> {
+///
+/// # Errors
+/// [`HttpUpgradeError::InvalidHttpFormat`]：Host / path / 任一头名或头值非法
+/// （token 语法或 CR/LF/NUL 等禁字节）。校验先于序列化，退回错误而不是静默剥改
+/// 框架字节。
+pub fn build_upgrade_request(host: &str, config: &Config) -> Result<Vec<u8>> {
+    if !valid_header_value(host) {
+        return Err(HttpUpgradeError::InvalidHttpFormat(format!("invalid Host value: {host:?}")));
+    }
+    let path = config.normalized_path();
+    // Go `req.Write` 用 `URL.RequestURI()`（对 path 做 percent 编码）；本实现按
+    // 原字节写请求行，因此拒绝会被拆成请求行分隔符的字节（SP/CTL/DEL）。
+    if path.bytes().any(|c| c <= 0x20 || c == 0x7f) {
+        return Err(HttpUpgradeError::InvalidHttpFormat(format!("invalid request path: {path:?}")));
+    }
     // 1. 用户自定义 header（Go dialer.go:96-98 AddHeader 循环）。
     let mut headers: Vec<(String, String)> =
         config.header.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+
     // 2. 浏览器伪装（Go dialer.go:99）：UA 缺省 → Chrome 全套；UA 为浏览器 枚举值 →
     //    对应伪装；其他自定义 UA → 原样保留。
     try_default_headers_with(&mut headers, "ws");
@@ -71,17 +118,28 @@ pub fn build_upgrade_request(host: &str, config: &Config) -> Vec<u8> {
     let mut buf = Vec::with_capacity(512);
     // 请求行
     buf.extend_from_slice(b"GET ");
-    buf.extend_from_slice(config.normalized_path().as_bytes());
+    buf.extend_from_slice(path.as_bytes());
     buf.extend_from_slice(b" HTTP/1.1\r\n");
     // Host 由调用方提供（配置/ServerName/拨号地址三级回退）
     write_header(&mut buf, "Host", host);
-    // 其余 header（对 HTTP 语义顺序无关；Go 侧经 req.Write 排序输出）
+    // 其余 header（对 HTTP 语义顺序无关；Go 侧经 req.Write 排序输出）。
+    // 序列化前逐个校验：非法名/值（CR/LF/NUL 等）退回错误，不静默剥改（GH #514）。
     for (key, value) in &headers {
+        if !valid_header_name(key) {
+            return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                "invalid header name: {key:?}"
+            )));
+        }
+        if !valid_header_value(value) {
+            return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                "invalid header value for {key:?}: {value:?}"
+            )));
+        }
         write_header(&mut buf, key, value);
     }
     // 终止空行
     buf.extend_from_slice(b"\r\n");
-    buf
+    Ok(buf)
 }
 
 /// 写入一行 header：`key: value\r\n`。
@@ -186,7 +244,7 @@ mod tests {
     #[test]
     fn build_request_basic_format() {
         let cfg = make_config("/ws");
-        let bytes = build_upgrade_request("example.com", &cfg);
+        let bytes = build_upgrade_request("example.com", &cfg).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(s.starts_with("GET /ws HTTP/1.1\r\n"));
         assert!(s.contains("Host: example.com\r\n"));
@@ -211,7 +269,7 @@ mod tests {
     #[test]
     fn build_request_normalizes_path() {
         let cfg = make_config("noLeadingSlash");
-        let bytes = build_upgrade_request("h", &cfg);
+        let bytes = build_upgrade_request("h", &cfg).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(s.starts_with("GET /noLeadingSlash HTTP/1.1\r\n"));
     }
@@ -221,17 +279,45 @@ mod tests {
         let mut cfg = make_config("/ws");
         cfg.header.insert("X-Token".into(), "abc".into());
         cfg.header.insert("X-Real-Ip".into(), "1.2.3.4".into());
-        let bytes = build_upgrade_request("example.com", &cfg);
+        let bytes = build_upgrade_request("example.com", &cfg).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(s.contains("X-Token: abc\r\n"));
         assert!(s.contains("X-Real-Ip: 1.2.3.4\r\n"));
+    }
+
+    /// GH #514：配置头先校验后序列化——CRLF 注入 / 非法 token 名 / 控制字节值
+    /// 一律返回错误，不静默剥改框架字节。
+    #[test]
+    fn build_request_rejects_invalid_header_bytes() {
+        let mut cfg = make_config("/ws");
+        cfg.header.insert("X-Token".into(), "abc\r\nInjected: 1".into());
+        let err = build_upgrade_request("example.com", &cfg).unwrap_err();
+        assert!(matches!(err, HttpUpgradeError::InvalidHttpFormat(_)), "{err:?}");
+
+        let mut cfg = make_config("/ws");
+        cfg.header.insert("Bad Name".into(), "v".into());
+        assert!(build_upgrade_request("example.com", &cfg).is_err());
+
+        let mut cfg = make_config("/ws");
+        cfg.header.insert("Bad:Name".into(), "v".into());
+        assert!(build_upgrade_request("example.com", &cfg).is_err());
+
+        let mut cfg = make_config("/ws");
+        cfg.header.insert("X-Token".into(), "a\0b".into());
+        assert!(build_upgrade_request("example.com", &cfg).is_err());
+
+        let cfg = make_config("/ws");
+        assert!(build_upgrade_request("evil\r\nHost: x", &cfg).is_err());
+
+        let cfg = make_config("/bad path");
+        assert!(build_upgrade_request("example.com", &cfg).is_err());
     }
 
     #[test]
     fn custom_user_agent_is_preserved_without_masquerade() {
         let mut cfg = make_config("/ws");
         cfg.header.insert("User-Agent".into(), "my-agent/1.2".into());
-        let bytes = build_upgrade_request("example.com", &cfg);
+        let bytes = build_upgrade_request("example.com", &cfg).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(s.contains("User-Agent: my-agent/1.2\r\n"));
         assert!(!s.contains("Sec-Fetch-"), "no masquerade for custom UA");
@@ -242,7 +328,7 @@ mod tests {
     fn chrome_enum_user_agent_gets_full_masquerade() {
         let mut cfg = make_config("/ws");
         cfg.header.insert("User-Agent".into(), "chrome".into());
-        let bytes = build_upgrade_request("example.com", &cfg);
+        let bytes = build_upgrade_request("example.com", &cfg).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(
             s.contains("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
@@ -257,7 +343,7 @@ mod tests {
         let mut cfg = make_config("/ws");
         cfg.header.insert("Connection".into(), "keep-alive".into());
         cfg.header.insert("Upgrade".into(), "h2c".into());
-        let bytes = build_upgrade_request("example.com", &cfg);
+        let bytes = build_upgrade_request("example.com", &cfg).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(!s.contains("keep-alive"), "user Connection overridden");
         assert!(!s.contains("h2c"), "user Upgrade overridden");
@@ -274,7 +360,7 @@ mod tests {
     fn build_request_adds_sec_websocket_handshake_headers() {
         // Go 0fc37920：缺省补随机 key（16B → 24 字符 base64，尾 "=="）+ 版本 13。
         let cfg = make_config("/ws");
-        let bytes = build_upgrade_request("example.com", &cfg);
+        let bytes = build_upgrade_request("example.com", &cfg).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(header_value(s, "Sec-WebSocket-Version"), Some("13"));
         let key = header_value(s, "Sec-WebSocket-Key").expect("key injected by default");
@@ -285,8 +371,8 @@ mod tests {
     #[test]
     fn build_request_key_is_random_per_call() {
         let cfg = make_config("/ws");
-        let bytes_a = build_upgrade_request("example.com", &cfg);
-        let bytes_b = build_upgrade_request("example.com", &cfg);
+        let bytes_a = build_upgrade_request("example.com", &cfg).unwrap();
+        let bytes_b = build_upgrade_request("example.com", &cfg).unwrap();
         let a = std::str::from_utf8(&bytes_a).unwrap();
         let b = std::str::from_utf8(&bytes_b).unwrap();
         assert_ne!(header_value(a, "Sec-WebSocket-Key"), header_value(b, "Sec-WebSocket-Key"));
@@ -298,7 +384,7 @@ mod tests {
         let mut cfg = make_config("/ws");
         cfg.header.insert("Sec-WebSocket-Key".into(), "dGhlIHNhbXBsZSBub25jZQ==".into());
         cfg.header.insert("Sec-WebSocket-Version".into(), "8".into());
-        let bytes = build_upgrade_request("example.com", &cfg);
+        let bytes = build_upgrade_request("example.com", &cfg).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(header_value(s, "Sec-WebSocket-Key"), Some("dGhlIHNhbXBsZSBub25jZQ=="));
         assert_eq!(s.matches("Sec-WebSocket-Key:").count(), 1);
@@ -384,7 +470,7 @@ mod tests {
     fn roundtrip_request_response_through_real_socket_simulation() {
         // 客户端构造请求 → 服务端解析 → 服务端构造响应 → 客户端解析。
         let cfg = make_config("/ws");
-        let req = build_upgrade_request("example.com", &cfg);
+        let req = build_upgrade_request("example.com", &cfg).unwrap();
         assert!(!req.is_empty());
 
         let resp = b"HTTP/1.1 101 Switching Protocols\r\n\

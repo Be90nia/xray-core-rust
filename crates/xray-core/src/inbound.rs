@@ -831,9 +831,16 @@ pub(crate) async fn serve_mixed_conn<S>(
                         let _ = handle_udp_associate(temp_udp, udp_handler, udp_idle).await;
                     })
                     .at_shutdown_handle("mixed udp associate relay");
-                // 控制连接 EOF/错误（客户端关闭）即终止 relay
+                // 控制连接持续排空直到真实 EOF/错误（Go `handleUDP` 的
+                // `io.Copy(buf.DiscardBytes, c)`）：控制通道上的任意字节不得终止
+                // relay，只有控制连接关闭才结束（GH #510）。
                 let mut drop_buf = [0u8; 64];
-                let _ = stream.read(&mut drop_buf).await;
+                loop {
+                    match stream.read(&mut drop_buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
                 if let Some(relay) = relay {
                     relay.abort();
                 }
@@ -10246,6 +10253,83 @@ mod tests {
                 .unwrap();
         let (_src, payload) = decode_udp_packet(&rbuf[..n]).unwrap();
         assert_eq!(payload, b"via-mixed-dispatch");
+    }
+
+    /// GH #510：控制连接上的任意字节不得终止 UDP relay（Go `handleUDP` 是
+    /// `io.Copy(buf.DiscardBytes, c)`，只有控制连接关闭才返回）；控制连接 EOF
+    /// 后 relay 必须及时结束。
+    #[tokio::test]
+    async fn mixed_socks_udp_associate_survives_control_bytes() {
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(Arc::new(MarkerUdpDispatch { marker: b"alive" })
+            as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let socks_cfg = Arc::new(parse_socks_server_config(br#"{"udp":true}"#).unwrap());
+        let http_cfg = Arc::new(HttpServerConfig::default());
+        tokio::spawn(async move {
+            let _ = serve_mixed(
+                listener,
+                ohm,
+                socks_cfg,
+                http_cfg,
+                Some(std::time::Duration::from_secs(5)),
+                std::time::Duration::from_secs(300),
+                test_plugin_ctx("mixed-ctrl"),
+            )
+            .await;
+        });
+
+        let mut ctrl = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method_resp = [0u8; 2];
+        ctrl.read_exact(&mut method_resp).await.unwrap();
+        assert_eq!(method_resp, [0x05, 0x00]);
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut reply = [0u8; 10];
+        ctrl.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x00, "UDP ASSOCIATE must succeed");
+        let relay_addr = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            u16::from_be_bytes([reply[8], reply[9]]),
+        );
+
+        // 控制通道写普通字节：旧实现一次 read 后即 abort relay。
+        ctrl.write_all(b"keepalive-bytes").await.unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = SocksAddr { host: Host::Ipv4(Ipv4Addr::new(8, 8, 8, 8)), port: 53 };
+        let frame = encode_udp_packet(&target, b"ping").unwrap();
+        client.send_to(&frame, relay_addr).await.unwrap();
+        let mut rbuf = [0u8; 1500];
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.recv_from(&mut rbuf))
+                .await
+                .expect("relay must survive control-channel bytes")
+                .unwrap();
+        let (_src, payload) = decode_udp_packet(&rbuf[..n]).unwrap();
+        assert_eq!(payload, b"alive");
+
+        // 控制连接 EOF → relay 及时终止：再发一包不应有成功响应（超时，或
+        // Windows 上对已关闭 UDP 端口的 ICMP 反馈把 recv 变成 Err）。
+        drop(ctrl);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        client.send_to(&frame, relay_addr).await.unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            client.recv_from(&mut rbuf),
+        )
+        .await;
+        assert!(
+            !matches!(res, Ok(Ok((n, _))) if n > 0),
+            "relay must terminate after control connection EOF, got: {res:?}"
+        );
     }
 
     /// z8i0：plain HTTP 上游被 dispatch 层立即中断（dial 失败/no handler 形态）

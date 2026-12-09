@@ -18,6 +18,7 @@ use sha1::{Digest, Sha1};
 
 use crate::{
     config::Config,
+    dialer::{is_tchar, valid_header_value},
     error::{HttpUpgradeError, Result},
 };
 
@@ -39,7 +40,9 @@ pub struct UpgradeRequest {
 /// 入参 `bytes` 应包含完整请求头（`\r\n\r\n` 结束）。
 /// 返回解析后的 [`UpgradeRequest`]。
 ///
-/// 对应 Go `hub.go::server.upgrade`（请求部分）+ host/path 校验。
+/// 对应 Go `hub.go::server.upgrade`（请求部分）+ host/path 校验；请求行/头行的
+/// 语法与严格度对齐 `http.ReadRequest`（`net/http` + `net/textproto`），path 比对
+/// 用 Go `req.URL.Path` 语义（query 剥离 + percent 解码），见 GH #509。
 pub fn parse_upgrade_request(bytes: &[u8], config: &Config) -> Result<UpgradeRequest> {
     let sep = find_header_end(bytes).ok_or_else(|| {
         HttpUpgradeError::InvalidHttpFormat("missing \\r\\n\\r\\n terminator".into())
@@ -47,55 +50,94 @@ pub fn parse_upgrade_request(bytes: &[u8], config: &Config) -> Result<UpgradeReq
     let head = std::str::from_utf8(&bytes[..sep])
         .map_err(|e| HttpUpgradeError::InvalidHttpFormat(format!("non-utf8 request: {e}")))?;
     let mut lines = head.split("\r\n");
-    let request_line =
-        lines.next().ok_or_else(|| HttpUpgradeError::InvalidHttpFormat("empty request".into()))?;
-    // 请求行 "GET <path> HTTP/1.1"
-    let req_parts: Vec<&str> = request_line.splitn(3, ' ').collect();
-    if req_parts.len() != 3 {
-        return Err(HttpUpgradeError::InvalidHttpFormat(format!(
-            "malformed request line: {request_line:?}"
-        )));
-    }
-    if req_parts[0] != "GET" {
-        return Err(HttpUpgradeError::InvalidHttpFormat(format!(
-            "expected GET, got {:?}",
-            req_parts[0]
-        )));
-    }
-    let path = req_parts[1].to_string();
-
-    // 收集 header
-    let mut headers: HashMap<String, String> = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key_lower = k.trim().to_ascii_lowercase();
-            let value = v.trim().to_string();
-            // 多值 header 用逗号拼接（与 HTTP 标准一致）。
-            headers
-                .entry(key_lower)
-                .and_modify(|existing| {
-                    existing.push(',');
-                    existing.push_str(&value);
-                })
-                .or_insert(value);
+    // Go `http.readRequest`：跳过请求行前的空行。
+    let request_line = loop {
+        match lines.next() {
+            Some("") => continue,
+            Some(line) => break line,
+            None => return Err(HttpUpgradeError::InvalidHttpFormat("empty request".into())),
         }
+    };
+    let (method, target, _version) = parse_request_line(request_line)?;
+    if method != "GET" {
+        return Err(HttpUpgradeError::InvalidHttpFormat(format!("expected GET, got {method:?}")));
+    }
+    let (raw_path, url_host) = split_request_target(target)?;
+    let path_bytes = percent_decode_path(&raw_path)?;
+
+    // 头行严格解析：必须有合法 token 名与冒号、值禁 CTL；行首 SP/HTAB 是
+    // obs-fold 续行（Go `readContinuedLineSlice`：trim 后单空格拼接）。
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with([' ', '\t']) {
+            let Some((_, value)) = pairs.last_mut() else {
+                return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                    "malformed MIME header initial line: {line:?}"
+                )));
+            };
+            if !valid_header_value(line) {
+                return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                    "malformed MIME header line: {line:?}"
+                )));
+            }
+            value.push(' ');
+            value.push_str(trim_ows(line));
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                "malformed MIME header line: {line:?}"
+            )));
+        };
+        // Go `canonicalMIMEHeaderKey`：非空且只含 token 字节（容忍名里空格，
+        // go.dev/issue/34540）。
+        if name.is_empty() || !name.bytes().all(|c| is_tchar(c) || c == b' ') {
+            return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                "malformed MIME header key: {name:?}"
+            )));
+        }
+        if !valid_header_value(value) {
+            return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                "malformed MIME header line: {line:?}"
+            )));
+        }
+        pairs.push((trim_ows(name).to_ascii_lowercase(), trim_ows(value).to_string()));
+    }
+    // Go `http.ReadRequest`：多个 Host 头 → "too many Host headers" 断链。
+    if pairs.iter().filter(|(name, _)| name.as_str() == "host").count() > 1 {
+        return Err(HttpUpgradeError::InvalidHttpFormat("too many Host headers".into()));
+    }
+    // Go `Header.Get` = 该字段首个值（重复字段保留首值，供 Connection/Upgrade/
+    // XFF 判定）。
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for (name, value) in pairs {
+        headers.entry(name).or_insert(value);
     }
 
-    // 提取 Host（首个 Host header，与 Go http.Request.Host 一致）。
-    let host = headers.get("host").cloned().unwrap_or_default();
+    // Go `http.readRequest`：绝对 URI 的 URL.Host 优先，否则取 Host 头。
+    let host = url_host
+        .filter(|h| !h.is_empty())
+        .or_else(|| headers.get("host").cloned())
+        .unwrap_or_default();
 
     // 校验 Host（如果 config 配置了 host）。
     if !config.host.is_empty() && !is_valid_http_host(&host, &config.host) {
         return Err(HttpUpgradeError::BadHost { host });
     }
 
-    // 校验 Path。
+    // 校验 Path：比对 `req.URL.Path`（query 已剥离、percent 已解码）。
     let expected_path = config.normalized_path();
-    if path != expected_path {
-        return Err(HttpUpgradeError::BadPath { path });
+    if path_bytes != expected_path.as_bytes() {
+        return Err(HttpUpgradeError::BadPath {
+            path: String::from_utf8_lossy(&path_bytes).into_owned(),
+        });
     }
+    let path = expected_path;
 
-    // 校验 Connection / Upgrade header。
+    // 校验 Connection / Upgrade header（Go `Header.Get` → 首值）。
     let connection = headers.get("connection").cloned().unwrap_or_default();
     let upgrade = headers.get("upgrade").cloned().unwrap_or_default();
     if !connection.eq_ignore_ascii_case("upgrade") || !upgrade.eq_ignore_ascii_case("websocket") {
@@ -107,6 +149,152 @@ pub fn parse_upgrade_request(bytes: &[u8], config: &Config) -> Result<UpgradeReq
         headers.get("x-forwarded-for").map(|v| parse_x_forwarded_for(v)).unwrap_or_default();
 
     Ok(UpgradeRequest { path, host, headers, forwarded_for })
+}
+
+/// Go `net/http.parseRequestLine` + `ParseHTTPVersion`：单空格两次切分，方法须为
+/// token，版本须为 8 字节 `HTTP/<digit>.<digit>`。
+fn parse_request_line(line: &str) -> Result<(&str, &str, &str)> {
+    let malformed =
+        || HttpUpgradeError::InvalidHttpFormat(format!("malformed request line: {line:?}"));
+    let (method, rest) = line.split_once(' ').ok_or_else(malformed)?;
+    let (target, version) = rest.split_once(' ').ok_or_else(malformed)?;
+    if method.is_empty() || !method.bytes().all(is_tchar) || target.is_empty() {
+        return Err(malformed());
+    }
+    let v = version.as_bytes();
+    if v.len() != 8
+        || &v[..5] != b"HTTP/"
+        || !v[5].is_ascii_digit()
+        || v[6] != b'.'
+        || !v[7].is_ascii_digit()
+    {
+        return Err(malformed());
+    }
+    Ok((method, target, version))
+}
+
+/// 从请求目标解析 `(URL.Path 原始段, URL.Host)`，对齐 Go `url.ParseRequestURI`：
+/// 只接受 absolute URI 或 path-absolute；query 用首个 `?` 剥离（fragment 按 Go
+/// 注释「假定无 `#` 后缀」，`#` 属 path 字节）。
+fn split_request_target(target: &str) -> Result<(String, Option<String>)> {
+    // Go `stringContainsCTLByte`：CTL 字节在 URL 中非法。
+    if target.bytes().any(|c| c < 0x20 || c == 0x7f) {
+        return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+            "invalid control character in request target: {target:?}"
+        )));
+    }
+    if target == "*" {
+        return Ok(("*".into(), None));
+    }
+    let (scheme, rest) = split_scheme(target);
+    // query 在 authority 之前切分（Go `strings.Cut(rest, "?")`）。
+    let (path_and_authority, _query) = rest.split_once('?').unwrap_or((rest, Default::default()));
+    let (raw_path, host) = match scheme {
+        Some(_) => match path_and_authority.strip_prefix("//") {
+            Some(after) => match after.find('/') {
+                Some(idx) => (&after[idx..], Some(parse_url_host(&after[..idx])?)),
+                None => ("", Some(parse_url_host(after)?)),
+            },
+            // 无 authority 的绝对 URI：host 空（Go `OmitHost`），Path 即剩余部分。
+            None => (path_and_authority, None),
+        },
+        None => {
+            if !path_and_authority.starts_with('/') {
+                return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                    "invalid URI for request: {target:?}"
+                )));
+            }
+            (path_and_authority, None)
+        },
+    };
+    Ok((raw_path.to_string(), host))
+}
+
+/// Go `url.getScheme`：`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`；不匹配
+/// 时整串按无 scheme 处理。
+fn split_scheme(target: &str) -> (Option<&str>, &str) {
+    let Some((candidate, rest)) = target.split_once(':') else { return (None, target) };
+    let mut chars = candidate.bytes();
+    let Some(first) = chars.next() else { return (None, target) };
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    {
+        return (None, target);
+    }
+    (Some(candidate), rest)
+}
+
+/// Go `url.parseAuthority` + `parseHost`：剥 userinfo，校验 IP-literal 方括号与
+/// `:port`（空或纯数字）形态。
+fn parse_url_host(authority: &str) -> Result<String> {
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                "invalid IP-literal in request target: {host:?}"
+            )));
+        };
+        if !valid_optional_port(&rest[end + 1..]) {
+            return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                "invalid port in request target: {host:?}"
+            )));
+        }
+    } else if let Some(idx) = host.rfind(':') {
+        if !valid_optional_port(&host[idx..]) {
+            return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                "invalid port in request target: {host:?}"
+            )));
+        }
+    }
+    Ok(host.to_string())
+}
+
+/// Go `url.validOptionalPort`：空串或 `:` + 纯十进制数字。
+fn valid_optional_port(s: &str) -> bool {
+    match s.strip_prefix(':') {
+        Some(port) => port.bytes().all(|b| b.is_ascii_digit()),
+        None => s.is_empty(),
+    }
+}
+
+/// Go `url.setPath` 的 percent 解码（`unescape(..., encodePath)`）：`%XX` 非法即
+/// 拒；其余字节原样保留（`+` 在 path 里不是空格）。
+fn percent_decode_path(raw: &str) -> Result<Vec<u8>> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).and_then(|b| hex_val(*b)),
+                bytes.get(i + 2).and_then(|b| hex_val(*b)),
+            ) else {
+                return Err(HttpUpgradeError::InvalidHttpFormat(format!(
+                    "invalid URL escape in request target: {raw:?}"
+                )));
+            };
+            out.push(hi << 4 | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Go `textproto.trimString(..., " \t")`。
+fn trim_ows(s: &str) -> &str {
+    s.trim_matches([' ', '\t'])
 }
 
 /// RFC 6455 全局 GUID，参与 `Sec-WebSocket-Accept` 计算
@@ -278,6 +466,99 @@ mod tests {
         assert!(matches!(err, HttpUpgradeError::InvalidHttpFormat(_)));
     }
 
+    /// GH #509：path 用 Go `req.URL.Path` 语义——query 剥离、percent 解码。
+    #[test]
+    fn parse_path_uses_go_url_path_semantics() {
+        let cfg = make_config("", "/ws");
+        for path in ["/ws?x=1", "/%77s", "/ws?next=/other"] {
+            let bytes = make_request("h", path);
+            let req = parse_upgrade_request(&bytes, &cfg).unwrap();
+            assert_eq!(req.path, "/ws", "request target {path:?}");
+        }
+        // 非法 percent 转义是 URL 解析错误（Go `EscapeError`）。
+        let bytes = make_request("h", "/ws%zz");
+        assert!(parse_upgrade_request(&bytes, &cfg).is_err());
+        // query 里的 path 不参与比对。
+        let bytes = make_request("h", "/other?p=/ws");
+        assert!(matches!(
+            parse_upgrade_request(&bytes, &cfg).unwrap_err(),
+            HttpUpgradeError::BadPath { .. }
+        ));
+    }
+
+    /// GH #509：请求行版本按 Go `ParseHTTPVersion`（HTTP/d.d），并对畸形版本、
+    /// 缺段、方法 token 非法整条拒。
+    #[test]
+    fn parse_request_line_version_and_shape() {
+        let cfg = make_config("", "/ws");
+        let base = "\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        for ok in ["HTTP/1.0", "HTTP/1.1", "HTTP/9.9"] {
+            let bytes = format!("GET /ws {ok}{base}");
+            assert!(parse_upgrade_request(bytes.as_bytes(), &cfg).is_ok(), "{ok}");
+        }
+        for bad in ["HTTP/2", "HTTP/1", "HTTP/2.0.0", "http/1.1", ""] {
+            let bytes = format!("GET /ws {bad}{base}");
+            assert!(
+                parse_upgrade_request(bytes.as_bytes(), &cfg).is_err(),
+                "version {bad:?} must be rejected"
+            );
+        }
+        for bad in ["GET  /ws HTTP/1.1", "GET /ws  HTTP/1.1", "GET /ws HTTP/1.1 "] {
+            let bytes = format!("{bad}{base}");
+            assert!(parse_upgrade_request(bytes.as_bytes(), &cfg).is_err(), "{bad:?}");
+        }
+    }
+
+    /// GH #509：头行按 Go textproto 严格度——无冒号/非法 token 名/值含 CTL 一律
+    /// 拒（不静默丢弃），重复字段取首值，重复 Host 拒绝。
+    #[test]
+    fn parse_headers_match_go_textproto_strictness() {
+        let cfg = make_config("", "/ws");
+        let mk = |extra: &str| {
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n{extra}\r\n"
+            )
+        };
+        for bad in [
+            "BadHeader\r\n",    // 无冒号
+            ": v\r\n",          // 空头名
+            "Bad\tName: v\r\n", // 名含 tab
+            "Bad(Name: v\r\n",  // 名含非 token
+            "X-A: a\x01b\r\n",  // 值含 CTL
+            "X-A: a\0b\r\n",    // 值含 NUL
+        ] {
+            let bytes = mk(bad);
+            assert!(parse_upgrade_request(bytes.as_bytes(), &cfg).is_err(), "{bad:?}");
+        }
+        // 名里的空格是 Go 刻意容忍（go.dev/issue/34540）。
+        let bytes = mk("Ho st: v\r\n");
+        assert!(parse_upgrade_request(bytes.as_bytes(), &cfg).is_ok());
+
+        // 重复 Host → Go "too many Host headers"。
+        let bytes = "GET /ws HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        assert!(parse_upgrade_request(bytes.as_bytes(), &cfg).is_err());
+
+        // 重复 Connection：Go `Header.Get` 只取首值。
+        let first_ok = "GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nConnection: close\r\nUpgrade: websocket\r\n\r\n";
+        assert!(parse_upgrade_request(first_ok.as_bytes(), &cfg).is_ok());
+        let first_bad = "GET /ws HTTP/1.1\r\nHost: h\r\nConnection: close\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        assert!(parse_upgrade_request(first_bad.as_bytes(), &cfg).is_err());
+    }
+
+    /// GH #509：absolute-form 目标取 URL.Host（Host 头不参与选路），非法端口
+    /// 按 Go `parseHost` 拒绝。
+    #[test]
+    fn parse_absolute_form_uses_url_host() {
+        let cfg = make_config("", "/ws");
+        let bytes = b"GET http://example.com/ws HTTP/1.1\r\nHost: ignored.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let req = parse_upgrade_request(bytes, &cfg).unwrap();
+        assert_eq!(req.host, "example.com");
+        assert_eq!(req.path, "/ws");
+
+        let bytes = b"GET http://example.com:abc/ws HTTP/1.1\r\nHost: ignored.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        assert!(parse_upgrade_request(bytes, &cfg).is_err());
+    }
+
     #[test]
     fn parse_extracts_x_forwarded_for() {
         let cfg = make_config("", "/ws");
@@ -352,7 +633,7 @@ mod tests {
     fn roundtrip_server_side() {
         // 客户端构造请求 → 服务端解析 → 服务端构造响应。
         let cfg = make_config("example.com", "/ws");
-        let req = crate::dialer::build_upgrade_request("example.com", &cfg);
+        let req = crate::dialer::build_upgrade_request("example.com", &cfg).unwrap();
         let parsed = parse_upgrade_request(&req, &cfg).unwrap();
         assert_eq!(parsed.path, "/ws");
         // 0fc37920 后客户端缺省带 key → 响应恒回 Accept。

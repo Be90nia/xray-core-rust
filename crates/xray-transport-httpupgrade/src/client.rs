@@ -71,7 +71,7 @@ impl HttpUpgradeClient {
         IO: AsyncRead + AsyncWrite + Unpin,
     {
         // 1. 写请求
-        let req_bytes = build_upgrade_request(&self.host, &self.config);
+        let req_bytes = build_upgrade_request(&self.host, &self.config)?;
         io.write_all(&req_bytes).await?;
         io.flush().await?;
 
@@ -134,7 +134,7 @@ impl HttpUpgradeClient {
         IO: AsyncRead + AsyncWrite + Unpin,
     {
         // 1. 写请求
-        let req_bytes = build_upgrade_request(&self.host, &self.config);
+        let req_bytes = build_upgrade_request(&self.host, &self.config)?;
         io.write_all(&req_bytes).await?;
         io.flush().await?;
 
