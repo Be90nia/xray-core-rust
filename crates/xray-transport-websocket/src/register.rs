@@ -37,7 +37,7 @@ use crate::{
     client::{DelayDialConn, DialFactory, DialParams, dial_with_params},
     config::Config,
     error::WsError,
-    pool::{PoolKey, WsConnectionPool, global_pool},
+    pool::{PoolKey, WsConnectionPool, global_pool, handshake_identity_digest},
 };
 
 /// 注册 WebSocket transport dialer。
@@ -350,6 +350,50 @@ impl Drop for WsTransportListener {
     }
 }
 
+/// 有效 HTTP `Host` header：`wsSettings.host` → `tlsSettings.serverName` → dest
+/// 地址（与 `client.rs::build_request` 的握手 Host 回退同源），归一化为 trim +
+/// ASCII 小写（Host 大小写不敏感，避免仅大小写不同的配置互不复用）。
+fn effective_host_header(config: &Config, sni: Option<&str>, dest: &Destination) -> String {
+    let fallback = dest.address().to_string();
+    let raw = if !config.host.is_empty() {
+        config.host.as_str()
+    } else if let Some(sni) = sni.filter(|s| !s.is_empty()) {
+        sni
+    } else {
+        fallback.as_str()
+    };
+    raw.trim().to_ascii_lowercase()
+}
+
+/// 构造预连接池 key——`dial_ws` 与测试共用唯一构造点。
+///
+/// key 决定两条 outbound 能否复用同一条已握手连接，必须覆盖全部握手可见差异：
+/// TCP 目标 / WS path / SNI / 指纹 / finalmask / **有效 Host header** /
+/// **TLS 身份摘要**（GH #210）。
+fn pool_key_for(
+    dest: &Destination,
+    settings: &StreamSettings,
+    config: &Config,
+    masked: bool,
+) -> PoolKey {
+    let tls_server_name = security_str(settings, "serverName");
+    PoolKey {
+        host: dest.address().to_string(),
+        port: dest.port().value(),
+        path: config.normalized_path(),
+        host_header: effective_host_header(config, tls_server_name.as_deref(), dest),
+        tls_server_name: tls_server_name.clone(),
+        fingerprint: security_str(settings, "fingerprint"),
+        mask: masked,
+        handshake_identity: handshake_identity_digest(
+            &settings.security,
+            settings.security_json.as_ref(),
+            &config.header,
+        ),
+    }
+    .normalized()
+}
+
 /// 实际拨号：解析 wsSettings → tls config → 池查询/拨号 → 包装为 Connection。
 async fn dial_ws(
     dest: &Destination,
@@ -411,18 +455,10 @@ async fn dial_ws(
     // ===== 预连接池（virgin-connection pool，bd k9qg → ss-ws 池票修订）=====
     // 池启用条件：`Config::pool_size > 0`（**缺省 12 = 开池**；bd s8eio 复议：
     // 缺省 0 关池实测经 CF 的 ws 节点 TTFB 慢 33%，判为真倒退）。显式
-    // `wsSettings.poolSize: 0` 关池（需严格对齐 Go 无池时用）。key
-    // 必须包含能区分握手细节的字段（host/port/path/sni/ fingerprint）——任意字段不同 =
-    // 不能复用（TLS 握手 / WS 升级 / SNI 校验 阶段已不同）。
-    let pool_key = PoolKey {
-        host: dest.address().to_string(),
-        port: dest.port().value(),
-        path: config.normalized_path(),
-        tls_server_name: tls_server_name.clone(),
-        fingerprint: fingerprint.clone(),
-        mask: !tcpmask.tcpmasks.is_empty(),
-    }
-    .normalized();
+    // `wsSettings.poolSize: 0` 关池（需严格对齐 Go 无池时用）。key 必须包含
+    // 全部握手可见差异（host/port/path/SNI/指纹/有效 Host header/TLS 身份），
+    // 构造点唯一 = [`pool_key_for`]（GH #210）。
+    let pool_key = pool_key_for(dest, settings, &config, !tcpmask.tcpmasks.is_empty());
     let pool = global_pool();
     // 首次解析到 wsSettings 时按 Config::pool_size 重新配置全局池；后续 inbound
     // 配置变更不传播（单进程池容量固定）。
@@ -1362,15 +1398,13 @@ mod tests {
         let dest =
             Destination::new(Address::new_domain("127.0.0.1"), Port::new(port), Network::TCP);
 
-        // key 与 dial_ws 内部同源构造（path 走同一 parse 路径）。
-        let key = PoolKey::new(
-            "127.0.0.1",
-            port,
-            parse_ws_config(settings.transport_json.as_ref()).expect("parse").normalized_path(),
-            None,
-            None,
-        )
-        .normalized();
+        // key 与 dial_ws 内部同源构造（同一 pool_key_for 构造点）。
+        let key = pool_key_for(
+            &dest,
+            &settings,
+            &parse_ws_config(settings.transport_json.as_ref()).expect("parse"),
+            false,
+        );
 
         // 写读一轮，返回服务端连接序号。
         async fn roundtrip(conn: &mut Box<dyn Connection>, marker: &[u8]) -> u8 {
@@ -1710,6 +1744,111 @@ mod tests {
         })
         .await
         .expect("关闸不得中止在途任务：放行后必须跑完（超时 = 被 abort 或被饿死）");
+    }
+
+    fn test_dest() -> Destination {
+        use xray_common::net::{address::Address, network::Network, port::Port};
+        Destination::new(Address::new_domain("dest.example"), Port::new(443), Network::TCP)
+    }
+
+    fn tls_settings(security_json: serde_json::Value) -> StreamSettings {
+        StreamSettings {
+            protocol: "websocket".to_string(),
+            security: "tls".to_string(),
+            security_json: Some(security_json),
+            ..Default::default()
+        }
+    }
+
+    /// GH #210：同一 dest/path/SNI，仅 `wsSettings.host` 不同 → key 不同
+    /// （不得跨虚拟主机复用已握手连接）。
+    #[test]
+    fn pool_key_isolates_http_host_header() {
+        let dest = test_dest();
+        let settings = tls_settings(serde_json::json!({"serverName": "cdn.example"}));
+        let cfg_a = Config { path: "/ws".into(), host: "a.example".into(), ..Default::default() };
+        let cfg_b = Config { path: "/ws".into(), host: "b.example".into(), ..Default::default() };
+        let key_a = pool_key_for(&dest, &settings, &cfg_a, false);
+        let key_b = pool_key_for(&dest, &settings, &cfg_b, false);
+        assert_ne!(key_a, key_b, "different HTTP Host must not share pool entries");
+        assert_eq!(key_a.host_header, "a.example");
+    }
+
+    /// GH #210：同一 dest/Host/SNI，TLS 策略或客户端身份不同 → key 不同；
+    /// 等价配置仍共享。
+    #[test]
+    fn pool_key_isolates_tls_identity() {
+        let dest = test_dest();
+        let cfg = Config { path: "/ws".into(), host: "a.example".into(), ..Default::default() };
+        let strict = tls_settings(serde_json::json!({"serverName": "cdn.example"}));
+        let insecure =
+            tls_settings(serde_json::json!({"serverName": "cdn.example", "allowInsecure": true}));
+        let pinned = tls_settings(serde_json::json!({
+            "serverName": "cdn.example",
+            "pinnedPeerCertificateChainSha256": ["AA"]
+        }));
+        let key_strict = pool_key_for(&dest, &strict, &cfg, false);
+        let key_insecure = pool_key_for(&dest, &insecure, &cfg, false);
+        let key_pinned = pool_key_for(&dest, &pinned, &cfg, false);
+        assert_ne!(key_strict, key_insecure, "allowInsecure diff must isolate");
+        assert_ne!(key_strict, key_pinned, "pin diff must isolate");
+        assert_ne!(key_insecure, key_pinned, "different TLS policies must isolate");
+        assert_eq!(key_strict, pool_key_for(&dest, &strict, &cfg, false), "same identity shares");
+    }
+
+    /// GH #210：自定义请求头（认证/Cookie 等）不同 → key 不同。
+    #[test]
+    fn pool_key_isolates_custom_request_headers() {
+        let dest = test_dest();
+        let settings = tls_settings(serde_json::json!({"serverName": "cdn.example"}));
+        let mut headers_a = std::collections::HashMap::new();
+        headers_a.insert("authorization".to_string(), "Bearer a".to_string());
+        let cfg_a = Config {
+            path: "/ws".into(),
+            host: "a.example".into(),
+            header: headers_a,
+            ..Default::default()
+        };
+        let cfg_b = Config { path: "/ws".into(), host: "a.example".into(), ..Default::default() };
+        assert_ne!(
+            pool_key_for(&dest, &settings, &cfg_a, false),
+            pool_key_for(&dest, &settings, &cfg_b, false),
+            "auth header diff must isolate"
+        );
+    }
+
+    /// GH #210：Host 三级回退与 `build_request` 同源（cfg.host → SNI → dest），
+    /// 且归一化（大小写）。
+    #[test]
+    fn pool_key_host_header_matches_request_fallback() {
+        let dest = test_dest();
+        let cfg = Config { path: "/ws".into(), ..Default::default() };
+
+        let no_sni = StreamSettings {
+            protocol: "websocket".to_string(),
+            security: "tls".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            pool_key_for(&dest, &no_sni, &cfg, false).host_header,
+            "dest.example",
+            "no cfg.host/SNI → dest address"
+        );
+
+        let sni = tls_settings(serde_json::json!({"serverName": "SNI.Example.com"}));
+        assert_eq!(
+            pool_key_for(&dest, &sni, &cfg, false).host_header,
+            "sni.example.com",
+            "no cfg.host → SNI, normalized"
+        );
+
+        let cfg_host =
+            Config { path: "/ws".into(), host: "Host.Example.com".into(), ..Default::default() };
+        assert_eq!(
+            pool_key_for(&dest, &sni, &cfg_host, false).host_header,
+            "host.example.com",
+            "cfg.host wins and is normalized"
+        );
     }
 }
 

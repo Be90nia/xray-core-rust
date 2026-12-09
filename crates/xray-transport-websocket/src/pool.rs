@@ -73,10 +73,23 @@ pub struct PoolKey {
     /// finalmask TCP 伪装（bd dppv）：mask 在 dial 内层（TLS/WS 握手前）套上，
     /// 入池连接已含 mask——masked/unmasked 出站指向同一 dest 时不得互取池货。
     pub mask: bool,
+    /// 有效 HTTP `Host` header（GH #210）：`wsSettings.host` → SNI → dest 三级
+    /// 回退（与 `client.rs` 的 `build_request` 同源），归一化为 trim + ASCII 小写
+    /// （Host 大小写不敏感）。不同虚拟主机不得互取池货——Upgrade 请求里的 Host
+    /// 是握手产物，复用等于把另一虚拟主机的会话送上同一连接。
+    pub host_header: String,
+    /// 握手身份摘要（GH #210）：security 类型 + `security_json` 全量 + 自定义
+    /// 请求头的 SHA-1。不同信任根 / pin / 客户端证书 / `allowInsecure` / 认证头
+    /// 出站不得复用同一已握手连接；只存 20 字节摘要，证书/私钥/凭据原文不入 key。
+    pub handshake_identity: [u8; 20],
 }
 
 impl PoolKey {
-    /// 从 dial 入参构造 key（无 finalmask）。
+    /// 从 dial 入参构造 key（无 finalmask、无安全层、无自定义 header）。
+    ///
+    /// 生产拨号路径不走本构造器（用 `register::pool_key_for` 按真实配置覆盖
+    /// `host_header` / `handshake_identity`）；本构造器的默认身份 = 「无安全层 +
+    /// 空 header」，与 `security: ""` / `security_json: None` 的拨号一致。
     #[must_use]
     pub fn new(
         host: impl Into<String>,
@@ -85,13 +98,16 @@ impl PoolKey {
         tls_server_name: Option<String>,
         fingerprint: Option<String>,
     ) -> Self {
+        let host = host.into();
         Self {
-            host: host.into(),
+            host_header: host.trim().to_ascii_lowercase(),
+            host,
             port,
             path: path.into(),
             tls_server_name,
             fingerprint,
             mask: false,
+            handshake_identity: handshake_identity_digest("", None, &HashMap::new()),
         }
     }
 
@@ -113,6 +129,45 @@ impl PoolKey {
     }
 }
 
+/// 握手身份摘要（GH #210）：security 类型 + `security_json` 全量 + 自定义请求头。
+///
+/// TLS 信任根 / pin / 客户端证书 / `allowInsecure` / ALPN 等全部握手参数都在
+/// `security_json` 里，整份摘要即可覆盖；自定义 header（Authorization/Cookie 等）
+/// 同样决定上游路由与鉴权。用 SHA-1（本 crate 已依赖）只留 20 字节，证书与
+/// 凭据原文不进池 key。
+///
+/// 等价配置若 JSON 键序不同会算出不同摘要——方向是**少复用**（安全侧）；同一
+/// 进程内同一配置恒等（池 key 只活进程生命周期）。
+#[must_use]
+pub fn handshake_identity_digest(
+    security: &str,
+    security_json: Option<&serde_json::Value>,
+    headers: &HashMap<String, String>,
+) -> [u8; 20] {
+    use sha1::{Digest, Sha1};
+
+    let mut sha = Sha1::new();
+    sha.update(security.to_ascii_lowercase().as_bytes());
+    sha.update([0xff]);
+    match security_json {
+        Some(v) => sha.update(v.to_string().as_bytes()),
+        None => sha.update(b"\0none"),
+    }
+    sha.update([0xfe]);
+    let mut names: Vec<&String> = headers.keys().collect();
+    names.sort_unstable();
+    for name in names {
+        let value = &headers[name];
+        sha.update((name.len() as u64).to_le_bytes());
+        sha.update(name.to_ascii_lowercase().as_bytes());
+        sha.update((value.len() as u64).to_le_bytes());
+        sha.update(value.as_bytes());
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&sha.finalize());
+    out
+}
+
 /// 池配置。
 #[derive(Debug, Clone)]
 pub struct WsPoolConfig {
@@ -124,8 +179,29 @@ pub struct WsPoolConfig {
     /// 的额外服务端连接）。调参参考：Chrome 6/host × 多 host burst（实测一页
     /// 50+ subresource）下 12 命中率 ~95%（3 → ~40%）。
     pub max_idle_per_key: usize,
+    /// 进程级空闲连接总上限（GH #478）。`0` = 自动 =
+    /// `max_idle_per_key × GLOBAL_IDLE_CAP_FACTOR`（缺省 12 → 192）。
+    ///
+    /// TTL 只能回收已过期的条目；活跃期（10s 窗口内）触达大量一次性目的地的
+    /// 工作负载会让 key 数无界增长——本上限给进程级硬边界：命中即淘汰全局最旧
+    /// 一条（`release` 路径，锁内只摘除，socket 在锁外 drop）。
+    pub max_idle_global: usize,
     /// 空闲连接最大存活时间（秒）。
     pub max_idle_duration: Duration,
+}
+
+/// 全局空闲上限相对每 key 上限的倍数（`max_idle_global: 0` 时的自动值）。
+const GLOBAL_IDLE_CAP_FACTOR: usize = 16;
+
+impl WsPoolConfig {
+    /// 生效的进程级空闲上限（`0` → `max_idle_per_key × 16`）。
+    fn effective_global_cap(&self) -> usize {
+        if self.max_idle_global > 0 {
+            self.max_idle_global
+        } else {
+            self.max_idle_per_key.saturating_mul(GLOBAL_IDLE_CAP_FACTOR)
+        }
+    }
 }
 
 impl Default for WsPoolConfig {
@@ -135,7 +211,7 @@ impl Default for WsPoolConfig {
         // 浏览器秒级并发复用命中率不受损。
         //
         // bd s8eio：默认关池（0 = 不预连接，对齐 Go 无池）。
-        Self { max_idle_per_key: 0, max_idle_duration: Duration::from_secs(10) }
+        Self { max_idle_per_key: 0, max_idle_global: 0, max_idle_duration: Duration::from_secs(10) }
     }
 }
 
@@ -384,12 +460,12 @@ impl WsConnectionPool {
     /// 语义（预连接池）：**只由补拨任务（replenish）调用**，存入的是握手完成、
     /// 零内层字节的预连接；承载过会话数据的连接没有任何归还代码路径。
     pub async fn release(&self, key: PoolKey, conn: Box<dyn Connection>) {
-        let max_idle_per_key = {
+        let (max_idle_per_key, global_cap) = {
             let cfg = self.config.lock();
             if cfg.max_idle_per_key == 0 {
                 return; // 池关闭，conn 在此 drop。
             }
-            cfg.max_idle_per_key
+            (cfg.max_idle_per_key, cfg.effective_global_cap())
         };
         self.ensure_sweeper();
         let mut guard = self.inner.lock().await;
@@ -398,24 +474,44 @@ impl WsConnectionPool {
             reason = "连接池 entry last_used 锚点；Clock 端口注入待 bd 39hko"
         )]
         let last_used = Instant::now();
-        // 容量判定先于建条目：池满时**不建空 key**（修前 `entry().or_default()`
-        // 先建 key 再判满，多出永不回收的空条目）。
-        {
-            let Some(entry) = guard.get_mut(&key) else {
+        // 本 key 已满 → conn 直接 drop（下个 caller 自拨；不建空 key）。
+        if guard.get(&key).is_some_and(|entry| entry.len() >= max_idle_per_key) {
+            return;
+        }
+        // 进程级硬上限（GH #478）：已满则摘除全局最旧一条为新连接腾位。锁内只
+        // 做摘除，被淘汰连接在锁外 drop——不在池锁内关 socket。
+        let mut evicted: Option<PoolEntry> = None;
+        if guard.values().map(VecDeque::len).sum::<usize>() >= global_cap {
+            let oldest_key = guard
+                .iter()
+                .filter_map(|(k, q)| q.front().map(|e| (k, e.last_used)))
+                .min_by_key(|(_, last_used)| *last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest_key) = oldest_key {
+                let mut key_emptied = false;
+                if let Some(queue) = guard.get_mut(&oldest_key) {
+                    evicted = queue.pop_front();
+                    key_emptied = queue.is_empty();
+                }
+                if key_emptied {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        match guard.get_mut(&key) {
+            Some(entry) => entry.push_back(PoolEntry { conn, last_used }),
+            None => {
                 let mut fresh = VecDeque::new();
                 fresh.push_back(PoolEntry { conn, last_used });
                 guard.insert(key, fresh);
-                return;
-            };
-            if entry.len() >= max_idle_per_key {
-                // 池满，conn 在此 drop——下个 caller 自拨。
-                return;
-            }
-            entry.push_back(PoolEntry { conn, last_used });
+            },
         }
+        drop(guard);
+        drop(evicted);
     }
 
-    /// 抢一个预连接补拨名额：`idle + in-flight < max_idle_per_key` 时记账并放行。
+    /// 抢一个预连接补拨名额：`idle + in-flight < max_idle_per_key` 且进程级
+    /// `idle + in-flight < 全局上限` 时记账并放行。
     ///
     /// 放行后调用方 spawn 拨号任务，任务收尾（无论成败）必须调
     /// [`Self::end_preconnect`] 释放名额。
@@ -425,10 +521,20 @@ impl WsConnectionPool {
         }
         // 顺序：tokio await 先行，parking_lot guard 只在同步段持有（guard 跨
         // await = future 非 Send）。
-        let max_idle_per_key = self.config.lock().max_idle_per_key;
-        let idle = self.inner.lock().await.get(key).map_or(0, VecDeque::len);
+        let (max_idle_per_key, global_cap) = {
+            let cfg = self.config.lock();
+            (cfg.max_idle_per_key, cfg.effective_global_cap())
+        };
+        let (idle, total_idle): (usize, usize) = {
+            let guard = self.inner.lock().await;
+            (guard.get(key).map_or(0, VecDeque::len), guard.values().map(VecDeque::len).sum())
+        };
         let mut inflight = self.preconnect_inflight.lock();
         if idle + inflight.get(key).copied().unwrap_or(0) >= max_idle_per_key {
+            return false;
+        }
+        let total_inflight: usize = inflight.values().sum();
+        if total_idle + total_inflight >= global_cap {
             return false;
         }
         *inflight.entry(key.clone()).or_default() += 1;
@@ -464,7 +570,7 @@ pub fn global_pool() -> Arc<WsConnectionPool> {
 /// 覆盖会绕开一次性闸门，仅测试与运维手动开关使用。
 pub fn reconfigure_global_pool(max_idle_per_key: usize, max_idle_duration: Duration) {
     let pool = global_pool();
-    *pool.config_mut() = WsPoolConfig { max_idle_per_key, max_idle_duration };
+    *pool.config_mut() = WsPoolConfig { max_idle_per_key, max_idle_global: 0, max_idle_duration };
 }
 
 #[cfg(test)]
@@ -559,6 +665,7 @@ mod tests {
     async fn pool_sweeps_expired() {
         let pool = WsConnectionPool::new(WsPoolConfig {
             max_idle_per_key: 3,
+            max_idle_global: 0,
             max_idle_duration: Duration::from_millis(10),
         });
         pool.release(key1(), mock_conn()).await;
@@ -575,6 +682,7 @@ mod tests {
     async fn idle_entries_reclaimed_without_any_access() {
         let pool = WsConnectionPool::new(WsPoolConfig {
             max_idle_per_key: 3,
+            max_idle_global: 0,
             max_idle_duration: Duration::from_millis(200),
         });
         let (a, mut peer_a) = tokio::io::duplex(64);
@@ -612,6 +720,7 @@ mod tests {
     async fn reuse_within_ttl_keeps_hit_rate() {
         let pool = WsConnectionPool::new(WsPoolConfig {
             max_idle_per_key: 4,
+            max_idle_global: 0,
             max_idle_duration: Duration::from_millis(500),
         });
         let mut hits = 0usize;
@@ -630,6 +739,7 @@ mod tests {
     async fn sweeper_keeps_entries_within_ttl() {
         let pool = WsConnectionPool::new(WsPoolConfig {
             max_idle_per_key: 2,
+            max_idle_global: 0,
             max_idle_duration: Duration::from_secs(1),
         });
         pool.release(key1(), mock_conn()).await;
@@ -865,5 +975,178 @@ mod tests {
         assert_eq!(pool.config().max_idle_per_key, 1);
         // 恢复默认（避免影响别的测试）。
         reconfigure_global_pool(12, Duration::from_secs(10));
+    }
+
+    fn key3() -> PoolKey {
+        PoolKey::new("third", 443, "/", None, None)
+    }
+
+    /// GH #210：握手身份摘要覆盖 security 类型 / security_json 全量 / 自定义
+    /// header；头名大小写不敏感（与 http crate 的 HeaderName 归一一致）。
+    #[test]
+    fn handshake_identity_digest_tracks_tls_and_headers() {
+        let no_headers = HashMap::new();
+        let tls = serde_json::json!({"serverName": "a.com"});
+        let tls_insecure = serde_json::json!({"serverName": "a.com", "allowInsecure": true});
+        let base = handshake_identity_digest("tls", Some(&tls), &no_headers);
+
+        assert_eq!(
+            base,
+            handshake_identity_digest("TLS", Some(&tls), &no_headers),
+            "security 类型大小写不敏感"
+        );
+        assert_ne!(
+            base,
+            handshake_identity_digest("tls", Some(&tls_insecure), &no_headers),
+            "TLS 策略差异（allowInsecure）必须分割"
+        );
+        assert_ne!(
+            base,
+            handshake_identity_digest("reality", Some(&tls), &no_headers),
+            "security 类型差异必须分割"
+        );
+        assert_ne!(
+            base,
+            handshake_identity_digest("tls", None, &no_headers),
+            "有无 security_json 必须分割"
+        );
+
+        let mut lower = HashMap::new();
+        lower.insert("authorization".to_string(), "Bearer a".to_string());
+        let mut upper = HashMap::new();
+        upper.insert("Authorization".to_string(), "Bearer a".to_string());
+        assert_ne!(
+            base,
+            handshake_identity_digest("tls", Some(&tls), &lower),
+            "自定义 header 差异必须分割"
+        );
+        assert_eq!(
+            handshake_identity_digest("tls", Some(&tls), &lower),
+            handshake_identity_digest("tls", Some(&tls), &upper),
+            "头名大小写不敏感"
+        );
+    }
+
+    /// GH #210：Host header / 握手身份不同不得互取池货；同一身份照常命中。
+    #[tokio::test]
+    async fn host_header_and_tls_identity_isolate_pool_entries() {
+        let pool = WsConnectionPool::new(pool_cfg_12());
+        let base = key1();
+        let mut host_header_diff = base.clone();
+        host_header_diff.host_header = "cdn.example.com".to_string();
+        let mut tls_identity_diff = base.clone();
+        tls_identity_diff.handshake_identity = [0x5a; 20];
+        pool.release(base.clone(), mock_conn()).await;
+        assert!(
+            pool.try_acquire(&host_header_diff).await.is_none(),
+            "Host header diff must isolate"
+        );
+        assert!(
+            pool.try_acquire(&tls_identity_diff).await.is_none(),
+            "TLS identity diff must isolate"
+        );
+        assert!(pool.try_acquire(&base).await.is_some(), "identical key still hits");
+    }
+
+    /// GH #478：进程级空闲上限——多 key 释放超出全局上限时淘汰全局最旧一条，
+    /// 总条目恒 ≤ 上限；被淘汰连接真被关（对端 EOF）。
+    #[tokio::test]
+    async fn global_cap_evicts_oldest_across_keys() {
+        let pool = WsConnectionPool::new(WsPoolConfig {
+            max_idle_per_key: 2,
+            max_idle_global: 3,
+            max_idle_duration: Duration::from_secs(60),
+        });
+        let (oldest, mut peer) = tokio::io::duplex(64);
+        pool.release(key1(), Box::new(DuplexConnection::new(oldest))).await;
+        tokio::time::sleep(Duration::from_millis(5)).await; // key1 成为最旧
+        pool.release(key2(), mock_conn()).await;
+        pool.release(key3(), mock_conn()).await;
+        assert_eq!(pool.stats().await.entries, 3);
+
+        // 第 4 条越过全局上限 → 淘汰最旧的 key1，新连接入 key3。
+        pool.release(key3(), mock_conn()).await;
+        let stats = pool.stats().await;
+        assert_eq!(stats.entries, 3, "global cap must bound total idle entries");
+        assert_eq!(stats.keys, 2, "emptied key must be removed");
+        assert!(pool.try_acquire(&key1()).await.is_none(), "oldest entry must be evicted");
+
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut buf))
+            .await
+            .expect("evicted conn must be dropped (peer EOF)")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "evicted connection must be closed, peer sees EOF");
+    }
+
+    /// GH #478：进程级闸门同样约束补拨（idle + in-flight 全局不越界）。
+    #[tokio::test]
+    async fn begin_preconnect_respects_global_cap() {
+        let pool = WsConnectionPool::new(WsPoolConfig {
+            max_idle_per_key: 4,
+            max_idle_global: 2,
+            max_idle_duration: Duration::from_secs(60),
+        });
+        assert!(pool.begin_preconnect(&key1()).await, "global in-flight slot 1");
+        assert!(pool.begin_preconnect(&key2()).await, "global in-flight slot 2");
+        assert!(!pool.begin_preconnect(&key3()).await, "global in-flight cap must reject third");
+        pool.end_preconnect(&key1());
+        pool.end_preconnect(&key2());
+        assert!(pool.begin_preconnect(&key3()).await, "released slot must admit");
+        pool.end_preconnect(&key3());
+
+        // idle 也计入全局：2 条 idle 顶满后不得再补拨。
+        pool.release(key1(), mock_conn()).await;
+        pool.release(key2(), mock_conn()).await;
+        assert!(!pool.begin_preconnect(&key3()).await, "global idle cap must reject preconnect");
+    }
+
+    /// GH #478：并发释放下进程级上限不被击穿。
+    #[tokio::test]
+    async fn global_cap_holds_under_concurrent_release() {
+        let pool = Arc::new(WsConnectionPool::new(WsPoolConfig {
+            max_idle_per_key: 3,
+            max_idle_global: 6,
+            max_idle_duration: Duration::from_secs(60),
+        }));
+        #[allow(clippy::disallowed_methods, reason = "测试：并发 release 任务")]
+        let handles: Vec<_> = (0..40u16)
+            .map(|i| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    pool.release(PoolKey::new(format!("k{i}"), 443, "/", None, None), mock_conn())
+                        .await
+                })
+            })
+            .collect();
+        for h in handles {
+            h.await.unwrap();
+        }
+        let entries = pool.stats().await.entries;
+        assert!(entries <= 6, "global cap must hold under concurrency, got {entries}");
+    }
+
+    /// GH #478 验收：上千个一次性 key 且全程不访问，超 TTL 后全量扫除——条目
+    /// 与空 key 一并归零（TTL 成为真实保留时间上界）。
+    #[tokio::test]
+    async fn sweep_reclaims_many_unique_keys_without_access() {
+        let pool = WsConnectionPool::new(WsPoolConfig {
+            max_idle_per_key: 2,
+            max_idle_global: 0, // 自动 = 2 × 16 = 32
+            max_idle_duration: Duration::from_millis(100),
+        });
+        for i in 0..1000u16 {
+            pool.release(PoolKey::new(format!("h{i}.example"), 443, "/", None, None), mock_conn())
+                .await;
+        }
+        let pooled = pool.stats().await;
+        assert_eq!(pooled.entries, 32, "global cap must bound 1000 one-off keys");
+        assert_eq!(pooled.keys, 32);
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let stats = pool.stats().await;
+        assert_eq!(stats.entries, 0, "all expired entries must be swept without access");
+        assert_eq!(stats.keys, 0, "emptied keys must be removed");
     }
 }
