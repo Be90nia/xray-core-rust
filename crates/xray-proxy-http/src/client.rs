@@ -38,6 +38,13 @@ pub struct HttpOutboundConfig {
     pub headers: Vec<(String, String)>,
     /// h2 CONNECT（Go proxy/http/client.go:34-46/270-330）：true 时用 HTTP/2 发
     /// CONNECT 建隧道；false 走 HTTP/1.1 文本 CONNECT。
+    ///
+    /// ⚠️ GH #629：**生产选路 = TLS ALPN 协商**（`negotiated_alpn`，Go
+    /// `setUpHTTPTunnel` 语义），本字段不再是配置入口——`parse_http_config`
+    /// 不读任何 `h2` 键（Go schema 无此字段，未知键静默忽略）。仅在**无 ALPN**
+    /// （明文 tcp，或 TLS 未协商出协议）时，`true` 把缺省的 HTTP/1.1 改走 h2c，
+    /// 供测试面/显式 h2c 驱动 h2 隧道；ALPN 已协商出 `http/1.1`/`h2` 时本字段
+    /// 被忽略（协商结果权威）。
     pub h2: bool,
 }
 
@@ -77,40 +84,96 @@ impl HttpOutboundConfig {
     }
 }
 
+/// Go `HTTPClientConfig.Build` 的 servers 计数错误原文（infra/conf/http.go）。
+const GO_ERR_SERVERS_COUNT: &str = r#"HTTP settings: "servers" should have one and only one member. Multiple endpoints in "servers" should use multiple HTTP outbounds and routing balancer instead"#;
+/// Go `HTTPClientConfig.Build` 的 users 计数错误原文（infra/conf/http.go）。
+const GO_ERR_USERS_COUNT: &str = r#"HTTP servers: "users" should have one member at most. Multiple members in "users" should use multiple HTTP outbounds and routing balancer instead"#;
+
 /// 解析 HTTP outbound settings JSON → HttpOutboundConfig。
 ///
-/// JSON 格式：`{ "servers": [{ "address": "...", "port": 8080, "users": [{ "user": "u", "pass": "p"
-/// }] }] }`
+/// 对齐 Go `infra/conf/http.go HTTPClientConfig.Build`（GH #622）：
+/// - legacy 顶层形态 `{ "address", "port", "user", "pass", "level", "email" }`： 构造一元素
+///   servers，`user`/`pass` 映进端点账号；`servers` 数组被覆写。
+/// - 现代形态 `{ "servers": [...] }`：**恰好一个** server（多端点应拆多个 HTTP outbound +
+///   路由/负载均衡，不是静默取第一个）；`users` **至多一个**。
+/// - `headers`：settings 顶层键（Go `HTTPClientConfig.Headers`）为权威来源； `servers[0].headers`
+///   是本仓旧解析口（Go 无此字段），保留兼容（bd xqf7v）。
 pub fn parse_http_config(data: &[u8]) -> Result<HttpOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-    let servers = v
-        .get("servers")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing servers array".to_string())?;
-    let first = servers.first().ok_or_else(|| "servers array is empty".to_string())?;
-    let address = first
+    // Go：顶层 `address` 存在 → legacy 单服务器形态（v.Servers 被覆写，数组内容丢弃）。
+    let legacy_address = v.get("address").and_then(|a| a.as_str());
+    let (server_v, level_email_v) = match legacy_address {
+        Some(addr) => {
+            // Go：`Port` 缺省零值（uint16 0）；`user` 非空才生成账号条目，
+            // `pass` 缺失按空串（Go zero value）。
+            let mut server = serde_json::json!({ "address": addr });
+            if let Some(p) = v.get("port") {
+                server["port"] = p.clone();
+            }
+            if v.get("user").and_then(|u| u.as_str()).is_some_and(|u| !u.is_empty()) {
+                server["users"] =
+                    serde_json::json!([{ "user": v.get("user"), "pass": v.get("pass") }]);
+            }
+            (server, v.clone())
+        },
+        None => {
+            // Go：`len(v.Servers) != 1` 即错误（0 个 / ≥2 个同一句诊断）；
+            // 先 servers 计数、后 users 计数（Go Build 顺序）。
+            let server = match v.get("servers").and_then(|s| s.as_array()) {
+                Some(arr) if arr.len() == 1 => arr[0].clone(),
+                _ => return Err(GO_ERR_SERVERS_COUNT.to_string()),
+            };
+            if server.get("users").and_then(|u| u.as_array()).is_some_and(|u| u.len() > 1) {
+                return Err(GO_ERR_USERS_COUNT.to_string());
+            }
+            let level_email = server
+                .get("users")
+                .and_then(|u| u.as_array())
+                .and_then(|arr| arr.first())
+                .cloned()
+                .unwrap_or_default();
+            (server, level_email)
+        },
+    };
+    // 地址：Go `Address.Build()` = ParseAddress（IP 字面量 → IP，否则域名）。
+    let addr_str = server_v
         .get("address")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing servers[0].address".to_string())?;
-    let port = first
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| "missing servers[0].port".to_string())?;
-    let port = u16::try_from(port).map_err(|_| "port out of range")?;
-    // users[0] 可选
-    let auth =
-        first.get("users").and_then(|v| v.as_array()).and_then(|arr| arr.first()).and_then(|u| {
-            let user = u.get("user")?.as_str()?.to_string();
-            let pass = u.get("pass")?.as_str()?.to_string();
-            Some(Account::new(user, pass))
+        .and_then(|a| a.as_str())
+        .ok_or_else(|| "missing server address".to_string())?;
+    let address: Address = addr_str.parse().map_err(|e| format!("invalid address: {e}"))?;
+    // Go `Port uint16`：缺失/越界语义——缺失=0（Go zero value）；越界在
+    // as_u64 后按 u16 上限校验（Go json 解码 uint16 对 65536+ 直接报错）。
+    let port = match server_v.get("port") {
+        None => 0,
+        Some(p) => {
+            let raw = p.as_u64().ok_or_else(|| "invalid server port".to_string())?;
+            u16::try_from(raw).map_err(|_| "port out of range")?
+        },
+    };
+    // 端点账号（Go：users 循环至多消费一个；`user`/`pass` 键缺失按空串）。
+    let auth = server_v
+        .get("users")
+        .and_then(|u| u.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|u| u.as_object())
+        .map(|u| {
+            Account::new(
+                u.get("user").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+                u.get("pass").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+            )
         });
-    let mut config = HttpOutboundConfig::new(Address::Domain(address.to_string()), Port::new(port));
-    // Go `infra/conf/http.go:61-62`：`level`/`email` 落 `ServerEndpoint.User`
-    // （出站 policy 档位 + stats 归属）。本仓出站链路不消费这两个字段（policy
-    // 只在入站面 ForLevel；出站握手超时仍取缺省），解析进来也无处可用 ⇒ 接受配置
-    // 但 warn 点名（k873k G-10：此前完全静默，用户以为 level 生效）。
-    if first.get("level").and_then(|v| v.as_u64()).unwrap_or(0) != 0
-        || first.get("email").and_then(|v| v.as_str()).is_some_and(|e| !e.is_empty())
+    let mut config = HttpOutboundConfig::new(address, Port::new(port));
+    // Go：`level`/`email` 落 `ServerEndpoint.User`（出站 policy 档位 + stats 归属）。
+    // 本仓出站链路不消费这两个字段（policy 只在入站面 ForLevel；出站握手超时
+    // 仍取缺省），解析进来也无处可用 ⇒ 接受配置但 warn 点名（k873k G-10）。
+    // 检查 Go 真正读的三处：legacy 顶层、现代 users[0]、（兼容）servers[0]。
+    let level_set = |o: &serde_json::Value| {
+        o.get("level").and_then(|v| v.as_u64()).unwrap_or(0) != 0
+            || o.get("email").and_then(|v| v.as_str()).is_some_and(|e| !e.is_empty())
+    };
+    if level_set(&level_email_v)
+        || server_v.get("level").map(level_set).unwrap_or(false)
+        || server_v.get("email").map(level_set).unwrap_or(false)
     {
         PARSE_LOG.warn(
             "level/email accepted but not consumed yet (Go maps them to ServerEndpoint.User; \
@@ -127,7 +190,7 @@ pub fn parse_http_config(data: &[u8]) -> Result<HttpOutboundConfig, String> {
     // 旧解析口（Go 无此字段），保留兼容不再作为唯一来源（bd xqf7v：只读
     // servers[0] 时 Go 兼容配置的伪装头静默失效）。两层同 key 时顶层覆盖——
     // Go 侧只有顶层一份来源，顶层即权威。
-    if let Some(headers_v) = first.get("headers").and_then(|v| v.as_object()) {
+    if let Some(headers_v) = server_v.get("headers").and_then(|v| v.as_object()) {
         for (k, v) in headers_v {
             if let Some(v_str) = v.as_str() {
                 config = config.with_header(k.clone(), v_str.to_string());
@@ -144,8 +207,8 @@ pub fn parse_http_config(data: &[u8]) -> Result<HttpOutboundConfig, String> {
             }
         }
     }
-    // h2 CONNECT 开关（缺失=false；Go 侧按 TLS ALPN 协商分流 h1/h2，此处显式配置）。
-    config.h2 = first.get("h2").and_then(|v| v.as_bool()).unwrap_or(false);
+    // Go schema 无 `h2` 键：JSON 里的 `h2`（本仓历史遗留口）不再读入——协议选路
+    // 只看 TLS ALPN 协商（GH #629；`config.h2` 仅测试/显式 h2c 保留）。
     // Go client.go fillRequestHeader 在建隧道前逐头 `template.Parse`：非法/未知
     // 模板是**配置错误**（启动拒启），而不是渲染期静默发字面量（GH #626）。
     for (key, value) in &config.headers {
@@ -161,8 +224,9 @@ pub fn parse_http_config(data: &[u8]) -> Result<HttpOutboundConfig, String> {
 /// 3. 读响应直到找到空行（`\r\n\r\n`），检查 200 OK
 /// 4. 返回连接（隧道已建立，双向透传）
 ///
-/// 配置 `h2=true` 时整体走 `establish_h2_tunnel`（HTTP/2 CONNECT 隧道）。
-/// 日志/异步托管只经 ctx 句柄（坑约束 5/10；nn8os 2b 迁移，原裸 spawn 存量债已清）。
+/// 配置 `h2=true` 时无 ALPN 兜底走 h2c（HTTP/2 CONNECT 隧道；ALPN 协商权威，
+/// 见字段文档）。日志/异步托管只经 ctx 句柄（坑约束 5/10；nn8os 2b 迁移，
+/// 原裸 spawn 存量债已清）。
 ///
 /// # Panics
 ///
@@ -174,60 +238,58 @@ pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext
         let target_host = dest.address().to_string();
         let target_port = dest.port().value();
         Box::pin(async move {
-            if config.h2 {
-                return establish_h2_tunnel(&ctx, Arc::clone(&config), target_host, target_port)
-                    .await;
-            }
-            // 拨号到上游 HTTP 代理
-            use xray_common::net::{address::Address, destination::Destination, network::Network};
-            let server_addr = match &config.server_address {
-                Address::Domain(d) => d.clone(),
-                Address::IPv4(ip) => ip.to_string(),
-                Address::IPv6(ip) => ip.to_string(),
-            };
-            let server_dest =
-                Destination::new(config.server_address.clone(), config.server_port, Network::TCP);
-            let sockopt =
-                config.stream_settings.as_ref().map(|s| s.socket_options()).unwrap_or_default();
-            drop(server_addr);
-
-            // 2. 构造 CONNECT 请求
+            use xray_common::net::network::Network;
             let host_port = format!("{target_host}:{target_port}");
             // GH #528：构造的 Host/请求目标不得让控制字节进请求行——校验在拨号前，
             // 失败即不向代理发任何字节。
             validate_connect_target(&host_port)?;
-            let mut request = format!("CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n");
+            // Go client.go:174-181（fillRequestHeader）：`{{.Source}}` = 入站会话源，
+            // `{{.Target}}` = 出站目标；模板渲染失败在**拨号之前**报错（GH #626），
+            // 不进重试环。
+            let template_source = template_source_value();
+            let template_target = format!("tcp:{host_port}");
+            // GH #627（Go client.go:216-226 头组装序，全部 `Header.Set` 替换语义）：
+            // Proxy-Authorization（有凭据时）→ 配置头逐条 Set → TryDefaultHeadersWith
+            // （补缺省，不覆盖已有）。
+            let mut req_headers: Vec<(String, String)> = Vec::new();
             if let Some(auth) = &config.auth {
-                // ponytail: base64 编码认证，用标准库（RFC 7617 Basic auth）
                 let credentials = format!("{}:{}", auth.username, auth.password);
-
-                // 简洁实现：用 base64 crate 或手工；此处借用 xray-tls 的 base64 实用函数
-                let encoded = base64_encode(&credentials);
-                request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
-                drop(credentials);
+                set_canonical_header(
+                    &mut req_headers,
+                    "Proxy-Authorization",
+                    format!("Basic {}", base64_encode(&credentials)),
+                );
+            }
+            for (k, v) in render_config_headers(&config, &template_source, &template_target)? {
+                set_canonical_header(&mut req_headers, &k, v);
             }
             // Go client.go:223 `utils.TryDefaultHeadersWith(header, "nav")`：
             // UA 缺省/枚举时补整套浏览器导航伪装头（不覆盖用户自定义头）；
             // Go client.go:226 补 `Proxy-Connection: Keep-Alive`（0w9l：原先
             // 两者皆缺，CONNECT 指纹与 Go 客户端可辨）。
-            // Go `proxy/http/client.go` fillRequestHeader：config header 值先按模板
-            // 渲染（{{.Source}}/{{.Target}} 子集，非法模板在此报错拒连），再补默认头
-            // ——TryDefaultHeadersWith 追加项不参与渲染。
-            let template_source = template_source_value();
-            let template_target = format!("tcp:{host_port}");
-            let headers = render_config_headers(&config, &template_source, &template_target)?;
-            for (k, v) in &headers {
-                request.push_str(&format!("{k}: {v}\r\n"));
+            xray_common::browser::try_default_headers_with(&mut req_headers, "nav");
+            // GH #528：序列化前校验最终形态（模板已渲染 + 默认头已补），字段名 ∈
+            // HTTP token、值无 CR/LF/NUL 等控制字节；失败在拨号前返回，代理收不到
+            // 任何字节。
+            for (k, v) in &req_headers {
+                validate_connect_header(k, v)?;
             }
-            request.push_str("Proxy-Connection: Keep-Alive\r\n");
-            request.push_str("\r\n");
+            // `Proxy-Connection` 仅 h1 发（Go connectHTTP1 设置；连接性头 h2 禁传）。
+            let mut h1_headers = req_headers.clone();
+            set_canonical_header(&mut h1_headers, "Proxy-Connection", "Keep-Alive".to_string());
+            let request = serialize_connect_request(&host_port, &h1_headers);
 
             // bd cjwc G5（Go proxy/http/client.go:103-119 `retry.ExponentialBackoff(
             // 5, 100).On(setUpHTTPTunnel...)`）：重试「建隧道」的连接级失败——dial
             // 拒绝 / 写请求失败 / 响应前 EOF·reset。well-formed 非 200 响应属
             // 响应内容性失败，不重试——状态码检查留在重试环外（契约收紧：Go 对
             // 非 200 同样重试，此处按票 cjwc 契约收敛）。
-            let (conn, buf, total) = xray_transport::retry::exponential_backoff(5, 100, || async {
+            let server_dest =
+                Destination::new(config.server_address.clone(), config.server_port, Network::TCP);
+            let sockopt =
+                config.stream_settings.as_ref().map(|s| s.socket_options()).unwrap_or_default();
+            let log_ctx = format!("proxy={server_dest} target={host_port}");
+            let tunneled = xray_transport::retry::exponential_backoff(5, 100, || async {
                 let mut conn: Box<dyn Connection> = match &config.stream_settings {
                     Some(s) => dial(&server_dest, s, &sockopt)
                         .await
@@ -236,205 +298,218 @@ pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext
                         .await
                         .map_err(|e| format!("http dial proxy (tcp): {e}"))?,
                 };
-                // 3. 发送请求
-                conn.write_all(request.as_bytes())
-                    .await
-                    .map_err(|e| format!("http write CONNECT: {e}"))?;
-                conn.flush().await.map_err(|e| format!("http flush CONNECT: {e}"))?;
-
-                // 4. 读响应头（直到空行 `\r\n\r\n`）
-                let mut buf = vec![0u8; 4096];
-                let mut total = 0usize;
-                let mut found_end = false;
-                while !found_end && total < buf.len() {
-                    let n = match conn.read(&mut buf[total..]).await {
-                        Ok(n) => n,
-                        // z9n4：读响应头失败的可观测日志。
-                        Err(e) => {
-                            ctx.log().warn(format!(
-                                "http CONNECT proxy read response header failed \
-                                     proxy={}:{} target={} error={e}",
-                                server_dest.address(),
-                                server_dest.port(),
-                                host_port
-                            ));
-                            return Err(format!("http read response: {e}"));
-                        },
-                    };
-                    if n == 0 {
-                        // z9n4：代理在响应前 EOF（连接 reset / 401 challenge 等场景）。
-                        ctx.log().warn(format!(
-                            "http CONNECT proxy closed connection before response \
-                                 proxy={}:{} target={}",
-                            server_dest.address(),
-                            server_dest.port(),
-                            host_port
-                        ));
-                        return Err("http proxy closed connection before response".to_string());
-                    }
-                    total += n;
-                    // 检查是否收到完整响应头（`\r\n\r\n`）
-                    for i in 0..total.saturating_sub(3) {
-                        if buf[i] == b'\r'
-                            && buf[i + 1] == b'\n'
-                            && buf[i + 2] == b'\r'
-                            && buf[i + 3] == b'\n'
-                        {
-                            found_end = true;
-                            break;
-                        }
-                    }
+                // GH #629：协议选路 = TLS ALPN 协商（Go setUpHTTPTunnel 的
+                // NegotiatedProtocol switch：""/http/1.1 → h1，h2 → h2，其他显式
+                // 报错）；`config.h2` 只在**无 ALPN**（明文/未协商）时兜底。
+                let alpn = conn.negotiated_alpn().map(<[u8]>::to_vec);
+                match alpn.as_deref() {
+                    Some(b"h2") => {
+                        let (status, send, recv, ra, la) =
+                            connect_h2(&ctx, conn, &host_port, &req_headers).await?;
+                        Ok(Tunneled::H2 { status, send, recv, remote_addr: ra, local_addr: la })
+                    },
+                    Some(proto) if !proto.is_empty() && proto != b"http/1.1" => Err(format!(
+                        "negotiated unsupported application layer protocol: {}",
+                        String::from_utf8_lossy(proto)
+                    )),
+                    _ if config.h2 => {
+                        let (status, send, recv, ra, la) =
+                            connect_h2(&ctx, conn, &host_port, &req_headers).await?;
+                        Ok(Tunneled::H2 { status, send, recv, remote_addr: ra, local_addr: la })
+                    },
+                    _ => {
+                        let (head, total) =
+                            connect_h1(&ctx, &mut conn, request.as_bytes(), &log_ctx).await?;
+                        Ok(Tunneled::H1 { conn, head, total })
+                    },
                 }
-                if !found_end {
-                    // 头块在 4KB 内没有终止符：截断/超限响应不得被当成功（GH #628）。
-                    return Err("http CONNECT proxy response header exceeds 4096 bytes".to_string());
-                }
-                Ok((conn, buf, total))
             })
             .await
             .map_err(|e| format!("http dial proxy: retries exhausted: {e}"))?;
-            // 5. 完整响应头解析（状态行 + 每个 header 行），与入站共用一个解析器
-            // （GH #614/#624/#628）：完整且语法合法的 200 头之后才建隧道。
-            let header_end =
-                buf[..total].windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).ok_or_else(
-                    || "http CONNECT proxy returned an incomplete response header".to_string(),
-                )?;
-            let head_text = crate::server::latin1_decode(&buf[..header_end - 4]);
-            let (status, status_line) = crate::server::parse_response_head(&head_text)
-                .map_err(|e| format!("http CONNECT proxy response: {e}"))?;
-            if status != 200 {
-                return Err(format!("http CONNECT proxy returned non-200: {status_line}"));
-            }
-            // Go client.go:253-260 + 391-402（earlyDataConn）：隧道字节可能与 200 响应
-            // 同批到达（服务端先发言的协议：SMTP/FTP/MySQL 问候）——头之后的残留必须
-            // 前置回灌，否则服务端首个数据被吞成"永久静默"。
-            if header_end < total {
-                return Ok(Box::new(EarlyDataConn {
-                    inner: conn,
-                    early: buf[header_end..total].to_vec(),
-                    early_pos: 0,
-                }));
-            }
+            // 5. h1：完整响应头解析（状态行 + 每个 header 行），与入站共用一个解析器
+            // （GH #614/#624/#628）；h2 状态码在 response.await 后已取得。
+            // 两者都在重试环外做 200 校验（cjwc G5：响应内容性失败不重试）。
+            let conn: Box<dyn Connection> = match tunneled {
+                Tunneled::H2 { status, send, recv, remote_addr, local_addr } => {
+                    if status != http::StatusCode::OK {
+                        return Err(format!("http CONNECT proxy returned non-200: {status}"));
+                    }
+                    Box::new(H2TunnelConn {
+                        send_stream: send,
+                        recv_stream: recv,
+                        read_buf: None,
+                        remote_addr,
+                        local_addr,
+                    })
+                },
+                Tunneled::H1 { conn, head, total } => {
+                    let header_end = head[..total]
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| p + 4)
+                        .ok_or_else(|| {
+                            "http CONNECT proxy returned an incomplete response header".to_string()
+                        })?;
+                    let head_text = crate::server::latin1_decode(&head[..header_end - 4]);
+                    let (status, status_line) = crate::server::parse_response_head(&head_text)
+                        .map_err(|e| format!("http CONNECT proxy response: {e}"))?;
+                    if status != 200 {
+                        return Err(format!("http CONNECT proxy returned non-200: {status_line}"));
+                    }
+                    // Go client.go:253-260 + 391-402（earlyDataConn）：隧道字节可能与
+                    // 200 响应同批到达（服务端先发言的协议：SMTP/FTP/MySQL 问候）——
+                    // 头之后的残留必须前置回灌，否则服务端首个数据被吞成"永久静默"。
+                    if header_end < total {
+                        Box::new(EarlyDataConn {
+                            inner: conn,
+                            early: head[header_end..total].to_vec(),
+                            early_pos: 0,
+                        })
+                    } else {
+                        conn
+                    }
+                },
+            };
             Ok(conn)
         })
     })
 }
 
-/// h2 CONNECT 隧道：h2 客户端直驱 → CONNECT 请求 → SendStream/RecvStream
-/// 适配成 [`Connection`]。
+/// 单次拨号尝试的隧道形态（重试环产物；200 校验统一在环外，cjwc G5 契约）。
+enum Tunneled {
+    /// HTTP/1.1 文本 CONNECT 已发、响应头块已收全（`head[..total]`）。
+    H1 { conn: Box<dyn Connection>, head: Vec<u8>, total: usize },
+    /// h2 CONNECT 已应答；streams 待状态校验后装配成 [`H2TunnelConn`]。
+    H2 {
+        status: http::StatusCode,
+        send: h2::SendStream<bytes::Bytes>,
+        recv: h2::RecvStream,
+        remote_addr: Option<std::net::SocketAddr>,
+        local_addr: Option<std::net::SocketAddr>,
+    },
+}
+
+/// HTTP/1.1 文本 CONNECT：发请求 → 读响应头至 `\r\n\r\n`（4KB 帽）。
+/// 返回 (头块缓冲, 总字节数)；头后残留字节由调用方回灌（earlyDataConn）。
+async fn connect_h1(
+    ctx: &PluginContext,
+    conn: &mut Box<dyn Connection>,
+    request: &[u8],
+    log_ctx: &str,
+) -> Result<(Vec<u8>, usize), String> {
+    // 3. 发送请求
+    conn.write_all(request).await.map_err(|e| format!("http write CONNECT: {e}"))?;
+    conn.flush().await.map_err(|e| format!("http flush CONNECT: {e}"))?;
+
+    // 4. 读响应头（直到空行 `\r\n\r\n`）
+    let mut buf = vec![0u8; 4096];
+    let mut total = 0usize;
+    let mut found_end = false;
+    while !found_end && total < buf.len() {
+        let n = match conn.read(&mut buf[total..]).await {
+            Ok(n) => n,
+            // z9n4：读响应头失败的可观测日志。
+            Err(e) => {
+                ctx.log().warn(format!(
+                    "http CONNECT proxy read response header failed {log_ctx} error={e}"
+                ));
+                return Err(format!("http read response: {e}"));
+            },
+        };
+        if n == 0 {
+            // z9n4：代理在响应前 EOF（连接 reset / 401 challenge 等场景）。
+            ctx.log()
+                .warn(format!("http CONNECT proxy closed connection before response {log_ctx}"));
+            return Err("http proxy closed connection before response".to_string());
+        }
+        total += n;
+        // 检查是否收到完整响应头（`\r\n\r\n`）
+        for i in 0..total.saturating_sub(3) {
+            if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n'
+            {
+                found_end = true;
+                break;
+            }
+        }
+    }
+    if !found_end {
+        // 头块在 4KB 内没有终止符：截断/超限响应不得被当成功（GH #628）。
+        return Err("http CONNECT proxy response header exceeds 4096 bytes".to_string());
+    }
+    Ok((buf, total))
+}
+
+/// h2 CONNECT 隧道建立：h2 客户端直驱 → CONNECT 请求 → SendStream/RecvStream
+/// （调用方在 200 校验后装配成 [`H2TunnelConn`]，Go `connectHTTP2`/`newHTTP2Conn`
+/// 同构）。
 ///
-/// 对齐 Go proxy/http/client.go `connectHTTP2` + `newHTTP2Conn`/`http2Conn`：
-/// `send_request(CONNECT, eos=false)` 的 SendStream = 写端，200 响应的
-/// RecvStream = 读端。不走 hyper 客户端——hyper 1.x 对 CONNECT 不 poll 请求
-/// body（`proto/h2/client.rs` 仅 `!f.is_connect` 才 PipeToSendStream），隧道
-/// 上行无法接线；h2 crate 是 workspace 既有依赖，且与 Go `http2.ClientConn`
-/// 同层（Go 同样绕过 net/http 直接 RoundTrip）。
-/// 请求头同 Go h2 路径（Proxy-Authorization + config.headers + nav 伪装），
-/// 不发 `Proxy-Connection`（连接性头 h2 禁传，Go 仅 connectHTTP1 设置）。
-/// h2 流控窗口对齐 splithttp dialer（缺省 2MB 窗在长肥管道成吞吐钉）。
-///
-/// 失败语义（bd cjwc G5 同 HTTP/1.1 路径）：连接级失败（dial/handshake/
-/// send_request 传输错误）走 `exponential_backoff(5, 100)`；非 200 属响应性
-/// 失败，不重试。
+/// 对齐 Go proxy/http/client.go `connectHTTP2`：`send_request(CONNECT, eos=false)`
+/// 的 SendStream = 写端，200 响应的 RecvStream = 读端。不走 hyper 客户端——
+/// hyper 1.x 对 CONNECT 不 poll 请求 body（`proto/h2/client.rs` 仅
+/// `!f.is_connect` 才 PipeToSendStream），隧道上行无法接线；h2 crate 是
+/// workspace 既有依赖，且与 Go `http2.ClientConn` 同层（Go 同样绕过 net/http
+/// 直接 RoundTrip）。请求头同 Go h2 路径（Proxy-Authorization、config.headers、
+/// nav 伪装），不发 `Proxy-Connection`（连接性头 h2 禁传，Go 仅 connectHTTP1
+/// 设置）。h2 流控窗口对齐 splithttp dialer（缺省 2MB 窗在长肥管道成吞吐钉）。
 ///
 /// Go 还按 destination 缓存 h2 ClientConn（cachedH2Conns）复用连接；此处每次
 /// 拨号新建 h2 连接（池化留待框架层统一处理）。
-async fn establish_h2_tunnel(
+async fn connect_h2(
     ctx: &PluginContext,
-    config: Arc<HttpOutboundConfig>,
-    target_host: String,
-    target_port: u16,
-) -> Result<Box<dyn Connection>, String> {
-    use xray_common::net::network::Network;
+    conn: Box<dyn Connection>,
+    host_port: &str,
+    req_headers: &[(String, String)],
+) -> Result<
+    (
+        http::StatusCode,
+        h2::SendStream<bytes::Bytes>,
+        h2::RecvStream,
+        Option<std::net::SocketAddr>,
+        Option<std::net::SocketAddr>,
+    ),
+    String,
+> {
+    let remote_addr = conn.remote_addr().ok().flatten();
+    let local_addr = conn.local_addr().ok().flatten();
 
-    let server_dest =
-        Destination::new(config.server_address.clone(), config.server_port, Network::TCP);
-    let sockopt = config.stream_settings.as_ref().map(|s| s.socket_options()).unwrap_or_default();
-    let host_port = format!("{target_host}:{target_port}");
-    // Go fillRequestHeader 同 h1 路径：config header 值先渲染再补默认头。模板在
-    // **拨号之前**渲染——非法模板不得发出网络请求，也不进重试环（重试只吸收
-    // 连接级失败）。
-    let template_source = template_source_value();
-    let template_target = format!("tcp:{host_port}");
-    let config_headers = render_config_headers(&config, &template_source, &template_target)?;
-
-    let (send_stream, response, remote_addr, local_addr) =
-        xray_transport::retry::exponential_backoff(5, 100, || async {
-            let conn: Box<dyn Connection> = match &config.stream_settings {
-                Some(s) => dial(&server_dest, s, &sockopt)
-                    .await
-                    .map_err(|e| format!("http dial proxy ({}): {e}", s.protocol))?,
-                None => xray_transport::system_dialer::dial_system(&server_dest, &sockopt)
-                    .await
-                    .map_err(|e| format!("http dial proxy (tcp): {e}"))?,
-            };
-            let remote_addr = conn.remote_addr().ok().flatten();
-            let local_addr = conn.local_addr().ok().flatten();
-
-            let mut builder = h2::client::Builder::new();
-            builder
-                .initial_window_size(32 * 1024 * 1024)
-                .initial_connection_window_size(32 * 1024 * 1024);
-            let (mut h2, conn_driver) = builder
-                .handshake::<Box<dyn Connection>, bytes::Bytes>(conn)
-                .await
-                .map_err(|e| format!("h2 handshake: {e}"))?;
-            // 任务内日志只持克隆门面（spawn 的 future 不得借用 ctx）。
-            let driver_log = ctx.log().clone();
-            let driver_task = ctx.spawn(async move {
-                if let Err(e) = conn_driver.await {
-                    driver_log.debug(format!("h2 connection driver ended (error={e})"));
-                }
-            });
-            // 拒发（闸关停机 / 容量触顶）typed 上抛：驱动任务缺位 = h2 连接
-            // 无人驱动（静默死连接），禁 panic。
-            driver_task.map_err(|err| format!("h2 connection driver spawn rejected: {err}"))?;
-
-            let mut req_builder =
-                http::Request::builder().method(http::Method::CONNECT).uri(host_port.as_str());
-            let headers = req_builder
-                .headers_mut()
-                .ok_or_else(|| format!("h2 CONNECT invalid authority: {host_port}"))?;
-            if let Some(auth) = &config.auth {
-                let credentials = format!("{}:{}", auth.username, auth.password);
-                let value =
-                    http::HeaderValue::from_str(&format!("Basic {}", base64_encode(&credentials)))
-                        .map_err(|e| format!("h2 Proxy-Authorization encode: {e}"))?;
-                headers.insert(http::header::PROXY_AUTHORIZATION, value);
-            }
-            // Go fillRequestHeader 同 h1 路径：config header 值先在拨号前渲染好
-            // （见函数头），此处只做 header 名/值校验与写入。
-            for (k, v) in &config_headers {
-                let name = http::HeaderName::from_bytes(k.as_bytes())
-                    .map_err(|e| format!("h2 header name '{k}': {e}"))?;
-                let value = http::HeaderValue::from_str(v)
-                    .map_err(|e| format!("h2 header '{k}' value '{v}': {e}"))?;
-                headers.insert(name, value);
-            }
-            let request =
-                req_builder.body(()).map_err(|e| format!("h2 build CONNECT request: {e}"))?;
-
-            // eos=false：CONNECT 双向隧道，END_STREAM 由 poll_shutdown 发出
-            // （Go：req.Body = io.Pipe，Close 时 pipe 写端关闭同语义）。
-            let (response, send_stream) =
-                h2.send_request(request, false).map_err(|e| format!("h2 send CONNECT: {e}"))?;
-            let response = response.await.map_err(|e| format!("h2 CONNECT response: {e}"))?;
-            Ok::<_, String>((send_stream, response, remote_addr, local_addr))
-        })
+    let mut builder = h2::client::Builder::new();
+    builder.initial_window_size(32 * 1024 * 1024).initial_connection_window_size(32 * 1024 * 1024);
+    let (mut h2, conn_driver) = builder
+        .handshake::<Box<dyn Connection>, bytes::Bytes>(conn)
         .await
-        .map_err(|e| format!("http dial proxy: retries exhausted: {e}"))?;
+        .map_err(|e| format!("h2 handshake: {e}"))?;
+    // 任务内日志只持克隆门面（spawn 的 future 不得借用 ctx）。
+    let driver_log = ctx.log().clone();
+    let driver_task = ctx.spawn(async move {
+        if let Err(e) = conn_driver.await {
+            driver_log.debug(format!("h2 connection driver ended (error={e})"));
+        }
+    });
+    // 拒发（闸关停机 / 容量触顶）typed 上抛：驱动任务缺位 = h2 连接
+    // 无人驱动（静默死连接），禁 panic。
+    driver_task.map_err(|err| format!("h2 connection driver spawn rejected: {err}"))?;
 
-    if response.status() != http::StatusCode::OK {
-        return Err(format!("http CONNECT proxy returned non-200: {}", response.status()));
+    let mut req_builder = http::Request::builder().method(http::Method::CONNECT).uri(host_port);
+    let headers = req_builder
+        .headers_mut()
+        .ok_or_else(|| format!("h2 CONNECT invalid authority: {host_port}"))?;
+    // `HeaderMap::insert` 即 Set 替换语义（GH #627 h2 侧）：配置头与生成的
+    // Proxy-Authorization 同名时以配置值为准（Go req.Header.Set 同序）。
+    for (k, v) in req_headers {
+        let name = http::HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| format!("h2 header name '{k}': {e}"))?;
+        let value = http::HeaderValue::from_str(v)
+            .map_err(|e| format!("h2 header '{k}' value '{v}': {e}"))?;
+        headers.insert(name, value);
     }
+    let request = req_builder.body(()).map_err(|e| format!("h2 build CONNECT request: {e}"))?;
 
-    Ok(Box::new(H2TunnelConn {
-        send_stream,
-        recv_stream: response.into_body(),
-        read_buf: None,
-        remote_addr,
-        local_addr,
-    }))
+    // eos=false：CONNECT 双向隧道，END_STREAM 由 poll_shutdown 发出
+    // （Go：req.Body = io.Pipe，Close 时 pipe 写端关闭同语义）。
+    let (response, send_stream) =
+        h2.send_request(request, false).map_err(|e| format!("h2 send CONNECT: {e}"))?;
+    let response = response.await.map_err(|e| format!("h2 CONNECT response: {e}"))?;
+    Ok((response.status(), send_stream, response.into_body(), remote_addr, local_addr))
 }
 
 /// h2 CONNECT 隧道连接（Go proxy/http/client.go `http2Conn` 同构）：
@@ -698,8 +773,9 @@ fn render_header_value(
     Ok(out)
 }
 
-/// 渲染全部 config header（Go `fillRequestHeader` → `TryDefaultHeadersWith` 序：
-/// 先渲染 config header，再补 `nav` 默认头——追加项不参与渲染）。
+/// 渲染全部 config header（Go `fillRequestHeader` 的模板渲染步）。默认头补齐
+/// （`TryDefaultHeadersWith`）与最终形态校验由调用方在 Set 阶段后统一做——
+/// 追加项不参与渲染（GH #627 组装序）。
 fn render_config_headers(
     config: &HttpOutboundConfig,
     source: &str,
@@ -709,13 +785,56 @@ fn render_config_headers(
     for (k, v) in &config.headers {
         headers.push((k.clone(), render_header_value(k, v, source, target)?));
     }
-    xray_common::browser::try_default_headers_with(&mut headers, "nav");
-    // GH #528：序列化前校验最终形态（模板已渲染 + 默认头已补），字段名 ∈ HTTP
-    // token、值无 CR/LF/NUL 等控制字节；失败在拨号前返回，代理收不到任何字节。
-    for (k, v) in &headers {
-        validate_connect_header(k, v)?;
-    }
     Ok(headers)
+}
+
+/// Go `textproto.CanonicalMIMEHeaderKey`：首字母与 `-` 后字母大写、其余小写
+/// （仅 ASCII；非 token 字符原样保留，后续 `validate_connect_header` 拒绝）。
+fn canonical_header_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut upper = true;
+    for c in name.chars() {
+        if upper {
+            out.push(c.to_ascii_uppercase());
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+        upper = c == '-';
+    }
+    out
+}
+
+/// HTTP/1.1 头集合的 Go `Header.Set` 语义（GH #627）：canonical MIME 键 +
+/// case-insensitive 整值替换（替换该名下全部旧值，恒单值）。
+fn set_canonical_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
+    xray_common::browser::set_header(headers, &canonical_header_name(name), &value);
+}
+
+/// HTTP/1.1 CONNECT 序列化，对齐 Go `http.Request.Write` 线序（GH #627 探针
+/// 实证）：请求行 → `Host`（来自请求目标；header 集合内的 Host 条目被 Go
+/// writeSubset 排除——配置 Host 不产生第二行、也不改写生成的 Host）→
+/// `User-Agent`（集合现值，空值不发，同 Go `Header.Has` 语义）→ 其余条目按
+/// canonical 键字节序排序（Go `Header.writeSubset` 的 sortedKeyValues）。
+fn serialize_connect_request(host_port: &str, headers: &[(String, String)]) -> String {
+    let mut out = format!("CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n");
+    if let Some((_, ua)) = headers.iter().find(|(k, _)| k == "User-Agent") {
+        if !ua.is_empty() {
+            out.push_str("User-Agent: ");
+            out.push_str(ua);
+            out.push_str("\r\n");
+        }
+    }
+    let mut rest: Vec<&(String, String)> =
+        headers.iter().filter(|(k, _)| *k != "Host" && *k != "User-Agent").collect();
+    rest.sort_by(|a, b| a.0.cmp(&b.0));
+    for (k, v) in rest {
+        out.push_str(k);
+        out.push_str(": ");
+        out.push_str(v);
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    out
 }
 
 /// CONNECT 请求 header 校验（GH #528）：字段名必须是 HTTP token，值不得含 CR/LF/
@@ -743,22 +862,21 @@ fn validate_connect_target(host_port: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `{{.Source}}` 的渲染值，对齐 Go `Destination.String()`（`tcp:` 前缀 +
-/// IPv6 方括号）。Go 的 Source 来自 inbound（client.go:177-181），dial 层拿不到
-/// 端口，PM 裁决取 task-local `DIAL_SRC`（sendThrough 源 IP）且端口段固定 0；
-/// 无 DIAL_SRC 时降级 Go 同款 `net.TCPDestination(net.AnyIP, 0)` = `tcp:0.0.0.0:0`。
+/// `{{.Source}}` 的渲染值，对齐 Go `fillRequestHeader`（client.go:174-185）：
+/// `session.InboundFromContext(ctx).Source` = **入站客户端源端点**；无入站会话
+/// （内部 tagged dispatch / 直连调用）降级 Go 同款 `net.TCPDestination(net.AnyIP, 0)`
+/// = `tcp:0.0.0.0:0`。入站源经 dispatch 的 [`INBOUND_SOURCE`] task-local 下发
+/// （GH #625——旧实现误用 sendThrough 源 IP `DIAL_SRC`：那是本端 socket bind
+/// 语义，Go 的 Source 是对端元数据，两者不可混用；`DIAL_SRC` 仍专管拨号绑定）。
 fn template_source_value() -> String {
-    use std::net::IpAddr;
-    let ip = xray_transport::system_dialer::DIAL_SRC
-        .try_with(|v| *v)
+    let inbound = xray_app_dispatcher::default::INBOUND_SOURCE
+        .try_with(String::clone)
         .ok()
-        .flatten()
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-    let host = match ip {
-        IpAddr::V6(v6) => format!("[{v6}]"),
-        v4 => v4.to_string(),
-    };
-    format!("tcp:{host}:0")
+        .filter(|from| !from.is_empty());
+    match inbound {
+        Some(from) => format!("tcp:{from}"),
+        None => "tcp:0.0.0.0:0".to_string(),
+    }
 }
 
 /// Base64 编码（RFC 4648）——不依赖 base64 crate，最小实现。
@@ -790,6 +908,8 @@ fn base64_encode(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use xray_app_dispatcher::default::INBOUND_SOURCE;
+
     use super::*;
 
     /// 测试用 L2 句柄：for_plugin 配方（自持 scope + 独享审计环）。
@@ -869,21 +989,69 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// GH #622：Go legacy 顶层单服务器形态（address/port/user/pass/level/email），
+    /// `user`/`pass` 映进端点账号；IP 字面量按 Go ParseAddress 解析成 IP。
     #[test]
-    fn h2_config_parses() {
+    fn parse_http_config_legacy_top_level_address() {
         let data = r#"{
-            "servers": [{
-                "address": "proxy.example.com",
-                "port": 443,
-                "h2": true
-            }]
+            "address": "proxy.example.com",
+            "port": 8080,
+            "user": "alice",
+            "pass": "secret"
         }"#;
         let config = parse_http_config(data.as_bytes()).unwrap();
-        assert!(config.h2, "servers[0].h2=true must parse to h2=true");
+        assert!(config.auth.is_some(), "legacy top-level user/pass must map to the account");
+        assert_eq!(config.auth.as_ref().unwrap().username, "alice");
+        assert_eq!(config.auth.as_ref().unwrap().password, "secret");
+        assert_eq!(config.server_port.value(), 8080);
+        match &config.server_address {
+            Address::Domain(d) => assert_eq!(d, "proxy.example.com"),
+            other => panic!("expected Domain, got {other:?}"),
+        }
 
-        let missing = r#"{ "servers": [{ "address": "proxy.example.com", "port": 443 }] }"#;
-        let config = parse_http_config(missing.as_bytes()).unwrap();
-        assert!(!config.h2, "h2 must default to false when absent");
+        let ip_cfg = parse_http_config(br#"{"address": "127.0.0.1", "port": 80}"#).unwrap();
+        assert!(
+            matches!(ip_cfg.server_address, Address::IPv4(_)),
+            "IP literal must parse to Address::IPv4 (Go ParseAddress), got {:?}",
+            ip_cfg.server_address
+        );
+    }
+
+    /// GH #622：Go `len(servers) != 1` 拒绝——0 个与多个同一句 Go 原文诊断。
+    #[test]
+    fn parse_http_config_rejects_wrong_server_count() {
+        let none = parse_http_config(b"{}").unwrap_err();
+        assert!(none.contains("one and only one member"), "{none}");
+
+        let multi = parse_http_config(
+            br#"{"servers": [
+                {"address": "a.example.com", "port": 1},
+                {"address": "b.example.com", "port": 2}
+            ]}"#,
+        )
+        .unwrap_err();
+        assert!(multi.contains("one and only one member"), "{multi}");
+    }
+
+    /// GH #622：Go `users` 至多一个（多余凭据不得静默取第一个）。
+    #[test]
+    fn parse_http_config_rejects_multiple_users() {
+        let data = br#"{"servers": [{"address": "p.example.com", "port": 8080, "users": [
+            {"user": "a", "pass": "x"}, {"user": "b", "pass": "y"}
+        ]}]}"#;
+        let err = parse_http_config(data).unwrap_err();
+        assert!(err.contains("one member at most"), "{err}");
+    }
+
+    /// GH #629：Go schema 无 `h2` 键——JSON 里的 `h2` 不再是配置入口（未知键
+    /// 静默忽略，协议选路只看 TLS ALPN 协商；`config.h2` 仅测试/显式 h2c 保留）。
+    #[test]
+    fn h2_json_key_is_not_a_config_entry() {
+        let data = r#"{
+            "servers": [{ "address": "proxy.example.com", "port": 443, "h2": true }]
+        }"#;
+        let config = parse_http_config(data.as_bytes()).unwrap();
+        assert!(!config.h2, "h2 must not be settable from JSON (Go schema has no such flag)");
     }
 
     /// bd xqf7v：Go 的 `headers` 是 settings 顶层键（`HTTPClientConfig.Headers`），
@@ -1220,22 +1388,33 @@ mod tests {
         }
     }
 
+    /// GH #625：`{{.Source}}` = 入站会话源端点（dispatch 下发的 `INBOUND_SOURCE`，
+    /// Go `session.InboundFromContext(ctx).Source`）；无入站会话降级 Go fallback
+    /// `tcp:0.0.0.0:0`；`DIAL_SRC`（sendThrough 本端 bind 语义）不再参与渲染。
     #[tokio::test]
-    async fn template_source_value_uses_dial_src_or_anyip_fallback() {
-        // 无 DIAL_SRC scope → Go 降级形态 net.TCPDestination(net.AnyIP, 0)
+    async fn template_source_uses_inbound_session_source() {
+        // 无 dispatch scope → Go 降级形态 net.TCPDestination(net.AnyIP, 0)
         assert_eq!(template_source_value(), "tcp:0.0.0.0:0");
-        // scope 内 → sendThrough 源 IP；dial 层拿不到端口，端口段固定 0
+        // sendThrough 源 IP（DIAL_SRC scope）不是对端元数据，不进 {{.Source}}
         let v4: std::net::IpAddr = "127.0.0.2".parse().unwrap();
         let got = xray_transport::system_dialer::DIAL_SRC
             .scope(Some(v4), async { template_source_value() })
             .await;
-        assert_eq!(got, "tcp:127.0.0.2:0");
-        // IPv6 源对齐 Go Address.String()（自带方括号）
-        let v6: std::net::IpAddr = "::1".parse().unwrap();
-        let got6 = xray_transport::system_dialer::DIAL_SRC
-            .scope(Some(v6), async { template_source_value() })
+        assert_eq!(got, "tcp:0.0.0.0:0", "DIAL_SRC must not leak into {{.Source}}");
+        // dispatch 下发的入站源（SocketAddr Display 形态）→ Go `tcp:` + Address:port
+        let got = INBOUND_SOURCE
+            .scope("192.0.2.10:54321".to_string(), async { template_source_value() })
             .await;
-        assert_eq!(got6, "tcp:[::1]:0");
+        assert_eq!(got, "tcp:192.0.2.10:54321");
+        // IPv6 入站源保留方括号（Go Address.String() 同款）
+        let got6 = INBOUND_SOURCE
+            .scope("[2001:db8::5]:54321".to_string(), async { template_source_value() })
+            .await;
+        assert_eq!(got6, "tcp:[2001:db8::5]:54321");
+        // 空 from = 无入站会话 → fallback
+        let got_empty =
+            INBOUND_SOURCE.scope(String::new(), async { template_source_value() }).await;
+        assert_eq!(got_empty, "tcp:0.0.0.0:0");
     }
 
     /// dial 级红→绿：headers 带 `{{.Target}}`/`{{.Source}}` 的配置发出 CONNECT 时
@@ -1531,5 +1710,261 @@ mod tests {
                 "header {name:?}={value:?}: no connection may be opened"
             );
         }
+    }
+
+    /// 测试用 ALPN 包装：伪装 TLS 层已协商 `alpn`（GH #629 选路口），IO 透传。
+    struct AlpnTestConn {
+        inner: Box<dyn Connection>,
+        alpn: Option<Vec<u8>>,
+    }
+
+    impl tokio::io::AsyncRead for AlpnTestConn {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for AlpnTestConn {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Connection for AlpnTestConn {
+        fn remote_addr(&self) -> std::io::Result<Option<std::net::SocketAddr>> {
+            self.inner.remote_addr()
+        }
+
+        fn local_addr(&self) -> std::io::Result<Option<std::net::SocketAddr>> {
+            self.inner.local_addr()
+        }
+
+        fn negotiated_alpn(&self) -> Option<&[u8]> {
+            self.alpn.as_deref()
+        }
+    }
+
+    /// 注册一次性测试 transport：拨真实目标后包 ALPN 协商标记（GH #629 选路口）。
+    fn register_alpn_test_transport(protocol: &'static str, alpn: Option<Vec<u8>>) {
+        let dialer: xray_transport::dialer::TransportDialFn =
+            Arc::new(move |dest, sockopt, _settings| {
+                let alpn = alpn.clone();
+                let dest = dest.clone();
+                let sockopt = sockopt.clone();
+                Box::pin(async move {
+                    let conn = xray_transport::system_dialer::dial_system(&dest, &sockopt).await?;
+                    Ok(Box::new(AlpnTestConn { inner: conn, alpn }) as Box<dyn Connection>)
+                })
+            });
+        xray_transport::dialer::register_transport_dialer(protocol, dialer)
+            .expect("test transport must register");
+    }
+
+    /// GH #629：TLS ALPN 协商出 `h2`（config 无 h2 标志）→ 必须走 h2 CONNECT。
+    #[tokio::test]
+    async fn alpn_h2_selects_h2_tunnel() {
+        use http_body_util::Empty;
+        use hyper::{Request, body::Incoming, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        xray_common::testing::spawn("alpn-h2-selects-h2-tunnel-accept", async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                let io = TokioIo::new(sock);
+                let service = service_fn(|req: Request<Incoming>| async move {
+                    assert_eq!(req.method(), &hyper::Method::CONNECT);
+                    xray_common::testing::spawn("alpn-h2-selects-h2-tunnel-echo", async move {
+                        if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                            let mut io = TokioIo::new(upgraded);
+                            let mut buf = [0u8; 8192];
+                            loop {
+                                match io.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if io.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    });
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(hyper::StatusCode::OK)
+                            .body(Empty::<bytes::Bytes>::new())
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, service)
+                    .await;
+            }
+        });
+
+        register_alpn_test_transport("http-alpn-h2-test", Some(b"h2".to_vec()));
+        let mut settings = xray_transport::dialer::StreamSettings::tcp();
+        settings.protocol = "http-alpn-h2-test".to_string();
+        let cfg = Arc::new(
+            HttpOutboundConfig::new(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(port))
+                .with_stream_settings(Some(settings)),
+        );
+        let dial_fn = make_http_dial_fn(cfg, test_ctx());
+        let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
+        let mut conn = dial_fn(&dest).await.expect("ALPN h2 must select the h2 CONNECT path");
+        conn.write_all(b"ping").await.unwrap();
+        conn.flush().await.unwrap();
+        let mut buf = vec![0u8; 4];
+        conn.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, b"ping", "h2 tunnel echo over ALPN-negotiated connection");
+    }
+
+    /// GH #629：TLS ALPN 协商出清单外协议 → 显式失败（Go 同款诊断），且代理
+    /// 收不到任何应用字节。
+    #[tokio::test]
+    async fn unsupported_alpn_fails_without_app_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        xray_common::testing::spawn("unsupported-alpn-no-bytes-accept", async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 4096];
+            let mut total = 0usize;
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => total += n,
+                }
+            }
+            let _ = tx.send(total).await;
+        });
+
+        register_alpn_test_transport("http-alpn-h3-test", Some(b"h3".to_vec()));
+        let mut settings = xray_transport::dialer::StreamSettings::tcp();
+        settings.protocol = "http-alpn-h3-test".to_string();
+        let cfg = Arc::new(
+            HttpOutboundConfig::new(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(port))
+                .with_stream_settings(Some(settings)),
+        );
+        let dial_fn = make_http_dial_fn(cfg, test_ctx());
+        let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
+        let err = dial_fn(&dest).await.err().expect("unsupported ALPN must fail the dial");
+        assert!(err.contains("negotiated unsupported application layer protocol: h3"), "{err}");
+        let total = rx.recv().await.expect("probe task must report");
+        assert_eq!(total, 0, "proxy must not receive any application bytes");
+    }
+
+    /// GH #627：h1 CONNECT 线序/替换语义与 Go `http.Request.Write` 逐字节对齐
+    /// （探针基准：auth + 配置头 Set + TryDefaultHeadersWith + Proxy-Connection
+    /// 替换 + 配置 Host 排除 + 其余头 canonical 键字节序排序）。
+    #[tokio::test]
+    async fn connect_wire_matches_go_request_write() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let inspector = xray_common::testing::spawn(
+            "connect-wire-matches-go-request-write-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let mut req = Vec::new();
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                }
+                sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+                String::from_utf8(req).unwrap()
+            },
+        );
+
+        // 与 Go 探针 case1 同配置：配置 UA / 配置 proxy-connection / 配置 Host /
+        // 伪装头，凭据 u:p（Go Request.Write 输出见票面证据）。
+        let data = format!(
+            r#"{{ "headers": {{
+                    "X-Camouflage": "yes",
+                    "User-Agent": "custom-agent",
+                    "proxy-connection": "will-be-replaced",
+                    "Host": "should-not-duplicate"
+                }},
+                "servers": [{{ "address": "127.0.0.1", "port": {port},
+                              "users": [{{ "user": "u", "pass": "p" }}] }}] }}"#
+        );
+        let cfg = Arc::new(parse_http_config(data.as_bytes()).unwrap());
+        let dial_fn = make_http_dial_fn(cfg, test_ctx());
+        let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
+        let _conn = dial_fn(&dest).await.expect("tunnel established");
+        drop(_conn);
+
+        let request = inspector.await.unwrap();
+        let expected = "CONNECT target.example.com:443 HTTP/1.1\r\n\
+                        Host: target.example.com:443\r\n\
+                        User-Agent: custom-agent\r\n\
+                        Proxy-Authorization: Basic dTpw\r\n\
+                        Proxy-Connection: Keep-Alive\r\n\
+                        X-Camouflage: yes\r\n\
+                        \r\n";
+        assert_eq!(request, expected, "wire bytes must match the Go Request.Write probe");
+    }
+
+    /// GH #625：dispatch 下发的入站源（INBOUND_SOURCE）渲染进 `{{.Source}}`——
+    /// 线上值 = 入站对端，非 sendThrough、非 fallback。
+    #[tokio::test]
+    async fn connect_request_renders_inbound_session_source() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let inspector = xray_common::testing::spawn(
+            "connect-request-renders-inbound-source-accept",
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let mut req = Vec::new();
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                }
+                sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+                String::from_utf8(req).unwrap()
+            },
+        );
+
+        let cfg = Arc::new(
+            HttpOutboundConfig::new(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(port))
+                .with_header("X-Source".to_string(), "{{.Source}}".to_string()),
+        );
+        let dial_fn = make_http_dial_fn(cfg, test_ctx());
+        let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
+        // 模拟 dispatch 作用域（DefaultDispatcher::dispatch_link 的设置点）。
+        let _conn = INBOUND_SOURCE
+            .scope("192.0.2.10:54321".to_string(), dial_fn(&dest))
+            .await
+            .expect("tunnel established");
+        drop(_conn);
+
+        let request = inspector.await.unwrap();
+        assert!(request.contains("X-Source: tcp:192.0.2.10:54321\r\n"), "{request}");
+        assert!(!request.contains("tcp:0.0.0.0:0"), "fallback must not be rendered: {request}");
     }
 }
