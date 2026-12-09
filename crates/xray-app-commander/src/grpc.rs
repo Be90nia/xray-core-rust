@@ -515,7 +515,11 @@ impl ProtoStatsService for StatsServiceImpl {
                     .into_iter()
                     .map(|e| pstats::OnlineIpEntry { ip: e.ip, last_seen: e.last_seen })
                     .collect(),
-                traffic: Some(pstats::TrafficUserStat { uplink: u.uplink, downlink: u.downlink }),
+                // 领域 Option 直接映射：None = Go 的 nil Traffic（字段整体省略），
+                // Some 才序列化子消息（含零值——那是"测到 0"，与"没请求"不同）。
+                traffic: u
+                    .traffic
+                    .map(|t| pstats::TrafficUserStat { uplink: t.uplink, downlink: t.downlink }),
             })
             .collect();
         Ok(Response::new(pstats::GetUsersStatsResponse { users }))
@@ -1081,6 +1085,9 @@ pub(crate) fn build_router(
 
 #[cfg(test)]
 mod tests {
+    // 注册方法来自 features 层 Manager trait（concrete 类型只有 trait impl）。
+    use xray_features::stats::Manager as _;
+
     use super::*;
 
     #[test]
@@ -1110,6 +1117,16 @@ mod tests {
         use xray_app_stats::command::DefaultStatsService;
         let mgr = Arc::new(xray_app_stats::Manager::new());
         Arc::new(DefaultStatsService::new(mgr))
+    }
+
+    /// 带预置计数/在线 IP 的后端（走真实 Manager，不打桩领域层）。
+    fn stats_backend_with(
+        setup: impl FnOnce(&xray_app_stats::Manager),
+    ) -> Arc<dyn xray_app_stats::command::StatsService> {
+        use xray_app_stats::command::DefaultStatsService;
+        let mgr = xray_app_stats::Manager::new();
+        setup(&mgr);
+        Arc::new(DefaultStatsService::new(Arc::new(mgr)))
     }
 
     #[tokio::test]
@@ -1144,8 +1161,141 @@ mod tests {
             svc.get_sys_stats(Request::new(pstats::SysStatsRequest {})).await.unwrap().into_inner();
         assert_eq!(resp.num_gc, 0);
         assert_eq!(resp.pause_total_ns, 0);
-        // uptime 非零（DefaultSysStatsProvider 填启动后秒数）。
+        // uptime / 进程指标取自真实 provider（启动后秒数、进程 RSS）。
         assert!(resp.uptime == 0 || resp.uptime >= 1);
+        assert!(resp.alloc > 0, "生产 provider 必须报进程内存，而不是占位 0");
+    }
+
+    /// 票 #356：provider 给什么，proto 就如实传什么（不加工、不丢失）。
+    #[tokio::test]
+    async fn stats_get_sys_stats_transmits_provider_values_unchanged() {
+        struct Fixed;
+        impl xray_app_stats::SysStatsProvider for Fixed {
+            fn snapshot(&self) -> xray_app_stats::SysStats {
+                xray_app_stats::SysStats {
+                    uptime_seconds: 42,
+                    num_threads: 7,
+                    alloc_bytes: 1_001,
+                    total_alloc_bytes: 1_002,
+                    sys_bytes: 1_003,
+                    mallocs: 1_004,
+                    frees: 1_005,
+                    live_objects: 6,
+                    num_gc: 8,
+                    pause_total_ns: 1_009,
+                    ..Default::default()
+                }
+            }
+        }
+        let mgr = Arc::new(xray_app_stats::Manager::new());
+        let domain = xray_app_stats::DefaultStatsService::with_sys_stats(mgr, Arc::new(Fixed));
+        let svc = StatsServiceImpl::new(Arc::new(domain));
+        let resp =
+            svc.get_sys_stats(Request::new(pstats::SysStatsRequest {})).await.unwrap().into_inner();
+        assert_eq!(resp.uptime, 42);
+        assert_eq!(resp.num_goroutine, 7);
+        assert_eq!(resp.alloc, 1_001);
+        assert_eq!(resp.total_alloc, 1_002);
+        assert_eq!(resp.sys, 1_003);
+        assert_eq!(resp.mallocs, 1_004);
+        assert_eq!(resp.frees, 1_005);
+        assert_eq!(resp.live_objects, 6);
+        assert_eq!(resp.num_gc, 8);
+        assert_eq!(resp.pause_total_ns, 1_009);
+    }
+
+    // --- 票 #357：UserStat.traffic 的消息存在性必须原样过 gRPC 边界 ---
+
+    #[tokio::test]
+    async fn stats_get_users_stats_omits_traffic_when_not_requested() {
+        let svc = StatsServiceImpl::new(stats_backend_with(|m| {
+            m.register_online_map("user>>>alice>>>ip").unwrap().add_ip("10.0.0.1");
+            m.register_counter("user>>>alice>>>traffic>>>uplink").unwrap().add(1024);
+        }));
+        let resp = svc
+            .get_users_stats(Request::new(pstats::GetUsersStatsRequest {
+                include_traffic: false,
+                reset: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.users.len(), 1);
+        assert!(resp.users[0].traffic.is_none(), "include_traffic=false ⇒ proto traffic 必须缺席");
+    }
+
+    #[tokio::test]
+    async fn stats_get_users_stats_traffic_without_counters_is_present_zero() {
+        let svc = StatsServiceImpl::new(stats_backend_with(|m| {
+            m.register_online_map("user>>>bob>>>ip").unwrap().add_ip("10.0.0.2");
+        }));
+        let resp = svc
+            .get_users_stats(Request::new(pstats::GetUsersStatsRequest {
+                include_traffic: true,
+                reset: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let traffic = resp.users[0].traffic.expect("include_traffic=true ⇒ 子消息必须存在");
+        assert_eq!((traffic.uplink, traffic.downlink), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn stats_get_users_stats_traffic_values_reach_proto() {
+        let svc = StatsServiceImpl::new(stats_backend_with(|m| {
+            m.register_online_map("user>>>carol>>>ip").unwrap().add_ip("10.0.0.3");
+            m.register_counter("user>>>carol>>>traffic>>>uplink").unwrap().add(11);
+            m.register_counter("user>>>carol>>>traffic>>>downlink").unwrap().add(22);
+        }));
+        let resp = svc
+            .get_users_stats(Request::new(pstats::GetUsersStatsRequest {
+                include_traffic: true,
+                reset: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let traffic = resp.users[0].traffic.expect("traffic 子消息");
+        assert_eq!((traffic.uplink, traffic.downlink), (11, 22));
+    }
+
+    /// 票 #357：序列化后的字节里也不得出现 traffic 子消息（proto 存在性 = 线缆语义，
+    /// 不是内存里的 None）。
+    #[tokio::test]
+    async fn stats_get_users_stats_wire_presence_round_trips() {
+        use prost::Message;
+
+        let seed = |m: &xray_app_stats::Manager| {
+            m.register_online_map("user>>>erin>>>ip").unwrap().add_ip("10.0.0.4");
+            m.register_counter("user>>>erin>>>traffic>>>uplink").unwrap().add(5);
+        };
+        let svc = StatsServiceImpl::new(stats_backend_with(seed));
+
+        let without = svc
+            .get_users_stats(Request::new(pstats::GetUsersStatsRequest {
+                include_traffic: false,
+                reset: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .encode_to_vec();
+        let decoded = pstats::GetUsersStatsResponse::decode(without.as_slice()).unwrap();
+        assert!(decoded.users[0].traffic.is_none(), "false ⇒ 线缆上无 traffic 字段");
+
+        let with = svc
+            .get_users_stats(Request::new(pstats::GetUsersStatsRequest {
+                include_traffic: true,
+                reset: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .encode_to_vec();
+        let decoded = pstats::GetUsersStatsResponse::decode(with.as_slice()).unwrap();
+        let traffic = decoded.users[0].traffic.expect("true ⇒ 线缆上有 traffic 字段");
+        assert_eq!((traffic.uplink, traffic.downlink), (5, 0));
     }
 
     #[tokio::test]

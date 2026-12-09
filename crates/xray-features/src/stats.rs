@@ -88,15 +88,28 @@ pub trait OnlineMap: Send + Sync {
 /// `Arc` 让多订阅者广播时 clone 廉价。
 pub type ChannelMessage = Arc<dyn std::any::Any + Send + Sync>;
 
+/// 退订回调：`Channel` 实现提供，[`ChannelSubscriber`] `Drop` 时按 ID 清理自己
+/// 那一条登记。
+///
+/// 以 `Weak` 持有——订阅句柄不延长 Channel 生命周期，也不构成 `Arc` 环。
+pub type SubscriberCleanup = std::sync::Weak<dyn Fn(u64) + Send + Sync>;
+
 /// 订阅句柄。对应 Go `chan interface{}` 的拥有端。
 ///
-/// 由 [`Channel::subscribe`] 创建，`Drop` 时自动从订阅列表移除
-/// （等价于 Go `UnsubscribeClosableChannel` 主动调用）。
+/// 由 [`Channel::subscribe`] 创建，`Drop` 时**自动**注销自己那一次订阅
+/// （Rust 侧更强的 RAII 契约；Go 只有显式 `Unsubscribe`）。
+/// 显式 [`retire`](ChannelSubscriber::retire)（由 `Channel::unsubscribe` 调用）与
+/// `Drop` 共用同一条幂等路径：恰好一次注销，重复调用无副作用。
 pub struct ChannelSubscriber {
     /// 内部 mpsc Receiver。
     pub(crate) receiver: tokio::sync::mpsc::Receiver<ChannelMessage>,
     /// 订阅 ID（由 Channel 分配，用于 unsubscribe 查找）。
     pub(crate) id: u64,
+    /// Drop 注销回调；`Channel::subscribe` 注入，直接 [`new`](Self::new) 构造时为 `None`
+    /// （此时只有显式退订生效）。
+    cleanup: Option<SubscriberCleanup>,
+    /// 已注销标记：显式退订与 Drop 的幂等闸。
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl ChannelSubscriber {
@@ -105,7 +118,29 @@ impl ChannelSubscriber {
     /// 调用方通常通过 [`Channel::subscribe`] 获取，而非直接构造。
     #[must_use]
     pub fn new(receiver: tokio::sync::mpsc::Receiver<ChannelMessage>, id: u64) -> Self {
-        Self { receiver, id }
+        Self { receiver, id, cleanup: None, retired: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// 构造带 Drop 注销回调的订阅句柄（由 `Channel::subscribe` 实现调用）。
+    #[must_use]
+    pub fn with_cleanup(
+        receiver: tokio::sync::mpsc::Receiver<ChannelMessage>,
+        id: u64,
+        cleanup: SubscriberCleanup,
+    ) -> Self {
+        Self {
+            receiver,
+            id,
+            cleanup: Some(cleanup),
+            retired: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// 注销本订阅（恰好一次）：首次调用返回 `true`，重复调用返回 `false`。
+    ///
+    /// `Channel::unsubscribe` 与 `Drop` 都走这里，因此「显式退订 + Drop」不会重复注销。
+    pub fn retire(&self) -> bool {
+        !self.retired.swap(true, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// 接收下一条消息。对应 Go `<-subscriber`。
@@ -127,6 +162,22 @@ impl ChannelSubscriber {
     /// 订阅 ID（调试 / unsubscribe 用）。
     pub fn id(&self) -> u64 {
         self.id
+    }
+}
+
+impl Drop for ChannelSubscriber {
+    fn drop(&mut self) {
+        // 已被显式退订（retire 已置位）则 Drop 不再注销；否则由 RAII 注销恰好一次。
+        let Some(cleanup) = self.cleanup.take() else {
+            return;
+        };
+        if !self.retire() {
+            return;
+        }
+        // Channel 已析构（weak 失效）时无需清理——登记表随它一起消失。
+        if let Some(cleanup) = cleanup.upgrade() {
+            cleanup(self.id);
+        }
     }
 }
 

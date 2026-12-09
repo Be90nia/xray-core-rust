@@ -5855,10 +5855,12 @@ name = "xray-app-stats"
 version = "0.1.0"
 dependencies = [
  "parking_lot",
+ "sysinfo",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
  "udf-skeleton",
+ "windows-sys 0.59.0",
  "xray-common",
  "xray-features",
 ]

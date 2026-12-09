@@ -14,20 +14,15 @@
 //!
 //! ## SysStats 数据来源
 //!
-//! Go 用 `runtime.ReadMemStats` + `runtime.NumGoroutine`，Rust 等价：
-//! - **uptime**: `Instant::now() - start_time`
-//! - **num_threads (逻辑核心)**: `std::thread::available_parallelism` 纯 std 跨平台
-//! - **mem/sys/mallocs/frees**: sysinfo/jemalloc 未接入（Windows Defender 拦截 ntapi build
-//!   script，需用户加 target/ 排除路径后才可引入 sysinfo）； 需精确数据时通过 [`SysStatsProvider`]
-//!   trait 注入自定义实现
-//! - **num_gc/pause_total_ns**: Rust 无 GC，恒为 0
-//! - [`DefaultSysStatsProvider`]：num_threads=1（零依赖、零 syscall、轻量级）
-//! - [`StdParallelismSysStatsProvider`]：num_threads=逻辑 CPU 数（纯 std、推荐）
+//! 生产实现 = [`crate::sysstats::ProcessSysStatsProvider`]（真实进程/运行时指标，
+//! 能力位见 [`SysStatsCapabilities`]）。Go 用 `runtime.ReadMemStats` +
+//! `runtime.NumGoroutine`，Rust 无等价物，映射与差异见 `sysstats` 模块文档。
 
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
-use skeleton::clock::{Clock, SystemClock};
 use xray_features::stats::Manager;
+
+use crate::sysstats::{ProcessSysStatsProvider, SysStatsCapabilities};
 
 // ---------------------------------------------------------------------------
 // 数据类型（对应 Go proto 生成的 message）
@@ -41,18 +36,38 @@ pub struct Stat {
 }
 
 /// 系统统计。对应 Go `SysStatsResponse`。
+///
+/// 数值字段的「是否实测」由 [`capabilities`](Self::capabilities) 给出：为 `false` 的字段
+/// 恒为 0 且语义是「不可测/不适用」，不是测到的 0。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SysStats {
     pub uptime_seconds: u32,
+    /// 进程 OS 线程数。Go 同名字段是 `NumGoroutine`（goroutine 数，无 Rust 等价物）。
     pub num_threads: u32,
+    /// 进程常驻内存 RSS（Go `Alloc` 是 Go 堆上存活字节，语义不同）。
     pub alloc_bytes: u64,
     pub total_alloc_bytes: u64,
+    /// 进程虚拟内存大小（Go `Sys` 是向 OS 申请的字节数）。
     pub sys_bytes: u64,
     pub mallocs: u64,
     pub frees: u64,
     pub live_objects: u64,
     pub num_gc: u32,
     pub pause_total_ns: u64,
+    /// 当前 Tokio 运行时指标（`num_threads` 之外单独标注：worker 线程 ≠ OS 线程）。
+    /// `SysStatsResponse` 无对应字段（`protos/` 只读），仅供进程内消费方。
+    pub runtime: Option<TokioRuntimeStats>,
+    /// 各字段是否为本进程实测。
+    pub capabilities: SysStatsCapabilities,
+}
+
+/// Tokio 运行时指标。Go `runtime.NumGoroutine` 的最近似等价物。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokioRuntimeStats {
+    /// 运行时 worker 线程数（不含阻塞池/非 tokio 线程，故 ≠ OS 线程数）。
+    pub workers: u32,
+    /// 存活任务数。
+    pub alive_tasks: u64,
 }
 
 /// 在线 IP 详情。对应 Go `OnlineIPEntry { ip; last_seen }`。
@@ -62,13 +77,22 @@ pub struct OnlineIpEntry {
     pub last_seen: i64,
 }
 
+/// 用户流量。对应 Go `TrafficUserStat { uplink; downlink }`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrafficStat {
+    pub uplink: i64,
+    pub downlink: i64,
+}
+
 /// 单用户统计。对应 Go `UserStat`。
+///
+/// `traffic` 是**可选子消息**（Go 的 `Traffic *TrafficUserStat`）：
+/// `include_traffic=false` 时为 `None` —— 与「测到 0」区分开，序列化时整个字段省略。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserStat {
     pub email: String,
     pub ips: Vec<OnlineIpEntry>,
-    pub uplink: i64,
-    pub downlink: i64,
+    pub traffic: Option<TrafficStat>,
 }
 
 // ---------------------------------------------------------------------------
@@ -133,132 +157,12 @@ pub struct GetUsersStatsResponse {
 
 /// 运行时统计注入接口。
 ///
-/// 默认实现 [`DefaultSysStatsProvider`] 仅填 uptime，其余 0。
-/// 上层（如 main）可注入更精确的实现（jemalloc / tokio runtime 等）。
+/// 生产实现 = [`ProcessSysStatsProvider`]（[crate::sysstats]）；测试/嵌入可注入替身。
+/// provider 由每个 [`DefaultStatsService`] 各自持有（`Arc`），不存在进程级全局槽位，
+/// 因此两个 Instance 不会互相覆盖。
 pub trait SysStatsProvider: Send + Sync {
     /// 返回当前系统统计快照。
     fn snapshot(&self) -> SysStats;
-}
-
-/// 默认 SysStatsProvider：只填 uptime（其余字段 0）。
-pub struct DefaultSysStatsProvider {
-    start_time: Instant,
-    /// 713x6：uptime 时间源；生产 `SystemClock`，测试可注入 `MockClock`。
-    clock: Arc<dyn Clock>,
-}
-
-impl DefaultSysStatsProvider {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_clock(Arc::new(SystemClock))
-    }
-
-    /// 713x6：注入时钟（`new` 缺省 `SystemClock`，行为不变）；起点取自该钟。
-    #[must_use]
-    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
-        Self { start_time: clock.now_instant(), clock }
-    }
-
-    /// 显式指定起始时刻（测试用）。
-    #[must_use]
-    pub fn with_start(start_time: Instant) -> Self {
-        Self { start_time, clock: Arc::new(SystemClock) }
-    }
-}
-
-impl Default for DefaultSysStatsProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SysStatsProvider for DefaultSysStatsProvider {
-    fn snapshot(&self) -> SysStats {
-        // 713x6：uptime 取自注入时钟（std `elapsed()` 同构：逆序饱和为 0）。
-        let uptime = self
-            .clock
-            .now_instant()
-            .checked_duration_since(self.start_time)
-            .unwrap_or_default()
-            .as_secs();
-        SysStats {
-            uptime_seconds: u32::try_from(uptime).unwrap_or(u32::MAX),
-            num_threads: 1, // Rust 程序至少主线程
-            ..SysStats::default()
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// StdParallelismSysStatsProvider（纯 std 实现，无额外依赖）
-// ---------------------------------------------------------------------------
-
-/// 基于 [`std::thread::available_parallelism`] 的轻量级 SysStatsProvider。
-///
-/// 仅提供 uptime + 逻辑核心数（作为 num_threads 近似）。
-/// 内存/GC 字段恒为 0——这些需要 sysinfo 或 jemalloc 接入（因 Windows Defender
-/// 拦截 ntapi/rayon-core build script，sysinfo 推迟，需用户先加 Defender 排除路径）。
-///
-/// ponytail: 不引入新依赖即完成基本功能，待生产需求明确后再接入 sysinfo/jemalloc。
-pub struct StdParallelismSysStatsProvider {
-    start_time: Instant,
-    logical_cpus: u32,
-    /// 713x6：uptime 时间源；生产 `SystemClock`，测试可注入 `MockClock`。
-    clock: Arc<dyn Clock>,
-}
-
-impl StdParallelismSysStatsProvider {
-    /// 新建。`available_parallelism` 失败时 fallback 到 1。
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_clock(Arc::new(SystemClock))
-    }
-
-    /// 713x6：注入时钟（`new` 缺省 `SystemClock`，行为不变）；起点取自该钟。
-    #[must_use]
-    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
-        Self::with_logical_cpus(clock.now_instant(), clock, detect_logical_cpus())
-    }
-
-    /// 显式指定起始时刻（测试用）。
-    #[must_use]
-    pub fn with_start(start_time: Instant) -> Self {
-        Self::with_logical_cpus(start_time, Arc::new(SystemClock), detect_logical_cpus())
-    }
-
-    fn with_logical_cpus(start_time: Instant, clock: Arc<dyn Clock>, logical_cpus: u32) -> Self {
-        Self { start_time, logical_cpus, clock }
-    }
-}
-
-/// `available_parallelism` 失败时 fallback 到 1。
-fn detect_logical_cpus() -> u32 {
-    std::thread::available_parallelism()
-        .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
-        .unwrap_or(1)
-}
-
-impl Default for StdParallelismSysStatsProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SysStatsProvider for StdParallelismSysStatsProvider {
-    fn snapshot(&self) -> SysStats {
-        // 713x6：uptime 取自注入时钟（std `elapsed()` 同构：逆序饱和为 0）。
-        let uptime = self
-            .clock
-            .now_instant()
-            .checked_duration_since(self.start_time)
-            .unwrap_or_default()
-            .as_secs();
-        SysStats {
-            uptime_seconds: u32::try_from(uptime).unwrap_or(u32::MAX),
-            num_threads: self.logical_cpus,
-            ..SysStats::default()
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +235,7 @@ impl DefaultStatsService {
     /// 新建。对应 Go `NewStatsServer(manager)`。
     #[must_use]
     pub fn new(manager: Arc<dyn Manager>) -> Self {
-        Self { manager, sys_stats: Arc::new(DefaultSysStatsProvider::new()) }
+        Self { manager, sys_stats: Arc::new(ProcessSysStatsProvider::new()) }
     }
 
     /// 显式注入 SysStatsProvider。
@@ -442,20 +346,24 @@ impl StatsService for DefaultStatsService {
             true
         });
 
-        // 第 2 阶段：可选填充 traffic
+        // 第 2 阶段：可选填充 traffic（Go：先给所有 user 建空 Traffic，再填计数）
         if req.include_traffic {
+            for user in user_map.values_mut() {
+                user.traffic = Some(TrafficStat::default());
+            }
             self.manager.visit_counters(&mut |name, c| {
                 let Some((email, is_uplink)) = parse_user_traffic_name(name) else {
                     return true;
                 };
-                let Some(user) = user_map.get_mut(&email) else {
+                let Some(traffic) = user_map.get_mut(&email).and_then(|u| u.traffic.as_mut())
+                else {
                     return true;
                 };
                 let value = if req.reset { c.set(0) } else { c.value() };
                 if is_uplink {
-                    user.uplink = value;
+                    traffic.uplink = value;
                 } else {
-                    user.downlink = value;
+                    traffic.downlink = value;
                 }
                 true
             });
@@ -491,6 +399,8 @@ mod tests {
         clippy::disallowed_methods,
         reason = "713x6：测试计时不得改语义（契约）——with_start 起点取时保持原语义，时钟禁令只约束生产路径"
     )]
+    use std::time::Instant;
+
     use skeleton::clock::MockClock;
     use xray_features::stats::Manager as _;
 
@@ -501,21 +411,12 @@ mod tests {
     #[test]
     fn mock_clock_advance_drives_uptime_exactly() {
         let clock = Arc::new(MockClock::new());
-        let p = DefaultSysStatsProvider::with_clock(clock.clone());
+        let p = ProcessSysStatsProvider::with_clock(clock.clone());
         assert_eq!(p.snapshot().uptime_seconds, 0);
         clock.advance(std::time::Duration::from_secs(10));
         assert_eq!(p.snapshot().uptime_seconds, 10);
         clock.advance(std::time::Duration::from_millis(500));
         assert_eq!(p.snapshot().uptime_seconds, 10, "半秒推进不得进位");
-    }
-
-    /// 713x6：StdParallelism 同面验收（同一 MockClock 驱动）。
-    #[test]
-    fn mock_clock_advance_drives_std_parallelism_uptime() {
-        let clock = Arc::new(MockClock::new());
-        let p = StdParallelismSysStatsProvider::with_clock(clock.clone());
-        clock.advance(std::time::Duration::from_secs(3));
-        assert_eq!(p.snapshot().uptime_seconds, 3);
     }
     use crate::manager::Manager; // trait method in scope
 
@@ -676,8 +577,7 @@ mod tests {
         let u = &resp.users[0];
         assert_eq!(u.email, "alice");
         assert_eq!(u.ips.len(), 2);
-        assert_eq!(u.uplink, 0); // 未查
-        assert_eq!(u.downlink, 0);
+        assert!(u.traffic.is_none(), "include_traffic=false 时必须省略 traffic 子消息");
     }
 
     #[test]
@@ -695,8 +595,24 @@ mod tests {
             .unwrap();
         let u = &resp.users[0];
         assert_eq!(u.email, "bob");
-        assert_eq!(u.uplink, 100);
-        assert_eq!(u.downlink, 200);
+        let traffic = u.traffic.expect("include_traffic=true 必须给出 traffic 子消息");
+        assert_eq!(traffic.uplink, 100);
+        assert_eq!(traffic.downlink, 200);
+    }
+
+    /// 票 #357：include_traffic=true 但没有对应 counter → traffic 是 Some(0,0)
+    /// （与 include_traffic=false 的 None 语义不同，对应 Go 的 `&TrafficUserStat{}`）。
+    #[test]
+    fn get_users_stats_traffic_requested_without_counters_is_some_zero() {
+        let svc = make_service_with_setup(|m| {
+            let om = m.register_online_map("user>>>dave>>>ip").unwrap();
+            om.add_ip("10.0.0.6");
+        });
+        let resp = svc
+            .get_users_stats(&GetUsersStatsRequest { include_traffic: true, reset: false })
+            .unwrap();
+        let traffic = resp.users[0].traffic.expect("请求了流量就必须给出子消息");
+        assert_eq!((traffic.uplink, traffic.downlink), (0, 0));
     }
 
     #[test]
@@ -710,15 +626,15 @@ mod tests {
         let resp = svc
             .get_users_stats(&GetUsersStatsRequest { include_traffic: true, reset: true })
             .unwrap();
-        let u = &resp.users[0];
-        assert_eq!(u.uplink, 999, "reset 必须返回重置前的值");
+        let traffic = resp.users[0].traffic.expect("traffic 子消息");
+        assert_eq!(traffic.uplink, 999, "reset 必须返回重置前的值");
 
         // 再查应该 0
         let resp2 = svc
             .get_users_stats(&GetUsersStatsRequest { include_traffic: true, reset: false })
             .unwrap();
-        let u2 = &resp2.users[0];
-        assert_eq!(u2.uplink, 0);
+        let traffic2 = resp2.users[0].traffic.expect("traffic 子消息");
+        assert_eq!(traffic2.uplink, 0);
     }
 
     #[test]
@@ -787,17 +703,72 @@ mod tests {
 
     // --- SysStatsProvider ---
 
+    /// 票 #356：生产 provider 报进程实测指标（不再有 num_threads=1 / 全零占位）。
     #[test]
-    fn default_sys_stats_provider_default_constructible() {
-        let p = DefaultSysStatsProvider::default();
+    fn process_provider_reports_real_process_metrics() {
+        let p = ProcessSysStatsProvider::default();
         let s = p.snapshot();
-        assert!(s.num_threads >= 1);
+        // 有免依赖线程计数 API 的平台必须实测；其余平台必须诚实标注不可测。
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        {
+            assert!(s.num_threads >= 1, "本进程至少有主线程");
+            assert!(s.capabilities.os_threads, "支持的平台必须实测 OS 线程数");
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+        {
+            assert_eq!(s.num_threads, 0);
+            assert!(!s.capabilities.os_threads, "无 API 的平台必须标注不可测而非报 0 当实测");
+        }
+        assert!(s.alloc_bytes > 0, "进程 RSS 必须 >0");
+        assert!(s.sys_bytes > 0, "进程虚拟内存必须 >0");
+        assert!(s.capabilities.process_memory);
+        // 不可测字段必须显式标注（不是"测到 0"）
+        assert!(!s.capabilities.allocator_counters, "system malloc 无 allocator 计数钩子");
+        assert!(!s.capabilities.gc, "Rust 无 GC");
+    }
+
+    /// 票 #356：受控分配必须反映到内存指标上（指标不是常量）。
+    #[test]
+    fn process_provider_memory_tracks_allocation() {
+        let p = ProcessSysStatsProvider::default();
+        let before = p.snapshot().alloc_bytes;
+        let mut ballast = vec![0_u8; 64 << 20];
+        // 触碰每一页，保证真的落到常驻集上（不能只 mmap 未触碰）
+        for page in ballast.chunks_mut(4096) {
+            page[0] = 1;
+        }
+        let after = p.snapshot().alloc_bytes;
+        std::hint::black_box(&ballast);
+        assert!(after > before, "64MiB 触碰分配后 RSS 必须增长（before={before}, after={after}）");
+    }
+
+    /// 票 #356：Tokio 指标单独标注（worker 线程 ≠ OS 线程），不在运行时上下文时 None。
+    #[test]
+    fn process_provider_reports_tokio_runtime_separately() {
+        assert!(
+            ProcessSysStatsProvider::default().snapshot().runtime.is_none(),
+            "同步上下文无运行时"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_provider_reports_tokio_runtime_inside_runtime() {
+        // 挂一个真正存活的任务（block_on 的测试体自身不计入 num_alive_tasks）。
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let pending = tokio::spawn(async move {
+            let _ = rx.await;
+        });
+        let runtime = ProcessSysStatsProvider::default().snapshot().runtime.expect("运行时上下文");
+        assert!(runtime.workers >= 1);
+        assert!(runtime.alive_tasks >= 1, "存活任务必须被计入");
+        let _ = tx.send(());
+        pending.await.unwrap();
     }
 
     #[test]
     fn default_sys_stats_provider_with_start_in_past() {
         let start = Instant::now() - std::time::Duration::from_secs(10);
-        let p = DefaultSysStatsProvider::with_start(start);
+        let p = ProcessSysStatsProvider::with_start(start);
         let s = p.snapshot();
         assert!(s.uptime_seconds >= 10);
     }
@@ -807,6 +778,7 @@ mod tests {
         let s = SysStats::default();
         assert_eq!(s.uptime_seconds, 0);
         assert_eq!(s.alloc_bytes, 0);
+        assert!(!s.capabilities.os_threads, "默认值不得声称任何字段是实测的");
     }
 
     // --- DefaultStatsService implements trait ---
@@ -852,41 +824,19 @@ mod tests {
         assert_eq!(s.num_gc, 5);
     }
 
-    // --- StdParallelismSysStatsProvider ---
-
+    /// 票 #356：provider 是 Instance 级注入，没有进程级全局槽位——两个服务互不覆盖。
     #[test]
-    fn std_parallelism_provider_default_constructible() {
-        let p = StdParallelismSysStatsProvider::default();
-        let s = p.snapshot();
-        assert!(s.num_threads >= 1);
-    }
-
-    #[test]
-    fn std_parallelism_provider_with_start_in_past() {
-        let start = Instant::now() - std::time::Duration::from_secs(10);
-        let p = StdParallelismSysStatsProvider::with_start(start);
-        let s = p.snapshot();
-        assert!(s.uptime_seconds >= 10);
-        assert!(s.num_threads >= 1);
-    }
-
-    #[test]
-    fn std_parallelism_provider_mem_fields_zero() {
-        // 纯 std 无 mem 统计能力，这些字段应恒为 0
-        let p = StdParallelismSysStatsProvider::new();
-        let s = p.snapshot();
-        assert_eq!(s.alloc_bytes, 0);
-        assert_eq!(s.sys_bytes, 0);
-        assert_eq!(s.num_gc, 0);
-        assert_eq!(s.mallocs, 0);
-    }
-
-    #[test]
-    fn std_parallelism_provider_injectable_into_service() {
-        let arc: Arc<dyn SysStatsProvider> = Arc::new(StdParallelismSysStatsProvider::new());
-        let svc = DefaultStatsService::with_sys_stats(Arc::new(Manager::new()), arc);
-        let s = svc.get_sys_stats().unwrap();
-        assert!(s.num_threads >= 1);
+    fn two_services_keep_independent_sys_stats_providers() {
+        struct Fixed(u32);
+        impl SysStatsProvider for Fixed {
+            fn snapshot(&self) -> SysStats {
+                SysStats { uptime_seconds: self.0, ..SysStats::default() }
+            }
+        }
+        let a = DefaultStatsService::with_sys_stats(Arc::new(Manager::new()), Arc::new(Fixed(111)));
+        let b = DefaultStatsService::with_sys_stats(Arc::new(Manager::new()), Arc::new(Fixed(222)));
+        assert_eq!(a.get_sys_stats().unwrap().uptime_seconds, 111);
+        assert_eq!(b.get_sys_stats().unwrap().uptime_seconds, 222);
     }
 
     // --- Error display ---
