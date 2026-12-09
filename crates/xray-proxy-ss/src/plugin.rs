@@ -223,9 +223,11 @@ fn parse_inbound(settings: &serde_json::Value) -> Result<SsFace, PluginError> {
         .and_then(|x| x.as_str())
         .ok_or_else(|| PluginError::Other("ss inbound: missing password".into()))?;
     let account = legacy_account(password, method)?;
-    // 单用户形态的顶层 `level`（Go shadowsocks.go:99 `Level: uint32(v.Level)`）。
+    // 单用户形态的顶层 `level`（Go shadowsocks.go:99 `Level: uint32(v.Level)`）与
+    // 顶层 `email`（`Email: v.Email`，缺省空串，不造合成名——GH #524）。
     let level = settings.get("level").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let user = MemoryUser::new("u@ss.local", account).with_level(level);
+    let email = settings.get("email").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let user = MemoryUser::new(email, account).with_level(level);
     Ok(SsFace::LegacyInbound(Arc::new(SsInbound::with_users(vec![user]))))
 }
 
@@ -348,9 +350,11 @@ fn parse_ss2022_inbound(method: &str, settings: &serde_json::Value) -> Result<Ss
             .map_err(|e| PluginError::Other(format!("ss2022 multi: {e}").into()));
     }
 
-    // 单用户模式（顶层 `level`，Go buildShadowsocks2022 `config.Level`）。
+    // 单用户模式（顶层 `level`，Go buildShadowsocks2022 `config.Level`；顶层
+    // `email` → `config.Email`，缺省空串——GH #524，不造合成名）。
     let level = settings.get("level").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let single = Ss2022Inbound::new(method, server_psk, "u@ss2022.local")
+    let email = settings.get("email").and_then(|x| x.as_str()).unwrap_or("");
+    let single = Ss2022Inbound::new(method, server_psk, email)
         .map_err(|e| PluginError::Other(format!("ss2022 single: {e}").into()))?
         .with_level(level);
     Ok(SsFace::Ss2022(Arc::new(single)))

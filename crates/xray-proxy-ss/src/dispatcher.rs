@@ -232,12 +232,24 @@ impl SsOutboundConfig {
 ///
 /// SS-2022 的 `uot`/`uotVersion` 扩展不受支持（UoT 传输未实现）：任一键出现
 /// 即配置拒绝，不再保留「已解析但运行期忽略」的假生效状态（GH #11）。
+///
+/// `servers` 数组基数对齐 Go `infra/conf/shadowsocks.go:214`：`len != 1`（空/
+/// 多条目）一律配置即拒——多条目静默取第一条会让运维误以为 failover/balancer
+/// 生效（GH #507）；多端点应拆多个 outbound + 路由 balancer。
 pub fn parse_ss_config(data: &[u8]) -> Result<SsOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
     // 形 1: servers 数组; 形 2: settings 裸字段(顶层含 address)。两种都映射到 `first`。
     let first: &serde_json::Value = match v.get("servers") {
         Some(serde_json::Value::Array(arr)) => {
-            arr.first().ok_or_else(|| "servers array is empty".to_string())?
+            if arr.len() != 1 {
+                return Err(
+                    "Shadowsocks settings: \"servers\" should have one and only one member. \
+                     Multiple endpoints in \"servers\" should use multiple Shadowsocks outbounds \
+                     and routing balancer instead"
+                        .to_string(),
+                );
+            }
+            &arr[0]
         },
         None if v.get("address").is_some() => &v,
         _ => return Err("missing servers array".to_string()),
@@ -1401,5 +1413,30 @@ mod tests {
     fn parse_ss_config_empty_settings_still_errors() {
         let data = b"{}";
         assert!(parse_ss_config(data).is_err());
+    }
+
+    /// GH #507：`servers` 数组多条目/空数组一律配置即拒（Go infra/conf/
+    /// shadowsocks.go:214 `len != 1` 同文案），不再静默取第一条。
+    #[test]
+    fn parse_ss_config_multi_servers_rejected() {
+        let one = r#"{"address":"a.com","port":8388,"method":"aes-256-gcm","password":"pw"}"#;
+        let psk22 = "aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ==";
+        let one22 = format!(
+            r#"{{"address":"a.com","port":8388,"method":"2022-blake3-aes-256-gcm","password":"{psk22}"}}"#
+        );
+        for arr in [
+            // legacy 两条目
+            format!(r#"{{"servers":[{one},{one}]}}"#),
+            // ss2022 两条目
+            format!(r#"{{"servers":[{one22},{one22}]}}"#),
+            // 空数组（Go len != 1 同一条文案）
+            r#"{"servers":[]}"#.to_string(),
+        ] {
+            let err = parse_ss_config(arr.as_bytes()).unwrap_err();
+            assert!(
+                err.contains("should have one and only one member"),
+                "multi/empty servers must be rejected, got {err}"
+            );
+        }
     }
 }
