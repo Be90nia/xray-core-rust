@@ -370,6 +370,81 @@ async fn handle_conn(
     .expect("internal FxScope is never closed");
 }
 
+/// 碎片化累积 SOCKS5 目标地址再解码（GH #598）。
+///
+/// `Session::read` 是流式读，首包可能只含地址前缀（例如上半截 ATYP+域名）；
+/// 单次解码把半截地址当完整 → 合法流被拒。此处逐段累积到
+/// [`SocksAddr::decode_prefix`] 报告完整再解码，**全部累积受同一绝对 deadline**
+/// （不按片段重置）。返回 (地址, 地址消耗字节, 累积缓冲, 有效字节数)——缓冲中
+/// consumed 之后的字节是跟随地址的初始应用载荷（dispatch 路径继续消费）。
+async fn read_socks_addr_accum<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    deadline: xray_frame::deadline::BudgetDeadline,
+) -> std::io::Result<(SocksAddr, usize, Vec<u8>, usize)> {
+    let mut buf = vec![0u8; 1024];
+    let mut n = 0usize;
+    loop {
+        match deadline.timeout(reader.read(&mut buf[n..])).await {
+            Ok(Ok(0)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "socks5 target stream EOF",
+                ));
+            },
+            Ok(Ok(m)) => n += m,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "socks5 target deadline elapsed",
+                ));
+            },
+        }
+        match SocksAddr::decode_prefix(&buf[..n]) {
+            Ok(Some((addr, consumed))) => return Ok((addr, consumed, buf, n)),
+            Ok(None) => continue,
+            Err(e) => return Err(std::io::Error::other(format!("decode socks5 failed: {e}"))),
+        }
+    }
+}
+
+/// 累积 UoT `Request` 头（GH #600）：初始 Request 读取受同一绝对握手 deadline。
+///
+/// Request（`[1B isConnect][SOCKS addr]`）可能跨多个 PSH 帧到达；EOF 与超时都
+/// 上抛（调用方走 FIN + kill 清理）。返回 (isConnect, 目标, Request 消耗字节,
+/// 累积缓冲)——缓冲中 used 之后的字节是跟随 Request 的初始数据载荷。
+async fn read_uot_request<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    deadline: xray_frame::deadline::BudgetDeadline,
+) -> std::io::Result<(bool, SocksAddr, usize, Vec<u8>)> {
+    let mut pre = Vec::new();
+    loop {
+        match crate::uot::decode_request(&pre) {
+            Ok(Some((is_connect, dest, used))) => return Ok((is_connect, dest, used, pre)),
+            Ok(None) => {
+                let mut more = vec![0u8; 512];
+                match deadline.timeout(reader.read(&mut more)).await {
+                    Ok(Ok(0)) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "uot request head EOF",
+                        ));
+                    },
+                    Ok(Ok(m)) => pre.extend_from_slice(&more[..m]),
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "uot request head deadline elapsed",
+                        ));
+                    },
+                }
+            },
+            Err(e) => return Err(std::io::Error::other(format!("bad uot request header: {e}"))),
+        }
+    }
+}
+
 /// 处理一个 incoming session：读 SOCKS5 target → 直连或 dispatcher 桥接。
 ///
 /// SOCKS5 target 首包受 `first_packet_deadline` 限时（与握手段共用的绝对
@@ -380,33 +455,24 @@ async fn handle_session(
     kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
     first_packet_deadline: xray_frame::deadline::BudgetDeadline,
 ) {
-    // 1. 读 SOCKS5 target（首帧 application data）
-    let mut buf = vec![0u8; 1024];
-    let n = match first_packet_deadline.timeout(session.read(&mut buf)).await {
-        Ok(Ok(n)) => n,
-        Ok(Err(e)) => {
-            SERVER_LOG.debug(format!("anytls mock server: read socks5 target failed: {e}"));
-            return;
-        },
-        Err(_) => {
-            SERVER_LOG
-                .debug("anytls mock server: first packet timeout, closing silent connection (deadline elapsed)");
-            finish_session(&session, kill_tx).await;
-            return;
-        },
-    };
-    if n == 0 {
-        SERVER_LOG.debug("anytls mock server: empty first read");
-        return;
-    }
-
-    let (target, consumed) = match SocksAddr::decode(&buf[..n]) {
-        Ok(v) => v,
-        Err(e) => {
-            SERVER_LOG.debug(format!("anytls mock server: decode socks5 failed: {e}"));
-            return;
-        },
-    };
+    // 1. 读 SOCKS5 target（首帧 application data）——碎片化累积再解码（GH #598）。
+    let mut session_reader = SessionReader::new(session.clone());
+    let (target, consumed, buf, n) =
+        match read_socks_addr_accum(&mut session_reader, first_packet_deadline.clone()).await {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                SERVER_LOG.debug(
+                    "anytls mock server: first packet timeout, closing silent connection \
+                     (deadline elapsed)",
+                );
+                finish_session(&session, kill_tx).await;
+                return;
+            },
+            Err(e) => {
+                SERVER_LOG.debug(format!("anytls mock server: read socks5 target failed: {e}"));
+                return;
+            },
+        };
 
     // UoT v2（bd yfcnr）：magic 目标 = UDP-over-TCP 会话，不是可解析的域名。
     // 旧实现把它当域名交给 dispatcher 解析 → 必失败（UDP 面全废）。
@@ -424,7 +490,14 @@ async fn handle_session(
                 finish_session(&session, kill_tx).await;
                 return;
             };
-            serve_uot_session(session, handler, kill_tx, buf[consumed..n].to_vec()).await;
+            serve_uot_session(
+                session,
+                handler,
+                kill_tx,
+                first_packet_deadline,
+                buf[consumed..n].to_vec(),
+            )
+            .await;
             return;
         }
     }
@@ -484,29 +557,22 @@ async fn serve_uot_session(
     session: Arc<Session>,
     handler: Arc<dyn DispatchHandler>,
     kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    first_packet_deadline: xray_frame::deadline::BudgetDeadline,
     mut pre: Vec<u8>,
 ) {
-    let (is_connect, uot_dest, used) = loop {
-        match crate::uot::decode_request(&pre) {
-            Ok(Some(v)) => break v,
-            Ok(None) => {
-                let mut more = vec![0u8; 512];
-                match session.read(&mut more).await {
-                    Ok(0) | Err(_) => {
-                        SERVER_LOG.debug("anytls uot: request head EOF");
-                        finish_session(&session, kill_tx).await;
-                        return;
-                    },
-                    Ok(m) => pre.extend_from_slice(&more[..m]),
-                }
-            },
+    // 初始 Request 读取受同一绝对握手 deadline（GH #600）：半截 Request 不再无限
+    // 占住会话任务；EOF/超时同走 FIN + kill 清理（finish_session 单次触发）。
+    let mut head =
+        InitialedReader::new(std::mem::take(&mut pre), SessionReader::new(session.clone()));
+    let (is_connect, uot_dest, used, pre_full) =
+        match read_uot_request(&mut head, first_packet_deadline).await {
+            Ok(v) => v,
             Err(e) => {
-                SERVER_LOG.warn(format!("anytls uot: bad request header: {e}"));
+                SERVER_LOG.debug(format!("anytls uot: request head EOF or deadline elapsed: {e}"));
                 finish_session(&session, kill_tx).await;
                 return;
             },
-        }
-    };
+        };
     if !is_connect {
         // ponytail: 每包自带目标（cone 语义）需要逐包路由决策；本实现按单目标
         // 会话处理。要支持 cone 时改为按包目标分发（sing 的 isConnect=false 形态）。
@@ -514,7 +580,6 @@ async fn serve_uot_session(
         finish_session(&session, kill_tx).await;
         return;
     }
-    pre.drain(..used);
 
     let (xaddr, port) = match &uot_dest {
         SocksAddr::Domain(h, p) => (XAddress::Domain(h.clone()), *p),
@@ -528,8 +593,10 @@ async fn serve_uot_session(
     // `XudpUnframingReader(LengthFramedReader)` / `XudpFramingWriter(LengthFramedWriter)`
     // ——读侧把裸载荷当 XUDP 帧解析、写侧产出 `[2B len][XUDP 帧]` 双层帧，
     // 与客户端单层帧对不上（bd b5e77；spec = sing `common/uot/conn.go`）。
+    // Request 头之后的字节（可能已随 Request 一起被读到，见 pre_full）先吐
+    // 再透传 session 流。
     let stream = tokio::io::join(
-        InitialedReader::new(pre, SessionReader::new(session.clone())),
+        InitialedReader::new(pre_full[used..].to_vec(), SessionReader::new(session.clone())),
         SessionWriter::new(session.clone()),
     );
     let (rh, wh) = tokio::io::split(XudpWireConn::new(stream, dest.clone()));
@@ -703,6 +770,214 @@ mod tests {
     /// 默认限时启动（测试构建与生产同值，见 `handshake_timeout()`）。
     async fn start_server_with_password(password: Option<&str>) -> (AnytlsMockServer, Vec<u8>) {
         start_server_with(password, handshake_timeout()).await
+    }
+
+    // ---- 碎片化累积（GH #598 / #600）----
+    //
+    // 用 FrameReader 模拟 PSH 帧：每次 read 只吐下一帧的字节（Session::read 的
+    // 粒度即 PSH 帧）；deadline 走 tokio 虚拟钟（start_paused），不真实等待。
+
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
+
+    /// 按「PSH 帧」逐段供数的测试 reader。
+    struct FrameReader {
+        frames: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl FrameReader {
+        fn new(frames: Vec<Vec<u8>>) -> Self {
+            Self { frames: frames.into() }
+        }
+    }
+
+    impl AsyncRead for FrameReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match self.frames.front_mut() {
+                // 帧尽 = 流 EOF（不填 buf → read() 返回 0）
+                None => std::task::Poll::Ready(Ok(())),
+                Some(frame) => {
+                    let take = frame.len().min(buf.remaining());
+                    let chunk: Vec<u8> = frame.drain(..take).collect();
+                    buf.put_slice(&chunk);
+                    if frame.is_empty() {
+                        self.frames.pop_front();
+                    }
+                    std::task::Poll::Ready(Ok(()))
+                },
+            }
+        }
+    }
+
+    fn test_deadline(secs: u64) -> xray_frame::deadline::BudgetDeadline {
+        xray_frame::deadline::Budget::tokio().deadline(Duration::from_secs(secs))
+    }
+
+    /// 先吐一段字节，之后永远 Pending（模拟对端发完半截后静默）。
+    struct StalledAfterReader {
+        pre: Vec<u8>,
+        pos: usize,
+    }
+
+    impl StalledAfterReader {
+        fn new(pre: Vec<u8>) -> Self {
+            Self { pre, pos: 0 }
+        }
+    }
+
+    impl AsyncRead for StalledAfterReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.pos < self.pre.len() {
+                let take = (self.pre.len() - self.pos).min(buf.remaining());
+                buf.put_slice(&self.pre[self.pos..self.pos + take]);
+                self.pos += take;
+                return std::task::Poll::Ready(Ok(()));
+            }
+            std::task::Poll::Pending
+        }
+    }
+
+    /// 域名地址拆 3 个 PSH 帧 + 最后一帧带后续载荷：累积出完整地址，载荷保留。
+    #[tokio::test]
+    async fn socks_accum_assembles_fragmented_domain_with_trailing_payload() {
+        let bytes = SocksAddr::domain("example.com", 443).encode().unwrap();
+        let payload = b"GET /".to_vec();
+        let mut frames = vec![bytes[..3].to_vec(), bytes[3..9].to_vec()];
+        let mut last = bytes[9..].to_vec();
+        last.extend_from_slice(&payload);
+        frames.push(last);
+        let mut r = FrameReader::new(frames);
+        let (addr, consumed, buf, n) =
+            read_socks_addr_accum(&mut r, test_deadline(10)).await.expect("accumulated");
+        assert_eq!(addr, SocksAddr::domain("example.com", 443));
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(&buf[consumed..n], b"GET /");
+    }
+
+    /// IPv4 逐字节送达（最碎形态）：仍能累积出完整地址。
+    #[tokio::test]
+    async fn socks_accum_assembles_byte_by_byte_ipv4() {
+        let bytes = SocksAddr::ipv4(Ipv4Addr::new(1, 2, 3, 4), 443).encode().unwrap();
+        let frames: Vec<Vec<u8>> = bytes.iter().map(|b| vec![*b]).collect();
+        let mut r = FrameReader::new(frames);
+        let (addr, consumed, _, _) =
+            read_socks_addr_accum(&mut r, test_deadline(10)).await.expect("accumulated");
+        assert_eq!(consumed, 7);
+        assert_eq!(addr, SocksAddr::ipv4(Ipv4Addr::new(1, 2, 3, 4), 443));
+    }
+
+    /// IPv6 跨多帧（奇数切点）：累积后解码正确。
+    #[tokio::test]
+    async fn socks_accum_assembles_ipv6_multi_frame() {
+        let bytes = SocksAddr::Ipv6(SocketAddrV6::new(
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            443,
+            0,
+            0,
+        ))
+        .encode()
+        .unwrap();
+        let mut r = FrameReader::new(vec![
+            bytes[..5].to_vec(),
+            bytes[5..12].to_vec(),
+            bytes[12..].to_vec(),
+        ]);
+        let (addr, consumed, _, _) =
+            read_socks_addr_accum(&mut r, test_deadline(10)).await.expect("accumulated");
+        assert_eq!(consumed, 19);
+        assert_eq!(
+            addr,
+            SocksAddr::Ipv6(SocketAddrV6::new(
+                Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+                443,
+                0,
+                0,
+            ))
+        );
+    }
+
+    /// 半截地址后流 EOF：报错退出，不把半截地址当完整。
+    #[tokio::test]
+    async fn socks_accum_eof_mid_address_is_error() {
+        let bytes = SocksAddr::domain("example.com", 443).encode().unwrap();
+        let mut r = FrameReader::new(vec![bytes[..4].to_vec()]);
+        let err = read_socks_addr_accum(&mut r, test_deadline(10)).await.expect_err("EOF");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    /// 对端只送半截地址后静默：受绝对 deadline 判负（TimedOut）。
+    #[tokio::test(start_paused = true)]
+    async fn socks_accum_times_out_on_stalled_peer() {
+        let bytes = SocksAddr::domain("example.com", 443).encode().unwrap();
+        let mut r = StalledAfterReader::new(bytes[..2].to_vec());
+        let err = read_socks_addr_accum(&mut r, test_deadline(1)).await.expect_err("timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// 完整 UoT Request 跨 2 帧到达：解码正确且帧间未超前读的载荷保留。
+    #[tokio::test]
+    async fn uot_request_accumulates_fragmented_and_preserves_leftover() {
+        let mut req =
+            crate::uot::encode_request(true, &SocksAddr::domain("uot.example", 53)).unwrap();
+        req.extend_from_slice(b"payload");
+        let mut r = FrameReader::new(vec![req[..5].to_vec(), req[5..].to_vec()]);
+        let (is_connect, dest, used, pre) =
+            read_uot_request(&mut r, test_deadline(10)).await.expect("decoded");
+        assert!(is_connect);
+        assert_eq!(dest, SocksAddr::domain("uot.example", 53));
+        assert_eq!(used, req.len() - 7);
+        assert_eq!(&pre[used..], b"payload");
+    }
+
+    /// 只送 1 字节（isConnect 标志）后静默：受绝对 deadline 判负。
+    #[tokio::test(start_paused = true)]
+    async fn uot_request_one_byte_partial_times_out() {
+        let mut r = StalledAfterReader::new(vec![0x01]);
+        let err = read_uot_request(&mut r, test_deadline(1)).await.expect_err("timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// 截断的域名地址（ATYP+长度声明在前、域名体未到齐）：继续读直至 deadline。
+    #[tokio::test(start_paused = true)]
+    async fn uot_request_truncated_domain_times_out() {
+        let req = crate::uot::encode_request(true, &SocksAddr::domain("uot.example", 53)).unwrap();
+        // Request 完整需要 [isConnect][atyp][len][domain][port]；只给到域名中段。
+        let mut r = StalledAfterReader::new(req[..req.len() - 4].to_vec());
+        let err = read_uot_request(&mut r, test_deadline(1)).await.expect_err("timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// 完整 Request 在绝对 deadline 到期前一刻（虚拟钟 40ms vs 1s）到达：正常解码。
+    #[tokio::test(start_paused = true)]
+    async fn uot_request_complete_just_before_deadline() {
+        let req = crate::uot::encode_request(true, &SocksAddr::domain("uot.example", 53)).unwrap();
+        let expected_len = req.len();
+        let (client, mut server) = tokio::io::duplex(64);
+        xray_common::testing::spawn("uot-req-late-writer", async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            use tokio::io::AsyncWriteExt;
+            server.write_all(&req).await.ok();
+        });
+        let mut r = client;
+        let (_, dest, used, _) =
+            read_uot_request(&mut r, test_deadline(1)).await.expect("decoded before deadline");
+        assert_eq!(dest, SocksAddr::domain("uot.example", 53));
+        assert_eq!(used, expected_len);
+    }
+
+    /// 一个字节都没送就流 EOF：报错退出。
+    #[tokio::test]
+    async fn uot_request_eof_without_bytes_is_error() {
+        let mut r = FrameReader::new(vec![]);
+        let err = read_uot_request(&mut r, test_deadline(10)).await.expect_err("EOF");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     /// 显式限时启动：`handshake_timeout` 经 `start_with_deadline` 注入 serve 私有链。

@@ -829,6 +829,11 @@ fn parse_splithttp_fields(obj: &serde_json::Map<String, serde_json::Value>) -> i
     config
         .validated_sc_max_each_post_bytes()
         .map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    // scMaxBufferedPosts 同理入口即拒负值（GH #571）：Go 原样放行负值、运行期
+    // make(chan Packet, -1) panic；本仓 fail-visible，与 proto 入口共用同一判据。
+    config
+        .validated_sc_max_buffered_posts()
+        .map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
     Ok(config)
 }
 
@@ -1241,6 +1246,35 @@ mod tests {
             let err = parse_splithttp_config(Some(&v)).expect_err(json);
             assert!(err.to_string().contains("scMaxEachPostBytes"), "{json}: {err}");
         }
+    }
+
+    /// GH #571：scMaxBufferedPosts 负值（-1 / i64::MIN）在 JSON 入口即拒——Go 原样
+    /// 放行、运行期 `make(chan Packet, -1)` panic；本仓 fail-visible。0 = 未配置
+    /// （归一化默认 30）、1 / i64::MAX 合法；判据与 proto 入口共用。
+    #[test]
+    fn parse_splithttp_sc_max_buffered_posts_rejects_negative() {
+        for json in ["-1", "-9223372036854775808"] {
+            let v: serde_json::Value =
+                serde_json::from_str(&format!(r#"{{"scMaxBufferedPosts":{json}}}"#)).unwrap();
+            let err = parse_splithttp_config(Some(&v)).expect_err(json);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{json}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scMaxBufferedPosts") && msg.contains("must be >= 0"),
+                "{json}: `{msg}`"
+            );
+        }
+        for json in ["0", "1", "9223372036854775807"] {
+            let v: serde_json::Value =
+                serde_json::from_str(&format!(r#"{{"scMaxBufferedPosts":{json}}}"#)).unwrap();
+            let cfg = parse_splithttp_config(Some(&v)).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(cfg.sc_max_buffered_posts, json.parse::<i64>().unwrap());
+        }
+        // 0 = 未配置 → 归一化默认 30，usize 消费口可用（listener 构建前的同一判据）。
+        let v: serde_json::Value = serde_json::from_str(r#"{"scMaxBufferedPosts":0}"#).unwrap();
+        let cfg = parse_splithttp_config(Some(&v)).unwrap();
+        assert_eq!(cfg.normalized_sc_max_buffered_posts(), 30);
+        assert_eq!(cfg.sc_max_buffered_posts_limit().unwrap(), 30);
     }
 
     /// GH #572：缺省归一化不变——缺失，或**交换后**仍 `to == 0`（`0` / `"0"` / `"0-0"` /
