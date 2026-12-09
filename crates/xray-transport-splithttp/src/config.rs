@@ -535,12 +535,26 @@ impl Config {
         if self.sc_max_buffered_posts == 0 { 30 } else { self.sc_max_buffered_posts }
     }
 
+    /// [`Self::normalized_sc_max_buffered_posts`] 的受校验形态：负值在配置入口即拒
+    /// （GH #571）。Go `GetNormalizedScMaxBufferedPosts` 原样放行负值，恶果留到运行期
+    /// `make(chan Packet, maxPackets)` panic（`upload_queue.go`）；本仓口径是
+    /// fail-visible 的配置错误。两条配置入口（JSON [`crate::register::parse_splithttp_config`]
+    /// / proto [`Self::from_proto`]）与运行期消费口 [`Self::sc_max_buffered_posts_limit`]
+    /// 共用本判据；0 = 未配置，归一化回落默认 30，不在此拒。
+    pub(crate) fn validated_sc_max_buffered_posts(&self) -> std::result::Result<i64, String> {
+        let posts = self.normalized_sc_max_buffered_posts();
+        if posts < 0 { Err(format!("scMaxBufferedPosts={posts} must be >= 0")) } else { Ok(posts) }
+    }
+
     /// 服务端消费口：[`Self::normalized_sc_max_buffered_posts`] 的受校验 `usize` 形态
     /// （同时是 ingress channel 容量与 reorder 堆上限，GH #570）。`as usize` 会把负值
     /// 回绕成巨大容量、让 `mpsc::channel` panic（Go `make(chan Packet, -1)` 同样 panic，
-    /// `upload_queue.go:29`）；本仓是 typed Err。
+    /// `upload_queue.go:29`）；本仓是 typed Err。入口侧判据见
+    /// [`Self::validated_sc_max_buffered_posts`]，此处 `usize::try_from` 为运行期
+    /// 纵深防御（绕过配置入口直接构造 `Config` 的站点，GH #571）。
     pub(crate) fn sc_max_buffered_posts_limit(&self) -> Result<usize> {
-        let posts = self.normalized_sc_max_buffered_posts();
+        let posts =
+            self.validated_sc_max_buffered_posts().map_err(SplitHttpError::InvalidConfig)?;
         usize::try_from(posts).map_err(|_| {
             SplitHttpError::InvalidConfig(format!("scMaxBufferedPosts={posts} must be >= 0"))
         })
@@ -758,6 +772,8 @@ impl Config {
         };
         validate_session_id(&cfg.session_id_table, cfg.session_id_length)?;
         cfg.validated_sc_max_each_post_bytes().map_err(SplitHttpError::InvalidConfig)?;
+        // GH #571：proto 入口同样拒负值（Go 原样放行、运行期 panic；本仓 fail-visible）。
+        cfg.validated_sc_max_buffered_posts().map_err(SplitHttpError::InvalidConfig)?;
         Ok(cfg)
     }
 
@@ -1968,6 +1984,35 @@ mod tests {
         };
         let err = Config::from_proto(present).expect_err("downloadSettings must not be dropped");
         assert!(err.to_string().contains("downloadSettings"), "{err}");
+    }
+
+    /// GH #571：proto 入口拒负 scMaxBufferedPosts（-1 / i64::MIN），0（归一化默认
+    /// 30）/ 1 / i64::MAX 合法；判据与 JSON 入口共用（validated_sc_max_buffered_posts）。
+    #[test]
+    fn from_proto_rejects_negative_sc_max_buffered_posts() {
+        for v in [-1i64, i64::MIN] {
+            let p = xray_proto::xray::transport::internet::splithttp::Config {
+                sc_max_buffered_posts: v,
+                ..Default::default()
+            };
+            let err = Config::from_proto(p).expect_err("负值必须在入口即拒");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scMaxBufferedPosts") && msg.contains("must be >= 0"),
+                "v={v}: {msg}"
+            );
+        }
+        for v in [0i64, 1, i64::MAX] {
+            let p = xray_proto::xray::transport::internet::splithttp::Config {
+                sc_max_buffered_posts: v,
+                ..Default::default()
+            };
+            let cfg = Config::from_proto(p).unwrap_or_else(|e| panic!("v={v} must be ok: {e}"));
+            assert_eq!(cfg.sc_max_buffered_posts, v);
+        }
+        // 0 = 未配置 → 归一化默认 30。
+        let p = xray_proto::xray::transport::internet::splithttp::Config::default();
+        assert_eq!(Config::from_proto(p).unwrap().normalized_sc_max_buffered_posts(), 30);
     }
 
     /// GH #572：proto 入口对负 / 零下界 / 倒序一律 typed Err，文案点名字段与实际值。
