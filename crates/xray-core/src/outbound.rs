@@ -2255,7 +2255,12 @@ async fn write_client_frame(
     let mb = xray_buf::multi::MultiBuffer::from_buffer(xray_buf::buffer::Buffer::from_vec(framed));
     match tokio::time::timeout(timeout, tx.send(ClientWrite::Frame(mb))).await {
         Ok(Ok(())) => false,
-        Ok(Err(_)) => false, // 队列已关 = 会话已在收尾
+        Ok(Err(_)) => {
+            // 队列已关 = 写者任务已退（客户端写失败或已 shutdown）⇒ 后续响应
+            // 一个都送不出去，同一「不丢帧」政策下必须收尾会话。
+            tracing::warn!(tag = %tag, "dns client writer gone, closing session");
+            true
+        },
         Err(_) => {
             tracing::warn!(
                 tag = %tag,
@@ -8126,6 +8131,60 @@ mod dns_tcp_failure_policy {
             ),
             "队里必须是被背压的那一帧响应"
         );
+    }
+
+    /// 客户端写永久失败 ⇒ 写者任务退出、队列关闭 ⇒ 后续响应一个都送不出去，
+    /// 会话必须收尾（同「不丢帧」政策），不得丢帧后继续接查询。
+    struct FailingWriter;
+
+    impl io::Writer for FailingWriter {
+        fn write_multi_buffer(
+            &mut self,
+            _mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(async { Err(io::Error::WriteError("peer gone".into())) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn client_write_failure_ends_session_instead_of_dropping() {
+        // 空闲窗远离预算 ⇒ 会话只可能因写失败收尾，而不是等读超时。
+        let idle = Duration::from_secs(5);
+        let (link_reader, mut client_query_tx) = pipe::new();
+        let session = tokio::spawn(dispatch_dns_link(
+            "gh280-client-gone".into(),
+            respond_handler(idle),
+            None,
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
+            idle,
+            false,
+            false,
+            Link::new(Box::new(link_reader), Box::new(FailingWriter)),
+        ));
+
+        // 第 1 帧入队成功 → 写者任务写失败退出 → 队列关闭。
+        client_query_tx
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x5151))))
+            .await
+            .expect("feed query");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // 第 2 帧的响应已无接收方 ⇒ 必须收尾，不得静默丢。
+        client_query_tx
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(query_frame(0x5252))))
+            .await
+            .expect("feed query");
+
+        let start = std::time::Instant::now();
+        let budget = Duration::from_secs(2);
+        while !session.is_finished() {
+            assert!(
+                start.elapsed() < budget,
+                "客户端写失败后会话必须收尾（GH #280），{budget:?} 内未结束"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.await.expect("dns session task must not panic");
     }
 
     /// GH #280：客户端不读 → 写者卡死 → 请求循环在背压上等满空闲窗 ⇒ 会话
