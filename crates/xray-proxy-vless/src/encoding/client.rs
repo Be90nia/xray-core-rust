@@ -62,7 +62,7 @@ pub async fn encode_request_header<W: AsyncWrite + Unpin>(
 
     // TCP/UDP: port + addr
     if let (Some(addr), Some(p)) = (address, port) {
-        write_address_port(&mut buf, addr, p);
+        write_address_port(&mut buf, addr, p)?;
     }
 
     writer.write_all(&buf).await.map_err(VlessError::Io)?;

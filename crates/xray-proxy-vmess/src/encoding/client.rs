@@ -150,6 +150,7 @@ impl ClientSession {
     /// # Errors
     ///
     /// - [`VmessError::AeadReadFailed`]：AEAD 加密失败。
+    /// - [`VmessError::DomainTooLong`]：目标域名超过 1 字节线长上限（GH #535）。
     pub fn encode_request_header(
         &self,
         header: &RequestHeader,
@@ -192,7 +193,7 @@ impl ClientSession {
         if vmess_cmd != VmessCommand::Mux {
             let addr = header.destination.address();
             let port = header.destination.port().value();
-            write_address_port(&mut buffer, addr, port);
+            write_address_port(&mut buffer, addr, port)?;
         }
 
         // padding

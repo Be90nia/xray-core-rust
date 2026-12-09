@@ -976,7 +976,8 @@ mod tests {
             &mut payload,
             &Address::ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
             53,
-        );
+        )
+        .expect("ipv4 encodes");
         let auth = authenticate(&payload);
         payload.extend_from_slice(&auth.to_be_bytes());
         let header_segment_len = payload.len();

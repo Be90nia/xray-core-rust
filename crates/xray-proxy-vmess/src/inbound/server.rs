@@ -32,7 +32,7 @@ use crate::{
         ChunkNonceGenerator,
         body_chunk::{
             PlainSizeParser, ShakeSizeParserAdapter, SizeParser,
-            make_authenticated_length_size_parser,
+            make_authenticated_length_size_parser, read_size_field_or_eof_async,
         },
         generate_chacha20poly1305_key,
         server::{ServerSession, SessionHistory},
@@ -464,19 +464,21 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let req_task = async move {
         let mut r = ChunkReader::new(stream_r, req_cipher, req_iv, req_size_parser, global_padding);
         let mut w = up_w;
-        loop {
+        let result = loop {
             match r.read_multi_buffer().await {
                 Ok(mb) if !mb.is_empty() => {
-                    if w.write_multi_buffer(mb).await.is_err() {
+                    if let Err(e) = w.write_multi_buffer(mb).await {
+                        // dispatch 不再消费：继续排空 wire（残留未读字节会让对端收到 RST）。
                         while r.read_multi_buffer().await.map(|m| !m.is_empty()).unwrap_or(false) {}
-                        break;
+                        break Err(std::io::Error::from(e));
                     }
                 },
-                Ok(_) => break,
-                Err(_) => break,
+                Ok(_) => break Ok(()),
+                Err(e) => break Err(std::io::Error::from(e)),
             }
-        }
+        };
         w.shutdown(); // dispatch reader EOF
+        result
     };
 
     // 下行腿：pipe → 装帧 → wire；pipe EOF（dispatch 结束）后写终止 chunk + flush + FIN。
@@ -490,23 +492,33 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             global_padding,
             no_termination,
         );
-        loop {
+        let result = loop {
             match r.read_multi_buffer().await {
                 Ok(mb) if !mb.is_empty() => {
-                    if w.write_multi_buffer(mb).await.is_err() {
-                        break;
+                    if let Err(e) = w.write_multi_buffer(mb).await {
+                        break Err(std::io::Error::from(e));
                     }
                 },
-                Ok(_) => {},
-                Err(_) => break,
+                Ok(_) => break Ok(()),
+                Err(xray_buf::io::Error::Eof) => break Ok(()),
+                Err(e) => break Err(std::io::Error::from(e)),
             }
+        };
+        match result {
+            // 干净 EOF（pipe 关闭）才补终止 chunk
+            Ok(()) => w.shutdown_flush().await,
+            Err(e) => {
+                // 读/写失败后不得再补发终止 chunk（GH #537）
+                w.abort().await;
+                Err(e)
+            },
         }
-        let _ = w.shutdown_flush().await;
     };
 
     let dispatch_fut = handler.dispatch_with_access(&dest, link, access);
-    let _ = tokio::join!(req_task, resp_task, dispatch_fut);
-    Ok(())
+    let (req_res, resp_res, ()) = tokio::join!(req_task, resp_task, dispatch_fut);
+    req_res?;
+    resp_res
 }
 /// 将 payload 加密为单个 response chunk 写入 stream（VMess UDP 会话专用）。
 ///
@@ -579,112 +591,131 @@ where
     let mut session = UdpDispatchSession::new(handler).with_access(access);
 
     // up：解密 request chunk（与 pump_request_body 同构）→ channel 交 relay。
+    // 读/认证失败必须上抛（GH #537/#503），不得折成干净会话结束；仅 chunk
+    // 边界干净 EOF 与 dispatch 侧退出按正常结束处理。
     let (up_tx, mut up_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let up = async move {
-        let mut nonce_gen = ChunkNonceGenerator::new(&req_iv, 12);
-        let mut size_field = Vec::with_capacity(18);
-        let mut ciphertext = Vec::with_capacity(PUMP_BUF + 96);
-        loop {
-            // padding → size → ciphertext → open
-            let padding_size =
-                if global_padding { usize::from(req_sp.next_padding_len()) } else { 0 };
-            let sb = req_sp.size_bytes();
-            size_field.resize(sb, 0);
-            if stream_r.read_exact(&mut size_field).await.is_err() {
-                break;
+        let result: std::io::Result<()> = async {
+            let mut nonce_gen = ChunkNonceGenerator::new(&req_iv, 12);
+            let mut size_field = Vec::with_capacity(18);
+            let mut ciphertext = Vec::with_capacity(PUMP_BUF + 96);
+            loop {
+                // padding → size → ciphertext → open
+                let padding_size =
+                    if global_padding { usize::from(req_sp.next_padding_len()) } else { 0 };
+                let sb = req_sp.size_bytes();
+                size_field.resize(sb, 0);
+                // 0 字节 = chunk 边界干净 EOF；半截 size 字段 = 截断 → Err。
+                if !read_size_field_or_eof_async(&mut stream_r, &mut size_field).await? {
+                    break;
+                }
+                // 认证失败/长度不足必须上抛（0 = 已认证的终止信号）。
+                let total_size = usize::from(
+                    req_sp
+                        .decode(&size_field)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+                );
+                if total_size == 0 {
+                    break; // 终止 chunk
+                }
+                let ciphertext_size = total_size.saturating_sub(padding_size);
+                ciphertext.resize(total_size, 0);
+                stream_r.read_exact(&mut ciphertext).await?; // 半截密文 = 截断
+                let nonce = nonce_gen.next_ref();
+                // 空明文 chunk = 请求流终止（chunk writer Close 语义），不作为
+                // 数据报转发（dispatch 侧也会丢弃空 payload，转发即死锁）。
+                #[allow(clippy::redundant_guards)] // is_empty 守卫表达终止 chunk 语义
+                match req_cipher.open_in_place(nonce, &[], &mut ciphertext[..ciphertext_size]) {
+                    Ok(packet) if packet.is_empty() => break,
+                    Ok(packet) => {
+                        // 明文 = ciphertext 原地前缀：truncate 后 take 整缓冲零拷贝
+                        // 移交，重建缓冲（容量不变）供下一轮 read_exact 复用。
+                        let plaintext_len = packet.len();
+                        ciphertext.truncate(plaintext_len);
+                        if up_tx.send(std::mem::take(&mut ciphertext)).await.is_err() {
+                            break; // relay 已退出
+                        }
+                        ciphertext = Vec::with_capacity(PUMP_BUF + 96);
+                    },
+                    Err(e) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("vmess udp request body chunk authentication failed: {e}"),
+                        ));
+                    },
+                }
             }
-            let total_size = usize::from(req_sp.decode(&size_field));
-            if total_size == 0 {
-                break; // 终止 chunk
-            }
-            let ciphertext_size = total_size.saturating_sub(padding_size);
-            ciphertext.resize(total_size, 0);
-            if stream_r.read_exact(&mut ciphertext).await.is_err() {
-                break;
-            }
-            let nonce = nonce_gen.next_ref();
-            // 空明文 chunk = 请求流终止（chunk writer Close 语义），不作为
-            // 数据报转发（dispatch 侧也会丢弃空 payload，转发即死锁）。
-            #[allow(clippy::redundant_guards)] // is_empty 守卫表达终止 chunk 语义
-            match req_cipher.open_in_place(nonce, &[], &mut ciphertext[..ciphertext_size]) {
-                Ok(packet) if packet.is_empty() => break,
-                Ok(packet) => {
-                    // 明文 = ciphertext 原地前缀：truncate 后 take 整缓冲零拷贝
-                    // 移交，重建缓冲（容量不变）供下一轮 read_exact 复用。
-                    let plaintext_len = packet.len();
-                    ciphertext.truncate(plaintext_len);
-                    if up_tx.send(std::mem::take(&mut ciphertext)).await.is_err() {
-                        break; // relay 已退出
-                    }
-                    ciphertext = Vec::with_capacity(PUMP_BUF + 96);
-                },
-                Err(_) => break,
-            }
+            Ok(())
         }
-        drop(up_tx); // 唤醒 relay 退出
+        .await;
+        drop(up_tx); // 唤醒 relay 退出（错误路径同样要释放）
+        result
     };
 
     // relay：session 双向。up 包 → send_packet（select 分支体内 await，不可
     // 取消，无半帧风险）；recv_packet → 加密写回 stream_w（recv_packet 可
     // 取消：半帧累积在 session 内部，取消不丢数据）。
     let relay = async {
-        // up 结束后仍保留收尾窗口：在途回包可能晚于终止 chunk 到达
-        //（Go 由 CancelAfterInactivity(ConnectionIdle) 管理，此处取短窗口）。
-        const UP_DONE_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
         let mut nonce_gen = ChunkNonceGenerator::new(&resp_iv, 12);
         let mut chunk_buf = Vec::with_capacity(PUMP_BUF + 96);
-        let mut up_done = false;
-        loop {
-            let incoming = if up_done {
-                xray_frame::deadline::timeout(session.recv_packet(), UP_DONE_IDLE)
-                    .await
-                    .unwrap_or(Ok(None)) // 收尾窗口超时 → 会话结束
-            } else {
-                tokio::select! {
-                    pkt = up_rx.recv() => {
-                        match pkt {
-                            Some(p) => {
-                                // bd xahsj：建派发会话失败（典型：进程级 UDP 会话上限）
-                                // 旧实现直接 break，一条日志都没有。
-                                if let Err(e) = session.send_packet(&udp_dest, &p).await {
-                                    crate::VMESS_LOG.warn(format!(
-                                        "vmess udp dispatch session failed protocol=vmess \
-                                         dest={udp_dest} user={user_email} error={e}"
-                                    ));
-                                    break; // dispatch link 已断
+        let result: std::io::Result<()> = async {
+            // up 结束后仍保留收尾窗口：在途回包可能晚于终止 chunk 到达
+            //（Go 由 CancelAfterInactivity(ConnectionIdle) 管理，此处取短窗口）。
+            const UP_DONE_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
+            let mut up_done = false;
+            loop {
+                let incoming = if up_done {
+                    xray_frame::deadline::timeout(session.recv_packet(), UP_DONE_IDLE)
+                        .await
+                        .unwrap_or(Ok(None)) // 收尾窗口超时 → 会话结束
+                } else {
+                    tokio::select! {
+                        pkt = up_rx.recv() => {
+                            match pkt {
+                                Some(p) => {
+                                    // bd xahsj：建派发会话失败（典型：进程级 UDP 会话上限）
+                                    // 旧实现直接 break，一条日志都没有。
+                                    if let Err(e) = session.send_packet(&udp_dest, &p).await {
+                                        crate::VMESS_LOG.warn(format!(
+                                            "vmess udp dispatch session failed protocol=vmess \
+                                             dest={udp_dest} user={user_email} error={e}"
+                                        ));
+                                        break Ok(()); // dispatch link 已断，按正常结束收尾
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                None => { up_done = true; continue; }
                             }
-                            None => { up_done = true; continue; }
                         }
+                        r = session.recv_packet() => r,
                     }
-                    r = session.recv_packet() => r,
+                };
+                let (_source, payload) = match incoming {
+                    Ok(Some(v)) => v,
+                    Ok(None) => break Ok(()), // outbound 关闭
+                    Err(_) => break Ok(()),
+                };
+                if let Err(e) = write_udp_chunk(
+                    &mut stream_w,
+                    &resp_cipher,
+                    &mut nonce_gen,
+                    resp_sp.as_mut(),
+                    global_padding,
+                    &payload,
+                    &mut chunk_buf,
+                )
+                .await
+                {
+                    // 写失败不得再补发终止 chunk（GH #537）：直接上抛。
+                    break Err(e);
                 }
-            };
-            let (_source, payload) = match incoming {
-                Ok(Some(v)) => v,
-                Ok(None) => break, // outbound 关闭
-                Err(_) => break,
-            };
-            if write_udp_chunk(
-                &mut stream_w,
-                &resp_cipher,
-                &mut nonce_gen,
-                resp_sp.as_mut(),
-                global_padding,
-                &payload,
-                &mut chunk_buf,
-            )
-            .await
-            .is_err()
-            {
-                break;
+                let _ = stream_w.flush().await;
             }
-            let _ = stream_w.flush().await;
         }
-        // 会话结束：写终止 chunk（seal([])），与 pump_response_body 流结束
+        .await;
+        // 仅干净结束补终止 chunk（seal([])），与 pump_response_body 流结束
         // 行为一致——客户端 chunk reader 以空明文为流结束信号，缺失则挂起。
-        if !no_termination {
+        if result.is_ok() && !no_termination {
             let _ = write_udp_chunk(
                 &mut stream_w,
                 &resp_cipher,
@@ -697,10 +728,12 @@ where
             .await;
         }
         let _ = stream_w.shutdown().await;
+        result
     };
 
-    tokio::join!(up, relay);
-    Ok(())
+    let (up_res, relay_res) = tokio::join!(up, relay);
+    up_res?;
+    relay_res
 }
 
 // ---------------------------------------------------------------------------

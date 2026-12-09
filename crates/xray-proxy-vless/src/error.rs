@@ -49,6 +49,11 @@ pub enum VlessError {
     #[error("invalid request address")]
     InvalidRequestAddress,
 
+    /// 域名超过 1 字节线长上限（写侧拒绝，对齐 Go `WriteAddressPort` 的
+    /// `isDomainTooLong`；GH #502）。
+    #[error("super long domain is not supported: {0} bytes")]
+    DomainTooLong(usize),
+
     /// 读底层连接失败。
     #[error("io error: {0}")]
     Io(#[from] io::Error),
