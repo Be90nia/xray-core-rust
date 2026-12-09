@@ -4417,9 +4417,15 @@ mod tests {
 
     /// GH #254：活跃 dispatch link 触顶时**在建 pipe 前**就 fail-fast 回错，
     /// 且许可随 dispatch future 终止归还（active/reserved 回基线）。
+    ///
+    /// pipe 上限与准入预算都由本测试显式固定：缺省 buffer 按架构变（x86_64
+    /// 512KiB / aarch64 4KiB，Go GOARCH 表）且可被 env 覆写，断言不得依赖它。
     #[tokio::test]
     async fn dispatch_link_rejects_over_admission_cap_and_releases_permit() {
         use xray_buf::pipe;
+        use xray_features::policy::BufferPolicy;
+
+        const PIPE_LIMIT: i32 = 64 * 1024;
 
         let ohm = SimpleOhm::new();
         let called = Arc::new(AtomicUsize::new(0));
@@ -4433,10 +4439,13 @@ mod tests {
             &crate::Config::default(),
             Arc::new(ohm),
             None,
-            xray_features::policy::Policy::default(),
+            xray_features::policy::Policy {
+                buffer: BufferPolicy { connection: PIPE_LIMIT, ..BufferPolicy::default() },
+                ..xray_features::policy::Policy::default()
+            },
             None,
         );
-        // 1 条上限，字节充足：第二条必须被拒（容错前先固定成确定值）。
+        // 1 条上限，字节充足：第二条必须被拒。
         let budget = DispatchLinkBudget::new(1, usize::MAX);
         d.set_link_budget(Arc::clone(&budget));
 
@@ -4450,7 +4459,7 @@ mod tests {
         d.dispatch_link(&access_dest(), make_link(), &SniffingRequest::default(), None, None)
             .expect("first link admitted");
         assert_eq!(budget.active_links(), 1);
-        assert_eq!(budget.reserved_bytes(), link_reservation_bytes(512 * 1024));
+        assert_eq!(budget.reserved_bytes(), link_reservation_bytes(PIPE_LIMIT));
 
         let err = d
             .dispatch_link(&access_dest(), make_link(), &SniffingRequest::default(), None, None)
