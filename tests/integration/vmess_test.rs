@@ -431,80 +431,126 @@ async fn vmess_e2e_native_udp() {
     );
 }
 
-/// VMess `AuthenticatedLength|NoTerminationSignal` 组合端到端。
-///
-/// 对应 Go `vmess_test.go:977 TestVMessGCMLengthAuthPlusNoTerminationSignal`
-/// （account `TestsEnabled: "AuthenticatedLength|NoTerminationSignal"`）。
-/// 客户端 header 同时置两位：size 字段走 KDF16(auth_len) AEAD 加密（18B），
-/// 且双向不写终止 chunk——请求流以 FIN 结束（`decode_chunk_stream_async`
-/// 对 chunk 边界干净 EOF 视为流结束，Go buf.Copy 吞 EOF 同语义）。
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn vmess_e2e_authenticated_length_plus_no_termination_signal() {
-    // echo server
+/// 起 echo server + VMess 入站（freedom 默认出站），返回 (入站地址, 客户端 cmd_key, echo 端口)。
+async fn spawn_vmess_inbound_with_echo() -> (std::net::SocketAddr, [u8; 16], u16) {
     let echo_port = spawn_echo_server().await;
-
-    // dispatcher (freedom outbound)
-    let ohm = make_ohm();
-
-    // validator + serve_vmess
     let (validator, cmd_key) = make_validator();
-    let vmess_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let vmess_addr = vmess_listener.local_addr().unwrap();
-    let ohm_clone = Arc::clone(&ohm);
-    let validator_clone = Arc::clone(&validator);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let listener = xray_transport::system_listener::InboundTcpListener::from_tokio(
-            vmess_listener,
+            listener,
             xray_transport::sockopt::SocketOptions::default(),
         );
         let _ = serve_vmess(
             test_ctx("vmess"),
             listener,
-            ohm_clone,
-            validator_clone,
+            make_ohm(),
+            validator,
             None,
             std::time::Duration::from_secs(30),
         )
         .await;
     });
+    (addr, cmd_key, echo_port)
+}
 
-    // 客户端：connect + encode header 同时置 AUTHENTICATED_LENGTH 与
-    // NO_TERMINATION_SIGNAL
+/// 读响应 body 原始字节（服务端收尾关连接即 EOF）。
+async fn read_response_bytes(client: &mut tokio::net::TcpStream, what: &str) -> Vec<u8> {
+    let mut raw = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), client.read_to_end(&mut raw))
+        .await
+        .unwrap_or_else(|_| panic!("{what} timeout"))
+        .unwrap_or_else(|e| panic!("{what} read failed: {e}"));
+    raw
+}
+
+/// 断言响应 body 是 plain size 流（2B BE 总长、无 padding）：数据 chunk 明文合计
+/// 等于 `payload`，且**末尾有终止 chunk**（sealed 空数据 ⇒ 总长恒 = AEAD tag 16）。
+fn assert_plain_chunk_stream(raw: &[u8], payload: &[u8], what: &str) {
+    const TAG: usize = 16;
+    let mut pos = 0usize;
+    let mut data_len = 0usize;
+    let mut terminated = false;
+    while pos < raw.len() {
+        assert!(raw.len() - pos >= 2, "{what}: chunk size 字段被截断 {raw:?}");
+        let total = usize::from(u16::from_be_bytes([raw[pos], raw[pos + 1]]));
+        pos += 2;
+        assert!(pos + total <= raw.len(), "{what}: chunk 体被截断 {raw:?}");
+        pos += total;
+        if total == TAG {
+            terminated = true;
+        } else {
+            data_len += total - TAG;
+        }
+    }
+    assert_eq!(data_len, payload.len(), "{what}: 响应明文长度不符 {raw:?}");
+    assert!(terminated, "{what}: 服务端必须写响应终止 chunk（GH #556）{raw:?}");
+}
+
+/// VMess `NoTerminationSignal` 端到端（GH #556）。
+///
+/// Go 对照：该实验是**客户端账户**的本地开关（`proxy/vmess/account.go`），
+/// `common/protocol` 的 RequestOption 没有这一位；客户端只是不写自己请求侧的
+/// 终止 chunk（`outbound.go:180`），服务端照常写响应侧终止 chunk
+/// （`inbound.go:217` 只看服务端账户）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vmess_no_termination_signal_is_client_local() {
+    let (vmess_addr, cmd_key, echo_port) = spawn_vmess_inbound_with_echo().await;
+
     let mut client = tokio::net::TcpStream::connect(vmess_addr).await.unwrap();
-    let client_session = ClientSession::new();
+    let mut client_session = ClientSession::new();
+    client_session.no_termination_signal = true;
     let dest = Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(echo_port));
-    let mut header = RequestHeader::new(VERSION, Command::Tcp, dest, SecurityType::Aes128Gcm);
-    header.option.set(request_option::AUTHENTICATED_LENGTH);
-    header.option.set(request_option::NO_TERMINATION_SIGNAL);
+    let header = RequestHeader::new(VERSION, Command::Tcp, dest, SecurityType::Aes128Gcm);
 
     let sealed_header =
         client_session.encode_request_header(&header, &cmd_key).expect("encode header");
     client.write_all(&sealed_header).await.unwrap();
 
-    let _resp = client_session
+    let resp = client_session
         .decode_response_header_async(&mut client)
         .await
         .expect("decode response header");
+    assert_eq!(resp.option.bits(), 0, "NoTerminationSignal 不得占用 wire option 字节（GH #556）");
 
-    // 请求 body：无终止 chunk，写完即 FIN（NoTerminationSignal 语义）
+    // 请求 body：本地实验开着 ⇒ 不写终止 chunk，读完即 FIN。
     client_session
         .encode_request_body_async(&header, PAYLOAD, &mut client)
         .await
         .expect("encode request body");
     client.shutdown().await.expect("shutdown write half");
 
-    // 响应：服务端同样不写终止 chunk，客户端在干净 EOF 处收尾
-    let response = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        client_session.decode_response_body_async(&header, &mut client),
-    )
-    .await
-    .expect("AuthLen+NoTerm e2e timeout")
-    .expect("decode response body");
-    assert_eq!(
-        response, PAYLOAD,
-        "AuthLen+NoTerm e2e echo failed: got {response:?}, want {PAYLOAD:?}"
-    );
+    let raw = read_response_bytes(&mut client, "NoTerminationSignal e2e").await;
+    assert_plain_chunk_stream(&raw, PAYLOAD, "NoTerminationSignal e2e");
+}
+
+/// 对端在保留位 0x80 置位不得改变服务端响应帧（GH #556）。
+///
+/// Go 的 RequestOption 没有 0x80 语义，`inbound.go:217` 只看服务端账户；本仓
+/// 修复前把该位当 NoTerminationSignal 用，导致服务端少写终止 chunk。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vmess_inbound_ignores_reserved_option_bit_0x80() {
+    let (vmess_addr, cmd_key, echo_port) = spawn_vmess_inbound_with_echo().await;
+
+    let mut client = tokio::net::TcpStream::connect(vmess_addr).await.unwrap();
+    let client_session = ClientSession::new();
+    let dest = Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(echo_port));
+    let mut header = RequestHeader::new(VERSION, Command::Tcp, dest, SecurityType::Aes128Gcm);
+    header.option.set(0x80); // Go 保留位：无任何语义
+
+    let sealed_header =
+        client_session.encode_request_header(&header, &cmd_key).expect("encode header");
+    client.write_all(&sealed_header).await.unwrap();
+    client_session.decode_response_header_async(&mut client).await.expect("decode response header");
+
+    client_session
+        .encode_request_body_async(&header, PAYLOAD, &mut client)
+        .await
+        .expect("encode request body");
+
+    let raw = read_response_bytes(&mut client, "reserved option bit e2e").await;
+    assert_plain_chunk_stream(&raw, PAYLOAD, "reserved option bit e2e");
 }
 
 /// VMess over Mux TCP 端到端：client → mux client (single carrier) → mux server →

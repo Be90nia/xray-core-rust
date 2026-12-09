@@ -58,7 +58,7 @@ pub(crate) static VMESS_LOG: LazyLock<LogFacade> =
     LazyLock::new(|| LogFacade::new("vmess", vec![]));
 
 pub use account::MemoryAccount;
-pub use dispatcher::{VmessOutboundConfig, make_vmess_dial_fn, parse_vmess_config};
+pub use dispatcher::{VmessOutboundConfig, json_uint, make_vmess_dial_fn, parse_vmess_config};
 pub use encoding::server::SessionHistory;
 pub use error::{Result, VmessError};
 pub use inbound::{serve_vmess, server::handle_connection as handle_vmess_connection};

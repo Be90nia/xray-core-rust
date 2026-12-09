@@ -541,7 +541,10 @@ impl<'v> ServerSession<'v> {
             &mut nonce_gen,
             size_parser.as_mut(),
             request.option.has(request_option::GLOBAL_PADDING),
-            request.option.has(request_option::NO_TERMINATION_SIGNAL),
+            // 恒写终止 chunk：NoTerminationSignal 是**服务端账户**的实验（Go
+            // `proxy/vmess/inbound/inbound.go:217` transferResponse 只看 `account`），
+            // 不经请求 option 字节（GH #556）。
+            false,
         )?;
         Ok(())
     }
@@ -764,7 +767,10 @@ impl<'v> ServerSession<'v> {
             &mut nonce_gen,
             size_parser.as_mut(),
             request.option.has(request_option::GLOBAL_PADDING),
-            request.option.has(request_option::NO_TERMINATION_SIGNAL),
+            // 恒写终止 chunk：NoTerminationSignal 是**服务端账户**的实验（Go
+            // `proxy/vmess/inbound/inbound.go:217` transferResponse 只看 `account`），
+            // 不经请求 option 字节（GH #556）。
+            false,
         )
         .await?;
         Ok(())
