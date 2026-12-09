@@ -13,7 +13,10 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -600,6 +603,106 @@ impl xray_transport::connection::Connection for HysteriaConn {
     }
 }
 
+/// 每 QUIC 连接所有 UDP session 接收队列的**聚合字节预算**（GH #218）。
+///
+/// 单 session 的结构性上界 = [`crate::config::UDP_MESSAGE_CHAN_SIZE`]（1024 条）×
+/// 对端单包上限（[`crate::config::PEER_MAX_DATAGRAM_PAYLOAD`]）≈ 1.4 MiB，而 server
+/// 侧允许 [`MAX_UDP_SESSIONS`]（4096）个 session ⇒ 理论滞留数 GiB（GH #218 实测口径）。
+/// 本预算把整条连接的滞留字节钉在 4 MiB：
+///
+/// - **公平策略（显式）**：单 session 先撞自己的 1024 条队列上限（≈1.4 MiB < 4 MiB）， 故一个吵闹
+///   session 吃不掉全部预算；跨 session 由本预算兜底。
+/// - 超出预算的包**确定性丢弃**并计入 [`UdpQueueBudget::stats()`]（丢包账可见， 不静默扩容）。UDP
+///   relay 有损语义，丢弃等价「内核缓冲满」。
+/// - 惰性占用：只有实际入队的字节记账，常驻远小于上界。
+pub const UDP_QUEUE_AGGREGATE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+
+/// 单 QUIC 连接全部 UDP session 接收队列共享的字节预算（GH #218）。
+///
+/// 队列滞留字节在 `InterConn::feed` 入队前计入、在出队（[`InterConn::read`]）与
+/// `InterConn` drop（channel 随句柄释放）时各释放一次——每个字节恰好记账一次，
+/// idle 回收 / close / QUIC 断连都经同一 Drop 路径归还。超预算的包**确定性丢弃**
+/// 并计入丢包账（UDP relay 有损语义；不静默扩容）。
+pub struct UdpQueueBudget {
+    limit: usize,
+    queued: AtomicUsize,
+    high_water: AtomicUsize,
+    dropped_bytes: AtomicU64,
+    dropped_packets: AtomicU64,
+}
+
+/// [`UdpQueueBudget`] 读数快照（GH #218 可观测面：drop / 当前 / 高水位）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UdpQueueBudgetStats {
+    /// 当前已记账（已入队未取走）字节。
+    pub queued_bytes: usize,
+    /// 历史最高同时入队字节。
+    pub high_water_bytes: usize,
+    /// 因预算耗尽丢弃的字节累计。
+    pub dropped_bytes: u64,
+    /// 因预算耗尽丢弃的包累计。
+    pub dropped_packets: u64,
+    /// 预算上限（字节）。
+    pub limit_bytes: usize,
+}
+
+impl UdpQueueBudget {
+    /// 构造给定上限（字节）的预算。
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            queued: AtomicUsize::new(0),
+            high_water: AtomicUsize::new(0),
+            dropped_bytes: AtomicU64::new(0),
+            dropped_packets: AtomicU64::new(0),
+        }
+    }
+
+    /// 预算上限（字节）。
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// 计入 `bytes`：超上限则记丢包账并返回 `false`（调用方必须丢弃该包）。
+    fn try_charge(&self, bytes: usize) -> bool {
+        let mut cur = self.queued.load(Ordering::Relaxed);
+        while let Some(next) = cur.checked_add(bytes).filter(|next| *next <= self.limit) {
+            match self.queued.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    self.high_water.fetch_max(next, Ordering::Relaxed);
+                    return true;
+                },
+                Err(actual) => cur = actual,
+            }
+        }
+        self.dropped_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    /// 释放 `bytes`（饱和减：记账不变量破坏时不得回绕成超大占用）。
+    fn release(&self, bytes: usize) {
+        let _ = self
+            .queued
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |q| Some(q.saturating_sub(bytes)));
+    }
+
+    /// 读数快照。
+    #[must_use]
+    pub fn stats(&self) -> UdpQueueBudgetStats {
+        UdpQueueBudgetStats {
+            queued_bytes: self.queued.load(Ordering::Relaxed),
+            high_water_bytes: self.high_water.load(Ordering::Relaxed),
+            dropped_bytes: self.dropped_bytes.load(Ordering::Relaxed),
+            dropped_packets: self.dropped_packets.load(Ordering::Relaxed),
+            limit_bytes: self.limit,
+        }
+    }
+}
+
 /// UDP session 抽象（对应 Go `InterConn`）。
 ///
 /// 通过 QUIC datagram 多路复用，每个 UDP flow 一个 InterConn，由 UdpSessionManager 分发。
@@ -611,6 +714,10 @@ pub struct InterConn {
     recv_rx: TokioMutex<mpsc::Receiver<Bytes>>,
     /// 接收 tx 用于关闭信号。
     recv_tx_close: Mutex<Option<mpsc::Sender<Bytes>>>,
+    /// 本连接队列字节预算（同连接全部 session 共享，GH #218）。
+    budget: Arc<UdpQueueBudget>,
+    /// 本 session 已入队未取走的字节（enqueue 加、dequeue/drop 减）。
+    queued_bytes: AtomicUsize,
     /// 最后活跃时间。
     last_active: Mutex<Instant>,
     /// 是否已关闭。
@@ -646,12 +753,29 @@ impl std::fmt::Debug for InterConn {
 
 impl InterConn {
     /// 构造（对应 Go `&InterConn{...}`）。
+    pub fn new(local: SocketAddr, remote: SocketAddr, id: u32, chan_size: usize) -> Self {
+        Self::with_budget(
+            local,
+            remote,
+            id,
+            chan_size,
+            Arc::new(UdpQueueBudget::new(UDP_QUEUE_AGGREGATE_BUDGET_BYTES)),
+        )
+    }
+
+    /// 构造并挂到给定聚合预算上（同连接全部 session 共享一份，GH #218）。
     // 字段初始化在尾表达式位不可挂语句属性（E0658），allow 上移 fn 级。
     #[allow(
         clippy::disallowed_methods,
         reason = "UDP 会话活跃锚点（last_active 初始化）；Clock 端口注入待 bd 39hko"
     )]
-    pub fn new(local: SocketAddr, remote: SocketAddr, id: u32, chan_size: usize) -> Self {
+    pub(crate) fn with_budget(
+        local: SocketAddr,
+        remote: SocketAddr,
+        id: u32,
+        chan_size: usize,
+        budget: Arc<UdpQueueBudget>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(chan_size);
         Self {
             local,
@@ -659,6 +783,8 @@ impl InterConn {
             id,
             recv_rx: TokioMutex::new(rx),
             recv_tx_close: Mutex::new(Some(tx)),
+            budget,
+            queued_bytes: AtomicUsize::new(0),
             last_active: Mutex::new(Instant::now()),
             closed: Mutex::new(false),
             write_fn: Mutex::new(None),
@@ -690,6 +816,8 @@ impl InterConn {
             .recv()
             .await
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed"))?;
+        // 出队即释放预算（短缓冲路径同样丢包，一并归还）。
+        self.release_queued(data.len());
         if buf.len() < data.len() {
             return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "short buffer"));
         }
@@ -752,11 +880,30 @@ impl InterConn {
     /// 投递一个 datagram 到接收 channel（对应 Go `udpSessionManager.feed`）。
     ///
     /// 收 owned [`Bytes`]：上层 `slice(4..)` 剥 session id 后传入，零拷贝。
+    ///
+    /// GH #218：入队前向**连接级聚合预算**计入字节；预算耗尽或队列满（channel
+    /// `try_send` 失败）一律丢弃该包并归还记账——不静默扩容、不留悬空账。
     pub fn feed(&self, data: Bytes) {
-        let tx = self.recv_tx_close.lock().clone();
-        if let Some(tx) = tx {
-            let _ = tx.try_send(data);
+        let len = data.len();
+        if !self.budget.try_charge(len) {
+            return;
         }
+        // 先记账再加入 channel：并发出队（read）只可能看到已入队且已记账的消息，
+        // 故 release 永远不会先于 charge 发生。
+        self.queued_bytes.fetch_add(len, Ordering::AcqRel);
+        let tx = self.recv_tx_close.lock().clone();
+        let sent = tx.is_some_and(|tx| tx.try_send(data).is_ok());
+        if !sent {
+            self.release_queued(len);
+        }
+    }
+
+    /// 释放本 session 的 `bytes` 记账并从连接级预算退还（每个字节恰好一次）。
+    fn release_queued(&self, bytes: usize) {
+        let _ = self
+            .queued_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |q| Some(q.saturating_sub(bytes)));
+        self.budget.release(bytes);
     }
 
     /// 是否已关闭。
@@ -784,12 +931,26 @@ impl InterConn {
     }
 }
 
+impl Drop for InterConn {
+    fn drop(&mut self) {
+        // 队列里滞留的包随 channel 释放（同一份内存）⇒ 在此一次性归还聚合预算。
+        // idle 回收 / close / QUIC 断连最终都走本 Drop，无需各路径各写一遍。
+        let pending = self.queued_bytes.swap(0, Ordering::AcqRel);
+        if pending > 0 {
+            self.budget.release(pending);
+        }
+    }
+}
+
 /// UdpSessionManager —— QUIC datagram 多路复用 UDP session（对应 Go
 /// `udpSessionManager`）。
 ///
 /// 每个 QUIC conn 一个 manager，接收 datagram → 按 session id 路由到 InterConn。
 pub struct UdpSessionManager {
     inner: Arc<TokioMutex<UdpSessionInner>>,
+    /// 本连接全部 session 共享的接收队列字节预算（GH #218，读数见
+    /// [`UdpSessionManager::queue_budget`]）。
+    budget: Arc<UdpQueueBudget>,
     /// §3.5.6 ①类托管口（bd fsdbw）：UDP idle 清理循环归本账本（寿命 =
     /// manager）。**无 close 面**（ADR-0004 §2.2 Q1）：`close_all` 置 `inner.closed`
     /// 后循环在下一 tick 自终；最后一份强引用归零时 `FxScope` drop 连带 abort 在途
@@ -809,6 +970,8 @@ struct UdpSessionInner {
     udp_idle_timeout: Duration,
     /// QUIC conn 引用（server feed 路径建 session 时注入 write_fn，回包链用）。
     conn: Option<Arc<dyn QuicConn>>,
+    /// 本连接全部 session 共享的队列字节预算（GH #218）。
+    budget: Arc<UdpQueueBudget>,
     /// 超上限丢弃的新 session id 计数（bd n6jqu F4：可见的丢包账）。
     dropped_over_cap: u64,
 }
@@ -831,6 +994,7 @@ impl UdpSessionManager {
         udp_idle_timeout: Duration,
         on_new_session: Option<Arc<dyn Fn(Arc<InterConn>) + Send + Sync>>,
     ) -> Arc<Self> {
+        let budget = Arc::new(UdpQueueBudget::new(UDP_QUEUE_AGGREGATE_BUDGET_BYTES));
         let inner = Arc::new(TokioMutex::new(UdpSessionInner {
             sessions: std::collections::HashMap::new(),
             next_id: 1,
@@ -838,13 +1002,21 @@ impl UdpSessionManager {
             on_new_session,
             udp_idle_timeout,
             conn: None,
+            budget: Arc::clone(&budget),
             dropped_over_cap: 0,
         }));
         Arc::new(Self {
             inner,
+            budget,
             scope: ComponentScope::new("xray_frame::transport::hysteria:udp-idle-clean"),
             run_handle: tokio::sync::Mutex::new(None),
         })
+    }
+
+    /// 本连接的 UDP 队列字节预算读数（GH #218：当前 / 高水位 / 丢弃账）。
+    #[must_use]
+    pub fn queue_budget(&self) -> Arc<UdpQueueBudget> {
+        Arc::clone(&self.budget)
     }
 
     /// 启动后台清理 + recv 任务（对应 Go `go udpSM.clean(); go udpSM.run()`）。
@@ -966,7 +1138,13 @@ impl UdpSessionManager {
         }
         let id = g.next_id;
         g.next_id = g.next_id.wrapping_add(1);
-        let sess = Arc::new(InterConn::new(local, remote, id, UDP_MESSAGE_CHAN_SIZE));
+        let sess = Arc::new(InterConn::with_budget(
+            local,
+            remote,
+            id,
+            UDP_MESSAGE_CHAN_SIZE,
+            Arc::clone(&self.budget),
+        ));
         // 设置 write_fn 调 conn.send_datagram（Bytes 所有权 move 进 future，bd 免 to_vec）
         let conn_for_write = Arc::clone(&conn);
         sess.set_write_fn(move |payload: Bytes| {
@@ -1035,7 +1213,13 @@ impl UdpSessionInner {
             return;
         }
         let on_new = self.on_new_session.clone();
-        let sess = Arc::new(InterConn::new(local, remote, id, UDP_MESSAGE_CHAN_SIZE));
+        let sess = Arc::new(InterConn::with_budget(
+            local,
+            remote,
+            id,
+            UDP_MESSAGE_CHAN_SIZE,
+            Arc::clone(&self.budget),
+        ));
         if let Some(conn) = &self.conn {
             let conn_for_write = Arc::clone(conn);
             sess.set_write_fn(move |payload: Bytes| {
@@ -1596,5 +1780,91 @@ mod tests {
             );
             assert!(!trace.contains("error="), "常规关闭不是失败，不得带 error=：{trace:?}");
         }
+    }
+
+    /// GH #218：跨 session 的队列字节预算——入队计入、出队/Drop 各释放一次，
+    /// 超预算确定性丢弃并计数（停留字节永不超过上限）。
+    #[tokio::test]
+    async fn udp_queue_budget_bounds_aggregate_retained_bytes() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let budget = Arc::new(UdpQueueBudget::new(1000));
+        let a = InterConn::with_budget(local, remote, 1, 8, Arc::clone(&budget));
+        let b = InterConn::with_budget(local, remote, 2, 8, Arc::clone(&budget));
+
+        a.feed(Bytes::from(vec![1u8; 600]));
+        a.feed(Bytes::from(vec![2u8; 600])); // 600+600 > 1000 ⇒ 丢
+        b.feed(Bytes::from(vec![3u8; 400])); // 恰好 1000
+        b.feed(Bytes::from_static(&[4u8])); // 再 1 字节 ⇒ 丢
+
+        let st = budget.stats();
+        assert_eq!(st.queued_bytes, 1000, "聚合滞留字节不得超上限");
+        assert_eq!(st.high_water_bytes, 1000);
+        assert_eq!(st.dropped_packets, 2);
+        assert_eq!(st.dropped_bytes, 601);
+
+        // 出队释放
+        let mut buf = [0u8; 1024];
+        assert_eq!(a.read(&mut buf).await.unwrap(), 600);
+        assert_eq!(budget.stats().queued_bytes, 400);
+
+        // 短缓冲：typed 错误路径也归还记账（不泄漏预算）
+        a.feed(Bytes::from_static(&[9, 9, 9]));
+        assert_eq!(budget.stats().queued_bytes, 403);
+        assert_eq!(a.read(&mut [0u8; 1]).await.unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(budget.stats().queued_bytes, 400);
+
+        // Drop 释放队列剩余（b 里还有 400）——idle 回收 / close / 断连同路径
+        drop(b);
+        assert_eq!(budget.stats().queued_bytes, 0);
+    }
+
+    /// GH #218 公平策略（显式）：单 session 先撞自己的 channel 条数上限，
+    /// 吃不掉整条连接的预算；其余 session 仍可入队。
+    #[tokio::test]
+    async fn noisy_session_cannot_consume_whole_queue_budget() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let budget = Arc::new(UdpQueueBudget::new(UDP_QUEUE_AGGREGATE_BUDGET_BYTES));
+        let slots = 64usize;
+        let noisy = InterConn::with_budget(local, remote, 1, slots, Arc::clone(&budget));
+        let quiet = InterConn::with_budget(local, remote, 2, slots, Arc::clone(&budget));
+
+        let frame = Bytes::from(vec![0xCDu8; crate::config::PEER_MAX_DATAGRAM_PAYLOAD]);
+        for _ in 0..slots {
+            noisy.feed(frame.clone());
+        }
+        let noisy_queued = slots * frame.len();
+        assert_eq!(budget.stats().queued_bytes, noisy_queued);
+        assert!(noisy_queued < budget.limit(), "单 session 结构性上限必须先于聚合预算生效");
+
+        // channel 已满 ⇒ 后续包丢弃且不占预算
+        noisy.feed(frame.clone());
+        assert_eq!(budget.stats().queued_bytes, noisy_queued);
+
+        // 预算余量仍可给安静 session
+        quiet.feed(frame.clone());
+        assert_eq!(budget.stats().queued_bytes, noisy_queued + frame.len());
+    }
+
+    /// GH #218 接线：manager 建的所有 session 共享同一份预算（读数可观测）。
+    #[tokio::test]
+    async fn manager_sessions_share_one_queue_budget() {
+        let local: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let conn: Arc<dyn QuicConn> =
+            Arc::new(NoopConn { local, remote, sent: parking_lot::Mutex::new(Vec::new()) });
+        let mgr = UdpSessionManager::new(Duration::from_secs(60), None);
+        let s1 = mgr.create_session(Arc::clone(&conn), local, remote).await.unwrap();
+        let s2 = mgr.create_session(Arc::clone(&conn), local, remote).await.unwrap();
+
+        s1.feed(Bytes::from_static(&[1, 2, 3]));
+        s2.feed(Bytes::from_static(&[4, 5]));
+        assert_eq!(mgr.queue_budget().stats().queued_bytes, 5);
+
+        let mut buf = [0u8; 8];
+        s1.read(&mut buf).await.unwrap();
+        assert_eq!(mgr.queue_budget().stats().queued_bytes, 2, "出队经同一账本释放");
+        assert_eq!(mgr.queue_budget().limit(), UDP_QUEUE_AGGREGATE_BUDGET_BYTES);
     }
 }

@@ -88,6 +88,7 @@ pub mod error;
 pub mod gecko_socket;
 pub mod hub;
 pub mod hysteria_transport;
+pub(crate) mod masked_socket;
 pub mod masq_proxy;
 pub mod proto_config;
 pub mod quic_params;
@@ -99,7 +100,7 @@ pub use config::{
     FrameTypeTCPRequest, MaxDatagramFrameSize, RequestHeaderAuth, ResponseHeaderUDPEnabled, Status,
     StatusAuthOK, URLHost, URLPath,
 };
-pub use conn::{HysteriaConn, InterConn, UdpSessionManager};
+pub use conn::{HysteriaConn, InterConn, UdpQueueBudget, UdpQueueBudgetStats, UdpSessionManager};
 pub use context::{ContextWithDatagram, ContextWithValidator, DatagramFromContext};
 pub use dialer::HysteriaDialerFactory;
 pub use error::{HysteriaError, Result};
