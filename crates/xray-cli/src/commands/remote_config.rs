@@ -27,8 +27,6 @@
 //! 已知偏差（有意，均为传输面差异、配置字节语义不变）：
 //! - 仅 HTTP/1.1（Go 默认 Transport 可协商 h2；配置 GET 响应内容一致）；
 //! - 不发 `Accept-Encoding`，无 gzip 透明解压需要；
-//! - TLS root 用 webpki-roots（Go 用系统 root pool），复用
-//!   `xray_tls::utls::default_client_config`，零新依赖；
 //! - Unix socket 目标形态不支持：`@abstract`、`/path.sock:/api` 命中时报
 //!   unsupported（`http+unix://` 不被 [`is_remote_source`] 识别，按本地路径落 fs 错误）。
 

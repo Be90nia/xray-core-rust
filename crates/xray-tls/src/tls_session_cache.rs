@@ -1,11 +1,20 @@
 //! 进程内 TLS session cache（bypass-握手复用，bd 2026-10-19 B2）。
 //!
-//! 对齐 Go `tls.Config.ClientSessionCache`：在客户端缓存 server_name 对应的
+//! 对齐 Go `tls.Config.ClientSessionCache`：在客户端缓存**连接身份**对应的
 //! BoringSSL `SSL_SESSION`，让同一目的地后续 dial 通过 `SSL_set_session`
 //! 把 PSK 信息塞进 ClientHello 触发 1-RTT resumption（TLS 1.3 新会话票走 at most 1-RTT，
-//! 0-RTT 视服务端策略）。Go 的 cache key 本就是 host:port 字符串、不分指纹，
-//! 本模块同构（不同指纹的 CTX 间投递 session 由 `SSL_set_session` 的 cipher
-//! 兼容性检查兜底，不兼容即拒、不误握手）。
+//! 0-RTT 视服务端策略）。
+//!
+//! ## 缓存键 = 完整连接身份（GH #208）
+//!
+//! Go 的 cache key 是 `host:port`；本仓进程级单例服务全部 dial，仅凭 SNI 作键
+//! 会让「同 SNI、不同端口 / ALPN / 指纹 / 信任策略」的 ticket 互相投递——不兼容
+//! ticket 降级 full handshake，跨信任边界复用则违背会话隔离。故键由
+//! `session_key` 生成：目标权威（host:port）+ SNI + 有效 ALPN + 指纹 +
+//! 信任/验证策略摘要（`policy_digest`）。BoringSSL NewSessionTicket 回调只见
+//! SSL（拿不到端口/策略），身份由 `connect_with_alpn` 逐连接算好后经闭包捕获
+//! （每次 dial 新建 SSL_CTX，捕获无跨连接串扰）；身份不确定的一律 miss ⇒
+//! full handshake，不做"猜着复用"。
 //!
 //! ## 根因史：为什么必须用 `SSL_CTX_sess_set_new_cb` 写入（B2 二次修复）
 //!
@@ -40,6 +49,8 @@
 //! 并在驱逐时 `debug!` 留痕，过期条目在读面惰性回收（`expired` 计数）。
 
 use std::{
+    hash::{Hash, Hasher},
+    net::SocketAddr,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -48,6 +59,8 @@ use btls::ssl::SslSession;
 use skeleton::clock::{Clock, SystemClock};
 use std_ext::cache::SyncTtlCache;
 use tracing::{debug, trace};
+
+use crate::fingerprint::Fingerprint;
 
 /// Session cache 条目上界（对齐 Go `tls.NewLRUClientSessionCache(128)`，
 /// `transport/internet/tls/config.go:25`）——满则逐 LRU 尾，**禁无界增长**。
@@ -67,8 +80,8 @@ pub const TLS_SESSION_CACHE_CAPACITY: usize = 128;
 const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// 进程内单例 cache：容量（[`TLS_SESSION_CACHE_CAPACITY`]）+ 逐条 TTL 双界，
-/// 并发面 `&self`（内部短临界区）。key = server_name（对齐 Go
-/// `tls.Config.ClientSessionCache`，不分指纹）。
+/// 并发面 `&self`（内部短临界区）。key = [`session_key`]（连接身份，非裸 SNI，
+/// GH #208）。
 static CACHE: LazyLock<SyncTtlCache<String, SslSession>> = LazyLock::new(build_cache::<SslSession>);
 
 /// 构造会话缓存。`V` 泛化 = 容量/TTL 接线可在无 btls 握手下断言（见 tests）。
@@ -77,20 +90,66 @@ fn build_cache<V>() -> SyncTtlCache<String, V> {
     SyncTtlCache::new(clock, TLS_SESSION_CACHE_CAPACITY)
 }
 
+/// 构造会话复用键：目标权威（`host:port`）+ SNI + 有效 ALPN + 指纹 + 策略摘要。
+///
+/// 见模块文档「缓存键 = 完整连接身份」（GH #208）。`remote` 为 `None`（底层流
+/// 不暴露对端地址）时用 `-` 占位——只与同样未知的对端共享，不会与已知权威串。
+#[must_use]
+pub(crate) fn session_key(
+    remote: Option<SocketAddr>,
+    server_name: &str,
+    alpn_wire: Option<&[u8]>,
+    fingerprint: Fingerprint,
+    policy_digest: u64,
+) -> String {
+    fn push_hex(out: &mut String, bytes: &[u8]) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for b in bytes {
+            out.push(HEX[usize::from(b >> 4)] as char);
+            out.push(HEX[usize::from(b & 0x0f)] as char);
+        }
+    }
+
+    let mut key = match remote {
+        Some(addr) => addr.to_string(),
+        None => "-".to_string(),
+    };
+    // SNI 主机名不可能含 `|`，分隔安全。
+    key.push('|');
+    key.push_str(server_name);
+    key.push('|');
+    match alpn_wire {
+        Some(alpn) => push_hex(&mut key, alpn),
+        // 未覆盖 ALPN ⇒ 用指纹模板的默认 ALPN；该默认随指纹变化，已含在键尾。
+        None => key.push('-'),
+    }
+    key.push('|');
+    key.push_str(&format!("{fingerprint:?}|{policy_digest:016x}"));
+    key
+}
+
+/// 信任/验证策略摘要：`tlsSettings` 原文（roots/pin/allowInsecure/客户端证书/
+/// verifyPeerCertByName 全在内）。
+///
+/// `DefaultHasher` 每进程固定种子——键只在进程级 cache 内比较，不要求跨进程稳定。
+#[must_use]
+pub(crate) fn policy_digest(security_json: Option<&serde_json::Value>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    security_json.map(serde_json::Value::to_string).unwrap_or_default().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// 在客户端握手前取出可复用的 session（命中则 `Some(SslSession)`）。
 ///
 /// `enable_session_resumption=false` 时直接返回 None（与 rustls 路径的
 /// `Resumption::disabled()` 对齐）。
-pub(crate) fn lookup_for_resume(
-    server_name: &str,
-    enable_session_resumption: bool,
-) -> Option<SslSession> {
+pub(crate) fn lookup_for_resume(key: &str, enable_session_resumption: bool) -> Option<SslSession> {
     if !enable_session_resumption {
         return None;
     }
     // SslSession 内部 ref-counted，clone 增量引用计数，调用方 drop 独立 free。
-    let session = CACHE.get(&server_name.to_string())?;
-    debug!(target: "xray_tls::session_cache", server_name, "session resume: 命中 cache");
+    let session = CACHE.get(&key.to_string())?;
+    debug!(target: "xray_tls::session_cache", key, "session resume: 命中 cache");
     Some(session)
 }
 
@@ -98,9 +157,9 @@ pub(crate) fn lookup_for_resume(
 /// `not_resumable=false`，是唯一可复用的形态）。后续写入覆盖前写入。
 /// 回调在 SSL_CTX 级、无法感知 per-connection `enableSessionResumption`——
 /// 该 flag 由 [`lookup_for_resume`] 读取侧门控，false 时只存不读、行为正确。
-pub(crate) fn store_session(server_name: &str, session: SslSession) {
+pub(crate) fn store_session(key: &str, session: SslSession) {
     let evictions_before = CACHE.evictions();
-    CACHE.insert(server_name.to_string(), session, SESSION_TTL);
+    CACHE.insert(key.to_string(), session, SESSION_TTL);
     let evicted = CACHE.evictions() - evictions_before;
     if evicted > 0 {
         // 满插逐 LRU 尾：容量上界生效的显式留痕（不是静默丢弃）。
@@ -113,7 +172,7 @@ pub(crate) fn store_session(server_name: &str, session: SslSession) {
     }
     trace!(
         target: "xray_tls::session_cache",
-        server_name,
+        key,
         "session stored (new_session_cb)"
     );
 }
@@ -270,7 +329,8 @@ mod tests {
                 let deadline = tokio::time::sleep(Duration::from_secs(3));
                 tokio::pin!(deadline);
                 loop {
-                    if let Some(s) = lookup_for_resume(SNI, true) {
+                    let key = session_key(None, SNI, None, Fingerprint::Chrome, 0);
+                    if let Some(s) = lookup_for_resume(&key, true) {
                         break s;
                     }
                     let mut buf = [0u8; 1024];
@@ -329,5 +389,83 @@ mod tests {
         assert!(!parse_enable_session_resumption(Some(
             &serde_json::json!({"enableSessionResumption": false})
         )));
+    }
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().expect("literal socket addr")
+    }
+
+    /// GH #208：键必须在目标权威 / ALPN / 指纹 / 信任策略任一不同时分开，
+    /// 完全相同的身份才复用。
+    #[test]
+    fn session_key_separates_authority_alpn_fingerprint_and_policy() {
+        let base =
+            session_key(Some(addr("127.0.0.1:443")), "example.com", None, Fingerprint::Chrome, 7);
+        assert_eq!(
+            base,
+            session_key(Some(addr("127.0.0.1:443")), "example.com", None, Fingerprint::Chrome, 7),
+            "同一连接身份必须同键（才可复用）"
+        );
+        assert_ne!(
+            base,
+            session_key(Some(addr("127.0.0.1:8443")), "example.com", None, Fingerprint::Chrome, 7),
+            "同 SNI 不同端口不得共享 session"
+        );
+        assert_ne!(
+            base,
+            session_key(Some(addr("10.0.0.1:443")), "example.com", None, Fingerprint::Chrome, 7),
+            "同端口不同目标主机不得共享 session"
+        );
+        assert_ne!(
+            base,
+            session_key(
+                Some(addr("127.0.0.1:443")),
+                "example.com",
+                Some(b"\x08http/1.1"),
+                Fingerprint::Chrome,
+                7
+            ),
+            "不同 ALPN 不得共享 session"
+        );
+        assert_ne!(
+            base,
+            session_key(Some(addr("127.0.0.1:443")), "example.com", None, Fingerprint::Firefox, 7),
+            "不同指纹不得共享 session"
+        );
+        assert_ne!(
+            base,
+            session_key(Some(addr("127.0.0.1:443")), "example.com", None, Fingerprint::Chrome, 8),
+            "不同信任/验证策略不得共享 session"
+        );
+    }
+
+    /// GH #208：缓存条目按连接身份隔离——A 身份的 ticket 不会被 B 身份取到。
+    #[test]
+    fn cache_entries_do_not_cross_identities() {
+        let cache = build_cache::<Vec<u8>>();
+        let a =
+            session_key(Some(addr("127.0.0.1:443")), "example.com", None, Fingerprint::Chrome, 1);
+        let other_port =
+            session_key(Some(addr("127.0.0.1:8443")), "example.com", None, Fingerprint::Chrome, 1);
+        let other_policy =
+            session_key(Some(addr("127.0.0.1:443")), "example.com", None, Fingerprint::Chrome, 2);
+
+        cache.insert(a.clone(), vec![1], SESSION_TTL);
+        assert!(cache.peek(&a).is_some());
+        assert!(cache.peek(&other_port).is_none(), "不同端口身份不得命中");
+        assert!(cache.peek(&other_policy).is_none(), "不同信任策略身份不得命中");
+    }
+
+    /// 策略摘要只由 tlsSettings 内容决定：同内容同值、不同内容不同值。
+    #[test]
+    fn policy_digest_tracks_security_json() {
+        let insecure = serde_json::json!({"allowInsecure": true});
+        let pinned = serde_json::json!({"pinnedPeerCertSha256": ["00"]});
+        assert_eq!(
+            policy_digest(Some(&insecure)),
+            policy_digest(Some(&serde_json::json!({"allowInsecure": true})))
+        );
+        assert_ne!(policy_digest(Some(&insecure)), policy_digest(Some(&pinned)));
+        assert_ne!(policy_digest(None), policy_digest(Some(&insecure)));
     }
 }

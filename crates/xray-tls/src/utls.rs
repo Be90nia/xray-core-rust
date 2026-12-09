@@ -538,6 +538,9 @@ where
         // 回接证书验证（pz6c）：allowInsecure=true → None 跳过；
         // 否则 webpki/pinned verifier 对 btls peer 链做链+主机名验证。
         crate::client_config::build_server_cert_verifier(security_json)?,
+        // GH #208：信任/验证策略摘要进 session cache 键（不同 pin/根/客户端证书
+        // 策略的 ticket 互不复用）。
+        crate::tls_session_cache::policy_digest(security_json),
         alpn_wire.as_deref(),
         // 0-RTT 总闸（幂等首写协议 opt-in，缺省关）。
         crate::tls_session_cache::parse_allow_early_data(security_json),
@@ -581,17 +584,21 @@ pub fn websocket_handshake_alpn(security_json: Option<&serde_json::Value>) -> Ve
     }
 }
 
-/// 默认 `ClientConfig`：使用 webpki-roots 系统 root + ring provider。
+/// 默认 `ClientConfig`：平台系统根 ∪ webpki-roots + ring provider。
 ///
-/// 对应 Go `tls.Config{ RootCAs: nil }`（nil 时 Go 用系统 root pool）。
-/// 返回的 config 可在多次 `client()` 调用间复用（`Arc` clone 廉价）。
+/// 对应 Go `tls.Config{ RootCAs: nil }`（nil 时 Go 用系统 root pool，GH #346）：
+/// 根池策略单点在 [`xray_common::tls_roots::default_client_root_store`]，与
+/// Router webhook / Geodata 下载器同一份"平台根 ∪ webpki"。
+/// 返回的 config 可在多次 `client()` 调用间复用（进程级装载一次，`Arc` clone 廉价）。
 /// `u_client` 系列不再消费它（btls 走指纹模板，rustls 回退已删）。
 #[must_use]
 pub fn default_client_config() -> Arc<ClientConfig> {
-    xray_common::ensure_default_crypto_provider();
-    let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Arc::new(ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth())
+    static DEFAULT: std::sync::LazyLock<Arc<ClientConfig>> = std::sync::LazyLock::new(|| {
+        xray_common::ensure_default_crypto_provider();
+        let root_store = xray_common::tls_roots::default_client_root_store();
+        Arc::new(ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth())
+    });
+    Arc::clone(&DEFAULT)
 }
 
 // ============================================================
@@ -794,11 +801,24 @@ mod tests {
         assert_eq!(sni, "localhost");
     }
 
+    /// GH #346：默认 config 的根池 = 平台根 ∪ webpki（与 webhook/geodata 同一策略），
+    /// 且不在根池内的自签证书仍被拒绝。
     #[test]
-    fn default_client_config_uses_webpki_roots() {
-        // webpki_roots 可能因版本变化为空，但应能构造
-        let config = default_client_config();
-        let _ = Arc::strong_count(&config);
+    fn default_client_config_uses_system_plus_webpki_roots() {
+        let store = xray_common::tls_roots::default_client_root_store();
+        assert!(
+            store.roots.iter().any(|a| a.subject == webpki_roots::TLS_SERVER_ROOTS[0].subject),
+            "默认根池必须含 webpki 根（并集不减少公共信任面）"
+        );
+    }
+
+    /// 不在根池内的自签证书：默认 config 仍拒绝（信任面不放宽到任意证书）。
+    #[tokio::test]
+    async fn default_client_config_rejects_untrusted_cert() {
+        let (addr, _cert_der) = spawn_test_server(b"untrusted\n").await;
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let result = client(TcpConnection::new(tcp), "localhost", default_client_config()).await;
+        assert!(result.is_err(), "自签证书不在根池内，默认 config 必须拒绝");
     }
 
     /// btls (BoringSSL) Chrome 133 指纹端到端测试。

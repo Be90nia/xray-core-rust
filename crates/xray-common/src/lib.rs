@@ -36,6 +36,7 @@ pub mod session;
 pub mod signal;
 pub mod testing;
 pub mod text;
+pub mod tls_roots;
 pub mod uuid;
 pub mod version;
 

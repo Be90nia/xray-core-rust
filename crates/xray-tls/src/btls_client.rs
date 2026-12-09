@@ -53,7 +53,8 @@ pub(crate) const TLS_RECORD_READBUF: usize = 16 * 1024;
 // ============================================================
 
 /// connector builder 挂 NST 回调：NewSessionTicket 到达即把带票 session 存入
-/// 进程内 cache（[`crate::tls_session_cache`]）。
+/// 进程内 cache（[`crate::tls_session_cache`]），键 = 本 dial 的连接身份
+/// （[`crate::tls_session_cache::session_key`]，GH #208）。
 ///
 /// 根因（bd 0kqj B2 二次修复）：握手完成点 `SSL_get_session()` 拿到的是无
 /// ticket 的 handshake session，`ssl_session_get_type` 判 `kNotResumable`、
@@ -61,16 +62,22 @@ pub(crate) const TLS_RECORD_READBUF: usize = 16 * 1024;
 /// session 只在 NST 到达时经 `SSL_CTX_sess_set_new_cb` 交付（BoringSSL
 /// `tls13_client.cc::ssl_process_new_session_ticket`）。
 ///
+/// 回调只见 SSL（拿不到端口/SNI 之外的策略），故身份由调用方逐连接算好、
+/// 闭包捕获——`connector_for_fingerprint` 每次 dial 新建 SSL_CTX，捕获无跨连接
+/// 串扰。`None` = 不装回调（REALITY 自管握手、从不 lookup，无需写 cache）。
+///
 /// `SSL_SESS_CACHE_CLIENT` 是回调触发前提（tls13_client.cc:1151 位测试）；
 /// BoringSSL 客户端内部缓存为 no-op，该位无其他副作用。回调在 CTX 级、拿不到
 /// per-connection `enableSessionResumption`，写入不做门控——读取侧
 /// `lookup_for_resume` 按 flag 门控，false 时只存不读、行为正确。
-fn install_session_cache_hook(builder: &mut SslContextBuilder) {
+fn install_session_cache_hook(builder: &mut SslContextBuilder, session_key: Option<&str>) {
+    let Some(session_key) = session_key else {
+        return;
+    };
     builder.set_session_cache_mode(btls::ssl::SslSessionCacheMode::CLIENT);
-    builder.set_new_session_callback(|ssl, session| {
-        if let Some(name) = ssl.servername(btls::ssl::NameType::HOST_NAME) {
-            crate::tls_session_cache::store_session(name, session);
-        }
+    let key = Arc::<str>::from(session_key);
+    builder.set_new_session_callback(move |_ssl, session| {
+        crate::tls_session_cache::store_session(&key, session);
     });
 }
 
@@ -190,19 +197,26 @@ fn chrome_133_ext_perm() -> Vec<btls::ssl::ExtensionType> {
 }
 
 /// 构建带 Chrome 133 指纹的 SslConnector。
-fn chrome_133_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
-    chrome_133_connector_alpn(CHROME_133_ALPN, keylog)
+fn chrome_133_connector(
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<SslConnector> {
+    chrome_133_connector_alpn(CHROME_133_ALPN, keylog, session_key)
 }
 
 /// Chrome 133 无 ALPN 变体：uTLS `HelloRandomizedNoALPN` 的就近映射底座
 /// （ALPS 依赖 ALPN 协商，无 ALPN 时由调用方一并置空）。
-fn chrome_133_connector_no_alpn(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
-    chrome_133_connector_alpn(b"", keylog)
+fn chrome_133_connector_no_alpn(
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<SslConnector> {
+    chrome_133_connector_alpn(b"", keylog, session_key)
 }
 
 fn chrome_133_connector_alpn(
     alpn: &'static [u8],
     keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
 ) -> io::Result<SslConnector> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
@@ -227,7 +241,7 @@ fn chrome_133_connector_alpn(
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
-    install_session_cache_hook(&mut builder);
+    install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
 
     Ok(builder.build())
@@ -282,7 +296,10 @@ fn chrome_131_ext_perm() -> Vec<btls::ssl::ExtensionType> {
 
 /// 构建带 Chrome 131 指纹的 SslConnector。
 /// 与 Chrome 133 的差异：无 record_size_limit，无 delegated_credentials。
-fn chrome_131_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
+fn chrome_131_connector(
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<SslConnector> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -299,7 +316,7 @@ fn chrome_131_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector>
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
-    install_session_cache_hook(&mut builder);
+    install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
 
     Ok(builder.build())
@@ -326,8 +343,11 @@ fn chrome_120_ext_perm() -> Vec<btls::ssl::ExtensionType> {
 
 /// 构建带 Chrome 120 指纹的 SslConnector。
 /// 与 Chrome 131 相同（cipher/sigalgs/ext_perm 一致）。
-fn chrome_120_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
-    chrome_131_connector(keylog)
+fn chrome_120_connector(
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<SslConnector> {
+    chrome_131_connector(keylog, session_key)
 }
 
 // ============================================================
@@ -418,7 +438,10 @@ fn firefox_148_ext_perm() -> Vec<btls::ssl::ExtensionType> {
 }
 
 /// 构建带 Firefox 148 指纹的 SslConnector。
-fn firefox_148_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
+fn firefox_148_connector(
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<SslConnector> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -437,7 +460,7 @@ fn firefox_148_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
-    install_session_cache_hook(&mut builder);
+    install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
 
     Ok(builder.build())
@@ -474,7 +497,10 @@ fn firefox_120_ext_perm() -> Vec<btls::ssl::ExtensionType> {
 /// 构建带 Firefox 120 指纹的 SslConnector。
 /// 与 Firefox 148 的差异：双 key share (X25519 + P-256)。
 /// cipher/sigalgs/curves/ext_perm 相同。
-fn firefox_120_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
+fn firefox_120_connector(
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<SslConnector> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -493,7 +519,7 @@ fn firefox_120_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
-    install_session_cache_hook(&mut builder);
+    install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
 
     Ok(builder.build())
@@ -565,7 +591,10 @@ fn safari_26_3_ext_perm() -> Vec<btls::ssl::ExtensionType> {
 }
 
 /// 构建带 Safari 26.3 指纹的 SslConnector。
-fn safari_26_3_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
+fn safari_26_3_connector(
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<SslConnector> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -584,7 +613,7 @@ fn safari_26_3_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
-    install_session_cache_hook(&mut builder);
+    install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
 
     Ok(builder.build())
@@ -671,7 +700,10 @@ fn edge_106_ext_perm() -> Vec<btls::ssl::ExtensionType> {
 
 /// 构建带 Edge 106 指纹的 SslConnector。
 /// Chrome 106 时代：无 record_size_limit，无 delegated_credentials，无 ECH。
-fn edge_106_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
+fn edge_106_connector(
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<SslConnector> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -688,7 +720,7 @@ fn edge_106_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
-    install_session_cache_hook(&mut builder);
+    install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
 
     Ok(builder.build())
@@ -741,7 +773,10 @@ fn qihoo_360_11_0_ext_perm() -> Vec<btls::ssl::ExtensionType> {
 
 /// 构建带 360 11.0 指纹的 SslConnector。
 /// Chrome-like 但无 ALPS/ECH/delegated_credentials/record_size_limit。
-fn qihoo_360_11_0_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
+fn qihoo_360_11_0_connector(
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<SslConnector> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -762,7 +797,7 @@ fn qihoo_360_11_0_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnec
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
-    install_session_cache_hook(&mut builder);
+    install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
 
     Ok(builder.build())
@@ -840,7 +875,10 @@ fn qq_11_1_ext_perm() -> Vec<btls::ssl::ExtensionType> {
 
 /// 构建带 QQ 11.1 指纹的 SslConnector。
 /// Chrome-like，有 ALPS，无 ECH/delegated_credentials/record_size_limit。
-fn qq_11_1_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
+fn qq_11_1_connector(
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<SslConnector> {
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -857,7 +895,7 @@ fn qq_11_1_connector(keylog: Option<&KeylogSink>) -> io::Result<SslConnector> {
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
-    install_session_cache_hook(&mut builder);
+    install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
 
     Ok(builder.build())
@@ -1010,9 +1048,13 @@ pub(crate) mod build_probe {
 /// 清单外指纹硬错 `InvalidData`（不再静默回退标准 rustls）。只想判「指纹是否
 /// 被支持」时**不要**调本函数——用常数时间谓词 [`fingerprint_supported`]，
 /// 否则每次判断白建一个 `SSL_CTX`。
+///
+/// `session_key`：本次 dial 的会话缓存身份（[`crate::tls_session_cache::session_key`]）；
+/// `None` = 不装 NST 回调（REALITY 自管握手、从不查缓存）。
 pub(crate) fn connector_for_fingerprint(
     fp: &Fingerprint,
     keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
 ) -> io::Result<FingerprintConfig> {
     let effective = match effective_fingerprint(fp) {
         FingerprintResolution::Native => *fp,
@@ -1039,9 +1081,10 @@ pub(crate) fn connector_for_fingerprint(
         },
     };
     #[cfg(not(test))]
-    let built = build_fingerprint_config(fp, &effective, keylog);
+    let built = build_fingerprint_config(fp, &effective, keylog, session_key);
     #[cfg(test)]
-    let built = build_probe::timed(|| build_fingerprint_config(fp, &effective, keylog));
+    let built =
+        build_probe::timed(|| build_fingerprint_config(fp, &effective, keylog, session_key));
     built
 }
 
@@ -1051,6 +1094,7 @@ fn build_fingerprint_config(
     configured: &Fingerprint,
     effective: &Fingerprint,
     keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
 ) -> io::Result<FingerprintConfig> {
     // random 族无 ALPN 变体：映射表统一到 Chrome，此处按配置名分流。
     let no_alpn =
@@ -1058,9 +1102,9 @@ fn build_fingerprint_config(
     match effective {
         Fingerprint::Chrome | Fingerprint::HelloChrome133 => {
             let connector = if no_alpn {
-                chrome_133_connector_no_alpn(keylog)
+                chrome_133_connector_no_alpn(keylog, session_key)
             } else {
-                chrome_133_connector(keylog)
+                chrome_133_connector(keylog, session_key)
             };
             connector.map(|c| FingerprintConfig {
                 connector: c,
@@ -1068,56 +1112,70 @@ fn build_fingerprint_config(
                 alps: if no_alpn { b"" } else { CHROME_133_ALPS },
             })
         },
-        Fingerprint::HelloChrome131 => chrome_131_connector(keylog).map(|c| FingerprintConfig {
-            connector: c,
-            key_shares: CHROME_131_KEY_SHARES,
-            alps: CHROME_131_ALPS,
-        }),
-        Fingerprint::HelloChrome120 => chrome_120_connector(keylog).map(|c| FingerprintConfig {
-            connector: c,
-            key_shares: CHROME_120_KEY_SHARES,
-            alps: CHROME_120_ALPS,
-        }),
+        Fingerprint::HelloChrome131 => {
+            chrome_131_connector(keylog, session_key).map(|c| FingerprintConfig {
+                connector: c,
+                key_shares: CHROME_131_KEY_SHARES,
+                alps: CHROME_131_ALPS,
+            })
+        },
+        Fingerprint::HelloChrome120 => {
+            chrome_120_connector(keylog, session_key).map(|c| FingerprintConfig {
+                connector: c,
+                key_shares: CHROME_120_KEY_SHARES,
+                alps: CHROME_120_ALPS,
+            })
+        },
         Fingerprint::Firefox | Fingerprint::HelloFirefox148 => {
-            firefox_148_connector(keylog).map(|c| FingerprintConfig {
+            firefox_148_connector(keylog, session_key).map(|c| FingerprintConfig {
                 connector: c,
                 key_shares: FIREFOX_148_KEY_SHARES,
                 alps: FIREFOX_148_ALPS,
             })
         },
-        Fingerprint::HelloFirefox120 => firefox_120_connector(keylog).map(|c| FingerprintConfig {
-            connector: c,
-            key_shares: FIREFOX_120_KEY_SHARES,
-            alps: FIREFOX_120_ALPS,
-        }),
+        Fingerprint::HelloFirefox120 => {
+            firefox_120_connector(keylog, session_key).map(|c| FingerprintConfig {
+                connector: c,
+                key_shares: FIREFOX_120_KEY_SHARES,
+                alps: FIREFOX_120_ALPS,
+            })
+        },
         Fingerprint::Safari | Fingerprint::HelloSafari26_3 => {
-            safari_26_3_connector(keylog).map(|c| FingerprintConfig {
+            safari_26_3_connector(keylog, session_key).map(|c| FingerprintConfig {
                 connector: c,
                 key_shares: SAFARI_26_3_KEY_SHARES,
                 alps: SAFARI_26_3_ALPS,
             })
         },
-        Fingerprint::HelloIos13 => safari_26_3_connector(keylog).map(|c| FingerprintConfig {
-            connector: c,
-            key_shares: IOS_13_KEY_SHARES,
-            alps: IOS_13_ALPS,
+        Fingerprint::HelloIos13 => safari_26_3_connector(keylog, session_key).map(|c| {
+            FingerprintConfig { connector: c, key_shares: IOS_13_KEY_SHARES, alps: IOS_13_ALPS }
         }),
-        Fingerprint::Ios | Fingerprint::HelloIos14 => safari_26_3_connector(keylog).map(|c| {
-            FingerprintConfig { connector: c, key_shares: IOS_14_KEY_SHARES, alps: IOS_14_ALPS }
-        }),
-        Fingerprint::Edge | Fingerprint::HelloEdge106 => edge_106_connector(keylog).map(|c| {
-            FingerprintConfig { connector: c, key_shares: EDGE_106_KEY_SHARES, alps: EDGE_106_ALPS }
-        }),
+        Fingerprint::Ios | Fingerprint::HelloIos14 => safari_26_3_connector(keylog, session_key)
+            .map(|c| FingerprintConfig {
+                connector: c,
+                key_shares: IOS_14_KEY_SHARES,
+                alps: IOS_14_ALPS,
+            }),
+        Fingerprint::Edge | Fingerprint::HelloEdge106 => edge_106_connector(keylog, session_key)
+            .map(|c| FingerprintConfig {
+                connector: c,
+                key_shares: EDGE_106_KEY_SHARES,
+                alps: EDGE_106_ALPS,
+            }),
         Fingerprint::Qihoo360 | Fingerprint::Hello360_11_0 => {
-            qihoo_360_11_0_connector(keylog).map(|c| FingerprintConfig {
+            qihoo_360_11_0_connector(keylog, session_key).map(|c| FingerprintConfig {
                 connector: c,
                 key_shares: QIHOO_360_11_0_KEY_SHARES,
                 alps: QIHOO_360_11_0_ALPS,
             })
         },
-        Fingerprint::Qq | Fingerprint::HelloQq_11_1 => qq_11_1_connector(keylog).map(|c| {
-            FingerprintConfig { connector: c, key_shares: QQ_11_1_KEY_SHARES, alps: QQ_11_1_ALPS }
-        }),
+        Fingerprint::Qq | Fingerprint::HelloQq_11_1 => {
+            qq_11_1_connector(keylog, session_key).map(|c| FingerprintConfig {
+                connector: c,
+                key_shares: QQ_11_1_KEY_SHARES,
+                alps: QQ_11_1_ALPS,
+            })
+        },
         // 穷尽性由 effective_fingerprint 保证（测试锁死），此处不可达；
         // 显式失败优于悄悄吞。
         other => unreachable!("unmapped effective fingerprint {other:?}"),
@@ -1320,6 +1378,9 @@ impl<S: Connection + Unpin> BtlsConn<S> {
             fingerprint,
             ech_config_list,
             verifier,
+            // 遗留 5 参 API 不携带 tlsSettings ⇒ 策略摘要 0（与 utls 路径的
+            // security_json 摘要互不相同 = 各自独立缓存，不跨策略复用）。
+            0,
             None,
             false,
             // 遗留 5 参 API：保持历史行为（允许 session 复用）。
@@ -1350,6 +1411,11 @@ impl<S: Connection + Unpin> BtlsConn<S> {
     /// `copyConfig` 不搬 `ClientSessionCache`，握手恒 full）——要与 Go 的
     /// ClientHello 形态一致，配置显式写 `enableSessionResumption: false`。
     ///
+    /// `policy_digest`：本次 dial 信任/验证策略摘要
+    /// （`crate::tls_session_cache::policy_digest`，GH #208）。与目标权威 + SNI +
+    /// 有效 ALPN + 指纹一起构成 session cache 键——不同 pin/根/客户端证书策略
+    /// 的会话互不可见。无策略信息的旧调用方传 `0`。
+    ///
     /// `keylog`：`tlsSettings.masterKeyLog` 打开的 NSS key log 写入器（bd 4w092 c：
     /// 装到本次 `SSL_CTX` 的 keylog 回调；`None` = 不写）。
     #[allow(clippy::too_many_arguments)] // 与 Go utls.Config 字段组对称，参数集不拆结构体（热路径零分配）
@@ -1359,6 +1425,7 @@ impl<S: Connection + Unpin> BtlsConn<S> {
         fingerprint: Fingerprint,
         ech_config_list: Option<&str>,
         verifier: Option<Arc<dyn ServerCertVerifier>>,
+        policy_digest: u64,
         alpn_wire: Option<&[u8]>,
         early_data: bool,
         enable_session_resumption: bool,
@@ -1366,8 +1433,19 @@ impl<S: Connection + Unpin> BtlsConn<S> {
     ) -> io::Result<Self> {
         use crate::ech::ApplyEch;
 
+        // 会话缓存键 = 真实目标权威 + SNI + ALPN + 指纹 + 策略摘要（GH #208）。
+        // 端口/策略进入键 ⇒ 同 SNI 不同目的地的 ticket 不互相投递。对端地址
+        // 不可知时用占位（只与同样不可知的共享）。
+        let session_key = crate::tls_session_cache::session_key(
+            stream.remote_addr().ok().flatten(),
+            server_name,
+            alpn_wire,
+            fingerprint,
+            policy_digest,
+        );
+
         // 清单外指纹：透传 InvalidData 硬错（不静默降级）
-        let fp_config = connector_for_fingerprint(&fingerprint, keylog)?;
+        let fp_config = connector_for_fingerprint(&fingerprint, keylog, Some(&session_key))?;
 
         let mut cfg =
             fp_config.connector.configure().map_err(|e| io::Error::other(e.to_string()))?;
@@ -1383,7 +1461,7 @@ impl<S: Connection + Unpin> BtlsConn<S> {
         let mut ssl = cfg.into_ssl(server_name).map_err(|e| io::Error::other(e.to_string()))?;
         let mut session_set = false;
         if let Some(session) =
-            crate::tls_session_cache::lookup_for_resume(server_name, enable_session_resumption)
+            crate::tls_session_cache::lookup_for_resume(&session_key, enable_session_resumption)
         {
             // SAFETY: SslSession ref-counted，`session` 绑定到 if-let scope，离开前
             // BoringSSL 已 up-ref session，drop 在 scope 末尾释放。
@@ -1771,7 +1849,7 @@ mod tests {
     fn degraded_fingerprint_warns_with_configured_and_effective() {
         let capture = WarnCapture::default();
         tracing::subscriber::with_default(capture.clone(), || {
-            let cfg = connector_for_fingerprint(&Fingerprint::HelloChrome58, None)
+            let cfg = connector_for_fingerprint(&Fingerprint::HelloChrome58, None, None)
                 .expect("degraded config builds");
             let _ = cfg;
         });
@@ -1796,7 +1874,7 @@ mod tests {
     fn random_fingerprint_warns_fixed_degradation() {
         let capture = WarnCapture::default();
         tracing::subscriber::with_default(capture.clone(), || {
-            let cfg = connector_for_fingerprint(&Fingerprint::Random, None)
+            let cfg = connector_for_fingerprint(&Fingerprint::Random, None, None)
                 .expect("random degraded config builds");
             let _ = cfg;
         });
@@ -1815,7 +1893,7 @@ mod tests {
     fn randomized_no_alpn_degrades_with_warning() {
         let capture = WarnCapture::default();
         tracing::subscriber::with_default(capture.clone(), || {
-            let cfg = connector_for_fingerprint(&Fingerprint::RandomizedNoAlpn, None)
+            let cfg = connector_for_fingerprint(&Fingerprint::RandomizedNoAlpn, None, None)
                 .expect("no-alpn degraded config builds");
             assert!(cfg.alps.is_empty(), "no-ALPN variant must have empty ALPS");
         });
@@ -1833,8 +1911,8 @@ mod tests {
     fn native_fingerprint_emits_no_warning() {
         let capture = WarnCapture::default();
         tracing::subscriber::with_default(capture.clone(), || {
-            let _ = connector_for_fingerprint(&Fingerprint::Chrome, None).expect("ok");
-            let _ = connector_for_fingerprint(&Fingerprint::HelloIos13, None).expect("ok");
+            let _ = connector_for_fingerprint(&Fingerprint::Chrome, None, None).expect("ok");
+            let _ = connector_for_fingerprint(&Fingerprint::HelloIos13, None, None).expect("ok");
         });
         assert!(capture.0.lock().unwrap().is_empty(), "native fingerprints must not warn");
     }
@@ -1843,7 +1921,7 @@ mod tests {
     #[test]
     fn unsupported_fingerprint_hard_errors() {
         // FingerprintConfig 无 Debug（SslConnector 无 derive），用 match 解构。
-        let err = match connector_for_fingerprint(&Fingerprint::Unsafe, None) {
+        let err = match connector_for_fingerprint(&Fingerprint::Unsafe, None, None) {
             Ok(_) => panic!("out-of-list fingerprint must hard-error"),
             Err(e) => e,
         };
@@ -1882,7 +1960,7 @@ mod tests {
         ];
         for name in names.drain(..) {
             let fp = get_fingerprint(name).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let r = connector_for_fingerprint(&fp, None);
+            let r = connector_for_fingerprint(&fp, None, None);
             assert!(r.is_ok(), "{name} ({fp:?}) must build a connector: {:?}", r.err());
             assert!(super::fingerprint_supported(&fp), "{name} must be supported");
         }
@@ -1893,7 +1971,7 @@ mod tests {
     #[test]
     fn unsupported_fingerprint_fails_hard_with_invalid_data() {
         let fp = get_fingerprint("unsafe").expect("unsafe must resolve");
-        let err = match connector_for_fingerprint(&fp, None) {
+        let err = match connector_for_fingerprint(&fp, None, None) {
             Ok(_) => panic!("out-of-list fingerprint must fail"),
             Err(e) => e,
         };
@@ -1905,10 +1983,10 @@ mod tests {
     #[test]
     fn randomized_no_alpn_skips_alps() {
         let fp = Fingerprint::RandomizedNoAlpn;
-        let cfg = connector_for_fingerprint(&fp, None).expect("Ok");
+        let cfg = connector_for_fingerprint(&fp, None, None).expect("Ok");
         assert!(cfg.alps.is_empty());
         // 有 ALPN 变体对照：Chrome 133 携带 h2 ALPS
-        let with = connector_for_fingerprint(&Fingerprint::Chrome, None).expect("Ok");
+        let with = connector_for_fingerprint(&Fingerprint::Chrome, None, None).expect("Ok");
         assert!(!with.alps.is_empty());
     }
 
@@ -1923,13 +2001,10 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use xray_transport::connection::TcpConnection;
 
-        // 进程级 session cache（tls_session_cache::CACHE）key = SNI 字符串、
-        // 同 key 后写覆盖；全量并发下其他 "localhost" 握手测试（utls/btls_server/
-        // stress 等）的 NST 回调会在 ①→② 窗口内外来 session 覆盖本测试条目，
-        // ② 带外来 PSK 发 0-RTT 必被服务端拒（Some(false) 非 None；6 进程并发
-        // 复现 3/6 红）。唯一 SNI = 独占 cache key，测试间不共享；未知 SNI 走
-        // SniCertResolver 兜底（reject_unknown=false → certs[0]），握手不受影响。
-        // 断言不放宽。
+        // 进程级 session cache（tls_session_cache::CACHE）key = 连接身份
+        // （目标权威 + SNI + ALPN + 指纹 + 策略摘要，GH #208）。本测试三连
+        // 拨同一 listener 地址 ⇒ 同一 key，后写覆盖；其它测试的 listener 端口
+        // 不同 ⇒ 键不同，NST 回调不再互相污染。SNI 仍取独占值作双保险。
         const SNI: &str = "early-data-roundtrip-reserved.test";
 
         let timeout = tokio::time::Duration::from_secs(60);
@@ -1990,6 +2065,8 @@ mod tests {
                 Fingerprint::Chrome,
                 None,
                 None,
+                // policy digest：测试不区分信任策略
+                0,
                 None,
                 true,
                 true,
@@ -2017,6 +2094,8 @@ mod tests {
                 Fingerprint::Chrome,
                 None,
                 None,
+                // policy digest：测试不区分信任策略
+                0,
                 None,
                 true,
                 true,
@@ -2044,6 +2123,8 @@ mod tests {
                 Fingerprint::Chrome,
                 None,
                 None,
+                // policy digest：测试不区分信任策略
+                0,
                 None,
                 true,
                 true,
@@ -2073,12 +2154,12 @@ mod tests {
         use skeleton::clock::{Clock, SystemClock};
 
         for _ in 0..5 {
-            drop(connector_for_fingerprint(&fp, None)); // warmup（含惰性初始化）
+            drop(connector_for_fingerprint(&fp, None, None)); // warmup（含惰性初始化）
         }
         let mut samples = Vec::with_capacity(n);
         for _ in 0..n {
             let t0 = SystemClock.now_instant();
-            drop(connector_for_fingerprint(&fp, None));
+            drop(connector_for_fingerprint(&fp, None, None));
             samples.push(SystemClock.now_instant().duration_since(t0));
         }
         samples.sort_unstable();
@@ -2102,8 +2183,8 @@ mod tests {
     fn probe_connector_reuse_cost() {
         use skeleton::clock::{Clock, SystemClock};
 
-        let cfg =
-            connector_for_fingerprint(&Fingerprint::Chrome, None).expect("build chrome connector");
+        let cfg = connector_for_fingerprint(&Fingerprint::Chrome, None, None)
+            .expect("build chrome connector");
         let n = 25;
         for _ in 0..5 {
             drop(cfg.connector.configure()); // warmup
@@ -2199,7 +2280,7 @@ mod tests {
             let _ = build_probe::take(); // 清零：本拨号窗口起点
             if legacy_precheck {
                 // 旧 utls.rs:574 的预检：构造 connector 只为判 Ok，立即丢弃。
-                drop(connector_for_fingerprint(&Fingerprint::Chrome, None));
+                drop(connector_for_fingerprint(&Fingerprint::Chrome, None, None));
             }
             let (client_io, server_io) = tokio::io::duplex(256 * 1024);
             let server_fut = btls_accept(server_io, cert_der, key_der);

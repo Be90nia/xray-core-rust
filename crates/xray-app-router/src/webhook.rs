@@ -476,7 +476,11 @@ async fn tcp_connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStre
         .map_err(|e| RouterError::Webhook(format!("connect failed: {e}")))
 }
 
-/// 共享 `TlsConnector`（一次性装载 `webpki_roots`，后续请求复用）。
+/// 共享 `TlsConnector`（一次性装载默认信任根，后续请求复用）。
+///
+/// 根池 = [`xray_common::tls_roots::default_client_root_store`]（平台系统根 ∪
+/// webpki），对齐 Go 默认 `http.Client` 的系统根池（GH #346）——与
+/// Observatory HTTPS 探测、Geodata 下载器同一份策略。
 ///
 /// ponytail: 全进程共享单连接器。若未来支持自签 CA / 钉扎证书，扩展为
 /// `LazyLock<HashMap<Profile, Arc<ClientConfig>>>`。
@@ -485,8 +489,7 @@ fn tls_connector() -> Result<TlsConnector, RouterError> {
     static CONNECTOR: LazyLock<Result<TlsConnector, String>> = LazyLock::new(|| {
         // rustls ring provider 经 xray-common 集中入口幂等安装（bd jrh7）。
         xray_common::ensure_default_crypto_provider();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let roots = xray_common::tls_roots::default_client_root_store();
         let cfg = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
         Ok(TlsConnector::from(Arc::new(cfg)))
     });
