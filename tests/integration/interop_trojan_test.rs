@@ -165,6 +165,8 @@ async fn rust_trojan_server_go_client() {
             None,
             None,
             std::time::Duration::from_secs(30),
+            // 无 policy manager：UDP relay 的 ConnectionIdle 回退 SessionDefault。
+            None,
         )
         .await;
     });
