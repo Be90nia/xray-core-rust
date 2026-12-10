@@ -47,7 +47,8 @@
 //!
 //! 对应 Go `proxy/tun/udp_fullcone.go` 的 `udpConns map[net.Destination]*udpConn`：
 //! 按 source 分桶天然 cone NAT。session 生命周期由 inbound handler 持有
-//! （`Arc<Mutex<HashMap>>`），后续切片可加 idle 淘汰（Go `CancelAfterInactivity(1min)`）。
+//! （`Arc<Mutex<HashMap>>`），空闲淘汰阈值取配置 `idleTimeout`
+//! （[`StackOptions::idle_timeout`]，GH #177）。
 use std::{
     collections::HashMap,
     sync::{
@@ -258,14 +259,21 @@ impl TunInboundHandler {
     }
 }
 
+/// 有效出口绑定模式：`None` 或显式空串 = 不绑定（Go handler.go:130 只对非空
+/// 值装 updater；GH #179）；`"auto"` = 自动选卡；其它非空值 = 固定网卡名。
+fn outbound_iface_mode(cfg: &StackOptions) -> Option<&str> {
+    cfg.auto_outbounds_interface.as_deref().filter(|mode| !mode.is_empty())
+}
+
 /// 解析 `autoOutboundsInterface` 并登记出站绑定状态（Go handler.go:130-146：
-/// `updater.Update()` + `RegisterDialerController`）。配置缺省 = 清除状态并跳过
-/// （换配置重启不残留上一轮绑定；多 TUN 实例与 Go 同为全局单份，后启动覆盖）。
+/// `updater.Update()` + `RegisterDialerController`）。配置缺省或显式空串 = 清除
+/// 状态并跳过（换配置重启不残留上一轮绑定；多 TUN 实例与 Go 同为全局单份，
+/// 后启动覆盖）。
 fn configure_outbound_iface(
     device: &Arc<TunDevice>,
     cfg: &StackOptions,
 ) -> std::result::Result<(), String> {
-    let Some(mode) = cfg.auto_outbounds_interface.as_deref() else {
+    let Some(mode) = outbound_iface_mode(cfg) else {
         sysroute::set_outbound_iface(None);
         return Ok(());
     };
@@ -292,10 +300,9 @@ fn start_outbound_watch(
     ipv4: bool,
     ipv6: bool,
 ) -> std::result::Result<sysroute::notify::OutboundWatch, String> {
-    let mode = cfg
-        .auto_outbounds_interface
-        .clone()
-        .ok_or_else(|| "autoOutboundsInterface missing".to_string())?;
+    let mode = outbound_iface_mode(cfg)
+        .ok_or_else(|| "autoOutboundsInterface missing".to_string())?
+        .to_string();
     let index = device.index().map_err(|e| format!("tun device index lookup failed: {e}"))?;
     let tun_index =
         u32::try_from(index).map_err(|_| "tun interface index out of range".to_string())?;
@@ -459,7 +466,7 @@ impl InboundHandler for TunInboundHandler {
             // weak host send 守卫 + 运行期重选（Go tun_windows.go:335-359）：只有绑定了
             // 出口网卡才有意义（`autoOutboundsInterface` 缺省 = 不绑卡）。守卫关不掉
             // 只告警；回调注册失败则拒启动（Go Start 同样返回错误）。
-            if cfg.auto_outbounds_interface.is_some() {
+            if outbound_iface_mode(cfg).is_some() {
                 match start_outbound_watch(&device, cfg, route4, route6) {
                     Ok(watch) => *self.outbound_watch.lock() = Some(watch),
                     Err(e) => {
@@ -482,9 +489,11 @@ impl InboundHandler for TunInboundHandler {
         // 会话 policy 层级（Go `handler.go:171 ForLevel(config.UserLevel)`）：
         // TUN 会话按配置的 userLevel 取 per-level policy（buffer/connIdle）。
         let user_level = cfg.user_level;
+        let idle_timeout = cfg.idle_timeout;
         if scope
             .spawn(async move {
-                tun_driver_loop(dev, netstack, dispatch, driver_scope, user_level).await;
+                tun_driver_loop(dev, netstack, dispatch, driver_scope, user_level, idle_timeout)
+                    .await;
             })
             .is_err()
         {
@@ -577,21 +586,22 @@ impl InboundHandler for TunInboundHandler {
     }
 }
 
-/// per-source UDP session 存储（full-cone NAT，key = IP+UDP 源端点）。
-///
-/// 对应 Go `proxy/tun/udp_fullcone.go:31` 的 `udpConns map[net.Destination]*udpConn`：
-/// 按 source 分桶实现 cone NAT，每个 remote src 一个 dispatch link。
-/// UDP session 空闲清理超时（对应 Go `signal.CancelAfterInactivity(1min)`）。
-/// 1 分钟未活动即从 map 中淘汰并关闭 dispatch session。
-const UDP_SESSION_IDLE_SECS: u64 = 60;
-/// 空闲清理扫描间隔（30s）——避开 1 分钟阈值，每两扫一次仍可容忍 ~90s。
-const UDP_SESSION_SWEEP_SECS: u64 = 30;
+/// UDP session 空闲淘汰的扫描间隔上下界。阈值本身取配置 `idleTimeout`
+/// （[`StackOptions::idle_timeout`]）；扫描间隔取其一半并夹在 [100ms, 30s]，
+/// 使小阈值不被固定 30s 扫描拖到成倍超时、大阈值也不空转（GH #177）。
+const UDP_SESSION_SWEEP_MIN: Duration = Duration::from_millis(100);
+const UDP_SESSION_SWEEP_MAX: Duration = Duration::from_secs(30);
+
+/// 由空闲阈值推导扫描间隔（阈值为 0 时按最小间隔扫，条目下一轮即到期）。
+fn sweep_interval(idle: Duration) -> Duration {
+    (idle / 2).clamp(UDP_SESSION_SWEEP_MIN, UDP_SESSION_SWEEP_MAX)
+}
 
 /// 会话 cmd/reply channel 硬顶（票 euv9：原 unbounded 在会话死亡到 sweep 之间
 /// 入队无上界，恶意/异常流量下内存无上界）。
 ///
-/// cap 推导：sweep 最长滞留窗 = `UDP_SESSION_IDLE_SECS` 60s；单会话正常包率
-/// 量级为 DNS/QUIC ≤ 10pps，取 2× 余量 ~17pps → 60s×17 ≈ 1020 → cap 1024。
+/// cap 推导：阈值可配，按 60s 量级滞留给 2× 余量——单会话正常包率量级为
+/// DNS/QUIC ≤ 10pps，取 2× 余量 ~17pps → 60s×17 ≈ 1020 → cap 1024。
 /// 正常流量到不了顶；触顶即丢包（UDP 语义允许）。内存上界 ≈ 1024×(1500B
 /// MTU + dest/帧头 ~100B) ≈ 1.6MB/channel，双 channel ~3.3MB/会话——对比
 /// unbounded 的"无上界"为质变，且 owner task 正常消费速率远高于此。
@@ -732,8 +742,8 @@ type UdpSessions = Arc<ParkMutex<HashMap<IpEndpoint, Arc<UdpSessionEntry>>>>;
 /// 而 drop → owner task 收到 channel 关闭自动退出 → session drop → dispatch
 /// duplex EOF，outbound 侧随之回收（Go `CancelAfterInactivity` 语义）。
 ///
-/// p14e：`last_used_nanos` 由 handle_udp_packet 每次命中更新；sweep 任务每
-/// 30s 检查一次，超过 60s 未活动则淘汰。
+/// p14e：`last_used_nanos` 由 handle_udp_packet 每次成功入队后更新；sweep
+/// 任务按配置 `idleTimeout` 的半周期扫描（GH #177）。
 struct UdpSessionEntry {
     /// 客户端包入队口（非阻塞；owner task 顺序消费转发 outbound）。
     /// 票 euv9：bounded——满时由 [`try_enqueue_cmd`] 丢包计数，内存有硬顶。
@@ -751,16 +761,19 @@ enum SessionCmd {
     Send { dest: Destination, payload: Bytes },
 }
 
-/// 票 euv9：非阻塞入队客户端包。队列满 → 丢包 + [`UDP_CMD_DROPPED_TOTAL`]
-/// 递增 + debug 日志（防日志洪水）；channel 关闭（owner task 已被 sweep
-/// 回收）→ 静默丢弃，与原 `let _ = send` 行为一致。
-fn try_enqueue_cmd(tx: &mpsc::Sender<SessionCmd>, cmd: SessionCmd) {
+/// 票 euv9：非阻塞入队客户端包。返回 `true` = 会话接受本包（空闲计时仅在
+/// 接受后刷新，GH #177）。队列满 → 丢包 + [`UDP_CMD_DROPPED_TOTAL`] 递增 +
+/// debug 日志（防日志洪水）；channel 关闭（owner task 已被 sweep 回收）→
+/// 静默丢弃，与原 `let _ = send` 行为一致。
+fn try_enqueue_cmd(tx: &mpsc::Sender<SessionCmd>, cmd: SessionCmd) -> bool {
     if let Err(e) = tx.try_send(cmd) {
         UDP_CMD_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
         if let mpsc::error::TrySendError::Full(_) = e {
             crate::TUN_LOG.debug("tun udp: cmd queue full, packet dropped");
         }
+        return false;
     }
+    true
 }
 
 /// [`try_enqueue_cmd`] 对应的 reply 侧入队结果。
@@ -793,6 +806,8 @@ async fn tun_driver_loop(
     scope: xray_frame::scope::ScopeRef,
     // 会话 policy 层级（Go `handler.go:171 ForLevel(config.UserLevel)`）。
     user_level: u32,
+    // 配置空闲阈值（GH #177）：UDP full-cone 会话淘汰 + TCP 中继空闲关闭。
+    idle_timeout: Duration,
 ) {
     let mut timer = interval(POLL_INTERVAL);
     // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
@@ -803,7 +818,7 @@ async fn tun_driver_loop(
     // UDP 走 IP+UDP 头解析路径；TCP 走 SYN 惰性注册路径（票 ipb5，见主循环），
     // 均不预先创建 smoltcp socket。
     let udp_sessions: UdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
-    spawn_udp_session_sweeper(Arc::clone(&udp_sessions), &scope);
+    spawn_udp_session_sweeper(Arc::clone(&udp_sessions), &scope, idle_timeout);
     // 票 ijn7②：relay 失败的目的地址冷却表（防失败目的被立刻重建）。
     let failed_dsts: FailedDsts = Arc::new(ParkMutex::new(HashMap::new()));
 
@@ -855,8 +870,15 @@ async fn tun_driver_loop(
 
                         // 锁外：accept 建桥（tokio::spawn 不再发生在临界区内）+
                         // 批聚合单次写回 TUN。
-                        dispatch_accepted(&netstack, accepted, &dispatch, &scope, user_level)
-                            .await;
+                        dispatch_accepted(
+                            &netstack,
+                            accepted,
+                            &dispatch,
+                            &scope,
+                            user_level,
+                            idle_timeout,
+                        )
+                        .await;
                         write_tx_back(&device, tx_pkts).await;
                     }
                     Err(e) => {
@@ -894,7 +916,8 @@ async fn tun_driver_loop(
                     // 只收集 accept 事件，建桥 spawn 在锁外进行
                     (stack.check_tcp_accepts(), stack.drain_tx())
                 };
-                dispatch_accepted(&netstack, accepted, &dispatch, &scope, user_level).await;
+                dispatch_accepted(&netstack, accepted, &dispatch, &scope, user_level, idle_timeout)
+                    .await;
                 write_tx_back(&device, tx_pkts).await;
             }
         }
@@ -1055,9 +1078,6 @@ fn handle_udp_packet(
             },
         }
     };
-    // 每次命中刷新最后活跃时间，sweep 据此淘汰。
-    entry.last_used_nanos.store(now_nanos(), Ordering::Relaxed);
-
     // 非阻塞入队（票 8gr6）：对端不应答使 recv 挂死时，后续包照常入队送达，
     // 不再与 reader 争锁排队。首包由 owner task 懒建 dispatch link。
     let Some(dest) = ip_endpoint_to_udp_destination(&meta.dst) else {
@@ -1065,10 +1085,13 @@ fn handle_udp_packet(
             .warn(format!("udp: invalid destination, dropping src={} dst={}", meta.src, meta.dst));
         return;
     };
-    try_enqueue_cmd(
+    // 只有会话真正接受本包才刷新空闲计时（GH #177）：队列满丢包不算活动。
+    if try_enqueue_cmd(
         &entry.cmd_tx,
         SessionCmd::Send { dest, payload: Bytes::copy_from_slice(payload) },
-    );
+    ) {
+        entry.last_used_nanos.store(now_nanos(), Ordering::Relaxed);
+    }
 }
 
 /// 当前 wall-clock 纳秒（UNIX_EPOCH 偏移，i64 截断饱和）。用作
@@ -1082,20 +1105,24 @@ pub(crate) fn now_nanos() -> i64 {
         .unwrap_or(0)
 }
 
-/// p14e：周期性扫描 idle 60s+ 的 UDP session 并从 map 淘汰（票 8gr6 重构：
+/// p14e：周期性扫描超配置空闲阈值的 UDP session 并从 map 淘汰（票 8gr6 重构：
 /// 无 try_lock 探测——owner task 独占 session，map 移除即可回收）。
 /// 经 tun 组件托管口 spawn（§3.5.6 ①类），无关主 driver loop。
-fn spawn_udp_session_sweeper(sessions: UdpSessions, scope: &xray_frame::scope::ScopeRef) {
+fn spawn_udp_session_sweeper(
+    sessions: UdpSessions,
+    scope: &xray_frame::scope::ScopeRef,
+    idle_timeout: Duration,
+) {
     // 拒发分流与计数归持有件（闸关 DEBUG / 容量限频 WARN）；站点只消费 Err。
     let _ = scope.spawn(async move {
-        let mut tick = interval(Duration::from_secs(UDP_SESSION_SWEEP_SECS));
+        let mut tick = interval(sweep_interval(idle_timeout));
         // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // 跳过首 tick（首次运行时所有 entry 都很新）
         tick.tick().await;
         loop {
             tick.tick().await;
-            sweep_udp_sessions(&sessions);
+            sweep_udp_sessions(&sessions, idle_timeout);
         }
     });
 }
@@ -1103,9 +1130,11 @@ fn spawn_udp_session_sweeper(sessions: UdpSessions, scope: &xray_frame::scope::S
 /// 单轮 idle 淘汰（票 8gr6）：owner task 独占 session，sweep 只需从 map 移除
 /// entry；cmd_tx 随 Arc 释放而 drop，owner task 收到 channel 关闭退出，
 /// session drop 触发 dispatch duplex EOF。
-fn sweep_udp_sessions(sessions: &UdpSessions) {
+///
+/// 阈值取配置 `idleTimeout`（GH #177）；超大阈值按 `i64` 纳秒饱和（等价永不到期）。
+fn sweep_udp_sessions(sessions: &UdpSessions, idle_timeout: Duration) {
     let now = now_nanos();
-    let idle_nanos = (UDP_SESSION_IDLE_SECS as i64) * 1_000_000_000;
+    let idle_nanos = i64::try_from(idle_timeout.as_nanos()).unwrap_or(i64::MAX);
     let mut removed = 0usize;
     {
         let mut map = sessions.lock();
@@ -1362,9 +1391,10 @@ async fn dispatch_accepted(
     dispatch: &Arc<dyn DispatchHandler>,
     scope: &xray_frame::scope::ScopeRef,
     user_level: u32,
+    idle_timeout: Duration,
 ) {
     for event in events {
-        accept_tcp_connection(netstack, event, dispatch, scope, user_level).await;
+        accept_tcp_connection(netstack, event, dispatch, scope, user_level, idle_timeout).await;
     }
 }
 
@@ -1377,6 +1407,8 @@ async fn accept_tcp_connection(
     scope: &xray_frame::scope::ScopeRef,
     // 会话 policy 层级（Go `handler.go:171 ForLevel(config.UserLevel)`）。
     user_level: u32,
+    // 配置空闲阈值（GH #177）：中继双向无数据超过此值即关连接。
+    idle_timeout: Duration,
 ) {
     // 从 local endpoint 构建 destination
     let dest = match ip_endpoint_to_destination(&event.local) {
@@ -1408,6 +1440,8 @@ async fn accept_tcp_connection(
         to_client: relay_to_client,
         netstack: Arc::clone(netstack),
         handle: event.handle,
+        idle: idle_timeout,
+        last_activity: xray_frame::compat::clock().now_instant(),
     };
     // §3.5.6 ①类：中继与 dispatch 任务归 tun 组件托管口（close 三段排空即 abort）。
     if scope.spawn(relay.run()).is_err() {
@@ -1455,6 +1489,16 @@ struct TunTcpRelay {
     netstack: Arc<AsyncMutex<TunNetStack>>,
     /// 已 accept 的 smoltcp TCP socket handle。
     handle: SocketHandle,
+    /// 配置空闲阈值（GH #177）：双向均无数据流动超过此值即关连接。
+    idle: Duration,
+    /// 最近一次双向数据流动时刻（空闲截止从最后一次成功搬运算起）。
+    last_activity: std::time::Instant,
+}
+
+/// 中继空闲判定（纯函数，便于边界单测）：`Duration::ZERO` 立即到期；
+/// 超大阈值（大于已流逝时长，含 `Duration::MAX`）恒 false。
+fn relay_idle_expired(last_activity: std::time::Instant, idle: Duration) -> bool {
+    xray_frame::compat::clock().now_instant().saturating_duration_since(last_activity) >= idle
 }
 
 impl TunTcpRelay {
@@ -1477,6 +1521,8 @@ impl TunTcpRelay {
                         }
                         Ok(n) => {
                             user_buf.truncate(n);
+                            // 下行 payload 已被读取 → 空闲截止刷新（GH #177）。
+                            self.last_activity = xray_frame::compat::clock().now_instant();
                             if self.send_to_smoltcp(&user_buf).await {
                                 let _ = self.to_client.shutdown().await;
                                 self.finish().await;
@@ -1485,7 +1531,19 @@ impl TunTcpRelay {
                         }
                     }
                 }
-                _ = timer.tick() => {}
+                _ = timer.tick() => {
+                    // 双向均无数据流动超过配置阈值 → 关连接（GH #177）。阈值为
+                    // 0 时首 tick 即到期；超大值等价永不到期。
+                    if relay_idle_expired(self.last_activity, self.idle) {
+                        crate::TUN_LOG.debug(format!(
+                            "tcp relay idle timeout, closing handle={:?} idle={:?}",
+                            self.handle, self.idle
+                        ));
+                        let _ = self.to_client.shutdown().await;
+                        self.finish().await;
+                        return;
+                    }
+                }
             }
             // up: smoltcp socket recv（TUN client 请求）→ link.reader 供 dispatcher 读取
             if self.recv_from_smoltcp().await {
@@ -1561,6 +1619,8 @@ impl TunTcpRelay {
             r
         };
         if !data.is_empty() {
+            // 上行 payload 已从 smoltcp socket 取出 → 空闲截止刷新（GH #177）。
+            self.last_activity = xray_frame::compat::clock().now_instant();
             let _ = self.to_client.write_all(&data).await;
         }
         closed
@@ -2055,6 +2115,7 @@ mod tests {
                 &(handler as Arc<dyn DispatchHandler>),
                 &sref,
                 0,
+                Duration::from_secs(1800),
             )
             .await;
         }
@@ -2098,15 +2159,16 @@ mod tests {
                 &(dispatch as Arc<dyn DispatchHandler>),
                 &sref,
                 0,
+                Duration::from_secs(1800),
             )
             .await;
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "no spurious dispatch");
     }
 
-    /// p14e/8gr6：超过 UDP_SESSION_IDLE_SECS 的 session 被 sweep 淘汰，最近
-    /// 活跃的不动；淘汰后 entry 的 cmd_tx 随 Arc 释放而 drop，owner task 收到
-    /// channel 关闭自动退出（会话回收闭环）。直接插旧戳驱动，不等 60s。
+    /// p14e/8gr6：超过配置空闲阈值的 session 被 sweep 淘汰，最近活跃的不动；
+    /// 淘汰后 entry 的 cmd_tx 随 Arc 释放而 drop，owner task 收到 channel 关闭
+    /// 自动退出（会话回收闭环）。直接插旧戳驱动，不等真实阈值。
     #[tokio::test]
     async fn sweep_drops_idle_keeps_recent_and_owner_task_exits() {
         #[derive(Debug)]
@@ -2182,7 +2244,7 @@ mod tests {
         // sweep 摘除条目而释放，owner task 收不到 channel 关闭。
         drop(old_entry);
 
-        sweep_udp_sessions(&sessions);
+        sweep_udp_sessions(&sessions, Duration::from_secs(60));
 
         {
             let m = sessions.lock();
@@ -2194,6 +2256,96 @@ mod tests {
             .await
             .expect("owner task must exit after sweep (cmd_tx dropped)")
             .expect("owner task join");
+    }
+
+    /// GH #177：sweep 阈值取配置 `idleTimeout`——同一批会话在 10s 阈值下全保留，
+    /// 3s 阈值下只淘汰 5s 未活动的；0 立即淘汰，超大阈值永不过期。
+    #[test]
+    fn sweep_threshold_follows_configured_idle_timeout() {
+        fn endpoint(last_octet: u8, port: u16) -> IpEndpoint {
+            IpEndpoint::new(
+                smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(
+                    10, 0, 0, last_octet,
+                )),
+                port,
+            )
+        }
+        fn insert(sessions: &UdpSessions, ep: IpEndpoint, last_used_nanos: i64) {
+            let (cmd_tx, _cmd_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAP);
+            sessions.lock().insert(
+                ep,
+                Arc::new(UdpSessionEntry {
+                    cmd_tx,
+                    src: ep,
+                    last_used_nanos: AtomicI64::new(last_used_nanos),
+                }),
+            );
+        }
+
+        let now = now_nanos();
+        let stale = endpoint(1, 1234);
+        let fresh = endpoint(2, 1234);
+        let sessions: UdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
+        insert(&sessions, stale, now - 5_000_000_000);
+        insert(&sessions, fresh, now - 1_000_000_000);
+
+        // 10s 阈值：5s/1s 未活动都还在
+        sweep_udp_sessions(&sessions, Duration::from_secs(10));
+        {
+            let map = sessions.lock();
+            assert!(map.contains_key(&stale) && map.contains_key(&fresh), "10s keeps both");
+        }
+        // 3s 阈值：只淘汰 5s 未活动的
+        sweep_udp_sessions(&sessions, Duration::from_secs(3));
+        {
+            let map = sessions.lock();
+            assert!(!map.contains_key(&stale), "3s evicts the 5s-idle session");
+            assert!(map.contains_key(&fresh), "3s keeps the 1s-idle session");
+        }
+
+        // 0 = 立即到期（Go `signal.SetTimeout(0)` 语义）
+        let zero_sessions: UdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
+        insert(&zero_sessions, stale, now_nanos() - 1_000_000);
+        sweep_udp_sessions(&zero_sessions, Duration::ZERO);
+        assert!(!zero_sessions.lock().contains_key(&stale), "zero evicts immediately");
+
+        // 超大阈值 = 永不过期（i64 纳秒饱和）
+        let huge_sessions: UdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
+        insert(&huge_sessions, stale, 0);
+        sweep_udp_sessions(&huge_sessions, Duration::from_secs(u64::MAX));
+        assert!(huge_sessions.lock().contains_key(&stale), "huge threshold never expires");
+    }
+
+    /// GH #177：扫描间隔由阈值推导（半周期，夹在 [100ms, 30s]）。
+    #[test]
+    fn sweep_interval_derived_from_idle_timeout() {
+        assert_eq!(sweep_interval(Duration::ZERO), UDP_SESSION_SWEEP_MIN);
+        assert_eq!(sweep_interval(Duration::from_secs(1)), Duration::from_millis(500));
+        assert_eq!(sweep_interval(Duration::from_secs(600)), UDP_SESSION_SWEEP_MAX);
+    }
+
+    /// GH #177：TCP 中继空闲判定边界——0 立即到期，超大阈值恒不过期。
+    #[test]
+    fn relay_idle_boundary_zero_and_huge() {
+        let now = xray_frame::compat::clock().now_instant();
+        assert!(relay_idle_expired(now, Duration::ZERO));
+        assert!(!relay_idle_expired(now, Duration::from_secs(u64::MAX)));
+    }
+
+    /// GH #179：显式空串与缺省都按「不绑卡」处理；`auto`/固定名仍生效。
+    #[test]
+    fn empty_auto_outbounds_interface_disables_binding() {
+        for json in [r#"{"autoOutboundsInterface":""}"#, "{}"] {
+            let cfg = StackOptions::parse_json(json.as_bytes()).unwrap();
+            assert_eq!(outbound_iface_mode(&cfg), None, "{json}");
+        }
+        let auto = StackOptions::parse_json(br#"{"autoOutboundsInterface":"auto"}"#).unwrap();
+        assert_eq!(outbound_iface_mode(&auto), Some("auto"));
+        let fixed = StackOptions::parse_json(br#"{"autoOutboundsInterface":"eth0"}"#).unwrap();
+        assert_eq!(outbound_iface_mode(&fixed), Some("eth0"));
+        let implied =
+            StackOptions::parse_json(br#"{"autoSystemRoutingTable":["0.0.0.0/0"]}"#).unwrap();
+        assert_eq!(outbound_iface_mode(&implied), Some("auto"));
     }
 
     /// 票 8gr6 断言 1：对端不应答（recv 挂死）时，同 src 第二包必须在 1s 内
@@ -2525,7 +2677,8 @@ mod tests {
         let scope = test_scope();
         let sref = scope.downgrade();
         // 锁外建桥 → dispatch 收到 SYN 的 dst（与真实 driver loop 两段式一致）
-        dispatch_accepted(&netstack, accepted2, &handler, &sref, 0).await;
+        dispatch_accepted(&netstack, accepted2, &handler, &sref, 0, Duration::from_secs(1800))
+            .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let dest = captured.lock().clone().expect("dispatch must fire from lock-external bridge");
         assert_eq!(dest.address(), &Address::IPv4(std::net::Ipv4Addr::new(93, 184, 216, 34)));
@@ -2580,6 +2733,8 @@ mod tests {
             to_client: relay_to_client,
             netstack: Arc::clone(&netstack),
             handle,
+            idle: Duration::from_secs(1800),
+            last_activity: xray_frame::compat::clock().now_instant(),
         };
         xray_common::testing::spawn("concurrent-batch-drive-and-relay-no-deadlock", relay.run());
         // 消费端保活：relay_to_client 的对端不被 drop → relay 收方向不 EOF
@@ -2754,6 +2909,8 @@ mod tests {
             to_client: relay_to_client,
             netstack: Arc::clone(&netstack),
             handle,
+            idle: Duration::from_secs(1800),
+            last_activity: xray_frame::compat::clock().now_instant(),
         };
         xray_common::testing::spawn(
             "relay-forwards-uplink-payload-to-dispatch-reader-aft",
@@ -2784,6 +2941,76 @@ mod tests {
             .expect("relay must forward uplink payload within 5s")
             .expect("read_exact must not fail while relay is forwarding");
         assert_eq!(received, payload, "uplink payload must arrive byte-exact");
+    }
+
+    /// GH #177：配置的空闲阈值改变 TCP 中继实际关闭时机——持续下行活动期间
+    /// 不关连接，停流后阈值内关闭（`to_client` 关闭 → 消费端读到 EOF）。
+    #[tokio::test]
+    async fn relay_closes_after_configured_idle_timeout_but_not_while_active() {
+        use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address};
+
+        const IDLE: Duration = Duration::from_millis(800);
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        let netstack: Arc<AsyncMutex<TunNetStack>> =
+            Arc::new(AsyncMutex::new(TunNetStack::new(&[local], 1500)));
+
+        // 真实握手：SYN → SYN-ACK（读 ISN）→ ACK → accept
+        let syn = make_test_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 1, 1, 1], 443, 1000, 0, 0x02);
+        let synack_seq = {
+            let mut stack = netstack.lock().await;
+            let (_, tx) = drive_stack_batch(&mut stack, vec![syn.to_vec()]);
+            tx.iter()
+                .find(|p| p.len() >= 34 && p[9] == 6 && (p[20 + 13] & 0x12) == 0x12)
+                .map(|p| u32::from_be_bytes([p[20 + 4], p[20 + 5], p[20 + 6], p[20 + 7]]))
+                .expect("SYN-ACK")
+        };
+        let ack = make_test_ipv4_tcp_packet(
+            [10, 0, 0, 2],
+            40000,
+            [1, 1, 1, 1],
+            443,
+            1001,
+            synack_seq.wrapping_add(1),
+            0x10,
+        );
+        let (accepted, _) = {
+            let mut stack = netstack.lock().await;
+            drive_stack_batch(&mut stack, vec![ack])
+        };
+        assert_eq!(accepted.len(), 1);
+        let handle = accepted[0].handle;
+
+        let (mut down_writer, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, mut client_from_relay) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = TunTcpRelay {
+            from_client: relay_from_client,
+            to_client: relay_to_client,
+            netstack: Arc::clone(&netstack),
+            handle,
+            idle: IDLE,
+            last_activity: xray_frame::compat::clock().now_instant(),
+        };
+        xray_common::testing::spawn("relay-closes-after-configured-idle-timeout", relay.run());
+
+        // 每 100ms 一个下行字节（< 阈值）：连接必须保持打开。
+        for _ in 0..6 {
+            down_writer.write_all(b"x").await.expect("write while active");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut buf = [0u8; 8];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), client_from_relay.read(&mut buf))
+                .await
+                .is_err(),
+            "active traffic must keep the relay open"
+        );
+
+        // 停流：阈值 + 扫描余量内必须 EOF（shutdown 由空闲关闭路径发出）。
+        let n = tokio::time::timeout(Duration::from_secs(3), client_from_relay.read(&mut buf))
+            .await
+            .expect("idle relay must close within 3s")
+            .expect("read after idle close");
+        assert_eq!(n, 0, "idle close is observed as EOF");
     }
 
     /// 票 2pbcw 回归：对端通告窗口（8KB）远小于上行 payload（192KB = 3 × tx 缓冲），
@@ -2837,6 +3064,8 @@ mod tests {
             to_client: relay_to_client,
             netstack: Arc::clone(&netstack),
             handle,
+            idle: Duration::from_secs(1800),
+            last_activity: xray_frame::compat::clock().now_instant(),
         };
         xray_common::testing::spawn("relay-send-loops-until-peer-window-drains", relay.run());
 
