@@ -620,6 +620,16 @@ fn read_quic_varint(buf: &[u8]) -> Option<(u64, usize)> {
     Some((val, len))
 }
 
+/// 读取帧内 varint 并把 `offset` 推进实际消费字节数。
+///
+/// 对应 Go 帧解析里每个 `readShortQUICVarint` 的错误检查（Go 立即返回
+/// io.ErrUnexpectedEOF）；读取失败一律视为 malformed Initial。
+fn take_frame_varint(buf: &[u8], offset: &mut usize) -> Result<u64, SniffError> {
+    let (val, len) = read_quic_varint(&buf[*offset..]).ok_or(SniffError::UnknownContent)?;
+    *offset += len;
+    Ok(val)
+}
+
 /// HKDF-Expand 输出长度标记（实现 ring::hkdf::KeyType，支持 16/12/32 等任意长度）
 struct HkdfLen(usize);
 
@@ -732,8 +742,16 @@ fn sniff_quic(mut payload: &[u8]) -> Result<Option<Box<dyn SniffResult>>, SniffE
 
         let rest_offset = hdr_len + packet_len as usize;
 
+        // 零填充跳过（Go sniff.go：cachedReader 可能把零填充的 UDP 报文拼在一起，
+        // 不剥前导零字节则下一个包的首字节 0 会被当成非 QUIC 而中止嗅探）
+        let mut rest_start = rest_offset;
+        while rest_start < payload.len() && payload[rest_start] == 0 {
+            rest_start += 1;
+        }
+        let rest = &payload[rest_start..];
+
         if !is_initial {
-            payload = &payload[rest_offset..];
+            payload = rest;
             continue;
         }
 
@@ -836,42 +854,31 @@ fn sniff_quic(mut payload: &[u8]) -> Result<Option<Box<dyn SniffResult>>, SniffE
                 0x00 => continue, // PADDING: 单字节帧，已通过上面的 frame_offset += 1 消耗
                 0x01 => {},       // PING
                 0x02 | 0x03 => {
-                    // ACK frame
-                    frame_offset +=
-                        read_quic_varint(&decrypted[frame_offset..]).map_or(0, |(_, l)| l);
-                    frame_offset +=
-                        read_quic_varint(&decrypted[frame_offset..]).map_or(0, |(_, l)| l);
-                    let ack_range_count = read_quic_varint(&decrypted[frame_offset..]);
-                    frame_offset += ack_range_count.map_or(0, |(_, l)| l);
-                    frame_offset +=
-                        read_quic_varint(&decrypted[frame_offset..]).map_or(0, |(_, l)| l);
-                    if let Some((count, _cl)) = ack_range_count {
-                        for _ in 0..count {
-                            frame_offset +=
-                                read_quic_varint(&decrypted[frame_offset..]).map_or(0, |(_, l)| l);
-                            frame_offset +=
-                                read_quic_varint(&decrypted[frame_offset..]).map_or(0, |(_, l)| l);
-                        }
+                    // ACK frame（Go 每个 varint 读取失败即 io.ErrUnexpectedEOF，不得当作 0
+                    // 长度继续）
+                    take_frame_varint(decrypted, &mut frame_offset)?; // Largest Acknowledged
+                    take_frame_varint(decrypted, &mut frame_offset)?; // ACK Delay
+                    let ack_range_count = take_frame_varint(decrypted, &mut frame_offset)?; // ACK Range Count
+                    take_frame_varint(decrypted, &mut frame_offset)?; // First ACK Range
+                    for _ in 0..ack_range_count {
+                        take_frame_varint(decrypted, &mut frame_offset)?; // ACK Range -> Gap
+                        take_frame_varint(decrypted, &mut frame_offset)?; // ACK Range -> ACK Range Length
                     }
                     if frame_type == 0x03 {
                         for _ in 0..3 {
-                            frame_offset +=
-                                read_quic_varint(&decrypted[frame_offset..]).map_or(0, |(_, l)| l);
+                            take_frame_varint(decrypted, &mut frame_offset)?; // ECN Counts
                         }
                     }
                 },
                 0x06 => {
                     // CRYPTO frame - 收集 TLS ClientHello 数据
-                    let (offset_val, vl) = read_quic_varint(&decrypted[frame_offset..])
-                        .ok_or(SniffError::UnknownContent)?;
-                    frame_offset += vl;
-                    let (length, vl) = read_quic_varint(&decrypted[frame_offset..])
-                        .ok_or(SniffError::UnknownContent)?;
-                    frame_offset += vl;
+                    let offset_val = take_frame_varint(decrypted, &mut frame_offset)?; // Offset
+                    let length = take_frame_varint(decrypted, &mut frame_offset)?; // Length
 
+                    // Go：CRYPTO length 超出剩余明文 → io.ErrUnexpectedEOF，拒绝整包
                     let end = frame_offset + length as usize;
                     if end > decrypted.len() {
-                        break;
+                        return Err(SniffError::UnknownContent);
                     }
 
                     // 写入固定 crypto_data 缓冲区（Go sniff.go:242-252）
@@ -889,18 +896,20 @@ fn sniff_quic(mut payload: &[u8]) -> Result<Option<Box<dyn SniffResult>>, SniffE
                     frame_offset = end;
                 },
                 0x1c => {
-                    // CONNECTION_CLOSE
-                    frame_offset +=
-                        read_quic_varint(&decrypted[frame_offset..]).map_or(0, |(_, l)| l);
-                    frame_offset +=
-                        read_quic_varint(&decrypted[frame_offset..]).map_or(0, |(_, l)| l);
-                    let (reason_len, vl) = read_quic_varint(&decrypted[frame_offset..])
-                        .ok_or(SniffError::UnknownContent)?;
-                    frame_offset += vl + reason_len as usize;
+                    // CONNECTION_CLOSE（Go：字段读取/长度越界即 io.ErrUnexpectedEOF）
+                    take_frame_varint(decrypted, &mut frame_offset)?; // Error Code
+                    take_frame_varint(decrypted, &mut frame_offset)?; // Frame Type
+                    let reason_len = take_frame_varint(decrypted, &mut frame_offset)?; // Reason Phrase Length
+                    let reason_end = frame_offset + reason_len as usize;
+                    if reason_end > decrypted.len() {
+                        return Err(SniffError::UnknownContent);
+                    }
+                    frame_offset = reason_end;
                 },
                 _ => {
-                    // 其他帧类型不允许在 Initial 包中出现
-                    break;
+                    // 其他帧类型不允许在 Initial 包中出现（Go 返回 errNotQUICInitial；
+                    // 必须拒绝整包，不得再解析已收集的 CRYPTO 数据）
+                    return Err(SniffError::UnknownContent);
                 },
             }
         }
@@ -916,7 +925,7 @@ fn sniff_quic(mut payload: &[u8]) -> Result<Option<Box<dyn SniffResult>>, SniffE
             }
         }
 
-        payload = &payload[rest_offset..];
+        payload = rest;
     }
 
     // 已解析为 QUIC 但需要更多包来恢复完整 crypto data
@@ -1820,6 +1829,30 @@ mod tests {
         packet
     }
 
+    /// 构造结构合法、无需解密的非 Initial 长头包（Handshake type=0b10）。
+    ///
+    /// `sniff_quic` 对非 Initial 包只解析头部并跳过，故载荷内容无关。
+    fn build_quic_non_initial_packet(spec: &'static QuicVersionSpec) -> Vec<u8> {
+        let scid: [u8; 4] = [0xA, 0xB, 0xC, 0xD];
+        let mut packet = Vec::new();
+        packet.push(0xC0 | (0b10 << 4)); // Long Header、Handshake type
+        packet.extend_from_slice(&spec.ver.to_be_bytes());
+        packet.push(TEST_DCID.len() as u8);
+        packet.extend_from_slice(&TEST_DCID);
+        packet.push(scid.len() as u8);
+        packet.extend_from_slice(&scid);
+        packet.push(4); // length varint（<64 单字节）：4 字节载荷
+        packet.extend_from_slice(&[0u8; 4]);
+        packet
+    }
+
+    /// 在明文前补 PADDING（0x00）帧到 `min_len`，保证极短帧被截断时包长仍够 HP sample 取样。
+    fn with_padding_front(plaintext: &[u8], min_len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; min_len.saturating_sub(plaintext.len())];
+        out.extend_from_slice(plaintext);
+        out
+    }
+
     #[test]
     fn quic_sniff_initial_packet_extracts_sni() {
         let packet = build_quic_initial_packet(&QUIC_V1, b"www.example.com");
@@ -1879,5 +1912,201 @@ mod tests {
             &plaintext_ok,
         );
         assert!(matches!(QuicSniffer.sniff(&packet_ok), Err(SniffError::NeedMoreData)));
+    }
+
+    // ---------- #338：拼接 UDP 报文间的零填充 ----------
+
+    /// #338：非 Initial 包 + 零填充 + 有效 Initial 包 → 仍提取 Initial 的 SNI。
+    #[test]
+    fn quic_sniff_skips_zero_padding_between_packets() {
+        let initial = build_quic_initial_packet(&QUIC_V1, b"www.example.com");
+        for pad in [0usize, 1, 3, 8, 64] {
+            let mut payload = build_quic_non_initial_packet(&QUIC_V1);
+            payload.extend_from_slice(&vec![0u8; pad]);
+            payload.extend_from_slice(&initial);
+            let result = QuicSniffer
+                .sniff(&payload)
+                .expect("sniff should succeed")
+                .expect("should extract a result");
+            assert_eq!(result.domain(), "www.example.com", "padding={pad}");
+        }
+    }
+
+    /// #338：多个非 Initial 包与不同长度零填充交错，仍定位到尾部 Initial。
+    #[test]
+    fn quic_sniff_multiple_packets_with_varying_padding() {
+        let initial = build_quic_initial_packet(&QUIC_V1, b"mail.example.com");
+        let mut payload = Vec::new();
+        for pad in [2usize, 0, 5] {
+            payload.extend_from_slice(&build_quic_non_initial_packet(&QUIC_V1));
+            payload.extend_from_slice(&vec![0u8; pad]);
+        }
+        payload.extend_from_slice(&initial);
+        let result = QuicSniffer
+            .sniff(&payload)
+            .expect("sniff should succeed")
+            .expect("should extract a result");
+        assert_eq!(result.domain(), "mail.example.com");
+    }
+
+    /// #338：首包前导零不剥（Go 首字节即 typeByte，非 Long Header → 不识别）。
+    #[test]
+    fn quic_sniff_leading_zero_before_first_packet_not_quic() {
+        let initial = build_quic_initial_packet(&QUIC_V1, b"www.example.com");
+        let mut payload = vec![0u8, 0u8];
+        payload.extend_from_slice(&initial);
+        assert!(QuicSniffer.sniff(&payload).expect("ok").is_none());
+    }
+
+    /// #338：包间非零垃圾字节仍终止嗅探（不得被当 padding 吞掉）。
+    #[test]
+    fn quic_sniff_nonzero_garbage_between_packets_terminates() {
+        let initial = build_quic_initial_packet(&QUIC_V1, b"www.example.com");
+        let mut payload = build_quic_non_initial_packet(&QUIC_V1);
+        payload.extend_from_slice(&[0, 0, 0x55, 0, 0]); // 前导零后接非长头字节
+        payload.extend_from_slice(&initial);
+        assert!(QuicSniffer.sniff(&payload).expect("ok").is_none());
+    }
+
+    // ---------- #352：禁止帧 / 截断帧必须整体拒绝 ----------
+
+    /// #352：CRYPTO（含有效 ClientHello）后跟非允许帧 → 拒绝整包，
+    /// 不得回退解析先前收集的 CRYPTO（Go default: errNotQUICInitial）。
+    #[test]
+    fn quic_sniff_forbidden_frame_after_crypto_rejected() {
+        let (key_bytes, iv_bytes, hp_bytes) = derive_initial_keys(&QUIC_V1);
+        let crypto = build_minimal_client_hello(b"www.example.com");
+        let mut plaintext = vec![0x06];
+        plaintext.extend_from_slice(&encode_quic_varint(0));
+        plaintext.extend_from_slice(&encode_quic_varint(crypto.len() as u64));
+        plaintext.extend_from_slice(&crypto);
+        for forbidden in [0x04u8, 0x05, 0x07, 0x08, 0x10, 0x1d, 0x1e, 0x30] {
+            let mut pt = plaintext.clone();
+            pt.push(forbidden);
+            let packet =
+                build_quic_initial_from_plaintext(&QUIC_V1, &key_bytes, &iv_bytes, &hp_bytes, &pt);
+            assert!(
+                matches!(QuicSniffer.sniff(&packet), Err(SniffError::UnknownContent)),
+                "forbidden frame 0x{forbidden:02x} 必须拒绝整包"
+            );
+        }
+    }
+
+    /// #352：非允许帧出现在 CRYPTO 之前 → 同样拒绝。
+    #[test]
+    fn quic_sniff_forbidden_frame_before_crypto_rejected() {
+        let (key_bytes, iv_bytes, hp_bytes) = derive_initial_keys(&QUIC_V1);
+        let mut plaintext = vec![0x04]; // RESET_STREAM，Initial 包中不允许
+        plaintext.extend_from_slice(&[0x00; 64]); // 留足包长
+        let packet = build_quic_initial_from_plaintext(
+            &QUIC_V1, &key_bytes, &iv_bytes, &hp_bytes, &plaintext,
+        );
+        assert!(matches!(QuicSniffer.sniff(&packet), Err(SniffError::UnknownContent)));
+    }
+
+    /// #352：合法 CRYPTO 后跟声明长度超出明文的 CRYPTO → 拒绝整包，不得返回先前 SNI。
+    #[test]
+    fn quic_sniff_truncated_crypto_after_valid_crypto_rejected() {
+        let (key_bytes, iv_bytes, hp_bytes) = derive_initial_keys(&QUIC_V1);
+        let crypto = build_minimal_client_hello(b"www.example.com");
+        let mut plaintext = vec![0x06];
+        plaintext.extend_from_slice(&encode_quic_varint(0));
+        plaintext.extend_from_slice(&encode_quic_varint(crypto.len() as u64));
+        plaintext.extend_from_slice(&crypto);
+        // 第二个 CRYPTO：offset=0，length 宣称比实际多 10 字节
+        plaintext.push(0x06);
+        plaintext.extend_from_slice(&encode_quic_varint(0));
+        plaintext.extend_from_slice(&encode_quic_varint(10));
+        let packet = build_quic_initial_from_plaintext(
+            &QUIC_V1, &key_bytes, &iv_bytes, &hp_bytes, &plaintext,
+        );
+        assert!(matches!(QuicSniffer.sniff(&packet), Err(SniffError::UnknownContent)));
+    }
+
+    /// #352：CONNECTION_CLOSE 的 reason 长度越界 → 拒绝整包。
+    #[test]
+    fn quic_sniff_truncated_connection_close_rejected() {
+        let (key_bytes, iv_bytes, hp_bytes) = derive_initial_keys(&QUIC_V1);
+        // 0x1c, ErrorCode=0, FrameType=0, ReasonLength=16（其后无字节）
+        let plaintext = [0x1c, 0x00, 0x00, 0x10];
+        let packet = build_quic_initial_from_plaintext(
+            &QUIC_V1, &key_bytes, &iv_bytes, &hp_bytes, &plaintext,
+        );
+        assert!(matches!(QuicSniffer.sniff(&packet), Err(SniffError::UnknownContent)));
+    }
+
+    // ---------- #333：ACK 帧 varint 必须校验 ----------
+
+    /// #333：ACK 帧在每个必需字段处被截断 → 返回错误，不得把缺失字段当 0 长度继续。
+    #[test]
+    fn quic_sniff_truncated_ack_fields_rejected() {
+        let (key_bytes, iv_bytes, hp_bytes) = derive_initial_keys(&QUIC_V1);
+        // ACK(0x02) 后依次缺字段的明文前缀；前导 PADDING 保证包长够 HP sample。
+        let prefixes: [&[u8]; 4] = [
+            &[0x02],                   // 缺 Largest Acknowledged
+            &[0x02, 0x00],             // 缺 ACK Delay
+            &[0x02, 0x00, 0x00],       // 缺 ACK Range Count
+            &[0x02, 0x00, 0x00, 0x00], // 缺 First ACK Range
+        ];
+        for prefix in prefixes {
+            let plaintext = with_padding_front(prefix, 8);
+            let packet = build_quic_initial_from_plaintext(
+                &QUIC_V1, &key_bytes, &iv_bytes, &hp_bytes, &plaintext,
+            );
+            assert!(
+                matches!(QuicSniffer.sniff(&packet), Err(SniffError::UnknownContent)),
+                "ACK 截断前缀 {prefix:02x?} 必须报 malformed"
+            );
+        }
+    }
+
+    /// #333：ACK Range Count 声明 65535 但无区间字节 → 立即报错（不得空转 65535 次）。
+    #[test]
+    fn quic_sniff_ack_range_count_without_ranges_rejected() {
+        let (key_bytes, iv_bytes, hp_bytes) = derive_initial_keys(&QUIC_V1);
+        let mut ack = vec![0x02];
+        ack.extend_from_slice(&encode_quic_varint(0)); // Largest Acknowledged
+        ack.extend_from_slice(&encode_quic_varint(0)); // ACK Delay
+        ack.extend_from_slice(&encode_quic_varint(65535)); // ACK Range Count
+        ack.extend_from_slice(&encode_quic_varint(0)); // First ACK Range
+        // 之后无任何 range 字节
+        let packet =
+            build_quic_initial_from_plaintext(&QUIC_V1, &key_bytes, &iv_bytes, &hp_bytes, &ack);
+        assert!(matches!(QuicSniffer.sniff(&packet), Err(SniffError::UnknownContent)));
+    }
+
+    /// #333：合法 ACK / ACK_ECN 仍被接受（无 CRYPTO → NeedMoreData，而非报错）。
+    #[test]
+    fn quic_sniff_valid_ack_and_ack_ecn_accepted() {
+        let (key_bytes, iv_bytes, hp_bytes) = derive_initial_keys(&QUIC_V1);
+        // ACK：Largest=0, Delay=0, RangeCount=0, FirstRange=0
+        let ack = [0x02u8, 0x00, 0x00, 0x00, 0x00];
+        // ACK_ECN：再加 ECT0/ECT1/ECT-CE 三个 0
+        let ack_ecn = [0x03u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        for plaintext in [&ack[..], &ack_ecn[..]] {
+            let packet = build_quic_initial_from_plaintext(
+                &QUIC_V1, &key_bytes, &iv_bytes, &hp_bytes, plaintext,
+            );
+            assert!(
+                matches!(QuicSniffer.sniff(&packet), Err(SniffError::NeedMoreData)),
+                "合法 ACK/ACK_ECN 应通过帧解析、无 CRYPTO → NeedMoreData"
+            );
+        }
+    }
+
+    /// #352/#333：先有合法 CRYPTO（可提取 SNI）再跟截断 ACK → 拒绝整包，不得返回部分 SNI。
+    #[test]
+    fn quic_sniff_valid_crypto_then_truncated_ack_rejected() {
+        let (key_bytes, iv_bytes, hp_bytes) = derive_initial_keys(&QUIC_V1);
+        let crypto = build_minimal_client_hello(b"www.example.com");
+        let mut plaintext = vec![0x06];
+        plaintext.extend_from_slice(&encode_quic_varint(0));
+        plaintext.extend_from_slice(&encode_quic_varint(crypto.len() as u64));
+        plaintext.extend_from_slice(&crypto);
+        plaintext.push(0x02); // ACK 帧首字节，后续字段缺失
+        let packet = build_quic_initial_from_plaintext(
+            &QUIC_V1, &key_bytes, &iv_bytes, &hp_bytes, &plaintext,
+        );
+        assert!(matches!(QuicSniffer.sniff(&packet), Err(SniffError::UnknownContent)));
     }
 }
