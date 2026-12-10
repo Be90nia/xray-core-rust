@@ -718,6 +718,8 @@ pub struct InterConn {
     budget: Arc<UdpQueueBudget>,
     /// 本 session 已入队未取走的字节（enqueue 加、dequeue/drop 减）。
     queued_bytes: AtomicUsize,
+    /// 入队失败（信道满 / 已关闭）丢弃的包数（GH #226：丢包可观测）。
+    dropped_queue_full: AtomicU64,
     /// 最后活跃时间。
     last_active: Mutex<Instant>,
     /// 是否已关闭。
@@ -785,6 +787,7 @@ impl InterConn {
             recv_tx_close: Mutex::new(Some(tx)),
             budget,
             queued_bytes: AtomicUsize::new(0),
+            dropped_queue_full: AtomicU64::new(0),
             last_active: Mutex::new(Instant::now()),
             closed: Mutex::new(false),
             write_fn: Mutex::new(None),
@@ -883,6 +886,10 @@ impl InterConn {
     ///
     /// GH #218：入队前向**连接级聚合预算**计入字节；预算耗尽或队列满（channel
     /// `try_send` 失败）一律丢弃该包并归还记账——不静默扩容、不留悬空账。
+    ///
+    /// GH #226：活跃时间只在 datagram **真正入队**时刷新。消费端 stalled /
+    /// backpressured 期间被丢的包不算入站流量，否则对端只靠被丢弃的包就能把
+    /// 会话钉在 idle 超时之外（按丢包队列持续发送即可）。
     pub fn feed(&self, data: Bytes) {
         let len = data.len();
         if !self.budget.try_charge(len) {
@@ -892,9 +899,11 @@ impl InterConn {
         // 故 release 永远不会先于 charge 发生。
         self.queued_bytes.fetch_add(len, Ordering::AcqRel);
         let tx = self.recv_tx_close.lock().clone();
-        let sent = tx.is_some_and(|tx| tx.try_send(data).is_ok());
-        if !sent {
+        if tx.is_some_and(|tx| tx.try_send(data).is_ok()) {
+            self.touch();
+        } else {
             self.release_queued(len);
+            self.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -910,6 +919,12 @@ impl InterConn {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         *self.closed.lock()
+    }
+
+    /// 因接收队列满 / 已关闭而入队失败的包数（GH #226 丢包可观测面）。
+    #[must_use]
+    pub fn dropped_queue_full(&self) -> u64 {
+        self.dropped_queue_full.load(Ordering::Relaxed)
     }
 
     /// 本地地址。
@@ -1031,10 +1046,6 @@ impl UdpSessionManager {
             let mut g = self.inner.lock().await;
             g.conn = Some(Arc::clone(&conn));
         }
-        let timeout = {
-            let g = self.inner.lock().await;
-            g.udp_idle_timeout
-        };
         let clean_inner = Arc::clone(&self.inner);
         // §3.5.6 ①类托管（bd fsdbw）：清理循环缺席 ⇒ idle 会话不回收（缓增长）。
         // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
@@ -1046,30 +1057,13 @@ impl UdpSessionManager {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
-                let to_close = {
-                    let g = clean_inner.lock().await;
-                    if g.closed {
-                        return;
-                    }
-                    #[allow(
-                        clippy::disallowed_methods,
-                        reason = "UDP idle 清理墙钟取时；Clock 端口注入待 bd 39hko"
-                    )]
-                    let now = Instant::now();
-                    let mut out = Vec::new();
-                    for (id, sess) in &g.sessions {
-                        if now.duration_since(sess.last_active()) > timeout {
-                            out.push(*id);
-                        }
-                    }
-                    out
+                let Some(expired) = Self::expired_sessions(&clean_inner).await else {
+                    return;
                 };
-                for id in to_close {
-                    let sess = {
-                        let mut g = clean_inner.lock().await;
-                        g.sessions.remove(&id)
-                    };
-                    if let Some(s) = sess {
+                for (id, sess) in expired {
+                    // GH #219：快照与移除之间同 id 可能已被新 session 顶替
+                    // （server 路径 id 由对端提供 ⇒ ABA），只移除身份相同的表项。
+                    if let Some(s) = Self::remove_if_identical(&clean_inner, id, &sess).await {
                         let _ = s.close().await;
                     }
                 }
@@ -1121,6 +1115,47 @@ impl UdpSessionManager {
             }
         });
         *self.run_handle.lock().await = Some(run_handle);
+    }
+
+    /// 空闲清理快照：返回已超 idle 超时的 `(id, session)`；`None` = manager 已关闭
+    /// （清理循环据此退出）。
+    ///
+    /// 只读锁内做快照，close 留给 `remove_if_identical` 的调用方在锁外做。
+    async fn expired_sessions(
+        inner: &Arc<TokioMutex<UdpSessionInner>>,
+    ) -> Option<Vec<(u32, Arc<InterConn>)>> {
+        let g = inner.lock().await;
+        if g.closed {
+            return None;
+        }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "UDP idle 清理墙钟取时；Clock 端口注入待 bd 39hko"
+        )]
+        let now = Instant::now();
+        Some(
+            g.sessions
+                .iter()
+                .filter(|(_, s)| now.duration_since(s.last_active()) > g.udp_idle_timeout)
+                .map(|(id, s)| (*id, Arc::clone(s)))
+                .collect(),
+        )
+    }
+
+    /// 仅当表项仍是快照里的**同一个** session（同一 `Arc`）才移除。
+    ///
+    /// GH #219 ABA 防护：server 路径 session id 由对端提供，快照与移除之间旧 session
+    /// 可能已被移除、同 id 的新 session 被插入——按 id 盲删会关掉活跃会话。
+    async fn remove_if_identical(
+        inner: &TokioMutex<UdpSessionInner>,
+        id: u32,
+        sess: &Arc<InterConn>,
+    ) -> Option<Arc<InterConn>> {
+        let mut g = inner.lock().await;
+        if !g.sessions.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, sess)) {
+            return None;
+        }
+        g.sessions.remove(&id)
     }
 
     /// 创建一个新 UDP session（对应 Go `udpSessionManager.udp()`）。
@@ -1866,5 +1901,107 @@ mod tests {
         s1.read(&mut buf).await.unwrap();
         assert_eq!(mgr.queue_budget().stats().queued_bytes, 2, "出队经同一账本释放");
         assert_eq!(mgr.queue_budget().limit(), UDP_QUEUE_AGGREGATE_BUDGET_BYTES);
+    }
+
+    /// GH #219：idle 清理按**身份**移除，不是按快照里的过期 id 盲删——server 路径
+    /// session id 由对端提供，快照与移除之间旧 session 可能已被同 id 新 session 顶替。
+    #[tokio::test]
+    async fn idle_cleanup_removes_by_identity_not_stale_id() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let mgr = UdpSessionManager::new(Duration::ZERO, None);
+        {
+            let mut g = mgr.inner.lock().await;
+            g.feed(7, Bytes::from_static(&[0, 0, 0, 7, 0xA1]), local, remote);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+
+        // 清理器快照过期会话后"暂停"（此处即暂停点：快照已出、移除未做）
+        let expired = UdpSessionManager::expired_sessions(&mgr.inner).await.expect("未关闭");
+        assert_eq!(expired.len(), 1, "过期会话应被快照");
+        let (id, stale) = expired.into_iter().next().unwrap();
+        assert_eq!(id, 7);
+
+        // 暂停期间：旧 session 被移除，同 id 新 session 插入（ABA）
+        mgr.inner.lock().await.sessions.remove(&id);
+        {
+            let mut g = mgr.inner.lock().await;
+            g.feed(7, Bytes::from_static(&[0, 0, 0, 7, 0xB2]), local, remote);
+        }
+
+        // 恢复清理：id 相同但身份不同 ⇒ 不得移除新会话
+        assert!(
+            UdpSessionManager::remove_if_identical(&mgr.inner, id, &stale).await.is_none(),
+            "身份不匹配不得移除"
+        );
+        assert!(!stale.is_closed(), "快照到的旧会话不得在快照后被关闭");
+
+        let live = mgr.inner.lock().await.sessions.get(&7).cloned().expect("新会话仍在表内");
+        let mut buf = [0u8; 8];
+        let n = live.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], &[0xB2], "新会话必须仍可用");
+    }
+
+    /// GH #219 正常路径不回归：过期会话被移除并恰好 close 一次。
+    #[tokio::test]
+    async fn idle_cleanup_closes_expired_session_exactly_once() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let mgr = UdpSessionManager::new(Duration::ZERO, None);
+        let sess = Arc::new(InterConn::new(local, remote, 9, 8));
+        let closes = Arc::new(AtomicU64::new(0));
+        sess.set_close_fn({
+            let closes = Arc::clone(&closes);
+            move || {
+                closes.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        mgr.inner.lock().await.sessions.insert(9, Arc::clone(&sess));
+        std::thread::sleep(Duration::from_millis(2));
+
+        let expired = UdpSessionManager::expired_sessions(&mgr.inner).await.expect("未关闭");
+        assert_eq!(expired.len(), 1);
+        let (id, snapshot) = expired.into_iter().next().unwrap();
+        let removed = UdpSessionManager::remove_if_identical(&mgr.inner, id, &snapshot)
+            .await
+            .expect("同一身份应被移除");
+        removed.close().await.unwrap();
+        assert_eq!(mgr.session_count().await, 0);
+        assert_eq!(closes.load(Ordering::SeqCst), 1, "close 恰好一次");
+
+        // 再跑一次：表里已无该 id ⇒ 不得二次关闭
+        assert!(UdpSessionManager::remove_if_identical(&mgr.inner, id, &snapshot).await.is_none());
+        assert_eq!(closes.load(Ordering::SeqCst), 1, "close 恰好一次");
+    }
+
+    /// GH #226：活跃时间随**真正入队**的 datagram 刷新（消费端 stalled 也续命）；
+    /// 入队失败的包不刷新（否则对端持续发送被丢弃的包即可阻止 idle 回收）。
+    #[tokio::test]
+    async fn feed_refreshes_activity_only_for_accepted_datagrams() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let conn = InterConn::new(local, remote, 1, 2); // 2 槽接收队列，消费端不读
+        let created = conn.last_active();
+        std::thread::sleep(Duration::from_millis(2));
+
+        conn.feed(Bytes::from_static(&[1]));
+        let first_accepted = conn.last_active();
+        assert!(first_accepted > created, "入队的 datagram 必须刷新活跃时间");
+
+        conn.feed(Bytes::from_static(&[2])); // 队列满（2 槽 2 包）
+        assert_eq!(conn.dropped_queue_full(), 0, "入队成功不计丢包");
+        let full_at = conn.last_active();
+
+        std::thread::sleep(Duration::from_millis(2));
+        conn.feed(Bytes::from_static(&[3])); // 队列满 ⇒ 丢
+        assert_eq!(conn.dropped_queue_full(), 1, "队列满的丢包必须可观测");
+        assert_eq!(conn.last_active(), full_at, "被丢弃的 datagram 不得刷新活跃时间");
+
+        // 消费端读走后腾出槽位：新包重新计入活跃
+        let mut buf = [0u8; 8];
+        assert_eq!(conn.read(&mut buf).await.unwrap(), 1);
+        conn.feed(Bytes::from_static(&[4]));
+        assert_eq!(conn.dropped_queue_full(), 1, "腾出槽位后入队不再丢包");
+        assert!(conn.last_active() > full_at, "读与新入队的包都刷新活跃");
     }
 }
