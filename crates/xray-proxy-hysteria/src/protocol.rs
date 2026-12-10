@@ -5,7 +5,10 @@
 //! - UDP 消息帧（session id + packet id + fragment + 地址 + 数据）
 //! - UDP 消息分片 / 重组（Defragger）
 
-use std::io::{self, Read, Write};
+use std::{
+    io::{self, Read, Write},
+    time::{Duration, Instant},
+};
 
 use xray_common::padding::validate_padding_len;
 use xray_transport_hysteria::config::{TcpRequestPadding, TcpResponsePadding};
@@ -30,6 +33,20 @@ pub const MAX_MESSAGE_LENGTH: u64 = 2048;
 /// Go `proxy/hysteria/protocol.go:20` `MaxPaddingLength = 4096`。
 /// padding 读取后即丢弃（`discard_exact` 按块读，不按声明值预分配）。
 pub const MAX_PADDING_LENGTH: u64 = 4096;
+
+/// 重组后单条 UDP 报文的最大载荷（IPv4 理论上限 = 65535 − 20 IP − 8 UDP）。
+///
+/// GH #249：`frag_count` 是 u8（≤255）、每片声明独立，Go 的 `Defragger` 不设
+/// 上限 ⇒ 对端可保留远超一个 UDP 报文的分片内存再一次性 dispatch。这里按
+/// 协议上限截断：合规发送方（含 Go Hysteria）分片源就是一条 UDP 报文，
+/// 永远撞不到本上限（仅限畸形/恶意序列）。
+pub const MAX_UDP_DATAGRAM_SIZE: usize = 65_507;
+
+/// 单次分片重组的总时限，自**首个**分片起算（重复分片不续期）。
+///
+/// GH #249：无时限时 `frag_count-1` 片可无限期滞留（对端只需周期性补发重复
+/// 分片刷新会话活跃时间）。超时即释放全部已持有分片。
+pub const FRAGMENT_ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ===== QUIC varint 读写 =====
 
@@ -306,66 +323,119 @@ pub fn frag_udp_message(m: &UdpMessage, max_size: usize) -> Vec<UdpMessage> {
 pub struct Defragger {
     /// 当前正在重组的 packet_id。
     pkt_id: u16,
+    /// 当前重组所属 session（分片间必须一致）。
+    session_id: u32,
+    /// 当前重组的目标地址（分片间必须一致）。
+    addr: String,
     /// 已收到的分片。
     frags: Vec<Option<UdpMessage>>,
     /// 已收到分片数。
     count: u8,
     /// 已收到数据总长。
     data_size: usize,
+    /// 本次重组起点（绝对时限锚点；重复分片不续期）。
+    started: Instant,
+    /// 本次重组时限。
+    timeout: Duration,
 }
 
 impl Defragger {
     /// 构造空重组器。
     #[must_use]
+    #[allow(clippy::disallowed_methods, reason = "分片重组绝对时限锚点；Clock 端口注入待 bd 39hko")]
     pub fn new() -> Self {
-        Self { pkt_id: 0, frags: Vec::new(), count: 0, data_size: 0 }
+        Self {
+            pkt_id: 0,
+            session_id: 0,
+            addr: String::new(),
+            frags: Vec::new(),
+            count: 0,
+            data_size: 0,
+            started: Instant::now(),
+            timeout: FRAGMENT_ASSEMBLY_TIMEOUT,
+        }
+    }
+
+    /// 覆盖重组时限（测试用：免等真实 [`FRAGMENT_ASSEMBLY_TIMEOUT`]）。
+    #[cfg(test)]
+    fn with_assembly_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// 投入一个分片，若所有分片齐备返回完整消息。
     ///
     /// 对应 Go `Defragger.Feed`（入参按值传入：非 frag 快路原样交还，分片路径
     /// 直接收进重组表——两条路径都不留 clone）。
+    ///
+    /// GH #249 加固（畸形态才触发，合规发送方含 Go 不感知）：
+    /// - 聚合载荷超 [`MAX_UDP_DATAGRAM_SIZE`] ⇒ 整组丢弃（不按声明值预分配）；
+    /// - 同一报文的分片必须同地址 / 同 session，冲突 ⇒ 整组丢弃；
+    /// - 单次重组有绝对时限，重复分片不续期，超时释放全部已持有分片。
+    #[allow(clippy::disallowed_methods, reason = "分片重组绝对时限锚点；Clock 端口注入待 bd 39hko")]
     pub fn feed(&mut self, m: UdpMessage) -> Option<UdpMessage> {
         // 无分片或单分片直接返回
         if m.frag_count <= 1 {
             return Some(m);
         }
-        let (packet_id, frag_count, session_id) = (m.packet_id, m.frag_count, m.session_id);
-        if m.frag_id >= frag_count {
+        if m.frag_id >= m.frag_count {
             return None;
         }
-        // 新 packet_id 或 frag_count 不匹配 -> 重置
-        if packet_id != self.pkt_id || frag_count as usize != self.frags.len() {
+        let (packet_id, frag_count) = (m.packet_id, m.frag_count);
+        // 续接当前重组：同 packet_id、同分片数、未超绝对时限
+        let continuing = packet_id == self.pkt_id
+            && frag_count as usize == self.frags.len()
+            && self.started.elapsed() <= self.timeout;
+        if continuing && (m.addr != self.addr || m.session_id != self.session_id) {
+            // 地址/会话元数据冲突 ⇒ 无法判定回包目的地，整组丢弃（不以此片重启）
+            self.clear();
+            return None;
+        }
+        if !continuing {
+            // 新报文 / 分片数变化 / 上一组超时：丢弃旧状态（释放已持有分片）
+            self.clear();
             self.pkt_id = packet_id;
+            self.session_id = m.session_id;
+            self.addr.push_str(&m.addr);
             self.frags = vec![None; frag_count as usize];
-            self.count = 0;
-            self.data_size = 0;
+            self.started = Instant::now();
         }
         let frag_id = m.frag_id as usize;
-        if self.frags[frag_id].is_none() {
-            self.data_size += m.data.len();
-            self.frags[frag_id] = Some(m);
-            self.count = self.count.saturating_add(1);
+        if self.frags[frag_id].is_some() {
+            return None; // 重复分片：忽略（不续期、不计字节）
         }
-        // 所有分片齐备
-        if self.count == frag_count {
-            let mut data = Vec::with_capacity(self.data_size);
-            let mut addr = String::new();
-            for f in self.frags.iter().flatten() {
-                data.extend_from_slice(&f.data);
-                if addr.is_empty() {
-                    addr = f.addr.clone();
-                }
-            }
-            let result =
-                UdpMessage { session_id, packet_id, frag_id: 0, frag_count: 1, addr, data };
-            // 重置状态
-            self.frags.clear();
-            self.count = 0;
-            self.data_size = 0;
-            return Some(result);
+        if self.data_size + m.data.len() > MAX_UDP_DATAGRAM_SIZE {
+            self.clear();
+            return None;
         }
-        None
+        self.data_size += m.data.len();
+        self.frags[frag_id] = Some(m);
+        self.count += 1;
+        if self.count < frag_count {
+            return None;
+        }
+        let mut data = Vec::with_capacity(self.data_size);
+        for f in self.frags.iter().flatten() {
+            data.extend_from_slice(&f.data);
+        }
+        let result = UdpMessage {
+            session_id: self.session_id,
+            packet_id,
+            frag_id: 0,
+            frag_count: 1,
+            addr: std::mem::take(&mut self.addr),
+            data,
+        };
+        self.clear();
+        Some(result)
+    }
+
+    /// 丢弃当前重组状态并释放已持有的分片。
+    fn clear(&mut self) {
+        self.frags.clear();
+        self.count = 0;
+        self.data_size = 0;
+        self.addr.clear();
     }
 }
 
@@ -468,6 +538,113 @@ mod tests {
         let mut d = Defragger::new();
         let r = d.feed(m).expect("single frag should return");
         assert_eq!(r.data, vec![1]);
+    }
+
+    /// 构造一个分片（`data` 全部填 `frag_id`，便于校验拼接顺序）。
+    fn frag_msg(packet_id: u16, frag_id: u8, frag_count: u8, addr: &str, len: usize) -> UdpMessage {
+        UdpMessage {
+            session_id: 0,
+            packet_id,
+            frag_id,
+            frag_count,
+            addr: addr.into(),
+            data: vec![frag_id; len],
+        }
+    }
+
+    /// GH #249：聚合载荷超 UDP 上限 ⇒ 整组丢弃，且已持有分片全部释放（不按声明值分配）。
+    #[test]
+    fn defragger_rejects_assembly_over_max_udp_payload() {
+        let mut d = Defragger::new();
+        // 4 × 20000B = 80000 > 65507：第 4 片越过上限
+        for frag_id in 0..4u8 {
+            assert!(
+                d.feed(frag_msg(1, frag_id, 4, "1.2.3.4:53", 20_000)).is_none(),
+                "超限序列不得产出报文"
+            );
+        }
+        assert_eq!(d.data_size, 0, "超限后已持有分片必须释放");
+
+        // 状态已清：后续正常报文照常重组
+        assert!(d.feed(frag_msg(2, 0, 2, "1.2.3.4:53", 10)).is_none());
+        let done = d.feed(frag_msg(2, 1, 2, "1.2.3.4:53", 10)).expect("正常报文应重组");
+        assert_eq!(done.data.len(), 20);
+    }
+
+    /// GH #249：重组有绝对时限——超时释放已持有分片，迟到/重复分片不得续命旧状态。
+    #[test]
+    fn defragger_drops_assembly_after_absolute_deadline() {
+        let mut d = Defragger::new().with_assembly_timeout(Duration::from_millis(50));
+        assert!(d.feed(frag_msg(1, 0, 3, "1.2.3.4:53", 1000)).is_none());
+        let started = d.started;
+        assert_eq!(d.data_size, 1000);
+
+        // 重复分片：忽略且不续期（起点与已持有字节都不变）
+        assert!(d.feed(frag_msg(1, 0, 3, "1.2.3.4:53", 1000)).is_none());
+        assert_eq!(d.started, started, "重复分片不得延长装配时限");
+        assert_eq!(d.data_size, 1000);
+
+        std::thread::sleep(Duration::from_millis(200));
+        // 迟到分片：旧状态已过期释放，只保留本片（不得累计成 2000）
+        assert!(d.feed(frag_msg(1, 2, 3, "1.2.3.4:53", 1000)).is_none());
+        assert_eq!(d.data_size, 1000, "超时后旧分片必须释放");
+
+        // 补齐其余分片仍可重组（时限自新的首片起算）
+        assert!(d.feed(frag_msg(1, 0, 3, "1.2.3.4:53", 1000)).is_none());
+        let done = d.feed(frag_msg(1, 1, 3, "1.2.3.4:53", 1000)).expect("补齐后应重组");
+        assert_eq!(done.data.len(), 3000);
+    }
+
+    /// GH #249：同一报文的分片必须同地址 / 同 session，冲突 ⇒ 整组丢弃。
+    #[test]
+    fn defragger_rejects_conflicting_fragment_metadata() {
+        // 地址冲突
+        let mut d = Defragger::new();
+        assert!(d.feed(frag_msg(1, 0, 2, "1.2.3.4:53", 100)).is_none());
+        assert!(d.feed(frag_msg(1, 1, 2, "5.6.7.8:53", 100)).is_none(), "地址冲突不得产出报文");
+        assert_eq!(d.data_size, 0, "冲突后整组释放");
+        // 冲突不污染后续：正确地址可重新组装
+        assert!(d.feed(frag_msg(1, 0, 2, "1.2.3.4:53", 100)).is_none());
+        let done = d.feed(frag_msg(1, 1, 2, "1.2.3.4:53", 100)).expect("冲突后应可重组");
+        assert_eq!(done.addr, "1.2.3.4:53");
+
+        // session 冲突
+        let mut d = Defragger::new();
+        let mut a = frag_msg(2, 0, 2, "1.2.3.4:53", 100);
+        a.session_id = 1;
+        let mut b = frag_msg(2, 1, 2, "1.2.3.4:53", 100);
+        b.session_id = 2;
+        assert!(d.feed(a).is_none());
+        assert!(d.feed(b).is_none(), "session 冲突不得产出报文");
+        assert_eq!(d.data_size, 0);
+    }
+
+    /// GH #249 正常路径：60KB UDP 报文按发送侧同一算法分片 → 重组逐字节一致
+    /// （Go `FragUDPMessage`/`Defragger` 同算法，合规分片永远撞不到加固上限）。
+    #[test]
+    fn defragger_reassembles_max_sized_datagram() {
+        let payload = vec![0x5Au8; 60_000];
+        let m = UdpMessage {
+            session_id: 0,
+            packet_id: 77,
+            frag_id: 0,
+            frag_count: 1,
+            addr: "8.8.8.8:53".into(),
+            data: payload.clone(),
+        };
+        let frags = frag_udp_message(&m, 1187);
+        assert!(frags.len() > 1 && frags.len() <= 255, "分片数 {}", frags.len());
+        let mut d = Defragger::new();
+        let mut out = None;
+        for f in frags {
+            if let Some(done) = d.feed(f) {
+                out = Some(done);
+            }
+        }
+        let done = out.expect("应重组");
+        assert_eq!(done.data, payload);
+        assert_eq!(done.addr, "8.8.8.8:53");
+        assert_eq!((done.frag_id, done.frag_count), (0, 1));
     }
 
     // ===== varint 限幅回归（超限帧被拒） =====
