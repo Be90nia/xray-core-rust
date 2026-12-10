@@ -1521,6 +1521,51 @@ mod tests {
             assert_eq!(xudp_payloads(&got), vec![b"tiny".to_vec()]);
         }
 
+        /// GH #121：全零 GlobalID 的 New 帧按普通 UDP 会话处理（Go
+        /// common/mux/server.go:190）——两条零 ID 帧各自独立，谁都不进 XUDP
+        /// 全局表，载荷不串会话。
+        #[tokio::test]
+        async fn zero_global_id_new_frames_stay_independent_normal_sessions() {
+            let manager = Arc::new(XUDPManager::new());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let dispatcher =
+                CaptureDispatcher { tx, keepers: Arc::new(parking_lot::Mutex::new(Vec::new())) };
+            let server = Arc::new(
+                ServerWorker::new(Arc::new(dispatcher)).with_xudp_manager(Arc::clone(&manager)),
+            );
+            let zero_gid_frame = |id: u16, payload: &[u8]| {
+                let mut meta = FrameMetadata::new_session(id, udp_dest());
+                meta.set_global_id([0u8; 8]);
+                new_frame_with_data(meta, payload)
+            };
+            let mut wire = zero_gid_frame(1, b"aaa");
+            wire.extend_from_slice(&zero_gid_frame(2, b"bbb"));
+            let (_lw_r, lw_w) = pipe::new();
+            let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+            let mut reader =
+                BufferedReader::new(xray_buf::io::new_reader(std::io::Cursor::new(wire)));
+            for _ in 0..2 {
+                assert!(server.process_frame(&mut reader, &link_writer).await.expect("frame ok"));
+            }
+            assert_eq!(server.active_connections().await, 2, "两条零 ID 帧各自建会话");
+            assert!(manager.is_empty().await, "全零 GlobalID 不得占用 XUDP 全局表");
+            let mut payloads = Vec::new();
+            for _ in 0..2 {
+                let (_, mut pay) =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                        .await
+                        .expect("dispatch captured")
+                        .expect("channel open");
+                payloads.push(xudp_payloads(&read_payload(&mut pay).await));
+            }
+            assert_eq!(
+                payloads,
+                vec![vec![b"aaa".to_vec()], vec![b"bbb".to_vec()]],
+                "每条会话只收到自己的载荷"
+            );
+        }
+
         /// 内部目标（域名 + 端口 0，如 reverse 控制流的 `reverse:0` UDP）：
         /// 载荷契约由控制面自己定义（裸 protobuf），**不做** XUDP 帧转换——
         /// 帧化会让对端 `ProtoControl::decode` 读到帧头垃圾，且破坏与 Go
