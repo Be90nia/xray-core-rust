@@ -204,6 +204,71 @@ fn shared_pool(chunk: usize) -> Arc<ObjectPool<Vec<u8>>> {
     xray_frame::pool::SharedPoolRegistry::shared().get_or_init(chunk, || build_chunk_pool(chunk))
 }
 
+/// packet-up 上行 payload 块池（issue #212 / #206）：**每连接一份**，块数 =
+/// 在飞 POST 上限 + 1 个读缓冲（调用方给，见 `dialer::MAX_INFLIGHT_POSTS`）。
+///
+/// 不走进程级共享表 [`shared_pool`]：块尺寸 = 配置值 `scMaxEachPostBytes`（逐连接
+/// 采样、可动态变化），而 [`xray_frame::pool::SharedPoolRegistry`] 的 class key
+/// 契约要求**编译期常量**（动态 key 撞 class 上限即 panic，bd 3317m）——动态尺寸
+/// 的池只能随连接走。池满时 `ObjectPool` 自行降级直构（alloc），内存上界不变。
+pub(crate) fn payload_pool(chunk: usize, blocks: usize) -> Arc<ObjectPool<Vec<u8>>> {
+    Arc::new(ObjectPool::with_reset(
+        blocks,
+        blocks,
+        move || vec![0u8; chunk],
+        move |buf: &mut Vec<u8>| {
+            if buf.len() != chunk {
+                buf.clear();
+                buf.resize(chunk, 0);
+            }
+        },
+        ResetPhase::OnReturn,
+    ))
+}
+
+/// packet-up 上行 payload 的池化缓冲块（issue #212 / #206）：**直接读入即将交给
+/// POST body 的块**（读路径零拷贝），[`Self::into_bytes`] 把整块所有权交给 hyper
+/// body；`Bytes` 最后一个引用释放 ⇒ 块回池（归还路径同 [`PooledBuf`]：按已写区
+/// 清零 ⇒ 跨连接无明文残留）。
+///
+/// shortcut: 池深度 = 在飞 POST 上限 + 1；名额随 body eos 即释（bd jz351 C4），
+/// 而 h2 编码器可能仍持有已满块 ⇒ 超深的部分由 `ObjectPool` 降级直构（每块一次
+/// alloc，等同修前行为）兜底，待实测滞留深度后再定深度。
+pub(crate) struct PayloadBlock(Owned<Vec<u8>>);
+
+impl PayloadBlock {
+    /// 借一块（借出永不阻塞、永不失败）。
+    pub(crate) fn acquire(pool: &Arc<ObjectPool<Vec<u8>>>) -> Self {
+        Self(pool.acquire_owned())
+    }
+
+    /// 可写区 = 整块（reset 钩子保证借出块 `len == chunk`）。
+    pub(crate) fn write_slice(&mut self) -> &mut [u8] {
+        &mut self.0[..]
+    }
+
+    /// 交付 POST body：`[..len]` 为已写数据，块容量随 `Bytes` 一起持有（不复制）。
+    pub(crate) fn into_bytes(self, len: usize) -> Bytes {
+        debug_assert!(len <= self.0.len(), "payload len 超出块容量");
+        Bytes::from_owner(PooledBuf { data: self.0, len })
+    }
+}
+
+/// 池饱和可见性（fail-visible，issue #212 / #206）：池打满时 `ObjectPool` 静默退回
+/// 逐块直构（一次 alloc，等同修前行为）⇒ 池化收益会悄悄消失。上传泵收尾（每连接
+/// 一次，非热路径）查一次计数，**进程级只 WARN 一次**（同 `PoolStream` 的
+/// `warn_if_universe_saturated` 口径，不刷屏）。
+pub(crate) fn warn_if_degraded(pool: &Arc<ObjectPool<Vec<u8>>>, site: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let degraded = pool.metrics().degraded;
+    if degraded > 0 && !WARNED.swap(true, Ordering::Relaxed) {
+        crate::hot_log!(
+            tracing::Level::WARN,
+            "site={site} degraded={degraded} packet-up payload pool saturated: per-chunk allocation fallback"
+        );
+    }
+}
+
 impl<R> PoolStream<R> {
     pub(crate) fn new(inner: R, chunk: usize) -> Self {
         Self::with_pool(inner, shared_pool(chunk))
@@ -343,6 +408,40 @@ mod tests {
         drop(stream);
 
         assert_eq!(got, expected, "字节内容与顺序必须完整");
+    }
+
+    /// issue #212 / #206：packet-up payload 块池——4 块在飞（= `MAX_INFLIGHT_POSTS`）
+    /// 时只付 4 次构造；`Bytes` 最后一个引用释放才回池并按已写区清零；第二轮全部
+    /// 命中复用（稳态零分配），且借出块 `[..len]` 恒为零（跨连接无明文残留）。
+    /// **反向自检锚点**：删掉池 / 改回每 chunk `copy_from_slice`，`constructed` 断言必红。
+    #[test]
+    fn payload_blocks_are_recycled_and_zeroed_on_return() {
+        const CHUNK: usize = 64;
+        const WRITTEN: usize = 8;
+        let pool = payload_pool(CHUNK, 4);
+        let mut payloads = Vec::new();
+        for i in 0..4u8 {
+            let mut block = PayloadBlock::acquire(&pool);
+            assert_eq!(block.write_slice().len(), CHUNK, "借出块容量 = chunk");
+            block.write_slice()[..WRITTEN].fill(i + 1);
+            payloads.push(block.into_bytes(WRITTEN));
+        }
+        let m = pool.metrics();
+        assert_eq!(m.constructed, 4, "4 块在飞只付 4 次构造（修前每 chunk 一次）");
+        assert_eq!(m.degraded, 0, "池深 = 在飞上限时不得降级直构");
+        assert_eq!(m.core.borrowed, 4, "块随 Bytes 在飞");
+
+        for (i, payload) in payloads.drain(..).enumerate() {
+            assert_eq!(&payload[..WRITTEN], &[i as u8 + 1; WRITTEN], "内容原样交付");
+            drop(payload); // 最后一个引用释放 ⇒ 清零 + 回池
+        }
+        assert_eq!(pool.metrics().core.borrowed, 0);
+
+        for _ in 0..4 {
+            let mut block = PayloadBlock::acquire(&pool);
+            assert!(block.write_slice().iter().all(|&b| b == 0), "归还即清零：无明文残留");
+        }
+        assert_eq!(pool.metrics().constructed, 4, "第二轮复用同一批块：零新分配");
     }
 
     /// 块必须归还池：写满一轮后空闲块数 > 0（否则等于逐帧新分配）。
