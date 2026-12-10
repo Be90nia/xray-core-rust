@@ -81,12 +81,17 @@ impl RecordingProxy {
     /// `tokio::time::timeout` 里，外层定时器永远等不到轮询机会（实测会让整个
     /// Test job 挂到 4h 的 `timeout-minutes` 才被杀）。所以超时判定只能在这里。
     fn first_packet(&self) -> Vec<u8> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "测试：同步忙等的硬截止；此处无线程可用 clock 端口，且必须不 yield"
+        )]
+        let now = std::time::Instant::now;
+        let deadline = now() + Duration::from_secs(30);
         loop {
             if let Some(p) = self.captured.lock().first() {
                 return p.clone();
             }
-            if std::time::Instant::now() >= deadline {
+            if now() >= deadline {
                 // 30s 内无包 = 数据面根本没走 proxy 或被 mask 链吞了，属真失败，
                 // 交 panic 让测试红而不是挂死。
                 panic!("no packet captured by recording proxy within 30s");
