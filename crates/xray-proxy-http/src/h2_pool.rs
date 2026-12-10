@@ -10,13 +10,13 @@
 //! [`ComponentScope`]（组件任务账本唯一形态，§3.5.6 ①类），不新造 spawn 口。
 //!
 //! 边界：
-//! - **池实例 = 出站 handler**：一个 `HttpOutboundConfig` 只有一个上游端点（配置 解析强制单
-//!   server），故「池 key = 端点 + TLS/信任/认证 + socket 策略」由 「一 handler
+//! - **池实例 = 出站 handler**：一个 `HttpOutboundConfig` 只有一个上游端点（配置解析 强制单
+//!   server），故「池 key = 端点 + TLS/信任/认证 + socket 策略」由「一 handler
 //!   一池」结构性满足，不同安全身份永不串池。
 //! - **并发流数**由 h2 自身约束：`SendRequest::ready()` 等到远端 `SETTINGS_MAX_CONCURRENT_STREAMS`
 //!   有空位再开流，池层不再叠第二套闸。
-//! - **淘汰**只发生在连接级失败（ready/send/response 错误）与停机；流级失败 （非 200 CONNECT
-//!   应答）只影响该流，不牵连同连接的其他隧道。
+//! - **淘汰**只发生在连接级失败（未就绪 / 发请求 / 非 RST 应答错误）与停机；流级 失败（流 RST、非
+//!   200 CONNECT 应答）只影响该流，不牵连同连接的其他隧道。
 //! - 锁只保护池状态映射，**不跨 await 持有**。
 
 use std::{
