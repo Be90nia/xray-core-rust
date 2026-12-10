@@ -22,7 +22,7 @@ use crate::{
     connection::{DownloadBody, SplitConn},
     error::{Result, SplitHttpError},
     h3_client::H3Conn,
-    pool_stream::{PayloadBlock, PoolStream, UPLINK_CHUNK, payload_pool},
+    pool_stream::{PayloadBlock, PoolStream, UPLINK_CHUNK, payload_pool, warn_if_degraded},
 };
 
 /// 统一上传连接类型（packet-up / stream-up / stream-one mode 共用）。
@@ -405,6 +405,8 @@ pub async fn dial_packet_up(
                 },
             }
         }
+        // 池饱和可见性（issue #212）：池打满即退回逐块直构（等同修前），一次性留痕。
+        warn_if_degraded(&payload_pool, "h2");
     });
 
     let conn = conn_with_download(download_body, pipe_client, remote, local);
@@ -862,6 +864,8 @@ where
                 },
             }
         }
+        // 池饱和可见性（issue #206）：同 h2 泵——打满即退回逐块直构，一次性留痕。
+        warn_if_degraded(&payload_pool, "h3");
     });
 
     let conn = conn_with_download(download_body, pipe_client, remote, local);

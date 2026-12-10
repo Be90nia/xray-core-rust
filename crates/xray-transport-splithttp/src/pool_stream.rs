@@ -254,6 +254,21 @@ impl PayloadBlock {
     }
 }
 
+/// 池饱和可见性（fail-visible，issue #212 / #206）：池打满时 `ObjectPool` 静默退回
+/// 逐块直构（一次 alloc，等同修前行为）⇒ 池化收益会悄悄消失。上传泵收尾（每连接
+/// 一次，非热路径）查一次计数，**进程级只 WARN 一次**（同 `PoolStream` 的
+/// `warn_if_universe_saturated` 口径，不刷屏）。
+pub(crate) fn warn_if_degraded(pool: &Arc<ObjectPool<Vec<u8>>>, site: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let degraded = pool.metrics().degraded;
+    if degraded > 0 && !WARNED.swap(true, Ordering::Relaxed) {
+        crate::hot_log!(
+            tracing::Level::WARN,
+            "site={site} degraded={degraded} packet-up payload pool saturated: per-chunk allocation fallback"
+        );
+    }
+}
+
 impl<R> PoolStream<R> {
     pub(crate) fn new(inner: R, chunk: usize) -> Self {
         Self::with_pool(inner, shared_pool(chunk))
