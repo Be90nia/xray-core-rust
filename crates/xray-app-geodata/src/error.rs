@@ -45,7 +45,7 @@ pub enum GeodataError {
     #[error("redirected to non-https URL: {0}")]
     InsecureRedirect(String),
 
-    #[error("too many redirects (>=10)")]
+    #[error("too many redirects (>=20)")]
     TooManyRedirects,
 
     #[error("connection idle timeout")]
@@ -99,6 +99,19 @@ pub enum GeodataError {
 
 pub fn at_warning(err: &GeodataError) {
     tracing::warn!(target: "xray_app_geodata", "{err}");
+}
+
+/// panic 载荷转可读消息（`panic!("…")` 的 `&str` / `String` 两种形态）。
+///
+/// 加载任务与下载任务的 panic 隔离共用一处实现（GH #412）。
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
 }
 
 pub fn at_error(err: &GeodataError) {

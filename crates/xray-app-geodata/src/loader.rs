@@ -325,7 +325,7 @@ fn catch_load(
     buf: &mut Vec<u8>,
 ) -> Result<LoadedEntry, LoaderError> {
     catch_unwind(AssertUnwindSafe(|| load(datadir, req, buf))).unwrap_or_else(|payload| {
-        Err(LoaderError::WorkerPanicked { message: panic_message(payload.as_ref()) })
+        Err(LoaderError::WorkerPanicked { message: crate::error::panic_message(payload.as_ref()) })
     })
 }
 
@@ -335,19 +335,8 @@ fn catch_stage(
     asset: &GeodataAsset,
 ) -> Result<Stage, GeodataError> {
     catch_unwind(AssertUnwindSafe(|| download_stage(downloader, asset))).unwrap_or_else(|payload| {
-        Err(GeodataError::WorkerPanicked { message: panic_message(payload.as_ref()) })
+        Err(GeodataError::WorkerPanicked { message: crate::error::panic_message(payload.as_ref()) })
     })
-}
-
-/// panic 载荷转可读消息（`panic!("…")` 的 `&str` / `String` 两种形态）。
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "non-string panic payload".to_string()
-    }
 }
 
 /// 「并行下载 + 串行 swap」的下载半边（PM 拍板 §2 P1-2.2）：每个 asset 一个
@@ -418,27 +407,17 @@ pub fn download_assets_parallel(
     Ok(staged)
 }
 
-/// 池任务体：镜像 `downloader::download_one`（私有，本文件不可改彼）——
-/// resolve target → 建临时文件 → `download_to` → Stage；失败清 temp。
+/// 池任务体：与串行 [`crate::downloader::download_assets`] 共用
+/// [`crate::downloader::stage_download`]（扩展名白名单 + Lua 守卫头 + 失败清 temp
+/// 同一实现，禁第二套 staging）。
 fn download_stage(
     downloader: &dyn AssetDownloader,
     asset: &GeodataAsset,
 ) -> Result<Stage, GeodataError> {
-    // 与串行 `downloader::download_one` 同口径：扩展名不在白名单 → 显式拒收。
-    asset.validate_extension()?;
-    let target = downloader.resolve_target(&asset.file)?;
-    let (_file, temp) = swap::temp_file(&target, ".tmp")?;
-    drop(_file); // path 模式：下载 trait 自管 fd
-    // 下载器 panic 也按失败处理：已建 temp 必须删（GH #412）。
-    let outcome = catch_unwind(AssertUnwindSafe(|| downloader.download_to(&asset.url, &temp)))
-        .unwrap_or_else(|payload| {
-            Err(GeodataError::WorkerPanicked { message: panic_message(payload.as_ref()) })
-        });
-    if let Err(e) = outcome {
-        let _ = std::fs::remove_file(&temp);
-        return Err(e);
-    }
-    Ok(Stage { target, temp })
+    // 共享 staging（#410）：Lua 守卫头 + 下载器 panic 隔离 + 失败清 temp 全在
+    // `downloader::stage_download` 内（串行路径同源），本层只保留池侧 catch
+    // （覆盖 `validate_extension` / `resolve_target` 阶段的 panic，#412）。
+    crate::downloader::stage_download(downloader, asset)
 }
 
 #[cfg(test)]
@@ -820,6 +799,36 @@ mod tests {
             .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
             .collect();
         assert!(leftovers.is_empty(), "failed run must clean staged temps: {leftovers:?}");
+        pool.shutdown_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GH #410：Go `luaGuardHeader`（`12 01 00`）是 proto 未知字段，geodata 解析器
+    /// 必须像 Go 一样跳过它 —— 守卫后的资产照常加载。
+    #[test]
+    fn guarded_dat_assets_load_like_go() {
+        let dir = unique_dir("guarded");
+        let mut geoip = crate::downloader::LUA_GUARD_HEADER.to_vec();
+        geoip.extend_from_slice(&make_geoip_dat(2, 3));
+        let mut geosite = crate::downloader::LUA_GUARD_HEADER.to_vec();
+        geosite.extend_from_slice(&make_geosite_dat(2, 2));
+        std::fs::write(dir.join("geoip.dat"), geoip).unwrap();
+        std::fs::write(dir.join("geosite.dat"), geosite).unwrap();
+
+        let pool = GeodataLoadPool::new(1, 1, 4);
+        let reqs = vec![
+            LoadRequest { kind: LoadKind::Ip, file: "geoip.dat".into(), code: "c000".into() },
+            LoadRequest { kind: LoadKind::Site, file: "geosite.dat".into(), code: "c001".into() },
+        ];
+        let results = pool.load_parallel(&dir, &reqs);
+        match &results[0] {
+            Ok(LoadedEntry::Ip(ip)) => assert_eq!(ip.code, "c000"),
+            other => panic!("guarded geoip 必须可加载: {other:?}"),
+        }
+        match &results[1] {
+            Ok(LoadedEntry::Site(site)) => assert_eq!(site.code, "c001"),
+            other => panic!("guarded geosite 必须可加载: {other:?}"),
+        }
         pool.shutdown_join();
         let _ = std::fs::remove_dir_all(&dir);
     }
