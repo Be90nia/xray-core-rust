@@ -34,7 +34,8 @@ pub const MAX_MESSAGE_LENGTH: u64 = 2048;
 /// padding 读取后即丢弃（`discard_exact` 按块读，不按声明值预分配）。
 pub const MAX_PADDING_LENGTH: u64 = 4096;
 
-/// 重组后单条 UDP 报文的最大载荷（IPv4 理论上限 = 65535 − 20 IP − 8 UDP）。
+/// 重组后单条 UDP 报文的最大载荷 = 65507 B（IPv4 理论 UDP 载荷上限：
+/// 65535 − 20 B IP 头 − 8 B UDP 头）。
 ///
 /// GH #249：`frag_count` 是 u8（≤255）、每片声明独立，Go 的 `Defragger` 不设
 /// 上限 ⇒ 对端可保留远超一个 UDP 报文的分片内存再一次性 dispatch。这里按
