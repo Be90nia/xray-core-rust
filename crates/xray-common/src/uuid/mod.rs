@@ -70,30 +70,45 @@ impl UUID {
     ///   路径，`uuid -i` 同源）。
     /// - 空或 >30 字节且非标准格式：`None`。
     pub fn parse(input: &str) -> Option<Self> {
-        let s = input.trim();
-        let hex: String = s.chars().filter(|c| *c != '-').collect();
-        if s.len() >= 32 && s.len() <= 36 && hex.len() == 32 {
-            let mut bytes = [0u8; 16];
-            for i in 0..16 {
-                bytes[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        // 全程按字节处理：Go `ParseString` 的 `[]byte(str)` 语义。不用 `trim()`、
+        // 不剥任意位置的连字符（RFC 4122 之外的写法 Go 也拒），UTF-8 多字节字符
+        // 只会在 ASCII hex 校验里失败 ⇒ 永不 panic（GH #594）。
+        let text = input.as_bytes();
+        let len = text.len();
+
+        // Go uuid.go:71-82：只有 32-36 字节走标准格式分支；1-30 字节短文本派生
+        // v5；空 / 31 / >36 一律非法。
+        if !(32..=36).contains(&len) {
+            if len == 0 || len > 30 {
+                return None;
             }
-            return Some(Self(bytes));
+            use sha1::{Digest, Sha1};
+            let mut h = Sha1::new();
+            h.update([0u8; 16]);
+            h.update(text);
+            let sum = h.finalize();
+            let mut u: [u8; 16] = sum[..16].try_into().expect("sha1 sum >= 16");
+            u[6] = (u[6] & 0x0f) | (5 << 4);
+            u[8] = (u[8] & (0xff >> 2)) | (0x02 << 6);
+            return Some(Self(u));
         }
-        // Go uuid.go:71-82：短文本 → SHA1(zero_uuid || text)[:16]，设 v5 version + RFC4122
-        // variant。
-        let text = s.as_bytes();
-        if text.is_empty() || text.len() > 30 {
-            return None;
+
+        // Go uuid.go:84-104：按 8-4-4-4-12 分组解析，每组前**至多**吃一个 '-'
+        // （连字符只允许落在组边界，且可省略）。
+        const BYTE_GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+        let mut bytes = [0u8; 16];
+        let mut pos = 0usize;
+        let mut out = 0usize;
+        for group in BYTE_GROUPS {
+            if text.get(pos) == Some(&b'-') {
+                pos += 1;
+            }
+            let chunk = text.get(pos..pos + group)?;
+            hex_decode_into(chunk, &mut bytes[out..out + group / 2])?;
+            pos += group;
+            out += group / 2;
         }
-        use sha1::{Digest, Sha1};
-        let mut h = Sha1::new();
-        h.update([0u8; 16]);
-        h.update(text);
-        let sum = h.finalize();
-        let mut u: [u8; 16] = sum[..16].try_into().expect("sha1 sum >= 16");
-        u[6] = (u[6] & 0x0f) | (5 << 4);
-        u[8] = (u[8] & (0xff >> 2)) | (0x02 << 6);
-        Some(Self(u))
+        Some(Self(bytes))
     }
 
     /// 派生命令密钥（cmd_key）。
@@ -112,6 +127,28 @@ impl UUID {
         hasher.update(self.0);
         hasher.update(CMD_KEY_SALT);
         hasher.finalize().into()
+    }
+}
+
+/// 逐字节 hex 解码（Go `hex.Decode` 语义：大小写均接受，非法字节返回 `None`）。
+fn hex_decode_into(src: &[u8], dst: &mut [u8]) -> Option<()> {
+    if src.len() != dst.len() * 2 {
+        return None;
+    }
+    for (i, byte) in dst.iter_mut().enumerate() {
+        let hi = hex_nibble(src[i * 2])?;
+        let lo = hex_nibble(src[i * 2 + 1])?;
+        *byte = (hi << 4) | lo;
+    }
+    Some(())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -222,6 +259,69 @@ mod tests {
     #[test]
     fn test_parse_invalid_hex() {
         assert!(UUID::parse("zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz").is_none());
+    }
+
+    /// GH #594：29 个 ASCII 字节 + 3 字节 UTF-8 字符 = 32 字节，必须返回 `None`
+    /// 而不是在固定字节偏移上切串 panic。
+    #[test]
+    fn test_parse_non_ascii_at_32_bytes_does_not_panic() {
+        let input = format!("{}€", "a".repeat(29));
+        assert_eq!(input.len(), 32);
+        assert!(UUID::parse(&input).is_none());
+
+        // 每个字节位置放一个 3 字节字符（总长仍是 32），覆盖所有切点。
+        for pos in 0..=29 {
+            let input = format!("{}{}€", "a".repeat(pos), "a".repeat(29 - pos));
+            assert_eq!(input.len(), 32, "pos={pos}");
+            let _ = UUID::parse(&input); // 只要求不 panic
+        }
+    }
+
+    /// GH #594：与 Go `XTLS/Xray-core@676eaf66 common/uuid.ParseString` 对拍的
+    /// 黄金向量（由 Go 1.25 跑同一份算法生成）。
+    #[test]
+    fn test_parse_matches_go_parse_string_golden() {
+        let cases: &[(&str, Option<&str>)] = &[
+            // 规范 8-4-4-4-12（小写/大写 hex 都接受）。
+            ("01234567-89ab-cdef-fedc-ba9876543210", Some("0123456789abcdeffedcba9876543210")),
+            ("01234567-89AB-CDEF-FEDC-BA9876543210", Some("0123456789abcdeffedcba9876543210")),
+            ("0123456789abcdeffedcba9876543210", Some("0123456789abcdeffedcba9876543210")),
+            ("b831381d-6324-4d53-ad4f-8cda48b30811", Some("b831381d63244d53ad4f8cda48b30811")),
+            // Go 只允许组边界上的可选 '-'：缺首连字符 / 首连字符仍接受，尾随多字节忽略。
+            ("0123456789ab-cdef-fedc-ba9876543210", Some("0123456789abcdeffedcba9876543210")),
+            ("-0123456789abcdeffedcba9876543210", Some("0123456789abcdeffedcba9876543210")),
+            ("0123456789abcdeffedcba9876543210X", Some("0123456789abcdeffedcba9876543210")),
+            // 非法：长度 / 错位连字符 / 重复连字符 / 非 hex / 前导空白。
+            ("01234567-89ab-cdef-fedc-ba987654321", None),
+            ("01234567-89abc-def-fedc-ba9876543210", None),
+            ("01234567--89ab-cdef-fedc-ba9876543210", None),
+            ("zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz", None),
+            ("0123456789abcdeffedcba987654321g", None),
+            (" 0123456789abcdeffedcba9876543210", None),
+            ("0123456789012345678901234567890", None),
+            ("", None),
+            ("this-string-is-longer-than-30bytes!!", None),
+            // 短文本派生：哈希**原始字节**（不 trim）；30 字节边界仍派生。
+            ("012345678901234567890123456789", Some("f419e6793adc5ca08896f8785ab48bf9")),
+            ("example", Some("feb54431301b52bba6dde1e93e81bb9e")),
+            (" example ", Some("1d7da8531ca15fcaa33bc628b2fed881")),
+            ("例子", Some("b357d49f786c570dbed53e9767f1c281")),
+            ("aaaaaaaaaaaaaaaaaaaa€aaaaaa", Some("a2d4ff13d5b55be9bb96e98968bd8f5c")),
+        ];
+        for (input, expected) in cases {
+            match expected {
+                Some(hex) => {
+                    let mut bytes = [0u8; 16];
+                    hex_decode_into(hex.as_bytes(), &mut bytes).expect("golden hex valid");
+                    assert_eq!(
+                        UUID::parse(input),
+                        Some(UUID::from_bytes(bytes)),
+                        "input={input:?}"
+                    );
+                },
+                None => assert_eq!(UUID::parse(input), None, "input={input:?}"),
+            }
+        }
     }
 
     #[test]
