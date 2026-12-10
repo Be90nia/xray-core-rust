@@ -220,16 +220,19 @@ async fn recv_loop<S: RecvSource + ?Sized>(
             _ = closed_rx.changed() => break,
             res = src.recv_datagram(&mut buf) => match res {
                 Ok((n, addr)) => {
-                    let pkt = Bytes::copy_from_slice(&buf[..n]);
-                    match recv_tx.try_send(Ok((pkt, addr))) {
-                        Ok(()) => {},
+                    // 先占队列位再复制：队列满即丢，不为注定丢弃的包付 Bytes 分配
+                    // + 整包拷贝（bd #232 队列满热路径）。
+                    match recv_tx.try_reserve() {
+                        Ok(permit) => {
+                            permit.send(Ok((Bytes::copy_from_slice(&buf[..n]), addr)))
+                        },
                         // 读端消费不过来：丢新包（UDP 语义）+ 计数（cf0r 对齐
                         // finalmask PacketIoConn 有界+丢弃先例）
-                        Err(mpsc::error::TrySendError::Full(_)) => {
+                        Err(mpsc::error::TrySendError::Full(())) => {
                             let total = dropped.fetch_add(1, Ordering::Relaxed) + 1;
                             crate::hot_log!(DEBUG, "dropped={total} gecko recv queue full, packet dropped");
                         },
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(mpsc::error::TrySendError::Closed(())) => break,
                     }
                 },
                 // WouldBlock 不是终态：继续等下一包（tokio 收包内部挂 waker，不自旋）。
@@ -258,18 +261,20 @@ impl AsyncUdpSocket for GeckoSocket {
             // max_transmit_segments()==1 时 quinn 不应构造多段 Transmit
             return Err(io::Error::other("gecko socket: multi-segment (GSO) transmit unsupported"));
         }
-        match self
-            .send_tx
-            .try_send((Bytes::copy_from_slice(transmit.contents), transmit.destination))
-        {
-            Ok(()) => Ok(()),
+        // 先占队列位再复制：队列满即丢（UDP 语义），不为注定丢弃的包付
+        // Bytes 分配 + 整包拷贝（bd #232 队列满热路径）。
+        match self.send_tx.try_reserve() {
+            Ok(permit) => {
+                permit.send((Bytes::copy_from_slice(transmit.contents), transmit.destination));
+                Ok(())
+            },
             // 队列满：丢包（UDP 缓冲满即丢的内核语义；QUIC 重传兜底）+ 计数
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Err(mpsc::error::TrySendError::Full(())) => {
                 let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 crate::hot_log!(DEBUG, "dropped={total} gecko send queue full, packet dropped");
                 Ok(())
             },
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(mpsc::error::TrySendError::Closed(())) => {
                 Err(io::Error::other("gecko socket: send driver stopped"))
             },
         }
