@@ -1954,6 +1954,33 @@ pub async fn serve_dokodemo_udp_on(
     let mut peers: HashMap<SocketAddr, PeerSession> = HashMap::new();
     // W4 面 3：取时统一走 Budget::tokio()（Tokio 源内部 = tokio Instant，pause 可推进不变）。
     let mut cleanup_at = Budget::tokio().deadline(DOKODEMO_UDP_IDLE);
+    // per-peer 会话构造（新 peer 与死条目替换共用，#131）：relay task 挂
+    // plugin_ctx（①类托管），返回入队句柄。
+    let spawn_peer_session = |peer: SocketAddr, dest_override: Option<Destination>| {
+        let (tx, rx) = tokio::sync::mpsc::channel(DOKODEMO_UDP_PEER_QUEUE);
+        let overridden = dest_override.is_some();
+        let first_dest = dest_override.unwrap_or_else(|| dest.clone());
+        let relay_handler = Arc::clone(&handler);
+        let relay_hub = Arc::clone(&hub);
+        let ctx_pin = Arc::clone(&plugin_ctx);
+        plugin_ctx
+            .spawn(async move {
+                // scope 生命周期锚：peer 会话任务存活期间 arm scope 不 drop
+                let _ctx = ctx_pin;
+                dokodemo_peer_relay(
+                    peer,
+                    rx,
+                    relay_handler,
+                    first_dest,
+                    relay_hub,
+                    overridden,
+                    user_level,
+                )
+                .await;
+            })
+            .at_shutdown("dokodemo udp peer session");
+        PeerSession { tx, last_active: Budget::tokio() }
+    };
     loop {
         tokio::select! {
             pkt = hub_rx.recv() => {
@@ -1976,38 +2003,30 @@ pub async fn serve_dokodemo_udp_on(
                 let dest_override = pkt
                     .target
                     .map(|a| Destination::udp(socketaddr_to_address(a), Port::new(a.port())));
-                let entry = match peers.entry(peer) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let (tx, rx) = tokio::sync::mpsc::channel(DOKODEMO_UDP_PEER_QUEUE);
-                        let overridden = dest_override.is_some();
-                        let first_dest = dest_override.clone().unwrap_or_else(|| dest.clone());
-                        let relay_handler = Arc::clone(&handler);
-                        let relay_hub = Arc::clone(&hub);
-                        let ctx_pin = Arc::clone(&plugin_ctx);
-                        plugin_ctx
-                            .spawn(async move {
-                                // scope 生命周期锚：peer 会话任务存活期间 arm scope 不 drop
-                                let _ctx = ctx_pin;
-                                dokodemo_peer_relay(
-                                    peer,
-                                    rx,
-                                    relay_handler,
-                                    first_dest,
-                                    relay_hub,
-                                    overridden,
-                                    user_level,
-                                )
-                                .await;
-                            })
-                            .at_shutdown("dokodemo udp peer session");
-                        e.insert(PeerSession { tx, last_active: Budget::tokio() })
+                // 表里有条目 ≠ 会话能收包：relay task 因 outbound 关闭 / recv 错误
+                // 退出后 tx 已关，包会一直丢到 60s 空闲清扫（#131）。入队失败即
+                // 视该死条目为陈旧：摘掉、就地重建，本包交给新会话（本表只被本
+                // 循环持有，摘除不会误删并发插入的新条目）。
+                let mut pending_pkt = (dest_override, pkt.payload);
+                if let Some(session) = peers.get_mut(&peer) {
+                    session.last_active = Budget::tokio();
+                    let sent = session.tx.send(pending_pkt).await;
+                    match sent {
+                        Ok(()) => continue,
+                        Err(tokio::sync::mpsc::error::SendError(pkt)) => {
+                            pending_pkt = pkt;
+                            peers.remove(&peer);
+                        },
                     }
-                };
-                entry.last_active = Budget::tokio();
-                if entry.tx.send((dest_override, pkt.payload)).await.is_err() {
-                    tracing::debug!("dokodemo udp peer session closed; packet dropped");
                 }
+                let session = spawn_peer_session(peer, pending_pkt.0.clone());
+                if session.tx.send(pending_pkt).await.is_err() {
+                    // 新 relay 开局即退出（outbound 立即关闭）：不发布半死条目，
+                    // 下一个包再建。
+                    tracing::debug!(peer = %peer, "dokodemo udp peer relay exited before first packet");
+                    continue;
+                }
+                peers.insert(peer, session);
             }
             // 构造式（同上：本函数在 tests 里被非装箱 await）。
             _ = xray_frame::deadline::timeout(
@@ -12878,6 +12897,61 @@ mod tests {
         markers.sort_unstable();
         assert_eq!(markers, vec!["peer-0", "peer-1"], "each peer must get its own session marker");
     }
+
+    /// 每次 dispatch 都立刻关闭响应流 ⇒ relay 建完即因 `recv_packet` 返回
+    /// `Ok(None)` 退出（#131 的触发条件）。
+    #[derive(Debug)]
+    struct CloseImmediatelyUdpDispatch {
+        dispatches: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl xray_app_dispatcher::DispatchHandler for CloseImmediatelyUdpDispatch {
+        fn tag(&self) -> &str {
+            "close-immediately-udp-dispatch"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            link: Link,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            self.dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move { drop(link) })
+        }
+    }
+
+    /// #131：peer 会话 task 退出后，同一 peer 的后续包必须就地重建 relay。
+    /// 旧实现里 tx 已关的条目只记一行日志并丢包，要等 60s 空闲清扫才恢复。
+    #[tokio::test]
+    async fn dokodemo_udp_recreates_peer_relay_after_session_exits() {
+        let hub =
+            xray_transport::udp::hub::UdpHub::listen("127.0.0.1:0".parse().unwrap(), &[], None)
+                .await
+                .unwrap();
+        let local = hub.local_addr().unwrap();
+        let dispatches = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let handler: Arc<dyn xray_app_dispatcher::DispatchHandler> =
+            Arc::new(CloseImmediatelyUdpDispatch { dispatches: Arc::clone(&dispatches) });
+        let dest =
+            Destination::udp(Address::IPv4(std::net::Ipv4Addr::new(8, 8, 8, 8)), Port::new(53));
+        tokio::spawn(async move {
+            let _ = serve_dokodemo_udp_on(hub, handler, Some(dest), 0, test_plugin_ctx("dokodemo"))
+                .await;
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // 一次会话只建立一条 dispatch link ⇒ 计数到 2 只可能来自重建。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while dispatches.load(std::sync::atomic::Ordering::Relaxed) < 2
+            && std::time::Instant::now() < deadline
+        {
+            client.send_to(b"ping", local).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let seen = dispatches.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(seen >= 2, "peer relay must be recreated after its task exits, dispatches={seen}");
+    }
+
     fn tcp_opts() -> super::DokodemoTcpOptions {
         super::DokodemoTcpOptions {
             dest: Some(Destination::tcp(
