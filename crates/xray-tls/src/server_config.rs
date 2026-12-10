@@ -58,6 +58,12 @@ impl NamedCertKey {
             .map_err(|e| io::Error::other(format!("certificate/private key mismatch: {e}")))?;
         Ok(Self { key: Arc::new(certified), names })
     }
+
+    /// 测试夹具：从 PEM 证书链 + PEM 私钥直接构造（生产走内联/文件解析路径）。
+    #[cfg(all(test, feature = "ocsp-stapling"))]
+    pub(crate) fn from_pem_for_test(chain_pem: &[u8], key_pem: &[u8]) -> io::Result<Self> {
+        Self::from_cert_der(pem_certs(chain_pem)?, pem_key(key_pem)?)
+    }
 }
 
 /// 取叶子证书（链首）的 CN + DNS SAN，全小写。无名称返回空。
@@ -453,22 +459,13 @@ pub fn build_server_config(
     // 解析（Go TLSCertConfig），见 cert_entry_flags / any_cert_ocsp_stapling。
 
     // bd mxxzi：证书级 `ocspStapling` 双作用（Go `setupOcspTicker`，config.go:104-136）——
-    // ①该条目热重载周期 = 该秒数（>0 时覆盖 3600 s 缺省）⇒ **已实现**（见下方
-    // `cert_reload_interval`）；②每 tick 向 issuer 的 OCSP responder 取响应并装订进
-    // 握手证书 ⇒ 本仓**未实现**（无 OCSP responder 客户端，`ocsp-stapling` feature
-    // 全仓无启用点）。原先整个键拒启挡掉了①；现接受配置并显式 WARN ②，不静默。
-    // Go 侧在证书无 issuer 链时同样只 warn 后跳过装订（`ocsp.GetOCSPForCert` 失败
-    // → "ignoring invalid OCSP"），故本仓这条降级路径并非独有语义。
+    // ①该条目热重载周期 = 该秒数（>0 时覆盖 3600 s 缺省）⇒ 见下方 `cert_reload_interval`；
+    // ②每 tick 向 issuer 的 OCSP responder 取响应并装订进握手证书 ⇒ 本仓**已接线**
+    // （GH #590）：`ocsp-stapling` feature 默认开启，`crate::ocsp_stapling::wrap` 在
+    // resolver 外套一层装订器并起托管 worker（与热重载同一快照、同一周期）。
+    // feature 关（`--no-default-features`）时仍是"接受配置但不装订"的降级，只是警告
+    // 位置挪到 resolver 装配处——那儿才知道装订到底有没有生效。
     let reload_interval = cert_reload_interval(&json);
-    if any_cert_ocsp_stapling(&json) {
-        tracing::warn!(
-            target: "xray_tls::server_config",
-            reload_interval_secs = reload_interval.as_secs(),
-            "certificates[].ocspStapling accepted: hot-reload interval follows Go, but OCSP \
-             responses are NOT stapled by this build (no OCSP responder client); clients that \
-             require must-staple will reject the handshake"
-        );
-    }
 
     // bd 5t1zj：本函数产出的恒是 **rustls** `ServerConfig`，而 rustls 0.23 的 ECH
     // 全在客户端（`with_ech`/`ech_status`/`client/ech.rs`），服务端零 API ⇒ 这条
@@ -510,7 +507,53 @@ pub fn build_server_config(
 
     // 证书快照槽（bd 5ctu1）：resolver 每次握手经 `with()` 读它，重载只换指针。
     let cert_slot = Arc::new(HotSlot::new(Arc::new(CertSnapshot::new(entries, reject_unknown))));
-    let resolver = Arc::new(SniCertResolver::from_slot(Arc::clone(&cert_slot)));
+    let sni_resolver = Arc::new(SniCertResolver::from_slot(Arc::clone(&cert_slot)));
+
+    // OCSP 装订（GH #590）：Go `setupOcspTicker` 的 OCSP 面。装订 worker 与热重载共用
+    // 同一 `cert_slot` + 同一周期，换证书后装订的是新证书的响应。
+    #[cfg(feature = "ocsp-stapling")]
+    let resolver: Arc<dyn ResolvesServerCert> = if any_cert_ocsp_stapling(&json) {
+        match crate::ocsp_stapling::wrap(
+            Arc::clone(&cert_slot),
+            Arc::clone(&sni_resolver) as Arc<dyn ResolvesServerCert>,
+            reload_interval,
+        ) {
+            Some(stapling) => {
+                tracing::info!(
+                    target: "xray_tls::server_config",
+                    reload_interval_secs = reload_interval.as_secs(),
+                    "OCSP stapling enabled: certificates[].ocspStapling responses are fetched \
+                     and stapled into the handshake"
+                );
+                stapling as Arc<dyn ResolvesServerCert>
+            },
+            None => {
+                tracing::warn!(
+                    target: "xray_tls::server_config",
+                    "certificates[].ocspStapling accepted but OCSP stapling could not be started \
+                     (see xray_tls::ocsp_stapling): certificates are served WITHOUT a staple, \
+                     clients that require must-staple will reject the handshake"
+                );
+                sni_resolver as Arc<dyn ResolvesServerCert>
+            },
+        }
+    } else {
+        sni_resolver as Arc<dyn ResolvesServerCert>
+    };
+    // 未编译装订支持（`--no-default-features`）：接受配置但明说没装订，绝不假装启用。
+    #[cfg(not(feature = "ocsp-stapling"))]
+    let resolver: Arc<dyn ResolvesServerCert> = {
+        if any_cert_ocsp_stapling(&json) {
+            tracing::warn!(
+                target: "xray_tls::server_config",
+                reload_interval_secs = reload_interval.as_secs(),
+                "certificates[].ocspStapling accepted: hot-reload interval follows Go, but this \
+                 build has no OCSP stapler (feature `ocsp-stapling` disabled); clients that \
+                 require must-staple will reject the handshake"
+            );
+        }
+        sni_resolver as Arc<dyn ResolvesServerCert>
+    };
     let builder = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&versions)
         .map_err(|e| io::Error::other(format!("protocol versions: {e}")))?;
@@ -1096,8 +1139,8 @@ mod tests {
         assert!(config.is_some());
     }
 
-    /// bd mxxzi：证书级 `ocspStapling` 从「拒启」改为「接受」——Go 的双作用里①热重载
-    /// 周期已实现（本测试断言取该秒数）；②响应装订未实现，解析点发一次 WARN。
+    /// bd mxxzi：证书级 `ocspStapling` 从「拒启」改为「接受」——Go 的双作用里
+    /// ①热重载周期取该秒数（本测试断言）；②响应装订见 `ocsp_stapling` 模块（GH #590）。
     #[test]
     fn ocsp_stapling_certificate_entry_accepted_and_sets_reload_interval() {
         let (cert_pem, key_pem) = leaf_cert(&["localhost"]);
@@ -1411,9 +1454,7 @@ aZ9A3Sng12a1YFnJcLOELh+loNChRANCAATG2iorYlDeMjaVlb7XdvtKt1Og/t5H
         assert_eq!(cfg_false.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()],);
     }
 
-    /// 默认 `ocspStapling=false` 时返回原 ServerConfig（不经过 ocsp-stapling 包装器）。
-    /// 无 ocsp-stapling feature 时返回 ServerConfig；有 feature 时返回
-    /// ServerConfigAndStapler（不同类型但满足 `Arc<ServerConfig>`）。
+    /// 默认（无 `ocspStapling`）不进装订路径：resolver 仍是纯 SNI 选择，行为不变。
     #[test]
     fn pwh6_ocsp_stapling_default_off_builds_plain_server_config() {
         install_provider();

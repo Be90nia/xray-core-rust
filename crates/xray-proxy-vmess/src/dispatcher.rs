@@ -2485,6 +2485,26 @@ mod tests {
         }
     }
 
+    /// Auto 的落地算法必须与 Go `SecurityConfig.GetSecurityType` 同源：判据只看
+    /// `has_aes_gcm_hardware_support()`；显式值原样透传（Auto 改动不波及显式配置）。
+    #[test]
+    fn resolve_security_matches_go_auto_selection() {
+        let expected_auto = if has_aes_gcm_hardware_support() {
+            SecurityType::Aes128Gcm
+        } else {
+            SecurityType::Chacha20Poly1305
+        };
+        assert_eq!(resolve_security(SecurityType::Auto).unwrap(), expected_auto);
+        for explicit in [SecurityType::Aes128Gcm, SecurityType::Chacha20Poly1305] {
+            assert_eq!(
+                resolve_security(explicit).unwrap(),
+                explicit,
+                "显式 {explicit:?} 不得被 Auto 规则改写"
+            );
+        }
+        assert!(resolve_security(SecurityType::Unknown).is_err());
+    }
+
     /// y3t1z：`experiments` 从配置读入（vnext 形态的 `users[].experiments` 与
     /// flat 形态的顶层 `experiments` 都认，Go vmess.go:42/164）。
     #[test]

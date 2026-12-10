@@ -22,8 +22,8 @@
 //!   注册走 `btls_server::build_server_ssl_context_with_ech`， rustls 后端无服务端 ECH ⇒ 配
 //!   `echServerKeys` 硬错并指向 btls）
 //! - `error`：统一 `TlsError` 枚举
-//! - `ocsp_stapling`：OCSP stapling 集成（`OcspStaplerConfig` +
-//!   `build_server_config_with_stapling`）
+//! - `ocsp_stapling`：OCSP 装订（`certificates[].ocspStapling > 0` ⇒ 取响应 + 装订进握手， worker
+//!   与证书热重载同一快照/周期；GH #590）
 //! - `cert_reload`：服务端证书热重载——周期重读 `certificateFile`/`keyFile` + `HotSlot`
 //!   原子换快照（失败保留旧证书）
 //! - `inbound_acceptor`：入站 plain-TLS 后端选路——`echServerKeys` 非空 ⇒ btls （BoringSSL），否则
@@ -56,7 +56,7 @@ pub mod ech_https_rr;
 pub mod error;
 pub mod fingerprint;
 #[cfg(feature = "ocsp-stapling")]
-pub mod ocsp_stapling;
+pub(crate) mod ocsp_stapling;
 pub mod pin;
 pub mod server_config;
 pub use utls::ConnInterface;
