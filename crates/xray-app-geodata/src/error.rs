@@ -33,6 +33,10 @@ pub enum GeodataError {
     #[error("geodata download exceeds size limit ({limit} bytes)")]
     DownloadTooLarge { limit: u64 },
 
+    /// 响应头超过上限（Go `http.DefaultMaxHeaderBytes` = 1 MiB，GH #399）。
+    #[error("response headers exceed size limit ({limit} bytes)")]
+    HeaderTooLarge { limit: usize },
+
     /// 资产文件扩展名不在白名单（Go `app/geodata/geodata.go` "geodata asset file
     /// extension must be .dat"）。
     #[error("geodata asset file extension must be .dat: {file}")]
@@ -147,6 +151,14 @@ mod tests {
     fn display_idle_timeout() {
         let e = GeodataError::IdleTimeout;
         assert!(format!("{e}").contains("idle"));
+    }
+
+    #[test]
+    fn display_header_too_large() {
+        let e = GeodataError::HeaderTooLarge { limit: 1024 };
+        let s = format!("{e}");
+        assert!(s.contains("header"));
+        assert!(s.contains("1024"));
     }
 
     #[test]
