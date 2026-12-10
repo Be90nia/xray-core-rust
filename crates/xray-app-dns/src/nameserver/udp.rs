@@ -65,8 +65,9 @@ const UDP_RECV_BUF: usize = 4096;
 
 /// pending map 硬顶（Go `s.requests` 无界；本仓按 256MB 口径设上界）。
 ///
-/// 条目 = req_id u16(2) + token u64(8) + `oneshot::Sender<Vec<u8>>`(≈40) +
-/// HashMap 装载开销 ≈ 80B ⇒ 512 × 80B ≈ **41KB**（远低于 0.5MB 上限）。
+/// 条目 = req_id u16(2) + token u64(8) + 期望上游 `SocketAddr`(32) +
+/// `oneshot::Sender<Vec<u8>>`(≈40) + HashMap 装载开销 ≈ 120B ⇒ 512 × 120B ≈
+/// **61KB**（远低于 0.5MB 上限）。
 /// 到顶直接拒发（禁排队：排队时内存随并发查询数线性上涨）。
 /// 登记于 xray-core `memory_budget::DNS_PENDING_MAX_ENTRIES`（交叉断言钉住，bd sgdwm）。
 pub const MAX_PENDING_QUERIES: usize = 512;
@@ -102,7 +103,20 @@ struct PendingMap {
 
 struct PendingEntry {
     token: u64,
+    /// 该查询期望的上游地址（归一化后）：只有这个源发来的包才算应答。
+    peer: SocketAddr,
     tx: oneshot::Sender<Vec<u8>>,
+}
+
+/// IPv4-mapped IPv6 → IPv4（同一对端的两种表示不得判为不同源）。
+fn normalize_peer(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
 }
 
 /// 待回包槽的 RAII 归属：超时/取消/解析失败任一路径都摘表，防泄漏。
@@ -143,7 +157,13 @@ impl UdpChannel {
     }
 
     /// 登记待回包槽（到顶 fail-fast）。
-    fn register(&self, id: u16) -> Result<(PendingSlot, oneshot::Receiver<Vec<u8>>), DnsError> {
+    ///
+    /// `peer` = 该查询期望的上游地址：收包点只接受这个源发来的应答（#81）。
+    fn register(
+        &self,
+        id: u16,
+        peer: SocketAddr,
+    ) -> Result<(PendingSlot, oneshot::Receiver<Vec<u8>>), DnsError> {
         let (tx, rx) = oneshot::channel();
         let mut pending = self.pending.lock();
         if pending.entries.len() >= MAX_PENDING_QUERIES {
@@ -151,9 +171,14 @@ impl UdpChannel {
                 "udp pending queries exceeded {MAX_PENDING_QUERIES}"
             )));
         }
+        // 在途 ID 不得被覆盖：覆盖会让旧 waiter 收不到回包，且迟到应答能冒充
+        // 复用同 ID 的新请求（#81）。id 生成器是递增计数器，正常不会撞号。
+        if pending.entries.contains_key(&id) {
+            return Err(DnsError::WireFormat(format!("udp req id {id} already pending")));
+        }
         pending.next_token += 1;
         let token = pending.next_token;
-        pending.entries.insert(id, PendingEntry { token, tx });
+        pending.entries.insert(id, PendingEntry { token, peer: normalize_peer(peer), tx });
         drop(pending);
         Ok((PendingSlot { pending: Arc::clone(&self.pending), id, token }, rx))
     }
@@ -166,9 +191,9 @@ impl UdpChannel {
 async fn recv_loop(sock: Arc<UdpSocket>, pending: Arc<Mutex<PendingMap>>, close: Arc<Notify>) {
     let mut buf = [0u8; UDP_RECV_BUF];
     loop {
-        let n = tokio::select! {
-            r = sock.recv(&mut buf) => match r {
-                Ok(n) => n,
+        let (n, from) = tokio::select! {
+            r = sock.recv_from(&mut buf) => match r {
+                Ok(v) => v,
                 Err(e) => {
                     tracing::debug!(target: "xray.dns.udp", error = %e, "udp recv loop exit");
                     return;
@@ -180,8 +205,18 @@ async fn recv_loop(sock: Arc<UdpSocket>, pending: Arc<Mutex<PendingMap>>, close:
             continue;
         }
         let id = u16::from_be_bytes([buf[0], buf[1]]);
-        // 锁内只摘槽，投递在锁外。未登记的包（重复应答/迟到包）直接丢弃，同 Go。
-        let entry = pending.lock().entries.remove(&id);
+        // 直连通道是未连接 socket（Go 走 dispatcher 链路，源天然收窄）：只有
+        // 「登记过的 req ID + 该查询期望的上游」才算应答（#81）。异源同 ID 的
+        // 包**不摘表**——否则冒充包顺带把真应答挤掉。
+        let source = normalize_peer(from);
+        // 锁内只摘槽，投递在锁外。未登记 / 源不符的包直接丢弃。
+        let entry = {
+            let mut pending = pending.lock();
+            match pending.entries.get(&id) {
+                Some(entry) if entry.peer == source => pending.entries.remove(&id),
+                _ => None,
+            }
+        };
         if let Some(entry) = entry {
             let _ = entry.tx.send(buf[..n].to_vec());
         }
@@ -279,7 +314,7 @@ impl UdpNameServer {
         deadline: &BudgetDeadline,
         stage: &str,
     ) -> Result<Vec<u8>, DnsError> {
-        let (_slot, rx) = channel.register(req_id)?;
+        let (_slot, rx) = channel.register(req_id, sock_addr)?;
         deadline
             .timeout(channel.sock.send_to(wire, sock_addr))
             .await
@@ -671,6 +706,45 @@ mod tests {
         assert_eq!(rec.ips.len(), 1);
         assert_eq!(rec.ips[0], IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)));
         assert_eq!(rec.rcode, 0);
+    }
+
+    /// #81：直连 UDP 通道只接受该查询期望上游的应答——异源同 ID 的包既不唤醒
+    /// waiter，也不摘掉 pending 条目（否则冒充包会顺手挤掉真应答）。
+    #[tokio::test]
+    async fn udp_channel_rejects_response_from_unexpected_source() {
+        let ch = UdpChannel::bind(false).await.unwrap();
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // 通道 socket 绑在通配地址上：发包用 loopback + 该端口。
+        let chan_addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ch.sock.local_addr().unwrap().port());
+        let id = 0x1234;
+        let (_slot, mut rx) = ch.register(id, upstream.local_addr().unwrap()).unwrap();
+
+        let spoof = make_a_response(id, "spoof.com.", vec![Ipv4Addr::new(6, 6, 6, 6)], 60);
+        attacker.send_to(&spoof, chan_addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut rx).await.is_err(),
+            "same-ID datagram from an unexpected source must not complete the waiter"
+        );
+
+        let genuine = make_a_response(id, "real.com.", vec![Ipv4Addr::new(1, 1, 1, 1)], 60);
+        upstream.send_to(&genuine, chan_addr).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .expect("response from the expected upstream must complete the waiter")
+            .unwrap();
+        assert_eq!(got, genuine, "spoofed packet must not have consumed the pending slot");
+    }
+
+    #[test]
+    fn normalize_peer_maps_ipv4_mapped_ipv6() {
+        let mapped = SocketAddr::new(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped().into(), 53);
+        assert_eq!(normalize_peer(mapped), "192.0.2.1:53".parse::<SocketAddr>().unwrap());
+        let v4: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        assert_eq!(normalize_peer(v4), v4);
+        let v6: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+        assert_eq!(normalize_peer(v6), v6);
     }
 
     #[tokio::test]
