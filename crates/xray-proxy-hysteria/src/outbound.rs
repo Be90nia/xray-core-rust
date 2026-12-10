@@ -16,10 +16,7 @@
 //! Connection ↔ Link 桥接送后续切片。目标地址编码由 transport 层 InterStreamConn
 //! 的 client_first 前缀处理。
 
-use std::{
-    net::ToSocketAddrs,
-    sync::{Arc, LazyLock},
-};
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use xray_common::{
@@ -33,7 +30,7 @@ use xray_transport_hysteria::{
     proto_config::Config as ProtoConfig,
 };
 
-use crate::{config::HysteriaConfig, error::Result};
+use crate::{config::HysteriaConfig, error::Result, resolver::ServerResolver};
 
 /// 出站诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链上
 /// `disallowed_macros` 对 proc-macro 不认任何 allow（fn/stmt/文件顶三形态实测
@@ -48,6 +45,8 @@ pub struct HysteriaOutboundHandler {
     tag: String,
     config: HysteriaConfig,
     client_manager: ClientManager,
+    /// 服务器地址解析（TTL 有界，GH #241）。
+    resolver: ServerResolver,
 }
 
 impl HysteriaOutboundHandler {
@@ -67,7 +66,12 @@ impl HysteriaOutboundHandler {
         transport: Arc<dyn HysteriaTransport>,
     ) -> Result<Self> {
         config.validate()?;
-        Ok(Self { tag: tag.into(), config, client_manager: ClientManager::new(transport) })
+        Ok(Self {
+            tag: tag.into(),
+            config,
+            client_manager: ClientManager::new(transport),
+            resolver: ServerResolver::new(ServerResolver::DEFAULT_TTL),
+        })
     }
 
     /// 配置引用。
@@ -102,7 +106,9 @@ impl OutboundHandler for HysteriaOutboundHandler {
         destination: &Destination,
         _session: &Session,
     ) -> std::result::Result<(), OutboundError> {
-        let dest = resolve_server_dest(&self.config.server_addr, &self.config.server_name)?;
+        let dest =
+            resolve_server_dest(&self.resolver, &self.config.server_addr, &self.config.server_name)
+                .await?;
 
         let proto_config = Arc::new(self.build_proto_config());
         let quic_params = Arc::clone(&self.config.quic_params);
@@ -145,21 +151,16 @@ impl OutboundHandler for HysteriaOutboundHandler {
     }
 }
 
-/// 把 `host:port` 解析为 [`DialDestination`]。
+/// 把 `HysteriaConfig.server_addr` 解析为 [`DialDestination`]。
 ///
-/// hysteria 强制 UDP 传输，`udp_addr` 是解析后的 `SocketAddr`，`host` 保留原始
-/// 字符串用于 TLS SNI。
-fn resolve_server_dest(
+/// hysteria 强制 UDP 传输，`udp_addr` 是解析后的 `SocketAddr`，`host` 保留配置的
+/// SNI 用于 TLS。解析缓存 TTL 有界（[`ServerResolver`]，GH #241）。
+async fn resolve_server_dest(
+    resolver: &ServerResolver,
     server_addr: &str,
     server_name: &str,
 ) -> std::result::Result<DialDestination, OutboundError> {
-    let udp_addr = server_addr
-        .to_socket_addrs()
-        .map_err(|e| OutboundError::ConnectionFailed(format!("resolve {server_addr}: {e}")))?
-        .next()
-        .ok_or_else(|| {
-            OutboundError::ConnectionFailed(format!("resolve {server_addr}: no addr"))
-        })?;
+    let udp_addr = resolver.resolve(server_addr).await.map_err(OutboundError::ConnectionFailed)?;
     Ok(DialDestination { udp_addr, host: server_name.to_string() })
 }
 
@@ -173,18 +174,21 @@ mod tests {
         Destination::new(Address::Domain("example.com".to_string()), Port::new(443), network)
     }
 
-    #[test]
-    fn resolve_server_dest_domain() {
-        let d = resolve_server_dest("127.0.0.1:443", "example.com").unwrap();
+    #[tokio::test]
+    async fn resolve_server_dest_domain() {
+        let resolver = ServerResolver::new(ServerResolver::DEFAULT_TTL);
+        let d = resolve_server_dest(&resolver, "127.0.0.1:443", "example.com").await.unwrap();
         assert_eq!(d.udp_addr, "127.0.0.1:443".parse().unwrap());
         assert_eq!(d.host, "example.com");
     }
 
-    #[test]
-    fn resolve_server_dest_unresolvable_returns_error() {
-        let r = resolve_server_dest("invalid-host-that-does-not-exist.invalid:443", "x");
-        // to_socket_addrs 可能因 DNS 环境返回不同结果；仅验证不 panic
-        let _ = r;
+    #[tokio::test]
+    async fn resolve_server_dest_unresolvable_returns_error() {
+        let resolver = ServerResolver::new(ServerResolver::DEFAULT_TTL);
+        let r = resolve_server_dest(&resolver, "invalid-host-that-does-not-exist.invalid:443", "x")
+            .await;
+        // DNS 环境不同可能得到不同错误形态；仅验证不 panic
+        assert!(r.is_err() || resolver.last().is_some());
     }
 
     /// Noop transport —— dial 返回错误，用于验证 handler 构造 + can_handle 不触发网络。

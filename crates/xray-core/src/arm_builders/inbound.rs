@@ -709,7 +709,9 @@ pub(crate) async fn build_hysteria_inbound(
     let multi = if users.is_empty() {
         None
     } else {
-        Some(Arc::new(xray_proxy_hysteria::MultiUserValidator::from_users(&users)))
+        let validator = xray_proxy_hysteria::MultiUserValidator::from_users(&users)
+            .map_err(|e| std::io::Error::other(format!("hysteria inbound users: {e}")))?;
+        Some(Arc::new(validator))
     };
     if let Some(validator) = &multi {
         register_hysteria_user_manager(api, &ib.tag, validator);

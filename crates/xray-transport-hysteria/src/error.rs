@@ -36,6 +36,11 @@ pub enum HysteriaError {
     #[error("connection closed")]
     ConnectionClosed,
 
+    /// 客户端已退役：服务端地址变更后由 `ClientManager` 关闭并移出缓存
+    /// （GH #241），持有旧 `Arc` 的拨号方不再重连旧地址。
+    #[error("client retired: hysteria server address changed")]
+    Retired,
+
     /// UDP hop 参数非法。
     #[error("invalid udphop parameters: {0}")]
     InvalidUdpHop(String),

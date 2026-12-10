@@ -413,13 +413,26 @@ impl HysteriaInboundConfig {
         if self.alpn.is_empty() {
             return Err(HysteriaProxyError::InvalidConfig("alpn empty".into()));
         }
-        // 检查 email 唯一性（空 email 跳过）
-        let mut seen = std::collections::HashSet::new();
+        // 检查 email / auth 唯一性（空 email 跳过；auth 是认证凭据，空即配置错）
+        let mut seen_emails = std::collections::HashSet::new();
+        let mut seen_auth = std::collections::HashSet::new();
         for user in &self.users {
+            if user.auth.is_empty() {
+                return Err(HysteriaProxyError::InvalidConfig(format!(
+                    "user {} has empty auth token",
+                    user.email
+                )));
+            }
+            if !seen_auth.insert(&user.auth) {
+                return Err(HysteriaProxyError::InvalidConfig(format!(
+                    "duplicate user auth token (user {})",
+                    user.email
+                )));
+            }
             if user.email.is_empty() {
                 continue;
             }
-            if !seen.insert(&user.email) {
+            if !seen_emails.insert(&user.email) {
                 return Err(HysteriaProxyError::InvalidConfig(format!(
                     "duplicate user email: {}",
                     user.email
@@ -432,72 +445,96 @@ impl HysteriaInboundConfig {
 
 /// 多用户认证验证器（对应 Go `proxy/hysteria/account/config.go` 的 `Validator`）。
 ///
-/// 线程安全，内部用 Mutex 保护 users map。
-/// 支持运行时动态增删用户。
+/// 线程安全：**单把锁**同时保护 auth / email 两个索引——分开加锁会让并发 `add`
+/// 留下"token 已换主人、email 仍是旧记录"的不一致状态。支持运行时动态增删用户。
 pub struct MultiUserValidator {
-    /// auth token -> 用户（运行时增删；存全量 [`HysteriaUser`] 以支持
-    /// `GetUser`/`GetUsers` 回程携带 level，bd ctiwx）。
-    users: Mutex<HashMap<String, HysteriaUser>>,
-    /// email 集合（用于去重 + Del 查找）。
-    emails: Mutex<std::collections::HashSet<String>>,
+    inner: Mutex<UserIndex>,
+}
+
+/// auth / email 双索引（同一把锁保护，增删原子）。
+struct UserIndex {
+    /// auth token -> 用户（存全量 [`HysteriaUser`] 以支持 `GetUser`/`GetUsers` 回程
+    /// 携带 level，bd ctiwx）。token 是主键：重复 token 会静默改写认证身份，必拒。
+    by_auth: HashMap<String, HysteriaUser>,
+    /// email -> auth token（email 去重 + `remove` 直接定位，免线性扫）。
+    by_email: HashMap<String, String>,
+}
+
+impl UserIndex {
+    fn new() -> Self {
+        Self { by_auth: HashMap::new(), by_email: HashMap::new() }
+    }
 }
 
 impl MultiUserValidator {
     /// 构造空验证器。
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            users: Mutex::new(HashMap::new()),
-            emails: Mutex::new(std::collections::HashSet::new()),
-        }
+        Self { inner: Mutex::new(UserIndex::new()) }
     }
 
     /// 从用户列表构造验证器（对应 Go `NewServer` 中遍历 config.Users 调 validator.Add）。
-    #[must_use]
-    pub fn from_users(users: &[HysteriaUser]) -> Self {
+    ///
+    /// # Errors
+    /// 任一用户 auth 为空 / token 重复 / email 重复 → [`HysteriaProxyError::InvalidConfig`]。
+    /// 不忽略插入错误：静默跳过会让 token→用户映射与配置不符。
+    pub fn from_users(users: &[HysteriaUser]) -> Result<Self> {
         let v = Self::new();
         for user in users {
-            let _ = v.add(user);
+            v.add(user)?;
         }
-        v
+        Ok(v)
     }
 
-    /// 添加用户。返回 Err 若 email 重复。
+    /// 添加用户。
     ///
-    /// 对应 Go `Validator.Add`。
+    /// 对应 Go `Validator.Add`，但拒绝空 auth 与重复 token（GH #221：token 即认证
+    /// 凭据，重复即身份歧义）。任一约束不过时两个索引都不改动。
+    ///
+    /// # Errors
+    /// auth 为空 / token 已被占用 / 非空 email 已存在 → [`HysteriaProxyError::InvalidConfig`]。
     pub fn add(&self, user: &HysteriaUser) -> Result<()> {
-        let mut emails = self.emails.lock();
-        if !user.email.is_empty() {
-            if emails.contains(&user.email) {
-                return Err(HysteriaProxyError::InvalidConfig(format!(
-                    "user {} already exists",
-                    user.email
-                )));
-            }
-            emails.insert(user.email.clone());
+        if user.auth.is_empty() {
+            return Err(HysteriaProxyError::InvalidConfig(format!(
+                "user {} has empty auth token",
+                user.email
+            )));
         }
-        let mut users = self.users.lock();
-        users.insert(user.auth.clone(), user.clone());
+        let mut g = self.inner.lock();
+        if let Some(owner) = g.by_auth.get(&user.auth) {
+            return Err(HysteriaProxyError::InvalidConfig(format!(
+                "auth token already used by user {} (adding {})",
+                owner.email, user.email
+            )));
+        }
+        if !user.email.is_empty() && g.by_email.contains_key(&user.email) {
+            return Err(HysteriaProxyError::InvalidConfig(format!(
+                "user {} already exists",
+                user.email
+            )));
+        }
+        if !user.email.is_empty() {
+            g.by_email.insert(user.email.clone(), user.auth.clone());
+        }
+        g.by_auth.insert(user.auth.clone(), user.clone());
         Ok(())
     }
 
     /// 删除用户（按 email）。
     ///
-    /// 对应 Go `Validator.Del`。
+    /// 对应 Go `Validator.DelByEmail`。
+    ///
+    /// # Errors
+    /// email 为空或不存在 → [`HysteriaProxyError::InvalidConfig`]。
     pub fn remove(&self, email: &str) -> Result<()> {
         if email.is_empty() {
             return Err(HysteriaProxyError::InvalidConfig("email must not be empty".into()));
         }
-        let mut emails = self.emails.lock();
-        if !emails.remove(email) {
+        let mut g = self.inner.lock();
+        let Some(auth) = g.by_email.remove(email) else {
             return Err(HysteriaProxyError::InvalidConfig(format!("user {email} not found")));
-        }
-        let mut users = self.users.lock();
-        // 找到对应 auth 删除
-        let key_to_remove = users.iter().find_map(|(k, v)| (v.email == email).then(|| k.clone()));
-        if let Some(k) = key_to_remove {
-            users.remove(&k);
-        }
+        };
+        g.by_auth.remove(&auth);
         Ok(())
     }
 
@@ -506,7 +543,7 @@ impl MultiUserValidator {
     /// 对应 Go `Validator.Get`。
     #[must_use]
     pub fn get(&self, auth: &str) -> Option<String> {
-        self.users.lock().get(auth).map(|u| u.email.clone())
+        self.inner.lock().by_auth.get(auth).map(|u| u.email.clone())
     }
 
     /// 枚举当前用户（对应 Go `Validator.GetAll`；顺序不保证）。
@@ -514,13 +551,13 @@ impl MultiUserValidator {
     /// 供 [`crate::inbound`] 侧 `ApiUserManager::list_users`/`get_user` 消费。
     #[must_use]
     pub fn list(&self) -> Vec<HysteriaUser> {
-        self.users.lock().values().cloned().collect()
+        self.inner.lock().by_auth.values().cloned().collect()
     }
 
     /// 当前用户数。
     #[must_use]
     pub fn count(&self) -> usize {
-        self.users.lock().len()
+        self.inner.lock().by_auth.len()
     }
 }
 
@@ -705,5 +742,73 @@ mod tests {
         assert_eq!(p.users[0].email, "a@a.com");
         assert_eq!(p.users[1].level, 0);
         assert_eq!(ServerConfig::from_proto(p).unwrap(), cfg);
+    }
+
+    // ===== GH #221：多用户校验器拒绝重复认证 token =====
+
+    fn inbound_with_users(users: Vec<HysteriaUser>) -> HysteriaInboundConfig {
+        users.into_iter().fold(HysteriaInboundConfig::new("0.0.0.0:443"), |c, u| c.with_user(u))
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_auth_token_across_emails() {
+        let cfg = inbound_with_users(vec![
+            HysteriaUser::new("a@a.com", "same-token"),
+            HysteriaUser::new("b@a.com", "same-token"),
+        ]);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("duplicate user auth token"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn validate_rejects_empty_auth_token() {
+        let cfg = inbound_with_users(vec![HysteriaUser::new("a@a.com", "")]);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_accepts_distinct_tokens_even_with_empty_email() {
+        let cfg = inbound_with_users(vec![
+            HysteriaUser::new("", "t1"),
+            HysteriaUser::new("", "t2"),
+            HysteriaUser::new("a@a.com", "t3"),
+        ]);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn from_users_rejects_duplicate_token() {
+        let err = MultiUserValidator::from_users(&[
+            HysteriaUser::new("a@a.com", "dup"),
+            HysteriaUser::new("b@a.com", "dup"),
+        ])
+        .err()
+        .expect("重复 token 必须拒")
+        .to_string();
+        assert!(err.contains("auth token already used by user a@a.com"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn add_duplicate_token_leaves_indexes_untouched() {
+        let v = MultiUserValidator::new();
+        v.add(&HysteriaUser::new("a@a.com", "tok")).unwrap();
+        let err = v.add(&HysteriaUser::new("b@a.com", "tok")).unwrap_err().to_string();
+        assert!(err.contains("auth token already used by user a@a.com"), "unexpected: {err}");
+        assert_eq!(v.count(), 1);
+        assert_eq!(v.get("tok").as_deref(), Some("a@a.com"), "token 所有者不得被改写");
+        assert!(v.remove("b@a.com").is_err(), "失败 add 不得留下 email 记录");
+        assert_eq!(v.list().len(), 1);
+    }
+
+    #[test]
+    fn remove_keeps_other_users_mapping() {
+        let v = MultiUserValidator::new();
+        v.add(&HysteriaUser::new("a@a.com", "ta")).unwrap();
+        v.add(&HysteriaUser::new("b@a.com", "tb")).unwrap();
+        v.remove("a@a.com").unwrap();
+        assert_eq!(v.count(), 1);
+        assert_eq!(v.get("ta"), None, "被删用户的 token 不得残留");
+        assert_eq!(v.get("tb").as_deref(), Some("b@a.com"), "其他用户 token/email 映射保持");
+        assert!(v.remove("a@a.com").is_err(), "重复删除报 not found");
     }
 }

@@ -206,8 +206,8 @@ impl HysteriaInboundHandler {
             .with_server_name(&inbound_config.server_name)
             .with_alpn(inbound_config.alpn.clone())
             .with_udp_idle_timeout(inbound_config.udp_idle_timeout_secs);
-        // 构造多用户验证器
-        let validator = Arc::new(MultiUserValidator::from_users(&inbound_config.users));
+        // 构造多用户验证器（重复 token/email 在此拒启，GH #221）
+        let validator = Arc::new(MultiUserValidator::from_users(&inbound_config.users)?);
         Ok(Self {
             tag: tag.into(),
             config,
