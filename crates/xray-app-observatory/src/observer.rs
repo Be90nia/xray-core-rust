@@ -1174,11 +1174,21 @@ impl HttpProbeExecutor {
     }
 }
 
-/// 在已建立的连接上完成一次 HTTP 探测请求（write + 读状态行）。
+/// 单次探测允许的响应头块上限（状态行 + 全部头字段）。
 ///
-/// 对齐 Go http.Client 语义：收到合法 HTTP/1.x 状态行即成功（`check_status`
-/// 为 true 时再查 2xx-3xx，burst healthping 口径；plain observatory 不查——
-/// Go observer.go:175-186，CDN 对 HEAD/非 2xx 的 405/403 不判死节点）。
+/// Go 客户端侧无显式上限（`MaxHeaderBytes` 是服务端口径）；这里取 64 KiB
+/// 只为挡住无限呕吐，正常 CDN 响应头远小于此。
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// 状态行上限（含在 [`MAX_HEAD_BYTES`] 之内再收紧）。
+const MAX_STATUS_LINE_BYTES: usize = 8 * 1024;
+
+/// 在已建立的连接上完成一次 HTTP 探测请求（write + 读完整响应头）。
+///
+/// 对齐 Go `http.Client.Do` 语义：状态行 + 全部头字段解析到结尾 CRLFCRLF
+/// 才算请求成功（Go `net/http` 在 `ReadResponse` 完成前不返回 Response，
+/// 半截响应 / 中途 EOF 都是错误——票面 #334）。`check_status` 为 true 时
+/// 再查 2xx-3xx（burst healthping 口径）；plain observatory 不查——
+/// Go observer.go:175-186，CDN 对 HEAD/非 2xx 的 405/403 不判死节点。
 /// `deadline` 是共享总预算（write/read 共用，Go Client.Timeout 口径）。
 async fn http_probe_io<S>(
     stream: &mut S,
@@ -1197,29 +1207,168 @@ where
         .map_err(|_| "probe write timeout".to_string())?
         .map_err(|e| format!("write failed: {e}"))?;
 
-    // 读取响应（至少读到 HTTP/1.x 状态行）
-    let mut buf = [0u8; 1024];
-    let n = tokio::time::timeout_at(deadline, stream.read(&mut buf))
-        .await
-        .map_err(|_| "probe read timeout".to_string())?
-        .map_err(|e| format!("read failed: {e}"))?;
-    if n == 0 {
-        return Err("server closed connection".to_string());
-    }
+    // 累积读直到出现 CRLFCRLF（响应头结束）；`scanned` 跨读保留，
+    // 避免每轮重扫整个缓冲。
+    let mut head = Vec::with_capacity(1024);
+    let mut scanned = 0usize;
+    let head_end = loop {
+        if let Some(end) = locate_head_end(&head, &mut scanned)? {
+            // 先定位后判大小：跨读块可能把响应体前缀一并读入，不能因此误拒
+            // 一个仍在上限内的完整头块。
+            if end > MAX_HEAD_BYTES {
+                return Err(format!("response head exceeds {MAX_HEAD_BYTES} bytes"));
+            }
+            break end;
+        }
+        if head.len() > MAX_HEAD_BYTES {
+            return Err(format!("response head exceeds {MAX_HEAD_BYTES} bytes"));
+        }
+        let mut chunk = [0u8; 1024];
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| "probe read timeout".to_string())?
+            .map_err(|e| format!("read failed: {e}"))?;
+        if n == 0 {
+            return Err(if head.is_empty() {
+                "server closed connection before response".to_string()
+            } else if head.windows(2).any(|w| w == b"\r\n") {
+                "server closed connection in response headers".to_string()
+            } else {
+                "server closed connection in status line".to_string()
+            });
+        }
+        head.extend_from_slice(&chunk[..n]);
+    };
 
-    let response = String::from_utf8_lossy(&buf[..n]);
-    if !response.starts_with("HTTP/1") {
-        return Err(format!("invalid response: {}", response.lines().next().unwrap_or("")));
-    }
-
-    // 3oad/4d7t：状态行解析 + 口径分离见 parse_http_status_code。
-    let status_code = parse_http_status_code(&response).ok_or_else(|| {
-        format!("malformed status line: {}", response.lines().next().unwrap_or(""))
-    })?;
+    let status_code = validate_response_head(&head[..head_end])?;
     if check_status && !(200..400).contains(&status_code) {
         return Err(format!("http status {status_code}"));
     }
+    // head[head_end..] 是随同读入的响应体前缀。本函数只要求「响应头完整」，
+    // plain observatory 不排干 body（Go 侧同样是 Do 返回后立即 Close）；
+    // body 排干与这段剩余字节的移交属 #320。
     Ok(())
+}
+
+/// 在累积缓冲里定位响应头结束位置（`\r\n\r\n` 之后一字节）。
+///
+/// `scanned` 记录已确认无终止符/无非法换行的前缀长度，跨读递增；返回
+/// `None` 时回退 3 字节，保证跨读边界的 CRLFCRLF 不被漏掉。顺带拒绝裸
+/// LF / 裸 CR（Go textproto 宽松接受，这里按 #334 判 malformed）。
+fn locate_head_end(buf: &[u8], scanned: &mut usize) -> Result<Option<usize>, String> {
+    let mut i = *scanned;
+    while i < buf.len() {
+        match buf[i] {
+            b'\n' => {
+                if i == 0 || buf[i - 1] != b'\r' {
+                    return Err("malformed response head: bare LF".to_string());
+                }
+                if i >= 3 && &buf[i - 3..=i] == b"\r\n\r\n" {
+                    return Ok(Some(i + 1));
+                }
+            },
+            // 缓冲末尾的 '\r' 可能等下一读才看到 '\n'，不当裸 CR。
+            b'\r' if i + 1 < buf.len() && buf[i + 1] != b'\n' => {
+                return Err("malformed response head: bare CR".to_string());
+            },
+            _ => {},
+        }
+        i += 1;
+    }
+    *scanned = buf.len().saturating_sub(3);
+    Ok(None)
+}
+
+/// 校验完整响应头块（必须以 `\r\n\r\n` 结尾），返回状态码。
+///
+/// 票面 #334 口径（比 Go textproto 更严：Go 接受裸 LF 与含空格的头名，
+/// 这里判 malformed，防响应拆分）：
+/// - 状态行 `HTTP/X.Y SP 3DIGIT [SP reason]`，码为任意 3 位数字（同 Go `ReadResponse`：不查 100-999
+///   范围）；
+/// - 头字段 `token ":" value`，name 非空且全 tchar，value 禁 CTL(除 HTAB) 与 0x7f （同 Go
+///   `ValidHeaderFieldValue`）；
+/// - obs-fold 续行（以空白开头）按 malformed 拒（RFC 7230 已废弃）。
+fn validate_response_head(head: &[u8]) -> Result<u16, String> {
+    if head.len() < 4 || !head.ends_with(b"\r\n\r\n") {
+        return Err("malformed response head: missing CRLFCRLF".to_string());
+    }
+    let body = &head[..head.len() - 4];
+    let mut lines = body
+        .split(|&b| b == b'\n')
+        .map(|line| if line.ends_with(b"\r") { &line[..line.len() - 1] } else { line });
+    let status_line = lines.next().ok_or_else(|| "malformed response head: empty".to_string())?;
+    let status_code = parse_status_line(status_line)?;
+    for line in lines {
+        validate_header_line(line)?;
+    }
+    Ok(status_code)
+}
+
+/// 解析状态行（`HTTP/1.1 200 OK`）返回状态码。
+fn parse_status_line(line: &[u8]) -> Result<u16, String> {
+    if line.len() > MAX_STATUS_LINE_BYTES {
+        return Err(format!("status line exceeds {MAX_STATUS_LINE_BYTES} bytes"));
+    }
+    let sp = line
+        .iter()
+        .position(|&b| b == b' ')
+        .ok_or_else(|| format!("malformed status line: {:?}", String::from_utf8_lossy(line)))?;
+    let (proto, rest) = (&line[..sp], &line[sp + 1..]);
+    // 同 Go ParseHTTPVersion：HTTP/<digit>.<digit>，缺 minor 非法。
+    let valid_proto = proto.len() == 8
+        && proto.starts_with(b"HTTP/")
+        && proto[6] == b'.'
+        && proto[5].is_ascii_digit()
+        && proto[7].is_ascii_digit();
+    if !valid_proto {
+        return Err(format!("invalid HTTP version {:?}", String::from_utf8_lossy(proto)));
+    }
+    // 码 = 前 3 字节数字，其后必须是空格（reason 段）或行尾；范围不查（同 Go）。
+    if rest.len() < 3
+        || !rest[..3].iter().all(|b| b.is_ascii_digit())
+        || (rest.len() > 3 && rest[3] != b' ')
+    {
+        return Err(format!("malformed HTTP status code in {:?}", String::from_utf8_lossy(line)));
+    }
+    Ok(rest[..3].iter().fold(0u16, |acc, b| acc * 10 + u16::from(b - b'0')))
+}
+
+/// 校验单个头字段行（`token ":" value`，行尾 CR 已剥）。
+fn validate_header_line(line: &[u8]) -> Result<(), String> {
+    let colon = line
+        .iter()
+        .position(|&b| b == b':')
+        .ok_or_else(|| "malformed header line: missing colon".to_string())?;
+    let name = &line[..colon];
+    if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+        return Err(format!("malformed header name {:?}", String::from_utf8_lossy(name)));
+    }
+    if line[colon + 1..].iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(format!("malformed header value for {:?}", String::from_utf8_lossy(name)));
+    }
+    Ok(())
+}
+
+/// RFC 7230 token 字符集（头字段名用）。
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 // ── 真实 outbound probe（soqc）─────────────────────────────────────
@@ -1275,8 +1424,10 @@ impl AsyncRead for ReaderSlot {
                     // 调用方缓冲已满：保留 pending 下次再搬
                     return Poll::Ready(Ok(()));
                 }
-                let data = this.pending.split_off(this.pending.len() - n);
-                out.put_slice(&data);
+                // #332：必须先吐前缀再留下后缀。旧实现 split_off(len - n)
+                // 取到的是尾部，会把整个字节流顺序反转。
+                out.put_slice(&this.pending[..n]);
+                this.pending.drain(..n);
                 return Poll::Ready(Ok(()));
             }
             if let Some(fut) = this.fut.as_mut() {
@@ -1647,46 +1798,208 @@ fn parse_url_host_port(url: &str) -> Result<(String, u16, bool), String> {
     Ok((host, port, use_tls))
 }
 
-/// 3oad：从 HTTP 响应首行解析状态码（`HTTP/1.1 200 OK` → 200）。
-///
-/// 仅看第一行（响应头可能没读完，按 \r\n 切）；遇非数字 / 长度 < 12 / 切片越界
-/// 返回 None（上层报 malformed）。
-fn parse_http_status_code(response: &str) -> Option<u16> {
-    let first_line = response.split("\r\n").next()?;
-    // "HTTP/<ver> <code> <reason>"
-    let mut parts = first_line.split_ascii_whitespace();
-    let _proto = parts.next()?;
-    let code_str = parts.next()?;
-    code_str.parse::<u16>().ok()
-}
-
 #[cfg(test)]
-mod status_code_tests {
-    use super::parse_http_status_code;
+mod head_parse_tests {
+    //! #334 回归：完整响应头校验（状态行 + 头字段 + 终止 CRLFCRLF）与
+    //! 各失败形态的区分。分片读由 [`MockStream`] 按预设分片逐次吐出。
 
-    #[test]
-    fn parses_200_ok() {
-        let r = "HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n";
-        assert_eq!(parse_http_status_code(r), Some(200));
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::{MAX_HEAD_BYTES, http_probe_io};
+
+    enum Part {
+        Data(Vec<u8>),
+        /// 永不完成的读（stall → deadline 场景）。
+        Pending,
     }
 
-    #[test]
-    fn parses_204() {
-        let r = "HTTP/1.1 204 No Content\r\n";
-        assert_eq!(parse_http_status_code(r), Some(204));
+    struct MockStream {
+        parts: Vec<Part>,
+        pos: usize,
     }
 
-    #[test]
-    fn parses_404_alive_false_via_caller() {
-        let r = "HTTP/1.1 404 Not Found\r\n";
-        assert_eq!(parse_http_status_code(r), Some(404));
+    impl AsyncRead for MockStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            out: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = &mut *self;
+            loop {
+                if this.pos >= this.parts.len() {
+                    return Poll::Ready(Ok(())); // EOF
+                }
+                match &mut this.parts[this.pos] {
+                    Part::Pending => {
+                        // 保持 Pending 且不前进：否则 timeout 唤醒后的重试会落到 EOF。
+                        return Poll::Pending;
+                    },
+                    Part::Data(buf) => {
+                        if buf.is_empty() {
+                            this.pos += 1;
+                            continue;
+                        }
+                        let n = buf.len().min(out.remaining());
+                        out.put_slice(&buf[..n]);
+                        buf.drain(..n);
+                        return Poll::Ready(Ok(()));
+                    },
+                }
+            }
+        }
     }
 
-    #[test]
-    fn returns_none_for_malformed() {
-        assert!(parse_http_status_code("garbage").is_none());
-        assert!(parse_http_status_code("HTTP/1.1 abc OK").is_none());
-        assert!(parse_http_status_code("").is_none());
+    impl AsyncWrite for MockStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn probe(parts: Vec<Part>, check_status: bool) -> Result<(), String> {
+        probe_within(parts, check_status, std::time::Duration::from_secs(5)).await
+    }
+
+    async fn probe_within(
+        parts: Vec<Part>,
+        check_status: bool,
+        budget: std::time::Duration,
+    ) -> Result<(), String> {
+        use skeleton::clock::Clock as _;
+
+        let mut stream = MockStream { parts, pos: 0 };
+        // 时钟唯一源 = skeleton::clock（clippy 719 约束），同生产站点。
+        let deadline =
+            tokio::time::Instant::from_std(skeleton::clock::SystemClock.now_instant()) + budget;
+        http_probe_io(
+            &mut stream,
+            "GET",
+            "http://example.com/",
+            "example.com",
+            deadline,
+            check_status,
+        )
+        .await
+    }
+
+    fn data(bytes: &[u8]) -> Part {
+        Part::Data(bytes.to_vec())
+    }
+
+    #[tokio::test]
+    async fn eof_before_any_response_is_failure() {
+        let err = probe(Vec::new(), false).await.unwrap_err();
+        assert!(err.contains("before response"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn eof_in_status_line_is_failure() {
+        let err = probe(vec![data(b"HTTP/1.1 200")], false).await.unwrap_err();
+        assert!(err.contains("status line"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn status_line_then_eof_is_failure() {
+        let err = probe(vec![data(b"HTTP/1.1 200 OK\r\n")], false).await.unwrap_err();
+        assert!(err.contains("headers"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn stall_before_terminator_hits_deadline() {
+        let parts = vec![data(b"HTTP/1.1 200 OK\r\nX-A: b\r\n"), Part::Pending];
+        let err =
+            probe_within(parts, false, std::time::Duration::from_millis(50)).await.unwrap_err();
+        assert!(err.contains("timeout"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn header_block_fragmented_at_every_byte_boundary_succeeds() {
+        let response = b"HTTP/1.1 200 OK\r\nServer: nginx\r\nContent-Length: 0\r\n\r\n";
+        for n in 1..=response.len() {
+            let parts = response.chunks(n).map(data).collect();
+            probe(parts, false)
+                .await
+                .unwrap_or_else(|e| panic!("fragment size {n} must succeed: {e}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_header_name_is_failure() {
+        let err =
+            probe(vec![data(b"HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n")], false).await.unwrap_err();
+        assert!(err.contains("header name"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn invalid_header_value_is_failure() {
+        let err =
+            probe(vec![data(b"HTTP/1.1 200 OK\r\nX: a\x01b\r\n\r\n")], false).await.unwrap_err();
+        assert!(err.contains("header value"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn bare_lf_is_failure() {
+        let err = probe(vec![data(b"HTTP/1.1 200 OK\nX: y\n\n")], false).await.unwrap_err();
+        assert!(err.contains("bare LF"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn oversized_header_block_is_bounded_failure() {
+        let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
+        while head.len() <= MAX_HEAD_BYTES + 2048 {
+            head.extend_from_slice(b"X-Pad: 0123456789abcdef\r\n");
+        }
+        let err = probe(vec![Part::Data(head)], false).await.unwrap_err();
+        assert!(err.contains("exceeds"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn complete_4xx_is_alive_only_without_status_check() {
+        let response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+        probe(vec![Part::Data(response.clone())], false)
+            .await
+            .expect("plain observatory accepts any complete head");
+        let err = probe(vec![Part::Data(response)], true).await.unwrap_err();
+        assert!(err.contains("404"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn status_line_matches_go_net_http() {
+        // 对照 Go http.ReadResponse（见 PR 证据）：3 位数字码不查 100-999 范围，
+        // HTTP 版本接受任意单数字 major.minor。
+        probe(vec![data(b"HTTP/1.1 999 X\r\n\r\n")], false).await.expect("Go 接受 3 位码 999");
+        probe(vec![data(b"HTTP/1.1 099 X\r\n\r\n")], false).await.expect("Go 接受 3 位码 099");
+        probe(vec![data(b"HTTP/9.9 200 OK\r\n\r\n")], false).await.expect("Go 接受 HTTP/X.Y");
+        let err = probe(vec![data(b"HTTP/1.1 99 X\r\n\r\n")], false).await.unwrap_err();
+        assert!(err.contains("status code"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn status_line_without_reason_phrase_succeeds() {
+        probe(vec![data(b"HTTP/1.1 204\r\n\r\n")], false).await.expect("reason phrase 可省");
+    }
+
+    #[tokio::test]
+    async fn body_bytes_after_head_are_ignored() {
+        probe(vec![data(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")], false)
+            .await
+            .expect("body 不影响头校验");
     }
 }
 
@@ -1727,5 +2040,41 @@ mod link_conn_tests {
         let mut buf = Vec::new();
         conn.read_to_end(&mut buf).await.unwrap();
         assert!(buf.starts_with(b"HTTP/1.1 204"), "got: {:?}", buf);
+    }
+
+    /// #332：pending 字节多于调用方容量时必须先吐前缀再留后缀；各读容量
+    /// （1、2、N-1、N）下最终字节序列与原始一致，EOF 只在全部吐完后出现。
+    #[tokio::test]
+    async fn pending_bytes_preserve_order_for_every_read_capacity() {
+        use tokio::io::AsyncReadExt;
+
+        let payload: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        for cap in [1usize, 2, payload.len() - 1, payload.len()] {
+            let (c_r, s_w) = pipe::new();
+            let (s_r, c_w) = pipe::new();
+            let mut conn = LinkConn::new(Link::new(Box::new(c_r), Box::new(c_w)));
+            let server_payload = payload.clone();
+            let server = xray_common::testing::spawn("link-conn-order-server", async move {
+                use xray_buf::io::Writer as _;
+                drop(s_r);
+                let mut w = s_w;
+                let mut mb = xray_buf::multi::MultiBuffer::new();
+                mb.merge_bytes(&server_payload);
+                let _ = w.write_multi_buffer(mb).await;
+                w.shutdown(); // pipe Writer::close → 读端 EOF
+            });
+
+            let mut got = Vec::with_capacity(payload.len());
+            let mut buf = vec![0u8; cap];
+            loop {
+                let n = conn.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got, payload, "read capacity {cap} reordered pending bytes");
+            server.await.unwrap();
+        }
     }
 }
