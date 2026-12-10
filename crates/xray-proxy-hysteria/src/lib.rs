@@ -43,6 +43,7 @@ pub mod inbound;
 pub mod outbound;
 pub mod plugin;
 pub mod protocol;
+pub mod resolver;
 pub mod servers;
 
 pub use config::{
@@ -55,4 +56,5 @@ pub use inbound::{HysteriaInboundHandler, StaticAuthValidator, TcpDispatcher};
 pub use outbound::HysteriaOutboundHandler;
 pub use plugin::{HysteriaFace, HysteriaLifecycle, HysteriaPlugin};
 pub use protocol::{Defragger, UdpMessage};
+pub use resolver::ServerResolver;
 pub use servers::{HysteriaServerSelection, select_server};

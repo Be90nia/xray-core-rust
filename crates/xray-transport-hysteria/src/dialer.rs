@@ -13,7 +13,13 @@
 //! 返回 [`HysteriaError::ConnectionClosed`] stub）。等上层（quinn/h3/rustls
 //! adapter）接入后，trait 实现注入即可激活。
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use parking_lot::Mutex;
 use xray_common::net::{address::Address, port::Port};
@@ -193,6 +199,8 @@ pub struct HysteriaClient {
     conn: Mutex<Option<Arc<dyn QuicConn>>>,
     udp_sm: Mutex<Option<Arc<UdpSessionManager>>>,
     status: Mutex<Status>,
+    /// 已退役（服务器地址变更后被移出缓存）：拒绝后续拨号，见 [`Self::retire`]。
+    retired: AtomicBool,
 }
 
 impl std::fmt::Debug for HysteriaClient {
@@ -220,6 +228,7 @@ impl HysteriaClient {
             conn: Mutex::new(None),
             udp_sm: Mutex::new(None),
             status: Mutex::new(Status::Null),
+            retired: AtomicBool::new(false),
         }
     }
 
@@ -251,10 +260,24 @@ impl HysteriaClient {
         *self.status.lock() = Status::Null;
     }
 
+    /// 退役：关闭连接并拒绝后续拨号（GH #241）。
+    ///
+    /// 由 [`ClientManager`] 在服务器解析地址变更时调用。在途 stream/UDP 会话随
+    /// QUIC 连接关闭而结束（不 drain——QUIC close 是即时的）；持有旧 `Arc` 的
+    /// 迟来拨号立即拿到 [`HysteriaError::Retired`]，不再重连旧地址；下一次经
+    /// `ClientManager` 的拨号走新地址的新 client。
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.close();
+    }
+
     /// 进行 QUIC + auth 握手（对应 Go `client.dial()`）。
     ///
     /// 当前实现调 transport.dial_and_authenticate；stub transport 返回 Err。
     pub async fn ensure_connected(&self) -> Result<()> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(HysteriaError::Retired);
+        }
         match self.status() {
             Status::Active => return Ok(()),
             Status::Inactive => self.close(),
@@ -322,12 +345,30 @@ impl HysteriaClient {
     }
 }
 
+/// client 缓存上限（按解析地址计）。同一 host 只留最新解析地址，上限是跨 host
+/// 的兜底，防止调用方用多个 SNI 灌爆缓存（GH #241）。
+pub const MAX_CLIENTS: usize = 4;
+
+/// 缓存条目：client + 最近使用序号（上限淘汰用）。
+struct CachedClient {
+    client: Arc<HysteriaClient>,
+    last_used: u64,
+}
+
 /// 客户端管理器（对应 Go `clientManager`）。
 ///
 /// 按 dest + config 缓存 HysteriaClient，避免重复 dial。
+///
+/// ## 淘汰策略（GH #241）
+///
+/// - **DNS 应答变化**：同一 host 出现新解析地址时，该 host 的旧地址条目立即退役 （关 QUIC 连接 + 清
+///   UDP 会话）并移出缓存——轮换不累积 client。
+/// - **上限**：条目数达 [`MAX_CLIENTS`] 时淘汰最久未用的条目（同样走退役）。
 pub struct ClientManager {
-    clients: Mutex<std::collections::HashMap<String, Arc<HysteriaClient>>>,
+    clients: Mutex<std::collections::HashMap<String, CachedClient>>,
     transport: Arc<dyn HysteriaTransport>,
+    /// 单调递增使用序号（LRU 淘汰用；不取墙钟——免 Clock 端口，拨号路径更省）。
+    seq: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for ClientManager {
@@ -340,7 +381,16 @@ impl std::fmt::Debug for ClientManager {
 
 impl ClientManager {
     pub fn new(transport: Arc<dyn HysteriaTransport>) -> Self {
-        Self { clients: Mutex::new(std::collections::HashMap::new()), transport }
+        Self {
+            clients: Mutex::new(std::collections::HashMap::new()),
+            transport,
+            seq: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// 下一次使用序号（单调递增，LRU 序）。
+    fn tick(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed)
     }
 
     /// 取或建 client（对应 Go `Dial` 中 clientManager.m 查找逻辑）。
@@ -352,12 +402,36 @@ impl ClientManager {
     ) -> Arc<HysteriaClient> {
         let key = format!("{}|{}", dest.host, dest.udp_addr);
         let mut g = self.clients.lock();
-        if let Some(c) = g.get(&key) {
-            return Arc::clone(c);
+        if let Some(c) = g.get_mut(&key) {
+            c.last_used = self.tick();
+            return Arc::clone(&c.client);
         }
-        let client =
-            Arc::new(HysteriaClient::new(dest, config, quic_params, Arc::clone(&self.transport)));
-        g.insert(key, Arc::clone(&client));
+        let client = Arc::new(HysteriaClient::new(
+            dest.clone(),
+            config,
+            quic_params,
+            Arc::clone(&self.transport),
+        ));
+        // 同一 host 的旧解析地址：退役并移出（新地址已就绪，旧连接不再有未来拨号）
+        let host_prefix = format!("{}|", dest.host);
+        g.retain(|k, v| {
+            let stale = k != &key && k.starts_with(&host_prefix);
+            if stale {
+                v.client.retire();
+            }
+            !stale
+        });
+        // 跨 host 兜底上限：淘汰最久未用条目
+        while g.len() >= MAX_CLIENTS {
+            let Some(oldest) = g.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(v) = g.remove(&oldest) {
+                v.client.retire();
+            }
+        }
+        g.insert(key, CachedClient { client: Arc::clone(&client), last_used: self.tick() });
         client
     }
 
@@ -534,5 +608,119 @@ mod tests {
         let c2 = mgr.get_or_create(dest, cfg, qp);
         assert!(Arc::ptr_eq(&c1, &c2));
         assert_eq!(mgr.len(), 1);
+    }
+
+    /// 无实现 transport（拨号即 IO 错误），供 client 缓存用例。
+    struct NoConnectionTransport;
+    impl HysteriaTransport for NoConnectionTransport {
+        fn dial_and_authenticate(
+            &self,
+            _: &DialDestination,
+            _: &QuicConfig,
+            _: &str,
+            _: u64,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<Arc<dyn QuicConn>>> + Send>,
+        > {
+            Box::pin(async { Err(std::io::Error::other("no connection")) })
+        }
+
+        fn open_stream(
+            &self,
+            _: &Arc<dyn QuicConn>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<Arc<dyn QuicStream>>> + Send>,
+        > {
+            Box::pin(async { Err(std::io::Error::other("no connection")) })
+        }
+    }
+
+    /// 记录 `close_with_error` 次数的 QUIC conn 替身。
+    struct RecordingConn {
+        closes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl QuicConn for RecordingConn {
+        fn send_datagram(
+            &self,
+            _: bytes::Bytes,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn receive_datagram(
+            &self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<bytes::Bytes>> + Send>,
+        > {
+            Box::pin(async { Err(std::io::Error::other("no datagram")) })
+        }
+
+        fn close_with_error(&self, _code: u64, _reason: &str) {
+            self.closes.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn local_addr(&self) -> SocketAddr {
+            "127.0.0.1:1".parse().unwrap()
+        }
+
+        fn remote_addr(&self) -> SocketAddr {
+            "127.0.0.1:2".parse().unwrap()
+        }
+    }
+
+    fn dest_for(host: &str, addr: &str) -> DialDestination {
+        DialDestination { udp_addr: addr.parse().unwrap(), host: host.into() }
+    }
+
+    /// GH #241：同一 host 换解析地址 → 旧 client 退役（关连接 + 清 UDP 会话）并移出缓存。
+    #[tokio::test]
+    async fn client_manager_evicts_previous_address_for_same_host() {
+        let mgr = ClientManager::new(Arc::new(NoConnectionTransport));
+        let cfg = Arc::new(crate::proto_config::default_config());
+        let qp = Arc::new(QuicParams::default());
+
+        let old = mgr.get_or_create(
+            dest_for("hy.example", "127.0.0.1:443"),
+            Arc::clone(&cfg),
+            Arc::clone(&qp),
+        );
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        *old.conn.lock() = Some(Arc::new(RecordingConn { closes: Arc::clone(&closes) }));
+        *old.udp_sm.lock() = Some(UdpSessionManager::new(std::time::Duration::from_secs(60), None));
+
+        let new = mgr.get_or_create(
+            dest_for("hy.example", "127.0.0.2:443"),
+            Arc::clone(&cfg),
+            Arc::clone(&qp),
+        );
+
+        assert!(!Arc::ptr_eq(&old, &new), "新地址必须是新 client");
+        assert_eq!(mgr.len(), 1, "DNS 轮换不得累积 client");
+        assert_eq!(closes.load(Ordering::Acquire), 1, "旧 client 的 QUIC 连接必须被关闭");
+        assert!(old.udp_sm.lock().is_none(), "旧 client 的 UDP 会话泵必须被清掉");
+        assert!(
+            matches!(old.ensure_connected().await, Err(HysteriaError::Retired)),
+            "退役 client 不得重连旧地址"
+        );
+        assert!(Arc::ptr_eq(
+            &new,
+            &mgr.get_or_create(dest_for("hy.example", "127.0.0.2:443"), cfg, qp)
+        ));
+    }
+
+    /// 上限兜底：跨 host 灌入超过 `MAX_CLIENTS` 个地址时缓存不增长。
+    #[tokio::test]
+    async fn client_manager_bounds_entries() {
+        let mgr = ClientManager::new(Arc::new(NoConnectionTransport));
+        let cfg = Arc::new(crate::proto_config::default_config());
+        let qp = Arc::new(QuicParams::default());
+        for i in 0..(MAX_CLIENTS + 3) {
+            let host = format!("h{i}.example");
+            let addr = format!("127.0.0.{}:443", i + 1);
+            mgr.get_or_create(dest_for(&host, &addr), Arc::clone(&cfg), Arc::clone(&qp));
+        }
+        assert_eq!(mgr.len(), MAX_CLIENTS);
     }
 }

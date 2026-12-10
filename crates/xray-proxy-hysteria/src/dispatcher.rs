@@ -6,7 +6,7 @@
 
 use std::{
     io,
-    net::{SocketAddr, ToSocketAddrs},
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, LazyLock},
     task::{Context, Poll},
@@ -31,6 +31,7 @@ use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 use crate::{
     config::HysteriaConfig,
     protocol::{Defragger, UdpMessage, parse_body},
+    resolver::ServerResolver,
 };
 
 /// 出站泵诊断门面（nn8os 2b 同型处置：tracing 宏 → LogFacade——本项目工具链上
@@ -380,6 +381,9 @@ pub fn make_hysteria_dial_fn(
     ctx: Arc<PluginContext>,
 ) -> DialFn {
     let client_manager: Arc<OnceCell<ClientManager>> = Arc::new(OnceCell::new());
+    // TTL 有界的服务器地址解析（GH #241）：同一答案在 TTL 内复用，避免每次拨号
+    // 都换一个 client 身份把旧 QUIC endpoint 永久留在缓存里。
+    let resolver = Arc::new(ServerResolver::new(ServerResolver::DEFAULT_TTL));
     // 闭包外 clone，避免 move 闭包内重复 clone 导致 Copy trait 缺失
     let config_clone = config.clone();
     let transport_clone = Arc::clone(&transport);
@@ -390,6 +394,7 @@ pub fn make_hysteria_dial_fn(
         let config = config_clone.clone();
         let transport = Arc::clone(&transport_clone);
         let client_manager = Arc::clone(&client_manager);
+        let resolver = Arc::clone(&resolver);
         let ctx = Arc::clone(&ctx);
 
         Box::pin(async move {
@@ -400,13 +405,9 @@ pub fn make_hysteria_dial_fn(
             // resolve server address from config
             let server_addr_str = &config.server_addr;
             let server_name = &config.server_name;
-            // server_addr 可为 IP:port 或域名（真实节点如 sg.example.top）：
-            // IP 直接命中，域名经系统 DNS 解析（对齐 Go dialer 的 LookupHost 语义）
-            let udp_addr: SocketAddr = server_addr_str
-                .to_socket_addrs()
-                .map_err(|e| format!("hysteria server resolve: {e}"))?
-                .next()
-                .ok_or_else(|| "hysteria server resolve: empty result".to_string())?;
+            // server_addr 可为 IP:port 或域名：IP 直接命中，域名经解析器（TTL 内复用，
+            // 失败沿用上次成功答案）。地址变化由 ClientManager 退役旧 client。
+            let udp_addr = resolver.resolve(server_addr_str).await?;
             let dial_dest = DialDestination { udp_addr, host: server_name.clone() };
 
             let proto_config = Arc::new(ProtoConfig {
