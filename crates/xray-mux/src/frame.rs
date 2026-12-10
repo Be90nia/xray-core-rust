@@ -677,7 +677,12 @@ impl FrameMetadata {
             if meta.is_udp_target() && gid_present {
                 let mut gid = [0u8; 8];
                 gid.copy_from_slice(&body[offset..offset + 8]);
-                meta.global_id = Some(gid);
+                // Go common/mux/server.go:190：全零 GlobalID = 无 XUDP 关联。
+                // Go 客户端对普通 UDP New 也写 8 个零字节，值为零时必须落普通
+                // 会话路径，否则互不相关的零 ID 会话共享同一全局表项（GH #121）。
+                if gid != [0u8; 8] {
+                    meta.global_id = Some(gid);
+                }
             }
         } else if session_status == SessionStatus::Keep && offset < body.len() {
             // Keep 状态：检查第5字节是否为 UDP 目标
@@ -827,6 +832,33 @@ mod tests {
         let (plain_parsed, _) =
             FrameMetadata::read_from_bytes(&plain.to_bytes().unwrap()).expect("parse ok");
         assert_eq!(plain_parsed.global_id(), None);
+    }
+
+    /// GH #121：全零 GlobalID 与 Go `common/mux/server.go:190` 同语义——wire 上
+    /// 的 8 个零字节视为「无 XUDP 关联」，不得落进 XUDP 路径。带内联数据与
+    /// meta-only 两种尾形态都验，非零 ID 仍进 XUDP 路径。
+    #[test]
+    fn test_new_udp_frame_with_zero_global_id_parses_as_absent() {
+        let target = Destination::udp(Address::ipv4(Ipv4Addr::new(8, 8, 8, 8)), Port::new(53));
+        let mut meta_only = FrameMetadata::new(12, SessionStatus::New, Bitmask::default());
+        meta_only.set_target(target.clone());
+        for (id, meta) in [(11, FrameMetadata::new_session(11, target.clone())), (12, meta_only)] {
+            let mut bytes = meta.to_bytes().unwrap();
+            bytes.extend_from_slice(&[0u8; 8]);
+            let len = u16::from_be_bytes([bytes[0], bytes[1]]) + 8;
+            bytes[0..2].copy_from_slice(&len.to_be_bytes());
+            let (parsed, _) = FrameMetadata::read_from_bytes(&bytes).expect("parse should succeed");
+            assert_eq!(parsed.session_id(), id);
+            assert!(parsed.is_udp_target());
+            assert_eq!(parsed.global_id(), None, "session {id}: 全零 GlobalID 必须解析为缺席");
+        }
+
+        let gid = [1u8; 8];
+        let mut nonzero = FrameMetadata::new_session(13, target);
+        nonzero.set_global_id(gid);
+        let (parsed, _) = FrameMetadata::read_from_bytes(&nonzero.to_bytes().unwrap())
+            .expect("parse should succeed");
+        assert_eq!(parsed.global_id(), Some(&gid), "非零 GlobalID 仍进 XUDP 路径");
     }
 
     /// Reverse-mux New 帧样例：source+local 逐字节对拍 + 两种 flag 解析

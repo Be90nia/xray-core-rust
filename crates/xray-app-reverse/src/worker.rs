@@ -599,10 +599,9 @@ impl xray_mux::worker::Dispatcher for BridgeWorker {
     }
 
     /// Reverse-mux 带帧内 source/local 的 dispatch（txno④；Go server.go:166-174
-    /// 覆写 ctx inbound 后 Dispatch 等价）。管道对自建（与
-    /// [`xray_mux::worker::DispatchHandlerAdapter`] 同拓扑）：
-    /// mux 会话 ↔ (read_a/write_b)，dispatcher link ↔ (read_b/write_a)，
-    /// 帧内元数据以 "ip:port" 形态进 `AccessContext`。
+    /// 覆写 ctx inbound 后 `Dispatcher.Dispatch` 等价）：数据面 link 由
+    /// dispatcher 按连接 policy buffer 直接建（与普通路径同源；GH #74——不再
+    /// 额外套 16 KiB 控制 pipe）。帧内元数据以 "ip:port" 形态进 `AccessContext`。
     async fn dispatch_inbound(
         &self,
         dest: Destination,
@@ -614,37 +613,19 @@ impl xray_mux::worker::Dispatcher for BridgeWorker {
             return self.dispatch(dest).await;
         }
         let tag = self.tag.clone();
-        let (read_a, write_a) = pipe::new_with_option(control_pipe_option());
-        let (read_b, write_b) = pipe::new_with_option(control_pipe_option());
-        let transport_link = TransportLink::new(Box::new(read_b), Box::new(write_a));
-        let dispatcher = Arc::clone(&self.dispatcher);
-        // 闸关不可达：内部 scope 无 close 调用（错误留痕后任务自终止）。
-        // 每流 spawn 前先收割（bd 86i4h 阶段2）：条目不随流数增长。
-        xray_frame::compat::spawn_reaping(
-            &self.fx,
-            &xray_frame::compat::log(),
-            "reverse inbound dispatch",
-            async move {
-                if let Err(e) = dispatcher
-                    .dispatch_link_inbound(
-                        &dest,
-                        transport_link,
-                        Some(tag.as_str()),
-                        source.as_ref(),
-                        local.as_ref(),
-                    )
-                    .await
-                {
-                    tracing::info!(
-                        target: "xray_app_reverse",
-                        error = %e,
-                        "reverse bridge inbound dispatch failed"
-                    );
-                }
-            },
-        )
-        .expect("internal FxScope is never closed");
-        Ok(MuxLink { reader: Box::new(read_a), writer: Box::new(write_b) })
+        let link = self
+            .dispatcher
+            .dispatch_inbound(&dest, Some(tag.as_str()), source.as_ref(), local.as_ref())
+            .await
+            .map_err(|e| {
+                tracing::info!(
+                    target: "xray_app_reverse",
+                    error = %e,
+                    "reverse bridge inbound dispatch failed"
+                );
+                xray_mux::worker::DispatchError::ConnectionFailed(e.to_string())
+            })?;
+        Ok(MuxLink { reader: link.reader, writer: link.writer })
     }
 }
 

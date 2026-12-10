@@ -164,7 +164,7 @@ async fn reverse_yamux_bridge_to_portal_echo_full_chain() {
 ///   → mux ClientWorker New 帧（携带 source/local）
 ///   → carrier 管道对
 ///   → BridgeWorker（bridge 侧 ServerWorker，with_read_source_and_local）
-///   → LinkDispatch::dispatch_link_inbound（记录）
+///   → LinkDispatch::dispatch_inbound（记录）
 /// ```
 /// 断言对端收到与入站 ctx 一致的**非空** source/local——此前该通道缺失，
 /// 帧内恒无元数据。
@@ -212,19 +212,19 @@ async fn reverse_portal_dispatch_carries_source_local_to_bridge() {
             Ok(())
         }
 
-        async fn dispatch_link_inbound(
+        async fn dispatch_inbound(
             &self,
             _dest: &Destination,
-            _link: TransportLink,
             _inbound_tag: Option<&str>,
             source: Option<&Destination>,
             local: Option<&Destination>,
-        ) -> Result<(), ReverseError> {
+        ) -> Result<TransportLink, ReverseError> {
             let fmt = |d: Option<&Destination>| {
                 d.map(|x| format!("{}:{}", x.address(), x.port().value())).unwrap_or_default()
             };
             self.inbound.lock().push((fmt(source), fmt(local)));
-            Ok(())
+            let (r, w) = pipe::new();
+            Ok(TransportLink::new(Box::new(r), Box::new(w)))
         }
     }
 
@@ -290,4 +290,75 @@ async fn reverse_portal_dispatch_carries_source_local_to_bridge() {
     assert_eq!(got, ("203.0.113.7:5555".to_string(), "198.51.100.1:443".to_string()));
 
     let _ = resp_r;
+}
+
+/// GH #74：Reverse Mux 数据会话（source/local 路径）直接使用 dispatcher 返回的
+/// link。旧实现自建 16 KiB 控制 pipe，写入超过 16 KiB 且无人消费即触发无谓
+/// 背压；这里 link 上限 64 KiB，一次写 32 KiB 必须立即完成。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_dispatch_has_no_fixed_control_pipe_limit() {
+    use async_trait::async_trait;
+    use xray_app_reverse::{BridgeWorker, LinkDispatch, ReverseError};
+    use xray_buf::pipe;
+    use xray_mux::worker::Dispatcher;
+    use xray_transport::link::Link as TransportLink;
+
+    struct WideLinkDispatch;
+
+    #[async_trait]
+    impl LinkDispatch for WideLinkDispatch {
+        async fn dispatch(
+            &self,
+            _dest: &Destination,
+            _inbound_tag: Option<&str>,
+        ) -> Result<TransportLink, ReverseError> {
+            let (r, w) = pipe::new();
+            Ok(TransportLink::new(Box::new(r), Box::new(w)))
+        }
+
+        async fn dispatch_link(
+            &self,
+            _dest: &Destination,
+            _link: TransportLink,
+            _inbound_tag: Option<&str>,
+        ) -> Result<(), ReverseError> {
+            Ok(())
+        }
+
+        async fn dispatch_inbound(
+            &self,
+            _dest: &Destination,
+            _inbound_tag: Option<&str>,
+            _source: Option<&Destination>,
+            _local: Option<&Destination>,
+        ) -> Result<TransportLink, ReverseError> {
+            let (r, w) =
+                pipe::new_with_option(pipe::PipeOption { limit: 64 * 1024, ..Default::default() });
+            Ok(TransportLink::new(Box::new(r), Box::new(w)))
+        }
+    }
+
+    let worker = BridgeWorker::new("t.example.com", "bridge-tag", Arc::new(WideLinkDispatch))
+        .await
+        .expect("bridge worker");
+    let source = Destination::new(
+        Address::ipv4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+        Port::new(5555),
+        Network::TCP,
+    );
+    let dest = Destination::new(
+        Address::ipv4(std::net::Ipv4Addr::new(9, 9, 9, 9)),
+        Port::new(8080),
+        Network::TCP,
+    );
+    let mut link = Dispatcher::dispatch_inbound(worker.as_ref(), dest, Some(source), None)
+        .await
+        .expect("inbound dispatch");
+
+    let mut mb = MultiBuffer::new();
+    mb.merge_bytes(&[0u8; 32 * 1024]);
+    tokio::time::timeout(Duration::from_secs(2), link.writer.write_multi_buffer(mb))
+        .await
+        .expect("32 KiB 写入不得被 16 KiB 固定 pipe 卡住")
+        .expect("write ok");
 }

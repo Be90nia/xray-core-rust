@@ -158,19 +158,19 @@ pub trait LinkDispatch: Send + Sync {
         inbound_tag: Option<&str>,
     ) -> Result<(), ReverseError>;
 
-    /// Reverse-mux bridge 侧带帧内 source/local 的消费式 dispatch（txno④；
-    /// Go server.go:166-174 覆写 ctx inbound 的 Source/Local 后 DispatchLink）。
-    /// 默认丢弃元数据等价 [`Self::dispatch_link`]。
-    async fn dispatch_link_inbound(
+    /// 返回式带帧内 source/local 的 dispatch（txno④；Go server.go:166-174 覆写
+    /// ctx inbound 的 Source/Local 后 `Dispatcher.Dispatch`）。数据面直接复用
+    /// dispatcher 按连接 policy 建的 link，不再额外套定长控制 pipe（GH #74）。
+    /// 默认丢弃元数据，等价 [`Self::dispatch`]。
+    async fn dispatch_inbound(
         &self,
         dest: &Destination,
-        link: xray_transport::link::Link,
         inbound_tag: Option<&str>,
         source: Option<&Destination>,
         local: Option<&Destination>,
-    ) -> Result<(), ReverseError> {
+    ) -> Result<xray_transport::link::Link, ReverseError> {
         let _ = (source, local);
-        self.dispatch_link(dest, link, inbound_tag).await
+        self.dispatch(dest, inbound_tag).await
     }
 }
 
@@ -214,14 +214,13 @@ impl LinkDispatch for DefaultDispatcherAdapter {
             .map_err(|e| ReverseError::CreateBridgeWorker(e.to_string()))
     }
 
-    async fn dispatch_link_inbound(
+    async fn dispatch_inbound(
         &self,
         dest: &Destination,
-        link: xray_transport::link::Link,
         inbound_tag: Option<&str>,
         source: Option<&Destination>,
         local: Option<&Destination>,
-    ) -> Result<(), ReverseError> {
+    ) -> Result<xray_transport::link::Link, ReverseError> {
         // AccessContext.from/local 为 "ip:port" 形态（与入站协议层 peer 一致；
         // SourceIpMatcher/Access log 依赖该形态——Destination Display 的
         // "network:addr:port" 形态会让 dispatcher 的 parse_from_ip 失效）。
@@ -231,17 +230,17 @@ impl LinkDispatch for DefaultDispatcherAdapter {
             d.map(|x| format!("{}:{}", x.address(), x.port().value())).unwrap_or_default()
         };
         self.0
-            .dispatch_link(
+            .dispatch_with_access(
                 dest,
-                link,
                 &xray_app_dispatcher::default::SniffingRequest::default(),
+                inbound_tag,
+                None,
                 Some(xray_app_dispatcher::default::AccessContext {
                     inbound_tag: inbound_tag.unwrap_or_default().to_string(),
                     from: meta(source),
                     local: meta(local),
                     ..Default::default()
                 }),
-                None,
             )
             .map_err(|e| ReverseError::CreateBridgeWorker(e.to_string()))
     }
