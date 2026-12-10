@@ -295,7 +295,7 @@ use xray_proxy_http::server::HttpServer;
 /// 句柄随测试函数 drop 会让 accept 环随账本 owner 一并终止（旧自持 `Arc<FxScope>`
 /// 的环恰好掩盖了这一点）。测试关心的是 serve 路径，不是句柄析构。
 async fn spawn_http_proxy(config: ServerConfig) -> SocketAddr {
-    let proxy = HttpServer::new("http-plain-e2e", config);
+    let proxy = HttpServer::new("http-plain-e2e", config, SocketAddr::from(([127, 0, 0, 1], 0)));
     proxy.start().await.expect("start http proxy");
     let port = proxy.bound_port().await;
     assert!(port > 0, "proxy did not bind");
