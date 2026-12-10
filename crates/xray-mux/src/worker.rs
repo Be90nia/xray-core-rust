@@ -319,7 +319,11 @@ impl ServerWorker {
             TransferType::Stream
         };
         let session = Session::new(meta.session_id(), tt);
-        session.set_input(BufferedReader::new(link.reader)).await;
+        session
+            .set_input(BufferedReader::new(link.reader))
+            .await
+            .ok()
+            .expect("fresh session is never closed");
         // 会话 output 直写（Go server.go:271-277 直接使用 link.Writer，无缓
         // 冲包装）：New 内联数据即时送达 + reverse-mux Keep 即时透传。池化帧
         // payload Buffer（cap 8KB、len 常小）走 BufferedWriter 缓冲分支会滞
@@ -350,7 +354,7 @@ impl ServerWorker {
             }
             output.flush().await.ok();
         }
-        session.set_output(output).await;
+        session.set_output(output).await.ok().expect("fresh session is never closed");
         let session = match self.session_manager.add(session).await {
             Ok(session) => session,
             Err(session) => {
@@ -456,8 +460,12 @@ impl ServerWorker {
             }
         }
         let session = Session::new(meta.session_id(), TransferType::Packet);
-        session.set_input(BufferedReader::new(link.reader)).await;
-        session.set_output(output).await;
+        session
+            .set_input(BufferedReader::new(link.reader))
+            .await
+            .ok()
+            .expect("fresh session is never closed");
+        session.set_output(output).await.ok().expect("fresh session is never closed");
         let session = match self.session_manager.add(session).await {
             Ok(session) => session,
             Err(session) => {
@@ -560,8 +568,8 @@ impl ServerWorker {
             },
         };
         let session = Session::new(meta.session_id(), TransferType::Packet);
-        session.set_input(input).await;
-        session.set_output(output).await;
+        session.set_input(input).await.ok().expect("fresh session is never closed");
+        session.set_output(output).await.ok().expect("fresh session is never closed");
         let session = match self.session_manager.add(session).await {
             Ok(session) => session,
             Err(session) => {
@@ -1133,7 +1141,7 @@ mod tests {
         let session = Session::new(5, TransferType::Stream);
         let mut output = BufferedWriter::new(Box::new(FailingWriter));
         output.set_buffered(false).await.expect("disable output buffering");
-        session.set_output(output).await;
+        session.set_output(output).await.ok().expect("fresh session is never closed");
         let session = worker.session_manager.add(session).await.expect("add session");
 
         let (_r, w) = xray_buf::pipe::new();
@@ -1181,7 +1189,7 @@ mod tests {
         let session = Session::new(7, TransferType::Stream);
         let mut output = BufferedWriter::new(Box::new(GatedWriter { gate: Arc::clone(&gate) }));
         output.set_buffered(false).await.expect("disable output buffering");
-        session.set_output(output).await;
+        session.set_output(output).await.ok().expect("fresh session is never closed");
         let session = worker.session_manager.add(session).await.expect("add session");
 
         let (_r, w) = xray_buf::pipe::new();
@@ -1389,7 +1397,11 @@ mod tests {
         let mut mb = MultiBuffer::new();
         mb.merge_bytes(&b"x"[..]);
         input_w.write_multi_buffer(mb).await.unwrap();
-        session.set_input(BufferedReader::new(Box::new(input_r))).await;
+        session
+            .set_input(BufferedReader::new(Box::new(input_r)))
+            .await
+            .ok()
+            .expect("fresh session is never closed");
 
         let link_writer: Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>> =
             Arc::new(tokio::sync::Mutex::new(Some(Box::new(StalledWriter))));
@@ -2615,12 +2627,14 @@ mod tests {
             let old_reader = BufferedReader::new(Box::new(in_r));
             let interrupt = old_reader.interrupt_handle();
             let old_session = Arc::new(Session::new(60, TransferType::Packet));
-            old_session.set_input(old_reader).await;
+            old_session.set_input(old_reader).await.ok().expect("fresh session is never closed");
             old_session
                 .set_output(BufferedWriter::new(Box::new(RecordingWriter {
                     shutdown: Arc::clone(&shutdown),
                 })))
-                .await;
+                .await
+                .ok()
+                .expect("fresh session is never closed");
 
             let mut claim = manager.claim(&gid).await.expect("claim vacant GlobalID");
             let mut xudp = claim.xudp().clone();

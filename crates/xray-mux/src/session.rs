@@ -254,17 +254,30 @@ impl Session {
     /// 设置输入读取器。
     ///
     /// 对应 Go 版本 `Session.input` 的赋值。
-    pub async fn set_input(&self, reader: BufferedReader) {
+    ///
+    /// 会话已关闭时拒绝安装并**原样交还** reader（GH #70）：`close` 先置关闭
+    /// 标志再走过 I/O 槽，晚到的安装不再有清理者，必须由调用方回收。
+    pub async fn set_input(&self, reader: BufferedReader) -> Result<(), BufferedReader> {
         let mut guard = self.input.lock().await;
+        if self.is_closed() {
+            return Err(reader);
+        }
         *guard = Some(reader);
+        Ok(())
     }
 
     /// 设置输出写入器。
     ///
     /// 对应 Go 版本 `Session.output` 的赋值。
-    pub async fn set_output(&self, writer: BufferedWriter) {
+    ///
+    /// 会话已关闭时拒绝安装并原样交还 writer（GH #70，见 [`Self::set_input`]）。
+    pub async fn set_output(&self, writer: BufferedWriter) -> Result<(), BufferedWriter> {
         let mut guard = self.output.lock().await;
+        if self.is_closed() {
+            return Err(writer);
+        }
         *guard = Some(writer);
+        Ok(())
     }
 
     /// 获取输入读取器的互斥锁守护。
@@ -1111,11 +1124,11 @@ mod tests {
         // 设置 input/output
         let cursor = Cursor::new(b"hello".to_vec());
         let reader = BufferedReader::new(new_reader(cursor));
-        session.set_input(reader).await;
+        session.set_input(reader).await.ok().expect("fresh session is never closed");
 
         let buffer: Vec<u8> = Vec::new();
         let writer = BufferedWriter::new(Box::new(new_writer(buffer)));
-        session.set_output(writer).await;
+        session.set_output(writer).await.ok().expect("fresh session is never closed");
 
         // 确认已设置
         let input_guard = session.input().await;
@@ -1132,7 +1145,7 @@ mod tests {
 
         let cursor = Cursor::new(b"test data".to_vec());
         let reader = BufferedReader::new(new_reader(cursor));
-        session.set_input(reader).await;
+        session.set_input(reader).await.ok().expect("fresh session is never closed");
 
         // 关闭后输入应被中断
         session.close().await;
@@ -1176,7 +1189,7 @@ mod tests {
         mb.merge_bytes(&b"x"[..]);
         let mut writer = BufferedWriter::new(Box::new(GatedCarrier { gate }));
         writer.write_multi_buffer(mb).await.expect("预填内部缓冲");
-        session.set_output(writer).await;
+        session.set_output(writer).await.ok().expect("fresh session is never closed");
     }
 
     /// PM-13 回归（`Session::close`）：flush 卡死在 carrier 上时 output 锁必须
@@ -1290,7 +1303,11 @@ mod tests {
     async fn pipe_backed_session(id: u16) -> (xray_buf::pipe::Reader, Arc<Session>) {
         let (pipe_reader, pipe_writer) = xray_buf::pipe::new();
         let session = Arc::new(Session::new(id, TransferType::Packet));
-        session.set_output(BufferedWriter::new(Box::new(pipe_writer))).await;
+        session
+            .set_output(BufferedWriter::new(Box::new(pipe_writer)))
+            .await
+            .ok()
+            .expect("fresh session is never closed");
         (pipe_reader, session)
     }
 
@@ -1737,8 +1754,12 @@ mod tests {
         let interrupt = reader.interrupt_handle();
         let (out_r, out_w) = xray_buf::pipe::new();
         let session = Arc::new(Session::new(20, TransferType::Packet));
-        session.set_input(reader).await;
-        session.set_output(BufferedWriter::new(Box::new(out_w))).await;
+        session.set_input(reader).await.ok().expect("fresh session is never closed");
+        session
+            .set_output(BufferedWriter::new(Box::new(out_w)))
+            .await
+            .ok()
+            .expect("fresh session is never closed");
 
         let mut xudp1 = XUDP::new([1u8; 8]);
         xudp1.status = XudpStatus::Expiring;

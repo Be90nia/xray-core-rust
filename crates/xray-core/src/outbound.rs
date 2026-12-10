@@ -857,9 +857,9 @@ const GO_CONE_INBOUND_WHITELIST: [&str; 4] = ["dokodemo-door", "socks", "shadows
 /// 拨向 v1.mux.cool:9527）。底层 handler 经 [`UnderlyingSlot`] 延迟注入。
 pub struct MuxBridge {
     tag: String,
-    /// worker 选择器（直接持 Arc：`pick_internal` async 路径才能按需
-    /// bootstrap 首个 worker——`ClientManager::dispatch` 的 sync
-    /// `pick_available` 无法创建，见 xray-mux handler.rs:138 注脚）。
+    /// worker 选择器（直接持 Arc：`pick_internal` 才能按需 bootstrap 首个
+    /// worker——`ClientManager::dispatch` 的 `pick_available` 只选已建 worker，
+    /// 无法创建，见 xray-mux handler.rs:138 注脚）。
     picker: Arc<IncrementalWorkerPicker>,
     slot: UnderlyingSlot,
     /// UDP/443 skip 旁路（Go handler.go:226-228 `case "skip": goto out`）。

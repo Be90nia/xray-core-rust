@@ -250,8 +250,9 @@ async fn test_client_worker_is_full_with_max_connection() {
 
 struct AlwaysFailPicker;
 
+#[async_trait::async_trait]
 impl WorkerPicker for AlwaysFailPicker {
-    fn pick_available(&self) -> Option<Arc<ClientWorker>> {
+    async fn pick_available(&self) -> Option<Arc<ClientWorker>> {
         None
     }
 }
@@ -259,7 +260,7 @@ impl WorkerPicker for AlwaysFailPicker {
 #[tokio::test]
 async fn test_client_manager_dispatch_fails() {
     let mgr = ClientManager::new(false, Box::new(AlwaysFailPicker));
-    let result = mgr.dispatch();
+    let result = mgr.dispatch().await;
     assert!(result.is_err());
 }
 
@@ -267,8 +268,9 @@ struct SingleWorkerPicker {
     worker: Arc<ClientWorker>,
 }
 
+#[async_trait::async_trait]
 impl WorkerPicker for SingleWorkerPicker {
-    fn pick_available(&self) -> Option<Arc<ClientWorker>> {
+    async fn pick_available(&self) -> Option<Arc<ClientWorker>> {
         Some(self.worker.clone())
     }
 }
@@ -277,7 +279,7 @@ impl WorkerPicker for SingleWorkerPicker {
 async fn test_client_manager_dispatch_success() {
     let worker = loop_worker(ClientStrategy::default());
     let mgr = ClientManager::new(true, Box::new(SingleWorkerPicker { worker }));
-    let result = mgr.dispatch();
+    let result = mgr.dispatch().await;
     assert!(result.is_ok());
 }
 
