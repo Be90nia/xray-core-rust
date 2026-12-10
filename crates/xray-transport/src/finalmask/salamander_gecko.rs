@@ -11,12 +11,14 @@
 //!
 //! ## 内存限制
 //!
-//! - 全局 reassembly 表上限 4096 条（LRU 驱逐）
-//! - 每个 source 地址上限 8 条
-//! - 单条 TTL = 8 秒，后台 GC ticker = 4 秒
+//! - 全局 reassembly 表上限 4096 条，retained 预算 8 MiB（条目/字节双 cap）
+//! - 每个 source 地址上限 8 条；单条 TTL 8s，GC ticker 4s
+//! - 单条重组包 ≤ 4096；单片 payload ≤ 2048（整包上限 ÷ 分片下限）
+//! - 超限帧在建条目前丢弃：不分片、不复制、不占字节
 
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     io,
     net::SocketAddr,
     sync::{
@@ -43,6 +45,14 @@ const GECKO_MAX_PER_SOURCE: usize = 8;
 const GECKO_MAX_REASSEMBLY: usize = 4096;
 /// reassembly 缓冲区大小。
 const GECKO_BUFFER_SIZE: usize = 2048;
+/// 单条重组整包字节上限（= 接收缓冲 `UDP_SIZE`，Go `finalmask.UDPSize`）。
+const GECKO_MAX_REASSEMBLED: usize = UDP_SIZE;
+/// 单分片 payload 上限（整包上限 / 分片数下限：分片 ≥ 2 ⇒ 单片 ≤ 整包一半）。
+const GECKO_MAX_CHUNK_PAYLOAD: usize = GECKO_MAX_REASSEMBLED / GECKO_MIN_FRAGMENT_CHUNKS;
+/// 全局 retained 字节预算（条目上限 × 每包上限 = 文档承诺的 8 MiB 界）。
+const GECKO_MAX_RETAINED_BYTES: usize = GECKO_MAX_REASSEMBLY * GECKO_BUFFER_SIZE;
+/// 收发 scratch 池自留容量上界：超过即丢弃（不常驻异常大包留下的缓冲）。
+const SCRATCH_CAPACITY_LIMIT: usize = UDP_SIZE + SM_SALT_LEN;
 /// 单条 reassembly 默认最小包大小。
 const GECKO_DEFAULT_MIN_PACKET: u32 = 512;
 /// 单条 reassembly 默认最大包大小。
@@ -159,7 +169,38 @@ struct ReassemblyEntry {
     chunks: Vec<Option<Vec<u8>>>,
     received: usize,
     total: u8,
+    /// 已存分片 payload 总字节（单条聚合上限判定 + 全局账面扣减）。
+    bytes: usize,
     deadline: Instant,
+    /// 驱逐堆代际号：同一 key 被删后重插，旧堆项 seq 对不上即失效。
+    seq: u64,
+}
+
+/// 驱逐堆项。`seq` 严格单调且 deadline = 插入时刻 + TTL ⇒ seq 最小 = 到期最早
+/// （对应 Go `evictOldestLocked` 的 min deadline，但堆顶 O(log n) 而非全表 O(n) 扫）。
+struct EvictItem {
+    seq: u64,
+    key: ReassemblyKey,
+}
+
+impl PartialEq for EvictItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.seq == other.seq
+    }
+}
+
+impl Eq for EvictItem {}
+
+impl PartialOrd for EvictItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for EvictItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.seq.cmp(&other.seq)
+    }
 }
 
 /// GeckoConn 共享状态（GC task 与 conn 共享）。
@@ -167,6 +208,66 @@ struct ReassemblyEntry {
 struct GeckoState {
     reassembly: HashMap<ReassemblyKey, ReassemblyEntry>,
     per_source: HashMap<String, usize>,
+    /// 全表已存 payload 字节（新建/完成/驱逐/过期同步增减）。
+    retained_bytes: usize,
+    /// 按插入序的驱逐堆（`Reverse` ⇒ 堆顶最早插入）；旧代际项由代际校验跳过。
+    evict: BinaryHeap<Reverse<EvictItem>>,
+    next_seq: u64,
+}
+
+impl GeckoState {
+    /// 清掉堆顶已被删除/覆盖的旧代际项（GC 顺手做，堆不随正常流量增长）。
+    fn prune_evict_heap(&mut self) {
+        while let Some(Reverse(item)) = self.evict.peek() {
+            let live = self.reassembly.get(&item.key).is_some_and(|e| e.seq == item.seq);
+            if live {
+                break;
+            }
+            self.evict.pop();
+        }
+    }
+}
+
+/// 收发 scratch 池：各方向各用途各自一块（不同大小混在一池会因 LIFO 换位反复
+/// realloc），并发调用多出即新建、不阻塞 await——缓冲所有权随调用方走，不跨 await 持锁。
+#[derive(Default)]
+struct ScratchPools {
+    recv_wire: ScratchPool,
+    recv_plain: ScratchPool,
+    send_frame: ScratchPool,
+    send_wire: ScratchPool,
+}
+
+#[derive(Default)]
+struct ScratchPool {
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+impl ScratchPool {
+    /// 自留块数（一次并发调用一块，多出即新建）。
+    const SLOTS: usize = 2;
+
+    fn take(&self, len: usize) -> Vec<u8> {
+        let mut buf = self.free.lock().pop().unwrap_or_default();
+        // 不 memset：每次调用都会把要用的区间整体覆写（recv_from/obfuscate/
+        // deobfuscate），稳态长度不变时这里只是长度调整。
+        if buf.len() < len {
+            buf.resize(len, 0);
+        } else {
+            buf.truncate(len);
+        }
+        buf
+    }
+
+    fn put(&self, buf: Vec<u8>) {
+        if buf.capacity() > SCRATCH_CAPACITY_LIMIT {
+            return;
+        }
+        let mut free = self.free.lock();
+        if free.len() < Self::SLOTS {
+            free.push(buf);
+        }
+    }
 }
 
 /// Gecko PacketConn 包装（对应 Go `geckoConn`）。
@@ -178,6 +279,12 @@ pub struct GeckoConn {
     msg_id: AtomicU32,
     state: Arc<Mutex<GeckoState>>,
     gc_abort: Spawned<()>,
+    /// 单条重组包字节上限（测试可注入小值验证账面）。
+    max_reassembled: usize,
+    /// 全局 retained 字节预算（同上）。
+    retained_budget: usize,
+    /// 收发 scratch 复用池（bd #232：每包不再 alloc）。
+    scratch: ScratchPools,
     /// B6（bd t975）：GC task 唯一托管口（坑约束 5）。abort 走 `gc_abort`，
     /// scope 随 conn drop 兜底 abort（双保险）。
     // fx 仅经 drop glue 生效（JoinSet 兜底 abort），无显式读点——同 uot/TcpWorker 先例。
@@ -218,6 +325,9 @@ impl GeckoConn {
             msg_id: AtomicU32::new(0),
             state,
             gc_abort,
+            max_reassembled: GECKO_MAX_REASSEMBLED,
+            retained_budget: GECKO_MAX_RETAINED_BYTES,
+            scratch: ScratchPools::default(),
             fx,
         })
     }
@@ -247,26 +357,31 @@ impl GeckoConn {
     }
 
     /// Salamander-obfuscate 后写入 inner（对应 Go `writeObfs`）。
-    async fn write_obfs(&self, p: &[u8], addr: SocketAddr) -> io::Result<usize> {
-        let mut out = vec![0u8; p.len() + SM_SALT_LEN];
-        let n = self.obfs.obfuscate(p, &mut out);
+    ///
+    /// `wire` 是调用方复用的输出 scratch（长度 ≥ `p.len() + SM_SALT_LEN`）。
+    async fn write_obfs(&self, p: &[u8], addr: SocketAddr, wire: &mut [u8]) -> io::Result<usize> {
+        let n = self.obfs.obfuscate(p, wire);
         if n == 0 {
             return Err(io::Error::other("gecko: obfuscate produced 0"));
         }
-        self.inner.send_to(&out[..n], addr).await
+        self.inner.send_to(&wire[..n], addr).await
     }
 
     /// Salamander-deobfuscate 读取（对应 Go `readObfs`）。
     ///
+    /// `wire` 是 wire 缓冲（≥ `plain.len() + SM_SALT_LEN`），`plain` 是明文输出。
     /// 过短包（< salt）丢弃继续读。
-    async fn read_obfs(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    async fn read_obfs(
+        &self,
+        wire: &mut [u8],
+        plain: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
         loop {
-            let mut raw = vec![0u8; buf.len() + SM_SALT_LEN];
-            let (n, addr) = self.inner.recv_from(&mut raw).await?;
+            let (n, addr) = self.inner.recv_from(wire).await?;
             if n < SM_SALT_LEN {
                 continue;
             }
-            let payload_len = self.obfs.deobfuscate(&raw[..n], buf);
+            let payload_len = self.obfs.deobfuscate(&wire[..n], plain);
             if payload_len == 0 {
                 continue;
             }
@@ -275,7 +390,15 @@ impl GeckoConn {
     }
 
     /// 分片写入 QUIC 长头包（对应 Go `writeFragmented`）。
-    async fn write_fragmented(&self, p: &[u8], addr: SocketAddr) -> io::Result<usize> {
+    ///
+    /// `frame`/`wire` 是调用方复用的 scratch，跨分片/跨包不再分配。
+    async fn write_fragmented(
+        &self,
+        p: &[u8],
+        addr: SocketAddr,
+        frame: &mut [u8],
+        wire: &mut [u8],
+    ) -> io::Result<usize> {
         let chunks = Self::random_fragment_chunks();
         let chunk_size = p.len() / chunks;
         let msg_id = self.next_msg_id();
@@ -284,7 +407,6 @@ impl GeckoConn {
             let end = if i < chunks - 1 { start + chunk_size } else { p.len() };
             let chunk = &p[start..end];
             let pad_len = self.random_pad_len(chunk.len());
-            let mut frame = vec![0u8; GECKO_HEADER_SIZE + pad_len + chunk.len()];
             let n = encode_frame(
                 &FrameHeader {
                     pad_len: pad_len as u16,
@@ -293,9 +415,9 @@ impl GeckoConn {
                     total_chunks: chunks as u8,
                 },
                 chunk,
-                &mut frame,
+                frame,
             )?;
-            self.write_obfs(&frame[..n], addr).await?;
+            self.write_obfs(&frame[..n], addr, wire).await?;
         }
         Ok(p.len())
     }
@@ -303,29 +425,45 @@ impl GeckoConn {
     /// 接收并处理分片（对应 Go `acceptChunk`）。
     ///
     /// 返回 `Some(reassembled)` 当全部分片到齐，否则 `None`（继续读）。
+    /// 超限帧（单片 > 2048 / 聚合 > 4096 / 全局字节预算）在复制前拒绝。
     fn accept_chunk(
         &self,
         key: &ReassemblyKey,
         h: &FrameHeader,
         payload: &[u8],
     ) -> Option<Vec<u8>> {
+        // 协议上限：合法整包 ≤ UDP_SIZE 且分片 ≥ 2 ⇒ 单片 ≤ 2048。
+        // 在加锁/复制之前拒绝：恶意大分片既不建条目也不占字节。
+        if payload.len() > GECKO_MAX_CHUNK_PAYLOAD {
+            return None;
+        }
         let mut state = self.state.lock();
         // 已存在 → 校验 total 一致；不存在 → 新建（检查 cap）
-        let exists = state.reassembly.contains_key(key);
-        if !exists {
+        if !state.reassembly.contains_key(key) {
             if state.per_source.get(&key.addr).copied().unwrap_or(0) >= GECKO_MAX_PER_SOURCE {
                 return None;
             }
-            if state.reassembly.len() >= GECKO_MAX_REASSEMBLY {
-                evict_oldest(&mut state);
+            // 条目数与全局字节双 cap：先按插入序驱逐最旧腾位（堆顶 O(log n)），
+            // 表空仍放不下则拒绝（单片 ≤ 2048 < 预算，实际不可达）。
+            while state.reassembly.len() >= GECKO_MAX_REASSEMBLY
+                || state.retained_bytes + payload.len() > self.retained_budget
+            {
+                if !evict_oldest(&mut state) {
+                    return None;
+                }
             }
+            state.next_seq += 1;
+            let seq = state.next_seq;
+            state.evict.push(Reverse(EvictItem { seq, key: key.clone() }));
             state.reassembly.insert(
                 key.clone(),
                 ReassemblyEntry {
                     chunks: vec![None; h.total_chunks as usize],
                     received: 0,
                     total: h.total_chunks,
+                    bytes: 0,
                     deadline: xray_frame::compat::clock().now_instant() + GECKO_REASSEMBLY_TTL,
+                    seq,
                 },
             );
             *state.per_source.entry(key.addr.clone()).or_insert(0) += 1;
@@ -333,22 +471,31 @@ impl GeckoConn {
             return None;
         }
 
-        let entry =
-            state.reassembly.get_mut(key).expect("entry inserted or verified present above");
         let idx = h.chunk_idx as usize;
-        if idx >= entry.chunks.len() || entry.chunks[idx].is_some() {
+        let entry = state.reassembly.get_mut(key).expect("entry inserted or verified present");
+        let duplicate = idx >= entry.chunks.len() || entry.chunks[idx].is_some();
+        if duplicate {
+            return None;
+        }
+        if entry.bytes + payload.len() > self.max_reassembled {
+            // 聚合超上限：该 msg 已被污染，整条丢弃（重传由上层 QUIC 负责）。
+            drop_entry(&mut state, key);
             return None;
         }
         entry.chunks[idx] = Some(payload.to_vec());
         entry.received += 1;
-        if (entry.received as u8) < entry.total {
+        entry.bytes += payload.len();
+        let complete = (entry.received as u8) == entry.total;
+        let total_bytes = entry.bytes;
+        state.retained_bytes += payload.len();
+        if !complete {
             return None;
         }
 
         // 全部分片到齐 → 重组
-        let mut out = Vec::new();
-        for c in entry.chunks.drain(..).flatten() {
-            out.extend(c);
+        let mut out = Vec::with_capacity(total_bytes);
+        for c in state.reassembly[key].chunks.iter().flatten() {
+            out.extend_from_slice(c);
         }
         drop_entry(&mut state, key);
         Some(out)
@@ -389,43 +536,31 @@ impl UdpIo for GeckoConn {
         if buf.is_empty() {
             return Ok(0);
         }
-        if buf[0] & 0x80 != 0 {
+        // frame 上界 = header + 最大 padding + 单片（≥2 分片 ⇒ 单片 ≤ 整包一半）；
+        // wire 上界 = 被混淆内容 + salt。两块从池里拿、用完归还（bd #232）。
+        let frame_len = GECKO_HEADER_SIZE + self.max_pkt + buf.len().div_ceil(2);
+        let wire_len = buf.len().max(frame_len) + SM_SALT_LEN;
+        let mut frame = self.scratch.send_frame.take(frame_len);
+        let mut wire = self.scratch.send_wire.take(wire_len);
+        let result = if buf[0] & 0x80 != 0 {
             // QUIC 长头 → 分片
-            self.write_fragmented(buf, addr).await
+            self.write_fragmented(buf, addr, &mut frame, &mut wire).await
         } else {
             // QUIC 短头 → 透传（仅 Salamander 加密）
-            self.write_obfs(buf, addr).await
-        }
+            self.write_obfs(buf, addr, &mut wire).await
+        };
+        self.scratch.send_frame.put(frame);
+        self.scratch.send_wire.put(wire);
+        result
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut raw = vec![0u8; UDP_SIZE];
-        loop {
-            let (n, addr) = self.read_obfs(&mut raw).await?;
-            if n == 0 {
-                continue;
-            }
-            // 顶位 0 → 短头包/垃圾，透传给 QUIC 处理
-            if raw[0] & 0x80 == 0 {
-                let len = n.min(buf.len());
-                buf[..len].copy_from_slice(&raw[..len]);
-                return Ok((len, addr));
-            }
-            // 顶位 1 → Gecko 分片帧
-            let (header, payload_start, payload_end) = match decode_frame(&raw[..n]) {
-                Ok(v) => v,
-                Err(_) => continue, // malformed，静默丢弃
-            };
-            let key = ReassemblyKey { addr: addr.to_string(), msg_id: header.msg_id };
-            match self.accept_chunk(&key, &header, &raw[payload_start..payload_end]) {
-                Some(data) => {
-                    let len = data.len().min(buf.len());
-                    buf[..len].copy_from_slice(&data[..len]);
-                    return Ok((len, addr));
-                },
-                None => continue, // 等待更多分片
-            }
-        }
+        let mut wire = self.scratch.recv_wire.take(UDP_SIZE + SM_SALT_LEN);
+        let mut plain = self.scratch.recv_plain.take(UDP_SIZE);
+        let result = self.recv_loop(&mut wire, &mut plain, buf).await;
+        self.scratch.recv_wire.put(wire);
+        self.scratch.recv_plain.put(plain);
+        result
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -433,15 +568,52 @@ impl UdpIo for GeckoConn {
     }
 }
 
+impl GeckoConn {
+    /// `recv_from` 的重组循环（scratch 由 [`UdpIo::recv_from`] 提供并复用）。
+    async fn recv_loop(
+        &self,
+        wire: &mut [u8],
+        plain: &mut [u8],
+        out: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            let (n, addr) = self.read_obfs(wire, plain).await?;
+            if n == 0 {
+                continue;
+            }
+            // 顶位 0 → 短头包/垃圾，透传给 QUIC 处理
+            if plain[0] & 0x80 == 0 {
+                let len = n.min(out.len());
+                out[..len].copy_from_slice(&plain[..len]);
+                return Ok((len, addr));
+            }
+            // 顶位 1 → Gecko 分片帧
+            let (header, payload_start, payload_end) = match decode_frame(&plain[..n]) {
+                Ok(v) => v,
+                Err(_) => continue, // malformed，静默丢弃
+            };
+            let key = ReassemblyKey { addr: addr.to_string(), msg_id: header.msg_id };
+            match self.accept_chunk(&key, &header, &plain[payload_start..payload_end]) {
+                Some(data) => {
+                    let len = data.len().min(out.len());
+                    out[..len].copy_from_slice(&data[..len]);
+                    return Ok((len, addr));
+                },
+                None => continue, // 等待更多分片
+            }
+        }
+    }
+}
+
 // =============================================================================
 // 状态操作 helper（GC task 与 accept_chunk 共用）
 // =============================================================================
 
-/// 删除一条 reassembly 表项（同步更新 per_source 计数）。
+/// 删除一条 reassembly 表项（同步更新 per_source 与全局字节账面）。
 fn drop_entry(state: &mut GeckoState, key: &ReassemblyKey) {
-    if state.reassembly.remove(key).is_some() {
-        let dec = state.per_source.get_mut(&key.addr);
-        if let Some(count) = dec {
+    if let Some(entry) = state.reassembly.remove(key) {
+        state.retained_bytes = state.retained_bytes.saturating_sub(entry.bytes);
+        if let Some(count) = state.per_source.get_mut(&key.addr) {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 state.per_source.remove(&key.addr);
@@ -450,13 +622,28 @@ fn drop_entry(state: &mut GeckoState, key: &ReassemblyKey) {
     }
 }
 
-/// 全局 cap 触发时驱逐最旧（deadline 最早）的 entry（对应 Go `evictOldestLocked`）。
-fn evict_oldest(state: &mut GeckoState) {
-    let oldest_key =
-        state.reassembly.iter().min_by_key(|(_, e)| e.deadline).map(|(k, _)| k.clone());
-    if let Some(k) = oldest_key {
+/// 全局 cap 触发时驱逐最旧（最早插入 = 最早到期）的 entry（对应 Go
+/// `evictOldestLocked`，由全表 O(n) 扫描改为堆顶 O(log n)）。
+///
+/// 堆里的旧代际项（key 已删/已重插）跳过；返回 `false` = 表已空、无可驱逐。
+fn evict_oldest(state: &mut GeckoState) -> bool {
+    while let Some(Reverse(item)) = state.evict.pop() {
+        if state.reassembly.get(&item.key).is_some_and(|e| e.seq == item.seq) {
+            drop_entry(state, &item.key);
+            return true;
+        }
+    }
+    false
+}
+
+/// 清理过期 entry（对应 Go `gcExpired`），并顺手清掉堆顶失效项。
+fn gc_expired(state: &mut GeckoState, now: Instant) {
+    let expired: Vec<ReassemblyKey> =
+        state.reassembly.iter().filter(|(_, e)| now > e.deadline).map(|(k, _)| k.clone()).collect();
+    for k in expired {
         drop_entry(state, &k);
     }
+    state.prune_evict_heap();
 }
 
 /// 后台 GC task：周期性扫描过期 entry（对应 Go `gcLoop`）。
@@ -471,16 +658,7 @@ fn spawn_gc_task(state: Arc<Mutex<GeckoState>>, scope: &FxScope) -> Spawned<()> 
             loop {
                 interval.tick().await;
                 let mut s = state.lock();
-                let now = xray_frame::compat::clock().now_instant();
-                let expired: Vec<ReassemblyKey> = s
-                    .reassembly
-                    .iter()
-                    .filter(|(_, e)| now > e.deadline)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for k in expired {
-                    drop_entry(&mut s, &k);
-                }
+                gc_expired(&mut s, xray_frame::compat::clock().now_instant());
             }
         })
         .expect("internal FxScope is never closed")
@@ -548,6 +726,181 @@ mod tests {
             let n = GeckoConn::random_fragment_chunks();
             assert!((GECKO_MIN_FRAGMENT_CHUNKS..=GECKO_MAX_FRAGMENT_CHUNKS).contains(&n));
         }
+    }
+
+    // ===== 重组上限 / 账面（#237 / #233） =====
+
+    fn key(addr: &str, msg_id: u8) -> ReassemblyKey {
+        ReassemblyKey { addr: addr.into(), msg_id }
+    }
+
+    fn header(chunk_idx: u8, total_chunks: u8) -> FrameHeader {
+        FrameHeader { pad_len: 0, msg_id: 0, chunk_idx, total_chunks }
+    }
+
+    fn entry(seq: u64, bytes: usize, deadline: Instant) -> ReassemblyEntry {
+        ReassemblyEntry { chunks: vec![None; 2], received: 0, total: 2, bytes, deadline, seq }
+    }
+
+    /// 单片超协议上限：在建条目前丢弃（不占条目、不占字节）。
+    #[tokio::test]
+    async fn oversized_fragment_rejected_before_entry_creation() {
+        let conn = mock_conn_with_bounds(512, 1200);
+        let k = key("10.0.0.1:1", 1);
+        let payload = vec![0u8; GECKO_MAX_CHUNK_PAYLOAD + 1];
+        assert!(conn.accept_chunk(&k, &header(0, 2), &payload).is_none());
+        let state = conn.state.lock();
+        assert!(state.reassembly.is_empty(), "超限帧不得建条目");
+        assert_eq!(state.retained_bytes, 0);
+        assert!(state.evict.is_empty());
+    }
+
+    /// 分片聚合超整包上限：整条丢弃且账面归零。
+    #[tokio::test]
+    async fn aggregate_over_limit_drops_entry() {
+        let conn = mock_conn_with_bounds(512, 1200);
+        let k = key("10.0.0.2:1", 2);
+        let chunk = vec![0u8; GECKO_MAX_REASSEMBLED / 4];
+        for idx in 0..4 {
+            assert!(conn.accept_chunk(&k, &header(idx, 8), &chunk).is_none());
+        }
+        assert_eq!(conn.state.lock().retained_bytes, GECKO_MAX_REASSEMBLED);
+        // 第 5 片会让聚合达 5120 > 4096 → 整条丢弃
+        assert!(conn.accept_chunk(&k, &header(4, 8), &chunk).is_none());
+        let state = conn.state.lock();
+        assert!(state.reassembly.is_empty(), "聚合超限必须整条丢弃");
+        assert_eq!(state.retained_bytes, 0, "丢弃后字节账面归零");
+        assert!(!state.per_source.contains_key(&k.addr));
+    }
+
+    /// 满片洪泛下 retained 字节不超预算、条目数不超预算折算值。
+    #[tokio::test]
+    async fn retained_bytes_stay_within_budget_under_flood() {
+        let mut conn = mock_conn_with_bounds(512, 1200);
+        conn.retained_budget = 4 * GECKO_BUFFER_SIZE;
+        let chunk = vec![0u8; GECKO_BUFFER_SIZE];
+        for i in 0..12u8 {
+            let k = key(&format!("10.0.1.{i}:1"), i);
+            assert!(conn.accept_chunk(&k, &header(0, 2), &chunk).is_none());
+            let state = conn.state.lock();
+            assert!(state.retained_bytes <= conn.retained_budget, "retained 必须 ≤ 预算");
+            assert!(state.reassembly.len() <= 4);
+        }
+        let state = conn.state.lock();
+        assert_eq!(state.reassembly.len(), 4, "预算内恰好留 4 条");
+        assert_eq!(state.retained_bytes, 4 * GECKO_BUFFER_SIZE);
+        assert_eq!(state.per_source.len(), 4, "被驱逐 source 的计数必须清零");
+    }
+
+    /// 驱逐按插入序（= 到期序）先驱逐最旧者。
+    #[tokio::test]
+    async fn eviction_is_oldest_first() {
+        let mut conn = mock_conn_with_bounds(512, 1200);
+        conn.retained_budget = 2 * GECKO_BUFFER_SIZE;
+        let chunk = vec![0u8; GECKO_BUFFER_SIZE];
+        for i in 0..3u8 {
+            conn.accept_chunk(&key(&format!("10.0.2.{i}:1"), i), &header(0, 2), &chunk);
+        }
+        let state = conn.state.lock();
+        assert!(!state.reassembly.contains_key(&key("10.0.2.0:1", 0)), "最早插入者先被驱逐");
+        assert!(state.reassembly.contains_key(&key("10.0.2.1:1", 1)));
+        assert!(state.reassembly.contains_key(&key("10.0.2.2:1", 2)));
+    }
+
+    /// 旧代际堆项（同 key 已重插）不得驱逐 live 条目，也不得重复计数。
+    #[tokio::test]
+    async fn stale_heap_generation_never_evicts_live_reinsertion() {
+        let conn = mock_conn_with_bounds(512, 1200);
+        let k = key("10.0.3.1:1", 1);
+        let mut state = conn.state.lock();
+        state.evict.push(Reverse(EvictItem { seq: 1, key: k.clone() }));
+        state.evict.push(Reverse(EvictItem { seq: 2, key: k.clone() }));
+        state.reassembly.insert(
+            k.clone(),
+            entry(2, 0, xray_frame::compat::clock().now_instant() + GECKO_REASSEMBLY_TTL),
+        );
+        state.per_source.insert(k.addr.clone(), 1);
+        // 第一轮：跳过 stale(seq=1)，驱逐 live(seq=2)
+        assert!(evict_oldest(&mut state));
+        assert!(state.reassembly.is_empty());
+        // 第二轮只剩已失效旧项：必须报告无可驱逐
+        assert!(!evict_oldest(&mut state));
+        assert_eq!(state.retained_bytes, 0);
+    }
+
+    /// 过期清理：字节/条目/堆账面同步归零。
+    #[tokio::test]
+    async fn gc_expiry_updates_accounting_and_prunes_heap() {
+        let conn = mock_conn_with_bounds(512, 1200);
+        let k = key("10.0.4.1:1", 1);
+        let now = xray_frame::compat::clock().now_instant();
+        let mut state = conn.state.lock();
+        state.next_seq = 1;
+        state.evict.push(Reverse(EvictItem { seq: 1, key: k.clone() }));
+        state.reassembly.insert(k.clone(), entry(1, 100, now - Duration::from_secs(1)));
+        state.per_source.insert(k.addr.clone(), 1);
+        state.retained_bytes = 100;
+
+        gc_expired(&mut state, now);
+
+        assert!(state.reassembly.is_empty());
+        assert_eq!(state.retained_bytes, 0);
+        assert!(state.per_source.is_empty());
+        assert!(state.evict.is_empty(), "过期项对应的堆项必须被清掉");
+    }
+
+    // ===== scratch 复用（#232） =====
+
+    #[test]
+    fn scratch_pool_reuses_same_allocation() {
+        let pool = ScratchPool::default();
+        let a = pool.take(64);
+        let ptr = a.as_ptr();
+        pool.put(a);
+        let b = pool.take(64);
+        assert_eq!(b.as_ptr(), ptr, "take/put 必须复用同一块分配");
+        assert_eq!(b, vec![0u8; 64]);
+        pool.put(b);
+        pool.put(Vec::with_capacity(SCRATCH_CAPACITY_LIMIT + 1));
+        assert_eq!(pool.free.lock().len(), 1, "超上界缓冲不常驻");
+    }
+
+    /// 并发收发 + 分片长头突发：scratch 复用不得串包/损坏。
+    #[tokio::test]
+    async fn gecko_roundtrip_fragmented_burst_reuses_scratch_without_corruption() {
+        use tokio::net::UdpSocket;
+
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cfg = GeckoConfig { password: "burst-password".into(), ..Default::default() };
+        let gecko_client = cfg.wrap_packet_conn_client(Box::new(client), 0, 0).unwrap();
+        let gecko_server = cfg.wrap_packet_conn_server(Box::new(server), 0, 0).unwrap();
+
+        // 覆盖短包到协议上限（4096）与分片/聚合边界。
+        let lens = [64usize, 300, 1000, 2000, 3000, 4096];
+        let packet = |i: usize, len: usize| {
+            let mut plain = vec![0u8; len];
+            plain[0] = 0x80 | (i as u8 & 0x3F);
+            for (j, b) in plain.iter_mut().enumerate().skip(1) {
+                *b = (j.wrapping_mul(31).wrapping_add(i)) as u8;
+            }
+            plain
+        };
+
+        let sender = async {
+            for (i, len) in lens.iter().copied().enumerate() {
+                gecko_client.send_to(&packet(i, len), server_addr).await.unwrap();
+            }
+        };
+        let receiver = async {
+            let mut buf = vec![0u8; UDP_SIZE];
+            for (i, len) in lens.iter().copied().enumerate() {
+                let (n, _) = gecko_server.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], &packet(i, len)[..], "第 {i} 包被 scratch 复用损坏");
+            }
+        };
+        tokio::join!(sender, receiver);
     }
 
     #[tokio::test]
