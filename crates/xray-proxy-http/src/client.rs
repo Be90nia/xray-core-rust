@@ -17,7 +17,10 @@ use xray_transport::{
     dialer::{StreamSettings, dial},
 };
 
-use crate::config::Account;
+use crate::{
+    config::Account,
+    h2_pool::{H2Pool, H2Tunnel},
+};
 
 /// 出站配置解析期诊断门面（坑约束 10：裸 tracing 事件被 L3 闸禁；域 = "http"，
 /// target 钉死 `xray_frame::http` + mask_secrets）。
@@ -232,9 +235,23 @@ pub fn parse_http_config(data: &[u8]) -> Result<HttpOutboundConfig, String> {
 ///
 /// 不会 panic；任何错误以 `Err(String)` 返回。
 pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext>) -> DialFn {
+    // GH #203/#609：一条出站 handler 一个 h2 池——等价 Go `cachedH2Conns` 的
+    // 单条目缓存，但按出站隔离（端点/TLS/认证/socket 策略不同的出站各自成池，
+    // 连接永不跨安全身份共享）。驱动任务归池条目（不再挂插件级 scope）。
+    let pool = Arc::new(H2Pool::new("http-h2-outbound", ctx.log().clone()));
+    pool.watch_shutdown(&ctx);
+    build_dial_fn(config, ctx, pool)
+}
+
+fn build_dial_fn(
+    config: Arc<HttpOutboundConfig>,
+    ctx: Arc<PluginContext>,
+    pool: Arc<H2Pool>,
+) -> DialFn {
     Arc::new(move |dest: &Destination| {
         let config = Arc::clone(&config);
         let ctx = Arc::clone(&ctx);
+        let pool = Arc::clone(&pool);
         let target_host = dest.address().to_string();
         let target_port = dest.port().value();
         Box::pin(async move {
@@ -290,6 +307,13 @@ pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext
                 config.stream_settings.as_ref().map(|s| s.socket_options()).unwrap_or_default();
             let log_ctx = format!("proxy={server_dest} target={host_port}");
             let tunneled = xray_transport::retry::exponential_backoff(5, 100, || async {
+                // GH #203：已有健康 h2 连接时直接在其上开一条新 CONNECT 流——零
+                // TCP/TLS/h2 握手，多目标共用一条连接（HTTP/2 多路复用）。连接级
+                // 失败由 open_connect 淘汰该连接，重试环下一轮重新拨号。
+                if let Some(entry) = pool.reusable() {
+                    let tunnel = pool.open_connect(&entry, &host_port, &req_headers).await?;
+                    return Ok(Tunneled::H2(tunnel));
+                }
                 let mut conn: Box<dyn Connection> = match &config.stream_settings {
                     Some(s) => dial(&server_dest, s, &sockopt)
                         .await
@@ -304,18 +328,14 @@ pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext
                 let alpn = conn.negotiated_alpn().map(<[u8]>::to_vec);
                 match alpn.as_deref() {
                     Some(b"h2") => {
-                        let (status, send, recv, ra, la) =
-                            connect_h2(&ctx, conn, &host_port, &req_headers).await?;
-                        Ok(Tunneled::H2 { status, send, recv, remote_addr: ra, local_addr: la })
+                        Ok(Tunneled::H2(connect_h2(&pool, conn, &host_port, &req_headers).await?))
                     },
                     Some(proto) if !proto.is_empty() && proto != b"http/1.1" => Err(format!(
                         "negotiated unsupported application layer protocol: {}",
                         String::from_utf8_lossy(proto)
                     )),
                     _ if config.h2 => {
-                        let (status, send, recv, ra, la) =
-                            connect_h2(&ctx, conn, &host_port, &req_headers).await?;
-                        Ok(Tunneled::H2 { status, send, recv, remote_addr: ra, local_addr: la })
+                        Ok(Tunneled::H2(connect_h2(&pool, conn, &host_port, &req_headers).await?))
                     },
                     _ => {
                         let (head, total) =
@@ -330,16 +350,19 @@ pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext
             // （GH #614/#624/#628）；h2 状态码在 response.await 后已取得。
             // 两者都在重试环外做 200 校验（cjwc G5：响应内容性失败不重试）。
             let conn: Box<dyn Connection> = match tunneled {
-                Tunneled::H2 { status, send, recv, remote_addr, local_addr } => {
-                    if status != http::StatusCode::OK {
-                        return Err(format!("http CONNECT proxy returned non-200: {status}"));
+                Tunneled::H2(tunnel) => {
+                    if tunnel.status != http::StatusCode::OK {
+                        return Err(format!(
+                            "http CONNECT proxy returned non-200: {}",
+                            tunnel.status
+                        ));
                     }
                     Box::new(H2TunnelConn {
-                        send_stream: send,
-                        recv_stream: recv,
+                        send_stream: tunnel.send,
+                        recv_stream: tunnel.recv,
                         read_buf: None,
-                        remote_addr,
-                        local_addr,
+                        remote_addr: tunnel.remote_addr,
+                        local_addr: tunnel.local_addr,
                     })
                 },
                 Tunneled::H1 { conn, head, total } => {
@@ -388,14 +411,8 @@ pub fn make_http_dial_fn(config: Arc<HttpOutboundConfig>, ctx: Arc<PluginContext
 enum Tunneled {
     /// HTTP/1.1 文本 CONNECT 已发、响应头块已收全（`head[..total]`）。
     H1 { conn: Box<dyn Connection>, head: Vec<u8>, total: usize },
-    /// h2 CONNECT 已应答；streams 待状态校验后装配成 [`H2TunnelConn`]。
-    H2 {
-        status: http::StatusCode,
-        send: h2::SendStream<bytes::Bytes>,
-        recv: h2::RecvStream,
-        remote_addr: Option<std::net::SocketAddr>,
-        local_addr: Option<std::net::SocketAddr>,
-    },
+    /// h2 CONNECT 已应答；流待状态校验后装配成 [`H2TunnelConn`]（连接留池复用）。
+    H2(H2Tunnel),
 }
 
 /// HTTP/1.1 文本 CONNECT：发请求 → 读响应头至 `\r\n\r\n`（4KB 帽）。
@@ -448,7 +465,7 @@ async fn connect_h1(
     Ok((buf, total))
 }
 
-/// h2 CONNECT 隧道建立：h2 客户端直驱 → CONNECT 请求 → SendStream/RecvStream
+/// h2 CONNECT 隧道建立（新拨连接）：h2 握手 → 连接交池 → 其上开 CONNECT 流
 /// （调用方在 200 校验后装配成 [`H2TunnelConn`]，Go `connectHTTP2`/`newHTTP2Conn`
 /// 同构）。
 ///
@@ -461,64 +478,32 @@ async fn connect_h1(
 /// nav 伪装），不发 `Proxy-Connection`（连接性头 h2 禁传，Go 仅 connectHTTP1
 /// 设置）。h2 流控窗口对齐 splithttp dialer（缺省 2MB 窗在长肥管道成吞吐钉）。
 ///
-/// Go 还按 destination 缓存 h2 ClientConn（cachedH2Conns）复用连接；此处每次
-/// 拨号新建 h2 连接（池化留待框架层统一处理）。
+/// 连接驱动归池条目（[`H2Pool`]），后续隧道的 CONNECT 流走
+/// [`H2Pool::open_connect`] 复用同一条连接（GH #203/#609）。
 async fn connect_h2(
-    ctx: &PluginContext,
+    pool: &H2Pool,
     conn: Box<dyn Connection>,
     host_port: &str,
     req_headers: &[(String, String)],
-) -> Result<
-    (
-        http::StatusCode,
-        h2::SendStream<bytes::Bytes>,
-        h2::RecvStream,
-        Option<std::net::SocketAddr>,
-        Option<std::net::SocketAddr>,
-    ),
-    String,
-> {
+) -> Result<H2Tunnel, String> {
     let remote_addr = conn.remote_addr().ok().flatten();
     let local_addr = conn.local_addr().ok().flatten();
 
     let mut builder = h2::client::Builder::new();
     builder.initial_window_size(32 * 1024 * 1024).initial_connection_window_size(32 * 1024 * 1024);
-    let (mut h2, conn_driver) = builder
+    let (send_request, conn_driver) = builder
         .handshake::<Box<dyn Connection>, bytes::Bytes>(conn)
         .await
         .map_err(|e| format!("h2 handshake: {e}"))?;
-    // 任务内日志只持克隆门面（spawn 的 future 不得借用 ctx）。
-    let driver_log = ctx.log().clone();
-    let driver_task = ctx.spawn(async move {
+    // 任务内日志只持克隆门面（spawn 的 future 不得借用宿主）。
+    let driver_log = pool.log().clone();
+    let driver = pool.spawn_driver(async move {
         if let Err(e) = conn_driver.await {
             driver_log.debug(format!("h2 connection driver ended (error={e})"));
         }
-    });
-    // 拒发（闸关停机 / 容量触顶）typed 上抛：驱动任务缺位 = h2 连接
-    // 无人驱动（静默死连接），禁 panic。
-    driver_task.map_err(|err| format!("h2 connection driver spawn rejected: {err}"))?;
-
-    let mut req_builder = http::Request::builder().method(http::Method::CONNECT).uri(host_port);
-    let headers = req_builder
-        .headers_mut()
-        .ok_or_else(|| format!("h2 CONNECT invalid authority: {host_port}"))?;
-    // `HeaderMap::insert` 即 Set 替换语义（GH #627 h2 侧）：配置头与生成的
-    // Proxy-Authorization 同名时以配置值为准（Go req.Header.Set 同序）。
-    for (k, v) in req_headers {
-        let name = http::HeaderName::from_bytes(k.as_bytes())
-            .map_err(|e| format!("h2 header name '{k}': {e}"))?;
-        let value = http::HeaderValue::from_str(v)
-            .map_err(|e| format!("h2 header '{k}' value '{v}': {e}"))?;
-        headers.insert(name, value);
-    }
-    let request = req_builder.body(()).map_err(|e| format!("h2 build CONNECT request: {e}"))?;
-
-    // eos=false：CONNECT 双向隧道，END_STREAM 由 poll_shutdown 发出
-    // （Go：req.Body = io.Pipe，Close 时 pipe 写端关闭同语义）。
-    let (response, send_stream) =
-        h2.send_request(request, false).map_err(|e| format!("h2 send CONNECT: {e}"))?;
-    let response = response.await.map_err(|e| format!("h2 CONNECT response: {e}"))?;
-    Ok((response.status(), send_stream, response.into_body(), remote_addr, local_addr))
+    })?;
+    let entry = pool.install(send_request, driver, remote_addr, local_addr)?;
+    pool.open_connect(&entry, host_port, req_headers).await
 }
 
 /// h2 CONNECT 隧道连接（Go proxy/http/client.go `http2Conn` 同构）：
@@ -1316,6 +1301,166 @@ mod tests {
             conn.read_exact(&mut buf).await.unwrap();
             assert_eq!(buf, msg, "h2 tunnel echo roundtrip mismatch");
         }
+    }
+
+    /// 本地 h2 CONNECT 回显代理（GH #203/#609 回归夹具）：计数 accept / 连接关闭，
+    /// 收集每条 serve 任务句柄（测试可 abort 模拟对端掉线）。
+    struct EchoProxy {
+        port: u16,
+        accepts: Arc<std::sync::atomic::AtomicUsize>,
+        closed: Arc<std::sync::atomic::AtomicUsize>,
+        conns: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    }
+
+    async fn spawn_echo_proxy() -> EchoProxy {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use http_body_util::Empty;
+        use hyper::{Request, body::Incoming, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let accepts_srv = Arc::clone(&accepts);
+        let closed_srv = Arc::clone(&closed);
+        let conns_srv = Arc::clone(&conns);
+        xray_common::testing::spawn("h2-pool-echo-accept", async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let io = TokioIo::new(sock);
+                let service = service_fn(|req: Request<Incoming>| async move {
+                    assert_eq!(req.method(), &hyper::Method::CONNECT, "proxy 只收 CONNECT");
+                    xray_common::testing::spawn("h2-pool-echo-tunnel", async move {
+                        if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                            let mut io = TokioIo::new(upgraded);
+                            let mut buf = [0u8; 8192];
+                            loop {
+                                match io.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if io.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    });
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(hyper::StatusCode::OK)
+                            .body(Empty::<bytes::Bytes>::new())
+                            .unwrap(),
+                    )
+                });
+                let closed_conn = Arc::clone(&closed_srv);
+                let handle = xray_common::testing::spawn("h2-pool-echo-conn", async move {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, service)
+                        .await;
+                    closed_conn.fetch_add(1, Ordering::SeqCst);
+                });
+                conns_srv.lock().unwrap().push(handle);
+            }
+        });
+        EchoProxy { port, accepts, closed, conns }
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(cond(), "condition not reached within 2s");
+    }
+
+    fn h2_dial_fn(port: u16, ctx: Arc<PluginContext>) -> DialFn {
+        let mut cfg =
+            HttpOutboundConfig::new(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(port));
+        cfg.h2 = true;
+        make_http_dial_fn(Arc::new(cfg), ctx)
+    }
+
+    async fn echo_over(conn: &mut Box<dyn Connection>, msg: &[u8]) {
+        conn.write_all(msg).await.unwrap();
+        conn.flush().await.unwrap();
+        let mut buf = vec![0u8; msg.len()];
+        conn.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, msg, "h2 隧道回显不符");
+    }
+
+    /// GH #203：两个不同目标的 CONNECT 隧道共用**一条** h2 传输，各自独立流。
+    #[tokio::test]
+    async fn h2_tunnels_share_one_connection_across_targets() {
+        use std::sync::atomic::Ordering;
+
+        let proxy = spawn_echo_proxy().await;
+        let dial_fn = h2_dial_fn(proxy.port, test_ctx());
+        let dest_a = Destination::tcp(Address::new_domain("a.example.com"), Port::new(443));
+        let dest_b = Destination::tcp(Address::new_domain("b.example.com"), Port::new(443));
+        let mut a = dial_fn(&dest_a).await.expect("first tunnel must establish");
+        let mut b = dial_fn(&dest_b).await.expect("second tunnel must reuse the connection");
+        echo_over(&mut a, b"tunnel-a").await;
+        echo_over(&mut b, b"tunnel-b").await;
+        // A 关掉后 B 照常（RST 只作用本流）
+        drop(a);
+        echo_over(&mut b, b"tunnel-b-again").await;
+        assert_eq!(proxy.accepts.load(Ordering::SeqCst), 1, "两个目标必须共用一条 h2 连接");
+    }
+
+    /// GH #609：连接级失败（对端断链）后陈旧连接被淘汰，下一次拨号重建。
+    #[tokio::test]
+    async fn h2_pool_reconnects_after_connection_loss() {
+        use std::sync::atomic::Ordering;
+
+        let proxy = spawn_echo_proxy().await;
+        let dial_fn = h2_dial_fn(proxy.port, test_ctx());
+        let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
+        let mut first = dial_fn(&dest).await.expect("first tunnel must establish");
+        echo_over(&mut first, b"before-loss").await;
+        // 对端硬断：serve 任务 abort ⇒ 连接关闭，客户端驱动终局
+        for handle in proxy.conns.lock().unwrap().drain(..) {
+            handle.abort();
+        }
+        drop(first);
+        let mut second = dial_fn(&dest).await.expect("stale connection must be replaced");
+        echo_over(&mut second, b"after-loss").await;
+        assert_eq!(proxy.accepts.load(Ordering::SeqCst), 2, "陈旧连接淘汰后必须重新拨号");
+    }
+
+    /// GH #609：池关闭即中止连接驱动并释放传输，不残留无主驱动任务。
+    #[tokio::test]
+    async fn h2_pool_close_releases_driver_and_socket() {
+        use std::sync::atomic::Ordering;
+
+        let proxy = spawn_echo_proxy().await;
+        let ctx = test_ctx();
+        let pool = Arc::new(H2Pool::new("test-h2-pool", ctx.log().clone()));
+        let mut cfg = HttpOutboundConfig::new(
+            Address::ipv4(std::net::Ipv4Addr::LOCALHOST),
+            Port::new(proxy.port),
+        );
+        cfg.h2 = true;
+        let dial_fn = build_dial_fn(Arc::new(cfg), ctx, Arc::clone(&pool));
+        let dest = Destination::tcp(Address::new_domain("target.example.com"), Port::new(443));
+        let mut conn = dial_fn(&dest).await.expect("tunnel must establish");
+        echo_over(&mut conn, b"alive").await;
+        assert_eq!(pool.active_drivers(), 1, "连接驱动归池条目");
+        drop(conn);
+
+        pool.close(std::time::Duration::from_secs(5)).await;
+        assert_eq!(pool.active_drivers(), 0, "池关闭后不得残留驱动任务");
+        assert!(pool.reusable().is_none(), "关闸后不得再交出连接");
+        wait_until(|| proxy.closed.load(Ordering::SeqCst) > 0).await;
     }
 
     #[tokio::test(start_paused = true)]

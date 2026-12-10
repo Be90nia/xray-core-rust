@@ -24,6 +24,7 @@
 pub mod client;
 pub mod config;
 pub mod error;
+mod h2_pool;
 // P2 批次 B 插件化（A1）：L1/L4 面，wire 零改动。
 pub mod plugin;
 pub mod server;
