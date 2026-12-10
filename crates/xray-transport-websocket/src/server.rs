@@ -423,7 +423,10 @@ impl WsListener {
             conn.start_heartbeat(Duration::from_secs(heartbeat_secs as u64));
         }
         if !early_data.is_empty() {
-            conn.read_buf.extend(&early_data);
+            // 刚构造的连接读缓冲必空；early data 是握手后的首个逻辑消息。
+            debug_assert!(conn.read_msg.is_none(), "fresh connection must have no pending message");
+            conn.read_msg = Some(bytes::Bytes::from(early_data.clone()));
+            conn.read_pos = 0;
         }
         Ok(AcceptedConn {
             conn: Box::new(conn) as Box<dyn Connection>,

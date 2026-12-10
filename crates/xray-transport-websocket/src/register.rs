@@ -394,30 +394,77 @@ fn pool_key_for(
     .normalized()
 }
 
-/// 实际拨号：解析 wsSettings → tls config → 池查询/拨号 → 包装为 Connection。
+/// 惰性拨号参数（GH #211）：TLS 客户端配置的构建（自定义根 / pin / 客户端
+/// 证书 / 系统信任库解析）推迟到**真正要拨号**时。
+///
+/// 池命中路径交付的是已握手连接，配置再建一份纯属白付（`build_client_config`
+/// 每次都要拷信任根，`useSystemCA` 还要读整份 OS 信任库）；补拨任务也要先过
+/// `begin_preconnect` 名额闸门才值得建。
+#[derive(Clone)]
+struct LazyDialParams {
+    config: Config,
+    destination: Destination,
+    /// `streamSettings.security`（`tls`/`reality`/空）。
+    security: String,
+    /// `tlsSettings` 原文（信任根 / verifier / ALPN 伪装解析用）。
+    security_json: Option<serde_json::Value>,
+    /// 缺省 SNI = dest 地址（与 Go `serverName = dest address` 一致）。
+    default_sni: String,
+    tls_server_name: Option<String>,
+    fingerprint: Option<String>,
+    tcpmask: Arc<xray_transport::finalmask::TcpmaskManager>,
+    sockopt: xray_transport::sockopt::SocketOptions,
+}
+
+impl LazyDialParams {
+    /// 构建一次 [`DialParams`]（含 TLS 客户端配置）；只在真要拨号时调用。
+    fn build(&self) -> io::Result<DialParams> {
+        Ok(DialParams {
+            config: self.config.clone(),
+            destination: self.destination.clone(),
+            tls_config: ws_tls_config(
+                &self.security,
+                self.security_json.as_ref(),
+                &self.default_sni,
+            )?,
+            tls_server_name: self.tls_server_name.clone(),
+            fingerprint: self.fingerprint.clone(),
+            security_json: self.security_json.clone(),
+            tcpmask: Some(Arc::clone(&self.tcpmask)),
+            sockopt: self.sockopt.clone(),
+        })
+    }
+}
+
+/// WS 客户端 TLS 配置：`build_client_config` + Go `websocket/dialer.go` 的
+/// `tls.WithNextProto("http/1.1")`。
+///
+/// ALPN 只留 `http/1.1`：WS upgrade 是 HTTP/1.1 语义；默认 ALPN 含 "h2" 时 CDN
+/// （Cloudflare）会协商 h2，随后 tungstenite 发 HTTP/1.1 upgrade 被 h2 帧流
+/// 打断（httparse: invalid HTTP version）。
+fn ws_tls_config(
+    security: &str,
+    security_json: Option<&serde_json::Value>,
+    server_name: &str,
+) -> io::Result<Option<Arc<rustls::ClientConfig>>> {
+    let mut tls_config =
+        xray_tls::client_config::build_client_config(security, security_json, server_name)?;
+    if let Some(cfg) = tls_config.as_mut() {
+        if let Some(c) = Arc::get_mut(cfg) {
+            c.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
+    }
+    Ok(tls_config)
+}
+
+/// 实际拨号：解析 wsSettings → 池查询/拨号 → 包装为 Connection。
+/// （TLS 配置在真拨号前才构建，见 [`LazyDialParams`]。）
 async fn dial_ws(
     dest: &Destination,
     sockopt: &xray_transport::sockopt::SocketOptions,
     settings: &StreamSettings,
 ) -> io::Result<Box<dyn Connection>> {
     let config = parse_ws_config(settings.transport_json.as_ref())?;
-
-    // 默认 SNI 用 dest 地址（与 Go `serverName = dest address` 一致）。
-    let default_sni = dest.address().to_string();
-    let mut tls_config = xray_tls::client_config::build_client_config(
-        &settings.security,
-        settings.security_json.as_ref(),
-        &default_sni,
-    )?;
-    // Go websocket/dialer.go：`tls.WithNextProto("http/1.1")`——WS upgrade 是
-    // HTTP/1.1 语义；默认 ALPN 含 "h2" 时 CDN（Cloudflare）会协商 h2，随后
-    // tungstenite 发 HTTP/1.1 upgrade 被 h2 帧流打断（httparse: invalid HTTP version）。
-    if let Some(cfg) = tls_config.as_mut() {
-        if let Some(c) = std::sync::Arc::get_mut(cfg) {
-            c.alpn_protocols = vec![b"http/1.1".to_vec()];
-        }
-    }
-
     let tls_server_name = security_str(settings, "serverName");
     let fingerprint = security_str(settings, "fingerprint");
 
@@ -427,21 +474,24 @@ async fn dial_ws(
     let tcpmask = xray_transport::finalmask::shared_tcpmask_manager_from_json(
         settings.finalmask_json.as_ref(),
     )?;
+    let lazy = LazyDialParams {
+        config,
+        destination: dest.clone(),
+        security: settings.security.clone(),
+        security_json: settings.security_json.clone(),
+        default_sni: dest.address().to_string(),
+        tls_server_name,
+        fingerprint,
+        tcpmask,
+        sockopt: sockopt.clone(),
+    };
 
     // Go dialer.go:24-33 + 168-221 delayDialConn：Ed > 0 时拨号推迟到首次
     // Write，首包 ≤ Ed 以 early data 进握手头（0-RTT），Read 阻塞至拨号完成。
-    if config.ed > 0 {
-        let ed = config.ed;
-        let params = DialParams {
-            config,
-            destination: dest.clone(),
-            tls_config,
-            tls_server_name,
-            fingerprint,
-            security_json: settings.security_json.clone(),
-            tcpmask: Some(Arc::clone(&tcpmask)),
-            sockopt: sockopt.clone(),
-        };
+    if lazy.config.ed > 0 {
+        let ed = lazy.config.ed;
+        // ED 路径必拨号：立即构建，配置错误仍在 dial 期（而非首写）暴露。
+        let params = lazy.build()?;
         let factory: DialFactory = Arc::new(move |ed_bytes| {
             let params = params.clone();
             Box::pin(async move {
@@ -458,29 +508,20 @@ async fn dial_ws(
     // `wsSettings.poolSize: 0` 关池（需严格对齐 Go 无池时用）。key 必须包含
     // 全部握手可见差异（host/port/path/SNI/指纹/有效 Host header/TLS 身份），
     // 构造点唯一 = [`pool_key_for`]（GH #210）。
-    let pool_key = pool_key_for(dest, settings, &config, !tcpmask.tcpmasks.is_empty());
+    let pool_key = pool_key_for(dest, settings, &lazy.config, !lazy.tcpmask.tcpmasks.is_empty());
     let pool = global_pool();
     // 首次解析到 wsSettings 时按 Config::pool_size 重新配置全局池；后续 inbound
     // 配置变更不传播（单进程池容量固定）。
-    if config.pool_size > 0 && !pool.config_initialized() {
-        pool.init_config(config.pool_size as usize);
+    if lazy.config.pool_size > 0 && !pool.config_initialized() {
+        pool.init_config(lazy.config.pool_size as usize);
     }
-    let pool_enabled = config.pool_size > 0 && pool.enabled();
-    let dial_params = DialParams {
-        config,
-        destination: dest.clone(),
-        tls_config,
-        tls_server_name,
-        fingerprint,
-        security_json: settings.security_json.clone(),
-        tcpmask: Some(Arc::clone(&tcpmask)),
-        sockopt: sockopt.clone(),
-    };
+    let pool_enabled = lazy.config.pool_size > 0 && pool.enabled();
 
     if pool_enabled {
         // 只取预连接（握手完成、零内层字节）；交付即触发后台补拨维持库存。
+        // 命中路径**不构建** TLS 配置（GH #211）——配置只在真拨号时付一次。
         if let Some(cached) = pool.try_acquire(&pool_key).await {
-            spawn_replenish(&pool, &pool_key, dial_params);
+            spawn_replenish(&pool, &pool_key, lazy.clone());
             // finalmask 已在拨号内（TLS/WS 握手前）套上——直接交付，禁二次 wrap。
             return Ok(cached);
         }
@@ -488,6 +529,7 @@ async fn dial_ws(
 
     // 预连接未命中 / 池未启用：现拨（finalmask 在 dial 内 TLS/WS 握手前套上，
     // 首字节 = mask 头，Go dialer.go:49-62 层序）。
+    let dial_params = lazy.build()?;
     let raw_conn = dial_with_params(dial_params.clone(), None).await.map_err(io::Error::other)?;
 
     // 交付后 burst 补拨：缓存未命中说明池空，burst 触发并行拨号尽快填到
@@ -495,7 +537,7 @@ async fn dial_ws(
     // 缓存命中后 + delayDial（ED）路径不调用 burst——前者浪费 spawn，后者
     // 由 [`register_dialer`] 后续 dial_ws 触发各自的 replenish。
     if pool_enabled {
-        spawn_replenish_burst(&pool, &pool_key, dial_params);
+        spawn_replenish_burst(&pool, &pool_key, lazy);
     }
     Ok(Box::new(raw_conn))
 }
@@ -504,7 +546,7 @@ async fn dial_ws(
 ///
 /// 预连接尽力而为：补拨失败不影响交付路径（caller 已拿到连接），失败原因
 /// debug 记录；名额在任务内 begin/end 配对，不漏记。
-fn spawn_replenish(pool: &Arc<WsConnectionPool>, key: &PoolKey, params: DialParams) {
+fn spawn_replenish(pool: &Arc<WsConnectionPool>, key: &PoolKey, lazy: LazyDialParams) {
     let pool = pool.clone();
     let key = key.clone();
     // §3.5.6 托管接线：池为进程级单例（global_pool LazyLock），补拨任务寿命 =
@@ -514,10 +556,17 @@ fn spawn_replenish(pool: &Arc<WsConnectionPool>, key: &PoolKey, params: DialPara
         if !pool.begin_preconnect(&key).await {
             return;
         }
-        let result = dial_with_params(params, None).await;
+        // 闸门放行才构建 TLS 配置（GH #211）：池满时补拨被拒，零配置构建。
+        let result = match lazy.build() {
+            Ok(params) => dial_with_params(params, None)
+                .await
+                .map(|conn| Box::new(conn) as Box<dyn Connection>)
+                .map_err(io::Error::other),
+            Err(e) => Err(e),
+        };
         pool.end_preconnect(&key);
         match result {
-            Ok(conn) => pool.release(key, Box::new(conn)).await,
+            Ok(conn) => pool.release(key, conn).await,
             Err(e) => crate::LOG.debug(format!(
                 "key={} error={e} ws pool replenish dial failed",
                 key.short_label()
@@ -549,10 +598,10 @@ const BURST_REPLENISH_FANOUT: usize = 3;
 /// 触发一次 burst：除主 [`spawn_replenish`] 外多发起 `BURST_REPLENISH_FANOUT`
 /// 条平行补拨——caller 已在缓存未命中分支（或首次现拨后）调一次，池空期一并
 /// 填满库存。命名 `replenish_burst` 强调「短时高并发补充」而非持续后台补拨。
-fn spawn_replenish_burst(pool: &Arc<WsConnectionPool>, key: &PoolKey, params: DialParams) {
-    spawn_replenish(pool, key, params.clone());
+fn spawn_replenish_burst(pool: &Arc<WsConnectionPool>, key: &PoolKey, lazy: LazyDialParams) {
+    spawn_replenish(pool, key, lazy.clone());
     for _ in 1..BURST_REPLENISH_FANOUT {
-        spawn_replenish(pool, key, params.clone());
+        spawn_replenish(pool, key, lazy.clone());
     }
 }
 
@@ -1849,6 +1898,79 @@ mod tests {
             "host.example.com",
             "cfg.host wins and is normalized"
         );
+    }
+
+    /// GH #211：池命中路径**不得**重建 TLS 客户端配置。
+    ///
+    /// 举证手法：用「构建必失败」的 TLS 配置（ECH DoH + 指纹，本栈无法在指纹下
+    /// 查 DoH）。池里有同 key 的已握手连接时仍必须交付连接（Ok）——说明没有重建；
+    /// 池空后同一配置现拨即报错——说明真拨号路径仍完整构建并 fail-visible。
+    #[tokio::test]
+    async fn dial_ws_warm_pool_hit_skips_tls_config_build() {
+        use xray_common::net::{address::Address, network::Network, port::Port};
+
+        // 池容量是进程级一次性配置：确保已启用（其他用例同样用 12）。
+        global_pool().init_config(12);
+        assert!(global_pool().enabled(), "pool must be enabled for this test");
+
+        let transport = serde_json::json!({"path": "/ws-gh211", "poolSize": 12});
+        let plain = StreamSettings {
+            protocol: "websocket".to_string(),
+            transport_json: Some(transport.clone()),
+            ..Default::default()
+        };
+        let bad_tls = StreamSettings {
+            protocol: "websocket".to_string(),
+            transport_json: Some(transport),
+            security: "tls".to_string(),
+            security_json: Some(serde_json::json!({
+                "serverName": "dest.example",
+                "echConfigList": "https://doh.example/dns-query",
+                "fingerprint": "chrome"
+            })),
+            ..Default::default()
+        };
+
+        // 连接必须保活：池 acquire 会探活（GH #478 引入），服务端提前关闭会被丢弃。
+        let handler: ConnHandler = Arc::new(|conn| {
+            #[allow(clippy::disallowed_methods, reason = "测试：保活 mock 连接")]
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+
+                let mut conn = conn;
+                let mut buf = [0u8; 512];
+                while matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+        });
+        let listener = listen_ws("127.0.0.1:0".parse().unwrap(), &plain, &handler, Vec::new())
+            .await
+            .expect("listen_ws");
+        let port = listener.local_addr().expect("local_addr").port();
+        let dest =
+            Destination::new(Address::new_domain("127.0.0.1"), Port::new(port), Network::TCP);
+
+        // 先拿一条真实 ws 连接（明文），再按「坏 TLS 配置」的 key 放进池——模拟池里
+        // 已有可用预连接。
+        let conn = dial_ws(&dest, &Default::default(), &plain).await.expect("plain dial");
+        let cfg_bad = parse_ws_config(bad_tls.transport_json.as_ref()).expect("parse");
+        let key_bad = pool_key_for(&dest, &bad_tls, &cfg_bad, false);
+        global_pool().release(key_bad.clone(), conn).await;
+
+        // 命中：配置构建必然失败，却必须交付池里的连接（没有重建配置）。
+        let pooled = dial_ws(&dest, &Default::default(), &bad_tls)
+            .await
+            .expect("warm pool hit must not rebuild the TLS config");
+        drop(pooled);
+
+        // 池空后同一配置现拨：必须构建失败并上抛（顺序优化没有削弱校验）。
+        assert!(global_pool().try_acquire(&key_bad).await.is_none(), "pool must be drained");
+        let err = match dial_ws(&dest, &Default::default(), &bad_tls).await {
+            Ok(_) => panic!("pool miss must build the config and surface its error"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("echConfigList"), "unexpected error: {err}");
+
+        listener.close().expect("close listener");
     }
 }
 
