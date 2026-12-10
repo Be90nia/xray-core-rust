@@ -22,7 +22,7 @@ use crate::{
     connection::{DownloadBody, SplitConn},
     error::{Result, SplitHttpError},
     h3_client::H3Conn,
-    pool_stream::{PoolStream, UPLINK_CHUNK},
+    pool_stream::{PayloadBlock, PoolStream, UPLINK_CHUNK, payload_pool},
 };
 
 /// 统一上传连接类型（packet-up / stream-up / stream-one mode 共用）。
@@ -137,6 +137,44 @@ where
     }
 }
 
+/// xmux **取用预约租约**（issue #38）：持有即占用，`Drop` 归还一次。
+///
+/// 主 client 的预约由 `XmuxManager::get_xmux_client` 记（`reserved += 1`）。正常
+/// 结算点是连接关闭的 `dec_open_usage()`；**建连失败**由装在该 client 自己连接上
+/// 的失败钩子（`XmuxConn::set_dial_failure_hook`）归还。但 GET 走**独立下载侧
+/// 客户端**（`downloadSettings`）时，主连接上既没发出请求（钩子不触发）、也走不到
+/// `set_on_close`（GET 提前 `?` 返回）⇒ 预约永久滞留：`maxConcurrency=1`（我们的
+/// 缺省预设）下该 client 从此被判「占用中」，池被迫逐次新建条目直至上限。
+///
+/// 把这条路径的归还点固定在**函数返回**：成功建连后 [`Self::disarm`] 把结算交回
+/// `set_on_close`，任何提前返回 / future 取消都由 `Drop` 归还——恰好一次。
+///
+/// 只在 GET 走独立下载侧客户端时创建：走主连接时失败钩子已归还，再扣一次会吃掉
+/// 别的在途预约。
+struct ReservationGuard<C: crate::mux::XmuxConn + 'static> {
+    client: Arc<crate::mux::XmuxClient<C>>,
+    armed: bool,
+}
+
+impl<C: crate::mux::XmuxConn + 'static> ReservationGuard<C> {
+    fn new(client: Arc<crate::mux::XmuxClient<C>>) -> Self {
+        Self { client, armed: true }
+    }
+
+    /// 成功建连：结算交给连接关闭路径（`dec_open_usage` 内含 `dec_reserved`）。
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<C: crate::mux::XmuxConn + 'static> Drop for ReservationGuard<C> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.client.dec_reserved();
+        }
+    }
+}
+
 /// packet-up mode 端到端拨号。
 ///
 /// 翻译自 Go `dialer.go::Dial` 的 packet-up 分支：
@@ -201,7 +239,11 @@ pub async fn dial_packet_up(
     // 客户端 + 它自己的 host/path（`httpClient2` / `requestURL2`），否则走主客户端。
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     // xmux 计数（Go `XmuxClient.LeftRequests.Add(-1)`）：每个 splithttp 请求扣一次。
+    // 失败的尝试同样消耗预算——Go 也是发请求时扣、失败不回退（`dialer.go:512`）。
     client.dec_left_requests();
+    // issue #38：GET 走独立下载侧客户端时，主 client 的预约没有自己的失败钩子可归还
+    // （钩子只装在主连接上）⇒ 用租约兜住失败 / 取消路径，成功建连后交给 on_close。
+    let reservation = download.is_some().then(|| ReservationGuard::new(Arc::clone(&client)));
     let (download_body, remote, local) = match download {
         Some(d) => d.client.open_stream(&d.base_uri, &session_id, Some(close_rx)).await?,
         None => client.conn.open_stream(&base_uri, &session_id, None, Some(close_rx)).await?,
@@ -224,9 +266,11 @@ pub async fn dial_packet_up(
     tokio::spawn(async move {
         let mut post_client = client_for_task;
         let mut seq: u64 = 0;
-        // 单缓冲：整条连接只分配一次读缓冲；chunk 按实际长度拷出，交互小包不背
-        // max_post 的分配账（数据面分配纪律见本 crate clippy.toml）。
-        let mut buf = vec![0u8; sc_max_each_post_bytes];
+        // issue #212：读缓冲 = 池化 payload 块（每连接 `在飞上限 + 1` 块）——直接读入
+        // 即将交给 POST 的块，`Bytes::from_owner` 把整块所有权转给 body ⇒ 稳态零
+        // 分配、零拷贝（修前每 chunk 一次 `Bytes::copy_from_slice` = 一次 chunk 大小
+        // 分配 + memcpy；块随 `Bytes` 最后一个引用释放回池并按已写区清零）。
+        let payload_pool = payload_pool(sc_max_each_post_bytes, MAX_INFLIGHT_POSTS + 1);
         let in_flight = Arc::new(Semaphore::new(MAX_INFLIGHT_POSTS));
         // issue #39：响应任务名额（与 body 写名额独立，见 MAX_PENDING_POST_RESPONSES）。
         let pending_responses = Arc::new(Semaphore::new(MAX_PENDING_POST_RESPONSES));
@@ -265,7 +309,8 @@ pub async fn dial_packet_up(
                 break;
             };
 
-            let n = match pipe_server.read(&mut buf).await {
+            let mut block = PayloadBlock::acquire(&payload_pool);
+            let n = match pipe_server.read(block.write_slice()).await {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) => {
@@ -275,7 +320,7 @@ pub async fn dial_packet_up(
                 },
             };
 
-            let payload = bytes::Bytes::copy_from_slice(&buf[..n]);
+            let payload = block.into_bytes(n);
             let seq_str = seq.to_string();
             seq += 1;
 
@@ -370,6 +415,9 @@ pub async fn dial_packet_up(
         xmux_client.dec_open_usage();
         let _ = close_tx.send(());
     });
+    if let Some(reservation) = reservation {
+        reservation.disarm();
+    }
     Ok(conn)
 }
 
@@ -410,6 +458,9 @@ pub async fn dial_stream_up(
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     // Go dialer.go:434-436：下行 GET 扣一次 LeftRequests。
     client.dec_left_requests();
+    // issue #38：POST 已成功（其失败由主连接上的失败钩子结算），GET 走独立下载侧
+    // 客户端时失败 / 取消没有钩子可归还主预约 ⇒ 租约兜住（成功后交给 on_close）。
+    let reservation = download.is_some().then(|| ReservationGuard::new(Arc::clone(&client)));
     let (download_body, _, _) = match download {
         Some(d) => d.client.open_stream(&d.base_uri, &session_id, Some(close_rx)).await?,
         None => client.conn.open_stream(&base_uri, &session_id, None, Some(close_rx)).await?,
@@ -422,6 +473,9 @@ pub async fn dial_stream_up(
         xmux_client.dec_open_usage();
         let _ = close_tx.send(());
     });
+    if let Some(reservation) = reservation {
+        reservation.disarm();
+    }
     Ok(conn)
 }
 
@@ -641,6 +695,8 @@ where
     // 客户端（可能是 h2，即使主通道是 h3）+ 它自己的 host/path。
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     client.dec_left_requests();
+    // issue #38：同 [`dial_packet_up`]——GET 走独立下载侧客户端时主预约没有钩子可归还。
+    let reservation = download.is_some().then(|| ReservationGuard::new(Arc::clone(&client)));
     let (download_body, remote, local) = match download {
         Some(d) => d.client.open_stream(&d.base_uri, &session_id, Some(close_rx)).await?,
         None => client.conn.open_stream(&base_uri, &session_id, None, Some(close_rx)).await?,
@@ -663,9 +719,10 @@ where
     tokio::spawn(async move {
         let mut post_client = client_for_task;
         let mut seq: u64 = 0;
-        // 单缓冲：split().freeze() 把整块所有权转给 POST body，之后每轮 reserve 重新
-        // 要一份容量（容量不跨 chunk 复用——见下方 split 语义注释，bd yqyi6）
-        let mut read_buf = bytes::BytesMut::with_capacity(sc_max_each_post_bytes);
+        // issue #206：读缓冲 = 池化 payload 块（每连接 `在飞上限 + 1` 块）——直接读入
+        // 即将交给 POST 的块，`Bytes::from_owner` 把整块所有权转给 body ⇒ 稳态零分配
+        // （修前每 POST 一次 `split().freeze()` + `reserve()` = 一次 chunk 大小分配）。
+        let payload_pool = payload_pool(sc_max_each_post_bytes, MAX_INFLIGHT_POSTS + 1);
         // 在飞名额（bd jz351 C4）：名额随 body eos（h3 侧 = `finish()` 成功）即释，
         // 上限语义同 h2 泵（`MAX_INFLIGHT_POSTS`）。旧实现串行 await 整个 POST
         //（含响应收尾）= 每 POST 一个 RTT，高 RTT 腿上行塌到 chunk/RTT。
@@ -709,7 +766,8 @@ where
                 break;
             };
 
-            let n = match pipe_server.read_buf(&mut read_buf).await {
+            let mut block = PayloadBlock::acquire(&payload_pool);
+            let n = match pipe_server.read(block.write_slice()).await {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) => {
@@ -718,13 +776,7 @@ where
                     break;
                 },
             };
-            // bd yqyi6：`split()` 把**整块容量**随 payload 转移走（split_to(len) 后
-            // 剩余容量 = 0），下一轮 `read_buf()` 见 `has_remaining_mut()==false`
-            // 立刻返回 Ok(0) ⇒ 循环 break、上行泵静默死亡（只能发出第一块）。
-            // 必须重新预留容量（同 xray-transport-quic/src/transport.rs 的 loop 内 reserve）。
-            let payload = read_buf.split().freeze();
-            debug_assert_eq!(n, payload.len());
-            read_buf.reserve(sc_max_each_post_bytes);
+            let payload = block.into_bytes(n);
             let seq_str = seq.to_string();
             seq += 1;
 
@@ -826,6 +878,9 @@ where
         xmux_client.dec_open_usage();
         let _ = close_tx.send(());
     });
+    if let Some(reservation) = reservation {
+        reservation.disarm();
+    }
     Ok(conn)
 }
 
@@ -857,6 +912,9 @@ where
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     // Go dialer.go:434-436：下行 GET 扣一次 LeftRequests。
     client.dec_left_requests();
+    // issue #38：同 [`dial_stream_up`]——POST 已成功（失败由主连接钩子结算），
+    // GET 走独立下载侧客户端时失败 / 取消由租约归还主预约。
+    let reservation = download.is_some().then(|| ReservationGuard::new(Arc::clone(&client)));
     let (download_body, _, _) = match download {
         Some(d) => d.client.open_stream(&d.base_uri, &session_id, Some(close_rx)).await?,
         None => client.conn.open_stream(&base_uri, &session_id, None, Some(close_rx)).await?,
@@ -870,6 +928,9 @@ where
         xmux_client.dec_open_usage();
         let _ = close_tx.send(());
     });
+    if let Some(reservation) = reservation {
+        reservation.disarm();
+    }
     Ok(conn)
 }
 
@@ -1225,14 +1286,12 @@ mod tests {
     /// 不出网的 h2/h1 客户端：拨号目标指向本机必拒端口（127.0.0.1:9）。
     /// 「先校验后拨号」只看错误类型——配置错误必须是 `InvalidConfig`，而不是连到
     /// 对端之后的拨号失败。
-    fn loopback_client(
-        config: Arc<Config>,
-    ) -> Arc<crate::mux::XmuxClient<Arc<DefaultDialerClient>>> {
+    fn loopback_dialer(config: Arc<Config>) -> Arc<DefaultDialerClient> {
         ensure_crypto_provider();
         let tls = rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
-        let client = Arc::new(DefaultDialerClient::new(
+        Arc::new(DefaultDialerClient::new(
             config,
             #[allow(clippy::useless_conversion)] // 存量清零批次
             tls.into(),
@@ -1245,8 +1304,121 @@ mod tests {
             None,
             None,
             None,
+        ))
+    }
+
+    /// 同 [`loopback_dialer`]，包成 xmux 池单元（`maxConcurrency=1` 缺省）。
+    fn loopback_client(
+        config: Arc<Config>,
+    ) -> Arc<crate::mux::XmuxClient<Arc<DefaultDialerClient>>> {
+        crate::mux::wrap_xmux_client(loopback_dialer(config))
+    }
+
+    /// issue #38 测试骨架：`maxConcurrency=1`（我们的缺省预设）的 manager +
+    /// 不出网的主 client 工厂。
+    fn xmux_single_client_manager() -> Arc<crate::mux::XmuxManager<Arc<DefaultDialerClient>>> {
+        Arc::new(crate::mux::XmuxManager::new(
+            crate::config::XmuxConfig {
+                max_concurrency: Some(RangeConfig::new(1, 1)),
+                ..Default::default()
+            },
+            || loopback_dialer(Arc::new(Config::default())),
+        ))
+    }
+
+    /// issue #38：下载侧客户端 + 非法 `base_uri`（空格 ⇒ hyper `Uri` 解析失败）——
+    /// GET 在**触网前**返回 Err，正是「`?` 提前返回、主预约无人结算」的那条路径。
+    fn failing_download_side() -> DownloadSide {
+        DownloadSide {
+            client: DownloadClient::H2(loopback_dialer(Arc::new(Config::default()))),
+            base_uri: "http://bad host/x".into(),
+        }
+    }
+
+    /// issue #38：预约租约的两种结算——未 disarm 时 Drop 归还（含 future 取消），
+    /// disarm 后交给连接关闭路径（不在租约里重复扣）。
+    #[tokio::test]
+    async fn reservation_guard_releases_once_and_disarms() {
+        let manager = xmux_single_client_manager();
+        let client = manager.get_xmux_client();
+        assert_eq!(client.reserved(), 1, "取用即预约");
+        drop(ReservationGuard::new(Arc::clone(&client)));
+        assert_eq!(client.reserved(), 0, "Drop 必须归还预约");
+
+        let disarmed = manager.get_xmux_client();
+        assert_eq!(disarmed.reserved(), 1);
+        ReservationGuard::new(Arc::clone(&disarmed)).disarm();
+        assert_eq!(disarmed.reserved(), 1, "disarm 后由 on_close 的 dec_open_usage 结算");
+
+        // 取消：租约随 future 一起被 drop ⇒ 立即归还。
+        let cancelled = manager.get_xmux_client();
+        let guard = ReservationGuard::new(Arc::clone(&cancelled));
+        let timed_out = tokio::time::timeout(Duration::from_millis(20), async move {
+            let _hold = guard;
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(timed_out.is_err(), "pending future 必须被取消");
+        assert_eq!(cancelled.reserved(), 0, "取消 ⇒ Drop 归还预约");
+    }
+
+    /// issue #38：`downloadSettings` 的下载侧 GET 失败时，主 client 的取用预约必须
+    /// 归还；`maxConcurrency=1` 下反复失败不得让池多开条目（修前预约滞留 ⇒ 该 client
+    /// 恒被判「占用中」⇒ 每次拨号新建条目直至池上限）。
+    #[tokio::test]
+    async fn packet_up_download_side_failure_releases_main_reservation() {
+        let manager = xmux_single_client_manager();
+        let download = failing_download_side();
+        let first = manager.get_xmux_client();
+        for round in 0..3 {
+            let client = if round == 0 { Arc::clone(&first) } else { manager.get_xmux_client() };
+            assert_eq!(client.reserved(), 1, "round {round}: 取用即预约");
+            let result = dial_packet_up(
+                Arc::clone(&client),
+                None,
+                Some(&download),
+                "http://127.0.0.1/x".into(),
+                "sid".into(),
+                1024,
+                RangeConfig::new(0, 0),
+            )
+            .await;
+            assert!(result.is_err(), "round {round}: 下载侧 GET 必须失败");
+            assert_eq!(client.reserved(), 0, "round {round}: 主预约必须归还");
+            assert_eq!(client.effective_load(), 0, "round {round}: 主 client 不得残留占用");
+            assert_eq!(manager.pool_size(), 1, "round {round}: 失败不得让池多开条目");
+        }
+        assert!(Arc::ptr_eq(&manager.get_xmux_client(), &first), "重试必须复用同一个 client");
+    }
+
+    /// issue #38：H3 packet-up 同路径——下载侧 GET 失败也必须归还主预约（修前
+    /// `h3` 泵与 h2 泵同病）。
+    #[tokio::test]
+    async fn h3_packet_up_download_side_failure_releases_main_reservation() {
+        let manager = Arc::new(crate::mux::XmuxManager::new(
+            crate::config::XmuxConfig {
+                max_concurrency: Some(RangeConfig::new(1, 1)),
+                ..Default::default()
+            },
+            || ParkedH3Conn,
         ));
-        crate::mux::wrap_xmux_client(client)
+        let download = failing_download_side();
+        let client = manager.get_xmux_client();
+        assert_eq!(client.reserved(), 1);
+        let result = dial_h3_packet_up(
+            Arc::clone(&client),
+            None,
+            Some(&download),
+            "https://127.0.0.1/x".into(),
+            "sid".into(),
+            1024,
+            RangeConfig::new(0, 0),
+        )
+        .await;
+        assert!(result.is_err(), "下载侧 GET 必须失败");
+        assert_eq!(client.reserved(), 0, "主预约必须归还");
+        assert_eq!(client.effective_load(), 0);
+        assert_eq!(manager.pool_size(), 1);
     }
 
     /// GH #572：非法 `scMaxEachPostBytes`（负 / 零下界 / 倒序）在**拨号前**返回 typed
@@ -1542,12 +1714,11 @@ mod tests {
         );
     }
 
-    /// bd yqyi6 契约：`dial_h3_packet_up` 上行泵的缓冲语义——`BytesMut::split()`
-    /// 把整块容量随 payload 转走（剩余容量 0 ⇒ tokio `read_buf` 直接 `Ok(0)`），
-    /// 所以每轮 split 后必须 `reserve`。这里用 duplex 钉住该不变式：缺 reserve 时
-    /// 第二轮读必返回 0，泵只发第一块（生产行为静默丢上传）。
+    /// issue #206 / #212：上行泵的缓冲语义——每轮从 payload 池借一块、读出 `n` 字节
+    /// 交付 POST body，下一轮继续（修前 h3 泵 `split()` 后不 `reserve()` 就静默只发
+    /// 第一块，bd yqyi6）。用 duplex 钉住「多块数据都到达且不串块」。
     #[tokio::test]
-    async fn upload_pump_buffer_survives_split() {
+    async fn upload_pump_blocks_carry_successive_chunks() {
         use tokio::io::{AsyncWriteExt as _, duplex};
 
         const CHUNK: usize = 16;
@@ -1556,19 +1727,18 @@ mod tests {
         w.write_all(&[b'B'; CHUNK]).await.unwrap();
         drop(w);
 
-        let mut read_buf = bytes::BytesMut::with_capacity(CHUNK);
+        let pool = payload_pool(CHUNK, 2);
         let mut payloads = Vec::new();
         loop {
-            let n = r.read_buf(&mut read_buf).await.unwrap();
+            let mut block = PayloadBlock::acquire(&pool);
+            // 生产行同款（dialer.rs 两个上行泵内）。
+            let n = r.read(block.write_slice()).await.unwrap();
             if n == 0 {
                 break;
             }
-            let payload = read_buf.split().freeze();
-            // 生产行同款（dialer.rs `dial_h3_packet_up` 泵内）。
-            read_buf.reserve(CHUNK);
-            payloads.push(payload);
+            payloads.push(block.into_bytes(n));
         }
-        assert_eq!(payloads.len(), 2, "两块数据都必须到达（split 后不 reserve 只到一块）");
+        assert_eq!(payloads.len(), 2, "两块数据都必须到达");
         assert_eq!(&payloads[0][..], &[b'A'; CHUNK]);
         assert_eq!(&payloads[1][..], &[b'B'; CHUNK]);
     }

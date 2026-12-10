@@ -69,6 +69,9 @@ DEFAULT_TOPO = 'vless-xhttp-reality'
 # chunk_cap = 该拓扑单帧明文上限（帧粒度换算用；None = 无协议帧层）
 TOPOLOGIES = {
     'vless-xhttp-reality': {'label': 'via-enc-chain', 'chunk_cap': None},
+    # issue #212 观测面：h2 + TLS（非 REALITY）+ 显式 packet-up（缺省 mode=auto +
+    # reality = stream-one，且 REALITY 拨号固定走 stream-one，测不到 packet-up 上行泵）。
+    'vless-xhttp-h2-packetup': {'label': 'via-enc-chain-h2-packetup', 'chunk_cap': None},
     'ss2022-tcp': {'label': 'via-ss2022-tcp', 'chunk_cap': 65535},
     'vmess-tls-ws': {'label': 'via-vmess-tls-ws', 'chunk_cap': 8110},
     # bd 7choj：裸 VMess/TCP 下行（无 TLS/WS 附加层）——VMess 服务端下行帧路径的
@@ -182,6 +185,41 @@ def build_configs(topo, keys):
                     'tlsSettings': {'serverName': 'localhost',
                                     'pinnedPeerCertSha256': cert_pin()},
                     'wsSettings': dict(ws)}}]}
+        return srv, cli
+    if topo == 'vless-xhttp-h2-packetup':
+        # issue #212 观测面：h2 + TLS（非 REALITY）+ 显式 packet-up。
+        # REALITY 不走本拓扑：本仓 REALITY 拨号固定走 `dial_reality_stream_one`
+        # （register.rs REALITY 分支不看 `mode`），packet-up 泵测不到。
+        srv = {
+            'log': {'loglevel': 'warning'},
+            'inbounds': [{
+                'tag': 'xhttp-h2-packetup', 'listen': '127.0.0.1', 'port': SRV_PORT,
+                'protocol': 'vless',
+                'settings': {'clients': [{'id': UUID}], 'decryption': dec},
+                'streamSettings': {
+                    'network': 'xhttp', 'security': 'tls',
+                    'tlsSettings': {'certificates': [{'certificateFile': CERT,
+                                                      'keyFile': KEY}]},
+                    'xhttpSettings': {'host': '', 'path': 'enc8x-test',
+                                      'mode': 'packet-up'}},
+                'sniffing': {'enabled': True, 'destOverride': ['http', 'tls', 'quic'],
+                             'metadataOnly': False}}],
+            'outbounds': [{'protocol': 'freedom',
+                           'settings': {'finalRules': [{'action': 'allow'}]}}]}
+        cli = {
+            'log': {'loglevel': 'warning'},
+            'inbounds': [{'listen': '127.0.0.1', 'port': CLI_SOCKS, 'protocol': 'socks',
+                          'settings': {'udp': True}}],
+            'outbounds': [{
+                'protocol': 'vless',
+                'settings': {'vnext': [{'address': '127.0.0.1', 'port': SRV_PORT,
+                    'users': [{'id': UUID, 'encryption': enc}]}]},
+                'streamSettings': {
+                    'network': 'xhttp', 'security': 'tls',
+                    'tlsSettings': {'serverName': 'localhost',
+                                    'pinnedPeerCertSha256': cert_pin()},
+                    'xhttpSettings': {'host': '', 'path': 'enc8x-test',
+                                      'mode': 'packet-up'}}}]}
         return srv, cli
     # 默认拓扑：与改造前逐字一致（历史基线口径，禁改）
     srv = {
@@ -521,11 +559,15 @@ def run_ab(args, topo):
             t0 = utc_now()
             out = bench_once(sides[side], f'{args.tag}-ab{r + 1}{side}', topo, 1,
                              alloc_stats=True, bidir=args.bidir, frames_on=False)
-            phase = out['phases'][0]
+            phases = out['phases']
+            phase = phases[0]
             speed = phase['speeds'][0] / 1e6
             alloc = {p: phase_alloc_mb(phase, p) for p in out['logs']}
+            # 逐窗 alloc（--bidir 时两张窗各一份：dl / ul 口径不混）
+            per_phase = [(ph['suffix'], {p: phase_alloc_mb(ph, p) for p in out['logs']})
+                         for ph in phases]
             res[side].append({'speed': speed, 'alloc_mb': alloc, 't0': t0,
-                              't1': utc_now()})
+                              't1': utc_now(), 'per_phase': per_phase})
             round_speed[side] = speed
             print(f'ab round {r + 1}{side} (order {"/".join(order)}): '
                   f'speed={speed:.1f} MB/s alloc_MB={alloc} '
@@ -552,6 +594,18 @@ def run_ab(args, topo):
             ma, mb2 = statistics.median(va), statistics.median(vb)
             print(f'ab alloc/MB[{proc}]: A={ma:.3f} B={mb2:.3f} '
                   f'ratio(B/A)={mb2 / ma:.3f} ({(mb2 / ma - 1):+.1%})')
+    if args.bidir:
+        # 逐窗（dl / ul）alloc 口径：上传窗才是 packet-up payload 池的观测面。
+        for idx, (suffix, _) in enumerate(res['A'][0]['per_phase']):
+            for proc in ('srv', 'cli'):
+                va = [x['per_phase'][idx][1][proc] for x in res['A']
+                      if x['per_phase'][idx][1][proc]]
+                vb = [x['per_phase'][idx][1][proc] for x in res['B']
+                      if x['per_phase'][idx][1][proc]]
+                if va and vb:
+                    ma, mb2 = statistics.median(va), statistics.median(vb)
+                    print(f'ab alloc/MB[{proc}{suffix}]: A={ma:.3f} B={mb2:.3f} '
+                          f'ratio(B/A)={mb2 / ma:.3f} ({(mb2 / ma - 1):+.1%})')
     if args.ab_runs < 2:                 # 无轮可反相、无离散度 → 不给判据
         print(f'ab INDETERMINATE: rounds=1 无法抵顺序偏差也无离散度，'
               f'ratio(B/A)={ratio:.3f} 仅供参考（建议 --ab-runs 3）', file=sys.stderr)
