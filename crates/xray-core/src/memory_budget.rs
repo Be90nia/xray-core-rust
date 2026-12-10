@@ -18,10 +18,12 @@
 //! 2. 硬账面：进程级池/缓存固定占用（[`startup_fixed_floor_bytes`]，**含每监听握手 在途**）+
 //!    **显式** `sockopt.receiveBufferSize` 的 UDP 端点账面（×2 内核记账）
 //!    + 预算内最小并发 × 每连接 pipe（双向）—— 配置合法但合计超 [`XRAY_BUDGET_BYTES`] 同样拒启；
-//!      **另三项瞬时上界也进硬账**（bd 2026-11-08 D-03 / security P2-2；TUIC 面 bd k5pqt）： xdns
-//!      frag 满表（[`XDNS_FRAG_WORST_CASE_BYTES`] × server 数）、QUIC 连接接收窗
-//!      （[`QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES`] × **预算余量装得下的满窗条数**）与 TUIC dgram
-//!      信箱（ `xray_proxy_tuic::udp::DGRAM_INBOX_BYTE_CAP` × tuic 出站数）。三项都**装不下 只 WARN
+//!      **另若干瞬时上界也进硬账**（bd 2026-11-08 D-03 / security P2-2；TUIC 面 bd k5pqt；masque
+//!      send_buf bd anygg；WireGuard readQueue GH #242）： xdns frag
+//!      满表（[`XDNS_FRAG_WORST_CASE_BYTES`] × server 数）、QUIC 连接接收窗
+//!      （[`QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES`] × **预算余量装得下的满窗条数**）、 TUIC dgram
+//!      信箱（ `xray_proxy_tuic::udp::DGRAM_INBOX_BYTE_CAP` × tuic 出站数）与 WireGuard driver
+//!      readQueue（[`READ_QUEUE_BYTES_CAP`] × wireguard 端点数）。这些都**装不下 只 WARN
 //!      不拒启**（用户裁决 2026-11-07「预算不足不得拒启」），但账面必须可见、 可对账——旧状 frag
 //!      只在 caps 栏（等于不判），QUIC 窗全仓零登记。
 //! 3. 上限面（不判、只打印）：QUIC 缺省 socket（Linux `rmem_max` 钳制 ⇒ 按 16MiB
@@ -95,6 +97,8 @@ pub use xray_frame::budget::{
     set_effective_handshake_inflight, startup_fixed_floor_bytes, startup_fixed_floor_bytes_for,
     startup_fixed_floor_bytes_for_with_inflight, startup_fixed_floor_items_for_with_inflight,
 };
+// GH #242：WireGuard driver readQueue 字节上界（单一事实源 = wireguard driver 实现）。
+use xray_proxy_wireguard::driver::READ_QUEUE_BYTES_CAP;
 
 /// 单项每连接缓冲预算校验（字节；`origin` 指明值的来源，进错误文案）。
 ///
@@ -138,9 +142,10 @@ fn tls_security(ss: Option<&serde_json::Value>) -> bool {
 /// 预算门两栏报告（bd 258qt / pyka7 / nlhht 的口径修正）。
 ///
 /// - [`hard`](Self::hard)：**硬账**——装配期能判定、且真会占的字节（进
-///   [`projected`](Self::projected) 判定）。含三项**瞬时上界**（xdns frag 满表、QUIC
-///   连接接收窗、TUIC dgram 信箱）：它们超预算只 WARN 不拒启（用户裁决），但必须入账可见 （bd
-///   2026-11-08 D-03 / security P2-2 / bd k5pqt）。
+///   [`projected`](Self::projected) 判定）。含**瞬时上界**（xdns frag 满表、QUIC/xdrive
+///   连接接收窗、TUIC dgram 信箱、masque send_buf、WireGuard readQueue）：它们超预算 只 WARN
+///   不拒启（用户裁决），但必须入账可见 （bd 2026-11-08 D-03 / security P2-2 / bd k5pqt / GH
+///   #242）。
 /// - [`caps`](Self::caps)：**上限面**——按连接数/端点的上界，装配期零连接 ⇒ 真实占用 0 或受 OS
 ///   钳制（Linux `rmem_max`），**不并入硬账**，但要 显式打印：**96 MiB 因此不是运行期硬上界**。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -377,6 +382,15 @@ pub fn budget_report_with(
         }
     }
 
+    // WireGuard driver readQueue 保留字节（GH #242）：每 wireguard inbound/outbound
+    // 一个 driver，队列字节上界 = `xray_proxy_wireguard::driver::READ_QUEUE_BYTES_CAP`
+    // （单一事实源，禁复制值）。突发大包时才吃满 ⇒ 属瞬时上界（同 TUIC 信箱口径：
+    // 进硬账可对账，超预算只 WARN 不拒启）。
+    let wireguard_drivers = built.inbounds.iter().filter(|i| i.entry.kind == "wireguard").count()
+        + built.outbounds.iter().filter(|o| o.entry.kind == "wireguard").count();
+    let wireguard_queue_booked =
+        wireguard_drivers.saturating_mul(xray_proxy_wireguard::driver::READ_QUEUE_BYTES_CAP);
+
     // ── 3) 硬账 + 档位降级（bd sfqlu）──
     // 监听数 = 真正 listen 的 listener 数（每端口一个 accept 循环；握手闸每循环
     // 一份，bd 258qt(a)）。UDS/tun 无端口不计（与改前 `port.is_some()` 口径一致）。
@@ -523,7 +537,8 @@ pub fn budget_report_with(
         + quic_windows_booked
         + tuic_inbox_booked
         + xdrive_windows_booked
-        + masque_send_buf_booked;
+        + masque_send_buf_booked
+        + wireguard_queue_booked;
     let steady_booked = fixed + quic_explicit_booked + conns * per_conn_pipe + udp_resident_booked;
     let projected = steady_booked + transient_booked;
 
@@ -641,6 +656,13 @@ pub fn budget_report_with(
                  {H2_MAX_SEND_BUF_PER_CONN_BYTES}B/隧道）⇒ 第 {} 条起的发送缓冲\
                  不受预算约束",
                 masque_tunnels + 1
+            ));
+        }
+        if wireguard_queue_booked > 0 {
+            parts.push(format!(
+                "WireGuard readQueue 字节账：{wireguard_drivers} 个 driver × \
+                 {READ_QUEUE_BYTES_CAP}B 字节上限（GH #242），超额突发由队列背压\
+                 顶住（不丢包），但最坏滞留不受本档预算约束"
             ));
         }
         notes.push(format!(
@@ -897,6 +919,13 @@ pub fn budget_report_with(
                 xray_proxy_tuic::udp::DGRAM_INBOX_BYTE_CAP
             ),
             tuic_inbox_booked,
+        ),
+        (
+            format!(
+                "{wireguard_drivers} wireguard drivers x \
+                 {READ_QUEUE_BYTES_CAP}B readQueue byte budget"
+            ),
+            wireguard_queue_booked,
         ),
         (
             format!(

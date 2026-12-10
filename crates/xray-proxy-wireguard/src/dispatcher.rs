@@ -472,8 +472,11 @@ pub(crate) async fn pump_client_to_udp(
     }
     acc.extend_from_slice(bytes);
 
+    // 消费游标（GH #202）：一次读可含多条合帧，逐帧 `drain` 会把未消费后缀反复
+    // 前移 = O(n²)。游标只前进，函数返回前压缩一次。
+    let mut off = 0;
     loop {
-        let pkt = match classify_frame(&acc[..]) {
+        let pkt = match classify_frame(&acc[off..]) {
             ParsedFrame::Frame(pkt) => pkt,
             // 流结束帧（XUDP End）：与 link EOF 同路径收尾，不得继续等更多字节
             ParsedFrame::Ended => return true,
@@ -485,10 +488,10 @@ pub(crate) async fn pump_client_to_udp(
                     "wg outbound: invalid XUDP frame, dropping accumulated bytes: {e}"
                 ));
                 acc.clear();
+                off = 0;
                 break;
             },
         };
-        let consumed = pkt.consumed;
         // 载荷借用 acc：最后一次使用之后再清理已消费字节
         let dest = pkt.target.as_ref().unwrap_or(default_dest);
         match destination_to_endpoint(dest) {
@@ -513,8 +516,9 @@ pub(crate) async fn pump_client_to_udp(
                 ));
             },
         }
-        acc.drain(..consumed);
+        off += pkt.consumed;
     }
+    acc.drain(..off);
     false
 }
 
@@ -2237,6 +2241,75 @@ mod tests {
         assert_eq!(tx.len(), 1, "半帧补齐后恰好出站一包，End 不出包");
         let udp_start = ((tx[0][0] & 0x0F) as usize) * 4;
         assert_eq!(&tx[0][udp_start + 8..], b"split-packet");
+    }
+
+    /// GH #202：一次投喂多条合帧——游标逐帧消费，全帧出站；尾部半帧保留，坏帧重同步。
+    #[tokio::test]
+    async fn udp_relay_pump_consumes_coalesced_frames_in_one_chunk() {
+        let netstack =
+            std::sync::Arc::new(AsyncMutex::new(WgNetStack::new(&[udp_ip_cidr()], 1420)));
+        let handle = {
+            let mut s = netstack.lock().await;
+            let h = s.add_udp_socket();
+            s.with_udp_socket(h, |sock| {
+                bind_ephemeral(sock);
+            });
+            h
+        };
+        let dest = udp_dest(53);
+        let frame = |payload: &[u8]| -> Vec<u8> {
+            let mut f = Vec::new();
+            xray_xudp::packet::PacketWriter::new(&mut f, dest.clone(), [0x42; 8])
+                .write_packet(payload)
+                .expect("write frame");
+            f
+        };
+        let mut acc = Vec::new();
+
+        // ① 三条合帧 + 尾部半帧（同一次投喂）：三条都出站，半帧留到补齐
+        let mut batch = Vec::new();
+        for payload in [&b"one"[..], b"two", b"three"] {
+            batch.extend_from_slice(&frame(payload));
+        }
+        let pending = frame(b"pending");
+        let cut = pending.len() - 1;
+        batch.extend_from_slice(&pending[..cut]);
+        assert!(!pump_client_to_udp(&netstack, handle, &batch, &dest, &mut acc).await);
+        assert!(!pump_client_to_udp(&netstack, handle, &pending[cut..], &dest, &mut acc).await);
+
+        let tx = {
+            let mut s = netstack.lock().await;
+            s.poll(smoltcp::time::Instant::now());
+            s.drain_tx()
+        };
+        let payloads: Vec<&[u8]> = tx
+            .iter()
+            .map(|pkt| {
+                let udp_start = usize::from(pkt[0] & 0x0F) * 4;
+                &pkt[udp_start + 8..]
+            })
+            .collect();
+        assert_eq!(
+            payloads,
+            [&b"one"[..], b"two", b"three", b"pending"],
+            "合帧逐条消费、半帧补齐后交付"
+        );
+
+        // ② 坏帧（未知 status）→ 丢弃已累积字节重同步，后续有效帧仍出站
+        let bad = [0x00u8, 0x04, 0x00, 0x00, 0x7F, 0x00];
+        assert!(!pump_client_to_udp(&netstack, handle, &bad, &dest, &mut acc).await);
+        assert!(acc.is_empty(), "坏帧丢弃已累积字节");
+        assert!(
+            !pump_client_to_udp(&netstack, handle, &frame(b"recovered"), &dest, &mut acc).await
+        );
+        let tx = {
+            let mut s = netstack.lock().await;
+            s.poll(smoltcp::time::Instant::now());
+            s.drain_tx()
+        };
+        assert_eq!(tx.len(), 1, "坏帧后有效帧仍出站");
+        let udp_start = usize::from(tx[0][0] & 0x0F) * 4;
+        assert_eq!(&tx[0][udp_start + 8..], b"recovered");
     }
 
     #[tokio::test]
