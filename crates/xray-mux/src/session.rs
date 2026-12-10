@@ -20,7 +20,7 @@ use std::{
 };
 
 use skeleton_infra::fx::{FxScope, Spawned};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, oneshot, watch};
 use tracing::{debug, warn};
 use xray_buf::{io::Writer as _, reader::BufferedReader, writer::BufferedWriter};
 
@@ -170,6 +170,8 @@ pub struct Session {
     parent: Weak<SessionManagerShared>,
     /// XUDP 扩展及其注册表（可选；close 时向注册表发布 Active→Expiring）。
     xudp: Mutex<Option<XudpAttach>>,
+    /// 输出泵静默点（GH #119）：泵任务结束（发送端 Drop，含 panic）即唤醒等待者。
+    output_pump_done: Mutex<Option<oneshot::Receiver<()>>>,
     /// 上行字节数（客户端→服务端方向）。
     uplink_bytes: AtomicU64,
     /// 下行字节数（服务端→客户端方向）。
@@ -193,6 +195,7 @@ impl Session {
             output: Mutex::new(None),
             parent: Weak::new(),
             xudp: Mutex::new(None),
+            output_pump_done: Mutex::new(None),
             uplink_bytes: AtomicU64::new(0),
             downlink_bytes: AtomicU64::new(0),
         }
@@ -227,6 +230,20 @@ impl Session {
     /// 对应 Go 版本通过 `done.Wait()` 等待会话关闭。
     pub fn done_receiver(&self) -> watch::Receiver<bool> {
         self.done_rx.clone()
+    }
+
+    /// 登记输出泵静默点（GH #119）：泵任务结束即 Drop 发送端，等待者被唤醒。
+    pub(crate) async fn set_output_pump_done(&self, done: oneshot::Receiver<()>) {
+        *self.output_pump_done.lock().await = Some(done);
+    }
+
+    /// 等待输出泵退出（GH #119）。未登记泵（如测试直建会话）立即返回。
+    pub async fn wait_output_pump_done(&self) {
+        let done = self.output_pump_done.lock().await.take();
+        if let Some(done) = done {
+            // 发送端 Drop = 泵已退出（正常结束与 panic 都算）；取消态无需区分。
+            let _ = done.await;
+        }
     }
 
     /// 设置父管理器弱引用。
