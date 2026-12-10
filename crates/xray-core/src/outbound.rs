@@ -712,10 +712,15 @@ fn try_build_handler(
     Ok((handler, bridge_ref, proxy_chain_tag))
 }
 
-/// 出站级 mux 并发数（Go `NewHandler` :124-130 门控）：mux_json 缺失/解析失败/
-/// enabled=false/concurrency<0 → `None`（不包装）；concurrency==0 → 8。
-/// ponytail: Go 的 MaxConnection=128 与 xudp 独立 ClientManager 未拆——单
-/// MuxBridge 管理器 + XUDP GlobalID 路径已覆盖语义，>128 worker 场景再补。
+/// 出站级 mux 并发数（Go `NewHandler` :124-133 门控）：mux_json 缺失/解析失败/
+/// enabled=false/concurrency<0 → `None`（不包装）；concurrency==0 → 8，其余按配置值。
+///
+/// **刻意偏离 Go**：Go 把 `0 <= n <= 128` 一律改写成 128，本仓保留旧缺省。
+/// 依据 bd 1sl22（CLOSED wontfix-policy，用户裁决 2026-11-10）：Rust-vs-Rust
+/// 24 并发会话实测 358→190 MB/s（-47%，超 A/B 门 9 倍）。恢复该归一化前必须先
+/// 提升单 carrier 吞吐（bd 01rbo），不得以「对齐上游」为由引入回退。
+/// ponytail: MaxConnection 恒 Go 硬编码 1024（见 `mux_client_strategy`），不读
+/// 配置——需要按配置调池深时再拆。
 fn outbound_mux_concurrency(ob: &BuiltOutbound) -> Option<u32> {
     let cfg = serde_json::from_value::<xray_conf::MuxConfig>(ob.mux_json.clone()?).ok()?;
     if !cfg.enabled || cfg.concurrency < 0 {
@@ -867,18 +872,20 @@ pub struct MuxBridge {
     xudp_picker: Option<Arc<IncrementalWorkerPicker>>,
 }
 
+/// mux `ClientStrategy`（Go `handler.go:140`/`:161` 两处字面量，值恒同）。
+///
+/// `max_connection` 恒 **1024**（Go 硬编码，不读配置）：累计连接达限后
+/// `is_closing → is_full` → picker 另建 carrier（滚动退役，存量会话排干后
+/// monitor 回收旧 worker）；恒 0 会让单 carrier 累计会话无上限（bd 4uuo）。
+fn mux_client_strategy(concurrency: u32) -> ClientStrategy {
+    ClientStrategy { max_concurrency: concurrency, max_connection: 1024 }
+}
+
 impl MuxBridge {
     /// 构造 Mux outbound handler。`concurrency` 为最大并发会话数（0 = 不限制）。
     #[must_use]
     pub fn new(tag: impl Into<String>, concurrency: u32) -> (Self, UnderlyingSlot) {
-        let strategy = ClientStrategy {
-            max_concurrency: concurrency,
-            // Go proxyman/outbound/handler.go:140,161 硬编码 MaxConnection=128：
-            // 累计连接达限后 is_closing → is_full → picker 另建 carrier（滚动
-            // 退役，存量会话排干后 monitor 回收旧 worker）。恒 0 会让单 carrier
-            // 累计会话无上限（bd 4uuo）。
-            max_connection: 128,
-        };
+        let strategy = mux_client_strategy(concurrency);
         // 空槽构造：register Phase 2 拿到底层 handler 后 set_underlying。
 
         let slot: UnderlyingSlot = Arc::new(parking_lot::RwLock::new(None));
@@ -919,7 +926,7 @@ impl MuxBridge {
     /// 挂独立 UDP worker 管理器（xudpConcurrency > 0）：与 TCP 载体共用底层
     /// slot 拨号，但并发账本独立（Go `h.xudp` 独立 ClientManager/Picker）。
     pub(crate) fn attach_xudp_manager(&mut self, concurrency: u32) {
-        let strategy = ClientStrategy { max_concurrency: concurrency, max_connection: 128 };
+        let strategy = mux_client_strategy(concurrency);
         let factory = Arc::new(DialingWorkerFactory::with_slot(Arc::clone(&self.slot), strategy));
         self.xudp_picker = Some(Arc::new(IncrementalWorkerPicker::new(factory)));
     }
@@ -5083,31 +5090,45 @@ mod tests {
         assert_eq!(super::parse_mux_config(b"{}").unwrap(), (8, None));
     }
 
-    /// 出站级 mux 并发门控（Go NewHandler :124-130）：enabled=false /
-    /// concurrency<0 / 无 mux_json 不包装；0 → 8；正值透传。
+    /// 出站级 mux 并发门控（Go NewHandler :124-133）：enabled=false /
+    /// concurrency<0 / 无 mux_json 不包装；concurrency==0 → 8、其余按配置值。
+    ///
+    /// 本测试同时钉住 **bd 1sl22 用户裁决的刻意偏差**（GH #389 not planned）：
+    /// Go 把 `0..=128` 一律改写为 128，本仓保留旧缺省；恢复归一化须先过 A/B 门。
     #[test]
-    fn outbound_mux_concurrency_gates_like_go_new_handler() {
+    fn mux_concurrency_keeps_ruled_deviation_bd_1sl22() {
         use serde_json::json;
         let ob = |mux: Option<serde_json::Value>| BuiltOutbound {
             mux_json: mux,
             ..make_outbound("freedom", "m", "{}")
+        };
+        let conc = |c: i64| {
+            super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true, "concurrency": c}))))
         };
         // enabled=false → None（Go h.mux = nil）
         assert_eq!(super::outbound_mux_concurrency(&ob(Some(json!({"enabled": false})))), None);
         // 无 mux_json → None
         assert_eq!(super::outbound_mux_concurrency(&ob(None)), None);
         // concurrency<0 → None（Go ClientManager{Enabled: false} 直通）
-        assert_eq!(
-            super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true, "concurrency": -1})))),
-            None
-        );
-        // 0 → 8（Go "same as before" 默认）
+        assert_eq!(conc(-1), None);
+        // 缺省 0 → 8（Go 为 128：本仓刻意偏差，bd 1sl22）
         assert_eq!(super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true})))), Some(8));
-        // 正值透传
-        assert_eq!(
-            super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true, "concurrency": 16})))),
-            Some(16)
-        );
+        // 低值透传（Go 钳成 128）
+        assert_eq!(conc(4), Some(4));
+        // 128 / >128 与 Go 相同
+        assert_eq!(conc(128), Some(128));
+        assert_eq!(conc(129), Some(129));
+    }
+
+    /// `max_connection` 恒 Go 硬编码 1024（handler.go:140 mux / :161 xudp，GH #391）：
+    /// 累计 1024 条会话才滚动退役 carrier，128 会提前 8 倍轮换。
+    #[test]
+    fn mux_client_strategy_hardcodes_go_max_connection() {
+        for n in [4, 128, 129, 1024] {
+            let s = super::mux_client_strategy(n);
+            assert_eq!(s.max_concurrency, n, "max_concurrency 必须跟随入参");
+            assert_eq!(s.max_connection, 1024, "Go 硬编码 1024，不得退回 128");
+        }
     }
 
     /// xudpConcurrency 三态解析（Go NewHandler :143-164）。
