@@ -442,6 +442,12 @@ const IO_SLICE: Duration = Duration::from_millis(500);
 /// 「每字节都有进展」的响应能无限增长，必须有独立上限。
 const MAX_HEADER_BYTES: usize = 1024 * 1024;
 
+/// 单个 chunk 头行 / trailer 行上限（Go `internal/chunked.maxLineLength` = 4096）。
+const MAX_CHUNK_LINE: usize = 4096;
+
+/// trailer 总上限（Go 用约 4 KiB 的 bufio 缓冲探测双 CRLF，超出即拒）。
+const MAX_TRAILER_BYTES: usize = 4096;
+
 /// 空闲读的 abort 码：读端写在这里，错误落 `GeodataError` 时再定因
 /// （gzip 解码层可能包装 `io::Error`，不能只靠 kind 区分）。
 const ABORT_IDLE: u8 = 1;
@@ -582,16 +588,236 @@ impl<R: Read> Read for TolerantEof<R> {
     }
 }
 
+/// 按声明的 `Content-Length` 读满：底层提前 EOF 报 `UnexpectedEof`（Go `io.Copy`
+/// 传播 `io.ErrUnexpectedEOF`，GH #401）。
+///
+/// `Content-Length` 已由 [`parse_content_length`] 校验；本结构不分配，`remaining`
+/// 只用来限读，不影响内存。
+struct ExactBody<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> ExactBody<R> {
+    fn new(inner: R, len: u64) -> Self {
+        Self { inner, remaining: len }
+    }
+}
+
+impl<R: Read> Read for ExactBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let cap = usize::try_from(self.remaining).map_or(buf.len(), |r| buf.len().min(r));
+        match self.inner.read(&mut buf[..cap]) {
+            Ok(0) => Err(std::io::Error::from(ErrorKind::UnexpectedEof)),
+            Ok(n) => {
+                self.remaining -= n as u64;
+                Ok(n)
+            },
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn invalid_data(msg: &'static str) -> std::io::Error {
+    std::io::Error::new(ErrorKind::InvalidData, msg)
+}
+
+fn trim_end_ows(mut line: &[u8]) -> &[u8] {
+    while line.last().is_some_and(|b| *b == b' ' || *b == b'\t') {
+        line = &line[..line.len() - 1];
+    }
+    line
+}
+
+/// chunked 传输编码解码（Go `net/http/internal.NewChunkedReader` 等价，GH #400）。
+///
+/// 只解帧不落盘：`Read` 返回解码后的 body 字节。chunk extension 丢弃（Go 同义），
+/// 末 chunk 后逐行读走 trailer 并校验后丢弃（Go 只把 trailer 挂到 `resp.Trailer`）。
+///
+/// shortcut: 未复刻 Go 的 chunk 开销比例守卫（16 KiB `excess`）；解码后总量仍受
+/// `max_download_size` 约束，需要时再补。
+struct ChunkedBody<R> {
+    inner: R,
+    /// 当前 chunk 剩余未读字节数。
+    remaining: u64,
+    /// 当前 chunk 数据已读完，待校验尾部 CRLF。
+    check_end: bool,
+    finished: bool,
+}
+
+impl<R> ChunkedBody<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, remaining: 0, check_end: false, finished: false }
+    }
+}
+
+impl<R: Read> ChunkedBody<R> {
+    /// 读满 `buf`；底层 EOF 视为帧截断（Go `io.ReadFull` 语义）。
+    fn read_full(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.inner.read(&mut buf[filled..]) {
+                Ok(0) => return Err(std::io::Error::from(ErrorKind::UnexpectedEof)),
+                Ok(n) => filled += n,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// 读一行（含 CRLF）。行必须恰以 CRLF 结尾（裸 LF / 行内 CR 拒，RFC 9112
+    /// erratum 7633）；行长上限 [`MAX_CHUNK_LINE`]。返回内容不含 CRLF。
+    fn read_line(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match self.inner.read(&mut byte) {
+                Ok(0) => return Err(std::io::Error::from(ErrorKind::UnexpectedEof)),
+                Ok(_) => {
+                    line.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    if line.len() >= MAX_CHUNK_LINE {
+                        return Err(invalid_data("chunk line too long"));
+                    }
+                },
+                Err(e) => return Err(e),
+            }
+        }
+        match line.iter().position(|&b| b == b'\r') {
+            Some(idx) if idx == line.len() - 2 => {},
+            Some(_) => return Err(invalid_data("invalid CR in chunked line")),
+            None => return Err(invalid_data("chunked line ends with bare LF")),
+        }
+        line.truncate(line.len() - 2);
+        Ok(line)
+    }
+
+    /// 末 chunk 之后的 trailer：逐行读走，空行结束；总量与单行都有上限。
+    fn read_trailers(&mut self) -> std::io::Result<()> {
+        let mut total = 0usize;
+        loop {
+            let line = self.read_line()?;
+            if line.is_empty() {
+                return Ok(());
+            }
+            // Go `ReadMIMEHeader`：trailer 必须是合法 header 行（含非空大小写名）。
+            match line.iter().position(|&b| b == b':') {
+                Some(idx) if idx > 0 => {},
+                _ => return Err(invalid_data("malformed trailer line")),
+            }
+            total += line.len() + 2;
+            if total > MAX_TRAILER_BYTES {
+                return Err(invalid_data("suspiciously long trailer after chunked body"));
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for ChunkedBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.finished {
+            return Ok(0);
+        }
+        loop {
+            if self.check_end {
+                let mut crlf = [0u8; 2];
+                self.read_full(&mut crlf)?;
+                if crlf != *b"\r\n" {
+                    return Err(invalid_data("malformed chunked encoding"));
+                }
+                self.check_end = false;
+            }
+            if self.remaining == 0 {
+                // chunk-size 行：`size[;ext]`，丢弃 extension（Go `removeChunkExtension`）。
+                // 顺序同 Go：先修剪行尾 OWS，再切 `;`（`1 ;x` 里的空格因此是非法字节）。
+                let line = self.read_line()?;
+                let line = trim_end_ows(&line);
+                let size = line.iter().position(|&b| b == b';').map_or(line, |i| &line[..i]);
+                if size.is_empty() {
+                    return Err(invalid_data("empty hex number for chunk length"));
+                }
+                let mut n: u64 = 0;
+                for (i, b) in size.iter().enumerate() {
+                    let digit = match b {
+                        b'0'..=b'9' => b - b'0',
+                        b'a'..=b'f' => b - b'a' + 10,
+                        b'A'..=b'F' => b - b'A' + 10,
+                        _ => return Err(invalid_data("invalid byte in chunk length")),
+                    };
+                    if i >= 16 {
+                        return Err(invalid_data("http chunk length too large"));
+                    }
+                    n = (n << 4) | u64::from(digit);
+                }
+                if n == 0 {
+                    self.read_trailers()?;
+                    self.finished = true;
+                    return Ok(0);
+                }
+                self.remaining = n;
+                continue;
+            }
+            let cap = usize::try_from(self.remaining).map_or(buf.len(), |r| buf.len().min(r));
+            let n = self.inner.read(&mut buf[..cap])?;
+            if n == 0 {
+                return Err(std::io::Error::from(ErrorKind::UnexpectedEof));
+            }
+            self.remaining -= n as u64;
+            self.check_end = self.remaining == 0;
+            return Ok(n);
+        }
+    }
+}
+
+/// Go `fixLength` + `parseContentLength`：多个 Content-Length 值必须逐字相同
+/// （RFC 7230 §3.3.2，Go 去重后接受）；值必须是十进制数字（空/带符号/非数字拒）。
+fn parse_content_length(values: &[String], url: &str) -> Result<Option<u64>, GeodataError> {
+    let Some(first) = values.first() else {
+        return Ok(None);
+    };
+    let first = first.trim();
+    if values[1..].iter().any(|v| v.trim() != first) {
+        return Err(GeodataError::DownloadFailed {
+            url: url.to_string(),
+            reason: format!("message cannot contain multiple Content-Length headers: {values:?}"),
+        });
+    }
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GeodataError::DownloadFailed {
+            url: url.to_string(),
+            reason: format!("bad Content-Length: {first:?}"),
+        });
+    }
+    first.parse::<u64>().map(Some).map_err(|e| GeodataError::DownloadFailed {
+        url: url.to_string(),
+        reason: format!("bad Content-Length {first:?}: {e}"),
+    })
+}
+
 /// 共享 HTTP/1.1 响应解析与 body 落盘逻辑。
 ///
 /// 接收任意 `R: Read`：裸 TCP（http） 或 `rustls::Stream<...>`（https）。
-/// 解析状态行 + Content-Length，按协议规定读取 body 到 `temp_path`。
+/// 解析状态行 + 响应头（`Content-Length` / `Transfer-Encoding` / `Location`），
+/// 按 HTTP/1.1 定界读取 body 到 `temp_path`（GH #399/#400/#401）：
+/// - 响应头上限 1 MiB（Go `http.DefaultMaxHeaderBytes`），超限报
+///   [`GeodataError::HeaderTooLarge`]；头未收完即 EOF 报错（不当合法响应）。
+/// - `Transfer-Encoding` 只接受单个、值恰为 `chunked`（Go `parseTransferEncoding`）， 按 Go
+///   `internal/chunked` 解帧（含 extension/trailer）。
+/// - `Content-Length` 按 Go `fixLength` 校验：重复值须逐字一致、非法值拒收； TE 与 CL 并存时 TE
+///   覆盖 CL（Go 同）。
+/// - 声明长度未读满即 EOF → 错误（不把截断当成功）；未知长度只有干净 EOF 才结束。
 ///
 /// 返回 `Some(Location)` 表示 3xx 需跟跳（未落盘），`None` 表示 body 已落盘。
 ///
 /// `max_size` = 下载体上限（Go `maxDownloadSize`，默认 [`MAX_DOWNLOAD_SIZE`]）：
 /// ① `Content-Length > max_size` → 头部即拒；② 落盘字节累计 `> max_size` → 中止拒收
 /// （Go `io.LimitReader(body, max+1)` + `n > max` 的等价语义：恰好 max 允许，max+1 拒）。
+/// chunked 时 ① 不适用（无 CL），② 作用在解帧后的字节。
 ///
 /// gzip：body 前两字节为 `1f 8b` 时流式解压后落盘（Go `gzip.NewReader(br)`），
 /// 此时 ② 的上限作用在**解压后**字节。内存上界与 body 大小无关：8 KiB 读缓冲 +
@@ -611,22 +837,25 @@ fn read_http_body<R: std::io::Read>(
     let abort = AtomicU8::new(0);
     let mut stream = IdleStream::new(stream, clock, idle, cancel, &abort);
 
-    // 读 headers 到 \r\n\r\n。
+    // 读 headers 到 \r\n\r\n（含终止符）。上限检查排在终止符检查之前，保证
+    // 「恰好 MAX_HEADER_BYTES」放行、「多 1 字节」立即拒（GH #399）。
     let mut header_buf = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     loop {
         match stream.read(&mut byte) {
-            Ok(0) => break,
+            Ok(0) => {
+                return Err(GeodataError::DownloadFailed {
+                    url: url.to_string(),
+                    reason: "unexpected EOF in response headers".into(),
+                });
+            },
             Ok(_) => {
                 header_buf.push(byte[0]);
+                if header_buf.len() > MAX_HEADER_BYTES {
+                    return Err(GeodataError::HeaderTooLarge { limit: MAX_HEADER_BYTES });
+                }
                 if header_buf.ends_with(b"\r\n\r\n") {
                     break;
-                }
-                if header_buf.len() > MAX_HEADER_BYTES {
-                    return Err(GeodataError::DownloadFailed {
-                        url: url.to_string(),
-                        reason: format!("response headers exceed {MAX_HEADER_BYTES} bytes"),
-                    });
                 }
             },
             Err(e) => return Err(read_error(&abort, url, "read header", e)),
@@ -642,7 +871,7 @@ fn read_http_body<R: std::io::Read>(
     let mut lines = header_str.split("\r\n");
     let status_line = lines.next().unwrap_or("");
     let mut status_parts = status_line.split_whitespace();
-    let _http_ver = status_parts.next();
+    let http_ver = status_parts.next().unwrap_or("");
     let status_code: u16 = status_parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
         GeodataError::DownloadFailed {
             url: url.to_string(),
@@ -650,17 +879,23 @@ fn read_http_body<R: std::io::Read>(
         }
     })?;
 
-    let mut content_length: Option<usize> = None;
+    // 头部多值按 Go `Header` 语义收成列表：Content-Length 重复值必须一致、
+    // Transfer-Encoding 只接受单个 `chunked`（见下方解析）。
+    let mut content_lengths: Vec<String> = Vec::new();
+    let mut transfer_encodings: Vec<String> = Vec::new();
     let mut location: Option<String> = None;
     for line in lines {
         if line.is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
+            let value = v.trim();
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().ok();
+                content_lengths.push(value.to_string());
+            } else if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+                transfer_encodings.push(value.to_string());
             } else if k.trim().eq_ignore_ascii_case("location") {
-                location = Some(v.trim().to_string());
+                location = Some(value.to_string());
             }
         }
     }
@@ -678,10 +913,27 @@ fn read_http_body<R: std::io::Read>(
         return Err(GeodataError::UnexpectedStatus(status_code));
     }
 
+    // Go `parseTransferEncoding`：只接受**单个** Transfer-Encoding 头且值恰为
+    // `chunked`（大小写不敏感；其他 token、逗号组合、多值一律拒，防请求走私）。
+    // HTTP/1.0 响应忽略 TE（Go 同：低于 1.1 不认 chunked，按连接关闭定界）。
+    let mut chunked = false;
+    if !transfer_encodings.is_empty() && !http_ver.eq_ignore_ascii_case("HTTP/1.0") {
+        if transfer_encodings.len() != 1 || !transfer_encodings[0].eq_ignore_ascii_case("chunked") {
+            return Err(GeodataError::DownloadFailed {
+                url: url.to_string(),
+                reason: format!("unsupported transfer encoding: {transfer_encodings:?}"),
+            });
+        }
+        chunked = true;
+    }
+    // Go `fixLength`：chunked 时 Content-Length 被删除（TE 覆盖 CL），不参与定界；
+    // 否则校验 Content-Length（重复值须逐字一致、必须是十进制数字）。
+    let content_length = if chunked { None } else { parse_content_length(&content_lengths, url)? };
+
     // Go `app/geodata/download.go`：`resp.ContentLength > maxDownloadSize` → 头部即拒
     // （未知长度 = -1，不触发本分支，落到下面的流式计数）。
     if let Some(len) = content_length {
-        if len as u64 > max_size {
+        if len > max_size {
             return Err(GeodataError::DownloadTooLarge { limit: max_size });
         }
     }
@@ -691,12 +943,16 @@ fn read_http_body<R: std::io::Read>(
         reason: format!("create temp file: {e}"),
     })?;
 
+    // chunked 先解帧，再对**解码后**字节做 gzip 探测与计数（Go `resp.Body` 同语义）。
+    let mut raw: Box<dyn std::io::Read + '_> =
+        if chunked { Box::new(ChunkedBody::new(stream)) } else { Box::new(stream) };
+
     // gzip magic 探测（Go `br.Peek(2)`；判定条件 `len(header) == 2 && 1f 8b`）：
     // 只看前两字节，与文件名/URL 后缀无关。不足 2 字节 → 按非 gzip 处理。
     let mut head = [0u8; 2];
     let mut head_len = 0usize;
     while head_len < head.len() {
-        match stream.read(&mut head[head_len..]) {
+        match raw.read(&mut head[head_len..]) {
             Ok(0) => break,
             Ok(n) => head_len += n,
             Err(e) => return Err(read_error(&abort, url, "read body head", e)),
@@ -704,19 +960,20 @@ fn read_http_body<R: std::io::Read>(
     }
     let is_gzip = head[..head_len] == [0x1f_u8, 0x8b];
     // 已 peek 的字节接回 body 流（Go 侧由 bufio.Reader 天然回填）。
-    let mut body = std::io::Cursor::new(head).take(head_len as u64).chain(stream);
+    let mut body: Box<dyn std::io::Read + '_> =
+        Box::new(std::io::Cursor::new(head).take(head_len as u64).chain(raw));
 
     let total = if is_gzip {
         // 上限作用在**解压后**字节（Go `io.LimitReader(zr, max+1)`）：防解压炸弹。
         // 截断/损坏的 gzip 由解码器报错（member 中途 EOF → `unexpected end of file`），
         // 半截 temp 文件由 `download_one` 在错误路径删掉，不会静默当资产用。
         //
-        // body 边界：Content-Length 已知就钳住（Go `http.body` 同语义），末 member
-        // 后是干净 EOF；未知长度时把「无 close_notify 的 TLS EOF」当 body 结束，
+        // body 边界：Content-Length 已知就精确读满（Go `http.body` 同语义；提前 EOF
+        // 报错，GH #401）；未知长度时把「无 close_notify 的 TLS EOF」当 body 结束，
         // 否则多 member 探测会把正常响应误判成传输中断（判错由 gzip 层兜住：
         // 截断的 member 仍报错）。
         let body: Box<dyn std::io::Read + '_> = match content_length {
-            Some(len) => Box::new(TolerantEof(body.take(len as u64))),
+            Some(len) => Box::new(ExactBody::new(TolerantEof(body), len)),
             None => Box::new(TolerantEof(body)),
         };
         // `MultiGzDecoder` = Go `gzip.NewReader` 缺省 `Multistream(true)`：
@@ -724,10 +981,12 @@ fn read_http_body<R: std::io::Read>(
         let mut decoder = flate2::read::MultiGzDecoder::new(body);
         copy_body(&mut decoder, &mut out, url, max_size, &abort)?
     } else {
-        // 明文 body：长度已知则钳住；未知长度读到连接关闭（rustls 的 EOF 报错
-        // 仍按传输错误上抛，不吞截断）。
+        // 明文 body：长度已知则精确读满（提前 EOF 报错）；未知长度读到连接关闭
+        //（rustls 的 EOF 报错仍按传输错误上抛，不吞截断）。
         match content_length {
-            Some(len) => copy_body(&mut body.take(len as u64), &mut out, url, max_size, &abort)?,
+            Some(len) => {
+                copy_body(&mut ExactBody::new(&mut body, len), &mut out, url, max_size, &abort)?
+            },
             None => copy_body(&mut body, &mut out, url, max_size, &abort)?,
         }
     };
@@ -1953,5 +2212,328 @@ mod tests {
         assert!(matches!(err, GeodataError::IdleTimeout), "got {err:?}");
         drop(tcp);
         drop(server);
+    }
+
+    // ===== GH #399：响应头上限（Go DefaultMaxHeaderBytes = 1 MiB）=====
+
+    /// 拼一个总长恰好 `total` 字节（含终止空行）的合法 200 响应头（body 为 `OK`）。
+    fn header_block_of(total: usize) -> Vec<u8> {
+        let prefix = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: ";
+        let suffix = "\r\n\r\n";
+        assert!(total > prefix.len() + suffix.len());
+        let mut head = Vec::with_capacity(total);
+        head.extend_from_slice(prefix.as_bytes());
+        head.extend(std::iter::repeat_n(b'p', total - prefix.len() - suffix.len()));
+        head.extend_from_slice(suffix.as_bytes());
+        head
+    }
+
+    #[test]
+    fn read_http_body_accepts_header_block_exactly_at_limit() {
+        let dir = unique_dir("hdr_exact");
+        let temp = dir.join("out.tmp");
+        let mut resp = header_block_of(MAX_HEADER_BYTES);
+        resp.extend_from_slice(b"OK");
+        body_into(resp, &temp, 1024).expect("恰好等于响应头上限应放行");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"OK");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_http_body_rejects_header_block_one_byte_over_limit() {
+        let dir = unique_dir("hdr_over");
+        let temp = dir.join("out.tmp");
+        let mut resp = header_block_of(MAX_HEADER_BYTES + 1);
+        resp.extend_from_slice(b"OK");
+        let err = body_into(resp, &temp, 1024).unwrap_err();
+        assert!(
+            matches!(err, GeodataError::HeaderTooLarge { limit } if limit == MAX_HEADER_BYTES),
+            "got {err:?}"
+        );
+        assert!(!temp.exists(), "超限响应头不得创建 temp 文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_http_body_rejects_endless_header_bytes_at_cap() {
+        let dir = unique_dir("hdr_endless");
+        let temp = dir.join("out.tmp");
+        // 无限字节流：必须在 cap 处拒，而不是靠 socket 超时。
+        let err = read_http_body(
+            std::io::repeat(b'A'),
+            "https://example.com/geoip.dat",
+            &temp,
+            &SystemClock,
+            TEST_IDLE,
+            &no_cancel(),
+            1024,
+        )
+        .unwrap_err();
+        assert!(matches!(err, GeodataError::HeaderTooLarge { .. }), "got {err:?}");
+        assert!(!temp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_oversized_headers_each_fail_at_cap() {
+        let dir = unique_dir("hdr_parallel");
+        let mut handles = Vec::new();
+        for i in 0..2 {
+            let temp = dir.join(format!("out{i}.tmp"));
+            #[allow(clippy::disallowed_methods, reason = "测试：并发超限响应各自受 1 MiB 上限约束")]
+            let handle = std::thread::spawn(move || {
+                let err = read_http_body(
+                    std::io::repeat(b'A'),
+                    "https://example.com/geoip.dat",
+                    &temp,
+                    &SystemClock,
+                    TEST_IDLE,
+                    &no_cancel(),
+                    1024,
+                )
+                .unwrap_err();
+                assert!(matches!(err, GeodataError::HeaderTooLarge { .. }), "got {err:?}");
+            });
+            handles.push(handle);
+        }
+        for handle in handles {
+            handle.join().expect("worker 不应 panic");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== GH #400：chunked 定界与 Content-Length 校验 =====
+
+    fn chunked_raw(body: &[u8]) -> Vec<u8> {
+        let mut resp =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        resp.extend_from_slice(body);
+        resp
+    }
+
+    /// 拼 chunked 帧（不含响应头）；`trailers` 为空串表示无 trailer。
+    fn chunked_frames(chunks: &[&[u8]], trailers: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in chunks {
+            out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(format!("0\r\n{trailers}\r\n").as_bytes());
+        out
+    }
+
+    #[test]
+    fn read_http_body_decodes_chunked_body() {
+        let dir = unique_dir("chunked_ok");
+        let temp = dir.join("out.tmp");
+        // 多 chunk + chunk extension + trailer 全部解掉，落盘只有数据字节。
+        let body = b"5;ext=1\r\nHELLO\r\n6\r\n WORLD\r\n0\r\nX-Trailer: v\r\n\r\n".to_vec();
+        body_into(chunked_raw(&body), &temp, 1024).expect("chunked body 应解码落盘");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"HELLO WORLD");
+
+        // 无 trailer 的终止帧同样成功。
+        let resp = chunked_raw(&chunked_frames(&[b"AB", b"CD"], ""));
+        body_into(resp, &temp, 1024).expect("无 trailer 的 chunked 应成功");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"ABCD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_http_body_decodes_chunked_gzip_body() {
+        let dir = unique_dir("chunked_gzip");
+        let temp = dir.join("out.tmp");
+        let plain = b"CHUNKED-GZIP-PAYLOAD".repeat(16);
+        let packed = gzip(&plain);
+        let (a, b) = packed.split_at(packed.len() / 2);
+        let resp = chunked_raw(&chunked_frames(&[a, b], ""));
+        body_into(resp, &temp, 1024 * 1024).expect("chunked+gzip 应解压落盘");
+        assert_eq!(std::fs::read(&temp).unwrap(), plain);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_http_body_chunked_gzip_limit_applies_after_decompression() {
+        let dir = unique_dir("chunked_gzip_cap");
+        let temp = dir.join("out.tmp");
+        let packed = gzip(&vec![b'x'; 4096]);
+        let resp = chunked_raw(&chunked_frames(&[&packed], ""));
+        let err = body_into(resp, &temp, 1024).unwrap_err();
+        assert!(matches!(err, GeodataError::DownloadTooLarge { limit: 1024 }), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_http_body_rejects_malformed_chunked_framing() {
+        let dir = unique_dir("chunked_bad");
+        let temp = dir.join("out.tmp");
+        let cases: &[&[u8]] = &[
+            b"Z\r\nHELLO\r\n0\r\n\r\n",             // 非法 hex
+            b"5\r\nHELLOXX",                        // chunk 数据后缺 CRLF
+            b"5\r\nHEL",                            // chunk 数据截断
+            b"5\nHELLO\r\n0\r\n\r\n",               // 裸 LF
+            b"5 ;x\r\nHELLO\r\n0\r\n\r\n",          // `;` 前空格 = 非法字节
+            b"00000000000000001\r\nX\r\n0\r\n\r\n", // 17 位 hex 超长
+            b"0\r\nbroken-trailer\r\n\r\n",         // trailer 行缺冒号
+            b"0\r\n",                               // 缺最终空行
+        ];
+        for case in cases {
+            let err = body_into(chunked_raw(case), &temp, 1024).unwrap_err();
+            assert!(
+                matches!(err, GeodataError::DownloadFailed { .. }),
+                "case {case:?} got {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_http_body_te_overrides_content_length() {
+        let dir = unique_dir("te_wins");
+        let temp = dir.join("out.tmp");
+        let mut resp =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+        resp.extend_from_slice(b"2\r\nHI\r\n0\r\n\r\n");
+        body_into(resp, &temp, 1024).expect("TE 覆盖 CL（Go fixLength 同语义）");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"HI");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_http_body_rejects_unsupported_transfer_encoding() {
+        let dir = unique_dir("te_bad");
+        let temp = dir.join("out.tmp");
+        let headers: &[&str] = &[
+            "Transfer-Encoding: gzip\r\n",
+            "Transfer-Encoding: gzip, chunked\r\n",
+            "Transfer-Encoding: identity\r\n",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        ];
+        for extra in headers {
+            let resp = format!("HTTP/1.1 200 OK\r\n{extra}Connection: close\r\n\r\n0\r\n\r\n");
+            let err = body_into(resp.into_bytes(), &temp, 1024).unwrap_err();
+            assert!(
+                matches!(err, GeodataError::DownloadFailed { .. }),
+                "header {extra:?} got {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_http_body_validates_content_length_values() {
+        let dir = unique_dir("cl_validate");
+        let temp = dir.join("out.tmp");
+
+        // 非法值（空 / 非数字 / 带符号 / 科学计数 / 逗号列表）一律拒。
+        for bad in ["", "abc", "+5", "1e3", "5, 5"] {
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {bad}\r\n\r\nHELLO");
+            let err = body_into(resp.into_bytes(), &temp, 1024).unwrap_err();
+            assert!(
+                matches!(err, GeodataError::DownloadFailed { .. }),
+                "value {bad:?} got {err:?}"
+            );
+        }
+
+        // 重复但逐字相同的 CL = Go 去重后接受；不一致则拒。
+        let dup_ok = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\nHELLO";
+        body_into(dup_ok.as_bytes().to_vec(), &temp, 1024).expect("相同重复 CL 应接受");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"HELLO");
+
+        let dup_bad = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nHELLO";
+        let err = body_into(dup_bad.as_bytes().to_vec(), &temp, 1024).unwrap_err();
+        assert!(matches!(err, GeodataError::DownloadFailed { .. }), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== GH #401：截断的 Content-Length 与超时≠EOF =====
+
+    #[test]
+    fn read_http_body_rejects_truncated_content_length() {
+        let dir = unique_dir("cl_trunc");
+        let temp = dir.join("out.tmp");
+        // 声明 100，实际 99 后干净 EOF → 不得当成功。
+        let mut resp =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
+        resp.extend_from_slice(&[b'x'; 99]);
+        let err = body_into(resp, &temp, 1024).unwrap_err();
+        assert!(matches!(err, GeodataError::DownloadFailed { .. }), "got {err:?}");
+
+        // 边界对照：读满声明的 100 字节 → 成功。
+        let mut ok =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
+        ok.extend_from_slice(&[b'y'; 100]);
+        body_into(ok, &temp, 1024).expect("读满 CL 应成功");
+        assert_eq!(std::fs::read(&temp).unwrap().len(), 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 先交 fixed 前缀，之后每读必 `WouldBlock` 并推进虚拟时钟。
+    struct PrefixThenStall {
+        prefix: Vec<u8>,
+        pos: usize,
+        clock: Arc<MockClock>,
+        step: Duration,
+    }
+
+    impl Read for PrefixThenStall {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos < self.prefix.len() {
+                let n = (self.prefix.len() - self.pos).min(buf.len());
+                buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            self.clock.advance(self.step);
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        }
+    }
+
+    #[test]
+    fn read_http_body_unknown_length_stall_is_idle_timeout_not_eof() {
+        let dir = unique_dir("unknown_stall");
+        let temp = dir.join("out.tmp");
+        let clock = Arc::new(MockClock::new());
+        // 无 Content-Length：body 定界靠连接关闭；读到停滞必须是 IdleTimeout 而不是 EOF。
+        let reader = PrefixThenStall {
+            prefix: b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nPART".to_vec(),
+            pos: 0,
+            clock: clock.clone(),
+            step: Duration::from_secs(1),
+        };
+        let err = read_http_body(
+            reader,
+            "https://example.com/g.dat",
+            &temp,
+            clock.as_ref(),
+            Duration::from_secs(30),
+            &no_cancel(),
+            1024,
+        )
+        .unwrap_err();
+        assert!(matches!(err, GeodataError::IdleTimeout), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_failure_removes_temp_and_keeps_existing_asset() {
+        let dir = unique_dir("trunc_e2e");
+        std::fs::write(dir.join("geoip.dat"), b"OLD").unwrap();
+        // 声明 100 字节、只回 99 → 客户端必须拒收；temp 清理、既有资产不动。
+        let mut resp =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
+        resp.extend_from_slice(&[b'x'; 99]);
+        let (addr, cert, _req) = spawn_tls_responder(resp);
+        let dl = RealAssetDownloader::new(dir.clone()).with_extra_root_cert(cert);
+        let url = format!("https://127.0.0.1:{}/geoip.dat", addr.port());
+        let assets = vec![GeodataAsset { url, file: "geoip.dat".into() }];
+        let err = download_assets(&dl, &assets).unwrap_err();
+        assert!(matches!(err, GeodataError::DownloadFailed { .. }), "got {err:?}");
+        assert_eq!(std::fs::read(dir.join("geoip.dat")).unwrap(), b"OLD", "失败下载不得动既有资产");
+        let names: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "失败下载的 temp 文件应被清理，实际 {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
