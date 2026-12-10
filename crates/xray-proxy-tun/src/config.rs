@@ -182,12 +182,16 @@ impl StackOptions {
         }
         if let Some(arr) = v.get("gateway").and_then(|x| x.as_array()) {
             opts.gateway = str_list(arr, "gateway")?;
+            validate_gateway(&opts.gateway)?;
         }
         if let Some(arr) = v.get("dns").and_then(|x| x.as_array()) {
             opts.dns = str_list(arr, "dns")?;
         }
         if let Some(n) = v.get("userLevel").and_then(|x| x.as_u64()) {
-            opts.user_level = n as u32;
+            // Go 字段为 uint32：超界拒绝而非静默截断（GH #161）
+            opts.user_level = u32::try_from(n).map_err(|_| {
+                TunError::InvalidConfig(format!("userLevel: {n} exceeds {}", u32::MAX))
+            })?;
         }
         if let Some(arr) = v.get("autoSystemRoutingTable").and_then(|x| x.as_array()) {
             opts.auto_system_routing_table = str_list(arr, "autoSystemRoutingTable")?;
@@ -344,8 +348,12 @@ impl StackOptions {
     /// - `MTU` 0 → 1500
     ///
     /// `tun` 设备与 `idle_timeout` 不来自 proto，保持默认（由调用方注入/覆盖）。
-    #[must_use]
-    pub fn from_proto(p: &ProtoConfig) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// `mtu` 超 `u16::MAX`（GH #169）或 `gateway` 含非 unicast/unspecified 地址
+    /// （GH #180）→ [`TunError::InvalidConfig`]。
+    pub fn from_proto(p: &ProtoConfig) -> Result<Self> {
         let mut name = p.name.clone();
         let mut mtu = p.mtu;
         let auto_outbounds_interface = if p.auto_outbounds_interface.is_empty() {
@@ -366,7 +374,11 @@ impl StackOptions {
         if mtu == 0 {
             mtu = 1500;
         }
-        Self {
+        if mtu > u32::from(u16::MAX) {
+            return Err(TunError::InvalidConfig(format!("mtu: {mtu} exceeds 65535")));
+        }
+        validate_gateway(&p.gateway)?;
+        Ok(Self {
             name,
             mtu,
             gateway: p.gateway.clone(),
@@ -375,7 +387,7 @@ impl StackOptions {
             auto_system_routing_table: p.auto_system_routing_table.clone(),
             auto_outbounds_interface,
             ..Self::default()
-        }
+        })
     }
 
     /// 转换为 prost `Config`（10 字段；`auto_outbounds_interface` None → `""`）。
@@ -438,10 +450,43 @@ pub fn parse_ip_cidr(s: &str) -> Option<(std::net::IpAddr, u8)> {
     (prefix <= max).then_some((addr, prefix))
 }
 
+/// gateway 地址必须是 unicast 或 unspecified。
+///
+/// smoltcp 0.12 `InterfaceInner::check_ip_addrs`（iface/interface/mod.rs:814-818）
+/// 对其它地址直接 panic；配置期用同一谓词拒启（GH #180）。
+fn gateway_addr_supported(addr: std::net::IpAddr) -> bool {
+    let smoltcp_addr = match addr {
+        std::net::IpAddr::V4(a) => {
+            smoltcp::wire::IpAddress::Ipv4(crate::netstack::to_smoltcp_v4(a))
+        },
+        std::net::IpAddr::V6(a) => {
+            smoltcp::wire::IpAddress::Ipv6(crate::netstack::to_smoltcp_v6(a))
+        },
+    };
+    smoltcp_addr.is_unicast() || smoltcp_addr.is_unspecified()
+}
+
+/// 逐个校验 gateway CIDR 的可路由性，错误带下标。
+///
+/// 无法解析的 CIDR 不在此处拒绝（静默丢弃另案 GH #168）。
+fn validate_gateway(gateway: &[String]) -> Result<()> {
+    for (i, g) in gateway.iter().enumerate() {
+        if let Some((addr, _)) = parse_ip_cidr(g) {
+            if !gateway_addr_supported(addr) {
+                return Err(TunError::InvalidConfig(format!(
+                    "gateway[{i}]: {addr} is not a unicast or unspecified address"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 解析带后缀的 duration 字符串（"30s"/"5m"/"1h"/"2h30m"）。
 fn parse_duration_suffix(s: &str, field: &str) -> Result<Duration> {
     let mut total_secs: u64 = 0;
     let mut num_buf = String::new();
+    let overflow = || TunError::InvalidConfig(format!("{field}: duration '{s}' overflows"));
     for ch in s.chars() {
         match ch {
             '0'..='9' => num_buf.push(ch),
@@ -454,7 +499,8 @@ fn parse_duration_suffix(s: &str, field: &str) -> Result<Duration> {
                     'm' => 60,
                     _ => 3600,
                 };
-                total_secs += n * mult;
+                let secs = n.checked_mul(mult).ok_or_else(overflow)?;
+                total_secs = total_secs.checked_add(secs).ok_or_else(overflow)?;
                 num_buf.clear();
             },
             _ => {
@@ -469,7 +515,7 @@ fn parse_duration_suffix(s: &str, field: &str) -> Result<Duration> {
         let n: u64 = num_buf
             .parse()
             .map_err(|_| TunError::InvalidConfig(format!("{field}: trailing number in '{s}'")))?;
-        total_secs += n;
+        total_secs = total_secs.checked_add(n).ok_or_else(overflow)?;
     }
     Ok(Duration::from_secs(total_secs))
 }
@@ -890,7 +936,7 @@ mod tests {
     #[test]
     fn stack_options_proto_roundtrip_all_fields() {
         let p = full_proto_config();
-        let opts = StackOptions::from_proto(&p);
+        let opts = StackOptions::from_proto(&p).expect("valid proto config");
         // 字段映射完整性（7 字段逐一断言）
         assert_eq!(opts.name, "tun0");
         assert_eq!(opts.mtu, 1400);
@@ -900,7 +946,8 @@ mod tests {
         assert_eq!(opts.auto_system_routing_table, vec!["60".to_string()]);
         assert_eq!(opts.auto_outbounds_interface.as_deref(), Some("wlan0"));
         // 双向 round-trip（proto 等价断言：StackOptions 含 dyn Tun 不可 derive）
-        assert_eq!(opts.to_proto(), StackOptions::from_proto(&opts.to_proto()).to_proto());
+        let back = StackOptions::from_proto(&opts.to_proto()).expect("roundtrip");
+        assert_eq!(opts.to_proto(), back.to_proto());
     }
 
     #[test]
@@ -909,7 +956,7 @@ mod tests {
         // routing table 非空且未指定 interface→auto
         let p =
             ProtoConfig { auto_system_routing_table: vec!["60".into()], ..ProtoConfig::default() };
-        let opts = StackOptions::from_proto(&p);
+        let opts = StackOptions::from_proto(&p).expect("valid proto config");
         assert_eq!(opts.name, "xray0");
         assert_eq!(opts.mtu, 1500);
         assert_eq!(opts.auto_outbounds_interface.as_deref(), Some("auto"));
@@ -917,9 +964,93 @@ mod tests {
 
     #[test]
     fn from_proto_none_interface_stays_none_without_routing_table() {
-        let opts = StackOptions::from_proto(&ProtoConfig::default());
+        let opts = StackOptions::from_proto(&ProtoConfig::default()).expect("valid proto config");
         assert_eq!(opts.auto_outbounds_interface, None);
         assert_eq!(opts.to_proto().auto_outbounds_interface, "");
+    }
+
+    // ===== 配置越界/非法语义值（GH #161 / #169 / #180） =====
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn parse_json_user_level_out_of_u32_range_rejected() {
+        let err = StackOptions::parse_json(br#"{"userLevel":4294967296}"#)
+            .err()
+            .expect("userLevel above u32::MAX must reject");
+        assert!(err.to_string().contains("userLevel"), "{err}");
+        // uint32 上界仍合法（Go 字段 uint32）
+        let opts =
+            StackOptions::parse_json(br#"{"userLevel":4294967295}"#).expect("u32::MAX userLevel");
+        assert_eq!(opts.user_level, u32::MAX);
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn parse_json_idle_timeout_overflow_rejected() {
+        // 单分量乘法溢出（u64::MAX 分钟）
+        let err = StackOptions::parse_json(br#"{"idleTimeout":"18446744073709551615m"}"#)
+            .err()
+            .expect("component overflow must reject");
+        assert!(err.to_string().contains("idleTimeout"), "{err}");
+        // 跨分量累加溢出
+        assert!(StackOptions::parse_json(br#"{"idleTimeout":"18446744073709551615s1s"}"#).is_err());
+        // u64::MAX 秒仍在边界内
+        let opts = StackOptions::parse_json(br#"{"idleTimeout":"18446744073709551615s"}"#)
+            .expect("u64::MAX seconds");
+        assert_eq!(opts.idle_timeout, Duration::from_secs(u64::MAX));
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_rejects_mtu_above_u16_range() {
+        for mtu in [65536, 70000, u32::MAX] {
+            let p = ProtoConfig { mtu, ..ProtoConfig::default() };
+            let err = StackOptions::from_proto(&p).err().expect("mtu above 65535 must reject");
+            let msg = err.to_string();
+            assert!(msg.contains("mtu"), "{mtu}: {msg}");
+        }
+    }
+
+    #[test]
+    fn from_proto_accepts_supported_mtu_range() {
+        // 0 归一化 1500（Go Build）；1500/65535 原样保留且都能收窄到设备 u16
+        for (mtu, expected) in [(0u32, 1500u32), (1500, 1500), (65535, 65535)] {
+            let p = ProtoConfig { mtu, ..ProtoConfig::default() };
+            let opts = StackOptions::from_proto(&p).expect("supported mtu");
+            assert_eq!(opts.mtu, expected);
+            assert!(u16::try_from(opts.mtu).is_ok(), "{mtu} must fit device MTU");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn parse_json_rejects_non_unicast_gateway() {
+        for gateway in ["224.0.0.1/24", "255.255.255.255/32", "ff02::1/64"] {
+            let json = format!(r#"{{"gateway":["{gateway}"]}}"#);
+            let err = StackOptions::parse_json(json.as_bytes())
+                .err()
+                .expect("non-unicast gateway must reject");
+            assert!(err.to_string().contains("gateway[0]"), "{gateway}: {err}");
+        }
+        // 下标定位：非首条目
+        let err = StackOptions::parse_json(br#"{"gateway":["10.0.0.1/24","ff02::1/64"]}"#)
+            .err()
+            .expect("non-unicast gateway must reject");
+        assert!(err.to_string().contains("gateway[1]"), "{err}");
+        // 普通 unicast / unspecified 地址放行（smoltcp 对 unspecified 不 panic）
+        for json in
+            [r#"{"gateway":["10.0.0.1/24","fd00::1/64"]}"#, r#"{"gateway":["0.0.0.0/0","::/0"]}"#]
+        {
+            assert!(StackOptions::parse_json(json.as_bytes()).is_ok(), "{json}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_rejects_non_unicast_gateway() {
+        let p = ProtoConfig { gateway: vec!["224.0.0.1/24".into()], ..ProtoConfig::default() };
+        let err = StackOptions::from_proto(&p).err().expect("multicast gateway must reject");
+        assert!(err.to_string().contains("gateway[0]"), "{err}");
     }
 
     #[test]
@@ -935,7 +1066,7 @@ mod tests {
             "autoOutboundsInterface": "wlan0"
         }"#;
         let from_json = StackOptions::parse_json(json).unwrap();
-        let from_proto = StackOptions::from_proto(&full_proto_config());
+        let from_proto = StackOptions::from_proto(&full_proto_config()).expect("valid proto");
         assert_eq!(from_json.name, from_proto.name);
         assert_eq!(from_json.mtu, from_proto.mtu);
         assert_eq!(from_json.gateway, from_proto.gateway);
