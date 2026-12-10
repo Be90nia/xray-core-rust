@@ -334,15 +334,13 @@ impl InboundHandler for TunInboundHandler {
             .map_err(|e| InboundError::ListenError(format!("tun ipv6: {e}")))?;
         let (v4_addr, v4_prefix) = cfg.device_ipv4();
         let ipv6_addrs = cfg.ipv6_gateways();
+        // 设备 MTU 边界收窄（GH #169）：超界返配置错误而非静默 wrap，netstack 复用同一值
+        let mtu = u16::try_from(cfg.mtu).map_err(|_| {
+            InboundError::ListenError(format!("tun mtu: {} exceeds 65535", cfg.mtu))
+        })?;
         let device = Arc::new(
-            TunDevice::create(
-                &cfg.name,
-                &v4_addr.to_string(),
-                v4_prefix,
-                cfg.mtu as u16,
-                &ipv6_addrs,
-            )
-            .map_err(|e| InboundError::ListenError(format!("tun device create: {e}")))?,
+            TunDevice::create(&cfg.name, &v4_addr.to_string(), v4_prefix, mtu, &ipv6_addrs)
+                .map_err(|e| InboundError::ListenError(format!("tun device create: {e}")))?,
         );
 
         // 启动设备
@@ -352,7 +350,7 @@ impl InboundHandler for TunInboundHandler {
         {
             let locals = cfg.local_cidrs();
             let mut stack = self.netstack.lock().await;
-            *stack = TunNetStack::new(&locals, cfg.mtu as usize);
+            *stack = TunNetStack::new(&locals, usize::from(mtu));
         }
 
         *self.device.lock() = Some(Arc::clone(&device));
