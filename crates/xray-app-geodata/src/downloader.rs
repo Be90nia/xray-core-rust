@@ -426,7 +426,9 @@ impl RealAssetDownloader {
             url: url.to_string(),
             reason: format!("write request (tls): {e}"),
         })?;
-        let redirect = read_http_body(
+        // 追加入口：`download_to` 的唯一生产调用方是 staging（守卫头已在 temp 里），
+        // 正文必须续写其后；覆盖写默认契约见 `read_http_body`。
+        let redirect = read_http_body_append_into(
             tls,
             url,
             temp_path,
@@ -836,7 +838,66 @@ fn parse_content_length(values: &[String], url: &str) -> Result<Option<u64>, Geo
     })
 }
 
-/// 共享 HTTP/1.1 响应解析与 body 落盘逻辑。
+/// body 落盘目标：路径 + 打开方式。
+struct BodySink<'a> {
+    path: &'a std::path::Path,
+    /// `true` = 续写在既有内容之后（staging 的守卫头在前）；`false` = 覆盖写（默认契约）。
+    append: bool,
+}
+
+/// 按 HTTP/1.1 定界读取 body 并**覆盖写**到 `temp_path`（默认契约，`File::create`）：
+/// 同一路径重复调用后，文件内容恒等于最后一次的 body，不叠加。
+///
+/// 生产路径一律经 staging（[`stage_download`] 先写守卫头，正文由
+/// [`read_http_body_append_into`] 续写），故覆盖写入口只由测试直接驱动——用来钉住
+/// 函数级契约「同一路径两次调用 = 覆盖而非追加」。
+#[cfg(test)]
+fn read_http_body<R: std::io::Read>(
+    stream: R,
+    url: &str,
+    temp_path: &std::path::Path,
+    clock: &dyn Clock,
+    idle: std::time::Duration,
+    cancel: &CancelSource,
+    max_size: u64,
+) -> Result<Option<String>, GeodataError> {
+    read_http_body_with(
+        stream,
+        url,
+        BodySink { path: temp_path, append: false },
+        clock,
+        idle,
+        cancel,
+        max_size,
+    )
+}
+
+/// 覆盖写默认入口的**追加写**形态：正文续写在 `temp_path` 既有内容之后。
+///
+/// 唯一调用链 = staging（[`stage_download`] 已把 Go `luaGuardHeader` 写进 temp）→
+/// `download_to` → `fetch_once`；走覆盖写会抹掉守卫头（GH #410），故与默认契约分开。
+fn read_http_body_append_into<R: std::io::Read>(
+    stream: R,
+    url: &str,
+    temp_path: &std::path::Path,
+    clock: &dyn Clock,
+    idle: std::time::Duration,
+    cancel: &CancelSource,
+    max_size: u64,
+) -> Result<Option<String>, GeodataError> {
+    read_http_body_with(
+        stream,
+        url,
+        BodySink { path: temp_path, append: true },
+        clock,
+        idle,
+        cancel,
+        max_size,
+    )
+}
+
+/// 共享 HTTP/1.1 响应解析与 body 落盘内核：覆盖写（默认）与追加写两个入口只差
+/// [`BodySink::append`]（续写 / 覆盖），响应解析与定界完全一致。
 ///
 /// 接收任意 `R: Read`：裸 TCP（http） 或 `rustls::Stream<...>`（https）。
 /// 解析状态行 + 响应头（`Content-Length` / `Transfer-Encoding` / `Location`），
@@ -862,10 +923,10 @@ fn parse_content_length(values: &[String], url: &str) -> Result<Option<u64>, Geo
 ///
 /// 超时 = Go `idleConn.Read` 语义：`idle` 是**每次读**的空闲预算（成功读一次即
 /// 重置），不是整段响应的总时长；`cancel` 置位即中止。
-fn read_http_body<R: std::io::Read>(
+fn read_http_body_with<R: std::io::Read>(
     stream: R,
     url: &str,
-    temp_path: &std::path::Path,
+    sink: BodySink<'_>,
     clock: &dyn Clock,
     idle: std::time::Duration,
     cancel: &CancelSource,
@@ -975,15 +1036,21 @@ fn read_http_body<R: std::io::Read>(
         }
     }
 
-    // 追加写：staging 已把 Go `luaGuardHeader` 写进 temp（`downloadOne` 同形态），
-    // 正文必须续写在其后而非截断（截断会抹掉守卫头）。
-    let mut out =
-        std::fs::OpenOptions::new().create(true).append(true).open(temp_path).map_err(|e| {
-            GeodataError::DownloadFailed {
-                url: url.to_string(),
-                reason: format!("open temp file: {e}"),
-            }
-        })?;
+    // 落盘方式只在这里分叉：`append` = 续写在既有内容之后（staging 已把 Go
+    // `luaGuardHeader` 写进 temp，`downloadOne` 同形态，截断会抹掉守卫头）；
+    // 否则覆盖写（默认契约）。文件在状态行/头校验通过后才打开，3xx / 非 2xx /
+    // 超限响应不触碰 temp。
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true);
+    if sink.append {
+        opts.append(true);
+    } else {
+        opts.write(true).truncate(true);
+    }
+    let mut out = opts.open(sink.path).map_err(|e| GeodataError::DownloadFailed {
+        url: url.to_string(),
+        reason: format!("open temp file: {e}"),
+    })?;
 
     // chunked 先解帧，再对**解码后**字节做 gzip 探测与计数（Go `resp.Body` 同语义）。
     let mut raw: Box<dyn std::io::Read + '_> =
@@ -1897,13 +1964,53 @@ mod tests {
     #[test]
     fn read_http_body_passes_through_non_gzip_body() {
         let dir = unique_dir("gz_none");
+        let temp = dir.join("out.tmp");
         let payload = b"NOT-GZIP-PAYLOAD-0123456789".to_vec();
         for with_cl in [true, false] {
-            // 每轮独立 temp：`read_http_body` 按追加写（守卫头契约），复用同路径会叠加。
-            let temp = dir.join(format!("out-{with_cl}.tmp"));
             body_into(response(&payload, with_cl), &temp, 1024).expect("非 gzip 应原样落盘");
             assert_eq!(std::fs::read(&temp).unwrap(), payload, "with_content_length={with_cl}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 函数级契约：`read_http_body` 是**覆盖写**——同一路径重复调用 = 覆盖，不叠加
+    /// （追加写只属于 staging 的 `read_http_body_append_into`）。base 红回归钉。
+    #[test]
+    fn read_http_body_overwrites_instead_of_appending() {
+        let dir = unique_dir("overwrite_contract");
+        let temp = dir.join("out.tmp");
+        body_into(response(b"FIRST", true), &temp, 1024).expect("首次落盘");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"FIRST");
+        // 第二次（更短的 body）必须整段覆盖，而不是续写成 FIRSTSECOND。
+        body_into(response(b"SECOND", true), &temp, 1024).expect("二次落盘");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"SECOND");
+        // 默认入口不保守卫头：文件已带 staging 守卫头也按覆盖写处理。
+        std::fs::write(&temp, LUA_GUARD_HEADER).unwrap();
+        body_into(response(b"BODY", false), &temp, 1024).expect("无 CL 的 body 应成功");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"BODY");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 追加入口的契约：正文续写在既有内容之后——staging 的守卫头因此保得住
+    /// （GH #410），且与覆盖写默认契约互不串味。
+    #[test]
+    fn read_http_body_append_into_appends_after_existing_content() {
+        let dir = unique_dir("append_contract");
+        let temp = dir.join("out.tmp");
+        let mut seeded = LUA_GUARD_HEADER.to_vec();
+        seeded.extend_from_slice(b"STALE");
+        std::fs::write(&temp, &seeded).unwrap();
+        read_http_body_append_into(
+            std::io::Cursor::new(response(b"BODY", true)),
+            "https://example.com/geoip.dat",
+            &temp,
+            &SystemClock,
+            TEST_IDLE,
+            &no_cancel(),
+            1024,
+        )
+        .expect("追加写应成功");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"\x12\x01\x00STALEBODY");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
