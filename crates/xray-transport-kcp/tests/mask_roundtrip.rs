@@ -75,10 +75,21 @@ impl RecordingProxy {
         Self { captured, stop, addr }
     }
 
+    /// 取首个录制包。
+    ///
+    /// **必须自带硬截止**：本函数是同步忙等、不 yield，若调用方把它放在
+    /// `tokio::time::timeout` 里，外层定时器永远等不到轮询机会（实测会让整个
+    /// Test job 挂到 4h 的 `timeout-minutes` 才被杀）。所以超时判定只能在这里。
     fn first_packet(&self) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(p) = self.captured.lock().first() {
                 return p.clone();
+            }
+            if std::time::Instant::now() >= deadline {
+                // 30s 内无包 = 数据面根本没走 proxy 或被 mask 链吞了，属真失败，
+                // 交 panic 让测试红而不是挂死。
+                panic!("no packet captured by recording proxy within 30s");
             }
             thread::sleep(Duration::from_millis(20));
         }
