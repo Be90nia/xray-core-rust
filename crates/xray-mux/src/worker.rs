@@ -359,15 +359,8 @@ impl ServerWorker {
                 return Err(ServerError::SessionAddFailed(meta.session_id()));
             },
         };
-        let os = session.clone();
-        let ow = link_writer.clone();
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "②豁免（bd kwevg · §3.5.6）：数据面会话输出泵（每连接）；数据面泵：寿命 = 该 mux 会话（会话终结即自终），坑约束⑫ 数据面零改动红线，不迁托管口"
-        )]
-        tokio::spawn(async move {
-            Self::handle_session_output(os, ow).await;
-        });
+        let pump_done = Self::register_output_pump(&session).await;
+        Self::spawn_session_output(&session, link_writer.clone(), pump_done).await;
         Ok(())
     }
 
@@ -483,18 +476,13 @@ impl ServerWorker {
             // 条目标成 Active，claim Drop 回滚，后续 New 可重试（GH #60）。
             return Err(ServerError::SessionAddFailed(meta.session_id()));
         }
+        // 静默点先于 Active 发布登记（GH #119）：重绑方一旦能看到本会话，就必须
+        // 能等到本泵退出。
+        let pump_done = Self::register_output_pump(&session).await;
         // 注册表条目与会话内快照都取 Active+mux：close 时 Active→Expiring 发布
         // 回注册表，后续同 GlobalID New 可命中复用。
         claim.commit(xudp);
-        let os = session.clone();
-        let ow = link_writer.clone();
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "②豁免（bd kwevg · §3.5.6）：数据面会话输出泵（每连接）；数据面泵：寿命 = 该 mux 会话（会话终结即自终），坑约束⑫ 数据面零改动红线，不迁托管口"
-        )]
-        tokio::spawn(async move {
-            Self::handle_session_output(os, ow).await;
-        });
+        Self::spawn_session_output(&session, link_writer.clone(), pump_done).await;
         Ok(())
     }
 
@@ -532,6 +520,9 @@ impl ServerWorker {
         // Go :216 x.Mux.Close(false)：detach 旧会话——旧 ID 从 manager 摘除、
         // 旧泵任务退出（对客户端发旧 ID End 帧，Go handle 收尾同型）
         old_session.close().await;
+        // GH #119：done 只是停信号，泵可能已读到载荷/正在写 carrier。必须等它
+        // 真正退出再交接 I/O——否则旧 ID 的 Keep/End 会在新 ID 注册后才落地。
+        old_session.wait_output_pump_done().await;
         // Go :217-226 首包写旧上游 output（cone NAT 下同源多目标共享上游通道）。
         // 写失败 / output 已空 ⇒ 放弃旧上游，先 interrupt 再落回重建。
         if !data.is_empty() {
@@ -587,17 +578,40 @@ impl ServerWorker {
             Self::interrupt_session_io(&session).await;
             return false;
         }
+        // 静默点先于 Active 发布登记（GH #119）：后续重绑方看到本会话时必须能等到本泵。
+        let pump_done = Self::register_output_pump(&session).await;
         claim.commit(xudp);
-        let os = session.clone();
-        let ow = link_writer.clone();
+        Self::spawn_session_output(&session, link_writer.clone(), pump_done).await;
+        true
+    }
+
+    /// 创建会话输出泵静默点（GH #119）。必须在会话可被重绑方发现（`claim.commit`
+    /// / 注册）**之前**调用，否则重绑可能在本泵启动前就漏等。
+    async fn register_output_pump(session: &Arc<Session>) -> tokio::sync::oneshot::Sender<()> {
+        let (pump_done_tx, pump_done_rx) = tokio::sync::oneshot::channel();
+        session.set_output_pump_done(pump_done_rx).await;
+        pump_done_tx
+    }
+
+    /// 启动会话输出泵；`pump_done` 由 [`Self::register_output_pump`] 产出，任务
+    /// 结束（含 panic）即 Drop，唤醒 [`Session::wait_output_pump_done`]。
+    ///
+    /// 重绑据此确定旧泵不会再写 carrier（Go `Session.Close` 的 ReturnAnError +
+    /// Gosched + Recover 的确定性替代）。
+    async fn spawn_session_output(
+        session: &Arc<Session>,
+        link_writer: Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
+        pump_done: tokio::sync::oneshot::Sender<()>,
+    ) {
+        let os = Arc::clone(session);
         #[allow(
             clippy::disallowed_methods,
             reason = "②豁免（bd kwevg · §3.5.6）：数据面会话输出泵（每连接）；数据面泵：寿命 = 该 mux 会话（会话终结即自终），坑约束⑫ 数据面零改动红线，不迁托管口"
         )]
         tokio::spawn(async move {
-            Self::handle_session_output(os, ow).await;
+            let _pump_done = pump_done;
+            Self::handle_session_output(os, link_writer).await;
         });
-        true
     }
 
     /// Handle session output (upstream data back to mux).
@@ -2367,9 +2381,171 @@ mod tests {
         }
 
         fn xudp_new(gid: [u8; 8], sid: u16) -> (FrameMetadata, Buffer) {
+            xudp_new_payload(gid, sid, b"probe")
+        }
+
+        fn xudp_new_payload(gid: [u8; 8], sid: u16, payload: &[u8]) -> (FrameMetadata, Buffer) {
             let mut meta = FrameMetadata::new_session(sid, udp_dest());
             meta.set_global_id(gid);
-            (meta, Buffer::from_vec(b"probe".to_vec()))
+            (meta, Buffer::from_vec(payload.to_vec()))
+        }
+
+        /// 可观测上游 dispatcher：交回 (上游读端, 上游写端=会话 input 的写端)。
+        struct ObservedDispatcher {
+            links: tokio::sync::mpsc::UnboundedSender<(pipe::Reader, pipe::Writer)>,
+        }
+
+        #[async_trait::async_trait]
+        impl Dispatcher for ObservedDispatcher {
+            async fn dispatch(&self, _dest: Destination) -> Result<Link, DispatchError> {
+                let (ret_r, ret_w) = pipe::new();
+                let (pay_r, pay_w) = pipe::new();
+                let _ = self.links.send((pay_r, ret_w));
+                Ok(Link { reader: Box::new(ret_r), writer: Box::new(pay_w) })
+            }
+        }
+
+        /// 可门控 carrier 写端：记录每次写出的原始帧；`release` 置位前每个写挂起
+        /// ——把旧输出泵钉在「已读到载荷、尚未写完 carrier」。
+        struct GatedCarrierWriter {
+            writes: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+            write_started: Arc<tokio::sync::Notify>,
+            release: tokio::sync::watch::Receiver<bool>,
+        }
+
+        impl xray_buf::io::Writer for GatedCarrierWriter {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                mb: MultiBuffer,
+            ) -> std::pin::Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>>
+            {
+                let writes = Arc::clone(&self.writes);
+                let started = Arc::clone(&self.write_started);
+                let mut release = self.release.clone();
+                Box::pin(async move {
+                    let mut bytes = Vec::new();
+                    for b in mb.iter() {
+                        bytes.extend_from_slice(b.bytes());
+                    }
+                    writes.lock().push(bytes);
+                    started.notify_one();
+                    while !*release.borrow() {
+                        if release.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })
+            }
+        }
+
+        async fn read_with_deadline(reader: &mut pipe::Reader, what: &str) -> Vec<u8> {
+            let mb = tokio::time::timeout(Duration::from_secs(2), reader.read_multi_buffer())
+                .await
+                .unwrap_or_else(|_| panic!("{what}: no data within deadline"))
+                .expect("upstream read");
+            let mut bytes = Vec::new();
+            for b in mb.iter() {
+                bytes.extend_from_slice(b.bytes());
+            }
+            bytes
+        }
+
+        /// GH #119：旧泵已读到载荷、卡在 carrier 写时，重绑必须等它退出再转移
+        /// I/O——新会话不得先注册（旧 ID 的 Keep/End 不得在新 ID 之后落地）。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn rebind_waits_for_old_output_pump_before_transferring_io() {
+            let manager = Arc::new(XUDPManager::new());
+            let (links_tx, mut links_rx) = tokio::sync::mpsc::unbounded_channel();
+            let worker = Arc::new(
+                ServerWorker::new(Arc::new(ObservedDispatcher { links: links_tx }))
+                    .with_xudp_manager(manager.clone()),
+            );
+            let gid = [0x71; 8];
+
+            let writes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let write_started = Arc::new(tokio::sync::Notify::new());
+            let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+            let iface: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(GatedCarrierWriter {
+                    writes: Arc::clone(&writes),
+                    write_started: Arc::clone(&write_started),
+                    release: release_rx,
+                }))));
+
+            // 旧会话（session 1）：New 建会话 + 上游 link
+            let (meta, data) = xudp_new_payload(gid, 1, b"old-first");
+            worker.handle_xudp_new(&meta, data, &iface, gid).await.expect("initial XUDP New");
+            let (mut upstream, mut input_w) = links_rx.recv().await.expect("upstream link");
+            // t0ls1：上游 link 上行 = XUDP 帧（边界转换），载荷逐字节还原后断言。
+            assert_eq!(
+                xudp_payloads(&read_with_deadline(&mut upstream, "first packet").await),
+                vec![b"old-first".to_vec()]
+            );
+
+            // 旧泵读到载荷，卡在 carrier 写（会话 input 已做 XUDP 边界转换 ⇒ 喂帧）
+            let response = MultiBuffer::from_buffer(Buffer::from_vec(xudp_frame(
+                b"old-response",
+                &udp_dest(),
+            )));
+            input_w.write_multi_buffer(response).await.expect("feed old upstream response");
+            tokio::time::timeout(Duration::from_secs(2), write_started.notified())
+                .await
+                .expect("old pump must reach the carrier write");
+
+            // 同一 GlobalID 的第二次 New = hit rebind（新 session 2）
+            let (rebind_meta, rebind_data) = xudp_new_payload(gid, 2, b"rebind-first");
+            let rebind_worker = Arc::clone(&worker);
+            let rebind_iface = Arc::clone(&iface);
+            let rebind = tokio::spawn(async move {
+                rebind_worker.handle_xudp_new(&rebind_meta, rebind_data, &rebind_iface, gid).await
+            });
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !rebind.is_finished(),
+                "rebind must wait for the old pump to quiesce before moving I/O (GH #119)"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), upstream.read_multi_buffer())
+                    .await
+                    .is_err(),
+                "rebind must not write the first packet upstream before the old pump exits"
+            );
+
+            release_tx.send(true).expect("release gate");
+            tokio::time::timeout(Duration::from_secs(2), rebind)
+                .await
+                .expect("rebind completes after old pump exits")
+                .expect("rebind task")
+                .expect("rebind ok");
+
+            assert!(worker.session_manager().get(1).await.is_none(), "old session detached");
+            assert!(
+                worker.session_manager().get(2).await.is_some(),
+                "replacement session registered"
+            );
+            assert_eq!(
+                xudp_payloads(&read_with_deadline(&mut upstream, "rebind first packet").await),
+                vec![b"rebind-first".to_vec()],
+                "successful rebind still carries the first packet to the existing upstream"
+            );
+
+            // 旧泵只写出「数据帧 + End 帧」，且都在新会话注册前完成（awaited above）。
+            let writes = writes.lock();
+            let ids: Vec<(u16, SessionStatus)> = writes
+                .iter()
+                .map(|bytes| {
+                    let (meta, _) =
+                        FrameMetadata::read_from_bytes(bytes).expect("carrier frame parses");
+                    (meta.session_id(), meta.session_status())
+                })
+                .collect();
+            assert_eq!(
+                ids,
+                vec![(1, SessionStatus::Keep), (1, SessionStatus::End)],
+                "old pump frames must all precede the transferred I/O (GH #119)"
+            );
         }
 
         fn link_writer() -> Arc<AsyncMutex<Option<Box<dyn Writer>>>> {

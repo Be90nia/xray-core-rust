@@ -1941,8 +1941,7 @@ pub(crate) mod tests {
     /// GH #721：规范解析器 `read_packet` 与快路径读端对同一字节序列给出同一结论
     /// （载荷序列 + 终止结论），且与字节到达的分片方式无关。
     ///
-    /// 覆盖 End / KeepAlive / 合法 data / 未知 status。New/Keep 空数据帧是**已知差异**
-    /// （规范解析器 = 流结束，Go 与快路径 = 跳过），不在此对照。
+    /// 覆盖 End / KeepAlive / 零长数据帧（#125）/ 合法 data / 未知 status。
     #[tokio::test]
     async fn fast_path_reaches_the_same_conclusion_as_canonical_reader() {
         fn canonical(bytes: &[u8]) -> (Vec<Vec<u8>>, String) {
@@ -1996,6 +1995,9 @@ pub(crate) mod tests {
                 [keep_alive_with_payload, data_frame(2, b"real")].concat(),
             ),
             ("New + Keep 数据帧", [data_frame(1, b"n"), data_frame(2, b"k")].concat()),
+            // #125：零长数据帧必须被跳过，后续合法帧照常交付（Go length == 0 即 continue）
+            ("零长 Keep 帧后接数据帧", [data_frame(2, b""), data_frame(2, b"real")].concat()),
+            ("零长 New 帧后接数据帧", [data_frame(1, b""), data_frame(2, b"real")].concat()),
             ("未知 status 无 data 段", bad_without_data),
             ("未知 status 带 data 段", bad_with_data),
         ];
