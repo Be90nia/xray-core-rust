@@ -106,9 +106,13 @@ pub(crate) fn xudp_boundary_link(link: Link, dest: &Destination) -> Link {
 /// Worker 选择器 trait。
 ///
 /// 对应 Go 版本 `WorkerPicker` 接口。
+#[async_trait::async_trait]
 pub trait WorkerPicker: Send + Sync {
     /// 选择一个可用的 ClientWorker。
-    fn pick_available(&self) -> Option<Arc<ClientWorker>>;
+    ///
+    /// 获取 worker 列表锁必须等待（GH #72）：短暂锁竞争只应推迟选择，不得被
+    /// 误判为「无可用 Worker」——Go `pickInternal` 同为阻塞加锁。
+    async fn pick_available(&self) -> Option<Arc<ClientWorker>>;
 }
 
 // ========== ClientWorkerFactory trait ==========
@@ -144,13 +148,13 @@ impl ClientManager {
     ///
     /// 对应 Go 版本 `ClientManager.Dispatch`。
     /// 最多重试 `MAX_DISPATCH_RETRY` 次寻找可用 Worker。
-    pub fn dispatch(&self) -> Result<Arc<ClientWorker>, ClientError> {
+    pub async fn dispatch(&self) -> Result<Arc<ClientWorker>, ClientError> {
         if !self.enabled {
             return Err(ClientError::MuxDisabled);
         }
 
         for _ in 0..MAX_DISPATCH_RETRY {
-            if let Some(worker) = self.picker.pick_available() {
+            if let Some(worker) = self.picker.pick_available().await {
                 if !worker.is_full() {
                     return Ok(worker);
                 }
@@ -289,17 +293,13 @@ impl IncrementalWorkerPicker {
     }
 }
 
+#[async_trait::async_trait]
 impl WorkerPicker for IncrementalWorkerPicker {
-    fn pick_available(&self) -> Option<Arc<ClientWorker>> {
-        match self.workers.try_lock() {
-            Ok(workers) => {
-                if let Some(idx) = Self::find_available(&workers) {
-                    return Some(workers[idx].clone());
-                }
-                None
-            },
-            Err(_) => None,
-        }
+    /// 锁竞争 = 等待（GH #72）：旧实现的 `try_lock` 把持锁者的正常临界区
+    /// 当成「无可用 Worker」，上层 16 次无等待重试会在锁释放前全部跑空。
+    async fn pick_available(&self) -> Option<Arc<ClientWorker>> {
+        let workers = self.workers.lock().await;
+        Self::find_available(&workers).map(|idx| Arc::clone(&workers[idx]))
     }
 }
 
@@ -434,6 +434,45 @@ impl ClientWorker {
         )
     }
 
+    /// 把 link 的读写端装入 session（GH #70）。
+    ///
+    /// `allocate` 与安装之间存在窗口：carrier 在此间死亡会让
+    /// `SessionManager::close` 先关闭已发布的空会话，关闭路径走过 I/O 槽之后
+    /// 再装入的 I/O 不再有清理者。会话已关闭时拒绝安装、显式回收本次 link 的
+    /// 两端，并让 dispatch 按失败返回（Go `Allocate` 在管理器锁内连 I/O 一起
+    /// 建，无此窗口）。
+    async fn install_link(session: &Session, link: Link) -> bool {
+        // client demux 直写（Go client.go:363 s.output = 裸 link.Writer，无
+        // 缓冲包装）：会话存活期间 Keep 数据必须即时到达 app 端。池化帧
+        // payload Buffer（cap 8KB、len 常小）若进 BufferedWriter 缓冲分支
+        // （len <= cap/2）会滞留到 close 才落盘，破坏全双工时序。
+        let mut output = BufferedWriter::new(link.writer);
+        // 新建即空 ⇒ 关档 flush 无 I/O，失败按调度失败处理。
+        if output.set_buffered(false).await.is_err() {
+            output.shutdown();
+            let mut reader = BufferedReader::new(link.reader);
+            reader.interrupt();
+            reader.close();
+            return false;
+        }
+        if let Err(mut reader) = session.set_input(BufferedReader::new(link.reader)).await {
+            output.shutdown();
+            reader.interrupt();
+            reader.close();
+            return false;
+        }
+        if let Err(writer) = session.set_output(output).await {
+            writer.shutdown();
+            // 已装上的 reader 也摘回来：关闭路径可能已走过 input 槽。
+            if let Some(mut reader) = session.input().await.take() {
+                reader.interrupt();
+                reader.close();
+            }
+            return false;
+        }
+        true
+    }
+
     /// 调度一条子连接到本 worker 的 carrier 上（无源信息变体）。
     ///
     /// `dest` 为子会话真实目标（New 帧携带），`link` 为调用方链路。
@@ -470,17 +509,9 @@ impl ClientWorker {
         // UDP 会话在边界上做表示转换（下行 carrier 载荷 → 裹帧，上行 link 帧 → 剥帧）；
         // 内部目标（reverse 控制流等）保持裸载荷，见 [`xudp_boundary_link`]。
         let link = xudp_boundary_link(link, dest);
-        session.set_input(BufferedReader::new(link.reader)).await;
-        // client demux 直写（Go client.go:363 s.output = 裸 link.Writer，无
-        // 缓冲包装）：会话存活期间 Keep 数据必须即时到达 app 端。池化帧
-        // payload Buffer（cap 8KB、len 常小）若进 BufferedWriter 缓冲分支
-        // （len <= cap/2）会滞留到 close 才落盘，破坏全双工时序。
-        let mut output = BufferedWriter::new(link.writer);
-        // 新建即空 ⇒ 关档 flush 无 I/O，失败按调度失败处理。
-        if output.set_buffered(false).await.is_err() {
+        if !Self::install_link(&session, link).await {
             return false;
         }
-        session.set_output(output).await;
 
         let global_id = if dest.network() == Network::UDP && inbound.is_none() {
             input.map(xray_xudp::global_id).filter(|g| *g != [0u8; 8])
@@ -1039,16 +1070,128 @@ mod tests {
         assert_eq!(dest.network(), Network::TCP);
     }
 
-    #[test]
-    fn test_client_manager_disabled() {
+    #[tokio::test]
+    async fn test_client_manager_disabled() {
         struct NoopPicker;
+        #[async_trait::async_trait]
         impl WorkerPicker for NoopPicker {
-            fn pick_available(&self) -> Option<Arc<ClientWorker>> {
+            async fn pick_available(&self) -> Option<Arc<ClientWorker>> {
                 None
             }
         }
         let mgr = ClientManager::new(false, Box::new(NoopPicker));
-        assert!(mgr.dispatch().is_err());
+        assert!(mgr.dispatch().await.is_err());
+    }
+
+    /// GH #72：worker 列表锁被短暂持有（正常临界区）时，dispatch 必须等锁，
+    /// 而不是把竞争误判成「无可用 Worker」。旧实现 `try_lock` 失败即 None，
+    /// 16 次无等待重试在锁释放前就全部跑空。
+    #[tokio::test]
+    async fn dispatch_waits_out_picker_lock_contention() {
+        struct SharedPicker(Arc<IncrementalWorkerPicker>);
+        #[async_trait::async_trait]
+        impl WorkerPicker for SharedPicker {
+            async fn pick_available(&self) -> Option<Arc<ClientWorker>> {
+                self.0.pick_available().await
+            }
+        }
+
+        let factory =
+            Arc::new(DialingWorkerFactory::new(Arc::new(NopUnderlying), ClientStrategy::default()));
+        let picker = Arc::new(IncrementalWorkerPicker::new(factory));
+        // 直接放入回环 carrier worker：DialingWorkerFactory 的 carrier 在 Nop
+        // 底层返回即 EOF，worker 会自行关闭而不再是候选。
+        let worker = loop_worker(ClientStrategy::default());
+        picker.workers.lock().await.push(Arc::clone(&worker));
+
+        let locked = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let holder = {
+            let picker = Arc::clone(&picker);
+            let locked = Arc::clone(&locked);
+            let release = Arc::clone(&release);
+            #[allow(clippy::disallowed_methods, reason = "测试：持锁竞争者")]
+            tokio::spawn(async move {
+                let _guard = picker.workers.lock().await;
+                locked.notify_one();
+                release.notified().await;
+            })
+        };
+        locked.notified().await;
+
+        let mgr = Arc::new(ClientManager::new(true, Box::new(SharedPicker(Arc::clone(&picker)))));
+        let dispatch = {
+            let mgr = Arc::clone(&mgr);
+            #[allow(clippy::disallowed_methods, reason = "测试：并发 dispatch")]
+            tokio::spawn(async move { mgr.dispatch().await })
+        };
+        // 让 dispatch 先走到加锁等待点，再放锁（锁竞争窗口才是被测对象）。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !dispatch.is_finished(),
+            "dispatch 必须等待 picker 锁，锁竞争不得当成无可用 Worker"
+        );
+        release.notify_one();
+        let picked = tokio::time::timeout(Duration::from_secs(1), dispatch)
+            .await
+            .expect("contended dispatch must finish after release")
+            .expect("dispatch task must not panic");
+        assert!(picked.is_ok(), "锁竞争不得报 NoAvailableWorker");
+        assert!(Arc::ptr_eq(&picked.expect("worker"), &worker));
+        holder.await.expect("lock holder must not panic");
+    }
+
+    /// GH #72 对照：列表为空时仍返回真实无可用 Worker（不伪造成功）。
+    #[tokio::test]
+    async fn dispatch_reports_no_worker_only_when_list_is_empty() {
+        struct EmptyPicker;
+        #[async_trait::async_trait]
+        impl WorkerPicker for EmptyPicker {
+            async fn pick_available(&self) -> Option<Arc<ClientWorker>> {
+                None
+            }
+        }
+        let mgr = ClientManager::new(true, Box::new(EmptyPicker));
+        assert!(matches!(mgr.dispatch().await, Err(ClientError::NoAvailableWorker)));
+    }
+
+    /// GH #70：会话在 allocate 与 I/O 安装之间被关闭（carrier 停机竞态赢了）
+    /// 时，安装必须被拒绝并回收本次 link 的两端——不把活 I/O 留在已关闭的
+    /// 会话上，也不让 dispatch 假成功后挂死。
+    #[tokio::test]
+    async fn install_link_rejects_closed_session_and_reclaims_endpoints() {
+        let worker = loop_worker(ClientStrategy::default());
+        let session = worker.allocate_session().await.expect("session allocated");
+        // carrier 死亡路径：SessionManager::close 关闭已发布的空会话（close
+        // 已走过 input/output 槽，两槽皆空）并从管理器摘除。
+        worker.session_manager().close().await;
+        assert!(session.is_closed());
+
+        let (reader, _reader_peer) = pipe::new();
+        let mut late_reader = reader.clone();
+        let (peer_reader, writer) = pipe::new();
+
+        let link = Link { reader: Box::new(reader), writer: Box::new(writer) };
+        assert!(
+            !ClientWorker::install_link(&session, link).await,
+            "closed session must reject late I/O"
+        );
+        assert!(session.input().await.is_none(), "closed session must not hold the late reader");
+        assert!(session.output().await.is_none(), "closed session must not hold the late writer");
+
+        // 被拒绝的 reader 必须已中断（读不再悬挂）。
+        let read =
+            tokio::time::timeout(Duration::from_millis(100), late_reader.read_multi_buffer()).await;
+        assert!(matches!(read, Ok(Err(_))), "late reader must be interrupted, got {read:?}");
+
+        // 被拒绝的 writer 必须已 shutdown（对端读到 EOF 而不是悬挂）。
+        let mut peer_reader = peer_reader;
+        let read =
+            tokio::time::timeout(Duration::from_millis(100), peer_reader.read_multi_buffer()).await;
+        assert!(
+            matches!(&read, Ok(Err(xray_buf::io::Error::Eof))),
+            "late writer must be shut down, got {read:?}"
+        );
     }
 
     #[test]
@@ -1520,7 +1663,11 @@ mod tests {
 
         let manager = SessionManager::new();
         let session = manager.allocate(&ClientStrategy::default()).await.expect("allocate");
-        session.set_input(BufferedReader::new(Box::new(input_r))).await;
+        session
+            .set_input(BufferedReader::new(Box::new(input_r)))
+            .await
+            .ok()
+            .expect("fresh session is never closed");
 
         let dest = Destination::new(
             xray_common::net::address::Address::new_domain("eof.internal".to_string()),
