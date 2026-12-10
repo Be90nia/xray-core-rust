@@ -28,7 +28,10 @@ use crate::{
 
 /// 对应 Go `downloader.downloadOne`。
 pub trait AssetDownloader: Send + Sync {
-    /// 把 url 内容下载到指定的 temp 文件路径。
+    /// 把 url 内容**追加**到指定的 temp 文件路径。
+    ///
+    /// staging（`stage_download`）已在该文件写入 Go `luaGuardHeader`，故实现必须
+    /// 追加而非截断（Go `downloadOne` 同形态：头先落盘，正文 `io.Copy` 续写）。
     fn download_to(&self, url: &str, temp_path: &std::path::Path) -> Result<(), GeodataError>;
 
     /// 解析 asset.file 为本地目标路径。
@@ -93,7 +96,7 @@ pub fn download_assets<D: AssetDownloader + ?Sized>(
 ) -> Result<Vec<Stage>, GeodataError> {
     let mut staged: Vec<Stage> = Vec::with_capacity(assets.len());
     for asset in assets {
-        match download_one(downloader, asset) {
+        match stage_download(downloader, asset) {
             Ok(s) => staged.push(s),
             Err(e) => {
                 clean(&staged);
@@ -104,8 +107,16 @@ pub fn download_assets<D: AssetDownloader + ?Sized>(
     Ok(staged)
 }
 
-/// 下载单个 asset 为 stage。
-fn download_one<D: AssetDownloader + ?Sized>(
+/// 建 temp、写入 Go `luaGuardHeader`，再让 downloader 追加正文，产出 stage。
+///
+/// 对应 Go `downloader.downloadOne`：守卫头先于响应体落盘。串行
+/// [`download_assets`] 与并行 [`crate::loader::download_assets_parallel`] 共用本函数，
+/// 保证每条 staging 路径产出的资产都带守卫头。
+///
+/// 下载器 panic 也按失败处理（GH #412）：转 typed `WorkerPanicked`，且已建 temp
+/// 必删——panic 隔离放在本函数内，是因为这里是 temp 的持有者（并行路径的池侧
+/// catch 只兜 `validate_extension` / `resolve_target` 阶段的 panic）。
+pub(crate) fn stage_download<D: AssetDownloader + ?Sized>(
     downloader: &D,
     asset: &GeodataAsset,
 ) -> Result<Stage, GeodataError> {
@@ -113,11 +124,24 @@ fn download_one<D: AssetDownloader + ?Sized>(
     // 拒收 = 显式失败（fail-visible），**禁**静默跳过、**禁**降级为其他格式。
     asset.validate_extension()?;
     let target = downloader.resolve_target(&asset.file)?;
-    let target_str_suffix = ".tmp";
-    let (_file, temp) = crate::swap::temp_file(&target, target_str_suffix)?;
-    drop(_file); // 我们用 path 模式，下载 trait 自己管理 fd
+    let (mut file, temp) = crate::swap::temp_file(&target, ".tmp")?;
+    let written = {
+        use std::io::Write;
+        file.write_all(&LUA_GUARD_HEADER)
+    };
+    drop(file); // 下载 trait 自己管理 fd（按追加写正文）
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e.into());
+    }
 
-    if let Err(e) = downloader.download_to(&asset.url, &temp) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        downloader.download_to(&asset.url, &temp)
+    }))
+    .unwrap_or_else(|payload| {
+        Err(GeodataError::WorkerPanicked { message: crate::error::panic_message(payload.as_ref()) })
+    });
+    if let Err(e) = outcome {
         let _ = std::fs::remove_file(&temp);
         return Err(e);
     }
@@ -178,7 +202,7 @@ impl GeodataReloader for NoopReloader {
 ///
 /// - **只支持 `https://`**（rustls + webpki-roots 同步握手）：Go v26.11.9 `app/geodata/download.go`
 ///   已删除非 TLS 客户端，只剩 `httpsClient` 单一路径
-/// - 跟随 redirect：Go `CheckRedirect` 语义（目标必须 https，最多 10 跳）
+/// - 跟随 redirect：Go `CheckRedirect` 语义（目标必须 https，`len(via) >= 20` 即停）
 /// - 单连接一次性 GET，Body 流式落 temp 文件，落盘字节受 [`MAX_DOWNLOAD_SIZE`] 限制
 /// - 默认 30s **每次读的空闲预算**（Go `idleConn.Read` 同语义，不是总时长），可用 `with_timeout`
 ///   覆盖；TLS 握手另有 30s 预算
@@ -283,8 +307,13 @@ impl RealAssetDownloader {
     }
 }
 
-/// Go `CheckRedirect`：最多跟随 10 跳（第 11 跳报 `TooManyRedirects`）。
-const MAX_REDIRECTS: usize = 10;
+/// Go `CheckRedirect`：`len(via) >= 20` 即停 —— 最多发出 20 个请求（即跟随 19 跳），
+/// 第 20 个重定向响应报 `TooManyRedirects`（Go 文案 `stopped after 20 redirects`）。
+const MAX_REDIRECT_REQUESTS: usize = 20;
+
+/// Go `luaGuardHeader`（`app/geodata/download.go`，注释 `DO NOT EDIT`）：
+/// geodata 解析器按 proto 未知字段跳过（`0x12 0x01 0x00`），Lua 解释器拒收。
+pub(crate) const LUA_GUARD_HEADER: [u8; 3] = [0x12, 0x01, 0x00];
 
 /// 下载体大小上限：256 MiB。
 ///
@@ -416,15 +445,23 @@ impl RealAssetDownloader {
 impl AssetDownloader for RealAssetDownloader {
     fn download_to(&self, url: &str, temp_path: &std::path::Path) -> Result<(), GeodataError> {
         let mut current = url.trim().to_string();
-        // Go `http.Client` 自动跟随 redirect（CheckRedirect：目标必须 https、最多 10 跳）。
-        // github.com/.../raw/... 会 302 到 raw.githubusercontent.com，不跟随则恒 UnexpectedStatus。
-        for _ in 0..=MAX_REDIRECTS {
+        // Go `http.Client` 自动跟随 redirect（CheckRedirect：目标必须 https、`len(via) >= 20`
+        // 停）。 github.com/.../raw/... 会 302 到 raw.githubusercontent.com，不跟随则恒
+        // UnexpectedStatus。
+        let mut requests = 0usize;
+        loop {
+            requests += 1;
             match self.fetch_once(&current, temp_path)? {
-                Some(next) => current = next,
+                Some(next) => {
+                    // Go：via 长度达到 20 时拒发下一跳（19 跳放行，第 20 跳拒）。
+                    if requests >= MAX_REDIRECT_REQUESTS {
+                        return Err(GeodataError::TooManyRedirects);
+                    }
+                    current = next;
+                },
                 None => return Ok(()),
             }
         }
-        Err(GeodataError::TooManyRedirects)
     }
 
     fn resolve_target(&self, file: &str) -> Result<PathBuf, GeodataError> {
@@ -686,10 +723,15 @@ fn read_http_body<R: std::io::Read>(
         }
     }
 
-    let mut out = std::fs::File::create(temp_path).map_err(|e| GeodataError::DownloadFailed {
-        url: url.to_string(),
-        reason: format!("create temp file: {e}"),
-    })?;
+    // 追加写：staging 已把 Go `luaGuardHeader` 写进 temp（`downloadOne` 同形态），
+    // 正文必须续写在其后而非截断（截断会抹掉守卫头）。
+    let mut out =
+        std::fs::OpenOptions::new().create(true).append(true).open(temp_path).map_err(|e| {
+            GeodataError::DownloadFailed {
+                url: url.to_string(),
+                reason: format!("open temp file: {e}"),
+            }
+        })?;
 
     // gzip magic 探测（Go `br.Peek(2)`；判定条件 `len(header) == 2 && 1f 8b`）：
     // 只看前两字节，与文件名/URL 后缀无关。不足 2 字节 → 按非 gzip 处理。
@@ -948,6 +990,8 @@ mod tests {
         clippy::disallowed_methods,
         reason = "713x6：测试计时不得改语义（契约）——unique_dir 取时保持原语义，时钟禁令只约束生产路径"
     )]
+    use std::io::Write;
+
     use parking_lot::Mutex;
     use skeleton::clock::MockClock;
 
@@ -980,7 +1024,12 @@ mod tests {
                     });
                 }
             }
-            std::fs::write(temp, b"data").unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(temp)
+                .unwrap()
+                .write_all(b"data")
+                .unwrap();
             Ok(())
         }
 
@@ -1085,6 +1134,8 @@ mod tests {
         assert_eq!(calls.len(), 2);
         // 第一个 temp 应被 clean 删除
         assert!(!calls[0].1.exists());
+        // 失败 asset 自己的 temp（已写入守卫头）同样删除
+        assert!(!calls[1].1.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1094,10 +1145,10 @@ mod tests {
         let dl = StubDownloader::new(dir.clone());
         let assets = vec![GeodataAsset { url: "u1".into(), file: "a.dat".into() }];
         reload_with_update(&dl, &NoopReloader, &assets).unwrap();
-        // target 应存在并包含 "data"
+        // target 应存在：staging 守卫头（GH #410）+ 下载正文
         let target = dir.join("a.dat");
         assert!(target.exists());
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "data");
+        assert_eq!(std::fs::read(&target).unwrap(), b"\x12\x01\x00data");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1169,6 +1220,30 @@ mod tests {
     fn resolve_location_accepts_bare_relative_like_go() {
         let p = parsed("https://example.com/dir/a.dat");
         assert_eq!(p.resolve_location("f.dat").unwrap(), "https://example.com/dir/f.dat");
+    }
+
+    /// GH #406：RFC 3986 各类相对引用都按 Go `net/url` 解析，scheme 大小写不敏感。
+    #[test]
+    fn resolve_location_handles_rfc3986_references_like_go() {
+        let p = parsed("https://example.com/dir/a.dat");
+        assert_eq!(p.resolve_location("../asset.dat").unwrap(), "https://example.com/asset.dat");
+        assert_eq!(p.resolve_location("./asset.dat").unwrap(), "https://example.com/dir/asset.dat");
+        assert_eq!(
+            p.resolve_location("?token=x").unwrap(),
+            "https://example.com/dir/a.dat?token=x"
+        );
+        // scheme-relative：继承当前 https，authority 换成 Location 的。
+        assert_eq!(
+            p.resolve_location("//cdn.example/asset.dat").unwrap(),
+            "https://cdn.example/asset.dat"
+        );
+        // scheme 名大小写不敏感（Go net/url 同样归一为小写）。
+        assert_eq!(p.resolve_location("HTTPS://cdn.test/f.dat").unwrap(), "https://cdn.test/f.dat");
+        // 解析后仍是 http → 降级拒绝（无论相对 / 绝对）。
+        assert!(matches!(
+            p.resolve_location("http://cdn.test/f.dat").unwrap_err(),
+            GeodataError::InsecureRedirect(_)
+        ));
     }
 
     /// bd vfu5l 验收：TLS 握手必须真的推进。
@@ -1273,6 +1348,26 @@ mod tests {
         skeleton_infra::fx::cancel_pair().0
     }
 
+    /// 自签服务器 config：SAN = 127.0.0.1（IP SAN）。
+    ///
+    /// 客户端 SNI 走 `ServerName::try_from("127.0.0.1")` → `ServerName::IpAddress`，
+    /// webpki 走 IP SAN 校验路径；证书经 `with_extra_root_cert` 注入信任根。
+    fn self_signed_server()
+    -> (std::sync::Arc<rustls::ServerConfig>, rustls::pki_types::CertificateDer<'static>) {
+        xray_common::ensure_default_crypto_provider();
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let cfg = std::sync::Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        (cfg, cert_der)
+    }
+
     /// 本地回环 TLS server：回写固定 HTTP 响应，并把收到的请求回传给测试。
     ///
     /// 返回 `(addr, 自签证书, 请求文本 rx)` —— 证书供 `with_extra_root_cert` 注入
@@ -1281,19 +1376,7 @@ mod tests {
         response: Vec<u8>,
     ) -> (std::net::SocketAddr, rustls::pki_types::CertificateDer<'static>, mpsc::Receiver<String>)
     {
-        xray_common::ensure_default_crypto_provider();
-        // SAN = 127.0.0.1（IP SAN）：客户端 SNI 走 `ServerName::try_from("127.0.0.1")`
-        // → `ServerName::IpAddress`，webpki 走 IP SAN 校验路径。
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-        let cert_der = cert.cert.der().clone();
-        let key_der =
-            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
-        let server_cfg = std::sync::Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert_der.clone()], key_der)
-                .unwrap(),
-        );
+        let (server_cfg, cert_der) = self_signed_server();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (request_tx, request_rx) = mpsc::channel();
@@ -1320,6 +1403,56 @@ mod tests {
             let _ = tls.flush();
         });
         (addr, cert_der, request_rx)
+    }
+
+    /// 本地回环 TLS server：前 `redirects` 个连接回 302 到自身 URL，其后的连接回 200 + body。
+    ///
+    /// 用于 Go `CheckRedirect`（`len(via) >= 20`）跳数语义测试：Location 指回自身
+    /// 即重定向环，客户端每跳重新拨号；连接数按上限封顶，超限时末次 302 由客户端
+    /// 自行拒绝（服务端线程不再 accept，随进程退出回收）。
+    fn spawn_self_redirect_responder(
+        redirects: usize,
+        body: Vec<u8>,
+    ) -> (std::net::SocketAddr, rustls::pki_types::CertificateDer<'static>) {
+        let (server_cfg, cert_der) = self_signed_server();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok_response = response(&body, true);
+        // 19 跳及以下：redirects 次 302 + 1 次 200；达上限：只剩 20 次 302。
+        let connections =
+            if redirects >= MAX_REDIRECT_REQUESTS { MAX_REDIRECT_REQUESTS } else { redirects + 1 };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "测试：本地 TLS stub 服务器线程，随进程退出回收"
+        )]
+        std::thread::spawn(move || {
+            for hop in 0..connections {
+                let Ok((mut tcp, _)) = listener.accept() else { return };
+                let mut conn = match rustls::ServerConnection::new(server_cfg.clone()) {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                if conn.complete_io(&mut tcp).is_err() {
+                    return;
+                }
+                let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 1024];
+                let _ = tls.read(&mut buf);
+                let resp = if hop < redirects {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{}/geoip.dat\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        addr.port()
+                    )
+                    .into_bytes()
+                } else {
+                    ok_response.clone()
+                };
+                let _ = tls.write_all(&resp);
+                let _ = tls.flush();
+            }
+        });
+        (addr, cert_der)
     }
 
     /// Go `resp.ContentLength > maxDownloadSize` → 头部即拒（不下载 body）。
@@ -1505,9 +1638,10 @@ mod tests {
     #[test]
     fn read_http_body_passes_through_non_gzip_body() {
         let dir = unique_dir("gz_none");
-        let temp = dir.join("out.tmp");
         let payload = b"NOT-GZIP-PAYLOAD-0123456789".to_vec();
         for with_cl in [true, false] {
+            // 每轮独立 temp：`read_http_body` 按追加写（守卫头契约），复用同路径会叠加。
+            let temp = dir.join(format!("out-{with_cl}.tmp"));
             body_into(response(&payload, with_cl), &temp, 1024).expect("非 gzip 应原样落盘");
             assert_eq!(std::fs::read(&temp).unwrap(), payload, "with_content_length={with_cl}");
         }
@@ -1585,6 +1719,90 @@ mod tests {
         let temp = dir.join("gzipped.tmp");
         dl.download_to(&url, &temp).expect("gzip https 下载应成功");
         assert_eq!(std::fs::read(&temp).unwrap(), plain);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== GH #407：Go `CheckRedirect` 的 `len(via) >= 20` 跳数语义 =====
+
+    /// 19 跳放行（共 20 个请求）、第 20 个 302 响应即 `TooManyRedirects`。
+    #[test]
+    fn redirect_limit_matches_go_checkredirect() {
+        for hops in [0usize, 1, 10, 19] {
+            let dir = unique_dir(&format!("redir_ok_{hops}"));
+            let (addr, cert) = spawn_self_redirect_responder(hops, b"PAYLOAD".to_vec());
+            let dl = RealAssetDownloader::new(dir.clone()).with_extra_root_cert(cert);
+            let url = format!("https://127.0.0.1:{}/geoip.dat", addr.port());
+            let temp = dir.join("out.tmp");
+            dl.download_to(&url, &temp).unwrap_or_else(|e| panic!("{hops} 跳必须放行: {e}"));
+            assert_eq!(std::fs::read(&temp).unwrap(), b"PAYLOAD", "{hops} hops");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 重定向环：20 个 302 响应 → 第 20 个（via 长度 20）即拒，不再发第 21 个请求。
+        let dir = unique_dir("redir_limit");
+        let (addr, cert) =
+            spawn_self_redirect_responder(MAX_REDIRECT_REQUESTS, b"PAYLOAD".to_vec());
+        let dl = RealAssetDownloader::new(dir.clone()).with_extra_root_cert(cert);
+        let url = format!("https://127.0.0.1:{}/geoip.dat", addr.port());
+        let err = dl.download_to(&url, &dir.join("out.tmp")).unwrap_err();
+        assert!(matches!(err, GeodataError::TooManyRedirects), "got {err:?}");
+        assert!(err.to_string().contains(">=20"), "错误文案应指向上限 20: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== GH #410：Go `luaGuardHeader` 前置到 staged 资产 =====
+
+    /// staging 产出 = 守卫头 + 响应体（串行 `download_assets` 生产路径）。
+    #[test]
+    fn staged_assets_carry_lua_guard_header() {
+        let dir = unique_dir("guard_stage");
+        let (addr, cert, _req) = spawn_tls_responder(response(b"PAYLOAD-123", true));
+        let dl = RealAssetDownloader::new(dir.clone()).with_extra_root_cert(cert);
+        let assets = vec![GeodataAsset {
+            url: format!("https://127.0.0.1:{}/geoip.dat", addr.port()),
+            file: "geoip.dat".into(),
+        }];
+        let stages = download_assets(&dl, &assets).unwrap();
+        assert_eq!(std::fs::read(&stages[0].temp).unwrap(), b"\x12\x01\x00PAYLOAD-123");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 守卫头在 gzip 流之外：先头，后解压正文（Go `downloadOne` 同序）。
+    #[test]
+    fn staged_gzip_asset_puts_guard_before_decompressed_body() {
+        let dir = unique_dir("guard_gzip");
+        let (addr, cert, _req) = spawn_tls_responder(response(&gzip(b"GZIP-BODY"), true));
+        let dl = RealAssetDownloader::new(dir.clone()).with_extra_root_cert(cert);
+        let assets = vec![GeodataAsset {
+            url: format!("https://127.0.0.1:{}/geosite.dat", addr.port()),
+            file: "geosite.dat".into(),
+        }];
+        let stages = download_assets(&dl, &assets).unwrap();
+        assert_eq!(std::fs::read(&stages[0].temp).unwrap(), b"\x12\x01\x00GZIP-BODY");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 多资产 swap 后每个 target 仍带守卫头（swap 只 rename，不改字节）。
+    #[test]
+    fn reload_with_update_keeps_guard_on_every_asset() {
+        let dir = unique_dir("guard_multi");
+        let (a1, c1, _) = spawn_tls_responder(response(b"ONE", true));
+        let (a2, c2, _) = spawn_tls_responder(response(b"TWO", true));
+        let dl =
+            RealAssetDownloader::new(dir.clone()).with_extra_root_cert(c1).with_extra_root_cert(c2);
+        let assets = vec![
+            GeodataAsset {
+                url: format!("https://127.0.0.1:{}/geoip.dat", a1.port()),
+                file: "geoip.dat".into(),
+            },
+            GeodataAsset {
+                url: format!("https://127.0.0.1:{}/geosite.dat", a2.port()),
+                file: "geosite.dat".into(),
+            },
+        ];
+        reload_with_update(&dl, &NoopReloader, &assets).unwrap();
+        assert_eq!(std::fs::read(dir.join("geoip.dat")).unwrap(), b"\x12\x01\x00ONE");
+        assert_eq!(std::fs::read(dir.join("geosite.dat")).unwrap(), b"\x12\x01\x00TWO");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
