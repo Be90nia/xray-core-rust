@@ -16,6 +16,15 @@ thiserror = { workspace = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
 tracing = { workspace = true }
+# 进程内存指标（RSS / 虚拟内存）：Go runtime.MemStats 的最近真等价物，docs 见 sysstats.rs
+sysinfo = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# 进程 OS 线程数（Toolhelp32 快照）：Go runtime.NumGoroutine 的最近真等价物
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

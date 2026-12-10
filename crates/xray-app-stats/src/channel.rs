@@ -29,8 +29,6 @@ use xray_features::stats::{
     Channel as ChannelTrait, ChannelError, ChannelMessage, ChannelSubscriber,
 };
 
-use crate::error::log_warning;
-
 /// 通道配置。对应 Go `app/stats/config.proto::ChannelConfig`。
 #[derive(Debug, Clone)]
 pub struct ChannelConfig {
@@ -71,6 +69,9 @@ pub struct StatsChannel {
     config: ChannelConfig,
     /// 与 worker task 共享（Arc：闭包需 'static）。
     subscribers: Subscribers,
+    /// 订阅句柄 Drop 时的注销回调（按 ID 清自己那一条）。
+    /// 只捕获 `subscribers` 的弱引用——不延长 Channel 生命周期、不构成 Arc 环。
+    cleanup: Arc<dyn Fn(u64) + Send + Sync>,
     /// 单 worker fan-out 的发布入口。`start` 时创建，`close` 时 drop
     /// （worker `recv` 返回 None 退出）。
     worker_tx: Mutex<Option<mpsc::Sender<ChannelMessage>>>,
@@ -83,9 +84,17 @@ impl StatsChannel {
     /// 新建通道。对应 Go `NewChannel(config *ChannelConfig) *Channel`。
     #[must_use]
     pub fn new(config: ChannelConfig) -> Self {
+        let subscribers: Subscribers = Arc::new(Mutex::new(Vec::new()));
+        let subs = Arc::downgrade(&subscribers);
+        let cleanup: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |id| {
+            if let Some(subscribers) = subs.upgrade() {
+                subscribers.lock().retain(|(sid, _)| *sid != id);
+            }
+        });
         Self {
             config,
-            subscribers: Arc::new(Mutex::new(Vec::new())),
+            subscribers,
+            cleanup,
             worker_tx: Mutex::new(None),
             next_id: AtomicU64::new(1),
             running: AtomicBool::new(false),
@@ -162,20 +171,15 @@ impl ChannelTrait for StatsChannel {
         let (tx, rx) = mpsc::channel(self.config.effective_buffer());
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         subs.push((id, tx));
-        Ok(ChannelSubscriber::new(rx, id))
+        Ok(ChannelSubscriber::with_cleanup(rx, id, Arc::downgrade(&self.cleanup)))
     }
 
     fn unsubscribe(&self, sub: &ChannelSubscriber) -> Result<(), ChannelError> {
-        let mut subs = self.subscribers.lock();
-        let before = subs.len();
-        subs.retain(|(id, _)| *id != sub.id());
-        if subs.len() == before {
-            // Go 行为：找不到不报错（仅在 channel closed 时 Unsubscribe 报错）
-            log_warning(format!(
-                "unsubscribe: subscriber {} not found (already removed?)",
-                sub.id()
-            ));
+        // 与 Drop 共用幂等闸：已退订（显式重复调用或 Drop 已清理）→ 直接 Ok。
+        if !sub.retire() {
+            return Ok(());
         }
+        self.subscribers.lock().retain(|(id, _)| *id != sub.id());
         Ok(())
     }
 
@@ -333,6 +337,54 @@ mod tests {
         let fake = ChannelSubscriber::new(fake_rx, 999);
         // 不 panic 即可
         c.unsubscribe(&fake).unwrap();
+    }
+
+    /// 票 #360：Drop 即注销（不需要 publish / unsubscribe 触发）。
+    #[test]
+    fn drop_subscriber_removes_registration() {
+        let c = StatsChannel::with_defaults();
+        c.start().unwrap();
+        let sub = c.subscribe().unwrap();
+        assert_eq!(c.subscribers(), 1);
+        drop(sub);
+        assert_eq!(c.subscribers(), 0, "Drop 必须立即注销自己那一条登记");
+    }
+
+    /// 票 #360：显式退订 + Drop 幂等（恰好注销一次，不误删后来的订阅）。
+    #[test]
+    fn explicit_unsubscribe_then_drop_is_idempotent() {
+        let c = StatsChannel::with_defaults();
+        c.start().unwrap();
+        let sub = c.subscribe().unwrap();
+        c.unsubscribe(&sub).unwrap();
+        assert_eq!(c.subscribers(), 0);
+        // 再退订一次：幂等 Ok
+        c.unsubscribe(&sub).unwrap();
+        drop(sub);
+        assert_eq!(c.subscribers(), 0);
+
+        // Drop 的陈旧句柄不得删掉后续 ID 的订阅
+        let later = c.subscribe().unwrap();
+        assert_eq!(later.id(), 2);
+        assert_eq!(c.subscribers(), 1);
+    }
+
+    /// 票 #360：RAII 注销后 `UnsubscribeClosableChannel` 的「无订阅者即 close」
+    /// 策略照常可触发（通道不因僵尸登记而永不关闭）。
+    #[test]
+    fn drop_then_closable_policy_still_closes() {
+        use xray_features::stats::{subscribe_runnable_channel, unsubscribe_closable_channel};
+
+        let c: Arc<dyn ChannelTrait> = Arc::new(StatsChannel::with_defaults());
+        let sub = subscribe_runnable_channel(c.as_ref()).unwrap();
+        assert_eq!(c.subscribers(), 1);
+        drop(sub);
+        assert_eq!(c.subscribers(), 0);
+
+        let sub = subscribe_runnable_channel(c.as_ref()).unwrap();
+        unsubscribe_closable_channel(c.as_ref(), &sub).unwrap();
+        assert!(!c.running(), "最后一个订阅者离开后 closable 通道必须关闭");
+        assert_eq!(c.subscribers(), 0);
     }
 
     #[test]

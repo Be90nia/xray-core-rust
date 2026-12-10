@@ -20,10 +20,10 @@
 //! - **业务核心**：Counter/OnlineMap/Channel/Manager 实现，完全独立可测
 //! - **gRPC server 注册留 trait**：[`command::StatsService`] trait +
 //!   [`command::DefaultStatsService`] 编排类，不引入 tonic（由 `xray-app-commander` 注册）
-//! - **SysStatsProvider 注入**：之前误判「Rust 无 runtime.MemStats 等价」，实际可用 sysinfo
-//!   crate（被 Windows Defender 拦截未接入）或 jemalloc 实现。
-//!   默认提供两个实现：[`command::DefaultSysStatsProvider`] (num_threads=1) 与
-//!   [`command::StdParallelismSysStatsProvider`] (num_threads=逻辑 CPU 数，纯 std)
+//! - **SysStatsProvider 注入**：生产实现是 [`sysstats::ProcessSysStatsProvider`] （真实进程 OS
+//!   线程数 / RSS / 虚拟内存 + Tokio 运行时指标）。Go 的 `runtime.ReadMemStats` /
+//!   `runtime.NumGoroutine` 在 Rust 无等价物，不可测字段由 [`sysstats::SysStatsCapabilities`]
+//!   显式标注，绝不把占位 0 当实测值。
 //!
 //! ## 关键决策
 //!
@@ -44,20 +44,21 @@ pub mod counter;
 pub mod error;
 pub mod manager;
 pub mod online_map;
+pub mod sysstats;
 
 // Re-export 主要公共类型
 pub use channel::{ChannelConfig, StatsChannel};
 pub use command::{
-    DefaultStatsService, DefaultSysStatsProvider, GetAllOnlineUsersResponse,
-    GetStatsOnlineIpListResponse, GetStatsRequest, GetStatsResponse, GetUsersStatsRequest,
-    GetUsersStatsResponse, OnlineIpEntry, QueryStatsRequest, QueryStatsResponse, Stat,
-    StatsCommandError, StatsService, StdParallelismSysStatsProvider, SysStats, SysStatsProvider,
-    UserStat,
+    DefaultStatsService, GetAllOnlineUsersResponse, GetStatsOnlineIpListResponse, GetStatsRequest,
+    GetStatsResponse, GetUsersStatsRequest, GetUsersStatsResponse, OnlineIpEntry,
+    QueryStatsRequest, QueryStatsResponse, Stat, StatsCommandError, StatsService, SysStats,
+    SysStatsProvider, TokioRuntimeStats, TrafficStat, UserStat,
 };
 pub use counter::Counter;
 pub use error::StatsError;
 pub use manager::Manager;
 pub use online_map::OnlineMap;
+pub use sysstats::{ProcessSysStatsProvider, SysStatsCapabilities};
 // features 层 trait 透出
 pub use xray_features::stats::{
     Channel, ChannelError, ChannelMessage, ChannelSubscriber, Counter as CounterTrait,
