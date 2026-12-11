@@ -116,6 +116,10 @@ GUARD_ACROSS_AWAIT_REGISTRY: dict[str, str] = {
         "accepted：Mutex<Receiver> 是 Receiver 非 Sync 的容器，持锁即「独占读」语义"
         "（去掉则多读者语义不成立）"
     ),
+    "crates/xray-transport-hysteria/src/dialer.rs#_leader": (
+        "accepted：单飞拨号锁（GH #220）——持锁跨 QUIC+auth 握手就是「并发 caller 只拨 "
+        "一次」本体；leader 完成/被取消即释放，去掉则每 caller 各拨一条连接"
+    ),
     "crates/xray-transport-hysteria/src/udphop.rs#pkt": (
         "accepted：同 conn.rs#data（Mutex<Receiver> 独占读）"
     ),

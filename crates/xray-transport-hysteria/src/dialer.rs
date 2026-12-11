@@ -190,6 +190,17 @@ pub trait HysteriaDialerFactory: Send + Sync {
     >;
 }
 
+/// 单飞拨号状态（给与 leader 同代际的 waiters 共享失败，不各自串行重拨）。
+#[derive(Default)]
+struct DialState {
+    /// 每完成一次拨号尝试（成功/失败）递增；waiter 用「排队时读到的代际」判定
+    /// 是否复用 leader 的结果。
+    epoch: u64,
+    /// 最近一次失败：代际 + kind + 消息。`io::Error` 不可 Clone，waiters 按同一
+    /// kind/消息各自重建（保留错误类型与文案）。
+    last_failure: Option<(u64, std::io::ErrorKind, String)>,
+}
+
 /// 客户端实例（对应 Go `*client`）。
 pub struct HysteriaClient {
     dest: DialDestination,
@@ -201,6 +212,12 @@ pub struct HysteriaClient {
     status: Mutex<Status>,
     /// 已退役（服务器地址变更后被移出缓存）：拒绝后续拨号，见 [`Self::retire`]。
     retired: AtomicBool,
+    /// 单飞拨号锁（GH #220）：同一时刻只有一个 leader 执行 QUIC+auth 握手，
+    /// 其余 caller 排队复用其结果（tokio 锁按请求序放行，leader 被取消时
+    /// 锁随 future 释放，waiter 可顶上重拨）。
+    dial_lock: tokio::sync::Mutex<()>,
+    /// 拨号代际 + 最近失败快照，见 [`DialState`]。
+    dial_state: Mutex<DialState>,
 }
 
 impl std::fmt::Debug for HysteriaClient {
@@ -229,6 +246,8 @@ impl HysteriaClient {
             udp_sm: Mutex::new(None),
             status: Mutex::new(Status::Null),
             retired: AtomicBool::new(false),
+            dial_lock: tokio::sync::Mutex::new(()),
+            dial_state: Mutex::new(DialState::default()),
         }
     }
 
@@ -273,7 +292,10 @@ impl HysteriaClient {
 
     /// 进行 QUIC + auth 握手（对应 Go `client.dial()`）。
     ///
-    /// 当前实现调 transport.dial_and_authenticate；stub transport 返回 Err。
+    /// 单飞（GH #220）：并发 caller 中只有一个 leader 拨号，其余排队后复用其
+    /// 结果——等锁期间 leader 接通即走 Active 快路径；leader 失败则同代际
+    /// waiter 共享同一错误（不各自串行重拨），新 caller 读到新代际照常重试。
+    /// 取消 leader 的 future 会随 guard drop 释放锁，waiter 顶上成为新 leader。
     pub async fn ensure_connected(&self) -> Result<()> {
         if self.retired.load(Ordering::Acquire) {
             return Err(HysteriaError::Retired);
@@ -283,8 +305,26 @@ impl HysteriaClient {
             Status::Inactive => self.close(),
             Status::Null => {},
         }
+        let seen_epoch = self.dial_state.lock().epoch;
+        let _leader = self.dial_lock.lock().await;
+        // 排队期间状态可能已变：退役直接拒；leader 已接通则复用。
+        if self.retired.load(Ordering::Acquire) {
+            return Err(HysteriaError::Retired);
+        }
+        match self.status() {
+            Status::Active => return Ok(()),
+            Status::Inactive => self.close(),
+            Status::Null => {},
+        }
+        // 排队期间有 leader 完成过一次尝试且失败：共享同一错误，不重新拨号。
+        let shared_failure = self.dial_state.lock().last_failure.clone();
+        if let Some((epoch, kind, msg)) = shared_failure {
+            if epoch != seen_epoch {
+                return Err(HysteriaError::Io(std::io::Error::new(kind, msg)));
+            }
+        }
         let quic_config = QuicConfig::from_params(&self.quic_params);
-        let conn = self
+        let dialed = self
             .transport
             .dial_and_authenticate(
                 &self.dest,
@@ -292,11 +332,26 @@ impl HysteriaClient {
                 &self.config.auth,
                 self.quic_params.brutal_down,
             )
-            .await
-            .map_err(HysteriaError::Io)?;
-        *self.conn.lock() = Some(conn);
-        *self.status.lock() = Status::Active;
-        Ok(())
+            .await;
+        let mut state = self.dial_state.lock();
+        state.epoch = state.epoch.saturating_add(1);
+        match dialed {
+            // 拨号期间被退役（GH #241）：新连接无人持有，立即关掉，不发布。
+            Ok(conn) if self.retired.load(Ordering::Acquire) => {
+                conn.close_with_error(crate::config::CLOSE_ERR_CODE_OK, "");
+                Err(HysteriaError::Retired)
+            },
+            Ok(conn) => {
+                state.last_failure = None;
+                *self.conn.lock() = Some(conn);
+                *self.status.lock() = Status::Active;
+                Ok(())
+            },
+            Err(e) => {
+                state.last_failure = Some((state.epoch, e.kind(), e.to_string()));
+                Err(HysteriaError::Io(e))
+            },
+        }
     }
 
     /// 建立 TCP stream（对应 Go `client.tcp()`），首包由
@@ -722,5 +777,178 @@ mod tests {
             mgr.get_or_create(dest_for(&host, &addr), Arc::clone(&cfg), Arc::clone(&qp));
         }
         assert_eq!(mgr.len(), MAX_CLIENTS);
+    }
+
+    /// 可控 transport：记录 dial 次数；`hang_first` 让首个 dial 永久挂起（leader
+    /// 取消用例）；`fail_kind` 让每次 dial 以该 kind 失败。
+    struct ScriptedTransport {
+        dials: Arc<std::sync::atomic::AtomicUsize>,
+        delay: std::time::Duration,
+        started: Arc<tokio::sync::Notify>,
+        hang_first: bool,
+        fail_kind: Option<std::io::ErrorKind>,
+    }
+
+    impl ScriptedTransport {
+        fn with(
+            delay: std::time::Duration,
+            hang_first: bool,
+            fail_kind: Option<std::io::ErrorKind>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                dials: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                delay,
+                started: Arc::new(tokio::sync::Notify::new()),
+                hang_first,
+                fail_kind,
+            })
+        }
+
+        fn dials(&self) -> usize {
+            self.dials.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HysteriaTransport for ScriptedTransport {
+        fn dial_and_authenticate(
+            &self,
+            _: &DialDestination,
+            _: &QuicConfig,
+            _: &str,
+            _: u64,
+        ) -> QuicConnFuture {
+            let dials = Arc::clone(&self.dials);
+            let started = Arc::clone(&self.started);
+            let delay = self.delay;
+            let hang_first = self.hang_first;
+            let fail_kind = self.fail_kind;
+            Box::pin(async move {
+                let n = dials.fetch_add(1, Ordering::SeqCst) + 1;
+                if hang_first && n == 1 {
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                match fail_kind {
+                    Some(kind) => Err(std::io::Error::new(kind, "handshake failed")),
+                    None => Ok(Arc::new(RecordingConn {
+                        closes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    }) as Arc<dyn QuicConn>),
+                }
+            })
+        }
+
+        fn open_stream(&self, _: &Arc<dyn QuicConn>) -> QuicStreamFuture {
+            Box::pin(async { Err(std::io::Error::other("stub")) })
+        }
+    }
+
+    fn client_with(transport: Arc<ScriptedTransport>) -> Arc<HysteriaClient> {
+        Arc::new(HysteriaClient::new(
+            dest_for("hy.example", "127.0.0.1:443"),
+            Arc::new(crate::proto_config::default_config()),
+            Arc::new(QuicParams::default()),
+            transport,
+        ))
+    }
+
+    /// 并发 N 个 caller 起跑（barrier 保证同时进入 ensure_connected）。
+    async fn run_concurrent(client: &Arc<HysteriaClient>, n: usize) -> Vec<Result<()>> {
+        let barrier = Arc::new(tokio::sync::Barrier::new(n));
+        let mut tasks = Vec::new();
+        for _ in 0..n {
+            let c = Arc::clone(client);
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                c.ensure_connected().await
+            }));
+        }
+        let mut out = Vec::new();
+        for t in tasks {
+            out.push(t.await.expect("task"));
+        }
+        out
+    }
+
+    /// GH #220：Null client 上并发 caller 只触发一次 QUIC+auth 握手。
+    #[tokio::test]
+    async fn concurrent_ensure_connected_dials_once() {
+        let transport = ScriptedTransport::with(std::time::Duration::from_millis(100), false, None);
+        let client = client_with(Arc::clone(&transport));
+
+        let results = run_concurrent(&client, 8).await;
+
+        assert!(results.into_iter().all(|r| r.is_ok()), "并发 caller 应全部接通");
+        assert_eq!(transport.dials(), 1, "并发 caller 只允许一次 dial");
+        assert_eq!(client.status(), Status::Active);
+    }
+
+    /// GH #220：对端关闭后替换拨号同样单飞（恰好一次替换 dial）。
+    #[tokio::test]
+    async fn replacement_dial_after_close_dials_once() {
+        let transport = ScriptedTransport::with(std::time::Duration::from_millis(100), false, None);
+        let client = client_with(Arc::clone(&transport));
+        client.ensure_connected().await.expect("首次拨号");
+        assert_eq!(transport.dials(), 1);
+
+        // 模拟对端关闭：替身无 quinn 句柄，status() 退回手写判活位。
+        *client.status.lock() = Status::Inactive;
+
+        let results = run_concurrent(&client, 8).await;
+
+        assert!(results.into_iter().all(|r| r.is_ok()), "替换拨号应全部接通");
+        assert_eq!(transport.dials(), 2, "替换拨号只允许一次");
+    }
+
+    /// GH #220：leader 失败时同代际 waiters 共享同一错误（不各自串行重拨），
+    /// 之后的新 caller 照常重试。
+    #[tokio::test]
+    async fn dial_failure_shared_by_waiters_and_retryable() {
+        let transport = ScriptedTransport::with(
+            std::time::Duration::from_millis(100),
+            false,
+            Some(std::io::ErrorKind::TimedOut),
+        );
+        let client = client_with(Arc::clone(&transport));
+
+        let results = run_concurrent(&client, 6).await;
+
+        assert_eq!(transport.dials(), 1, "失败也只拨一次（waiters 共享 leader 的结果）");
+        for r in results {
+            let err = r.expect_err("握手必须失败");
+            assert!(
+                matches!(&err, HysteriaError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
+                "waiters 共享 leader 的错误类型: {err}"
+            );
+            assert!(err.to_string().contains("handshake failed"), "错误文案共享: {err}");
+        }
+        // 新代际的调用可以重试（失败不被缓存成永久黑名单）。
+        assert!(client.ensure_connected().await.is_err());
+        assert_eq!(transport.dials(), 2, "失败后的新调用可重试");
+    }
+
+    /// GH #220：leader future 被取消后锁随 guard 释放，waiter 顶上重拨，
+    /// client 不留在僵死的「正在连」态。
+    #[tokio::test]
+    async fn cancelled_leader_allows_waiter_retry() {
+        let transport = ScriptedTransport::with(std::time::Duration::ZERO, true, None);
+        let client = client_with(Arc::clone(&transport));
+        let leader = tokio::spawn({
+            let c = Arc::clone(&client);
+            async move { c.ensure_connected().await }
+        });
+        transport.started.notified().await; // leader 已进入握手
+        leader.abort();
+        let _ = leader.await; // guard 随被取消的 future 释放
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.ensure_connected())
+            .await
+            .expect("取消 leader 后 waiter 必须能顶上重试")
+            .expect("重试应成功");
+        assert_eq!(transport.dials(), 2, "取消后重拨恰一次");
+        assert_eq!(client.status(), Status::Active);
     }
 }

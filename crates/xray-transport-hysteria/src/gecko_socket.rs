@@ -109,7 +109,7 @@ impl GeckoSocket {
         let (closed_tx, closed_rx) = watch::channel(());
         let dropped = Arc::new(AtomicU64::new(0));
 
-        spawn_send_driver(conn.clone(), send_rx);
+        spawn_send_driver(conn.clone(), send_rx, closed_rx.clone());
         spawn_recv_driver(conn, recv_tx, closed_rx, Arc::clone(&dropped));
 
         Ok(Arc::new(Self {
@@ -137,14 +137,20 @@ impl GeckoSocket {
 
 /// 发送 driver：GeckoConn::send_to 变换（长头分片/短头透传 + XOR）后写 socket。
 ///
-/// 所有 `GeckoSocket` clone drop → send_tx 归零 → `recv()` 返回 None → 退出。
-fn spawn_send_driver(conn: Arc<GeckoConn>, send_rx: mpsc::Receiver<(Bytes, SocketAddr)>) {
+/// 退出条件：所有 `GeckoSocket` clone drop → send_tx 归零 → `recv()` 返回 None
+/// （正常 drain 完）；或 socket owner drop 的 watch 信号（GH #235）——后者立即
+/// 中止在途 `send_to`，不让阻塞的发送拖住 `GeckoConn`/底层 socket。
+fn spawn_send_driver(
+    conn: Arc<GeckoConn>,
+    send_rx: mpsc::Receiver<(Bytes, SocketAddr)>,
+    mut closed_rx: watch::Receiver<()>,
+) {
     #[allow(
         clippy::disallowed_methods,
         reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——Gecko 发送 driver（send_rx 循环）；寿命随所属 UDP 会话/socket 关闭自终，停机不拆在途泵（Go 同构 goroutine），不迁托管口"
     )]
     tokio::spawn(async move {
-        send_loop(&*conn, send_rx).await;
+        send_loop(&*conn, send_rx, &mut closed_rx).await;
         // conn 在此 drop（最后一个 Arc，若接收 driver 已先退出）
     });
 }
@@ -161,28 +167,56 @@ impl SendSink for GeckoConn {
 }
 
 /// [`spawn_send_driver`] 的循环体（抽出以便注入错误的单测）。
+///
+/// `closed_rx` 与接收 driver 同源（GH #235）：socket owner 全 drop 时立即中止
+/// 在途 `send_to` 并退出——修前只等队列 drain，阻塞在 socket 写入上的 driver
+/// 会拖着 `GeckoConn`/底层 socket 无限期活着。关停策略 = **不 drain**：排队包
+/// 直接丢弃（QUIC 按 UDP 语义容忍丢包）并留痕丢弃数。
 async fn send_loop<S: SendSink + ?Sized>(
     sink: &S,
     mut send_rx: mpsc::Receiver<(Bytes, SocketAddr)>,
+    closed_rx: &mut watch::Receiver<()>,
 ) {
     // 本 driver 的累计发送失败数（单任务访问，无需原子量）。
     let mut send_failures: u64 = 0;
-    while let Some((buf, addr)) = send_rx.recv().await {
-        // 发送失败（socket 已坏）：只丢当前包、不中止 driver——QUIC 按 UDP 丢包语义
-        // 容忍（quinn 自己的 `try_send` 同样丢弃发送错误）。失败必须 WARN 留痕带
-        // kind/原因（静默丢弃时连接只会停等到 idle 超时，现场无从追溯）；socket 坏死
-        // 后每包都失败，故按 2 的幂次限频——首次与第 2、4、8… 次失败各留一条
-        // （同 `UdpSessionManager` 会话表满的先例，洪水下不刷屏）。
-        if let Err(e) = sink.send_datagram(&buf, addr).await {
-            send_failures = send_failures.saturating_add(1);
-            if send_failures.is_power_of_two() {
-                crate::hot_log!(
-                    tracing::Level::WARN,
-                    "error={e} kind={:?} failures={send_failures} gecko send failed, packet dropped",
-                    e.kind()
-                );
+    // 关停时仍未发出的包数（含被中止的在途发送）；0 = 正常 drain 完毕。
+    let unsent = 'driver: loop {
+        tokio::select! {
+            biased;
+            _ = closed_rx.changed() => break 'driver send_rx.len() as u64,
+            queued = send_rx.recv() => {
+                let Some((buf, addr)) = queued else {
+                    break 'driver 0;
+                };
+                tokio::select! {
+                    biased;
+                    _ = closed_rx.changed() => break 'driver 1 + send_rx.len() as u64,
+                    res = sink.send_datagram(&buf, addr) => {
+                        // 发送失败（socket 已坏）：只丢当前包、不中止 driver——QUIC 按 UDP 丢包语义
+                        // 容忍（quinn 自己的 `try_send` 同样丢弃发送错误）。失败必须 WARN 留痕带
+                        // kind/原因（静默丢弃时连接只会停等到 idle 超时，现场无从追溯）；socket 坏死
+                        // 后每包都失败，故按 2 的幂次限频——首次与第 2、4、8… 次失败各留一条
+                        // （同 `UdpSessionManager` 会话表满的先例，洪水下不刷屏）。
+                        if let Err(e) = res {
+                            send_failures = send_failures.saturating_add(1);
+                            if send_failures.is_power_of_two() {
+                                crate::hot_log!(
+                                    tracing::Level::WARN,
+                                    "error={e} kind={:?} failures={send_failures} gecko send failed, packet dropped",
+                                    e.kind()
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
+    };
+    if unsent > 0 {
+        crate::hot_log!(
+            DEBUG,
+            "dropped={unsent} gecko send driver closed, queued packets discarded"
+        );
     }
 }
 
@@ -634,8 +668,9 @@ mod tests {
         tx.send((Bytes::from_static(b"aa"), addr)).await.unwrap();
         tx.send((Bytes::from_static(b"bb"), addr)).await.unwrap();
         drop(tx); // 队列归零 ⇒ 循环退出
+        let (_closed_tx, mut closed_rx) = watch::channel(());
 
-        send_loop(&sink, rx).await;
+        send_loop(&sink, rx, &mut closed_rx).await;
 
         assert_eq!(
             sink.calls.load(Ordering::SeqCst),
@@ -670,6 +705,7 @@ mod tests {
                 .collect(),
         );
         let (tx, rx) = mpsc::channel::<(Bytes, SocketAddr)>(8);
+        let (_closed_tx, mut closed_rx) = watch::channel(());
         // 入队与 driver 同线程并发推进（不 spawn：日志捕获是线程局部的）。发送端在块尾
         // 显式 drop：join! 不释放已完成的 future，`tx` 不归零则 `recv()` 永不返回 None。
         let enqueue = async move {
@@ -680,7 +716,7 @@ mod tests {
         };
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(send_loop(&sink, rx), enqueue);
+            tokio::join!(send_loop(&sink, rx, &mut closed_rx), enqueue);
         })
         .await
         .expect("driver 必须在发送端归零后退出（5s 未退 = 挂死）");
@@ -704,5 +740,68 @@ mod tests {
             .collect();
         let expected: Vec<u64> = (0..=FAILURES.ilog2()).map(|k| 1 << k).collect();
         assert_eq!(counts, expected, "只在第 1、2、4、… 次失败留痕（failures= 为累计失败数）");
+    }
+
+    /// 首个 send 永久挂起的 sink（GH #235：在途 send 阻塞时 drop owner 必须能取消）。
+    struct BlockingSink {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl SendSink for BlockingSink {
+        async fn send_datagram(&self, _buf: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+            self.entered.notify_one();
+            std::future::pending::<io::Result<usize>>().await
+        }
+    }
+
+    /// GH #235：socket owner 全 drop 时发送 driver 立即退出，即使阻塞在 send_to 上。
+    #[tokio::test]
+    async fn send_loop_cancelled_while_send_blocked() {
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let sink = BlockingSink { entered: Arc::clone(&entered) };
+        let (tx, rx) = mpsc::channel::<(Bytes, SocketAddr)>(8);
+        tx.try_send((Bytes::from_static(b"aa"), addr)).unwrap();
+        let (closed_tx, mut closed_rx) = watch::channel(());
+
+        let drive = tokio::spawn(async move { send_loop(&sink, rx, &mut closed_rx).await });
+        entered.notified().await; // driver 已阻塞在 send 上
+        drop(closed_tx); // 最后一个 socket owner 退出
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), drive)
+            .await
+            .expect("close 后发送 driver 必须退出（不得拖着 socket 无限期阻塞）")
+            .expect("driver task");
+    }
+
+    /// GH #235 关停策略：close 时不 drain，丢弃排队包并留痕丢弃数（在途 1 + 排队 3）。
+    #[tokio::test]
+    async fn send_loop_discards_queued_packets_on_close() {
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (_guard, logs) = crate::test_log::capture();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let sink = BlockingSink { entered: Arc::clone(&entered) };
+        let (tx, rx) = mpsc::channel::<(Bytes, SocketAddr)>(8);
+        for _ in 0..4 {
+            tx.try_send((Bytes::from_static(b"aa"), addr)).unwrap();
+        }
+        let (closed_tx, mut closed_rx) = watch::channel(());
+
+        let close = async move {
+            entered.notified().await; // driver 吞掉首包并阻塞在 send 上
+            drop(closed_tx);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(send_loop(&sink, rx, &mut closed_rx), close);
+        })
+        .await
+        .expect("close 后 send_loop 必须退出");
+
+        let got = logs.lines();
+        let trace = got
+            .iter()
+            .find(|m| m.contains("gecko send driver closed"))
+            .unwrap_or_else(|| panic!("关停丢弃必须留痕，实际: {got:?}"));
+        assert!(trace.contains("dropped=4"), "丢弃数 = 在途 1 + 排队 3，实际: {trace}");
     }
 }
