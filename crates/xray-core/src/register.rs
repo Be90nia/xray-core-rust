@@ -1057,26 +1057,15 @@ fn geodata_factory() -> FeatureFactory {
 ///   与文件存在性**不校验**、也不下载（bd ix8xd D-9）。start 侧同口径（cron 空不
 ///   调度），故此处跳过是等价的，仍保留下载期 `validate_extension` 兜底。
 ///
-/// bd 3nt18 / bd 2bmns G-3：`geodata.outbound` 在 Rust 侧**无接线**
-/// （`RealAssetDownloader` 不带 dispatcher，Go `app/geodata/geodata.go:28-40` 走
-/// tagged dispatcher）——配了它仍会直连 GitHub 下载 = 出口 IP 暴露 + 墙内失败。
-/// 接线需要「dispatcher 背书的同步下载器」（outbound handler 是异步 Link，得先有
-/// async→sync 桥），属装配面新件，未在本票范围；既然消费不了，该键出现即拒启
-/// （fail-visible），不做"读进来扔掉"。
+/// `geodata.outbound` 原样保留（GH #409）：装配期由 `GeodataFeature::
+/// install_geodata_dialer` 交给下载器——空 = Dispatcher 正常路由，非空 = forced-tag
+/// （`SkipDNSResolve=true`，防递归；Go `tagged.Dialer` 语义）。
 fn map_geodata_config(
     json_cfg: xray_conf::app_config::GeodataConfig,
 ) -> Result<xray_app_geodata::GeodataConfig, FeatureError> {
+    // GH #409：`geodata.outbound` 经 Instance Dispatcher 的 forced-tag 拨号
+    // （空 = 正常路由）。装配期 `install_geodata_dialer` 把它交给下载器。
     let outbound = json_cfg.outbound.unwrap_or_default();
-    if !outbound.is_empty() {
-        return Err(FeatureError::ConfigInvalid {
-            name: "geodata",
-            message: format!(
-                "geodata.outbound `{outbound}` is not supported in this build: asset \
-                 downloads have no dispatcher bound (they always dial directly, exposing \
-                 this host's egress IP). Remove the key or download assets out-of-band"
-            ),
-        });
-    }
     let cron = json_cfg.cron.unwrap_or_default();
     let mut assets = Vec::new();
     for a in json_cfg.assets.unwrap_or_default() {
@@ -1116,12 +1105,7 @@ fn map_geodata_config(
         }
         assets.push(asset);
     }
-    let config = xray_app_geodata::GeodataConfig {
-        cron,
-        // 上面已拒非空 `outbound`；此处恒空（下载器不接 dispatcher，bd 3nt18）。
-        outbound: String::new(),
-        assets,
-    };
+    let config = xray_app_geodata::GeodataConfig { cron, outbound, assets };
     if !config.cron.is_empty() {
         xray_app_geodata::CronScheduler::validate(&config.cron).map_err(|e| {
             FeatureError::ConfigInvalid {
@@ -1358,14 +1342,14 @@ mod tests {
         let _ = std::fs::remove_file(&asset_file);
     }
 
-    /// bd 3nt18：`geodata.outbound` 无接线（下载器不接 dispatcher）→ 出现即拒启，
-    /// 不得"读进来扔掉"后仍直连下载（IP 暴露 + 墙内失败）。
+    /// GH #409：`geodata.outbound` 必须原样进运行时配置（装配期交给 Dispatcher
+    /// 拨号器），不再"读进来扔掉"，也不再拒启。
     #[test]
-    fn geodata_mapping_rejects_unwired_outbound() {
+    fn geodata_mapping_keeps_outbound() {
         let json: xray_conf::app_config::GeodataConfig =
             serde_json::from_str(r#"{"outbound":"worker"}"#).expect("json should parse");
-        let err = map_geodata_config(json).expect_err("unwired outbound must fail");
-        assert!(err.to_string().contains("geodata.outbound"), "unexpected error: {err}");
+        let cfg = map_geodata_config(json).expect("outbound must map");
+        assert_eq!(cfg.outbound, "worker");
     }
 
     /// cron 非法 → Build 期硬错，对齐 Go infra/conf `invalid geodata cron`。

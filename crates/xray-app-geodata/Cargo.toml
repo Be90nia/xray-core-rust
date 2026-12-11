@@ -10,6 +10,8 @@ xray-common = { path = "../xray-common" }
 xray-features = { path = "../xray-features" }
 xray-proto = { path = "../xray-proto" }
 xray-geodata = { path = "../xray-geodata" }
+# GH #429：GeoIP 选中条目的 prost 解码（此前只在 dev-dependencies）。
+prost = { workspace = true }
 # P1-2 互喂试点：启动期 geodata 加载走 udf PooledThreadPool（默认 feature 已含
 # pool→memgov，PooledThreadPool 为根导出；零新增第三方依赖）。
 # tokio feature = fx 域（取消对 `cancel_pair`/`CancelSource`）：下载取消令牌复用
@@ -36,14 +38,23 @@ rustls-pki-types = { workspace = true }
 # bd 1qmer B-6：gzip 响应体流式解压（Go `gzip.NewReader(br)`）。workspace 既有依赖
 # （rust_backend = miniz_oxide 纯 Rust），零新 crate 入图。
 flate2 = { workspace = true }
+# GH #408/#409：HTTP/2 + uTLS Chrome 指纹的资产下载；TCP/TLS 连接经装配层注入的
+# `GeodataDialer`（Go `tagged.Dialer`），下载器自己不再拨裸 TCP。
+# 全部为 workspace 既有依赖，零新增外部 crate。
+tokio = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
+xray-transport = { path = "../xray-transport" }
+xray-tls = { path = "../xray-tls" }
 # bd vja0u：URL 解析走标准实现（scheme/host/端口/path/query/userinfo 分离）。
 url = { workspace = true }
 
 [dev-dependencies]
-xray-geodata = { path = "../xray-geodata" }
-prost = { workspace = true }
-# bd vfu5l：https_handshake 真握手回归（本地回环 rustls 服务端需自签证书）。
+# bd vfu5l：真握手回归（本地回环 rustls 服务端需自签证书）。
 rcgen = "0.13"
+# GH #408：本地 h2 测试服务器（TLS 服务端 + h2 server handshake）。
+tokio-rustls = { workspace = true }
 
 [lints.clippy]
 # bd g3cr / T0.3 基线段（模板同 xray-frame）：生产零 unwrap；

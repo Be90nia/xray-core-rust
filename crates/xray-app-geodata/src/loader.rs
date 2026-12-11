@@ -7,7 +7,8 @@
 //! 任务一律禁入。
 //!
 //! 解码语义零改动：全部原样调用 [`xray_geodata::loader`] 既有公开函数
-//! （[`find_geo_ip`] / [`find_geo_site`]），本文件不含任何 wire/格式逻辑。
+//! （[`find_into`] / [`find_geo_site_stream`]），本文件不含任何 wire/格式逻辑。
+//! GH #429：扫描与 GeoSite 解码均为流式，不把整个 dat 文件读入内存。
 //!
 //! # 依赖形态（继承派生纪律）
 //!
@@ -19,12 +20,12 @@
 // geosite 规则集构建，属文件/内容方向件（CLAUDE.md §3.5.3），不进 udf。
 
 use std::{
-    io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{Arc, OnceLock, mpsc},
 };
 
+use prost::Message as _;
 use skeleton_infra::{
     objpool::ObjectPool,
     pool::{RejectedTask, ThreadPool, ThreadPoolTuning},
@@ -32,7 +33,7 @@ use skeleton_infra::{
 };
 use xray_geodata::{
     GeoIp, GeoSite,
-    loader::{LoaderError, find_geo_ip, find_geo_site},
+    loader::{LoaderError, find_geo_site_stream, find_into},
 };
 
 use crate::{
@@ -300,19 +301,22 @@ pub enum LoadedEntry {
 type LoadFn =
     dyn Fn(&Path, &LoadRequest, &mut Vec<u8>) -> Result<LoadedEntry, LoaderError> + Send + Sync;
 
-/// 单条加载：读 dat 文件字节进（借来的）缓冲 → 原样调用 xray-geodata 内存解码。
-/// `buf` 由 PooledThreadPool worker 借出（RAII 自动还）或调用线程自带 scratch。
+/// 单条加载：流式扫描 dat 文件（GH #429：不整文件读入内存）。
+/// GeoIP 只把**选中条目**的字节读进借来的缓冲（`buf` 由 PooledThreadPool worker
+/// 借出，RAII 自动还）后解码；GeoSite 走边解码边过滤的流式路径，连条目原文都不
+/// 物化。
 fn run_load(
     datadir: &Path,
     req: &LoadRequest,
     buf: &mut Vec<u8>,
 ) -> Result<LoadedEntry, LoaderError> {
-    buf.clear();
     let mut f = std::fs::File::open(datadir.join(&req.file))?;
-    f.read_to_end(buf)?;
     match req.kind {
-        LoadKind::Ip => find_geo_ip(buf, &req.code).map(LoadedEntry::Ip),
-        LoadKind::Site => find_geo_site(buf, &req.code).map(LoadedEntry::Site),
+        LoadKind::Ip => {
+            find_into(&mut f, &req.code, true, buf)?;
+            GeoIp::decode(buf.as_slice()).map(LoadedEntry::Ip).map_err(LoaderError::from)
+        },
+        LoadKind::Site => find_geo_site_stream(&mut f, &req.code, "").map(LoadedEntry::Site),
     }
 }
 
