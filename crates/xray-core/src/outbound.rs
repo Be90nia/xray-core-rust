@@ -149,6 +149,15 @@ impl OhmRef {
         Self { inner: Arc::downgrade(ohm) }
     }
 
+    /// 本实例已安装的 dialerProxy 钩子（嵌套转发任务继承用，GH #533）。
+    ///
+    /// 实例已销毁 ⇒ `None`（嵌套拨号 fail-visible 报「no outbound manager」）。
+    /// 借用 `&SimpleOhm` 的安装期快照不复制钩子槽（防快照↔钩子成环）⇒ 该路径
+    /// 嵌套转发同样 fail-visible；生产装配走 `Arc<SimpleOhm>`（弱引用），不受影响。
+    fn dialer_proxy_hook(&self) -> Option<xray_transport::system_dialer::DialerProxyHook> {
+        self.inner.upgrade()?.dialer_proxy_hook()
+    }
+
     /// 升强引用；实例已销毁 ⇒ `None` + 一次 warn（hook 是进程级，晚到拨号会撞到）。
     fn upgrade(&self, what: &str) -> Option<Arc<SimpleOhm>> {
         let ohm = self.inner.upgrade();
@@ -184,9 +193,7 @@ impl xray_app_dispatcher::OutboundHandlerManager for OhmRef {
 ///
 /// 返回 `(manager, keepalive)`——`keepalive` 必须与 hook 一起存活（快照路径下它
 /// 是唯一持有者；生产路径为 `None`，靠调用方自己的 `Arc`）。
-fn ohm_ref_for_hook<T: OutboundTable>(
-    table: &T,
-) -> (Arc<dyn xray_app_dispatcher::OutboundHandlerManager>, Option<Arc<SimpleOhm>>) {
+fn ohm_ref_for_hook<T: OutboundTable>(table: &T) -> (Arc<OhmRef>, Option<Arc<SimpleOhm>>) {
     match table.live() {
         Some(live) => (Arc::new(OhmRef::new(&live)), None),
         None => {
@@ -194,6 +201,71 @@ fn ohm_ref_for_hook<T: OutboundTable>(
             (Arc::new(OhmRef::new(&snapshot)), Some(snapshot))
         },
     }
+}
+
+tokio::task_local! {
+    /// GH #533：当前拨号链上已转发的 `dialerProxy` tag（按转发顺序）。
+    ///
+    /// 静态图校验拦掉配置内的自指/环；本链是**运行期纵深防御**——动态注册的
+    /// 出站（gRPC AddOutbound 等）绕过装配期图校验时，同一作用域 = 一条拨号链，
+    /// 嵌套 dispatch 继承（spawn 投递时显式 scope），并发链各自独立。
+    static DIALER_PROXY_CHAIN: Vec<String>;
+}
+
+/// GH #533：装配期校验 `sockopt.dialerProxy` 依赖图。
+///
+/// `dial_system` 经本实例钩子把拨号重定向到另一出站 handler，而该 handler 的
+/// 拨号又会读它自己的 `dialerProxy` ⇒ 自指/环会无终止地层层转发（每层一条
+/// duplex + 一个任务），最终耗尽栈/任务/内存/socket。每个出站至多一条出边，
+/// 故环 = 单链回边：逐起点走链，首个重访点即环起点。
+fn validate_dialer_proxy_chain(
+    outbounds: &[BuiltOutbound],
+    ohm: &SimpleOhm,
+) -> std::result::Result<(), BuildError> {
+    // tag → dialerProxy tag（重复 tag 后注册者覆盖，与 ohm.add 的 upsert 一致）。
+    let mut edges: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for ob in outbounds {
+        let target = ob
+            .stream_settings_json
+            .as_ref()
+            .and_then(|v| v.get("sockopt"))
+            .and_then(|v| v.get("dialerProxy"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !target.is_empty() {
+            edges.insert(ob.tag.as_str(), target);
+        }
+    }
+
+    // 引用必须落在已注册出站上（旧行为是拨号期才报「no outbound handler」）。
+    for (tag, target) in &edges {
+        if ohm.get_handler(target).is_none() {
+            return Err(BuildError::Parse(format!(
+                "outbound `{tag}`: sockopt.dialerProxy `{target}` is not a registered outbound"
+            )));
+        }
+    }
+
+    for &start in edges.keys() {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut cur = start;
+        loop {
+            if let Some(pos) = seen.iter().position(|&t| t == cur) {
+                let mut path = seen[pos..].to_vec();
+                path.push(cur);
+                return Err(BuildError::Parse(format!(
+                    "dialerProxy cycle detected: {}",
+                    path.join(" -> ")
+                )));
+            }
+            seen.push(cur);
+            match edges.get(cur) {
+                Some(&next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// freedom 默认 final rule 的入站选择表：inbound tag → 协议名 → [`DefaultRuleType`]。
@@ -297,11 +369,16 @@ pub fn register_outbounds<T: OutboundTable>(
         }
     }
 
+    // GH #533：安装钩子前校验 dialerProxy 依赖图（自指/环/悬空 tag 拒启）。
+    validate_dialer_proxy_chain(&built.outbounds, ohm)?;
+
     // Phase 2: 设置代理链——为有 proxy_chain_tag 的 DialBridge 注入 outbound_manager
     if !chain_bridges.is_empty() {
         let (ohm_arc, _keepalive) = ohm_ref_for_hook(table);
         for (bridge, chain_tag) in chain_bridges {
-            bridge.set_proxy_chain(chain_tag, Arc::clone(&ohm_arc));
+            let manager =
+                Arc::clone(&ohm_arc) as Arc<dyn xray_app_dispatcher::OutboundHandlerManager>;
+            bridge.set_proxy_chain(chain_tag, manager);
             tracing::debug!(
                 tag = %bridge.tag(),
                 chain_tag = %bridge.tag(),
@@ -345,6 +422,17 @@ pub fn register_outbounds<T: OutboundTable>(
                         "there is no outbound handler for dialerProxy",
                     ));
                 };
+                // GH #533 运行期纵深防御：本链已转发过该 tag ⇒ 环。
+                let mut chain = DIALER_PROXY_CHAIN.try_with(Clone::clone).unwrap_or_default();
+                if let Some(pos) = chain.iter().position(|t| t == &tag) {
+                    let mut path: Vec<&str> = chain[pos..].iter().map(String::as_str).collect();
+                    path.push(&tag);
+                    return Err(std::io::Error::other(format!(
+                        "dialerProxy cycle detected: {}",
+                        path.join(" -> ")
+                    )));
+                }
+                chain.push(tag.clone());
                 tracing::debug!(tag = %tag, "redirecting request to dialerProxy {tag}");
                 // Go redirect（dialer.go:120-135）：两对 pipe，一端 dispatch 给
                 // chained handler，另一端包装为 Connection 返回。
@@ -356,14 +444,18 @@ pub fn register_outbounds<T: OutboundTable>(
                     xray_buf::io::new_writer(server_w),
                 );
                 let fut = handler.dispatch(&dest, link);
+                // 本链与实例钩子随 dispatch 任务继承（task-local 不跨 spawn）：
+                // 多跳链的下一跳仍在同一拨号链上，运行期环在里层显式报错。
+                let nested_hook = ohm.dialer_proxy_hook();
+                let dispatch = xray_transport::system_dialer::DIALER_PROXY.scope(
+                    nested_hook,
+                    DIALER_PROXY_CHAIN.scope(chain, async move {
+                        let _ = fut.await;
+                    }),
+                );
                 // §3.5.6 ①类：投递任务归 dialerProxy arm scope（装配期登记进
                 // Instance），停机随 scope 取消；闸关即拒（禁静默掉链路）。
-                if dialer_proxy_ctx
-                    .spawn(async move {
-                        let _ = fut.await;
-                    })
-                    .is_err()
-                {
+                if dialer_proxy_ctx.spawn(dispatch).is_err() {
                     return Err(std::io::Error::other("dialerProxy: shutting down"));
                 }
                 Ok(Box::new(xray_transport::connection::DuplexConnection::new(client))
@@ -4092,6 +4184,13 @@ mod tests {
         BuiltOutbound { mux_json: Some(mux_json), ..make_outbound("freedom", tag, "{}") }
     }
 
+    fn dialer_proxy_outbound(tag: &str, target: &str) -> BuiltOutbound {
+        BuiltOutbound {
+            stream_settings_json: Some(serde_json::json!({"sockopt": {"dialerProxy": target}})),
+            ..make_outbound("freedom", tag, "{}")
+        }
+    }
+
     /// bd j7xic 最小复现（修复后形态，钩子 manager 的生存期语义）：
     ///
     /// 复现路径 = 生产形态（`Arc<SimpleOhm>` 交给 `register_outbounds` ⇒ 实例表
@@ -4228,6 +4327,277 @@ mod tests {
         assert!(ohm.get_default_handler().is_some());
         assert!(ohm.get_handler("proxy").is_some());
         assert!(ohm.get_handler("direct").is_some());
+    }
+
+    /// GH #533：`dialerProxy` 自指必须在装配期拒启（否则拨号层层转发直到资源耗尽）。
+    #[test]
+    fn dialer_proxy_self_edge_is_rejected() {
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(dialer_proxy_outbound("a", "a"));
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &SimpleOhm::new(), None, None, None, None)
+        })
+        .expect_err("self-referential dialerProxy must be rejected at assembly");
+        let msg = err.to_string();
+        assert!(msg.contains("cycle"), "error must name the cycle: {msg}");
+        assert!(msg.contains("a -> a"), "error must show the full path: {msg}");
+    }
+
+    /// GH #533：A→B→A 与更长环都必须拒启并报出完整环路径。
+    #[test]
+    fn dialer_proxy_cycles_are_rejected_with_full_path() {
+        let two: (Vec<BuiltOutbound>, &[&str]) = (
+            vec![dialer_proxy_outbound("a", "b"), dialer_proxy_outbound("b", "a")],
+            &["a -> b -> a", "b -> a -> b"],
+        );
+        let long: (Vec<BuiltOutbound>, &[&str]) = (
+            vec![
+                dialer_proxy_outbound("a", "b"),
+                dialer_proxy_outbound("b", "c"),
+                dialer_proxy_outbound("c", "a"),
+            ],
+            &["a -> b -> c -> a", "b -> c -> a -> b", "c -> a -> b -> c"],
+        );
+        for (chain, rotations) in [two, long] {
+            let mut cfg = BuiltConfig::default();
+            cfg.outbounds.extend(chain);
+            let err = with_dialer_proxy_hook_lock(|| {
+                register_outbounds(&cfg, &SimpleOhm::new(), None, None, None, None)
+            })
+            .expect_err("cyclic dialerProxy must be rejected at assembly");
+            let msg = err.to_string();
+            assert!(msg.contains("cycle"), "error must name the cycle: {msg}");
+            // 链遍历起点取决于 HashMap 顺序 ⇒ 环可旋转；整条环必须逐字出现。
+            assert!(
+                rotations.iter().any(|p| msg.ends_with(p)),
+                "must report the full cycle path {rotations:?}: {msg}"
+            );
+        }
+    }
+
+    /// GH #533：无环 A→B→C 正常装配；悬空 tag 在安装钩子前拒启并点名。
+    #[test]
+    fn dialer_proxy_acyclic_chain_assembles_and_dangling_tag_is_rejected() {
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(dialer_proxy_outbound("a", "b"));
+        cfg.outbounds.push(dialer_proxy_outbound("b", "c"));
+        cfg.outbounds.push(make_outbound("freedom", "c", "{}"));
+        let ohm = SimpleOhm::new();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
+            .expect("acyclic dialerProxy chain must assemble");
+        for tag in ["a", "b", "c"] {
+            assert!(ohm.get_handler(tag).is_some(), "`{tag}` must be registered");
+        }
+
+        let mut dangling = BuiltConfig::default();
+        dangling.outbounds.push(dialer_proxy_outbound("a", "ghost"));
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&dangling, &SimpleOhm::new(), None, None, None, None)
+        })
+        .expect_err("dangling dialerProxy tag must be rejected before hook install");
+        assert!(err.to_string().contains("ghost"), "error must name the tag: {err}");
+    }
+
+    /// GH #533 运行期纵深防御：同一拨号链上重复 tag 立即显式失败。
+    #[tokio::test]
+    async fn dialer_proxy_runtime_guard_rejects_repeated_tag() {
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, dial_system},
+        };
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(dialer_proxy_outbound("a", "b"));
+        cfg.outbounds.push(make_outbound("freedom", "b", "{}"));
+        let ohm = SimpleOhm::new();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
+            .unwrap();
+        let hook = ohm.dialer_proxy_hook().expect("hook installed");
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
+        let sockopt = SocketOptions { dialer_proxy: "b".into(), ..SocketOptions::default() };
+        let err = match DIALER_PROXY_CHAIN
+            .scope(
+                vec!["a".to_string(), "b".to_string()],
+                DIALER_PROXY.scope(Some(hook), dial_system(&dest, &sockopt)),
+            )
+            .await
+        {
+            Ok(_) => panic!("repeated tag on one chain must fail with an explicit cycle error"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("cycle"), "{err}");
+    }
+
+    /// GH #533：不同拨号链的 visited 集合互不共享（任务局部作用域）。
+    #[tokio::test]
+    async fn dialer_proxy_runtime_guard_scopes_are_independent() {
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, dial_system},
+        };
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(make_outbound("freedom", "leaf", "{}"));
+        let ohm = SimpleOhm::new();
+        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
+            .unwrap();
+        let hook = ohm.dialer_proxy_hook().expect("hook installed");
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
+        let sockopt = SocketOptions { dialer_proxy: "leaf".into(), ..SocketOptions::default() };
+        // 另一条链已在别处走过 "other"——本链没走过 "leaf"，不得误判成环。
+        let conn = DIALER_PROXY_CHAIN
+            .scope(
+                vec!["other".to_string()],
+                DIALER_PROXY.scope(Some(hook), dial_system(&dest, &sockopt)),
+            )
+            .await
+            .expect("unrelated chain state must not trip the guard");
+        drop(conn);
+    }
+
+    /// 动态注册的出站可绕过装配期图校验：运行期自环必须被显式掐断，
+    /// 且失败的任务关闭 duplex 服务端（调用方读到 EOF，不悬着）。
+    #[tokio::test]
+    async fn dialer_proxy_dynamic_self_cycle_is_cut_and_closes_link() {
+        use std::{sync::atomic::AtomicUsize, time::Duration};
+
+        use tokio::io::AsyncReadExt;
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, dial_system},
+        };
+
+        /// 绕过静态图的动态 handler：dispatch 时再用同一个 tag 拨号（自环）。
+        #[derive(Debug)]
+        struct SelfDialsProxy {
+            outcome: Arc<AtomicUsize>,
+        }
+
+        impl DispatchHandler for SelfDialsProxy {
+            fn tag(&self) -> &str {
+                "leaf"
+            }
+
+            fn dispatch(&self, dest: &Destination, _link: Link) -> PinFuture<()> {
+                let dest = dest.clone();
+                let outcome = Arc::clone(&self.outcome);
+                Box::pin(async move {
+                    let sockopt =
+                        SocketOptions { dialer_proxy: "leaf".into(), ..SocketOptions::default() };
+                    let code = match dial_system(&dest, &sockopt).await {
+                        Err(e) if e.to_string().contains("cycle") => 1,
+                        Err(_) => 2,
+                        Ok(_) => 3,
+                    };
+                    outcome.store(code, std::sync::atomic::Ordering::SeqCst);
+                })
+            }
+        }
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(dialer_proxy_outbound("dyn", "leaf"));
+        cfg.outbounds.push(make_outbound("freedom", "leaf", "{}"));
+        // 生产形态（Arc 出站表）：钩子持 Weak ⇒ 运行期动态注册对它可见。
+        // 借用 &SimpleOhm 会退化为安装期快照，动态替换不可见。
+        let ohm = Arc::new(SimpleOhm::new());
+        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
+            .unwrap();
+        // 装配期无环；动态注册把 leaf 换成自环 handler。
+        let outcome = Arc::new(AtomicUsize::new(0));
+        ohm.add("leaf", Arc::new(SelfDialsProxy { outcome: Arc::clone(&outcome) }));
+
+        let hook = ohm.dialer_proxy_hook().expect("hook installed");
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
+        let sockopt = SocketOptions { dialer_proxy: "leaf".into(), ..SocketOptions::default() };
+        let mut conn = DIALER_PROXY
+            .scope(Some(hook), dial_system(&dest, &sockopt))
+            .await
+            .expect("first hop returns the client half of the duplex");
+
+        let waited = tokio::time::timeout(Duration::from_secs(2), async {
+            while outcome.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "dispatch task must finish; outcome={}",
+            outcome.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(
+            outcome.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "nested dial must report an explicit cycle error"
+        );
+
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("read must not hang")
+            .expect("read");
+        assert_eq!(n, 0, "failed dispatch must close the server half (EOF)");
+    }
+
+    /// GH #533：无环多跳链（a→b→leaf）必须逐跳转发并在终点 handler 恰好命中一次
+    /// ——嵌套 dispatch 任务必须继承实例钩子（task-local 不跨 spawn）。
+    #[tokio::test]
+    async fn dialer_proxy_acyclic_chain_reaches_terminal_handler_once() {
+        use std::time::Duration;
+
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, dial_system},
+        };
+
+        #[derive(Debug)]
+        struct CountingLeaf {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl DispatchHandler for CountingLeaf {
+            fn tag(&self) -> &str {
+                "leaf"
+            }
+
+            fn dispatch(&self, _dest: &Destination, _link: Link) -> PinFuture<()> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {})
+            }
+        }
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(dialer_proxy_outbound("a", "b"));
+        cfg.outbounds.push(dialer_proxy_outbound("b", "leaf"));
+        cfg.outbounds.push(make_outbound("freedom", "leaf", "{}"));
+        let ohm = Arc::new(SimpleOhm::new());
+        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
+            .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        ohm.add("leaf", Arc::new(CountingLeaf { calls: Arc::clone(&calls) }));
+
+        let hook = ohm.dialer_proxy_hook().expect("hook installed");
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
+        let sockopt = SocketOptions { dialer_proxy: "a".into(), ..SocketOptions::default() };
+        let _conn = DIALER_PROXY
+            .scope(Some(hook), dial_system(&dest, &sockopt))
+            .await
+            .expect("first hop returns the client half of the duplex");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("acyclic chain must reach the terminal handler");
+        // 留一个窗口让任何重复转发也计上数（终态必须是恰好一次）。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "terminal handler must be reached exactly once"
+        );
     }
 
     /// bd 7zc：sendThrough → 拨号源 IP bind（Go xray.go:287 → handler.go:303 →
