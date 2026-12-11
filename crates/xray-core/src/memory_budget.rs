@@ -340,6 +340,7 @@ pub fn budget_report_with(
     // `sockopt.receiveBufferSize` 进硬账，口径同通用 QUIC）。
     let mut hysteria_endpoints = 0usize;
     let mut hysteria_default_sockets = 0usize;
+    let mut hysteria_explicit_sockets = 0usize;
     let mut hysteria_conn_window_max = 0usize;
     let mut hysteria_stream_window_max = 0usize;
     let mut hysteria_obfs_endpoints = 0usize;
@@ -368,6 +369,8 @@ pub fn budget_report_with(
             match explicit_receive_buffer(ss) {
                 Some(bytes) => {
                     explicit_udp_booked += bytes * SOCKET_KERNEL_BOOKKEEPING_FACTOR;
+                    // 接收向走硬账（显式值）；发送向仍是 8 MiB floor ⇒ 只记该半边。
+                    hysteria_explicit_sockets += 1;
                 },
                 None => hysteria_default_sockets += 1,
             }
@@ -954,9 +957,11 @@ pub fn budget_report_with(
             format!(
                 "{hysteria_endpoints} hysteria endpoints: {hysteria_default_sockets} default x \
                  {HYSTERIA_ENDPOINT_SOCKET_BOOKED_BYTES}B udp socket (recv+send 8MiB floors, \
-                 kernel x2; explicit buffers are booked as hard)"
+                 kernel x2) + {hysteria_explicit_sockets} explicit-recv x \
+                 {QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES}B send floor (recv side booked hard)"
             ),
-            hysteria_default_sockets * HYSTERIA_ENDPOINT_SOCKET_BOOKED_BYTES,
+            hysteria_default_sockets * HYSTERIA_ENDPOINT_SOCKET_BOOKED_BYTES
+                + hysteria_explicit_sockets * QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES,
         ));
         caps.push((
             format!(
@@ -3531,9 +3536,14 @@ mod tests {
             2 * 1024 * 1024 * SOCKET_KERNEL_BOOKKEEPING_FACTOR,
             "hysteria 显式 socket 缓冲必须进硬账（×2 内核记账）"
         );
-        // 该端点不再计入缺省 socket 上限面。
-        let (socket_label, _) = ledger_row(&report.caps, "1 hysteria endpoints: 0 default");
-        assert!(socket_label.contains("1 hysteria endpoints"), "{socket_label}");
+        // 该端点不再计入缺省 socket 上限面：接收向入硬账，只剩发送向 floor 进 caps。
+        let (socket_label, socket_bytes) =
+            ledger_row(&report.caps, "1 hysteria endpoints: 0 default");
+        assert!(socket_label.contains("1 explicit-recv"), "{socket_label}");
+        assert_eq!(
+            socket_bytes, QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES,
+            "显式接收向端点仍须记发送向 8 MiB floor：{socket_label}"
+        );
 
         // 窗口 + 队列预算超档：只 WARN 不拒启，且告警必须点名该面（GH #230 验收）。
         let huge = serde_json::json!({
