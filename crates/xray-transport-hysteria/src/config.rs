@@ -22,6 +22,10 @@ pub const CLOSE_ERR_CODE_PROTOCOL_ERROR: u64 = 0x101;
 ///
 /// 未认证连接可开一条 h3 请求后不发完 HEADERS 即挂住，长期占用 server task 与流；
 /// 取 10s：真实客户端毫秒级送达请求头，慢链路余量充足。
+///
+/// GH #223：同一时限也包住 masq 面的**整个 body 聚合循环**（总时限，不是每次读
+/// 重置）——否则客户端发完 HEADERS 后不发 body（或逐字节滴灌）可无限期占住
+/// auth task / h3 流 / body Vec；到期按预认证失败关连接。
 pub const AUTH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// 反代（masq）面**预认证**阶段的请求体聚合上限（bd nm37b）。

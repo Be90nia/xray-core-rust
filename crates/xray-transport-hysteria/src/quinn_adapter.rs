@@ -815,15 +815,24 @@ async fn serve_hysteria_connection(
     // Phase 1: h3 /auth 握手（返回客户端 CCRX 供 CC 协商）。
     // 非 auth 请求 / 密码错由 h3_auth 内 masquerade 应答（连接保持，Go hub.go:112-117）；
     // None 仅在 h3 层终结（客户端断开）时返回。
-    let auth_down =
-        match h3_auth(&conn, &validator, &quic_params, &masq, &static_auth, &scope).await {
-            Some(down) => down,
-            None => {
-                crate::LOG.debug(format!("{remote} hysteria h3 auth phase ended without auth"));
-                conn.close(VarInt::from_u32(0), b"");
-                return;
-            },
-        };
+    let auth_down = match h3_auth(
+        &conn,
+        &validator,
+        &quic_params,
+        &masq,
+        &static_auth,
+        &scope,
+        crate::config::AUTH_READ_TIMEOUT,
+    )
+    .await
+    {
+        Some(down) => down,
+        None => {
+            crate::LOG.debug(format!("{remote} hysteria h3 auth phase ended without auth"));
+            conn.close(VarInt::from_u32(0), b"");
+            return;
+        },
+    };
     crate::LOG.info(format!("{remote} hysteria client authenticated"));
 
     // Phase 1.5: CC 协商（Go hub.go:75-86 switch）
@@ -1009,6 +1018,9 @@ impl h3::quic::OpenStreams<bytes::Bytes> for AuthH3Opener {
 /// h3-quinn 的 incoming_bi 挂起期间不 poll，不会抢消费 raw bidi stream。
 /// 详见 listener_factory_accept_bi_echo_roundtrip 与 h3_server_drop_with_wrapper_keeps_conn_open
 /// 测试。
+///
+/// `masq_body_deadline` 是 masq 面 body 聚合的**总**时限（GH #223；生产取
+/// [`crate::config::AUTH_READ_TIMEOUT`]，测试注入短时限）。
 async fn h3_auth(
     conn: &quinn::Connection,
     validator: &Option<Arc<dyn crate::hub::AuthValidator>>,
@@ -1018,6 +1030,7 @@ async fn h3_auth(
     // §3.5.6 ①类托管：detached h3 状态持有任务归本连接所属账本（弱引用句柄 ⇒
     // 任务不延长账本寿命）。
     scope: &xray_frame::scope::ScopeRef,
+    masq_body_deadline: std::time::Duration,
 ) -> Option<u64> {
     let h3_server: h3::server::Connection<AuthH3Conn, bytes::Bytes> =
         match h3::server::Connection::new(AuthH3Conn::new(conn.clone())).await {
@@ -1166,9 +1179,15 @@ async fn h3_auth(
                 // （~8MiB/流 × 并发即可放大内存）。加 [`MAX_MASQ_BODY_BYTES`] 上界：
                 // 超出回 413 并结束该请求（Go 是流式转发，本栈因 body 类型是
                 // `Vec<u8>` 只能聚合，故用上界兜底）。
+                //
+                // GH #223：字节上界之外还要**总时限**——发完 HEADERS 后不发 body
+                // （或逐字节滴灌）可无限期占住 auth task / h3 流 / body Vec。时限
+                // 包住整个聚合循环（不是每次读重置）⇒ 滴灌无法续命。到期按预认证
+                // 失败收尾：结束本请求并关连接（与请求头超时同策；Go 无此保护，
+                // 属加固——预认证阶段无合法慢 body 场景）。
                 let mut body = Vec::new();
                 let mut too_large = false;
-                {
+                let read_body = async {
                     use bytes::Buf as _;
                     while let Ok(Some(mut chunk)) = stream.recv_data().await {
                         while chunk.has_remaining() {
@@ -1184,6 +1203,12 @@ async fn h3_auth(
                             break;
                         }
                     }
+                };
+                if tokio::time::timeout(masq_body_deadline, read_body).await.is_err() {
+                    crate::LOG.debug(format!(
+                        "masq: h3 request body not fully received within {masq_body_deadline:?}, dropping connection"
+                    ));
+                    bail!();
                 }
                 if too_large {
                     crate::LOG.debug(format!(
@@ -2725,6 +2750,86 @@ mod tests {
         let _ = listener.close().await;
     }
 
+    /// GH #223 客户端侧：完成 h3 握手，发 HEADERS 后按 `chunks` 与 `interval`
+    /// 滴灌一字节 DATA 帧，**永不 finish body**。返回（`h3_auth` 是否以 None
+    /// 收尾，墙钟耗时）。
+    async fn masq_body_deadline_case(
+        deadline: Duration,
+        chunks: usize,
+        interval: Option<Duration>,
+    ) -> (bool, Duration) {
+        let (client, server, _ep) = make_loopback_conn_pair().await;
+        let scope_owner = xray_frame::scope::ComponentScope::new("hysteria-h3:body-deadline");
+        let scope = scope_owner.downgrade();
+        let masq: Arc<dyn crate::hub::MasqueradeHandler> =
+            crate::hub::MasqType::NotFound.build_handler();
+
+        let client_conn = client.inner().clone();
+        #[allow(clippy::disallowed_methods, reason = "测试：h3 client 驱动任务")]
+        let client_task = tokio::spawn(async move {
+            let (mut driver, mut send_req) =
+                h3::client::new(h3_quinn::Connection::new(client_conn)).await.unwrap();
+            #[allow(clippy::disallowed_methods, reason = "测试：h3 client driver poll 任务")]
+            tokio::spawn(async move {
+                let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            });
+            let req = http::Request::builder()
+                .method("POST")
+                .uri("https://localhost/upload")
+                .body(())
+                .unwrap();
+            let mut stream = send_req.send_request(req).await.unwrap();
+            let one = bytes::Bytes::from_static(b"x");
+            for _ in 0..chunks {
+                if stream.send_data(one.clone()).await.is_err() {
+                    break; // 服务端按 body 时限收尾：本侧写失败属预期
+                }
+                if let Some(interval) = interval {
+                    tokio::time::sleep(interval).await;
+                }
+            }
+            let _ = stream.recv_response().await; // body 永不结束，等对端收尾
+        });
+
+        let started = xray_frame::compat::clock().now_instant();
+        let quic_params = QuicParams::default();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            h3_auth(server.inner(), &None, &quic_params, &masq, "", &scope, deadline),
+        )
+        .await
+        .expect("body 时限到期必须让 h3_auth 返回（不得无限挂住）");
+        let elapsed = xray_frame::compat::clock().now_instant() - started;
+        client_task.abort();
+        // 返回即 release：body Vec / h3 stream / h3 server 状态全在函数栈上，随返回 drop。
+        (res.is_none(), elapsed)
+    }
+
+    /// GH #223：发完 HEADERS 不发 body → 总时限到期，auth 阶段结束（连接由调用方关）。
+    #[tokio::test]
+    async fn masq_body_deadline_releases_stalled_request() {
+        let (released, elapsed) =
+            masq_body_deadline_case(Duration::from_millis(120), 0, None).await;
+        assert!(released, "无 body 的请求必须按时限收尾，而非无限占住 auth task");
+        assert!(elapsed < Duration::from_secs(2), "时限到期耗时应接近 deadline，实际 {elapsed:?}");
+    }
+
+    /// GH #223：逐字节滴灌不续命——时限包住整个聚合循环，不是每次读重置。
+    #[tokio::test]
+    async fn masq_body_deadline_not_extended_by_trickle() {
+        let (released, elapsed) = masq_body_deadline_case(
+            Duration::from_millis(150),
+            100,
+            Some(Duration::from_millis(20)),
+        )
+        .await;
+        assert!(released, "滴灌 body 也不得延长预认证阶段");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "滴灌下仍在总时限到期（不被每次读重置），实际 {elapsed:?}"
+        );
+    }
+
     /// e2e masquerade（bd ect）：非 hysteria 的 h3 请求 → 伪装响应。
     ///
     /// 对齐 Go `hub.go:112-117` ServeHTTP：非 auth 请求（这里 GET /，:authority=
@@ -2821,6 +2926,21 @@ mod tests {
         // 同连接第二个请求：连接不因 masq 关闭（Go h3 server 持续 serve）
         let (status, _, body) = get_page(&mut send_req).await;
         assert_eq!((status, body.as_slice()), (200, &b"fake website"[..]));
+
+        // GH #223 对照：body 在时限内完整送达 → masq 应答不变（新时限不误伤正常请求）
+        let req =
+            http::Request::builder().method("POST").uri("https://localhost/form").body(()).unwrap();
+        let mut stream = send_req.send_request(req).await.unwrap();
+        stream.send_data(bytes::Bytes::from_static(b"hello")).await.unwrap();
+        stream.finish().await.unwrap();
+        let resp = stream.recv_response().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "时限内读完 body 必须正常走 masq");
+        let mut got = Vec::new();
+        use bytes::Buf as _;
+        while let Some(chunk) = stream.recv_data().await.unwrap() {
+            got.extend_from_slice(chunk.chunk());
+        }
+        assert_eq!(got, b"fake website", "body 读取时限不得改变 masq 响应体");
 
         let _ = listener.close().await;
     }
