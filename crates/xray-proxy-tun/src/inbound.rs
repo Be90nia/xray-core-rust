@@ -64,7 +64,7 @@ use parking_lot::Mutex as ParkMutex;
 use smoltcp::{iface::SocketHandle, wire::IpEndpoint};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Mutex as AsyncMutex, mpsc},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, mpsc},
     time::interval,
 };
 use xray_app_dispatcher::{DispatchHandler, UdpDispatchSession};
@@ -78,8 +78,8 @@ use crate::{
     device::TunDevice,
     error::Result,
     netstack::{
-        TcpAcceptEvent, TcpPermit, TunNetStack, UdpPacketMeta, build_udp_response,
-        parse_tcp_syn_dst, parse_udp_packet,
+        TcpAcceptEvent, TunNetStack, UdpPacketMeta, build_udp_response, parse_tcp_syn_dst,
+        parse_udp_packet,
     },
     sysroute::{self, AppliedSystemChanges},
 };
@@ -1495,9 +1495,10 @@ struct TunTcpRelay {
     idle: Duration,
     /// 最近一次双向数据流动时刻（空闲截止从最后一次成功搬运算起）。
     last_activity: std::time::Instant,
-    /// 已建立连接准入配额（票 #178）：随本 relay 存活，Drop 归还（FIN/RST/出错/
-    /// spawn 失败/任务取消都覆盖）。只持有不读——`_` 前缀关闭 dead_code。
-    _permit: TcpPermit,
+    /// 已建立连接准入许可（票 #178，`ConnectionGate::try_admit` 所得）：随本 relay
+    /// 存活，Drop 归还（FIN/RST/出错/spawn 失败/任务取消/空闲超时都覆盖）。
+    /// 只持有不读——`_` 前缀关闭 dead_code。
+    _permit: OwnedSemaphorePermit,
 }
 
 /// 中继空闲判定（纯函数，便于边界单测）：`Duration::ZERO` 立即到期；

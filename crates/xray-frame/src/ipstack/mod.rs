@@ -74,17 +74,17 @@ const MAX_RX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// [`crate::budget::XRAY_BUDGET_BYTES`] 的量级一致）。
 const MAX_RX_QUEUE_BYTES_GLOBAL: usize = 32 * 1024 * 1024;
 
+// udf-promotion-candidate: 真统一需把「带上限的字节账本」上浮 xray-frame 公共面，并改
+// xray-proxy-masque 的 `QueueByteBudget` 与其合流（第二消费方出现时做）。
 /// 进程级 RX 队列字节账本（票 #248）：跨全部 [`PacketStack`] 共享一份上限。
 ///
-/// 入队前预扣、出队/丢弃/Drop 时归还（每包恰一次），`&mut` 独占只保单栈，
-/// 跨栈合计只能走原子账本。
+/// 入队前预扣、出队/丢弃/Drop 时归还（每包恰一次）；单栈入/出队全在 `&mut self`
+/// 之下故本栈账本无需原子，跨栈合计只能走原子账本。
 ///
-/// **为何不复用同族账本**（#252/#244 的 `QueueByteBudget` 在 masque 协议 crate 内且
-/// 私有——xray-frame 依赖它即骨架反向依赖血肉，§3.5.3；其形态是「每队列原子
-/// `queued` + 服务端聚合」两级，供无共享锁的 mpsc 写/读泵用；本栈入/出队全在
-/// `&mut self` 之下，单栈账本无需原子，聚合面是跨 crate 的进程级而非 server 级；
-/// [`crate::budget::inflight::InflightBudget`] 是 async 等待式背压，不适配持锁同步的
-/// drop-newest 路径）。两者记的也不是同一份内存（隧道转发/UDP 会话队列 vs RX 队列）。
+/// **为何现在不复用**：`QueueByteBudget`（#252/#244）住 masque 协议 crate 且私有——
+/// xray-frame 依赖它即骨架反向依赖血肉（§3.5.3），且它是给无共享锁 mpsc 泵用的
+/// 「每队列原子 + 服务端聚合」两级账；`InflightBudget` 是 async 等待式背压，不适配
+/// 持锁同步的 drop-newest 路径。两者记的也不是同一份内存。
 #[derive(Debug)]
 struct RxQueueBudget {
     used: AtomicUsize,
