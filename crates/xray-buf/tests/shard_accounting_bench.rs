@@ -23,7 +23,15 @@ use std::{sync::Barrier, thread, time::Instant};
 
 use xray_buf::alloc::{alloc, release};
 
-const THREADS: usize = 8;
+/// 争用线程数 = 可用并行度（上限 8）。
+///
+/// 固定 8 在 2 vCPU 的 CI runner 上是**超订**：8 个 OS 线程挤 2 核会把调度抖动
+/// 记进 A/B 两侧的锁内会计，实测 real/control 由 1.05 抬到 1.26（2026-12-11
+/// #911/#916 的 Test job 双失败，两 PR 均未触碰 xray-buf）⇒ 该阈值在这类机器上
+/// 失去判别力。按真实核数起线程，才是「同核数下的记账代价」这个测量本意。
+fn threads() -> usize {
+    thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(1, 8)
+}
 const CYCLES_PER_THREAD: usize = 3_000;
 const TIER: usize = 8192;
 const RUNS: usize = 10;
@@ -159,10 +167,11 @@ fn control_op() {
 
 /// N 线程同起同收测一组：返回每次「alloc + release」对的纳秒数。
 fn measure(name: &str, op: fn()) -> f64 {
-    let start = Barrier::new(THREADS + 1);
-    let end = Barrier::new(THREADS + 1);
+    let n = threads();
+    let start = Barrier::new(n + 1);
+    let end = Barrier::new(n + 1);
     thread::scope(|s| {
-        for _ in 0..THREADS {
+        for _ in 0..n {
             let start = &start;
             let end = &end;
             s.spawn(move || {
@@ -181,10 +190,10 @@ fn measure(name: &str, op: fn()) -> f64 {
         )]
         let t0 = Instant::now();
         end.wait();
-        let pairs = (THREADS * CYCLES_PER_THREAD * BATCH) as f64;
+        let pairs = (n * CYCLES_PER_THREAD * BATCH) as f64;
         let per_op = t0.elapsed().as_nanos() as f64 / pairs;
         println!(
-            "  [{name}] {THREADS} 线程 × {CYCLES_PER_THREAD} 周期 × {BATCH} 块 = {per_op:.1} ns/pair"
+            "  [{name}] {n} 线程 × {CYCLES_PER_THREAD} 周期 × {BATCH} 块 = {per_op:.1} ns/pair"
         );
         per_op
     })
