@@ -572,7 +572,7 @@ async fn write_udp_chunk<W: AsyncWrite + Unpin>(
     let size_value = u16::try_from(chunk_buf.len() - sb).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "vmess udp chunk size exceeds u16")
     })?;
-    sp.encode(size_value, &mut chunk_buf[..sb]);
+    sp.encode(size_value, &mut chunk_buf[..sb])?;
     stream_w.write_all(chunk_buf).await
 }
 

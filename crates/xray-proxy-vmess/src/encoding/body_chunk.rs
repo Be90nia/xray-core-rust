@@ -61,7 +61,12 @@ pub trait SizeParser {
     }
 
     /// 编码 size 到 out（长度 ≥ `size_bytes()`）。
-    fn encode(&mut self, size: u16, out: &mut [u8]);
+    ///
+    /// # Errors
+    ///
+    /// AEAD（AuthenticatedLength）后端 seal 失败（如 nonce 长度错）。失败时
+    /// `out` 不留半张 size 头，调用方须丢弃本帧（GH #578）。
+    fn encode(&mut self, size: u16, out: &mut [u8]) -> std::io::Result<()>;
 
     /// 从 input 解码 size（长度 ≥ `size_bytes()`）。
     ///
@@ -80,12 +85,13 @@ pub trait SizeParser {
 /// 明文 BE u16 size parser，无 padding。
 pub struct PlainSizeParser;
 impl SizeParser for PlainSizeParser {
-    fn encode(&mut self, size: u16, out: &mut [u8]) {
+    fn encode(&mut self, size: u16, out: &mut [u8]) -> std::io::Result<()> {
         let bytes = size.to_be_bytes();
         if out.len() >= 2 {
             out[0] = bytes[0];
             out[1] = bytes[1];
         }
+        Ok(())
     }
 
     fn decode(&mut self, input: &[u8]) -> std::io::Result<u16> {
@@ -110,13 +116,14 @@ impl ShakeSizeParserAdapter {
     }
 }
 impl SizeParser for ShakeSizeParserAdapter {
-    fn encode(&mut self, size: u16, out: &mut [u8]) {
+    fn encode(&mut self, size: u16, out: &mut [u8]) -> std::io::Result<()> {
         let mut buf = [0u8; 2];
         self.inner.encode_mut(size, &mut buf);
         if out.len() >= 2 {
             out[0] = buf[0];
             out[1] = buf[1];
         }
+        Ok(())
     }
 
     fn decode(&mut self, input: &[u8]) -> std::io::Result<u16> {
@@ -161,8 +168,9 @@ impl SizeParser for AEADSizeParserAdapter {
         ChunkSizeEncoder::size_bytes(&self.inner) as usize
     }
 
-    fn encode(&mut self, size: u16, out: &mut [u8]) {
-        ChunkSizeEncoder::encode(&self.inner, size, out);
+    fn encode(&mut self, size: u16, out: &mut [u8]) -> std::io::Result<()> {
+        ChunkSizeEncoder::encode(&self.inner, size, out)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
 
     fn decode(&mut self, input: &[u8]) -> std::io::Result<u16> {
@@ -328,7 +336,7 @@ fn write_one_chunk<W: Write>(
     let size_value = u16::try_from(frame.len() - sb).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "vmess chunk size exceeds u16")
     })?;
-    size_parser.encode(size_value, &mut frame[..sb]);
+    size_parser.encode(size_value, &mut frame[..sb])?;
     writer.write_all(frame)
 }
 
@@ -612,7 +620,7 @@ where
     })?;
     // 回填帧头 → 整帧连续
     frame.payload.prepend_head(sb);
-    size_parser.encode(size_value, &mut frame.payload.as_mut()[..sb]);
+    size_parser.encode(size_value, &mut frame.payload.as_mut()[..sb])?;
     if padding_size > 0 {
         use rand::RngCore;
         rand::rng().fill_bytes(&mut frame.padding[..padding_size]);
@@ -834,7 +842,7 @@ async fn write_one_chunk_async<W: AsyncWrite + Unpin>(
     let size_value = u16::try_from(frame.len() - sb).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "vmess chunk size exceeds u16")
     })?;
-    size_parser.encode(size_value, &mut frame[..sb]);
+    size_parser.encode(size_value, &mut frame[..sb])?;
     writer.write_all(frame).await
 }
 
@@ -1149,7 +1157,7 @@ mod tests {
         let mut sp = AEADSizeParserAdapter::new(auth);
 
         let mut out = vec![0u8; 18];
-        sp.encode(100 + 16, &mut out); // size 含 overhead（100 payload + 16 tag）
+        sp.encode(100 + 16, &mut out).expect("encode"); // size 含 overhead（100 payload + 16 tag）
 
         // 解码验证 round-trip
         let decoded = sp.decode(&out).expect("authenticated size decodes");
@@ -1178,7 +1186,7 @@ mod tests {
 
         let mut sp = make_aead_sp();
         let mut wire = vec![0u8; sp.size_bytes()];
-        sp.encode(100, &mut wire);
+        sp.encode(100, &mut wire).expect("encode");
         sp.decode(&wire).expect("authentic size field decodes");
 
         for i in 0..wire.len() {

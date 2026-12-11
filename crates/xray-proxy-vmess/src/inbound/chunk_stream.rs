@@ -235,7 +235,9 @@ impl<W> ChunkWriter<W> {
         // size 字段 u16：超出即显式报错（静默回退 u16::MAX 会致收端按 65535 读、错位）
         let size_value = u16::try_from(n + tag_len + padding_size)
             .map_err(|_| Error::WriteError("vmess chunk size exceeds u16".into()))?;
-        size_parser.encode(size_value, &mut batch[off..off + sb]);
+        size_parser
+            .encode(size_value, &mut batch[off..off + sb])
+            .map_err(|e| Error::WriteError(e.to_string()))?;
         Ok(())
     }
 }

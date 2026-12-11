@@ -24,7 +24,7 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
 };
 
@@ -32,6 +32,8 @@ use btls::ssl::{KeyShare, SslConnector, SslContextBuilder, SslMethod, SslRef};
 use foreign_types::ForeignTypeRef as _;
 use rustls::client::danger::ServerCertVerifier;
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use skeleton::clock::{Clock, SystemClock};
+use std_ext::cache::SyncTtlCache;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_btls::SslStream as TokioSslStream;
 use tracing::debug;
@@ -63,8 +65,9 @@ pub(crate) const TLS_RECORD_READBUF: usize = 16 * 1024;
 /// `tls13_client.cc::ssl_process_new_session_ticket`）。
 ///
 /// 回调只见 SSL（拿不到端口/SNI 之外的策略），故身份由调用方逐连接算好、
-/// 闭包捕获——`connector_for_fingerprint` 每次 dial 新建 SSL_CTX，捕获无跨连接
-/// 串扰。`None` = 不装回调（REALITY 自管握手、从不 lookup，无需写 cache）。
+/// 闭包捕获——`connector_for_fingerprint` 的 SSL_CTX 按「指纹 + session key」
+/// 缓存（GH #213），同一条目的拨号共享同一个身份，故无跨连接串扰。
+/// `None` = 不装回调（REALITY 自管握手、从不 lookup，无需写 cache）。
 ///
 /// `SSL_SESS_CACHE_CLIENT` 是回调触发前提（tls13_client.cc:1151 位测试）；
 /// BoringSSL 客户端内部缓存为 no-op，该位无其他副作用。回调在 CTX 级、拿不到
@@ -1043,11 +1046,40 @@ pub(crate) mod build_probe {
     }
 }
 
-/// 根据指纹构建 btls 连接器（= 新建一个 `SSL_CTX`，实测 ~69µs）。
+// ============================================================
+// 指纹 connector 缓存（GH #213）
+// ============================================================
+
+/// 指纹 connector 缓存容量：一条 = 一个可共享的 `SSL_CTX`（含其 NST 回调）。
+///
+/// 键 = 配置指纹 + 本次 dial 的 session key（目标权威/SNI/有效 ALPN/指纹/策略
+/// 摘要）——只有「同目标、同策略」的重复拨号（连接池补水、WS/XHTTP churn）才
+/// 命中；不同目标/策略各自一条，会话 ticket 不会跨身份投递。
+const CONNECTOR_CACHE_CAPACITY: usize = 64;
+
+/// `SSL_CTX` 本身无过期概念；TTL 只是 LRU 僵尸回收口径（与 session cache 同 24h）。
+const CONNECTOR_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// 进程级指纹 connector 缓存（GH #213）。
+///
+/// 改前每次拨号都重建 `SSL_CTX`（实测 ~78µs/debug 构建）且重建的密文套件/扩展
+/// 模板逐字节相同。共享的只有不可变的 `SSL_CTX`；SNI、ALPN 覆盖、key shares、
+/// ECH、session ticket 全部仍在 per-connection `Ssl` 上设置。
+static CONNECTOR_CACHE: LazyLock<SyncTtlCache<String, Arc<FingerprintConfig>>> =
+    LazyLock::new(|| {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        SyncTtlCache::new(clock, CONNECTOR_CACHE_CAPACITY)
+    });
+
+/// 根据指纹构建 btls 连接器（= 新建一个 `SSL_CTX`）。
 ///
 /// 清单外指纹硬错 `InvalidData`（不再静默回退标准 rustls）。只想判「指纹是否
 /// 被支持」时**不要**调本函数——用常数时间谓词 [`fingerprint_supported`]，
 /// 否则每次判断白建一个 `SSL_CTX`。
+///
+/// 结果按「配置指纹 + session key」缓存（[`CONNECTOR_CACHE`]，GH #213）：同目标、
+/// 同策略的重复拨号复用同一个不可变 `SSL_CTX`（`Arc` 共享，含其 NST 回调）；
+/// 带 `keylog` 的拨号不缓存（sink 是逐 dial 身份，见函数内注释）。
 ///
 /// `session_key`：本次 dial 的会话缓存身份（[`crate::tls_session_cache::session_key`]）；
 /// `None` = 不装 NST 回调（REALITY 自管握手、从不查缓存）。
@@ -1055,7 +1087,7 @@ pub(crate) fn connector_for_fingerprint(
     fp: &Fingerprint,
     keylog: Option<&KeylogSink>,
     session_key: Option<&str>,
-) -> io::Result<FingerprintConfig> {
+) -> io::Result<Arc<FingerprintConfig>> {
     let effective = match effective_fingerprint(fp) {
         FingerprintResolution::Native => *fp,
         FingerprintResolution::Degraded { effective } => {
@@ -1080,12 +1112,37 @@ pub(crate) fn connector_for_fingerprint(
             ));
         },
     };
+
+    // keylog sink 是逐 dial 新建的 `Arc<dyn Fn>`，装进 CTX 的回调会把它钉死；
+    // 按指针做身份会在旧 Arc 释放后被复用（ABA）⇒ 带 keylog 的拨号不共享 CTX，
+    // 每次新建；`masterKeyLog` 是排障路径，不在拨号热路径上。
+    if keylog.is_some() {
+        return build_connector(fp, &effective, keylog, session_key);
+    }
+
+    // session key 相同 = 目标权威/SNI/有效 ALPN/指纹/策略摘要全部相同 ⇒ 可共享
+    // `SSL_CTX` 与其 NST 回调（回调闭包捕获的 key 与缓存键同一身份）。
+    let key = format!("{fp:?}|{}", session_key.unwrap_or("-"));
+    if let Some(cached) = CONNECTOR_CACHE.get(&key) {
+        return Ok(cached);
+    }
+    let built = build_connector(fp, &effective, keylog, session_key)?;
+    CONNECTOR_CACHE.insert(key, Arc::clone(&built), CONNECTOR_CACHE_TTL);
+    Ok(built)
+}
+
+/// 真正构建 connector（缓存未命中的唯一路径；测试探针只在这里计数计时）。
+fn build_connector(
+    fp: &Fingerprint,
+    effective: &Fingerprint,
+    keylog: Option<&KeylogSink>,
+    session_key: Option<&str>,
+) -> io::Result<Arc<FingerprintConfig>> {
     #[cfg(not(test))]
-    let built = build_fingerprint_config(fp, &effective, keylog, session_key);
+    let built = build_fingerprint_config(fp, effective, keylog, session_key);
     #[cfg(test)]
-    let built =
-        build_probe::timed(|| build_fingerprint_config(fp, &effective, keylog, session_key));
-    built
+    let built = build_probe::timed(|| build_fingerprint_config(fp, effective, keylog, session_key));
+    built.map(Arc::new)
 }
 
 /// 按实际生效模板构建 connector 配置（分支与 [`effective_fingerprint`] 的
@@ -1451,8 +1508,8 @@ impl<S: Connection + Unpin> BtlsConn<S> {
             fp_config.connector.configure().map_err(|e| io::Error::other(e.to_string()))?;
         cfg.set_verify_hostname(false);
 
-        // 客户端 TLS session cache（B2，2026-10-19，bd 0kqj 修复）：connector 自身
-        // 不同进程间共享——每个 dial 重新构建 `FpConfig.connector` = 新 SSL_CTX；
+        // 客户端 TLS session cache（B2，2026-10-19，bd 0kqj 修复）：SSL_CTX 按
+        // 「指纹 + session key」缓存共享（GH #213），条目回收/重建后仍是新 CTX；
         // 本模块 cache 直接持有 BoringSSL ref-counted `SslSession` 跨 CTX 投递
         // （早前 to_der/from_der 序列化路径被 `not_resumable=true` 陷阱废——
         // BoringSSL `SSL_SESSION_to_bytes` 在 TLS 1.3 path 写「NOT RESUMABLE」
@@ -2146,8 +2203,9 @@ mod tests {
         .expect("early-data roundtrip timed out");
     }
 
-    /// C-05 实测（2026-11-04 PM 追加）：`connector_for_fingerprint` = 新 `SSL_CTX`
-    /// 的单次构建成本。只测量不改产品代码（是否缓存由 PM 按数据裁决）。
+    /// C-05 实测（2026-11-04 PM 追加）：`connector_for_fingerprint` 的单次成本。
+    /// GH #213 后 warmup 即填满缓存 ⇒ 本探针量到的是缓存命中成本；冷构建成本
+    /// 见 `connector_cache_cold_vs_warm_bench`。
     /// 复现：`cargo test --release -p xray-tls --lib probe_connector -- --nocapture`。
     #[allow(clippy::disallowed_macros, reason = "测量探针：输出耗时中位数供人工判读")]
     fn probe_connector_percentiles(fp: Fingerprint, name: &str, n: usize) {
@@ -2258,30 +2316,28 @@ mod tests {
         );
     }
 
-    /// 票 bvvx0 验收：一次拨号内 `SSL_CTX` 构建**恰好 1 次**（改前 = 2：`u_client`
-    /// 预检构造一个 connector 只为判 `Ok` 就丢弃 + `connect_with_alpn` 内再建一个）。
-    /// 「改前」口径用同一探针在同一线程复现旧序列（预检 + 拨号），同时给出两侧耗时。
-    /// 复现：`cargo test --release -p xray-tls --lib dial_builds_connector -- --nocapture`。
+    /// GH #213 验收：同一出站配置（同指纹 + 同目标/策略 session key）的重复拨号
+    /// 只构建一次 `SSL_CTX`；后续拨号命中缓存（构建 0 次）。
+    ///
+    /// 复现：`cargo test --release -p xray-tls --lib dial_reuses -- --nocapture`。
     #[tokio::test]
-    #[allow(clippy::disallowed_macros, reason = "测量探针：输出耗时中位数供人工判读")]
-    async fn dial_builds_connector_exactly_once() {
+    #[allow(clippy::disallowed_macros, reason = "测量探针：输出冷/热耗时供人工判读")]
+    async fn dial_reuses_fingerprint_connector() {
         use xray_transport::connection::Connection;
 
         use crate::btls_server::accept as btls_accept;
 
+        /// 唯一 SNI：session key 含 SNI ⇒ 本测试的缓存键与并行测试互不可见。
+        const SNI: &str = "connector-reuse-probe.test";
+
         /// 一次真实拨号（自签 server + allowInsecure），返回本线程拨号窗口内的
-        /// (SSL_CTX 构建次数, 累计构建耗时)。`legacy_precheck` 复现已删除的预检。
+        /// (SSL_CTX 构建次数, 累计构建耗时)。
         async fn dial(
             cert_der: &[u8],
             key_der: &[u8],
             config: &Arc<tokio_rustls::rustls::ClientConfig>,
-            legacy_precheck: bool,
         ) -> (usize, std::time::Duration) {
             let _ = build_probe::take(); // 清零：本拨号窗口起点
-            if legacy_precheck {
-                // 旧 utls.rs:574 的预检：构造 connector 只为判 Ok，立即丢弃。
-                drop(connector_for_fingerprint(&Fingerprint::Chrome, None, None));
-            }
             let (client_io, server_io) = tokio::io::duplex(256 * 1024);
             let server_fut = btls_accept(server_io, cert_der, key_der);
             tokio::pin!(server_fut);
@@ -2289,7 +2345,7 @@ mod tests {
                 crate::utls::u_client_with_alpn(
                     Box::new(xray_transport::connection::DuplexConnection::new(client_io))
                         as Box<dyn Connection>,
-                    "localhost",
+                    SNI,
                     Arc::clone(config),
                     Fingerprint::Chrome,
                     None,
@@ -2306,52 +2362,102 @@ mod tests {
             (calls, std::time::Duration::from_nanos(nanos))
         }
 
-        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let params = rcgen::CertificateParams::new(vec![SNI.to_string()]).unwrap();
         let key_pair = rcgen::KeyPair::generate().unwrap();
         let cert = params.self_signed(&key_pair).unwrap();
         let cert_der = cert.der().to_vec();
         let key_der = key_pair.serialize_der();
         let config = Arc::new(crate::utls::default_client_config());
 
-        let n = 25;
-        let warmup = 5;
-        let mut now_counts = Vec::with_capacity(n);
-        let mut now_costs = Vec::with_capacity(n);
-        let mut legacy_counts = Vec::with_capacity(n);
-        let mut legacy_costs = Vec::with_capacity(n);
-        for i in 0..n + warmup {
-            let (calls, cost) = dial(&cert_der, &key_der, &config, false).await;
-            if i >= warmup {
-                now_counts.push(calls);
-                now_costs.push(cost);
-            }
+        let (cold_calls, cold_cost) = dial(&cert_der, &key_der, &config).await;
+        assert_eq!(cold_calls, 1, "cold dial must build exactly one SSL_CTX");
+        let mut warm_costs = Vec::new();
+        for _ in 0..5 {
+            let (calls, cost) = dial(&cert_der, &key_der, &config).await;
+            assert_eq!(calls, 0, "warm dial must hit the connector cache");
+            warm_costs.push(cost);
         }
-        for i in 0..n + warmup {
-            let (calls, cost) = dial(&cert_der, &key_der, &config, true).await;
-            if i >= warmup {
-                legacy_counts.push(calls);
-                legacy_costs.push(cost);
-            }
-        }
-
-        assert!(
-            now_counts.iter().all(|&c| c == 1),
-            "一次拨号必须恰好构建 1 个 SSL_CTX，实测 {now_counts:?}"
-        );
-        assert!(
-            legacy_counts.iter().all(|&c| c == 2),
-            "旧序列（预检 + 拨号）应为 2 次，实测 {legacy_counts:?}"
-        );
-        now_costs.sort_unstable();
-        legacy_costs.sort_unstable();
+        warm_costs.sort_unstable();
         println!(
-            "[PROBE] 每拨号 SSL_CTX 构建：改后 {} 次 median={:?} p90={:?} / 改前 {} 次 median={:?} p90={:?} (n={n})",
-            now_counts[0],
-            now_costs[n / 2],
-            now_costs[(n * 9) / 10],
-            legacy_counts[0],
-            legacy_costs[n / 2],
-            legacy_costs[(n * 9) / 10],
+            "[PROBE] GH #213 每拨号 SSL_CTX 构建: cold={cold_calls}次/{cold_cost:?} warm=0次/dial median={:?} (n=5)",
+            warm_costs[warm_costs.len() / 2],
         );
+    }
+
+    /// GH #213 验收：缓存按「指纹 + session key」隔离；带 keylog 的拨号不共享 CTX。
+    #[test]
+    fn connector_cache_isolated_by_identity_and_keylog() {
+        let key_a = "connector-cache-isolation-probe-a";
+        let key_b = "connector-cache-isolation-probe-b";
+
+        let _ = build_probe::take();
+        drop(connector_for_fingerprint(&Fingerprint::Chrome, None, Some(key_a)).expect("build a"));
+        drop(connector_for_fingerprint(&Fingerprint::Chrome, None, Some(key_a)).expect("hit a"));
+        assert_eq!(build_probe::take().0, 1, "same identity must build once and then hit");
+
+        drop(connector_for_fingerprint(&Fingerprint::Chrome, None, Some(key_b)).expect("build b"));
+        assert_eq!(build_probe::take().0, 1, "different session key must not share a context");
+
+        drop(
+            connector_for_fingerprint(&Fingerprint::Firefox, None, Some(key_a)).expect("build fp"),
+        );
+        assert_eq!(build_probe::take().0, 1, "different fingerprint must not share a context");
+
+        let sink: KeylogSink = Arc::new(|_: &str| {});
+        drop(
+            connector_for_fingerprint(&Fingerprint::Chrome, Some(&sink), Some(key_a))
+                .expect("keylog 1"),
+        );
+        drop(
+            connector_for_fingerprint(&Fingerprint::Chrome, Some(&sink), Some(key_a))
+                .expect("keylog 2"),
+        );
+        assert_eq!(build_probe::take().0, 2, "keylog dials must not reuse a cached context");
+    }
+
+    /// GH #213 A/B：重复「context setup」的冷/热成本（不走握手）。冷 = 每次新身份
+    /// 强制重建（等价改前每拨号一次），热 = 同身份命中缓存。交错多轮取中位。
+    ///
+    /// `#[ignore]`：测量探针（缓存满 64 条会逐出并行测试的条目），手动跑：
+    /// `cargo test -p xray-tls --lib connector_cache_cold_vs_warm_bench -- --ignored --nocapture`。
+    #[test]
+    #[ignore = "GH #213 A/B 基准，手动 --ignored 运行"]
+    #[allow(clippy::disallowed_macros, reason = "测量探针：输出冷/热耗时供人工判读")]
+    fn connector_cache_cold_vs_warm_bench() {
+        use skeleton::clock::{Clock, SystemClock};
+
+        const N: usize = 20;
+        let t0 = SystemClock.now_instant();
+        let _ = connector_for_fingerprint(&Fingerprint::Chrome, None, Some("bench-cold-single"))
+            .unwrap();
+        let cold_once = SystemClock.now_instant().duration_since(t0);
+
+        for round in 0..3 {
+            // 热：先填缓存再测命中（同 round 的冷插入不会逐出刚填的条目）。
+            let warm_key = format!("bench-warm-{round}");
+            let _ = connector_for_fingerprint(&Fingerprint::Chrome, None, Some(&warm_key)).unwrap();
+            let mut warm = Vec::with_capacity(N);
+            for _ in 0..N {
+                let t0 = SystemClock.now_instant();
+                let _ =
+                    connector_for_fingerprint(&Fingerprint::Chrome, None, Some(&warm_key)).unwrap();
+                warm.push(SystemClock.now_instant().duration_since(t0));
+            }
+            let mut cold = Vec::with_capacity(N);
+            for i in 0..N {
+                // 冷：每次新 session key（缓存必 miss，等价改前每拨号重建）。
+                let key = format!("bench-cold-{round}-{i}");
+                let t0 = SystemClock.now_instant();
+                let _ = connector_for_fingerprint(&Fingerprint::Chrome, None, Some(&key)).unwrap();
+                cold.push(SystemClock.now_instant().duration_since(t0));
+            }
+            cold.sort_unstable();
+            warm.sort_unstable();
+            println!(
+                "[AB] round {round}: cold unique-key median={:?} / warm cache-hit median={:?} / single cold build={cold_once:?} (n={N})",
+                cold[N / 2],
+                warm[N / 2],
+            );
+        }
     }
 }

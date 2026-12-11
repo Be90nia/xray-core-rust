@@ -1250,8 +1250,8 @@ impl SizeParser for AuthLenSizeParser {
         self.len.size_bytes()
     }
 
-    fn encode(&mut self, size: u16, out: &mut [u8]) {
-        self.len.encode(size, out);
+    fn encode(&mut self, size: u16, out: &mut [u8]) -> std::io::Result<()> {
+        self.len.encode(size, out)
     }
 
     fn decode(&mut self, input: &[u8]) -> std::io::Result<u16> {
@@ -1427,7 +1427,7 @@ pub(crate) fn encode_frame_into(
     let size_value = u16::try_from(frame.len() - sb).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "vmess chunk size exceeds u16")
     })?;
-    size_parser.encode(size_value, &mut frame[..sb]);
+    size_parser.encode(size_value, &mut frame[..sb])?;
     Ok(())
 }
 
@@ -2430,7 +2430,7 @@ mod tests {
         let mut ref_nonce = ChunkNonceGenerator::new(&[0xAAu8; 16], 12);
         let sealed = cipher.seal(ref_nonce.next_ref(), &[], b"hello wire").expect("seal");
         let mut expected = vec![0u8; 2];
-        sp.encode(u16::try_from(sealed.len()).expect("small"), &mut expected);
+        sp.encode(u16::try_from(sealed.len()).expect("small"), &mut expected).expect("encode");
         expected.extend_from_slice(&sealed);
         assert_eq!(out, expected, "chunk wire bytes must match manual composition");
     }
@@ -2601,7 +2601,8 @@ mod tests {
         let padding = if global_padding { usize::from(sp.next_padding_len()) } else { 0 };
         let sealed = cipher.seal(&nonce, &[], pt).expect("seal");
         let mut want = vec![0u8; sb];
-        sp.encode(u16::try_from(sealed.len() + padding).expect("fits u16"), &mut want);
+        sp.encode(u16::try_from(sealed.len() + padding).expect("fits u16"), &mut want)
+            .expect("encode");
         want.extend_from_slice(&sealed);
 
         let payload_end = sb + sealed.len();
