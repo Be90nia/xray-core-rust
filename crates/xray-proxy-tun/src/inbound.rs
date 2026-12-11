@@ -78,8 +78,8 @@ use crate::{
     device::TunDevice,
     error::Result,
     netstack::{
-        TcpAcceptEvent, TunNetStack, UdpPacketMeta, build_udp_response, parse_tcp_syn_dst,
-        parse_udp_packet,
+        TcpAcceptEvent, TcpPermit, TunNetStack, UdpPacketMeta, build_udp_response,
+        parse_tcp_syn_dst, parse_udp_packet,
     },
     sysroute::{self, AppliedSystemChanges},
 };
@@ -1442,6 +1442,8 @@ async fn accept_tcp_connection(
         handle: event.handle,
         idle: idle_timeout,
         last_activity: xray_frame::compat::clock().now_instant(),
+        // 票 #178：配额随 relay 存活；spawn 失败/任务取消时随 future Drop 归还。
+        _permit: event.permit,
     };
     // §3.5.6 ①类：中继与 dispatch 任务归 tun 组件托管口（close 三段排空即 abort）。
     if scope.spawn(relay.run()).is_err() {
@@ -1493,6 +1495,9 @@ struct TunTcpRelay {
     idle: Duration,
     /// 最近一次双向数据流动时刻（空闲截止从最后一次成功搬运算起）。
     last_activity: std::time::Instant,
+    /// 已建立连接准入配额（票 #178）：随本 relay 存活，Drop 归还（FIN/RST/出错/
+    /// spawn 失败/任务取消都覆盖）。只持有不读——`_` 前缀关闭 dead_code。
+    _permit: TcpPermit,
 }
 
 /// 中继空闲判定（纯函数，便于边界单测）：`Duration::ZERO` 立即到期；
@@ -2724,6 +2729,7 @@ mod tests {
         };
         assert_eq!(accepted.len(), 1);
         let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
 
         // 与真实 driver loop 同形态建 relay（duplex 两端 + 同一把锁）
         let (client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
@@ -2735,6 +2741,7 @@ mod tests {
             handle,
             idle: Duration::from_secs(1800),
             last_activity: xray_frame::compat::clock().now_instant(),
+            _permit: permit,
         };
         xray_common::testing::spawn("concurrent-batch-drive-and-relay-no-deadlock", relay.run());
         // 消费端保活：relay_to_client 的对端不被 drop → relay 收方向不 EOF
@@ -2898,6 +2905,7 @@ mod tests {
         };
         assert_eq!(accepted.len(), 1);
         let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
 
         // 与生产 accept_tcp_connection 同形态建 relay（duplex 对 + 同一把锁）
         let (client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
@@ -2911,6 +2919,7 @@ mod tests {
             handle,
             idle: Duration::from_secs(1800),
             last_activity: xray_frame::compat::clock().now_instant(),
+            _permit: permit,
         };
         xray_common::testing::spawn(
             "relay-forwards-uplink-payload-to-dispatch-reader-aft",
@@ -3055,6 +3064,7 @@ mod tests {
         };
         assert_eq!(accepted.len(), 1);
         let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
 
         // 与生产 accept_tcp_connection 同形态建 relay
         let (client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
@@ -3066,6 +3076,7 @@ mod tests {
             handle,
             idle: Duration::from_secs(1800),
             last_activity: xray_frame::compat::clock().now_instant(),
+            _permit: permit,
         };
         xray_common::testing::spawn("relay-send-loops-until-peer-window-drains", relay.run());
 

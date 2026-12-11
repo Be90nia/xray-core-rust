@@ -818,7 +818,9 @@ impl WgDriver {
                 let mut stack = self.netstack.lock().await;
                 for out in outputs {
                     match out {
-                        Output::Ip(ip) => stack.ingest_rx(ip),
+                        Output::Ip(ip) => {
+                            stack.ingest_rx(ip);
+                        },
                         Output::Network(wg) => wire.push(wg),
                     }
                 }

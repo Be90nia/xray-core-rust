@@ -21,7 +21,10 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -61,6 +64,34 @@ impl fmt::Display for PoolError {
 }
 
 impl std::error::Error for PoolError {}
+
+/// 严格并发借出闸（票 #6）：**分配前** CAS 预约槽位，RAII 归还恰一次。
+///
+/// 旧实现「读 `borrowed` → 比较 `max` → 分配 → `note_borrow`」是 check-then-act：
+/// N 个并发调用都能读到 `borrowed < max` 而全部成功，`max` 只是软水位线。本闸把
+/// 判定与占位合成一次 CAS——成功者才进入分配，`max` 因此是**硬并发上界**。
+///
+/// 上界每次预约现读 `PoolBase::metrics().max`（不另存副本以免与 resize 分叉）：
+/// 缩容后新预约立即按新界拒绝；已借出句柄不回收（[`PoolBase::resize`] 同款口径），
+/// 待其归还降到新界以下后预约才恢复。
+fn try_reserve(gate: &AtomicUsize, max: usize) -> bool {
+    let mut cur = gate.load(Ordering::Relaxed);
+    loop {
+        if cur >= max {
+            return false;
+        }
+        match gate.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// 归还一个预约槽位（与 [`try_reserve`] 成对，每枚预约恰调一次）。
+fn release_reservation(gate: &AtomicUsize) {
+    let prev = gate.fetch_sub(1, Ordering::AcqRel);
+    debug_assert!(prev > 0, "admission gate underflow (bookkeeping bug)");
+}
 
 /// RAII 归还句柄（坑约束 4 的 L4 断言点）：Drop 归还一次；显式
 /// [`PooledBuffer::release`] 仅供提前释放语义表达，与 Drop 等价。
@@ -134,9 +165,8 @@ pub trait BufferPool: Send + Sync {
     /// 借一块容量 ≥ `size` 的缓冲；池满（并发借出达 `max`）立即
     /// [`PoolError::Exhausted`]（拍板①：不阻塞不等待）。
     ///
-    /// 并发窗注：check-then-act 窗内可能短暂超界——udf [`PoolBase`] 借出侧
-    /// 无 CAS 原语（白拿纪律禁自写），超界以 `watermark > 1.0` 显式留痕
-    /// （udf 契约定义的合法中间态）。严格界收紧归 P2 接线实测后裁决。
+    /// `max` 是**严格并发上界**（票 #6）：槽位在分配前 CAS 预约，预约失败即
+    /// `Exhausted`，租约 Drop/显式归还原位恰一次——并发调用不会短暂超界。
     fn acquire(&self, size: usize) -> Result<PooledBuffer, PoolError>;
 
     /// 归还（RAII：句柄 Drop 即归还；显式调用仅供提前释放语义表达）。
@@ -156,13 +186,21 @@ pub trait BufferPool: Send + Sync {
 /// 缓冲再也回不到池（修复前实测 `idle==64`/`dropped_overflow==36`）。
 pub struct XrayBufPool {
     base: Arc<PoolBase>,
+    /// 严格并发借出闸（票 #6）：分配前预约、租约归还时释放。
+    ///
+    /// 与 `base` 的 `borrowed` 分账：`borrowed` 是管理面读数（分配成功后才记账），
+    /// 本闸是分配前的准入判定——两者只在稳态相等（分配在途的瞬间闸多占一枚）。
+    admission: Arc<AtomicUsize>,
 }
 
 impl XrayBufPool {
     /// 构造（非法参数 panic fail-fast——透传 [`PoolBase::new`] 纪律：
     /// `max == 0` / `idle_cap == 0` / `idle_cap > max`）。
     pub fn new(max: usize, idle_cap: usize) -> Self {
-        Self { base: Arc::new(PoolBase::new(max, idle_cap)) }
+        Self {
+            base: Arc::new(PoolBase::new(max, idle_cap)),
+            admission: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     /// 管理面读数（白拿直透）。
@@ -191,13 +229,17 @@ impl XrayBufPool {
 
 impl BufferPool for XrayBufPool {
     fn acquire(&self, size: usize) -> Result<PooledBuffer, PoolError> {
-        let m = self.base.metrics();
-        if m.borrowed >= m.max {
+        // 先预约再分配：预约失败即池满（严格上界），分配成功才做管理面记账。
+        // xray-buf 的 alloc 是无限池语义（永不失败，见 `PoolError` 文档）⇒ 预约后
+        // 无失败分支；未来若变为可失败，必须在返回 Err 前归还本枚预约。
+        let max = self.base.metrics().max;
+        if !try_reserve(&self.admission, max) {
             return Err(PoolError::Exhausted);
         }
         let bytes = xray_buf::alloc::alloc(size);
         self.base.note_borrow();
         let base = Arc::clone(&self.base);
+        let admission = Arc::clone(&self.admission);
         Ok(PooledBuffer::new(
             bytes,
             Box::new(move |bytes| {
@@ -206,12 +248,11 @@ impl BufferPool for XrayBufPool {
                 xray_buf::alloc::release(bytes);
                 // 借出数 -1。`note_return` 的 keep 判决是给自持闲槽的实现方用的，
                 // 它把归还计入 idle ⇒ 接缝的 idle 立即消账（恒 0）。
-                // keep=false 只在并发窗内 borrowed 曾超 max 时出现（acquire 的
-                // check-then-act 窗口，见 trait 文档），此时缓冲并未丢弃——物理
-                // 释放已先行，`dropped_overflow` 在那条路径上表达的是「超上界归还」。
                 if base.note_return() {
                     base.note_idle_delta(-1);
                 }
+                // 严格闸槽位归还（与 acquire 的预约恰一次配对）。
+                release_reservation(&admission);
             }),
         ))
     }
@@ -234,12 +275,19 @@ impl BufferPool for XrayBufPool {
 pub struct ManagedBufferPool<B: BufferPool> {
     inner: B,
     base: Arc<PoolBase>,
+    /// 严格并发借出闸（票 #6，同 [`XrayBufPool`]）：外壳 `max` 也是硬上界，
+    /// 内层拒绝时归还本层预约（不泄漏）。
+    admission: Arc<AtomicUsize>,
 }
 
 impl<B: BufferPool> ManagedBufferPool<B> {
     /// 构造（非法参数 panic fail-fast——透传 [`PoolBase::new`] 纪律）。
     pub fn new(inner: B, max: usize, idle_cap: usize) -> Self {
-        Self { inner, base: Arc::new(PoolBase::new(max, idle_cap)) }
+        Self {
+            inner,
+            base: Arc::new(PoolBase::new(max, idle_cap)),
+            admission: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     /// 管理面读数（白拿直透）。
@@ -263,15 +311,22 @@ impl<B: BufferPool> ManagedBufferPool<B> {
 
 impl<B: BufferPool> BufferPool for ManagedBufferPool<B> {
     fn acquire(&self, size: usize) -> Result<PooledBuffer, PoolError> {
-        let m = self.base.metrics();
-        if m.borrowed >= m.max {
+        let max = self.base.metrics().max;
+        if !try_reserve(&self.admission, max) {
             return Err(PoolError::Exhausted);
         }
         // 内层账本由内层自己记（inner.acquire 内 note_borrow）；外壳账本在
-        // 内层成功后才记——内层拒绝时外壳零污染。
-        let (bytes, inner_release) = self.inner.acquire(size)?.into_parts();
+        // 内层成功后才记——内层拒绝时外壳零污染，且**必须归还本层预约**。
+        let (bytes, inner_release) = match self.inner.acquire(size) {
+            Ok(buf) => buf.into_parts(),
+            Err(e) => {
+                release_reservation(&self.admission);
+                return Err(e);
+            },
+        };
         self.base.note_borrow();
         let base = Arc::clone(&self.base);
+        let admission = Arc::clone(&self.admission);
         Ok(PooledBuffer::new(
             bytes,
             Box::new(move |bytes| {
@@ -281,6 +336,8 @@ impl<B: BufferPool> BufferPool for ManagedBufferPool<B> {
                 }
                 // 物理去留归最内层（恒调用，不设 keep 闸）。
                 inner_release(bytes);
+                // 严格闸槽位归还（与 acquire 的预约恰一次配对）。
+                release_reservation(&admission);
             }),
         ))
     }
@@ -437,8 +494,9 @@ mod tests {
     use std::{
         borrow::Borrow,
         sync::{
-            Mutex,
+            Barrier, Mutex,
             atomic::{AtomicUsize, Ordering},
+            mpsc,
         },
     };
 
@@ -512,6 +570,94 @@ mod tests {
         assert!(matches!(pool.acquire(64), Err(PoolError::Exhausted)));
         drop(a);
         assert!(pool.acquire(64).is_ok(), "归还即恢复（不阻塞不等待）");
+    }
+
+    // ── 票 #6：max 是严格并发上界（CAS 预约，无 check-then-act 超界）──────
+
+    /// `threads` 个线程在同一 barrier 后同时冲闸，返回成功借出数（全部线程
+    /// 尝试完之前不归还）。**反向自检锚点**：把 acquire 改回
+    /// 「读 borrowed → 分配 → note_borrow」，max=1 + 8 线程会报 >1 成功。
+    fn concurrent_successes(pool: Arc<XrayBufPool>, threads: usize) -> usize {
+        let start = Arc::new(Barrier::new(threads));
+        let held = Arc::new(Barrier::new(threads + 1));
+        let (tx, rx) = mpsc::channel();
+        let mut handles = Vec::new();
+        for _ in 0..threads {
+            let pool = Arc::clone(&pool);
+            let start = Arc::clone(&start);
+            let held = Arc::clone(&held);
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let got = pool.acquire(64).ok();
+                tx.send(got.is_some()).expect("collector alive");
+                held.wait();
+                drop(got);
+            }));
+        }
+        let successes = (0..threads).filter(|_| rx.recv().expect("worker result")).count();
+        held.wait();
+        for h in handles {
+            h.join().expect("worker");
+        }
+        successes
+    }
+
+    #[test]
+    fn pool_max_one_admits_exactly_one_concurrent_borrow() {
+        let pool = Arc::new(XrayBufPool::new(1, 1));
+        assert_eq!(concurrent_successes(Arc::clone(&pool), 8), 1, "max=1：并发窗口内至多一枚");
+        assert_eq!(pool.metrics().borrowed, 0, "全部归还后账本归零");
+        pool.acquire(64).expect("预约无泄漏，归还后可再借");
+    }
+
+    #[test]
+    fn pool_max_k_admits_at_most_k_concurrent_borrows() {
+        let pool = Arc::new(XrayBufPool::new(3, 3));
+        assert_eq!(concurrent_successes(Arc::clone(&pool), 8), 3, "max=3：成功数恰为 3");
+        assert_eq!(pool.metrics().borrowed, 0, "全部归还后账本归零");
+    }
+
+    #[test]
+    fn pool_permit_returned_exactly_once_per_lease() {
+        let pool = XrayBufPool::new(1, 1);
+        let a = pool.acquire(64).expect("1/1");
+        assert!(matches!(pool.acquire(64), Err(PoolError::Exhausted)));
+        a.release(); // 显式归还
+        let b = pool.acquire(64).expect("显式 release 恢复槽位");
+        drop(b); // Drop 归还
+        let _c = pool.acquire(64).expect("Drop 恢复槽位");
+        assert_eq!(pool.metrics().borrowed, 1);
+    }
+
+    /// 缩容语义（票 #6 验收）：已借出不回收，新预约按新界拒绝，直到在外数
+    /// 降到新界以下。
+    #[test]
+    fn pool_resize_down_blocks_new_acquire_until_outstanding_below_cap() {
+        let pool = XrayBufPool::new(4, 4);
+        let a = pool.acquire(64).expect("1/4");
+        let b = pool.acquire(64).expect("2/4");
+        let _c = pool.acquire(64).expect("3/4");
+        pool.resize(2, 2).expect("合法缩容");
+        assert!(matches!(pool.acquire(64), Err(PoolError::Exhausted)), "在外 3 > 新界 2");
+        drop(a);
+        assert!(matches!(pool.acquire(64), Err(PoolError::Exhausted)), "在外 2 = 新界，仍拒");
+        drop(b);
+        pool.acquire(64).expect("在外 1 < 新界 2，预约恢复");
+    }
+
+    /// 外壳预约在内层拒绝分支必须归还（否则外壳 max 被幻影租约吃掉）。
+    #[test]
+    fn pool_managed_shell_releases_reservation_when_inner_rejects() {
+        // 外层还有 1 个预约位，但内层已满 ⇒ 第 2 次借出走「外壳预约 → 内层拒绝」回滚分支。
+        let shell = ManagedBufferPool::new(XrayBufPool::new(1, 1), 2, 2);
+        let a = shell.acquire(64).expect("inner 1/1");
+        assert!(matches!(shell.acquire(64), Err(PoolError::Exhausted)), "内层满");
+        assert_eq!(shell.metrics().borrowed, 1, "被拒借出外壳零记账");
+        drop(a);
+        // 若失败分支漏归还预约，外壳此刻已占满 2 枚 ⇒ 这里会 Err（判别点）。
+        let _c = shell.acquire(64).expect("内层腾位后外壳预约仍可成功");
+        assert_eq!(shell.metrics().borrowed, 1);
     }
 
     // ── 归还恒达底层池（接缝不做去留裁决，审计 A-03 主锚）─────────────────
