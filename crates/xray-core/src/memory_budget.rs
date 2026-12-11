@@ -22,10 +22,11 @@
 //!      send_buf bd anygg；WireGuard readQueue GH #242）： xdns frag
 //!      满表（[`XDNS_FRAG_WORST_CASE_BYTES`] × server 数）、QUIC 连接接收窗
 //!      （[`QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES`] × **预算余量装得下的满窗条数**）、 TUIC dgram
-//!      信箱（ `xray_proxy_tuic::udp::DGRAM_INBOX_BYTE_CAP` × tuic 出站数）与 WireGuard driver
-//!      readQueue（[`READ_QUEUE_BYTES_CAP`] × wireguard 端点数）。这些都**装不下 只 WARN
-//!      不拒启**（用户裁决 2026-11-07「预算不足不得拒启」），但账面必须可见、 可对账——旧状 frag
-//!      只在 caps 栏（等于不判），QUIC 窗全仓零登记。
+//!      信箱（ `xray_proxy_tuic::udp::DGRAM_INBOX_BYTE_CAP` × tuic 出站数）、WireGuard driver
+//!      readQueue（[`READ_QUEUE_BYTES_CAP`] × wireguard 端点数）与 hysteria 连接窗 + UDP 会话
+//!      队列预算（GH #230，见第 6 条）。这些都**装不下 只 WARN 不拒启**（用户裁决
+//!      2026-11-07「预算不足不得拒启」），但账面必须可见、 可对账——旧状 frag 只在 caps
+//!      栏（等于不判），QUIC 窗全仓零登记。
 //! 3. 上限面（不判、只打印）：QUIC 缺省 socket（Linux `rmem_max` 钳制 ⇒ 按 16MiB
 //!    预约会误杀合法配置）、xhttp h2 send_buf（每连接、惰性分配）、DoH3 resolver
 //!    socket（装配期不可数）、桥在途。
@@ -51,6 +52,16 @@
 //!    `establish` 读同一份值， 超限 fail-visible 拒建）；**瞬态** `2 × 256KiB` duplex 上限（lazy
 //!    背压兜底） 进 caps 栏。旧状该面零登记且上限跨档恒定（4096 条 ⇒ 最坏 ~2GiB）。
 //!    **禁**拿瞬态上界反解条数（512MB 档只剩 ~180 条 = 并发回退，D-01 同款教训）。
+//! 5. **xhttp packet-up 每会话面（GH #214）**：`scMaxEachPostBytes` 上界 × `2` 上传 pipe +
+//!    `MAX_INFLIGHT_POSTS + 1` 块 payload（单一算式 =
+//!    `xray_transport_splithttp::dialer::packet_up_session_booked_bytes`）进 caps 栏
+//!    （每活跃会话、装配期零会话；h2/h3 同构）。出站 `mode` 用拨号点同一份 `resolve_mode`
+//!    判断（REALITY 下 `auto` 不是 packet-up）。
+//! 6. **hysteria 端点面（GH #230）**：hysteria 是协议名（`entry.kind`），通用 `network == quic`
+//!    扫描看不见 ⇒ 单独计数：端点 UDP socket（收发双向下限， 显式 `sockopt` 进硬账）进
+//!    caps；**每连接接收窗 + UDP 会话聚合队列预算** （`QuicParams` → `QuicConfig` 同源派生，缺省
+//!    20MiB + 4MiB）进硬账，乘数 = 余量口径；finalmask 混淆（Salamander/Gecko/链）的**有界队列**进
+//!    caps， Gecko 重组表未强制（GH #237）以 WARN 明示。
 //!
 //! **内存自适应（bd sfqlu，2026-11-07 用户拍板）**：总预算不再钉 96MB，改由
 //! `xray_frame::budget::plan::MemoryPlan` 按**探测到的可用内存**分档派生——
@@ -83,11 +94,11 @@ pub use xray_frame::budget::{
     DOH3_SESSION_SOCKET_BOOKED_BYTES, ESTABLISHED_CONN_EST_BYTES, FINALMASK_XMC_POOL_MAX_BYTES,
     H2_MAX_SEND_BUF_PER_CONN_BYTES, HANDSHAKE_INFLIGHT_MAX, HANDSHAKE_TASK_EST_BYTES,
     HYPER_IDLE_CONN_EST_BYTES, HYPER_MAX_IDLE_PER_HOST_CONNECTIONS,
-    HYSTERIA_UDPHOP_SHARED_POOL_MAX_BYTES, MAX_EXPLICIT_SOCKET_BUFFER_BYTES,
-    MAX_PER_CONN_BUFFER_BYTES, MIN_VIABLE_CONCURRENCY, NEW_POOLS_TOTAL_MAX_BYTES,
-    QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES, QUIC_STREAM_RECEIVE_WINDOW_BYTES,
-    QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES, QUIC_UDP_DEFAULT_RECV_BUFFER_BYTES,
-    RESERVE_MARGIN_MIN_BYTES, SOCKET_KERNEL_BOOKKEEPING_FACTOR,
+    HYSTERIA_ENDPOINT_SOCKET_BOOKED_BYTES, HYSTERIA_UDPHOP_SHARED_POOL_MAX_BYTES,
+    MAX_EXPLICIT_SOCKET_BUFFER_BYTES, MAX_PER_CONN_BUFFER_BYTES, MIN_VIABLE_CONCURRENCY,
+    NEW_POOLS_TOTAL_MAX_BYTES, QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES,
+    QUIC_STREAM_RECEIVE_WINDOW_BYTES, QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES,
+    QUIC_UDP_DEFAULT_RECV_BUFFER_BYTES, RESERVE_MARGIN_MIN_BYTES, SOCKET_KERNEL_BOOKKEEPING_FACTOR,
     SPLITHTTP_H2_CLIENT_FLOW_WINDOW_BYTES, SPLITHTTP_H2_SERVER_STREAM_WINDOW_BYTES,
     SPLITHTTP_SHARED_BLOCK_POOL_MAX_BYTES, TLS_CONN_STATE_EST_BYTES,
     TLS_SESSION_CACHE_ESTIMATE_BYTES, TLS_SESSION_CACHE_MAX_ENTRIES, TOKIO_THREAD_STACK_BYTES,
@@ -143,9 +154,9 @@ fn tls_security(ss: Option<&serde_json::Value>) -> bool {
 ///
 /// - [`hard`](Self::hard)：**硬账**——装配期能判定、且真会占的字节（进
 ///   [`projected`](Self::projected) 判定）。含**瞬时上界**（xdns frag 满表、QUIC/xdrive
-///   连接接收窗、TUIC dgram 信箱、masque send_buf、WireGuard readQueue）：它们超预算 只 WARN
-///   不拒启（用户裁决），但必须入账可见 （bd 2026-11-08 D-03 / security P2-2 / bd k5pqt / GH
-///   #242）。
+///   连接接收窗、TUIC dgram 信箱、masque send_buf、WireGuard readQueue、hysteria 连接窗 + UDP
+///   会话队列预算）：它们超预算 只 WARN 不拒启（用户裁决），但必须入账可见 （bd 2026-11-08 D-03 /
+///   security P2-2 / bd k5pqt / GH #242 / GH #230）。
 /// - [`caps`](Self::caps)：**上限面**——按连接数/端点的上界，装配期零连接 ⇒ 真实占用 0 或受 OS
 ///   钳制（Linux `rmem_max`），**不并入硬账**，但要 显式打印：**96 MiB 因此不是运行期硬上界**。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -306,7 +317,7 @@ pub fn budget_report_with(
 
     // ── 2) 端点扫描（inbounds + outbounds 的 streamSettings）──
     let mut quic_default = 0usize;
-    let mut quic_explicit_booked = 0usize;
+    let mut explicit_udp_booked = 0usize;
     // QUIC 端点总数（显式 + 缺省）：每端点可建 N 条连接，连接窗按连接计（D-03）。
     let mut quic_endpoints = 0usize;
     let mut splithttp = 0usize;
@@ -323,12 +334,79 @@ pub fn budget_report_with(
     // TLS 终结端点数（bd p5m5m）：每 TLS 连接一份记录层缓冲，属**每连接派生面**
     // （装配期零连接）⇒ 只进 caps 栏，条数按预算余量反解。
     let mut tls_endpoints = 0usize;
+    // Hysteria 协议端点（GH #230）：hysteria 是协议名、不占 `streamSettings.network`
+    // ⇒ 通用 QUIC 扫描看不见。端点 socket / 每连接接收窗 / UDP 会话聚合队列预算
+    // 三项按 `entry.kind == "hysteria"` 单独入账（缺省 socket 只进 caps，显式
+    // `sockopt.receiveBufferSize` 进硬账，口径同通用 QUIC）。
+    let mut hysteria_endpoints = 0usize;
+    let mut hysteria_default_sockets = 0usize;
+    let mut hysteria_explicit_sockets = 0usize;
+    let mut hysteria_conn_window_max = 0usize;
+    let mut hysteria_stream_window_max = 0usize;
+    let mut hysteria_obfs_endpoints = 0usize;
+    let mut hysteria_obfs_booked = 0usize;
+    // Gecko 重组表当前无分片载荷上限（GH #237）⇒ 账面只记有界队列，另发 WARN 明示。
+    let mut hysteria_gecko_endpoints = 0usize;
+    // xhttp packet-up 出站（GH #214）：每活跃会话 = 上传 pipe（2×maxEachPostBytes，
+    // 下限 8KiB）+ `MAX_INFLIGHT_POSTS + 1` 块 payload（每连接一份池）。h2/h3 同构，
+    // 账面取配置**上界**（`scMaxEachPostBytes.to`）。
+    let mut packet_up_outbounds = 0usize;
+    let mut packet_up_session_max = 0usize;
     let stream_settings = built
         .inbounds
         .iter()
-        .map(|i| i.stream_settings_json.as_ref())
-        .chain(built.outbounds.iter().map(|o| o.stream_settings_json.as_ref()));
-    for ss in stream_settings {
+        .map(|i| (i.entry.kind.as_str(), i.stream_settings_json.as_ref(), true))
+        .chain(
+            built
+                .outbounds
+                .iter()
+                .map(|o| (o.entry.kind.as_str(), o.stream_settings_json.as_ref(), false)),
+        );
+    for (kind, ss, inbound) in stream_settings {
+        if kind == "hysteria" {
+            hysteria_endpoints += 1;
+            let stream = xray_transport::dialer::StreamSettings::from_json(ss);
+            match explicit_receive_buffer(ss) {
+                Some(bytes) => {
+                    explicit_udp_booked += bytes * SOCKET_KERNEL_BOOKKEEPING_FACTOR;
+                    // 接收向走硬账（显式值）；发送向仍是 8 MiB floor ⇒ 只记该半边。
+                    hysteria_explicit_sockets += 1;
+                },
+                None => hysteria_default_sockets += 1,
+            }
+            // 与运行时同一份 quicParams → `QuicConfig`（`xray-transport-hysteria`
+            // dialer/hub 同源）⇒ 自定义窗口与账面 lockstep。
+            let params = xray_transport_hysteria::quic_params::parse_quic_params(
+                stream.finalmask_json.as_ref(),
+            )
+            .map_err(|e| format!("memory budget gate: hysteria quicParams: {e}"))?
+            .unwrap_or_else(xray_transport_hysteria::quic_params::default_hysteria_quic_params);
+            let quic = xray_transport_hysteria::dialer::QuicConfig::from_params(&params);
+            let conn_window =
+                quic.initial_connection_receive_window.max(quic.max_connection_receive_window);
+            hysteria_conn_window_max =
+                hysteria_conn_window_max.max(usize::try_from(conn_window).unwrap_or(usize::MAX));
+            let stream_window =
+                quic.initial_stream_receive_window.max(quic.max_stream_receive_window);
+            hysteria_stream_window_max = hysteria_stream_window_max
+                .max(usize::try_from(stream_window).unwrap_or(usize::MAX));
+            let obfs = xray_transport_hysteria::salamander_socket::parse_udp_obfs(
+                stream.finalmask_json.as_ref(),
+            )
+            .map_err(|e| format!("memory budget gate: hysteria finalmask: {e}"))?;
+            if let Some(obfs) = obfs.as_ref() {
+                hysteria_obfs_endpoints += 1;
+                hysteria_obfs_booked = hysteria_obfs_booked.saturating_add(
+                    xray_transport_hysteria::salamander_socket::obfs_endpoint_booked_bytes(Some(
+                        obfs,
+                    )),
+                );
+                if matches!(obfs, xray_transport_hysteria::salamander_socket::UdpObfs::Gecko(_)) {
+                    hysteria_gecko_endpoints += 1;
+                }
+            }
+            continue;
+        }
         if tls_security(ss) {
             tls_endpoints += 1;
         }
@@ -338,13 +416,47 @@ pub fn budget_report_with(
                 match explicit_receive_buffer(ss) {
                     // 显式值 = 运维亲手指定 ⇒ bind 即真占（× 内核 2× 记账）⇒ 硬账。
                     Some(bytes) => {
-                        quic_explicit_booked += bytes * SOCKET_KERNEL_BOOKKEEPING_FACTOR;
+                        explicit_udp_booked += bytes * SOCKET_KERNEL_BOOKKEEPING_FACTOR;
                     },
                     // 缺省 = 8MiB 只升不降，但 Linux `rmem_max` 钳制 ⇒ 上限面。
                     None => quic_default += 1,
                 }
             },
-            Some(xray_common::net::transport::TransportProtocol::SplitHttp) => splithttp += 1,
+            Some(xray_common::net::transport::TransportProtocol::SplitHttp) => {
+                splithttp += 1;
+                // 只有出站按 packet-up 拨号（入站是服务端，会话缓冲另有面）。
+                if !inbound {
+                    let stream = xray_transport::dialer::StreamSettings::from_json(ss);
+                    let config = xray_transport_splithttp::register::parse_splithttp_config(
+                        stream.transport_json.as_ref(),
+                    )
+                    .map_err(|e| format!("memory budget gate: splithttpSettings: {e}"))?;
+                    // `auto` 推断的输入与拨号点同源（`has_reality` / 下载侧配置）；
+                    // REALITY 下 `auto` 走 stream-one/stream-up ⇒ 不是 packet-up。
+                    let has_reality = ss
+                        .and_then(|v| v.get("security"))
+                        .and_then(|s| s.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("reality"));
+                    let mode = xray_transport_splithttp::dialer::resolve_mode(
+                        &config.mode,
+                        has_reality,
+                        config.download_settings.is_some(),
+                    );
+                    if mode == "packet-up" {
+                        packet_up_outbounds += 1;
+                        // 上界取归一化范围的 `to`（每连接实际采样 `[from, to]`）；
+                        // 区间被配置成非法值时拨号即 Err，此处只作账面上限。
+                        let max_post =
+                            usize::try_from(config.normalized_sc_max_each_post_bytes().to)
+                                .unwrap_or(1_000_000);
+                        packet_up_session_max = packet_up_session_max.max(
+                            xray_transport_splithttp::dialer::packet_up_session_booked_bytes(
+                                max_post,
+                            ),
+                        );
+                    }
+                }
+            },
             Some(xray_common::net::transport::TransportProtocol::XDrive) => {
                 xdrive_endpoints += 1;
                 if xdrive_h3(ss) {
@@ -409,7 +521,7 @@ pub fn budget_report_with(
     // 反例（2026-11-08 176 实测）：只按「余额全给握手」反解 ⇒ 26 监听吃走 86.7MiB，
     // 96MiB 预算仍只剩 9 条连接，等于没解决问题。
     let hs_avail = budget
-        .saturating_sub(floor_no_hs + quic_explicit_booked + MIN_VIABLE_CONCURRENCY * per_conn_pipe)
+        .saturating_sub(floor_no_hs + explicit_udp_booked + MIN_VIABLE_CONCURRENCY * per_conn_pipe)
         .min(budget / 4);
     // `listeners.max(1)`：0 监听时 floor 不含握手项，该值不参与计算，取 1 避免除零。
     let hs_per_listener =
@@ -425,7 +537,7 @@ pub fn budget_report_with(
         (budget.saturating_sub(fixed) / ESTABLISHED_CONN_EST_BYTES / listeners.max(1)).max(1);
     set_effective_established_conns(established_per_listener);
     // 固定面与显式 socket 先扣，剩下的才是连接可用额。不足 = 一条满额 pipe 都装不下。
-    let for_conns = budget.saturating_sub(fixed + quic_explicit_booked);
+    let for_conns = budget.saturating_sub(fixed + explicit_udp_booked);
     // `bufferSize 0`（Go 合法「不排队」）不占字节 ⇒ 装得下的条数不受限。
     let conns_fit = for_conns.checked_div(per_conn_pipe).unwrap_or(MIN_VIABLE_CONCURRENCY);
     let conns = conns_fit.min(MIN_VIABLE_CONCURRENCY);
@@ -463,15 +575,13 @@ pub fn budget_report_with(
     // 后者恒得 10× 超账，告警立刻退化成噪音，PM 2026-11-08 再纠偏）。`max(1)` 是
     // 记账口径（至少记 1 条，否则本项为 0 = 不判）；真装不下时会由 projected 超预算
     // 触发告警，文案点明「缺连接级准入闸」这个真问题。
-    let quic_conns_fit = budget
-        .saturating_sub(fixed + quic_explicit_booked + conns * per_conn_pipe)
+    let quic_conns_fit = budget.saturating_sub(fixed + explicit_udp_booked + conns * per_conn_pipe)
         / QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES;
     let quic_conns = if quic_endpoints > 0 { max_conns.min(quic_conns_fit.max(1)) } else { 0 };
     let quic_windows_booked = quic_conns * QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES;
     // TUIC dgram 信箱（bd k5pqt）：常量单一事实源 = tuic 实现（登记簿直引，禁复制值）。
     let tuic_outbounds = built.outbounds.iter().filter(|o| o.entry.kind == "tuic").count();
-    let tuic_inbox_fit = budget
-        .saturating_sub(fixed + quic_explicit_booked + conns * per_conn_pipe)
+    let tuic_inbox_fit = budget.saturating_sub(fixed + explicit_udp_booked + conns * per_conn_pipe)
         / xray_proxy_tuic::udp::DGRAM_INBOX_BYTE_CAP;
     let tuic_inbox_conns =
         if tuic_outbounds > 0 { tuic_inbox_fit.max(1).min(tuic_outbounds) } else { 0 };
@@ -483,7 +593,7 @@ pub fn budget_report_with(
     // 之后的余量反解（QUIC/xdrive 两种 h3 族并存时不重复记账同一份余量）。
     let xdrive_h3_fit = budget.saturating_sub(
         fixed
-            + quic_explicit_booked
+            + explicit_udp_booked
             + conns * per_conn_pipe
             + frag_booked
             + quic_windows_booked
@@ -500,7 +610,7 @@ pub fn budget_report_with(
     // 上界 = 运行期连接数上限（R15：每连接一条隧道）；端点数只作开关（= 0 不记账）。
     let masque_fit = budget.saturating_sub(
         fixed
-            + quic_explicit_booked
+            + explicit_udp_booked
             + conns * per_conn_pipe
             + frag_booked
             + quic_windows_booked
@@ -509,6 +619,29 @@ pub fn budget_report_with(
     ) / H2_MAX_SEND_BUF_PER_CONN_BYTES;
     let masque_tunnels = if masque_endpoints > 0 { max_conns.min(masque_fit.max(1)) } else { 0 };
     let masque_send_buf_booked = masque_tunnels * H2_MAX_SEND_BUF_PER_CONN_BYTES;
+    // Hysteria 每连接面（GH #230）：接收窗（与运行时同一份 `QuicParams` 派生，缺省
+    // 20 MiB）+ 该连接的 UDP 会话**聚合队列预算**（`UdpQueueBudget` 硬顶 4 MiB，
+    // 字节在入队时记账、超预算确定性丢弃 ⇒ 这是唯一被强制的会话面字节账，禁再按
+    // `MAX_UDP_SESSIONS × 队列深度 × 单包` 乘出多 GiB 理论值重复记账）。
+    // 乘数同 D-03 余量口径，且从**扣除前序全部已记账面**（含无条件入账的 WireGuard
+    // readQueue，GH #242）之后的余量反解，不重复记账同一份余量；已建立连接由
+    // `ConnectionGate`（hysteria 的 `quinn_adapter` 复用同一份全局上限）fail-fast 关闭。
+    let hysteria_per_conn = hysteria_conn_window_max
+        .saturating_add(xray_transport_hysteria::conn::UDP_QUEUE_AGGREGATE_BUDGET_BYTES);
+    let hysteria_fit = budget.saturating_sub(
+        fixed
+            + explicit_udp_booked
+            + conns * per_conn_pipe
+            + frag_booked
+            + quic_windows_booked
+            + tuic_inbox_booked
+            + xdrive_windows_booked
+            + masque_send_buf_booked
+            + wireguard_queue_booked,
+    ) / hysteria_per_conn.max(1);
+    let hysteria_conns =
+        if hysteria_endpoints > 0 { max_conns.min(hysteria_fit.max(1)) } else { 0 };
+    let hysteria_conn_booked = hysteria_conns * hysteria_per_conn;
     // UDP dispatch 会话（bd rmbby）：旧状该面**完全不在预算内**、`MAX_UDP_SESSIONS=4096`
     // 跨档恒定 ⇒ 512MB 档最坏 `4096 × (8KiB + 2×256KiB) ≈ 2GiB` 静默吃穿。
     // 两面分开记（口径见两条常量 doc）：
@@ -521,13 +654,14 @@ pub fn budget_report_with(
     //   `BRIDGE_BACKPRESSURE_BOUND_PER_CONN_BYTES` 口径），不单独 WARN（恒真 = 噪音）。
     let udp_fit = budget.saturating_sub(
         fixed
-            + quic_explicit_booked
+            + explicit_udp_booked
             + conns * per_conn_pipe
             + frag_booked
             + quic_windows_booked
             + tuic_inbox_booked
             + xdrive_windows_booked
-            + masque_send_buf_booked,
+            + masque_send_buf_booked
+            + hysteria_conn_booked,
     ) / UDP_SESSION_RESIDENT_BYTES;
     let udp_sessions = xray_frame::budget::plan::set_effective_max_udp_sessions(
         udp_fit.clamp(1, MAX_UDP_SESSIONS),
@@ -538,8 +672,9 @@ pub fn budget_report_with(
         + tuic_inbox_booked
         + xdrive_windows_booked
         + masque_send_buf_booked
-        + wireguard_queue_booked;
-    let steady_booked = fixed + quic_explicit_booked + conns * per_conn_pipe + udp_resident_booked;
+        + wireguard_queue_booked
+        + hysteria_conn_booked;
+    let steady_booked = fixed + explicit_udp_booked + conns * per_conn_pipe + udp_resident_booked;
     let projected = steady_booked + transient_booked;
 
     // ── 3c) 每连接派生面（bd p5m5m，caps 栏；不进 projected）──
@@ -567,6 +702,14 @@ pub fn budget_report_with(
         .saturating_sub(tls_booked + xhttp_server_booked + xhttp_client_booked)
         / XHTTP_DOWNLINK_QUEUE_BOOKED_BYTES;
     let xhttp_dlq_conns = if splithttp > 0 { max_conns.min(xhttp_dlq_fit) } else { 0 };
+    let xhttp_dlq_booked = xhttp_dlq_conns * XHTTP_DOWNLINK_QUEUE_BOOKED_BYTES;
+    // xhttp packet-up 每活跃会话（GH #214）：上传 pipe（`2×maxEachPostBytes`，惰性
+    // 建连即占）+ payload 块池（`MAX_INFLIGHT_POSTS + 1` 块，每连接一份）。与会话数
+    // 线性 ⇒ 同 TLS/h2 send_buf 面进 caps，乘数余量口径（禁按档位最大并发乘）。
+    let packet_up_fit = residual
+        .saturating_sub(tls_booked + xhttp_server_booked + xhttp_client_booked + xhttp_dlq_booked)
+        / packet_up_session_max.max(1);
+    let packet_up_sessions = if packet_up_outbounds > 0 { max_conns.min(packet_up_fit) } else { 0 };
     // tokio 线程栈：worker 栈随 runtime 构建常驻（核数 × 2MiB）；spawn_blocking
     // 线程按需 spawn（同栈档，容量由 xray-cli 的 `XRAY_MAX_BLOCKING_THREADS` 管，
     // 装配期 0 条）⇒ 只记 worker 面，lazy 面写进 caps 标签。
@@ -577,7 +720,7 @@ pub fn budget_report_with(
             "actual occupancy {steady_booked}B > budget {budget}B even for 1 conn: fixed {fixed}B \
              (pools+caches + {listeners} listeners x {HANDSHAKE_INFLIGHT_MAX} x \
              {HANDSHAKE_TASK_EST_BYTES}B handshake) + explicit udp sockets \
-             {quic_explicit_booked}B + 1 conn x {per_conn_pipe}B pipe(2-way); \
+             {explicit_udp_booked}B + 1 conn x {per_conn_pipe}B pipe(2-way); \
              tier {} (bd sfqlu)",
             plan.tier.as_str(),
         ));
@@ -588,7 +731,7 @@ pub fn budget_report_with(
     if conns_fit > 0 && (conns < MIN_VIABLE_CONCURRENCY || max_conns < plan.max_conns) {
         notes.push(format!(
             "内存降档运行（bd sfqlu）：档位 {}（{}，可用 {}B，来源 {}）总预算 {budget}B，\
-             固定面 {fixed}B（{listeners} 个监听）+ 显式 socket {quic_explicit_booked}B 后\
+             固定面 {fixed}B（{listeners} 个监听）+ 显式 socket {explicit_udp_booked}B 后\
              每连接 {per_conn_pipe}B pipe（双向）只装得下 {conns_fit} 条连接\
              （最小可跑 {} 条 / 档位上限 {} 条）⇒ 本配置连接数**软上限**降为 {max_conns} 条\
              （超档只告警 + 计数，不拒连），不拒启",
@@ -665,10 +808,28 @@ pub fn budget_report_with(
                  顶住（不丢包），但最坏滞留不受本档预算约束"
             ));
         }
+        if hysteria_conns > 0 {
+            parts.push(format!(
+                "Hysteria 接收窗 + UDP 会话队列：预算只装得下 {hysteria_conns} 条连接（\
+                 {hysteria_conn_window_max}B 连接窗 + \
+                 {}B 聚合队列预算/连接）⇒ 第 {} 条起的窗口内存不受预算约束",
+                xray_transport_hysteria::conn::UDP_QUEUE_AGGREGATE_BUDGET_BYTES,
+                hysteria_conns + 1
+            ));
+        }
         notes.push(format!(
             "瞬时面上界超预算（只 WARN 不拒启，bd 2026-11-08 D-03/security P2-2）：{}；\
              最坏瞬时账面 {projected}B > 预算 {budget}B，常态账面 {steady_booked}B 在预算内",
             parts.join("；")
+        ));
+    }
+    // Gecko 重组表当前无分片载荷上限（GH #237）⇒ 账面只记有界队列，必须**明示未强制**
+    // （GH #230 要求：不得把 ~8 MiB 当已强制上界）。
+    if hysteria_gecko_endpoints > 0 {
+        notes.push(format!(
+            "{hysteria_gecko_endpoints} 个 hysteria 端点启用 Gecko 混淆：账面只含收发各 \
+             128 条有界队列；`GeckoConn` 重组表（4096 项 × 每项多分片）的分片载荷上限\
+             **尚未强制**（GH #237）⇒ 对端可推高的滞留内存不受本账约束"
         ));
     }
     // 满载乘积**过订**：闸是瞬态背压上界（lazy 分配，正常链路远不满），不是每连接
@@ -720,6 +881,13 @@ pub fn budget_report_with(
              64×256KiB 聚合块瞬态背压上界，bd jz351 C3 残留）"
         ));
     }
+    if packet_up_outbounds > 0 && packet_up_sessions < max_conns {
+        per_conn_over.push(format!(
+            "xhttp packet-up 活跃会话缓冲 {packet_up_sessions} 条（{packet_up_session_max}B/会话 = \
+             2×maxEachPostBytes 上传 pipe + {} 块 payload，GH #214）",
+            xray_transport_splithttp::dialer::MAX_INFLIGHT_POSTS + 1
+        ));
+    }
     if !per_conn_over.is_empty() {
         notes.push(format!(
             "每连接派生面超订（bd p5m5m，只 WARN 不拒启）：{}；运行期连接上限 {max_conns} 条，\
@@ -769,7 +937,56 @@ pub fn budget_report_with(
                  {XHTTP_DOWNLINK_QUEUE_BOOKED_BYTES}B per-conn downlink mpsc queue \
                  (residual fit {xhttp_dlq_fit}, transient backpressure)"
             ),
-            xhttp_dlq_conns * XHTTP_DOWNLINK_QUEUE_BOOKED_BYTES,
+            xhttp_dlq_booked,
+        ));
+        if packet_up_outbounds > 0 {
+            caps.push((
+                format!(
+                    "{packet_up_outbounds} xhttp packet-up outbounds: {packet_up_sessions}/\
+                     {max_conns} active sessions x {packet_up_session_max}B (duplex pipe \
+                     2x maxEachPostBytes + {} payload blocks; h2/h3 same model, \
+                     residual fit {packet_up_fit})",
+                    xray_transport_splithttp::dialer::MAX_INFLIGHT_POSTS + 1
+                ),
+                packet_up_sessions * packet_up_session_max,
+            ));
+        }
+    }
+    if hysteria_endpoints > 0 {
+        caps.push((
+            format!(
+                "{hysteria_endpoints} hysteria endpoints: {hysteria_default_sockets} default x \
+                 {HYSTERIA_ENDPOINT_SOCKET_BOOKED_BYTES}B udp socket (recv+send 8MiB floors, \
+                 kernel x2) + {hysteria_explicit_sockets} explicit-recv x \
+                 {QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES}B send floor (recv side booked hard)"
+            ),
+            hysteria_default_sockets * HYSTERIA_ENDPOINT_SOCKET_BOOKED_BYTES
+                + hysteria_explicit_sockets * QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES,
+        ));
+        caps.push((
+            format!(
+                "per hysteria conn {hysteria_conn_window_max}B receive window + {}B udp \
+                 session queue budget ({hysteria_conns}/{max_conns} conns booked in hard, \
+                 residual fit {hysteria_fit})",
+                xray_transport_hysteria::conn::UDP_QUEUE_AGGREGATE_BUDGET_BYTES
+            ),
+            hysteria_per_conn,
+        ));
+        caps.push((
+            format!(
+                "per hysteria stream {hysteria_stream_window_max}B rx window \
+                 (inside conn window, not added)"
+            ),
+            hysteria_stream_window_max,
+        ));
+    }
+    if hysteria_obfs_endpoints > 0 {
+        caps.push((
+            format!(
+                "{hysteria_obfs_endpoints} hysteria endpoints with finalmask udp obfs: \
+                 bounded queue/scratch bound (gecko reassembly not covered, GH #237)"
+            ),
+            hysteria_obfs_booked,
         ));
     }
     caps.push((
@@ -900,7 +1117,7 @@ pub fn budget_report_with(
         "逐项固定面之和必须等于固定底数（同一次算式，禁两处）"
     );
     hard.extend([
-        ("explicit udp sockets".to_string(), quic_explicit_booked),
+        ("explicit udp sockets".to_string(), explicit_udp_booked),
         (format!("{conns} conns x {per_conn_pipe}B pipe(2-way)"), conns * per_conn_pipe),
         // 瞬时面上界三项：进硬账（可对账），超预算只 WARN（见 degraded）。
         (
@@ -939,6 +1156,15 @@ pub fn budget_report_with(
                 "{masque_tunnels} masque tunnel h2 send_buf x {H2_MAX_SEND_BUF_PER_CONN_BYTES}B"
             ),
             masque_send_buf_booked,
+        ),
+        // Hysteria 每连接面（GH #230）：接收窗 + UDP 会话聚合队列预算（运行时
+        // `UdpQueueBudget` 硬顶）。乘数 = 余量口径（同 QUIC 窗）。
+        (
+            format!(
+                "{hysteria_conns} hysteria conns x {hysteria_per_conn}B receive window + udp \
+                 session queue budget"
+            ),
+            hysteria_conn_booked,
         ),
         // UDP dispatch 会话常驻面（bd rmbby）：池化读缓冲，建会话即真占。
         (
@@ -2097,6 +2323,69 @@ mod tests {
         }
     }
 
+    /// hysteria 端点（GH #230）：hysteria 是协议名（`kind`），不写 `streamSettings.network`；
+    /// 可选 `finalmask`（udp obfs / quicParams）走 `streamSettings.finalmask`。
+    fn hysteria_inbound(tag: &str, finalmask: Option<serde_json::Value>) -> BuiltInbound {
+        let mut ss = serde_json::json!({});
+        if let Some(fm) = finalmask {
+            ss["finalmask"] = fm;
+        }
+        BuiltInbound {
+            entry: BuiltEntry { kind: "hysteria".into(), data: b"{}".to_vec() },
+            tag: tag.into(),
+            ports: vec![443],
+            listen: Some("127.0.0.1".into()),
+            stream_settings_json: Some(ss),
+            sniffing_json: None,
+        }
+    }
+
+    fn hysteria_outbound(tag: &str, finalmask: Option<serde_json::Value>) -> BuiltOutbound {
+        let mut ss = serde_json::json!({});
+        if let Some(fm) = finalmask {
+            ss["finalmask"] = fm;
+        }
+        BuiltOutbound {
+            entry: BuiltEntry { kind: "hysteria".into(), data: b"{}".to_vec() },
+            tag: tag.into(),
+            send_through: None,
+            stream_settings_json: Some(ss),
+            proxy_settings_json: None,
+            mux_json: None,
+            target_strategy: None,
+        }
+    }
+
+    /// wireguard 出站（GH #242 的 readQueue 记账面：每个 inbound/outbound 一个 driver）。
+    fn wireguard_outbound(tag: &str) -> BuiltOutbound {
+        BuiltOutbound {
+            entry: BuiltEntry { kind: "wireguard".into(), data: b"{}".to_vec() },
+            tag: tag.into(),
+            send_through: None,
+            stream_settings_json: None,
+            proxy_settings_json: None,
+            mux_json: None,
+            target_strategy: None,
+        }
+    }
+
+    /// xhttp 出站，可选 `splithttpSettings`（`mode` / `scMaxEachPostBytes`）与 `security`。
+    fn xhttp_outbound_with(settings: serde_json::Value, security: Option<&str>) -> BuiltOutbound {
+        let mut ss = serde_json::json!({"network": "splithttp", "splithttpSettings": settings});
+        if let Some(sec) = security {
+            ss["security"] = serde_json::json!(sec);
+        }
+        BuiltOutbound { stream_settings_json: Some(ss), ..xhttp_outbound("xhttp-out") }
+    }
+
+    /// 硬账/上限面按标签前缀取一行（找不到即 panic，避免 `unwrap_or(0)` 掩盖缺行）。
+    fn ledger_row(rows: &[(String, usize)], needle: &str) -> (String, usize) {
+        rows.iter()
+            .find(|(n, _)| n.contains(needle))
+            .cloned()
+            .unwrap_or_else(|| panic!("缺账本行 `{needle}`：{rows:?}"))
+    }
+
     /// bd k5pqt：TUIC dgram 信箱字节上界入账——瞬态面、余量口径（乘数 =
     /// 预算余量装得下的条数，不是档位/出站上限），装不下只 WARN 不拒启。
     #[test]
@@ -3140,5 +3429,325 @@ mod tests {
             startup_fixed_floor_bytes_for_with_inflight(cores, 0, effective_handshake_inflight()),
             "逐项固定面必须等于登记簿算式"
         );
+    }
+
+    // ── GH #230：hysteria 端点入账 ──────────────────────────────────────
+
+    /// 一个 hysteria 入站 + 一个 hysteria 出站（缺省 quicParams / 无混淆）：
+    /// 端点 socket 与流窗进 caps，连接窗 + UDP 会话聚合队列预算进硬账，
+    /// 缺省值必须与实现同源（20 MiB 连接窗 / 8 MiB 流窗 / 4 MiB 队列预算）。
+    #[test]
+    fn hysteria_endpoints_enter_memory_ledger() {
+        use xray_transport_hysteria::{conn::UDP_QUEUE_AGGREGATE_BUDGET_BYTES, dialer::QuicConfig};
+
+        let default_quic = QuicConfig::default_for_hysteria();
+        let default_conn_window = usize::try_from(
+            default_quic
+                .initial_connection_receive_window
+                .max(default_quic.max_connection_receive_window),
+        )
+        .expect("窗口恒正");
+        let default_stream_window = usize::try_from(
+            default_quic.initial_stream_receive_window.max(default_quic.max_stream_receive_window),
+        )
+        .expect("窗口恒正");
+        assert_eq!(default_conn_window, 20_971_520, "缺省连接接收窗口径（8MiB × 5/2）");
+        assert_eq!(default_stream_window, 8_388_608, "缺省流接收窗口径");
+
+        let mut built = xray_conf::BuiltConfig::default();
+        built.inbounds.push(hysteria_inbound("h-in", None));
+        built.outbounds.push(hysteria_outbound("h-out", None));
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+
+        // 端点 socket：收发两方向 floor，缺省只进 caps（Linux 钳制，同通用 QUIC）。
+        let (socket_label, socket_bytes) = ledger_row(&report.caps, "hysteria endpoints: 2");
+        assert_eq!(
+            socket_bytes,
+            2 * HYSTERIA_ENDPOINT_SOCKET_BOOKED_BYTES,
+            "端点 socket 账面 = 端点数 × 收发双向下限：{socket_label}"
+        );
+        assert_eq!(
+            HYSTERIA_ENDPOINT_SOCKET_BOOKED_BYTES,
+            2 * QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES,
+            "hysteria 端点 socket 账面 = recv+snd 两条 QUIC floor 账"
+        );
+
+        // 每连接面进硬账：连接窗 + 聚合队列预算，乘数 = 余量口径。
+        let per_conn = default_conn_window + UDP_QUEUE_AGGREGATE_BUDGET_BYTES;
+        let (conn_label, conn_bytes) = ledger_row(&report.hard, "hysteria conns x");
+        assert!(conn_label.contains(&format!("{per_conn}B")), "每连接单价：{conn_label}");
+        assert_eq!(conn_bytes % per_conn, 0, "账面必须是整条连接的整数倍：{conn_label}");
+        let booked_conns = conn_bytes / per_conn;
+        assert!(booked_conns >= 1 && booked_conns <= report.max_conns, "乘数口径：{conn_label}");
+
+        // 流窗只登记为连接窗内子份额（不叠加）。
+        let (stream_label, _) = ledger_row(&report.caps, "per hysteria stream");
+        assert!(stream_label.contains(&format!("{default_stream_window}B")), "{stream_label}");
+
+        assert_eq!(
+            report.hard.iter().map(|(_, b)| b).sum::<usize>(),
+            report.projected,
+            "hysteria 窗必须在硬账内（逐项之和 = 合计）"
+        );
+        assert!(report.is_ok(), "预算不足不得拒启：{:?}", report.violations);
+    }
+
+    /// 自定义 `quicParams` 必须与传输层的有效配置 lockstep（GH #230 验收）。
+    #[test]
+    fn hysteria_ledger_follows_configured_quic_params() {
+        use xray_transport_hysteria::conn::UDP_QUEUE_AGGREGATE_BUDGET_BYTES;
+
+        let finalmask = serde_json::json!({
+            "quicParams": {
+                "initStreamReceiveWindow": 12_582_912,
+                "maxStreamReceiveWindow": 12_582_912,
+                "initConnectionReceiveWindow": 41_943_040,
+                "maxConnectionReceiveWindow": 41_943_040,
+            }
+        });
+        let mut built = xray_conf::BuiltConfig::default();
+        built.inbounds.push(hysteria_inbound("h-in", Some(finalmask)));
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+
+        let (conn_label, conn_bytes) = ledger_row(&report.hard, "1 hysteria conns x");
+        assert!(
+            conn_label.contains(&format!("{}B", 41_943_040 + UDP_QUEUE_AGGREGATE_BUDGET_BYTES)),
+            "自定义连接窗必须进账面：{conn_label}"
+        );
+        assert_eq!(conn_bytes % (41_943_040 + UDP_QUEUE_AGGREGATE_BUDGET_BYTES), 0);
+        let (stream_label, _) = ledger_row(&report.caps, "per hysteria stream");
+        assert!(stream_label.contains("12582912B"), "自定义流窗必须进账面：{stream_label}");
+        // 显式 sockopt.receiveBufferSize 走硬账（同通用 QUIC 口径）。
+        let mut built = xray_conf::BuiltConfig::default();
+        let mut inbound = hysteria_inbound("h-in-explicit", None);
+        if let Some(ss) = inbound.stream_settings_json.as_mut() {
+            ss["sockopt"] = serde_json::json!({"receiveBufferSize": 2 * 1024 * 1024});
+        }
+        built.inbounds.push(inbound);
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+        let explicit = report
+            .hard
+            .iter()
+            .find(|(n, _)| n == "explicit udp sockets")
+            .map(|(_, b)| *b)
+            .unwrap_or(0);
+        assert_eq!(
+            explicit,
+            2 * 1024 * 1024 * SOCKET_KERNEL_BOOKKEEPING_FACTOR,
+            "hysteria 显式 socket 缓冲必须进硬账（×2 内核记账）"
+        );
+        // 该端点不再计入缺省 socket 上限面：接收向入硬账，只剩发送向 floor 进 caps。
+        let (socket_label, socket_bytes) =
+            ledger_row(&report.caps, "1 hysteria endpoints: 0 default");
+        assert!(socket_label.contains("1 explicit-recv"), "{socket_label}");
+        assert_eq!(
+            socket_bytes, QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES,
+            "显式接收向端点仍须记发送向 8 MiB floor：{socket_label}"
+        );
+
+        // 窗口 + 队列预算超档：只 WARN 不拒启，且告警必须点名该面（GH #230 验收）。
+        let huge = serde_json::json!({
+            "quicParams": {
+                "initConnectionReceiveWindow": 268_435_456,
+                "maxConnectionReceiveWindow": 268_435_456,
+            }
+        });
+        let mut built = xray_conf::BuiltConfig::default();
+        built.inbounds.push(hysteria_inbound("h-huge", Some(huge)));
+        let report = isolated_budget_report(&built, plan_256mb()).expect("report");
+        let degraded = report.degraded.as_deref().expect("超档必须告警");
+        assert!(
+            degraded.contains("Hysteria 接收窗 + UDP 会话队列"),
+            "告警必须点名 hysteria 面：{degraded}"
+        );
+        assert!(report.is_ok(), "预算不足不得拒启：{:?}", report.violations);
+    }
+
+    /// 混合通用 QUIC + hysteria：每端点只计一次（GH #230 验收）。
+    #[test]
+    fn mixed_quic_and_hysteria_endpoints_counted_once() {
+        let mut built = xray_conf::BuiltConfig::default();
+        built.inbounds.push(quic_inbound("q1"));
+        built.inbounds.push(hysteria_inbound("h-in", None));
+        built.outbounds.push(hysteria_outbound("h-out", None));
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+
+        // 通用 QUIC 只看到 1 个 endpoint（hysteria 不占 network）。
+        let (quic_socket, _) = ledger_row(&report.caps, "1 QUIC x");
+        assert!(quic_socket.contains("default socket"), "{quic_socket}");
+        // hysteria 单独 2 个 endpoint，互不吞并。
+        let (hysteria_socket, bytes) = ledger_row(&report.caps, "hysteria endpoints: 2");
+        assert_eq!(bytes, 2 * HYSTERIA_ENDPOINT_SOCKET_BOOKED_BYTES, "{hysteria_socket}");
+        // 两类窗口各一条硬账行（不同单价、不同来源）。
+        ledger_row(&report.hard, "QUIC conn receive window x");
+        ledger_row(&report.hard, "hysteria conns x");
+    }
+
+    /// GH #230 × GH #242 同账并存：wireguard readQueue 是**无条件入账**面，hysteria
+    /// 每连接面是**余量口径**面 ⇒ hysteria 乘数必须从扣除 wireguard（及其余全部已
+    /// 记账面）之后的余量反解；两行硬账各自可见，逐项之和仍等于合计。
+    #[test]
+    fn hysteria_ledger_composes_with_wireguard_read_queue() {
+        use xray_transport_hysteria::{conn::UDP_QUEUE_AGGREGATE_BUDGET_BYTES, dialer::QuicConfig};
+
+        let default_quic = QuicConfig::default_for_hysteria();
+        let per_conn = usize::try_from(
+            default_quic
+                .initial_connection_receive_window
+                .max(default_quic.max_connection_receive_window),
+        )
+        .expect("窗口恒正")
+            + UDP_QUEUE_AGGREGATE_BUDGET_BYTES;
+
+        // 1 个 hysteria 入站 + k 个 wireguard driver（出站），同一 96MB 档。
+        let report_for = |wg_drivers: usize| {
+            let mut built = xray_conf::BuiltConfig::default();
+            built.inbounds.push(hysteria_inbound("h-in", None));
+            for i in 0..wg_drivers {
+                built.outbounds.push(wireguard_outbound(&format!("wg-out-{i}")));
+            }
+            isolated_budget_report(&built, plan_96mb()).expect("report")
+        };
+        // hysteria 之前已记账的全部面 = 硬账里除 hysteria 行与 udp dispatch 会话行之外
+        // 的逐项之和（wireguard 行在内 ⇒ 公式与实现同源，不写字面量）。
+        let booked_conns = |report: &BudgetReport| {
+            let (_, bytes) = ledger_row(&report.hard, "hysteria conns x");
+            let before: usize = report
+                .hard
+                .iter()
+                .filter(|(n, _)| {
+                    !n.contains("hysteria conns x") && !n.contains("udp dispatch sessions")
+                })
+                .map(|(_, b)| *b)
+                .sum();
+            let fit = report.budget.saturating_sub(before) / per_conn;
+            let expected = report.max_conns.min(fit.max(1));
+            assert_eq!(
+                bytes,
+                expected * per_conn,
+                "乘数必须是扣除 wireguard 等前序面之后的余量条数"
+            );
+            assert_eq!(
+                report.hard.iter().map(|(_, b)| b).sum::<usize>(),
+                report.projected,
+                "硬账逐项之和必须等于合计"
+            );
+            expected
+        };
+
+        let baseline = booked_conns(&report_for(0));
+        // 必须存在一个 driver 数让 wireguard 的占用真正压缩 hysteria 的余量条数——
+        // 否则本用例区分不出「扣了 wireguard」与「没扣」。
+        let mut squeezed = false;
+        for wg_drivers in [2usize, 4, 6, 8, 12, 16] {
+            let report = report_for(wg_drivers);
+            let (_, wg_bytes) =
+                ledger_row(&report.hard, &format!("{wg_drivers} wireguard drivers x"));
+            assert_eq!(
+                wg_bytes,
+                wg_drivers * xray_proxy_wireguard::driver::READ_QUEUE_BYTES_CAP,
+                "wireguard readQueue 账面 = driver 数 × 字节上限（不得被 hysteria 面吞掉）"
+            );
+            if booked_conns(&report) < baseline {
+                squeezed = true;
+                break;
+            }
+        }
+        assert!(squeezed, "wireguard 占用必须能压缩 hysteria 的余量乘数（基线 {baseline} 条）");
+    }
+
+    /// GH #230：finalmask 混淆只在配置时入账（Salamander / Gecko）；Gecko 重组表
+    /// 未强制（#237）必须显式 WARN，不得静默当已强制上界。
+    #[test]
+    fn hysteria_finalmask_costs_only_when_configured() {
+        use xray_transport_hysteria::salamander_socket::SALAMANDER_ENDPOINT_BOOKED_BYTES;
+
+        let mut built = xray_conf::BuiltConfig::default();
+        built.inbounds.push(hysteria_inbound("h-plain", None));
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+        assert!(
+            !report.caps.iter().any(|(n, _)| n.contains("finalmask udp obfs")),
+            "无混淆不得出该行：{:?}",
+            report.caps
+        );
+        assert!(!report.degraded.as_deref().unwrap_or("").contains("Gecko"), "无 Gecko 不得告警");
+
+        let salamander = serde_json::json!({
+            "udp": [{"type": "salamander", "settings": {"password": "obfs-secret-1"}}]
+        });
+        let mut built = xray_conf::BuiltConfig::default();
+        built.inbounds.push(hysteria_inbound("h-sm", Some(salamander)));
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+        let (label, bytes) = ledger_row(&report.caps, "finalmask udp obfs");
+        assert_eq!(bytes, SALAMANDER_ENDPOINT_BOOKED_BYTES, "{label}");
+        assert_eq!(SALAMANDER_ENDPOINT_BOOKED_BYTES, 2 * (64 * 1024 + 8), "收发两条 scratch");
+
+        let gecko = serde_json::json!({
+            "udp": [{"type": "salamander", "settings": {
+                "password": "obfs-secret-1",
+                "packetSize": "512-1200"
+            }}]
+        });
+        let mut built = xray_conf::BuiltConfig::default();
+        built.inbounds.push(hysteria_inbound("h-gk", Some(gecko)));
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+        let degraded = report.degraded.as_deref().expect("Gecko 必须带未强制告警");
+        assert!(degraded.contains("Gecko") && degraded.contains("#237"), "{degraded}");
+        assert!(report.is_ok(), "Gecko 未强制只是告警，不拒启：{:?}", report.violations);
+    }
+
+    // ── GH #214：xhttp packet-up 每会话缓冲 ─────────────────────────────
+
+    /// 缺省 splithttp 出站（`auto` + 非 REALITY）推断为 packet-up ⇒ 每活跃会话
+    /// 账面 = 2 × 1 MB pipe + 5 × 1 MB payload 块；可配置上界与 caps 行 lockstep。
+    #[test]
+    fn xhttp_packet_up_session_ledger_follows_config() {
+        use xray_transport_splithttp::dialer::{
+            MAX_INFLIGHT_POSTS, packet_up_session_booked_bytes,
+        };
+
+        let mut built = xray_conf::BuiltConfig::default();
+        built.outbounds.push(xhttp_outbound("xhttp-out"));
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+        let (label, bytes) = ledger_row(&report.caps, "1 xhttp packet-up outbounds");
+        let default_session = packet_up_session_booked_bytes(1_000_000);
+        assert_eq!(MAX_INFLIGHT_POSTS, 4);
+        assert_eq!(default_session, 7_000_000, "2MB pipe + 5MB payload");
+        assert!(label.contains(&format!("{default_session}B")), "{label}");
+        assert_eq!(bytes % default_session, 0, "账面必须是整会话的整数倍：{label}");
+        assert!(report.is_ok(), "{:?}", report.violations);
+
+        // 配置放大 ⇒ 账面同比例（4MB pipe + 10MB payload = 14MB/会话）。
+        let mut built = xray_conf::BuiltConfig::default();
+        built.outbounds.push(xhttp_outbound_with(
+            serde_json::json!({"scMaxEachPostBytes": {"from": 2_000_000, "to": 2_000_000}}),
+            None,
+        ));
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+        let (label, bytes) = ledger_row(&report.caps, "1 xhttp packet-up outbounds");
+        let session = packet_up_session_booked_bytes(2_000_000);
+        assert_eq!(session, 14_000_000);
+        assert!(label.contains(&format!("{session}B")), "自定义 scMaxEachPostBytes：{label}");
+        assert_eq!(bytes % session, 0);
+    }
+
+    /// 非 packet-up 形态不得出该行：REALITY 下 `auto` 推断 stream-one/stream-up，
+    /// 显式 `mode` 同理（防把 stream-up 会话按 packet-up 记账）。
+    #[test]
+    fn xhttp_non_packet_up_modes_are_not_booked() {
+        for (settings, security) in [
+            (serde_json::json!({}), Some("reality")),
+            (serde_json::json!({"mode": "stream-up"}), None),
+            (serde_json::json!({"mode": "stream-one"}), None),
+        ] {
+            let mut built = xray_conf::BuiltConfig::default();
+            built.outbounds.push(xhttp_outbound_with(settings, security));
+            let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+            assert!(
+                !report.caps.iter().any(|(n, _)| n.contains("packet-up outbounds")),
+                "非 packet-up 不得记该面（security={security:?}）：{:?}",
+                report.caps
+            );
+        }
     }
 }

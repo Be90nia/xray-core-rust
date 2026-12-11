@@ -38,8 +38,13 @@ use xray_transport::finalmask::{
     UdpmaskManager, salamander::SalamanderObfuscator, salamander_gecko::GeckoConfig,
 };
 
-/// 单个 wire datagram 缓冲上限：QUIC `max_udp_payload_size` 上限 64KiB + salt。
-const MAX_WIRE_DATAGRAM: usize = 64 * 1024 + 8;
+/// 单个 wire datagram 缓冲上限：QUIC `max_udp_payload_size` 上限 64KiB + salt
+/// （单一事实源 [`crate::config::MAX_WIRE_DATAGRAM_BYTES`]）。
+const MAX_WIRE_DATAGRAM: usize = crate::config::MAX_WIRE_DATAGRAM_BYTES;
+
+/// Salamander 每端点常驻 scratch 账面（字节/端点；GH #230）：收发各一条
+/// `MAX_WIRE_DATAGRAM`（`Mutex<Vec<u8>>` 固定分配，bind 即占）。
+pub const SALAMANDER_ENDPOINT_BOOKED_BYTES: usize = 2 * MAX_WIRE_DATAGRAM;
 
 /// salamander salt 长度（对齐 Go `smSaltLen`；仅用于短包判定文档）。
 #[allow(dead_code)] // Go smSaltLen 文档锚点，短包判定注释引用
@@ -68,6 +73,24 @@ impl std::fmt::Debug for UdpObfs {
             UdpObfs::Gecko(cfg) => f.debug_tuple("Gecko").field(cfg).finish(),
             UdpObfs::Chain(_) => f.write_str("Chain(..)"),
         }
+    }
+}
+
+/// 每端点 finalmask 混淆的**常驻账面上界**（字节/端点；GH #230）。
+///
+/// 未配置混淆 ⇒ 0（不记）。各变体取实现常量派生的有界队列/scratch 上界——预算门
+/// （`xray-core::memory_budget`）按本函数登记 caps 栏，禁另立算术：
+/// - Salamander：[`SALAMANDER_ENDPOINT_BOOKED_BYTES`]（收发两条固定 scratch）；
+/// - Gecko：`gecko_socket::ENDPOINT_QUEUE_BOOKED_BYTES`（收/发各 128 条有界队列， 不含 [GH #237](https://github.com/Be90nia/xray-core-rust/issues/237)
+///   未强制的重组表）；
+/// - Chain：`masked_socket::BRIDGE_BOOKED_BYTES`（收/发各 64 条桥接队列）。
+#[must_use]
+pub fn obfs_endpoint_booked_bytes(obfs: Option<&UdpObfs>) -> usize {
+    match obfs {
+        None => 0,
+        Some(UdpObfs::Salamander(_)) => SALAMANDER_ENDPOINT_BOOKED_BYTES,
+        Some(UdpObfs::Gecko(_)) => crate::gecko_socket::ENDPOINT_QUEUE_BOOKED_BYTES,
+        Some(UdpObfs::Chain(_)) => crate::masked_socket::BRIDGE_BOOKED_BYTES,
     }
 }
 

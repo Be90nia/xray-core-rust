@@ -103,9 +103,33 @@ pub struct DownloadSide {
 /// 受 RTT 影响，非纯本地写时延）——名额深度 4→12 的对照实验（非 REALITY packet-up
 /// rig，RTT230/400 两档各 3 轮交错）**两档吞吐全部同带**（23.2 vs 23.3 / 21.3 vs
 /// 21.9 MB/s），名额深度不是 eos 释后的瓶颈，残余上限在 30ms 定速闸 × rig 链路
-/// 效率因子。维持 4（稳态在途上界 4×1MB、每 POST 内存上界各一个 chunk），不加
-/// 内存账本面（无增量即无账）。
-const MAX_INFLIGHT_POSTS: usize = 4;
+/// 效率因子。维持 4（稳态在途上界 4×1MB、每 POST 内存上界各一个 chunk）。
+pub const MAX_INFLIGHT_POSTS: usize = 4;
+
+/// packet-up 每活跃会话的**缓冲账面上界**（字节；GH #214）。
+///
+/// 两块独立分配（H2 与 H3 路径**同构**，共用同一 payload 池实现）：
+/// - 上传 pipe：`tokio::io::duplex(pipe_buf)`，`pipe_buf = 2 × maxEachPostBytes` （下限 8
+///   KiB）——建连即分配；
+/// - payload 块池：`MAX_INFLIGHT_POSTS + 1` 块 × `maxEachPostBytes`（每连接一份， 读缓冲 1 块 +
+///   在飞 POST 最多 `MAX_INFLIGHT_POSTS` 块，池满由 `ObjectPool` 降级直构、上界不变）。
+///
+/// 生产调用点：[`dial_packet_up`] / [`dial_h3_packet_up`] 的同一个
+/// `payload_pool(...)` 与同一 pipe 算式——预算门
+/// （`xray-core::memory_budget`）按本函数登记 caps 栏，禁另立算术。
+///
+/// 不含响应任务面（`MAX_PENDING_POST_RESPONSES` 条 future/HTTP 流元数据，按条数
+/// 有界、无逐条字节账；issue #39 另有上限/超时）。
+#[must_use]
+pub fn packet_up_session_booked_bytes(sc_max_each_post_bytes: usize) -> usize {
+    packet_up_pipe_bytes(sc_max_each_post_bytes)
+        .saturating_add(sc_max_each_post_bytes.saturating_mul(MAX_INFLIGHT_POSTS.saturating_add(1)))
+}
+
+/// packet-up 上传 pipe 容量（`tokio::io::duplex`）：`2 × maxEachPostBytes`，下限 8 KiB。
+fn packet_up_pipe_bytes(sc_max_each_post_bytes: usize) -> usize {
+    sc_max_each_post_bytes.saturating_mul(2).max(8192)
+}
 
 /// packet-up 在飞 **响应任务** 上限（issue #39）：与 body 写名额
 /// [`MAX_INFLIGHT_POSTS`] 相互独立。名额在 POST 任务完成（响应头到达 / 超时）时
@@ -250,7 +274,7 @@ pub async fn dial_packet_up(
     };
 
     // 2. 创建上传 pipe（buffer 略大于 max_post 以吸收短期 burst）
-    let pipe_buf = sc_max_each_post_bytes.saturating_mul(2).max(8192);
+    let pipe_buf = packet_up_pipe_bytes(sc_max_each_post_bytes);
     let (pipe_client, mut pipe_server) = tokio::io::duplex(pipe_buf);
 
     // 3. spawn 后台上行泵：读 pipe → 并发 POST packet（seq 单调，见 MAX_INFLIGHT_POSTS）
@@ -705,7 +729,7 @@ where
     };
 
     // 2. 创建上传 pipe
-    let pipe_buf = sc_max_each_post_bytes.saturating_mul(2).max(8192);
+    let pipe_buf = packet_up_pipe_bytes(sc_max_each_post_bytes);
     let (pipe_client, mut pipe_server) = tokio::io::duplex(pipe_buf);
 
     // 3. spawn 后台 POST 任务
@@ -1770,5 +1794,19 @@ mod tests {
             post_with_timeout(async { Err(SplitHttpError::BadStatus(500)) }, deadline).await,
             Err(SplitHttpError::BadStatus(500))
         ));
+    }
+
+    /// GH #214 账面锚：预算门登记的每会话上界 = 上传 pipe（2×max，下限 8KiB）+
+    /// `MAX_INFLIGHT_POSTS + 1` 块 payload（池深度 = 读缓冲 1 + 在飞 4）。
+    /// 改常量或改算式即红——预算门按本函数派生，禁另立算术。
+    #[test]
+    fn packet_up_session_bound_anchor() {
+        assert_eq!(MAX_INFLIGHT_POSTS, 4, "在飞 POST 深度口径钉值");
+        // 缺省 scMaxEachPostBytes = 1 MB ⇒ 2 MB pipe + 5 MB payload = 7 MB/会话。
+        assert_eq!(packet_up_session_booked_bytes(1_000_000), 7_000_000);
+        // 下限：max < 4 KiB 时 pipe 仍按 8 KiB 分配。
+        assert_eq!(packet_up_session_booked_bytes(1), 8192 + 5);
+        // 饱和：极大上限不 panic、不静默回绕成小值。
+        assert_eq!(packet_up_session_booked_bytes(usize::MAX), usize::MAX);
     }
 }

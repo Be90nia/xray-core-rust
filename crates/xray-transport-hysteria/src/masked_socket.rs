@@ -63,7 +63,11 @@ use crate::salamander_socket::endpoint_with_socket;
 const BRIDGE_QUEUE_DEPTH: usize = 64;
 
 /// 单个 wire datagram 缓冲上限（`max_udp_payload_size` 64 KiB 上限 + 混淆开销）。
-const MAX_WIRE_DATAGRAM: usize = 64 * 1024 + 8;
+const MAX_WIRE_DATAGRAM: usize = crate::config::MAX_WIRE_DATAGRAM_BYTES;
+
+/// 每端点收/发两条桥接队列的滞留上界（字节/端点；GH #230 账面口径）：每条
+/// ≤ [`BRIDGE_QUEUE_DEPTH`] 条 × 单 wire datagram 上限。
+pub(crate) const BRIDGE_BOOKED_BYTES: usize = 2 * BRIDGE_QUEUE_DEPTH * MAX_WIRE_DATAGRAM;
 
 /// 把已包装 mask 链的 [`UdpIo`] 适配成 quinn socket（见模块文档）。
 pub struct MaskedSocket {
