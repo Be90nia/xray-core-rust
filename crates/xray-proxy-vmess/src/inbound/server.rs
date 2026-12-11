@@ -148,6 +148,15 @@ const PUMP_BUF: usize = 8192;
 /// `requestDone`/`transferResponse` 的 `buf.UpdateActivity(timer)` 同款）。
 const VMESS_UDP_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// 裸 TCP/Unix 连接的认证失败 drain 准入（GH #546）。
+///
+/// Go `Handler.Process`（inbound.go:233-237）只在 stats 解包后的具体类型是
+/// `*net.TCPConn` / `*net.UnixConn` 时 drain；`tcpSettings.header` 与 finalmask
+/// 包装后不再是该类型 ⇒ 不 drain。TLS 分支由调用方恒传 `false`。
+fn drains_plain_stream(header_auth: bool, masked: bool) -> bool {
+    !header_auth && !masked
+}
+
 /// VMess inbound 服务入口。
 ///
 /// 绑定 `listener` 监听，每个连接 spawn 独立 task：
@@ -245,10 +254,13 @@ pub async fn serve_vmess(
                     },
                 }
             } else {
-                // Go：裸 TCP/Unix 连接认证失败时 drain 防时序指纹；TLS 连接不 drain
+                // GH #546 / Go inbound.go:233-237：drain 准入只看统计解包后的**具体
+                // 连接类型**（*net.TCPConn/*net.UnixConn）。header-auth 与 finalmask
+                // 包装后的流不再是裸连接，不 drain；TLS 分支恒不 drain。
+                let is_drain = drains_plain_stream(header.is_some(), stream.plain().is_none());
                 let conn =
                     xray_transport::headers::conn::maybe_wrap_server(stream, header.as_deref());
-                handle_connection(conn, &handler, &validator, &history, true, handshake_timeout)
+                handle_connection(conn, &handler, &validator, &history, is_drain, handshake_timeout)
                     .await
             };
             if let Err(e) = result {
@@ -901,6 +913,15 @@ mod tests {
         stream: Vec<u8>,
         validator: Arc<TimedUserValidator>,
     ) -> (std::io::Result<()>, usize) {
+        run_header_case_with_drain(stream, validator, true).await
+    }
+
+    /// 同 [`run_header_case`]，但显式指定 drain 准入。
+    async fn run_header_case_with_drain(
+        stream: Vec<u8>,
+        validator: Arc<TimedUserValidator>,
+        is_drain: bool,
+    ) -> (std::io::Result<()>, usize) {
         let ohm = make_ohm_with_freedom();
         let handler = ohm.get_default_handler().expect("default handler");
         let history = Arc::new(SessionHistory::new());
@@ -910,11 +931,33 @@ mod tests {
             &handler,
             &validator,
             &history,
-            true,
+            is_drain,
             std::time::Duration::from_secs(5),
         )
         .await;
         (res, read.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// GH #546：drain 准入只看具体连接类型（Go `inbound.go:233-237`）——
+    /// header-auth / finalmask 包装后的流不是裸 TCP/Unix，不得 drain。
+    #[test]
+    fn drain_eligibility_depends_on_concrete_stream_type() {
+        assert!(drains_plain_stream(false, false), "裸 TCP/Unix 必须 drain");
+        assert!(!drains_plain_stream(true, false), "header-auth 包装后不 drain");
+        assert!(!drains_plain_stream(false, true), "finalmask 包装后不 drain");
+        assert!(!drains_plain_stream(true, true), "双重包装不 drain");
+    }
+
+    /// GH #546：包装连接（header-auth/finalmask）认证失败不得 drain——否则会吞掉
+    /// 包装层/传输层后续字节。行为级对照 [`unknown_user_drains_extra_bytes`]。
+    #[tokio::test]
+    async fn wrapped_stream_auth_failure_does_not_consume_bytes() {
+        let mut stream = vec![0u8; 16]; // 未注册 authID
+        stream.extend_from_slice(&[0xAB; 4096]);
+        let (res, read) =
+            run_header_case_with_drain(stream, Arc::new(TimedUserValidator::new()), false).await;
+        assert!(res.is_err());
+        assert_eq!(read, 16, "非裸连接不得 drain 后续字节");
     }
 
     /// GH #554：invalid user（authID 查表失败）按 Go 语义 drain 后备字节。
@@ -1320,6 +1363,9 @@ mod tests {
 
     /// e2e（bd uhg2）：vmess 出站 UDP（make_vmess_dial_fn + UDP dest，chunk 即 packet）
     /// → serve_vmess `pump_udp_session` → freedom → UDP echo 全链路往返。
+    ///
+    /// GH #539 起 cone 模式（缺省）会把非 53/443 UDP 转成 Mux command；本用例
+    /// 专测 Go 的**非 cone 直发 UDP** 链路，故显式 `with_cone(false)`。
     #[tokio::test]
     async fn vmess_outbound_udp_roundtrip_e2e() {
         use std::time::Duration;
@@ -1368,7 +1414,8 @@ mod tests {
                 Address::ipv4(std::net::Ipv4Addr::LOCALHOST),
                 Port::new(vmess_addr.port()),
             )
-            .with_security(SecurityType::Aes128Gcm),
+            .with_security(SecurityType::Aes128Gcm)
+            .with_cone(false),
         );
         let dial = make_vmess_dial_fn(cfg, test_ctx());
         let dest =

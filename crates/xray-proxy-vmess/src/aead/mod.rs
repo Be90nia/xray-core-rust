@@ -18,7 +18,7 @@ use aes::{
     cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray},
 };
 use hmac::{Hmac, Mac};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use sha2::Sha256;
 use xray_common::antireplay::{MapFilter, ReplayFilter};
 use xray_crypto::aead::{AeadCipher, Aes128Gcm};
@@ -522,7 +522,10 @@ impl AuthIDDecoderItem {
 /// 服务端 AuthID 反重放 filter：Go `antireplay.NewMapFilter(120)` 同构双池
 /// 时间窗（120 秒换代，池无容量上限——旧条目不会被新连接挤出）。
 pub struct AuthIDDecoderHolder {
-    items: Mutex<HashMap<[u8; 16], AuthIDDecoderItem>>,
+    /// 只读匹配走共享锁（GH #553：Go `AuthIDDecoderHolder.Match` 只读扫描，
+    /// 并发握手可并行解码；写侧仅 Add/Remove）。
+    items: RwLock<HashMap<[u8; 16], AuthIDDecoderItem>>,
+    /// 反重放 filter 独立互斥：重复 AuthID 的判定必须原子。
     replay_filter: Mutex<MapFilter<[u8; 16]>>,
 }
 
@@ -543,23 +546,23 @@ impl AuthIDDecoderHolder {
     /// 创建空 holder。
     #[must_use]
     pub fn new() -> Self {
-        Self { items: Mutex::new(HashMap::new()), replay_filter: Mutex::new(MapFilter::new(120)) }
+        Self { items: RwLock::new(HashMap::new()), replay_filter: Mutex::new(MapFilter::new(120)) }
     }
 
     /// 添加用户（key = cmdKey）。
     pub fn add_user(&self, key: [u8; 16]) {
-        self.items.lock().insert(key, AuthIDDecoderItem::new(key));
+        self.items.write().insert(key, AuthIDDecoderItem::new(key));
     }
 
     /// 移除用户。
     pub fn remove_user(&self, key: &[u8; 16]) {
-        self.items.lock().remove(key);
+        self.items.write().remove(key);
     }
 
     /// 用户数量。
     #[must_use]
     pub fn user_count(&self) -> usize {
-        self.items.lock().len()
+        self.items.read().len()
     }
 
     /// 尝试匹配 16B AuthID，返回匹配到的用户 cmdKey。
@@ -574,7 +577,7 @@ impl AuthIDDecoderHolder {
     /// - [`AuthIDMatchError::Replay`]：authID 已见过（反重放）。
     /// - [`AuthIDMatchError::NotFound`]：无用户匹配。
     pub fn match_auth_id(&self, auth_id: &[u8; 16]) -> Result<[u8; 16], AuthIDMatchError> {
-        let items = self.items.lock();
+        let items = self.items.read();
         for (key, item) in items.iter() {
             let (t, crc, _, decrypted) = item.decode(auth_id);
             if crc32fast::hash(&decrypted[..12]) != crc {
