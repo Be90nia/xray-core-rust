@@ -9,8 +9,8 @@
 //! 对应 Go `transport/internet/quic/`。
 //!
 //! 本 crate 提供最小可用的 QUIC transport：
-//! - [`transport::dial`] — 主动拨号：绑定本地 UDP socket → quinn connect → open_bi → duplex 桥接
-//! - [`transport::listen`] — 监听：绑定 UDP socket → spawn accept loop → accept_bi → duplex 桥接
+//! - [`transport::dial`] — 主动拨号：共享/绑定本地 UDP socket → quinn connect → open_bi → 直连流
+//! - [`transport::listen`] — 监听：绑定 UDP socket → spawn accept loop → accept_bi → 直连流
 //! - [`register::register_dialer`] / [`register::register_listener`] — 注册到全局 transport
 //!   注册表（协议名 `"quic"`）
 //!

@@ -9,7 +9,7 @@
 //! 3. `quinn::Endpoint::client("0.0.0.0:0")` 绑定临时 UDP socket
 //! 4. `endpoint.connect_with(cfg, socket_addr, server_name)` 拨号
 //! 5. `connection.open_bi()` 打开双向 stream
-//! 6. `tokio::io::duplex(64*1024)` 桥接 (SendStream, RecvStream) ↔ DuplexConn
+//! 6. `QuicConn` 直连 (SendStream, RecvStream)（原生 AsyncRead/AsyncWrite）
 //!
 //! ## 监听流程
 //!
@@ -30,8 +30,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::BytesMut;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use xray_common::net::destination::Destination;
 use xray_transport::{
     connection::Connection,
@@ -122,13 +121,49 @@ pub async fn dial(
 
     let local = endpoint.local_addr().ok();
     let remote = conn.remote_address();
-    // endpoint 必须保持存活——否则连接立即关闭。放进桥接任务里持有。
+    // endpoint 必须保持存活——否则连接立即关闭；连接句柄一并持有（drop 时进宽限表，
+    // 让 FIN/STOP_SENDING 先上线，见 [`QuicConn`] 的 #240 说明）。
     let (send, recv) = conn.open_bi().await.map_err(io_err)?;
-    Ok(Box::new(QuicConn::new(send, recv, local, Some(remote), endpoint)?))
+    // 顺带剪掉过期宽限项（空闲期无拨号 ⇒ 宽限表由下一次拨号/会话结束触发清理）。
+    prune_grace_connections();
+    Ok(Box::new(QuicConn::new(
+        send,
+        recv,
+        local,
+        Some(remote),
+        QuicExtra::Client { _endpoint: endpoint, conn: Some(conn) },
+    )))
 }
 
-/// 进程级客户端 endpoint 池的键：`(disableGSO, receiveBufferSize, sendBufferSize)`。
-type ClientEndpointKey = (bool, i32, i32);
+/// 进程级客户端 endpoint 池的键（GH #477）：覆盖所有 socket-affecting 输入——
+/// GSO 开关、收/发缓冲、mark、bind 接口、ipv6Only、reusePort、tproxy。
+/// 任一字段不同即不同 socket 策略，绝不共享同一 UDP socket。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ClientEndpointKey {
+    disable_gso: bool,
+    receive_buffer_size: i32,
+    send_buffer_size: i32,
+    mark: u32,
+    bind_if_index: u32,
+    ipv6_only: bool,
+    reuse_port: bool,
+    tproxy: bool,
+}
+
+impl ClientEndpointKey {
+    fn new(disable_gso: bool, sockopt: &SocketOptions) -> Self {
+        Self {
+            disable_gso,
+            receive_buffer_size: sockopt.receive_buffer_size,
+            send_buffer_size: sockopt.send_buffer_size,
+            mark: sockopt.mark,
+            bind_if_index: sockopt.bind_if_index,
+            ipv6_only: sockopt.ipv6_only,
+            reuse_port: sockopt.reuse_port,
+            tproxy: sockopt.tproxy,
+        }
+    }
+}
 
 /// 进程级客户端 endpoint 池（见 [`shared_client_endpoint`]）。停机期由
 /// [`close_shared_client_endpoints`] 清空——池不是无界缓存，但**必须随实例停机释放**：
@@ -160,13 +195,13 @@ pub fn close_shared_client_endpoints() {
 /// 预算却只记 1 份（审计 2026-11-07 perf-memory N1）。
 ///
 /// quinn `Endpoint` 天生承载多条连接（同 hysteria/TUIC 出站按配置复用的口径），故按
-/// `(disableGSO, receiveBufferSize, sendBufferSize)` 复用同一 endpoint：
-/// 每个 socket 配置最终只有 1 个 socket，账面「端点数」成为真实上界（只多记不少记）。
+/// [`ClientEndpointKey`]（全部 socket 策略）复用同一 endpoint：每个 socket 配置最终
+/// 只有 1 个 socket，账面「端点数」成为真实上界（只多记不少记）。
 fn shared_client_endpoint(
     disable_gso: bool,
     sockopt: &SocketOptions,
 ) -> io::Result<quinn::Endpoint> {
-    let key = (disable_gso, sockopt.receive_buffer_size, sockopt.send_buffer_size);
+    let key = ClientEndpointKey::new(disable_gso, sockopt);
     let mut map = SHARED_CLIENT_ENDPOINTS.lock();
     if let Some(ep) = map.get(&key) {
         return Ok(ep.clone());
@@ -297,13 +332,9 @@ fn spawn_quic_accept(
                 // 每个 QUIC 连接上接受任意数量的 bi-stream，每个 stream 都作为独立 Connection
                 // 上报。
                 while let Ok((send, recv)) = conn.accept_bi().await {
-                    match QuicConn::new(send, recv, local, Some(remote), ()) {
-                        Ok(c) => h(Box::new(c)),
-                        // 桥泵拒发 ⇒ 该 stream 无数据通路；如实丢弃并留痕（不交空壳）。
-                        Err(e) => {
-                            crate::LOG.warn(format!("quic accept: stream bridge unavailable: {e}"))
-                        },
-                    }
+                    // 直连流（GH #477）：构造无 spawn、无失败面；owner drop 即终止
+                    // 两侧 quinn 流（GH #240：FIN + stream 级 STOP_SENDING）。
+                    h(Box::new(QuicConn::new(send, recv, local, Some(remote), QuicExtra::Server)));
                 }
                 drop(conn_permit); // 连接任务退出 ⇒ 恰好归还 1 个已建立许可
             });
@@ -315,120 +346,130 @@ fn spawn_quic_accept(
     Ok(())
 }
 
-/// quinn (SendStream, RecvStream) + tokio DuplexStream 桥接的 Connection。
+/// quinn (SendStream, RecvStream) 直连 Connection（GH #477 + GH #240）。
 ///
-/// 设计与 [`xray_transport_grpc::transport::DuplexConn`] 一致：
-/// - 写方向：DuplexStream → quinn SendStream
-/// - 读方向：quinn RecvStream → DuplexStream
-/// - `extra` 持有 endpoint（dial 路径）或 `()`（listen 路径，endpoint 在外层 task 持有）
-struct QuicConn<E> {
-    inner: tokio::io::DuplexStream,
-    _extra: E,
+/// 不经 `tokio::io::duplex` 桥接：quinn 的 SendStream/RecvStream 原生实现 tokio
+/// `AsyncWrite`/`AsyncRead`（`poll_shutdown` = `finish()` 半关闭），直连后每条流
+/// 省掉 64 KiB duplex 缓冲、一个 copy 任务与一次用户态拷贝；流控/半关闭/取消语义
+/// 由 quinn 原生承担。
+///
+/// **GH #240 的 owner-drop 收口语义保持**：本对象直接持有 quinn 两半，drop 时
+/// `SendStream::drop` → `finish()`（对端观测 FIN）、`RecvStream::drop` →
+/// `stop(0)`（对端观测 **stream 级 STOP_SENDING**）——与 #912 的「ConnScope 取消
+/// 档 ⇒ 桥泵 future 丢弃 ⇒ quinn 两半随之 drop」同款，但不再需要桥泵与 spawn。
+///
+/// 直连形态另有一处与 #912 的差异需要补平：#912 的桥泵在 drop 前已把 FIN 发出，
+/// 而直连形态下两条流归零 ⇒ quinn `ConnectionRef` 计数归零 ⇒ 连接被**隐式关闭**
+/// （CONNECTION_CLOSE），尚未 flush 的 FIN 随之丢失 ⇒ 对端观测到 connection
+/// close 而不是干净 EOF。故 dial 路径显式持有连接句柄，drop 时把句柄移入
+/// [`GRACE_CONNECTIONS`] 宽限表：FIN/STOP_SENDING 先上线（对端观测 EOF），宽限
+/// 窗过后连接再隐式关闭，不留长期占用。
+struct QuicConn {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    extra: QuicExtra,
     local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
-    /// 桥接泵账本（GH #240 · §3.5.6 ①接管类）：泵寿命 = 本连接所有者。
-    ///
-    /// Drop 即取消 ⇒ 双泵 future 被丢弃 ⇒ quinn 两半随之 drop（send 侧 `finish`、
-    /// recv 侧隐式 `stop(0)`）。没有它时应用侧 `DuplexStream` 关闭只让发送泵退出，
-    /// 接收泵会一直挂在 `recv.read()` 上，直到对端 FIN 或整条 QUIC 连接空闲超时。
-    /// 无读点：纯粹靠 Drop 收口（同 [`Self::_extra`]）。
-    _scope: xray_frame::scope::ConnScope,
 }
 
-impl<E: Send + Sync + Unpin> QuicConn<E> {
-    /// 构造桥接：把双向 copy 泵挂到本连接自己的 [`xray_frame::scope::ConnScope`]
-    /// （GH #240：泵随所有者 drop 而终止）。
+/// 连接归属：dial 路径持有 endpoint（socket 保活）与连接句柄；listen 路径的连接
+/// 由 accept 任务持有，本对象不持句柄。
+enum QuicExtra {
+    Client { _endpoint: quinn::Endpoint, conn: Option<quinn::Connection> },
+    Server,
+}
+
+/// 已结束会话的连接宽限表（GH #240 语义保持 · 直连形态）。
+///
+/// 作用：让 owner drop 后排队中的 FIN/STOP_SENDING 真正上线（对端观测干净 EOF /
+/// stream 级 STOP_SENDING），随后连接被隐式关闭。宽限窗过后惰性清理（下次拨号
+/// 时顺带剪枝），上限 [`GRACE_MAX`] 条 ⇒ 有界。
+///
+/// 时钟走进程级能力句柄 `xray_frame::compat::clock()`（时钟唯一源 = skeleton::clock）。
+static GRACE_CONNECTIONS: std::sync::LazyLock<
+    parking_lot::Mutex<Vec<(std::time::Instant, quinn::Connection)>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
+
+/// 宽限窗：FIN/STOP_SENDING 只需一次 flush（毫秒级），1s 足够富余。
+const GRACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+/// 宽限表上限（条）：超出丢最旧（其连接随即隐式关闭）。
+const GRACE_MAX: usize = 64;
+
+/// 把连接句柄存入宽限表（保留到宽限窗结束）。
+fn park_connection(conn: quinn::Connection) {
+    let mut list = GRACE_CONNECTIONS.lock();
+    let now = xray_frame::compat::clock().now_instant();
+    list.retain(|(at, _)| now.duration_since(*at) < GRACE_WINDOW);
+    while list.len() >= GRACE_MAX {
+        list.remove(0);
+    }
+    list.push((now, conn));
+}
+
+/// 剪掉过期宽限项（拨号时顺带做：空闲期结束后无需专门定时器）。
+fn prune_grace_connections() {
+    let mut list = GRACE_CONNECTIONS.lock();
+    let now = xray_frame::compat::clock().now_instant();
+    list.retain(|(at, _)| now.duration_since(*at) < GRACE_WINDOW);
+}
+
+impl QuicConn {
+    /// 构造直连流：直接持有 quinn 两半，**无桥泵、无 spawn**（GH #477）。
     ///
-    /// 泵拒发（仅「无 tokio runtime」可达）如实报错——不返回无数据通路的连接。
+    /// 无 spawn ⇒ 无「泵拒发」失败面（构造不会失败）。
     fn new(
-        mut send: quinn::SendStream,
-        mut recv: quinn::RecvStream,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
         local: Option<SocketAddr>,
         remote: Option<SocketAddr>,
-        extra: E,
-    ) -> io::Result<Self> {
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let scope = xray_frame::scope::ConnScope::new();
-        scope
-            .spawn(async move {
-                let (mut rd, mut wr) = tokio::io::split(server);
-                // s: 读 duplex-write 半边 → 写到 quinn send；EOF 时 finish() 半关闭
-                let s = async {
-                    // read_buf 直写 BytesMut spare capacity（免中间栈 buffer），freeze 后
-                    // owned Bytes move 给 quinn——原 `vec![0u8; 32K] + copy_from_slice`
-                    // 的第二次 32KB memcpy 消除。reserve 保证每轮读预算（spare 为 0 时
-                    // read_buf 返回 Ok(0) 会被误判 EOF）。
-                    // 不走 xray_buf 池（bd 0ux3t C19 判定）：`write_chunk` 把块所有权交给
-                    // quinn（重传要持有），池无 hook 收回；池化 = 每 chunk 多一次 32KB
-                    // memcpy 换一次更便宜的 malloc，负优化。
-                    let mut buf = BytesMut::with_capacity(32 * 1024);
-                    loop {
-                        buf.reserve(32 * 1024);
-                        let n = rd.read_buf(&mut buf).await?;
-                        if n == 0 {
-                            let _ = send.finish();
-                            break;
-                        }
-                        send.write_chunk(buf.split().freeze()).await.map_err(io_err)?;
-                    }
-                    Ok::<_, io::Error>(())
-                };
-                // r: 读 quinn recv → 写到 duplex-read 半边
-                let r = async {
-                    // 池化读 scratch（bd 0ux3t C19）：下行 `write_all` 拷贝，scratch 不
-                    // 逃逸 ⇒ 泵结束时 `release` 回池（归零点在本块末）。
-                    let mut buf = xray_buf::alloc::alloc(32 * 1024);
-                    buf.resize(32 * 1024, 0);
-                    let res = async {
-                        loop {
-                            match recv.read(&mut buf).await {
-                                Ok(Some(n)) => wr.write_all(&buf[..n]).await?,
-                                Ok(None) => break,
-                                Err(e) => return Err(io_err(e)),
-                            }
-                        }
-                        Ok::<_, io::Error>(())
-                    }
-                    .await;
-                    xray_buf::alloc::release(buf);
-                    res
-                };
-                let _ = tokio::try_join!(s, r);
-            })
-            .map_err(|err| io::Error::other(format!("quic stream bridge spawn rejected: {err}")))?;
-        Ok(Self { inner: client, _extra: extra, local, remote, _scope: scope })
+        extra: QuicExtra,
+    ) -> Self {
+        Self { send, recv, extra, local, remote }
     }
 }
 
-impl<E: Send + Sync + Unpin> AsyncRead for QuicConn<E> {
+impl Drop for QuicConn {
+    fn drop(&mut self) {
+        // GH #240：owner drop ⇒ 两侧流终止（quinn 的 SendStream::drop → finish()、
+        // RecvStream::drop → stop(0)）。连接句柄先进宽限表 ⇒ FIN/STOP_SENDING 先
+        // 上线（对端观测干净 EOF / stream 级 STOP_SENDING），宽限窗后连接隐式关闭。
+        if let QuicExtra::Client { conn, .. } = &mut self.extra {
+            if let Some(conn) = conn.take() {
+                park_connection(conn);
+            }
+        }
+    }
+}
+
+impl AsyncRead for QuicConn {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        <quinn::RecvStream as AsyncRead>::poll_read(Pin::new(&mut self.recv), cx, buf)
     }
 }
 
-impl<E: Send + Sync + Unpin> AsyncWrite for QuicConn<E> {
+impl AsyncWrite for QuicConn {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        <quinn::SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.send), cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        <quinn::SendStream as AsyncWrite>::poll_flush(Pin::new(&mut self.send), cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        <quinn::SendStream as AsyncWrite>::poll_shutdown(Pin::new(&mut self.send), cx)
     }
 }
 
-impl<E: Send + Sync + Unpin> Connection for QuicConn<E> {
+impl Connection for QuicConn {
     fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
         Ok(self.remote)
     }
@@ -447,6 +488,10 @@ struct QuicListener {
     scope: xray_frame::scope::ComponentScope,
 }
 
+fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
 impl TransportListener for QuicListener {
     fn close(&self) -> io::Result<()> {
         crate::LOG.info(format!("QUIC listener close addr={}", self.local));
@@ -463,12 +508,10 @@ impl TransportListener for QuicListener {
     }
 }
 
-fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
-    io::Error::other(e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     /// 池内端点计数（停机释放的观察面；仅测试可见）。
@@ -508,6 +551,15 @@ mod tests {
         )
         .unwrap();
         assert_ne!(a.local_addr().unwrap(), c.local_addr().unwrap());
+
+        // 其余 socket 策略（mark / ipv6Only）同样分键，不得别名共享。
+        let d = shared_client_endpoint(false, &SocketOptions { mark: 7, ..Default::default() })
+            .unwrap();
+        assert_ne!(a.local_addr().unwrap(), d.local_addr().unwrap());
+        let e =
+            shared_client_endpoint(false, &SocketOptions { ipv6_only: true, ..Default::default() })
+                .unwrap();
+        assert_ne!(a.local_addr().unwrap(), e.local_addr().unwrap());
     }
 
     /// 停机释放（审计 2026-11-08 CQ P2 #2）：`Instance::close()` 收尾调
@@ -1008,5 +1060,85 @@ mod tests {
             .expect("parent QUIC connection must stay alive after streams are dropped");
         drop(alive);
         ep.close(0u32.into(), b"test done");
+    }
+
+    /// GH #240（直连形态）：owner drop ⇒ 对端在本 stream 上**必观测到终止**
+    /// （EOF/FIN 或连接关闭），5s 内必到、不挂起。
+    ///
+    /// 与上一用例合起来覆盖两侧：#912 的 ConnScope 取消档在直连形态下由 quinn
+    /// 原生 drop 语义承担——`SendStream::drop` → `finish()`（对端 EOF）、
+    /// `RecvStream::drop` → `stop(0)`（对端 STOP_SENDING）。accept 路径由上一
+    /// 用例钉死 stream 级 STOP_SENDING；dial 路径上该 QUIC 连接只有这一条 stream，
+    /// 两半归零 ⇒ 连接隐式关闭，但**连接句柄先进 1s 宽限表** ⇒ 排队的 FIN 先上线，
+    /// 对端读到干净 EOF（与 #912 桥接形态实测同款）。
+    #[tokio::test]
+    async fn dropping_quic_conn_terminates_peer_stream() {
+        use xray_common::net::{address::Address, port::Port};
+
+        // 进程级 endpoint 池：与改池用例（停机清池）串行，避免取到正在被关闭的端点。
+        let _guard = POOL_GUARD.lock().await;
+        // quinn endpoint 绑「创建它的 runtime」：别的用例的 runtime 已销毁 ⇒ 池里
+        // 留下的是死端点（connect 报 endpoint stopping）。先清池，本用例自建端点。
+        close_shared_client_endpoints();
+        ensure_provider();
+        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (eof_tx, mut eof_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let handler: ConnHandler = Arc::new(move |mut conn| {
+            let accepted_tx = accepted_tx.clone();
+            let eof_tx = eof_tx.clone();
+            #[allow(clippy::disallowed_methods, reason = "测试：观察对端 FIN 的读泵")]
+            tokio::spawn(async move {
+                let _ = accepted_tx.send(());
+                let mut buf = vec![0u8; 1024];
+                let saw_eof = loop {
+                    match conn.read(&mut buf).await {
+                        Ok(0) => break "eof".to_string(),
+                        Ok(_) => {},
+                        Err(e) => break format!("err: {e}"),
+                    }
+                };
+                let _ = eof_tx.send(saw_eof);
+            });
+        });
+        let listener = listen(
+            "127.0.0.1:0".parse().unwrap(),
+            &tls_server_settings(),
+            &Default::default(),
+            handler,
+        )
+        .await
+        .expect("listen");
+        let addr = listener.local_addr().unwrap();
+
+        let client_settings = StreamSettings {
+            protocol: "quic".into(),
+            security: "tls".into(),
+            security_json: Some(serde_json::json!({"allowInsecure": true})),
+            ..Default::default()
+        };
+        let dest =
+            Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(addr.port()));
+        let mut conn =
+            dial(&dest, &client_settings, &SocketOptions::default()).await.expect("quic dial");
+        // 让服务端确认 stream 已被 accept（否则 drop 可能早于 stream 建立）。
+        conn.write_all(b"ping").await.expect("client write");
+        tokio::time::timeout(Duration::from_secs(5), accepted_rx.recv())
+            .await
+            .expect("server accepted the stream")
+            .expect("accepted signal");
+
+        // owner drop ⇒ 该 stream 必被终止（对端观测到 EOF/FIN 或连接关闭），
+        // 关键判据是**必到、不挂起**（旧桥接形态下接收泵会一直挂在 recv.read()）。
+        drop(conn);
+        let observed = tokio::time::timeout(Duration::from_secs(5), eof_rx.recv())
+            .await
+            .expect("peer must observe stream termination within 5s")
+            .expect("termination signal");
+        assert_eq!(
+            observed, "eof",
+            "peer must observe clean EOF (FIN) — 与 #912 桥接形态同款（got {observed:?}）"
+        );
+        // 收尾：清掉本用例 runtime 的端点（不给后续用例留死端点）。
+        close_shared_client_endpoints();
     }
 }

@@ -367,6 +367,9 @@ impl Instance {
         // ×2）。挂在这里而非装配期全局槽清理段——那些槽只是摘引用，端点要等
         // 在途连接自然结束后的关闭动作才好落（审计 2026-11-08 CQ P2 #2）。
         xray_transport_quic::transport::close_shared_client_endpoints();
+        // 同段释放进程级 gRPC 客户端 h2 连接池（GH #479）：清池 + abort 驱动任务，
+        // 空闲连接不跨实例存活。
+        xray_transport_grpc::transport::close_shared_clients();
         result
     }
 }

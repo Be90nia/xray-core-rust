@@ -87,6 +87,232 @@ fn grpc_authority(cfg_authority: &str, settings: &StreamSettings, dest: &Destina
     }
 }
 
+/// 客户端 h2 连接池容量上限（有界；超限按 LRU 逐出）。
+const CLIENT_POOL_MAX: usize = 16;
+/// 空闲连接保留窗：池项最后一次使用超过该时长后，下次拨号时惰性逐出。
+const CLIENT_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// 共享的 h2 客户端连接（GH #479）。
+///
+/// 池按 [`client_pool_key`] 索引；每条逻辑连接只在共享连接上开一条独立 RPC
+/// stream。stream 的 owner drop 只 RST 自己的 stream，不关闭共享连接；连接死亡
+/// （GOAWAY / EOF / PING 超时）由 driver 置 `alive = false`，下次拨号换新。
+struct SharedH2 {
+    send_req: client::SendRequest<Bytes>,
+    alive: std::sync::atomic::AtomicBool,
+    /// 连接驱动/保活任务；连接对象 drop（池逐出/实例停机）时 abort。
+    driver: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+type ClientPool = std::collections::HashMap<String, CachedH2>;
+type DialLocks = std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>;
+
+struct CachedH2 {
+    conn: Arc<SharedH2>,
+    last_used: std::time::Instant,
+}
+
+/// 进程级客户端 h2 连接池（受 [`CLIENT_POOL_MAX`] / [`CLIENT_IDLE_TTL`] 约束）。
+static H2_CLIENTS: std::sync::LazyLock<std::sync::Mutex<ClientPool>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(ClientPool::new()));
+
+/// 每 key 一把建连锁：并发冷拨号只让一个建连，其余等锁后命中池（防建连风暴）。
+static H2_DIAL_LOCKS: std::sync::LazyLock<std::sync::Mutex<DialLocks>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(DialLocks::new()));
+
+/// 锁中毒一律取回内层数据：池/锁表都是纯缓存，panic 后残留的中间态不比空表更坏。
+fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl SharedH2 {
+    /// 从已握手的 h2 连接建共享句柄并启动驱动/保活任务。
+    fn new<T>(
+        send_req: client::SendRequest<Bytes>,
+        h2_conn: client::Connection<T, Bytes>,
+        cfg: &Config,
+    ) -> Arc<Self>
+    where
+        T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let shared = Arc::new(Self {
+            send_req,
+            alive: std::sync::atomic::AtomicBool::new(true),
+            driver: std::sync::Mutex::new(None),
+        });
+        // driver 只持弱引用回写 alive（持 Arc 会造成「句柄持有任务、任务持有句柄」环）。
+        let weak = Arc::downgrade(&shared);
+        let ka_idle = cfg.idle_timeout;
+        let ka_timeout = cfg.health_check_timeout;
+        let task = tokio::spawn(async move {
+            run_h2_driver(h2_conn, ka_idle, ka_timeout).await;
+            if let Some(shared) = weak.upgrade() {
+                shared.alive.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        *lock_or_recover(&shared.driver) = Some(task);
+        shared
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn close(&self) {
+        self.alive.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(task) = lock_or_recover(&self.driver).take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for SharedH2 {
+    fn drop(&mut self) {
+        if let Ok(driver) = self.driver.get_mut() {
+            if let Some(task) = driver.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+/// 连接驱动 + keepalive 泵（原 dial_h2 内联任务，抽出以便连接跨 stream 存活）。
+///
+/// Go dial.go:166-172 keepalive：idle_timeout 周期发 PING，health_check_timeout
+/// 内未回 PONG 视为死链断连。h2 无内置 keepalive，用 ping_pong 手动泵驱动；
+/// permit_without_stream 由恒保活近似（h2 无法感知活跃流数）。
+async fn run_h2_driver<T>(mut h2_conn: client::Connection<T, Bytes>, ka_idle: i32, ka_timeout: i32)
+where
+    T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    if ka_idle <= 0 {
+        let _ = h2_conn.await;
+        return;
+    }
+    let mut pinger = h2_conn.ping_pong();
+    let Some(pinger) = pinger.as_mut() else {
+        let _ = h2_conn.await;
+        return;
+    };
+    let period = std::time::Duration::from_secs(ka_idle as u64);
+    // H5：grpc-go defaults.go:33 `defaultClientKeepaliveTimeout = 20s` +
+    // http2_client.go:269-270 `if kp.Timeout == 0 { kp.Timeout = 20s }`——
+    // Timeout==0 是"用默认 20s"而非"立即超时"。
+    let pong_timeout =
+        std::time::Duration::from_secs(if ka_timeout > 0 { ka_timeout as u64 } else { 20 });
+    let mut tick = tokio::time::interval(period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await; // 首跳立即返回
+    // a9p7：h2 client::Connection 没有显式 poll_closed API，靠 future 完成触发
+    // （peer GOAWAY / EOF / 错误）。
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                match tokio::time::timeout(pong_timeout, pinger.ping(h2::Ping::opaque())).await {
+                    Ok(Ok(_)) => {}
+                    // PONG 超时 / PING 失败 → 断链。bd x0v47：断链留痕。
+                    Ok(Err(e)) => {
+                        crate::LOG.warn(format!("grpc keepalive PING 失败，关闭连接: {e}"));
+                        break;
+                    },
+                    Err(_) => {
+                        crate::LOG.warn(format!(
+                            "grpc keepalive PONG 超时（{pong_timeout:?}），关闭连接"
+                        ));
+                        break;
+                    },
+                }
+            }
+            res = &mut h2_conn => {
+                crate::LOG.debug(format!("grpc h2 conn closed: {:?}", res.as_ref().err()));
+                break;
+            },
+        }
+    }
+}
+
+/// 建连身份键：覆盖所有影响 TCP/TLS/h2 建连或连接行为的输入。同键复用、异键绝不共享。
+#[allow(clippy::too_many_arguments)] // Go dial.go 参数面直译；键必须逐项覆盖
+fn client_pool_key(
+    addr: &str,
+    uri: &http::Uri,
+    user_agent: Option<&str>,
+    security: &str,
+    tls: Option<&TlsDialReady>,
+    cfg: &Config,
+    security_json: Option<&serde_json::Value>,
+    finalmask_json: Option<&serde_json::Value>,
+    sockopt: &xray_transport::sockopt::SocketOptions,
+) -> String {
+    let json = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| serde_json::to_string(v).ok()).unwrap_or_default()
+    };
+    // U+001F（单元分隔符）不可能出现在地址/URI/UA 中，作字段分隔避免拼接歧义。
+    format!(
+        "{addr}\u{1f}{}\u{1f}{uri}\u{1f}{}\u{1f}{}\u{1f}{security}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        tls.map(|t| t.sni.as_str()).unwrap_or(""),
+        user_agent.unwrap_or(""),
+        cfg.multi_mode,
+        cfg.initial_windows_size,
+        cfg.idle_timeout,
+        cfg.health_check_timeout,
+        cfg.permit_without_stream,
+        sockopt.receive_buffer_size,
+        sockopt.send_buffer_size,
+        json(security_json),
+        json(finalmask_json),
+    )
+}
+
+/// 池命中（顺带惰性逐出死亡/过期项）。
+fn pool_lookup(key: &str) -> Option<Arc<SharedH2>> {
+    let mut pool = lock_or_recover(&H2_CLIENTS);
+    let stale = match pool.get(key) {
+        Some(e) => !e.conn.is_alive() || e.last_used.elapsed() >= CLIENT_IDLE_TTL,
+        None => false,
+    };
+    if stale {
+        pool.remove(key);
+        return None;
+    }
+    let entry = pool.get_mut(key)?;
+    entry.last_used = std::time::Instant::now();
+    Some(Arc::clone(&entry.conn))
+}
+
+/// 入池并做容量/存活裁剪（LRU 逐出）。
+fn pool_store(key: String, conn: Arc<SharedH2>) {
+    let mut pool = lock_or_recover(&H2_CLIENTS);
+    pool.retain(|_, e| e.conn.is_alive() && e.last_used.elapsed() < CLIENT_IDLE_TTL);
+    if pool.len() >= CLIENT_POOL_MAX {
+        if let Some(oldest) =
+            pool.iter().min_by_key(|(_, e)| e.last_used).map(|(key, _)| key.clone())
+        {
+            pool.remove(&oldest);
+        }
+    }
+    pool.insert(key, CachedH2 { conn, last_used: std::time::Instant::now() });
+}
+
+fn pool_remove(key: &str) {
+    lock_or_recover(&H2_CLIENTS).remove(key);
+}
+
+/// 释放进程级 gRPC 客户端连接池（`Instance::close()` 停机末段调用）。
+///
+/// 清池并 abort 每个连接的驱动任务（h2 连接未来 drop ⇒ TCP fd 释放）。幂等；
+/// 之后拨号重新建立连接。
+pub fn close_shared_clients() {
+    let drained: Vec<Arc<SharedH2>> = {
+        let mut pool = lock_or_recover(&H2_CLIENTS);
+        pool.drain().map(|(_, e)| e.conn).collect()
+    };
+    for conn in drained {
+        conn.close();
+    }
+    lock_or_recover(&H2_DIAL_LOCKS).clear();
+}
+
 pub async fn dial(
     dest: &Destination,
     sockopt: &xray_transport::sockopt::SocketOptions,
@@ -180,11 +406,24 @@ pub async fn dial(
     let tcpmask = xray_transport::finalmask::shared_tcpmask_manager_from_json(
         settings.finalmask_json.as_ref(),
     )?;
+    // GH #479：建连身份键（重试循环外算一次；同键复用共享 h2 连接）。
+    let pool_key = client_pool_key(
+        &addr,
+        &uri,
+        user_agent.as_deref(),
+        &settings.security,
+        tls.as_ref(),
+        &cfg,
+        security_json,
+        settings.finalmask_json.as_ref(),
+        sockopt,
+    );
     let attempt_budget = xray_transport::system_dialer::DEFAULT_DIAL_TIMEOUT;
     let connected = tokio::time::timeout(attempt_budget, async {
         let mut attempt: u32 = 0;
         loop {
             match connect_once(
+                &pool_key,
                 &addr,
                 &uri,
                 user_agent.as_deref(),
@@ -233,11 +472,14 @@ fn check_receive_buffer_budget(sockopt: &xray_transport::sockopt::SocketOptions)
     xray_transport::sockopt::check_explicit_receive_buffer_size(sockopt)
 }
 
-/// 单次拨号尝试（TCP → [TLS] → h2）。Err 一律视为暂时性、由 `dial` 退避循环
-/// 决定重试；永久性错误（配置/指纹/TLS 构建非法/URI 非法）已在 `dial` 进入
-/// 循环前直接返回。
-#[allow(clippy::too_many_arguments)] // 同 accept_h2：Go dial.go 参数面直译；bd w5jhf 增 sockopt 一参
+/// 单次拨号尝试：取池中（或新建）共享 h2 连接，并在其上开一条独立 RPC stream
+/// （GH #479）。Err 一律视为暂时性、由 `dial` 退避循环决定重试；永久性错误
+/// （配置/指纹/TLS 构建非法/URI 非法）已在 `dial` 进入循环前直接返回。
+///
+/// 命中死连接（GOAWAY 后未及时感知）时逐出池项并返回错误，由外层退避循环换新。
+#[allow(clippy::too_many_arguments)] // Go dial.go 参数面直译；bd w5jhf 增 sockopt 一参
 async fn connect_once(
+    pool_key: &str,
     addr: &str,
     uri: &http::Uri,
     user_agent: Option<&str>,
@@ -247,6 +489,80 @@ async fn connect_once(
     tcpmask: &xray_transport::finalmask::TcpmaskManager,
     sockopt: &xray_transport::sockopt::SocketOptions,
 ) -> io::Result<Box<dyn Connection>> {
+    let shared = acquire_shared(pool_key, addr, cfg, tls, security_json, tcpmask, sockopt).await?;
+    match open_stream(&shared, uri, user_agent, cfg).await {
+        Ok(conn) => Ok(conn),
+        Err(e) => {
+            pool_remove(pool_key);
+            Err(e)
+        },
+    }
+}
+
+/// 池命中或建连入池；同 key 的并发冷拨号由 per-key 锁串行化（防建连风暴）。
+#[allow(clippy::too_many_arguments)] // 同 connect_once
+async fn acquire_shared(
+    pool_key: &str,
+    addr: &str,
+    cfg: &Config,
+    tls: Option<&TlsDialReady>,
+    security_json: Option<&serde_json::Value>,
+    tcpmask: &xray_transport::finalmask::TcpmaskManager,
+    sockopt: &xray_transport::sockopt::SocketOptions,
+) -> io::Result<Arc<SharedH2>> {
+    if let Some(shared) = pool_lookup(pool_key) {
+        return Ok(shared);
+    }
+    let lock = {
+        let mut locks = lock_or_recover(&H2_DIAL_LOCKS);
+        Arc::clone(
+            locks
+                .entry(pool_key.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let guard = lock.lock().await;
+    if let Some(shared) = pool_lookup(pool_key) {
+        drop(guard);
+        drop(lock);
+        release_dial_lock(pool_key);
+        return Ok(shared);
+    }
+    let connected = connect_transport(addr, cfg, tls, security_json, tcpmask, sockopt).await;
+    let (send_req, h2_conn) = match connected {
+        Ok(v) => v,
+        Err(e) => {
+            drop(guard);
+            drop(lock);
+            release_dial_lock(pool_key);
+            return Err(e);
+        },
+    };
+    let shared = SharedH2::new(send_req, h2_conn, cfg);
+    pool_store(pool_key.to_string(), Arc::clone(&shared));
+    drop(guard);
+    drop(lock);
+    release_dial_lock(pool_key);
+    Ok(shared)
+}
+
+/// 释放当前 key 的建连锁表项（只删「表里唯一引用」的项；有等待者时留给最后一个走的人）。
+fn release_dial_lock(key: &str) {
+    let mut locks = lock_or_recover(&H2_DIAL_LOCKS);
+    if locks.get(key).is_some_and(|l| Arc::strong_count(l) == 1) {
+        locks.remove(key);
+    }
+}
+
+/// 建立一条新的 TCP/[TLS]/h2 客户端连接（池未命中路径）。
+async fn connect_transport(
+    addr: &str,
+    cfg: &Config,
+    tls: Option<&TlsDialReady>,
+    security_json: Option<&serde_json::Value>,
+    tcpmask: &xray_transport::finalmask::TcpmaskManager,
+    sockopt: &xray_transport::sockopt::SocketOptions,
+) -> io::Result<(client::SendRequest<Bytes>, client::Connection<Box<dyn Connection>, Bytes>)> {
     // r7a9：拨号外层 timeout 包装。Go xray-core system_dialer 用 DefaultSystemDialer
     // 16s 超时；这里与 system_dialer::DEFAULT_DIAL_TIMEOUT 对齐（与 hysteria/quic 拨号同源）。
     // 域名前置（CDN 后端）下 IP 直连极快；DNS hang/路由黑洞下裸 connect 永不返回。
@@ -266,31 +582,29 @@ async fn connect_once(
         tcpmask,
         Box::new(xray_transport::connection::TcpConnection::new(tcp)),
     )?;
-    match tls {
-        Some(t) => {
-            let tls_stream: Box<dyn Connection> = match t.fingerprint {
-                Some(fp) => Box::new(
-                    xray_tls::utls::u_client(
-                        conn,
-                        &t.sni,
-                        Arc::clone(&t.config),
-                        fp,
-                        None,
-                        security_json,
-                    )
+    let stream: Box<dyn Connection> = match tls {
+        Some(t) => match t.fingerprint {
+            Some(fp) => Box::new(
+                xray_tls::utls::u_client(
+                    conn,
+                    &t.sni,
+                    Arc::clone(&t.config),
+                    fp,
+                    None,
+                    security_json,
+                )
+                .await
+                .map_err(io_err)?,
+            ),
+            None => Box::new(
+                xray_tls::utls::client(conn, &t.sni, Arc::clone(&t.config))
                     .await
                     .map_err(io_err)?,
-                ),
-                None => Box::new(
-                    xray_tls::utls::client(conn, &t.sni, Arc::clone(&t.config))
-                        .await
-                        .map_err(io_err)?,
-                ),
-            };
-            dial_h2(tls_stream, uri.clone(), user_agent, cfg).await
+            ),
         },
-        None => dial_h2(conn, uri.clone(), user_agent, cfg).await,
-    }
+        None => conn,
+    };
+    handshake_h2(stream, cfg).await
 }
 
 /// Go dial.go:93-101 `ConnectParams` 退避延迟：BaseDelay(500ms) × Multiplier(1.5)^n
@@ -346,12 +660,10 @@ fn validate_grpc_status(headers: &http::HeaderMap) -> io::Result<()> {
     ))
 }
 
-async fn dial_h2<T>(
+async fn handshake_h2<T>(
     conn: T,
-    uri: http::Uri,
-    user_agent: Option<&str>,
     cfg: &Config,
-) -> io::Result<Box<dyn Connection>>
+) -> io::Result<(client::SendRequest<Bytes>, client::Connection<T, Bytes>)>
 where
     T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -372,74 +684,32 @@ where
         // 400KB 钉上行。16/32MB 与 splithttp dialer.rs 同批同值。
         // 内存预算（bd s8eio）见 crate 级「内存预算（h2 流控窗）」：每连接 ≈ 32MiB
         // 收（连接窗封顶）+ 16MiB 发 ≈ 48MiB，与并发流数无关（16MiB×流 是错算——
-        // 连接窗先封顶）；gRPC 无连接复用，并发会话数直接乘上去。
+        // 连接窗先封顶）。GH #479 起同 key 会话共用一条连接，账面按**连接数**计。
         .initial_connection_window_size(32 * 1024 * 1024)
         .max_send_buffer_size(16 * 1024 * 1024);
-    let (mut send_req, mut h2_conn) = builder.handshake(conn).await.map_err(io_err)?;
-    // Go dial.go:166-172 keepalive：idle_timeout 周期发 PING，health_check_timeout
-    // 内未回 PONG 视为死链断连。h2 无内置 keepalive，用 ping_pong 手动泵驱动；
-    // permit_without_stream（无活跃流也 ping）h2 无法感知活跃流数，按恒保活处理。
-    let (ka_idle, ka_timeout) = (cfg.idle_timeout, cfg.health_check_timeout);
-    // 连接驱动/保活泵 task：句柄存入返回的 DuplexConn（conn-kill guard），
-    // 调用方 drop 连接时 abort 本 task → h2_conn 驱动 future drop → h2 连接
-    // 关闭 → TCP fd 释放。否则恒保活/驱动挂起使每条 roundtrip 连接的 fd
-    // 永久滞留（对齐 Go grpc.ClientConn 随调用结束 GC 的连接生命周期）。
-    let conn_driver_task = tokio::spawn(async move {
-        if ka_idle <= 0 {
-            let _ = h2_conn.await;
-            return;
-        }
-        let mut pinger = h2_conn.ping_pong();
-        let Some(pinger) = pinger.as_mut() else {
-            let _ = h2_conn.await;
-            return;
-        };
-        let period = std::time::Duration::from_secs(ka_idle as u64);
-        // H5：grpc-go defaults.go:33 `defaultClientKeepaliveTimeout = 20s` +
-        // http2_client.go:269-270 `if kp.Timeout == 0 { kp.Timeout = 20s }`——
-        // Timeout==0 是"用默认 20s"而非"立即超时"。此前 0 映射 timeout(0s)
-        // 使只配 idleTimeout 的连接每周期被首条 ping 确定性杀死。
-        let pong_timeout =
-            std::time::Duration::from_secs(if ka_timeout > 0 { ka_timeout as u64 } else { 20 });
-        let mut tick = tokio::time::interval(period);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await; // 首跳立即返回
-        // a9p7 短期治本：h2 client::Connection 没有显式 poll_closed API，靠
-        // future 完成触发（peer GOAWAY / EOF / 错误）。下面 select 的
-        // `_ = &mut h2_conn => break` 即 GOAWAY 隐式监听——peer 发 GOAWAY
-        // 后 h2 库会让 conn future 完成。
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {
-                    match tokio::time::timeout(pong_timeout, pinger.ping(h2::Ping::opaque())).await {
-                        Ok(Ok(_)) => {}
-                        // PONG 超时 / PING 失败 → break 后 drop 连接 task 断链。
-                        // bd x0v47：断链留痕（此前静默 break，线上零痕迹）。
-                        Ok(Err(e)) => {
-                            crate::LOG.warn(format!("grpc keepalive PING 失败，关闭连接: {e}"));
-                            break;
-                        },
-                        Err(_) => {
-                            crate::LOG.warn(format!(
-                                "grpc keepalive PONG 超时（{pong_timeout:?}），关闭连接"
-                            ));
-                            break;
-                        },
-                    }
-                }
-                res = &mut h2_conn => {
-                    // a9p7：peer 主动 GOAWAY / TCP EOF → 立即断链（h2 库自动
-                    // 状态机：GOAWAY 后 send_data 返 Err，up 闭包错误经
-                    // cancel_tx 通知 DuplexConn reader）。
-                    crate::LOG.debug(format!("grpc h2 conn closed: {:?}", res.as_ref().err()));
-                    break;
-                },
-            }
-        }
-    });
+    builder.handshake(conn).await.map_err(io_err)
+}
+
+/// 在共享 h2 连接上开一条独立 RPC stream（每条逻辑连接一条）。
+async fn open_stream(
+    shared: &Arc<SharedH2>,
+    uri: &http::Uri,
+    user_agent: Option<&str>,
+    cfg: &Config,
+) -> io::Result<Box<dyn Connection>> {
+    if !shared.is_alive() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "grpc: pooled h2 connection is closed",
+        ));
+    }
+    // ready().await：等待流槽（服务端 maxConcurrentStreams 满时排队）；
+    // 连接已死（GOAWAY/EOF）时立即 Err，由外层退避重连。
+    let send_req = shared.send_req.clone();
+    let mut send_req = send_req.ready().await.map_err(io_err)?;
     let mut rb = Request::builder()
         .method("POST")
-        .uri(uri)
+        .uri(uri.clone())
         .header("content-type", "application/grpc")
         .header("te", "trailers");
     if let Some(ua) = user_agent {
@@ -549,9 +819,26 @@ where
         inner: client,
         cancel_rx: Some(cancel_rx),
         remote: None,
-        _conn_kill: Some(conn_driver_task),
+        _shared: Some(Arc::clone(shared)),
     }))
 }
+
+/// 非池化路径（仅测试）：握手 + 开一条流；drop 即随 `Arc` 关闭连接。
+#[cfg(test)]
+async fn dial_h2<T>(
+    conn: T,
+    uri: http::Uri,
+    user_agent: Option<&str>,
+    cfg: &Config,
+) -> io::Result<Box<dyn Connection>>
+where
+    T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (send_req, h2_conn) = handshake_h2(conn, cfg).await?;
+    let shared = SharedH2::new(send_req, h2_conn, cfg);
+    open_stream(&shared, &uri, user_agent, cfg).await
+}
+
 pub async fn listen(
     addr: SocketAddr,
     settings: &StreamSettings,
@@ -1143,7 +1430,7 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             inner: client,
             cancel_rx: Some(pump_err_rx),
             remote: Some(remote_addr),
-            _conn_kill: None,
+            _shared: None,
         }));
     }
     // bd #506：连接结束（对端关闭/GOAWAY 或 listener close）时由宿主显式中止并等净
@@ -1232,17 +1519,9 @@ struct DuplexConn {
     cancel_rx: Option<tokio::sync::oneshot::Receiver<io::Error>>,
     /// H13：trust-gated 源地址（XFF 采纳或真实 peer；None = 未知）。
     remote: Option<SocketAddr>,
-    /// conn-kill guard：持有 dial_h2 的连接驱动/保活泵 task，drop 时 abort——
-    /// h2_conn 驱动 future 随之 drop，h2 连接关闭、TCP fd 释放。server 侧
-    /// 构造为 None 不受影响。
-    _conn_kill: Option<tokio::task::JoinHandle<()>>,
-}
-impl Drop for DuplexConn {
-    fn drop(&mut self) {
-        if let Some(task) = self._conn_kill.take() {
-            task.abort();
-        }
-    }
+    /// 池化路径持有共享 h2 连接的生命周期锚：drop 本 stream 不会关闭连接；
+    /// 最后一个持有者 drop 时 `SharedH2` 才 abort 驱动、释放 TCP fd。
+    _shared: Option<Arc<SharedH2>>,
 }
 impl AsyncRead for DuplexConn {
     fn poll_read(
@@ -1501,6 +1780,112 @@ mod tests {
         trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
         sr.send_trailers(trailers).ok();
         assert!(dialer.await.unwrap().is_ok());
+    }
+
+    /// GH #479：同 key 的并发逻辑连接复用一条 TCP+h2 连接，各自开独立 RPC stream。
+    ///
+    /// 服务端按 TCP accept 数 + h2 stream 数取证：3 条并发 dial ⇒ 1 条 TCP、3 条流；
+    /// 换 authority（不同池键）⇒ 第 2 条 TCP；drop 单个逻辑连接不关闭共享连接
+    /// （再拨仍复用）；`close_shared_clients()` 后新拨号才建新连接。
+    #[tokio::test]
+    async fn concurrent_dials_share_one_h2_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use xray_common::net::{address::Address, port::Port};
+
+        async fn wait_at_least(counter: &AtomicUsize, want: usize) {
+            let ok = tokio::time::timeout(Duration::from_secs(2), async {
+                while counter.load(Ordering::SeqCst) < want {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                ok.is_ok(),
+                "timed out waiting for {want}, got {}",
+                counter.load(Ordering::SeqCst)
+            );
+        }
+
+        close_shared_clients();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp_accepts = Arc::new(AtomicUsize::new(0));
+        let streams = Arc::new(AtomicUsize::new(0));
+        {
+            let tcp_accepts = Arc::clone(&tcp_accepts);
+            let streams = Arc::clone(&streams);
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    tcp_accepts.fetch_add(1, Ordering::SeqCst);
+                    let streams = Arc::clone(&streams);
+                    tokio::spawn(async move {
+                        let Ok(mut h2s) = server::handshake(tcp).await else { return };
+                        while let Some(Ok((_req, mut respond))) = h2s.accept().await {
+                            streams.fetch_add(1, Ordering::SeqCst);
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut sr) = respond.send_response(resp, false) else { continue };
+                            let _ = sr.send_data(Bytes::new(), false);
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            let _ = sr.send_trailers(trailers);
+                        }
+                    });
+                }
+            });
+        }
+
+        let settings = StreamSettings {
+            protocol: "grpc".to_string(),
+            transport_json: Some(serde_json::json!({"serviceName": "GunService"})),
+            ..StreamSettings::tcp()
+        };
+        let dest =
+            Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(addr.port()));
+        let sockopt = xray_transport::sockopt::SocketOptions::default();
+
+        let (a, b, c) = tokio::join!(
+            dial(&dest, &sockopt, &settings),
+            dial(&dest, &sockopt, &settings),
+            dial(&dest, &sockopt, &settings),
+        );
+        let a = a.expect("dial 1");
+        let b = b.expect("dial 2");
+        let c = c.expect("dial 3");
+        wait_at_least(&streams, 3).await;
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 1, "同 key 必须复用一条 TCP 连接");
+
+        // 不同 authority ⇒ 不同池键，绝不共享。
+        let other = StreamSettings {
+            protocol: "grpc".to_string(),
+            transport_json: Some(serde_json::json!({
+                "serviceName": "GunService",
+                "authority": "other.example"
+            })),
+            ..StreamSettings::tcp()
+        };
+        let d = dial(&dest, &sockopt, &other).await.expect("dial other authority");
+        wait_at_least(&streams, 4).await;
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 2, "异键不得共享连接");
+
+        // 单个逻辑连接 drop 不得关闭共享 h2 连接：再拨同 key 仍复用。
+        drop(a);
+        let _e = dial(&dest, &sockopt, &settings).await.expect("dial after peer drop");
+        wait_at_least(&streams, 5).await;
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 2, "drop 单条流不得关闭共享连接");
+
+        // 停机释放池：清池后新拨号建新连接。
+        close_shared_clients();
+        let _f = dial(&dest, &sockopt, &settings).await.expect("dial after shutdown");
+        wait_at_least(&streams, 6).await;
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 3, "停机后池必须清空");
+
+        drop((b, c, d));
+        close_shared_clients();
     }
 
     /// 9d7a：响应 :status 非 200 → dial 立即返回成功，down 闭包校验失败时

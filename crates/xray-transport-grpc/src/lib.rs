@@ -57,13 +57,14 @@
 //! 32 MiB（收，被连接窗封顶）+ 16 MiB（发）= **~48 MiB**，且**与并发 stream
 //! 数无关**。不可写成「16 MiB × 并发流」：`max_concurrent_streams` = 250，
 //! 250 × 16 MiB = 4 GiB 是错算——连接窗 32 MiB 先把总在途压住了，每 stream 的
-//! 16 MiB 只在独占连接时才吃得到。gRPC 拨号每次 `dial` 建一条 TCP(+TLS)+h2
-//! 连接，**无连接复用/池**（见 `transport::dial`），故客户端并发 C 条代理会话
-//! ⇒ C × ~48 MiB 上界；服务端每个 accept 的 TCP 连接同理。
+//! 16 MiB 只在独占连接时才吃得到。GH #479 起同键（目标/authority/TLS 身份/
+//! fingerprint/UA/流窗与 keepalive 配置/socket 缓冲/finalmask）的会话共用一条
+//! TCP(+TLS)+h2 连接，客户端预算按**连接数**计：池上限 16 条 ⇒ ≲768 MiB 上界；
+//! 服务端每个 accept 的 TCP 连接同理。
 //!
 //! 配置校验层**不加**「超预算 warn/fail」：配置只描述流窗，并发会话数在解析期
 //! 不可知，任何阈值都是假限制（会拒掉合法的大内存机器配置）。运维预算按上式
-//! 自算（例：100 并发 grpc 会话 ⇒ ≲4.8 GiB 上界）。
+//! 自算（例：16 个不同出站身份 ⇒ ≲768 MiB 上界）。
 /// T3.2a 日志统一入口：域规范 target = `xray_frame::transport::grpc`（热路径豁免清单见
 /// reports/framework-audit-2026-10-24/T3.2a-log-transport-cli.md）。
 pub(crate) static LOG: std::sync::LazyLock<xray_frame::logging::LogFacade> =
