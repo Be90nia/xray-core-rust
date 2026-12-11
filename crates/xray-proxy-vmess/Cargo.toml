@@ -21,6 +21,8 @@ xray-tls = { path = "../xray-tls" }
 xray-frame = { path = "../xray-frame" }
 # Spawned<()> 托管句柄类型（ctx.spawn 返回值存 `_pump` 字段）。
 udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }
+# 时间源契约 Clock（SessionHistory 注入面；生产 = compat 钟，测试 = MockClock）。
+udf-skeleton = { path = "../udf-frame/skeleton" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

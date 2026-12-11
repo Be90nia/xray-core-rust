@@ -267,6 +267,13 @@ pub struct ReadVReader {
 enum ReadVSource {
     Whole(tokio::net::TcpStream),
     Half(OwnedReadHalf),
+    /// 测试替身（fy0js）：确定性字节流，`max_read` 限制单次读取上限（= 构造
+    /// macOS 式短读）。真实 TCP 的交付粒度由内核决定，测试不可控，故不走 socket。
+    #[cfg(test)]
+    Scripted {
+        data: std::io::Cursor<Vec<u8>>,
+        max_read: usize,
+    },
 }
 
 impl ReadVSource {
@@ -274,13 +281,33 @@ impl ReadVSource {
         match self {
             Self::Whole(s) => s.readable().await,
             Self::Half(s) => s.readable().await,
+            #[cfg(test)]
+            Self::Scripted { .. } => Ok(()),
         }
     }
 
-    fn try_read_vectored(&self, slices: &mut [IoSliceMut<'_>]) -> std::io::Result<usize> {
+    fn try_read_vectored(&mut self, slices: &mut [IoSliceMut<'_>]) -> std::io::Result<usize> {
         match self {
             Self::Whole(s) => s.try_read_vectored(slices),
             Self::Half(s) => s.try_read_vectored(slices),
+            #[cfg(test)]
+            Self::Scripted { data, max_read } => {
+                let start = data.position() as usize;
+                let all = data.get_ref();
+                let mut budget = (all.len() - start).min(*max_read);
+                let mut written = 0;
+                for slice in slices.iter_mut() {
+                    if budget == 0 {
+                        break;
+                    }
+                    let n = slice.len().min(budget);
+                    slice[..n].copy_from_slice(&all[start + written..start + written + n]);
+                    written += n;
+                    budget -= n;
+                }
+                data.set_position((start + written) as u64);
+                Ok(written)
+            },
         }
     }
 }
@@ -297,6 +324,15 @@ impl tokio::io::AsyncRead for ReadVSource {
         match self.get_mut() {
             Self::Whole(s) => Pin::new(s).poll_read(cx, buf),
             Self::Half(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(test)]
+            Self::Scripted { data, max_read } => {
+                let start = data.position() as usize;
+                let all = data.get_ref();
+                let n = (all.len() - start).min(buf.remaining()).min(*max_read);
+                buf.put_slice(&all[start..start + n]);
+                data.set_position((start + n) as u64);
+                Poll::Ready(Ok(()))
+            },
         }
     }
 }
@@ -318,6 +354,17 @@ impl ReadVReader {
     pub fn new_whole(src: tokio::net::TcpStream) -> Self {
         Self {
             src: ReadVSource::Whole(src),
+            alloc: AllocStrategy::new(),
+            block_size: alloc::DEFAULT_SIZE,
+            full_streak: 0,
+        }
+    }
+
+    /// 测试读源：确定性字节流；`max_read` 限制单次读取上限（短读注入）。
+    #[cfg(test)]
+    fn new_scripted(data: Vec<u8>, max_read: usize) -> Self {
+        Self {
+            src: ReadVSource::Scripted { data: std::io::Cursor::new(data), max_read },
             alloc: AllocStrategy::new(),
             block_size: alloc::DEFAULT_SIZE,
             full_streak: 0,
@@ -356,7 +403,10 @@ impl ReadVReader {
     ///
     /// tokio 语义：`try_read_vectored` 返回 `WouldBlock` 时已消费 readiness，
     /// 回到 `readable()` 重新注册 waker，不空转。
-    async fn read_vectored_ready(&self, slices: &mut [IoSliceMut<'_>]) -> std::io::Result<usize> {
+    async fn read_vectored_ready(
+        &mut self,
+        slices: &mut [IoSliceMut<'_>],
+    ) -> std::io::Result<usize> {
         loop {
             self.src.readable().await?;
             match self.src.try_read_vectored(slices) {
@@ -862,27 +912,15 @@ mod tests {
     /// GH #649 端到端：预置 1/2/4/8/8 个满缓冲的字节流（每轮最多读走本轮 iovec
     /// 容量）。第 4 轮（8 缓冲满载）之前只有「4 缓冲满载」一轮 ⇒ 不得升窗；
     /// 旧实现把第 3 轮的策略 8 当观测，会在第 4 轮凑满 streak 提前升 64KB。
+    ///
+    /// fy0js：源改用确定性替身（每轮恰好填满本轮 iovec），不再依赖 TCP 交付
+    /// 粒度——真实 socket 在 macOS 会短读，旧断言 `mb.len() == 本轮容量` 必现
+    /// 8192 vs 65536。
     #[tokio::test]
     async fn read_block_ignores_promoted_strategy_as_observation() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
         let per_round = [8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024, 64 * 1024];
         let total: usize = per_round.iter().sum();
-        use tokio::io::AsyncWriteExt;
-        let writer = tokio::spawn(async move {
-            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-            s.write_all(&vec![0x5Au8; total]).await.unwrap();
-            s.shutdown().await.unwrap();
-        });
-
-        let (sock, _) = listener.accept().await.unwrap();
-        let (rd, _wr) = sock.into_split();
-        let mut reader = ReadVReader::new(rd);
-        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
-            .await
-            .expect("writer finished")
-            .unwrap();
+        let mut reader = ReadVReader::new_scripted(vec![0x5Au8; total], usize::MAX);
 
         for (i, want) in per_round.iter().enumerate() {
             let mb = tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_multi())
@@ -906,5 +944,27 @@ mod tests {
             .expect("read timeout")
             .expect("read ok");
         assert!(mb.is_empty(), "EOF 应产出空 MultiBuffer");
+    }
+
+    /// fy0js：短读（单次 ≤8KB）不得被当成「顶格满载」——块尺寸不升窗、字节守恒。
+    /// macOS socket 的短读由本替身确定性复现，Windows/Linux 同样覆盖。
+    #[tokio::test]
+    async fn read_block_short_reads_never_upgrade() {
+        const TOTAL: usize = 4 * READ_BLOCK_MAX;
+        let mut reader = ReadVReader::new_scripted(vec![0x5Au8; TOTAL], 8 * 1024);
+        let mut total = 0;
+        loop {
+            let mb = reader.read_multi().await.expect("read ok");
+            if mb.is_empty() {
+                break;
+            }
+            total += mb.len();
+            assert_eq!(
+                reader.read_block_size(),
+                alloc::DEFAULT_SIZE,
+                "短读轮不可能凑满 8 缓冲 ⇒ 不得升窗"
+            );
+        }
+        assert_eq!(total, TOTAL, "短读全程字节守恒");
     }
 }

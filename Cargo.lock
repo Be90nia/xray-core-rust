@@ -6654,6 +6654,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "udf-skeleton",
  "udf-skeleton-infra",
  "xray-app-dispatcher",
  "xray-buf",
