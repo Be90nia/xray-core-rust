@@ -96,10 +96,24 @@ impl DnsInbound {
                         },
                     },
                 };
-                let outcome = self.handler.process(&query).await?;
-                if let Some(resp) = route_outcome(&self.outbound, outcome).await? {
+                // 处理阶段同样受 inactivity 窗口约束（票 #289）：上游 resolver 卡住时
+                // 空闲超时必须丢弃在途 future 并关连接，否则连接/任务被钉到 resolver
+                // 自己的超时（Go 由 timer.terminate 关 conn 打断）。
+                let process = async {
+                    let outcome = self.handler.process(&query).await?;
+                    route_outcome(&self.outbound, outcome).await
+                };
+                let response = tokio::select! {
+                    _ = done.wait() => return Ok(()),
+                    resp = process => resp?,
+                };
+                if let Some(resp) = response {
                     let framed = encode_tcp_dns_message(&resp)?;
-                    conn.write_all(&framed).await?;
+                    // 写响应同样受约束：客户端不读导致发送缓冲满时不能钉死连接。
+                    tokio::select! {
+                        _ = done.wait() => return Ok(()),
+                        r = conn.write_all(&framed) => r?,
+                    }
                     timer.update_activity();
                 }
                 // Drop：不写响应，继续等下一条（不主动关闭）
@@ -150,7 +164,10 @@ impl InboundHandler for DnsInbound {
 mod tests {
     use std::{net::Ipv4Addr, time::Duration};
 
-    use tokio::{io::AsyncReadExt as _, net::TcpStream};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
+    };
 
     use super::*;
     use crate::config::{Config, DnsRuleConfig, RuleAction};
@@ -283,6 +300,42 @@ mod tests {
         })
         .await
         .expect("EOF 应在停活动后到达");
+    }
+
+    /// 票 #289：上游 resolver 永不响应时，inactivity 窗口必须取消在途查询并关连接。
+    ///
+    /// 旧实现把 `route_outcome` 在 select 外 await，连接被钉到 hickory 自己的
+    /// 超时（缺省 5s×2 次尝试）——注入 200ms 空闲窗后本断言（2s 内 EOF）即区分。
+    #[allow(clippy::disallowed_methods, reason = "测试耗时断言配套，非生产时钟取用")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handle_conn_idle_timeout_cancels_in_flight_lookup() {
+        // 绑一个永不回包的 UDP 上游：不 recv 即不产生 ICMP unreachable，查询会挂住。
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let upstream_port = blackhole.local_addr().expect("addr").port();
+
+        let handler = Handler::init(&Config::default(), Duration::from_millis(200));
+        let outbound = DnsOutbound::new_with_servers(
+            "blackhole",
+            &[(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), upstream_port)],
+        )
+        .expect("build outbound");
+        let inbound = Arc::new(DnsInbound::new("test-in", handler, outbound));
+        let addr = spawn_handle_conn(inbound).await;
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+
+        let query = make_query_bytes("example.com", 1);
+        let frame = encode_tcp_dns_message(&query).expect("frame");
+        client.write_all(&frame).await.expect("write query");
+
+        let start = std::time::Instant::now();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("inactivity 窗口应在 2s 内取消在途查询并关连接")
+            .expect("read");
+        assert_eq!(n, 0, "在途查询应由 inactivity 超时取消（连接 EOF）");
+        assert!(start.elapsed() >= Duration::from_millis(150), "不应早于超时窗口被杀");
+        drop(blackhole);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
