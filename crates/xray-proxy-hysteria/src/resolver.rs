@@ -51,6 +51,10 @@ pub struct ServerResolver {
 impl ServerResolver {
     /// 默认 TTL（60s）：DNS 变动最迟在一个 TTL 后生效。
     pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
+    /// 单次真实解析的总时限（GH #222）：`lookup_host` 走系统解析器，解析器停摆
+    /// 时该 future 可长时间 pending；带上界把「慢解析」变成有界错误（有历史答案
+    /// 时仍按 stale 回退沿用），避免一条拨号把解析槽位占住几十秒。
+    pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// 用给定 TTL 构造空缓存。
     #[must_use]
@@ -64,15 +68,36 @@ impl ServerResolver {
         self.cache.lock().as_ref().map(|e| e.addr)
     }
 
-    /// 解析 `host:port`（TTL 内复用缓存）。
+    /// 解析 `host:port`（TTL 内复用缓存，真实解析受 [`Self::RESOLVE_TIMEOUT`] 约束）。
     ///
     /// # Errors
-    /// 解析失败/空答案且无历史答案时返回带上下文的错误串。
+    /// 解析失败/超时/空答案且无历史答案时返回带上下文的错误串。
     pub async fn resolve(&self, spec: &str) -> Result<SocketAddr, String> {
-        self.resolve_with(spec, |s| async move {
+        self.resolve_bounded(spec, Self::RESOLVE_TIMEOUT, |s| async move {
             match tokio::net::lookup_host(s.as_str()).await {
                 Ok(addrs) => Ok(addrs.collect()),
                 Err(e) => Err(e.to_string()),
+            }
+        })
+        .await
+    }
+
+    /// [`Self::resolve`] 的时限内核：`lookup` 被总时限包住（超时 → 有界错误，
+    /// 走既有 stale 回退）；测试用 pending/慢速替身驱动超时。
+    async fn resolve_bounded<F, Fut>(
+        &self,
+        spec: &str,
+        deadline: Duration,
+        lookup: F,
+    ) -> Result<SocketAddr, String>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<Vec<SocketAddr>, String>>,
+    {
+        self.resolve_with(spec, |s| async move {
+            match tokio::time::timeout(deadline, lookup(s)).await {
+                Ok(r) => r,
+                Err(_) => Err(format!("resolve timeout after {deadline:?}")),
             }
         })
         .await
@@ -199,5 +224,45 @@ mod tests {
             r.resolve_with("hy:443", |_| std::future::ready(Err("dns timeout".to_string()))).await;
         assert_eq!(got.unwrap_err(), "resolve hy:443: dns timeout");
         assert_eq!(r.last(), None);
+    }
+
+    /// GH #222：解析器停摆（永久 pending）必须有界失败，期间运行时不独占 worker
+    /// ——同一 runtime 上的另一个任务照常推进。
+    #[tokio::test]
+    async fn stalled_resolver_times_out_without_pinning_worker() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let ticker = {
+            let counter = Arc::clone(&counter);
+            #[allow(clippy::disallowed_methods, reason = "测试：并发推进探针任务")]
+            tokio::spawn(async move {
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }
+            })
+        };
+        let r = ServerResolver::new(ServerResolver::DEFAULT_TTL);
+        let got = r
+            .resolve_bounded("hy:443", Duration::from_millis(60), |_| {
+                std::future::pending::<Result<Vec<SocketAddr>, String>>()
+            })
+            .await;
+        assert!(got.as_ref().unwrap_err().contains("timeout"), "停摆解析必须有界失败: {got:?}");
+        ticker.await.unwrap();
+        assert_eq!(counter.load(Ordering::Acquire), 3, "解析 pending 期间其它任务必须继续推进");
+        assert_eq!(r.last(), None, "超时不写入缓存");
+    }
+
+    /// 超时仍走 stale 回退：真节点 DNS 停摆不应断掉全部拨号。
+    #[tokio::test]
+    async fn resolve_timeout_falls_back_to_stale() {
+        let r = ServerResolver::new(ServerResolver::DEFAULT_TTL);
+        r.resolve_with("hy:443", |_| std::future::ready(Ok(vec![addr(5)]))).await.unwrap();
+        let got = r
+            .resolve_bounded("hy:443", Duration::from_millis(30), |_| {
+                std::future::pending::<Result<Vec<SocketAddr>, String>>()
+            })
+            .await;
+        assert_eq!(got.unwrap(), addr(5), "超时沿用上次成功答案");
     }
 }
