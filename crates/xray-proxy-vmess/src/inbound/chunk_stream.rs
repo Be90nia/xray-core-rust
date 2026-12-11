@@ -235,7 +235,9 @@ impl<W> ChunkWriter<W> {
         // size 字段 u16：超出即显式报错（静默回退 u16::MAX 会致收端按 65535 读、错位）
         let size_value = u16::try_from(n + tag_len + padding_size)
             .map_err(|_| Error::WriteError("vmess chunk size exceeds u16".into()))?;
-        size_parser.encode(size_value, &mut batch[off..off + sb]);
+        size_parser
+            .encode(size_value, &mut batch[off..off + sb])
+            .map_err(|e| Error::WriteError(e.to_string()))?;
         Ok(())
     }
 }
@@ -302,7 +304,7 @@ impl<W: AsyncWrite + Unpin + Send> Writer for ChunkWriter<W> {
                     break;
                 }
                 let nonce = self.nonce_gen.next_ref();
-                Self::finish_frame(
+                if let Err(e) = Self::finish_frame(
                     &mut self.batch,
                     off,
                     n,
@@ -312,7 +314,11 @@ impl<W: AsyncWrite + Unpin + Send> Writer for ChunkWriter<W> {
                     nonce,
                     self.size_parser.as_mut(),
                     self.global_padding,
-                )?;
+                ) {
+                    // size 头编码失败：撤掉本帧残留，后续重试不得把半帧刷出去（GH #578）。
+                    self.batch.truncate(off);
+                    return Err(e);
+                }
             }
             self.flush_batch().await
         }))
@@ -333,7 +339,7 @@ impl<W: AsyncWrite + Unpin + Send> Writer for ChunkWriter<W> {
                     let off = self.batch.len();
                     self.batch.resize(off + sb, 0);
                     let nonce = self.nonce_gen.next_ref();
-                    Self::finish_frame(
+                    if let Err(e) = Self::finish_frame(
                         &mut self.batch,
                         off,
                         0,
@@ -343,8 +349,11 @@ impl<W: AsyncWrite + Unpin + Send> Writer for ChunkWriter<W> {
                         nonce,
                         self.size_parser.as_mut(),
                         self.global_padding,
-                    )
-                    .map_err(std::io::Error::other)?;
+                    ) {
+                        // 同 write 路径：失败帧撤出批缓冲，不得随重试漏出（GH #578）。
+                        self.batch.truncate(off);
+                        return Err(std::io::Error::other(e));
+                    }
                 }
                 self.flush_batch().await.map_err(std::io::Error::other)?;
             }
@@ -439,6 +448,51 @@ mod tests {
         .expect("write_chunk_frame");
 
         assert_eq!(&got[..n], &want[..], "写半字节必须与旧泵逐字节相同");
+    }
+
+    /// GH #578：size 头编码失败 ⇒ 本帧撤出批缓冲，不写任何字节；重试也不得把
+    /// 半帧刷出去（改前 `encode` 不可失败，这条路径不存在）。
+    #[tokio::test]
+    async fn chunk_writer_size_encode_failure_emits_no_frame() {
+        struct FailingEncodeParser;
+        impl SizeParser for FailingEncodeParser {
+            fn encode(&mut self, _size: u16, _out: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("injected size encode failure"))
+            }
+
+            fn decode(&mut self, _input: &[u8]) -> std::io::Result<u16> {
+                Err(std::io::Error::other("FailingEncodeParser is encode-only"))
+            }
+        }
+
+        let key = [7u8; 16];
+        let iv = [3u8; 16];
+        let (mut wire_r, wire_w) = tokio::io::duplex(4096);
+        let mut writer = ChunkWriter::new(
+            wire_w,
+            aes_cipher(&key),
+            iv,
+            Box::new(FailingEncodeParser),
+            false,
+            false,
+        );
+
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"must not leak");
+        let err = writer.write_multi_buffer(mb).await.expect_err("encode failure must surface");
+        assert!(
+            format!("{err}").contains("injected size encode failure"),
+            "original error must surface: {err}"
+        );
+
+        // 重试：半帧已撤出批缓冲 ⇒ 仍失败，且 wire 上没有任何字节。
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"retry must not flush a stale frame");
+        assert!(writer.write_multi_buffer(mb).await.is_err());
+        drop(writer);
+        let mut out = Vec::new();
+        wire_r.read_to_end(&mut out).await.expect("read wire");
+        assert!(out.is_empty(), "no frame bytes may escape: {out:?}");
     }
 
     /// 帧边界不变式：同一明文按**任意 Buffer 切分**喂入，产出必须与「单块喂入」

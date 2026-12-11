@@ -13,8 +13,8 @@
 //! `session_key` 生成：目标权威（host:port）+ SNI + 有效 ALPN + 指纹 +
 //! 信任/验证策略摘要（`policy_digest`）。BoringSSL NewSessionTicket 回调只见
 //! SSL（拿不到端口/策略），身份由 `connect_with_alpn` 逐连接算好后经闭包捕获
-//! （每次 dial 新建 SSL_CTX，捕获无跨连接串扰）；身份不确定的一律 miss ⇒
-//! full handshake，不做"猜着复用"。
+//! （SSL_CTX 按「指纹 + session key」缓存，同一条目共享同一身份，无跨连接串扰，
+//! GH #213）；身份不确定的一律 miss ⇒ full handshake，不做"猜着复用"。
 //!
 //! ## 根因史：为什么必须用 `SSL_CTX_sess_set_new_cb` 写入（B2 二次修复）
 //!

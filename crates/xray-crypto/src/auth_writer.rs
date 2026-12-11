@@ -108,7 +108,7 @@ impl<'a> AuthenticationWriter<'a> {
 
         // 1. 编码 size (encryptedSize + paddingSize) 到前 sizeBytes 字节
         let size_value = (encrypted_size + padding_size) as u16;
-        self.size_encoder.encode(size_value, &mut out[..size_bytes]);
+        self.size_encoder.encode(size_value, &mut out[..size_bytes])?;
 
         // 2. seal 加密 payload（直接追加进 out 尾段）
         self.auth.seal_into(&mut out, data)?;

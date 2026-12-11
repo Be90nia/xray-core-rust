@@ -37,7 +37,11 @@ pub trait ChunkSizeEncoder: Send + Sync {
     ///
     /// 对应 Go 的 `Encode(size uint16, b []byte) []byte`。
     /// 将编码结果写入 `b` 的前 `size_bytes()` 字节。
-    fn encode(&self, size: u16, b: &mut [u8]);
+    ///
+    /// 失败（如 AEAD size 字段 seal 出错）必须回 `Err` 且**不**在 `b` 里留下
+    /// 半张 size 头——调用方据此丢弃整帧，而不是把零/陈旧字节当合法头发出
+    /// （GH #578）。
+    fn encode(&self, size: u16, b: &mut [u8]) -> Result<(), CryptoError>;
 }
 
 // ========== PaddingLengthGenerator ==========
@@ -79,10 +83,11 @@ impl ChunkSizeEncoder for PlainChunkSizeParser {
         2
     }
 
-    fn encode(&self, size: u16, b: &mut [u8]) {
+    fn encode(&self, size: u16, b: &mut [u8]) -> Result<(), CryptoError> {
         let bytes = size.to_be_bytes();
         b[0] = bytes[0];
         b[1] = bytes[1];
+        Ok(())
     }
 }
 
@@ -131,21 +136,28 @@ impl ChunkSizeEncoder for AEADChunkSizeParser {
         2 + self.auth.overhead() as i32
     }
 
-    fn encode(&self, size: u16, b: &mut [u8]) {
+    fn encode(&self, size: u16, b: &mut [u8]) -> Result<(), CryptoError> {
         // Go `/common/crypto/chunk.go` 是 `size - uint16(overhead)`：写侧传裸载荷
         // 长度（`ChunkStreamWriter` 传 slice.Len()），0..15 字节小帧与终止帧的
         // size < overhead，Go 回绕成 0xFFF0..=0xFFFF 再封。这里用 wrapping_sub
         // 逐字节复刻（不是 debug panic），读侧 wrapping_add 是同一双射的逆。
         let plain_size = size.wrapping_sub(self.auth.overhead() as u16);
         let bytes = plain_size.to_be_bytes();
-        // Go 同款 `common.Must(err)`：seal 失败只可能是 nonce 长度配置错误
-        // （编程错误）。返回静默留零会让 size 字段变成终止符 → 整条流静默截断。
-        let sealed = self
-            .auth
-            .seal(&mut [], &bytes)
-            .expect("AEAD chunk size field seal failed (nonce length misconfigured)");
-        let len = sealed.len().min(b.len());
-        b[..len].copy_from_slice(&sealed[..len]);
+        // Go 在这里是 `common.Must(err)`。本仓改为上抛原错误：静默留零会让
+        // size 字段变成终止符（整条流静默截断），panic 则会带走 async 泵线程
+        // （GH #578 / GH #737 G6：seal 失败 = 本帧终止，不得发出半帧）。
+        // 注意 seal 失败可能已消费 nonce（生成器前进）⇒ 本帧不可重试，调用方
+        // 只能关连接，不能拿同一 nonce 换明文重封。
+        let sealed = self.auth.seal(&mut [], &bytes)?;
+        let sb = ChunkSizeEncoder::size_bytes(self) as usize;
+        if sealed.len() != sb {
+            return Err(CryptoError::EncryptionError(format!(
+                "sealed chunk size field is {} bytes, expected {sb}",
+                sealed.len()
+            )));
+        }
+        b[..sb].copy_from_slice(&sealed);
+        Ok(())
     }
 }
 
@@ -237,14 +249,22 @@ const MAX_SIZE_FIELD: usize = 18;
 pub struct ChunkStreamWriter<'a> {
     size_encoder: Box<dyn ChunkSizeEncoder>,
     writer: &'a mut dyn Writer,
+    /// 已向底层写出（可能只有半个）帧后写失败 ⇒ 不能再续写：新帧接在坏帧
+    /// 后面会让对端按坏 size 头读、整条流错位。失败保持可见（GH #578）。
+    terminal: bool,
 }
 
 impl<'a> ChunkStreamWriter<'a> {
     pub fn new(size_encoder: Box<dyn ChunkSizeEncoder>, writer: &'a mut dyn Writer) -> Self {
-        Self { size_encoder, writer }
+        Self { size_encoder, writer, terminal: false }
     }
 
     pub async fn write_multi_buffer(&mut self, mb: MultiBuffer) -> io::Result<()> {
+        if self.terminal {
+            return Err(io::Error::WriteError(
+                "chunk stream writer is terminal: a previous write failed mid-frame".into(),
+            ));
+        }
         const SLICE_SIZE: usize = 8192;
         let mb_len = mb.len();
         let mut mb2_write = MultiBuffer::with_capacity(mb_len / 8192 + mb_len / SLICE_SIZE + 2);
@@ -254,6 +274,11 @@ impl<'a> ChunkStreamWriter<'a> {
             let slice = remaining.split_size(SLICE_SIZE);
             let mut size_buf = Buffer::new();
             let sb = self.size_encoder.size_bytes() as usize;
+            if sb > MAX_SIZE_FIELD {
+                return Err(io::Error::WriteError(format!(
+                    "chunk size field {sb} exceeds MAX_SIZE_FIELD {MAX_SIZE_FIELD}"
+                )));
+            }
             // size 字段先编码进栈上数组再整段落盘：≤ 18B（2B size + 16B AEAD tag），
             // 免去为未初始化尾部造 `&mut [u8]`（可写区视图已是 `MaybeUninit` 形态）。
             let mut head = [0u8; MAX_SIZE_FIELD];
@@ -262,7 +287,11 @@ impl<'a> ChunkStreamWriter<'a> {
             let chunk_len = u16::try_from(slice.len()).map_err(|_| {
                 io::Error::WriteError(format!("chunk slice {} exceeds u16 size field", slice.len()))
             })?;
-            self.size_encoder.encode(chunk_len, &mut head[..sb]);
+            // 编码失败 = 本帧终止：此刻还没有任何字节交给底层 writer（整批最后
+            // 一次性写），直接回错即可，不会漏出半帧或零 size 头。
+            self.size_encoder.encode(chunk_len, &mut head[..sb]).map_err(|e| {
+                io::Error::WriteError(format!("chunk size field encode failed: {e}"))
+            })?;
             size_buf.write_from(&head[..sb]);
             mb2_write.push(size_buf);
             for buf in slice.into_buffers() {
@@ -274,7 +303,11 @@ impl<'a> ChunkStreamWriter<'a> {
             }
         }
 
-        self.writer.write_multi_buffer(mb2_write).await
+        let res = self.writer.write_multi_buffer(mb2_write).await;
+        if res.is_err() {
+            self.terminal = true;
+        }
+        res
     }
 }
 
@@ -337,7 +370,7 @@ mod tests {
     fn test_plain_chunk_size_encode_decode() {
         let parser = PlainChunkSizeParser;
         let mut buf = [0u8; 2];
-        parser.encode(0x1234, &mut buf);
+        parser.encode(0x1234, &mut buf).expect("plain encode");
         assert_eq!(buf, [0x12, 0x34]);
         let decoded = parser.decode(&buf).unwrap();
         assert_eq!(decoded, 0x1234);
@@ -354,7 +387,7 @@ mod tests {
         let parser = PlainChunkSizeParser;
         for size in [0u16, 1, 100, 8192, 65535] {
             let mut buf = [0u8; 2];
-            parser.encode(size, &mut buf);
+            parser.encode(size, &mut buf).expect("plain encode");
             assert_eq!(parser.decode(&buf).unwrap(), size);
         }
     }
@@ -389,7 +422,7 @@ mod tests {
         let sb = ChunkSizeEncoder::size_bytes(&encoder) as usize;
         let size: u16 = 100 + 16;
         let mut buf = vec![0u8; sb];
-        encoder.encode(size, &mut buf);
+        encoder.encode(size, &mut buf).expect("aead encode");
         let decoded = decoder.decode(&buf).unwrap();
         assert_eq!(decoded, size);
     }
@@ -408,7 +441,7 @@ mod tests {
         for payload in [0u16, 1, 100, 8192] {
             let size = payload + 16;
             let mut buf = vec![0u8; sb];
-            encoder.encode(size, &mut buf);
+            encoder.encode(size, &mut buf).expect("aead encode");
             let decoded = decoder.decode(&buf).unwrap();
             assert_eq!(decoded, size);
         }
@@ -633,7 +666,7 @@ mod tests {
         for (size, wire_hex) in vectors {
             let wire = hex_bytes(wire_hex);
             let mut buf = vec![0u8; sb];
-            ChunkSizeEncoder::encode(&parser, size, &mut buf);
+            ChunkSizeEncoder::encode(&parser, size, &mut buf).expect("aead encode");
             assert_eq!(to_hex(&buf), wire_hex, "encode(size={size})");
             assert_eq!(
                 ChunkSizeDecoder::decode(&parser, &wire).unwrap(),
@@ -673,7 +706,7 @@ mod tests {
         for (size, wire_hex) in vectors {
             let wire = hex_bytes(wire_hex);
             let mut buf = vec![0u8; sb];
-            ChunkSizeEncoder::encode(&parser, size, &mut buf);
+            ChunkSizeEncoder::encode(&parser, size, &mut buf).expect("aead encode");
             assert_eq!(to_hex(&buf), wire_hex, "encode(size={size})");
             assert_eq!(
                 ChunkSizeDecoder::decode(&parser, &wire).unwrap(),
@@ -756,5 +789,101 @@ mod tests {
         let mut reader = ChunkStreamReader::new(Box::new(PlainChunkSizeParser), &mut br);
         assert_eq!(reader.read_multi_buffer().await.unwrap().len(), 10);
         assert!(matches!(reader.read_multi_buffer().await, Err(io::Error::Eof)));
+    }
+
+    // ===== GH #578：size 字段 seal 失败必须可见，且不得发出半帧 =====
+
+    /// seal 恒失败的 authenticator（模拟后端/nonce 契约错）。
+    struct FailingSealAuth;
+
+    impl Authenticator for FailingSealAuth {
+        fn nonce_size(&self) -> usize {
+            12
+        }
+
+        fn overhead(&self) -> usize {
+            16
+        }
+
+        fn open(&self, _dst: &mut [u8], _ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            Err(CryptoError::AuthenticationFailed)
+        }
+
+        fn seal(&self, _dst: &mut [u8], _plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            Err(CryptoError::EncryptionError("injected seal failure".into()))
+        }
+    }
+
+    /// seal 失败：encode 回原始错误，输出缓冲逐字节不变（不留零头）。
+    #[test]
+    fn aead_size_field_propagates_seal_failure_without_touching_output() {
+        let parser = AEADChunkSizeParser::new(Box::new(FailingSealAuth));
+        let mut buf = [0xAAu8; MAX_SIZE_FIELD];
+        let err = parser.encode(16, &mut buf).expect_err("seal failure must surface");
+        assert_eq!(err, CryptoError::EncryptionError("injected seal failure".into()));
+        assert_eq!(buf, [0xAAu8; MAX_SIZE_FIELD], "failed encode must not write a header");
+    }
+
+    /// nonce 长度与 cipher 不符：encode 回 InvalidNonceLength（不是 panic/零头）。
+    #[test]
+    fn aead_size_field_wrong_nonce_length_fails_visibly() {
+        let cipher = Aes128Gcm::new(&[0u8; 16]).unwrap();
+        let auth = AEADAuthenticator::new(cipher, generate_static_bytes(vec![0u8; 8]), None);
+        let parser = AEADChunkSizeParser::new(Box::new(auth));
+        let mut buf = [0xAAu8; MAX_SIZE_FIELD];
+        let err = parser.encode(16, &mut buf).expect_err("short nonce must fail");
+        assert_eq!(err, CryptoError::InvalidNonceLength { expected: 12, actual: 8 });
+        assert_eq!(buf, [0xAAu8; MAX_SIZE_FIELD]);
+    }
+
+    /// writer：size 头 seal 失败 ⇒ 回 Err，底层 writer 一个字节都没收到。
+    #[tokio::test]
+    async fn chunk_writer_seal_failure_emits_no_frame() {
+        let parser = AEADChunkSizeParser::new(Box::new(FailingSealAuth));
+        let mut out = VecWriter { data: Vec::new() };
+        let mut writer = ChunkStreamWriter::new(Box::new(parser), &mut out);
+        let err = writer
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(vec![1, 2, 3])))
+            .await
+            .expect_err("seal failure must fail the write");
+        assert!(matches!(err, io::Error::WriteError(_)), "got: {err}");
+        assert!(out.data.is_empty(), "no header/payload bytes may escape: {:?}", out.data);
+    }
+
+    /// writer：底层写失败后必须进入终态——不把后续帧接在坏帧后面。
+    #[tokio::test]
+    async fn chunk_writer_terminal_after_underlying_write_failure() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct FailingWriter {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Writer for FailingWriter {
+            fn write_multi_buffer(
+                &mut self,
+                _mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(io::Error::WriteError("injected write failure".into())) })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut sink = FailingWriter { calls: Arc::clone(&calls) };
+        let mut writer = ChunkStreamWriter::new(Box::new(PlainChunkSizeParser), &mut sink);
+        assert!(
+            writer
+                .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(vec![1, 2, 3])))
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let err = writer.write_multi_buffer(MultiBuffer::new()).await.expect_err("terminal");
+        assert!(format!("{err}").contains("terminal"), "got: {err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "terminal writer must not touch the sink");
     }
 }
