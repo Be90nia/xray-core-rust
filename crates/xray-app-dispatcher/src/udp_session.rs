@@ -16,12 +16,15 @@
 //! freedom）从同一 socket 发出——天然 cone NAT，与 Go `udp.Dispatcher`
 //! 单 connEntry 模型一致。
 //!
-//! ## ponytail: 无内置空闲超时
+//! ## 会话级空闲期限（GH #328）
 //!
-//! Go `CancelAfterInactivity(1min)` 的会话淘汰由调用方生命周期管理
-//! （SOCKS relay task 随 TCP 控制连接 abort；session drop → duplex 关闭 →
-//! outbound relay EOF 退出）。若后续出现长生命周期无控制连接的 UDP 入站
-//! （tun/fakeDNS），再补 idle deadline。
+//! 对齐 Go `signal.CancelAfterInactivity(ctx, entry.terminate, time.Minute)`：
+//! link 建立即武装 60s 期限（[`UDP_SESSION_IDLE_TIMEOUT`]），只在**响应方向
+//! 读成功**时续期（Go `handleInput` 的 `timer.Update()`；`Dispatch` 写不续期）。
+//! 到期 = 终态提交一次：拒新数据报（稳定 `TimedOut`）→ 关双向管道 → 排空本会话
+//! 的 dispatch 任务 → 归还会话槽位。计时器随会话对象存活，不挂独立任务或全局
+//! 表 ⇒ 旧会话的期限不可能误杀替换会话。调用方若需显式关闭该策略，用
+//! [`UdpDispatchSession::with_idle_timeout`] 传 `None`。
 
 use std::{
     future::Future,
@@ -30,6 +33,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -39,6 +43,7 @@ use xray_buf::{
     multi::MultiBuffer,
 };
 use xray_common::net::destination::Destination;
+use xray_frame::deadline::{Budget, BudgetTimer};
 use xray_transport::{connection::Connection, link::Link};
 use xray_xudp::packet::{
     FrameMetadata, FrameStatus, OPT_DATA, PacketError, ParsedFrame, classify_frame,
@@ -86,6 +91,68 @@ fn session_cap() -> usize {
 
 /// 当前存活会话数（`Inner::drop` 归还）。
 static LIVE_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 会话级空闲期限 = Go `signal.CancelAfterInactivity(..., time.Minute)`。
+pub const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 空闲终态排空 dispatch 任务的等待上限（drain 会 abort 在途，正常瞬时完成）。
+const IDLE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 稳定错误：空闲终态后所有 send/recv 统一返回它（调用方据此结束会话循环）。
+fn idle_timeout_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "udp dispatch session idle timeout")
+}
+
+/// 会话级空闲期限（Go `signal.CancelAfterInactivity` 等价面）。
+///
+/// 计时器随会话对象存活（不挂独立任务、不进全局表）⇒ 旧会话的期限不可能作用
+/// 于替换会话。活动点与 Go 一致：只有响应方向读成功才续期（`timer.Update()`），
+/// 发送不续期。
+struct SessionIdle {
+    /// `None` = 显式关闭空闲淘汰（调用方自管生命周期，见 `with_idle_timeout`）。
+    limit: Option<Duration>,
+    /// link 建立后武装；未建立或已终态为 `None`。
+    timer: Option<BudgetTimer>,
+    /// 终态提交后恒为 true（幂等；此后 send/recv 稳定返回 `idle_timeout_error`）。
+    terminated: bool,
+}
+
+impl SessionIdle {
+    fn new(limit: Option<Duration>) -> Self {
+        Self { limit, timer: None, terminated: false }
+    }
+
+    /// link 建立后武装计时（首个期限自建立时刻起算）。
+    fn arm(&mut self) {
+        self.timer = self.limit.map(|d| Budget::tokio().arm_timer(d));
+    }
+
+    /// 响应方向活动：自此刻起重新计时。
+    fn refresh(&mut self) {
+        if let (Some(limit), Some(timer)) = (self.limit, self.timer.as_mut()) {
+            timer.reset(limit);
+        }
+    }
+
+    /// 是否已到期或已提交终态。
+    fn timed_out(&self) -> bool {
+        self.terminated || self.timer.as_ref().is_some_and(BudgetTimer::is_expired)
+    }
+
+    /// 让一次 send/recv 等待与空闲期限竞争：期限先到 → `None`（终态提交由调用方做，
+    /// 因为提交需要 `&mut self` 的整体访问）。`biased` 让到期优先裁决——期限已到
+    /// 即便写/读恰好就绪也不得再交付数据报。
+    async fn guard<F: Future>(&mut self, fut: F) -> Option<F::Output> {
+        let Some(timer) = self.timer.as_mut() else {
+            return Some(fut.await);
+        };
+        tokio::select! {
+            biased;
+            () = timer.expired() => None,
+            out = fut => Some(out),
+        }
+    }
+}
 
 /// 已建立的 dispatch link 状态。
 struct Inner {
@@ -162,6 +229,8 @@ pub struct UdpDispatchSession {
     /// → 收包后才装填（[`Self::set_access`]），此时 `establish` 尚未触发
     /// （首包 `send_packet` 才建 link），时序安全。
     access: parking_lot::Mutex<Option<crate::default::AccessContext>>,
+    /// GH #328：会话级空闲期限（Go `CancelAfterInactivity(1min)`）。
+    idle: SessionIdle,
 }
 
 impl UdpDispatchSession {
@@ -173,7 +242,16 @@ impl UdpDispatchSession {
             inner: None,
             access: parking_lot::Mutex::new(None),
             scope: xray_frame::scope::ComponentScope::new("udp-dispatch"),
+            idle: SessionIdle::new(Some(UDP_SESSION_IDLE_TIMEOUT)),
         }
+    }
+
+    /// 显式空闲策略（GH #328）：`Some(d)` 覆盖默认 60s，`None` 关闭会话级淘汰
+    /// （调用方自管生命周期）。须在首包 `send_packet`（建 link）前设置。
+    #[must_use]
+    pub fn with_idle_timeout(mut self, limit: Option<Duration>) -> Self {
+        self.idle.limit = limit;
+        self
     }
 
     /// 携带入站 access 上下文（客户端源地址 + 入站协议名）。UDP relay 调用方
@@ -196,6 +274,12 @@ impl UdpDispatchSession {
     /// 首帧 XUDP `New`（含随机 GlobalID），后续 `Keep`（帧头带各自真实目标，
     /// 由 outbound per-packet 路由）。
     pub async fn send_packet(&mut self, dest: &Destination, payload: &[u8]) -> io::Result<()> {
+        // GH #328：终态会话不再交付任何数据报（含空/超长跳过路径——静默 Ok 会
+        // 让调用方误以为会话还活着）。
+        if self.idle.timed_out() {
+            self.terminate_idle().await;
+            return Err(idle_timeout_error());
+        }
         // 零长/超长静默跳过 = Go xudp PacketWriter 同款（xudp.go:100
         // `length == 0 || length+666 > buf.Size → continue`，iq1o 核对）。
         // 空 datagram 不进 dispatch link，响应侧照发语义不受影响。
@@ -205,7 +289,9 @@ impl UdpDispatchSession {
         if self.inner.is_none() {
             self.establish(dest.clone())?;
         }
-        let inner = self.inner.as_mut().expect("established above");
+        // 字段级拆分借用：`inner` 与 `idle` 互斥，guard 可在写等待期间裁决到期。
+        let Self { inner, idle, .. } = self;
+        let inner = inner.as_mut().expect("established above");
 
         let first = !inner.new_sent;
         let meta = if first {
@@ -226,8 +312,17 @@ impl UdpDispatchSession {
         // 重组，语义与单次写等价；省掉「payload → frame」整载拷贝，与 Go
         // xudp `PacketWriter` 的单拷贝（MergeBytes 后一次写）同档。
         // ponytail: 极端栈/背压下两次 write_all 之间可被读侧观察，无害（流语义）。
-        req.write_all(frame).await?;
-        req.write_all(payload).await
+        let write = async {
+            req.write_all(frame).await?;
+            req.write_all(payload).await
+        };
+        match idle.guard(write).await {
+            Some(result) => result,
+            None => {
+                self.terminate_idle().await;
+                Err(idle_timeout_error())
+            },
+        }
     }
 
     /// 接收一个响应数据报 `(来源, payload)`。
@@ -236,7 +331,13 @@ impl UdpDispatchSession {
     /// 半帧（响应帧跨读边界到达）不算结束：保留已累积字节继续读。
     /// 未建立 link（尚未发包）时永久挂起——供 `select!` 与 inbound socket 读竞争。
     pub async fn recv_packet(&mut self) -> io::Result<Option<(Destination, Vec<u8>)>> {
-        let inner = match self.inner.as_mut() {
+        // GH #328：终态会话稳定返回 TimedOut（不再挂起、不再交付）。
+        if self.idle.timed_out() {
+            self.terminate_idle().await;
+            return Err(idle_timeout_error());
+        }
+        let Self { inner, idle, .. } = self;
+        let inner = match inner.as_mut() {
             Some(i) => i,
             None => {
                 std::future::pending::<()>().await;
@@ -288,12 +389,36 @@ impl UdpDispatchSession {
                 }
             }
             inner.buf.clear();
-            let n = inner.buf.read_from(&mut inner.resp, RECV_BUF).await?;
+            // GH #328：读等待与空闲期限竞争；到期即终态提交（下面统一收尾）。
+            let n = match idle.guard(inner.buf.read_from(&mut inner.resp, RECV_BUF)).await {
+                Some(n) => n?,
+                None => break,
+            };
             if n == 0 {
                 return Ok(None); // outbound 关闭
             }
+            // Go handleInput：响应读成功即 timer.Update（唯一的续期点）。
+            idle.refresh();
             inner.accum.extend_from_slice(inner.buf.bytes());
         }
+        self.terminate_idle().await;
+        Err(idle_timeout_error())
+    }
+
+    /// 空闲终态提交（GH #328，幂等一次）：拒新数据报 → 关双向管道（drop 本地端）
+    /// → 排空本会话 dispatch 任务 → 归还会话槽位（`Inner::drop`）。
+    ///
+    /// 提交后 `scope` 处于闸关态且无在途任务 ⇒ 同一会话不会静默重建 link。
+    async fn terminate_idle(&mut self) {
+        if self.idle.terminated {
+            return;
+        }
+        self.idle.terminated = true;
+        self.idle.timer = None;
+        self.inner = None;
+        // drain = 关闸 → abort 在途 → 等净（唯一可声称「在途归零」的口；超时由
+        // drain 内部上报 error，此处不重复处理）。
+        let _ = self.scope.drain(IDLE_DRAIN_TIMEOUT).await;
     }
 
     /// 半关到 outbound 的请求流（上行结束信号）。
@@ -329,8 +454,8 @@ impl UdpDispatchSession {
         let dispatcher = Arc::clone(&self.dispatcher);
         let access = self.access.lock().take();
         // §3.5.6 ①类托管：dispatch link 任务归本会话自持 scope（会话 Drop 即
-        // 组件终，随组件停机取消；收口语义见字段注释）。闸关不可达（scope 无
-        // 显式 close_gate），拒发按 fail-visible 计数回滚处理（禁静默）。
+        // 组件终，随组件停机取消；收口语义见字段注释）。空闲终态后闸已关 ⇒
+        // 拒发按 fail-visible 计数回滚处理（禁静默）。
         if self
             .scope
             .spawn(async move {
@@ -357,6 +482,8 @@ impl UdpDispatchSession {
             global_id: rand::random(),
             new_sent: false,
         });
+        // GH #328：首个空闲期限自 link 建立起算（Go getInboundRay 同点）。
+        self.idle.arm();
         Ok(())
     }
 }
@@ -1032,6 +1159,54 @@ pub(crate) mod tests {
         }
     }
 
+    /// 每个请求帧都回显的 handler：link 必须长期存活（会话级期限测试需要
+    /// 60s 之后仍能写/读，EchoHandler 只回一帧就退出）。
+    #[derive(Debug)]
+    struct EchoLoopHandler;
+
+    impl DispatchHandler for EchoLoopHandler {
+        fn tag(&self) -> &str {
+            "echo-loop"
+        }
+
+        fn dispatch(&self, dest: &Destination, link: Link) -> crate::default::PinFuture<()> {
+            let dest = dest.clone();
+            Box::pin(async move {
+                use xray_buf::io::{Reader, Writer};
+                let mut reader = link.reader;
+                let mut writer = link.writer;
+                let mut unframer = XudpUnframer::new();
+                loop {
+                    let Ok(mb) = reader.read_multi_buffer().await else {
+                        return;
+                    };
+                    let mut out = Vec::new();
+                    let mut echoed = false;
+                    if unframer
+                        .feed(&mb.to_vec(), |_meta, payload| {
+                            FrameMetadata::new_udp(dest.address().clone(), dest.port(), [0u8; 8])
+                                .write_to(&mut out)
+                                .expect("frame header fits");
+                            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                            out.extend_from_slice(payload);
+                            echoed = true;
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if echoed {
+                        let mut reply = MultiBuffer::new();
+                        reply.merge_bytes(&out);
+                        if writer.write_multi_buffer(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+        }
+    }
+
     fn udp_dest(ip: [u8; 4], port: u16) -> Destination {
         Destination::udp(Address::IPv4(Ipv4Addr::from(ip)), Port::new(port))
     }
@@ -1200,9 +1375,8 @@ pub(crate) mod tests {
     /// ADR-0004 §2.6 A1（账本侧）：首包建立的 dispatch link 任务必须落在本会话
     /// 的账本内（在途可见），且 `drain` 后归零、报告 `timed_out == 0`。
     ///
-    /// 本持有件无 `close_gate` / `drain` 调用面（排空档 · 外部 stop 面 = 会话
-    /// 释放，见字段注释）⇒ 生产路径不调 `drain`；本断言钉的是**账本本身可排空**，
-    /// 不是站点调用形态。
+    /// 生产路径只在**空闲终态提交**时 drain（GH #328 `terminate_idle`）；本断言
+    /// 钉的是账本本身可排空，不是站点调用形态。
     #[tokio::test]
     async fn udp_session_scope_a1_drain_zeroes_in_flight() {
         #[derive(Debug)]
@@ -1227,6 +1401,89 @@ pub(crate) mod tests {
         let report = session.scope.drain(std::time::Duration::from_secs(5)).await;
         assert_eq!(report.timed_out, 0, "可中止的在途任务应能等净");
         assert_eq!(session.scope.in_flight(), 0, "排空后归零（泄漏判据）");
+    }
+
+    /// GH #328：空闲期限在恰好 60s 边界提交终态——边界前仍可发，边界时刻起
+    /// 拒新数据报（稳定 `TimedOut`），终态提交同时排空 dispatch 任务。
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_commits_at_exact_boundary_and_drains_task() {
+        let mut session = UdpDispatchSession::new(Arc::new(EchoLoopHandler));
+        let dest = udp_dest([8, 8, 4, 4], 53);
+        session.send_packet(&dest, b"seed").await.expect("seed send");
+        let (source, payload) = session.recv_packet().await.expect("seed recv").expect("echo");
+        assert_eq!(source, dest);
+        assert_eq!(payload, b"seed");
+
+        // 59.999s：期限未到，仍在服务。
+        tokio::time::advance(std::time::Duration::from_millis(59_999)).await;
+        session.send_packet(&dest, b"just-in-time").await.expect("must survive before boundary");
+
+        // 恰好 60.000s：终态提交（Go timer 到期语义）。
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        let err = session
+            .send_packet(&dest, b"late")
+            .await
+            .expect_err("idle commit must reject the datagram");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "stable timeout error: {err}");
+        assert_eq!(session.scope.in_flight(), 0, "idle commit drains the dispatch task");
+        assert!(session.inner.is_none(), "terminal session holds no link");
+
+        // 终态稳定：recv 也一样报超时，不静默重建 link。
+        let err = session.recv_packet().await.expect_err("terminal recv must not resume");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// GH #328：响应活动续期（Go `handleInput` 的 `timer.Update()`）——每个回复
+    /// 把期限重新推后，累计跨度 > 一个期限的活跃会话不判负。
+    #[tokio::test(start_paused = true)]
+    async fn response_activity_refreshes_idle_deadline() {
+        let mut session = UdpDispatchSession::new(Arc::new(EchoLoopHandler));
+        let dest = udp_dest([8, 8, 4, 4], 53);
+        for round in 0..3 {
+            session.send_packet(&dest, b"ping").await.expect("send");
+            let (_, payload) = session.recv_packet().await.expect("recv").expect("echo");
+            assert_eq!(payload, b"ping", "round {round}");
+            // 轮间静置 59s（< 60s 期限）；两轮累计 118s 远超一个期限。
+            if round < 2 {
+                tokio::time::advance(std::time::Duration::from_secs(59)).await;
+            }
+        }
+    }
+
+    /// GH #328：期限随会话对象存活——旧会话终态后，替换会话的期限独立起算，
+    /// 越过旧会话的原始期限不会误杀它（stale timer 隔离）。
+    #[tokio::test(start_paused = true)]
+    async fn stale_idle_timer_cannot_remove_replacement_session() {
+        let dest = udp_dest([8, 8, 4, 4], 53);
+        let mut stale = UdpDispatchSession::new(Arc::new(EchoLoopHandler));
+        stale.send_packet(&dest, b"old").await.expect("old send");
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        stale.send_packet(&dest, b"old-late").await.expect_err("old session must commit idle");
+        drop(stale);
+
+        // 替换会话：期限自其 link 建立（t=60）起算 60s。
+        let mut replacement = UdpDispatchSession::new(Arc::new(EchoLoopHandler));
+        replacement.send_packet(&dest, b"new").await.expect("replacement establishes");
+        let (_, payload) = replacement.recv_packet().await.expect("recv").expect("echo");
+        assert_eq!(payload, b"new");
+
+        // t=90 越过旧会话的原始期限（60），替换会话仍活。
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        replacement
+            .send_packet(&dest, b"new-active")
+            .await
+            .expect("stale timer must not touch replacement");
+    }
+
+    /// GH #328：调用方可显式关闭会话级空闲淘汰（`None` = 自管生命周期）。
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_can_be_disabled_explicitly() {
+        let mut session =
+            UdpDispatchSession::new(Arc::new(EchoLoopHandler)).with_idle_timeout(None);
+        let dest = udp_dest([8, 8, 4, 4], 53);
+        session.send_packet(&dest, b"one").await.expect("send");
+        tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+        session.send_packet(&dest, b"two").await.expect("explicitly disabled idle timeout");
     }
 
     /// GH #541：XUDP 单包上限 = Go `xudp.go:100` 的 `length+666 > buf.Size`（8192）

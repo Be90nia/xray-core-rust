@@ -31,3 +31,6 @@ ring.workspace = true
 
 [dev-dependencies]
 xray-app-stats = { path = "../xray-app-stats" }
+# GH #328：空闲期限验收走 `#[tokio::test(start_paused = true)]` + `time::advance`
+# （workspace 的 tokio `full` 不含 test-util；仅测试构建生效）。
+tokio = { workspace = true, features = ["test-util"] }
