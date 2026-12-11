@@ -18,7 +18,7 @@ use xray_features::{Feature, FeatureError};
 
 use crate::{
     config::GeodataConfig,
-    downloader::{AssetDownloader, GeodataReloader},
+    downloader::{AssetDownloader, GeodataDialer, GeodataReloader},
     instance::{GeodataInstance, Scheduler},
     loader::GeodataLoadPool,
 };
@@ -67,6 +67,16 @@ impl GeodataFeature {
     pub fn load_pool(&self) -> &GeodataLoadPool {
         &self.load_pool
     }
+
+    /// 注入 Dispatcher 背书的资产拨号器（GH #409；Go `newClient` 的
+    /// `tagged.Dialer`）。`geodata.outbound` 随 config 交给下载器，空 = 正常路由。
+    ///
+    /// 装配期（provider 就绪后、`start` 前）恰好调用一次；未注入时生产下载器
+    /// 在 `start` 与拨号点都 fail-visible，绝不直连。
+    pub fn install_geodata_dialer(&self, dialer: Arc<dyn GeodataDialer>) {
+        let outbound = self.instance.config().outbound.clone();
+        self.downloader.install_geodata_dialer(dialer, &outbound);
+    }
 }
 
 impl Feature for GeodataFeature {
@@ -75,6 +85,21 @@ impl Feature for GeodataFeature {
     }
 
     fn start(&self) -> xray_features::Result<()> {
+        // GH #409：配置了会真实下载的资产（cron 非空）却没有 Dispatcher 拨号器
+        // （如 `start_from_built` 无 dispatcher 的装配路径）⇒ 拒启，不静默直连。
+        let config = self.instance.config();
+        if !config.cron.is_empty()
+            && !config.assets.is_empty()
+            && self.downloader.requires_geodata_dialer()
+            && !self.downloader.has_geodata_dialer()
+        {
+            return Err(FeatureError::StartFailed {
+                name: "geodata",
+                message: "geodata asset downloads have no dispatcher-bound dialer in this \
+                          assembly path; downloads would bypass routing policy"
+                    .into(),
+            });
+        }
         // 闭包捕获 Arc clone；`GeodataInstance::execute` 错误仅记录（与 Go
         // `errors.LogInfo` + `errors.LogError` 等价，不向上传播到 cron tick）。
         let instance = Arc::clone(&self.instance);
@@ -198,6 +223,32 @@ mod tests {
             reloader,
         );
         assert_eq!(feature.feature_name(), "geodata");
+    }
+
+    /// GH #409：会真实下载（cron + assets）却没有 Dispatcher 拨号器 → 拒启，
+    /// 不静默直连。
+    #[test]
+    fn start_with_assets_but_no_dialer_fails_visible() {
+        let scheduler: Arc<CallbackCapturingScheduler> = CallbackCapturingScheduler::new();
+        let downloader: Arc<dyn AssetDownloader> =
+            Arc::new(crate::downloader::RealAssetDownloader::new(std::env::temp_dir()));
+        let reloader: Arc<dyn GeodataReloader> =
+            Arc::new(CountingReloader(Arc::new(AtomicUsize::new(0))));
+        let feature = GeodataFeature::new(
+            GeodataConfig {
+                cron: "* * * * *".into(),
+                assets: vec![crate::config::GeodataAsset {
+                    url: "https://example.com/geoip.dat".into(),
+                    file: "geoip.dat".into(),
+                }],
+                outbound: String::new(),
+            },
+            scheduler as Arc<dyn Scheduler>,
+            downloader,
+            reloader,
+        );
+        let err = feature.start().expect_err("missing dialer must fail start");
+        assert!(err.to_string().contains("dialer"), "unexpected error: {err}");
     }
 
     #[test]

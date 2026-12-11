@@ -30,8 +30,8 @@ pub mod scheduler;
 pub mod swap;
 pub use config::{ALLOWED_ASSET_EXTENSIONS, GeodataAsset, GeodataConfig, migrate_geodata_url};
 pub use downloader::{
-    AssetDownloader, DefaultAssetDownloader, GeodataReloader, MAX_DOWNLOAD_SIZE, NoopReloader,
-    RealAssetDownloader, ReloadListener, clear_reload_listeners, download_assets,
+    AssetDownloader, DefaultAssetDownloader, GeodataDialer, GeodataReloader, MAX_DOWNLOAD_SIZE,
+    NoopReloader, RealAssetDownloader, ReloadListener, clear_reload_listeners, download_assets,
     register_reload_listener, reload_listener_count, reload_with_update,
 };
 pub use error::{GeodataError, at_error, at_warning};

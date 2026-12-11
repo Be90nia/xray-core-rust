@@ -416,6 +416,14 @@ async fn start_full_dispatched(
         dispatcher: Arc::clone(&dispatcher),
     })));
 
+    // GH #409：geodata 资产下载同样经 Instance Dispatcher（Go `tagged.Dialer`）。
+    // 装配期注入一次；缺失时 GeodataFeature::start 与拨号点都 fail-visible。
+    if let Some(feature) = instance.get_feature::<xray_app_geodata::GeodataFeature>() {
+        feature.install_geodata_dialer(Arc::new(DispatcherGeodataDialer {
+            dispatcher: Arc::clone(&dispatcher),
+        }));
+    }
+
     // loopback 出站 sink 注入（票 rdcc，对应 Go loopback.go:46 DispatchLink 回注）：
     // 生产装配持 init 完成的 DefaultDispatcher 构造 sink；loopback outbound 命中
     // 路由后经 dispatch_link 回注 inboundTag 对应入站。此前恒传 None = 任何命中
@@ -969,6 +977,52 @@ impl xray_app_dns::dial::QueryDialer for DispatcherDnsDialer {
         Box::pin(async move {
             Ok(Box::new(DnsUdpSessionAdapter { session })
                 as Box<dyn xray_app_dns::dial::UdpPacketSession>)
+        })
+    }
+}
+
+/// GH #409：geodata 资产下载的 Dispatcher 拨号器（Go `tagged.Dialer`）。
+///
+/// 与 DNS 查询拨号桥同一依赖反转形态：下载器只认 `GeodataDialer`，socket
+/// 获取交给 Instance Dispatcher——路由规则、forced tag、socket controller、
+/// sendThrough/interface 绑定与平台钩子全部沿用出站链。
+struct DispatcherGeodataDialer {
+    dispatcher: Arc<DefaultDispatcher>,
+}
+
+impl xray_app_geodata::GeodataDialer for DispatcherGeodataDialer {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        outbound: Option<&'a str>,
+    ) -> xray_app_geodata::downloader::GeodataDialFuture<'a> {
+        Box::pin(async move {
+            let fail = |reason: String| xray_app_geodata::GeodataError::DownloadFailed {
+                url: format!("{host}:{port}"),
+                reason,
+            };
+            let address: xray_common::net::address::Address =
+                host.parse().map_err(|e| fail(format!("invalid destination: {e}")))?;
+            let dest = xray_common::net::destination::Destination::tcp(
+                address,
+                xray_common::net::port::Port::new(port),
+            );
+            // Go `taggedimpl.DialTaggedOutbound`：SkipDNSResolve=true（防递归路由），
+            // 空 tag = Dispatcher 正常选路。
+            let access = AccessContext { skip_dns_resolve: true, ..AccessContext::default() };
+            let link = self
+                .dispatcher
+                .dispatch_with_access(
+                    &dest,
+                    &SniffingRequest::default(),
+                    None,
+                    outbound,
+                    Some(access),
+                )
+                .map_err(|e| fail(format!("dispatcher: {e}")))?;
+            Ok(Box::new(xray_app_dns::dial::LinkStream::new(link.reader, link.writer))
+                as Box<dyn xray_transport::connection::Connection>)
         })
     }
 }

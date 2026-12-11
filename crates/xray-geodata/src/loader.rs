@@ -103,6 +103,42 @@ pub fn find<R: Read + Seek>(
     code: &str,
     read_body: bool,
 ) -> Result<Vec<u8>, LoaderError> {
+    let mut body = Vec::new();
+    find_into(reader, code, read_body, &mut body)?;
+    Ok(body)
+}
+
+/// [`find`] 的缓冲区复用形态：命中条目的 body 写进调用方的 `out`（GH #429——
+/// 启动期加载不再整文件读入内存，借用池的缓冲只承载**选中条目**）。
+///
+/// `read_body=false` 时仅验证存在性并跳过 body，`out` 保持清空。
+pub fn find_into<R: Read + Seek>(
+    reader: &mut R,
+    code: &str,
+    read_body: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), LoaderError> {
+    out.clear();
+    let body_len = seek_body(reader, code)?;
+    if !read_body {
+        reader.seek(SeekFrom::Current(body_len as i64))?;
+        return Ok(());
+    }
+    out.reserve(usize::try_from(body_len).unwrap_or(usize::MAX));
+    (&mut *reader).take(body_len).read_to_end(out)?;
+    if out.len() as u64 != body_len {
+        return Err(LoaderError::Malformed {
+            reason: format!("entry body truncated: want {body_len}, got {}", out.len()),
+        });
+    }
+    Ok(())
+}
+
+/// 在 dat 流中定位 `code` 条目，返回 body 长度；返回时 reader 停在 body 起点。
+///
+/// 对应 Go `seek(br, code, size)`：外层 entry 与内层 code 字段 tag 都必须是
+/// `0x0a`，长度校验口径见 GH #420。
+fn seek_body<R: Read + Seek>(reader: &mut R, code: &str) -> Result<u64, LoaderError> {
     let code_bytes = code.as_bytes();
     let code_len = code_bytes.len();
 
@@ -132,8 +168,14 @@ pub fn find<R: Read + Seek>(
         }
         remaining -= 1;
 
-        // 解码 body 长度（同时记账 varint 字节数）
-        let (body_len, varint_len) = decode_varint(reader)?;
+        // 解码 body 长度（同时记账 varint 字节数）。tag 之后 EOF = 长度声明被截断
+        // （dangling tag），按截断报 Malformed，不得落成 Io/NotFound（GH #429）。
+        let (body_len, varint_len) = decode_varint(reader).map_err(|e| match e {
+            LoaderError::Io(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                malformed("truncated entry: body length varint cut off".to_string())
+            },
+            other => other,
+        })?;
         remaining = remaining.checked_sub(varint_len as u64).ok_or_else(|| {
             malformed(format!("body length varint exceeds file size: {body_len}"))
         })?;
@@ -167,23 +209,9 @@ pub fn find<R: Read + Seek>(
         let remain_len = body_len - prefix_len as i64;
 
         if matched {
-            if read_body {
-                // 返回完整的 body 字节（prefix + remain）
-                // prost::Message::decode 期望 body 内容，不含外层 tag+varint
-                let capacity = usize::try_from(body_len)
-                    .map_err(|_| malformed(format!("invalid body length: {body_len}")))?;
-                let mut body = Vec::with_capacity(capacity);
-                body.extend_from_slice(&prefix);
-                if remain_len > 0 {
-                    let mut remain = vec![0u8; remain_len as usize];
-                    reader.read_exact(&mut remain)?;
-                    body.extend_from_slice(&remain);
-                }
-                return Ok(body);
-            } else {
-                // 仅验证存在性，无需读 body
-                return Ok(Vec::new());
-            }
+            // 前缀已消费：回退到 body 起点，调用方从这里读完整 body。
+            reader.seek(SeekFrom::Current(-(prefix_len as i64)))?;
+            return Ok(body_len as u64);
         } else {
             // 不匹配，跳过剩余
             if remain_len > 0 {
@@ -264,30 +292,27 @@ impl GeoDataLoader {
 
     /// 加载 GeoSite 条目。
     ///
-    /// 对应 Go 版本 `loadSite`，从 dat 文件中查找并解码 GeoSite。
+    /// 对应 Go 版本 `loadSite`：流式解码整条 entry 的域名列表，**不物化整条
+    /// GeoSite protobuf 消息**（GH #429）。属性在解码期不保留（Go `loadSite(fn)`
+    /// 只把 type/value 交给消费方，从不暴露 Attribute）。
     pub fn load_site(&self, filename: &str, code: &str) -> Result<GeoSite, LoaderError> {
-        let bytes = self.load_file(filename, code)?;
-        let geo_site = prost::Message::decode(bytes.as_slice())?;
-        Ok(geo_site)
+        self.load_site_with_attrs(filename, code, "")
     }
 
     /// 加载带属性过滤的 GeoSite 条目。
     ///
-    /// 对应 Go 版本 `loadSiteWithAttrs`，加载 GeoSite 后
-    /// 使用属性匹配器过滤域名。
+    /// 对应 Go 版本 `loadSite` + `siteDecoder`：每个 Domain 解码后立即按
+    /// `@` 分隔的属性集过滤，不匹配的 payload 直接丢弃（GH #429）。返回的
+    /// Domain 只含 type/value——与 Go 流式回调的可见字段一致。
     pub fn load_site_with_attrs(
         &self,
         filename: &str,
         code: &str,
         attrs: &str,
     ) -> Result<GeoSite, LoaderError> {
-        let mut geo_site = self.load_site(filename, code)?;
-        if attrs.is_empty() {
-            return Ok(geo_site);
-        }
-        let matcher = AllAttrsMatcher::new(attrs);
-        geo_site.domain.retain(|d| matcher.match_domain(d));
-        Ok(geo_site)
+        let path = self.datadir.join(filename);
+        let mut file = std::fs::File::open(&path)?;
+        find_geo_site_stream(&mut file, code, attrs)
     }
 }
 
@@ -349,6 +374,226 @@ impl AttributeMatcher for AllAttrsMatcher {
 }
 
 // ── 辅助函数 ────────────────────────────────────────────────────
+
+/// 从 dat 流中查找并**流式**解码 GeoSite（GH #429）。
+///
+/// 对应 Go `loadSite(file, code, attrs, fn)`：定位条目后逐字段解码，每个
+/// Domain 解完立即按 `attrs`（`@` 分隔）过滤，不匹配的 payload 不构造
+/// [`Domain`]。返回的 Domain 只含 type/value（Go 回调可见面）。
+///
+/// `attrs` 为空 = 保留全部域名（但仍不物化整条 entry）。
+pub fn find_geo_site_stream<R: Read + Seek>(
+    reader: &mut R,
+    code: &str,
+    attrs: &str,
+) -> Result<GeoSite, LoaderError> {
+    let body_len = seek_body(reader, code)?;
+    decode_site(reader, body_len, attrs)
+}
+
+/// 解码一条 GeoSite entry（body）。
+fn decode_site<R: Read>(
+    reader: &mut R,
+    mut remaining: u64,
+    attrs: &str,
+) -> Result<GeoSite, LoaderError> {
+    let want: Vec<&str> = if attrs.is_empty() {
+        Vec::new()
+    } else {
+        // 与 [`AllAttrsMatcher::new`] 同口径：忽略空段（`@tls` == `tls`）。
+        attrs.split('@').filter(|s| !s.is_empty()).collect()
+    };
+    let mut site = GeoSite::default();
+    while remaining > 0 {
+        let tag = decode_varint_bounded(reader, &mut remaining)?;
+        let field = tag >> 3;
+        match (tag & 7) as u8 {
+            // Varint 字段（Domain.Type 等）：读掉值即可，非目标字段忽略（Go 同）。
+            0 => {
+                let _ = decode_varint_bounded(reader, &mut remaining)?;
+            },
+            2 => {
+                let len = decode_varint_bounded(reader, &mut remaining)?;
+                match field {
+                    // GeoSite.code
+                    1 => {
+                        let bytes = read_bytes_bounded(reader, len, &mut remaining)?;
+                        site.code = utf8_field(bytes)?;
+                    },
+                    // GeoSite.domain
+                    2 => {
+                        if len > remaining {
+                            return Err(malformed("domain field exceeds entry"));
+                        }
+                        remaining -= len;
+                        if let Some(domain) = decode_domain(reader, len, &want)? {
+                            site.domain.push(domain);
+                        }
+                    },
+                    _ => skip_bytes_bounded(reader, len, &mut remaining)?,
+                }
+            },
+            1 => skip_bytes_bounded(reader, 8, &mut remaining)?,
+            5 => skip_bytes_bounded(reader, 4, &mut remaining)?,
+            // 组类型（wire 3/4）是 proto2 遗产；prost 生成的消息不会出现，
+            // 出现即坏数据（fail-visible，不静默接受）。
+            other => {
+                return Err(malformed(format!("unsupported wire type {other} in geosite entry")));
+            },
+        }
+    }
+    Ok(site)
+}
+
+/// 解码一条 Domain（恰好 `len` 字节），返回 `None` 表示不满足 `want` 属性。
+///
+/// 对应 Go `decodeDomain`：属性 key 逐个比对，全部命中才保留；value 的
+/// UTF-8 校验与 Go 一致（无效即错，不静默替换）。
+fn decode_domain<R: Read>(
+    reader: &mut R,
+    len: u64,
+    want: &[&str],
+) -> Result<Option<Domain>, LoaderError> {
+    let mut remaining = len;
+    let mut domain_type = 0i32;
+    let mut value = String::new();
+    let mut keys: Vec<String> = Vec::new();
+    while remaining > 0 {
+        let tag = decode_varint_bounded(reader, &mut remaining)?;
+        let field = tag >> 3;
+        match (tag & 7) as u8 {
+            0 => {
+                let v = decode_varint_bounded(reader, &mut remaining)?;
+                if field == 1 {
+                    domain_type = v as i32;
+                }
+            },
+            2 => {
+                let n = decode_varint_bounded(reader, &mut remaining)?;
+                match field {
+                    2 => {
+                        let bytes = read_bytes_bounded(reader, n, &mut remaining)?;
+                        value = utf8_field(bytes)?;
+                    },
+                    3 => {
+                        if n > remaining {
+                            return Err(malformed("geosite attribute field exceeds domain"));
+                        }
+                        remaining -= n;
+                        if let Some(key) = decode_attribute_key(reader, n)? {
+                            keys.push(key);
+                        }
+                    },
+                    _ => skip_bytes_bounded(reader, n, &mut remaining)?,
+                }
+            },
+            1 => skip_bytes_bounded(reader, 8, &mut remaining)?,
+            5 => skip_bytes_bounded(reader, 4, &mut remaining)?,
+            other => {
+                return Err(malformed(format!("unsupported wire type {other} in geosite domain")));
+            },
+        }
+    }
+    if !want.iter().all(|w| keys.iter().any(|k| k == w)) {
+        return Ok(None);
+    }
+    Ok(Some(Domain { r#type: domain_type, value, attribute: Vec::new() }))
+}
+
+/// 读取一条 Domain.Attribute 的 key（`len` 字节的子消息）。
+fn decode_attribute_key<R: Read>(reader: &mut R, len: u64) -> Result<Option<String>, LoaderError> {
+    let mut remaining = len;
+    let mut key = None;
+    while remaining > 0 {
+        let tag = decode_varint_bounded(reader, &mut remaining)?;
+        let field = tag >> 3;
+        match (tag & 7) as u8 {
+            0 => {
+                let _ = decode_varint_bounded(reader, &mut remaining)?;
+            },
+            2 => {
+                let n = decode_varint_bounded(reader, &mut remaining)?;
+                let bytes = read_bytes_bounded(reader, n, &mut remaining)?;
+                if field == 1 {
+                    key = Some(utf8_field(bytes)?);
+                }
+            },
+            1 => skip_bytes_bounded(reader, 8, &mut remaining)?,
+            5 => skip_bytes_bounded(reader, 4, &mut remaining)?,
+            other => {
+                return Err(malformed(format!(
+                    "unsupported wire type {other} in geosite attribute"
+                )));
+            },
+        }
+    }
+    Ok(key)
+}
+
+fn malformed(reason: impl Into<String>) -> LoaderError {
+    LoaderError::Malformed { reason: reason.into() }
+}
+
+/// 读 varint 并从当前消息的剩余字节里记账；截断按 Malformed（Go 的
+/// `io.ErrUnexpectedEOF` 等价，不是 NotFound）。
+fn decode_varint_bounded<R: Read>(reader: &mut R, remaining: &mut u64) -> Result<u64, LoaderError> {
+    let (value, used) = decode_varint(reader).map_err(|e| match e {
+        LoaderError::Io(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            malformed("unexpected EOF in geosite entry")
+        },
+        other => other,
+    })?;
+    if used as u64 > *remaining {
+        return Err(malformed("geosite field length exceeds entry"));
+    }
+    *remaining -= used as u64;
+    Ok(value)
+}
+
+fn read_bytes_bounded<R: Read>(
+    reader: &mut R,
+    len: u64,
+    remaining: &mut u64,
+) -> Result<Vec<u8>, LoaderError> {
+    if len > *remaining {
+        return Err(malformed("geosite field length exceeds entry"));
+    }
+    let len =
+        usize::try_from(len).map_err(|_| malformed("geosite field length overflows usize"))?;
+    let mut buf = vec![0u8; len];
+    // 字段预算已核对，这里 EOF 只可能是 reader 物理短读（如 seek(End) 之后文件被
+    // 截短）：按截断报 Malformed，不泄漏为 Io（GH #429 截断语义）。
+    reader.read_exact(&mut buf).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            malformed("geosite entry truncated")
+        } else {
+            LoaderError::Io(e)
+        }
+    })?;
+    *remaining -= len as u64;
+    Ok(buf)
+}
+
+fn skip_bytes_bounded<R: Read>(
+    reader: &mut R,
+    len: u64,
+    remaining: &mut u64,
+) -> Result<(), LoaderError> {
+    if len > *remaining {
+        return Err(malformed("geosite field length exceeds entry"));
+    }
+    let copied = io::copy(&mut (&mut *reader).take(len), &mut io::sink())?;
+    if copied != len {
+        return Err(malformed("geosite entry truncated"));
+    }
+    *remaining -= len;
+    Ok(())
+}
+
+/// Go `errInvalidUTF8`：字符串字段必须是合法 UTF-8（不静默替换）。
+fn utf8_field(bytes: Vec<u8>) -> Result<String, LoaderError> {
+    String::from_utf8(bytes).map_err(|_| malformed("string field contains invalid UTF-8"))
+}
 
 /// 从内存中的 protobuf 字节查找并解码 GeoIP。
 ///
@@ -568,5 +813,292 @@ mod tests {
         let mut buf = Vec::new();
         encode_varint(150, &mut buf);
         assert_eq!(buf, vec![0x96, 0x01]);
+    }
+
+    // ── GH #429：GeoSite 流式解码 / 属性过滤 ────────────────
+
+    /// 计数读取器：证明不相关条目被 `seek` 跳过而不是读进内存。
+    struct CountingCursor {
+        inner: io::Cursor<Vec<u8>>,
+        bytes_read: usize,
+    }
+
+    impl CountingCursor {
+        fn new(data: Vec<u8>) -> Self {
+            Self { inner: io::Cursor::new(data), bytes_read: 0 }
+        }
+    }
+
+    impl Read for CountingCursor {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for CountingCursor {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn attr_domain(value: &str, attrs: &[&str]) -> Domain {
+        let mut d = Domain::full(value);
+        for key in attrs {
+            d = d.with_attribute(DomainAttribute::bool_attr(key, true));
+        }
+        d
+    }
+
+    /// 属性在解码每个 Domain 时过滤：只保留全部属性命中的域名，顺序不变，
+    /// 且返回的 Domain 不携带 Attribute（Go `loadSite(fn)` 同可见面）。
+    #[test]
+    fn stream_site_filters_domains_during_decode() {
+        let mut site = GeoSite::new("CN");
+        site.domain.push(attr_domain("keep-one.com", &["tls", "port"]));
+        site.domain.push(attr_domain("drop-tls-only.com", &["tls"]));
+        site.domain.push(Domain::full("drop-no-attr.com"));
+        site.domain.push(attr_domain("keep-two.com", &["tls", "port"]));
+        let data = prost::Message::encode_to_vec(
+            &GeoSiteList::new()
+                .with_entry(GeoSite::new("US").with_domain(Domain::full("us.com")))
+                .with_entry(site),
+        );
+
+        let mut cursor = io::Cursor::new(data.as_slice());
+        let got = find_geo_site_stream(&mut cursor, "CN", "tls@port").unwrap();
+        assert_eq!(got.code, "CN");
+        let values: Vec<&str> = got.domain.iter().map(|d| d.value.as_str()).collect();
+        assert_eq!(values, vec!["keep-one.com", "keep-two.com"]);
+        assert!(
+            got.domain.iter().all(|d| d.attribute.is_empty()),
+            "Go loadSite(fn) 只暴露 type/value，不保留 Attribute"
+        );
+    }
+
+    /// 空 attrs = 保留全部域名（流式路径仍不物化整条 entry）。
+    #[test]
+    fn stream_site_without_attrs_keeps_every_domain_in_order() {
+        let mut site = GeoSite::new("CN");
+        for value in ["a.com", "b.com", "c.com"] {
+            site.domain.push(attr_domain(value, &["tls"]));
+        }
+        let data = prost::Message::encode_to_vec(&GeoSiteList::new().with_entry(site));
+
+        let mut cursor = io::Cursor::new(data.as_slice());
+        let got = find_geo_site_stream(&mut cursor, "CN", "").unwrap();
+        let values: Vec<&str> = got.domain.iter().map(|d| d.value.as_str()).collect();
+        assert_eq!(values, vec!["a.com", "b.com", "c.com"]);
+    }
+
+    /// 大体积不相关条目被 `seek` 跳过：读取量只与目标条目相关，与文件大小无关。
+    #[test]
+    fn stream_site_seeks_over_large_unrelated_entries() {
+        let filler = "a".repeat(1 << 20);
+        let data = prost::Message::encode_to_vec(
+            &GeoSiteList::new()
+                .with_entry(GeoSite::new("XX").with_domain(Domain::full(&filler)))
+                .with_entry(GeoSite::new("CN").with_domain(Domain::full("cn.com"))),
+        );
+        assert!(data.len() > 1 << 20);
+        let mut cursor = CountingCursor::new(data);
+        let got = find_geo_site_stream(&mut cursor, "CN", "").unwrap();
+        assert_eq!(got.domain.len(), 1);
+        assert!(
+            cursor.bytes_read < 4096,
+            "unrelated 1 MiB entry must be seeked over, read {} bytes",
+            cursor.bytes_read
+        );
+    }
+
+    /// 截断 / 坏 varint：fail-visible（Malformed），不静默返回空 GeoSite。
+    ///
+    /// fixture 必须带 `code="CN"` 前缀，`seek` 才会选中这条 entry——否则返回
+    /// `NotFound` 是正确行为（entry 里没有 CN），测不到解码器。
+    #[test]
+    fn stream_site_rejects_truncated_entry() {
+        // body = code "CN" + domain 字段声明 6 字节，entry 内只剩 4 字节：
+        // 外层长度自洽（seek 放行），截断只能由解码器按字段预算识别。
+        let data = [0x0a, 0x0a, 0x0a, 0x02, b'C', b'N', 0x12, 0x06, 0x0a, 0x03, b'a', b'b'];
+        let mut cursor = io::Cursor::new(&data[..]);
+        let err = find_geo_site_stream(&mut cursor, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "unexpected: {err:?}");
+
+        // body 内 varint 被截断：code 前缀命中后，0x80 后没有后续字节。
+        let data = [0x0a, 0x06, 0x0a, 0x02, b'C', b'N', 0x08, 0x80];
+        let mut cursor = io::Cursor::new(&data[..]);
+        let err = find_geo_site_stream(&mut cursor, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "unexpected: {err:?}");
+
+        // 对照（CI 首版 fixture 的形态）：entry 的 body 以 domain 字段开头、没有
+        // code="CN" 前缀 ⇒ 它不是 CN 条目，`seek` 报 NotFound 是正确行为，且与
+        // 平台/read 分片无关。断言它不是为了放宽，而是把「为什么必须带 code 前缀」
+        // 钉在测试里。
+        let data = [0x0a, 0x06, 0x12, 0x05, 0x0a, 0x03, b'a', b'b'];
+        let err = find_geo_site_stream(&mut io::Cursor::new(&data[..]), "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::NotFound { .. }), "no code prefix: {err:?}");
+    }
+
+    /// 每次最多交付 1 字节的 `Read + Seek`：解码器不得依赖「一次 read 读满」。
+    struct OneByteAtATime<'a> {
+        data: &'a [u8],
+        pos: u64,
+    }
+
+    impl Read for OneByteAtATime<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() || self.pos >= self.data.len() as u64 {
+                return Ok(0);
+            }
+            buf[0] = self.data[self.pos as usize];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    impl Seek for OneByteAtATime<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let len = self.data.len() as u64;
+            self.pos = match pos {
+                SeekFrom::Start(n) => n,
+                SeekFrom::Current(n) => (self.pos as i64 + n) as u64,
+                SeekFrom::End(n) => (len as i64 + n) as u64,
+            };
+            Ok(self.pos)
+        }
+    }
+
+    /// 合法单条目 dat：code "CN" + 1 个 domain（type=1，value="abc"）。
+    fn valid_site_dat() -> Vec<u8> {
+        let body = [0x0a, 0x02, b'C', b'N', 0x12, 0x07, 0x08, 0x01, 0x12, 0x03, b'a', b'b', b'c'];
+        let mut dat = vec![0x0a, body.len() as u8];
+        dat.extend_from_slice(&body);
+        dat
+    }
+
+    /// 截断识别与 read 分片无关：逐字节 reader 下，除了「0 字节 = 列表为空 ⇒
+    /// NotFound」，每一个截断点都报 `Malformed`，不会落成 NotFound；完整 fixture
+    /// 必须是 `Ok` 且解码正确。
+    #[test]
+    fn stream_site_truncation_is_independent_of_read_chunking() {
+        let dat = valid_site_dat();
+        for cut in 0..dat.len() {
+            let mut reader = OneByteAtATime { data: &dat[..cut], pos: 0 };
+            let err = find_geo_site_stream(&mut reader, "CN", "").expect_err("truncated must err");
+            if cut == 0 {
+                assert!(matches!(err, LoaderError::NotFound { .. }), "cut 0: {err:?}");
+            } else {
+                assert!(
+                    matches!(err, LoaderError::Malformed { .. }),
+                    "cut {cut}: truncation must be Malformed, got {err:?}"
+                );
+            }
+        }
+
+        let mut reader = OneByteAtATime { data: &dat, pos: 0 };
+        let site =
+            find_geo_site_stream(&mut reader, "CN", "").expect("complete fixture must decode");
+        assert_eq!(site.code, "CN");
+        assert_eq!(site.domain.len(), 1);
+        assert_eq!((site.domain[0].r#type, site.domain[0].value.as_str()), (1, "abc"));
+    }
+
+    /// 三个具名截断点，且都发生在**另一条完整 entry 之后**（证明条目边界之后的
+    /// 截断不会被当成「列表正常结束」）：
+    /// - 切断外层长度 varint（CN 只剩 tag）；
+    /// - 切断 domain payload；
+    /// - 截断点在 CN 条目边界之后（CN 完整，尾随半条 entry）⇒ 对照必须 `Ok`。
+    #[test]
+    fn stream_site_truncation_points_after_an_entry_boundary() {
+        let us = [0x0a, 0x04, 0x0a, 0x02, b'U', b'S'];
+        let cn = valid_site_dat();
+        let mut dat = us.to_vec();
+        dat.extend_from_slice(&cn);
+        let cn_at = us.len();
+
+        // ① CN 只剩外层 tag：长度 varint 被切断。
+        let mut reader = OneByteAtATime { data: &dat[..cn_at + 1], pos: 0 };
+        let err = find_geo_site_stream(&mut reader, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "varint cut: {err:?}");
+
+        // ② 切在 domain value payload 中间。
+        let mut reader = OneByteAtATime { data: &dat[..dat.len() - 2], pos: 0 };
+        let err = find_geo_site_stream(&mut reader, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "payload cut: {err:?}");
+
+        // ③ 截断点在 CN 条目边界之后：CN 自身完整，尾随半条 entry 不影响它。
+        dat.extend_from_slice(&[0x0a, 0x05, 0x0a]);
+        let mut reader = OneByteAtATime { data: &dat, pos: 0 };
+        let site = find_geo_site_stream(&mut reader, "CN", "").expect("CN entry is complete");
+        assert_eq!(site.code, "CN");
+        assert_eq!(site.domain.len(), 1);
+        assert_eq!(site.domain[0].value, "abc");
+    }
+
+    /// `seek(End)` 报告的长度大于实际可读字节（取长之后文件被截短）。
+    struct OversizedReader<'a> {
+        data: &'a [u8],
+        declared_len: u64,
+        pos: u64,
+    }
+
+    impl Read for OversizedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let offset = self.pos as usize;
+            if buf.is_empty() || offset >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - offset);
+            buf[..n].copy_from_slice(&self.data[offset..offset + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for OversizedReader<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.pos = match pos {
+                SeekFrom::Start(n) => n,
+                SeekFrom::Current(n) => (self.pos as i64 + n) as u64,
+                SeekFrom::End(n) => (self.declared_len as i64 + n) as u64,
+            };
+            Ok(self.pos)
+        }
+    }
+
+    /// 字段预算（声明长度 > entry 内剩余字节）与 EOF（reader 物理短读）都报
+    /// `Malformed`，不泄漏为 `Io`、更不泄漏为 `NotFound`。
+    #[test]
+    fn stream_site_truncated_field_budget_and_eof_are_malformed() {
+        // 预算判定：声明 6 字节、entry 内只剩 4 字节。
+        let over_declared =
+            [0x0a, 0x0a, 0x0a, 0x02, b'C', b'N', 0x12, 0x06, 0x0a, 0x03, b'a', b'b'];
+        let mut reader = OneByteAtATime { data: &over_declared, pos: 0 };
+        let err = find_geo_site_stream(&mut reader, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "budget: {err:?}");
+
+        // EOF 判定：各层长度声明自洽（按 declared_len 校验通过），但 value payload
+        // 物理缺失（"abc" 只剩 "a"）。
+        let whole = valid_site_dat();
+        let mut reader = OversizedReader {
+            data: &whole[..whole.len() - 2],
+            declared_len: whole.len() as u64,
+            pos: 0,
+        };
+        let err = find_geo_site_stream(&mut reader, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "eof: {err:?}");
+    }
+
+    /// 无效 UTF-8 的 value 与 Go `errInvalidUTF8` 同口径报错。
+    #[test]
+    fn stream_site_rejects_invalid_utf8_value() {
+        // body: code="CN"，domain{type=1, value=[0xff]}
+        let body = [0x0a, 0x02, b'C', b'N', 0x12, 0x05, 0x08, 0x01, 0x12, 0x01, 0xff];
+        let mut dat = vec![0x0a, body.len() as u8];
+        dat.extend_from_slice(&body);
+        let mut cursor = io::Cursor::new(&dat[..]);
+        let err = find_geo_site_stream(&mut cursor, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "unexpected: {err:?}");
     }
 }
