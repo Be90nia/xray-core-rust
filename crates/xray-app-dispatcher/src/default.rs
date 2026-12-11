@@ -634,22 +634,26 @@ async fn sniff_connection(
     // 内容域名改写；fakedns 命中时仍按 Go DispatchLink 对 metaresult 走
     // shouldOverride 评估（fakedns 拨号必须跟域名 → route_only 传 false）。
     if req.metadata_only {
-        if !metadata_domain.is_empty() {
-            let meta_result = crate::fakednssniffer::FakeDnsSniffResult::new(&metadata_domain);
-            let dest_ip = dest.address().ip();
-            if should_override(
-                &meta_result,
-                req,
-                dest_ip,
-                Some(&metadata_protocol),
-                fakedns_ip_in_pool,
-                None,
-            ) {
-                let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
-                return Ok((new_dest, Some(metadata_protocol), route_target));
-            }
+        if metadata_domain.is_empty() {
+            return Ok((dest.clone(), None, None));
         }
-        return Ok((dest.clone(), None, None));
+        let meta_result = crate::fakednssniffer::FakeDnsSniffResult::new(&metadata_domain);
+        let dest_ip = dest.address().ip();
+        // GH #326（Go default.go:350-352）：嗅探成功即回填 protocol，是否改写
+        // destination 是独立决策。
+        let protocol = Some(metadata_protocol.clone());
+        if should_override(
+            &meta_result,
+            req,
+            dest_ip,
+            Some(&metadata_protocol),
+            fakedns_ip_in_pool,
+            None,
+        ) {
+            let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
+            return Ok((new_dest, protocol, route_target));
+        }
+        return Ok((dest.clone(), protocol, None));
     }
 
     let network = dest.network();
@@ -716,6 +720,8 @@ async fn sniff_connection(
                         as Box<dyn SniffResult>,
                     content,
                 );
+                // GH #326（Go CompositeResult.Protocol）：协议取内容侧
+                let protocol = composite.protocol().to_string();
                 if should_override(
                     &composite,
                     req,
@@ -727,9 +733,11 @@ async fn sniff_connection(
                     // fakedns 路径（Go default.go:311 判 protocol != "fakedns" 才走
                     // RouteOnly）：拨号必须跟域名（fake IP 不可直连）→ 按 false 传。
                     let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
-                    return Ok((new_dest, Some(metadata_protocol), route_target));
+                    return Ok((new_dest, Some(protocol), route_target));
                 }
-            } else if fakedns_ip_in_pool {
+                return Ok((dest.clone(), Some(protocol), None));
+            }
+            if fakedns_ip_in_pool {
                 // bk8l（Go newFakeDNSThenOthers）：IP 在 fake 池但映射丢失 → 内容
                 // 结果包成 fakedns+others（原始协议供 SnifferIsProtoSubsetOf 子集
                 // 匹配），避免向失效假 IP 拨号黑洞。
@@ -737,41 +745,45 @@ async fn sniff_connection(
                     content.domain(),
                     content.protocol(),
                 );
+                let protocol = wrapped.protocol().to_string();
                 if should_override(&wrapped, req, dest_ip, None, true, Some(content.protocol())) {
                     // Go DispatchLink：isFakeIP（池内）时即使 routeOnly 也拨号跟域名
                     let (new_dest, route_target) = override_dest(dest, wrapped.domain(), false)?;
-                    return Ok((new_dest, Some(wrapped.protocol().to_string()), route_target));
+                    return Ok((new_dest, Some(protocol), route_target));
                 }
-            } else {
-                // 仅 content 结果
-                if should_override(content.as_ref(), req, dest_ip, None, false, None) {
-                    let proto = content.protocol().to_string();
-                    let domain = content.domain().to_string();
-                    let (new_dest, route_target) = override_dest(dest, &domain, req.route_only)?;
-                    return Ok((new_dest, Some(proto), route_target));
-                }
+                return Ok((dest.clone(), Some(protocol), None));
             }
+            // 仅 content 结果
+            let protocol = content.protocol().to_string();
+            if should_override(content.as_ref(), req, dest_ip, None, false, None) {
+                let domain = content.domain().to_string();
+                let (new_dest, route_target) = override_dest(dest, &domain, req.route_only)?;
+                return Ok((new_dest, Some(protocol), route_target));
+            }
+            Ok((dest.clone(), Some(protocol), None))
         },
         Err(_) => {
             // content sniff 失败，仅用 metadata
-            if !metadata_domain.is_empty() {
-                let meta_result = crate::fakednssniffer::FakeDnsSniffResult::new(&metadata_domain);
-                if should_override(
-                    &meta_result,
-                    req,
-                    dest_ip,
-                    Some(&metadata_protocol),
-                    fakedns_ip_in_pool,
-                    None,
-                ) {
-                    let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
-                    return Ok((new_dest, Some(metadata_protocol.clone()), route_target));
-                }
+            if metadata_domain.is_empty() {
+                return Ok((dest.clone(), None, None));
             }
+            let meta_result = crate::fakednssniffer::FakeDnsSniffResult::new(&metadata_domain);
+            // GH #326：元数据嗅探成功即回填 protocol，改写与否独立判定。
+            let protocol = Some(metadata_protocol.clone());
+            if should_override(
+                &meta_result,
+                req,
+                dest_ip,
+                Some(&metadata_protocol),
+                fakedns_ip_in_pool,
+                None,
+            ) {
+                let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
+                return Ok((new_dest, protocol, route_target));
+            }
+            Ok((dest.clone(), protocol, None))
         },
     }
-
-    Ok((dest.clone(), None, None))
 }
 
 /// 根据 sniffing 结果产出拨号目标与路由目标。
@@ -4936,6 +4948,93 @@ mod tests {
         up_w.shutdown();
     }
 
+    /// GH #326 e2e：ProtocolMatcher 规则在 destOverride 未含该协议时照样命中，
+    /// 且 destination 不被改写（协议路由与改写解耦）。
+    #[tokio::test]
+    async fn dispatch_link_protocol_rule_matches_without_destination_rewrite() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        /// 记录路由上下文协议，按 protocol 选 tag。
+        #[derive(Debug)]
+        struct ProtocolRouter(Arc<parking_lot::Mutex<Option<String>>>);
+        impl RoutingRouter for ProtocolRouter {
+            fn pick_route(&self, ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                let protocol = ctx.get_protocol().to_string();
+                *self.0.lock() = Some(protocol.clone());
+                Ok(Route::new(if protocol == "tls" { "tls-tag" } else { "ip-tag" }))
+            }
+
+            fn pick_route_resolved<'a>(
+                &'a self,
+                ctx: &'a dyn RoutingContext,
+            ) -> Pin<Box<dyn Future<Output = Result<Route, DispatcherError>> + Send + 'a>>
+            {
+                Box::pin(async move { self.pick_route(ctx) })
+            }
+        }
+
+        let ohm = SimpleOhm::new();
+        let tls_dest = Arc::new(parking_lot::Mutex::new(None));
+        let ip_dest = Arc::new(parking_lot::Mutex::new(None));
+        ohm.add(
+            "tls-tag",
+            Arc::new(RecordingHandler { tag: "tls-tag", seen_dest: Arc::clone(&tls_dest) }),
+        );
+        ohm.add(
+            "ip-tag",
+            Arc::new(RecordingHandler { tag: "ip-tag", seen_dest: Arc::clone(&ip_dest) }),
+        );
+        let seen_protocol = Arc::new(parking_lot::Mutex::new(None));
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        d.router = Some(Arc::new(ProtocolRouter(Arc::clone(&seen_protocol))));
+
+        let sniff = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([1, 2, 3, 4]),
+            Port::new(443),
+            Network::TCP,
+        );
+        let mut payload = vec![0x16, 0x03, 0x01];
+        let hello = build_minimal_client_hello(b"sniffed.example.com");
+        payload.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&hello);
+
+        let (up_r, mut up_w) =
+            xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        d.dispatch_link(&dest, outbound, &sniff, None, None).expect("dispatch_link ok");
+
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&payload);
+        up_w.write_multi_buffer(mb).await.unwrap();
+
+        for _ in 0..200 {
+            if tls_dest.lock().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(seen_protocol.lock().as_deref(), Some("tls"), "routing context must carry tls");
+        let seen = tls_dest.lock().clone().expect("protocol rule must pick tls-tag");
+        assert_eq!(
+            seen.address().ip(),
+            Some(std::net::IpAddr::from([1, 2, 3, 4])),
+            "destination must stay original without destOverride"
+        );
+        assert!(ip_dest.lock().is_none(), "ip-tag must not be picked");
+        let _ = dn_r;
+        up_w.shutdown();
+    }
+
     /// bvot：AccessContext 的 source/local/vless_route/skip_dns_resolve 进入路由上下文
     /// （Go routing.Context GetSourceIPs/GetLocalIPs/GetVlessRoute/GetSkipDNSResolve）。
     #[tokio::test]
@@ -5151,6 +5250,201 @@ mod tests {
         assert!(
             cr.cached_bytes().is_empty(),
             "payload must not be read under metadataOnly even with fakedns hit"
+        );
+    }
+
+    /// GH #326（Go default.go:296-299 / 351-354）：嗅探成功即回填 protocol，
+    /// destOverride 未列该协议时链路照样拿到协议，destination 不被改写。
+    #[tokio::test]
+    async fn sniff_protocol_kept_when_override_list_misses() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let mut payload = vec![0x16, 0x03, 0x01];
+        let hello = build_minimal_client_hello(b"sniffed.example.com");
+        payload.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&hello);
+
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&payload);
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([1, 2, 3, 4]),
+            Port::new(443),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, route_target) =
+            sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
+
+        assert_eq!(proto.as_deref(), Some("tls"), "sniffed protocol must survive override miss");
+        assert_eq!(
+            final_dest.address().ip(),
+            Some(std::net::IpAddr::from([1, 2, 3, 4])),
+            "destination must stay unchanged when override list misses"
+        );
+        assert!(route_target.is_none());
+    }
+
+    /// GH #326：exclude_for_domain 命中只否决改写，不否决协议回填。
+    #[tokio::test]
+    async fn sniff_protocol_kept_when_domain_excluded_from_override() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"GET / HTTP/1.1\r\nHost: sniffed.example.com\r\n\r\n");
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            exclude_for_domain: Some(Arc::new(|d: &str| d == "sniffed.example.com")),
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([1, 2, 3, 4]),
+            Port::new(80),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, _) =
+            sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
+
+        assert_eq!(proto.as_deref(), Some("http1"), "protocol must survive domain exclusion");
+        assert_eq!(
+            final_dest.address().ip(),
+            Some(std::net::IpAddr::from([1, 2, 3, 4])),
+            "excluded domain must not rewrite destination"
+        );
+    }
+
+    /// GH #326：metadataOnly + fakedns 命中、destOverride 未含 fakedns →
+    /// 协议仍是 fakedns，target 保持原 IP。
+    #[tokio::test]
+    async fn sniff_metadata_protocol_kept_when_override_disabled() {
+        use xray_common::net::address::Address;
+
+        let (r, _w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            metadata_only: true,
+            override_destination_for_protocol: vec!["tls".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([198, 51, 100, 7]),
+            Port::new(443),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, route_target) =
+            sniff_connection(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
+
+        assert_eq!(
+            proto.as_deref(),
+            Some("fakedns"),
+            "metadata protocol must survive override miss"
+        );
+        assert_eq!(
+            final_dest.address().ip(),
+            Some(std::net::IpAddr::from([198, 51, 100, 7])),
+            "destination must stay unchanged when override is disabled for fakedns"
+        );
+        assert!(route_target.is_none());
+    }
+
+    /// GH #326：内容嗅探失败但 fakedns 元数据命中 → 协议仍是 fakedns（Go
+    /// `contentErr != nil && metadataErr == nil` 返回 metaresult）。
+    #[tokio::test]
+    async fn sniff_metadata_protocol_kept_when_content_sniff_fails() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"zzz"); // 全部内容嗅探器均不识别
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["tls".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([198, 51, 100, 7]),
+            Port::new(443),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, _) =
+            sniff_connection(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
+
+        assert_eq!(
+            proto.as_deref(),
+            Some("fakedns"),
+            "metadata protocol must survive content miss"
+        );
+        assert_eq!(
+            final_dest.address().ip(),
+            Some(std::net::IpAddr::from([198, 51, 100, 7])),
+            "content miss must keep original destination"
+        );
+    }
+
+    /// GH #326（Go CompositeResult.Protocol）：元数据 + 内容双命中时
+    /// content.Protocol 取内容侧协议，领域取 metadata 侧（改写到 fakedns 域名）。
+    #[tokio::test]
+    async fn sniff_composite_protocol_is_content_side() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let mut payload = vec![0x16, 0x03, 0x01];
+        let hello = build_minimal_client_hello(b"content.example.com");
+        payload.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&hello);
+
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&payload);
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["fakedns".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([198, 51, 100, 7]),
+            Port::new(443),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, _) =
+            sniff_connection(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
+
+        assert_eq!(proto.as_deref(), Some("tls"), "composite protocol must come from content side");
+        assert_eq!(
+            final_dest.address().as_domain(),
+            Some("sniffed.example.com"),
+            "composite domain must come from fakedns metadata side"
         );
     }
 
