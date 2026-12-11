@@ -401,10 +401,6 @@ COMMENT_DRIFT_REGISTRY: dict[str, str] = {
         "已裁定·注释正确：8176 = 8KiB 池块 − AEAD tag 16B（tag 长度在邻接"
         "常量面，窗口内未复述数字）"
     ),
-    "crates/xray-transport-hysteria/src/salamander_socket.rs#MAX_WIRE_DATAGRAM": (
-        "已裁定·注释正确：65544 = QUIC max_udp_payload_size 64KiB + salt 8B"
-        "（salt 长度在下一常量 smSaltLen 注释面，窗口内未复述数字）"
-    ),
 }
 
 # ---------------------------------------------------------------------------

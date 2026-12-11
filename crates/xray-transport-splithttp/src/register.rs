@@ -574,10 +574,14 @@ fn parse_download_destination(
 /// 从 `splithttpSettings` JSON 解析为强类型 [`Config`]。
 ///
 /// `None` 或非 object 返回 [`Config::default`]。xHTTP 的 xmux 缺省预设
-/// （[`crate::config::default_xmux_config`]）即使在 `None` 时也套用，让
+/// （`crate::config::default_xmux_config`，私有）即使在 `None` 时也套用，让
 /// `parse_splithttp_config(None)` 与 `parse_splithttp_config(Some({"xmux":{}}))`
 /// 行为一致：maxConcurrency = 1（每并发请求一条连接，bd m2mmm）。
-pub(crate) fn parse_splithttp_config(json: Option<&serde_json::Value>) -> io::Result<Config> {
+///
+/// **公开消费方**：`xray-core::memory_budget` 的 packet-up 每会话账面（GH #214）
+/// ——同一份解析（`extra` 合并 / 归一化范围）是配置值的唯一事实源，预算门不另写
+/// 解析器。
+pub fn parse_splithttp_config(json: Option<&serde_json::Value>) -> io::Result<Config> {
     let obj = match json {
         None => return Ok(default_xhttp_config()),
         Some(v) => match v.as_object() {

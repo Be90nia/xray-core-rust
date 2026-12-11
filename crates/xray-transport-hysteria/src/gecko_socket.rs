@@ -54,7 +54,17 @@ use xray_transport::finalmask::{
 // —— 经 crate::HOT_LOG 栈缓冲门面（先过滤后格式化，级别未命中零格式化零分配）
 /// 发送队列容量：driver 消费不及时丢新包（QUIC 容忍），杜绝无界增长。
 /// 对齐 `finalmask::PACKET_QUEUE_CAP` 的 UDP 语义先例。
-const SEND_QUEUE_CAP: usize = 128;
+pub(crate) const SEND_QUEUE_CAP: usize = 128;
+
+/// 每端点收/发两条有界队列的**滞留上界**（字节/端点；GH #230 账面口径）。
+///
+/// 发送队列条目 ≤ 单 wire datagram 上限（quinn `transmit.contents`），接收队列条目
+/// 来自 [`UDP_SIZE`] 读缓冲；两条队列各 [`SEND_QUEUE_CAP`] 深度。
+///
+/// **不含** `GeckoConn` 重组表：该表的分片载荷上限尚未强制（GH #237），账面只记
+/// 有界队列——预算门把该面上报为「未强制」而非当 8 MiB 预约。
+pub(crate) const ENDPOINT_QUEUE_BOOKED_BYTES: usize =
+    SEND_QUEUE_CAP * (crate::config::MAX_WIRE_DATAGRAM_BYTES + UDP_SIZE);
 
 /// 包 Gecko 变换的 quinn UDP socket。
 ///

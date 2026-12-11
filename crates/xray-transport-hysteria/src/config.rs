@@ -97,6 +97,13 @@ pub const QUINN_DATAGRAM_RX_OVERHEAD: usize = 32;
 /// 对端单包 datagram payload 上限（最大 MTU 1500 − 1RTT 头 29 − 帧界 9）。
 pub const PEER_MAX_DATAGRAM_PAYLOAD: usize = 1500 - 29 - 9;
 
+/// 单个 wire datagram 缓冲上限（字节）：QUIC `max_udp_payload_size` 上限 64 KiB +
+/// 混淆开销（salamander salt 8B）。
+///
+/// finalmask socket 家族（salamander / gecko / 通用链桥）收发包缓冲的**唯一事实源**；
+/// 预算门按它派生每端点混淆队列账面上界（GH #230），改本值即账面跟着变。
+pub const MAX_WIRE_DATAGRAM_BYTES: usize = 64 * 1024 + 8;
+
 /// 交给 quinn 的 datagram 收包窗口 = TP `max_datagram_frame_size` 广告值。
 ///
 /// **不能直接取 [`MaxDatagramFrameSize`]（bd x8vsd）**：quinn 的收包判据是

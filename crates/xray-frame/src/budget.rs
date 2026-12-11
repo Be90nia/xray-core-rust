@@ -101,6 +101,20 @@ pub const SOCKET_KERNEL_BOOKKEEPING_FACTOR: usize = 2;
 pub const QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES: usize =
     QUIC_UDP_DEFAULT_RECV_BUFFER_BYTES * SOCKET_KERNEL_BOOKKEEPING_FACTOR;
 
+/// Hysteria QUIC 端点缺省 UDP socket 账面（字节/端点）= **收发两方向**各 8 MiB
+/// （×2 内核记账）= 32 MiB（GH #230）。
+///
+/// 依据：hysteria 两端都经 `xray_transport::sockopt::bind_udp_endpoint` 建 socket，
+/// 其 `tune_udp_buffer` 对 **`SO_RCVBUF` 与 `SO_SNDBUF` 各**下发同一 8 MiB
+/// quic-go parity 下限（[`QUIC_UDP_DEFAULT_RECV_BUFFER_BYTES`]）——通用 QUIC 面旧簿
+/// 只记接收向，hysteria 端点因此少记一半。
+///
+/// **记账归属**：与 [`QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES`] 同口径——
+/// **缺省**只进 caps 栏（Linux `rmem_max`/`wmem_max` 钳制 ⇒ 按 32 MiB 预约占硬账会
+/// 误杀合法配置），**显式** `sockopt.receiveBufferSize` 由预算门按显式值 ×2 入硬账。
+pub const HYSTERIA_ENDPOINT_SOCKET_BOOKED_BYTES: usize =
+    QUIC_UDP_DEFAULT_RECV_BUFFER_BOOKED_BYTES * 2;
+
 /// QUIC **连接级接收窗**账面（字节/已建立连接）= 32 MiB（quinn
 /// `TransportConfig::receive_window`，**应用层真缓冲**）。
 ///
