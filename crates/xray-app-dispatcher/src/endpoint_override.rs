@@ -158,6 +158,11 @@ impl Reader for EndpointOverrideReader {
             }
         })
     }
+
+    /// 帧重写不改变读端身份（GH #122：mux client 的 pipe 判定须穿透改写层）。
+    fn is_pipe_reader(&self) -> bool {
+        self.inner.is_pipe_reader()
+    }
 }
 
 /// 下行帧来源改写 Writer（override → original）。

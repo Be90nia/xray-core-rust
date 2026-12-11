@@ -1774,6 +1774,11 @@ impl xray_buf::io::Reader for CachedReader {
             inner.read_multi_buffer().await
         })
     }
+
+    /// 嗅探缓存不改变读端身份（GH #122：mux client 的 pipe 判定须穿透 sniff 层）。
+    fn is_pipe_reader(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| inner.is_pipe_reader())
+    }
 }
 
 // ========== DialBridge：通用 Dial→Bridge adapter ==========
