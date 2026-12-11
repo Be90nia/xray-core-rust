@@ -62,6 +62,18 @@ const DRIVER_POLL_MS: u64 = 50;
 /// 栈内 UDP 会话队列（wireguard WG_UDP_QUEUE_CAP 同值 64）。
 const UDP_QUEUE_CAP: usize = 64;
 
+/// 源 UDP 会话表条目上限（票 #244）：1024 条 ≈ 8MiB 常驻读缓冲。每源一条 owner
+/// task（一条 `UdpDispatchSession` = 8KiB 常驻读缓冲 + 本表队列 + 双向 duplex），
+/// 无上限时 30 秒空闲窗内的源地址数只受对端包量约束。
+const UDP_MAX_SESSIONS: usize = 1024;
+
+/// 源 UDP 会话队列的**服务端聚合字节上限**（票 #244）：`UDP_QUEUE_CAP × mtu` 只封
+/// 单源（缺省 MTU 下 ~96KiB），源数相乘即无界。聚合上限给整个进程一个实际预算；
+/// 与隧道间转发队列 [`TUNNEL_TOTAL_QUEUE_BYTES`] 同口径但更小（单包小、会话多）：
+/// 缺省 MTU 下 ≥85 个满队源可同时在队。下游 `UdpDispatchSession` 的全局会话上限
+/// 只记它自己的常驻读缓冲与惰性 duplex，**不**计这里的命令队列。
+const UDP_TOTAL_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
 /// 栈内 UDP 会话空闲超时（秒；wireguard WG_UDP_SESSION_IDLE_SECS 同值 30）。
 const UDP_SESSION_IDLE_SECS: u64 = 30;
 
@@ -207,20 +219,21 @@ impl Validator {
 
 // ===== 隧道句柄与服务器 =====
 
-/// 隧道间转发队列的字节账本（票 #252）：每隧道上限 + 服务端聚合上限。
+/// 非阻塞队列的字节账本（票 #252 隧道间转发队列 / 票 #244 源 UDP 会话队列共用）：
+/// 单队列上限 + 服务端聚合上限。
 ///
 /// 入队前预扣、出队/丢弃时归还；原子计数使写泵（dequeue）与读泵（enqueue）无需
-/// 同一把锁。`total` 是全 server 共享的聚合账本，`queued`（在 [`TunnelQueue`] 里）
-/// 是单隧道账本。
+/// 同一把锁。`total` 是同一份预算的聚合账本，`queued`（在 [`TunnelQueue`] /
+/// [`UdpSessionEntry`] 里）是单队列账本。
 #[derive(Debug)]
-struct TunnelQueueBudget {
+struct QueueByteBudget {
     total: AtomicUsize,
     high_water: AtomicUsize,
     dropped: AtomicU64,
     total_cap: usize,
 }
 
-impl TunnelQueueBudget {
+impl QueueByteBudget {
     fn new(total_cap: usize) -> Arc<Self> {
         Arc::new(Self {
             total: AtomicUsize::new(0),
@@ -276,20 +289,20 @@ struct TunnelQueue {
     queued: Arc<AtomicUsize>,
     /// 单隧道字节上限 = `TUNNEL_QUEUE_SIZE × mtu`（512 个 MTU 满包）。
     per_tunnel_cap: usize,
-    budget: Arc<TunnelQueueBudget>,
+    budget: Arc<QueueByteBudget>,
 }
 
 impl TunnelQueue {
     fn new(
         tx: mpsc::Sender<Vec<u8>>,
         per_tunnel_cap: usize,
-        budget: Arc<TunnelQueueBudget>,
+        budget: Arc<QueueByteBudget>,
     ) -> Arc<Self> {
         Arc::new(Self { tx, queued: Arc::new(AtomicUsize::new(0)), per_tunnel_cap, budget })
     }
 
     /// 写泵持有的账本句柄（出队侧归还用；不含 sender）。
-    fn ledger(&self) -> (Arc<AtomicUsize>, Arc<TunnelQueueBudget>) {
+    fn ledger(&self) -> (Arc<AtomicUsize>, Arc<QueueByteBudget>) {
         (Arc::clone(&self.queued), Arc::clone(&self.budget))
     }
 
@@ -319,6 +332,19 @@ pub struct TunnelQueueStats {
     /// 历史峰值（聚合）。
     pub high_water_bytes: usize,
     /// 因单隧道/聚合上限或 channel 满被丢弃的包数。
+    pub dropped_packets: u64,
+}
+
+/// 源 UDP 会话表与命令队列的观测快照（票 #244）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpSessionStats {
+    /// 当前存活源会话数（上限 `UDP_MAX_SESSIONS`）。
+    pub sessions: usize,
+    /// 当前全部源队列在队字节。
+    pub queued_bytes: usize,
+    /// 历史峰值（聚合）。
+    pub high_water_bytes: usize,
+    /// 因单源/聚合字节上限、channel 满或会话表满载被丢弃的包数。
     pub dropped_packets: u64,
 }
 
@@ -384,9 +410,15 @@ pub struct MasqueServer {
     /// 本机栈（Go `s.dev` = wireguard.CreateNetTUN 产物对应面）。
     stack: Arc<tokio::sync::Mutex<PacketStack>>,
     /// 隧道转发队列的聚合字节账本（票 #252，全部隧道共享）。
-    queue_budget: Arc<TunnelQueueBudget>,
+    queue_budget: Arc<QueueByteBudget>,
     /// 单隧道转发队列字节上限 = `TUNNEL_QUEUE_SIZE × mtu`（票 #252）。
     tunnel_queue_bytes_per_tunnel: usize,
+    /// 栈内源 UDP 会话表（票 #244）：会话数 + 在队字节双上限，30s 空闲清扫。
+    udp_sessions: std::sync::Mutex<HashMap<smoltcp::wire::IpEndpoint, UdpSessionEntry>>,
+    /// 源 UDP 会话队列的聚合字节账本（票 #244，全部源共享）。
+    udp_budget: Arc<QueueByteBudget>,
+    /// 单源会话队列字节上限 = `UDP_QUEUE_CAP × mtu`（票 #244）。
+    udp_queue_bytes_per_session: usize,
     dispatch: Arc<dyn DispatchHandler>,
     /// §3.5.6 ①类托管：server 任务账本（driver loop + 隧道泵 + 栈桥）。
     scope: ComponentScope,
@@ -426,8 +458,11 @@ impl MasqueServer {
             local,
             tunnels: std::sync::Mutex::new(HashMap::new()),
             stack,
-            queue_budget: TunnelQueueBudget::new(TUNNEL_TOTAL_QUEUE_BYTES),
+            queue_budget: QueueByteBudget::new(TUNNEL_TOTAL_QUEUE_BYTES),
             tunnel_queue_bytes_per_tunnel: TUNNEL_QUEUE_SIZE.saturating_mul(settings.mtu),
+            udp_sessions: std::sync::Mutex::new(HashMap::new()),
+            udp_budget: QueueByteBudget::new(UDP_TOTAL_QUEUE_BYTES),
+            udp_queue_bytes_per_session: UDP_QUEUE_CAP.saturating_mul(settings.mtu),
             dispatch,
             scope,
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -501,6 +536,9 @@ impl MasqueServer {
         let mut map = self.tunnels.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         map.clear();
         drop(tunnels);
+        // 源 UDP 会话表一并摘除（票 #244）：sender 全 drop ⇒ owner task 收尾，
+        // 在队命令随 Drop 归还字节（账本回到基线）。
+        self.udp_sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     fn spawn_driver_loop(self: &Arc<Self>) {
@@ -509,9 +547,6 @@ impl MasqueServer {
             let mut timer = tokio::time::interval(Duration::from_millis(DRIVER_POLL_MS));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             timer.tick().await; // 消掉首个立即 tick
-            let udp_sessions: std::sync::Mutex<
-                HashMap<smoltcp::wire::IpEndpoint, UdpSessionEntry>,
-            > = std::sync::Mutex::new(HashMap::new());
             loop {
                 timer.tick().await;
                 let now = nanos_now();
@@ -532,14 +567,14 @@ impl MasqueServer {
                     }
                     // UDP → per-源会话（Go udp forwarder 对应面）。
                     for (dst, src, payload) in stack.drain_udp(now) {
-                        forward_udp_datagram(&server, &udp_sessions, dst, src, payload, now);
+                        forward_udp_datagram(&server, &server.udp_sessions, dst, src, payload, now);
                     }
                     // 老化清扫（wireguard 同款：UDP 会话 + TCP 监听槽）。
                     stack.sweep_udp(now, (UDP_SESSION_IDLE_SECS as i64) * 1_000_000_000);
                     stack.sweep_listens(now, (UDP_SESSION_IDLE_SECS as i64) * 1_000_000_000);
                 }
                 // UDP 会话表摘除（锁外判定过期）。
-                sweep_udp_sessions(&udp_sessions, now);
+                sweep_udp_sessions(&server.udp_sessions, now);
             }
         });
     }
@@ -556,6 +591,21 @@ impl MasqueServer {
             queued_bytes: self.queue_budget.total.load(Ordering::Relaxed),
             high_water_bytes: self.queue_budget.high_water.load(Ordering::Relaxed),
             dropped_packets: self.queue_budget.dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 源 UDP 会话表与命令队列快照（票 #244；O(会话数) 仅取表长，供运维观测）。
+    #[must_use]
+    pub fn udp_session_stats(&self) -> UdpSessionStats {
+        UdpSessionStats {
+            sessions: self
+                .udp_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            queued_bytes: self.udp_budget.total.load(Ordering::Relaxed),
+            high_water_bytes: self.udp_budget.high_water.load(Ordering::Relaxed),
+            dropped_packets: self.udp_budget.dropped.load(Ordering::Relaxed),
         }
     }
 
@@ -937,19 +987,77 @@ fn nanos_now() -> i64 {
 
 #[derive(Debug)]
 enum UdpCmd {
-    Send { dest: Destination, payload: Vec<u8> },
+    /// 一条待发送数据报；`_lease` 持有它在队期间的字节账（Drop 即归还）。
+    Send { dest: Destination, payload: Vec<u8>, _lease: UdpByteLease },
+}
+
+/// 在队数据报的字节租约（票 #244）：出队消费、队列关闭、会话关停、task 取消
+/// 任一形态都经 Drop **恰好一次**归还——不依赖 owner task 的退出路径。
+#[derive(Debug)]
+struct UdpByteLease {
+    budget: Arc<QueueByteBudget>,
+    queued: Arc<AtomicUsize>,
+    len: usize,
+}
+
+impl Drop for UdpByteLease {
+    fn drop(&mut self) {
+        self.budget.release(&self.queued, self.len);
+    }
 }
 
 #[derive(Debug)]
 struct UdpSessionEntry {
     cmd_tx: mpsc::Sender<UdpCmd>,
     last_used_nanos: i64,
+    /// 本源在队字节（per-源账本，租约 Drop 归还）。
+    queued: Arc<AtomicUsize>,
 }
 
 type UdpSessions = std::sync::Mutex<HashMap<smoltcp::wire::IpEndpoint, UdpSessionEntry>>;
 
+/// 入队未成功的原因（票 #244：非阻塞 drop-newest，禁无限等待者）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpDropReason {
+    /// 单源或聚合字节上限触顶（`reserve` 已记一次丢弃）。
+    Budget,
+    /// channel 满（`UDP_QUEUE_CAP` 包计数上限）。
+    QueueFull,
+    /// 会话已被 outbound 关闭。
+    QueueClosed,
+}
+
+/// 单条数据报入队（票 #244）：先预扣 per-源 + 聚合字节，再非阻塞投递。
+///
+/// 失败时字节账本不滞留（租约随命令 Drop）；预算拒发在 `reserve` 内记丢弃，
+/// channel 满/关的选择归调用方记。
+fn try_enqueue_datagram(
+    budget: &Arc<QueueByteBudget>,
+    entry: &UdpSessionEntry,
+    per_session_cap: usize,
+    dest: Destination,
+    payload: Vec<u8>,
+) -> Result<(), UdpDropReason> {
+    let len = payload.len();
+    if !budget.reserve(&entry.queued, per_session_cap, len) {
+        return Err(UdpDropReason::Budget);
+    }
+    let lease = UdpByteLease { budget: Arc::clone(budget), queued: Arc::clone(&entry.queued), len };
+    match entry.cmd_tx.try_send(UdpCmd::Send { dest, payload, _lease: lease }) {
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Full(_)) => Err(UdpDropReason::QueueFull),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(UdpDropReason::QueueClosed),
+    }
+}
+
 /// 单个 UDP 数据报路由（Go `udpConnectionHandler.HandlePacket` 对应面）：
 /// per-源命中即入队；未命中建会话（owner task 独占 UdpDispatchSession）。
+///
+/// 上限三层（票 #244）：包计数 = [`UDP_QUEUE_CAP`]，单源字节 =
+/// `UDP_QUEUE_CAP × mtu`，聚合字节 = [`UDP_TOTAL_QUEUE_BYTES`]，会话数 =
+/// [`UDP_MAX_SESSIONS`]。任一层触顶一律 **drop-newest**（丢当前包/拒新建），
+/// 既有源不受影响。首个数据报不占队列账（进 owner task 时即被消费，单包 ≤ mtu
+/// 且会话数有上限 ⇒ 天然有界）。
 #[allow(
     clippy::too_many_arguments,
     reason = "8/7 参：per-报文构造 = 4 次 Arc clone（UDP 快路新增分配），借用结构体无语义收益（wireguard 同款台账）"
@@ -971,21 +1079,29 @@ fn forward_udp_datagram(
     let mut map = sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(entry) = map.get_mut(&src) {
         entry.last_used_nanos = now;
-        match entry.cmd_tx.try_send(UdpCmd::Send { dest, payload }) {
-            Ok(()) => return,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                LOG.debug(format!(
-                    "masque udp: session queue full, packet dropped src={src} dst={dst:?}"
-                ));
-                return;
-            },
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                LOG.debug(format!(
-                    "masque udp: session closed by outbound, packet dropped src={src}"
-                ));
-            },
+        if let Err(reason) = try_enqueue_datagram(
+            &server.udp_budget,
+            entry,
+            server.udp_queue_bytes_per_session,
+            dest,
+            payload,
+        ) {
+            if reason != UdpDropReason::Budget {
+                server.udp_budget.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            LOG.debug(format!("masque udp: packet dropped src={src} dst={dst} reason={reason:?}"));
+            if reason == UdpDropReason::QueueClosed {
+                // outbound 已关：摘表，下一包按新源重建会话。
+                map.remove(&src);
+            }
         }
-        map.remove(&src);
+        return;
+    }
+    if map.len() >= UDP_MAX_SESSIONS {
+        server.udp_budget.dropped.fetch_add(1, Ordering::Relaxed);
+        LOG.warn(format!(
+            "masque udp: session table full ({UDP_MAX_SESSIONS}), new source rejected src={src}"
+        ));
         return;
     }
     let (cmd_tx, cmd_rx) = mpsc::channel(UDP_QUEUE_CAP);
@@ -993,7 +1109,10 @@ fn forward_udp_datagram(
     let dispatch = Arc::clone(&server.dispatch);
     let tag = server.tag.clone();
     let _ = server.scope.spawn(run_udp_session(dispatch, cmd_rx, stack, src, dest, payload, tag));
-    map.insert(src, UdpSessionEntry { cmd_tx, last_used_nanos: now });
+    map.insert(
+        src,
+        UdpSessionEntry { cmd_tx, last_used_nanos: now, queued: Arc::new(AtomicUsize::new(0)) },
+    );
 }
 
 /// UDP 会话 owner task（per-隧道内源；wireguard `run_wg_udp_session` 同构）。
@@ -1016,7 +1135,7 @@ async fn run_udp_session(
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => match cmd {
-                Some(UdpCmd::Send { dest, payload }) => {
+                Some(UdpCmd::Send { dest, payload, .. }) => {
                     reply_src = destination_to_endpoint(&dest).or(reply_src);
                     if session.send_packet(&dest, &payload).await.is_err() {
                         LOG.warn(format!("masque udp: send_packet failed src={inner_src}"));
@@ -1067,6 +1186,8 @@ fn destination_to_endpoint(dest: &Destination) -> Option<smoltcp::wire::IpEndpoi
 
 fn sweep_udp_sessions(sessions: &UdpSessions, now: i64) {
     let idle = (UDP_SESSION_IDLE_SECS as i64) * 1_000_000_000;
+    // 判定与摘除同持一把锁 ⇒ 期间被续用的条目（`last_used_nanos` 已在入队路径刷新）
+    // 不会被这条「过期」判据误删，无需世代号。
     let mut map = sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let expired: Vec<smoltcp::wire::IpEndpoint> = map
         .iter()
@@ -1297,7 +1418,7 @@ mod tests {
         assert_eq!(free_addrs(&server).len(), 4, "gate 已租走 1 条");
         // 模拟已注册后早退：表条目也必须随租约 Drop 摘除。
         let (queue_tx, _queue_rx) = mpsc::channel(1);
-        let queue = TunnelQueue::new(queue_tx, 1024, TunnelQueueBudget::new(1024));
+        let queue = TunnelQueue::new(queue_tx, 1024, QueueByteBudget::new(1024));
         server.tunnels.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(
             leased[0],
             Arc::new(TunnelHandle { queue, user_email: "u@t".into(), user_level: 0 }),
@@ -1316,7 +1437,7 @@ mod tests {
     /// 票 #252：单隧道字节上限 + 服务端聚合上限；出队归还后聚合预算可再用。
     #[tokio::test]
     async fn tunnel_queue_bounds_bytes_per_tunnel_and_aggregate() {
-        let budget = TunnelQueueBudget::new(100);
+        let budget = QueueByteBudget::new(100);
         let (tx1, mut rx1) = mpsc::channel(64);
         let q1 = TunnelQueue::new(tx1, 60, Arc::clone(&budget));
         let (tx2, _rx2) = mpsc::channel(64);
@@ -1345,7 +1466,7 @@ mod tests {
     /// 票 #252：channel 满（包计数上限）时 `try_send` 失败——预扣字节必须归还且记丢弃。
     #[tokio::test]
     async fn tunnel_queue_channel_full_releases_reserved_bytes() {
-        let budget = TunnelQueueBudget::new(1024);
+        let budget = QueueByteBudget::new(1024);
         let (tx, _rx) = mpsc::channel(1);
         let q = TunnelQueue::new(tx, 1024, Arc::clone(&budget));
         assert!(q.send(vec![0; 10]));
@@ -1359,7 +1480,7 @@ mod tests {
     /// 关闭，否则写泵任务永不退出（曾把 `Arc<TunnelQueue>`（含 tx）传给写泵）。
     #[tokio::test]
     async fn tunnel_queue_ledger_handle_does_not_keep_channel_open() {
-        let budget = TunnelQueueBudget::new(1024);
+        let budget = QueueByteBudget::new(1024);
         let (tx, mut rx) = mpsc::channel(4);
         let q = TunnelQueue::new(tx, 1024, Arc::clone(&budget));
         let (queued, ledger) = q.ledger();
@@ -1370,5 +1491,136 @@ mod tests {
         ledger.release(&queued, pkt.len());
         assert!(rx.recv().await.is_none(), "表内句柄全 drop 后写泵必须能退出");
         assert_eq!(budget.total.load(Ordering::Relaxed), 0, "残留字节必须归还");
+    }
+
+    /// 源 UDP 会话条目夹具（channel 上界 = `UDP_QUEUE_CAP`；receiver 即 owner task 面）。
+    fn udp_entry() -> (UdpSessionEntry, mpsc::Receiver<UdpCmd>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(UDP_QUEUE_CAP);
+        (
+            UdpSessionEntry { cmd_tx, last_used_nanos: 0, queued: Arc::new(AtomicUsize::new(0)) },
+            cmd_rx,
+        )
+    }
+
+    /// 入队用目的地址（只作载荷标签）。
+    fn udp_dest() -> Destination {
+        Destination::new(
+            Address::IPv4("1.1.1.1".parse().expect("addr")),
+            Port::new(53),
+            Network::UDP,
+        )
+    }
+
+    /// 票 #244：单源字节上限 + 聚合上限；出队（owner task 消费）即归还。
+    #[tokio::test]
+    async fn udp_session_queue_bounds_bytes_per_source_and_aggregate() {
+        let budget = QueueByteBudget::new(100);
+        let (e1, mut rx1) = udp_entry();
+        let (e2, _rx2) = udp_entry();
+
+        assert!(try_enqueue_datagram(&budget, &e1, 60, udp_dest(), vec![0; 40]).is_ok());
+        assert_eq!(
+            try_enqueue_datagram(&budget, &e1, 60, udp_dest(), vec![0; 30]),
+            Err(UdpDropReason::Budget),
+            "单源 70 > 60 必须拒"
+        );
+        assert!(try_enqueue_datagram(&budget, &e1, 60, udp_dest(), vec![0; 20]).is_ok());
+        assert_eq!(budget.total.load(Ordering::Relaxed), 60);
+        assert_eq!(e1.queued.load(Ordering::Relaxed), 60);
+        assert_eq!(budget.dropped.load(Ordering::Relaxed), 1);
+
+        assert!(try_enqueue_datagram(&budget, &e2, 60, udp_dest(), vec![0; 40]).is_ok());
+        assert_eq!(
+            try_enqueue_datagram(&budget, &e2, 60, udp_dest(), vec![0; 1]),
+            Err(UdpDropReason::Budget),
+            "聚合 101 > 100 必须拒"
+        );
+        assert_eq!(budget.high_water.load(Ordering::Relaxed), 100);
+        assert_eq!(budget.dropped.load(Ordering::Relaxed), 2);
+
+        // 出队即归还（租约随命令 Drop）：聚合与单源账本同步回填。
+        let cmd = rx1.try_recv().expect("首包可出队");
+        drop(cmd);
+        assert_eq!(budget.total.load(Ordering::Relaxed), 60);
+        assert_eq!(e1.queued.load(Ordering::Relaxed), 20, "单源账本亦归还");
+    }
+
+    /// 票 #244 公平性：吵闹源只能占满自己的配额，聚合余额仍留给别的源。
+    #[tokio::test]
+    async fn noisy_udp_source_cannot_take_other_sources_quota() {
+        let budget = QueueByteBudget::new(200);
+        let (noisy, _rn) = udp_entry();
+        let (quiet, _rq) = udp_entry();
+
+        assert!(try_enqueue_datagram(&budget, &noisy, 60, udp_dest(), vec![0; 60]).is_ok());
+        assert_eq!(
+            try_enqueue_datagram(&budget, &noisy, 60, udp_dest(), vec![0; 10]),
+            Err(UdpDropReason::Budget),
+            "吵闹源越界即丢（聚合还剩 140）"
+        );
+        assert!(
+            try_enqueue_datagram(&budget, &quiet, 60, udp_dest(), vec![0; 60]).is_ok(),
+            "安静源不得被吵闹源挤占"
+        );
+        assert_eq!(budget.total.load(Ordering::Relaxed), 120);
+    }
+
+    /// 票 #244 归还口径：会话关停（receiver drop = owner task 退出 / 清扫 / 停机
+    /// 后的同一终态）时在队命令随之 drop，账本回到基线。
+    #[tokio::test]
+    async fn udp_queue_bytes_return_to_baseline_on_session_teardown() {
+        let budget = QueueByteBudget::new(1024);
+        let (entry, rx) = udp_entry();
+        assert!(try_enqueue_datagram(&budget, &entry, 1024, udp_dest(), vec![0; 100]).is_ok());
+        assert_eq!(budget.total.load(Ordering::Relaxed), 100);
+
+        drop(rx);
+        assert_eq!(budget.total.load(Ordering::Relaxed), 0, "在队命令必须归还字节");
+        assert_eq!(entry.queued.load(Ordering::Relaxed), 0);
+    }
+
+    /// 票 #244：会话表满载 ⇒ 拒新（drop-newest），既有源不受影响；`close()` 摘表。
+    #[tokio::test]
+    async fn udp_session_table_cap_rejects_new_sources() {
+        let server = test_server();
+        let now = nanos_now();
+        {
+            let mut map =
+                server.udp_sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for i in 0..UDP_MAX_SESSIONS {
+                let (cmd_tx, _rx) = mpsc::channel(1);
+                let addr = smoltcp::wire::Ipv4Address::new(10, 0, (i >> 8) as u8, i as u8);
+                map.insert(
+                    smoltcp::wire::IpEndpoint {
+                        addr: smoltcp::wire::IpAddress::Ipv4(addr),
+                        port: 1000,
+                    },
+                    UdpSessionEntry {
+                        cmd_tx,
+                        last_used_nanos: now,
+                        queued: Arc::new(AtomicUsize::new(0)),
+                    },
+                );
+            }
+        }
+        assert_eq!(server.udp_session_stats().sessions, UDP_MAX_SESSIONS);
+
+        let src = smoltcp::wire::IpEndpoint {
+            addr: smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(192, 168, 1, 9)),
+            port: 40000,
+        };
+        let dst = smoltcp::wire::IpEndpoint {
+            addr: smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(1, 1, 1, 1)),
+            port: 53,
+        };
+        forward_udp_datagram(&server, &server.udp_sessions, dst, src, vec![0; 32], now);
+
+        let stats = server.udp_session_stats();
+        assert_eq!(stats.sessions, UDP_MAX_SESSIONS, "满载时不得新建会话");
+        assert_eq!(stats.dropped_packets, 1, "拒新必须记丢弃");
+        assert_eq!(stats.queued_bytes, 0, "被拒的包不占字节账");
+
+        server.close();
+        assert_eq!(server.udp_session_stats().sessions, 0, "close() 必须摘除源会话表");
     }
 }
