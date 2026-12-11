@@ -102,7 +102,9 @@ pub struct StackOptions {
     ///
     /// 切片1 不强制具体实现，调用方在切片2 注入平台特定设备。
     pub tun: Option<Box<dyn Tun>>,
-    /// 空闲连接超时。对应 Go `IdleTimeout time.Duration`。
+    /// 空闲连接超时。Rust 扩展（Go `TunConfig` 无此字段）。治理 TUN 运行期两处
+    /// 空闲回收：UDP full-cone 会话（sweeper）与 TCP 中继（双方向无数据即关）。
+    /// 0 = 立即到期（Go `signal.SetTimeout(0)` 语义）；超大值按 `i64` 纳秒饱和。
     pub idle_timeout: Duration,
     /// 设备名。JSON `"name"`，空/缺省 → `"xray0"`（Go infra/conf/tun.go:34-36）。
     pub name: String,
@@ -122,7 +124,9 @@ pub struct StackOptions {
     /// 自动路由表。JSON `"autoSystemRoutingTable"`。
     pub auto_system_routing_table: Vec<String>,
     /// 自动出口接口。JSON `"autoOutboundsInterface"`；
-    /// autoSystemRoutingTable 非空而未指定时归一化为 `"auto"`（Go infra/conf/tun.go:30-32）。
+    /// autoSystemRoutingTable 非空而**未指定**时归一化为 `"auto"`（Go
+    /// infra/conf/tun.go:30-32）。显式空串保留为 `Some("")` = 禁用绑定
+    /// （Go handler.go:130 只对非空值装 updater；GH #179）。
     pub auto_outbounds_interface: Option<String>,
     /// 系统 DNS 接管开关。JSON `"autoSystemDnsToGateway"`，默认 `false`
     /// （Go config.proto field 9；Linux/FreeBSD 语义，Windows 运行时忽略——Go 同）。
@@ -197,6 +201,8 @@ impl StackOptions {
             opts.auto_system_routing_table = str_list(arr, "autoSystemRoutingTable")?;
         }
         if let Some(s) = v.get("autoOutboundsInterface").and_then(|x| x.as_str()) {
+            // 显式空串保留（Go 只把 `nil` 当未设置）——运行期按禁用绑定处理，
+            // 不参与下面的 "auto" 归一化（GH #179）。
             opts.auto_outbounds_interface = Some(s.to_string());
         }
         // 系统 DNS 接管开关（Go config.proto field 9；默认 false=不接管）。
@@ -343,7 +349,8 @@ impl StackOptions {
     /// 从 prost `Config` 构造（7 字段 + Go `TunConfig.Build()` 归一化）。
     ///
     /// 对应 Go `infra/conf/tun.go:18-40`：
-    /// - `auto_system_routing_table` 非空且未指定 interface → `"auto"`
+    /// - `auto_system_routing_table` 非空且 interface 为空串 → `"auto"` （proto3 无
+    ///   nil/空串区分，空串按未设置处理；GH #179）
     /// - `name` 空 → `"xray0"`
     /// - `MTU` 0 → 1500
     ///
@@ -351,8 +358,8 @@ impl StackOptions {
     ///
     /// # Errors
     ///
-    /// `mtu` 超 `u16::MAX`（GH #169）或 `gateway` 含非 unicast/unspecified 地址
-    /// （GH #180）→ [`TunError::InvalidConfig`]。
+    /// `mtu` 超 `u16::MAX`（GH #169）、`gateway` 含不可解析 CIDR（GH #168）或
+    /// 非 unicast/unspecified 地址（GH #180）→ [`TunError::InvalidConfig`]。
     pub fn from_proto(p: &ProtoConfig) -> Result<Self> {
         let mut name = p.name.clone();
         let mut mtu = p.mtu;
@@ -466,17 +473,21 @@ fn gateway_addr_supported(addr: std::net::IpAddr) -> bool {
     smoltcp_addr.is_unicast() || smoltcp_addr.is_unspecified()
 }
 
-/// 逐个校验 gateway CIDR 的可路由性，错误带下标。
+/// 逐个校验 gateway CIDR：可解析 + prefix 在界内 + unicast/unspecified。
 ///
-/// 无法解析的 CIDR 不在此处拒绝（静默丢弃另案 GH #168）。
+/// 任一非空条目非法即整配置拒启（GH #168）：不再 `filter_map` 静默丢弃后
+/// 回落到合成 `10.0.0.1/24`。合成默认只在 gateway 列表**确实为空**时生效。
 fn validate_gateway(gateway: &[String]) -> Result<()> {
     for (i, g) in gateway.iter().enumerate() {
-        if let Some((addr, _)) = parse_ip_cidr(g) {
-            if !gateway_addr_supported(addr) {
-                return Err(TunError::InvalidConfig(format!(
-                    "gateway[{i}]: {addr} is not a unicast or unspecified address"
-                )));
-            }
+        let (addr, _) = parse_ip_cidr(g).ok_or_else(|| {
+            TunError::InvalidConfig(format!(
+                "gateway[{i}]: invalid CIDR {g:?} (expected address/prefix)"
+            ))
+        })?;
+        if !gateway_addr_supported(addr) {
+            return Err(TunError::InvalidConfig(format!(
+                "gateway[{i}]: {addr} is not a unicast or unspecified address"
+            )));
         }
     }
     Ok(())
@@ -1042,6 +1053,79 @@ mod tests {
             [r#"{"gateway":["10.0.0.1/24","fd00::1/64"]}"#, r#"{"gateway":["0.0.0.0/0","::/0"]}"#]
         {
             assert!(StackOptions::parse_json(json.as_bytes()).is_ok(), "{json}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn parse_json_rejects_malformed_gateway_cidr() {
+        // GH #168：坏条目整配置拒启，不再静默丢弃后回落到合成 10.0.0.1/24。
+        for bad in ["not-a-cidr", "10.0.0.1", "10.0.0.1/33", "fd00::1/129", "10.0.0.1/abc"] {
+            let json = format!(r#"{{"gateway":["{bad}"]}}"#);
+            let err = StackOptions::parse_json(json.as_bytes())
+                .err()
+                .expect("malformed gateway CIDR must reject");
+            let msg = err.to_string();
+            assert!(msg.contains("gateway[0]"), "{bad}: {msg}");
+            assert!(msg.contains("invalid CIDR"), "{bad}: {msg}");
+        }
+        // 混合列表：坏条目在非首位也点名下标与原文
+        let err = StackOptions::parse_json(br#"{"gateway":["10.0.0.1/24","not-a-cidr"]}"#)
+            .err()
+            .expect("malformed entry among valid ones must reject");
+        let msg = err.to_string();
+        assert!(msg.contains("gateway[1]") && msg.contains("not-a-cidr"), "{msg}");
+        // 空列表 = 没有配置网关 → 合成设备地址（仅此时回退）
+        let opts = StackOptions::parse_json(br#"{"gateway":[]}"#).expect("empty gateway list");
+        assert_eq!(opts.device_ipv4(), (std::net::Ipv4Addr::new(10, 0, 0, 1), 24));
+        assert_eq!(opts.local_cidrs().len(), 1, "empty gateway uses the synthetic device address");
+    }
+
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_rejects_malformed_gateway_cidr() {
+        let p = ProtoConfig { gateway: vec!["not-a-cidr".into()], ..ProtoConfig::default() };
+        let err = StackOptions::from_proto(&p).err().expect("malformed gateway must reject");
+        let msg = err.to_string();
+        assert!(msg.contains("gateway[0]") && msg.contains("invalid CIDR"), "{msg}");
+    }
+
+    #[test]
+    fn auto_outbounds_interface_empty_is_disabled_but_kept_distinct_from_absent() {
+        // GH #179：显式空串保留 Some("")（= 禁用），不被 routing table 归一化成 auto。
+        for json in [
+            r#"{"autoOutboundsInterface":""}"#,
+            r#"{"autoOutboundsInterface":"","autoSystemRoutingTable":["0.0.0.0/0"]}"#,
+        ] {
+            let opts = StackOptions::parse_json(json.as_bytes()).expect("empty interface");
+            assert_eq!(opts.auto_outbounds_interface.as_deref(), Some(""), "{json}");
+        }
+        // "auto" 与固定网卡名原样保留；缺省 + routing table 仍归一化为 "auto"
+        let auto = StackOptions::parse_json(br#"{"autoOutboundsInterface":"auto"}"#).unwrap();
+        assert_eq!(auto.auto_outbounds_interface.as_deref(), Some("auto"));
+        let fixed = StackOptions::parse_json(br#"{"autoOutboundsInterface":"eth0"}"#).unwrap();
+        assert_eq!(fixed.auto_outbounds_interface.as_deref(), Some("eth0"));
+        let implied =
+            StackOptions::parse_json(br#"{"autoSystemRoutingTable":["0.0.0.0/0"]}"#).unwrap();
+        assert_eq!(implied.auto_outbounds_interface.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn from_proto_interface_values_are_build_normalized() {
+        // proto3 无 nil/空串区分：空串 = 未设置，按 Go Build 归一化（routing
+        // table 非空 → auto）；"auto" 与固定名原样。
+        let empty = StackOptions::from_proto(&ProtoConfig::default()).unwrap();
+        assert_eq!(empty.auto_outbounds_interface, None);
+        let empty_with_routes = StackOptions::from_proto(&ProtoConfig {
+            auto_system_routing_table: vec!["0.0.0.0/0".into()],
+            ..ProtoConfig::default()
+        })
+        .unwrap();
+        assert_eq!(empty_with_routes.auto_outbounds_interface.as_deref(), Some("auto"));
+        for mode in ["auto", "eth0"] {
+            let p = ProtoConfig { auto_outbounds_interface: mode.into(), ..ProtoConfig::default() };
+            let opts = StackOptions::from_proto(&p).unwrap();
+            assert_eq!(opts.auto_outbounds_interface.as_deref(), Some(mode));
         }
     }
 
