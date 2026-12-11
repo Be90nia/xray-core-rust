@@ -9,8 +9,8 @@
 //!
 //! ## 与 Go 的语义对齐
 //!
-//! - `Counter::add` 返回**旧值**（Go `atomic.AddInt64` 返回新值，但 `Counter.Add` interface
-//!   注释明确 "returns the previous value"）
+//! - `Counter::add` 返回**新值**（Go `Counter.Add` 接口注释写 "returns the previous value"，但
+//!   `atomic.AddInt64` 实现返回更新后的值；运行期行为为准，GH #358）
 //! - `Counter::set` 返回**旧值**（Go `atomic.SwapInt64`）
 //! - `Manager::register_*` 在重名时返回 [`ManagerError::AlreadyRegistered`]， 对齐 Go 的
 //!   `errors.New("... already registered.")`
@@ -39,7 +39,7 @@ pub const FEATURE_STATS: &str = "stats";
 /// 对应 Go `features/stats.Counter`。原子操作，线程安全。
 /// - [`value`](Counter::value) → 当前值
 /// - [`set`](Counter::set) → 设新值，返回旧值
-/// - [`add`](Counter::add) → 加 delta，返回旧值
+/// - [`add`](Counter::add) → 加 delta，返回新值
 pub trait Counter: Send + Sync {
     /// 当前值。对应 Go `Counter.Value() int64`。
     fn value(&self) -> i64;
@@ -47,7 +47,8 @@ pub trait Counter: Send + Sync {
     /// 设新值返回旧值。对应 Go `Counter.Set(int64) int64`（用 `atomic.SwapInt64`）。
     fn set(&self, value: i64) -> i64;
 
-    /// 加 delta 返回旧值。对应 Go `Counter.Add(int64) int64`（注释明确 "previous value"）。
+    /// 加 delta 返回新值。对应 Go `Counter.Add(int64) int64`（`atomic.AddInt64`
+    /// 运行期返回更新后的值；Go 接口注释的 "previous value" 与实现矛盾，GH #358）。
     fn add(&self, delta: i64) -> i64;
 }
 

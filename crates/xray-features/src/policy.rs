@@ -202,18 +202,15 @@ pub struct SystemStats {
 const GO_DEFAULT_BUFFER_SENTINEL: i32 = -17;
 
 // Go `readDefaultBufferSize` 的 GOARCH 缺省表（policy.go:94-102）。
-// rustc 架构名映射：Go "arm64" = `aarch64`；mips64/mips64le 同报 `mips64`。
-#[cfg(any(target_arch = "arm", target_arch = "mips"))]
-const ARCH_DEFAULT_BUFFER_SIZE: i32 = 0;
-#[cfg(any(target_arch = "mips64", target_arch = "aarch64"))]
-const ARCH_DEFAULT_BUFFER_SIZE: i32 = 4 * 1024;
-#[cfg(not(any(
-    target_arch = "arm",
-    target_arch = "mips",
-    target_arch = "mips64",
-    target_arch = "aarch64"
-)))]
-const ARCH_DEFAULT_BUFFER_SIZE: i32 = 512 * 1024;
+// rustc 架构名映射：Go "arm64" = `aarch64`；mipsle/mips64le 同报 `mips`/`mips64`。
+/// arch 名 → GOARCH 缺省字节数（纯函数：CI 在任意架构可断言全表，不依赖 ARM 硬件，GH #565）。
+fn arch_default_buffer_size(arch: &str) -> i32 {
+    match arch {
+        "arm" | "mips" => 0,
+        "aarch64" | "mips64" => 4 * 1024,
+        _ => 512 * 1024,
+    }
+}
 
 /// `xray.ray.buffer.size` env 解析 + GOARCH 分支 → 默认 buffer size（字节）。
 ///
@@ -221,7 +218,7 @@ const ARCH_DEFAULT_BUFFER_SIZE: i32 = 512 * 1024;
 /// 在 `parse_xray_bufsize` 按 Go `GetValueAsInt` 的 int32 界收口（GH #665）。
 ///
 /// 规则：
-/// - `None` / 解析失败 / 显式 `-17` → 分架构缺省（`ARCH_DEFAULT_BUFFER_SIZE`）
+/// - `None` / 解析失败 / 显式 `-17` → 分架构缺省（`arch_default_buffer_size`）
 /// - `Some(0)` → `-1`（无限缓冲，Go `policy.go:91-93`）
 /// - 其他 → `int32(size) * 1024 * 1024`，**int32 回绕**同 Go 运行期算术
 #[must_use]
@@ -229,7 +226,7 @@ pub fn default_buffer_connection_from_env(env_mb: Option<i32>) -> i32 {
     match env_mb {
         // Go `readDefaultBufferSize` 的 `defaultValue` 哨兵：未设置/解析失败/溢出，
         // 以及显式写 `-17`，都走 GOARCH 缺省表。
-        None | Some(GO_DEFAULT_BUFFER_SENTINEL) => ARCH_DEFAULT_BUFFER_SIZE,
+        None | Some(GO_DEFAULT_BUFFER_SENTINEL) => arch_default_buffer_size(std::env::consts::ARCH),
         // -1 表示无限缓冲（Go `defaultBufferSize = -1`）。
         Some(0) => -1,
         // Go `int32(size) * 1024 * 1024`：int32 运行期算术，溢出静默回绕
@@ -413,8 +410,20 @@ mod tests {
     /// 都走 GOARCH 缺省，而不是 0 或负数回绕。
     #[test]
     fn test_default_buffer_env_sentinel_uses_arch_default() {
-        assert_eq!(default_buffer_connection_from_env(Some(-17)), ARCH_DEFAULT_BUFFER_SIZE);
-        assert_eq!(default_buffer_connection_from_env(None), ARCH_DEFAULT_BUFFER_SIZE);
+        let arch_default = arch_default_buffer_size(std::env::consts::ARCH);
+        assert_eq!(default_buffer_connection_from_env(Some(-17)), arch_default);
+        assert_eq!(default_buffer_connection_from_env(None), arch_default);
+    }
+    /// GH #565：GOARCH 映射全表可在任意架构验证（不依赖 ARM 硬件）。
+    /// 对应 Go `readDefaultBufferSize` 的 `arm`/`mips`→0、`arm64`/`mips64`→4 KiB、其余→512 KiB。
+    #[test]
+    fn test_arch_default_buffer_size_goarch_table() {
+        assert_eq!(arch_default_buffer_size("arm"), 0);
+        assert_eq!(arch_default_buffer_size("mips"), 0);
+        assert_eq!(arch_default_buffer_size("aarch64"), 4 * 1024);
+        assert_eq!(arch_default_buffer_size("mips64"), 4 * 1024);
+        assert_eq!(arch_default_buffer_size("x86_64"), 512 * 1024);
+        assert_eq!(arch_default_buffer_size("unknown-arch"), 512 * 1024);
     }
     /// 未设 env：按本机 GOARCH 分支取值（policy.go:94-102）。
     /// 本机 Windows x86_64 落入「其他」分支 → 512 KiB。

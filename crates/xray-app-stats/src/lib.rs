@@ -27,8 +27,9 @@
 //!
 //! ## 关键决策
 //!
-//! 1. **修正 features/stats.rs**：早期简化版 Counter::add/set 不返回旧值且缺
-//!    OnlineMap/Channel；重写对齐 Go 语义。`xray-app-dispatcher` 的 `Arc<dyn Counter>` 兼容（add
+//! 1. **修正 features/stats.rs**：早期简化版 Counter::add/set 不返回值且缺
+//!    OnlineMap/Channel；重写对齐 Go 语义（`add` 返回新值 = `atomic.AddInt64`，GH #358； `set`
+//!    返回旧值 = `SwapInt64`）。`xray-app-dispatcher` 的 `Arc<dyn Counter>` 兼容（add
 //!    调用忽略返回值）
 //! 2. **Channel 简化**：去掉 Go publisher mpsc + broadcast goroutine 双层结构， `publish`
 //!    直接同步遍历订阅者 `try_send`（blocking 模式失败时 spawn 重试 task）。 等价语义，更少抽象。
