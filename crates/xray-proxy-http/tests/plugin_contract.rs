@@ -152,7 +152,9 @@ async fn inbound_handler_produced_by_plugin() {
         .build()
         .expect("build");
 
-    let inbound = plugin.inbound_handler("http-in").expect("inbound handler");
+    let inbound = plugin
+        .inbound_handler("http-in", std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("inbound handler");
     assert_eq!(inbound.tag(), "http-in");
     assert!(plugin.built_config().expect("built").requires_auth(), "认证配置随插件注入");
 

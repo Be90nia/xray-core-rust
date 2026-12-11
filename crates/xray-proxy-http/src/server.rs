@@ -17,7 +17,10 @@ use std::{
     collections::HashMap,
     future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU16, Ordering},
+    },
     time::Duration,
 };
 
@@ -395,6 +398,12 @@ pub fn build_forwarded_request(
 pub struct HttpServer {
     tag: String,
     config: ServerConfig,
+    /// 配置的监听地址（由装配/插件边界注入；`start` 绑它，不再自造 loopback
+    /// 临时端口——GH #620）。端口 0 仅在配置显式要求时使用。
+    bind_addr: SocketAddr,
+    /// 实际绑定端口（`start` 成功后写入，`close` 归零）；`port()` 读它，
+    /// 与 async 账本解耦（同步方法读不了 async Mutex）。
+    local_port: AtomicU16,
     /// 监听器 + 本代组件账本（accept 环 + 每连接任务同账；ADR-0004 组件自有
     /// 账本）。`start` 每次新建一本 ⇒ 关闭后可重启（旧账本不会把新代拒之门外）；
     /// `close` = [`ComponentScope::drain`]：关闸 → abort 在途 → 等净。
@@ -405,26 +414,23 @@ pub struct HttpServer {
 }
 
 impl HttpServer {
-    /// 构造 HTTP 代理服务端。
+    /// 构造 HTTP 代理服务端。`bind_addr` 是配置的监听地址（装配/插件边界注入，
+    /// GH #620）；`start` 绑它而非自造 loopback 临时端口。
     #[must_use]
-    pub fn new(tag: impl Into<String>, config: ServerConfig) -> Self {
+    pub fn new(tag: impl Into<String>, config: ServerConfig, bind_addr: SocketAddr) -> Self {
         Self {
             tag: tag.into(),
             config,
+            bind_addr,
+            local_port: AtomicU16::new(0),
             slot: Mutex::new(None),
             log: LogFacade::new("http", vec![]),
         }
     }
 
-    /// 获取监听端口（start 后有效，否则返回 0）。对齐 `xray-proxy-socks` 同名方法。
+    /// 获取实际绑定端口（start 后有效，否则返回 0）。
     pub async fn bound_port(&self) -> u16 {
-        self.slot
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|(l, _)| l.local_addr().ok())
-            .map(|a| a.port())
-            .unwrap_or(0)
+        self.local_port.load(Ordering::SeqCst)
     }
 }
 
@@ -435,17 +441,17 @@ impl InboundHandler for HttpServer {
     }
 
     async fn start(&self) -> std::result::Result<(), InboundError> {
-        let addr: SocketAddr = "127.0.0.1:0"
-            .parse()
-            .map_err(|e| InboundError::ListenError(format!("invalid addr: {e}")))?;
+        // GH #620：绑配置地址（装配/插件边界注入），端口 0 仅在配置显式要求时
+        // 由 OS 选。bind 失败在登记/spawn 之前返回 ⇒ 无残留 accept 任务。
         let listener = Arc::new(
-            TcpListener::bind(addr)
+            TcpListener::bind(self.bind_addr)
                 .await
                 .map_err(|e| InboundError::ListenError(format!("bind failed: {e}")))?,
         );
         let bound = listener
             .local_addr()
             .map_err(|e| InboundError::ListenError(format!("local_addr: {e}")))?;
+        self.local_port.store(bound.port(), Ordering::SeqCst);
         self.log.info(format!("HTTP proxy server started tag={} addr={bound}", self.tag));
 
         let tag = self.tag.clone();
@@ -457,32 +463,32 @@ impl InboundHandler for HttpServer {
         let conns = scope.downgrade();
         // 任务内日志只持克隆门面（spawn 的 future 不得借用 self；socks 同款）。
         let log = self.log.clone();
-        scope
-            .spawn(async move {
-                loop {
-                    match listener_clone.accept().await {
-                        Ok((stream, peer)) => {
-                            let tag = tag.clone();
-                            let config = config.clone();
-                            let log_tag = tag.clone();
-                            if let Err(err) = conns.spawn(async move {
-                                handle_connection(stream, config, tag, peer).await;
-                            }) {
-                                log.debug(format!(
-                                    "http conn task rejected tag={log_tag} error={err}"
-                                ));
-                            }
-                        },
-                        Err(e) => {
-                            log.warn(format!("accept failed tag={tag} error={e}"));
-                            break;
-                        },
-                    }
+        if let Err(err) = scope.spawn(async move {
+            loop {
+                match listener_clone.accept().await {
+                    Ok((stream, peer)) => {
+                        let tag = tag.clone();
+                        let config = config.clone();
+                        let log_tag = tag.clone();
+                        if let Err(err) = conns.spawn(async move {
+                            handle_connection(stream, config, tag, peer).await;
+                        }) {
+                            log.debug(format!("http conn task rejected tag={log_tag} error={err}"));
+                        }
+                    },
+                    Err(e) => {
+                        log.warn(format!("accept failed tag={tag} error={e}"));
+                        break;
+                    },
                 }
-            })
-            .map_err(|err| {
-                InboundError::AcceptError(format!("http accept loop spawn rejected: {err}"))
-            })?;
+            }
+        }) {
+            // 登记前失败 ⇒ 回滚已写的绑定端口（不留「port() 有值但无 accept 任务」态）。
+            self.local_port.store(0, Ordering::SeqCst);
+            return Err(InboundError::AcceptError(format!(
+                "http accept loop spawn rejected: {err}"
+            )));
+        }
 
         *self.slot.lock().await = Some((listener, scope));
         Ok(())
@@ -495,6 +501,7 @@ impl InboundHandler for HttpServer {
         // 排空档（三段：关闸 → abort 在途 → 等净）：accept 环与已 accept 的
         // 客户端/CONNECT 任务一并取消（票 GH #611）。超时 ≠ 已终止 ⇒ 上报。
         let report = scope.drain(CLOSE_DRAIN_TIMEOUT).await;
+        self.local_port.store(0, Ordering::SeqCst);
         self.log.info(format!("HTTP proxy server closed tag={}", self.tag));
         if report.timed_out > 0 {
             return Err(InboundError::Closed(format!(
@@ -506,8 +513,9 @@ impl InboundHandler for HttpServer {
     }
 
     fn port(&self) -> u16 {
-        // 同步方法无法读 async Mutex; 返回 0 让调用方用 bound_port().await
-        0
+        // 同步方法读不了 async Mutex ⇒ 读绑定端口原子（GH #620：运行中返回真实
+        // 端口，未启动/已关闭返回 0，兑现 trait「未启动即 0」契约）。
+        self.local_port.load(Ordering::SeqCst)
     }
 }
 
@@ -2899,7 +2907,11 @@ mod tests {
     #[tokio::test]
     async fn start_close_releases_listener_port() {
         // 回归测试 68n: close 后 accept loop abort，端口释放
-        let server = HttpServer::new("test-close", ServerConfig::default());
+        let server = HttpServer::new(
+            "test-close",
+            ServerConfig::default(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
         server.start().await.unwrap();
         let port = server
             .slot
@@ -2952,7 +2964,11 @@ mod tests {
     /// 关闭后重启：每次 start 新建本代账本，旧账本闸关不得拒发新代 accept 环。
     #[tokio::test]
     async fn restart_after_close_binds_fresh_listener() {
-        let server = HttpServer::new("test-restart", ServerConfig::default());
+        let server = HttpServer::new(
+            "test-restart",
+            ServerConfig::default(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
         server.start().await.unwrap();
         assert!(server.bound_port().await > 0);
         server.close().await.unwrap();
@@ -2962,11 +2978,71 @@ mod tests {
         server.close().await.unwrap();
     }
 
+    // ===== GH #620：绑定配置地址（不再自造 loopback 临时端口）=====
+
+    /// 固定端口：`start` 必须绑配置端口，`port()` 报它（旧实现恒绑 127.0.0.1:0）。
+    #[tokio::test]
+    async fn start_binds_configured_fixed_port() {
+        // 先占端口再释放，取其号作「固定端口」目标（本地测试端口复用竞态可忽略）。
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixed = probe.local_addr().unwrap();
+        drop(probe);
+
+        let server = HttpServer::new("test-fixed", ServerConfig::default(), fixed);
+        server.start().await.unwrap();
+        assert_eq!(server.port(), fixed.port(), "start 必须绑配置端口");
+        let bound = server.slot.lock().await.as_ref().map(|(l, _)| l.local_addr().unwrap());
+        assert_eq!(bound, Some(fixed), "socket 绑定地址 = 配置地址");
+        server.close().await.unwrap();
+    }
+
+    /// 非 loopback 地址（通配 0.0.0.0）：socket 必须绑配置地址而非强制 127.0.0.1。
+    #[tokio::test]
+    async fn start_binds_configured_nonloopback_address() {
+        let want = SocketAddr::from(([0, 0, 0, 0], 0));
+        let server = HttpServer::new("test-wildcard", ServerConfig::default(), want);
+        server.start().await.unwrap();
+        let bound_ip = server.slot.lock().await.as_ref().unwrap().0.local_addr().unwrap().ip();
+        assert_eq!(bound_ip, std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), "必须绑配置的通配地址");
+        assert!(server.port() > 0);
+        server.close().await.unwrap();
+    }
+
+    /// 端口 0 显式配置：OS 选端口，须经 trait `port()` 可发现；关闭后归零。
+    #[tokio::test]
+    async fn explicit_port_zero_is_discoverable() {
+        let server = HttpServer::new(
+            "test-zero",
+            ServerConfig::default(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        server.start().await.unwrap();
+        let port = server.port();
+        assert!(port > 0, "端口 0 = OS 选，必须可从 port() 发现");
+        assert_eq!(server.bound_port().await, port, "port() 与 bound_port() 同源");
+        server.close().await.unwrap();
+        assert_eq!(server.port(), 0, "关闭后 port() 归零");
+    }
+
+    /// 端口被占：`start` 返 ListenError，且不登记 listener / 不留 accept 任务。
+    #[tokio::test]
+    async fn occupied_port_fails_start_without_accept_task() {
+        let holder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = holder.local_addr().unwrap();
+        let server = HttpServer::new("test-occupied", ServerConfig::default(), addr);
+
+        let err = server.start().await.expect_err("占用端口必须 bind 失败");
+        assert!(matches!(err, InboundError::ListenError(_)), "got {err:?}");
+        assert_eq!(server.port(), 0, "bind 失败不得写绑定端口");
+        assert!(server.slot.lock().await.is_none(), "bind 失败不得登记 listener/accept 任务");
+        drop(holder);
+    }
+
     // ===== 连接终结性测试（对齐 Go：CONNECT 终结，无 keep-alive 循环）=====
 
     /// 起 HttpServer 并返回 (server, 绑定端口)。server 需保活到断言结束。
     async fn start_server(config: ServerConfig) -> (HttpServer, u16) {
-        let server = HttpServer::new("test-ka", config);
+        let server = HttpServer::new("test-ka", config, SocketAddr::from(([127, 0, 0, 1], 0)));
         server.start().await.unwrap();
         let port = server
             .slot

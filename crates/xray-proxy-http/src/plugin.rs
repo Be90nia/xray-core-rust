@@ -104,10 +104,14 @@ impl HttpPlugin {
         })
     }
 
-    /// 插件产出：入站 handler（`InboundHandler` 实现与行为不变，
-    /// [`HttpServer::new`] 即构建接缝——server.rs 零 diff）。
-    pub fn inbound_handler(&self, tag: &str) -> Result<HttpServer, PluginError> {
-        Ok(HttpServer::new(tag, self.built_config()?.clone()))
+    /// 插件产出：入站 handler。`bind_addr` 是配置的监听地址（装配边界注入，
+    /// GH #620）——`HttpServer::start` 绑它，端口 0 仅在配置显式要求时由 OS 选。
+    pub fn inbound_handler(
+        &self,
+        tag: &str,
+        bind_addr: std::net::SocketAddr,
+    ) -> Result<HttpServer, PluginError> {
+        Ok(HttpServer::new(tag, self.built_config()?.clone(), bind_addr))
     }
 }
 

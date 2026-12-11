@@ -296,6 +296,20 @@ impl UdpDispatchSession {
         }
     }
 
+    /// 半关到 outbound 的请求流（上行结束信号）。
+    ///
+    /// 对应 Go inbound 的 `task.Close(link.Writer)`（如 vmess
+    /// `proxy/vmess/inbound/inbound.go` 的 `requestDonePost`）：上行（请求 chunk
+    /// 流）结束后关闭请求方向，让 outbound 感知 EOF 并按自身
+    /// `Timeouts.DownlinkOnly` 空闲窗收尾响应方向（freedom UDP 已实现该窗）。
+    /// 未建立 link 时无事可做（返回 `Ok`）。半关后不得再调 [`Self::send_packet`]。
+    pub async fn close_request(&mut self) -> io::Result<()> {
+        match self.inner.as_mut() {
+            Some(inner) => inner.req.shutdown().await,
+            None => Ok(()),
+        }
+    }
+
     /// 建立到 outbound 的 dispatch link（两条 duplex：请求/响应）。
     ///
     /// 并发会话数受 [`session_cap()`]（预算门按档位写入，未写入 = [`MAX_UDP_SESSIONS`]）

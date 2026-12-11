@@ -140,6 +140,14 @@ impl AeadCipher for BodyCipher {
 /// Pump 单次 read 缓冲（与 body_chunk `DEFAULT_PAYLOAD_SIZE` 对齐）。
 const PUMP_BUF: usize = 8192;
 
+/// VMess UDP 会话空闲淘汰时限（Go `transport/internet/udp/dispatcher.go`
+/// `getInboundRay` 的 `CancelAfterInactivity(..., time.Minute)`）。
+///
+/// 上行结束不再用固定 500ms 收尾窗（旧行为会把晚于 500ms 的回包静默丢弃，
+/// GH #548）：改为按该一分钟空闲窗存活，任一方向有活动即续期（Go vmess
+/// `requestDone`/`transferResponse` 的 `buf.UpdateActivity(timer)` 同款）。
+const VMESS_UDP_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// VMess inbound 服务入口。
 ///
 /// 绑定 `listener` 监听，每个连接 spawn 独立 task：
@@ -659,36 +667,50 @@ where
         let mut nonce_gen = ChunkNonceGenerator::new(&resp_iv, 12);
         let mut chunk_buf = Vec::with_capacity(PUMP_BUF + 96);
         let result: std::io::Result<()> = async {
-            // up 结束后仍保留收尾窗口：在途回包可能晚于终止 chunk 到达
-            //（Go 由 CancelAfterInactivity(ConnectionIdle) 管理，此处取短窗口）。
-            const UP_DONE_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
+            // 空闲淘汰（Go `transport/internet/udp/dispatcher.go`
+            // `CancelAfterInactivity(1min)`）：会话按 [`VMESS_UDP_IDLE`] 存活，
+            // 上行/下行任一方向有活动即续期（Go `buf.UpdateActivity(timer)` 同款），
+            // 取代旧「up EOF 后固定 500ms 收尾窗」（GH #548：>500ms 的回包被丢）。
+            let mut idle = Budget::tokio().deadline(VMESS_UDP_IDLE);
             let mut up_done = false;
             loop {
-                let incoming = if up_done {
-                    xray_frame::deadline::timeout(session.recv_packet(), UP_DONE_IDLE)
-                        .await
-                        .unwrap_or(Ok(None)) // 收尾窗口超时 → 会话结束
-                } else {
-                    tokio::select! {
-                        pkt = up_rx.recv() => {
-                            match pkt {
-                                Some(p) => {
-                                    // bd xahsj：建派发会话失败（典型：进程级 UDP 会话上限）
-                                    // 旧实现直接 break，一条日志都没有。
-                                    if let Err(e) = session.send_packet(&udp_dest, &p).await {
-                                        crate::VMESS_LOG.warn(format!(
-                                            "vmess udp dispatch session failed protocol=vmess \
-                                             dest={udp_dest} user={user_email} error={e}"
-                                        ));
-                                        break Ok(()); // dispatch link 已断，按正常结束收尾
-                                    }
-                                    continue;
+                let incoming = tokio::select! {
+                    // 上行包：仅上行未结束时参与；up EOF 后置 up_done 关掉该分支。
+                    pkt = up_rx.recv(), if !up_done => {
+                        match pkt {
+                            Some(p) => {
+                                // bd xahsj：建派发会话失败（典型：进程级 UDP 会话上限）
+                                // 旧实现直接 break，一条日志都没有。
+                                if let Err(e) = session.send_packet(&udp_dest, &p).await {
+                                    crate::VMESS_LOG.warn(format!(
+                                        "vmess udp dispatch session failed protocol=vmess \
+                                         dest={udp_dest} user={user_email} error={e}"
+                                    ));
+                                    break Ok(()); // dispatch link 已断，按正常结束收尾
                                 }
-                                None => { up_done = true; continue; }
+                                idle = Budget::tokio().deadline(VMESS_UDP_IDLE);
+                                continue;
+                            }
+                            None => {
+                                up_done = true;
+                                // Go `task.OnSuccess(requestDone, task.Close(link.Writer))`：
+                                // 半关到 outbound 的请求流，让其按自身 DownlinkOnly
+                                // 空闲窗收尾响应方向（不再用固定 500ms 本地截止）。
+                                if let Err(e) = session.close_request().await {
+                                    crate::VMESS_LOG.debug(format!(
+                                        "vmess udp close request link failed user={user_email} error={e}"
+                                    ));
+                                }
+                                continue;
                             }
                         }
-                        r = session.recv_packet() => r,
                     }
+                    r = session.recv_packet() => r,
+                    // 空闲淘汰：VMESS_UDP_IDLE 内无活动 → 会话结束。
+                    _ = xray_frame::deadline::timeout(
+                        std::future::pending::<()>(),
+                        idle.remaining(),
+                    ) => break Ok(()),
                 };
                 let (_source, payload) = match incoming {
                     Ok(Some(v)) => v,
@@ -710,6 +732,9 @@ where
                     break Err(e);
                 }
                 let _ = stream_w.flush().await;
+                // 下行活动续期空闲窗（Go `transferResponse` 的
+                // `buf.UpdateActivity(timer)`）。
+                idle = Budget::tokio().deadline(VMESS_UDP_IDLE);
             }
         }
         .await;
@@ -731,9 +756,19 @@ where
         result
     };
 
-    let (up_res, relay_res) = tokio::join!(up, relay);
-    up_res?;
-    relay_res
+    // 两侧互斥收尾（Go `task.Run`：一侧出错即取消另一侧）。上行认证/解码错误
+    // 立即上抛（不再等 relay 空闲窗）；上行正常终止（终止 chunk）后才等 relay
+    // 按空闲/DownlinkOnly 窗收尾。relay 先结束（空闲淘汰/outbound 关闭）则
+    // 丢弃 `up`（取消阻塞中的 chunk 读），避免半开会话把 pump 永久挂住。
+    tokio::pin!(up);
+    tokio::pin!(relay);
+    tokio::select! {
+        r = &mut up => {
+            r?;
+            (&mut relay).await
+        }
+        r = &mut relay => r,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1524,6 +1559,197 @@ mod tests {
         assert!(
             elapsed >= TLS_HANDSHAKE_TIMEOUT - std::time::Duration::from_millis(500),
             "窗未生效（清得太早，改前无界等待形态）: {elapsed:?}"
+        );
+    }
+
+    // ── GH #548：UDP 空闲策略（取代固定 500ms 收尾窗；虚钟可推进、内存 duplex）──
+
+    /// 按 `schedule` 逐次（相对前一次的延迟）写一个 XUDP 回包帧，随后保持响应
+    /// 方向打开，收尾交给会话空闲策略。
+    struct ScheduledResponder {
+        schedule: Vec<std::time::Duration>,
+        payload: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for ScheduledResponder {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ScheduledResponder").field("schedule", &self.schedule).finish()
+        }
+    }
+
+    impl DispatchHandler for ScheduledResponder {
+        fn tag(&self) -> &str {
+            "scheduled-responder"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            link: Link,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            let schedule = self.schedule.clone();
+            let payload = self.payload.clone();
+            Box::pin(async move {
+                let mut writer = link.writer;
+                for delay in schedule {
+                    tokio::time::sleep(delay).await;
+                    let frame = xudp_frame(&payload, true);
+                    let mut out = xray_buf::multi::MultiBuffer::new();
+                    out.merge_bytes(&frame);
+                    use xray_buf::io::Writer;
+                    if writer.write_multi_buffer(out).await.is_err() {
+                        return; // 响应方向已断
+                    }
+                }
+                let _keep_open = link.reader; // 保持 link 打开：收尾交给空闲策略
+                std::future::pending::<()>().await
+            })
+        }
+    }
+
+    /// 永不应答：保持 link 打开，验证一分钟空闲淘汰。
+    struct SilentDispatcher;
+
+    impl std::fmt::Debug for SilentDispatcher {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SilentDispatcher")
+        }
+    }
+
+    impl DispatchHandler for SilentDispatcher {
+        fn tag(&self) -> &str {
+            "silent"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            link: Link,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            Box::pin(async move {
+                let _link = link;
+                std::future::pending::<()>().await
+            })
+        }
+    }
+
+    /// outbound 立即关闭响应方向：验证 session 取消即刻收尾。
+    struct ClosingDispatcher;
+
+    impl std::fmt::Debug for ClosingDispatcher {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ClosingDispatcher")
+        }
+    }
+
+    impl DispatchHandler for ClosingDispatcher {
+        fn tag(&self) -> &str {
+            "closing"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            _link: Link,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// 内存 duplex 驱动一次 VMess UDP 会话：发一个 packet + 终止 chunk，读回
+    /// 完整响应 body（至终止 chunk/EOF），返回 (body, 从发 body 到读毕的耗时)。
+    async fn run_inmemory_udp_session(
+        handler: Arc<dyn DispatchHandler>,
+    ) -> (Vec<u8>, std::time::Duration) {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (validator, cmd_key) = make_validator_with_user();
+        let history = Arc::new(SessionHistory::new());
+        let server_task = xray_common::testing::spawn("vmess-udp-idle-inmemory", async move {
+            handle_connection(
+                server,
+                &handler,
+                &validator,
+                &history,
+                true,
+                xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        });
+
+        let session = ClientSession::new();
+        let dest = Destination::udp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(53));
+        let header = RequestHeader::new(VERSION, Command::Udp, dest, SecurityType::Aes128Gcm);
+        let sealed = session.encode_request_header(&header, &cmd_key).expect("encode header");
+        client.write_all(&sealed).await.expect("write header");
+        let _resp = session
+            .decode_response_header_async(&mut client)
+            .await
+            .expect("decode response header");
+
+        let started = tokio::time::Instant::now();
+        session
+            .encode_request_body_async(&header, b"ping", &mut client)
+            .await
+            .expect("encode request body");
+        let body = session
+            .decode_response_body_async(&header, &mut client)
+            .await
+            .expect("decode response body");
+        let elapsed = started.elapsed();
+
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server_task).await;
+        (body, elapsed)
+    }
+
+    /// 回包晚于 500ms（旧固定收尾窗会丢）但远在一分钟空闲窗内 → 必须投递。
+    #[tokio::test(start_paused = true)]
+    async fn udp_response_after_500ms_is_delivered() {
+        let handler: Arc<dyn DispatchHandler> = Arc::new(ScheduledResponder {
+            schedule: vec![std::time::Duration::from_millis(700)],
+            payload: b"late-pong".to_vec(),
+        });
+        let (body, elapsed) = run_inmemory_udp_session(handler).await;
+        assert_eq!(body, b"late-pong", ">500ms 的回包必须投递（旧 500ms 截止窗会丢弃）");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(700),
+            "回包确实晚于 500ms: {elapsed:?}"
+        );
+    }
+
+    /// 无回包会话：一分钟空闲窗到期才收尾（旧 500ms 会过早退出）。
+    #[tokio::test(start_paused = true)]
+    async fn udp_idle_session_expires_after_one_minute() {
+        let handler: Arc<dyn DispatchHandler> = Arc::new(SilentDispatcher);
+        let (body, elapsed) = run_inmemory_udp_session(handler).await;
+        assert!(body.is_empty(), "无回包会话应以终止 chunk 收尾: {body:?}");
+        assert!(
+            elapsed >= std::time::Duration::from_secs(59),
+            "必须按一分钟空闲窗淘汰（旧 500ms 会过早退出）: {elapsed:?}"
+        );
+    }
+
+    /// 回包活动续期空闲窗：两次回包间隔 50s（< 60s），第二次必须仍被投递。
+    #[tokio::test(start_paused = true)]
+    async fn udp_response_activity_refreshes_idle_deadline() {
+        let handler: Arc<dyn DispatchHandler> = Arc::new(ScheduledResponder {
+            schedule: vec![std::time::Duration::from_secs(50), std::time::Duration::from_secs(50)],
+            payload: b"pong".to_vec(),
+        });
+        let (body, elapsed) = run_inmemory_udp_session(handler).await;
+        assert_eq!(body, b"pongpong", "回包活动必须续期空闲窗: {body:?}");
+        assert!(elapsed >= std::time::Duration::from_secs(100), "第二次回包在 100s: {elapsed:?}");
+    }
+
+    /// outbound 关闭响应方向（显式取消）→ 立即收尾，不等空闲窗。
+    #[tokio::test(start_paused = true)]
+    async fn udp_outbound_close_ends_relay_promptly() {
+        let handler: Arc<dyn DispatchHandler> = Arc::new(ClosingDispatcher);
+        let (body, elapsed) = run_inmemory_udp_session(handler).await;
+        assert!(body.is_empty(), "outbound 关闭 → 终止 chunk");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "显式取消/关闭必须即刻收尾，不得等空闲窗: {elapsed:?}"
         );
     }
 }
