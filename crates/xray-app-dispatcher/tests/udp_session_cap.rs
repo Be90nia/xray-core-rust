@@ -42,7 +42,7 @@ fn dest() -> Destination {
     Destination::new(Address::IPv4(std::net::Ipv4Addr::LOCALHOST), Port::new(53), Network::UDP)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn establish_refuses_when_live_sessions_exceed_effective_cap() {
     // 预算门写入的生效上限 = 1 条（本测试自造：执行点读的就是这个全局）。
     assert_eq!(
@@ -71,4 +71,19 @@ async fn establish_refuses_when_live_sessions_exceed_effective_cap() {
         .send_packet(&dest(), b"third")
         .await
         .expect("槽位归还后必须能再建会话（LIVE_SESSIONS 记账不得泄漏）");
+
+    // GH #328：空闲终态必须归还会话槽位，且只归还一次（重复 `fetch_sub` 会让
+    // 计数下溢 ⇒ 下一条永远超限；不归还会让槽位永久泄漏）。
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    let err = third
+        .send_packet(&dest(), b"late")
+        .await
+        .expect_err("idle session must reject new datagrams");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    drop(third);
+    let mut fourth = UdpDispatchSession::new(Arc::new(NoopHandler::default()));
+    fourth
+        .send_packet(&dest(), b"fourth")
+        .await
+        .expect("idle terminal must return the slot exactly once");
 }

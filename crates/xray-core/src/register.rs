@@ -1000,6 +1000,12 @@ impl xray_app_dispatcher::fakednssniffer::FakeDnsEngine for FakeDnsEngineBridge 
     fn get_domain_from_fake_dns(&self, addr: &std::net::IpAddr) -> String {
         self.0.get_domain_from_fake_dns(*addr).unwrap_or_default()
     }
+
+    /// GH #268：池成员判定必须穿透桥接（Go `FakeDNSEngineRev0.IsIPInIPPool`）。
+    /// 默认 false 会让 `fakedns+others` 兜底（映射被 LRU 淘汰但 IP 仍属池）永久失效。
+    fn is_ip_in_ip_pool(&self, addr: &std::net::IpAddr) -> bool {
+        self.0.is_ip_in_pool(*addr)
+    }
 }
 
 /// 从 fakeDns Feature 引擎构造 dispatcher 侧引擎桥。
@@ -1611,6 +1617,51 @@ mod tests {
             bridged.get_domain_from_fake_dns(&std::net::IpAddr::from([8, 8, 8, 8])),
             "",
             "non-fake IP yields empty string"
+        );
+    }
+
+    /// GH #268：生产桥接必须转发池成员判定（Go `FakeDNSEngineRev0.IsIPInIPPool`），
+    /// 否则映射被淘汰但 IP 仍在 fake 池时 `fakedns+others` 兜底永久失效。
+    #[test]
+    fn fake_dns_engine_bridge_forwards_pool_membership() {
+        let cfg: xray_conf::app_config::FakeDnsConfig =
+            serde_json::from_slice(br#"{"ipPool":"198.18.0.0/15"}"#).unwrap();
+        let feature = FakeDnsFeature { holder: build_fake_dns_holder(&cfg).unwrap() };
+        let engine = feature.engine();
+        let ip = engine.get_fake_ip_for_domain("pool.example.com")[0];
+
+        let bridged = fake_dns_engine_bridge(engine);
+        assert!(
+            bridged.is_ip_in_ip_pool(&ip),
+            "in-pool fake IP must report true through the production bridge"
+        );
+        assert!(
+            !bridged.is_ip_in_ip_pool(&std::net::IpAddr::from([8, 8, 8, 8])),
+            "out-of-pool address must report false"
+        );
+    }
+
+    /// GH #268 验收：池内但映射已丢失（LRU 淘汰）的 fake IP 仍能被内容嗅探的
+    /// `fakedns+others` 兜底改写——桥接转发是这条 Go 恢复路径的前提。
+    #[test]
+    fn fake_dns_engine_bridge_reports_pool_membership_without_mapping() {
+        let cfg: xray_conf::app_config::FakeDnsConfig =
+            serde_json::from_slice(br#"{"ipPool":"198.18.0.0/15","poolSize":1}"#).unwrap();
+        let feature = FakeDnsFeature { holder: build_fake_dns_holder(&cfg).unwrap() };
+        let engine = feature.engine();
+        let evicted = engine.get_fake_ip_for_domain("evicted.example.com")[0];
+        // poolSize=1：再分配一次必然把上一条映射挤出 LRU（fake_ip 分配仍落在同池）。
+        let _ = engine.get_fake_ip_for_domain("replacement.example.com");
+
+        let bridged = fake_dns_engine_bridge(engine);
+        assert_eq!(
+            bridged.get_domain_from_fake_dns(&evicted),
+            "",
+            "evicted mapping must be gone (precondition of the fakedns+others path)"
+        );
+        assert!(
+            bridged.is_ip_in_ip_pool(&evicted),
+            "evicted fake IP must still be recognized as pool membership"
         );
     }
 
