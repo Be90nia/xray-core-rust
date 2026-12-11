@@ -24,8 +24,8 @@ rustls-native-certs = "0.8"
 rustls-pki-types = { workspace = true }
 
 # OCSP stapling（对应 Go crypto/x509 + ocsp；自动获取并装订 OCSP 响应到 TLS 握手）
-# bd yyoy9(a)：唯一消费者 `src/ocsp_stapling.rs` 整体 gated（feature default=[]，
-# 全仓无启用点）⇒ 声明为 optional，避免恒编译进 supply-chain 面。
+# 消费者 = `src/ocsp_stapling.rs`（GH #590 起进生产装配路径、`ocsp-stapling` feature 默认开）；
+# 仍保留 `optional` 以便 `--no-default-features` 出不装订的降级构建（无 reqwest/rasn 面）。
 ocsp-stapler = { workspace = true, optional = true }
 rustls-pemfile = "2"
 
@@ -73,7 +73,15 @@ tokio = { workspace = true, features = ["test-util"] }
 # 日志捕获（断言 echSockopt 的 WARN 真的发出且含键名；同 xray-proxy-vmess
 # plugin.rs 的 capture_log 配方）。
 tracing-subscriber = { workspace = true }
+# OCSP 测试夹具：用与 `ocsp-stapler` 同源的 rasn 族编出可解码的 OCSPResponse/AIA 扩展
+# （Cargo.lock 早已由 ocsp-stapler 引入 ⇒ 不新增 crate 入图），时间戳构造走 chrono 同族。
+rasn = "0.28"
+rasn-ocsp = "0.28"
+rasn-pkix = "0.28"
+chrono = "0.4"
 
 [features]
-default = []
+# `ocsp-stapling` 默认开：`certificates[].ocspStapling > 0` 的装订（GH #590）是生产语义，
+# 关掉会让配置项静默失效。`--no-default-features` 仍是不装订的降级构建。
+default = ["ocsp-stapling"]
 ocsp-stapling = ["dep:ocsp-stapler"]

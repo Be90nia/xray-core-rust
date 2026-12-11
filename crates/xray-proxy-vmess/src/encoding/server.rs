@@ -777,20 +777,65 @@ impl<'v> ServerSession<'v> {
     }
 }
 
-/// 检测 CPU 是否有 AES-GCM 硬件加速（对应 Go `HasAESGCMHardwareSupport`）。
+// ============================================================
+// AES-GCM 硬件加速判定（Go `common/protocol/headers.go` 的
+// `HasAESGCMHardwareSupport` 兼容表）
+// ============================================================
+//
+// 基线：XTLS/Xray-core@676eaf66（v26.11.9）`common/protocol/headers.go`：
+//
+// ```go
+// hasGCMAsmAMD64 = cpu.X86.HasAES && cpu.X86.HasPCLMULQDQ && cpu.X86.HasSSE41 && cpu.X86.HasSSSE3
+// hasGCMAsmARM64 = (cpu.ARM64.HasAES && cpu.ARM64.HasPMULL) || (GOOS == "darwin" && GOARCH == "arm64")
+// hasGCMAsmS390X = cpu.S390X.HasAES && cpu.S390X.HasAESCTR && cpu.S390X.HasGHASH
+// hasGCMAsmPPC64 = GOARCH == "ppc64" || GOARCH == "ppc64le"
+// ```
+//
+// 本仓只对齐 **Auto 选择**（`SecurityType::Auto` → AES-128-GCM / ChaCha20-Poly1305）；
+// 显式配置的算法不受影响。s390x/ppc64 保持 `false`（⇒ ChaCha20-Poly1305）：
+// Go 的 true 来自 **Go 自己的汇编实现**，而本仓 AEAD 后端（RustCrypto `aes`/`ghash`）
+// 的硬件路径只有 x86(`aes`+`pclmulqdq`) 与 aarch64(`aes`+`pmull`)，s390x/ppc64 一律走
+// 软件回退 ⇒ 在这两族架构上判 true 会**在软件实现上**启用 AES 并谎称"硬件加速"。
+// 另：s390x 的 MSA (AES/AESCTR/GHASH) 探测在 std 仍是 unstable
+// （`s390x_target_feature`，issue 150259），稳定构建无法查询。
+
+/// x86/x86_64 的判定（纯函数，便于按特征组合做表驱动测试）。
 ///
-/// AES-NI + PCLMULQDQ 指令同时存在才返回 true（Go 用 `cpu.X86.HasAES && cpu.X86.HasPCLMULQDQ`）。
+/// Go 的四个条件缺一不可——`SSE4.1`/`SSSE3` 是 Go 汇编 GCM 实现的前置（缺它们 Go 会
+/// 回退 ChaCha），只查 AES+PCLMULQDQ 会在老 CPU 上与 Go 选出不同算法。
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) fn x86_aes_gcm_supported(aes: bool, pclmul: bool, sse41: bool, ssse3: bool) -> bool {
+    aes && pclmul && sse41 && ssse3
+}
+
+/// aarch64 的判定（纯函数）。`darwin` 对应 Go 的 `GOOS == "darwin" && GOARCH == "arm64"`
+/// 无条件快路径（Apple Silicon 恒有 AES+PMULL）。
+#[cfg(any(test, target_arch = "aarch64"))]
+pub(crate) fn arm64_aes_gcm_supported(aes: bool, pmull: bool, darwin: bool) -> bool {
+    (aes && pmull) || darwin
+}
+
+/// 检测 CPU 是否有 AES-GCM 硬件加速（对应 Go `HasAESGCMHardwareSupport`）。
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) fn has_aes_gcm_hardware_support() -> bool {
-    std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq")
+    x86_aes_gcm_supported(
+        std::is_x86_feature_detected!("aes"),
+        std::is_x86_feature_detected!("pclmulqdq"),
+        std::is_x86_feature_detected!("sse4.1"),
+        std::is_x86_feature_detected!("ssse3"),
+    )
 }
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn has_aes_gcm_hardware_support() -> bool {
-    std::arch::is_aarch64_feature_detected!("aes")
-        && std::arch::is_aarch64_feature_detected!("neon")
+    arm64_aes_gcm_supported(
+        std::arch::is_aarch64_feature_detected!("aes"),
+        std::arch::is_aarch64_feature_detected!("pmull"),
+        cfg!(target_os = "macos"),
+    )
 }
 
+/// s390x / ppc64 / 其余架构：见上方基线注释——硬件路径不存在或 std 无法探测。
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn has_aes_gcm_hardware_support() -> bool {
     false
@@ -802,8 +847,41 @@ mod tests {
 
     #[test]
     fn aes_gcm_hardware_detection_is_callable() {
-        // 对应 Go HasAESGCMHardwareSupport — 运行时 AES-NI+PCLMULQDQ 检测
+        // 本机判定必须能跑通（Go `HasAESGCMHardwareSupport` 的运行时检测面）
         let _supported: bool = has_aes_gcm_hardware_support();
+    }
+
+    /// x86/x86_64 特征表：Go 要求 AES ∧ PCLMULQDQ ∧ SSE4.1 ∧ SSSE3 全中。
+    #[test]
+    fn x86_predicate_matches_go_requirements() {
+        for bits in 0u8..16 {
+            let (aes, pclmul, sse41, ssse3) =
+                (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            assert_eq!(
+                x86_aes_gcm_supported(aes, pclmul, sse41, ssse3),
+                aes && pclmul && sse41 && ssse3,
+                "aes={aes} pclmul={pclmul} sse41={sse41} ssse3={ssse3}"
+            );
+        }
+        // 票面回归：AES+PCLMULQDQ 但缺 SSE4.1/SSSE3（Westmere/老 Atom 一类）⇒ Go 回退 ChaCha
+        assert!(!x86_aes_gcm_supported(true, true, false, false));
+        assert!(!x86_aes_gcm_supported(true, true, true, false));
+        assert!(!x86_aes_gcm_supported(true, true, false, true));
+        assert!(x86_aes_gcm_supported(true, true, true, true));
+    }
+
+    /// aarch64 特征表：Go 要求 (AES ∧ PMULL) ∨ darwin/arm64。
+    #[test]
+    fn arm64_predicate_matches_go_requirements() {
+        assert!(arm64_aes_gcm_supported(true, true, false), "AES+PMULL ⇒ Go 选 AES-GCM");
+        assert!(
+            !arm64_aes_gcm_supported(true, false, false),
+            "只有 AES 没有 PMULL（票面点名的 NEON 误判）⇒ Go 回退 ChaCha"
+        );
+        assert!(!arm64_aes_gcm_supported(false, true, false));
+        assert!(!arm64_aes_gcm_supported(false, false, false));
+        assert!(arm64_aes_gcm_supported(false, false, true), "darwin/arm64 恒快路径");
+        assert!(arm64_aes_gcm_supported(true, true, true));
     }
 
     /// bd txtpo：周期清理的实质动作 = `retain_expired`（30s 任务只是驱动它）。
