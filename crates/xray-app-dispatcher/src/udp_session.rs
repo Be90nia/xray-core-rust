@@ -395,7 +395,15 @@ impl UdpDispatchSession {
                 None => break,
             };
             if n == 0 {
-                return Ok(None); // outbound 关闭
+                // 帧边界上的 EOF 才是正常收尾；残留半帧 = 响应流在帧中途截断（#127）
+                return if inner.start < inner.accum.len() {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "udp session: truncated xudp response frame at EOF",
+                    ))
+                } else {
+                    Ok(None)
+                };
             }
             // Go handleInput：响应读成功即 timer.Update（唯一的续期点）。
             idle.refresh();
@@ -600,6 +608,11 @@ fn frame_err(e: PacketError) -> xray_buf::io::Error {
     xray_buf::io::Error::ReadError(format!("xudp frame: {e}"))
 }
 
+/// 承载在帧中途 EOF：只有帧边界上的 EOF 才是干净结束（#127）。
+fn truncated_tail() -> xray_buf::io::Error {
+    xray_buf::io::Error::ReadError("xudp frame: truncated tail at EOF".to_string())
+}
+
 /// XUDP 上行拆帧器：把 Link 字节流切回逐包裸载荷。
 ///
 /// 帧完整落在单次输入内时**零拷贝**（直接在入参切片上切，仅回调切片）；
@@ -791,13 +804,22 @@ impl Reader for XudpUnframingReader {
                 }
                 let mut out = MultiBuffer::new();
                 // 残留半帧在补入更多字节前切不出东西 → 先读一批
-                let mb = self.inner.read_multi_buffer().await?;
+                let mb = match self.inner.read_multi_buffer().await {
+                    Ok(mb) => mb,
+                    // pipe 形态的 EOF 是 Err(Eof)：与空 MultiBuffer 同义，必须同样先查残留
+                    Err(xray_buf::io::Error::Eof) => {
+                        return if self.unframer.pending() {
+                            Err(truncated_tail())
+                        } else {
+                            Err(xray_buf::io::Error::Eof)
+                        };
+                    },
+                    Err(e) => return Err(e),
+                };
                 if mb.is_empty() {
                     // 内层 EOF：只有帧边界上才是干净 EOF；残留半帧 = 承载在帧中途截断（#127）
                     return if self.unframer.pending() {
-                        Err(xray_buf::io::Error::ReadError(
-                            "xudp frame: truncated tail at EOF".to_string(),
-                        ))
+                        Err(truncated_tail())
                     } else {
                         Ok(MultiBuffer::new())
                     };
@@ -805,10 +827,25 @@ impl Reader for XudpUnframingReader {
                 'bufs: for mut buf in mb.into_buffers() {
                     if self.unframer.pending() {
                         // 半帧路径：并入 accum 后整段切（拷贝）
-                        if let Err(e) = self.unframer.feed(buf.bytes(), |_, payload| {
-                            out.push(buffer_from_slice(payload));
+                        let mut target_err = None;
+                        if let Err(e) = self.unframer.feed(buf.bytes(), |meta, payload| {
+                            match xudp_frame_target(meta) {
+                                Ok(target) => {
+                                    // 逐包目标随载荷走（#123）：cone-NAT 复用不得改道
+                                    let mut payload = buffer_from_slice(payload);
+                                    if let Some(t) = target {
+                                        payload.set_udp(Some(t.to_udp_target()));
+                                    }
+                                    out.push(payload);
+                                },
+                                Err(e) => target_err = Some(e),
+                            }
                         }) {
                             // 坏帧：同批已切出的好帧照常交付，错误留给本批结束后返回（N-2）
+                            self.unframer.park_error(e);
+                            break 'bufs;
+                        }
+                        if let Some(e) = target_err {
                             self.unframer.park_error(e);
                             break 'bufs;
                         }
@@ -829,8 +866,22 @@ impl Reader for XudpUnframingReader {
                         };
                         match head {
                             Some(FrameHead::Data { header_len, data_len }) => {
+                                // 帧头里的逐包目标跟着载荷走（#123）；meta 段 =
+                                // 帧头去掉尾部 2B data_len
+                                let target = match xudp_frame_target(&buf.bytes()[..header_len - 2])
+                                {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        self.unframer.park_error(e);
+                                        break 'bufs;
+                                    },
+                                };
                                 buf.advance(header_len);
-                                out.push(buf.split_to(data_len));
+                                let mut payload = buf.split_to(data_len);
+                                if let Some(t) = target {
+                                    payload.set_udp(Some(t.to_udp_target()));
+                                }
+                                out.push(payload);
                             },
                             Some(FrameHead::Skip { frame_len }) => buf.advance(frame_len),
                             Some(FrameHead::End) => {
@@ -889,8 +940,11 @@ impl Writer for XudpFramingWriter {
                     mb.len()
                 )));
             }
+            // 逐包目标优先（#123）：mux 边界的会话目标只是关联上下文，
+            // 帧目标必须取本数据报携带的目标；缺省才回退会话目标。
+            let target = mb.iter().find_map(|b| b.udp()).map(Destination::from_udp_target);
             self.reframer
-                .write_header(mb.len(), None, &mut self.scratch)
+                .write_header(mb.len(), target.as_ref(), &mut self.scratch)
                 .map_err(|e| xray_buf::io::Error::WriteError(format!("xudp frame header: {e}")))?;
             let mut frame = Buffer::new();
             let written = frame.write_from(&self.scratch);
@@ -1135,7 +1189,15 @@ impl<C: AsyncWrite + Unpin> AsyncWrite for XudpWireConn<C> {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        // 写侧半帧残留 = 调用方写入了不完整 XUDP 帧；静默关线会把截断伪装成正常收尾（#127）
+        if this.unframer.pending() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "udp wire: truncated xudp frame at shutdown",
+            )));
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -2261,6 +2323,40 @@ pub(crate) mod tests {
         );
     }
 
+    /// #127：pipe 形态的 EOF 是 `Err(Eof)`（不是空 MultiBuffer）——残留半帧同样
+    /// 必须报截断，干净边界上的 Eof 原样传播。
+    #[tokio::test]
+    async fn truncated_tail_with_pipe_eof_is_an_error() {
+        let frame = data_frame(2, b"payload");
+        for cut in [1, 5, 10, frame.len() - 1] {
+            let (r, mut w) = xray_buf::pipe::new();
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(&frame[..cut]);
+            w.write_multi_buffer(mb).await.expect("seed partial frame");
+            w.close().expect("close pipe");
+            let mut reader = XudpUnframingReader::new(Box::new(r));
+            let (got, terminal) = drain_fast_reader(&mut reader).await;
+            assert!(got.is_empty(), "cut={cut}");
+            assert!(
+                matches!(&terminal, Terminal::Err(m) if m.contains("truncated")),
+                "cut={cut}: {terminal:?}"
+            );
+        }
+
+        let (r, mut w) = xray_buf::pipe::new();
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&frame);
+        w.write_multi_buffer(mb).await.expect("seed full frame");
+        w.close().expect("close pipe");
+        let mut reader = XudpUnframingReader::new(Box::new(r));
+        let (got, terminal) = drain_fast_reader(&mut reader).await;
+        assert_eq!(got, vec![b"payload".to_vec()]);
+        assert!(
+            matches!(&terminal, Terminal::Err(m) if m == "eof"),
+            "clean boundary: {terminal:?}"
+        );
+    }
+
     /// GH #721：规范解析器 `read_packet` 与快路径读端对同一字节序列给出同一结论
     /// （载荷序列 + 终止结论），且与字节到达的分片方式无关。
     ///
@@ -2507,6 +2603,98 @@ pub(crate) mod tests {
             "离群大包后容量必须收回到下限，实际 {}",
             conn.rbuf.capacity()
         );
+    }
+
+    /// #127（写侧）：半帧留在拆帧器里就收尾 = 截断被伪装成正常关线，必须报错。
+    #[tokio::test]
+    async fn wire_conn_write_shutdown_surfaces_pending_partial_frame() {
+        use tokio::io::AsyncWriteExt;
+        let (inner, _peer) = tokio::io::duplex(4096);
+        let mut conn = XudpWireConn::new(inner, udp_dest([8, 8, 8, 8], 53));
+
+        let frame = data_frame(2, b"partial");
+        assert_eq!(conn.write(&frame[..1]).await.expect("接受半帧字节"), 1);
+        let err = conn.shutdown().await.expect_err("半帧收尾必须报截断");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("truncated"), "{err}");
+    }
+
+    /// #127（写侧对照）：完整帧后收尾是干净关闭。
+    #[tokio::test]
+    async fn wire_conn_write_shutdown_after_complete_frame_is_clean() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (inner, mut peer) = tokio::io::duplex(4096);
+        let mut conn = XudpWireConn::new(inner, udp_dest([8, 8, 8, 8], 53));
+
+        let frame = data_frame(2, b"whole");
+        conn.write_all(&frame).await.expect("整帧写入");
+        conn.shutdown().await.expect("整帧收尾是干净关闭");
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        while let Ok(n) = peer.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, [&[0x00, 0x05u8][..], b"whole"].concat(), "wire 帧 `[2B len][payload]`");
+    }
+
+    /// #127（读侧）：wire 帧声明长度未满足就 EOF = 截断，不得当干净关闭。
+    #[tokio::test]
+    async fn wire_conn_read_surfaces_truncated_wire_frame() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (inner, mut peer) = tokio::io::duplex(4096);
+        let mut conn = XudpWireConn::new(inner, udp_dest([8, 8, 8, 8], 53));
+
+        peer.write_all(&[0x00, 0x0a, 1, 2, 3]).await.expect("seed truncated wire frame");
+        peer.shutdown().await.expect("peer close");
+        let mut buf = [0u8; 16];
+        let err = conn.read(&mut buf).await.expect_err("截断 wire 帧必须报错");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    /// #127（会话读侧）：响应流在帧中途 EOF 必须报错，不能当 outbound 正常关闭。
+    #[tokio::test]
+    async fn recv_packet_surfaces_truncated_response_frame_at_eof() {
+        struct PartialThenClose;
+
+        impl std::fmt::Debug for PartialThenClose {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("PartialThenClose")
+            }
+        }
+
+        impl DispatchHandler for PartialThenClose {
+            fn tag(&self) -> &str {
+                "partial-then-close"
+            }
+
+            fn dispatch(&self, _dest: &Destination, link: Link) -> crate::default::PinFuture<()> {
+                Box::pin(async move {
+                    use xray_buf::io::{Reader, Writer};
+                    let (mut reader, mut writer) = (link.reader, link.writer);
+                    let _ = reader.read_multi_buffer().await;
+                    // 只发半个响应帧（帧头 6B 的前 3B）后关闭写端
+                    let mut out = MultiBuffer::new();
+                    let frame = udp_frame(b"reply", [1, 1, 1, 1], 53);
+                    out.merge_bytes(&frame[..3]);
+                    let _ = writer.write_multi_buffer(out).await;
+                    // 半关闭响应写端（SequentialWriter 的 shutdown 是 no-op，
+                    // 必须走 shutdown_flush 才真正 poll_shutdown 底层 duplex）
+                    let _ = writer.shutdown_flush().await;
+                })
+            }
+        }
+
+        let mut session = UdpDispatchSession::new(Arc::new(PartialThenClose));
+        session.send_packet(&udp_dest([8, 8, 8, 8], 53), b"q").await.unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), session.recv_packet())
+            .await
+            .expect("不得挂起")
+            .expect_err("半帧 EOF 必须报截断");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("truncated"), "{err}");
     }
 
     /// GH #721：outbound 在响应流里发了 End 且 link 仍开着——`recv_packet` 必须以

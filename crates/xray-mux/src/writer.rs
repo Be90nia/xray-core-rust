@@ -109,10 +109,13 @@ impl MuxWriter {
     ///
     /// GH #711：`followup` 由写入成功路径提交（[`Self::write_meta_only`] /
     /// [`Self::write_data`]）——先在构造期提交，会让「本地预检失败」也推进状态。
-    fn next_frame_meta(&self) -> FrameMetadata {
+    ///
+    /// `target`：本数据报的逐包目标（#123，来自 Buffer 元数据）；缺省回退会话目标。
+    /// cone-NAT 复用的会话目标只是关联上下文，不能当后续数据报的默认目标。
+    fn next_frame_meta(&self, target: Option<&Destination>) -> FrameMetadata {
         let status = if self.followup { SessionStatus::Keep } else { SessionStatus::New };
         let mut meta = FrameMetadata::new(self.id, status, Bitmask::default());
-        if let Some(dest) = &self.dest {
+        if let Some(dest) = target.or(self.dest.as_ref()) {
             meta.set_target(dest.clone());
         }
         if let Some(gid) = self.global_id {
@@ -132,7 +135,7 @@ impl MuxWriter {
     /// 仅写入元数据帧。
     /// 整帧单次落盘（Go writer.go:62-69 `WriteMultiBuffer({b})` 同形）。
     async fn write_meta_only(&mut self) -> Result<(), MuxError> {
-        let meta = self.next_frame_meta();
+        let meta = self.next_frame_meta(None);
         self.meta_scratch.clear();
         meta.write_bytes_into(&mut self.meta_scratch)
             .map_err(|e| MuxError::Io(format!("meta: {:?}", e)))?;
@@ -154,8 +157,12 @@ impl MuxWriter {
         }
     }
 
-    /// 写入元数据+数据帧。
-    async fn write_data(&mut self, data: MultiBuffer) -> Result<(), MuxError> {
+    /// 写入元数据+数据帧。`target` = 本数据报的逐包目标（#123）。
+    async fn write_data(
+        &mut self,
+        data: MultiBuffer,
+        target: Option<Destination>,
+    ) -> Result<(), MuxError> {
         // GH #711：payload 长度是本地可判预检——必须在 New→Keep 提交之前完成，
         // 否则一次超限失败后的重试会把 Keep 当成首帧写出（对端收到未知会话的 Keep）。
         let data_len = u16::try_from(data.len()).map_err(|_| {
@@ -165,7 +172,7 @@ impl MuxWriter {
                 u16::MAX
             ))
         })?;
-        let mut meta = self.next_frame_meta();
+        let mut meta = self.next_frame_meta(target.as_ref());
         meta.set_option(OPTION_DATA);
         let result =
             write_meta_with_frame(&mut self.writer, meta, data, data_len, &mut self.meta_scratch)
@@ -205,7 +212,10 @@ impl MuxWriter {
                     None => break,
                 }
             };
-            self.write_data(chunk).await?;
+            // 逐包目标随载荷走（#123）：mux wire 段的 Buffer 元数据来自
+            // XudpUnframingReader，Keep 帧必须用它而不是会话首包目标。
+            let target = chunk.iter().find_map(|b| b.udp()).map(Destination::from_udp_target);
+            self.write_data(chunk, target).await?;
         }
         Ok(())
     }
@@ -415,7 +425,7 @@ mod tests {
     #[test]
     fn test_next_frame_meta_first_is_new() {
         let w = create_mux_writer(TransferType::Stream);
-        let meta = w.next_frame_meta();
+        let meta = w.next_frame_meta(None);
         assert_eq!(meta.session_status(), SessionStatus::New);
         // GH #711：构造不提交状态（首帧写出成功才推进）。
         assert!(!w.is_followup());
@@ -425,14 +435,14 @@ mod tests {
     fn test_next_frame_meta_subsequent_is_keep() {
         let mut w = create_mux_writer(TransferType::Stream);
         w.followup = true; // 首帧已成功写出（write_data 成功路径）
-        let meta = w.next_frame_meta();
+        let meta = w.next_frame_meta(None);
         assert_eq!(meta.session_status(), SessionStatus::Keep);
     }
 
     #[test]
     fn test_response_writer_first_meta_is_keep() {
         let w = create_response_writer(TransferType::Stream);
-        let meta = w.next_frame_meta();
+        let meta = w.next_frame_meta(None);
         assert_eq!(meta.session_status(), SessionStatus::Keep);
     }
 
@@ -482,7 +492,7 @@ mod tests {
     #[test]
     fn test_meta_contains_dest() {
         let w = create_mux_writer(TransferType::Stream);
-        let meta = w.next_frame_meta();
+        let meta = w.next_frame_meta(None);
         assert!(meta.target().is_some());
         assert_eq!(meta.target().unwrap().network(), Network::TCP);
     }
@@ -490,7 +500,7 @@ mod tests {
     #[test]
     fn test_response_writer_no_dest() {
         let w = create_response_writer(TransferType::Stream);
-        let meta = w.next_frame_meta();
+        let meta = w.next_frame_meta(None);
         assert!(meta.target().is_none());
     }
 

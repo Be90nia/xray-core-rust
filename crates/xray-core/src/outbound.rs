@@ -2193,9 +2193,23 @@ async fn dispatch_dns_link(
         loop {
             let chunk = match tokio::time::timeout(timeout, link.reader.read_multi_buffer()).await {
                 Ok(Ok(mb)) if !mb.is_empty() => mb,
-                Ok(Ok(_)) => return, // EOF：会话关闭
+                // EOF：会话关闭。帧边界上才是干净结束；accum 残留 = 承载在帧中途截断（#127）
+                Ok(Ok(_)) => {
+                    if !accum.is_empty() {
+                        tracing::warn!(tag = %tag, "dns udp: truncated XUDP frame at EOF, closing");
+                    }
+                    return;
+                },
                 Ok(Err(e)) => {
-                    tracing::warn!(tag = %tag, "dns udp read: {e}");
+                    match &e {
+                        xray_buf::io::Error::Eof if !accum.is_empty() => {
+                            tracing::warn!(
+                                tag = %tag,
+                                "dns udp: truncated XUDP frame at EOF, closing"
+                            );
+                        },
+                        _ => tracing::warn!(tag = %tag, "dns udp read: {e}"),
+                    }
                     return;
                 },
                 Err(_) => return, // 空闲超时

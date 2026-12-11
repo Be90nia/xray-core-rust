@@ -38,7 +38,35 @@ pub struct Buffer {
     /// UDP 目的地覆盖，对应 Go `buf.Buffer.UDP`。
     /// 当 Buffer 承载 UDP 数据时，此字段记录目标地址，
     /// 用于 UDP NAT 和 endpoint override 场景。
-    udp: Option<std::net::SocketAddr>,
+    udp: Option<UdpTarget>,
+}
+
+/// 逐包 UDP 目标，对应 Go `buf.Buffer.UDP`（`*net.Destination`）。
+///
+/// `xray-buf` 不能依赖 `xray-common`（依赖方向相反），故用独立形态：
+/// IP 目标零分配；域名目标保留主机名，避免把逐包目标降成不完整的
+/// `SocketAddr`（XUDP 帧头可带域名目标，cone-NAT 复用不得改道）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UdpTarget {
+    /// IP 目标（IPv4/IPv6 统一形态）。
+    Ip(std::net::SocketAddr),
+    /// 域名目标。
+    Domain { host: String, port: u16 },
+}
+
+impl From<std::net::SocketAddr> for UdpTarget {
+    fn from(addr: std::net::SocketAddr) -> Self {
+        Self::Ip(addr)
+    }
+}
+
+impl std::fmt::Display for UdpTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ip(addr) => write!(f, "{addr}"),
+            Self::Domain { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
 }
 
 /// 原地 seal 窗口：[`Buffer::seal_window`] 借出的两块**同一分配内相邻**可变切片。
@@ -525,8 +553,8 @@ impl Buffer {
     /// 对应 Go 的 `buf.Buffer.UDP`。
     /// 当 Buffer 承载 UDP 数据时，此字段记录目标地址。
     #[inline]
-    pub fn udp(&self) -> Option<std::net::SocketAddr> {
-        self.udp
+    pub fn udp(&self) -> Option<&UdpTarget> {
+        self.udp.as_ref()
     }
 
     /// 设置 UDP 目的地覆盖。
@@ -534,7 +562,7 @@ impl Buffer {
     /// 对应 Go 的 `buf.Buffer.UDP = dest`。
     /// 用于 UDP NAT 和 endpoint override 场景。
     #[inline]
-    pub fn set_udp(&mut self, dest: Option<std::net::SocketAddr>) {
+    pub fn set_udp(&mut self, dest: Option<UdpTarget>) {
         self.udp = dest;
     }
 
@@ -1150,14 +1178,14 @@ mod tests {
     fn test_udp_set_and_get() {
         let mut buf = Buffer::new();
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
-        buf.set_udp(Some(addr));
-        assert_eq!(buf.udp(), Some(addr));
+        buf.set_udp(Some(addr.into()));
+        assert_eq!(buf.udp(), Some(&UdpTarget::Ip(addr)));
     }
 
     #[test]
     fn test_udp_cleared_on_clear() {
         let mut buf = Buffer::new();
-        buf.set_udp(Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9090))));
+        buf.set_udp(Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9090)).into()));
         buf.clear();
         assert!(buf.udp().is_none());
     }
@@ -1166,7 +1194,7 @@ mod tests {
     fn test_udp_cleared_on_release() {
         let _g = init();
         let mut buf = Buffer::new();
-        buf.set_udp(Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9090))));
+        buf.set_udp(Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9090)).into()));
         buf.release();
         assert!(buf.udp().is_none());
     }
@@ -1174,7 +1202,7 @@ mod tests {
     #[test]
     fn test_udp_not_carried_to_split() {
         let mut buf = Buffer::from_bytes(BytesMut::from("hello world"));
-        buf.set_udp(Some(std::net::SocketAddr::from(([192, 168, 1, 1], 53))));
+        buf.set_udp(Some(std::net::SocketAddr::from(([192, 168, 1, 1], 53)).into()));
         let front = buf.split_to(5);
         // Split buffer 不继承 udp（新 Buffer 从 split 产生，语义上属于不同的数据包）
         assert!(front.udp().is_none());
