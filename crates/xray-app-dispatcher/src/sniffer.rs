@@ -433,6 +433,12 @@ fn parse_client_hello_from_handshake(
     if hello_body.len() < extensions_end {
         return Err(SniffError::NeedMoreData);
     }
+    // GH #331（Go tls/sniff.go `extensionsLength != len(data)`）：声明长度必须
+    // 吃满 ClientHello body 剩余字节；尾部有多余字节 = 结构性畸形，永久放弃，
+    // 不得把畸形长度归一成可用 SNI 交给路由。
+    if hello_body.len() > extensions_end {
+        return Ok(None);
+    }
 
     // 遍历 extensions 查找 SNI (type 0x0000)
     let mut ext_offset = offset;
@@ -446,6 +452,13 @@ fn parse_client_hello_from_handshake(
             // SNI extension: server_name_list = list_length(2) + entry*
             // entry = name_type(1) + name_length(2) + name
             if ext_len < 2 || ext_offset + ext_len > extensions_end {
+                return Ok(None);
+            }
+            // GH #331（Go tls/sniff.go `len(d) != namesLen`）：server_name_list
+            // 声明长度必须精确等于 extension 载荷剩余字节，短/长都永久放弃。
+            let list_len =
+                u16::from_be_bytes([hello_body[ext_offset], hello_body[ext_offset + 1]]) as usize;
+            if ext_len - 2 != list_len {
                 return Ok(None);
             }
             // va51⑥：逐条目容错（Go tls/sniff.go:93-123）——首个 host_name
@@ -1604,6 +1617,54 @@ mod tests {
             .sniff(&wrap_record(&build_client_hello_with_sni_entries(&entries)))
             .expect("ok");
         assert!(result.is_none(), "空 SNI 不应产出嗅探结果");
+    }
+
+    /// GH #331（Go `extensionsLength != len(data)`）：extensions_len 短于剩余字节
+    /// （extension 块之后有多余字节）→ 结构性畸形，永久拒绝，不得产出 SNI。
+    #[test]
+    fn tls_sniff_extension_length_shorter_than_remaining_rejected() {
+        let mut hello = build_client_hello_with_sni_entries(&[(0, b"trailing.example.com")]);
+        let (ext_len_pos, _) = hello_length_field_offsets(&hello);
+        let declared = u16::from_be_bytes([hello[ext_len_pos], hello[ext_len_pos + 1]]) - 1;
+        hello[ext_len_pos..ext_len_pos + 2].copy_from_slice(&declared.to_be_bytes());
+        let result = TlsSniffer.sniff(&wrap_record(&hello)).expect("ok");
+        assert!(result.is_none(), "trailing bytes after extension block must be rejected");
+    }
+
+    /// GH #331：extensions_len 长于剩余字节 → 截断语义（NeedMoreData 重试）
+    #[test]
+    fn tls_sniff_extension_length_longer_than_remaining_needs_more_data() {
+        let mut hello = build_client_hello_with_sni_entries(&[(0, b"short.example.com")]);
+        let (ext_len_pos, _) = hello_length_field_offsets(&hello);
+        let declared = u16::from_be_bytes([hello[ext_len_pos], hello[ext_len_pos + 1]]) + 1;
+        hello[ext_len_pos..ext_len_pos + 2].copy_from_slice(&declared.to_be_bytes());
+        let result = TlsSniffer.sniff(&wrap_record(&hello));
+        assert!(matches!(result, Err(SniffError::NeedMoreData)));
+    }
+
+    /// GH #331（Go `len(d) != namesLen`）：server_name_list 声明长度必须精确等于
+    /// extension 载荷剩余字节，短/长都不产出 SNI。
+    #[test]
+    fn tls_sniff_sni_list_length_mismatch_rejected() {
+        for delta in [-1i16, 1] {
+            let mut hello = build_client_hello_with_sni_entries(&[(0, b"list.example.com")]);
+            let (_, list_len_pos) = hello_length_field_offsets(&hello);
+            let declared = u16::from_be_bytes([hello[list_len_pos], hello[list_len_pos + 1]]);
+            let patched = (i32::from(declared) + i32::from(delta)) as u16;
+            hello[list_len_pos..list_len_pos + 2].copy_from_slice(&patched.to_be_bytes());
+            let result = TlsSniffer.sniff(&wrap_record(&hello)).expect("ok");
+            assert!(result.is_none(), "server_name_list length delta {delta} must be rejected");
+        }
+    }
+
+    /// 返回 hello 内 `extensions_len` 与 SNI `server_name_list` 长度字段的字节偏移
+    /// （布局由 [`build_client_hello_with_sni_entries`] 固定；GH #331 用例原地改写）。
+    fn hello_length_field_offsets(hello: &[u8]) -> (usize, usize) {
+        let mut o = 4 + 2 + 32; // handshake header + version + random
+        o += 1 + hello[o] as usize; // session_id
+        o += 2 + u16::from_be_bytes([hello[o], hello[o + 1]]) as usize; // cipher suites
+        o += 1 + hello[o] as usize; // compression methods
+        (o, o + 2 + 4) // extensions_len / SNI(name_type 2 + ext_len 2) list len
     }
 
     /// TLS record layer 包装（content_type + version + length）
