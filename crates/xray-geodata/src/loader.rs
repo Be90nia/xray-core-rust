@@ -168,8 +168,14 @@ fn seek_body<R: Read + Seek>(reader: &mut R, code: &str) -> Result<u64, LoaderEr
         }
         remaining -= 1;
 
-        // 解码 body 长度（同时记账 varint 字节数）
-        let (body_len, varint_len) = decode_varint(reader)?;
+        // 解码 body 长度（同时记账 varint 字节数）。tag 之后 EOF = 长度声明被截断
+        // （dangling tag），按截断报 Malformed，不得落成 Io/NotFound（GH #429）。
+        let (body_len, varint_len) = decode_varint(reader).map_err(|e| match e {
+            LoaderError::Io(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                malformed("truncated entry: body length varint cut off".to_string())
+            },
+            other => other,
+        })?;
         remaining = remaining.checked_sub(varint_len as u64).ok_or_else(|| {
             malformed(format!("body length varint exceeds file size: {body_len}"))
         })?;
@@ -555,7 +561,15 @@ fn read_bytes_bounded<R: Read>(
     let len =
         usize::try_from(len).map_err(|_| malformed("geosite field length overflows usize"))?;
     let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    // 字段预算已核对，这里 EOF 只可能是 reader 物理短读（如 seek(End) 之后文件被
+    // 截短）：按截断报 Malformed，不泄漏为 Io（GH #429 截断语义）。
+    reader.read_exact(&mut buf).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            malformed("geosite entry truncated")
+        } else {
+            LoaderError::Io(e)
+        }
+    })?;
     *remaining -= len as u64;
     Ok(buf)
 }
@@ -899,11 +913,14 @@ mod tests {
     }
 
     /// 截断 / 坏 varint：fail-visible（Malformed），不静默返回空 GeoSite。
+    ///
+    /// fixture 必须带 `code="CN"` 前缀，`seek` 才会选中这条 entry——否则返回
+    /// `NotFound` 是正确行为（entry 里没有 CN），测不到解码器。
     #[test]
     fn stream_site_rejects_truncated_entry() {
-        // 外层 entry: body = [0x12(domain), 0x05(len), 0x0a,0x03,'a','b'] ——
-        // domain 声明 5 字节，body 只剩 4 字节。
-        let data = [0x0a, 0x06, 0x12, 0x05, 0x0a, 0x03, b'a', b'b'];
+        // body = code "CN" + domain 字段声明 6 字节，entry 内只剩 4 字节：
+        // 外层长度自洽（seek 放行），截断只能由解码器按字段预算识别。
+        let data = [0x0a, 0x0a, 0x0a, 0x02, b'C', b'N', 0x12, 0x06, 0x0a, 0x03, b'a', b'b'];
         let mut cursor = io::Cursor::new(&data[..]);
         let err = find_geo_site_stream(&mut cursor, "CN", "").unwrap_err();
         assert!(matches!(err, LoaderError::Malformed { .. }), "unexpected: {err:?}");
@@ -913,6 +930,164 @@ mod tests {
         let mut cursor = io::Cursor::new(&data[..]);
         let err = find_geo_site_stream(&mut cursor, "CN", "").unwrap_err();
         assert!(matches!(err, LoaderError::Malformed { .. }), "unexpected: {err:?}");
+
+        // 对照（CI 首版 fixture 的形态）：entry 的 body 以 domain 字段开头、没有
+        // code="CN" 前缀 ⇒ 它不是 CN 条目，`seek` 报 NotFound 是正确行为，且与
+        // 平台/read 分片无关。断言它不是为了放宽，而是把「为什么必须带 code 前缀」
+        // 钉在测试里。
+        let data = [0x0a, 0x06, 0x12, 0x05, 0x0a, 0x03, b'a', b'b'];
+        let err = find_geo_site_stream(&mut io::Cursor::new(&data[..]), "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::NotFound { .. }), "no code prefix: {err:?}");
+    }
+
+    /// 每次最多交付 1 字节的 `Read + Seek`：解码器不得依赖「一次 read 读满」。
+    struct OneByteAtATime<'a> {
+        data: &'a [u8],
+        pos: u64,
+    }
+
+    impl Read for OneByteAtATime<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() || self.pos >= self.data.len() as u64 {
+                return Ok(0);
+            }
+            buf[0] = self.data[self.pos as usize];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    impl Seek for OneByteAtATime<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let len = self.data.len() as u64;
+            self.pos = match pos {
+                SeekFrom::Start(n) => n,
+                SeekFrom::Current(n) => (self.pos as i64 + n) as u64,
+                SeekFrom::End(n) => (len as i64 + n) as u64,
+            };
+            Ok(self.pos)
+        }
+    }
+
+    /// 合法单条目 dat：code "CN" + 1 个 domain（type=1，value="abc"）。
+    fn valid_site_dat() -> Vec<u8> {
+        let body = [0x0a, 0x02, b'C', b'N', 0x12, 0x07, 0x08, 0x01, 0x12, 0x03, b'a', b'b', b'c'];
+        let mut dat = vec![0x0a, body.len() as u8];
+        dat.extend_from_slice(&body);
+        dat
+    }
+
+    /// 截断识别与 read 分片无关：逐字节 reader 下，除了「0 字节 = 列表为空 ⇒
+    /// NotFound」，每一个截断点都报 `Malformed`，不会落成 NotFound；完整 fixture
+    /// 必须是 `Ok` 且解码正确。
+    #[test]
+    fn stream_site_truncation_is_independent_of_read_chunking() {
+        let dat = valid_site_dat();
+        for cut in 0..dat.len() {
+            let mut reader = OneByteAtATime { data: &dat[..cut], pos: 0 };
+            let err = find_geo_site_stream(&mut reader, "CN", "").expect_err("truncated must err");
+            if cut == 0 {
+                assert!(matches!(err, LoaderError::NotFound { .. }), "cut 0: {err:?}");
+            } else {
+                assert!(
+                    matches!(err, LoaderError::Malformed { .. }),
+                    "cut {cut}: truncation must be Malformed, got {err:?}"
+                );
+            }
+        }
+
+        let mut reader = OneByteAtATime { data: &dat, pos: 0 };
+        let site =
+            find_geo_site_stream(&mut reader, "CN", "").expect("complete fixture must decode");
+        assert_eq!(site.code, "CN");
+        assert_eq!(site.domain.len(), 1);
+        assert_eq!((site.domain[0].r#type, site.domain[0].value.as_str()), (1, "abc"));
+    }
+
+    /// 三个具名截断点，且都发生在**另一条完整 entry 之后**（证明条目边界之后的
+    /// 截断不会被当成「列表正常结束」）：
+    /// - 切断外层长度 varint（CN 只剩 tag）；
+    /// - 切断 domain payload；
+    /// - 截断点在 CN 条目边界之后（CN 完整，尾随半条 entry）⇒ 对照必须 `Ok`。
+    #[test]
+    fn stream_site_truncation_points_after_an_entry_boundary() {
+        let us = [0x0a, 0x04, 0x0a, 0x02, b'U', b'S'];
+        let cn = valid_site_dat();
+        let mut dat = us.to_vec();
+        dat.extend_from_slice(&cn);
+        let cn_at = us.len();
+
+        // ① CN 只剩外层 tag：长度 varint 被切断。
+        let mut reader = OneByteAtATime { data: &dat[..cn_at + 1], pos: 0 };
+        let err = find_geo_site_stream(&mut reader, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "varint cut: {err:?}");
+
+        // ② 切在 domain value payload 中间。
+        let mut reader = OneByteAtATime { data: &dat[..dat.len() - 2], pos: 0 };
+        let err = find_geo_site_stream(&mut reader, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "payload cut: {err:?}");
+
+        // ③ 截断点在 CN 条目边界之后：CN 自身完整，尾随半条 entry 不影响它。
+        dat.extend_from_slice(&[0x0a, 0x05, 0x0a]);
+        let mut reader = OneByteAtATime { data: &dat, pos: 0 };
+        let site = find_geo_site_stream(&mut reader, "CN", "").expect("CN entry is complete");
+        assert_eq!(site.code, "CN");
+        assert_eq!(site.domain.len(), 1);
+        assert_eq!(site.domain[0].value, "abc");
+    }
+
+    /// `seek(End)` 报告的长度大于实际可读字节（取长之后文件被截短）。
+    struct OversizedReader<'a> {
+        data: &'a [u8],
+        declared_len: u64,
+        pos: u64,
+    }
+
+    impl Read for OversizedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let offset = self.pos as usize;
+            if buf.is_empty() || offset >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - offset);
+            buf[..n].copy_from_slice(&self.data[offset..offset + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for OversizedReader<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.pos = match pos {
+                SeekFrom::Start(n) => n,
+                SeekFrom::Current(n) => (self.pos as i64 + n) as u64,
+                SeekFrom::End(n) => (self.declared_len as i64 + n) as u64,
+            };
+            Ok(self.pos)
+        }
+    }
+
+    /// 字段预算（声明长度 > entry 内剩余字节）与 EOF（reader 物理短读）都报
+    /// `Malformed`，不泄漏为 `Io`、更不泄漏为 `NotFound`。
+    #[test]
+    fn stream_site_truncated_field_budget_and_eof_are_malformed() {
+        // 预算判定：声明 6 字节、entry 内只剩 4 字节。
+        let over_declared =
+            [0x0a, 0x0a, 0x0a, 0x02, b'C', b'N', 0x12, 0x06, 0x0a, 0x03, b'a', b'b'];
+        let mut reader = OneByteAtATime { data: &over_declared, pos: 0 };
+        let err = find_geo_site_stream(&mut reader, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "budget: {err:?}");
+
+        // EOF 判定：各层长度声明自洽（按 declared_len 校验通过），但 value payload
+        // 物理缺失（"abc" 只剩 "a"）。
+        let whole = valid_site_dat();
+        let mut reader = OversizedReader {
+            data: &whole[..whole.len() - 2],
+            declared_len: whole.len() as u64,
+            pos: 0,
+        };
+        let err = find_geo_site_stream(&mut reader, "CN", "").unwrap_err();
+        assert!(matches!(err, LoaderError::Malformed { .. }), "eof: {err:?}");
     }
 
     /// 无效 UTF-8 的 value 与 Go `errInvalidUTF8` 同口径报错。
