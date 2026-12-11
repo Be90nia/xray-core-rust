@@ -10,7 +10,7 @@
 //! 对应 Go `app/stats/`：
 //! - `counter.go` → [`counter::Counter`]（AtomicI64，对应 `atomic.AddInt64/SwapInt64`）
 //! - `online_map.go` → [`online_map::OnlineMap`]（refcount + 跳过 localhost）
-//! - `channel.go` → [`channel::StatsChannel`]（mpsc + Vec 订阅者，简化版无内部 goroutine）
+//! - `channel.go` → [`channel::StatsChannel`]（有界准入队列 + 单 std worker 线程 fan-out）
 //! - `stats.go` → [`manager::Manager`]（`RwLock<HashMap>`，含 Start/Close）
 //! - `command/command.go` → [`command::DefaultStatsService`]（编排 + trait，gRPC 注册留给上层）
 //! - `features/stats/stats.go` 接口层（[`xray_features::stats`]）已重写对齐 Go
@@ -31,8 +31,10 @@
 //!    OnlineMap/Channel；重写对齐 Go 语义（`add` 返回新值 = `atomic.AddInt64`，GH #358； `set`
 //!    返回旧值 = `SwapInt64`）。`xray-app-dispatcher` 的 `Arc<dyn Counter>` 兼容（add
 //!    调用忽略返回值）
-//! 2. **Channel 简化**：去掉 Go publisher mpsc + broadcast goroutine 双层结构， `publish`
-//!    直接同步遍历订阅者 `try_send`（blocking 模式失败时 spawn 重试 task）。 等价语义，更少抽象。
+//! 2. **Channel 准入/投递分离**（票 #353/#454）：单 std worker 线程 fan-out；发布端准入
+//!    有界（blocking 模式阻塞调用线程直到有空位，非阻塞模式硬上限触顶返回 typed
+//!    `Full`，绝不静默丢），订阅端投递满时等待、`close` 取消。worker 不依赖 Tokio runtime（`start`
+//!    在无 runtime 下也真正建出 worker，票 #361）。
 //! 3. **Manager 的 Start/Close 独立暴露**（不在 features::stats::Manager trait 中）： Go 通过
 //!    features.Feature 嵌入，Rust 端 Manager trait 不含 Start/Close， 由本 crate Manager
 //!    结构体额外提供方法

@@ -1065,6 +1065,10 @@ pub struct HttpProbeExecutor {
     /// true = 按状态码 200-399 判 alive（healthping 口径）；false = 收到合法
     /// HTTP 响应即 alive（plain observatory 口径，Go observer.go）。
     check_status: bool,
+    /// true = GET 排干响应体到完成再记录 RTT（burst healthping 口径，
+    /// Go `ping.go::MeasureDelay` 的 `io.Copy(io.Discard, resp.Body)`）；
+    /// false = 收到完整响应头即完成（plain observatory 口径）。#320
+    drain_get_body: bool,
     /// 713x6：探测 deadline 时间源；生产 `SystemClock`，测试可注入 `MockClock`。
     clock: Arc<dyn Clock>,
 }
@@ -1076,6 +1080,7 @@ impl HttpProbeExecutor {
             method: method.into(),
             timeout_ms,
             check_status: true,
+            drain_get_body: true,
             clock: Arc::new(SystemClock),
         }
     }
@@ -1098,6 +1103,7 @@ impl HttpProbeExecutor {
             method: "GET".to_string(),
             timeout_ms: 5_000,
             check_status: false,
+            drain_get_body: false,
             clock: Arc::new(SystemClock),
         }
     }
@@ -1165,10 +1171,28 @@ impl HttpProbeExecutor {
             .map_err(|_| format!("tls handshake timeout after {}ms", self.timeout_ms))?
             .map_err(|e| format!("tls handshake failed: {e}"))?;
             let mut tls = tls;
-            http_probe_io(&mut tls, &self.method, url, &host, deadline, self.check_status).await?;
+            http_probe_io(
+                &mut tls,
+                &self.method,
+                url,
+                &host,
+                deadline,
+                self.check_status,
+                self.drain_get_body,
+            )
+            .await?;
         } else {
             let mut conn = xray_transport::connection::TcpConnection::new(stream);
-            http_probe_io(&mut conn, &self.method, url, &host, deadline, self.check_status).await?;
+            http_probe_io(
+                &mut conn,
+                &self.method,
+                url,
+                &host,
+                deadline,
+                self.check_status,
+                self.drain_get_body,
+            )
+            .await?;
         }
 
         Ok(start.elapsed().as_millis() as i64)
@@ -1191,6 +1215,9 @@ const MAX_STATUS_LINE_BYTES: usize = 8 * 1024;
 /// 再查 2xx-3xx（burst healthping 口径）；plain observatory 不查——
 /// Go observer.go:175-186，CDN 对 HEAD/非 2xx 的 405/403 不判死节点。
 /// `deadline` 是共享总预算（write/read 共用，Go Client.Timeout 口径）。
+/// `drain_body` 为 true 且 method 为 GET 时，把响应体读到 framing 终点（Content-Length
+/// 到量即停，否则读到 EOF）再返回——对齐 Go `ping.go::MeasureDelay` 的
+/// `io.Copy(io.Discard, resp.Body)`（#320）。plain observatory 传 false。
 async fn http_probe_io<S>(
     stream: &mut S,
     method: &str,
@@ -1198,6 +1225,7 @@ async fn http_probe_io<S>(
     host: &str,
     deadline: tokio::time::Instant,
     check_status: bool,
+    drain_body: bool,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1245,10 +1273,91 @@ where
     if check_status && !(200..400).contains(&status_code) {
         return Err(format!("http status {status_code}"));
     }
-    // head[head_end..] 是随同读入的响应体前缀。本函数只要求「响应头完整」，
-    // plain observatory 不排干 body（Go 侧同样是 Do 返回后立即 Close）；
-    // body 排干与这段剩余字节的移交属 #320。
+    // head[head_end..] 是随同读入的响应体前缀。burst healthping 的 GET 必须排干
+    // 响应体再记 RTT（Go `io.Copy(io.Discard, resp.Body)`，#320）；plain observatory
+    // 不排干（Go 侧 Do 返回后立即 Close）。
+    if drain_body && method.eq_ignore_ascii_case("GET") {
+        let body_prefix = &head[head_end..];
+        let content_length = parse_content_length(&head[..head_end]);
+        drain_response_body(stream, body_prefix, content_length, deadline).await?;
+    }
     Ok(())
+}
+
+/// 从响应头块提取 `Content-Length`（body 的分帧长度）。
+///
+/// 返回 `None` = 无 Content-Length 或 `Transfer-Encoding: chunked`（chunked 优先，
+/// 按 RFC 忽略 Content-Length）——两种情况都按「读到 EOF」处理（探测请求带
+/// `Connection: close`，合规服务端会在 body 后关闭）。`Some(n)` 时读到 n 字节即停，
+/// 不等 EOF，避免「Content-Length 已满足但服务端不关连接」被误判超时（#320）。
+fn parse_content_length(head: &[u8]) -> Option<usize> {
+    let mut content_length = None;
+    // 跳过状态行，逐头字段解析。
+    let mut lines = head.split(|&b| b == b'\n');
+    lines.next();
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = line[..colon].trim_ascii();
+        let value = line[colon + 1..].trim_ascii();
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if value.split(|&b| b == b',').any(|t| t.trim_ascii().eq_ignore_ascii_case(b"chunked"))
+            {
+                return None; // chunked 优先，忽略 Content-Length
+            }
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            content_length = std::str::from_utf8(value).ok().and_then(|s| s.parse().ok());
+        }
+    }
+    content_length
+}
+
+/// 排干响应体（#320）：`prefix` 是随响应头一起读入的 body 前缀。
+///
+/// - `content_length = Some(n)`：body 共 n 字节，前缀已含部分则只补足剩余；提前 EOF 判失败（Go
+///   `io.Copy` 对短体返回 `ErrUnexpectedEOF`）。
+/// - `None`：读到 EOF（`Connection: close` 框架）。
+///
+/// 全程共享 `deadline`（Go Client.Timeout 总预算），超时/读错误即探测失败。
+async fn drain_response_body<S>(
+    stream: &mut S,
+    prefix: &[u8],
+    content_length: Option<usize>,
+    deadline: tokio::time::Instant,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match content_length {
+        Some(len) => {
+            let mut remaining = len.saturating_sub(prefix.len());
+            while remaining > 0 {
+                let mut chunk = [0u8; 4096];
+                let want = remaining.min(chunk.len());
+                let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk[..want]))
+                    .await
+                    .map_err(|_| "probe body read timeout".to_string())?
+                    .map_err(|e| format!("body read failed: {e}"))?;
+                if n == 0 {
+                    return Err("server closed connection before body complete".to_string());
+                }
+                remaining -= n;
+            }
+            Ok(())
+        },
+        None => loop {
+            let mut chunk = [0u8; 4096];
+            let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+                .await
+                .map_err(|_| "probe body read timeout".to_string())?
+                .map_err(|e| format!("body read failed: {e}"))?;
+            if n == 0 {
+                return Ok(()); // 读到 EOF：connection-close 框架完成
+            }
+        },
+    }
 }
 
 /// 在累积缓冲里定位响应头结束位置（`\r\n\r\n` 之后一字节）。
@@ -1600,6 +1709,9 @@ pub struct RealOutboundProbeExecutor {
     method: String,
     /// 全链路（dispatch+TLS+GET）总超时（毫秒，Go Client.Timeout 口径）。
     timeout_ms: u64,
+    /// true = GET 排干响应体再记 RTT（burst healthping 口径，#320）；
+    /// false = 收到完整响应头即完成（plain observatory 口径）。
+    drain_get_body: bool,
     /// 713x6：探测 deadline 时间源；生产 `SystemClock`，测试可注入 `MockClock`。
     clock: Arc<dyn Clock>,
 }
@@ -1628,6 +1740,7 @@ impl RealOutboundProbeExecutor {
             probe_url: probe_url.into(),
             method: method.into(),
             timeout_ms,
+            drain_get_body: true,
             clock: Arc::new(SystemClock),
         }
     }
@@ -1643,7 +1756,10 @@ impl RealOutboundProbeExecutor {
     /// GET、默认 5s，对齐 Go observer.go:163 Client.Timeout）。
     #[must_use]
     pub fn from_config(config: &ObservatoryConfig, dispatcher: Arc<DefaultDispatcher>) -> Self {
-        Self::new(dispatcher, config.effective_probe_url(), "GET", 5_000)
+        let mut exec = Self::new(dispatcher, config.effective_probe_url(), "GET", 5_000);
+        // plain observatory 不排干 GET body（Go Do 返回后立即 Close）。
+        exec.drain_get_body = false;
+        exec
     }
 }
 
@@ -1682,6 +1798,7 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
         let tag = outbound_tag.to_string();
         let method = self.method.clone();
         let timeout_ms = self.timeout_ms;
+        let drain_get_body = self.drain_get_body;
         // probe 是同步契约，典型调用方是 spawn_blocking 探测轮（4j5m）。
         // 专用线程 + 独立 runtime 对任何调用上下文安全（block_on 不碰外层
         // runtime；Handle::current 在 blocking 线程池不可用）。
@@ -1728,12 +1845,30 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
                         .and_then(|r| r.map_err(|e| format!("tls handshake failed: {e}")));
                         match tls_res {
                             Ok(mut tls) => {
-                                http_probe_io(&mut tls, &method, url, &host, deadline, false).await
+                                http_probe_io(
+                                    &mut tls,
+                                    &method,
+                                    url,
+                                    &host,
+                                    deadline,
+                                    false,
+                                    drain_get_body,
+                                )
+                                .await
                             },
                             Err(reason) => Err(reason),
                         }
                     } else {
-                        http_probe_io(&mut conn, &method, url, &host, deadline, false).await
+                        http_probe_io(
+                            &mut conn,
+                            &method,
+                            url,
+                            &host,
+                            deadline,
+                            false,
+                            drain_get_body,
+                        )
+                        .await
                     };
                     match io_res {
                         Ok(()) => ProbeResult {
@@ -1882,6 +2017,17 @@ mod head_parse_tests {
         check_status: bool,
         budget: std::time::Duration,
     ) -> Result<(), String> {
+        // 既有头解析用例默认 GET + burst 排干口径（空 body 时无副作用）。
+        probe_mode(parts, "GET", check_status, true, budget).await
+    }
+
+    async fn probe_mode(
+        parts: Vec<Part>,
+        method: &str,
+        check_status: bool,
+        drain: bool,
+        budget: std::time::Duration,
+    ) -> Result<(), String> {
         use skeleton::clock::Clock as _;
 
         let mut stream = MockStream { parts, pos: 0 };
@@ -1890,11 +2036,12 @@ mod head_parse_tests {
             tokio::time::Instant::from_std(skeleton::clock::SystemClock.now_instant()) + budget;
         http_probe_io(
             &mut stream,
-            "GET",
+            method,
             "http://example.com/",
             "example.com",
             deadline,
             check_status,
+            drain,
         )
         .await
     }
@@ -2001,6 +2148,79 @@ mod head_parse_tests {
         probe(vec![data(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")], false)
             .await
             .expect("body 不影响头校验");
+    }
+
+    // ---- #320：burst healthping GET 排干响应体 ----
+
+    #[tokio::test]
+    async fn get_drain_reads_body_across_reads() {
+        let parts = vec![
+            data(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"),
+            data(b"01234"),
+            data(b"56789"),
+        ];
+        probe_mode(parts, "GET", false, true, std::time::Duration::from_secs(5))
+            .await
+            .expect("完整 body 跨读排干成功");
+    }
+
+    #[tokio::test]
+    async fn get_drain_stalls_mid_body_times_out() {
+        let parts = vec![
+            data(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"),
+            data(b"01234"),
+            Part::Pending,
+        ];
+        let err = probe_mode(parts, "GET", false, true, std::time::Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timeout"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn get_drain_eof_mid_content_length_is_error() {
+        let parts = vec![data(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"), data(b"abc")];
+        let err = probe_mode(parts, "GET", false, true, std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.contains("before body complete"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn content_length_bound_does_not_wait_for_eof() {
+        // body 已随头一起读入且满足 Content-Length；服务端不关连接也不应挂到 deadline。
+        let parts = vec![data(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), Part::Pending];
+        probe_mode(parts, "GET", false, true, std::time::Duration::from_millis(50))
+            .await
+            .expect("Content-Length 满足即返回，不等 EOF");
+    }
+
+    #[tokio::test]
+    async fn connection_close_body_drains_to_eof() {
+        let parts = vec![data(b"HTTP/1.1 200 OK\r\n\r\n"), data(b"chunk-one"), data(b"chunk-two")];
+        probe_mode(parts, "GET", false, true, std::time::Duration::from_secs(5))
+            .await
+            .expect("无 Content-Length 时读到 EOF 完成");
+    }
+
+    #[tokio::test]
+    async fn non_get_does_not_wait_for_body() {
+        // HEAD 即使 drain=true 也不排干（Go 只对 GET io.Copy）。
+        let parts =
+            vec![data(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234"), Part::Pending];
+        probe_mode(parts, "HEAD", false, true, std::time::Duration::from_millis(50))
+            .await
+            .expect("非 GET 不等待 body");
+    }
+
+    #[tokio::test]
+    async fn plain_no_drain_returns_with_pending_body() {
+        // plain observatory（drain=false）收到完整头即完成，不等 body。
+        let parts =
+            vec![data(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234"), Part::Pending];
+        probe_mode(parts, "GET", false, false, std::time::Duration::from_millis(50))
+            .await
+            .expect("plain 不排干 body");
     }
 }
 
