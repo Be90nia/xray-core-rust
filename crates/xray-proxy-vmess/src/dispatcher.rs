@@ -66,6 +66,10 @@ fn behavior_seed(uuid: &UUID) -> i64 {
     crc64_update(0, &mac.finalize().into_bytes(), CRC64_ISO) as i64
 }
 
+/// mux 信令域名（Go `common/mux/client.go` `muxCoolAddress`；VMess Mux command
+/// 不带地址字段，服务端解码固定补该域名）。
+const MUX_COOL_DOMAIN: &str = "v1.mux.cool";
+
 /// VMess outbound 配置。
 #[derive(Debug, Clone)]
 pub struct VmessOutboundConfig {
@@ -88,6 +92,10 @@ pub struct VmessOutboundConfig {
     /// Go 用 `strings.Contains` 判两个子串：`AuthenticatedLength`（length 字段
     /// 单独 AEAD 加密）与 `NoTerminationSignal`（不写终止 chunk）。
     pub experiments: String,
+    /// cone 模式（Go `core/xray.go:195` `ctx.Value("cone")`）。启用时 UDP 非
+    /// 53/443 目标改发 Mux command（`v1.mux.cool:666`）+ XUDP 帧
+    /// （Go `outbound.go:151-155`）。进程缺省 = `!xray.cone.disabled`。
+    pub cone: bool,
 }
 
 impl VmessOutboundConfig {
@@ -103,6 +111,7 @@ impl VmessOutboundConfig {
             level: 0,
             email: String::new(),
             experiments: String::new(),
+            cone: !xray_common::platform::env::cone_disabled(),
         }
     }
 
@@ -141,6 +150,13 @@ impl VmessOutboundConfig {
     #[must_use]
     pub fn with_experiments(mut self, experiments: impl Into<String>) -> Self {
         self.experiments = experiments.into();
+        self
+    }
+
+    /// 设置 cone 模式（builder 风格）。测试用它固定模式，免读进程 env。
+    #[must_use]
+    pub fn with_cone(mut self, cone: bool) -> Self {
+        self.cone = cone;
         self
     }
 
@@ -374,14 +390,26 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
             account.authenticated_length_experiment = authenticated_length;
             account.no_termination_signal = no_termination_signal;
             let session = ClientSession::with_behavior_seed(behavior_seed(&config.user_uuid));
-            // command/network 按 dest.network（Go vmess outbound.go:88-91：
-            // UDP 目标 → RequestCommandUDP）。
-            let command = if is_udp { Command::Udp } else { Command::Tcp };
+            // 命令选择（Go outbound.go:91-93 + :151-155）：
+            // - TCP 目标 → TCP；
+            // - UDP 目标 → UDP（body 传裸载荷，仅 53/443 或 cone 关闭时保留）；
+            // - `v1.mux.cool` 目标 → Mux（mux carrier 9527，body 已是 mux 帧流）；
+            // - cone 下 UDP 非 53/443 → Mux + `v1.mux.cool:666`，body 是 XUDP 帧流。
             let network = if is_udp { Network::UDP } else { Network::TCP };
+            let mut command = if is_udp { Command::Udp } else { Command::Tcp };
+            let mut header_addr = target_addr;
+            let mut header_port = target_port;
+            if header_addr.as_domain() == Some(MUX_COOL_DOMAIN) {
+                command = Command::Mux;
+            } else if is_udp && config.cone && !matches!(header_port.value(), 53 | 443) {
+                command = Command::Mux;
+                header_addr = Address::new_domain(MUX_COOL_DOMAIN);
+                header_port = Port::new(666);
+            }
             let header = RequestHeader::new(
                 VERSION,
                 command,
-                Destination::new(target_addr, target_port, network),
+                Destination::new(header_addr, header_port, network),
                 security,
             )
             .with_option(option);
@@ -408,10 +436,11 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
             let resp_size_parser =
                 build_size_parser(authenticated_length, use_masking, resp_iv, &session, security)
                     .map_err(|e| format!("vmess build response size parser: {e}"))?;
-            // 7. UDP：VmessUdpConn（chunk 即 packet，Go 非 cone 语义——packet 边界必须保持，
-            //    按字节流的连接会合并多次 write 破坏边界）；TCP：VmessConn（读写两半直挂 chunk
-            //    wire，响应头在读半惰性解码）。
-            if is_udp {
+            // 7. body 形态：Command::Udp 走 VmessUdpConn（chunk 即 packet，packet
+            //    边界必须保持）；TCP 与 Mux 走 VmessConn（chunk 字节流）。Mux 的 body 是 XUDP/mux
+            //    帧流：dispatch link 已是该帧流，Go 的 `xudp.PacketWriter` 在此表示下是恒等变换（GH
+            //    #539）。
+            if command == Command::Udp {
                 return VmessUdpConn::from_udp_conn(
                     &ctx,
                     conn,
@@ -1444,6 +1473,130 @@ mod tests {
         );
         // 上界对齐既有 freedom 重试测试的 30s 宽限（dial_system 单次可耗 ~2s）。
         assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+    }
+
+    /// GH #539 测试夹具：单连接 VMess 服务端线程，解出请求头（可选继续解 body），
+    /// 经 oneshot 回传 `(command, destination, body)`。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试脚手架起阻塞 accept 线程复用同步 ServerSession 解码请求头；无 PluginContext 可穿，按 clippy.toml 指引逐处登记"
+    )]
+    #[allow(
+        clippy::type_complexity,
+        reason = "测试夹具返回值 (port, oneshot, join handle) 已是最小形态"
+    )]
+    fn spawn_vmess_header_capture(
+        read_body: bool,
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Receiver<(Command, Destination, Option<Vec<u8>>)>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use crate::{
+            encoding::server::{ServerSession, SessionHistory},
+            validator::{MemoryUser, TimedUserValidator, Validator},
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let uuid = UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid");
+            let validator = TimedUserValidator::new();
+            validator
+                .add(MemoryUser::new("t@example.com", MemoryAccount::new(uuid)))
+                .expect("add user");
+            let history = SessionHistory::new();
+            let mut server = ServerSession::new(&validator, &history);
+            let (req, _) = server.decode_request_header(&mut sock).expect("decode header");
+            let body = if read_body {
+                Some(server.decode_request_body(&req, &mut sock).expect("decode body"))
+            } else {
+                None
+            };
+            let _ = tx.send((req.command, req.destination, body));
+        });
+        (port, rx, handle)
+    }
+
+    fn capture_cfg(server_port: u16, cone: bool) -> Arc<VmessOutboundConfig> {
+        Arc::new(
+            VmessOutboundConfig::new(
+                UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid"),
+                Address::from_ipv4_bytes([127, 0, 0, 1]),
+                Port::new(server_port),
+            )
+            .with_cone(cone),
+        )
+    }
+
+    /// GH #539：出站命令选择对齐 Go `outbound.go:91-93/151-155`——UDP 非 53/443
+    /// （cone 开启）发 Mux + `v1.mux.cool:666`；53/443 与 cone 关闭保持直发 UDP；
+    /// `v1.mux.cool` 目标（mux carrier）发 Mux；普通 TCP 不变。
+    #[tokio::test]
+    async fn udp_mode_selection_matches_go() {
+        let host = || Address::from_ipv4_bytes([8, 8, 8, 8]);
+        let cases = [
+            (Destination::udp(host(), Port::new(8080)), true, Command::Mux),
+            (Destination::udp(host(), Port::new(53)), true, Command::Udp),
+            (Destination::udp(host(), Port::new(443)), true, Command::Udp),
+            (Destination::udp(host(), Port::new(8080)), false, Command::Udp),
+            (
+                Destination::tcp(Address::new_domain("v1.mux.cool"), Port::new(9527)),
+                true,
+                Command::Mux,
+            ),
+            (Destination::tcp(host(), Port::new(80)), true, Command::Tcp),
+        ];
+        for (dest, cone, want) in cases {
+            let (port, rx, handle) = spawn_vmess_header_capture(false);
+            let dial = make_vmess_dial_fn(capture_cfg(port, cone), test_ctx());
+            let conn = dial(&dest).await.expect("dial");
+            let (cmd, decoded, _) = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                .await
+                .expect("header capture timeout")
+                .expect("header capture");
+            assert_eq!(cmd, want, "dest={dest:?} cone={cone}");
+            match want {
+                Command::Mux => {
+                    assert_eq!(
+                        decoded.address().as_domain(),
+                        Some("v1.mux.cool"),
+                        "Mux 目标固定 v1.mux.cool（服务端解码）"
+                    );
+                },
+                Command::Udp | Command::Tcp => {
+                    assert_eq!(decoded.address(), dest.address(), "直发必须保留真实目标");
+                    assert_eq!(decoded.port(), dest.port(), "直发必须保留真实端口");
+                },
+            }
+            drop(conn);
+            handle.join().expect("server thread");
+        }
+    }
+
+    /// GH #539：Mux 模式的 body 已由 dispatch link 产出 XUDP 帧，出站必须原样
+    /// 透传（不得剥帧/重装帧）——Go 的 `xudp.PacketWriter` 在该表示下是恒等变换。
+    #[tokio::test]
+    async fn mux_body_passes_xudp_frames_through() {
+        use tokio::io::AsyncWriteExt;
+
+        let (port, rx, handle) = spawn_vmess_header_capture(true);
+        let dial = make_vmess_dial_fn(capture_cfg(port, true), test_ctx());
+        let dest = Destination::udp(Address::from_ipv4_bytes([8, 8, 8, 8]), Port::new(8080));
+        let mut conn = dial(&dest).await.expect("dial");
+        let frame = xudp_frame(b"ping", true);
+        conn.write_all(&frame).await.expect("write frame");
+        conn.shutdown().await.expect("shutdown");
+        let (cmd, _, body) = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("body capture timeout")
+            .expect("body capture");
+        assert_eq!(cmd, Command::Mux);
+        assert_eq!(body.expect("body decoded"), frame, "Mux body 必须原样透传 XUDP 帧");
+        drop(conn);
+        handle.join().expect("server thread");
     }
 
     /// 票 037f：GLOBAL_PADDING 判定对齐 Go `shouldEnablePadding`——AEAD 档恒开，

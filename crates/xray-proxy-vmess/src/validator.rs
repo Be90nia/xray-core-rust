@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 use crate::{account::MemoryAccount, aead::AuthIDDecoderHolder};
 
@@ -59,7 +59,10 @@ pub trait Validator: Send + Sync {
 /// `behaviorSeed` 在第一次 `add` 后基于所有用户 ID 的 HMAC 累积派生，
 /// 在 `behavior_seed()` 调用后冻结（fused），新加用户不再影响 seed。
 pub struct TimedUserValidator {
-    inner: Mutex<TimedUserValidatorInner>,
+    /// 单一读写锁边界（GH #553，Go `TimedUserValidator.RWMutex`）：GetAEAD 全程
+    /// 持读锁（holder 匹配 + users 查表同一可见性窗口），Add/Remove 持写锁——
+    /// 并发握手互不阻塞，用户增删对匹配原子。
+    inner: RwLock<TimedUserValidatorInner>,
     holder: AuthIDDecoderHolder,
 }
 
@@ -76,7 +79,7 @@ impl TimedUserValidator {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(TimedUserValidatorInner {
+            inner: RwLock::new(TimedUserValidatorInner {
                 users: HashMap::new(),
                 emails: HashMap::new(),
                 behavior_seed: 0,
@@ -120,7 +123,7 @@ impl Default for TimedUserValidator {
 
 impl Validator for TimedUserValidator {
     fn add(&self, user: MemoryUser) -> Result<(), crate::error::VmessError> {
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner.write();
         let cmd_key = user.account.cmd_key();
 
         // Go `proxy/vmess/inbound/inbound.go:171` AddUser：非空 email 重复即拒
@@ -151,7 +154,7 @@ impl Validator for TimedUserValidator {
     }
 
     fn remove(&self, email: &str) -> bool {
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner.write();
         let target_email = email.to_lowercase();
         let mut found_key: Option<[u8; 16]> = None;
         for (key, user) in inner.users.iter() {
@@ -171,22 +174,24 @@ impl Validator for TimedUserValidator {
     }
 
     fn get_aead(&self, auth_id_hash: &[u8; 16]) -> Result<MemoryUser, crate::error::VmessError> {
+        // 读锁覆盖 holder 匹配 + users 查表：Remove 的写锁无法在两者之间插入
+        // （GH #553：成功匹配后查不到用户的瞬态不可达）。
+        let inner = self.inner.read();
         let cmd_key = self.holder.match_auth_id(auth_id_hash).map_err(|e| match e {
             crate::aead::AuthIDMatchError::NotFound => crate::error::VmessError::UserNotFound,
             crate::aead::AuthIDMatchError::NegativeTime => crate::error::VmessError::NegativeTime,
             crate::aead::AuthIDMatchError::InvalidTime => crate::error::VmessError::InvalidTime,
             crate::aead::AuthIDMatchError::Replay => crate::error::VmessError::Replay,
         })?;
-        let inner = self.inner.lock();
         inner.users.get(&cmd_key).cloned().ok_or(crate::error::VmessError::UserNotFound)
     }
 
     fn count(&self) -> usize {
-        self.inner.lock().users.len()
+        self.inner.read().users.len()
     }
 
     fn behavior_seed(&self) -> u64 {
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner.write();
         inner.behavior_fused = true;
         if inner.behavior_seed == 0 {
             use rand::RngCore;
@@ -366,6 +371,86 @@ mod tests {
     fn crc64_update_matches_go_checksum_vectors() {
         assert_eq!(super::crc64_update(0, b"123456789", super::CRC64_ECMA), 0x995d_c9bb_df19_39fa);
         assert_eq!(super::crc64_update(0, b"123456789", super::CRC64_ISO), 0xb909_56c7_75a4_1001);
+    }
+
+    /// GH #553：并发握手走共享读锁，各连接匹配到自己的用户（锁改造不得串号）。
+    #[test]
+    fn concurrent_get_aead_matches_each_owner() {
+        let v = TimedUserValidator::new();
+        let mut keys = Vec::new();
+        for i in 0..16u8 {
+            let user = sample_user(&format!("u{i}@example.com"), i);
+            keys.push(user.account.cmd_key());
+            v.add(user).expect("add");
+        }
+        std::thread::scope(|scope| {
+            for (i, key) in keys.iter().enumerate() {
+                let v = &v;
+                scope.spawn(move || {
+                    let auth_id = crate::aead::create_auth_id(key, now_unix()).expect("auth");
+                    let user = v.get_aead(&auth_id).expect("concurrent match");
+                    assert_eq!(user.email, format!("u{i}@example.com"));
+                });
+            }
+        });
+    }
+
+    /// GH #553：同一 AuthID 的重复判定必须原子——并发下恰好一个成功，其余 Replay。
+    #[test]
+    fn concurrent_duplicate_auth_id_has_single_winner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let v = TimedUserValidator::new();
+        let user = sample_user("alice@example.com", 0x7);
+        let cmd_key = user.account.cmd_key();
+        v.add(user).expect("add");
+        let auth_id = crate::aead::create_auth_id(&cmd_key, now_unix()).expect("auth");
+        let wins = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let v = &v;
+                let wins = &wins;
+                scope.spawn(move || match v.get_aead(&auth_id) {
+                    Ok(user) => {
+                        assert_eq!(user.email, "alice@example.com");
+                        wins.fetch_add(1, Ordering::SeqCst);
+                    },
+                    Err(crate::error::VmessError::Replay) => {},
+                    Err(other) => panic!("unexpected match error: {other:?}"),
+                });
+            }
+        });
+        assert_eq!(wins.load(Ordering::SeqCst), 1, "exactly one replay winner");
+    }
+
+    /// GH #553：Add/Remove 与 GetAEAD 并发——成功匹配必返回该用户（holder 匹配与
+    /// users 查表在同一读锁窗口），且不挂死。
+    #[test]
+    fn concurrent_add_remove_and_get_aead_stays_consistent() {
+        let v = TimedUserValidator::new();
+        let user = sample_user("alice@example.com", 0x7);
+        let cmd_key = user.account.cmd_key();
+        v.add(user).expect("add");
+        let start = now_unix();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..200 {
+                    let _ = v.add(sample_user("alice@example.com", 0x7));
+                    let _ = v.remove("alice@example.com");
+                }
+            });
+            // 每个时间戳给一个不同的 AuthID（同一 cmd_key 的可匹配窗口内）。
+            for i in 0..200 {
+                let auth_id =
+                    crate::aead::create_auth_id(&cmd_key, start - (i % 100)).expect("auth");
+                match v.get_aead(&auth_id) {
+                    Ok(user) => assert_eq!(user.email, "alice@example.com"),
+                    Err(crate::error::VmessError::UserNotFound)
+                    | Err(crate::error::VmessError::Replay) => {},
+                    Err(other) => panic!("unexpected match error: {other:?}"),
+                }
+            }
+        });
     }
 
     fn now_unix() -> i64 {

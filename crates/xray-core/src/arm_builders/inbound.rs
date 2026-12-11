@@ -1287,8 +1287,6 @@ pub(crate) fn vmess_transport_on_conn(
     // ctx scope——监听器结束即随 scope 收口，任务不会活得比 inbound 久。
     let history_ctx = Arc::clone(plugin_ctx);
     history.start_cleanup(&history_ctx);
-    // transport 层无 TLS 时维持裸 TCP 的 drain 防指纹语义（Go：!isTLS → drain）
-    let is_drain = !settings.is_tls();
     tracing::info!(tag = %ib.tag, addr = %ident, network = %settings.protocol, security = %settings.security, "vmess transport inbound listening");
     let hs_timeout = handshake_timeout_for(policy, 0);
     let plugin_ctx = Arc::clone(plugin_ctx);
@@ -1297,6 +1295,10 @@ pub(crate) fn vmess_transport_on_conn(
         let validator = Arc::clone(&validator);
         let history = Arc::clone(&history);
         let (peer, _local) = transport_conn_addrs(conn.as_ref(), fallback_addr);
+        // GH #546 / Go inbound.go:233-237：drain 准入由**具体连接类型**决定，不看
+        // TLS 配置。`is_raw_tcp()` 只对未包装的裸 TCP 为 true；ws/grpc/xhttp 等
+        // transport 包装层、TLS、header-auth、finalmask 均不转发该信号。
+        let is_drain = conn.is_raw_tcp();
         // §3.5.6 ①类：连接任务归本 inbound 的 arm scope，停机随 scope 取消。
         // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
         // 归 ArmScope::spawn（xray-frame R3 共享件）；句柄即弃 = 拒发即丢本

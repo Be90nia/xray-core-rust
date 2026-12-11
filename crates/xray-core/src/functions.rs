@@ -6228,6 +6228,135 @@ mod tests {
         echo_task.abort();
     }
 
+    /// GH #539：VMess 出站 cone XUDP（**未配置 mux**）全链路——socks UDP →
+    /// vmess 出站把非 53/443 UDP 改发 Mux command（`v1.mux.cool:666`）+ XUDP
+    /// 帧 → vmess 入站 `MuxCarrierHandler` 解帧 → 子会话 → freedom UDP → echo。
+    /// 证明逐包目标随帧保留（此前一律 Command::Udp，帧被当应用载荷）。
+    #[tokio::test]
+    async fn integration_socks_udp_via_vmess_cone_mux() {
+        // 1. UDP echo server
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            loop {
+                let Ok((n, peer)) = echo.recv_from(&mut buf).await else { break };
+                let _ = echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        // 2. 服务端：vmess inbound + freedom（生产 wiring 自动挂 MuxCarrierHandler）
+        let (server_ports, _si, _so, sh) = start_full_retrying_eaddrinuse(1, |ports| {
+            let server_port = ports[0];
+            let mut server_cfg = BuiltConfig::default();
+            server_cfg.inbounds.push(BuiltInbound {
+                entry: BuiltEntry {
+                    kind: "vmess".into(),
+                    data: br#"{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}]}"#
+                        .to_vec(),
+                },
+                tag: "vmess-in".into(),
+                ports: vec![server_port],
+                listen: Some("127.0.0.1".into()),
+                stream_settings_json: None,
+                sniffing_json: None,
+            });
+            server_cfg.outbounds.push(BuiltOutbound {
+                entry: BuiltEntry {
+                    kind: "freedom".into(),
+                    data: FREEDOM_ALLOW_ALL_SETTINGS.to_vec(),
+                },
+                tag: "direct".into(),
+                send_through: None,
+                stream_settings_json: None,
+                proxy_settings_json: None,
+                mux_json: None,
+                target_strategy: None,
+            });
+            server_cfg
+        })
+        .await;
+        let server_port = server_ports[0];
+
+        // 3. 客户端：socks inbound（udp:true）+ vmess outbound（**无 mux 配置**）
+        let (cports, _ci, _co, ch) = start_full_retrying_eaddrinuse(1, |ports| {
+            let client_port = ports[0];
+            let mut client_cfg = BuiltConfig::default();
+            client_cfg.inbounds.push(BuiltInbound {
+                entry: BuiltEntry {
+                    kind: "socks".into(),
+                    data: br#"{"auth":"noauth","udp":true}"#.to_vec(),
+                },
+                tag: "socks-in".into(),
+                ports: vec![client_port],
+                listen: Some("127.0.0.1".into()),
+                stream_settings_json: None,
+                sniffing_json: None,
+            });
+            client_cfg.outbounds.push(BuiltOutbound {
+                entry: BuiltEntry {
+                    kind: "vmess".into(),
+                    data: format!(r#"{{"vnext":[{{"address":"127.0.0.1","port":{server_port},"users":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","security":"auto"}}]}}]}}"#).into_bytes(),
+                },
+                tag: "proxy".into(),
+                send_through: None,
+                stream_settings_json: None,
+                proxy_settings_json: None,
+                mux_json: None,
+                target_strategy: None,
+            });
+            client_cfg
+        })
+        .await;
+        let client_port = cports[0];
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // 4. socks5 TCP control → UDP ASSOCIATE
+        let mut tcp =
+            TcpStream::connect(("127.0.0.1", client_port)).await.expect("connect socks control");
+        tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut m = [0u8; 2];
+        tcp.read_exact(&mut m).await.unwrap();
+        assert_eq!(m, [0x05, 0x00], "NoAuth method selected");
+        tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut assoc = [0u8; 10];
+        tcp.read_exact(&mut assoc).await.unwrap();
+        assert_eq!(assoc[1], 0x00, "UDP ASSOC success");
+        let relay_port = u16::from_be_bytes([assoc[8], assoc[9]]);
+        assert!(relay_port > 0, "relay port assigned");
+
+        // 5. 数据报 → cone XUDP（Mux command）→ freedom UDP → echo
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let payload = b"udp-via-vmess-cone-mux";
+        let ip = match echo_addr.ip() {
+            std::net::IpAddr::V4(v) => v.octets(),
+            _ => unreachable!(),
+        };
+        let mut pkt = vec![0x00, 0x00, 0x00, 0x01];
+        pkt.extend_from_slice(&ip);
+        pkt.extend_from_slice(&echo_addr.port().to_be_bytes());
+        pkt.extend_from_slice(payload);
+        client_udp.send_to(&pkt, ("127.0.0.1", relay_port)).await.expect("send udp via socks");
+
+        let mut resp = vec![0u8; 65535];
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client_udp.recv_from(&mut resp),
+        )
+        .await
+        .expect("timeout waiting for udp echo via vmess cone mux")
+        .expect("recv udp echo");
+        assert!(n >= 10, "socks5 udp header at least 10 bytes, got {n}");
+        assert_eq!(&resp[10..n], &payload[..], "datagram roundtrip via vmess cone mux");
+
+        drop(client_udp);
+        drop(tcp);
+        for h in sh.iter().chain(ch.iter()) {
+            h.abort();
+        }
+        echo_task.abort();
+    }
+
     /// 出站级 mux TCP 经 vless 入站终止（bd raw0）：MuxBridge carrier（目标
     /// v1.mux.cool）经 vless 出站 → vless 入站 decode 后按 destination dispatch
     /// → MuxCarrierHandler（Go always.go:89 mux.NewServer 装饰器语义）交
