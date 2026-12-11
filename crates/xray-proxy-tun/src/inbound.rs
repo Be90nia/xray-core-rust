@@ -2988,6 +2988,7 @@ mod tests {
         };
         assert_eq!(accepted.len(), 1);
         let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
 
         let (mut down_writer, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
         let (relay_to_client, mut client_from_relay) = tokio::io::duplex(DUPLEX_BUF);
@@ -2998,6 +2999,7 @@ mod tests {
             handle,
             idle: IDLE,
             last_activity: xray_frame::compat::clock().now_instant(),
+            _permit: permit,
         };
         xray_common::testing::spawn("relay-closes-after-configured-idle-timeout", relay.run());
 
