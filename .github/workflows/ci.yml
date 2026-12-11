@@ -64,7 +64,14 @@ jobs:
           key: ${{ env.UDF_HEAD }}
       # workspace 依赖图含 xray-proto(prost-build)，构建需要 protoc
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+        run: |
+          set -euo pipefail
+          # runner 镜像（ubuntu-26.04, bd 1l3wo）apt 已无 protobuf-compiler 包；直取官方
+          # 25.1 二进制，与 Build job Linux 分支同配方（22.04 的 3.12 亦不支持 proto3 optional）。
+          sudo wget -q https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local
+          sudo rm /tmp/protoc.zip
+          protoc --version
       # btls-sys bindings 含注入符号（bd mygg/z32z），与 interop/mobile 同源
       # 配方；顺序须在 rust-cache 之后（action 尾部清理恢复的旧 btls-sys 产物）
       - uses: ./.github/actions/setup-boringssl
@@ -187,7 +194,14 @@ jobs:
         with:
           key: ${{ env.UDF_HEAD }}
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+        run: |
+          set -euo pipefail
+          # runner 镜像（ubuntu-26.04, bd 1l3wo）apt 已无 protobuf-compiler 包；直取官方
+          # 25.1 二进制，与 Build job Linux 分支同配方（22.04 的 3.12 亦不支持 proto3 optional）。
+          sudo wget -q https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local
+          sudo rm /tmp/protoc.zip
+          protoc --version
       - uses: ./.github/actions/setup-boringssl
       - name: Build xray-cli (linux)
         run: cargo build --release -p xray-cli
@@ -231,7 +245,14 @@ jobs:
           key: ${{ env.UDF_HEAD }}
       # workspace 依赖图含 xray-proto(prost-build)，test 构建需要 protoc
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+        run: |
+          set -euo pipefail
+          # runner 镜像（ubuntu-26.04, bd 1l3wo）apt 已无 protobuf-compiler 包；直取官方
+          # 25.1 二进制，与 Build job Linux 分支同配方（22.04 的 3.12 亦不支持 proto3 optional）。
+          sudo wget -q https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local
+          sudo rm /tmp/protoc.zip
+          protoc --version
       # btls-sys bindings 含注入符号（bd mygg/z32z），与 interop/mobile 同源
       # 配方；顺序须在 rust-cache 之后（action 尾部清理恢复的旧 btls-sys 产物）
       - uses: ./.github/actions/setup-boringssl
@@ -305,7 +326,14 @@ jobs:
           key: ${{ env.UDF_HEAD }}
       # 依赖闭包含 xray-proto(prost-build)，构建需要 protoc
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+        run: |
+          set -euo pipefail
+          # runner 镜像（ubuntu-26.04, bd 1l3wo）apt 已无 protobuf-compiler 包；直取官方
+          # 25.1 二进制，与 Build job Linux 分支同配方（22.04 的 3.12 亦不支持 proto3 optional）。
+          sudo wget -q https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local
+          sudo rm /tmp/protoc.zip
+          protoc --version
       # btls-sys bindings 含注入符号（bd mygg/z32z），与 test/clippy 同源配方；
       # 顺序须在 rust-cache 之后（action 尾部清理恢复的旧 btls-sys 产物）
       - uses: ./.github/actions/setup-boringssl
@@ -353,7 +381,14 @@ jobs:
           key: ${{ env.UDF_HEAD }}
       # 依赖闭包含 xray-proto(prost-build)，构建需要 protoc
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+        run: |
+          set -euo pipefail
+          # runner 镜像（ubuntu-26.04, bd 1l3wo）apt 已无 protobuf-compiler 包；直取官方
+          # 25.1 二进制，与 Build job Linux 分支同配方（22.04 的 3.12 亦不支持 proto3 optional）。
+          sudo wget -q https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local
+          sudo rm /tmp/protoc.zip
+          protoc --version
       # btls-sys bindings 含注入符号（bd mygg/z32z），与 test/clippy 同源配方；
       # 顺序须在 rust-cache 之后（action 尾部清理恢复的旧 btls-sys 产物）
       - uses: ./.github/actions/setup-boringssl
@@ -418,7 +453,14 @@ jobs:
         with:
           key: ${{ env.UDF_HEAD }}
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+        run: |
+          set -euo pipefail
+          # runner 镜像（ubuntu-26.04, bd 1l3wo）apt 已无 protobuf-compiler 包；直取官方
+          # 25.1 二进制，与 Build job Linux 分支同配方（22.04 的 3.12 亦不支持 proto3 optional）。
+          sudo wget -q https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local
+          sudo rm /tmp/protoc.zip
+          protoc --version
       # btls-sys bindings 含注入符号（bd mygg/z32z）；rustdoc 构建依赖同样过 btls-sys
       - uses: ./.github/actions/setup-boringssl
       - run: cargo doc --workspace --no-deps
@@ -443,7 +485,14 @@ jobs:
         run: cargo install cargo-fuzz --locked
       # fuzz target 依赖链含 xray-proto(prost-build)，构建需要 protoc
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+        run: |
+          set -euo pipefail
+          # runner 镜像（ubuntu-26.04, bd 1l3wo）apt 已无 protobuf-compiler 包；直取官方
+          # 25.1 二进制，与 Build job Linux 分支同配方（22.04 的 3.12 亦不支持 proto3 optional）。
+          sudo wget -q https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local
+          sudo rm /tmp/protoc.zip
+          protoc --version
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           workspaces: |
@@ -502,7 +551,14 @@ jobs:
           key: ${{ env.UDF_HEAD }}
       # 依赖闭包含 xray-proto(prost-build)，构建需要 protoc
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+        run: |
+          set -euo pipefail
+          # runner 镜像（ubuntu-26.04, bd 1l3wo）apt 已无 protobuf-compiler 包；直取官方
+          # 25.1 二进制，与 Build job Linux 分支同配方（22.04 的 3.12 亦不支持 proto3 optional）。
+          sudo wget -q https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local
+          sudo rm /tmp/protoc.zip
+          protoc --version
       # btls-sys bindings 含注入符号（bd mygg/z32z）；顺序须在 rust-cache 之后
       # （action 尾部清理恢复的旧 btls-sys 产物）
       - uses: ./.github/actions/setup-boringssl
@@ -525,7 +581,14 @@ jobs:
           prefix-key: quality-gates-v1
           key: ${{ env.UDF_HEAD }}
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+        run: |
+          set -euo pipefail
+          # runner 镜像（ubuntu-26.04, bd 1l3wo）apt 已无 protobuf-compiler 包；直取官方
+          # 25.1 二进制，与 Build job Linux 分支同配方（22.04 的 3.12 亦不支持 proto3 optional）。
+          sudo wget -q https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip -O /tmp/protoc.zip
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local
+          sudo rm /tmp/protoc.zip
+          protoc --version
       - uses: ./.github/actions/setup-boringssl
       - run: python3 tools/check_quality_gates.py
 
