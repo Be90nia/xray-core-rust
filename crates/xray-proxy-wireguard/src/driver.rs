@@ -63,7 +63,8 @@ const READ_QUEUE_CAP: usize = 1024;
 /// readQueue 保留字节预算（GH #242）：只封条目数时最坏 1024 × 65,535 ≈ 64MiB/driver，
 /// 突发大包可整段滞留。正常 MTU（1420B）下 1024 条仅 ~1.4MiB，本上限不压常态队列。
 ///
-/// 单一事实源 = 本常量（4194304 B = 4 MiB）：`memory_budget` 账本按配置的 wireguard 端点数 × 本常量登记。
+/// 单一事实源 = 本常量（4194304 B = 4 MiB）：`memory_budget` 账本按配置的 wireguard 端点数 ×
+/// 本常量登记。
 pub const READ_QUEUE_BYTES_CAP: usize = 4 * 1024 * 1024;
 
 /// 拨号连接单次写入上限（bd cinni：写无界 = 半死连接永久占住发送路径）。
