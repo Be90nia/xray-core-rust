@@ -52,7 +52,81 @@ use crate::logging::LogFacade;
 static IPSTACK_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("ipstack", vec![]));
 
 /// smoltcp 协议栈 poll 一次处理的最大 RX 包数。
+///
+/// **CPU 工作量上限，不是内存上限**（票 #248）：生产者在两次 poll 之间可以投递
+/// 任意多包，故 RX 队列另有包数/字节双硬界（[`MAX_RX_QUEUE_PACKETS`] /
+/// [`MAX_RX_QUEUE_BYTES`]）。
 const POLL_RX_BUDGET: usize = 64;
+
+/// 单栈 RX 队列包数上限（票 #248）。
+///
+/// 与字节界同时生效：任一触顶即丢弃新包并计数（drop-newest，生产者路径持栈锁、
+/// 无法 await）。1024 包 × 典型 1500B ≈ 1.5 MiB，覆盖一个 50ms 驱动节拍内的
+/// MASQUE/WireGuard 突发而无需回压到隧道加密层。
+const MAX_RX_QUEUE_PACKETS: usize = 1024;
+
+/// 单栈 RX 队列聚合字节上限（票 #248）：单包可到内层 MTU（≤65535）⇒ 只按包数
+/// 封顶会让一条栈滞留 ~64 MiB。4 MiB 是每栈的硬字节界。
+const MAX_RX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 进程级 RX 队列聚合字节上限（票 #248）：MASQUE 每隧道一栈、WireGuard 每实例
+/// 一栈，单栈 4 MiB 相乘无上界。32 MiB 给全部栈一个进程级总账（与
+/// [`crate::budget::XRAY_BUDGET_BYTES`] 的量级一致）。
+const MAX_RX_QUEUE_BYTES_GLOBAL: usize = 32 * 1024 * 1024;
+
+// udf-promotion-candidate: 真统一需把「带上限的字节账本」上浮 xray-frame 公共面，并改
+// xray-proxy-masque 的 `QueueByteBudget` 与其合流（第二消费方出现时做）。
+/// 进程级 RX 队列字节账本（票 #248）：跨全部 [`PacketStack`] 共享一份上限。
+///
+/// 入队前预扣、出队/丢弃/Drop 时归还（每包恰一次）；单栈入/出队全在 `&mut self`
+/// 之下故本栈账本无需原子，跨栈合计只能走原子账本。
+///
+/// **为何现在不复用**：`QueueByteBudget`（#252/#244）住 masque 协议 crate 且私有——
+/// xray-frame 依赖它即骨架反向依赖血肉（§3.5.3），且它是给无共享锁 mpsc 泵用的
+/// 「每队列原子 + 服务端聚合」两级账；`InflightBudget` 是 async 等待式背压，不适配
+/// 持锁同步的 drop-newest 路径。两者记的也不是同一份内存。
+#[derive(Debug)]
+struct RxQueueBudget {
+    used: AtomicUsize,
+    cap: usize,
+}
+
+impl RxQueueBudget {
+    fn new(cap: usize) -> Self {
+        Self { used: AtomicUsize::new(0), cap }
+    }
+
+    /// 预扣 `bytes`（超过账本容量返回 false，调用方零记账）。
+    fn try_reserve(&self, bytes: usize) -> bool {
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(bytes);
+            if next > self.cap {
+                return false;
+            }
+            match self.used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// 归还 `bytes`（与 [`Self::try_reserve`] 成对，每包恰一次）。
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            let prev = self.used.fetch_sub(bytes, Ordering::AcqRel);
+            debug_assert!(prev >= bytes, "rx queue budget underflow (bookkeeping bug)");
+        }
+    }
+
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+}
+
+/// 进程级 RX 字节账本单例（[`PacketStack::new`] 的缺省；测试可注入独立实例）。
+static GLOBAL_RX_QUEUE_BUDGET: LazyLock<Arc<RxQueueBudget>> =
+    LazyLock::new(|| Arc::new(RxQueueBudget::new(MAX_RX_QUEUE_BYTES_GLOBAL)));
 
 /// TCP/UDP socket 缓冲大小。
 const SOCKET_BUF_SIZE: usize = 64 * 1024;
@@ -167,6 +241,38 @@ pub struct TcpAdmissionStats {
     pub rejected: u64,
 }
 
+/// [`PacketStack::ingest_rx`] 的结果（票 #248 的显式背压面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RxIngestOutcome {
+    /// 已入队，等待 driver poll 消费。
+    Queued,
+    /// 队列满（包数 / 单栈字节 / 进程级字节任一触顶）：本包已丢弃并计入
+    /// [`RxQueueStats`] 的 `dropped_*`。
+    QueueFull,
+    /// 不可转发包（loopback / v4-mapped / 未指定 dst / 组播 src / 解析失败）：
+    /// 按 Go `stack.Input()` 规则静默丢弃，不入队列账本。
+    NotForwardable,
+}
+
+/// RX 队列观测快照（票 #248）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxQueueStats {
+    /// 当前在队包数。
+    pub queued_packets: usize,
+    /// 当前在队字节（本栈）。
+    pub queued_bytes: usize,
+    /// 包数历史峰值。
+    pub high_water_packets: usize,
+    /// 字节历史峰值（本栈）。
+    pub high_water_bytes: usize,
+    /// 因队列满丢弃的包数（累计）。
+    pub dropped_packets: u64,
+    /// 因队列满丢弃的字节数（累计）。
+    pub dropped_bytes: u64,
+    /// 进程级账本当前占用字节（全栈合计）。
+    pub global_queued_bytes: usize,
+}
+
 /// WireGuard 用的 smoltcp 网络栈。
 ///
 /// 内部持有 Interface（不可跨线程共享）+ VirtualDevice（FIFO）+ SocketSet。
@@ -223,7 +329,13 @@ impl PacketStack {
     /// - `mtu`：MTU；与 DeviceConfig.effective_mtu() 一致
     #[must_use]
     pub fn new(local_addrs: &[IpCidr], mtu: usize) -> Self {
-        let mut device = VirtualDevice::new(mtu);
+        Self::with_rx_budget(local_addrs, mtu, Arc::clone(&GLOBAL_RX_QUEUE_BUDGET))
+    }
+
+    /// 构造网栈并注入 RX 字节账本（测试面：进程级上限可确定性断言）。
+    #[must_use]
+    fn with_rx_budget(local_addrs: &[IpCidr], mtu: usize, rx_budget: Arc<RxQueueBudget>) -> Self {
+        let mut device = VirtualDevice::with_rx_budget(mtu, rx_budget);
         // IP medium：无 ethernet header，直接 IP 包
         let config = IfaceConfig::new(HardwareAddress::Ip);
         let mut iface = Interface::new(config, &mut device, Instant::now());
@@ -277,9 +389,12 @@ impl PacketStack {
     /// 再嗅探 TCP SYN：smoltcp 没有通配监听（listen 对 port 0 恒报 Unaddressable），
     /// 必须在包入栈前按目标 tuple 建好精确监听，poll 时 SYN 才有归宿——
     /// 对应 Go 栈 handleTCP 对新 SYN 的 per-connection 受理。
-    pub fn ingest_rx(&mut self, pkt: Vec<u8>) {
+    ///
+    /// 票 #248：入队过包数 / 单栈字节 / 进程级字节三道硬界，触顶即丢弃本包并计入
+    /// [`Self::rx_queue_stats`]（drop-newest——生产者在持栈锁的同步路径上，不 await）。
+    pub fn ingest_rx(&mut self, pkt: Vec<u8>) -> RxIngestOutcome {
         if not_forwardable(&pkt) {
-            return;
+            return RxIngestOutcome::NotForwardable;
         }
         if let Some((src, dst)) = sniff_tcp_syn(&pkt) {
             self.ensure_listen(src, dst);
@@ -290,7 +405,17 @@ impl PacketStack {
         if let Some(dst) = sniff_udp_dst(&pkt) {
             self.ensure_udp_listen(dst);
         }
-        self.device.rx_queue.push_back(pkt);
+        if self.device.try_push_rx(pkt) {
+            RxIngestOutcome::Queued
+        } else {
+            RxIngestOutcome::QueueFull
+        }
+    }
+
+    /// RX 队列观测快照（票 #248）。O(1)。
+    #[must_use]
+    pub fn rx_queue_stats(&self) -> RxQueueStats {
+        self.device.rx_stats()
     }
 
     /// 取出所有待加密的 IP 包（smoltcp 协议栈要发的）。
@@ -845,6 +970,17 @@ pub struct VirtualDevice {
     mtu: usize,
     /// RX FIFO：driver → smoltcp（解密后的入站 IP 包）
     rx_queue: VecDeque<Vec<u8>>,
+    /// RX 队列在账字节（票 #248；出队/Drop 时与包数一同释放）。
+    rx_bytes: usize,
+    /// 进程级 RX 字节账本（跨栈共享；[`PacketStack::new`] 用进程单例）。
+    rx_budget: Arc<RxQueueBudget>,
+    /// 包数历史峰值（票 #248）。
+    rx_high_water_packets: usize,
+    /// 字节历史峰值（票 #248）。
+    rx_high_water_bytes: usize,
+    /// 队列满丢弃的包数/字节累计（票 #248）。
+    rx_dropped_packets: u64,
+    rx_dropped_bytes: u64,
     /// TX FIFO：smoltcp → driver（待加密的出站 IP 包）
     tx_queue: VecDeque<Vec<u8>>,
     /// TX 入队唤醒（见 [`PacketStack::tx_wake`]）。
@@ -854,12 +990,68 @@ pub struct VirtualDevice {
 impl VirtualDevice {
     #[must_use]
     pub fn new(mtu: usize) -> Self {
+        Self::with_rx_budget(mtu, Arc::clone(&GLOBAL_RX_QUEUE_BUDGET))
+    }
+
+    fn with_rx_budget(mtu: usize, rx_budget: Arc<RxQueueBudget>) -> Self {
         Self {
             mtu,
             rx_queue: VecDeque::new(),
+            rx_bytes: 0,
+            rx_budget,
+            rx_high_water_packets: 0,
+            rx_high_water_bytes: 0,
+            rx_dropped_packets: 0,
+            rx_dropped_bytes: 0,
             tx_queue: VecDeque::new(),
             tx_wake: Arc::new(Notify::new()),
         }
+    }
+
+    /// RX 入队（票 #248）：先过包数 / 单栈字节 / 进程级字节三道闸，任一失败即
+    /// 丢弃本包并记账（drop-newest，不阻塞生产者）。返回是否入队。
+    fn try_push_rx(&mut self, pkt: Vec<u8>) -> bool {
+        let len = pkt.len();
+        if self.rx_queue.len() >= MAX_RX_QUEUE_PACKETS
+            || self.rx_bytes.saturating_add(len) > MAX_RX_QUEUE_BYTES
+            || !self.rx_budget.try_reserve(len)
+        {
+            self.rx_dropped_packets += 1;
+            self.rx_dropped_bytes += len as u64;
+            return false;
+        }
+        self.rx_queue.push_back(pkt);
+        self.rx_bytes += len;
+        self.rx_high_water_packets = self.rx_high_water_packets.max(self.rx_queue.len());
+        self.rx_high_water_bytes = self.rx_high_water_bytes.max(self.rx_bytes);
+        true
+    }
+
+    /// RX 出队记账（与 [`Self::try_push_rx`] 成对）：本栈字节与进程级账本各减一次。
+    fn release_rx(&mut self, len: usize) {
+        self.rx_bytes = self.rx_bytes.saturating_sub(len);
+        self.rx_budget.release(len);
+    }
+
+    fn rx_stats(&self) -> RxQueueStats {
+        RxQueueStats {
+            queued_packets: self.rx_queue.len(),
+            queued_bytes: self.rx_bytes,
+            high_water_packets: self.rx_high_water_packets,
+            high_water_bytes: self.rx_high_water_bytes,
+            dropped_packets: self.rx_dropped_packets,
+            dropped_bytes: self.rx_dropped_bytes,
+            global_queued_bytes: self.rx_budget.used(),
+        }
+    }
+}
+
+impl Drop for VirtualDevice {
+    fn drop(&mut self) {
+        // 栈销毁/停机：残留包随队列一起释放，进程级账本必须同额归还。
+        let remaining = self.rx_bytes;
+        self.rx_bytes = 0;
+        self.rx_budget.release(remaining);
     }
 }
 
@@ -922,13 +1114,14 @@ impl phy::Device for VirtualDevice {
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         // 取一个 RX 包，同时给一个 TX token（用于立即回包，如 ICMP echo reply）
-        self.rx_queue.pop_front().map(|packet| {
-            let tx_token = VirtTxToken {
-                tx_queue_ptr: &mut self.tx_queue as *mut _,
-                tx_wake: Arc::clone(&self.tx_wake),
-            };
-            (VirtRxToken { packet }, tx_token)
-        })
+        let packet = self.rx_queue.pop_front()?;
+        // 出队即释放队列账本（包已交给 smoltcp，不再占 RX 队列内存）。
+        self.release_rx(packet.len());
+        let tx_token = VirtTxToken {
+            tx_queue_ptr: &mut self.tx_queue as *mut _,
+            tx_wake: Arc::clone(&self.tx_wake),
+        };
+        Some((VirtRxToken { packet }, tx_token))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
@@ -2130,5 +2323,102 @@ mod tests {
         stack.ingest_rx(make_tcp_packet(src(5556), dst, TCP_SYN, 1000, 0));
         stack.poll(Instant::now());
         assert_eq!(count(), 3, "补位监听未注册握手事件 waker");
+    }
+
+    // ===== 票 #248：RX 队列包数/字节双硬界 + 进程级账本 =====
+
+    fn make_stack_with_budget(budget: Arc<RxQueueBudget>) -> PacketStack {
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 32);
+        PacketStack::with_rx_budget(&[local], 1420, budget)
+    }
+
+    #[test]
+    fn rx_queue_bounds_packet_count_and_counts_drops() {
+        let budget = Arc::new(RxQueueBudget::new(MAX_RX_QUEUE_BYTES_GLOBAL));
+        let mut stack = make_stack_with_budget(Arc::clone(&budget));
+        let pkt = || make_udp_packet(([10, 0, 0, 1], 5555), ([1, 2, 3, 4], 53), b"q");
+        let size = pkt().len();
+        for _ in 0..MAX_RX_QUEUE_PACKETS {
+            assert_eq!(stack.ingest_rx(pkt()), RxIngestOutcome::Queued);
+        }
+        assert_eq!(stack.ingest_rx(pkt()), RxIngestOutcome::QueueFull, "包数触顶即丢弃新包");
+        let st = stack.rx_queue_stats();
+        assert_eq!(st.queued_packets, MAX_RX_QUEUE_PACKETS);
+        assert_eq!(st.high_water_packets, MAX_RX_QUEUE_PACKETS);
+        assert_eq!((st.dropped_packets, st.dropped_bytes), (1, size as u64));
+        assert!(st.queued_bytes <= MAX_RX_QUEUE_BYTES);
+    }
+
+    #[test]
+    fn rx_queue_bounds_retained_bytes_and_counts_drops() {
+        let budget = Arc::new(RxQueueBudget::new(MAX_RX_QUEUE_BYTES_GLOBAL));
+        let mut stack = make_stack_with_budget(Arc::clone(&budget));
+        let payload = vec![0u8; 60_000];
+        let pkt = || make_udp_packet(([10, 0, 0, 1], 5555), ([1, 2, 3, 4], 53), &payload);
+        let size = pkt().len();
+        let fit = MAX_RX_QUEUE_BYTES / size;
+        assert!(fit < MAX_RX_QUEUE_PACKETS, "前置：本用例先撞字节界而非包数界");
+        for _ in 0..fit {
+            assert_eq!(stack.ingest_rx(pkt()), RxIngestOutcome::Queued);
+        }
+        assert_eq!(stack.ingest_rx(pkt()), RxIngestOutcome::QueueFull, "字节触顶即丢弃新包");
+        let st = stack.rx_queue_stats();
+        assert_eq!(st.queued_packets, fit);
+        assert_eq!(st.queued_bytes, fit * size);
+        assert!(st.queued_bytes <= MAX_RX_QUEUE_BYTES);
+        assert_eq!((st.dropped_packets, st.dropped_bytes), (1, size as u64));
+        assert_eq!(budget.used(), fit * size, "进程级账本与本栈账目一致");
+    }
+
+    #[test]
+    fn rx_queue_dequeue_and_drop_release_the_ledger() {
+        let budget = Arc::new(RxQueueBudget::new(1 << 20));
+        let mut stack = make_stack_with_budget(Arc::clone(&budget));
+        let pkt = make_udp_packet(([10, 0, 0, 1], 5555), ([1, 2, 3, 4], 53), b"query");
+        let size = pkt.len();
+        assert_eq!(stack.ingest_rx(pkt), RxIngestOutcome::Queued);
+        assert_eq!(budget.used(), size);
+
+        // poll 让 smoltcp 消费该包（出队即释放账本）。
+        stack.poll(Instant::now());
+        assert_eq!(stack.rx_queue_stats().queued_packets, 0, "poll 后队列排空");
+        assert_eq!(budget.used(), 0, "出队归还进程级账本");
+
+        // 栈销毁：残留包与账本一并释放。
+        let pkt = make_udp_packet(([10, 0, 0, 1], 5555), ([1, 2, 3, 4], 53), b"query");
+        assert_eq!(stack.ingest_rx(pkt), RxIngestOutcome::Queued);
+        assert_eq!(budget.used(), size);
+        drop(stack);
+        assert_eq!(budget.used(), 0, "drop 归还残留账本");
+    }
+
+    #[test]
+    fn rx_queue_rejects_non_forwardable_without_accounting() {
+        let budget = Arc::new(RxQueueBudget::new(1 << 20));
+        let mut stack = make_stack_with_budget(Arc::clone(&budget));
+        // 目的地址 loopback：Go stack.Input 规则静默丢弃，不占队列账本。
+        let pkt = make_udp_packet(([10, 0, 0, 1], 5555), ([127, 0, 0, 1], 53), b"q");
+        assert_eq!(stack.ingest_rx(pkt), RxIngestOutcome::NotForwardable);
+        assert_eq!(stack.rx_queue_stats().dropped_packets, 0);
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// 进程级账本跨栈共享：一个栈的残留会挡住另一个栈（MASQUE 多隧道真实形态）。
+    #[test]
+    fn rx_queue_process_budget_is_shared_across_stacks() {
+        let budget = Arc::new(RxQueueBudget::new(600));
+        let mut a = make_stack_with_budget(Arc::clone(&budget));
+        let mut b = make_stack_with_budget(Arc::clone(&budget));
+        let pkt = || make_udp_packet(([10, 0, 0, 1], 5555), ([1, 2, 3, 4], 53), &[0u8; 372]);
+        assert_eq!(pkt().len(), 400, "前置：单包 400B");
+
+        assert_eq!(a.ingest_rx(pkt()), RxIngestOutcome::Queued);
+        assert_eq!(b.ingest_rx(pkt()), RxIngestOutcome::QueueFull, "进程级账本触顶");
+        assert_eq!(b.rx_queue_stats().dropped_packets, 1);
+
+        a.poll(Instant::now());
+        assert_eq!(budget.used(), 0, "第一栈排空后归还账本");
+        assert_eq!(b.ingest_rx(pkt()), RxIngestOutcome::Queued, "账本释放后第二栈恢复");
+        assert_eq!(budget.used(), 400);
     }
 }

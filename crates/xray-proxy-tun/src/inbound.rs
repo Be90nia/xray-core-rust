@@ -64,7 +64,7 @@ use parking_lot::Mutex as ParkMutex;
 use smoltcp::{iface::SocketHandle, wire::IpEndpoint};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Mutex as AsyncMutex, mpsc},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, mpsc},
     time::interval,
 };
 use xray_app_dispatcher::{DispatchHandler, UdpDispatchSession};
@@ -1442,6 +1442,8 @@ async fn accept_tcp_connection(
         handle: event.handle,
         idle: idle_timeout,
         last_activity: xray_frame::compat::clock().now_instant(),
+        // 票 #178：配额随 relay 存活；spawn 失败/任务取消时随 future Drop 归还。
+        _permit: event.permit,
     };
     // §3.5.6 ①类：中继与 dispatch 任务归 tun 组件托管口（close 三段排空即 abort）。
     if scope.spawn(relay.run()).is_err() {
@@ -1493,6 +1495,10 @@ struct TunTcpRelay {
     idle: Duration,
     /// 最近一次双向数据流动时刻（空闲截止从最后一次成功搬运算起）。
     last_activity: std::time::Instant,
+    /// 已建立连接准入许可（票 #178，`ConnectionGate::try_admit` 所得）：随本 relay
+    /// 存活，Drop 归还（FIN/RST/出错/spawn 失败/任务取消/空闲超时都覆盖）。
+    /// 只持有不读——`_` 前缀关闭 dead_code。
+    _permit: OwnedSemaphorePermit,
 }
 
 /// 中继空闲判定（纯函数，便于边界单测）：`Duration::ZERO` 立即到期；
@@ -2166,6 +2172,230 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0, "no spurious dispatch");
     }
 
+    // ===== 票 #178 验收：准入许可在 relay 四条终止路径上恰好归还一次 =====
+
+    /// 上限 1 的栈（闸容量构造期定死）：「恰好一次」靠它判别——漏归还则下一条连接
+    /// 被拒，多归还则第二条被放行。
+    fn admission_netstack() -> Arc<AsyncMutex<TunNetStack>> {
+        use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address};
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        Arc::new(AsyncMutex::new(TunNetStack::with_established_limit(&[local], 1500, 1)))
+    }
+
+    /// TX 批里 SYN-ACK 的 seq（服务端 ISN）。
+    fn syn_ack_seq_of(tx: &[Vec<u8>]) -> Option<u32> {
+        tx.iter()
+            .find(|p| p.len() >= 40 && p[9] == 6 && (p[33] & 0x12) == 0x12)
+            .map(|p| u32::from_be_bytes([p[24], p[25], p[26], p[27]]))
+    }
+
+    /// 经生产批驱动（[`drive_stack_batch`]）完成一次握手：SYN → SYN-ACK → ACK。
+    /// 返回 (accept 事件 0..1 条, 服务端 ISN)。目标固定 1.1.1.1:443（公网 dst，AnyIP 放行）。
+    async fn handshake_via_driver(
+        netstack: &AsyncMutex<TunNetStack>,
+        src_port: u16,
+    ) -> (Vec<TcpAcceptEvent>, u32) {
+        let syn = make_test_ipv4_tcp_packet(
+            [10, 0, 0, 2],
+            src_port,
+            [1, 1, 1, 1],
+            443,
+            1000,
+            0,
+            0x02, // SYN
+        );
+        let server_isn = {
+            let mut stack = netstack.lock().await;
+            let (accepted, tx) = drive_stack_batch(&mut stack, vec![syn]);
+            assert!(accepted.is_empty(), "SYN 不产生 accept");
+            syn_ack_seq_of(&tx).expect("SYN-ACK")
+        };
+        let ack = make_test_ipv4_tcp_packet(
+            [10, 0, 0, 2],
+            src_port,
+            [1, 1, 1, 1],
+            443,
+            1001,
+            server_isn.wrapping_add(1),
+            0x10, // ACK
+        );
+        let mut stack = netstack.lock().await;
+        let (accepted, _) = drive_stack_batch(&mut stack, vec![ack]);
+        (accepted, server_isn)
+    }
+
+    async fn active_established(netstack: &AsyncMutex<TunNetStack>) -> usize {
+        netstack.lock().await.established_tcp_gate().active()
+    }
+
+    /// 等到准入闸在账数归零（relay 已归还许可）；超时即失败。
+    async fn wait_permit_released(netstack: &AsyncMutex<TunNetStack>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while active_established(netstack).await != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("relay 结束后许可必须归还");
+    }
+
+    /// 「恰好一次」判据：归还后容量恰为上限 1——下一条连接可准入、再一条被拒。
+    async fn assert_capacity_restored_exactly_once(netstack: &AsyncMutex<TunNetStack>) {
+        let (first, _) = handshake_via_driver(netstack, 60_000).await;
+        assert_eq!(first.len(), 1, "漏归还：容量未恢复，新连接被拒");
+        let (second, _) = handshake_via_driver(netstack, 60_001).await;
+        assert!(second.is_empty(), "多归还：上限 1 的闸放行了第二条");
+        assert_eq!(active_established(netstack).await, 1);
+    }
+
+    /// 把 Link 攥在手里的 dispatch：relay 的下行写端不 EOF，中继保持存活
+    /// （「对端复位」与「任务取消」两条路径用）。
+    #[derive(Debug, Default)]
+    struct HoldLinkDispatch(std::sync::Mutex<Vec<Link>>);
+
+    impl DispatchHandler for HoldLinkDispatch {
+        fn tag(&self) -> &str {
+            "hold-link"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            link: Link,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+            self.0.lock().expect("test lock").push(link);
+            Box::pin(async {})
+        }
+    }
+
+    /// 路径 1·正常关闭：dispatch 侧用完 Link 即 drop → relay 读到 EOF → `finish()` →
+    /// 许可归还、socket 摘除。
+    #[tokio::test]
+    async fn established_permit_released_when_dispatch_side_closes() {
+        let netstack = admission_netstack();
+        let owner = test_scope();
+        let sref = owner.downgrade();
+        // dispatch 立即返回 ⇒ Link 随之 drop。
+        let (dispatch, calls) = make_dispatch();
+
+        let (accepted, _) = handshake_via_driver(&netstack, 40001).await;
+        dispatch_accepted(
+            &netstack,
+            accepted,
+            &(dispatch as Arc<dyn DispatchHandler>),
+            &sref,
+            0,
+            Duration::from_secs(1800),
+        )
+        .await;
+        assert_eq!(active_established(&netstack).await, 1, "relay 存活期间许可被持有");
+
+        wait_permit_released(&netstack).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "连接确实派发过");
+        assert_eq!(netstack.lock().await.socket_count(), 1, "正常关闭后只剩 ICMP socket");
+        assert_capacity_restored_exactly_once(&netstack).await;
+    }
+
+    /// 路径 2·错误结束（TUN 侧对端复位）：RST 让 smoltcp socket 转 Closed → relay
+    /// `recv_from_smoltcp` 判关闭 → `finish()` → 许可归还、socket 摘除。
+    #[tokio::test]
+    async fn established_permit_released_when_peer_resets() {
+        let netstack = admission_netstack();
+        let owner = test_scope();
+        let sref = owner.downgrade();
+        let dispatch: Arc<dyn DispatchHandler> = Arc::new(HoldLinkDispatch::default());
+
+        let (accepted, server_isn) = handshake_via_driver(&netstack, 40002).await;
+        dispatch_accepted(&netstack, accepted, &dispatch, &sref, 0, Duration::from_secs(1800))
+            .await;
+        assert_eq!(active_established(&netstack).await, 1, "relay 存活期间许可被持有");
+
+        let rst = make_test_ipv4_tcp_packet(
+            [10, 0, 0, 2],
+            40002,
+            [1, 1, 1, 1],
+            443,
+            1002,
+            server_isn.wrapping_add(1),
+            0x04, // RST
+        );
+        {
+            let mut stack = netstack.lock().await;
+            stack.ingest_rx(rst);
+            stack.poll(smoltcp::time::Instant::now());
+        }
+        wait_permit_released(&netstack).await;
+        assert_eq!(netstack.lock().await.socket_count(), 1, "复位后 socket 已摘除");
+        assert_capacity_restored_exactly_once(&netstack).await;
+    }
+
+    /// 路径 3·spawn 失败：托管口已归零（弱引用升不起来）→ relay 任务拒发 → 携许可的
+    /// relay future 当场 Drop，socket 摘除，不派发。
+    #[tokio::test]
+    async fn established_permit_released_when_relay_spawn_is_refused() {
+        let netstack = admission_netstack();
+        let owner = test_scope();
+        let sref = owner.downgrade();
+        let (dispatch, calls) = make_dispatch();
+        // 账本归零 ⇒ 弱引用 spawn 拒发（同 `tun_scope_has_no_self_reference` 的判据）。
+        drop(owner);
+
+        let (accepted, _) = handshake_via_driver(&netstack, 40003).await;
+        dispatch_accepted(
+            &netstack,
+            accepted,
+            &(dispatch as Arc<dyn DispatchHandler>),
+            &sref,
+            0,
+            Duration::from_secs(1800),
+        )
+        .await;
+        assert_eq!(active_established(&netstack).await, 0, "拒发路径必须同步归还许可");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "relay 没起来，不得派发");
+        assert_eq!(netstack.lock().await.socket_count(), 1, "拒发路径摘除 socket");
+        assert_capacity_restored_exactly_once(&netstack).await;
+    }
+
+    /// 路径 4·任务取消（TUN 关闭：托管账本归零 ⇒ 全组 abort）：relay future 被 Drop，
+    /// 许可随之归还——取消不经过 `finish()`，靠 RAII 兜底。
+    #[tokio::test]
+    async fn established_permit_released_when_relay_task_is_cancelled() {
+        let netstack = admission_netstack();
+        let owner = test_scope();
+        let sref = owner.downgrade();
+        let dispatch: Arc<dyn DispatchHandler> = Arc::new(HoldLinkDispatch::default());
+
+        let (accepted, _) = handshake_via_driver(&netstack, 40004).await;
+        dispatch_accepted(&netstack, accepted, &dispatch, &sref, 0, Duration::from_secs(1800))
+            .await;
+        // 让 relay 起跑并进入等待（它每个 tick 轮询一次栈）。
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(active_established(&netstack).await, 1, "relay 存活期间许可被持有");
+
+        drop(owner);
+        wait_permit_released(&netstack).await;
+        assert_capacity_restored_exactly_once(&netstack).await;
+    }
+
+    /// 路径 5·空闲超时（GH #177）：双向无数据超过阈值 → relay 主动 `finish()` → 许可归还。
+    /// 与准入闸互补：空闲连接不会长期占着准入位。
+    #[tokio::test]
+    async fn established_permit_released_on_idle_timeout() {
+        let netstack = admission_netstack();
+        let owner = test_scope();
+        let sref = owner.downgrade();
+        let dispatch: Arc<dyn DispatchHandler> = Arc::new(HoldLinkDispatch::default());
+
+        let (accepted, _) = handshake_via_driver(&netstack, 40005).await;
+        dispatch_accepted(&netstack, accepted, &dispatch, &sref, 0, Duration::from_millis(200))
+            .await;
+        assert_eq!(active_established(&netstack).await, 1, "relay 存活期间许可被持有");
+
+        wait_permit_released(&netstack).await;
+        assert_eq!(netstack.lock().await.socket_count(), 1, "空闲关闭后 socket 已摘除");
+        assert_capacity_restored_exactly_once(&netstack).await;
+    }
+
     /// p14e/8gr6：超过配置空闲阈值的 session 被 sweep 淘汰，最近活跃的不动；
     /// 淘汰后 entry 的 cmd_tx 随 Arc 释放而 drop，owner task 收到 channel 关闭
     /// 自动退出（会话回收闭环）。直接插旧戳驱动，不等真实阈值。
@@ -2724,6 +2954,7 @@ mod tests {
         };
         assert_eq!(accepted.len(), 1);
         let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
 
         // 与真实 driver loop 同形态建 relay（duplex 两端 + 同一把锁）
         let (client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
@@ -2735,6 +2966,7 @@ mod tests {
             handle,
             idle: Duration::from_secs(1800),
             last_activity: xray_frame::compat::clock().now_instant(),
+            _permit: permit,
         };
         xray_common::testing::spawn("concurrent-batch-drive-and-relay-no-deadlock", relay.run());
         // 消费端保活：relay_to_client 的对端不被 drop → relay 收方向不 EOF
@@ -2898,6 +3130,7 @@ mod tests {
         };
         assert_eq!(accepted.len(), 1);
         let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
 
         // 与生产 accept_tcp_connection 同形态建 relay（duplex 对 + 同一把锁）
         let (client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
@@ -2911,6 +3144,7 @@ mod tests {
             handle,
             idle: Duration::from_secs(1800),
             last_activity: xray_frame::compat::clock().now_instant(),
+            _permit: permit,
         };
         xray_common::testing::spawn(
             "relay-forwards-uplink-payload-to-dispatch-reader-aft",
@@ -2979,6 +3213,7 @@ mod tests {
         };
         assert_eq!(accepted.len(), 1);
         let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
 
         let (mut down_writer, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
         let (relay_to_client, mut client_from_relay) = tokio::io::duplex(DUPLEX_BUF);
@@ -2989,6 +3224,7 @@ mod tests {
             handle,
             idle: IDLE,
             last_activity: xray_frame::compat::clock().now_instant(),
+            _permit: permit,
         };
         xray_common::testing::spawn("relay-closes-after-configured-idle-timeout", relay.run());
 
@@ -3055,6 +3291,7 @@ mod tests {
         };
         assert_eq!(accepted.len(), 1);
         let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
 
         // 与生产 accept_tcp_connection 同形态建 relay
         let (client_to_relay, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
@@ -3066,6 +3303,7 @@ mod tests {
             handle,
             idle: Duration::from_secs(1800),
             last_activity: xray_frame::compat::clock().now_instant(),
+            _permit: permit,
         };
         xray_common::testing::spawn("relay-send-loops-until-peer-window-drains", relay.run());
 
