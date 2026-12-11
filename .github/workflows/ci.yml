@@ -261,7 +261,15 @@ jobs:
       - name: Raise rmem_max for SO_RCVBUF tests
         run: sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
       - run: cargo test --workspace
+      # release 档测试构建**关 fat LTO / 放开 CGU**：实测（#917/#918 的 Test job 日志）
+      # `cargo test --workspace --release` 在 2 路编译下，单是 xray-integration-tests
+      # 的 fat-LTO 链接就 1h40m 未出结果，把 job 拖到 240min 超时——而该门要验的是
+      # 「优化档下的行为」，不是「fat-LTO 产物的行为」（后者由 Build job + release.yml
+      # 用真 profile.release 覆盖）。生产 profile 不受影响：仅 CI 测试构建注入环境覆盖。
       - run: cargo test --workspace --release
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
   # Windows 平台测试门（ft58 B1 / G-17）：xray-proxy-tun 单 crate。
   # 依赖闭包实测（cargo tree -e normal,build,dev --target x86_64-pc-windows-msvc）：
