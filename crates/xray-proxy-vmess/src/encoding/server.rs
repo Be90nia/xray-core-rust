@@ -17,6 +17,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use skeleton::clock::Clock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use xray_common::{
     bitmask::Bitmask,
@@ -65,6 +66,9 @@ pub struct SessionId {
 pub struct SessionHistory {
     inner: Mutex<HashMap<SessionId, Instant>>,
     ttl: Duration,
+    /// 时间源：生产 = 进程级 compat 钟；测试可注入 `MockClock` 得确定性时间线。
+    /// 字段化而非全局安装，避免同进程并行测试互踩。
+    clock: Arc<dyn Clock>,
 }
 
 /// 周期清理间隔（对齐 Go `task.Periodic(30s)`）。
@@ -77,7 +81,7 @@ impl SessionHistory {
     /// [`SessionHistory::start_cleanup`] 显式接线。
     #[must_use]
     pub fn new() -> Self {
-        Self { inner: Mutex::new(HashMap::new()), ttl: Duration::from_secs(180) }
+        Self::with_ttl(Duration::from_secs(180))
     }
 
     /// 装配期调用：起 30s 周期清理任务（Go `SessionHistory` 的 `task.Periodic`）。
@@ -103,27 +107,25 @@ impl SessionHistory {
 
     /// 丢弃过期条目（Go `SessionHistory.clean`）。
     fn retain_expired(&self) {
-        let now = xray_frame::compat::clock().now_instant();
+        let now = self.clock.now_instant();
         self.inner.lock().retain(|_, expire| *expire > now);
     }
 
     /// 用自定义 TTL。
     #[must_use]
     pub fn with_ttl(ttl: Duration) -> Self {
-        Self { inner: Mutex::new(HashMap::new()), ttl }
+        Self::with_ttl_and_clock(ttl, xray_frame::compat::clock())
+    }
+
+    /// 测试注入口：显式时间源（确定性断言，零 `sleep`）。
+    fn with_ttl_and_clock(ttl: Duration, clock: Arc<dyn Clock>) -> Self {
+        Self { inner: Mutex::new(HashMap::new()), ttl, clock }
     }
 
     /// 添加 session，若已存在且未过期则返回 false（拒绝）。
     pub fn add_if_not_exists(&self, session: SessionId) -> bool {
         let mut inner = self.inner.lock();
-        // 713x6 台账：lazy retain 防膨胀的单调钟读数；`SessionHistory` 纯数据结构
-        // 无 ctx 字段（装配点 serve_vmess 有 ctx 但结构无注入面），迁 Clock 需改
-        // pub new/with_ttl 契约 + 全部测试构造点（测试面不动），故留台账。
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "SessionHistory 纯数据结构无 ctx 注入面；过期判定的单调钟读数（713x6 台账：结构性不可达→出口已就位 xray-frame::compat::clock，待迁）"
-        )]
-        let now = Instant::now();
+        let now = self.clock.now_instant();
         if let Some(expire) = inner.get(&session) {
             if *expire > now {
                 return false;
@@ -886,16 +888,23 @@ mod tests {
 
     /// bd txtpo：周期清理的实质动作 = `retain_expired`（30s 任务只是驱动它）。
     /// 过期条目被丢弃、未过期条目保留。
+    ///
+    /// 5nuq3：旧版用 `with_ttl(1ms)` + 真实钟，insert→retain 间隔只要超过 1ms 就把
+    /// live 误丢（macOS 负载机必现）。改注入 `MockClock`：时间只在显式 `advance`
+    /// 前进，与调度/负载无关。
     #[test]
     fn session_history_retain_expired_drops_only_expired() {
-        let h = SessionHistory::with_ttl(Duration::from_millis(1));
+        use skeleton::clock::MockClock;
+        let clock = Arc::new(MockClock::new());
+        let h = SessionHistory::with_ttl_and_clock(Duration::from_millis(1), clock.clone());
         let expired = SessionId { user: [1u8; 16], key: [2u8; 16], nonce: [3u8; 16] };
         assert!(h.add_if_not_exists(expired));
-        std::thread::sleep(Duration::from_millis(10));
+        clock.advance(Duration::from_millis(2)); // 超过 TTL：条目确定过期
         let live = SessionId { user: [4u8; 16], key: [5u8; 16], nonce: [6u8; 16] };
-        assert!(h.add_if_not_exists(live), "过期条目可重新加入");
+        assert!(h.add_if_not_exists(live));
         h.retain_expired();
         assert_eq!(h.len(), 1, "只保留未过期条目");
+        assert!(h.add_if_not_exists(expired), "过期条目可重新加入");
     }
 
     /// 装配点接线存在性：`start_cleanup` 在装配根 scope 上起周期任务（不 panic）。
