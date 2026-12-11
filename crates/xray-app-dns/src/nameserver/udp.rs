@@ -29,7 +29,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -83,6 +83,9 @@ struct UdpChannel {
     pending: Arc<Mutex<PendingMap>>,
     /// 通道释放时唤醒收包循环退出（否则任务与 fd 滞留到进程结束）。
     close: Arc<Notify>,
+    /// 收包循环是否已退出（socket 错误 / 通道释放）。死通道不得再被复用——
+    /// 否则发包成功但无人投递回包，同族查询全部挂到 deadline（#261）。
+    closed: Arc<AtomicBool>,
     /// socket 地址族（与目标族不符时重建通道）。
     is_ipv6: bool,
 }
@@ -146,14 +149,27 @@ impl UdpChannel {
         );
         let pending = Arc::new(Mutex::new(PendingMap::default()));
         let close = Arc::new(Notify::new());
+        let closed = Arc::new(AtomicBool::new(false));
         // 坑约束 ⑤：spawn 走托管口（无 ctx 站点 = 进程级 compat scope）。
         xray_frame::compat::spawn(recv_loop(
             Arc::clone(&sock),
             Arc::clone(&pending),
             Arc::clone(&close),
+            Arc::clone(&closed),
         ))
         .map_err(|_| DnsError::WireFormat("udp recv loop spawn failed".to_string()))?;
-        Ok(Self { sock, pending, close, is_ipv6 })
+        Ok(Self { sock, pending, close, closed, is_ipv6 })
+    }
+
+    /// 收包循环已退出（终态）：标记死通道，并按显式错误唤醒全部在途查询
+    /// （丢弃 sender ⇒ waiter 立即得到 `recv: channel closed`，不等 deadline）。
+    fn mark_dead(closed: &AtomicBool, pending: &Mutex<PendingMap>) {
+        closed.store(true, Ordering::Relaxed);
+        pending.lock().entries.clear();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
     }
 
     /// 登记待回包槽（到顶 fail-fast）。
@@ -164,8 +180,14 @@ impl UdpChannel {
         id: u16,
         peer: SocketAddr,
     ) -> Result<(PendingSlot, oneshot::Receiver<Vec<u8>>), DnsError> {
+        // 收包循环已退出：发包不会有任何人投递回包（#261），显式失败。检查放在
+        // pending 锁内——`mark_dead` 先置位再持同一把锁清表，锁内判定与清表互斥，
+        // 不存在「判定活 → 插入 → 表已被清」的遗漏槽。
         let (tx, rx) = oneshot::channel();
         let mut pending = self.pending.lock();
+        if self.is_closed() {
+            return Err(DnsError::WireFormat("udp channel closed".to_string()));
+        }
         if pending.entries.len() >= MAX_PENDING_QUERIES {
             return Err(DnsError::WireFormat(format!(
                 "udp pending queries exceeded {MAX_PENDING_QUERIES}"
@@ -187,8 +209,14 @@ impl UdpChannel {
 /// 唯一收包点：按 req ID 唤醒对应 waiter（Go `nameserver_udp.go` `HandleResponse`）。
 ///
 /// 收发缓冲是**一个** 4KiB 栈上数组（全 NS 共享），取代旧的每查询一份。
-/// 退出条件 = socket 出错 / 通道 Drop 的 `notify_one`。
-async fn recv_loop(sock: Arc<UdpSocket>, pending: Arc<Mutex<PendingMap>>, close: Arc<Notify>) {
+/// 退出条件 = socket 出错 / 通道 Drop 的 `notify_one`；退出即把通道置为终态
+/// （#261：否则 owner 会继续复用死通道，同族查询全部挂到 deadline 且不自愈）。
+async fn recv_loop(
+    sock: Arc<UdpSocket>,
+    pending: Arc<Mutex<PendingMap>>,
+    close: Arc<Notify>,
+    closed: Arc<AtomicBool>,
+) {
     let mut buf = [0u8; UDP_RECV_BUF];
     loop {
         let (n, from) = tokio::select! {
@@ -196,10 +224,10 @@ async fn recv_loop(sock: Arc<UdpSocket>, pending: Arc<Mutex<PendingMap>>, close:
                 Ok(v) => v,
                 Err(e) => {
                     tracing::debug!(target: "xray.dns.udp", error = %e, "udp recv loop exit");
-                    return;
+                    break;
                 },
             },
-            () = close.notified() => return,
+            () = close.notified() => break,
         };
         if n < 2 {
             continue;
@@ -221,6 +249,7 @@ async fn recv_loop(sock: Arc<UdpSocket>, pending: Arc<Mutex<PendingMap>>, close:
             let _ = entry.tx.send(buf[..n].to_vec());
         }
     }
+    UdpChannel::mark_dead(&closed, &pending);
 }
 
 /// UDP DNS nameserver。对应 Go `ClassicNameServer`。
@@ -287,12 +316,14 @@ impl UdpNameServer {
         self.bind_count.load(Ordering::Relaxed)
     }
 
-    /// 取本 NS 的 UDP 通道；地址族不符才重建（域名 NS 换族属病态配置——
-    /// 旧通道在途查询各自持 `Arc<UdpChannel>`，收完才会真正释放）。
+    /// 取本 NS 的 UDP 通道；地址族不符或收包循环已退出（#261）才重建。
+    ///
+    /// 旧通道在途查询各自持 `Arc<UdpChannel>`，其 waiter 在退出时已被显式唤醒，
+    /// 引用归零后 socket 与任务一并释放。
     async fn channel_for(&self, addr: SocketAddr) -> Result<Arc<UdpChannel>, DnsError> {
         let mut slot = self.channel.lock().await;
         if let Some(ch) = slot.as_ref() {
-            if ch.is_ipv6 == addr.is_ipv6() {
+            if ch.is_ipv6 == addr.is_ipv6() && !ch.is_closed() {
                 return Ok(Arc::clone(ch));
             }
         }
@@ -735,6 +766,73 @@ mod tests {
             .expect("response from the expected upstream must complete the waiter")
             .unwrap();
         assert_eq!(got, genuine, "spoofed packet must not have consumed the pending slot");
+    }
+
+    /// GH #261：收包循环终态退出后，同族查询必须换新通道，而不是复用死通道
+    /// （死通道发包成功但无人投递回包 ⇒ 全部挂到 deadline 且不自愈）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 测试全局槽位锁刻意跨 await 串行化（无争用场景）
+    async fn dead_channel_is_recreated_after_recv_loop_exit() {
+        let _slot = DIALER_SLOT_LOCK.lock();
+        // mock 上游应答两次：首次查询 + 换新通道后的查询。
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let server = xray_common::testing::spawn("udp-channel-recreate-mock", async move {
+            let mut buf = vec![0u8; 4096];
+            for _ in 0..2 {
+                let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
+                let query = Message::from_vec(&buf[..n]).unwrap();
+                let resp = make_a_response(
+                    query.metadata.id,
+                    "recreate.com.",
+                    vec![Ipv4Addr::new(3, 3, 3, 3)],
+                    60,
+                );
+                sock.send_to(&resp, peer).await.unwrap();
+            }
+        });
+
+        let ns = UdpNameServer::new(
+            udp_dest(addr),
+            Arc::new(CacheController::new("test", true, false, 0, 0)),
+            Vec::new(),
+            Duration::from_secs(2),
+            Arc::new(crate::dial::SystemHostResolver),
+        );
+        let deadline = || Budget::tokio().deadline(Duration::from_secs(2));
+        ns.query_once("recreate.com.", RecordType::A, deadline()).await.unwrap();
+        assert_eq!(ns.socket_bind_count(), 1, "首查建立一条通道");
+
+        // 模拟收包循环因 socket 错误终态退出（与 recv_loop 同一个收口函数）。
+        {
+            let slot = ns.channel.lock().await;
+            let ch = slot.as_ref().expect("cached channel").clone();
+            UdpChannel::mark_dead(&ch.closed, &ch.pending);
+        }
+
+        ns.query_once("recreate.com.", RecordType::A, deadline())
+            .await
+            .expect("死通道必须被替换，查询应自愈");
+        assert_eq!(ns.socket_bind_count(), 2, "收包循环退出后必须重建通道");
+        server.await.unwrap();
+    }
+
+    /// GH #261：通道终态退出时，在途 waiter 立即拿到显式错误（不等 deadline），
+    /// 且死通道不再接受新登记。
+    #[tokio::test]
+    async fn dead_channel_fails_inflight_request_explicitly() {
+        let ch = UdpChannel::bind(false).await.unwrap();
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = upstream.local_addr().unwrap();
+        let (_slot, rx) = ch.register(0x4321, peer).unwrap();
+
+        UdpChannel::mark_dead(&ch.closed, &ch.pending);
+
+        tokio::time::timeout(Duration::from_millis(200), rx)
+            .await
+            .expect("sender 丢弃必须立即唤醒 waiter")
+            .expect_err("通道终止 ⇒ waiter 收 channel closed");
+        assert!(ch.register(0x4322, peer).is_err(), "死通道不得再接受登记");
     }
 
     #[test]
