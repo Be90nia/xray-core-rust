@@ -388,6 +388,14 @@ impl HandlerCreator for ConsoleHandlerCreator {
 }
 
 // udf-promotion-candidate: 轮转面若第二消费方出现则上浮 logx FileSink
+/// 本地时区偏移解析器（GH #365）：给定事件时刻，返回该时刻宿主本地时区的
+/// UTC 偏移秒数（东八区 = +28_800，纽约夏令时 = −14_400）。
+///
+/// Go `log` 包（`Ldate|Ltime|Lmicroseconds`，common/log/logger.go:147/157/176
+/// 三处 `log.New(...)`）以**宿主本地时区**格式化。以函数注入而非全局开关：
+/// 构造期捕获策略快照，此后 TZ 环境变化不突变在飞 handler（issue #365 G4 契约）。
+pub type LocalOffsetResolver = Arc<dyn Fn(SystemTime) -> i32 + Send + Sync>;
+
 /// File handler：追加写入文件。
 ///
 /// 对应 Go `log.FileHandler`。持有一个由 `Mutex<File>` 守护的可重用句柄，
@@ -405,6 +413,9 @@ pub struct FileHandler {
     warned: AtomicBool,
     /// 713x6：时间戳前缀时间源；生产 `SystemClock`，测试可注入 `MockClock`。
     clock: Arc<dyn Clock>,
+    /// GH #365：本地时区偏移解析（事件时刻 → UTC 偏移秒）；生产默认
+    /// `host_local_offset`，测试注入固定偏移（UTC 兼容路径注入恒 0）。
+    local_offset: LocalOffsetResolver,
     // inner 及其字段仅在 unix 分支的 write_line() 中读写；Windows 分支走
     // per-write open，不经过该状态，故非 unix 平台下 allow dead_code。
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -426,6 +437,7 @@ impl FileHandler {
             dropped: AtomicU64::new(0),
             warned: AtomicBool::new(false),
             clock: Arc::new(SystemClock),
+            local_offset: Arc::new(host_local_offset),
             inner: Mutex::new(FileHandleState { file: None, open_inode: 0 }),
         }
     }
@@ -448,7 +460,11 @@ impl FileHandler {
         match self.format {
             // 713x6：挂钟取自注入时钟（原 std 直通语义）。
             LogFormat::Console => {
-                format!("{}{}", log_timestamp_prefix(self.clock.now_system()), body)
+                // GH #365：偏移按事件时刻解析（DST 前后各自取规则）；本地化只在
+                // 格式化层生效——事件瞬时值/排序/轮转判定均不读偏移。
+                let instant = self.clock.now_system();
+                let offset_secs = (self.local_offset)(instant);
+                format!("{}{}", log_timestamp_prefix(instant, offset_secs), body)
             },
             LogFormat::Json => body.to_string(),
         }
@@ -461,6 +477,13 @@ impl FileHandler {
         self
     }
 
+    /// GH #365：注入本地时区偏移解析器（测试固定偏移；UTC 兼容注入 `|_| 0`）。
+    #[must_use]
+    pub fn with_local_offset(mut self, local_offset: LocalOffsetResolver) -> Self {
+        self.local_offset = local_offset;
+        self
+    }
+
     /// 带输出格式构造。
     pub fn with_format(path: String, format: LogFormat) -> Self {
         Self {
@@ -469,19 +492,23 @@ impl FileHandler {
             dropped: AtomicU64::new(0),
             warned: AtomicBool::new(false),
             clock: Arc::new(SystemClock),
+            local_offset: Arc::new(host_local_offset),
             inner: Mutex::new(FileHandleState { file: None, open_inode: 0 }),
         }
     }
 }
 
 /// Go `log.Ldate|Ltime|Lmicroseconds` 前缀（common/log/logger.go:147/157/176
-/// 三处输出均带）：`2006/01/02 15:04:05.000000 `。
+/// 三处输出均带）：`2006/01/02 15:04:05.000000 `，**宿主本地时区**。
 ///
-/// std 无本地时区 API，用 UTC——事件排序/审计用途与 Go 本地时区等价。
-/// 713x6：挂钟时刻由调用方从注入时钟取（纯函数显式入参，不私接全局钟）。
-fn log_timestamp_prefix(now_system: SystemTime) -> String {
+/// GH #365：UTC→本地偏移由调用方按事件时刻解析注入（生产 `host_local_offset`，
+/// 测试固定偏移）；本函数保持纯函数（显式入参，不私接全局钟/时区）。OS 查询
+/// 失败的回退语义由 `host_local_offset` 承担（→ 0 = UTC），格式化层不二次兜底。
+/// 713x6：挂钟时刻由调用方从注入时钟取。
+fn log_timestamp_prefix(now_system: SystemTime, offset_secs: i32) -> String {
     let now = now_system.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = now.as_secs();
+    // 负偏移可把时刻回拨到 epoch 前：钳回 0（同改前 pre-epoch 钳制语义）。
+    let secs = (now.as_secs() as i64 + offset_secs as i64).max(0) as u64;
     let micros = now.subsec_micros();
     let (h, m, s) = ((secs / 3600) % 24, (secs % 3600) / 60, secs % 60);
     // civil_from_days（Howard Hinnant 算法）：epoch 天数 → (y, m, d)。
@@ -495,6 +522,63 @@ fn log_timestamp_prefix(now_system: SystemTime) -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if mo <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 };
     format!("{y:04}/{mo:02}/{d:02} {h:02}:{m:02}:{s:02}.{micros:06} ")
+}
+
+// GH #365：宿主本地时区偏移（Go log 包同源语义）。OS 查询失败回退 0（UTC）：
+// 日志前缀格式化不可因 OS 异常 panic/中断，且回退面仅 OS API 返错（正常宿主
+// 永不触达，非吞业务错误）。udf-promotion-candidate：零 Xray 语义，若第二消费方
+// 出现按 §3.5.4 上浮 udf 骨架。
+#[cfg(windows)]
+fn host_local_offset(at: SystemTime) -> i32 {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{
+            FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+        },
+    };
+
+    // SystemTime → FILETIME（100ns since 1601-01-01；unix epoch 差 11_644_473_600s）。
+    let dur = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let ft_100ns =
+        (dur.as_secs() as i64 + 11_644_473_600) * 10_000_000 + (dur.subsec_nanos() / 100) as i64;
+    let ft_utc =
+        FILETIME { dwLowDateTime: ft_100ns as u32, dwHighDateTime: (ft_100ns >> 32) as u32 };
+    let mut st_utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut st_local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: 三处均为参数合法的 Win32 换算调用；FILETIME/SYSTEMTIME 全整数 POD，
+    // zeroed 为合法初值；NULL 时区参数 = 用系统当前活动时区规则（按输入时刻所在
+    // 年求 DST 边界）。任一步失败回退 UTC（返回 0），不 panic。
+    let delta_100ns = unsafe {
+        if FileTimeToSystemTime(&ft_utc, &mut st_utc) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &st_utc, &mut st_local) == 0
+        {
+            return 0;
+        }
+        let mut ft_local = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        if SystemTimeToFileTime(&st_local, &mut ft_local) == 0 {
+            return 0;
+        }
+        let as_100ns = |f: &FILETIME| ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64;
+        as_100ns(&ft_local) - as_100ns(&ft_utc)
+    };
+    // 时区偏移恒为整分钟：100ns 差整除 10^7 得整秒。
+    (delta_100ns / 10_000_000) as i32
+}
+
+#[cfg(unix)]
+fn host_local_offset(at: SystemTime) -> i32 {
+    let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r 为线程安全版 libc 换算（禁不可重入的 localtime）；
+    // tm 全整数 POD，zeroed 合法初值；返回空指针 = TZ 数据不可用，回退 UTC。
+    let ok = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if ok.is_null() { 0 } else { tm.tm_gmtoff as i32 }
+}
+
+// std 无时区 API 且非 windows/unix 的平台（如 wasm）：缺省 UTC。
+#[cfg(not(any(windows, unix)))]
+fn host_local_offset(_at: SystemTime) -> i32 {
+    0
 }
 
 #[cfg(unix)]
@@ -1715,5 +1799,67 @@ mod tests {
         let err = inst.start(&r).expect_err("不可写路径必须在启动期失败");
         assert!(format!("{err}").contains("cannot open log file"), "错误必须点明打不开文件: {err}");
         assert!(!inst.is_active(), "启动失败不得置 active");
+    }
+
+    // —— GH #365：文件日志时间戳走宿主本地时区（注入式偏移，测试确定性）——
+
+    use std::time::Duration;
+
+    use skeleton::clock::MockClock;
+
+    /// 测试锚点：UTC 2026/06/15 20:30:05.500000（unix 秒，python datetime 复核）。
+    const TS_UNIX_SECS: u64 = 1_781_555_405;
+
+    /// 固定偏移注入（UTC+8）：前缀反映本地日/时，UTC 20:30 → 次日 04:30
+    /// （跨日边界）；MockClock 冻结事件时刻，亚毫秒精度保留（issue #372）。
+    #[test]
+    fn file_handler_console_prefix_uses_injected_local_offset() {
+        let dir = std::env::temp_dir().join(format!("xray-log-tz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("local.log");
+        let _ = std::fs::remove_file(&path);
+
+        let clock = Arc::new(MockClock::new());
+        clock.advance(Duration::new(TS_UNIX_SECS, 500_000_000));
+        let h = FileHandler::with_format(path.to_string_lossy().into_owned(), LogFormat::Console)
+            .with_clock(clock)
+            .with_local_offset(Arc::new(|_at| 28_800));
+        h.write_line(log::Level::Info, "xray", "[I] body");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.starts_with("2026/06/16 04:30:05.500000 [I] body"),
+            "local offset must shift date across the day boundary: {content}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// UTC 兼容路径：注入 0 偏移 = 改前 UTC 输出逐字保持（Go 格式串不变，
+    /// 尾随空格在）；epoch 前时刻钳回 epoch（同改前 pre-epoch 语义）。
+    #[test]
+    fn log_timestamp_prefix_offset_zero_matches_utc_layout() {
+        let t = UNIX_EPOCH + Duration::new(TS_UNIX_SECS, 500_000_000);
+        assert_eq!(log_timestamp_prefix(t, 0), "2026/06/15 20:30:05.500000 ");
+        assert_eq!(log_timestamp_prefix(UNIX_EPOCH, -1), "1970/01/01 00:00:00.000000 ");
+    }
+
+    /// DST 类边界：同一事件时刻、两个合法偏移（纽约 EDT −4h / EST −5h）各自
+    /// 产出对应本地时间；偏移只作用于格式化层，事件瞬时值/排序不受影响。
+    #[test]
+    fn log_timestamp_prefix_applies_dst_style_offsets() {
+        let t = UNIX_EPOCH + Duration::new(TS_UNIX_SECS, 500_000_000);
+        assert_eq!(log_timestamp_prefix(t, -14_400), "2026/06/15 16:30:05.500000 ");
+        assert_eq!(log_timestamp_prefix(t, -18_000), "2026/06/15 15:30:05.500000 ");
+    }
+
+    /// 生产偏移解析器（FFI 路径）的健全性：注入时刻的偏移必须落在合法时区
+    /// 范围（±14h，最东 Kiribati / 最西 Baker Island）内——抓 FFI 换算错误
+    /// （秒/100ns 混淆、1601 epoch 差漏算等）这类消费方可见的 bug；UTC 宿主
+    /// 返回 0 同样在范围内。时刻走 MockClock（713x6 钟面唯一源纪律）。
+    #[test]
+    fn host_local_offset_stays_in_sane_range() {
+        let clock = MockClock::new();
+        clock.advance(Duration::new(TS_UNIX_SECS, 500_000_000));
+        let off = host_local_offset(clock.now_system());
+        assert!((-50_400..=50_400).contains(&off), "host offset must be within ±14h, got {off}s");
     }
 }
