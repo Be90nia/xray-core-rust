@@ -9,6 +9,8 @@ use xray_proto::xray::core::app::observatory::{
     ProbeResult as ProtoProbeResult,
 };
 
+use crate::error::ObservatoryError;
+
 /// 健康测量统计（对应 proto HealthPingMeasurementResult）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HealthPingMeasurement {
@@ -179,6 +181,26 @@ impl ObservatoryConfig {
     pub fn effective_probe_interval_nanos(&self) -> i64 {
         if self.probe_interval == 0 { DEFAULT_PROBE_INTERVAL_NANOS } else { self.probe_interval }
     }
+
+    /// 解析后的 probe interval，校验并转成调度用的无符号 ns。
+    ///
+    /// GH #463：负值拒收（typed [`ObservatoryError`]，错误点名字段与值），
+    /// 禁有符号→无符号 cast 成巨型 sleep。Go 基线不校验负值（`time.Sleep`
+    /// 立即返回 → busy loop），本仓按 issue 要求在配置边界显式拒绝——
+    /// 0（→ 默认 10s）与正值语义不变。上界 = `i64::MAX` ns，退避乘法
+    /// saturating，无 panic。
+    ///
+    /// # Errors
+    /// `probe_interval` 为负时返回 [`ObservatoryError::InvalidConfig`]。
+    pub fn validated_probe_interval_nanos(&self) -> Result<u64, ObservatoryError> {
+        let ns = self.effective_probe_interval_nanos();
+        u64::try_from(ns).map_err(|_| {
+            ObservatoryError::InvalidConfig(format!(
+                "probe_interval must be >= 0 (nanoseconds), got {}",
+                self.probe_interval
+            ))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -325,5 +347,24 @@ mod tests {
     #[test]
     fn dead_delay_constant() {
         assert_eq!(DEAD_DELAY_MS, 99_999_999);
+    }
+
+    #[test]
+    fn validate_rejects_negative_probe_interval() {
+        let c = ObservatoryConfig { probe_interval: -1_000_000_000, ..Default::default() };
+        let err = c.validated_probe_interval_nanos().unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("probe_interval"), "must name the field: {msg}");
+        assert!(msg.contains("-1000000000"), "must name the value: {msg}");
+    }
+
+    #[test]
+    fn validate_accepts_zero_and_positive_interval() {
+        assert_eq!(
+            ObservatoryConfig::default().validated_probe_interval_nanos().unwrap(),
+            u64::try_from(DEFAULT_PROBE_INTERVAL_NANOS).unwrap()
+        );
+        let c = ObservatoryConfig { probe_interval: 30_000_000_000, ..Default::default() };
+        assert_eq!(c.validated_probe_interval_nanos().unwrap(), 30_000_000_000);
     }
 }

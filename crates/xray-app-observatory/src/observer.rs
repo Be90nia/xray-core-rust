@@ -244,17 +244,16 @@ impl Observer {
             // 与 Go 一致（observer.go:50）：subject_selector 为空时不启动 background
             return Ok(());
         }
+        // GH #463：负 interval 拒收（typed InvalidConfig 点名字段与值），先于
+        // 任何状态突变——不再钳 0 / `as u64` cast 成巨型 sleep。0 → 10s 默认
+        // 的解析仍走 validated_probe_interval_nanos（GH #512 单位 = ns）。
+        let interval_ns = self.config.validated_probe_interval_nanos()?;
         g.started = true;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         g.cancel_tx = Some(cancel_tx);
         drop(g);
 
-        // GH #512：probe_interval 与 Go 同单位（ns）；0 → 10s 默认在这里解析
-        // （Go observer.go:66-69 `ProbeInterval != 0` 分支）。负值在调度边界
-        // 钳为 0：Go `time.Sleep(负值)` 立即返回，等价「零间隔继续」；完整
-        // 负间隔语义归 #463。
-        let interval_ns = self.config.effective_probe_interval_nanos().max(0) as u64;
         let subject_selector = self.config.subject_selector.clone();
         let status = self.status.clone();
         let enable_concurrency = self.config.enable_concurrency;
@@ -513,6 +512,25 @@ mod tests {
         let executor = Arc::new(FixedProbeExecutor::new());
         o.start(selector, executor).unwrap();
         assert!(!o.is_started()); // subject_selector 空
+    }
+
+    /// GH #463：负 probe interval 拒收（typed InvalidConfig 点名字段与值），
+    /// 不再钳 0 / cast 成巨型 u64 sleep；失败时不得标记 started。
+    #[tokio::test]
+    async fn start_rejects_negative_probe_interval() {
+        let o = Observer::new(ObservatoryConfig {
+            subject_selector: vec!["a".into()],
+            probe_interval: -1_000_000_000,
+            ..Default::default()
+        });
+        let selector = Arc::new(NoopOutboundSelector::new(vec!["a".into()]));
+        let executor = Arc::new(FixedProbeExecutor::new());
+        let err = o.start(selector, executor).unwrap_err();
+        let msg = format!("{err}");
+        assert!(matches!(err, ObservatoryError::InvalidConfig(_)), "got: {msg}");
+        assert!(msg.contains("probe_interval"), "must name the field: {msg}");
+        assert!(msg.contains("-1000000000"), "must name the value: {msg}");
+        assert!(!o.is_started());
     }
 
     #[tokio::test]
