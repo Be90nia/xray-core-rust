@@ -1019,6 +1019,11 @@ pub struct XudpWireConn<C> {
     wpos: usize,
     /// 本轮 poll_write 已收下的字节数（返回 Pending 后重入不再重复喂）
     fed: usize,
+    /// 测试锚（GH #80）：`rbuf` 内部搬移字节数累计——drain 前移未读尾部的量。
+    /// 游标读全程不搬移未读尾部；回退逐读 front-drain 则单帧 ≈ N²/2。
+    /// 仅测试构建存在，生产零成本。
+    #[cfg(test)]
+    moved: usize,
 }
 
 impl<C> XudpWireConn<C> {
@@ -1038,6 +1043,8 @@ impl<C> XudpWireConn<C> {
             wpending: Vec::new(),
             wpos: 0,
             fed: 0,
+            #[cfg(test)]
+            moved: 0,
         }
     }
 
@@ -1055,6 +1062,16 @@ impl<C> XudpWireConn<C> {
             }
         }
     }
+
+    /// 计入一次 `rbuf` 前移搬移的字节数（GH #80 性能锚；仅测试构建记账）。
+    #[cfg(test)]
+    fn account_shift(&mut self, drained: usize) {
+        self.moved += self.rbuf.len() - drained;
+    }
+
+    /// 生产构建空操作：保持调用点无条件（语句级 `#[cfg]` 属性未稳定）。
+    #[cfg(not(test))]
+    fn account_shift(&mut self, _drained: usize) {}
 }
 
 impl<C: AsyncRead + Unpin> AsyncRead for XudpWireConn<C> {
@@ -1110,6 +1127,7 @@ impl<C: AsyncRead + Unpin> AsyncRead for XudpWireConn<C> {
             }
             // 4) 不足一帧 → 整帧边界处压实已消费前缀（至多一次搬移），再补读
             if this.rpos > 0 {
+                this.account_shift(this.rpos);
                 this.rbuf.drain(..this.rpos);
                 this.rpos = 0;
             }
@@ -2496,6 +2514,99 @@ pub(crate) mod tests {
         assert_eq!(payloads, vec![b"first-payload".to_vec(), b"second".to_vec()]);
         assert_eq!(conn.rpos, 0, "整段消费完游标必须归零（缓冲已清）");
         assert!(conn.rbuf.is_empty(), "整段消费完缓冲必须清空");
+    }
+
+    /// GH #80：最大帧（u16 上限载荷）经 1 字节 ReadBuf 逐字节还原、下一帧边界
+    /// 不串；整段消费完缓冲清空且离群容量回收。
+    ///
+    /// **性能锚（改前红口径）**：尾部 `moved` 断言是本票唯一的「改前红」判据——
+    /// 旧行为（每次部分读 `rbuf.drain(..n)` 前移未读尾部）字节结果本就正确，
+    /// 字节断言区分不出新旧；但搬移量是 O(N²)（最大帧 ≈ 2.1e9 字节），游标读
+    /// 为 O(N)（全程 0）。回退实现后本锚超限红，恢复游标后绿。
+    #[tokio::test]
+    async fn wire_conn_max_frame_bytewise_reads_exact_and_boundary() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let big: Vec<u8> = (0..usize::from(u16::MAX)).map(|i| (i % 251) as u8).collect();
+        let tail = b"next-frame";
+        let mut wire = Vec::with_capacity(big.len() + 2 + tail.len() + 2);
+        wire.extend_from_slice(&(big.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&big);
+        wire.extend_from_slice(&(tail.len() as u16).to_be_bytes());
+        wire.extend_from_slice(tail);
+        let (mut peer, inner) = tokio::io::duplex(256 * 1024);
+        peer.write_all(&wire).await.unwrap();
+        let mut conn = XudpWireConn::new(inner, udp_dest([8, 8, 8, 8], 53));
+
+        let mut unframer = XudpUnframer::new();
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        let mut one = [0u8; 1];
+        while payloads.len() < 2 {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(30), conn.read(&mut one))
+                .await
+                .expect("read timed out")
+                .expect("read failed");
+            assert_eq!(n, 1, "1 字节 ReadBuf 每次只交付 1 字节");
+            unframer.feed(&one, |_, payload| payloads.push(payload.to_vec())).expect("合法帧");
+        }
+        assert_eq!(payloads[0], big, "最大帧经 1 字节读必须逐字节精确还原");
+        assert_eq!(payloads[1], tail.to_vec(), "下一帧不得与大报文串包");
+        assert_eq!(conn.rpos, 0, "整段消费完游标必须归零");
+        assert!(conn.rbuf.is_empty(), "整段消费完缓冲必须清空");
+        // 性能锚（GH #80）：部分读只推进游标、不搬移未读尾部，全程须 O(N)；
+        // 回退逐读 front-drain 时单帧搬移 ≈ N²/2 ≈ 2.1e9，必超限红。
+        assert!(
+            conn.moved <= 2 * wire.len(),
+            "部分读不得前移未读尾部：moved={} > O(N) 上限={}（回退 front-drain 即 ≈N²/2）",
+            conn.moved,
+            2 * wire.len()
+        );
+        // 内存不增长：大帧之后的下一帧消费完，离群容量按下限回收
+        assert!(
+            conn.rbuf.capacity() <= FRAME_SCRATCH_FLOOR,
+            "离群大包后容量必须收回到下限，实际 {}",
+            conn.rbuf.capacity()
+        );
+    }
+
+    /// GH #80：奇数尺寸 ReadBuf（3/7/17）读多帧大报文逐字节精确、帧边界不串，
+    /// 同锚保证游标读不因块尺寸奇偶而退化为前移搬移。
+    #[tokio::test]
+    async fn wire_conn_odd_size_reads_exact_across_frames() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 8191 为质数：任何奇数块尺寸都会留下不齐整的帧尾读
+        let payloads: Vec<Vec<u8>> = [3usize, 7, 17]
+            .iter()
+            .map(|&k| (0..8191usize).map(|i| ((i * 31 + k) % 253) as u8).collect())
+            .collect();
+        let mut wire = Vec::new();
+        for p in &payloads {
+            wire.extend_from_slice(&(p.len() as u16).to_be_bytes());
+            wire.extend_from_slice(p);
+        }
+        let (mut peer, inner) = tokio::io::duplex(256 * 1024);
+        peer.write_all(&wire).await.unwrap();
+        let mut conn = XudpWireConn::new(inner, udp_dest([8, 8, 8, 8], 53));
+
+        let mut unframer = XudpUnframer::new();
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        let sizes = [3usize, 7, 17];
+        while got.len() < 3 {
+            let mut buf = vec![0u8; sizes[got.len()]];
+            let n = conn.read(&mut buf).await.expect("read failed");
+            assert!(n > 0, "提前 EOF");
+            unframer.feed(&buf[..n], |_, payload| got.push(payload.to_vec())).expect("合法帧");
+        }
+        assert_eq!(got, payloads, "奇数尺寸读必须逐字节精确还原各帧（帧边界不串）");
+        assert_eq!(conn.rpos, 0, "整段消费完游标必须归零");
+        assert!(conn.rbuf.is_empty(), "整段消费完缓冲必须清空");
+        assert!(
+            conn.moved <= 2 * wire.len(),
+            "部分读不得前移未读尾部：moved={} > O(N) 上限={}（回退 front-drain 即 ≈N²/2）",
+            conn.moved,
+            2 * wire.len()
+        );
     }
 
     /// GH #473：写侧部分写（只收前缀 + Pending）重入不得重复喂帧或截断——
