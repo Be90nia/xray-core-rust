@@ -28,6 +28,9 @@ impl Address {
     }
 
     /// 从 IPv6 地址创建。
+    ///
+    /// 显式构造保留 IPv6 形态（含 `::ffff:a.b.c.d`）；归一化只发生在字节/字符串/`IpAddr`
+    /// 边界（Go `net.IPAddress` 的对应面，见 [`Self::from_ipv6_bytes`]）。
     #[must_use]
     pub fn ipv6(addr: Ipv6Addr) -> Self {
         Self::IPv6(addr)
@@ -45,10 +48,18 @@ impl Address {
         Self::IPv4(Ipv4Addr::from(b))
     }
 
-    /// 从 16 字节原始数据创建 IPv6 地址。
+    /// 从 16 字节原始数据创建地址。
+    ///
+    /// 对齐 Go `net.IPAddress`（`common/net/address.go`）的 16 字节分支：IPv4-mapped
+    /// （`::ffff:a.b.c.d`）归一化为 IPv4，其余保留 IPv6。线格式解析出来的地址因此
+    /// 与 Go 同族（GH #71）——否则路由/匹配/拨号按地址族分叉。
     #[must_use]
     pub fn from_ipv6_bytes(b: [u8; 16]) -> Self {
-        Self::IPv6(Ipv6Addr::from(b))
+        let v6 = Ipv6Addr::from(b);
+        match v6.to_ipv4_mapped() {
+            Some(v4) => Self::IPv4(v4),
+            None => Self::IPv6(v6),
+        }
     }
 
     /// 是否为 IPv4 地址。
@@ -133,7 +144,11 @@ impl From<IpAddr> for Address {
     fn from(addr: IpAddr) -> Self {
         match addr {
             IpAddr::V4(v4) => Self::IPv4(v4),
-            IpAddr::V6(v6) => Self::IPv6(v6),
+            // 同 Go `net.IPAddress`：`IpAddr` 是 `net.IP` 的等价边界，v4-mapped 归一化为 IPv4。
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Self::IPv4(v4),
+                None => Self::IPv6(v6),
+            },
         }
     }
 }
@@ -158,7 +173,12 @@ pub fn ip_literal(s: &str) -> Option<IpAddr> {
         [f, .., l] if f.is_ascii_alphanumeric() && l.is_ascii_alphanumeric() => inner,
         _ => inner.trim(),
     };
-    inner.parse::<IpAddr>().ok()
+    let ip = inner.parse::<IpAddr>().ok()?;
+    // 同 Go `ParseAddress` → `net.IPAddress`：`::ffff:a.b.c.d` 归一化为 IPv4（GH #71）。
+    Some(match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    })
 }
 
 impl std::str::FromStr for Address {
@@ -184,10 +204,7 @@ impl std::str::FromStr for Address {
         }
 
         if let Ok(ip) = addr.parse::<IpAddr>() {
-            return Ok(match ip {
-                IpAddr::V4(v4) => Self::IPv4(v4),
-                IpAddr::V6(v6) => Self::IPv6(v6),
-            });
+            return Ok(Self::from(ip));
         }
 
         // 解析失败即域名（Go `DomainAddress(addr)`：保留剥括号/trim 后的文本）。
@@ -476,6 +493,57 @@ mod tests {
     fn test_ip_or_domain_display() {
         let iod = IPOrDomain::new(Address::new_domain("example.com"));
         assert_eq!(format!("{iod}"), "example.com");
+    }
+
+    /// GH #71：16 字节 `::ffff:a.b.c.d` 按 Go `net.IPAddress` 归一化为 IPv4。
+    #[test]
+    fn test_ipv4_mapped_ipv6_bytes_normalize_to_ipv4() {
+        let mapped = Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped().octets();
+        assert_eq!(Address::from_ipv6_bytes(mapped), Address::from_ipv4_bytes([192, 0, 2, 1]));
+    }
+
+    /// 真 IPv6（含 `::fffe:a.b.c.d` 这种映射近邻）不得被归一化。
+    #[test]
+    fn test_genuine_ipv6_is_not_normalized() {
+        for text in ["::1", "2001:db8::1", "::fffe:192.0.2.1"] {
+            let addr: Address = text.parse().expect("parse");
+            assert!(addr.is_ipv6(), "{text} 应保留 IPv6，got {addr:?}");
+        }
+        let near_miss = Ipv6Addr::new(0, 0, 0, 0, 0, 0xfffe, 0xc000, 0x0201);
+        assert_eq!(Address::from_ipv6_bytes(near_miss.octets()), Address::ipv6(near_miss));
+    }
+
+    /// 字符串解析同 Go `ParseAddress`：映射形式归一化为 IPv4，且输出 IPv4 形态。
+    #[test]
+    fn test_from_str_ipv4_mapped_normalizes_like_go() {
+        // 末条取自 Go `common/net/address_test.go`：`ParseAddress("[::ffff:123.151.71.143]")`
+        // → IPv4 且 `String()` 为 `123.151.71.143`。
+        for (text, octets) in [
+            ("::ffff:192.0.2.1", [192, 0, 2, 1]),
+            ("[::ffff:192.0.2.1]", [192, 0, 2, 1]),
+            ("::ffff:c000:201", [192, 0, 2, 1]),
+            ("[::ffff:123.151.71.143]", [123, 151, 71, 143]),
+        ] {
+            let addr: Address = text.parse().expect("parse");
+            let expected = Address::ipv4(Ipv4Addr::from(octets));
+            assert_eq!(addr, expected, "{text}");
+            assert_eq!(format!("{addr}"), Ipv4Addr::from(octets).to_string(), "{text}");
+        }
+    }
+
+    /// `IpAddr` 转换同属 Go `net.IPAddress` 边界：映射形式归一化。
+    #[test]
+    fn test_from_ipaddr_ipv4_mapped_normalizes() {
+        let mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 7).to_ipv6_mapped());
+        assert_eq!(Address::from(mapped), Address::ipv4(Ipv4Addr::new(198, 51, 100, 7)));
+    }
+
+    /// `ip_literal`（Go `maybeIPPrefix` + `ParseAddress`）对 `[::ffff:a.b.c.d]` 归一化。
+    #[test]
+    fn test_ip_literal_normalizes_ipv4_mapped() {
+        assert_eq!(ip_literal("[::ffff:192.0.2.1]"), Some(IpAddr::from([192, 0, 2, 1])));
+        let real = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        assert_eq!(ip_literal("[2001:db8::1]"), Some(IpAddr::from(real)));
     }
 
     #[test]
