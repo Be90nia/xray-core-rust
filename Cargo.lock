@@ -5715,6 +5715,7 @@ dependencies = [
 name = "xray-app-log"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "parking_lot",
  "regex",
@@ -5724,6 +5725,7 @@ dependencies = [
  "tracing-subscriber",
  "udf-skeleton",
  "udf-skeleton-infra",
+ "windows-sys 0.59.0",
  "xray-common",
  "xray-features",
  "xray-proto",
