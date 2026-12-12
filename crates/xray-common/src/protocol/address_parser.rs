@@ -449,6 +449,52 @@ mod tests {
         assert!(AddressParser::read_address(&data).is_none());
     }
 
+    /// GH #71：ATYP=IPv6 携带 `::ffff:a.b.c.d` 时按 Go `net.IPAddress` 归一化成 IPv4。
+    #[test]
+    fn test_read_address_normalizes_ipv4_mapped_ipv6() {
+        let mut data = vec![ADDR_TYPE_IPV6];
+        data.extend_from_slice(&Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped().octets());
+        let (addr, consumed) = AddressParser::read_address(&data).expect("parse");
+        assert_eq!(addr, Address::ipv4(Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(consumed, 17);
+    }
+
+    /// 归一化后按 Go `writeAddress`（按归一化 Family 落笔）写回成 ATYP=IPv4。
+    #[test]
+    fn test_ipv4_mapped_ipv6_roundtrips_as_ipv4() {
+        let mut frame = vec![ADDR_TYPE_IPV6];
+        frame.extend_from_slice(&Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped().octets());
+        let (addr, _) = AddressParser::read_address(&frame).expect("parse");
+
+        let mut buf = Buffer::with_capacity(64);
+        AddressSerializer::write_address_port(&mut buf, &addr, Port::new(443))
+            .expect("write address");
+        let data = buf.bytes();
+        assert_eq!(data[0], ADDR_TYPE_IPV4);
+        assert_eq!(&data[1..5], &[203, 0, 113, 9]);
+    }
+
+    /// 域名字段携带 `[::ffff:a.b.c.d]` 时同样按 Go 归一化为 IPv4。
+    #[test]
+    fn test_read_address_normalizes_ipv4_mapped_domain_literal() {
+        let literal = b"[::ffff:192.0.2.1]";
+        let mut data = vec![ADDR_TYPE_DOMAIN, u8::try_from(literal.len()).expect("len fits u8")];
+        data.extend_from_slice(literal);
+        let (addr, _) = AddressParser::read_address(&data).expect("parse");
+        assert_eq!(addr, Address::ipv4(Ipv4Addr::new(192, 0, 2, 1)));
+    }
+
+    /// 普通 IPv6 地址保持 IPv6（不得被映射规则误伤）。
+    #[test]
+    fn test_read_address_keeps_genuine_ipv6() {
+        let addr = Address::ipv6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let mut data = vec![ADDR_TYPE_IPV6];
+        data.extend_from_slice(&addr.ipv6_bytes().expect("ipv6"));
+        let (parsed, consumed) = AddressParser::read_address(&data).expect("parse");
+        assert_eq!(parsed, addr);
+        assert_eq!(consumed, 17);
+    }
+
     /// 空域名必须拒（Go 对 LEN=0 走 `invalid domain name`）。
     #[test]
     fn test_read_address_rejects_empty_domain() {
