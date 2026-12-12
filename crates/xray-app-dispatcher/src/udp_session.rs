@@ -913,6 +913,26 @@ impl Writer for XudpFramingWriter {
     }
 }
 
+/// 帧 scratch 容量保留下限 = 一次读块（8KiB）：低于它回收会立刻再长回去。
+const FRAME_SCRATCH_FLOOR: usize = 8 * 1024;
+
+/// 帧 scratch 的容量保留上限：本次用量 4 倍与下限取大。
+///
+/// 离群大包（wire 帧上限 64KiB）用完即回收，避免一次尖峰永久抬高每会话常驻；
+/// 稳态大包流量下 4× 余量使容量不变（不会每包 realloc）。
+fn retained_capacity(used: usize) -> usize {
+    used.saturating_mul(4).max(FRAME_SCRATCH_FLOOR)
+}
+
+/// 清空帧 scratch 并按 `retained_capacity` 回收离群容量（GH #473/#455）。
+pub fn recycle_frame_buf(buf: &mut Vec<u8>, used: usize) {
+    buf.clear();
+    let keep = retained_capacity(used);
+    if buf.capacity() > keep {
+        buf.shrink_to(keep);
+    }
+}
+
 /// 「XUDP link 表示 ↔ `[2B BE len][裸载荷]` wire 表示」适配连接。
 ///
 /// 覆盖两种 wire 帧格式完全相同的承载：
@@ -928,9 +948,14 @@ pub struct XudpWireConn<C> {
     unframer: XudpUnframer,
     /// 下行裹帧：裸载荷 → XUDP 帧流
     reframer: XudpReframer,
-    /// 读侧缓冲：`rview == 0` 时为原始 wire 字节（攒帧），`rview > 0` 时
-    /// `rbuf[..rview]` 为当前包尚未交付的 payload。
+    /// 读侧缓冲：`rpos` 之前为已消费前缀（惰性压实），`rpos..` 起，
+    /// `rview == 0` 时为原始 wire 字节（攒帧），`rview > 0` 时紧随其后是当前包
+    /// 尚未交付的 payload（`rpos` 是它的起点，部分读只推进游标，GH #473）。
     rbuf: Vec<u8>,
+    /// `rbuf` 中未消费数据的起始偏移
+    rpos: usize,
+    /// 当前帧载荷总长（整帧交付完时按它判定容量回收，见 `retained_capacity`）
+    rframe: usize,
     rview: usize,
     /// 待发的 XUDP 帧头（meta + 2B 载荷长度）
     hdr: Vec<u8>,
@@ -951,12 +976,29 @@ impl<C> XudpWireConn<C> {
             unframer: XudpUnframer::new(),
             reframer: XudpReframer::new(dest),
             rbuf: Vec::new(),
+            rpos: 0,
+            rframe: 0,
             rview: 0,
             hdr: Vec::with_capacity(64),
             hpos: 0,
             wpending: Vec::new(),
             wpos: 0,
             fed: 0,
+        }
+    }
+
+    /// 消费读缓冲已解析前缀 `n` 字节：只推进游标，部分读不搬移未读尾部
+    /// （GH #473）；整段交付完才清零并按本帧用量回收离群容量。已消费前缀的
+    /// 压实只在需要补读（追加）时做一次，见 `poll_read` 第 4 步。
+    fn consume(&mut self, n: usize) {
+        self.rpos += n;
+        if self.rpos >= self.rbuf.len() {
+            self.rbuf.clear();
+            self.rpos = 0;
+            let keep = retained_capacity(self.rframe);
+            if self.rbuf.capacity() > keep {
+                self.rbuf.shrink_to(keep);
+            }
         }
     }
 }
@@ -976,23 +1018,28 @@ impl<C: AsyncRead + Unpin> AsyncRead for XudpWireConn<C> {
                 this.hpos += n;
                 return Poll::Ready(Ok(()));
             }
-            // 2) 当前包有未交付 payload → 先交付（ReadBuf 满时保留剩余，不丢数据）
+            // 2) 当前包有未交付 payload → 先交付（只推进游标，不搬移未读尾部）
             if this.rview > 0 {
                 let n = this.rview.min(buf.remaining());
-                buf.put_slice(&this.rbuf[..n]);
-                this.rbuf.drain(..n);
+                buf.put_slice(&this.rbuf[this.rpos..this.rpos + n]);
+                this.consume(n);
                 this.rview -= n;
                 return Poll::Ready(Ok(()));
             }
-            // 3) 攒帧：够帧头且够 payload → 剥前缀、裹 XUDP 帧头后交付
-            if this.rbuf.len() >= 2 {
-                let len = usize::from(u16::from_be_bytes([this.rbuf[0], this.rbuf[1]]));
-                if this.rbuf.len() >= 2 + len {
-                    this.rbuf.drain(..2);
+            // 3) 攒帧：够帧头且够 payload → 跳过前缀、裹 XUDP 帧头后交付
+            let avail = this.rbuf.len() - this.rpos;
+            if avail >= 2 {
+                let len = usize::from(u16::from_be_bytes([
+                    this.rbuf[this.rpos],
+                    this.rbuf[this.rpos + 1],
+                ]));
+                if avail >= 2 + len {
+                    this.consume(2);
                     // 空载荷帧会让下游 PacketReader 判流结束，直接跳过
                     if len == 0 {
                         continue;
                     }
+                    this.rframe = len;
                     let mut hdr = std::mem::take(&mut this.hdr);
                     let res = this.reframer.write_header(len, None, &mut hdr);
                     this.hdr = hdr;
@@ -1007,7 +1054,11 @@ impl<C: AsyncRead + Unpin> AsyncRead for XudpWireConn<C> {
                     continue;
                 }
             }
-            // 4) 不足一帧 → 从 inner 补读
+            // 4) 不足一帧 → 整帧边界处压实已消费前缀（至多一次搬移），再补读
+            if this.rpos > 0 {
+                this.rbuf.drain(..this.rpos);
+                this.rpos = 0;
+            }
             let mut tmp = [0u8; 8192];
             let mut rb = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rb)? {
@@ -1073,7 +1124,8 @@ impl<C: AsyncWrite + Unpin> AsyncWrite for XudpWireConn<C> {
         }
         let fed = this.fed;
         this.fed = 0;
-        this.wpending.clear();
+        let used = this.wpending.len();
+        recycle_frame_buf(&mut this.wpending, used);
         this.wpos = 0;
         Poll::Ready(Ok(fed))
     }
@@ -2316,6 +2368,145 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(got, want);
+    }
+
+    /// GH #473：下行读路径用游标而非逐次 front-drain —— 1 字节 ReadBuf + 两帧
+    /// 合并进一次 inner 读，载荷逐字节还原、帧边界不串；整帧消费完容量按本帧
+    /// 用量回收（离群大包不永久占住每会话常驻）。
+    #[tokio::test]
+    async fn wire_conn_bytewise_reads_keep_frame_boundaries() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut wire = Vec::new();
+        for payload in [b"first-payload".as_slice(), b"second".as_slice()] {
+            wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            wire.extend_from_slice(payload);
+        }
+        let (mut peer, inner) = tokio::io::duplex(4096);
+        peer.write_all(&wire).await.unwrap();
+        let mut conn = XudpWireConn::new(inner, udp_dest([8, 8, 8, 8], 53));
+
+        let mut unframer = XudpUnframer::new();
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        let mut one = [0u8; 1];
+        while payloads.len() < 2 {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut one))
+                .await
+                .expect("read timed out")
+                .expect("read failed");
+            assert_eq!(n, 1, "1 字节 ReadBuf 每次只交付 1 字节（0 = 提前 EOF）");
+            unframer.feed(&one, |_, payload| payloads.push(payload.to_vec())).expect("合法帧");
+        }
+        assert_eq!(payloads, vec![b"first-payload".to_vec(), b"second".to_vec()]);
+        assert_eq!(conn.rpos, 0, "整段消费完游标必须归零（缓冲已清）");
+        assert!(conn.rbuf.is_empty(), "整段消费完缓冲必须清空");
+    }
+
+    /// GH #473：写侧部分写（只收前缀 + Pending）重入不得重复喂帧或截断——
+    /// 重入只排干同一 pending 帧（`fed` 语义），wire 上恰好一帧。
+    #[tokio::test]
+    async fn wire_conn_partial_writes_do_not_duplicate_or_truncate_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::AsyncWriteExt as _;
+
+        /// 前 3 字节就绪，之后 Pending 一次（自唤醒）再全收。
+        struct StallingWriter {
+            out: Vec<u8>,
+            accepted: AtomicUsize,
+        }
+
+        impl AsyncWrite for StallingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let this = self.get_mut();
+                match this.accepted.load(Ordering::SeqCst) {
+                    0 => {
+                        let n = buf.len().min(3);
+                        this.out.extend_from_slice(&buf[..n]);
+                        this.accepted.store(n, Ordering::SeqCst);
+                        Poll::Ready(Ok(n))
+                    },
+                    3 => {
+                        this.accepted.store(4, Ordering::SeqCst);
+                        cx.waker().wake_by_ref(); // 第一次只收前缀，随后 Pending 自唤醒重入
+                        Poll::Pending
+                    },
+                    _ => {
+                        this.out.extend_from_slice(buf);
+                        Poll::Ready(Ok(buf.len()))
+                    },
+                }
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut conn = XudpWireConn::new(
+            StallingWriter { out: Vec::new(), accepted: AtomicUsize::new(0) },
+            udp_dest([8, 8, 8, 8], 53),
+        );
+        let frame = udp_frame(b"payload", [8, 8, 8, 8], 53);
+        assert_eq!(conn.write(&frame).await.expect("write"), frame.len());
+        // 断言写得出的 wire 逐字节 = `[2B len][payload]`（不重不截）
+        let wire = &conn.inner.out;
+        let len = u16::from_be_bytes([wire[0], wire[1]]) as usize;
+        assert_eq!(len, b"payload".len(), "长度前缀必须是单帧载荷长（重复喂会翻倍）");
+        assert_eq!(&wire[2..], b"payload", "载荷不得重复或截断");
+    }
+
+    /// GH #473：最大帧（u16 上限载荷）跑完后，下一次正常小帧即把读缓冲容量
+    /// 收回到下限——一次离群尖峰不变成永久每会话常驻。
+    #[tokio::test]
+    async fn wire_conn_releases_outlier_read_capacity() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let big = vec![0x5Au8; usize::from(u16::MAX)];
+        let (mut peer, inner) = tokio::io::duplex(256 * 1024);
+        let mut conn = XudpWireConn::new(inner, udp_dest([8, 8, 8, 8], 53));
+
+        let mut frame = Vec::with_capacity(big.len() + 2);
+        frame.extend_from_slice(&(big.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&big);
+        peer.write_all(&frame).await.unwrap();
+
+        let mut chunk = [0u8; 1024];
+        // 读到整帧交付完（帧头先交付、载荷随后；`rview`/`rbuf` 才是交付完成的判据）。
+        loop {
+            let n = conn.read(&mut chunk).await.expect("read");
+            assert!(n > 0, "EOF before payload end");
+            if conn.rview == 0 && conn.rbuf.is_empty() {
+                break;
+            }
+        }
+        assert!(conn.rbuf.capacity() > FRAME_SCRATCH_FLOOR, "最大帧期间容量确实抬高过");
+
+        // 下一帧（小包）：整帧消费完即按下限回收
+        let small = b"next";
+        let mut next = (small.len() as u16).to_be_bytes().to_vec();
+        next.extend_from_slice(small);
+        peer.write_all(&next).await.unwrap();
+        loop {
+            let n = conn.read(&mut chunk).await.expect("read");
+            assert!(n > 0, "EOF before payload end");
+            if conn.rview == 0 && conn.rbuf.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            conn.rbuf.capacity() <= FRAME_SCRATCH_FLOOR,
+            "离群大包后容量必须收回到下限，实际 {}",
+            conn.rbuf.capacity()
+        );
     }
 
     /// GH #721：outbound 在响应流里发了 End 且 link 仍开着——`recv_packet` 必须以

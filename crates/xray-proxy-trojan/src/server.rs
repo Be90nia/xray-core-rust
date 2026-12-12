@@ -719,6 +719,9 @@ async fn handle_trojan_udp_relay<S>(
     let mut session = xray_app_dispatcher::UdpDispatchSession::new(handler).with_access(access);
     let mut buf: Vec<u8> = Vec::with_capacity(16_384);
     let mut chunk = [0u8; 8192];
+    // GH #455：响应帧 scratch 按会话复用（relay 循环顺序处理，单所有者）——
+    // 每包一次 `Vec::with_capacity` 已删；离群大包写完后按保留策略回收。
+    let mut response = Vec::new();
     // GH #582：单窗双向空闲超时（Go handleUDPPayload：请求报文被接受
     // `timer.Update()` / 响应包成功写出 `timer.Update()`，超时 cancel 会话）。
     // W4 面 3：取时统一走 Budget::tokio()（与 socks udp associate 同款）。
@@ -772,9 +775,8 @@ async fn handle_trojan_udp_relay<S>(
             r = session.recv_packet() => {
                 match r {
                     Ok(Some((source, payload))) => {
-                        let mut packet = Vec::with_capacity(payload.len() + 32);
                         if write_udp_packet(
-                            &mut packet,
+                            &mut response,
                             source.address(),
                             source.port().value(),
                             &payload,
@@ -783,9 +785,12 @@ async fn handle_trojan_udp_relay<S>(
                         {
                             break;
                         }
-                        if write_half.write_all(&packet).await.is_err() {
+                        if write_half.write_all(&response).await.is_err() {
                             break;
                         }
+                        // 写完整帧后清空复用；容量超出本帧 4×（离群大包）才回收。
+                        let used = response.len();
+                        xray_app_dispatcher::udp_session::recycle_frame_buf(&mut response, used);
                         // 响应包成功送达客户端续期（Go `timer.Update()`）。
                         idle_deadline = Budget::tokio().deadline(idle);
                     }
@@ -1536,6 +1541,132 @@ mod tests {
             *self.seen.lock() = Some(access);
             Box::pin(std::future::pending())
         }
+    }
+
+    /// GH #455：入站响应帧 scratch 按会话复用——混合尺寸连续回写逐帧精确、
+    /// 不串前一帧残留（改前每包新建 Vec 亦应通过；本测试锁复用后的语义）。
+    #[tokio::test]
+    async fn trojan_udp_relay_reuses_response_buffer_across_mixed_sizes() {
+        /// 收齐首条完整请求帧后一次性回 3 包（小/近 MTU/中），随后保持 link。
+        #[derive(Debug)]
+        struct FixedResponder;
+
+        impl DispatchHandler for FixedResponder {
+            fn tag(&self) -> &str {
+                "fixed-responder"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                mut link: Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                Box::pin(async move {
+                    use xray_buf::io::{Reader, Writer};
+                    // 请求帧头与载荷分两次写（session.send_packet），需跨读累积到整帧。
+                    let mut accum = Vec::new();
+                    while complete_frame_len(&accum).is_none() {
+                        let mb = match link.reader.read_multi_buffer().await {
+                            Ok(mb) => mb,
+                            Err(_) => return,
+                        };
+                        if mb.is_empty() {
+                            continue;
+                        }
+                        accum.extend_from_slice(&mb.to_vec());
+                    }
+                    let big = vec![0x42u8; 1200];
+                    let mut out = xray_buf::multi::MultiBuffer::new();
+                    for payload in [b"a".as_slice(), &big[..], b"tail".as_slice()] {
+                        out.merge_bytes(&xudp_data_frame(payload));
+                    }
+                    let _ = link.writer.write_multi_buffer(out).await;
+                    std::future::pending::<()>().await;
+                })
+            }
+        }
+
+        /// XUDP 数据帧（trojan crate 不依赖 xray-xudp，按线格式手拼）：
+        /// `[2B meta_len][meta][2B data_len][payload]`，meta 目标 = 请求头目标。
+        fn xudp_data_frame(payload: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&0u16.to_be_bytes()); // session id
+            body.push(2); // status = Keep（非首帧）
+            body.push(1); // opt = Data
+            body.push(2); // network = UDP
+            body.extend_from_slice(&53u16.to_be_bytes()); // port
+            body.push(1); // atyp = IPv4
+            body.extend_from_slice(&[1, 2, 3, 4]);
+            body.extend_from_slice(&[3u8; 8]); // GlobalID
+            let mut f = Vec::new();
+            f.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            f.extend_from_slice(&body);
+            f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            f.extend_from_slice(payload);
+            f
+        }
+
+        /// 缓冲里第一条完整 XUDP 帧的总长（数据不足返回 None）。
+        fn complete_frame_len(buf: &[u8]) -> Option<usize> {
+            if buf.len() < 2 {
+                return None;
+            }
+            let meta_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+            let data_off = 2 + meta_len;
+            if buf.len() < data_off + 2 {
+                return None;
+            }
+            let data_len = u16::from_be_bytes([buf[data_off], buf[data_off + 1]]) as usize;
+            Some(data_off + 2 + data_len)
+        }
+
+        let (mut client, server_io) = tokio::io::duplex(65_536);
+        let handler: Arc<dyn DispatchHandler> = Arc::new(FixedResponder);
+        let access = xray_app_dispatcher::AccessContext {
+            from: "127.0.0.1:3".to_string(),
+            email: "mix@example.com".to_string(),
+            level: 0,
+            inbound_name: "trojan".to_string(),
+            ..Default::default()
+        };
+        xray_common::testing::spawn("trojan-udp-mixed-sizes", async move {
+            handle_trojan_udp_relay(server_io, handler, access, std::time::Duration::from_secs(30))
+                .await;
+        });
+
+        let mut req = Vec::new();
+        write_udp_packet(&mut req, &Address::IPv4(std::net::Ipv4Addr::new(1, 2, 3, 4)), 53, b"q")
+            .unwrap();
+        client.write_all(&req).await.unwrap();
+
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let deadline = std::time::Duration::from_secs(5);
+        let payloads = tokio::time::timeout(deadline, async {
+            let mut consumed = 0usize;
+            let mut payloads: Vec<Vec<u8>> = Vec::new();
+            while payloads.len() < 3 {
+                match parse_udp_packet_stream(&got[consumed..]) {
+                    Ok(Some((_addr, _port, payload, used))) => {
+                        consumed += used;
+                        payloads.push(payload.to_vec());
+                    },
+                    Ok(None) => {
+                        let n = client.read(&mut chunk).await.expect("client read");
+                        assert!(n > 0, "client stream closed before 3 responses");
+                        got.extend_from_slice(&chunk[..n]);
+                    },
+                    Err(e) => panic!("wire 帧解析失败: {e}"),
+                }
+            }
+            payloads
+        })
+        .await
+        .expect("3 个响应帧未在 5s 内送达");
+
+        assert_eq!(payloads[0], b"a");
+        assert_eq!(payloads[1], vec![0x42u8; 1200], "中包载荷必须逐字节精确（残帧会串尾）");
+        assert_eq!(payloads[2], b"tail");
     }
 
     /// GH #582 回归 1：认证用户的 email/level/源地址/inbound 名随 UDP dispatch

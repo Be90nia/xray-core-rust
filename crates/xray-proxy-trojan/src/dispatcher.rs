@@ -22,7 +22,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use xray_app_dispatcher::{
     default::DialFn,
-    udp_session::{XudpReframer, XudpUnframer, xudp_frame_target},
+    udp_session::{XudpReframer, XudpUnframer, recycle_frame_buf, xudp_frame_target},
 };
 use xray_common::net::{address::Address, destination::Destination, port::Port};
 use xray_transport::{
@@ -262,7 +262,8 @@ impl AsyncWrite for TrojanUdpFramedConn {
         }
         let fed = this.fed;
         this.fed = 0;
-        this.wpending.clear();
+        let used = this.wpending.len();
+        recycle_frame_buf(&mut this.wpending, used);
         this.wpos = 0;
         Poll::Ready(Ok(fed))
     }
