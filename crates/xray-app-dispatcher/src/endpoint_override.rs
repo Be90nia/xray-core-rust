@@ -105,22 +105,30 @@ fn rewrite_complete_frames(
     Ok((MultiBuffer::from_buffers(blocks), pos))
 }
 
+/// 帧中途 EOF（#347）：残帧不得作为载荷冲给下游，也不能被伪报成干净 EOF。
+fn truncated_frame() -> xray_buf::io::Error {
+    xray_buf::io::Error::ReadError("endpoint override: truncated xudp frame at EOF".to_string())
+}
+
 /// 上行帧目标改写 Reader（original → override）。
 ///
 /// 读内部流累积到 `pending`，重写所有完整帧后返回；未凑成完整帧时继续读
-/// （不返回空 MultiBuffer——那会伪报 EOF）。内部 EOF（Ok 空）时残帧原样冲出；
-/// 内部 Err（pipe 的 `Error::Eof`）原样传播，为下游统一 EOF 信号。
+/// （不返回空 MultiBuffer——那会伪报 EOF）。内部 EOF 时：帧边界上 = 干净 EOF；
+/// 残留半帧 = 截断错误（已改写出的完整帧先交付，错误在下一次读入口返回一次，#347）。
+/// 内部 Err（pipe 的 `Error::Eof`）按同一口径区分，其余错误原样传播。
 pub struct EndpointOverrideReader {
     inner: Box<dyn Reader>,
     from: Address,
     to: Address,
     pending: Vec<u8>,
+    /// 已把截断错误排队到下一次读入口（完整帧先交付）。
+    truncated: bool,
 }
 
 impl EndpointOverrideReader {
     /// 构造：`from` = 原始地址，`to` = 改写后地址。
     pub fn new(inner: Box<dyn Reader>, from: Address, to: Address) -> Self {
-        Self { inner, from, to, pending: Vec::new() }
+        Self { inner, from, to, pending: Vec::new(), truncated: false }
     }
 }
 
@@ -130,25 +138,40 @@ impl Reader for EndpointOverrideReader {
     ) -> Pin<Box<dyn Future<Output = IoResult<MultiBuffer>> + Send + '_>> {
         Box::pin(async move {
             loop {
-                let mb = self.inner.read_multi_buffer().await?;
+                if self.truncated {
+                    return Err(truncated_frame());
+                }
+                let mb = match self.inner.read_multi_buffer().await {
+                    Ok(mb) => mb,
+                    Err(xray_buf::io::Error::Eof) if !self.pending.is_empty() => {
+                        self.pending.clear();
+                        self.truncated = true;
+                        return Err(truncated_frame());
+                    },
+                    Err(e) => return Err(e),
+                };
                 let eof = mb.is_empty();
                 // 逐 buffer extend：mb.to_vec() 会先堆分配扁平 Vec 再拷一次
                 for b in mb.iter() {
                     self.pending.extend_from_slice(b.bytes());
                 }
-                let (mut mb_out, consumed) =
+                let (mb_out, consumed) =
                     rewrite_complete_frames(&self.pending, &self.from, &self.to).map_err(|e| {
                         xray_buf::io::Error::ReadError(format!("rewrite xudp frame: {e}"))
                     })?;
                 self.pending.drain(..consumed);
                 if eof {
-                    // EOF：残帧原样冲出（尽力而为）；无残帧时返回空 = EOF 传播
-                    let tail = std::mem::take(&mut self.pending);
-                    if !tail.is_empty() {
-                        // 零拷贝接管 Vec 分配（Frozen 面：读零拷贝，写路径 COW）
-                        mb_out.push(Buffer::from_vec(tail));
+                    if self.pending.is_empty() {
+                        return Ok(mb_out); // 帧边界上的 EOF：干净收尾
                     }
-                    return Ok(mb_out);
+                    // 残帧原样冲出会把截断字节伪装成载荷（#347）：完整帧先交付，
+                    // 截断错误留给下一次读入口（只报一次）
+                    self.pending.clear();
+                    self.truncated = true;
+                    if !mb_out.is_empty() {
+                        return Ok(mb_out);
+                    }
+                    return Err(truncated_frame());
                 }
                 if consumed > 0 && !mb_out.is_empty() {
                     return Ok(mb_out);
@@ -168,7 +191,8 @@ impl Reader for EndpointOverrideReader {
 /// 下行帧来源改写 Writer（override → original）。
 ///
 /// 写入累积到 `pending`，重写完整帧后转发；不完整帧保留到下次写入
-/// （正常流每次写均为完整帧）。残帧随 Drop 丢弃。
+/// （正常流每次写均为完整帧）。收尾走 `shutdown_flush`：残留半帧时报截断错误，
+/// 不静默丢弃（`shutdown` 无返回通道，只能转发 EOF 信号，#347）。
 pub struct EndpointOverrideWriter {
     inner: Box<dyn Writer>,
     from: Address,
@@ -207,6 +231,20 @@ impl Writer for EndpointOverrideWriter {
 
     fn shutdown(&self) {
         self.inner.shutdown();
+    }
+
+    fn shutdown_flush(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            if !self.pending.is_empty() {
+                let len = self.pending.len();
+                self.pending.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("endpoint override: truncated xudp frame at shutdown ({len} B)"),
+                ));
+            }
+            self.inner.shutdown_flush().await
+        })
     }
 }
 
@@ -408,5 +446,118 @@ mod tests {
             matches!(eof, Err(xray_buf::io::Error::Eof)),
             "reader should see EOF after shutdown, got: {eof:?}"
         );
+    }
+
+    /// #347：帧中途 EOF 一律截断错误（逐字节偏移全覆盖），完整帧前的截断
+    /// 绝不能被当成干净 EOF，残尾也绝不能作为载荷交付。
+    #[tokio::test]
+    async fn reader_eof_mid_frame_is_truncated_at_every_offset() {
+        let from = addr_v4([198, 51, 100, 7]);
+        let to = Address::new_domain(String::from("sniffed.example.com"));
+        let frame = two_frames(&from, 53);
+
+        // 合法帧边界：这些切点上的 EOF 是干净结束，其余切点必须报截断
+        let mut boundaries = Vec::new();
+        let mut off = 0;
+        while off < frame.len() {
+            match xray_xudp::packet::parse_packet_slice_at(&frame[off..]) {
+                (Ok(Some(_)), consumed) => {
+                    off += consumed;
+                    boundaries.push(off);
+                },
+                _ => break,
+            }
+        }
+
+        for cut in 1..frame.len() {
+            let (up_r, mut up_w) = tokio::io::duplex(8192);
+            up_w.write_all(&frame[..cut]).await.unwrap();
+            drop(up_w);
+            let mut reader =
+                EndpointOverrideReader::new(new_reader(up_r), from.clone(), to.clone());
+            let mut delivered = Vec::new();
+            let terminal = loop {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    reader.read_multi_buffer(),
+                )
+                .await
+                {
+                    Err(_) => panic!("cut={cut}: read hung"),
+                    Ok(Ok(mb)) if mb.is_empty() => break None,
+                    Ok(Ok(mb)) => delivered.extend_from_slice(&mb.to_vec()),
+                    Ok(Err(e)) => break Some(e.to_string()),
+                }
+            };
+            if boundaries.contains(&cut) {
+                assert!(terminal.is_none(), "cut={cut}：帧边界上的 EOF 必须干净：{terminal:?}");
+            } else {
+                assert!(
+                    terminal.as_deref().is_some_and(|m| m.contains("truncated")),
+                    "cut={cut}: {terminal:?}"
+                );
+            }
+            // 交付的字节只能是完整帧：解析必须恰好停在末尾
+            let mut cur = std::io::Cursor::new(&delivered[..]);
+            let mut pr = PacketReader::new(&mut cur);
+            while let Ok(Some(_)) = pr.read_packet() {}
+            assert_eq!(cur.position() as usize, delivered.len(), "cut={cut}: 残尾不得作为载荷交付");
+        }
+
+        // 完整帧后 EOF：干净收尾，帧完整交付
+        let (up_r, mut up_w) = tokio::io::duplex(8192);
+        up_w.write_all(&frame).await.unwrap();
+        drop(up_w);
+        let mut reader = EndpointOverrideReader::new(new_reader(up_r), from, to);
+        let mut delivered = Vec::new();
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_multi_buffer(),
+            )
+            .await
+            {
+                Err(_) => panic!("clean EOF hung"),
+                Ok(Ok(mb)) if mb.is_empty() => break,
+                Ok(Ok(mb)) => delivered.extend_from_slice(&mb.to_vec()),
+                Ok(Err(e)) => panic!("clean EOF must not error: {e}"),
+            }
+        }
+        let mut cur = std::io::Cursor::new(&delivered[..]);
+        let mut pr = PacketReader::new(&mut cur);
+        let mut count = 0;
+        while let Ok(Some(_)) = pr.read_packet() {
+            count += 1;
+        }
+        assert_eq!(count, 2, "两帧完整交付");
+    }
+
+    /// #347：写侧收尾时残留半帧必须报截断，不得静默丢弃。
+    #[tokio::test]
+    async fn writer_shutdown_with_partial_frame_is_an_error() {
+        let from = addr_v4([198, 51, 100, 7]);
+        let to = addr_v4([203, 0, 113, 9]);
+        let frame = two_frames(&from, 53);
+
+        let (_dn_r, dn_w) = xray_buf::pipe::new();
+        let mut writer = EndpointOverrideWriter::new(
+            Box::new(dn_w) as Box<dyn Writer>,
+            from.clone(),
+            to.clone(),
+        );
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&frame[..5]);
+        writer.write_multi_buffer(mb).await.expect("半帧写入到 pending");
+        let err = writer.shutdown_flush().await.expect_err("残帧收尾必须报截断");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("truncated"), "{err}");
+
+        // 对照：完整帧后收尾是干净关闭
+        let (_dn_r, dn_w) = xray_buf::pipe::new();
+        let mut writer = EndpointOverrideWriter::new(Box::new(dn_w) as Box<dyn Writer>, from, to);
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&frame);
+        writer.write_multi_buffer(mb).await.expect("整帧写入");
+        writer.shutdown_flush().await.expect("整帧收尾干净");
     }
 }

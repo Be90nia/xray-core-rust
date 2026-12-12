@@ -717,7 +717,7 @@ impl ClientWorker {
     /// 对应 Go `handleStatusKeep`（client.go:347-370）。
     /// 未知 session：ResponseWriter 发 End 帧通知对端 + 丢弃数据。
     /// 返回 `true` 表示致命错误（fetch_output 应退出）。
-    async fn handle_status_keep(&self, meta: &FrameMetadata, data: Buffer) -> bool {
+    async fn handle_status_keep(&self, meta: &FrameMetadata, mut data: Buffer) -> bool {
         let Some(session) = self.session_manager.get(meta.session_id()).await else {
             let mut closing = MuxWriter::new_response_writer(
                 meta.session_id(),
@@ -728,6 +728,10 @@ impl ClientWorker {
         };
         if data.is_empty() {
             return false;
+        }
+        // 逐包目标随载荷进入 XudpFramingWriter（#123）：Keep 帧目标不是会话首包目标
+        if let Some(target) = meta.target() {
+            data.set_udp(Some(target.to_udp_target()));
         }
         session.add_downlink_bytes(data.len() as u64);
         let mb = MultiBuffer::from_buffer(data);

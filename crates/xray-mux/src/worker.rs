@@ -538,12 +538,18 @@ impl ServerWorker {
                 let mut guard = old_session.output().await;
                 match guard.as_mut() {
                     None => true,
-                    Some(writer) => writer
-                        .write_multi_buffer_impl(MultiBuffer::from_buffer(Buffer::from_vec(
-                            data.to_vec(),
-                        )))
-                        .await
-                        .is_err(),
+                    Some(writer) => {
+                        // hit 复用不得沿用旧会话目标（#123）：New 帧的首包必须按
+                        // 本帧 meta 目标裹帧，否则 cone-NAT 多目标会被改道。
+                        let mut first = Buffer::from_vec(data.to_vec());
+                        if let Some(target) = meta.target() {
+                            first.set_udp(Some(target.to_udp_target()));
+                        }
+                        writer
+                            .write_multi_buffer_impl(MultiBuffer::from_buffer(first))
+                            .await
+                            .is_err()
+                    },
                 }
             };
             if failed {
@@ -791,11 +797,15 @@ impl ServerWorker {
     pub async fn handle_status_keep(
         &self,
         meta: &FrameMetadata,
-        data: Buffer,
+        mut data: Buffer,
         link_writer: &Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
     ) -> Result<(), ServerError> {
         if !meta.has_data() {
             return Ok(());
+        }
+        // 逐包目标随载荷进入 XudpFramingWriter（#123）：Keep 帧目标不是会话首包目标
+        if let Some(target) = meta.target() {
+            data.set_udp(Some(target.to_udp_target()));
         }
         let Some(session) = self.session_manager.get(meta.session_id()).await else {
             let mut closing = MuxWriter::new_response_writer(
@@ -1988,6 +1998,40 @@ mod tests {
             out
         }
 
+        /// 解析 XUDP 帧流为 `(载荷, 逐包目标)` 序列（#123 断言用）。
+        fn parse_packets(raw: &[u8]) -> Vec<(Vec<u8>, Option<Destination>)> {
+            let mut cur = std::io::Cursor::new(raw);
+            let mut pr = xray_xudp::packet::PacketReader::new(&mut cur);
+            let mut out = Vec::new();
+            while let Ok(Some(p)) = pr.read_packet() {
+                out.push((p.data().to_vec(), p.udp_target().cloned()));
+            }
+            out
+        }
+
+        /// 读到至少 `want` 个完整帧（帧可能分批到达）。
+        async fn collect_packets(
+            r: &mut pipe::Reader,
+            want: usize,
+        ) -> Vec<(Vec<u8>, Option<Destination>)> {
+            let mut raw = Vec::new();
+            for _ in 0..20 {
+                let got = parse_packets(&raw);
+                if got.len() >= want {
+                    return got;
+                }
+                match tokio::time::timeout(Duration::from_secs(3), r.read_multi_buffer()).await {
+                    Ok(Ok(mb)) => {
+                        for b in mb.iter() {
+                            raw.extend_from_slice(b.bytes());
+                        }
+                    },
+                    _ => break,
+                }
+            }
+            parse_packets(&raw)
+        }
+
         /// 验收：XUDP New 后能收发。客户端 dispatch_with_source 按 cone 入站源
         /// 计算 GlobalID（Go client.go:271），服务端装配 XUDP 会话（Go
         /// server.go:247-260：manager session 直绑 dispatch I/O，泵任务读真
@@ -2160,6 +2204,120 @@ mod tests {
                 vec![b"keep-data".to_vec()],
                 "Keep with new sessionID must reach the reused upstream (bd zv9l)"
             );
+        }
+
+        /// #123：GlobalID hit-rebind 的首包必须按新 New 帧目标裹帧，不得沿用旧会话目标。
+        #[tokio::test]
+        async fn xudp_hit_rebind_preserves_incoming_target() {
+            let (_client, server, mut rx) = spawn_topology().await;
+            let a = udp_target();
+            let b = Destination::new(
+                Address::ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+                Port::new(443),
+                Network::UDP,
+            );
+            let gid = [0x33u8; 8];
+            for (session, target, payload) in
+                [(300u16, &a, b"one".as_slice()), (301, &b, b"two".as_slice())]
+            {
+                let mut meta = FrameMetadata::new_session(session, target.clone());
+                meta.set_global_id(gid);
+                server
+                    .handle_xudp_new(
+                        &meta,
+                        Buffer::from_vec(payload.to_vec()),
+                        &Arc::new(AsyncMutex::new(None)),
+                        gid,
+                    )
+                    .await
+                    .expect("handle_xudp_new");
+            }
+
+            let (_dest, _w_down, mut up_r) =
+                tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .expect("dispatch within timeout")
+                    .expect("channel open");
+            let got = collect_packets(&mut up_r, 2).await;
+            assert_eq!(
+                got,
+                vec![(b"one".to_vec(), Some(a)), (b"two".to_vec(), Some(b))],
+                "hit-rebind 首包必须携带本帧目标（#123）"
+            );
+        }
+
+        /// #123：同一 mux packet 会话内多目标数据报的逐包目标双向保留
+        /// （A New → B/C Keep；下行响应的 Keep 也各自带目标）。
+        #[tokio::test]
+        async fn per_packet_destination_survives_mux_carrier_both_directions() {
+            let (client, _server, mut rx) = spawn_topology().await;
+            let a = udp_target();
+            let b = Destination::new(
+                Address::ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+                Port::new(443),
+                Network::UDP,
+            );
+            let c = Destination::new(
+                Address::ipv6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+                Port::new(5353),
+                Network::UDP,
+            );
+
+            let (req_rd, mut req_wr) = pipe::new();
+            let (mut resp_rd, resp_wr) = pipe::new();
+            let d = a.clone();
+            let w = Arc::clone(&client);
+            let task = xray_common::testing::spawn("mux-udp-multi-target", async move {
+                w.dispatch(&d, ClientLink { reader: Box::new(req_rd), writer: Box::new(resp_wr) })
+                    .await
+            });
+
+            // app link 表示 = XUDP 帧：首包 New(A)，后续 Keep(B/C)
+            let mut frames = xudp_frame(b"req-a", &a);
+            frames.extend_from_slice(&xudp_frame(b"req-b", &b));
+            frames.extend_from_slice(&xudp_frame(b"req-c", &c));
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(&frames);
+            req_wr.write_multi_buffer(mb).await.expect("write uplink");
+
+            let (dest, mut w_down, mut up_r) =
+                tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .expect("dispatch within timeout")
+                    .expect("channel open");
+            assert_eq!(dest, a, "首包目标决定 dispatch");
+            let up = collect_packets(&mut up_r, 3).await;
+            assert_eq!(
+                up,
+                vec![
+                    (b"req-a".to_vec(), Some(a.clone())),
+                    (b"req-b".to_vec(), Some(b.clone())),
+                    (b"req-c".to_vec(), Some(c.clone())),
+                ],
+                "上行 Keep 帧必须保留各自目标（#123）"
+            );
+
+            // 下行：上游按请求目标回响应，客户端拿到的帧目标必须逐包保留
+            let mut response = xudp_frame(b"resp-a", &a);
+            response.extend_from_slice(&xudp_frame(b"resp-b", &b));
+            response.extend_from_slice(&xudp_frame(b"resp-c", &c));
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(&response);
+            w_down.write_multi_buffer(mb).await.expect("write downlink");
+
+            let down = collect_packets(&mut resp_rd, 3).await;
+            assert_eq!(
+                down,
+                vec![
+                    (b"resp-a".to_vec(), Some(a)),
+                    (b"resp-b".to_vec(), Some(b)),
+                    (b"resp-c".to_vec(), Some(c)),
+                ],
+                "下行 Keep 帧必须保留各自目标（#123）"
+            );
+
+            let _ = req_wr.close();
+            let _ = task.await;
         }
     }
 

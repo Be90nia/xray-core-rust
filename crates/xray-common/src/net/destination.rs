@@ -78,6 +78,41 @@ impl Destination {
     pub fn with_network(&self, network: Network) -> Self {
         Self { address: self.address.clone(), port: self.port, network }
     }
+
+    /// 转为 Buffer 的逐包 UDP 元数据（Go `buf.Buffer.UDP` 形态）。
+    ///
+    /// XUDP 帧流跨 mux/隧道边界时，逐包目标只能经 Buffer 元数据随载荷走
+    /// （`MultiBuffer` 不携带目标）；降成 `SocketAddr` 会丢域名目标。
+    #[must_use]
+    pub fn to_udp_target(&self) -> xray_buf::buffer::UdpTarget {
+        use xray_buf::buffer::UdpTarget;
+        match self.address() {
+            Address::Domain(host) => {
+                UdpTarget::Domain { host: host.clone(), port: self.port.value() }
+            },
+            Address::IPv4(ip) => UdpTarget::Ip(std::net::SocketAddr::new(
+                std::net::IpAddr::V4(*ip),
+                self.port.value(),
+            )),
+            Address::IPv6(ip) => UdpTarget::Ip(std::net::SocketAddr::new(
+                std::net::IpAddr::V6(*ip),
+                self.port.value(),
+            )),
+        }
+    }
+
+    /// 从 Buffer 的逐包 UDP 元数据还原目的地（网络类型恒为 UDP）。
+    #[must_use]
+    pub fn from_udp_target(target: &xray_buf::buffer::UdpTarget) -> Self {
+        match target {
+            xray_buf::buffer::UdpTarget::Ip(addr) => {
+                Self::udp(Address::from(addr.ip()), Port::new(addr.port()))
+            },
+            xray_buf::buffer::UdpTarget::Domain { host, port } => {
+                Self::udp(Address::new_domain(host.clone()), Port::new(*port))
+            },
+        }
+    }
 }
 
 impl std::fmt::Display for Destination {
