@@ -126,12 +126,15 @@ pub trait DnsUpstreamDialer: Send + Sync {
         deadline: &'a BudgetDeadline,
     ) -> DnsDialFuture<'a, Box<dyn DnsUpstreamStream>>;
 
-    /// 建**已 connect** 的 UDP socket（保留数据报边界）。
+    /// 建**全部候选地址**的已 connect UDP socket（保留数据报边界与解析顺序，#284）。
+    ///
+    /// 单个候选建连失败（如本机无该地址族的协议栈）由实现方跳过并继续，
+    /// 全部失败才返回错误；调用方在同一 `deadline` 内逐候选收发。
     fn dial_udp<'a>(
         &'a self,
         dest: &'a Destination,
         deadline: &'a BudgetDeadline,
-    ) -> DnsDialFuture<'a, tokio::net::UdpSocket>;
+    ) -> DnsDialFuture<'a, Vec<tokio::net::UdpSocket>>;
 }
 
 /// 单次查询的绝对截止点；解析/拨号/写/读全部共享它（#275）。
@@ -157,6 +160,10 @@ where
 /// 任意 qType），响应字节原样返回。拨号经注入的实例 dialer（#279），
 /// 拨号/发送/接收共享同一 deadline（#275）。
 ///
+/// #284：解析得到的**全部**候选地址在同一 deadline 内顺序尝试，静默候选只
+/// 消耗均分到的时间片——首个地址不可达时后续地址仍有机会应答，总墙钟不因
+/// 候选数翻倍。
+///
 /// # Errors
 /// - [`DnsProxyError::UpstreamForwardFailed`]：拨号/转发/超时失败。
 pub async fn forward_udp_raw(
@@ -166,15 +173,44 @@ pub async fn forward_udp_raw(
     dialer: &dyn DnsUpstreamDialer,
 ) -> Result<Vec<u8>> {
     let deadline = deadline_after(timeout);
-    let sock = within(&deadline, "udp upstream dial", dialer.dial_udp(dest, &deadline)).await?;
-    within(&deadline, "udp upstream", async {
-        sock.send(query).await?;
-        let mut buf = vec![0u8; 4096];
-        let n = sock.recv(&mut buf).await?;
-        buf.truncate(n);
-        Ok(buf)
-    })
-    .await
+    let socks = within(&deadline, "udp upstream dial", dialer.dial_udp(dest, &deadline)).await?;
+    if socks.is_empty() {
+        return Err(DnsProxyError::UpstreamForwardFailed(
+            "udp upstream dial: no candidate address".to_string(),
+        ));
+    }
+
+    let mut buf = vec![0u8; 4096];
+    let mut failures: Vec<String> = Vec::with_capacity(socks.len());
+    for (i, sock) in socks.iter().enumerate() {
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            failures.push("deadline exhausted".to_string());
+            break;
+        }
+        // 剩余预算按剩余候选数均分：静默地址不得吃掉整条查询的窗口。
+        let share = remaining / u32::try_from(socks.len() - i).unwrap_or(u32::MAX);
+        let attempt = async {
+            sock.send(query).await?;
+            sock.recv(&mut buf).await
+        };
+        match tokio::time::timeout(share, attempt).await {
+            Ok(Ok(n)) => {
+                buf.truncate(n);
+                return Ok(buf);
+            },
+            Ok(Err(e)) => failures.push(format!(
+                "{}: {e}",
+                sock.peer_addr().map_or_else(|_| "?".to_string(), |a| a.to_string())
+            )),
+            Err(_) => failures.push(format!("timeout after {share:?}")),
+        }
+    }
+    Err(DnsProxyError::UpstreamForwardFailed(format!(
+        "udp upstream: all {} candidate address(es) failed: {}",
+        socks.len(),
+        failures.join("; ")
+    )))
 }
 
 /// 原样转发 DNS 查询字节到上游（TCP 长度前缀帧往返）。
@@ -273,7 +309,7 @@ mod tests {
             upstream.send_to(&buf[..n], peer).await.expect("send");
         });
 
-        let dialer = FakeDialer { seen: Mutex::new(None), target: Some(target), tcp_delay: None };
+        let dialer = FakeDialer { seen: Mutex::new(None), targets: vec![target], tcp_delay: None };
         let dest = Destination::udp(
             Address::Domain("unresolved.invalid".into()),
             Port::new(target.port()),
@@ -287,6 +323,53 @@ mod tests {
             matches!(seen.address(), Address::Domain(d) if d == "unresolved.invalid"),
             "DNS crate 不得提前解析域名（#279/#284），实得 {seen:?}"
         );
+        echo.await.expect("echo task");
+    }
+
+    /// GH #284：首个候选地址静默（收包但不应答）时改试后续候选，且各候选共享
+    /// 同一条 deadline（候选数不放大总超时）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试测墙钟总耗（单一 deadline 证据）；生产取时走 Budget::tokio"
+    )]
+    async fn forward_udp_raw_falls_through_to_reachable_candidate() {
+        use std::sync::Mutex;
+
+        use xray_common::net::{address::Address, port::Port};
+
+        // 候选 1：存活但永不应答（确定性 recv 超时；drop 掉会被 ICMP 不可达打断，
+        // 变成立即失败，测不到均分时间片）。
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind silent");
+        let silent_addr = silent.local_addr().expect("silent addr");
+        // 候选 2：echo。
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind mock");
+        let target = upstream.local_addr().expect("mock addr");
+        let echo = xray_common::testing::spawn("dns-raw-udp-echo-candidate", async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = upstream.recv_from(&mut buf).await.expect("recv");
+            upstream.send_to(&buf[..n], peer).await.expect("send");
+        });
+
+        let dialer = FakeDialer {
+            seen: Mutex::new(None),
+            targets: vec![silent_addr, target],
+            tcp_delay: None,
+        };
+        let dest =
+            Destination::udp(Address::Domain("multi.example".into()), Port::new(target.port()));
+        let timeout = Duration::from_millis(600);
+        let start = std::time::Instant::now();
+        let response = forward_udp_raw(b"candidate-2", &dest, timeout, &dialer)
+            .await
+            .expect("第二个候选必须应答");
+        assert_eq!(response, b"candidate-2");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < timeout + Duration::from_millis(300),
+            "候选共享同一 deadline，实得 {elapsed:?}"
+        );
+        drop(silent);
         echo.await.expect("echo task");
     }
 
@@ -314,7 +397,7 @@ mod tests {
 
         let dialer = FakeDialer {
             seen: Mutex::new(None),
-            target: Some(target),
+            targets: vec![target],
             tcp_delay: Some(Duration::from_millis(250)),
         };
         let dest = Destination::tcp(Address::IPv4(Ipv4Addr::LOCALHOST), Port::new(target.port()));
@@ -337,7 +420,7 @@ mod tests {
     /// 假 dialer：记录收到的 Destination；TCP 可先睡掉一部分预算。
     struct FakeDialer {
         seen: std::sync::Mutex<Option<Destination>>,
-        target: Option<std::net::SocketAddr>,
+        targets: Vec<std::net::SocketAddr>,
         tcp_delay: Option<Duration>,
     }
 
@@ -349,7 +432,7 @@ mod tests {
         ) -> DnsDialFuture<'a, Box<dyn DnsUpstreamStream>> {
             *self.seen.lock().expect("seen") = Some(dest.clone());
             let delay = self.tcp_delay;
-            let target = self.target;
+            let target = self.targets.first().copied();
             Box::pin(async move {
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
@@ -364,15 +447,21 @@ mod tests {
             &'a self,
             dest: &'a Destination,
             _deadline: &'a BudgetDeadline,
-        ) -> DnsDialFuture<'a, tokio::net::UdpSocket> {
+        ) -> DnsDialFuture<'a, Vec<tokio::net::UdpSocket>> {
             *self.seen.lock().expect("seen") = Some(dest.clone());
-            let target = self.target;
+            let targets = self.targets.clone();
             Box::pin(async move {
-                let addr = target.ok_or_else(|| std::io::Error::other("no target"))?;
-                let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-                let sock = tokio::net::UdpSocket::bind(bind).await?;
-                sock.connect(addr).await?;
-                Ok(sock)
+                let mut socks = Vec::with_capacity(targets.len());
+                for addr in targets {
+                    let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+                    let sock = tokio::net::UdpSocket::bind(bind).await?;
+                    sock.connect(addr).await?;
+                    socks.push(sock);
+                }
+                if socks.is_empty() {
+                    return Err(std::io::Error::other("no target"));
+                }
+                Ok(socks)
             })
         }
     }

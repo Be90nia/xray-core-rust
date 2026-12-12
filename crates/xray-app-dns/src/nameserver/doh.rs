@@ -694,12 +694,18 @@ impl DohNameServer {
 
         // 读 body（DNS wire format，无长度前缀）。
         let mut body = response.into_body();
+        // GH #266：收到的 DATA 会扣减 h2 连接/流接收窗，消费后按 h2 契约显式归还。
+        // 不归还时单流读到 64KiB 即停住（超大响应只能等 deadline，量不到体量上限），
+        // 并依赖 h2 在流关闭时隐式兜底归还。
+        let mut flow = body.flow_control().clone();
         let mut buf = Vec::new();
         loop {
             match deadline.timeout(body.data()).await {
                 Ok(Some(chunk)) => {
                     let chunk =
                         chunk.map_err(|e| DnsError::WireFormat(format!("doh body: {e}")))?;
+                    flow.release_capacity(chunk.len())
+                        .map_err(|e| DnsError::WireFormat(format!("doh flow control: {e}")))?;
                     buf.extend_from_slice(&chunk);
                     if buf.len() > DOH_RECV_MAX {
                         return Err(DnsError::WireFormat(format!(
@@ -1071,11 +1077,15 @@ mod tests {
     ///
     /// `close_after_first_response`：每条连接回完第一个响应后，等客户端复用（第二个
     /// 请求到达）即断开——模拟对端关连接（测「会话失效 → 重建」）。
+    /// `frames`：每条响应拆成的 DATA 帧数（≥1；测 #266 的逐帧容量归还）。
+    /// `body_override`：非 DNS 的原始响应体（测 #266 的响应体上限守护）。
     async fn spawn_counting_doh_server(
         fqdn: &str,
         ips: Vec<Ipv4Addr>,
         ttl: u32,
         close_after_first_response: bool,
+        frames: usize,
+        body_override: Option<Vec<u8>>,
     ) -> (SocketAddr, Arc<ClientConfig>, Arc<AtomicUsize>) {
         ensure_crypto_provider();
         let cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
@@ -1106,6 +1116,7 @@ mod tests {
                 let acceptor = acceptor.clone();
                 let fqdn = fqdn.clone();
                 let ips = ips.clone();
+                let body_override = body_override.clone();
                 xray_common::testing::spawn("counting-doh-server-conn", async move {
                     let Ok(tls) = acceptor.accept(TcpConnection::new(sock)).await else { return };
                     let Ok(mut h2_conn) = server::handshake(tls).await else { return };
@@ -1121,6 +1132,7 @@ mod tests {
                         // `served` 在 accept 时即计（顺序客户端下与旧「应答后计」等价）。
                         let fqdn = fqdn.clone();
                         let ips = ips.clone();
+                        let body_override = body_override.clone();
                         xray_common::testing::spawn("counting-doh-server-answer", async move {
                             let mut body = req.into_body();
                             let mut query_buf = Vec::new();
@@ -1132,16 +1144,37 @@ mod tests {
                             })
                             .await;
                             assert!(drained.is_ok(), "请求体未在 5s 内收齐：h2 连接驱动被堵");
-                            let Ok(query_msg) = Message::from_vec(&query_buf) else { return };
-                            let resp_payload =
-                                make_a_response(query_msg.metadata.id, &fqdn, ips, ttl);
+                            let resp_payload = match body_override {
+                                Some(raw) => raw,
+                                None => {
+                                    let Ok(query_msg) = Message::from_vec(&query_buf) else {
+                                        return;
+                                    };
+                                    make_a_response(query_msg.metadata.id, &fqdn, ips, ttl)
+                                },
+                            };
                             let resp = Response::builder()
                                 .status(StatusCode::OK)
                                 .header(CONTENT_TYPE, "application/dns-message")
                                 .body(())
                                 .unwrap();
                             let Ok(mut send) = respond.send_response(resp, false) else { return };
-                            let _ = send.send_data(Bytes::from(resp_payload), true);
+                            let chunk = resp_payload.len().div_ceil(frames.max(1)).max(1);
+                            let mut offset = 0;
+                            while offset < resp_payload.len() {
+                                let end = (offset + chunk).min(resp_payload.len());
+                                let last = end == resp_payload.len();
+                                if send
+                                    .send_data(
+                                        Bytes::copy_from_slice(&resp_payload[offset..end]),
+                                        last,
+                                    )
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                offset = end;
+                            }
                         });
                     }
                 });
@@ -1619,9 +1652,15 @@ mod tests {
     /// bd yzhb4：同一 NS 连续查询复用同一条 h2 连接（上游 accept 只发生一次）。
     #[tokio::test]
     async fn doh_reuses_h2_session_across_queries() {
-        let (addr, tls_config, accepts) =
-            spawn_counting_doh_server("reuse.com.", vec![Ipv4Addr::new(10, 9, 9, 9)], 60, false)
-                .await;
+        let (addr, tls_config, accepts) = spawn_counting_doh_server(
+            "reuse.com.",
+            vec![Ipv4Addr::new(10, 9, 9, 9)],
+            60,
+            false,
+            1,
+            None,
+        )
+        .await;
         let ns = counting_ns(addr, tls_config);
         let fx = Arc::new(skeleton_infra::fx::FxScope::new());
         ns.cache.attach_scope(&fx);
@@ -1637,12 +1676,66 @@ mod tests {
         let _ = fx.shutdown().await;
     }
 
+    /// GH #266：同一 h2 会话连续多轮多帧响应（每条拆 8 个 DATA 帧、>9KiB），
+    /// 累计远超 64KiB 缺省连接接收窗——逐帧归还容量后全部读完，且会话复用。
+    ///
+    /// 注：本仓 h2 在流关闭并释放引用时会自动归还遗留容量，故顺序请求下即使不
+    /// 显式归还也不必然挂死；真正区分修复前后的是 `doh_oversized_body_still_rejected`
+    /// （单响应 >64KiB 只有持续归还容量才读得完并命中上限）。
+    #[tokio::test]
+    async fn doh_releases_h2_receive_capacity_across_responses() {
+        // 600 条 A 记录 ≈ 9.6KiB/响应（名字压缩后）；12 轮 ≈ 115KiB > 64KiB 连接窗。
+        let ips: Vec<Ipv4Addr> = (0..600u32).map(|i| Ipv4Addr::from(0x0a00_0001 + i)).collect();
+        let (addr, tls_config, accepts) =
+            spawn_counting_doh_server("flow.com.", ips, 60, false, 8, None).await;
+        let ns = counting_ns(addr, tls_config);
+        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        ns.cache.attach_scope(&fx);
+
+        for i in 0..12 {
+            let rec = ns
+                .query_once(&format!("q{i}.flow.com."), RecordType::A)
+                .await
+                .unwrap_or_else(|e| panic!("第 {i} 次查询失败（接收窗未归还？）: {e}"));
+            assert_eq!(rec.ips.len(), 600, "多帧响应必须完整拼接");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "12 轮必须复用同一条 h2 连接");
+        let _ = fx.shutdown().await;
+    }
+
+    /// GH #266 守护：响应体上限（65535）仍生效——多帧响应累计越界即报错。
+    #[tokio::test]
+    async fn doh_oversized_body_still_rejected() {
+        let (addr, tls_config, _accepts) = spawn_counting_doh_server(
+            "big.com.",
+            vec![Ipv4Addr::new(10, 6, 6, 6)],
+            60,
+            false,
+            8,
+            Some(vec![b'x'; 70_000]),
+        )
+        .await;
+        let ns = counting_ns(addr, tls_config);
+        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        ns.cache.attach_scope(&fx);
+
+        let err = ns.query_once("big.com.", RecordType::A).await.expect_err("超限必须报错");
+        assert!(err.to_string().contains("too large"), "实得 {err}");
+        let _ = fx.shutdown().await;
+    }
+
     /// bd yzhb4：热会话被对端关闭后，下一次查询自动重建（不把错误抛给调用方）。
     #[tokio::test]
     async fn doh_rebuilds_session_after_peer_close() {
-        let (addr, tls_config, accepts) =
-            spawn_counting_doh_server("rebuild.com.", vec![Ipv4Addr::new(10, 8, 8, 8)], 60, true)
-                .await;
+        let (addr, tls_config, accepts) = spawn_counting_doh_server(
+            "rebuild.com.",
+            vec![Ipv4Addr::new(10, 8, 8, 8)],
+            60,
+            true,
+            1,
+            None,
+        )
+        .await;
         let ns = counting_ns(addr, tls_config);
         let fx = Arc::new(skeleton_infra::fx::FxScope::new());
         ns.cache.attach_scope(&fx);
@@ -1661,9 +1754,15 @@ mod tests {
     /// bd yzhb4：空闲 `DOH_IDLE_TIMEOUT` 后看门狗关闭热会话（不常驻）。
     #[tokio::test]
     async fn doh_idle_session_is_closed_by_watchdog() {
-        let (addr, tls_config, _accepts) =
-            spawn_counting_doh_server("idle.com.", vec![Ipv4Addr::new(10, 7, 7, 7)], 60, false)
-                .await;
+        let (addr, tls_config, _accepts) = spawn_counting_doh_server(
+            "idle.com.",
+            vec![Ipv4Addr::new(10, 7, 7, 7)],
+            60,
+            false,
+            1,
+            None,
+        )
+        .await;
         let ns = counting_ns(addr, tls_config);
         let fx = Arc::new(skeleton_infra::fx::FxScope::new());
         ns.cache.attach_scope(&fx);

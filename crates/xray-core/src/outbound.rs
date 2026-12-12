@@ -1881,32 +1881,58 @@ impl SystemDnsDialer {
         Self { sockopt, send_through }
     }
 
-    /// UDP 目标解析：域名在**拨号层**解析（DNS crate 不提前解析，#284），
-    /// 与拨号共同消费调用方 deadline。
-    async fn udp_socket_addr(
+    /// UDP 目标解析：域名在**拨号层**解析（DNS crate 不提前解析，#284），返回
+    /// **全部**候选地址并保留 resolver 顺序（#284：首个地址不可达时后续地址兜底）。
+    async fn udp_socket_addrs(
         dest: &Destination,
         deadline: &xray_frame::deadline::BudgetDeadline,
-    ) -> std::io::Result<std::net::SocketAddr> {
+    ) -> std::io::Result<Vec<std::net::SocketAddr>> {
         let port = dest.port().value();
         if let Some(ip) = dest.address().ip() {
-            return Ok(std::net::SocketAddr::new(ip, port));
+            return Ok(vec![std::net::SocketAddr::new(ip, port)]);
         }
         let host = dest
             .address()
             .as_domain()
             .ok_or_else(|| std::io::Error::other("dns upstream: unsupported destination address"))?
             .to_string();
-        let addrs = deadline
+        let addrs: Vec<std::net::SocketAddr> = deadline
             .timeout(tokio::net::lookup_host((host.as_str(), port)))
             .await
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "dns upstream resolve timeout")
             })?
-            .map_err(std::io::Error::other)?;
-        addrs
-            .into_iter()
-            .next()
-            .ok_or_else(|| std::io::Error::other(format!("dns upstream: no address for {host}")))
+            .map_err(std::io::Error::other)?
+            .collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::other(format!("dns upstream: no address for {host}")));
+        }
+        Ok(addrs)
+    }
+
+    /// 为单个候选地址建已 connect 的 UDP socket（族随候选；sendThrough 源族
+    /// 不匹配时本候选失败，由调用方改试其他候选）。
+    async fn connect_udp(
+        src: Option<std::net::IpAddr>,
+        addr: std::net::SocketAddr,
+        deadline: &xray_frame::deadline::BudgetDeadline,
+    ) -> std::io::Result<tokio::net::UdpSocket> {
+        let bind = match src {
+            Some(ip) => std::net::SocketAddr::new(ip, 0),
+            None if addr.is_ipv4() => std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            None => std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+        };
+        // 与 freedom UDP 同一拨号口（controllers + Windows ICMP-unreachable 关闭）。
+        let sock = deadline
+            .timeout(xray_transport::system_dialer::dial_udp_packet_conn(bind, addr))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "dns upstream udp dial timeout")
+            })??;
+        deadline.timeout(sock.connect(addr)).await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "dns upstream udp connect timeout")
+        })??;
+        Ok(sock)
     }
 }
 
@@ -1943,31 +1969,26 @@ impl xray_proxy_dns::DnsUpstreamDialer for SystemDnsDialer {
         &'a self,
         dest: &'a Destination,
         deadline: &'a xray_frame::deadline::BudgetDeadline,
-    ) -> xray_proxy_dns::DnsDialFuture<'a, tokio::net::UdpSocket> {
+    ) -> xray_proxy_dns::DnsDialFuture<'a, Vec<tokio::net::UdpSocket>> {
         Box::pin(async move {
-            let addr = Self::udp_socket_addr(dest, deadline).await?;
-            let bind = match self.send_through.as_ref().and_then(|s| s.resolve()) {
-                Some(ip) => std::net::SocketAddr::new(ip, 0),
-                None if addr.is_ipv4() => std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                None => std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
-            };
-            // 与 freedom UDP 同一拨号口（controllers + Windows ICMP-unreachable 关闭）。
-            let sock = deadline
-                .timeout(xray_transport::system_dialer::dial_udp_packet_conn(bind, addr))
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "dns upstream udp dial timeout",
-                    )
-                })??;
-            deadline.timeout(sock.connect(addr)).await.map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "dns upstream udp connect timeout",
-                )
-            })??;
-            Ok(sock)
+            let addrs = Self::udp_socket_addrs(dest, deadline).await?;
+            let src = self.send_through.as_ref().and_then(|s| s.resolve());
+            let mut socks = Vec::with_capacity(addrs.len());
+            let mut failures = Vec::new();
+            for addr in addrs {
+                match Self::connect_udp(src, addr, deadline).await {
+                    Ok(sock) => socks.push(sock),
+                    // 单族不可用（如本机无 IPv6 协议栈）不拖死整条查询。
+                    Err(e) => failures.push(format!("{addr}: {e}")),
+                }
+            }
+            if socks.is_empty() {
+                return Err(std::io::Error::other(format!(
+                    "dns upstream udp: all candidate address(es) failed: {}",
+                    failures.join("; ")
+                )));
+            }
+            Ok(socks)
         })
     }
 }
@@ -4031,7 +4052,7 @@ mod tests {
                 &'a self,
                 dest: &'a Destination,
                 deadline: &'a xray_frame::deadline::BudgetDeadline,
-            ) -> xray_proxy_dns::DnsDialFuture<'a, tokio::net::UdpSocket> {
+            ) -> xray_proxy_dns::DnsDialFuture<'a, Vec<tokio::net::UdpSocket>> {
                 Box::pin(async move {
                     let addr = sock_addr(dest, deadline).await?;
                     let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
@@ -4049,7 +4070,7 @@ mod tests {
                             "test udp connect timeout",
                         )
                     })??;
-                    Ok(sock)
+                    Ok(vec![sock])
                 })
             }
         }
