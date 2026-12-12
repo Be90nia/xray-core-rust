@@ -507,6 +507,12 @@ fn observatory_factory() -> FeatureFactory {
             },
             enable_concurrency: json_cfg.enable_concurrency.unwrap_or(false),
         };
+        // GH #463：负 probeInterval（如 "-1s" → 负 ns）在配置阶段拒收——
+        // 此前会经调度边界 `as u64` cast 成巨型 sleep，健康检查被无限期停摆。
+        config.validated_probe_interval_nanos().map_err(|e| FeatureError::ConfigInvalid {
+            name: "observatory",
+            message: e.to_string(),
+        })?;
 
         let feature = xray_app_observatory::ObservatoryFeature::new(config);
         Ok(Arc::new(feature) as Arc<dyn Feature>)
@@ -1709,6 +1715,23 @@ mod tests {
             registry::create_feature("observatory", json).expect("observatory config should build");
         assert_eq!(feat.feature_name(), "observatory");
     }
+    /// GH #463：负 probeInterval（如 "-1s" → 负 ns）在 factory 配置阶段拒收
+    /// （ConfigInvalid 点名字段与值），不再经 `as u64` cast 成巨型 sleep。
+    #[test]
+    fn observatory_factory_rejects_negative_probe_interval() {
+        register_all_features();
+        let json = br#"{
+            "subject_outbound": "proxy1",
+            "probe_interval": "-1s"
+        }"#;
+        let err = match registry::create_feature("observatory", json) {
+            Ok(_) => panic!("negative probe_interval must be rejected"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:?}");
+        assert!(msg.contains("probe_interval"), "must name the field: {msg}");
+        assert!(msg.contains("-1000000000"), "must name the value: {msg}");
+    }
 
     /// bd z9ma：Go 标准键 `subjectSelector`（数组）+ `enableConcurrency` 经
     /// factory 落进 ObservatoryConfig；单值方言 `subjectOutbound` 兜底。
@@ -1892,7 +1915,10 @@ mod tests {
         assert_eq!(build("1m30s"), 90_000_000_000);
         assert_eq!(build("500us"), 500_000, "亚毫秒精度保留（Go proto = ns）");
         assert_eq!(build("1.5ms"), 1_500_000);
-        assert_eq!(build("-1s"), -1_000_000_000, "负值解析成功（语义对齐 Go）");
+        // GH #463：负值（如 "-1s"）解析层 parity 钉在 xray-common
+        // go_duration.rs 单测（`parse_duration_ns("-1s") == Some(-1e9)`），
+        // 但 factory 配置策略改为拒收——见
+        // observatory_factory_rejects_negative_probe_interval。
         assert_eq!(build("0"), 0, "显式 0 = 未配置，调度边界走 10s 默认");
     }
 
