@@ -310,7 +310,7 @@ pub fn release(mut buf: BytesMut) {
 /// 一轮有界维护：轮遍**全部**分片，逐片「取锁 → 判到期 → 提交收缩 → 解锁」，
 /// 被裁下的块在锁外 drop（GH #480：每片都有清扫机会、锁既不跨释放也不跨 await）。
 ///
-/// `now_ms` 由调用方注入（生产走 [`maintain_idle`]；测试推进注入时钟即可让所有
+/// `now_ms` 由调用方注入（生产走 `maintain_idle`；测试推进注入时钟即可让所有
 /// 分片到期）。一轮最多 [`SHARD_COUNT`] 次取锁、每次只持一片、锁内只做 Vec 截断
 /// 与记账提交 ⇒ 有界；无 detached 线程/任务，因而无待 join 的生命周期。
 pub fn sweep_idle(now_ms: u64) {
