@@ -751,7 +751,8 @@ struct UdpSessionEntry {
     /// 本会话的源端点（= map 的键）——失败收尾时据此定位并摘除自己的条目。
     src: IpEndpoint,
     /// 最近一次命中的 wall-clock 纳秒（std::time::SystemTime 测得）。
-    /// sweep 任务对比 `now - last_used > 60s` 决定淘汰。
+    /// 读写都在 `sessions` 锁内（GH #129：与清扫/摘除串行化，见
+    /// [`admit_udp_packet`]）；sweep 对比 `now - last_used > idleTimeout` 决定淘汰。
     last_used_nanos: AtomicI64,
 }
 
@@ -1019,6 +1020,9 @@ async fn write_tx_back(device: &TunDevice, tx_pkts: Vec<Vec<u8>>) {
 /// 对应 Go `udp_fullcone.go:HandlePacket`：按 src 懒建 `udpConn`，首次
 /// 确定 routing，后续包复用同一 session。响应回写由 owner task 持续
 /// recv 完成（票 8gr6：channel 化，收发无互斥）。
+///
+/// 会话定位、入队与活跃时间戳刷新在 [`admit_udp_packet`] 的同一把 map 锁内完成，
+/// 与空闲清扫/摘除串行化（GH #129）。
 #[allow(clippy::too_many_arguments)] // UDP 会话装配参数集（8gr6/ijn7 + 会话 policy 层级），打包聚合体属内部 API 变更
 fn handle_udp_packet(
     sessions: &UdpSessions,
@@ -1047,50 +1051,85 @@ fn handle_udp_packet(
         return;
     }
 
+    let UdpPacketMeta { src, dst } = meta;
+    let Some(dest) = ip_endpoint_to_udp_destination(&dst) else {
+        crate::TUN_LOG.warn(format!("udp: invalid destination, dropping src={src} dst={dst}"));
+        return;
+    };
+    admit_udp_packet(
+        sessions,
+        src,
+        SessionCmd::Send { dest, payload: Bytes::copy_from_slice(payload) },
+        |entry, cmd_rx| {
+            spawn_udp_session_task(
+                dispatch,
+                cmd_rx,
+                device,
+                src,
+                dst,
+                Arc::clone(sessions),
+                Arc::clone(failed),
+                Arc::downgrade(entry),
+                scope.clone(),
+                user_level,
+            );
+        },
+    );
+}
+
+/// UDP 包准入（GH #129）：**同一把 `sessions` 锁内**完成「定位会话 → 非阻塞
+/// 入队 → 刷新活跃时间戳」，与空闲清扫 / relay 失败摘除串行化。
+///
+/// 改前入队与时间戳刷新在锁外：sweep 能在「克隆出会话」与「入队」之间按旧时间戳
+/// 摘除条目，包被已 detach 的旧会话接纳，同源下一个包又建新会话 ⇒ 同一源流被拆到
+/// 两条 link，旧会话排空队列即退出，在途响应丢失。Go 用 `RLock` 覆盖「查表 +
+/// queue.push」（`proxy/tun/udp_fullcone.go:HandlePacket`），此处等价——`try_send`
+/// 非阻塞，锁内无 await。
+///
+/// 只有会话真正接受本包才刷新时间戳（GH #177：队列满丢包不算活动）。
+fn admit_udp_packet(
+    sessions: &UdpSessions,
+    src: IpEndpoint,
+    cmd: SessionCmd,
+    spawn_owner: impl FnOnce(&Arc<UdpSessionEntry>, mpsc::Receiver<SessionCmd>),
+) {
+    let mut map = sessions.lock();
     // 懒建 session：按 src 找；不在则建（含 owner task 一次性 spawn）。
     // p14e：last_used_nanos 初始化为当前 wall-clock，避免刚建的 session
     // 被下一次 sweep 误判为已空闲 60s。
-    let entry = {
-        let mut map = sessions.lock();
-        match map.get(&meta.src) {
-            Some(existing) => Arc::clone(existing),
-            None => {
-                let (cmd_tx, cmd_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAP);
-                let entry = Arc::new(UdpSessionEntry {
-                    cmd_tx,
-                    src: meta.src,
-                    last_used_nanos: AtomicI64::new(now_nanos()),
-                });
-                spawn_udp_session_task(
-                    Arc::clone(&dispatch),
-                    cmd_rx,
-                    Arc::clone(&device),
-                    meta.src,
-                    meta.dst,
-                    Arc::clone(sessions),
-                    Arc::clone(failed),
-                    Arc::downgrade(&entry),
-                    scope.clone(),
-                    user_level,
-                );
-                map.insert(meta.src, Arc::clone(&entry));
-                entry
-            },
-        }
+    let entry = match map.get(&src) {
+        Some(existing) => Arc::clone(existing),
+        None => {
+            let (cmd_tx, cmd_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAP);
+            let entry = Arc::new(UdpSessionEntry {
+                cmd_tx,
+                src,
+                last_used_nanos: AtomicI64::new(now_nanos()),
+            });
+            spawn_owner(&entry, cmd_rx);
+            map.insert(src, Arc::clone(&entry));
+            entry
+        },
     };
+    #[cfg(test)]
+    run_udp_admission_hook();
     // 非阻塞入队（票 8gr6）：对端不应答使 recv 挂死时，后续包照常入队送达，
     // 不再与 reader 争锁排队。首包由 owner task 懒建 dispatch link。
-    let Some(dest) = ip_endpoint_to_udp_destination(&meta.dst) else {
-        crate::TUN_LOG
-            .warn(format!("udp: invalid destination, dropping src={} dst={}", meta.src, meta.dst));
-        return;
-    };
-    // 只有会话真正接受本包才刷新空闲计时（GH #177）：队列满丢包不算活动。
-    if try_enqueue_cmd(
-        &entry.cmd_tx,
-        SessionCmd::Send { dest, payload: Bytes::copy_from_slice(payload) },
-    ) {
+    if try_enqueue_cmd(&entry.cmd_tx, cmd) {
         entry.last_used_nanos.store(now_nanos(), Ordering::Relaxed);
+    }
+}
+
+/// GH #129 测试注入点（仅 test 构建）：在准入的「会话已定位、尚未入队」时刻
+/// 执行，用于证明该点仍在 `sessions` 锁内（改前它位于锁外）。
+#[cfg(test)]
+static UDP_ADMISSION_HOOK: ParkMutex<Option<Arc<dyn Fn() + Send + Sync>>> = ParkMutex::new(None);
+
+#[cfg(test)]
+fn run_udp_admission_hook() {
+    let hook = UDP_ADMISSION_HOOK.lock().clone();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -1130,6 +1169,10 @@ fn spawn_udp_session_sweeper(
 /// 单轮 idle 淘汰（票 8gr6）：owner task 独占 session，sweep 只需从 map 移除
 /// entry；cmd_tx 随 Arc 释放而 drop，owner task 收到 channel 关闭退出，
 /// session drop 触发 dispatch duplex EOF。
+///
+/// 与 [`admit_udp_packet`] 共用同一把 map 锁（GH #129）：一次准入的「定位 +
+/// 入队 + 刷新时间戳」整体只在清扫之前或之后可见，不存在「按旧时间戳摘除、
+/// 包却进已 detach 会话」的中间态。
 ///
 /// 阈值取配置 `idleTimeout`（GH #177）；超大阈值按 `i64` 纳秒饱和（等价永不到期）。
 fn sweep_udp_sessions(sessions: &UdpSessions, idle_timeout: Duration) {
@@ -2544,6 +2587,134 @@ mod tests {
         insert(&huge_sessions, stale, 0);
         sweep_udp_sessions(&huge_sessions, Duration::from_secs(u64::MAX));
         assert!(huge_sessions.lock().contains_key(&stale), "huge threshold never expires");
+    }
+
+    /// GH #129 测试注入点的 RAII 安装器：用例结束即摘除，不污染并行用例。
+    struct AdmissionHookGuard;
+
+    impl Drop for AdmissionHookGuard {
+        fn drop(&mut self) {
+            *UDP_ADMISSION_HOOK.lock() = None;
+        }
+    }
+
+    fn install_admission_hook(hook: impl Fn() + Send + Sync + 'static) -> AdmissionHookGuard {
+        *UDP_ADMISSION_HOOK.lock() = Some(Arc::new(hook));
+        AdmissionHookGuard
+    }
+
+    fn udp_test_endpoint(last_octet: u8, port: u16) -> IpEndpoint {
+        IpEndpoint::new(
+            smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(10, 0, 0, last_octet)),
+            port,
+        )
+    }
+
+    /// GH #129：空闲清扫与入队串行化在同一把 sessions 锁内。
+    ///
+    /// 在准入的「会话已定位、尚未入队」时刻并发触发一轮清扫：清扫线程必须等整次
+    /// 准入（入队 + 时间戳刷新）释放锁才拿得到锁，因而看到刷新后的时间戳、保留
+    /// 会话；包由仍在 map 里的会话接纳。改前该时刻在锁外 ⇒ 清扫按旧时间戳摘除
+    /// 会话，包被已 detach 的旧会话接纳。
+    #[test]
+    fn udp_admission_and_sweep_are_serialized_on_session_map() {
+        let sessions: UdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
+        let src = udp_test_endpoint(9, 7777);
+        let dst = udp_test_endpoint(8, 53);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAP);
+        let stale = Arc::new(UdpSessionEntry {
+            cmd_tx,
+            src,
+            last_used_nanos: AtomicI64::new(0), // 早已空闲
+        });
+        sessions.lock().insert(src, Arc::clone(&stale));
+        // 生产路径里 map 是 cmd_tx 的唯一持有者（测试同理，见 sweep 用例）。
+        drop(stale);
+
+        let swept = Arc::new(ParkMutex::new(None::<std::thread::JoinHandle<()>>));
+        let swept_flag = Arc::new(AtomicBool::new(false));
+        let hook_slot = Arc::clone(&swept);
+        let hook_flag = Arc::clone(&swept_flag);
+        let sweep_sessions = Arc::clone(&sessions);
+        // 注入点是进程级：只认安装线程的准入（并行的其他用例走 admit 时不触发）。
+        let owner_thread = std::thread::current().id();
+        let _hook = install_admission_hook(move || {
+            if std::thread::current().id() != owner_thread {
+                return;
+            }
+            let sessions = Arc::clone(&sweep_sessions);
+            let done = Arc::clone(&hook_flag);
+            *hook_slot.lock() = Some(std::thread::spawn(move || {
+                sweep_udp_sessions(&sessions, Duration::from_secs(60));
+                done.store(true, Ordering::Release);
+            }));
+            // 改前：该点在 sessions 锁外，清扫线程能抢在入队前把会话摘除（RED）；
+            // 改后：清扫阻塞在同一把锁上等到超时，随后看到的已是刷新后的时间戳。
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while !swept_flag.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        });
+
+        let dest = ip_endpoint_to_udp_destination(&dst).expect("udp dest");
+        admit_udp_packet(
+            &sessions,
+            src,
+            SessionCmd::Send { dest, payload: Bytes::copy_from_slice(&[7u8; 8]) },
+            |_, _| panic!("must reuse the mapped session, not create a new one"),
+        );
+
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(SessionCmd::Send { .. })),
+            "packet accepted by the mapped session"
+        );
+        swept.lock().take().expect("admission hook must fire").join().expect("sweeper thread");
+        assert!(
+            sessions.lock().contains_key(&src),
+            "sweep must observe the refreshed timestamp and keep the session"
+        );
+    }
+
+    /// GH #129 对照：会话确实空闲到阈值之外时清扫照常回收；其后的包必须建新
+    /// 会话，已 detach 的旧会话一包也不接（不为修正确性把清扫打死）。
+    #[test]
+    fn swept_idle_session_is_replaced_not_reused() {
+        let sessions: UdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
+        let src = udp_test_endpoint(11, 7778);
+        let dst = udp_test_endpoint(8, 53);
+        let (cmd_tx, mut old_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAP);
+        let old = Arc::new(UdpSessionEntry {
+            cmd_tx,
+            src,
+            last_used_nanos: AtomicI64::new(0), // 早已空闲
+        });
+        sessions.lock().insert(src, Arc::clone(&old));
+        drop(old);
+
+        sweep_udp_sessions(&sessions, Duration::from_secs(60));
+        assert!(!sessions.lock().contains_key(&src), "idle session recycled");
+
+        let mut replacement: Option<(Arc<UdpSessionEntry>, mpsc::Receiver<SessionCmd>)> = None;
+        let dest = ip_endpoint_to_udp_destination(&dst).expect("udp dest");
+        admit_udp_packet(
+            &sessions,
+            src,
+            SessionCmd::Send { dest, payload: Bytes::copy_from_slice(&[9u8; 4]) },
+            |entry, rx| replacement = Some((Arc::clone(entry), rx)),
+        );
+
+        let (entry, mut new_rx) = replacement.expect("replacement session created");
+        assert!(
+            matches!(new_rx.try_recv(), Ok(SessionCmd::Send { .. })),
+            "packet admitted by the replacement session"
+        );
+        assert!(
+            matches!(old_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "detached session must receive nothing"
+        );
+        let map = sessions.lock();
+        let current = map.get(&src).expect("replacement session published");
+        assert!(Arc::ptr_eq(current, &entry), "map points at the replacement session");
     }
 
     /// GH #177：扫描间隔由阈值推导（半周期，夹在 [100ms, 30s]）。
