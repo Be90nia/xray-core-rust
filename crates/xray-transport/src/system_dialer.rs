@@ -1606,7 +1606,9 @@ mod tests {
         // controller 决策（TUN 侧跳 loopback），dialer 只负责传递（Go handler.go:145）。
         // 端口大概率关闭，connect 失败可接受——断言的是 controller 已先运行。
         static SAW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        const PROBE_PORT: u16 = 59998;
+        // 端口取 ephemeral 范围之外（Linux 32768-60999 / Windows 49152-65535）：
+        // controller 是进程级注册，若用临时端口范围会被别的测试随机撞上。
+        const PROBE_PORT: u16 = 1;
         register_dialer_controller(Arc::new(|_socket: &Socket2, dest: &SocketAddr| {
             if dest.port() == PROBE_PORT {
                 SAW.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1629,8 +1631,9 @@ mod tests {
     #[tokio::test]
     async fn controller_error_aborts_dial() {
         // controller 失败 = 拨号失败（Go system_dialer.go:137-141 同语义）。
-        // 只对魔数端口生效，避免污染同进程并行测试的其他拨号。
-        const PROBE_PORT: u16 = 59999;
+        // 只对魔数端口生效，避免污染同进程并行测试的其他拨号；端口取 ephemeral
+        // 范围之外（Linux 32768-60999 / Windows 49152-65535），否则会被随机撞上。
+        const PROBE_PORT: u16 = 2;
         register_dialer_controller(Arc::new(|_socket: &Socket2, dest: &SocketAddr| {
             if dest.port() == PROBE_PORT {
                 return Err(io::Error::other("controller boom"));
