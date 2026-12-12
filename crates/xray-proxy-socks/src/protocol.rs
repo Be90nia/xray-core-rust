@@ -23,7 +23,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use xray_common::net::address::ip_literal;
+use xray_common::net::address::{Address, ip_literal};
 
 use crate::error::{Result, SocksError};
 
@@ -187,6 +187,16 @@ pub fn write_address_port(buf: &mut Vec<u8>, addr: &SocksAddr) -> Result<usize> 
     Ok(buf.len() - start)
 }
 
+/// 16 字节线格式 → [`Host`]，归一化口径委托 [`Address::from_ipv6_bytes`]
+/// （Go `net.IPAddress`：`::ffff:a.b.c.d` 归一化为 IPv4）。`from_ipv6_bytes`
+/// 对 16 字节输入只产出 IPv4/IPv6，非映射形式即原字节保留为 IPv6。
+pub(crate) fn host_from_ipv6_bytes(octets: [u8; 16]) -> Host {
+    match Address::from_ipv6_bytes(octets) {
+        Address::IPv4(v4) => Host::Ipv4(v4),
+        _ => Host::Ipv6(Ipv6Addr::from(octets)),
+    }
+}
+
 /// 从字节切片解析 SOCKS5 addr+port。返回解析后的 [`SocksAddr`] + 消耗的字节数。
 ///
 /// 对应 Go `addrParser.ReadAddressPort`。
@@ -228,7 +238,7 @@ pub fn parse_address_port(bytes: &[u8]) -> Result<(SocksAddr, usize)> {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&bytes[offset..offset + 16]);
             offset += 16;
-            Host::Ipv6(Ipv6Addr::from(octets))
+            host_from_ipv6_bytes(octets)
         },
         ATYP_DOMAIN => {
             if bytes.len() < offset + 1 {
@@ -528,6 +538,35 @@ mod tests {
         bytes.extend_from_slice(&443u16.to_be_bytes());
         let (parsed, _) = parse_address_port(&bytes).unwrap();
         assert_eq!(parsed.host, Host::Domain(host.into()));
+    }
+
+    /// GH #71：`ATYP=IPv6` 携带 `::ffff:a.b.c.d` 按 Go `net.IPAddress` 归一化为
+    /// IPv4，写回时 ATYP=IPv4——否则经 SOCKS 入站的地址族与 Go 分叉。
+    #[test]
+    fn parse_normalizes_ipv4_mapped_ipv6() {
+        let mut bytes = vec![ATYP_IPV6];
+        bytes.extend_from_slice(&Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped().octets());
+        bytes.extend_from_slice(&443u16.to_be_bytes());
+        let (parsed, consumed) = parse_address_port(&bytes).unwrap();
+        assert_eq!(parsed.host, Host::Ipv4(Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(parsed.port, 443);
+        assert_eq!(consumed, bytes.len());
+
+        let mut out = Vec::new();
+        write_address_port(&mut out, &parsed).unwrap();
+        assert_eq!(out[0], ATYP_IPV4, "归一化后必须按 IPv4 写回");
+        assert_eq!(&out[1..], &[192, 0, 2, 1, 0x01, 0xBB]);
+    }
+
+    /// 真 IPv6 不得被归一化。
+    #[test]
+    fn parse_keeps_genuine_ipv6() {
+        let want: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let mut bytes = vec![ATYP_IPV6];
+        bytes.extend_from_slice(&want.octets());
+        bytes.extend_from_slice(&443u16.to_be_bytes());
+        let (parsed, _) = parse_address_port(&bytes).unwrap();
+        assert_eq!(parsed.host, Host::Ipv6(want));
     }
 
     // ===== encode/decode UDP packet =====

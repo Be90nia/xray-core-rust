@@ -13,7 +13,7 @@
 //!
 //! [`Connection`]: xray_transport::connection::Connection
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -24,7 +24,7 @@ use crate::{
     error::{Result, SocksError},
     protocol::{
         ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, AUTH_NOT_REQUIRED, AUTH_PASSWORD, CMD_TCP_CONNECT,
-        SOCKS5_VERSION, STATUS_SUCCESS, SocksAddr, write_address_port,
+        SOCKS5_VERSION, STATUS_SUCCESS, SocksAddr, host_from_ipv6_bytes, write_address_port,
     },
 };
 
@@ -250,7 +250,9 @@ pub(crate) async fn read_reply_addr(stream: &mut TcpStream, atyp: u8) -> Result<
             stream.read_exact(&mut octets).await?;
             let mut port = [0u8; 2];
             stream.read_exact(&mut port).await?;
-            Ok(SocksAddr::ipv6(Ipv6Addr::from(octets), u16::from_be_bytes(port)))
+            // Go `ClientHandshake` 的 BND.ADDR 走 `ReadAddressPort` → `net.IPAddress`：
+            // 映射形式归一化为 IPv4（GH #71），与入站解析同口径。
+            Ok(SocksAddr { host: host_from_ipv6_bytes(octets), port: u16::from_be_bytes(port) })
         },
         ATYP_DOMAIN => {
             let mut len_buf = [0u8; 1];
