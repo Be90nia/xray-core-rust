@@ -4,7 +4,8 @@
 //! - `Counter struct { value int64 }`
 //! - `Value() int64` → `atomic.LoadInt64`
 //! - `Set(int64) int64` → `atomic.SwapInt64`（返回旧值）
-//! - `Add(int64) int64` → `atomic.AddInt64`（Go 注释明确返回 previous value）
+//! - `Add(int64) int64` → `atomic.AddInt64`（返回**新值**；Go 接口注释写 previous value
+//!   与实现矛盾，以运行期行为为准，GH #358）
 //!
 //! Rust 端用 [`std::sync::atomic::AtomicI64`] 直接对应。
 //! 实现 [`xray_features::stats::Counter`] trait。
@@ -52,10 +53,10 @@ impl CounterTrait for Counter {
     }
 
     fn add(&self, delta: i64) -> i64 {
-        // Go 注释明确 "returns the previous value"，但实际 atomic.AddInt64 返回新值。
-        // features::stats::Counter trait 注释要求 previous value。
-        // 实现：fetch_add 返回旧值，符合 trait 语义。
-        self.value.fetch_add(delta, Ordering::SeqCst)
+        // Go `atomic.AddInt64` 返回更新后的值；`Counter.Add` 接口注释的 "previous
+        // value" 是陈旧注释，具体实现（运行期行为）返回新值（GH #358）。
+        // fetch_add 自身按 i64 二补码回绕，等于 new 值。
+        self.value.fetch_add(delta, Ordering::SeqCst).wrapping_add(delta)
     }
 }
 
@@ -84,27 +85,37 @@ mod tests {
     }
 
     #[test]
-    fn add_returns_previous() {
+    fn add_returns_updated() {
         let c = Counter::with_initial(10);
-        let prev = c.add(5);
-        assert_eq!(prev, 10, "add must return previous value");
+        let now = c.add(5);
+        assert_eq!(now, 15, "add must return the updated value (Go atomic.AddInt64)");
         assert_eq!(c.value(), 15);
     }
 
     #[test]
-    fn add_negative_returns_previous() {
+    fn add_negative_returns_updated() {
         let c = Counter::with_initial(100);
-        let prev = c.add(-30);
-        assert_eq!(prev, 100);
+        let now = c.add(-30);
+        assert_eq!(now, 70);
         assert_eq!(c.value(), 70);
     }
 
     #[test]
-    fn add_zero_returns_previous() {
+    fn add_zero_returns_current() {
         let c = Counter::with_initial(7);
-        let prev = c.add(0);
-        assert_eq!(prev, 7);
+        let now = c.add(0);
+        assert_eq!(now, 7);
         assert_eq!(c.value(), 7);
+    }
+
+    #[test]
+    fn add_overflow_wraps_like_go_atomic() {
+        // Go atomic.AddInt64 按二补码回绕（GH #358 overflow boundary regression）。
+        let c = Counter::with_initial(i64::MAX);
+        assert_eq!(c.add(1), i64::MIN);
+        assert_eq!(c.value(), i64::MIN);
+        let c = Counter::with_initial(i64::MIN);
+        assert_eq!(c.add(-1), i64::MAX);
     }
 
     #[test]
@@ -126,9 +137,9 @@ mod tests {
     #[test]
     fn add_accumulates() {
         let c = Counter::new();
-        assert_eq!(c.add(1), 0);
-        assert_eq!(c.add(2), 1);
-        assert_eq!(c.add(3), 3);
+        assert_eq!(c.add(1), 1);
+        assert_eq!(c.add(2), 3);
+        assert_eq!(c.add(3), 6);
         assert_eq!(c.value(), 6);
     }
 
@@ -161,7 +172,7 @@ mod tests {
         // 验证可作为 Arc<dyn xray_features::stats::Counter> 使用
         let c: Arc<dyn CounterTrait> = Arc::new(Counter::with_initial(5));
         assert_eq!(c.value(), 5);
-        assert_eq!(c.add(3), 5);
+        assert_eq!(c.add(3), 8);
         assert_eq!(c.value(), 8);
         assert_eq!(c.set(0), 8);
         assert_eq!(c.value(), 0);
