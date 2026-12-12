@@ -652,23 +652,43 @@ async fn serve_one<S>(
     // 单请求绝对截止：timeout 从本次调用起算，覆盖请求头读 + 采集 + 响应写（票 #388）。
     let _ = tokio::time::timeout(REQUEST_DEADLINE, async move {
         let mut stream = stream;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut buf = [0u8; 1024];
-        let body: &[u8] = tokio::select! {
+        use tokio::io::AsyncWriteExt;
+        // 分片容忍（票 #377）：请求头可能跨多次 read 到达，累积到 CRLFCRLF 再解析。
+        let head = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            r = stream.read(&mut buf) => match r {
-                Ok(0) | Err(_) => return,
-                Ok(n) => &buf[..n],
+            h = read_request_head(&mut stream) => h,
+        };
+        let head = match head {
+            HeadRead::Complete(head) => head,
+            // 对端未发任何字节即关闭：Go net/http 静默关连接，不写响应。
+            HeadRead::ClientClosed => {
+                let _ = stream.shutdown().await;
+                return;
+            },
+            HeadRead::Incomplete => {
+                let _ = stream.write_all(BAD_REQUEST_RESPONSE.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return;
+            },
+            HeadRead::TooLarge => {
+                let _ = stream.write_all(HEAD_TOO_LARGE_RESPONSE.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return;
             },
         };
-        let request_line = body.split(|&b| b == b'\n').next().unwrap_or(&[]);
+        let request_line = head.split(|&b| b == b'\n').next().unwrap_or(&[]);
         let line = String::from_utf8_lossy(request_line);
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let version = parts.next().unwrap_or("");
         // path 剥离 query（Go /debug/pprof/goroutine?debug=1 形态）
-        let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+        let path = target.split('?').next().unwrap_or("");
+        // 请求行缺项 / 非 HTTP 版本 → 400（Go net/http 同判），不再误报 404。
+        let malformed = method.is_empty() || target.is_empty() || !version.starts_with("HTTP/");
         let response = match (method, path) {
+            _ if malformed => BAD_REQUEST_RESPONSE.to_string(),
             ("GET", "/metrics") => {
                 let snapshot = stats.collect();
                 let obs_snapshot = obs.as_ref().and_then(|o| o.collect());
@@ -699,6 +719,52 @@ async fn serve_one<S>(
     })
     .await;
 }
+
+/// 请求头累计上限（票 #377）：超过即 431，避免对端不发终止空行导致无界累积。
+/// 8 KiB 够任何抓取器的请求行 + 头，且远小于 `REQUEST_DEADLINE` 的 30s 预算。
+const MAX_REQUEST_HEAD: usize = 8 * 1024;
+
+/// 请求头读取结果（票 #377）。
+enum HeadRead {
+    /// 已读到终止 CRLFCRLF（含）。
+    Complete(Vec<u8>),
+    /// 对端在任何字节前关闭。
+    ClientClosed,
+    /// 未收全请求头即 EOF / IO 失败。
+    Incomplete,
+    /// 超出 [`MAX_REQUEST_HEAD`]。
+    TooLarge,
+}
+
+/// 增量累积请求头直到 CRLFCRLF（TCP 是字节流，请求行/头可能跨多次 read）。
+async fn read_request_head<S>(stream: &mut S) -> HeadRead
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            head.truncate(end + 4);
+            return HeadRead::Complete(head);
+        }
+        if head.len() >= MAX_REQUEST_HEAD {
+            return HeadRead::TooLarge;
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) if head.is_empty() => return HeadRead::ClientClosed,
+            Ok(0) => return HeadRead::Incomplete,
+            Ok(n) => head.extend_from_slice(&chunk[..n]),
+            Err(_) => return HeadRead::Incomplete,
+        }
+    }
+}
+
+const BAD_REQUEST_RESPONSE: &str =
+    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+const HEAD_TOO_LARGE_RESPONSE: &str = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// 200 响应模板：Content-Length 按 body 字节数。
 fn ok_response(content_type: &str, body: &str) -> String {
@@ -1084,5 +1150,75 @@ mod tests {
             server.inner.join_handles.lock().len() <= 1,
             "per-connection JoinHandles must be reaped, not accumulated"
         );
+    }
+
+    // ===== 票 #377：请求头跨 TCP 分片累积 =====
+
+    /// 起一个 serve_one 处理 duplex 服务端，返回客户端半边。
+    /// `capacity` 控制单次 read 可见字节上限：1 = 确定性逐字节分段。
+    fn spawn_serve_one_capacity(capacity: usize) -> tokio::io::DuplexStream {
+        let (client, server) = tokio::io::duplex(capacity);
+        let stats: Arc<dyn StatsCollector> = Arc::new(ConstStats(7));
+        let (_source, token) = skeleton_infra::fx::cancel_pair();
+        xray_common::testing::spawn("serve-one", serve_one(server, stats, None, token));
+        client
+    }
+
+    async fn read_response(client: &mut tokio::io::DuplexStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), client.read_to_end(&mut buf))
+            .await
+            .expect("response within 2s")
+            .expect("read");
+        String::from_utf8(buf).expect("utf8")
+    }
+
+    /// duplex 容量 1 ⇒ 每次 read 只能拿到 1 字节，等于把请求头切在每个字节边界。
+    /// 旧实现单次 `read(&mut [u8; 1024])` 会把首字节 "G" 当请求行解析后误报 404。
+    #[tokio::test]
+    async fn serve_one_accepts_request_head_fragmented_at_every_boundary() {
+        use tokio::io::AsyncWriteExt;
+        let head = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let mut client = spawn_serve_one_capacity(1);
+        client.write_all(head).await.expect("write head");
+        let resp = read_response(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+    }
+
+    /// 请求头未收全即 EOF → 有界 400，而不是把残行当请求行后误报 404。
+    #[tokio::test]
+    async fn serve_one_eof_mid_head_returns_400() {
+        use tokio::io::AsyncWriteExt;
+        let mut client = spawn_serve_one_capacity(64 * 1024);
+        client.write_all(b"GET /metr").await.expect("write partial");
+        client.shutdown().await.expect("shutdown write side");
+        let resp = read_response(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+    }
+
+    /// 无终止空行且超出上限 → 431（有界拒绝，不无限累积）。
+    #[tokio::test]
+    async fn serve_one_oversized_head_returns_431() {
+        use tokio::io::AsyncWriteExt;
+        let mut client = spawn_serve_one_capacity(64 * 1024);
+        let mut oversized = Vec::with_capacity(MAX_REQUEST_HEAD + 512);
+        oversized.extend_from_slice(b"GET /metrics HTTP/1.1\r\n");
+        while oversized.len() <= MAX_REQUEST_HEAD + 256 {
+            oversized.extend_from_slice(b"X: y\r\n");
+        }
+        client.write_all(&oversized).await.expect("write oversized head");
+        let resp = read_response(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 431"), "got: {resp}");
+    }
+
+    /// 请求行缺 HTTP 版本 → 400（旧实现遇此返回 404）。
+    #[tokio::test]
+    async fn serve_one_malformed_request_line_returns_400() {
+        use tokio::io::AsyncWriteExt;
+        let mut client = spawn_serve_one_capacity(64 * 1024);
+        client.write_all(b"GET /metrics\r\n\r\n").await.expect("write");
+        let resp = read_response(&mut client).await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
     }
 }
