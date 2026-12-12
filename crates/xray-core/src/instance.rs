@@ -1063,7 +1063,9 @@ mod tests {
         use xray_app_dns::dial::{DnsStream, QueryDialer, UdpPacketSession};
         use xray_common::net::{address::Address, destination::Destination, port::Port};
         use xray_transport::{
-            connection::Connection, sockopt::SocketOptions, system_dialer::dial_system,
+            connection::Connection,
+            sockopt::SocketOptions,
+            system_dialer::{DialerProxyChain, dial_system},
         };
 
         use super::{CountingFeature, Instance};
@@ -1094,7 +1096,7 @@ mod tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let counter = Arc::clone(&calls);
             xray_transport::system_dialer::set_dialer_proxy_hook(Arc::new(
-                move |_tag: &str, _dest: &Destination| {
+                move |_tag: &str, _dest: &Destination, _chain: &DialerProxyChain| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     Box::pin(async {
                         Err::<Box<dyn Connection>, io::Error>(io::Error::other(

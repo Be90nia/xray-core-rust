@@ -56,7 +56,7 @@ use xray_proxy_loopback::{LoopbackError, LoopbackFuture, LoopbackSink};
 use xray_proxy_trojan::{MemoryAccount, TrojanOutboundConfig};
 use xray_proxy_vless::VlessOutboundConfig;
 use xray_proxy_wireguard::DeviceConfig;
-use xray_transport::{dialer::StreamSettings, link::Link};
+use xray_transport::{dialer::StreamSettings, link::Link, system_dialer::DialerProxyChain};
 
 /// Dispatcher → LoopbackSink 桥接。
 ///
@@ -201,15 +201,6 @@ fn ohm_ref_for_hook<T: OutboundTable>(table: &T) -> (Arc<OhmRef>, Option<Arc<Sim
             (Arc::new(OhmRef::new(&snapshot)), Some(snapshot))
         },
     }
-}
-
-tokio::task_local! {
-    /// GH #533：当前拨号链上已转发的 `dialerProxy` tag（按转发顺序）。
-    ///
-    /// 静态图校验拦掉配置内的自指/环；本链是**运行期纵深防御**——动态注册的
-    /// 出站（gRPC AddOutbound 等）绕过装配期图校验时，同一作用域 = 一条拨号链，
-    /// 嵌套 dispatch 继承（spawn 投递时显式 scope），并发链各自独立。
-    static DIALER_PROXY_CHAIN: Vec<String>;
 }
 
 /// GH #533：装配期校验 `sockopt.dialerProxy` 依赖图。
@@ -406,7 +397,7 @@ pub fn register_outbounds<T: OutboundTable>(
             reg.register("dialerproxy", Arc::clone(dialer_proxy_ctx.arm_scope()));
     }
     let dialer_proxy_hook: xray_transport::system_dialer::DialerProxyHook =
-        Arc::new(move |tag: &str, dest: &Destination| {
+        Arc::new(move |tag: &str, dest: &Destination, chain: &DialerProxyChain| {
             // 借用路径：安装期快照的唯一持有者就是本闭包（闭包全局存活 ⇒ 快照跟着活）；
             // 生产路径为 `None`（Weak 跟随调用方自己的 `Arc<SimpleOhm>`）。本句只捕获。
             let _snapshot_alive = &hook_keepalive;
@@ -414,6 +405,9 @@ pub fn register_outbounds<T: OutboundTable>(
             let dest = dest.clone();
             let ohm = Arc::clone(&dialer_proxy_ohm);
             let dialer_proxy_ctx = Arc::clone(&dialer_proxy_ctx);
+            // GH #555：继承链由拨号层显式传入（已含本次 tag，环/深度已校验），
+            // 不再从 task-local 推导——链状态跨 dispatch 边界是数据不是环境。
+            let inherited: Vec<String> = chain.path().to_vec();
             Box::pin(async move {
                 let Some(handler) = ohm.get_handler(&tag) else {
                     #[allow(clippy::io_other_error)] // 存量清零批次
@@ -422,17 +416,6 @@ pub fn register_outbounds<T: OutboundTable>(
                         "there is no outbound handler for dialerProxy",
                     ));
                 };
-                // GH #533 运行期纵深防御：本链已转发过该 tag ⇒ 环。
-                let mut chain = DIALER_PROXY_CHAIN.try_with(Clone::clone).unwrap_or_default();
-                if let Some(pos) = chain.iter().position(|t| t == &tag) {
-                    let mut path: Vec<&str> = chain[pos..].iter().map(String::as_str).collect();
-                    path.push(&tag);
-                    return Err(std::io::Error::other(format!(
-                        "dialerProxy cycle detected: {}",
-                        path.join(" -> ")
-                    )));
-                }
-                chain.push(tag.clone());
                 tracing::debug!(tag = %tag, "redirecting request to dialerProxy {tag}");
                 // Go redirect（dialer.go:120-135）：两对 pipe，一端 dispatch 给
                 // chained handler，另一端包装为 Connection 返回。
@@ -449,9 +432,12 @@ pub fn register_outbounds<T: OutboundTable>(
                 let nested_hook = ohm.dialer_proxy_hook();
                 let dispatch = xray_transport::system_dialer::DIALER_PROXY.scope(
                     nested_hook,
-                    DIALER_PROXY_CHAIN.scope(chain, async move {
-                        let _ = fut.await;
-                    }),
+                    xray_transport::system_dialer::DIALER_PROXY_CHAIN.scope(
+                        inherited,
+                        async move {
+                            let _ = fut.await;
+                        },
+                    ),
                 );
                 // §3.5.6 ①类：投递任务归 dialerProxy arm scope（装配期登记进
                 // Instance），停机随 scope 取消；闸关即拒（禁静默掉链路）。
@@ -4438,7 +4424,7 @@ mod tests {
     async fn dialer_proxy_runtime_guard_rejects_repeated_tag() {
         use xray_transport::{
             sockopt::SocketOptions,
-            system_dialer::{DIALER_PROXY, dial_system},
+            system_dialer::{DIALER_PROXY, DIALER_PROXY_CHAIN, dial_system},
         };
 
         let mut cfg = BuiltConfig::default();
@@ -4468,7 +4454,7 @@ mod tests {
     async fn dialer_proxy_runtime_guard_scopes_are_independent() {
         use xray_transport::{
             sockopt::SocketOptions,
-            system_dialer::{DIALER_PROXY, dial_system},
+            system_dialer::{DIALER_PROXY, DIALER_PROXY_CHAIN, dial_system},
         };
 
         let mut cfg = BuiltConfig::default();

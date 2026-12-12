@@ -589,19 +589,169 @@ tokio::task_local! {
     /// 作用域内 **Some/None 都是权威**：`None` = 该实例未装钩子，dialerProxy
     /// 拨号 fail-visible，不得退回进程级槽（那会借到别的实例的表）。不在任何
     /// dispatch scope 内（测试 / 非实例调用）才退回 `DIALER_PROXY_HOOK` 兼容槽。
+    ///
+    /// 环境态只服务**尚未迁移**的调用方（[`dial_system`] 兼容入口）；
+    /// [`dial_system_with_context`] 的显式 [`DialContext`] 不读本槽。
     pub static DIALER_PROXY: Option<DialerProxyHook>;
 }
 
-/// DialerProxy 拨号钩子：`(tag, dest) → 经 tag outbound handler 建立的连接`。
+tokio::task_local! {
+    /// 当前拨号链已转发的 dialerProxy tag（按转发顺序，GH #533 / #555）。
+    ///
+    /// 归属 transport：环/深度判定只在 [`DialerProxyChain::enter_hop`] 一处实现；
+    /// 钩子实现（xray-core）把继承链 `scope` 进嵌套 dispatch future，供尚未
+    /// 迁移的嵌套 `dial_system` 兼容入口继承。显式 [`DialContext`] 不读本槽。
+    pub static DIALER_PROXY_CHAIN: Vec<String>;
+}
+
+/// DialerProxy 单链深度预算：32 跳（#555）。
+///
+/// 静态配置环已在装配期拒启（`xray-core::outbound::validate_dialer_proxy_chain`），
+/// 本预算兜底**绕过图校验**的动态注册路径（gRPC AddOutbound 等）；正常多跳链
+/// 远小于 32 跳。
+pub const DIALER_PROXY_MAX_DEPTH: usize = 32;
+
+/// 一条逻辑拨号链的 dialerProxy 已访问 tag 路径（不可变、只追加）。
+///
+/// 对应 Go `session.OutboundsFromContext(ctx)`（dialer.go:113-118）追加的 outbound
+/// 链；Go 把链放在 ctx 里，本仓把链作为请求参数显式传递（#555）——不复用
+/// task-local / 进程级槽做链状态真源。深度预算 = 路径长度上限。
+#[derive(Clone, Debug, Default)]
+pub struct DialerProxyChain {
+    path: Arc<Vec<String>>,
+}
+
+impl DialerProxyChain {
+    /// 新链路（空路径）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 从已有路径续链（兼容入口从 [`DIALER_PROXY_CHAIN`] 续传）。
+    #[must_use]
+    pub fn resume(path: Vec<String>) -> Self {
+        Self { path: Arc::new(path) }
+    }
+
+    /// 已访问 tag 路径（按转发顺序）。
+    #[must_use]
+    pub fn path(&self) -> &[String] {
+        &self.path
+    }
+
+    /// 进入下一跳：环 / 深度预算检查 + 追加 `tag`。
+    ///
+    /// 返回**子链**（含 `tag`），由调用方经钩子传给嵌套 dispatch。错误在
+    /// 分配 duplex / 投递 handler 任务**之前**给出，错误文本带完整路径
+    /// （Go 无此检查：静态图校验在装配期，动态注册必须有运行期兜底）。
+    pub fn enter_hop(&self, tag: &str) -> io::Result<Self> {
+        if let Some(pos) = self.path.iter().position(|t| t == tag) {
+            let mut path: Vec<&str> = self.path[pos..].iter().map(String::as_str).collect();
+            path.push(tag);
+            return Err(io::Error::other(format!(
+                "dialerProxy cycle detected: {}",
+                path.join(" -> ")
+            )));
+        }
+        if self.path.len() >= DIALER_PROXY_MAX_DEPTH {
+            let mut path: Vec<&str> = self.path.iter().map(String::as_str).collect();
+            path.push(tag);
+            return Err(io::Error::other(format!(
+                "dialerProxy chain depth budget exhausted ({DIALER_PROXY_MAX_DEPTH}): {}",
+                path.join(" -> ")
+            )));
+        }
+        let mut path = (*self.path).clone();
+        path.push(tag.to_string());
+        Ok(Self { path: Arc::new(path) })
+    }
+}
+
+/// 一次逻辑拨号操作的显式上下文（#555）。
+///
+/// 取代环境态（[`DIALER_PROXY`] task-local 与进程级兼容槽）作为 dialerProxy
+/// 决策真源：拥有本操作的实例钩子与已访问链随调用传入，并发拨号互不可见。
+///
+/// 顶层操作用 [`DialContext::new`] 开新链；DialerProxy 重定向继承同一链
+/// （[`DialerProxyChain::enter_hop`]）；显式 [`DialContext::direct`] 表示
+/// 「本操作不借任何实例钩子」——dialerProxy 拨号 fail-visible，绝不回退环境槽。
+#[derive(Clone)]
+pub struct DialContext {
+    hook: Option<DialerProxyHook>,
+    chain: DialerProxyChain,
+}
+
+impl DialContext {
+    /// 顶层操作的上下文：`hook` = 拥有本操作的实例钩子（`None` = 未装）。
+    #[must_use]
+    pub fn new(hook: Option<DialerProxyHook>) -> Self {
+        Self { hook, chain: DialerProxyChain::new() }
+    }
+
+    /// 无钩子的直连上下文：dialerProxy 拨号失败，不读进程级兼容槽。
+    #[must_use]
+    pub fn direct() -> Self {
+        Self::new(None)
+    }
+
+    /// 拥有本操作的实例钩子。
+    #[must_use]
+    pub fn hook(&self) -> Option<&DialerProxyHook> {
+        self.hook.as_ref()
+    }
+
+    /// 本操作的拨号链。
+    #[must_use]
+    pub fn chain(&self) -> &DialerProxyChain {
+        &self.chain
+    }
+
+    /// 显式续链（上层已校验并追加过上跳 tag 时用）。
+    #[must_use]
+    pub fn with_chain(mut self, chain: DialerProxyChain) -> Self {
+        self.chain = chain;
+        self
+    }
+
+    /// 兼容入口的环境态视图：实例钩子取 dispatch scope（无 scope 才退回进程级
+    /// 兼容槽），链取 [`DIALER_PROXY_CHAIN`] 作用域。
+    fn from_ambient() -> Self {
+        let hook = match DIALER_PROXY.try_with(Clone::clone) {
+            Ok(scoped) => scoped,
+            Err(_) => DIALER_PROXY_HOOK.read().clone(),
+        };
+        let chain = DIALER_PROXY_CHAIN
+            .try_with(Clone::clone)
+            .map(DialerProxyChain::resume)
+            .unwrap_or_default();
+        Self { hook, chain }
+    }
+}
+
+impl std::fmt::Debug for DialContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialContext")
+            .field("has_hook", &self.hook.is_some())
+            .field("chain", &self.chain.path())
+            .finish()
+    }
+}
+
+/// DialerProxy 拨号钩子：`(tag, dest, 子链) → 经 tag outbound handler 建立的连接`。
 ///
 /// 对应 Go `transport/internet/dialer.go:270-279`——`DialSystem` 遇到
 /// `sockopt.DialerProxy` 时经 outbound manager 查 handler 并 `redirect`
 /// （pipe + `h.Dispatch`，dialer.go:111-136）。本 crate 不能依赖 dispatcher
 /// （依赖反向），故由 xray-core 启动时注入实现（回调注入 trait 模式）。
+///
+/// 第三个参数是**已含本次 tag** 的子链（[`DialerProxyChain::enter_hop`] 产出）：
+/// 钩子把它显式传给嵌套 dispatch，不再从环境态推导链（#555）。
 pub type DialerProxyHook = Arc<
     dyn Fn(
             &str,
             &Destination,
+            &DialerProxyChain,
         ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Connection>>> + Send>>
         + Send
         + Sync,
@@ -906,23 +1056,39 @@ fn split_host_port(s: &str) -> Option<(String, String)> {
     Some((host.to_string(), port.to_string()))
 }
 
-/// 系统拨号。对应 Go `dialer.go::DialSystem`（dialer.go:226-282），按 Go 原顺序：
+/// 系统拨号（兼容入口）：`dialerProxy` 决策取环境态（dispatch task-local / 进程级
+/// 兼容槽），等价迁移前行为。迁移中的调用方逐步换成
+/// [`dial_system_with_context`] 显式传 [`DialContext`]（#555）。
+pub async fn dial_system(
+    destination: &Destination,
+    sockopt: &SocketOptions,
+) -> io::Result<Box<dyn Connection>> {
+    dial_system_with_context(destination, sockopt, &DialContext::from_ambient()).await
+}
+
+/// 系统拨号（显式上下文入口，#555）。对应 Go `dialer.go::DialSystem`（dialer.go:226-282），
+/// 按 Go 原顺序：
 ///
 /// 1. sendThrough 源地址（`DIAL_SRC`；`dialer_proxy` 非空时不取，dialer.go:233-235）
 /// 2. [`check_address_port_strategy`]：SRV/TXT 记录可能改写目标（bd 5y8）
 /// 3. `domain_strategy` 有策略 + 域名目标 → [`lookup_for_ip`] 预解析（bd 5y8）： Happy Eyeballs
 ///    条件满足时竞争拨号（bd 0ko），否则随机取一 IP 改写目标； 解析失败时 ForceIP
 ///    报错、否则保留域名走系统 resolver（dialer.go:251-267）
-/// 4. `dialer_proxy` 非空 → 经 `DIALER_PROXY_HOOK` 重定向（bd enk，redirect）
+/// 4. `dialer_proxy` 非空 → 环/深度检查后经 `ctx` 的钩子重定向（bd enk，redirect）
 /// 5. effective dialer 直连
+///
+/// `ctx` 的钩子与链**只来自调用参数**：不读 [`DIALER_PROXY`] / 进程级兼容槽，
+/// 并发拨号各走各的链。
 ///
 /// # 参数
 ///
 /// - `destination`：目标地址（IP 或 Domain）
 /// - `sockopt`：socket 选项（含 `dialer_proxy` / `happy_eyeballs` / 策略字段）。
-pub async fn dial_system(
+/// - `ctx`：本次逻辑拨号操作的显式上下文（实例钩子 + 已访问链）。
+pub async fn dial_system_with_context(
     destination: &Destination,
     sockopt: &SocketOptions,
+    ctx: &DialContext,
 ) -> io::Result<Box<dyn Connection>> {
     // sendThrough 源地址：对应 Go DialSystem 的 `src = ob.Gateway`
     // （dialer.go:228-235）+ `resolveSrcAddr` 端口 0（system_dialer.go:33-46）。
@@ -998,16 +1164,13 @@ pub async fn dial_system(
     // 3. DialerProxy（bd enk）：对应 Go dialer.go:270-279——非空时不直连，经指定 tag 的 outbound
     //    handler 拨号（redirect）。可能已带上步骤 2 解析的 IP。
     if !sockopt.dialer_proxy.is_empty() {
-        // bd q1p5z：dispatch scope 内的实例钩子为权威（多 Instance 不串表）；
-        // scope 外（测试/非实例调用）退回进程级兼容槽 = 迁移前行为。
-        let hook = match DIALER_PROXY.try_with(|h| h.clone()) {
-            Ok(scoped) => scoped,
-            Err(_) => DIALER_PROXY_HOOK.read().clone(),
-        };
-        let Some(hook) = hook else {
+        // 钩子与链只取显式上下文（#555）：环境态不参与决策。
+        let Some(hook) = ctx.hook() else {
             return Err(io::Error::other("there is no outbound manager for dialerProxy"));
         };
-        return hook(&sockopt.dialer_proxy, &dest).await;
+        // 环/深度在分配 duplex 与投递 handler 任务之前拦截（错误带完整路径）。
+        let chain = ctx.chain().enter_hop(&sockopt.dialer_proxy)?;
+        return hook(&sockopt.dialer_proxy, &dest, &chain).await;
     }
 
     dialer.dial(src, &dest, sockopt).await
@@ -1804,17 +1967,19 @@ mod tests {
         let seen: StdArc<parking_lot::Mutex<Vec<(String, u16)>>> =
             StdArc::new(parking_lot::Mutex::new(Vec::new()));
         let seen_hook = Arc::clone(&seen);
-        set_dialer_proxy_hook(Arc::new(move |tag: &str, dest: &Destination| {
-            let tag = tag.to_string();
-            let port = dest.port().value();
-            let seen = Arc::clone(&seen_hook);
-            Box::pin(async move {
-                seen.lock().push((tag, port));
-                let (client, _server) = tokio::io::duplex(64);
-                Ok(Box::new(crate::connection::DuplexConnection::new(client))
-                    as Box<dyn Connection>)
-            })
-        }));
+        set_dialer_proxy_hook(Arc::new(
+            move |tag: &str, dest: &Destination, _chain: &DialerProxyChain| {
+                let tag = tag.to_string();
+                let port = dest.port().value();
+                let seen = Arc::clone(&seen_hook);
+                Box::pin(async move {
+                    seen.lock().push((tag, port));
+                    let (client, _server) = tokio::io::duplex(64);
+                    Ok(Box::new(crate::connection::DuplexConnection::new(client))
+                        as Box<dyn Connection>)
+                })
+            },
+        ));
         let sockopt =
             SocketOptions { dialer_proxy: "socks-out".into(), ..SocketOptions::default() };
         let dest = Destination::tcp(
@@ -1847,22 +2012,25 @@ mod tests {
 
         let global_calls = StdArc::new(parking_lot::Mutex::new(0usize));
         let g = StdArc::clone(&global_calls);
-        set_dialer_proxy_hook(Arc::new(move |_tag: &str, _dest: &Destination| {
-            let g = StdArc::clone(&g);
-            Box::pin(async move {
-                *g.lock() += 1;
-                Err::<Box<dyn Connection>, io::Error>(io::Error::other("process fallback hit"))
-            })
-        }));
+        set_dialer_proxy_hook(Arc::new(
+            move |_tag: &str, _dest: &Destination, _chain: &DialerProxyChain| {
+                let g = StdArc::clone(&g);
+                Box::pin(async move {
+                    *g.lock() += 1;
+                    Err::<Box<dyn Connection>, io::Error>(io::Error::other("process fallback hit"))
+                })
+            },
+        ));
 
         // scope Some：实例钩子生效，进程级槽零触达。
-        let scoped: DialerProxyHook = Arc::new(|_tag: &str, _dest: &Destination| {
-            Box::pin(async {
-                let (client, _server) = tokio::io::duplex(64);
-                Ok(Box::new(crate::connection::DuplexConnection::new(client))
-                    as Box<dyn Connection>)
-            })
-        });
+        let scoped: DialerProxyHook =
+            Arc::new(|_tag: &str, _dest: &Destination, _chain: &DialerProxyChain| {
+                Box::pin(async {
+                    let (client, _server) = tokio::io::duplex(64);
+                    Ok(Box::new(crate::connection::DuplexConnection::new(client))
+                        as Box<dyn Connection>)
+                })
+            });
         DIALER_PROXY
             .scope(Some(Arc::clone(&scoped)), dial_system(&dest, &sockopt))
             .await
@@ -1884,6 +2052,167 @@ mod tests {
         };
         assert!(err.to_string().contains("process fallback hit"), "unexpected error: {err}");
         assert_eq!(*global_calls.lock(), 1);
+
+        clear_dialer_proxy_hook();
+    }
+
+    // ===== 显式拨号上下文（#555）=====
+
+    /// 测试钩子看到的 `(tag, 继承链路径)` 记录。
+    type SeenHops = Arc<parking_lot::Mutex<Vec<(String, Vec<String>)>>>;
+
+    /// 记录 `(tag, 继承链路径)` 的拨号钩子。
+    fn recording_hook(seen: SeenHops) -> DialerProxyHook {
+        Arc::new(move |tag: &str, _dest: &Destination, chain: &DialerProxyChain| {
+            let record = (tag.to_string(), chain.path().to_vec());
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                seen.lock().push(record);
+                let (client, _server) = tokio::io::duplex(64);
+                Ok(Box::new(crate::connection::DuplexConnection::new(client))
+                    as Box<dyn Connection>)
+            })
+        })
+    }
+
+    /// 触达计数钩子。
+    fn counting_hook(calls: Arc<std::sync::atomic::AtomicUsize>) -> DialerProxyHook {
+        Arc::new(move |_tag: &str, _dest: &Destination, _chain: &DialerProxyChain| {
+            let calls = Arc::clone(&calls);
+            Box::pin(async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (client, _server) = tokio::io::duplex(64);
+                Ok(Box::new(crate::connection::DuplexConnection::new(client))
+                    as Box<dyn Connection>)
+            })
+        })
+    }
+
+    fn probe_dest() -> Destination {
+        Destination::tcp(
+            xray_common::net::address::Address::from_ipv4_bytes([127, 0, 0, 1]),
+            xray_common::net::port::Port::new(8080),
+        )
+    }
+
+    /// #555：两条并发拨号各带自己的 DialerProxy 意图（独立钩子 + 独立链），
+    /// 互不串扰——显式上下文不共享环境态。
+    #[tokio::test]
+    async fn concurrent_dials_with_distinct_contexts_do_not_cross_talk() {
+        let seen_a = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_b = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let ctx_a = DialContext::new(Some(recording_hook(Arc::clone(&seen_a))));
+        let ctx_b = DialContext::new(Some(recording_hook(Arc::clone(&seen_b))));
+        let dest = probe_dest();
+        let sockopt_a = SocketOptions { dialer_proxy: "a-hop".into(), ..SocketOptions::default() };
+        let sockopt_b = SocketOptions { dialer_proxy: "b-hop".into(), ..SocketOptions::default() };
+
+        let (ra, rb) = tokio::join!(
+            dial_system_with_context(&dest, &sockopt_a, &ctx_a),
+            dial_system_with_context(&dest, &sockopt_b, &ctx_b),
+        );
+        ra.expect("dial A ok");
+        rb.expect("dial B ok");
+
+        assert_eq!(
+            seen_a.lock().as_slice(),
+            &[("a-hop".to_string(), vec!["a-hop".to_string()])],
+            "A 只能见到自己的 DialerProxy 意图与链"
+        );
+        assert_eq!(
+            seen_b.lock().as_slice(),
+            &[("b-hop".to_string(), vec!["b-hop".to_string()])],
+            "B 只能见到自己的 DialerProxy 意图与链"
+        );
+    }
+
+    /// #555 对照：`sockopt.dialerProxy` 为空时不触达钩子，直连真实生效。
+    #[tokio::test]
+    async fn context_without_dialer_proxy_dials_direct() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctx = DialContext::new(Some(counting_hook(Arc::clone(&calls))));
+
+        let conn =
+            dial_system_with_context(&localhost_dest(addr.port()), &SocketOptions::default(), &ctx)
+                .await
+                .expect("direct dial ok");
+        drop(conn);
+        accept_task.await.unwrap();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "无 dialerProxy 不得触达钩子"
+        );
+    }
+
+    /// #555：重入已访问 tag 在调用钩子**之前**拒绝，错误带完整路径
+    /// （`A -> B -> A` 不多派发一次 handler）。
+    #[tokio::test]
+    async fn context_rejects_revisited_tag_before_invoking_hook() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctx = DialContext::new(Some(counting_hook(Arc::clone(&calls))))
+            .with_chain(DialerProxyChain::resume(vec!["a".to_string(), "b".to_string()]));
+        let sockopt = SocketOptions { dialer_proxy: "a".into(), ..SocketOptions::default() };
+
+        let err = match dial_system_with_context(&probe_dest(), &sockopt, &ctx).await {
+            Err(e) => e,
+            Ok(_) => panic!("revisited tag on one chain must fail"),
+        };
+        assert_eq!(err.to_string(), "dialerProxy cycle detected: a -> b -> a");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "环必须在钩子/派发之前拦截");
+    }
+
+    /// #555：深度预算耗尽显式失败，错误带完整路径。
+    #[tokio::test]
+    async fn context_exhausted_depth_budget_fails_with_full_path() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let path: Vec<String> = (0..DIALER_PROXY_MAX_DEPTH).map(|i| format!("hop-{i}")).collect();
+        let ctx = DialContext::new(Some(counting_hook(Arc::clone(&calls))))
+            .with_chain(DialerProxyChain::resume(path));
+        let sockopt = SocketOptions { dialer_proxy: "overflow".into(), ..SocketOptions::default() };
+
+        let err = match dial_system_with_context(&probe_dest(), &sockopt, &ctx).await {
+            Err(e) => e,
+            Ok(_) => panic!("depth budget exhaustion must fail"),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("depth budget exhausted"), "{msg}");
+        let last = format!("hop-{} -> overflow", DIALER_PROXY_MAX_DEPTH - 1);
+        assert!(msg.contains(&last), "错误须带完整路径，缺 `{last}`：{msg}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "超深度必须在钩子之前拦截");
+    }
+
+    /// #555：显式上下文无钩子时 dialerProxy 拨号 fail-visible，**不**回退
+    /// 环境态（dispatch scope / 进程级兼容槽）——那会借到别的实例的出站表。
+    #[tokio::test]
+    async fn context_without_hook_does_not_read_ambient_state() {
+        let _guard = HOOK_TEST_LOCK.lock();
+        let ambient_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot_hook = counting_hook(Arc::clone(&ambient_calls));
+        set_dialer_proxy_hook(Arc::clone(&slot_hook));
+
+        let sockopt = SocketOptions { dialer_proxy: "any-hop".into(), ..SocketOptions::default() };
+        let ctx = DialContext::direct();
+        let dest = probe_dest();
+        let err = match DIALER_PROXY
+            .scope(Some(slot_hook), dial_system_with_context(&dest, &sockopt, &ctx))
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("explicit context without hook must fail"),
+        };
+        assert!(err.to_string().contains("no outbound manager"), "unexpected error: {err}");
+        assert_eq!(
+            ambient_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "显式上下文不得借环境态钩子（scope 内的与进程级的都不许）"
+        );
 
         clear_dialer_proxy_hook();
     }

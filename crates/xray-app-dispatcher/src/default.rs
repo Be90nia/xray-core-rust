@@ -2747,7 +2747,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_binds_instance_dialer_proxy_hook_into_handler_task() {
         use xray_common::net::{address::Address, destination::Destination};
-        use xray_transport::system_dialer::{DIALER_PROXY, DialerProxyHook};
+        use xray_transport::system_dialer::{DIALER_PROXY, DialerProxyChain, DialerProxyHook};
 
         struct ProbeHandler {
             tx: tokio::sync::mpsc::Sender<Option<DialerProxyHook>>,
@@ -2779,7 +2779,7 @@ mod tests {
             Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(80), Network::TCP);
         let hooks: Vec<DialerProxyHook> = (0..2)
             .map(|_| -> DialerProxyHook {
-                Arc::new(|_tag: &str, _dest: &Destination| {
+                Arc::new(|_tag: &str, _dest: &Destination, _chain: &DialerProxyChain| {
                     Box::pin(async { Err(std::io::Error::other("probe hook never dials")) })
                 })
             })
