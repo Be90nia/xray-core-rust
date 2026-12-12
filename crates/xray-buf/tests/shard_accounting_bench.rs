@@ -242,11 +242,19 @@ fn multithread_alloc_release_accounting_overhead() {
         //   1.05 会让 CI runner 间歇性红。真实回归的形态是 ≥1.5×
         //   （例：把记账放回全局原子 → 跨核乒乓；或每 op 取一次全局锁），
         //   那种回归不可能藏在 1.15 以内 ⇒ 1.15 仍有判别力。
+        //
+        // 比率门必须与绝对增量门**同时**超才判回归（bd ogs8g）：
+        // 共享 vCPU runner 的调度噪声能把 control 中位单独压低（CI 实录
+        // run 48969257156：control 63ns / real 90ns → 比率 1.421，但绝对增量
+        // +0.83 ns/块与历史基线同阶，无真实回归）。记账的真实回归形态是
+        // 「每块多一次跨核同步」，绝对增量必然抬到 ns 量级以上；1.0 ns/块
+        // 的绝对门对那种回归毫无放水，对调度噪声则完全免疫。
+        let absolute_regression = delta_per_block > 1.0;
         assert!(
-            ratio <= 1.15,
-            "分片记账热路径回归：real/control = {ratio:.3} > 1.15，\
-             control={control_med:.1}ns real={real_med:.1}ns（绝对增量 \
-             {delta_per_block:+.2} ns/块、{:+.1} ns/pair）",
+            !(ratio > 1.15 && absolute_regression),
+            "分片记账热路径回归：real/control = {ratio:.3} > 1.15 且绝对增量 \
+             {delta_per_block:+.2} ns/块 > 1.0，\
+             control={control_med:.1}ns real={real_med:.1}ns（{:+.1} ns/pair）",
             real_med - control_med
         );
     }

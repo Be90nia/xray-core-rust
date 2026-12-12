@@ -36,8 +36,9 @@ pub const SHARD_COUNT: usize = 8;
 /// TLS 线程缓存不计入该账，见该常量文档）。
 pub const SHARD_MAX_PER_TIER: usize = 64;
 
-/// 惰性收缩间隔（近似 Go sync.Pool 被 GC 周期性清池的节奏）。
-const SWEEP_INTERVAL_MS: u64 = 60_000;
+/// 惰性收缩间隔（近似 Go sync.Pool 被 GC 周期性清池的节奏）。也是单轮全分片维护
+/// 的节拍（[`sweep_idle`] 的调用方按它推进注入时钟）。
+pub const SWEEP_INTERVAL_MS: u64 = 60_000;
 
 /// **分片池**常驻字节预算（bd f516k；契约口径见 GH #681）：8 个全局分片的
 /// **合计**常驻上界，超限归还即丢弃（块归还系统，不累积）。
@@ -81,8 +82,10 @@ pub const fn max_retention_bytes(threads: usize) -> usize {
 /// 测试里别的线程读数凭空消失）。
 static DROPPED_OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 
-/// 上次惰性收缩时间（unix ms）。`fetch_max` 天然去重并发清扫。
-static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+/// 上次全分片维护通过的时间（unix ms）。只决定「这一轮要不要跑」——各分片自己
+/// 的到期判定住在 [`Shard::last_sweep_ms`]。`fetch_max` 天然去重并发触发，
+/// ⇒ 每 [`SWEEP_INTERVAL_MS`] 至多跑一轮全分片维护（GH #480）。
+static LAST_SWEEP_PASS_MS: AtomicU64 = AtomicU64::new(0);
 
 // 数据面零时钟纪律的唯一登记点：池惰性清扫时戳锚（SWEEP_INTERVAL_MS 周期去重），
 // 非时限语义；本 crate 零 skeleton 依赖（接 udf Clock = 新增依赖，红线），故留裸取时。
@@ -103,32 +106,45 @@ struct Shard {
     tiers: [Vec<BytesMut>; 5],
     /// 本分片池内块的字节合计（只统计经 `release` 入池的标准容量块）。
     bytes: usize,
+    /// 本分片上次清扫时间（unix ms）。**分片级独立时戳**（GH #480）：一个全局
+    /// 时戳会让当次撞上的那一片收缩后，其余 7 片再干等一个周期。
+    last_sweep_ms: u64,
 }
 
 impl Shard {
     const fn new() -> Self {
-        Self { tiers: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()], bytes: 0 }
+        Self {
+            tiers: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            bytes: 0,
+            last_sweep_ms: 0,
+        }
     }
 }
 
 impl Shard {
-    /// 高水位回落收缩：距上次清扫超过 [`SWEEP_INTERVAL_MS`] 时，每层释放一半回系统。
+    /// 高水位回落收缩：距**本分片**上次清扫超过 [`SWEEP_INTERVAL_MS`] 时，每层
+    /// 释放一半，返回被裁下的块由调用方**在释放锁后** drop（块 drop 要还堆，不得
+    /// 压在本分片锁内，GH #480）。
     ///
     /// 近似 Go sync.Pool 被 GC 周期性清池的语义；减半而非全清，活动流量下不抖动。
-    /// `now` 由调用方传入（生产 `now_ms()`，测试可注入）。
-    fn maybe_sweep(&mut self, now: u64) {
-        let last = LAST_SWEEP_MS.fetch_max(now, Ordering::Relaxed);
-        if now.saturating_sub(last) < SWEEP_INTERVAL_MS {
-            return;
+    /// `now` 由调用方传入（生产 `now_ms()`，测试注入时钟推进）。
+    fn maybe_sweep(&mut self, now: u64) -> Vec<BytesMut> {
+        let due = now.saturating_sub(self.last_sweep_ms) >= SWEEP_INTERVAL_MS;
+        // `max` 而非赋值：测试用 `u64::MAX` 冻结清扫（`now - MAX` 饱和为 0）时不被打穿。
+        self.last_sweep_ms = self.last_sweep_ms.max(now);
+        if !due {
+            return Vec::new();
         }
+        let mut retired = Vec::new();
         for (i, tier) in self.tiers.iter_mut().enumerate() {
             let keep = tier.len() / 2;
             // 收缩回系统：销掉被裁掉块的字节额度（分片记账必须跟真实驻留同步，
-            // 否则上界会被幽灵字节永久占满）。饱和不减穿：`maybe_sweep` 的单元测试
-            // 直接往分片塞块（绕过记账），少记只会「少留几块」，不 wrap（否则永久拒收）。
+            // 否则上界会被幽灵字节永久占满）。饱和不减穿：测试可直接往分片塞块
+            // （绕过记账），少记只会「少留几块」，不 wrap（否则永久拒收）。
             self.bytes = self.bytes.saturating_sub((tier.len() - keep) * TIER_SIZES[i]);
-            tier.truncate(keep);
+            retired.extend(tier.drain(keep..));
         }
+        retired
     }
 }
 
@@ -268,11 +284,10 @@ pub fn release(mut buf: BytesMut) {
         let buf = buf.expect("is_none 已处理");
 
         // 2. 尝试全局分片（每分片每层上限 [`SHARD_MAX_PER_TIER`] + 每分片字节预算
-        // [`SHARD_BYTE_BUDGET`]，超出丢弃；拿锁顺带机会式惰性收缩，近似 Go
-        // sync.Pool 的 GC 清池）
+        // [`SHARD_BYTE_BUDGET`]，超出丢弃；每 [`SWEEP_INTERVAL_MS`] 顺带跑一轮全分片
+        // 惰性收缩，近似 Go sync.Pool 的 GC 清池）
         let shard_idx = next_shard();
         let mut shard = SHARDS[shard_idx].lock();
-        shard.maybe_sweep(now_ms());
         // 字节裁决 = 本分片锁内一拍加法 + 比较（零跨线程原子，见 SHARD_BYTE_BUDGET）；
         // 拒收只发生在丢弃分支（罕见路径），成功路径零全局触碰。
         if shard.tiers[tier].len() < SHARD_MAX_PER_TIER
@@ -285,8 +300,39 @@ pub fn release(mut buf: BytesMut) {
             DROPPED_OVER_BUDGET.fetch_add(1, Ordering::Relaxed);
         }
         // 超上限：buf drop 归还系统——高水位由 sweep 周期回落
+        drop(shard);
+        // 锁外触发：锁内只做借还记账，收缩轮遍全部分片（GH #480）。
+        maintain_idle();
     }
     // 容量不匹配任何分层或超出，直接丢弃
+}
+
+/// 一轮有界维护：轮遍**全部**分片，逐片「取锁 → 判到期 → 提交收缩 → 解锁」，
+/// 被裁下的块在锁外 drop（GH #480：每片都有清扫机会、锁既不跨释放也不跨 await）。
+///
+/// `now_ms` 由调用方注入（生产走 `maintain_idle`；测试推进注入时钟即可让所有
+/// 分片到期）。一轮最多 [`SHARD_COUNT`] 次取锁、每次只持一片、锁内只做 Vec 截断
+/// 与记账提交 ⇒ 有界；无 detached 线程/任务，因而无待 join 的生命周期。
+pub fn sweep_idle(now_ms: u64) {
+    let mut retired = Vec::new();
+    for shard in &SHARDS {
+        let mut guard = shard.lock();
+        retired.extend(guard.maybe_sweep(now_ms));
+        drop(guard);
+    }
+    // 归还系统在全部锁之外：块 drop 要还堆，不得压在任何分片锁内。
+    drop(retired);
+}
+
+/// `release` 路径顺带的惰性维护触发：每 [`SWEEP_INTERVAL_MS`] 至多跑一轮
+/// [`sweep_idle`]（`fetch_max` 去重并发触发）。
+fn maintain_idle() {
+    let now = now_ms();
+    let last = LAST_SWEEP_PASS_MS.fetch_max(now, Ordering::Relaxed);
+    if now.saturating_sub(last) < SWEEP_INTERVAL_MS {
+        return;
+    }
+    sweep_idle(now);
 }
 
 /// 清除所有 TLS 缓存和全局分片。
@@ -302,20 +348,20 @@ pub fn clear() {
     });
 
     // 清除全局分片
+    //
+    // 记账与清扫时戳一并归零：分片与本线程 TLS 缓存已空。他线程 TLS 缓存不在此
+    // 清理 ⇒ 这是测试/收尾口径（生产不调 clear）。
+    // `DROPPED_OVER_BUDGET` **不归零**：它是单向观测面（丢了多少块是事实），且并行
+    // 测试会各调 `clear()`——归零会让别的线程的读数凭空消失（实测踩过：断言偶发 0）。
     for shard_mutex in &SHARDS {
         let mut shard = shard_mutex.lock();
         for tier in &mut shard.tiers {
             tier.clear();
         }
+        shard.bytes = 0;
+        shard.last_sweep_ms = 0;
     }
-
-    // 记账归零：分片与本线程 TLS 缓存已空。他线程 TLS 缓存不在此清理 ⇒ 这是
-    // 测试/收尾口径（生产不调 clear）。
-    // `DROPPED_OVER_BUDGET` **不归零**：它是单向观测面（丢了多少块是事实），且并行
-    // 测试会各调 `clear()`——归零会让别的线程的读数凭空消失（实测踩过：断言偶发 0）。
-    for shard_mutex in &SHARDS {
-        shard_mutex.lock().bytes = 0;
-    }
+    LAST_SWEEP_PASS_MS.store(0, Ordering::Relaxed);
     TLS_CACHE_BYTES.with(|b| b.set(0));
 }
 
@@ -506,13 +552,22 @@ mod tests {
         SHARDS.iter().map(|s| s.lock().tiers[0].len()).sum()
     }
 
+    /// 冻结惰性收缩（断言建立在「收缩不得插进来」之上）：分片时戳置 `MAX` ⇒
+    /// `now - MAX` 饱和为 0，永不 since-due；维护门同置 `MAX`。`clear()` 会解冻。
+    fn freeze_sweep() {
+        LAST_SWEEP_PASS_MS.store(u64::MAX, Ordering::Relaxed);
+        for shard in &SHARDS {
+            shard.lock().last_sweep_ms = u64::MAX;
+        }
+    }
+
     #[test]
     fn test_shard_release_cap() {
         let _g = POOL_TEST_LOCK.lock();
         clear();
-        // 冻结 sweep（last=MAX-1 时 now-last 饱和为 0），否则真实墙钟会在塞池中途
-        // 触发减半，破坏钳制断言
-        LAST_SWEEP_MS.store(u64::MAX - 1, std::sync::atomic::Ordering::Relaxed);
+        // 冻结 sweep（分片时戳=MAX 时 now-last 饱和为 0），否则真实墙钟会在塞池
+        // 中途触发减半，破坏钳制断言
+        freeze_sweep();
         // 归还数远超全局容量上限（TLS 吸收 TLS_MAX_PER_TIER 个后余量进分片）
         let total = SHARD_MAX_PER_TIER * SHARD_COUNT + TLS_MAX_PER_TIER + 50;
         let bufs: Vec<_> = (0..total).map(|_| alloc(1024)).collect();
@@ -547,23 +602,94 @@ mod tests {
     }
 
     #[test]
-    fn test_maybe_sweep_halves_tiers() {
-        let _g = POOL_TEST_LOCK.lock();
-        clear();
-        LAST_SWEEP_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    fn maybe_sweep_halves_tiers() {
+        // 独立分片（不碰全局池）⇒ 不需要 POOL_TEST_LOCK，也不受并行测试影响。
         let mut shard = Shard::new();
         for _ in 0..10 {
             shard.tiers[2].push(BytesMut::with_capacity(TIER_SIZES[2]));
         }
-        shard.maybe_sweep(SWEEP_INTERVAL_MS); // now - last(0) >= 间隔 → 触发
+        let retired = shard.maybe_sweep(SWEEP_INTERVAL_MS); // now - last(0) >= 间隔 → 触发
         assert_eq!(shard.tiers[2].len(), 5, "sweep 必须把每层减半");
+        assert_eq!(retired.len(), 5, "被裁下的块交回调用方（锁外 drop）");
         // 间隔内不重复触发：last 已被更新为 SWEEP_INTERVAL_MS
         for _ in 0..5 {
             shard.tiers[2].push(BytesMut::with_capacity(TIER_SIZES[2]));
         }
-        shard.maybe_sweep(SWEEP_INTERVAL_MS * 2 - 1);
+        assert!(shard.maybe_sweep(SWEEP_INTERVAL_MS * 2 - 1).is_empty(), "间隔未到不得收缩");
         assert_eq!(shard.tiers[2].len(), 10, "间隔未到不得收缩");
-        LAST_SWEEP_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// GH #480 验收①：推进注入时钟跑一轮维护，**每个**分片都到期收缩——不是只有
+    /// 被归还撞上的那一片（旧形态：全局时戳 + 只扫当前片 ⇒ 一轮只收缩 1/8）。
+    #[test]
+    fn sweep_pass_reaches_every_shard_on_injected_clock() {
+        let _g = POOL_TEST_LOCK.lock();
+        clear();
+        // 每片 10 块（记账同步写）：所有分片同一时钟起点 ⇒ 注入一个周期后全部到期。
+        for shard in &SHARDS {
+            let mut s = shard.lock();
+            s.last_sweep_ms = 0;
+            for _ in 0..10 {
+                s.tiers[2].push(BytesMut::with_capacity(TIER_SIZES[2]));
+                s.bytes += TIER_SIZES[2];
+            }
+        }
+
+        sweep_idle(SWEEP_INTERVAL_MS);
+
+        for (i, shard) in SHARDS.iter().enumerate() {
+            let s = shard.lock();
+            assert_eq!(s.tiers[2].len(), 5, "分片 {i} 未收缩 ⇒ 有分片拿不到清扫机会");
+            assert_eq!(s.bytes, 5 * TIER_SIZES[2], "分片 {i} 记账未跟真实驻留同步");
+        }
+
+        // 分片级时戳持续生效：再推进一个周期，新插入块同样收缩（非一次性）。
+        for shard in &SHARDS {
+            let mut s = shard.lock();
+            for _ in 0..5 {
+                s.tiers[2].push(BytesMut::with_capacity(TIER_SIZES[2]));
+                s.bytes += TIER_SIZES[2];
+            }
+        }
+        sweep_idle(SWEEP_INTERVAL_MS * 2);
+        for (i, shard) in SHARDS.iter().enumerate() {
+            assert_eq!(shard.lock().tiers[2].len(), 5, "分片 {i} 第二个周期未再收缩");
+        }
+        clear();
+    }
+
+    /// GH #480 验收③：账本（`Shard::bytes`）、真实驻留与 `stats()` 读数三者同源；
+    /// 收缩把块还回系统后不得留幽灵字节（否则上界会被永久占满）。
+    #[test]
+    fn stats_matches_shard_ledger_after_sweep() {
+        let _g = POOL_TEST_LOCK.lock();
+        clear();
+        for &tier_size in &TIER_SIZES {
+            // 批量借再整批还：TLS 只收得下前几块，余量必落分片。单块「借-还」回环
+            // 会被 TLS LIFO 全额吸收 ⇒ 分片零驻留、断言空转。
+            let bufs: Vec<_> = (0..40).map(|_| alloc(tier_size)).collect();
+            for b in bufs {
+                release(b);
+            }
+        }
+
+        sweep_idle(u64::MAX / 2); // 远超任何分片时戳 ⇒ 全片到期
+
+        let (mut ledger, mut resident, mut blocks) = (0usize, 0usize, 0usize);
+        for shard in &SHARDS {
+            let s = shard.lock();
+            let here: usize =
+                s.tiers.iter().enumerate().map(|(i, t)| t.len() * TIER_SIZES[i]).sum();
+            assert_eq!(s.bytes, here, "账本与真实驻留分叉");
+            ledger += s.bytes;
+            resident += here;
+            blocks += s.tiers.iter().map(Vec::len).sum::<usize>();
+        }
+        let s = stats();
+        assert_eq!(s.shard_bytes as usize, ledger, "stats 字节读数必须与账本同源");
+        assert_eq!(s.shard_blocks as usize, blocks, "stats 块数必须与真实驻留同源");
+        assert_eq!(resident, ledger, "账本合计必须等于真实驻留合计");
+        clear();
     }
 
     /// 总字节上界（bd f516k，分片记账形态）：每分片常驻 ≤ [`SHARD_BYTE_BUDGET`]
@@ -579,7 +705,7 @@ mod tests {
         let _g = POOL_TEST_LOCK.lock();
         clear();
         // 冻结 sweep（真实墙钟可能在塞池中途把驻留减半，破坏上界读数）
-        LAST_SWEEP_MS.store(u64::MAX - 1, Ordering::Relaxed);
+        freeze_sweep();
         let dropped_before = DROPPED_OVER_BUDGET.load(Ordering::Relaxed);
 
         // 64 KiB × 200 = 12.8 MB > 预算（按件上限 8 分片 × 64 块 = 32 MB 装得下，
@@ -650,7 +776,7 @@ mod tests {
         let _g = POOL_TEST_LOCK.lock();
         clear();
         // 冻结 sweep（同 `test_shard_release_cap`：真实墙钟中途减半会破坏读数）
-        LAST_SWEEP_MS.store(u64::MAX - 1, Ordering::Relaxed);
+        freeze_sweep();
         let resident_before = stats().shard_bytes;
 
         // 3 块 64 KiB：TLS 预算 128 KiB 收前 2 块，第 3 块落分片（远低于分片
@@ -688,7 +814,7 @@ mod tests {
         let _g = POOL_TEST_LOCK.lock();
         clear();
         // 冻结 sweep（真实墙钟中途减半会破坏上界读数）
-        LAST_SWEEP_MS.store(u64::MAX - 1, Ordering::Relaxed);
+        freeze_sweep();
         const THREADS: usize = 8;
         // 每线程 2 MiB：TLS 只收 1 块（128 KiB 配额 / 128 KiB 层），余量进分片。
         const BLOCKS: usize = 16;
