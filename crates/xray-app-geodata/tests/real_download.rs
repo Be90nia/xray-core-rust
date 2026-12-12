@@ -439,10 +439,13 @@ fn client_hello_advertises_h2() {
         let mut buf = [0u8; 4096];
         loop {
             match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => record.extend_from_slice(&buf[..n]),
+                // 读超时只代表「这段暂无数据」：CI 高负载下 ClientHello 可能晚到、
+                // ClientHello 也可能跨多次 read 才完整，故不据此结束。
+                Err(_) => {},
             }
-            if record.len() > 64 * 1024 {
+            if record.len() > 64 * 1024 || client_hello_alpn(&record).is_some() {
                 break;
             }
         }
