@@ -798,12 +798,18 @@ async fn open_stream(
                     pos = 0;
                 }
             }
+            // GH #511：END_STREAM 处残留 = 截断帧 → 传输错误（不是干净半关）；
+            // 校验过后干净收尾才关 handler 读端的写半端（EOF 而非挂住）。
+            ensure_frame_boundary(&acc, pos)?;
             if !trailers_only {
                 let trailers = recv_stream.trailers().await.map_err(io_err)?.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "grpc: missing grpc-status trailer")
                 })?;
                 validate_grpc_status(&trailers)?;
             }
+            // 干净收尾：关 handler 侧读端的写半端 → 读到 EOF（否则对端已结束、读端
+            // 永久挂住）。上行泵随后由 dispatcher 关连接收敛（读到 0 → END_STREAM）。
+            let _ = wr.shutdown().await;
             Ok::<_, io::Error>(())
         };
         // 任一闭包错误 → 通知 outer DuplexConn：read 返回错误而不是空。
@@ -1370,6 +1376,12 @@ async fn accept_h2<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
                         pos = 0;
                     }
                 }
+                // GH #511：END_STREAM 处残留 = 截断帧 → 传输错误（不是干净半关）。
+                ensure_frame_boundary(&acc, pos)?;
+                // 干净 END_STREAM = 上游半关：关掉 handler 侧读端的写半端，让它读到
+                // EOF（Go `HunkReaderWriter::Read` 收 `io.EOF`）；下行泵继续跑到
+                // handler 收尾，终止状态仍由下行泵定（bd #505）。
+                let _ = wr.shutdown().await;
                 Ok::<_, io::Error>(())
             };
             // bd 29mq2：旧实现 `let _ = tokio::try_join!(s, r)` 把两侧泵错误
@@ -1508,6 +1520,21 @@ where
         }
         *pos += used;
     }
+}
+
+/// 干净 END_STREAM 处累积缓冲必须恰好落在帧边界：残留字节 = 半截帧。
+///
+/// GH #511：Go 侧 `HunkReaderWriter.Read` 只把 `io.EOF` 当正常结束，半截 message
+/// 由 grpc-go 帧层报 `io.ErrUnexpectedEOF` 一路传到 reader——截断请求不得被折成
+/// 干净半关（否则 dispatcher 会把被截断的上传当成功半关闭 finalize）。
+fn ensure_frame_boundary(acc: &[u8], pos: usize) -> io::Result<()> {
+    if pos < acc.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("grpc: truncated frame at stream end ({} trailing bytes)", acc.len() - pos),
+        ));
+    }
+    Ok(())
 }
 
 struct DuplexConn {
@@ -1997,6 +2024,95 @@ mod tests {
         );
     }
 
+    /// GH #511：响应体 DATA 在 trailers 前截断（半截帧）→ 客户端 read 必须拿到
+    /// Err（对端 reset/截断不得折成干净 EOF），且不能挂住。
+    #[tokio::test]
+    async fn dial_h2_truncated_response_body_surfaces_error_not_eof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = Config::default();
+        let dialer = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            dial_h2(tcp, test_uri("/GunService/Tun", "", "http"), None, &cfg).await
+        });
+        let (server_tcp, _) = listener.accept().await.unwrap();
+        let mut h2s = server::handshake(server_tcp).await.unwrap();
+        let (_req, mut respond) = h2s.accept().await.unwrap().unwrap();
+        tokio::spawn(async move {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            if let Ok(mut send_stream) = respond.send_response(resp, false) {
+                // 帧头声明 4 字节 Hunk，只发 2 字节载荷就收尾 = 半截消息。
+                send_stream
+                    .send_data(
+                        Bytes::from_static(&[0x00, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02]),
+                        false,
+                    )
+                    .ok();
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                send_stream.send_trailers(trailers).ok();
+            }
+            while let Some(Ok(_)) = h2s.accept().await {}
+        });
+
+        let mut conn = dialer.await.unwrap().expect("dial returns conn immediately");
+        let mut buf = [0u8; 16];
+        let err = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("read must not hang")
+            .expect_err("truncated response body must surface as Err, not clean EOF");
+        assert!(err.to_string().contains("truncated frame"), "unexpected error: {err}");
+    }
+
+    /// GH #511 对照：完整帧 + `grpc-status: 0` trailers → read 先拿到数据、随后
+    /// Ok(0) EOF（干净收尾必须让读端看到 EOF，而不是永久挂住）。
+    #[tokio::test]
+    async fn dial_h2_clean_response_end_surfaces_eof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = Config::default();
+        let dialer = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            dial_h2(tcp, test_uri("/GunService/Tun", "", "http"), None, &cfg).await
+        });
+        let (server_tcp, _) = listener.accept().await.unwrap();
+        let mut h2s = server::handshake(server_tcp).await.unwrap();
+        let (_req, mut respond) = h2s.accept().await.unwrap().unwrap();
+        tokio::spawn(async move {
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            if let Ok(mut send_stream) = respond.send_response(resp, false) {
+                send_stream
+                    .send_data(Bytes::from(crate::encoding::encode_hunk_frame(b"hi")), false)
+                    .ok();
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                send_stream.send_trailers(trailers).ok();
+            }
+            while let Some(Ok(_)) = h2s.accept().await {}
+        });
+
+        let mut conn = dialer.await.unwrap().expect("dial returns conn immediately");
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("read must not hang")
+            .expect("data read must succeed");
+        assert_eq!(&buf[..n], b"hi");
+        let eof = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("EOF read must not hang")
+            .expect("clean end must surface as EOF, not Err");
+        assert_eq!(eof, 0);
+    }
+
     #[tokio::test]
     async fn grpc_rejects_wrong_service_name_but_accepts_expected() {
         let settings = StreamSettings {
@@ -2446,6 +2562,114 @@ mod tests {
         .expect("client must observe stream end")
         .expect("trailers must be present");
         assert_eq!(trailers.get("grpc-status").map(|v| v.to_str().unwrap()), Some("13"));
+    }
+
+    /// GH #511：请求体 DATA 在 END_STREAM 前截断（帧不完整）→ handler 侧读必须
+    /// 拿到 Err（Go grpc-go 对半截 message 报 io.ErrUnexpectedEOF），不能被折成
+    /// 干净半关闭——否则 dispatcher 会把被截断的上传当成功 finalize。
+    #[tokio::test]
+    async fn listen_truncated_request_body_surfaces_error_not_eof() {
+        let settings = StreamSettings {
+            protocol: "grpc".to_string(),
+            transport_json: Some(serde_json::json!({"serviceName": "MySvc"})),
+            ..StreamSettings::tcp()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<usize, String>>(1);
+        let handler: ConnHandler = Arc::new(move |conn| {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut conn = conn;
+                let mut buf = [0u8; 16];
+                let res = conn.read(&mut buf).await.map_err(|e| e.to_string());
+                let _ = tx.send(res).await;
+            });
+        });
+        let listener = listen("127.0.0.1:0".parse().unwrap(), &settings, handler, Vec::new())
+            .await
+            .expect("listen");
+        let addr = listener.local_addr().unwrap();
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut send_req, conn) = client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/MySvc/Tun")
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut stream) = send_req.send_request(req, false).unwrap();
+        tokio::spawn(async move {
+            let _ = resp_fut.await;
+        });
+        // 帧头声明 4 字节 Hunk，只发 2 字节载荷就 END_STREAM = 半截消息。
+        stream
+            .send_data(Bytes::from_static(&[0x00, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02]), true)
+            .unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("handler read must not hang")
+            .expect("handler must report");
+        let err = res.expect_err("truncated request body must surface as Err, not clean EOF");
+        assert!(err.contains("truncated frame"), "unexpected error: {err}");
+    }
+
+    /// GH #511 对照：完整帧 + 干净 END_STREAM → handler 先读到数据、随后 Ok(0)
+    /// （正常流结束 = EOF，Go `Recv()` 返回 io.EOF 同款），不挂住也不报错。
+    #[tokio::test]
+    async fn listen_clean_request_half_close_surfaces_eof() {
+        let settings = StreamSettings {
+            protocol: "grpc".to_string(),
+            transport_json: Some(serde_json::json!({"serviceName": "MySvc"})),
+            ..StreamSettings::tcp()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(usize, usize), String>>(1);
+        let handler: ConnHandler = Arc::new(move |conn| {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut conn = conn;
+                let mut buf = [0u8; 16];
+                let res = async {
+                    let first = conn.read(&mut buf).await.map_err(|e| e.to_string())?;
+                    let second = conn.read(&mut buf).await.map_err(|e| e.to_string())?;
+                    Ok::<_, String>((first, second))
+                }
+                .await;
+                let _ = tx.send(res).await;
+            });
+        });
+        let listener = listen("127.0.0.1:0".parse().unwrap(), &settings, handler, Vec::new())
+            .await
+            .expect("listen");
+        let addr = listener.local_addr().unwrap();
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut send_req, conn) = client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/MySvc/Tun")
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut stream) = send_req.send_request(req, false).unwrap();
+        tokio::spawn(async move {
+            let _ = resp_fut.await;
+        });
+        stream.send_data(Bytes::from(crate::encoding::encode_hunk_frame(b"hi")), true).unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("handler read must not hang")
+            .expect("handler must report");
+        assert_eq!(res.expect("clean half-close must surface as EOF, not Err"), (2, 0));
     }
 
     /// bd #505：服务端正常收尾必须发 trailing `grpc-status: 0`（DATA END_STREAM
