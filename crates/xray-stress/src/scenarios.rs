@@ -632,12 +632,13 @@ mod tests {
     async fn s2_worker_reconnects_after_connection_drop() {
         // budget = 单个 chunk 上限（4MB）：保证每条连接至少完成一次 roundtrip，
         // 之后服务端关连接，逼出「断连 → record_fail → 重连 → 继续 conn_ok」。
-        // 时间账本（两个值分开记录）：内部 deadline 3s（s2_long_flow 收工上界）
-        // vs 外层看门狗 30s（只防测试挂死，判据不依赖它）。
+        // 时间账本（两个值分开记录）：内部 deadline 12s（慢 runner 上「一轮
+        // roundtrip + 退避 500ms + 重连」可能吃掉数秒；3s 曾让 macOS CI 只跑完
+        // 一轮就收工 → conn_ok=1 假红）vs 外层看门狗 30s（只防挂死，判据不依赖它）。
         let (port, accepts, mut server) = fake_socks(4 * 1024 * 1024, None).await;
         let stats = StatsHandle::new("s2-long");
         #[allow(clippy::disallowed_methods, reason = "测试计时锚点（压测场景语义按 Instant 截止）")]
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(12);
         // 挂死即失败：被测实现若在 30s 内不收工，测试必须红而不是卡住进程
         tokio::time::timeout(
             Duration::from_secs(30),
