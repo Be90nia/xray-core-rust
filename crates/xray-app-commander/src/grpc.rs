@@ -637,7 +637,9 @@ impl ProtoRoutingService for RoutingServiceImpl {
         if req.publish_result {
             if let Some(stats) = &self.routing_stats {
                 let full = project_routing_context(&[], &pctx, Some(&route.outbound_tag));
-                stats.publish(Arc::new(full));
+                if let Err(e) = stats.publish(Arc::new(full)) {
+                    tracing::warn!(error = %e, "commander: routing stats publish rejected");
+                }
             }
         }
         let out = project_routing_context(&req.field_selectors, &pctx, Some(&route.outbound_tag));
@@ -1368,7 +1370,8 @@ mod tests {
             inbound_tag: "in-1".into(),
             outbound_tag: "direct".into(),
             ..Default::default()
-        }));
+        }))
+        .expect("publish accepted");
 
         let item = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
             .await

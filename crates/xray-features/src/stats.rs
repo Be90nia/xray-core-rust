@@ -17,8 +17,8 @@
 //!
 //! ## 异步
 //!
-//! 全 sync API：`Channel::publish` 内部 spawn 异步 task 转发消息，
-//! `Manager` 用 `RwLock<HashMap>` 互斥。这与 Go 模型等价
+//! 全 sync API：`Channel::publish` 只做有界准入入队，由 `Channel` 实现自持的
+//! worker 转发消息；`Manager` 用 `RwLock<HashMap>` 互斥。这与 Go 模型对应
 //! （Go 的 sync.RWMutex + buffered chan + goroutine broadcast）。
 
 use std::sync::Arc;
@@ -191,8 +191,15 @@ impl Drop for ChannelSubscriber {
 pub trait Channel: Send + Sync {
     /// 发布消息。对应 Go `Channel.Publish(context.Context, interface{})`。
     ///
-    /// 同步返回：消息入队即返回，实际广播由后台 task 完成。
-    fn publish(&self, msg: ChannelMessage);
+    /// **准入语义**（票 #353 / #454）——发布端准入与订阅端 fan-out 是两条独立策略：
+    /// - `blocking=true`：准入队列满时**阻塞调用线程**直到有空位或通道关闭 （Go
+    ///   `channelMessage.publish` 的 select 等待）。
+    /// - `blocking=false`：非阻塞入队；队列超过硬上限时返回 [`ChannelError::Full`]
+    ///   （typed、可见，绝不静默丢）。Go 此分支用无界 goroutine 兜底，Rust 用有界 兜底 + typed
+    ///   overload 替代，属显式资源硬化差异，不作为 Go 逐字对等。
+    ///
+    /// 返回 `Err(Closed)` 表示通道已关闭；`Err(Full)` 表示非阻塞硬上限触顶。
+    fn publish(&self, msg: ChannelMessage) -> Result<(), ChannelError>;
 
     /// 当前订阅者数量。对应 Go `len(c.Subscribers())`。
     fn subscribers(&self) -> usize;
@@ -224,9 +231,20 @@ pub enum ChannelError {
     #[error("channel closed")]
     Closed,
 
+    /// 非阻塞发布触顶（准入队列已达硬上限，`buffer_size + deferred_limit`）。
+    ///
+    /// Go 非阻塞分支用无界 goroutine 兜底；Rust 用有界兜底，触顶时返回本错误
+    /// （typed、可见，绝不静默丢消息）。调用方可重试或降级。
+    #[error("channel queue full")]
+    Full,
+
     /// 通道未启动。
     #[error("channel not started")]
     NotStarted,
+
+    /// worker 线程无法创建（OS 资源耗尽等）。
+    #[error("channel worker spawn failed: {0}")]
+    WorkerSpawn(String),
 
     /// 给定订阅 ID 不存在。
     #[error("subscriber {0} not found")]
@@ -431,6 +449,8 @@ mod tests {
         assert_eq!(e.to_string(), "subscribers reached limit (10)");
         let e = ChannelError::Closed;
         assert_eq!(e.to_string(), "channel closed");
+        let e = ChannelError::Full;
+        assert_eq!(e.to_string(), "channel queue full");
         let e = ChannelError::NotStarted;
         assert_eq!(e.to_string(), "channel not started");
         let e = ChannelError::SubscriberNotFound(42);
