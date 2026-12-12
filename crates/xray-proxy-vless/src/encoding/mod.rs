@@ -202,7 +202,8 @@ pub async fn read_address_port<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(
         addr_type::IPV6 => {
             let mut buf = [0u8; 16];
             reader.read_exact(&mut buf).await.map_err(VlessError::Io)?;
-            Address::IPv6(std::net::Ipv6Addr::from(buf))
+            // Go `net.IPAddress` 的 16 字节分支：`::ffff:a.b.c.d` 归一化为 IPv4（GH #71）。
+            Address::from_ipv6_bytes(buf)
         },
         _ => return Err(VlessError::InvalidRequestAddress),
     };
@@ -410,6 +411,46 @@ mod tests {
         let mut cursor = Cursor::new(build("www.example.com", 80));
         let (addr, _) = rt.block_on(async move { read_address_port(&mut cursor).await.unwrap() });
         assert_eq!(addr, Address::Domain("www.example.com".to_string()));
+    }
+
+    /// GH #71：线格式 `ATYP=IPv6` 携带 `::ffff:a.b.c.d` 必须按 Go
+    /// `net.IPAddress` 归一化为 IPv4（形如 `net.IPAddress(16 字节)`），写回时
+    /// ATYP 随之变回 IPv4——否则经 VLESS 入站的目标地址族与 Go 分叉。
+    #[test]
+    fn test_read_address_normalizes_ipv4_mapped_ipv6() {
+        let mapped = std::net::Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped().octets();
+        let mut buf = 443u16.to_be_bytes().to_vec();
+        buf.push(addr_type::IPV6);
+        buf.extend_from_slice(&mapped);
+        let mut cursor = Cursor::new(buf);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (addr, port) =
+            rt.block_on(async move { read_address_port(&mut cursor).await.unwrap() });
+        assert_eq!(addr, Address::IPv4(std::net::Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(port.value(), 443);
+
+        let mut out = Vec::new();
+        write_address_port(&mut out, &addr, port.value()).expect("write back");
+        assert_eq!(out[2], addr_type::IPV4, "归一化后必须按 IPv4 写回");
+        assert_eq!(&out[3..], &[192, 0, 2, 1]);
+        assert_eq!(out.len(), 7);
+    }
+
+    /// 真 IPv6 线格式不得被归一化（`Address::from_ipv6_bytes` 只收映射形式）。
+    #[test]
+    fn test_read_address_keeps_genuine_ipv6() {
+        let want: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let mut buf = 443u16.to_be_bytes().to_vec();
+        buf.push(addr_type::IPV6);
+        buf.extend_from_slice(&want.octets());
+        let mut cursor = Cursor::new(buf);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (addr, _) = rt.block_on(async move { read_address_port(&mut cursor).await.unwrap() });
+        assert_eq!(addr, Address::IPv6(want));
+
+        let mut out = Vec::new();
+        write_address_port(&mut out, &addr, 443).expect("write back");
+        assert_eq!(out[2], addr_type::IPV6);
     }
 
     /// GH #502：>255 字节域名写侧必须拒绝（Go `isDomainTooLong` 同语义），
