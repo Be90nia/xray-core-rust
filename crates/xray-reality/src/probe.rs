@@ -24,16 +24,16 @@
 //! （`PostHandshakeRecordDetectConn` 等价，见 [`detect_post_handshake_record_lens`]）。
 //! Go 端用 `utls.UConn` 的 Read/Write hook 拦截 raw record；Rust 侧握手完成后
 //! 直接从共享 fd 的 raw TCP 读（btls BIO 握手后不主动 read，fd 接收缓冲不被
-//! 消费——与 [`detect_one`] 的 peek 论证相同）。
+//! 消费——与 [`detect_one`] 的 raw 读论证相同）。
 //!
 //! # 实现细节
 //!
 //! - 探测 handshake 走 [`xray_tls::btls_client::BtlsConn`]（`verifier=None`， 对齐 Go uClient
 //!   不校验证书），ALPN 通过 `connect_with_alpn` 覆盖。
 //! - 握手完成后用 [`BtlsConn::raw_tcp_clone`] 拿到底层 `tokio::net::TcpStream` （与 BoringSSL BIO
-//!   共享 fd），通过它发 raw CCS record + `peek` 1 秒等 Alert。
-//! - `raw_tcp_clone` 与 btls 的 BIO 共享 fd。我们只往 fd 写 CCS，不读 → 1 秒内 若对端发
-//!   Alert，该字节落在 fd 接收缓冲，BIO 下次 read 才消费。我们 `peek` 看一眼拿到即返回。
+//!   共享 fd），通过它发 raw CCS record + 1 秒内读 record 判 alert。
+//! - alert 判据与 Go `CCSDetectConn.Write` reader goroutine 一致：chunk 首字节 `0x15` = alert；其它
+//!   record 继续读；读错误/EOF（含 RST）经上游 `defer hasAlert.Store(true)` 同样判命中。
 //!
 //! # 调用方
 //!
@@ -45,7 +45,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     time::{Instant, timeout, timeout_at},
 };
@@ -213,56 +213,78 @@ async fn detect_one_inner(
     // 共享 fd；握手已结束、BIO 不主动 read，fd 接收缓冲不被消费。
     let raw = tls_conn.raw_tcp_clone()?;
 
-    // 三档探测（2/15/16）。每档：发 N 条 CCS record → 等 1 秒看 Alert。
-    // 首档 alert → 1；次档 → 16；末档 → 32；全不发 → MaxInt。
-    let tiers: [(usize, MaxUselessRecords); 3] = [(2, 1), (15, 16), (16, 32)];
-
+    // 三档探测（2/15/16）：首档命中 → 1；次档 → 16；末档 → 32；全不命中 → MaxInt。
     let mut raw = raw;
-    for (count, tier) in tiers {
-        if probe_tier(&mut raw, count).await {
-            tracing::debug!(
-                target: "xray_reality::probe",
-                dest,
-                server_name,
-                ?alpn,
-                count,
-                tier,
-                "probe tier triggered alert"
-            );
-            return Some(tier);
-        }
-    }
+    let tier = select_max_useless_tier(&mut raw, CCS_PROBE_WINDOW).await;
     tracing::debug!(
         target: "xray_reality::probe",
         dest,
         server_name,
         ?alpn,
-        "probe no alert after all tiers, defaulting to MaxInt"
+        tier,
+        "probe finished, selected max useless records tier"
     );
-    Some(MaxUselessRecords::MAX)
+    Some(tier)
 }
 
-/// 单档探测：发 `count` 条 CCS record → 1 秒内看 Alert。
+/// CCS 三档探测表：发 `count` 条 CCS record 后窗口内命中 → 该 tier
+/// （Go `record_detect.go` `sendProbePayload(2/15/16)` → `MaxCSSMsgCount` 1/16/32）。
+const CCS_TIERS: [(usize, MaxUselessRecords); 3] = [(2, 1), (15, 16), (16, 32)];
+
+/// 顺序跑三档探测，返回服务端实测 tier；全档静默 = [`MaxUselessRecords::MAX`]
+/// （Go 探测全不 alert 时 `math.MaxInt`）。
+async fn select_max_useless_tier<S>(stream: &mut S, window: Duration) -> MaxUselessRecords
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    for (count, tier) in CCS_TIERS {
+        if probe_tier(stream, count, window).await {
+            return tier;
+        }
+    }
+    MaxUselessRecords::MAX
+}
+
+/// 单档探测：发 `count` 条 CCS record → 窗口内按 Go `CCSDetectConn` reader
+/// 语义判 alert。
 ///
-/// 返回 `true` = 收到 Alert（该 tier 命中）；`false` = 1 秒内静默（继续探测）。
-async fn probe_tier(raw: &mut TcpStream, count: usize) -> bool {
+/// 返回 `true` = 该 tier 命中；`false` = 窗口内静默（继续下一档）。
+async fn probe_tier<S>(stream: &mut S, count: usize, window: Duration) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // CCSMsg = 6B 重复：`{20, 3, 3, 0, 1, 1}`。Go `record_detect.go:147`。
     let msg = [0x14u8, 0x03, 0x03, 0x00, 0x01, 0x01];
     let payload = msg.repeat(count);
-    if raw.write_all(&payload).await.is_err() {
-        // 写失败（对端已 RST）= 也算 "alert-like" 行为，保守返回 true 让
-        // 调用方按 alert 处理（保守 = 该 tier 命中）。
+    if stream.write_all(&payload).await.is_err() {
+        // Go 忽略写错误，但 reader goroutine 随后 Read 到错误 → `defer
+        // hasAlert.Store(true)`：写失败在上游同样落 tier 命中。
         return true;
     }
-    let _ = raw.flush().await;
+    let _ = stream.flush().await;
+    alert_within(stream, window).await
+}
 
-    // 等 1 秒 + 尝试 peek。
+/// Go `CCSDetectConn.Write` 的 reader goroutine 语义（`record_detect.go`）：
+/// 只有读到的 chunk **首字节**为 TLS Alert record type `0x15` 才判 alert；
+/// 其它 record（ApplicationData/Handshake/CCS…）不命中、继续读；读错误/EOF
+/// （含 RST）经 `defer hasAlert.Store(true)` 同样判命中。窗口内静默 = 未命中。
+async fn alert_within<S>(stream: &mut S, window: Duration) -> bool
+where
+    S: AsyncRead + Unpin,
+{
     let read = async {
         let mut buf = [0u8; MAX_ALERT_LEN];
-        // peek 不消耗：若 1 秒内读到任何字节，认为 Alert 触发。
-        raw.peek(&mut buf).await.map(|n| n > 0)
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => return true,
+                Ok(_) if buf[0] == 0x15 => return true,
+                Ok(_) => {},
+                Err(_) => return true,
+            }
+        }
     };
-    matches!(timeout(CCS_PROBE_WINDOW, read).await, Ok(Ok(true)))
+    timeout(window, read).await.unwrap_or(false)
 }
 
 /// 启动期对每组 (dest, sni, alpn_id) 并行探测，写入 [`ProbeTable`]。
@@ -730,5 +752,177 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    // ---- CCS tier 判定：对齐 Go `CCSDetectConn` reader goroutine ----
+    //
+    // 上游 reader 只在 chunk 首字节 == 0x15（Alert record）时命中；其它
+    // record 继续读；读错误/EOF 经 `defer hasAlert.Store(true)` 同样命中。
+    // 窗口取短值（100ms）让"静默不命中"用例不拖慢套件。
+
+    const TEST_WINDOW: Duration = Duration::from_millis(100);
+
+    fn alert_record() -> [u8; 7] {
+        [0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x0A]
+    }
+
+    /// 吃掉 probe 一次写入的 CCS 字节（每档 count × 6B）。
+    async fn read_ccs(peer: &mut tokio::io::DuplexStream, ccs_bytes: usize) {
+        let mut buf = vec![0u8; ccs_bytes];
+        peer.read_exact(&mut buf).await.unwrap();
+    }
+
+    /// 读端恒报 RST（Go reader 读错误 → defer 命中）。
+    struct ResetStream;
+
+    impl AsyncRead for ResetStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)))
+        }
+    }
+
+    impl AsyncWrite for ResetStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 写端恒报错（对端已 RST）：Go 忽略写错误，但其 reader 同样读错误 → 命中。
+    struct WriteFailStream;
+
+    impl AsyncRead for WriteFailStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for WriteFailStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Alert record 立即命中首档（tier=1）。
+    #[tokio::test]
+    async fn select_tier_alert_record_hits_first_tier() {
+        let (mut probe, mut peer) = tokio::io::duplex(256);
+        #[allow(clippy::disallowed_methods, reason = "测试：mock target 任务")]
+        let peer_task = tokio::spawn(async move {
+            read_ccs(&mut peer, 2 * 6).await;
+            peer.write_all(&alert_record()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        assert_eq!(select_max_useless_tier(&mut probe, TEST_WINDOW).await, 1);
+        peer_task.abort();
+    }
+
+    /// ApplicationData / Handshake / CCS record 不算 alert——继续读，随后
+    /// 真正的 Alert 才命中（tier=1）。
+    #[tokio::test]
+    async fn select_tier_non_alert_record_then_alert_hits() {
+        for head in [0x17u8, 0x16, 0x14] {
+            let (mut probe, mut peer) = tokio::io::duplex(256);
+            #[allow(clippy::disallowed_methods, reason = "测试：mock target 任务")]
+            let peer_task = tokio::spawn(async move {
+                read_ccs(&mut peer, 2 * 6).await;
+                peer.write_all(&[head, 0x03, 0x03, 0x00, 0x01, 0x00]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                peer.write_all(&alert_record()).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+            assert_eq!(
+                select_max_useless_tier(&mut probe, TEST_WINDOW).await,
+                1,
+                "record type {head:#04x} must not be mistaken for Alert"
+            );
+            peer_task.abort();
+        }
+    }
+
+    /// 全程只有非 alert record（且连接保持）→ 三档全不命中 = MaxInt。
+    #[tokio::test]
+    async fn select_tier_non_alert_only_never_hits() {
+        let (mut probe, mut peer) = tokio::io::duplex(4096);
+        #[allow(clippy::disallowed_methods, reason = "测试：mock target 任务")]
+        let peer_task = tokio::spawn(async move {
+            for ccs in [2, 15, 16] {
+                read_ccs(&mut peer, ccs * 6).await;
+                peer.write_all(&[0x17, 0x03, 0x03, 0x00, 0x01, 0x00]).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        assert_eq!(select_max_useless_tier(&mut probe, TEST_WINDOW).await, MaxUselessRecords::MAX);
+        peer_task.abort();
+    }
+
+    /// 对端 EOF（连接到 tier 1 时关闭）→ Go reader 读错误 → 命中 tier=1。
+    #[tokio::test]
+    async fn select_tier_eof_counts_as_hit() {
+        let (mut probe, mut peer) = tokio::io::duplex(256);
+        #[allow(clippy::disallowed_methods, reason = "测试：mock target 任务")]
+        let peer_task = tokio::spawn(async move {
+            read_ccs(&mut peer, 2 * 6).await;
+            drop(peer);
+        });
+        assert_eq!(select_max_useless_tier(&mut probe, TEST_WINDOW).await, 1);
+        peer_task.await.unwrap();
+    }
+
+    /// 读端 RST（Go reader 读错误）→ 命中 tier=1。
+    #[tokio::test]
+    async fn select_tier_reset_counts_as_hit() {
+        let mut stream = ResetStream;
+        assert_eq!(select_max_useless_tier(&mut stream, TEST_WINDOW).await, 1);
+    }
+
+    /// CCS 写失败（对端已断）→ 上游 reader 同路径读错误 → 命中 tier=1。
+    #[tokio::test]
+    async fn select_tier_write_failure_counts_as_hit() {
+        let mut stream = WriteFailStream;
+        assert_eq!(select_max_useless_tier(&mut stream, TEST_WINDOW).await, 1);
     }
 }
