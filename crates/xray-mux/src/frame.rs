@@ -648,11 +648,16 @@ impl FrameMetadata {
 
         // 解析目标地址
         if session_status == SessionStatus::New {
-            if offset < body.len() {
-                let (target, consumed) = read_target(&body[offset..])?;
-                meta.target = Some(target);
-                offset += consumed;
+            // Go frame.go:146-148：New 帧无条件进 target 解析，且先要求
+            // network(1)+port(2)+address 至少 8 字节——缺 target 的 New 帧在 Go
+            // 侧报 insufficient buffer 并让 fetchOutput 退出（GH #73）。空 target
+            // 不是合法 New metadata（meta-only 指无 payload，不是无 target）。
+            if body.len() < 8 {
+                return Err(MuxError::InsufficientData { expected: 8, actual: body.len() });
             }
+            let (target, consumed) = read_target(&body[offset..])?;
+            meta.target = Some(target);
+            offset += consumed;
             if read_source_and_local {
                 parse_source_and_local(&mut meta, &body[offset..])?;
                 // Go frame.go:212 提前返回：source/local 帧不再读 GlobalID
@@ -905,11 +910,15 @@ mod tests {
         assert!(plain.local().is_none());
     }
 
-    /// Reverse-mux source 缺席变体：空尾帧（心跳，Go :170-171）与
-    /// padding 帧（network 字节 0，Go :174-175）。
+    /// Reverse-mux source 缺席变体：target-only 尾帧（心跳，Go :170-171 的
+    /// `b.Len()==0` 分支——New 帧仍必须携带 target）与 padding 帧
+    /// （network 字节 0，Go :174-175）。
     #[test]
     fn test_reverse_new_frame_without_source_variants() {
-        let meta = FrameMetadata::new(1, SessionStatus::New, Bitmask::default());
+        let meta = FrameMetadata::new_session(
+            1,
+            Destination::tcp(Address::ipv4(Ipv4Addr::new(1, 2, 3, 4)), Port::new(443)),
+        );
         let bytes = meta.to_bytes().unwrap();
         let (parsed, _) =
             FrameMetadata::read_from_bytes_with_source(&bytes).expect("parse should succeed");
@@ -927,6 +936,21 @@ mod tests {
             FrameMetadata::read_from_bytes_with_source(&bytes).expect("parse should succeed");
         assert_eq!(consumed, bytes.len());
         assert!(parsed.source().is_none());
+    }
+
+    /// GH #73：缺 target 的 New 帧必须拒收（Go frame.go:146-148 无条件要求
+    /// target；body 仅 4B 头部时 Go 报 insufficient buffer，fetchOutput 退出）。
+    #[test]
+    fn test_new_frame_without_target_is_rejected() {
+        // len=4 | session_id=1 | New | option=0（无 network/port/address）
+        let bytes = [0x00, 0x04, 0x00, 0x01, 0x01, 0x00];
+        let err = FrameMetadata::read_from_bytes(&bytes)
+            .expect_err("New frame without target must be rejected");
+        assert_eq!(err, MuxError::InsufficientData { expected: 8, actual: 4 });
+        // reverse-mux 读路径同判（source/local 变体不放宽 target 要求）
+        let err = FrameMetadata::read_from_bytes_with_source(&bytes)
+            .expect_err("Reverse-mux New frame without target must be rejected");
+        assert_eq!(err, MuxError::InsufficientData { expected: 8, actual: 4 });
     }
 
     #[test]

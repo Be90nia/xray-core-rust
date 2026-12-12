@@ -508,6 +508,11 @@ impl ClientWorker {
         // bd t0ls1：内部 dispatch link 跑 XUDP 帧、mux data 段跑裸载荷。
         // UDP 会话在边界上做表示转换（下行 carrier 载荷 → 裹帧，上行 link 帧 → 剥帧）；
         // 内部目标（reverse 控制流等）保持裸载荷，见 [`xudp_boundary_link`]。
+        //
+        // Go client.go:316-322：pipe 读端（dispatcher 内部桥）只把会话交出去、
+        // dispatch 立即返回；只有真实连接读端才等会话结束（GH #122）。判定必须
+        // 在 `xudp_boundary_link` 包裹前做——包裹层不再是 pipe 读端。
+        let pipe_backed = link.reader.is_pipe_reader();
         let link = xudp_boundary_link(link, dest);
         if !Self::install_link(&session, link).await {
             return false;
@@ -531,7 +536,9 @@ impl ClientWorker {
             })
             .expect("internal FxScope is never closed");
 
-        wait_done(session.done_receiver()).await;
+        if !pipe_backed {
+            wait_done(session.done_receiver()).await;
+        }
         true
     }
 
@@ -608,13 +615,20 @@ impl ClientWorker {
 
         if !errored {
             loop {
-                let mut input = session.input().await;
-                let Some(reader) = input.as_mut() else { break };
-                // select session done：Session::close 需先拿 input 锁才能中断，
-                // 持锁阻塞读期间必须可被 done 打断，否则与 close 互相等待死锁
-                let read = tokio::select! {
-                    r = reader.read_multi_buffer() => Some(r),
-                    _ = wait_done(done.clone()) => None,
+                // input 锁只罩读操作：Go fetchInput 直接读 s.input，不在
+                // carrier 写期间持有会话输入锁（GH #69）。持锁跨
+                // `writer.write(...)` 会让背压下的 `Session::close`（需拿
+                // 同一把锁中断 reader）排在无关的 carrier 写之后，卡住
+                // session 拆除乃至 worker 停机。
+                let read = {
+                    let mut input = session.input().await;
+                    let Some(reader) = input.as_mut() else { break };
+                    // select session done：Session::close 需先拿 input 锁才能中断，
+                    // 持锁阻塞读期间必须可被 done 打断，否则与 close 互相等待死锁
+                    tokio::select! {
+                        r = reader.read_multi_buffer() => Some(r),
+                        _ = wait_done(done.clone()) => None,
+                    }
                 };
                 let mb = match read {
                     Some(Ok(mb)) => mb,
@@ -1001,7 +1015,11 @@ pub enum ClientError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use xray_buf::pipe;
 
@@ -1689,6 +1707,180 @@ mod tests {
         assert_eq!(u16::from_be_bytes([bytes[2], bytes[3]]), session.id());
         assert_eq!(bytes[4], 0x03, "status End");
         assert_eq!(bytes[5], 0x02, "option 必须是 0x02（OptionError）");
+    }
+
+    /// GH #122：pipe 读端（dispatcher 内部桥）的 dispatch 必须立即返回——
+    /// Go client.go:316-322 只对非 pipe 读端等会话结束。
+    #[tokio::test]
+    async fn dispatch_returns_immediately_for_pipe_reader() {
+        let worker = loop_worker(ClientStrategy::default());
+        let (req_rd, _req_wr) = pipe::new();
+        let (resp_rd, resp_wr) = pipe::new();
+        let _keep_resp = resp_rd;
+        let dest = Destination::new(
+            xray_common::net::address::Address::new_domain("pipe.internal"),
+            xray_common::net::port::Port::new(80),
+            Network::TCP,
+        );
+        // pipe 读端永不写数据、也不 EOF：修复前 dispatch 挂到会话结束。
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(1),
+            worker.dispatch(&dest, Link { reader: Box::new(req_rd), writer: Box::new(resp_wr) }),
+        )
+        .await
+        .expect("pipe-backed dispatch must return without waiting for the session");
+        assert!(accepted);
+        assert_eq!(
+            worker.session_manager().active_count(),
+            1,
+            "session is handed off asynchronously and stays active"
+        );
+
+        // 收尾：关 worker → 上行泵经 done 退出 → 会话摘除（无泄漏）。
+        worker.close();
+        for _ in 0..200 {
+            if worker.session_manager().active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(worker.session_manager().active_count(), 0, "input pump exits on worker close");
+    }
+
+    /// GH #122：非 pipe 读端保持改动前语义——dispatch 等会话结束才返回。
+    #[tokio::test]
+    async fn dispatch_waits_for_session_completion_for_non_pipe_reader() {
+        /// 真实连接形态的阻塞读端（非 pipe）：读永不就绪。
+        struct BlockingReader;
+        impl Reader for BlockingReader {
+            fn read_multi_buffer(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>>
+            {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let worker = loop_worker(ClientStrategy::default());
+        let (resp_rd, resp_wr) = pipe::new();
+        let _keep_resp = resp_rd;
+        let dest = Destination::new(
+            xray_common::net::address::Address::new_domain("conn.internal"),
+            xray_common::net::port::Port::new(80),
+            Network::TCP,
+        );
+        let w = Arc::clone(&worker);
+        let d = dest.clone();
+        #[allow(clippy::disallowed_methods, reason = "测试：dispatch 任务句柄")]
+        let handle = tokio::spawn(async move {
+            w.dispatch(&d, Link { reader: Box::new(BlockingReader), writer: Box::new(resp_wr) })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!handle.is_finished(), "non-pipe dispatch must wait for session completion");
+
+        // 关会话管理器 → done 触发 → dispatch 返回接受。
+        worker.session_manager().close().await;
+        let accepted = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("dispatch returns once the session closes")
+            .expect("dispatch task join");
+        assert!(accepted);
+    }
+
+    /// GH #69：carrier 写背压期间 input 锁必须已释放——`Session::close` 不得
+    /// 排在无关的阻塞写之后。
+    #[tokio::test]
+    async fn session_close_not_blocked_by_pending_carrier_write() {
+        /// 首次写（首包 New 帧）立即完成并通知；之后挂起直到测试放行：
+        /// 背压必须落在**循环内**的写（首包路径不持 input 锁）。
+        struct GateWriter {
+            first_done: Arc<tokio::sync::Notify>,
+            started: Arc<tokio::sync::Notify>,
+            permits: Arc<tokio::sync::Semaphore>,
+            writes: std::sync::atomic::AtomicU32,
+        }
+        impl Writer for GateWriter {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+                let first = self.writes.fetch_add(1, Ordering::SeqCst) == 0;
+                let first_done = Arc::clone(&self.first_done);
+                let started = Arc::clone(&self.started);
+                let permits = Arc::clone(&self.permits);
+                Box::pin(async move {
+                    if first {
+                        first_done.notify_one();
+                        return Ok(());
+                    }
+                    started.notify_one();
+                    let _permit = permits.acquire().await.expect("semaphore never closed");
+                    Ok(())
+                })
+            }
+        }
+
+        let manager = SessionManager::new();
+        let session = manager.allocate(&ClientStrategy::default()).await.expect("allocate");
+        let (input_r, mut input_w) = pipe::new();
+        session
+            .set_input(BufferedReader::new(Box::new(input_r)))
+            .await
+            .ok()
+            .expect("fresh session is never closed");
+        // 首包走 writeFirstPayload 分支（不持 input 锁）；循环写的 payload 等
+        // 首包写完再注入，避免两次读被 pipe 合并成一次写。
+        input_w
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(b"x".to_vec())))
+            .await
+            .expect("queue first payload");
+
+        let first_done = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let permits = Arc::new(tokio::sync::Semaphore::new(0));
+        let link_writer: Arc<Mutex<Option<Box<dyn Writer>>>> =
+            Arc::new(Mutex::new(Some(Box::new(GateWriter {
+                first_done: Arc::clone(&first_done),
+                started: Arc::clone(&started),
+                permits: Arc::clone(&permits),
+                writes: std::sync::atomic::AtomicU32::new(0),
+            }))));
+        let dest = Destination::new(
+            xray_common::net::address::Address::new_domain("backpressure.internal"),
+            xray_common::net::port::Port::new(80),
+            Network::TCP,
+        );
+        #[allow(clippy::disallowed_methods, reason = "测试：上行泵任务句柄")]
+        let pump = tokio::spawn(ClientWorker::fetch_input(
+            Arc::clone(&session),
+            dest,
+            link_writer,
+            None,
+            None,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), first_done.notified())
+            .await
+            .expect("fetch_input must write the first payload");
+        input_w
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(b"y".to_vec())))
+            .await
+            .expect("queue loop payload");
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("fetch_input must reach the loop carrier write");
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), session.close())
+            .await
+            .expect("session close must not wait for a blocked carrier write (GH #69)");
+        assert!(closed);
+
+        // 放行当前写 + 随后的 End 帧写，阻塞泵必须干净退出。
+        permits.add_permits(2);
+        tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .expect("input pump exits after the carrier write is released")
+            .expect("pump task join");
     }
 
     // ========== bd 4uuo：is_full 活跃数语义 + MaxConnection 滚动退役 ==========

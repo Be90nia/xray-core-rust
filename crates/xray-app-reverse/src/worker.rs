@@ -175,8 +175,8 @@ impl PortalWorker {
     /// 创建 PortalWorker 并启动心跳任务。
     ///
     /// 对应 Go `NewPortalWorker`（portal.go:234-266）。控制连接 dispatch 经
-    /// `tokio::spawn`：Go 仅在 reader 非 pipe 时等待；Rust `ClientWorker::dispatch`
-    /// 统一等待 session 结束，pipe reader 场景 Go 立即返回——spawn 等价。
+    /// `tokio::spawn`：`ClientWorker::dispatch` 对 pipe reader 立即返回
+    /// （GH #122，Go 同语义），spawn 只是因为 `new` 不是 async。
     pub fn new(client: Arc<ClientWorker>) -> Result<Arc<Self>, ReverseError> {
         if client.is_full() {
             return Err(ReverseError::DispatchControlFailed);

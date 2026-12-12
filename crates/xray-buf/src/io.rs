@@ -131,6 +131,15 @@ pub trait Reader: Send {
     /// 才真正传递；[`crate::reader::BufferedReader`] 会把中断传给被包装的 Reader，
     /// [`crate::pipe::Reader`] 覆写为中断 pipe（丢弃 buffered 数据并转 errord，GH #643）。
     fn interrupt(&self) {}
+
+    /// 是否为 in-memory pipe 读端（对应 Go `*pipe.Reader` 类型断言）。
+    ///
+    /// 供需要区分「dispatcher 内部管道桥」与真实连接读端的调用方使用（mux
+    /// client `Dispatch` 的返回契约，GH #122）。默认 `false`；只有
+    /// [`crate::pipe::Reader`] 覆写为 `true`。
+    fn is_pipe_reader(&self) -> bool {
+        false
+    }
 }
 
 // ========== Writer trait ==========
@@ -202,6 +211,10 @@ impl Reader for Box<dyn Reader> {
 
     fn interrupt(&self) {
         (**self).interrupt();
+    }
+
+    fn is_pipe_reader(&self) -> bool {
+        (**self).is_pipe_reader()
     }
 }
 

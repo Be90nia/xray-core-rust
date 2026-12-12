@@ -130,6 +130,11 @@ impl Reader for SizeStatReader {
             other => other,
         }
     }
+
+    /// 计数包装不改变读端身份（GH #122：mux client 的 pipe 判定须穿透统计层）。
+    fn is_pipe_reader(&self) -> bool {
+        self.reader.is_pipe_reader()
+    }
 }
 
 /// 如果 counter 存在，用 SizeStatWriter 包装 writer；否则原样返回。

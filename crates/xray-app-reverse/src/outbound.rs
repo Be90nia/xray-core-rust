@@ -159,8 +159,9 @@ impl PortalOutbound {
         // 常规连接：picker 选 worker 后 dispatch。
         // Go portal.go:96-99 的 UDP EndpointOverride（OriginalTarget ctx）无 Rust
         // 对应物（dispatch 签名无 OriginalTarget），不翻译。
-        // Go ClientManager.Dispatch 仅对非 pipe reader 等待会话结束；Rust
-        // ClientWorker::dispatch 统一等待 → spawn 等价。
+        // `ClientWorker::dispatch` 现按 reader 类型分派等待语义（GH #122：pipe
+        // reader 立即返回，真实连接等会话结束）；本函数恒经 spawn 立即返回，
+        // 与 Go 对 pipe reader 的语义一致。
         let worker = self.picker.pick_available()?;
         let d = dest.clone();
         let inbound = reverse_mux_inbound(access);

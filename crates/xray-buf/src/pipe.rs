@@ -457,6 +457,11 @@ impl BufReader for Reader {
     fn interrupt(&self) {
         Reader::interrupt(self);
     }
+
+    /// Go `*pipe.Reader` 类型断言的对应物（GH #122）。
+    fn is_pipe_reader(&self) -> bool {
+        true
+    }
 }
 
 // ========== Writer ==========
