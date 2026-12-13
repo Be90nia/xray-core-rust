@@ -599,6 +599,9 @@ pub fn should_override(
 /// 2. 从 CachedReader 读首包
 /// 3. 构造 Sniffer 集合并嗅探
 /// 4. 若 should_override → 用 sniffed domain 覆盖 dest 的 IP 为域名
+///
+/// 返回 `(拨号 dest, 协议, 路由覆盖 dest, 路由属性)`；属性来自内容嗅探结果
+/// （Go `content.Attributes`，GH #336），无则 `None`。
 async fn sniff_connection(
     cr: &mut CachedReader,
     dest: &xray_common::net::destination::Destination,
@@ -609,6 +612,7 @@ async fn sniff_connection(
         xray_common::net::destination::Destination,
         Option<String>,
         Option<xray_common::net::destination::Destination>,
+        Option<HashMap<String, String>>,
     ),
     DispatcherError,
 > {
@@ -635,7 +639,7 @@ async fn sniff_connection(
     // shouldOverride 评估（fakedns 拨号必须跟域名 → route_only 传 false）。
     if req.metadata_only {
         if metadata_domain.is_empty() {
-            return Ok((dest.clone(), None, None));
+            return Ok((dest.clone(), None, None, None));
         }
         let meta_result = crate::fakednssniffer::FakeDnsSniffResult::new(&metadata_domain);
         let dest_ip = dest.address().ip();
@@ -651,9 +655,9 @@ async fn sniff_connection(
             None,
         ) {
             let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
-            return Ok((new_dest, protocol, route_target));
+            return Ok((new_dest, protocol, route_target, None));
         }
-        return Ok((dest.clone(), protocol, None));
+        return Ok((dest.clone(), protocol, None, None));
     }
 
     let network = dest.network();
@@ -712,6 +716,9 @@ async fn sniff_connection(
     let dest_ip = dest.address().ip();
     match content_result {
         Ok(content) => {
+            // GH #336：内容嗅探产出的路由属性（Go 嗅探器直写 content.Attributes）；
+            // 各返回点搬移同一份，无属性时为 None（零分配）。
+            let attributes = content.attributes().cloned();
             if !metadata_domain.is_empty() {
                 // 两者都有 → CompositeSniffResult 语义
                 // protocol_for_domain 用 metadata 侧的 protocol
@@ -733,9 +740,9 @@ async fn sniff_connection(
                     // fakedns 路径（Go default.go:311 判 protocol != "fakedns" 才走
                     // RouteOnly）：拨号必须跟域名（fake IP 不可直连）→ 按 false 传。
                     let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
-                    return Ok((new_dest, Some(protocol), route_target));
+                    return Ok((new_dest, Some(protocol), route_target, attributes));
                 }
-                return Ok((dest.clone(), Some(protocol), None));
+                return Ok((dest.clone(), Some(protocol), None, attributes));
             }
             if fakedns_ip_in_pool {
                 // bk8l（Go newFakeDNSThenOthers）：IP 在 fake 池但映射丢失 → 内容
@@ -749,23 +756,23 @@ async fn sniff_connection(
                 if should_override(&wrapped, req, dest_ip, None, true, Some(content.protocol())) {
                     // Go DispatchLink：isFakeIP（池内）时即使 routeOnly 也拨号跟域名
                     let (new_dest, route_target) = override_dest(dest, wrapped.domain(), false)?;
-                    return Ok((new_dest, Some(protocol), route_target));
+                    return Ok((new_dest, Some(protocol), route_target, attributes));
                 }
-                return Ok((dest.clone(), Some(protocol), None));
+                return Ok((dest.clone(), Some(protocol), None, attributes));
             }
             // 仅 content 结果
             let protocol = content.protocol().to_string();
             if should_override(content.as_ref(), req, dest_ip, None, false, None) {
                 let domain = content.domain().to_string();
                 let (new_dest, route_target) = override_dest(dest, &domain, req.route_only)?;
-                return Ok((new_dest, Some(protocol), route_target));
+                return Ok((new_dest, Some(protocol), route_target, attributes));
             }
-            Ok((dest.clone(), Some(protocol), None))
+            Ok((dest.clone(), Some(protocol), None, attributes))
         },
         Err(_) => {
             // content sniff 失败，仅用 metadata
             if metadata_domain.is_empty() {
-                return Ok((dest.clone(), None, None));
+                return Ok((dest.clone(), None, None, None));
             }
             let meta_result = crate::fakednssniffer::FakeDnsSniffResult::new(&metadata_domain);
             // GH #326：元数据嗅探成功即回填 protocol，改写与否独立判定。
@@ -779,9 +786,9 @@ async fn sniff_connection(
                 None,
             ) {
                 let (new_dest, route_target) = override_dest(dest, &metadata_domain, false)?;
-                return Ok((new_dest, protocol, route_target));
+                return Ok((new_dest, protocol, route_target, None));
             }
-            Ok((dest.clone(), protocol, None))
+            Ok((dest.clone(), protocol, None, None))
         },
     }
 }
@@ -825,6 +832,7 @@ fn override_dest(
 fn build_routing_context(
     dest: &xray_common::net::destination::Destination,
     sniffed_protocol: Option<&str>,
+    sniffed_attributes: Option<HashMap<String, String>>,
 ) -> DispatcherContext {
     let mut ctx =
         DispatcherContext::new().with_target_port(dest.port()).with_network(dest.network());
@@ -838,6 +846,12 @@ fn build_routing_context(
     // protocol（从 sniffing 结果设置）
     if let Some(proto) = sniffed_protocol {
         ctx = ctx.with_protocol(proto);
+    }
+
+    // 路由属性（GH #336，Go `content.Attributes` 经 `ctx.GetAttributes()` 供给
+    // AttributeMatcher）
+    if let Some(attrs) = sniffed_attributes {
+        ctx.attributes = attrs;
     }
 
     ctx
@@ -1389,17 +1403,18 @@ impl DefaultDispatcher {
             let _link_permit = link_permit;
             // ---- Phase 1: Sniffing ----
             let mut cr = CachedReader::with_inner(outbound_reader);
-            let (final_dest, sniffed_protocol, route_target) = if let Some(sniff_req) = &sniff_req {
-                match sniff_connection(&mut cr, &dest, sniff_req, fdns.as_deref()).await {
-                    Ok((d, proto, rt)) => (d, proto, rt),
-                    Err(e) => {
-                        tracing::debug!(dest = %dest, error = %e, "sniffing failed, using original dest");
-                        (dest.clone(), None, None)
-                    },
-                }
-            } else {
-                (dest.clone(), None, None)
-            };
+            let (final_dest, sniffed_protocol, route_target, sniffed_attributes) =
+                if let Some(sniff_req) = &sniff_req {
+                    match sniff_connection(&mut cr, &dest, sniff_req, fdns.as_deref()).await {
+                        Ok((d, proto, rt, attrs)) => (d, proto, rt, attrs),
+                        Err(e) => {
+                            tracing::debug!(dest = %dest, error = %e, "sniffing failed, using original dest");
+                            (dest.clone(), None, None, None)
+                        },
+                    }
+                } else {
+                    (dest.clone(), None, None, None)
+                };
             // ---- Phase 2: Forced tag 旁路（Go default.go:443-454）----
             let (handler, pick) = if !forced_tag.as_deref().unwrap_or_default().is_empty() {
                 let tag = forced_tag.clone().unwrap_or_default();
@@ -1421,7 +1436,11 @@ impl DefaultDispatcher {
             // pick_route_resolved 默认退化为同步 pick_route；RouterAdapter 生产实现
             // 委托 xray_app_router::Router::pick_route_resolved（携带完整 RoutingContext）。
             else if let Some(r) = &router {
-                let mut ctx = build_routing_context(&final_dest, sniffed_protocol.as_deref());
+                let mut ctx = build_routing_context(
+                    &final_dest,
+                    sniffed_protocol.as_deref(),
+                    sniffed_attributes,
+                );
                 // Go routing.Context 携带 inbound tag / source / user（c10t）：
                 // InboundTagMatcher / SourceIpMatcher / UserMatcher 依赖这些字段；
                 // 此前只回填 inbound_tag，source/user 静默失效 → 对应规则永不命中。
@@ -5125,6 +5144,74 @@ mod tests {
         let _ = (dn_r, up_w);
     }
 
+    /// GH #336：端到端——带自定义头的 HTTP 请求经 dispatch_link 嗅探后，真实路由
+    /// 上下文携带 `:method`/`:path`/头属性（Go `content.Attributes` → `GetAttributes`）。
+    #[tokio::test]
+    async fn dispatch_link_carries_http_sniff_attributes_to_router() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        #[derive(Debug)]
+        struct AttrRouter(
+            Arc<parking_lot::Mutex<Option<std::collections::HashMap<String, String>>>>,
+        );
+        impl RoutingRouter for AttrRouter {
+            fn pick_route(&self, ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                *self.0.lock() = Some(ctx.get_attributes().clone());
+                Ok(Route::new("out-tag"))
+            }
+        }
+
+        let ohm = SimpleOhm::new();
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        ohm.add(
+            "out-tag",
+            Arc::new(RecordingHandler { tag: "out-tag", seen_dest: Arc::clone(&seen) }),
+        );
+        let captured = Arc::new(parking_lot::Mutex::new(None));
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        d.router = Some(Arc::new(AttrRouter(Arc::clone(&captured))));
+
+        let sniff = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([1, 2, 3, 4]),
+            Port::new(80),
+            Network::TCP,
+        );
+        let (up_r, mut up_w) =
+            xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        d.dispatch_link(&dest, outbound, &sniff, None, None).expect("dispatch_link ok");
+
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(
+            b"GET /api/v1 HTTP/1.1\r\nHost: attr.example.com\r\nX-Custom: marker\r\n\r\n",
+        );
+        up_w.write_multi_buffer(mb).await.unwrap();
+
+        for _ in 0..200 {
+            if captured.lock().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let attrs = captured.lock().clone().expect("router must receive attributes");
+        assert_eq!(attrs.get(":method").map(String::as_str), Some("GET"));
+        assert_eq!(attrs.get(":path").map(String::as_str), Some("/api/v1"));
+        assert_eq!(attrs.get("host").map(String::as_str), Some("attr.example.com"));
+        assert_eq!(attrs.get("x-custom").map(String::as_str), Some("marker"));
+        let _ = dn_r;
+        up_w.shutdown();
+    }
+
     /// m9si（Go default.go:384-388）：metadataOnly=true 仅元数据嗅探——不读 payload，
     /// TLS ClientHello 不触发改写，target 保持原 IP 且 metadata 通道为空。
     #[tokio::test]
@@ -5156,7 +5243,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
+        let (final_dest, proto, route_target, _) =
             sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
 
         assert_eq!(
@@ -5199,7 +5286,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
+        let (final_dest, proto, route_target, _) =
             sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
 
         assert_eq!(
@@ -5242,7 +5329,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
+        let (final_dest, proto, route_target, _) =
             sniff_connection(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
 
         assert_eq!(
@@ -5288,7 +5375,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
+        let (final_dest, proto, route_target, _) =
             sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
 
         assert_eq!(proto.as_deref(), Some("tls"), "sniffed protocol must survive override miss");
@@ -5325,7 +5412,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, _) =
+        let (final_dest, proto, _, _) =
             sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
 
         assert_eq!(proto.as_deref(), Some("http1"), "protocol must survive domain exclusion");
@@ -5356,7 +5443,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
+        let (final_dest, proto, route_target, _) =
             sniff_connection(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
 
         assert_eq!(
@@ -5397,7 +5484,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, _) =
+        let (final_dest, proto, _, _) =
             sniff_connection(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
 
         assert_eq!(
@@ -5442,7 +5529,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, _) =
+        let (final_dest, proto, _, _) =
             sniff_connection(&mut cr, &dest, &req, Some(&FixedFakeDns)).await.expect("sniff ok");
 
         assert_eq!(proto.as_deref(), Some("tls"), "composite protocol must come from content side");
@@ -5482,7 +5569,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
+        let (final_dest, proto, route_target, _) =
             sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
 
         assert_eq!(
@@ -5519,7 +5606,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, _) =
+        let (final_dest, proto, _, _) =
             sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
 
         assert_eq!(
@@ -5528,6 +5615,49 @@ mod tests {
             "IP literal Host must stay an IP target",
         );
         assert_eq!(final_dest.port().value(), 18080);
+        assert_eq!(proto.as_deref(), Some("http1"));
+    }
+
+    /// GH #336（Go http/sniff.go:88-109）：HTTP 嗅探必须把请求头（头名小写）与
+    /// `:method`/`:path` 写入路由属性——否则 AttributeMatcher 规则永不命中，
+    /// 流量静默落到默认出站。
+    #[tokio::test]
+    async fn sniff_http_attributes_reach_routing_context() {
+        use xray_buf::{io::Writer as _, multi::MultiBuffer};
+        use xray_common::net::address::Address;
+
+        let (r, mut w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(
+            b"GET /api/v1?q=1 HTTP/1.1\r\nHost: attr.example.com\r\nUser-Agent: Probe/1.0\r\nX-Custom: marker\r\n\r\n",
+        );
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+
+        let mut cr = CachedReader::with_inner(Box::new(r));
+        let req = SniffingRequest {
+            enabled: true,
+            override_destination_for_protocol: vec!["http".to_string()],
+            ..Default::default()
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            Address::from_ipv4_bytes([1, 2, 3, 4]),
+            Port::new(80),
+            Network::TCP,
+        );
+
+        let (final_dest, proto, _, attributes) =
+            sniff_connection(&mut cr, &dest, &req, None).await.expect("sniff ok");
+        let ctx = build_routing_context(&final_dest, proto.as_deref(), attributes);
+        let attrs = ctx.get_attributes();
+
+        assert_eq!(attrs.get(":method").map(String::as_str), Some("GET"));
+        assert_eq!(attrs.get(":path").map(String::as_str), Some("/api/v1?q=1"));
+        assert_eq!(attrs.get("host").map(String::as_str), Some("attr.example.com"));
+        assert_eq!(attrs.get("user-agent").map(String::as_str), Some("Probe/1.0"));
+        assert_eq!(attrs.get("x-custom").map(String::as_str), Some("marker"));
+        // host 嗅探不回归：域名仍被嗅探出来并覆盖目标
+        assert_eq!(final_dest.address().as_domain(), Some("attr.example.com"));
         assert_eq!(proto.as_deref(), Some("http1"));
     }
 
@@ -5570,7 +5700,7 @@ mod tests {
 
         // 预算耗尽 → 放弃嗅探（既有契约：content 失败按原 dest 分发，Go
         // contentErr 同语义），target 不被改写
-        let (final_dest, proto, route_target) = result.expect("sniff returns gracefully");
+        let (final_dest, proto, route_target, _) = result.expect("sniff returns gracefully");
         assert!(proto.is_none() && route_target.is_none());
         assert_eq!(
             final_dest.address().ip(),
@@ -5616,7 +5746,7 @@ mod tests {
             Network::TCP,
         );
 
-        let (final_dest, proto, route_target) =
+        let (final_dest, proto, route_target, _) =
             sniff_connection(&mut cr, &dest, &req, Some(&PoolOnlyFakeDns)).await.expect("sniff ok");
 
         assert_eq!(

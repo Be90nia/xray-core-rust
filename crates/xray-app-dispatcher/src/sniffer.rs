@@ -9,7 +9,7 @@
 //! - [`Sniffer`] struct 持有 `Vec<Box<dyn ProtocolSniffer>>` 编排多协议嗅探
 //! - [CompositeSniffResult] 组合 metadata + content 结果
 
-use std::fmt::Debug;
+use std::{collections::HashMap, fmt::Debug};
 
 use xray_common::net::network::Network;
 
@@ -25,6 +25,12 @@ pub trait SniffResult: Send + Sync + Debug {
 
     /// 嗅探到的域名（无则空字符串）
     fn domain(&self) -> &str;
+
+    /// 嗅探出的路由属性（Go `http.SniffHTTP` 直写 `session.Content.Attributes`）。
+    /// 默认无——本仓只有 HTTP 嗅探产出属性。
+    fn attributes(&self) -> Option<&HashMap<String, String>> {
+        None
+    }
 }
 
 /// 协议嗅探器
@@ -200,6 +206,11 @@ impl SniffResult for CompositeSniffResult {
     fn domain(&self) -> &str {
         self.domain_result.domain()
     }
+
+    /// 属性由内容侧嗅探器写入（Go 同样写 content 而非域名结果）。
+    fn attributes(&self) -> Option<&HashMap<String, String>> {
+        self.protocol_result.attributes()
+    }
 }
 
 pub trait SnifferResultComposite {
@@ -238,6 +249,28 @@ impl SniffResult for ProtoSniffResult {
 
 /// HTTP 请求方法（Go http/sniff.go:42：小写、无尾空格；匹配大小写不敏感）
 const HTTP_METHODS: &[&str] = &["get", "post", "head", "put", "delete", "options", "connect"];
+
+/// HTTP 嗅探结果（Go `http.SniffHeader` 协议/域名 + 同函数写入的路由属性）。
+#[derive(Debug)]
+struct HttpSniffResult {
+    domain: String,
+    attributes: HashMap<String, String>,
+}
+
+impl SniffResult for HttpSniffResult {
+    fn protocol(&self) -> &str {
+        // Go SniffHeader.Protocol HTTP1
+        "http1"
+    }
+
+    fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    fn attributes(&self) -> Option<&HashMap<String, String>> {
+        Some(&self.attributes)
+    }
+}
 
 /// HTTP 嗅探器（对应 Go http.SniffHTTP）
 ///
@@ -290,11 +323,23 @@ impl ProtocolSniffer for HttpSniffer {
             return Err(SniffError::UnknownContent);
         }
 
-        Ok(Some(Box::new(ProtoSniffResult {
-            // va51⑤：Go SniffHeader.Protocol HTTP1 → "http1"
-            protocol: "http1",
-            domain,
-        })))
+        // GH #336（Go http/sniff.go:88-109）：每个头以小写名 + 去空白值入属性，
+        // 请求行另产 `:method`/`:path`——AttributeMatcher 规则据此命中。
+        // Go 的 ShouldSniffAttr 守卫（PlainHTTP 入站已预置属性时跳过）在本仓无
+        // 对应生产者：Rust 入站从不预置 content attributes，故恒写入。
+        let mut attributes = HashMap::with_capacity(req.headers.len() + 2);
+        for h in req.headers.iter() {
+            attributes.insert(
+                h.name.to_ascii_lowercase(),
+                String::from_utf8_lossy(h.value).trim().to_string(),
+            );
+        }
+        if let (Some(method), Some(path)) = (req.method, req.path) {
+            attributes.insert(":method".to_string(), method.to_string());
+            attributes.insert(":path".to_string(), path.to_string());
+        }
+
+        Ok(Some(Box::new(HttpSniffResult { domain, attributes })))
     }
 
     fn network(&self) -> Network {
