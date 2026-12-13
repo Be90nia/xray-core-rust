@@ -964,12 +964,28 @@ mod tests {
             reason = "测试脚手架 OS 线程（real_outbound_probe_two_tags_diverge）；无 PluginContext 可穿，按 clippy.toml 指引逐处登记"
         )]
         std::thread::spawn(move || {
-            if let Ok((mut sock, _)) = listener.accept() {
-                use std::io::{Read as _, Write as _};
-                // 先读 GET 再回 204，最后半关闭（Write 侧 FIN）——写完立即
-                // drop 会发 RST 吞掉响应字节，probe 读到 EOF 而非 204。
-                let mut buf = [0u8; 512];
-                let _ = sock.read(&mut buf);
+            use std::io::{Read as _, Write as _};
+            // 循环 accept：探测可能先开一条预热/重试连接，只 accept 一次会让
+            // 真正那次连接打空（macOS CI 实录：probe 读到 EOF 判 dead）。
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { break };
+                // 读到请求头结束再回 204：请求头可能跨多个 TCP 段到达，单次
+                // read 会提前响应。
+                let mut buf = Vec::with_capacity(512);
+                let mut chunk = [0u8; 256];
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 4096 {
+                                break;
+                            }
+                        },
+                    }
+                }
+                // 最后半关闭（Write 侧 FIN）——写完立即 drop 会发 RST 吞掉响应
+                // 字节，probe 读到 EOF 而非 204。
                 let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
                 let _ = sock.flush();
                 let _ = sock.shutdown(std::net::Shutdown::Write);
