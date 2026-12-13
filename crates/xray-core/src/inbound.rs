@@ -11845,6 +11845,49 @@ mod tests {
         assert!(seen.lock().unwrap().is_none(), "failed auth must not reach dispatch");
     }
 
+    /// GH #617：mixed（socks 端口）上的 HTTP 分支同样带身份与层级。Go 给 socks
+    /// 端口内嵌的 http server 配 `{UserLevel: socks 的 UserLevel, Accounts}`
+    /// （proxy/socks/server.go:44-50），对应本仓 `parse_socks_http_configs` 从同一段
+    /// settings JSON 解析出的 `http_cfg`。
+    #[tokio::test]
+    async fn mixed_http_branch_attaches_identity_and_user_level() {
+        let seen: CapturedAccess = Arc::new(std::sync::Mutex::new(None));
+        let handler = Arc::new(CaptureAccessDispatch(Arc::clone(&seen)));
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(handler as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let http_cfg = HttpServerConfig {
+            accounts: HashMap::from([("alice".to_string(), "a".to_string())]),
+            allow_transparent: false,
+            user_level: 7,
+        };
+        tokio::spawn(serve_mixed(
+            listener,
+            ohm,
+            Arc::new(ServerConfig::default()),
+            Arc::new(http_cfg),
+            Some(std::time::Duration::from_secs(5)),
+            std::time::Duration::from_secs(5),
+            test_plugin_ctx("mixed"),
+        ));
+
+        let auth = "YWxpY2U6YQ==";
+        let request =
+            format!("CONNECT 1.2.3.4:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n");
+        let (status, _, _) = exchange_through_proxy(proxy_addr, &request).await;
+        assert_eq!(status, 200);
+        let access = wait_access_captured(&seen).await;
+        assert_eq!(access.email, "alice");
+        assert_eq!(access.level, 7);
+        assert_eq!(access.inbound_name, "http");
+    }
+
     /// GH #617：仅 level 7 开 per-user 流量统计门的 policy manager（等价配置
     /// `policy.levels."7".statsUserUplink` / `statsUserDownlink`，Go
     /// infra/conf/policy.go:12-13）。
