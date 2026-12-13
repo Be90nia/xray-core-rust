@@ -11,7 +11,7 @@
 //! - `XUDPManager`：UDP 会话管理器
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, LazyLock, Weak,
         atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
@@ -111,8 +111,15 @@ pub enum SessionError {
 
 /// 会话管理器内部状态（RwLock 保护）。
 struct SessionManagerInner {
-    /// 会话映射表。
+    /// 会话映射表（= Active 会话，可被 Keep/End 路由）。
     sessions: HashMap<u16, Arc<Session>>,
+    /// Carrier 生命周期内**用过的** 16-bit wire ID（GH #128），会话关闭后不归还。
+    ///
+    /// wire 帧只带 u16，没有代际号：一旦本侧（或对端 New）用过某个 ID，对端
+    /// 可能仍有该 ID 的迟到 End 在途。ID 归还后再分配给新会话，迟到 End 会把
+    /// 新会话关掉，且协议层无法区分。故 ID 一经使用即占用到本 Carrier 销毁
+    /// （`close*` 清空）为止；耗尽即 fail-visible 拒新会话，绝不回绕复用。
+    used_ids: HashSet<u16>,
     /// 计数器（已分配的会话总数，包括已关闭的）。
     count: u16,
     /// 是否已关闭。
@@ -511,16 +518,19 @@ struct XudpAttach {
 
 // ========== SessionManager ==========
 
-/// 从 `start` 起找一个未被占用的会话 ID（最多试探 `sessions.len() + 1` 个位置）。
+/// 从 `start` 起找一个**从未用过**的会话 ID（最多试探 `used.len() + 1` 个位置）。
 ///
 /// Go `SessionManager.Allocate` 用 `m.sessions[s.ID] = s` 直接覆盖同名条目；Rust
 /// 侧不覆盖（覆盖会顶掉仍在位的会话，旧会话 close 时 `remove(id)` 又摘掉新条目
-/// ⇒ size 漂移 + 两条连接串流，bd gg862），改为顺延到空位。u16 空间只有 65536 个
-/// ID，全被占用时返回 `None`（调用方 fail-visible 拒新会话）。
-fn next_free_session_id(sessions: &HashMap<u16, Arc<Session>>, start: u16) -> Option<u16> {
+/// ⇒ size 漂移 + 两条连接串流，bd gg862），改为顺延到空位。判据取
+/// [`SessionManagerInner::used_ids`]（Carrier 生命周期）而非在位的 `sessions`
+/// 表：已关闭会话的 ID 仍在 `used_ids` 里，不会因表被摘空而重新可分配
+/// （GH #128 迟到 End 误杀新会话）。u16 空间只有 65536 个 ID，全被用过时返回
+/// `None`（调用方 fail-visible 拒新会话）。
+fn next_unused_session_id(used: &HashSet<u16>, start: u16) -> Option<u16> {
     let mut id = start;
-    for _ in 0..=sessions.len() {
-        if !sessions.contains_key(&id) {
+    for _ in 0..=used.len() {
+        if !used.contains(&id) {
             return Some(id);
         }
         id = id.wrapping_add(1);
@@ -550,6 +560,7 @@ impl SessionManager {
             shared: Arc::new(SessionManagerShared {
                 inner: RwLock::new(SessionManagerInner {
                     sessions: HashMap::with_capacity(16),
+                    used_ids: HashSet::new(),
                     count: 0,
                     closed: false,
                 }),
@@ -587,6 +598,12 @@ impl SessionManager {
         self.shared.count.load(Ordering::Acquire)
     }
 
+    /// 测试专用：把累计计数拨到 `count`，用于复现 u16 回绕/耗尽路径。
+    #[cfg(test)]
+    pub(crate) async fn force_count(&self, count: u16) {
+        self.shared.inner.write().await.count = count;
+    }
+
     /// 分配新会话。
     ///
     /// 对应 Go 版本 `SessionManager.Allocate(ClientStrategy)`。
@@ -596,8 +613,8 @@ impl SessionManager {
     /// - 若当前并发数超过 `max_concurrency`，返回 `None`
     /// - 若累计连接数超过 `max_connection`，返回 `None`
     ///
-    /// 新会话自动添加到管理器，ID 递增分配（u16 回绕；回绕到的 ID 仍存活时顺延
-    /// 到下一个空位，全占满则 `warn!` + 返回 `None`）。
+    /// 新会话自动添加到管理器，ID 递增分配（u16 回绕；回绕到的 ID 已被本 Carrier
+    /// 用过时顺延到下一个未用过的位；全 65536 个 ID 都用过则 `warn!` + `None`）。
     pub async fn allocate(&self, strategy: &ClientStrategy) -> Option<Arc<Session>> {
         let mut inner = self.shared.inner.write().await;
 
@@ -617,14 +634,21 @@ impl SessionManager {
 
         // Go session.go:65 `m.count++`（uint16 回绕复用）：旧版 `saturating_add`
         // 饱和在 65535 ⇒ 第 65536 次分配起恒取同一 ID，insert 顶掉仍在位的会话、
-        // 旧会话 close 又摘掉新条目（bd gg862 / 08wkx-b）。回绕到的 ID 仍存活时
-        // 顺延到下一个空位。
+        // 旧会话 close 又摘掉新条目（bd gg862 / 08wkx-b）。回绕到的 ID 已被本
+        // Carrier 用过（含已关闭会话的）时顺延——归还即等于允许迟到 End 误杀
+        // 复用该 ID 的新会话（GH #128）。
         inner.count = inner.count.wrapping_add(1);
         self.shared.count.store(inner.count, Ordering::Release);
-        let Some(id) = next_free_session_id(&inner.sessions, inner.count) else {
-            warn!("mux session id space exhausted (all 65536 ids live), refusing new session");
+        // 耗尽不退让：命名空间只随 Carrier 销毁重置（GH #128 设计规则 6）——
+        // 回绕复用等于把迟到 End 交给新会话；恢复靠 worker 轮换/空闲关闸换新 Carrier。
+        let Some(id) = next_unused_session_id(&inner.used_ids, inner.count) else {
+            warn!(
+                "mux wire session id space exhausted (all 65536 ids used on this carrier), \
+                 refusing new session"
+            );
             return None;
         };
+        inner.used_ids.insert(id);
 
         let mut session = Session::new(id, TransferType::Stream);
         session.set_parent(Arc::downgrade(&self.shared));
@@ -645,12 +669,24 @@ impl SessionManager {
     /// monitor 空闲判定 `CloseIfNoSessionAndIdle` 永不满足 → worker 不回收）。
     ///
     /// 返回 `Ok(Arc<Session>)` 表示添加成功（新会话的唯一强引用交还调用方），
-    /// `Err(Session)` 表示管理器已关闭——把会话**原样交还**，让调用方回收它
-    /// 持有的 I/O（drop 不会关闭会话管道，直接丢会泄漏，GH #59）。
+    /// `Err(Session)` 表示管理器已关闭、或该 wire ID 本 Carrier 已经用过（对端
+    /// New 撞已用 ID = 协议冲突，GH #128）——把会话**原样交还**，让调用方回收
+    /// 它持有的 I/O（drop 不会关闭会话管道，直接丢会泄漏，GH #59）。
     pub async fn add(&self, mut session: Session) -> Result<Arc<Session>, Session> {
         let mut inner = self.shared.inner.write().await;
 
         if inner.closed {
+            return Err(session);
+        }
+
+        // GH #128：本 Carrier 用过的 wire ID 一律不收编——替换在位条目会让旧
+        // 会话的迟到 End 命中新条目（`handle_status_end` 只按 u16 路由），
+        // 摘掉在职会话还让 size 漂移。对端 New 撞上已用 ID = 协议冲突，拒收。
+        if !inner.used_ids.insert(session.id()) {
+            warn!(
+                session = session.id(),
+                "duplicate mux wire session id (already used on this carrier), refusing New"
+            );
             return Err(session);
         }
 
@@ -661,11 +697,10 @@ impl SessionManager {
 
         session.set_parent(Arc::downgrade(&self.shared));
         let session = Arc::new(session);
-        // Go session.go:86 `m.sessions[s.ID] = s`；`Size()` = `len(m.sessions)`
-        // ⇒ 替换同名 ID 不改活跃数（GH #54）。无 vacancy 时自增会与表长永久漂移。
-        if inner.sessions.insert(session.id(), Arc::clone(&session)).is_none() {
-            self.shared.size.fetch_add(1, Ordering::Release);
-        }
+        // 上面已拒掉重名条目 ⇒ insert 必定是新增，活跃数与表长一一对应
+        // （GH #54 的 size 漂移面随替换语义一起消失）。
+        inner.sessions.insert(session.id(), Arc::clone(&session));
+        self.shared.size.fetch_add(1, Ordering::Release);
         Ok(session)
     }
 
@@ -673,7 +708,8 @@ impl SessionManager {
     ///
     /// 对应 Go 版本 `SessionManager.Remove(locked bool, id uint16)`。
     ///
-    /// 若管理器已关闭则忽略。
+    /// 只摘 Active 条目：wire ID 仍留在 `used_ids` 里占用到 Carrier 销毁
+    /// （GH #128），不得视为可再分配。若管理器已关闭则忽略。
     pub async fn remove(&self, id: u16) {
         let mut inner = self.shared.inner.write().await;
         if !inner.closed && inner.sessions.remove(&id).is_some() {
@@ -716,6 +752,8 @@ impl SessionManager {
         inner.closed = true;
         self.shared.closed_flag.store(true, Ordering::Release);
         inner.sessions.clear();
+        // Carrier 销毁 = wire ID 命名空间作废：下一个 Carrier 从干净命名空间起。
+        inner.used_ids.clear();
         self.shared.size.store(0, Ordering::Release);
         true
     }
@@ -740,9 +778,10 @@ impl SessionManager {
             session.close().await;
         }
 
-        // 清理映射表
+        // 清理映射表（wire ID 命名空间随 Carrier 一起作废，GH #128）
         let mut inner = self.shared.inner.write().await;
         inner.sessions.clear();
+        inner.used_ids.clear();
         self.shared.size.store(0, Ordering::Release);
     }
 }
@@ -1855,28 +1894,88 @@ mod tests {
         assert!(manager.add(Session::new(8, TransferType::Stream)).await.is_err());
     }
 
-    /// GH #54：同名 ID 的 `add` 是替换（Go `m.sessions[s.ID] = s`，`Size()` =
-    /// `len(m.sessions)`）⇒ 活跃数必须跟随表长；旧实现无条件自增，替换后被
-    /// 挤掉的会话 close 移除新条目，活跃数永久停在幽灵值上。
+    /// GH #128（取代 GH #54 的替换语义）：同一 wire ID 的第二次 `add` 一律拒收，
+    /// 在位条目原样保留——替换会让旧会话的迟到 End 命中新条目（`handle_status_end`
+    /// 只按 u16 路由），摘掉在职会话还让 size 漂移。会话关闭后 ID 仍占用
+    /// （Carrier 生命周期），不得再入册。
     #[tokio::test]
-    async fn add_replacing_existing_id_keeps_active_count_equal_len() {
+    async fn add_rejects_reused_wire_id() {
         let manager = SessionManager::new();
-        let displaced =
+        let incumbent =
             manager.add(Session::new(7, TransferType::Stream)).await.expect("first add");
-        let current =
-            manager.add(Session::new(7, TransferType::Stream)).await.expect("replace add");
 
-        assert_eq!(manager.active_count(), 1, "replacement must not raise the active count");
+        // 在位冲突：拒收，不替换，活跃数与表长不变。
+        let rejected = manager.add(Session::new(7, TransferType::Stream)).await;
+        assert!(rejected.is_err(), "duplicate New on a live id must be rejected");
+        let resident = manager.get(7).await.expect("incumbent keeps the id");
+        assert!(Arc::ptr_eq(&resident, &incumbent), "incumbent registration must not be replaced");
+        assert_eq!(manager.active_count(), 1);
         assert_eq!(manager.active_count(), manager.shared.inner.read().await.sessions.len());
 
-        // 持旧句柄的一方仍按 ID 摘除：摘掉的是表里的新条目。
-        displaced.close().await;
+        // 退休后冲突：ID 已用（Carrier 生命周期）⇒ 仍然拒收。
+        incumbent.close().await;
         assert_eq!(manager.active_count(), 0);
-        assert_eq!(manager.active_count(), manager.shared.inner.read().await.sessions.len());
+        assert!(manager.add(Session::new(7, TransferType::Stream)).await.is_err());
+        assert!(manager.get(7).await.is_none(), "retired id must stay unroutable");
 
-        // 新条目已被摘除，再关一次不得把计数压成负数（usize 下溢 panic 面）。
-        current.close().await;
-        assert_eq!(manager.active_count(), 0);
+        // 未用过的 ID 正常入册。
+        let fresh = manager.add(Session::new(8, TransferType::Stream)).await.expect("fresh id");
+        assert_eq!(fresh.id(), 8);
+        assert_eq!(manager.active_count(), 1);
+    }
+
+    /// GH #128：已用过的 wire ID 在回绕压力下也不得重新分配——否则对端为该 ID
+    /// 保留的迟到 End 会命中新会话（wire 帧只有 u16，本侧无从区分）。
+    #[tokio::test]
+    async fn retired_wire_id_is_not_reallocated_after_wrap() {
+        let manager = SessionManager::new();
+        let strategy = ClientStrategy::default();
+
+        manager.force_count(u16::MAX).await;
+        let old = manager.allocate(&strategy).await.expect("wrap allocate");
+        assert_eq!(old.id(), 0, "65535+1 回绕到 0（Go uint16++）");
+        old.close().await;
+        assert!(manager.get(0).await.is_none(), "会话已摘除");
+
+        // 同样的回绕压力：老实现会把 0 号重新发出去。
+        manager.force_count(u16::MAX).await;
+        let new = manager.allocate(&strategy).await.expect("second wrap allocate");
+        assert_ne!(new.id(), 0, "已用过的 0 号 ID 不得复用（GH #128 隔离）");
+        assert_eq!(new.id(), 1, "顺延到未用过的 1 号");
+        assert!(!new.is_closed(), "新会话必须存活");
+
+        // 迟到的旧 End 按 0 号查表 ⇒ 无命中（保持不误杀）。
+        assert!(manager.get(0).await.is_none(), "退休 ID 不可路由");
+        assert!(manager.get(new.id()).await.is_some(), "新会话仍在位");
+    }
+
+    /// GH #128：65536 个 wire ID 全部用过 ⇒ fail-visible 拒新会话，绝不回绕复用。
+    #[tokio::test]
+    async fn wire_id_exhaustion_refuses_new_session() {
+        let manager = SessionManager::new();
+        let strategy = ClientStrategy::default();
+        manager.shared.inner.write().await.used_ids.extend(0..=u16::MAX);
+
+        assert!(manager.allocate(&strategy).await.is_none(), "命名空间耗尽必须拒新会话");
+        assert!(manager.get(0).await.is_none());
+    }
+
+    /// GH #128：Carrier 销毁（管理器关闭）才作废 wire ID 命名空间。
+    #[tokio::test]
+    async fn close_resets_wire_id_namespace() {
+        let manager = SessionManager::new();
+        let strategy = ClientStrategy::default();
+        let s = manager.allocate(&strategy).await.expect("allocate");
+        s.close().await;
+        assert_eq!(manager.shared.inner.read().await.used_ids.len(), 1, "退休 ID 仍占用");
+
+        manager.close().await;
+        assert!(manager.shared.inner.read().await.used_ids.is_empty(), "Carrier 销毁作废命名空间");
+
+        // 下一个 Carrier（新管理器）从干净的命名空间重新开始。
+        let next = SessionManager::new();
+        next.force_count(u16::MAX).await;
+        assert_eq!(next.allocate(&strategy).await.expect("fresh carrier").id(), 0);
     }
 
     // ========== Debug 格式化测试 ==========

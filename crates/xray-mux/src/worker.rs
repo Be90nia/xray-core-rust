@@ -1130,6 +1130,41 @@ mod tests {
         assert!(!parsed.has_data(), "End 帧不带 body");
     }
 
+    /// GH #128：旧会话的迟到 End 不得关掉新会话。wire 帧只有 u16，故靠
+    /// 分配器隔离（用过的 ID 不归还）——本用例在回绕压力下证明新会话拿到
+    /// 不同 ID、旧 End 只落空；对照：当前会话的 End 仍能正常关。
+    #[tokio::test]
+    async fn delayed_end_for_retired_id_leaves_new_session_open() {
+        let worker = ServerWorker::new(Arc::new(MockDispatcher));
+        let strategy = crate::session::ClientStrategy::default();
+
+        worker.session_manager.force_count(u16::MAX).await;
+        let old = worker.session_manager.allocate(&strategy).await.expect("old session");
+        assert_eq!(old.id(), 0, "回绕分配到 0");
+        old.close().await;
+
+        // 同样的回绕压力：老实现在此把 0 号重新发出去。
+        worker.session_manager.force_count(u16::MAX).await;
+        let new = worker.session_manager.allocate(&strategy).await.expect("new session");
+        assert_ne!(new.id(), 0, "退休 ID 不得复用");
+
+        // 旧会话的 End 迟到（对端仍持有 0 号）
+        worker
+            .handle_status_end(&FrameMetadata::end_session(0))
+            .await
+            .expect("stale end must not fail the carrier");
+        assert!(!new.is_closed(), "迟到 End 不得关掉新会话");
+        assert!(worker.session_manager.get(new.id()).await.is_some(), "新会话仍在位");
+
+        // 对照：当前会话自己的 End 仍能正常关闭
+        worker
+            .handle_status_end(&FrameMetadata::end_session(new.id()))
+            .await
+            .expect("current end must not fail the carrier");
+        assert!(new.is_closed(), "当前会话的 End 必须关闭会话");
+        assert!(worker.session_manager.get(new.id()).await.is_none(), "关闭后摘除");
+    }
+
     /// 08wkx-a：Keep 数据写 session.output 失败 ⇒ 记日志并关闭会话（Go
     /// server.go:316-320 `log + s.Close(false)`）。旧实现 `let _ =` 吞错，会话
     /// 以僵尸态留驻 manager 直到输出泵自行退出。
