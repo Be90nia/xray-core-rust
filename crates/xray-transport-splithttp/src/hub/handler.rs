@@ -466,7 +466,10 @@ where
         super::dl_stream::DOWNLINK_QUEUE_CAP,
     );
     let has_session = !session_id.is_empty();
-    let claimed_session: Option<Arc<HttpSession>> = if has_session {
+    // stream-one 上传泵归本请求所有（GH #47）：响应 body 在自然 EOF **之前**被 drop
+    // （客户端取消下行 / 发送失败 / 连接关闭）⇒ `GuardedStream` 析构时中止泵。响应的
+    // 自然 EOF（dispatcher 收尾下行）只是方向性半关闭，不停泵：上行照常走。
+    let (claimed_session, pump_abort): (_, Option<tokio::task::AbortHandle>) = if has_session {
         // stream-down: UploadQueue → upload_tx
         let session = match ctx.sessions.upsert(session_id, ctx.max_buffered_posts).await {
             Ok(s) => s,
@@ -499,15 +502,15 @@ where
             // GH #44：只清本次 GET 认领的那个世代（幂等）。
             sessions.remove_if_current(&sid, &task_session).await;
         });
-        Some(session)
+        (Some(session), None)
     } else {
         // stream-one: request body → upload_tx
         let failure = Arc::clone(&failure);
         #[allow(
             clippy::disallowed_methods,
-            reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——stream-one body→上行管道任务；随 body EOF/连接断开自终，停机不拆在途泵，不迁托管口"
+            reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——stream-one body→上行管道任务；正常随 body EOF/连接断开自终，响应被取消时随 body 析构停机（GH #47），停机不拆在途泵，不迁托管口"
         )]
-        tokio::spawn(async move {
+        let pump = tokio::spawn(async move {
             use futures_util::TryStreamExt;
             let mut stream = req.into_body().into_data_stream();
             let mut tx = upload_tx;
@@ -536,7 +539,7 @@ where
             }
             let _ = tx.shutdown().await;
         });
-        None
+        (None, Some(pump.abort_handle()))
     };
 
     // 下行 body = mpsc 直推帧（C3）：dispatcher MultiBuffer 经 CoalescingWriter 聚合 →
@@ -558,6 +561,7 @@ where
     let body = StreamBody::new(GuardedStream {
         inner: tokio_stream::wrappers::ReceiverStream::new(dl_rx),
         _guard: guard,
+        pump_abort,
     })
     .boxed();
 
@@ -761,18 +765,40 @@ impl Drop for SessionDropGuard {
     }
 }
 
-/// 持有 [`SessionDropGuard`] 的下行 body 流包装：body 流消费完或被 drop 时，
-/// guard 随之 drop 并触发会话删除。
+/// 持有请求级收尾 guard 的下行 body 流包装：body 流被 drop 时 guard 随之 drop——
+/// stream-down 触发会话删除（[`SessionDropGuard`]）；stream-one 在响应**被取消**时
+/// 中止上传泵。
 struct GuardedStream<S> {
     inner: S,
     _guard: Option<SessionDropGuard>,
+    /// 待触发的 stream-one 上传泵中止句柄（GH #47）：响应读到自然 EOF 时解除——那是
+    /// 方向性半关闭（dispatcher 收尾下行），上行照常走；在此之前被 drop 则是响应被
+    /// 取消（客户端 RST_STREAM / STOP_SENDING、发送失败、连接关闭）。
+    pump_abort: Option<tokio::task::AbortHandle>,
 }
 
 impl<S: Stream + Unpin> Stream for GuardedStream<S> {
     type Item = S::Item;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx)
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_next(cx) {
+            Poll::Ready(None) => {
+                this.pump_abort = None;
+                Poll::Ready(None)
+            },
+            other => other,
+        }
+    }
+}
+
+impl<S> Drop for GuardedStream<S> {
+    fn drop(&mut self) {
+        // 中止上传泵：请求体接收半随之释放、`upload_tx` 关闭 ⇒ dispatcher 读端立即
+        // EOF，不再滞留到请求体 EOF 或桥的半关窗。
+        if let Some(abort) = self.pump_abort.take() {
+            abort.abort();
+        }
     }
 }
 
@@ -2177,6 +2203,163 @@ mod tests {
             .expect("clean client half-close must not error");
         assert_eq!(n, 0, "normal EOF stays EOF");
         drop((conn, resp));
+    }
+
+    // ===== GH #47：stream-one 泵语义（双向半关闭不变；响应被取消才抬走上传泵） =====
+
+    /// GH #47 契约（正向）：上行写端关闭（请求体干净 EOF）只是**方向性半关闭**，
+    /// 下行必须仍可完整写出并被读完。Go 锚点（26.11.9）：hub.go:375-379——stream-one
+    /// 的读端就是 `request.Body`；hub.go:396-402——handler 只在
+    /// `request.Context().Done()` 或 `httpSC.Wait()`（dispatcher 收尾）之后才
+    /// `conn.Close()`，请求体 EOF 不终止下行方向。
+    #[tokio::test]
+    async fn stream_one_uplink_eof_keeps_downlink_readable() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (ctx, mut conn_rx) = make_capturing_ctx();
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
+        let req = Request::builder()
+            .method(Method::POST)
+            .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            .unwrap();
+        let resp = handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "", &ctx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut conn =
+            conn_rx.recv().await.expect("stream-one must hand a ServerConn to dispatcher");
+
+        tx.send(Ok(Frame::data(Bytes::from_static(b"hello-up")))).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("uplink bytes must arrive")
+            .expect("uplink bytes must not error");
+        assert_eq!(&buf[..n], b"hello-up");
+
+        drop(tx); // 上行写端关闭（客户端半关闭）
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("uplink half-close must resolve as clean EOF")
+            .expect("clean half-close must not be an error");
+        assert_eq!(n, 0, "上行半关闭 = 干净 EOF");
+
+        // 上行已关：下行仍须完整可写、可读。
+        let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        conn.write_all(&payload).await.expect("downlink write must survive uplink half-close");
+        conn.shutdown().await.expect("downlink shutdown must not fail");
+
+        let mut got = Vec::new();
+        let mut body = resp.into_body();
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .expect("downlink must deliver all bytes after uplink EOF")
+        {
+            let frame = frame.expect("downlink frames must be clean");
+            got.extend_from_slice(frame.data_ref().expect("data frame"));
+        }
+        assert_eq!(got, payload, "上行半关闭后下行字节必须完整");
+    }
+
+    /// GH #47 契约（反向对称）：下行写端关闭（dispatcher 收尾下行、响应被读到自然
+    /// EOF）同样只是**方向性半关闭**——上传泵必须照常把后续请求体交给 dispatcher，
+    /// 不得被当成「响应取消」而中止（桥对向腿的 uplink_only 宽限依赖这一点）。
+    #[tokio::test]
+    async fn stream_one_downlink_eof_keeps_uplink_readable() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (ctx, mut conn_rx) = make_capturing_ctx();
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
+        let req = Request::builder()
+            .method(Method::POST)
+            .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            .unwrap();
+        let resp = handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "", &ctx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut conn =
+            conn_rx.recv().await.expect("stream-one must hand a ServerConn to dispatcher");
+
+        // dispatcher 收尾下行；传输层把响应读到自然 EOF 后 drop body。
+        conn.write_all(b"response").await.expect("downlink write");
+        conn.shutdown().await.expect("downlink shutdown");
+        {
+            let mut body = resp.into_body();
+            let mut got = Vec::new();
+            while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .expect("downlink must reach natural EOF")
+            {
+                let frame = frame.expect("downlink frames must be clean");
+                got.extend_from_slice(frame.data_ref().expect("data frame"));
+            }
+            assert_eq!(got, b"response");
+        }
+
+        // 响应已自然结束：上传泵不得被中止，后续请求体照常送达。
+        tx.send(Ok(Frame::data(Bytes::from_static(b"late-upload"))))
+            .await
+            .expect("upload pump must still own the request body after response EOF");
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("uplink must stay readable after response EOF")
+            .expect("uplink read");
+        assert_eq!(&buf[..n], b"late-upload");
+    }
+
+    /// GH #47 核心：响应**被取消**（下行 body 在自然 EOF 之前被 drop——hyper 在
+    /// 客户端 reset / `send_response` 失败 / H3 STOP_SENDING 后都会这样）必须**中止**
+    /// stream-one 上传泵：dispatcher 读端随即 EOF，请求体接收半随泵任务释放
+    /// （H3 `H3RecvBody::poll_frame` 不再滞留到请求体 EOF/连接关闭）。
+    #[tokio::test]
+    async fn stream_one_downlink_drop_cancels_upload_pump() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (ctx, mut conn_rx) = make_capturing_ctx();
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
+        let req = Request::builder()
+            .method(Method::POST)
+            .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            .unwrap();
+        let resp = handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "", &ctx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut conn =
+            conn_rx.recv().await.expect("stream-one must hand a ServerConn to dispatcher");
+
+        // 泵此刻阻塞在请求体读上（无帧可投）。响应 body 在自然 EOF 之前被 drop = 被取消。
+        drop(resp);
+
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("响应被取消后上传泵必须退出：读端应立即 EOF（滞留 = 泵仍阻塞在请求体上）")
+            .expect("泵中止后读端是干净 EOF");
+        assert_eq!(n, 0);
+        assert!(
+            tx.send(Ok(Frame::data(Bytes::from_static(b"late")))).await.is_err(),
+            "泵中止后请求体接收半必须已释放（body rx 应关闭）"
+        );
+    }
+
+    /// GH #47 回归锚：改动只落 stream-one——stream-down（有 session）响应 body
+    /// 终结仍是既有语义（`SessionDropGuard` 注入上行 EOF），队列转发腿不受影响。
+    #[tokio::test]
+    async fn stream_down_response_drop_keeps_injected_uplink_eof() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (ctx, mut conn_rx) = make_capturing_ctx();
+        let req = Request::builder().method(Method::GET).body(Full::new(Bytes::new())).unwrap();
+        let resp =
+            handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "sess-anchor", &ctx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut conn =
+            conn_rx.recv().await.expect("stream-down must hand a ServerConn to dispatcher");
+
+        drop(resp);
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("stream-down 响应终结仍须注入上行 EOF（既有 SessionDropGuard 语义）")
+            .expect("injected EOF must be clean");
+        assert_eq!(n, 0);
     }
 
     /// issue #42：stream-down（有 session）上行队列中途失败 → dispatcher 读端
