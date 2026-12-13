@@ -242,7 +242,7 @@ use hickory_proto::{
     op::{Edns, Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
         Name, RData, RecordType,
-        rdata::opt::{ClientSubnet, EdnsOption},
+        rdata::opt::{ClientSubnet, EdnsCode, EdnsOption},
     },
 };
 
@@ -271,22 +271,53 @@ pub fn build_dns_query(
     req_id: u16,
     client_ip: &[u8],
 ) -> Result<Vec<u8>, DnsError> {
+    build_dns_query_with_padding(fqdn, record_type, req_id, client_ip, 0)
+}
+
+/// 构造查询 + EDNS0 OPT（ECS 可选 + PADDING 可选）并序列化。
+///
+/// 对齐 Go `genEDNS0Options(clientIP, padding)`（app/dns/dnscommon.go:72-124）与其
+/// DoH 调用点 `genEDNS0Options(s.clientIP, int(crypto.RandBetween(100, 300)))`
+/// （app/dns/nameserver_doh.go:153）：clientIP 空且 padding=0 → 无 OPT；否则 OPT 恒在
+/// （DoH padding ≥100 ⇒ client_ip 为空也带 OPT，Go 同）。PADDING option =
+/// code 12 + 全零数据（Go `Data: make([]byte, padding)`，dnscommon.go:120-123）。
+pub fn build_dns_query_with_padding(
+    fqdn: &str,
+    record_type: RecordType,
+    req_id: u16,
+    client_ip: &[u8],
+    padding: u32,
+) -> Result<Vec<u8>, DnsError> {
     let mut msg = new_query_message(fqdn, record_type, req_id)?;
 
-    // EDNS0 client subnet（可选）。
-    if matches!(client_ip.len(), 4 | 16) {
+    let want_ecs = matches!(client_ip.len(), 4 | 16);
+    if want_ecs || padding != 0 {
         let mut edns = attach_go_edns0(&mut msg);
-        let addr = if client_ip.len() == 4 {
-            let mut b = [0u8; 4];
-            b.copy_from_slice(client_ip);
-            std::net::IpAddr::V4(std::net::Ipv4Addr::from(b))
-        } else {
-            let mut b = [0u8; 16];
-            b.copy_from_slice(client_ip);
-            std::net::IpAddr::V6(std::net::Ipv6Addr::from(b))
-        };
-        let source_prefix: u8 = if client_ip.len() == 4 { 24 } else { 96 };
-        edns.options_mut().insert(EdnsOption::Subnet(ClientSubnet::new(addr, source_prefix, 0)));
+        // EDNS0 client subnet（可选）。
+        if want_ecs {
+            let addr = if client_ip.len() == 4 {
+                let mut b = [0u8; 4];
+                b.copy_from_slice(client_ip);
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(b))
+            } else {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(client_ip);
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(b))
+            };
+            let source_prefix: u8 = if client_ip.len() == 4 { 24 } else { 96 };
+            edns.options_mut().insert(EdnsOption::Subnet(ClientSubnet::new(
+                addr,
+                source_prefix,
+                0,
+            )));
+        }
+        // hickory 无 Padding 变体：code 12 走 Unknown，emit 出 code=12+len+data，wire 等价。
+        if padding != 0 {
+            edns.options_mut().insert(EdnsOption::Unknown(
+                u16::from(EdnsCode::Padding),
+                vec![0u8; padding as usize],
+            ));
+        }
         msg.set_edns(edns);
     }
 
@@ -806,5 +837,62 @@ mod tests {
             "root|TYPE=OPT(41)|CLASS=1350|TTL=0xE0008000"
         );
         assert_eq!(&wire[opt + 9..], [0x00, 0x00], "RDLENGTH=0（空 OPTResource）");
+    }
+
+    /// GH #87：DoH PADDING option wire 布局——RDLENGTH=len+4，option =
+    /// code 12(0x000C) + len + 全零数据（Go `Data: make([]byte, padding)`）。
+    #[test]
+    fn build_query_padding_option_wire_layout() {
+        let wire =
+            build_dns_query_with_padding(&fqdn("d02.test"), RecordType::A, 1, &[], 123).unwrap();
+        assert_eq!(wire[10..12], [0x00, 0x01], "ARCOUNT=1（OPT）");
+        let opt = 12 + 10 + 4;
+        assert_eq!(
+            &wire[opt..opt + 9],
+            [0x00, 0x00, 0x29, 0x05, 0x46, 0xE0, 0x00, 0x80, 0x00],
+            "root|TYPE=OPT(41)|CLASS=1350|TTL=0xE0008000"
+        );
+        assert_eq!(&wire[opt + 9..opt + 11], [0x00, 0x7F], "RDLENGTH=4+123=127");
+        assert_eq!(&wire[opt + 11..opt + 13], [0x00, 0x0C], "option code=12");
+        assert_eq!(&wire[opt + 13..opt + 15], [0x00, 0x7B], "option len=123");
+        assert!(wire[opt + 15..].iter().all(|&b| b == 0), "padding 数据全零");
+        assert_eq!(wire.len(), opt + 15 + 123);
+    }
+
+    /// GH #87：ECS 与 PADDING 共存（Go DoH client_ip 在场时两 option 皆有；
+    /// hickory OPT 保插入序：ECS(8) 先、PADDING(12) 后）。ECS data =
+    /// family(2)+src(1)+scope(1)+3B 截断地址 = 7B（Go dnscommon.go:98-118 同长）。
+    #[test]
+    fn build_query_padding_and_ecs_coexist() {
+        let wire =
+            build_dns_query_with_padding(&fqdn("d02.test"), RecordType::A, 1, &[1, 2, 3, 4], 100)
+                .unwrap();
+        let rdata = &wire[12 + 10 + 4 + 11..]; // OPT 头(9) + RDLENGTH(2) 之后
+        let mut options = Vec::new();
+        let mut i = 0;
+        while i + 4 <= rdata.len() {
+            let code = u16::from_be_bytes([rdata[i], rdata[i + 1]]);
+            let len = u16::from_be_bytes([rdata[i + 2], rdata[i + 3]]) as usize;
+            options.push((code, len));
+            i += 4 + len;
+        }
+        assert_eq!(i, rdata.len(), "option 区必须恰好耗尽");
+        assert_eq!(options, vec![(8, 7), (12, 100)], "ECS(8) 先、PADDING(12) 后");
+    }
+
+    /// GH #87：既有行为不变——`build_dns_query`（padding=0）：client_ip 空无 OPT；
+    /// 有 client_ip 仅 ECS、无 PADDING（udp/tcp/quic/dot 路径共用，Go 传 padding=0）。
+    #[test]
+    fn build_query_without_padding_unchanged() {
+        let wire = build_dns_query(&fqdn("d02.test"), RecordType::A, 1, &[]).unwrap();
+        assert_eq!(&wire[10..12], [0x00, 0x00], "ARCOUNT=0（无 OPT）");
+        assert_eq!(wire.len(), 12 + 10 + 4);
+
+        let wire = build_dns_query(&fqdn("d02.test"), RecordType::A, 1, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(&wire[10..12], [0x00, 0x01], "ARCOUNT=1（OPT）");
+        let opt = 12 + 10 + 4;
+        assert_eq!(&wire[opt + 9..opt + 11], [0x00, 0x0B], "RDLENGTH=4+7=11（仅 ECS）");
+        assert_eq!(&wire[opt + 11..opt + 13], [0x00, 0x08], "option code=8（ECS）");
+        assert_eq!(wire.len(), opt + 11 + 4 + 7, "无 PADDING option");
     }
 }
