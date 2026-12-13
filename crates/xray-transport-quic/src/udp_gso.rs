@@ -88,7 +88,8 @@ impl AsyncUdpSocket for NoGsoSocket {
 ///
 /// socket 统一经 [`xray_transport::sockopt::bind_udp_endpoint`] 创建：bind 前
 /// 应用 UDP 端点缓冲（显式 sockopt 值优先，缺省走 Go quic-go `wrapConn` 8MB
-/// 下限语义，见 sockopt 模块 doc）。
+/// 下限语义）与路由/策略选项（mark/接口绑定/tproxy/reusePort/UDP
+/// customSockopt，GH #253），见 sockopt 模块 doc。
 ///
 /// `disable_gso = false`（默认）：quinn 默认 wrap 路径——Linux 上
 /// quinn-udp 构造时探测 UDP_SEGMENT 并启用 GSO，内核不支持自动回退单段。

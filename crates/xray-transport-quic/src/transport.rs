@@ -37,7 +37,7 @@ use xray_transport::{
     dialer::StreamSettings,
     handshake_gate::{ConnectionGate, HandshakeGate},
     listener_registry::{ConnHandler, TransportListener},
-    sockopt::SocketOptions,
+    sockopt::{CustomSockopt, SocketOptions},
 };
 
 /// QUIC 应用层握手窗（rd8yj①）：`incoming.await`（quinn 握手）超过此窗未完成即
@@ -136,9 +136,11 @@ pub async fn dial(
 }
 
 /// 进程级客户端 endpoint 池的键（GH #477）：覆盖所有 socket-affecting 输入——
-/// GSO 开关、收/发缓冲、mark、bind 接口、ipv6Only、reusePort、tproxy。
-/// 任一字段不同即不同 socket 策略，绝不共享同一 UDP socket。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// GSO 开关、收/发缓冲、mark、bind 接口、ipv6Only、reusePort、tproxy，以及
+/// customSockopt 整表（GH #253——修复后策略真正落底，条目内容属于 socket 有效
+/// 策略，不同列表不得共享端点）。任一字段不同即不同 socket 策略，绝不共享同一
+/// UDP socket。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ClientEndpointKey {
     disable_gso: bool,
     receive_buffer_size: i32,
@@ -148,6 +150,7 @@ struct ClientEndpointKey {
     ipv6_only: bool,
     reuse_port: bool,
     tproxy: bool,
+    custom_sockopt: Vec<CustomSockopt>,
 }
 
 impl ClientEndpointKey {
@@ -161,6 +164,7 @@ impl ClientEndpointKey {
             ipv6_only: sockopt.ipv6_only,
             reuse_port: sockopt.reuse_port,
             tproxy: sockopt.tproxy,
+            custom_sockopt: sockopt.custom_sockopt.clone(),
         }
     }
 }
@@ -530,6 +534,21 @@ mod tests {
         });
     }
 
+    /// 特权环境门槛：SO_MARK / IP_TRANSPARENT 需要 CAP_NET_ADMIN，部分
+    /// customSockopt 在受限内核会 ENOPROTOOPT——CI 的 ubuntu runner 是非
+    /// root 用户，这类创建会 EPERM/ENOPROTOOPT。返回 None = 当前环境无特权，
+    /// 调用方跳过特权断言（池键语义已在特权环境 WSL root 验证，GH #253）。
+    fn try_shared_client_endpoint(
+        disable_gso: bool,
+        sockopt: &SocketOptions,
+    ) -> Option<quinn::Endpoint> {
+        match shared_client_endpoint(disable_gso, sockopt) {
+            Ok(ep) => Some(ep),
+            Err(e) if matches!(e.raw_os_error(), Some(1) | Some(13) | Some(92)) => None,
+            Err(e) => panic!("endpoint 创建意外失败: {e}"),
+        }
+    }
+
     /// bd jzwib 契约：同 `(GSO, 收/发缓冲)` 配置的客户端 endpoint 必须**复用同一个
     /// UDP socket**。每连接新 bind 会让内存账本（按 QUIC 端点数 × 16MiB 入算）严重
     /// 低估真实内核占用（6 条并发 = 96MiB 却只记 1 份）。
@@ -553,13 +572,72 @@ mod tests {
         assert_ne!(a.local_addr().unwrap(), c.local_addr().unwrap());
 
         // 其余 socket 策略（mark / ipv6Only）同样分键，不得别名共享。
-        let d = shared_client_endpoint(false, &SocketOptions { mark: 7, ..Default::default() })
-            .unwrap();
-        assert_ne!(a.local_addr().unwrap(), d.local_addr().unwrap());
+        // mark 需 CAP_NET_ADMIN：无特权环境（CI runner）跳过这一条。
+        if let Some(d) =
+            try_shared_client_endpoint(false, &SocketOptions { mark: 7, ..Default::default() })
+        {
+            assert_ne!(a.local_addr().unwrap(), d.local_addr().unwrap());
+        }
         let e =
             shared_client_endpoint(false, &SocketOptions { ipv6_only: true, ..Default::default() })
                 .unwrap();
         assert_ne!(a.local_addr().unwrap(), e.local_addr().unwrap());
+    }
+
+    /// GH #253：customSockopt 属于 socket 有效策略——相同列表共享端点，不同列表
+    /// 分键，绝不把策略不同的 UDP socket 混用。
+    #[tokio::test]
+    async fn client_endpoint_key_includes_custom_sockopt() {
+        let _guard = POOL_GUARD.lock().await;
+        let entry = |value: &str| CustomSockopt {
+            network: "udp".into(),
+            level: "0".into(),
+            opt: "3".into(),
+            value: value.into(),
+            r#type: "int".into(),
+            ..Default::default()
+        };
+        let base = SocketOptions { custom_sockopt: vec![entry("8")], ..Default::default() };
+        let Some(a) = try_shared_client_endpoint(false, &base) else {
+            // 无特权/受限内核（CI runner 非 root）：customSockopt 应用不了，跳过。
+            return;
+        };
+        let b = shared_client_endpoint(false, &base).unwrap();
+        assert_eq!(
+            a.local_addr().unwrap(),
+            b.local_addr().unwrap(),
+            "相同 customSockopt 列表必须复用同一 endpoint"
+        );
+        let other = SocketOptions { custom_sockopt: vec![entry("16")], ..Default::default() };
+        let c = shared_client_endpoint(false, &other).unwrap();
+        assert_ne!(
+            a.local_addr().unwrap(),
+            c.local_addr().unwrap(),
+            "不同 customSockopt 值必须分键（修复前共享 = 策略混用，GH #253）"
+        );
+    }
+
+    /// GH #253 验收：并发创建不同 socket 策略的 endpoint——互不混用，
+    /// 池按策略各分一键（不吞并发场景下的键冲突）。
+    #[tokio::test]
+    async fn concurrent_endpoints_with_distinct_socket_policies() {
+        let _guard = POOL_GUARD.lock().await;
+        let mk = |mark: u32| SocketOptions { mark, ..Default::default() };
+        let Some(a) = try_shared_client_endpoint(false, &mk(101)) else {
+            // mark 需 CAP_NET_ADMIN：无特权环境（CI runner）整个用例跳过。
+            return;
+        };
+        let before = shared_client_endpoint_count();
+        let b = shared_client_endpoint(false, &mk(102)).unwrap();
+        let c = shared_client_endpoint(false, &mk(103)).unwrap();
+        let d = shared_client_endpoint(false, &mk(104)).unwrap();
+        let addrs = [a, b, c, d].map(|ep| ep.local_addr().unwrap());
+        for i in 0..addrs.len() {
+            for j in i + 1..addrs.len() {
+                assert_ne!(addrs[i], addrs[j], "不同 mark 策略不得共享 endpoint");
+            }
+        }
+        assert_eq!(shared_client_endpoint_count() - before, 3, "其余三个不同策略必须各占一池项");
     }
 
     /// 停机释放（审计 2026-11-08 CQ P2 #2）：`Instance::close()` 收尾调

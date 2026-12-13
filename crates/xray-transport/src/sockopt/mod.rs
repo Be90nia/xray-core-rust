@@ -345,7 +345,7 @@ impl Default for HappyEyeballsConfig {
 /// 自定义 socket 选项条目。对应 Go `internet.CustomSockopt`（config.proto:94-101）。
 /// 全字段 string（proto 原样）：level/opt 为十进制数字字符串，应用时才 Atoi
 /// （Go `strconv.Atoi` 失败静默取 0，此处同款）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct CustomSockopt {
     /// 限定 OS（`runtime.GOOS` 形式，如 "linux"/"windows"）；空 = 全平台。
     pub system: String,
@@ -971,7 +971,8 @@ pub fn apply_inbound_socket_options(socket: &Socket, opts: &SocketOptions) -> st
 /// `memory_budget.rs` 的 socket 项必须与本常量同步，bd u91se ④ / lidaf ①）。
 pub const QUIC_UDP_MIN_BUFFER: usize = 8 << 20;
 
-/// QUIC 系 UDP 端点 socket 创建：族匹配的 DGRAM socket + 缓冲调谐 + bind。
+/// QUIC 系 UDP 端点 socket 创建：族匹配的 DGRAM socket + 缓冲调谐 + 路由/策略
+/// sockopt（mark/接口绑定/tproxy/reusePort/UDP customSockopt，GH #253）+ bind。
 ///
 /// 对应 Go `transport/internet/quic` 拨号/监听前的 socket 工厂位（Go 侧缓冲由
 /// quic-go `wrapConn` 自动处理）。缓冲语义（对齐 PM 拍板方案 C）：
@@ -1015,6 +1016,10 @@ pub fn bind_udp_endpoint(
     }
     tune_udp_buffer(&sock, opts.receive_buffer_size, UdpBufDir::Recv)?;
     tune_udp_buffer(&sock, opts.send_buffer_size, UdpBufDir::Send)?;
+    // GH #253：路由/策略选项在 bind 前落底——此前仅 ipv6Only + 缓冲被应用，
+    // mark/接口绑定/tproxy/reusePort/UDP customSockopt 被静默忽略（Go 侧
+    // DialSystem → applyOutboundSocketOptions 全量应用，quic dialer.go:137）。
+    apply_udp_endpoint_options(&sock, opts, addr.is_ipv6())?;
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     let std_sock = std::net::UdpSocket::from(sock);
@@ -1022,6 +1027,134 @@ pub fn bind_udp_endpoint(
     // ICMP-unreachable 上报（bd d597w）；fail-open 同 [`crate::udp::bind_udp_no_connreset`]。
     crate::udp::disable_icmp_unreachable_report(&std_sock);
     Ok(std_sock)
+}
+
+/// UDP 端点路由/策略选项（bind 前应用）。GH #253。
+///
+/// 对齐 Go UDP 面：Go 的 QUIC/Hysteria 把全量 `SocketConfig` 送进
+/// `internet.DialSystem`（删除前的 quic dialer.go:137 / hysteria dialer.go:130），
+/// 系统拨号器（system_dialer.go:51）对 TCP/UDP 一视同仁跑
+/// `applyOutboundSocketOptions`——即 mark（sockopt_linux.go:18）、接口绑定
+/// （:23-25 / darwin :136-147 / windows :35-59）、tproxy（:105）、reusePort、
+/// custom 循环对 UDP socket 同样生效。本仓此前 QUIC 系 UDP 端点只吃
+/// ipv6Only + 缓冲，策略面被静默忽略。
+///
+/// TCP-only 字段（TFO/congestion/window clamp/user timeout/maxseg/keepalive/
+/// nodelay）不进本路径——对 UDP socket 下 TCP 级 setsockopt 是硬错；各平台
+/// 结构体以缺省字段值构造后复用既有 `apply()`（TCP 分支在缺省值下全部跳过，
+/// 同 [`bind_socket_to_interface`] 用法）。
+///
+/// 平台支持面（与 Go 各平台 apply*SocketOptions 对齐）：
+/// - Linux：mark/tproxy/reusePort/bindIfIndex/customSockopt 全支持；
+/// - Windows：bindIfIndex（IP_UNICAST_IF/IPV6_UNICAST_IF）+ customSockopt(int) 支持；mark/tproxy
+///   不支持 → warn；reusePort 是 Go stub no-op （sockopt_windows.go:188-190）→ warn；
+/// - Darwin：reusePort/bindIfIndex（IP_BOUND_IF/IPV6_BOUND_IF）+ customSockopt 支持；mark/tproxy →
+///   warn；
+/// - FreeBSD：mark（SO_USER_COOKIE）/reusePort 支持；tproxy/bindIfIndex/ customSockopt
+///   不支持（sockopt_freebsd.go 无对应分支）→ warn。
+///
+/// 「不支持但已配置」= warn 不硬错：配置可移植性优先（同缓冲面口径「硬错反而
+/// 害配置可移植性」），且 warn 只发生在端点创建（低频，池按策略去重）。
+pub(crate) fn apply_udp_endpoint_options(
+    sock: &Socket,
+    opts: &SocketOptions,
+    #[allow(unused_variables)]
+    // is_ipv6 仅 darwin/windows 消费（同 apply_outbound 的 dest 参数写法）
+    is_ipv6: bool,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::LinuxSockOpt {
+            reuse_port: opts.reuse_port,
+            tproxy: opts.tproxy,
+            mark: opts.mark,
+            bind_if_index: opts.bind_if_index,
+            ..Default::default()
+        }
+        .apply(sock.as_raw_fd())?;
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        if opts.tproxy {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.tproxy is not supported on freebsd, ignored for UDP endpoint (Go sockopt_freebsd.go has no IP_TRANSPARENT branch)"
+            );
+        }
+        if opts.bind_if_index > 0 {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.interface is not supported on freebsd, ignored for UDP endpoint (Go sockopt_freebsd.go has no interface branch)"
+            );
+        }
+        if !opts.custom_sockopt.is_empty() {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "customSockopt is not applied on freebsd, ignored for UDP endpoint (Go sockopt_freebsd.go has no custom loop)"
+            );
+        }
+        freebsd::FreebsdSockOpt {
+            tcp_fast_open: -1,
+            reuse_port: opts.reuse_port,
+            mark: opts.mark,
+            inbound: false,
+        }
+        .apply(sock.as_raw_fd())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if opts.mark > 0 {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.mark is not supported on macOS, ignored for UDP endpoint (Go sockopt_darwin.go has no SO_MARK branch)"
+            );
+        }
+        if opts.tproxy {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.tproxy is not supported on macOS, ignored for UDP endpoint (Go sockopt_darwin.go has no IP_TRANSPARENT branch)"
+            );
+        }
+        darwin::DarwinSockOpt {
+            reuse_port: opts.reuse_port,
+            bind_if_index: opts.bind_if_index,
+            is_ipv6,
+            ..Default::default()
+        }
+        .apply(sock.as_raw_fd())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if opts.mark > 0 {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.mark is not supported on Windows, ignored for UDP endpoint (Go sockopt_windows.go has no SO_MARK branch)"
+            );
+        }
+        if opts.tproxy {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.tproxy is not supported on Windows, ignored for UDP endpoint (Go sockopt_windows.go has no IP_TRANSPARENT branch)"
+            );
+        }
+        if opts.reuse_port {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "sockopt.reusePort is a no-op on Windows (Go setReusePort stub, sockopt_windows.go:188-190)"
+            );
+        }
+        windows::WindowsSockOpt {
+            tcp_fast_open: -1,
+            bind_if_index: opts.bind_if_index,
+            is_ipv4: !is_ipv6,
+        }
+        .apply(sock.as_raw_socket())?;
+    }
+    // CustomSockopt：网络前缀过滤已按 DGRAM 推导 "udp"（Go network 语义），
+    // TCP 定向条目自动跳过；FreeBSD 不应用（Go parity，同 TCP 路径 cfg 门）。
+    #[cfg(not(target_os = "freebsd"))]
+    apply_custom_sockopt(sock, opts)?;
+    Ok(())
 }
 
 /// 缓冲调谐方向（SO_RCVBUF / SO_SNDBUF 两分支逻辑对称，仅常量不同）。
@@ -1493,6 +1626,148 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    // ==== GH #253：QUIC/Hysteria UDP 端点的路由/策略 sockopt 落底验证 ====
+
+    /// Windows：配置的接口绑定必须真实落到 UDP endpoint socket——
+    /// IP_UNICAST_IF（ws2ipdef.h = 31，IPPROTO_IP = 0）读回 ifIndex。
+    /// Windows loopback ifIndex 恒 1。修复前读回 0 = 配置被静默忽略（GH #253 红）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn udp_endpoint_applies_bind_interface_windows() {
+        let opts = SocketOptions { bind_if_index: 1, ..Default::default() };
+        let sock = bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &opts).unwrap();
+        let got = windows::getsockopt_int(
+            std::os::windows::io::AsRawSocket::as_raw_socket(&sock) as usize,
+            0,  // IPPROTO_IP
+            31, // IP_UNICAST_IF
+        )
+        .unwrap();
+        assert_eq!(
+            got, 1,
+            "bindIfIndex=1 必须落到 IP_UNICAST_IF（修复前读回 0 = 静默忽略，GH #253）"
+        );
+    }
+
+    /// unix：reusePort 必须在 bind 前生效——同地址第二个 UDP endpoint 绑定成功
+    /// （修复前无 SO_REUSEPORT，第二绑 AddrInUse；Windows 是 Go stub no-op 不适用）。
+    #[cfg(unix)]
+    #[test]
+    fn udp_endpoint_reuse_port_allows_same_addr_bind() {
+        let opts = SocketOptions { reuse_port: true, ..Default::default() };
+        let s1 = bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &opts).unwrap();
+        let fixed = s1.local_addr().unwrap();
+        let s2 = bind_udp_endpoint(fixed, &opts)
+            .expect("reusePort=true 后同地址第二 endpoint 必须可绑（修复前 AddrInUse，GH #253）");
+        assert_eq!(s2.local_addr().unwrap(), fixed);
+    }
+
+    /// Linux：配置的 fwmark 真实落到 UDP endpoint socket——SO_MARK 读回。
+    /// setsockopt(SO_MARK) 需 CAP_NET_ADMIN（内核 ≥5.17 免权）；无权环境 EPERM 跳过。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_endpoint_applies_mark_linux() {
+        use std::os::fd::AsRawFd;
+        let opts = SocketOptions { mark: 0x2a, ..Default::default() };
+        let sock = match bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &opts) {
+            Ok(s) => s,
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => return,
+            Err(e) => panic!("bind_udp_endpoint(mark) failed: {e}"),
+        };
+        let mut val: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+        // SAFETY: 读回栈上 i32 选项，len 与类型一致。
+        let ret = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(ret, 0, "SO_MARK readable");
+        assert_eq!(
+            val, 0x2a,
+            "配置的 mark 必须落到 UDP endpoint（修复前读回 0 = 静默忽略，GH #253）"
+        );
+    }
+
+    /// Linux：tproxy=true 必须落到 IP_TRANSPARENT（SOL_IP/IP_TRANSPARENT 读回 1）。
+    /// 需 root/CAP_NET_ADMIN；无权环境 EPERM 跳过。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_endpoint_applies_tproxy_linux() {
+        use std::os::fd::AsRawFd;
+        let opts = SocketOptions { tproxy: true, ..Default::default() };
+        let sock = match bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &opts) {
+            Ok(s) => s,
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => return,
+            Err(e) => panic!("bind_udp_endpoint(tproxy) failed: {e}"),
+        };
+        let mut val: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+        // SAFETY: 读回栈上 i32 选项，len 与类型一致。
+        let ret = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_IP,
+                libc::IP_TRANSPARENT,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(ret, 0, "IP_TRANSPARENT readable");
+        assert_eq!(val, 1, "tproxy=true 必须落 IP_TRANSPARENT（修复前读回 0，GH #253）");
+    }
+
+    /// Linux：udp 定向 customSockopt 必须应用到 UDP endpoint（网络前缀按 DGRAM
+    /// 推导 "udp" 过滤），tcp 定向条目跳过不误伤。IP_TOS（IPPROTO_IP=0, opt=3）
+    /// 免权可读写。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_endpoint_applies_udp_directed_custom_sockopt_linux() {
+        use std::os::fd::AsRawFd;
+        let udp_entry = CustomSockopt {
+            network: "udp".into(),
+            level: "0".into(),
+            opt: "3".into(),
+            value: "8".into(),
+            r#type: "int".into(),
+            ..Default::default()
+        };
+        let tcp_entry = CustomSockopt {
+            network: "tcp".into(),
+            level: "6".into(),
+            opt: "1".into(),
+            value: "1".into(),
+            r#type: "int".into(),
+            ..Default::default()
+        };
+        let opts =
+            SocketOptions { custom_sockopt: vec![udp_entry, tcp_entry], ..Default::default() };
+        let sock = match bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &opts) {
+            Ok(s) => s,
+            // WSL2 等内核不给 UDP IP_TOS（ENOPROTOOPT）：探针选项缺位 = 环境限制，
+            // 与 CI Linux（标准内核支持）不同，按 EPERM 同款门控跳过。
+            Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => return,
+            Err(e) => panic!("bind_udp_endpoint(custom sockopt) failed: {e}"),
+        };
+        let mut val: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+        // SAFETY: 读回栈上 i32 选项，len 与类型一致。
+        let ret = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(ret, 0, "IP_TOS readable");
+        assert_eq!(val, 8, "udp 定向 customSockopt 必须落底（修复前读回 0 = 静默忽略，GH #253）");
+    }
 
     /// 最小 tracing 捕获订阅者（测试内本地件；`xray_frame::contract_assert::
     /// CaptureSubscriber` 无公开读数口，形状照抄其 `CaptureVisitor`）——断言
