@@ -612,8 +612,9 @@ async fn read_downlink(
 
 /// 连接中止闸等待（bd rjt2o）：闸已关时立即 Ready，否则挂起到关闸。
 ///
-/// **只搬运判定，不新造判定**——关闸决定由既有读侧 deadline 分支做（单一超时
-/// 账本，禁双份账，CLAUDE.md §3.5.6）。发送端全亡（桥已弃）按已关兜底。
+/// **只搬运判定，不新造判定**——关闸决定由既有读侧判定做（connIdle / 半窗
+/// deadline、真实读错；单一超时账本，禁双份账，CLAUDE.md §3.5.6）。发送端全亡
+/// （桥已弃）按已关兜底。
 /// 零分配、零拷贝；每批一次 `watch` poll（与同函数内已有的 `timeout()` 同量级）。
 async fn wait_abort(rx: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = rx.wait_for(|closed| *closed).await;
@@ -763,6 +764,18 @@ fn leg_read_err(leg: &'static str, bytes_done: u64, err: xray_buf::io::Error) ->
     LegExit::Err { err }
 }
 
+/// 真实读错 ⇒ 关中止闸，立刻取消对侧（GH #107）。Go 锚点：
+/// `common/task/task.go::Run` 收到首个 task 错误即返回 → `proxy/freedom/freedom.go`
+/// 的 `defer conn.Close()` 关掉对端连接，对向 `buf.Copy` 的阻塞 I/O 随之中断。
+///
+/// 只对 `LegExit::Err` 生效：干净 EOF 是 `LegExit::Eof`（半关闭要保留对侧到
+/// 窗口到期），写错只收敛本向（50074b2 语义），两者都不关闸。
+fn abort_on_leg_error(exit: &LegExit, abort_tx: &tokio::sync::watch::Sender<bool>) {
+    if matches!(exit, LegExit::Err { .. }) {
+        let _ = abort_tx.send(true);
+    }
+}
+
 /// 聚合腿终态：取**首个** IO 错误上浮（顺序固定 = 决定性），其余终态（含
 /// 超时/中止/级联）一律 `Ok(())`——与改造前「正常收尾一律 Ok」的返回值一致。
 fn first_leg_error(legs: impl IntoIterator<Item = LegExit>) -> io::Result<()> {
@@ -796,9 +809,10 @@ fn first_leg_error(legs: impl IntoIterator<Item = LegExit>) -> io::Result<()> {
 ///
 /// 双向桥接 dispatcher [`Link`] 与 AsyncRead+AsyncWrite stream。
 ///
-/// 与 [`bridge_link_with_stream`] 区别：两个方向独立运行到都完成，任一方向
-/// EOF/出错不会取消另一方向。 适配 VMess 这种请求方向提前 EOF（body chunk
-/// 终止符）但响应方向仍需续传的场景。
+/// 与 [`bridge_link_with_stream`] 区别：四条腿独立运行到都完成。干净 EOF 不
+/// 取消对向（只占用对向半关闭窗），适配 VMess 这种请求方向提前 EOF（body
+/// chunk 终止符）但响应方向仍需续传的场景；**真实 I/O 错误**则立刻关中止闸
+/// 取消对向（Go `task.Run` 首错即返 + `defer conn.Close()`，GH #107）。
 ///
 /// **8sum 解耦（方案 A）**：每方向 reader（只读）与 writer（只写）拆为独立
 /// async block，经 bounded mpsc（**按条目计**：每方向 64 条 MultiBuffer；
@@ -963,6 +977,8 @@ where
                             window = *down_done.borrow();
                             continue;
                         }
+                        // 对侧真实读错关闸（GH #107）：读等待本身也要能被取消。
+                        _ = wait_abort(&mut abort_rx) => break LegExit::Aborted,
                     },
                     Some(d) => {
                         // 半窗 = 「整连接 d 内零进展」：对向（下行）写腿每写出一批
@@ -988,6 +1004,8 @@ where
                                 let _ = abort_tx.send(true);
                                 break LegExit::IdleExpired;
                             },
+                            // 对侧真实读错关闸（GH #107）：读等待本身也要能被取消。
+                            _ = wait_abort(&mut abort_rx) => break LegExit::Aborted,
                         }
                     },
                 };
@@ -1014,7 +1032,11 @@ where
                         }
                     },
                     Ok(_) => break LegExit::Eof, // 正常 EOF（空块）
-                    Err(e) => break leg_read_err("up_read", bytes_done, e),
+                    Err(e) => {
+                        let exit = leg_read_err("up_read", bytes_done, e);
+                        abort_on_leg_error(&exit, &abort_tx);
+                        break exit;
+                    },
                 }
             };
             // ⚠️ store 必须早于本块结束（本块结束时 up_tx 才 drop → 写腿可能
@@ -1107,6 +1129,8 @@ where
                             window = *up_done.borrow();
                             continue;
                         }
+                        // 对侧真实读错关闸（GH #107）：读等待本身也要能被取消。
+                        _ = wait_abort(&mut abort_rx) => break LegExit::Aborted,
                     },
                     Some(d) => {
                         // 半窗 = 「整连接 d 内零进展」（bd zct77）：对向（上行）写腿
@@ -1131,6 +1155,8 @@ where
                                 let _ = abort_tx.send(true);
                                 break LegExit::IdleExpired;
                             },
+                            // 对侧真实读错关闸（GH #107）：读等待本身也要能被取消。
+                            _ = wait_abort(&mut abort_rx) => break LegExit::Aborted,
                         }
                     },
                 };
@@ -1154,7 +1180,11 @@ where
                         }
                     },
                     Ok(_) => break LegExit::Eof, // 正常 EOF（空块）
-                    Err(e) => break leg_read_err("down_read", bytes_done, e),
+                    Err(e) => {
+                        let exit = leg_read_err("down_read", bytes_done, e);
+                        abort_on_leg_error(&exit, &abort_tx);
+                        break exit;
+                    },
                 }
             };
             let _ = down_done_tx.send(Some(uplink_only));
@@ -3345,6 +3375,140 @@ mod tests {
             shuts.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "读错误收尾不得发有序结束信号"
+        );
+        let _ = dn_r;
+    }
+
+    /// GH #107：上行读腿真实 IO 错误 ⇒ 立刻关中止闸取消对向读腿，不得等下行
+    /// 空闲/半关闭窗到期。Go 锚点：`task.Run` 首错即返 + `defer conn.Close()`。
+    #[tokio::test]
+    async fn bridge_stream_full_up_read_err_cancels_blocked_downlink_reader() {
+        use std::time::Duration;
+
+        use xray_buf::{
+            io::{Error as BufError, Reader, Result as BufResult},
+            multi::MultiBuffer,
+        };
+        use xray_features::policy::TimeoutPolicy;
+
+        use crate::link::Link;
+
+        /// 读恒报 ConnectionReset 的 link.reader。
+        struct ResetReader;
+        impl Reader for ResetReader {
+            fn read_multi_buffer(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = BufResult<MultiBuffer>> + Send + '_>> {
+                Box::pin(std::future::ready(Err(BufError::ReadIo(std::io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "reset by peer",
+                )))))
+            }
+        }
+
+        let (dn_r, dn_w) = xray_buf::pipe::new();
+        let link = Link::new(Box::new(ResetReader), Box::new(dn_w));
+        // peer 保留 ⇒ 下行读恒 Pending（对端活着但不发数据）。
+        let (_peer, stream) = tokio::io::duplex(8192);
+        // 三个窗口都远超 1s 判据：修前只能等窗口到期，修后读错即刻取消对向。
+        let policy = TimeoutPolicy {
+            handshake: Duration::from_secs(5),
+            connection_idle: Duration::from_secs(30),
+            uplink_only: Duration::from_secs(30),
+            downlink_only: Duration::from_secs(30),
+        };
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            bridge_link_with_stream_full(
+                link,
+                Box::new(DuplexConnection::new(stream)) as Box<dyn Connection>,
+                &policy,
+            ),
+        )
+        .await
+        .expect("up read error must cancel the blocked downlink reader, not wait for a window");
+        assert_eq!(
+            res.expect_err("read-leg error must surface").kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        let _ = dn_r;
+    }
+
+    /// GH #107 对称面：下行读腿真实 IO 错误 ⇒ 取消被堵的上行读腿。
+    #[tokio::test]
+    async fn bridge_stream_full_down_read_err_cancels_blocked_uplink_reader() {
+        use std::time::Duration;
+
+        use xray_features::policy::TimeoutPolicy;
+
+        use crate::link::Link;
+
+        /// 读恒报 ConnectionReset 的 stream（出站连接）。
+        struct ResetConn;
+        impl tokio::io::AsyncRead for ResetConn {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset by peer")))
+            }
+        }
+        impl tokio::io::AsyncWrite for ResetConn {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Connection for ResetConn {
+            fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+
+            fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+                Ok(None)
+            }
+        }
+
+        // 上行 pipe 写入端保留 ⇒ link.reader 读恒 Pending。
+        let (up_r, _up_w) = xray_buf::pipe::new();
+        let (dn_r, dn_w) = xray_buf::pipe::new();
+        let link = Link::new(Box::new(up_r), Box::new(dn_w));
+        // 三个窗口都远超 1s 判据：修前只能等窗口到期，修后读错即刻取消对向。
+        let policy = TimeoutPolicy {
+            handshake: Duration::from_secs(5),
+            connection_idle: Duration::from_secs(30),
+            uplink_only: Duration::from_secs(30),
+            downlink_only: Duration::from_secs(30),
+        };
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            bridge_link_with_stream_full(link, ResetConn, &policy),
+        )
+        .await
+        .expect("down read error must cancel the blocked uplink reader, not wait for a window");
+        assert_eq!(
+            res.expect_err("read-leg error must surface").kind(),
+            io::ErrorKind::ConnectionReset
         );
         let _ = dn_r;
     }
