@@ -6,10 +6,14 @@
 //! - ALPN: `doq`（RFC 9250）。
 //! - 默认端口 853。
 //! - 自动接入 cache（实现 `CachedNameserver`）。
+//! - 域名上游：配置期保留原样，查询期经 [`crate::dial`] 的 resolver 现解析
+//!   （多候选顺序回退）；SNI/证书校验始终用配置的原始 hostname（Go `nameserver_quic.go`
+//!   `openConnection`：`tlsConfig.ServerName = s.destination.Address.String()`，`quic.DialAddr`
+//!   自行解析）。
 //!
 //! ## 跳过范围
 //!
-//! - 走 Xray routing/dispatcher 出口（直接用 quinn）
+//! - 走 Xray routing/dispatcher 出口（直接用 quinn；Go DoQ 无 dispatcher 接线）
 //! - 长连接/endpoint 复用（每次查询都新 endpoint+connection；ponytail：可后续加池化）
 
 use std::{
@@ -24,12 +28,13 @@ use hickory_proto::rr::RecordType;
 use quinn::{ClientConfig as QuinnClientConfig, Endpoint, crypto::rustls::QuicClientConfig};
 use skeleton_infra::fx::FxScope;
 use tokio_rustls::rustls::ClientConfig;
-use xray_common::net::address::Address;
+use xray_common::net::{destination::Destination, port::Port};
 use xray_frame::deadline::{Budget, BudgetDeadline};
 
 use crate::{
     cache_controller::CacheController,
     config::IpOption,
+    dial::{HostResolver, resolve_dest_addrs},
     dnscommon::{
         AtomicReqIdGen, IpRecord, ReqIdGen, build_dns_query, parse_dns_response,
         parsed_to_ip_record,
@@ -52,36 +57,42 @@ const DOQ_ALPN: &[u8] = b"doq";
 /// 结构与 `DotNameServer` 对称，区别：QUIC transport（quinn）替代 TCP+TLS。
 pub struct DoqNameServer {
     name: String,
-    addr: SocketAddr,
+    /// 远端 DNS 服务器（IP 直连；域名查询期现解析——与 DoT/TCP 同语义）。
+    /// 保留 `Destination` 而非 `SocketAddr`：hostname 必须活到拨号期做 SNI。
+    dest: Destination,
     server_name: String,
     tls_config: Arc<ClientConfig>,
     cache: Arc<CacheController>,
     client_ip: Vec<u8>,
     query_timeout: Duration,
     id_gen: AtomicReqIdGen,
+    /// 域名解析器（直连兜底路径）。
+    resolver: Arc<dyn HostResolver>,
 }
 
 impl DoqNameServer {
     #[must_use]
-    #[allow(clippy::too_many_arguments)] // Go NewServerClient 装配面 6 参直译，打包结构属 API 变更
+    #[allow(clippy::too_many_arguments)] // 装配面直译（Go NewServerClient + resolver 注入），打包结构属 API 变更
     pub fn new(
-        addr: SocketAddr,
+        dest: Destination,
         server_name: String,
         tls_config: Arc<ClientConfig>,
         cache: Arc<CacheController>,
         client_ip: Vec<u8>,
         query_timeout: Duration,
+        resolver: Arc<dyn HostResolver>,
     ) -> Self {
-        let name = format!("DoQ:{}", addr);
+        let name = format!("DoQ:{}:{}", dest.address(), dest.port());
         Self {
             name,
-            addr,
+            dest,
             server_name,
             tls_config,
             cache,
             client_ip,
             query_timeout,
             id_gen: AtomicReqIdGen::new(),
+            resolver,
         }
     }
 
@@ -90,22 +101,16 @@ impl DoqNameServer {
         server_name: String,
         tls_config: Arc<ClientConfig>,
     ) -> Result<Box<dyn Server>, DnsError> {
-        let socket_addr = match &ns.address {
-            Address::IPv4(v) => SocketAddr::new(IpAddr::V4(*v), ns.port),
-            Address::IPv6(v) => SocketAddr::new(IpAddr::V6(*v), ns.port),
-            other => {
-                return Err(DnsError::WireFormat(format!(
-                    "doq nameserver requires IP address, got: {other:?}"
-                )));
-            },
-        };
+        // 地址接受 IP 或域名（Go `NewQUICNameServer` 只做 `net.ParseAddress`，
+        // 不解析；域名留到拨号期，与 DoT/TCP 同语义）。
+        let dest = Destination::udp(ns.address.clone(), Port::new(ns.port));
         let timeout_dur = if ns.timeout_ms > 0 {
             Duration::from_millis(u64::from(ns.timeout_ms))
         } else {
             Duration::from_millis(4000)
         };
         let cache = Arc::new(CacheController::new(
-            format!("DoQ:{}", socket_addr),
+            format!("DoQ:{}:{}", dest.address(), dest.port()),
             ns.disable_cache.unwrap_or(false),
             ns.serve_stale.unwrap_or(false),
             ns.serve_expired_ttl.unwrap_or(0),
@@ -113,12 +118,13 @@ impl DoqNameServer {
         ));
         // P1-11：cleanup 不在配置期 spawn——启动期经 Server::start_managed_tasks 注册。
         Ok(Box::new(Arc::new(Self::new(
-            socket_addr,
+            dest,
             server_name,
             tls_config,
             cache,
             ns.client_ip.clone(),
             timeout_dur,
+            Arc::new(crate::dial::SystemHostResolver),
         ))))
     }
 
@@ -131,11 +137,12 @@ impl DoqNameServer {
         Ok(QuinnClientConfig::new(Arc::new(quic)))
     }
 
-    /// 创建 quinn client endpoint，bind 地址匹配 target 的 IP 族。
-    fn make_client_endpoint(&self) -> Result<Endpoint, DnsError> {
-        let bind_addr: SocketAddr = if self.addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }
-            .parse()
-            .map_err(|e| DnsError::WireFormat(format!("parse bind addr: {e}")))?;
+    /// 创建 quinn client endpoint，bind 地址匹配 `target` 的 IP 族。
+    fn make_client_endpoint(&self, target: SocketAddr) -> Result<Endpoint, DnsError> {
+        let bind_addr: SocketAddr =
+            if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }
+                .parse()
+                .map_err(|e| DnsError::WireFormat(format!("parse bind addr: {e}")))?;
 
         let mut endpoint = Endpoint::client(bind_addr)
             .map_err(|e| DnsError::WireFormat(format!("quinn endpoint: {e}")))?;
@@ -174,25 +181,57 @@ impl DoqNameServer {
             .map_err(|_| DnsError::WireFormat("query too large for DoQ".to_string()))?
             .to_be_bytes();
 
-        // TUN 接管的 DNS 服务器：Xray 自身上游查询拒拨（Go localdns
-        // client.go:99-103 同语义），防查询经 TUN 绕回自身。
-        if xray_transport::dns_skip::is_skipped_dns_query(self.addr) {
-            return Err(DnsError::SkipDnsServer(self.addr.to_string()));
-        }
-
-        let endpoint = self.make_client_endpoint()?;
-
-        // QUIC connect。
-        let connect_fut = endpoint
-            .connect(self.addr, &self.server_name)
-            .map_err(|e| DnsError::WireFormat(format!("doq connect initiate: {e}")))?;
-        let conn = deadline
-            .timeout(connect_fut)
+        // 域名现解析（IP 直连 = 单候选），解析与后续各阶段共享整条查询的绝对
+        // deadline。多候选按序回退（与 DoT/TCP 同一 dial 语义）：Go `quic.DialAddr`
+        // 只取 `net.ResolveUDPAddr` 的首地址，本仓沿用多地址回退，v6 优先不可达时
+        // 不致整体失败。
+        let addrs = deadline
+            .timeout(resolve_dest_addrs(&self.dest, self.resolver.as_ref()))
             .await
-            .map_err(|_| {
-                DnsError::WireFormat(format!("doq connect timeout after {:?}", self.query_timeout))
-            })?
-            .map_err(|e| DnsError::WireFormat(format!("doq connect: {e}")))?;
+            .map_err(|_| DnsError::WireFormat(format!("doq resolve {} timeout", self.dest)))?
+            .map_err(|e| DnsError::WireFormat(format!("doq resolve {}: {e}", self.dest)))?;
+
+        let mut failures: Vec<String> = Vec::new();
+        let mut skipped = 0usize;
+        let mut connected = None;
+        for target in addrs {
+            // TUN 接管的 DNS 服务器：Xray 自身上游查询拒拨（Go localdns
+            // client.go:99-103 同语义），跳过该候选试后续地址。
+            if xray_transport::dns_skip::is_skipped_dns_query(target) {
+                skipped += 1;
+                continue;
+            }
+            let endpoint = self.make_client_endpoint(target)?;
+            // QUIC connect：SNI/证书校验用配置的原始 hostname（`server_name`），
+            // 解析出的 IP 只作 socket 目标（Go `openConnection` 同语义）。
+            let connect_fut = endpoint
+                .connect(target, &self.server_name)
+                .map_err(|e| DnsError::WireFormat(format!("doq connect initiate: {e}")))?;
+            match deadline.timeout(connect_fut).await {
+                Ok(Ok(conn)) => {
+                    connected = Some(conn);
+                    break;
+                },
+                Ok(Err(e)) => failures.push(format!("{target}: {e}")),
+                Err(_) => failures
+                    .push(format!("{target}: connect timeout after {:?}", self.query_timeout)),
+            }
+        }
+        let conn = match connected {
+            Some(conn) => conn,
+            // 全部候选都是 TUN 接管的 DNS 服务器：保持跳过语义（不被路由系统当成
+            // 普通失败重试）。
+            None if failures.is_empty() && skipped > 0 => {
+                return Err(DnsError::SkipDnsServer(self.dest.to_string()));
+            },
+            None => {
+                return Err(DnsError::WireFormat(format!(
+                    "doq connect {} failed on all candidate(s): {}",
+                    self.dest,
+                    failures.join("; ")
+                )));
+            },
+        };
 
         // open bidirectional stream。
         let (mut send, mut recv) = deadline
@@ -335,9 +374,40 @@ mod tests {
     };
     use quinn::{ServerConfig as QuinnServerConfig, crypto::rustls::QuicServerConfig};
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use xray_common::net::address::Address;
 
     use super::*;
     use crate::config::IpOption;
+
+    /// IP 目标的 UDP `Destination`（测试构造用）。
+    fn udp_dest(addr: SocketAddr) -> Destination {
+        Destination::udp(Address::from(addr.ip()), Port::new(addr.port()))
+    }
+
+    /// 固定候选列表的解析器：不碰系统解析栈，域名候选可控。
+    struct StaticResolver(Vec<IpAddr>);
+
+    impl HostResolver for StaticResolver {
+        fn resolve(
+            &self,
+            _host: String,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send>> {
+            let addrs = self.0.clone();
+            Box::pin(async move { Ok(addrs) })
+        }
+    }
+
+    /// 恒失败的解析器（解析失败路径，不 panic）。
+    struct FailingResolver;
+
+    impl HostResolver for FailingResolver {
+        fn resolve(
+            &self,
+            _host: String,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send>> {
+            Box::pin(async move { Err(std::io::Error::other("getaddrinfo: name not found")) })
+        }
+    }
 
     /// 确保 rustls CryptoProvider 在并行测试中只初始化一次
     fn ensure_crypto_provider() {
@@ -453,12 +523,13 @@ mod tests {
             spawn_mock_doq_server("example.com.", vec![Ipv4Addr::new(10, 0, 0, 1)], 120).await;
 
         let ns = DoqNameServer::new(
-            addr,
+            udp_dest(addr),
             "localhost".to_string(),
             tls_config,
             Arc::new(CacheController::new("test", true, false, 0, 0)),
             Vec::new(),
             Duration::from_secs(5),
+            Arc::new(crate::dial::SystemHostResolver),
         );
         let rec = ns
             .query_once(
@@ -479,12 +550,13 @@ mod tests {
             spawn_mock_doq_server("z.com.", vec![Ipv4Addr::new(8, 8, 8, 8)], 60).await;
 
         let ns = DoqNameServer::new(
-            addr,
+            udp_dest(addr),
             "localhost".to_string(),
             tls_config,
             Arc::new(CacheController::new("test", true, false, 0, 0)),
             Vec::new(),
             Duration::from_secs(5),
+            Arc::new(crate::dial::SystemHostResolver),
         );
         let outcome = ns
             .send_query(
@@ -518,12 +590,13 @@ mod tests {
         );
 
         let ns = DoqNameServer::new(
-            addr,
+            udp_dest(addr),
             "localhost".to_string(),
             tls_config,
             Arc::new(CacheController::new("test", true, false, 0, 0)),
             Vec::new(),
             Duration::from_millis(500),
+            Arc::new(crate::dial::SystemHostResolver),
         );
         let outcome = ns
             .send_query(
@@ -564,12 +637,13 @@ mod tests {
         )
         .await;
         let ns = Arc::new(DoqNameServer::new(
-            addr,
+            udp_dest(addr),
             "localhost".to_string(),
             tls_config,
             Arc::new(CacheController::new("test", true, false, 0, 0)),
             Vec::new(),
             Duration::from_secs(1),
+            Arc::new(crate::dial::SystemHostResolver),
         ));
 
         let (elapsed, outcome) = timed_query(
@@ -590,5 +664,84 @@ mod tests {
             elapsed >= Duration::from_millis(900) && elapsed <= Duration::from_millis(1350),
             "total query deadline must be 1s, elapsed={elapsed:?}"
         );
+    }
+
+    /// GH #83：域名形式 DoQ 上游在**配置期**必须被接受（改前 `from_config`
+    /// 直接 `Err("doq nameserver requires IP address")`），且 hostname 保留在
+    /// 名字里——TLS SNI/证书校验取的是它，不能提前降成 IP。
+    #[test]
+    fn doq_domain_config_is_accepted() {
+        ensure_crypto_provider();
+        let ns = NameServerConfig {
+            address: Address::Domain("dns.example.com".to_string()),
+            port: 853,
+            ..Default::default()
+        };
+        let server = new_quic_name_server(
+            &ns,
+            "dns.example.com".to_string(),
+            xray_tls::utls::default_client_config(),
+        )
+        .expect("域名 DoQ 上游必须在配置期被接受");
+        assert_eq!(server.name(), "DoQ:dns.example.com:853");
+    }
+
+    /// GH #83：域名上游查询期现解析并连上 mock 上游。
+    ///
+    /// SNI 钉点：`server_name` = mock 证书 SAN（`localhost`），配置的域名只作
+    /// 解析目标。实现若拿解析结果当 SNI，证书校验会失败、本测试必红。
+    #[tokio::test]
+    async fn doq_domain_query_resolves_and_connects() {
+        let (addr, tls_config, _h) =
+            spawn_mock_doq_server("example.com.", vec![Ipv4Addr::new(10, 0, 0, 9)], 60).await;
+
+        let ns = DoqNameServer::new(
+            Destination::udp(
+                Address::Domain("dns.example.test".to_string()),
+                Port::new(addr.port()),
+            ),
+            "localhost".to_string(),
+            tls_config,
+            Arc::new(CacheController::new("test", true, false, 0, 0)),
+            Vec::new(),
+            Duration::from_secs(5),
+            Arc::new(StaticResolver(vec![addr.ip()])),
+        );
+        let rec = ns
+            .query_once(
+                "example.com.",
+                RecordType::A,
+                Budget::tokio().deadline(Duration::from_secs(5)),
+            )
+            .await
+            .expect("域名上游应解析并连上 mock");
+        assert_eq!(rec.ips, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))]);
+    }
+
+    /// GH #83：域名解析失败 → 可读错误（点名 host + resolve 阶段），不 panic。
+    #[tokio::test]
+    async fn doq_domain_resolve_failure_is_readable() {
+        ensure_crypto_provider();
+        let ns = DoqNameServer::new(
+            Destination::udp(Address::Domain("no-such-host.invalid".to_string()), Port::new(853)),
+            "no-such-host.invalid".to_string(),
+            xray_tls::utls::default_client_config(),
+            Arc::new(CacheController::new("test", true, false, 0, 0)),
+            Vec::new(),
+            Duration::from_secs(1),
+            Arc::new(FailingResolver),
+        );
+        let err = ns
+            .query_once(
+                "example.com.",
+                RecordType::A,
+                Budget::tokio().deadline(Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("解析失败必须报错");
+        let msg = err.to_string();
+        assert!(msg.contains("doq resolve"), "错误须点名解析阶段: {msg}");
+        assert!(msg.contains("no-such-host.invalid"), "错误须点名 host: {msg}");
+        assert!(msg.contains("name not found"), "错误须带底层原因: {msg}");
     }
 }

@@ -1158,12 +1158,13 @@ mod tests {
             default_qt,
         );
         let doq = DoqNameServer::new(
-            "127.0.0.1:853".parse().expect("addr"),
+            Destination::udp(Address::from(Ipv4Addr::LOCALHOST), Port::new(853)),
             "localhost".to_string(),
             Arc::clone(&tls),
             cache("t"),
             Vec::new(),
             default_qt,
+            Arc::clone(&resolver),
         );
         // DoH 缺省 5000ms ⇒ 派生 6s。
         let doh = DohNameServer::new(
