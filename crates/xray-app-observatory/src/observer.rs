@@ -752,14 +752,32 @@ mod tests {
         assert_eq!(tags, vec!["proxy1", "proxy2"]);
     }
 
+    /// 读到请求头结束（`\r\n\r\n`）为止，返回整段请求字节。
+    ///
+    /// 必须读满：nav 浏览器头把请求撑到 700B 以上，只读半个请求就回响应
+    /// + drop 会因未读数据而发 RST，把响应字节一起吞掉。
+    async fn read_request_head(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let n = sock.read(&mut chunk).await.expect("read mock request");
+            if n == 0 {
+                return head;
+            }
+            head.extend_from_slice(&chunk[..n]);
+            if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                return head;
+            }
+        }
+    }
+
     /// bd f23r：HttpProbeExecutor 经真实 HTTP echo server 探测——验证
     /// 探测读响应 + 写入请求路径都走真实 TCP（不依赖 mock）。
     #[tokio::test]
     async fn http_probe_executor_runs_against_echo_server() {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
-        };
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -767,15 +785,13 @@ mod tests {
             "http-probe-executor-runs-against-echo-server-accept",
             async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 512];
-                let n = sock.read(&mut buf).await.unwrap();
-                // 任何 HTTP/1.1 请求 → 返 200 即可。
+                // 任何完整 HTTP/1.1 请求 → 返 200 即可。
+                let _request = read_request_head(&mut sock).await;
                 sock.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
                 )
                 .await
                 .unwrap();
-                let _ = n;
             },
         );
 
@@ -786,6 +802,56 @@ mod tests {
         assert!(result.alive, "expected alive probe, got: {:?}", result);
         assert!(result.delay >= 0);
         server.await.unwrap();
+    }
+
+    /// GH #335 验收：真实 TCP 路径上 plain 探测请求带 Go nav 浏览器头，
+    /// 且探测结果判定不因新增头而变（server 按头分流，浏览器形态 → 204）。
+    #[tokio::test]
+    async fn http_probe_request_matches_go_navigation_headers() {
+        use tokio::{net::TcpListener, sync::oneshot};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let server = xray_common::testing::spawn(
+            "http-probe-request-carries-go-navigation-headers-accept",
+            async move {
+                use tokio::io::AsyncWriteExt as _;
+
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let request = read_request_head(&mut sock).await;
+                let shaped =
+                    String::from_utf8_lossy(&request).contains("\r\nSec-Fetch-Mode: navigate");
+                let status = if shaped { "204 No Content" } else { "403 Forbidden" };
+                sock.write_all(
+                    format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+                let _ = sock.shutdown().await;
+                let _ = tx.send(request);
+            },
+        );
+
+        let cfg = ObservatoryConfig {
+            probe_url: format!("http://{addr}/generate_204"),
+            ..Default::default()
+        };
+        let exec = HttpProbeExecutor::from_config(&cfg);
+        let result = tokio::task::spawn_blocking(move || exec.probe("test-tag"))
+            .await
+            .expect("spawn_blocking should not panic");
+        assert!(result.alive, "expected alive probe, got={result:?}");
+
+        let request = String::from_utf8(rx.await.expect("server captured request")).unwrap();
+        server.await.unwrap();
+        assert!(request.starts_with("GET http://"), "{request}");
+        // Host 只写 hostname（请求行是 absolute-form，authority 在请求行里）；
+        // 显式端口进 Host 的差异属另一票，本票只对齐头 profile（GH #335 评论）。
+        assert!(request.contains("\r\nHost: 127.0.0.1\r\n"), "{request}");
+        assert!(request.contains("\r\nUser-Agent: Mozilla/5.0 "), "{request}");
+        assert!(request.contains("\r\nAccept: text/html,"), "{request}");
+        assert!(request.contains("\r\nSec-Fetch-Mode: navigate\r\n"), "{request}");
     }
 
     /// qyo6：probe_tags 按 enable_concurrency 分支。
@@ -1225,7 +1291,53 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// 状态行上限（含在 [`MAX_HEAD_BYTES`] 之内再收紧）。
 const MAX_STATUS_LINE_BYTES: usize = 8 * 1024;
 
+/// 探测请求字节：请求行 + `Host` / `Connection: close` + Go 浏览器导航头。
+///
+/// 头集合来自 Go 两条探测路径共用的 `utils.TryDefaultHeadersWith(req.Header, "nav")`
+/// （`observer.go:182`、`burst/ping.go:65`）：UA / Sec-CH-UA / Accept / Accept-Language /
+/// Sec-Fetch-* 等。缺这组头时 CDN/WAF 按非浏览器请求 403 / challenge，探测误判 dead（GH #335）。
+///
+/// 头顺序逐字节对齐 Go `Request.write`：`Host` / `User-Agent` 单独先写
+/// （`request.go:98/115`），其余头按名排序（`header.go::writeSubset`）。
+fn probe_request_bytes(method: &str, url: &str, host: &str) -> String {
+    let mut headers = vec![
+        ("Host".to_string(), host.to_string()),
+        ("Connection".to_string(), "close".to_string()),
+    ];
+    xray_common::browser::try_default_headers_with(&mut headers, "nav");
+
+    let user_agent = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("User-Agent"))
+        .map(|(_, value)| value.clone());
+    let mut rest = headers
+        .into_iter()
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("Host") && !name.eq_ignore_ascii_case("User-Agent")
+        })
+        .collect::<Vec<_>>();
+    rest.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = format!("{method} {url} HTTP/1.1\r\nHost: {host}\r\n");
+    if let Some(user_agent) = user_agent {
+        out.push_str("User-Agent: ");
+        out.push_str(&user_agent);
+        out.push_str("\r\n");
+    }
+    for (name, value) in rest {
+        out.push_str(&name);
+        out.push_str(": ");
+        out.push_str(&value);
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    out
+}
+
 /// 在已建立的连接上完成一次 HTTP 探测请求（write + 读完整响应头）。
+///
+/// 请求头由 [`probe_request_bytes`] 构造（含 Go nav 浏览器头）。plain 与
+/// burst 共用这一构造——Go 两侧都调 `TryDefaultHeadersWith(..., "nav")`。
 ///
 /// 对齐 Go `http.Client.Do` 语义：状态行 + 全部头字段解析到结尾 CRLFCRLF
 /// 才算请求成功（Go `net/http` 在 `ReadResponse` 完成前不返回 Response，
@@ -1248,7 +1360,7 @@ async fn http_probe_io<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let request = format!("{method} {url} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let request = probe_request_bytes(method, url, host);
     tokio::time::timeout_at(deadline, stream.write_all(request.as_bytes()))
         .await
         .map_err(|_| "probe write timeout".to_string())?
@@ -1975,6 +2087,8 @@ mod head_parse_tests {
     struct MockStream {
         parts: Vec<Part>,
         pos: usize,
+        /// 客户端写入的请求字节（`poll_write` 累积，供请求头断言）。
+        written: Vec<u8>,
     }
 
     impl AsyncRead for MockStream {
@@ -2010,10 +2124,11 @@ mod head_parse_tests {
 
     impl AsyncWrite for MockStream {
         fn poll_write(
-            self: Pin<&mut Self>,
+            mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
+            self.written.extend_from_slice(buf);
             Poll::Ready(Ok(buf.len()))
         }
 
@@ -2048,7 +2163,7 @@ mod head_parse_tests {
     ) -> Result<(), String> {
         use skeleton::clock::Clock as _;
 
-        let mut stream = MockStream { parts, pos: 0 };
+        let mut stream = MockStream { parts, pos: 0, written: Vec::new() };
         // 时钟唯一源 = skeleton::clock（clippy 719 约束），同生产站点。
         let deadline =
             tokio::time::Instant::from_std(skeleton::clock::SystemClock.now_instant()) + budget;
@@ -2066,6 +2181,97 @@ mod head_parse_tests {
 
     fn data(bytes: &[u8]) -> Part {
         Part::Data(bytes.to_vec())
+    }
+
+    /// 发一次探测，取回客户端写出的请求字节（响应侧直接 EOF，不看探测结果）。
+    async fn request_bytes(method: &str) -> String {
+        use skeleton::clock::Clock as _;
+
+        let mut stream = MockStream { parts: Vec::new(), pos: 0, written: Vec::new() };
+        let deadline = tokio::time::Instant::from_std(skeleton::clock::SystemClock.now_instant())
+            + std::time::Duration::from_secs(5);
+        let _ = http_probe_io(
+            &mut stream,
+            method,
+            "http://example.com/",
+            "example.com",
+            deadline,
+            false,
+            false,
+        )
+        .await;
+        String::from_utf8(stream.written).expect("请求头全为 ASCII")
+    }
+
+    /// GH #335：探测请求头 = Go `TryDefaultHeadersWith(header, "nav")` 的浏览器
+    /// 导航头全套（名与值逐项对齐），且 `Host` / `Connection` 不重复。
+    ///
+    /// Go plain observatory（`observer.go:182`）与 burst healthping
+    /// （`burst/ping.go:65`）对**任意配置 method** 都套同一 nav profile，故逐个 method 断言。
+    #[tokio::test]
+    async fn request_carries_go_navigation_headers() {
+        for method in ["GET", "HEAD", "POST"] {
+            let request = request_bytes(method).await;
+            let head = request
+                .strip_suffix("\r\n\r\n")
+                .unwrap_or_else(|| panic!("{method}: 请求必须以空行结束: {request:?}"));
+            let mut lines = head.split("\r\n");
+            assert_eq!(
+                lines.next().unwrap(),
+                format!("{method} http://example.com/ HTTP/1.1"),
+                "{method}: 请求行"
+            );
+            let headers: Vec<&str> = lines.collect();
+            let names: Vec<&str> = headers.iter().map(|l| l.split(':').next().unwrap()).collect();
+            assert_eq!(
+                names,
+                [
+                    "Host",
+                    "User-Agent",
+                    "Accept",
+                    "Accept-Language",
+                    "Cache-Control",
+                    "Connection",
+                    "DNT",
+                    "Priority",
+                    "Sec-CH-UA",
+                    "Sec-CH-UA-Mobile",
+                    "Sec-CH-UA-Platform",
+                    "Sec-Fetch-Dest",
+                    "Sec-Fetch-Mode",
+                    "Sec-Fetch-Site",
+                    "Sec-Fetch-User",
+                    "Upgrade-Insecure-Requests",
+                ],
+                "{method}: 头名集合/顺序必须与 Go nav profile 一致（且无重复）"
+            );
+            let value = |name: &str| {
+                headers
+                    .iter()
+                    .find_map(|l| l.strip_prefix(&format!("{name}: ")))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| panic!("{method}: 缺头 {name}\n{request}"))
+            };
+            assert_eq!(value("Host"), "example.com");
+            assert_eq!(value("Connection"), "close");
+            assert_eq!(value("Accept-Language"), "en-US,en;q=0.9");
+            assert_eq!(value("Cache-Control"), "max-age=0");
+            assert_eq!(value("DNT"), "1");
+            assert_eq!(value("Priority"), "u=0, i");
+            assert_eq!(value("Sec-CH-UA-Mobile"), "?0");
+            assert_eq!(value("Sec-CH-UA-Platform"), "\"Windows\"");
+            assert_eq!(value("Sec-Fetch-Dest"), "document");
+            assert_eq!(value("Sec-Fetch-Mode"), "navigate");
+            assert_eq!(value("Sec-Fetch-Site"), "none");
+            assert_eq!(value("Sec-Fetch-User"), "?1");
+            assert_eq!(value("Upgrade-Insecure-Requests"), "1");
+            assert_eq!(
+                value("Accept"),
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+            );
+            assert_eq!(value("User-Agent"), xray_common::browser::build_user_agent("chrome"));
+            assert_eq!(value("Sec-CH-UA"), xray_common::browser::chrome_sec_ch_ua());
+        }
     }
 
     #[tokio::test]
