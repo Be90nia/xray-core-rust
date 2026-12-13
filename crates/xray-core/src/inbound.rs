@@ -872,8 +872,9 @@ pub(crate) async fn serve_mixed_conn<S>(
                     return;
                 },
             };
-            // bd 2b1c：access 带 from（process/source 规则 + access log 来源）
-            let access = http_inbound_access(&stream, peer);
+            // bd 2b1c：access 带 from（process/source 规则 + access log 来源）；
+            // 认证身份与 userLevel 一并挂上（Go server.go:94,96-98,127）
+            let access = http_access_identity(http_inbound_access(&stream, peer), &http_cfg, &hs);
             if !hs.method.eq_ignore_ascii_case("CONNECT") {
                 // P1-1：此分支此前只处理一个请求就断连，与响应头写出的
                 // keep-alive 承诺矛盾；plain 处置语义与 serve_http 同款。
@@ -967,8 +968,10 @@ pub async fn serve_http(
                         },
                     };
                     // 2. Plain HTTP proxy（GET/POST 等）
-                    // bd 2b1c：access 必须带 from（process/source 规则 + access log 来源）
-                    let access = http_inbound_access(&stream, peer);
+                    // bd 2b1c：access 必须带 from（process/source 规则 + access log 来源）；
+                    // 认证身份与 userLevel 一并挂上（Go server.go:94,96-98,127）
+                    let access =
+                        http_access_identity(http_inbound_access(&stream, peer), &config, &hs);
                     if !hs.method.eq_ignore_ascii_case("CONNECT") {
                         // ft58 S1 keep-alive：成功转发后不关连接，按响应可定界性与客户端
                         // close 语义回循环读下一请求（Go server.go Start + errWaitAnother；
@@ -1028,6 +1031,22 @@ fn http_inbound_access<S: InboundConnMeta>(
         },
         ..Default::default()
     }
+}
+
+/// HTTP 认证身份挂进 access（Go `ProcessWithFirstbyte`：`inbound.Name = "http"`
+/// 与 `inbound.User.Level = config.UserLevel` 无条件设置，认证成功后再
+/// `inbound.User.Email = user`——proxy/http/server.go:94,96-98,127）。匿名连接
+/// 同样带配置层级：dispatcher 的 `ForLevel(level)` 决定会话 pipe 容量/idle，
+/// 与是否认证无关（此前恒 0 ⇒ 按 level 配的会话策略静默失效）。
+fn http_access_identity(
+    mut access: xray_app_dispatcher::AccessContext,
+    config: &HttpServerConfig,
+    hs: &HandshakeResult,
+) -> xray_app_dispatcher::AccessContext {
+    access.inbound_name = "http".to_string();
+    access.level = config.user_level;
+    access.email = hs.user.clone().unwrap_or_default();
+    access
 }
 
 /// plain HTTP keep-alive 连接处置（对应 Go `handlePlainHTTP` 返回值语义）。
@@ -10749,6 +10768,7 @@ mod tests {
             target: "http://1.2.3.4/".into(),
             http_version: xray_proxy_http::server::HttpVersion::H11,
             headers: HashMap::new(),
+            user: None,
         };
         tokio::spawn(async move {
             handle_plain_http(
@@ -10825,6 +10845,7 @@ mod tests {
             target: "http://1.2.3.4/".into(),
             http_version: xray_proxy_http::server::HttpVersion::H11,
             headers: HashMap::new(),
+            user: None,
         };
         // 模拟生产形态：入站 accept 时挂上的 raw fd + YES 信号（http_inbound_access）。
         // 可连对象复用监听 addr（新连接入 backlog，无人 accept，随 listener drop 消亡）。
@@ -10898,6 +10919,7 @@ mod tests {
             target: "http://1.2.3.4/".into(),
             http_version: xray_proxy_http::server::HttpVersion::H11,
             headers: HashMap::new(),
+            user: None,
         };
         tokio::spawn(async move {
             handle_plain_http(
@@ -11309,6 +11331,7 @@ mod tests {
             target: "http://1.2.3.4/".into(),
             http_version: xray_proxy_http::server::HttpVersion::H11,
             headers: HashMap::new(),
+            user: None,
         };
         tokio::spawn(async move {
             handle_plain_http(
@@ -11666,6 +11689,297 @@ mod tests {
             test_plugin_ctx("http"),
         ));
         proxy_addr
+    }
+
+    /// access 捕获槽：最近一次 dispatch 收到的入站上下文（未发生 = None）。
+    type CapturedAccess = Arc<std::sync::Mutex<Option<xray_app_dispatcher::AccessContext>>>;
+
+    /// GH #617 桩：记录 dispatch 收到的 access（入站身份挂载断言面）。
+    #[derive(Debug)]
+    struct CaptureAccessDispatch(CapturedAccess);
+
+    impl xray_app_dispatcher::DispatchHandler for CaptureAccessDispatch {
+        fn tag(&self) -> &str {
+            "capture"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            _link: Link,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            // serve_http 一律经 dispatch_with_access 调用
+            Box::pin(async {})
+        }
+
+        fn dispatch_with_access(
+            &self,
+            _dest: &Destination,
+            _link: Link,
+            access: xray_app_dispatcher::AccessContext,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            *self.0.lock().unwrap() = Some(access);
+            Box::pin(async {})
+        }
+    }
+
+    /// GH #617 夹具：带配置的 serve_http 实例 + access 捕获槽。
+    async fn spawn_http_proxy_with_access_capture(
+        config: HttpServerConfig,
+    ) -> (std::net::SocketAddr, CapturedAccess) {
+        let seen: CapturedAccess = Arc::new(std::sync::Mutex::new(None));
+        let handler = Arc::new(CaptureAccessDispatch(Arc::clone(&seen)));
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(handler as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_http(
+            listener,
+            ohm,
+            Arc::new(config),
+            Some(std::time::Duration::from_secs(5)),
+            test_plugin_ctx("http"),
+        ));
+        (proxy_addr, seen)
+    }
+
+    /// 等 dispatch 落地（5s 上限；未落地即断言失败，不留静默跳过）。
+    async fn wait_access_captured(seen: &CapturedAccess) -> xray_app_dispatcher::AccessContext {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(access) = seen.lock().unwrap().clone() {
+                return access;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "http dispatch never ran");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// 经代理发一条请求并读回响应（5s 上限：把挂死变成指名失败）。
+    async fn exchange_through_proxy(
+        proxy: std::net::SocketAddr,
+        request: &str,
+    ) -> (u16, String, Vec<u8>) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            read_http_response_for_test(&mut client).await
+        })
+        .await
+        .expect("proxy exchange completes within 5s")
+    }
+
+    /// GH #617：CONNECT 认证成功后 username 进 access.email，level 取
+    /// `config.UserLevel`，inbound name 为 "http"（Go server.go:94,96-98,127）。
+    /// 两个账号各自生效 = 身份不是全局共享态。
+    #[tokio::test]
+    async fn serve_http_attributes_each_authenticated_user_with_user_level() {
+        let config = HttpServerConfig {
+            accounts: HashMap::from([
+                ("alice".to_string(), "a".to_string()),
+                ("bob".to_string(), "b".to_string()),
+            ]),
+            allow_transparent: false,
+            user_level: 7,
+        };
+        let (proxy_addr, seen) = spawn_http_proxy_with_access_capture(config).await;
+        for (auth, user) in [("YWxpY2U6YQ==", "alice"), ("Ym9iOmI=", "bob")] {
+            let request = format!(
+                "CONNECT 1.2.3.4:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+            );
+            let (status, _, _) = exchange_through_proxy(proxy_addr, &request).await;
+            assert_eq!(status, 200);
+            let access = wait_access_captured(&seen).await;
+            assert_eq!(access.email, user);
+            assert_eq!(access.level, 7);
+            assert_eq!(access.inbound_name, "http");
+            *seen.lock().unwrap() = None;
+        }
+    }
+
+    /// GH #617：匿名（未配 accounts）仍带配置的 userLevel；客户端自带的凭据头
+    /// 不构成身份（Go 仅在 `len(Accounts) > 0` 时解析凭据）。
+    #[tokio::test]
+    async fn serve_http_anonymous_session_keeps_configured_user_level() {
+        let config = HttpServerConfig { user_level: 3, ..HttpServerConfig::default() };
+        let (proxy_addr, seen) = spawn_http_proxy_with_access_capture(config).await;
+        let request =
+            "CONNECT 1.2.3.4:443 HTTP/1.1\r\nProxy-Authorization: Basic bm9ib2R5Om5v\r\n\r\n";
+        let (status, _, _) = exchange_through_proxy(proxy_addr, request).await;
+        assert_eq!(status, 200);
+        let access = wait_access_captured(&seen).await;
+        assert_eq!(access.email, "");
+        assert_eq!(access.level, 3);
+        assert_eq!(access.inbound_name, "http");
+    }
+
+    /// GH #617：认证失败绝不装载身份（407 且 dispatch 从未发生）。
+    #[tokio::test]
+    async fn serve_http_failed_auth_never_installs_identity() {
+        let config = HttpServerConfig {
+            accounts: HashMap::from([("alice".to_string(), "a".to_string())]),
+            allow_transparent: false,
+            user_level: 7,
+        };
+        let (proxy_addr, seen) = spawn_http_proxy_with_access_capture(config).await;
+        // "wrong:creds" 不在账号表
+        let request = "CONNECT 1.2.3.4:443 HTTP/1.1\r\n\
+                       Proxy-Authorization: Basic d3Jvbmc6Y3JlZHM=\r\n\r\n";
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            let (status, head, _) = read_http_response_for_test(&mut client).await;
+            let eof = client.read_to_end(&mut Vec::new()).await.unwrap();
+            (status, head, eof)
+        })
+        .await
+        .expect("407 exchange completes within 5s");
+        assert_eq!(outcome.0, 407, "got: {}", outcome.1);
+        // 读到 EOF = 服务端连接任务已收尾，此后再查捕获槽（不靠 sleep 赌时序）。
+        assert_eq!(outcome.2, 0, "407 之后不应再有字节");
+        assert!(seen.lock().unwrap().is_none(), "failed auth must not reach dispatch");
+    }
+
+    /// GH #617：仅 level 7 开 per-user 流量统计门的 policy manager（等价配置
+    /// `policy.levels."7".stats { userUplink, userDownlink }`）。
+    struct LevelSevenUserStatsPolicy;
+
+    impl xray_features::policy::PolicyManager for LevelSevenUserStatsPolicy {
+        fn policy_for_level(&self, level: u32) -> xray_features::policy::Policy {
+            let mut policy = xray_features::policy::Policy::default();
+            if level == 7 {
+                policy.stats.user_uplink = true;
+                policy.stats.user_downlink = true;
+            }
+            policy
+        }
+
+        fn for_system(&self) -> xray_features::policy::SystemStats {
+            xray_features::policy::SystemStats::default()
+        }
+    }
+
+    /// GH #617 生产链路夹具：serve_http → InboundDispatchHandler → 真实
+    /// DefaultDispatcher（出站 = DialDispatch 真拨上游）。
+    /// 返回 (代理地址, 统计管理器)。
+    async fn spawn_http_proxy_through_dispatcher(
+        config: HttpServerConfig,
+    ) -> (std::net::SocketAddr, Arc<xray_app_stats::Manager>) {
+        let stats = Arc::new(xray_app_stats::Manager::new_running());
+        let outbound = Arc::new(SimpleOhm::new());
+        let dial = Arc::new(DialDispatch) as Arc<dyn xray_app_dispatcher::DispatchHandler>;
+        outbound.set_default(dial);
+        let mut dispatcher = xray_app_dispatcher::DefaultDispatcher::new();
+        dispatcher.stats = Some(stats.clone());
+        dispatcher.set_policy_manager(Arc::new(LevelSevenUserStatsPolicy));
+        dispatcher.init(
+            &xray_app_dispatcher::Config::default(),
+            outbound,
+            None,
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        let handler = Arc::new(crate::wiring::InboundDispatchHandler::new(
+            Arc::new(dispatcher),
+            xray_app_dispatcher::default::SniffingRequest::default(),
+            "http-in",
+        ));
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(handler as Arc<dyn xray_app_dispatcher::DispatchHandler>);
+        let listener = InboundTcpListener::bind(
+            "127.0.0.1:0",
+            xray_transport::sockopt::SocketOptions::default(),
+        )
+        .await
+        .unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_http(
+            listener,
+            ohm,
+            Arc::new(config),
+            Some(std::time::Duration::from_secs(5)),
+            test_plugin_ctx("http"),
+        ));
+        (proxy_addr, stats)
+    }
+
+    /// `user>>>{user}>>>traffic>>>{direction}` 计数值；未注册返回 None。
+    fn user_traffic(stats: &xray_app_stats::Manager, user: &str, direction: &str) -> Option<i64> {
+        let name = format!("user>>>{user}>>>traffic>>>{direction}");
+        let counter = xray_features::stats::Manager::get_counter(stats, &name)?;
+        Some(xray_features::stats::Counter::value(counter.as_ref()))
+    }
+
+    /// 断言 `user>>>{user}>>>traffic>>>` 的上/下行计数器都已累加（已注册且 > 0）。
+    fn assert_user_traffic_counted(stats: &xray_app_stats::Manager, user: &str) {
+        for direction in ["uplink", "downlink"] {
+            let count = user_traffic(stats, user, direction);
+            assert!(count.is_some_and(|n| n > 0), "user {user} {direction}: {count:?}");
+        }
+    }
+
+    /// 经 HTTP 代理发一条带 Basic 凭据的 plain GET，返回 (状态码, 响应体)。
+    async fn plain_get_through_proxy(
+        proxy: std::net::SocketAddr,
+        upstream: std::net::SocketAddr,
+        auth: &str,
+    ) -> (u16, Vec<u8>) {
+        let request = format!(
+            "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+             Proxy-Authorization: Basic {auth}\r\n\r\n",
+            upstream.port(),
+            upstream.port()
+        );
+        let (status, _, body) = exchange_through_proxy(proxy, &request).await;
+        (status, body)
+    }
+
+    /// GH #617 生产链路：认证身份与 userLevel 经 InboundDispatchHandler 进入真实
+    /// DefaultDispatcher，决定 per-user 统计（Go getLink：`ForLevel(User.Level).Stats`
+    /// 开门 + `User.Email` 命名计数器，app/dispatcher/default.go:161-185）。
+    /// - level 7：alice / bob 各自累加到自己的 `user>>>{email}>>>traffic>>>` 计数器；
+    /// - 同一账号配 `userLevel: 0`：默认档未开 user 统计，计数器不注册；
+    /// - 错误凭据 ⇒ 407，不产生任何 user 计数器。
+    #[tokio::test]
+    async fn serve_http_identity_and_user_level_reach_dispatcher_user_stats() {
+        let (upstream, _) = spawn_http_upstream_for_test().await;
+        let config = HttpServerConfig {
+            accounts: HashMap::from([
+                ("alice".to_string(), "a".to_string()),
+                ("bob".to_string(), "b".to_string()),
+            ]),
+            allow_transparent: false,
+            user_level: 7,
+        };
+        let (proxy, stats) = spawn_http_proxy_through_dispatcher(config).await;
+        for (auth, user) in [("YWxpY2U6YQ==", "alice"), ("Ym9iOmI=", "bob")] {
+            let (status, body) = plain_get_through_proxy(proxy, upstream, auth).await;
+            assert_eq!(status, 200, "{user}");
+            assert_eq!(body, b"/x", "{user}");
+            assert_user_traffic_counted(&stats, user);
+        }
+        // "wrong:creds" 不在账号表：407，且没有以它命名的计数器
+        let (status, _) = plain_get_through_proxy(proxy, upstream, "d3Jvbmc6Y3JlZHM=").await;
+        assert_eq!(status, 407);
+        assert_eq!(user_traffic(&stats, "wrong", "uplink"), None);
+
+        // 同一账号、userLevel 0：0 档策略未开 user 统计 ⇒ 流量照常转发但不计数
+        let config = HttpServerConfig {
+            accounts: HashMap::from([("alice".to_string(), "a".to_string())]),
+            allow_transparent: false,
+            user_level: 0,
+        };
+        let (proxy, stats) = spawn_http_proxy_through_dispatcher(config).await;
+        let (status, body) = plain_get_through_proxy(proxy, upstream, "YWxpY2U6YQ==").await;
+        assert_eq!(status, 200);
+        assert_eq!(body, b"/x");
+        assert_eq!(user_traffic(&stats, "alice", "uplink"), None);
+        assert_eq!(user_traffic(&stats, "alice", "downlink"), None);
     }
 
     /// 脚本化上游：按 CL/chunked 定界精确解析一条请求，记录**请求头块原文**

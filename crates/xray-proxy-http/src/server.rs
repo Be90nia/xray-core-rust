@@ -77,6 +77,9 @@ pub struct HandshakeResult {
     /// 解析出的 headers（key 全小写）。同名多值保留（对齐 Go `http.Header`
     /// `map[string][]string`——双 Cookie 等逐行转发，不折叠丢失）。
     pub headers: HashMap<String, Vec<String>>,
+    /// 认证通过的用户名（Go `inbound.User.Email = user`，server.go:127）。
+    /// 未配置 accounts（匿名）时为 `None`；认证失败不会返回握手结果。
+    pub user: Option<String>,
 }
 
 /// Hop-by-hop headers（RFC 7230 §6.1）+ 代理专有 header——转发时移除。
@@ -395,6 +398,10 @@ pub fn build_forwarded_request(
 /// HTTP proxy inbound 服务器。
 ///
 /// 切片2：listen + accept + HTTP CONNECT handshake + 认证。
+///
+/// 身份与策略归因不在本 listener：它直连上游、无 dispatcher，`user_level` 在此不消费。
+/// 生产入口（`xray-core` 的 `serve_http`，经 `build_http_inbound` 装配）按 userLevel 取
+/// 握手超时与 per-level 会话策略，并用 [`HandshakeResult::user`] 挂认证用户。
 pub struct HttpServer {
     tag: String,
     config: ServerConfig,
@@ -1441,22 +1448,25 @@ where
         Err(e) => return Err(e),
     };
 
-    // 3. 认证（如配置了 accounts）
+    // 3. 认证（如配置了 accounts）。通过后保留用户名，身份随会话进 dispatch
+    // （Go `inbound.User.Email = user`，server.go:127）。
+    let mut user = None;
     if !config.accounts.is_empty() {
-        let auth_ok = headers
+        let authenticated = headers
             .get("proxy-authorization")
             .and_then(|vals| vals.first())
             .and_then(|v| parse_basic_auth(v))
-            .map(|(user, pass)| config.has_account(&user, &pass))
-            .unwrap_or(false);
-        if !auth_ok {
+            .filter(|(name, pass)| config.has_account(name, pass))
+            .map(|(name, _)| name);
+        let Some(name) = authenticated else {
             stream
                 .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\n\r\n")
                 .await?;
             return Err(HttpProxyError::AuthFailed(
                 "invalid or missing Proxy-Authorization".into(),
             ));
-        }
+        };
+        user = Some(name);
     }
 
     // 4. 解析 dest（Go `Process`：`defaultPort = 80`，`strings.EqualFold(URL.Scheme, "https")` →
@@ -1506,7 +1516,7 @@ where
         stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
     }
 
-    Ok(HandshakeResult { dest, method, target, http_version, headers })
+    Ok(HandshakeResult { dest, method, target, http_version, headers, user })
 }
 
 /// 读请求行 + headers（握手第 1-2 步）。
@@ -2284,6 +2294,40 @@ mod tests {
         assert!(result.is_err());
         assert!(resp.contains("407"), "got: {resp}");
         assert!(resp.contains("Proxy-Authenticate"));
+    }
+
+    /// GH #617：认证通过的用户名随握手结果返回（Go `inbound.User.Email = user`），
+    /// 两个账号各自取出自己的名字 = 身份不是连接间共享态。
+    #[tokio::test]
+    async fn handshake_returns_authenticated_username() {
+        let mut cfg = ServerConfig::default();
+        cfg.accounts.insert("alice".into(), "a".into());
+        cfg.accounts.insert("bob".into(), "b".into());
+        for (auth, user) in [("YWxpY2U6YQ==", "alice"), ("Ym9iOmI=", "bob")] {
+            let request = format!(
+                "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+            );
+            let (_, result) = tcp_handshake(request.as_bytes(), cfg.clone()).await;
+            assert_eq!(result.unwrap().user.as_deref(), Some(user));
+        }
+    }
+
+    /// GH #617：未配置 accounts 的匿名连接不装载身份。
+    #[tokio::test]
+    async fn handshake_anonymous_has_no_user() {
+        let req = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+        let (_, result) = tcp_handshake(req, ServerConfig::default()).await;
+        assert_eq!(result.unwrap().user, None);
+    }
+
+    /// GH #617：认证失败是显式 AuthFailed（407 已写出），不返回任何握手结果。
+    #[tokio::test]
+    async fn handshake_invalid_auth_is_auth_failed() {
+        let req = b"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic d3Jvbmc6Y3JlZHM=\r\n\r\n";
+        let mut cfg = ServerConfig::default();
+        cfg.accounts.insert("user".into(), "pass".into());
+        let (_, result) = tcp_handshake(req, cfg).await;
+        assert!(matches!(result, Err(HttpProxyError::AuthFailed(_))));
     }
 
     #[tokio::test]
@@ -3300,6 +3344,7 @@ mod tests {
             target: format!("http://127.0.0.1:{}/up", upstream_addr.port()),
             http_version,
             headers: headers.iter().map(|(k, v)| (k.to_string(), vec![v.to_string()])).collect(),
+            user: None,
         };
         let outcome = handle_plain_http(&mut server_stream, &mut hs).await.unwrap();
         drop(server_stream);
@@ -3494,6 +3539,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
+                user: None,
             };
             let err = handle_plain_http(&mut server_stream, &mut hs).await.unwrap_err();
             assert!(
@@ -3564,6 +3610,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            user: None,
         };
         let err = handle_plain_http(&mut server_stream, &mut hs).await.unwrap_err();
         assert!(err.to_string().contains("malformed Content-Length"), "{err}");
@@ -3644,6 +3691,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            user: None,
         };
         let outcome = handle_plain_http(&mut server_stream, &mut hs).await.unwrap();
         drop(server_stream);
