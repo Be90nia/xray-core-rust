@@ -1511,6 +1511,11 @@ impl DefaultDispatcher {
                     }
                 }
                 tracing::error!("no outbound handler available");
+                // GH #106（Go default.go:484-488 Close+Interrupt）：pipe 两端的
+                // drop 都不传播 close——不显式关腿，入站读端永远挂 wait_close、
+                // 写端静默缓冲永不报错。
+                outbound_writer.shutdown(); // 关下行 → inbound reader EOF
+                cr.interrupt(); // 断上行 → inbound writer 报错（pipe 转 errord）
                 return;
             };
 
@@ -1709,6 +1714,9 @@ impl CachedReader {
     /// 中断：清空 cache 并中断内部 reader。
     pub fn interrupt(&mut self) {
         self.cache = None;
+        if let Some(inner) = self.inner.as_ref() {
+            inner.interrupt();
+        }
     }
 
     /// 读首包并缓存。返回首包字节的引用（通过 cache）。
@@ -4805,6 +4813,68 @@ mod tests {
         assert_eq!(entries[0].status, "rejected");
         assert_eq!(entries[0].reason, "no outbound handler available");
         assert_eq!(entries[0].to, "tcp:127.0.0.1:8080");
+    }
+
+    /// GH #106：Router 在册但选路失败、且无 default handler 时，dispatch task
+    /// 必须确定性关闭 inbound 两腿（Go default.go:484-488 Close(Writer)+
+    /// Interrupt(Reader)）——下行 reader 短超时内 EOF、上行 writer 报错；
+    /// pipe 两端 drop 都不传播 close，静默 return 会让两腿各自挂死。
+    #[tokio::test]
+    async fn dispatch_link_no_handler_closes_both_legs_not_hang() {
+        use xray_buf::pipe;
+
+        #[derive(Debug)]
+        struct ErrRouter;
+        impl RoutingRouter for ErrRouter {
+            fn pick_route(&self, _ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                Err(DispatcherError::Other("route pick failed".into()))
+            }
+
+            fn pick_route_resolved<'a>(
+                &'a self,
+                _ctx: &'a dyn RoutingContext,
+            ) -> Pin<Box<dyn Future<Output = Result<Route, DispatcherError>> + Send + 'a>>
+            {
+                Box::pin(async move { Err(DispatcherError::Other("route pick failed".into())) })
+            }
+        }
+
+        // Router 在册（绕过「无 router 无 default」同步预检查）但出站表空。
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(std::sync::Arc::new(SimpleOhm::new()));
+        d.router = Some(std::sync::Arc::new(ErrRouter));
+
+        let (up_r, mut up_w) = xray_buf::pipe::new_with_option(pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        d.dispatch_link(&access_dest(), outbound, &SniffingRequest::default(), None, None)
+            .expect("dispatch_link ok");
+
+        // 下行（inbound reader）：短超时内必须收到 EOF/关闭，而非永久 Pending。
+        let mut r: Box<dyn xray_buf::io::Reader> = Box::new(dn_r);
+        let eof =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), r.read_multi_buffer())
+                .await
+            {
+                Err(_) => panic!("inbound reader hung: no EOF after no-handler rejection"),
+                Ok(Err(_)) => true, // shutdown → 管道 EOF
+                Ok(Ok(mb)) => mb.is_empty(),
+            };
+        assert!(eof, "downlink must close deterministically");
+
+        // 上行（inbound writer）：Interrupt（pipe 转 errord）后写入必须报错。
+        // 若只靠 reader drop，pipe 保持 open，写入会静默缓冲成功（挂死前兆）。
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"ping");
+        let write =
+            tokio::time::timeout(std::time::Duration::from_secs(2), up_w.write_multi_buffer(mb))
+                .await;
+        assert!(
+            matches!(write, Ok(Err(_))),
+            "uplink write must error after Interrupt, got {write:?}"
+        );
     }
 
     // ---- routeOnly / tag 断链（批 3，Go default.go:311-315/469-470）----
