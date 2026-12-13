@@ -43,36 +43,37 @@ pub(crate) static FREEDOM_LOG: LazyLock<LogFacade> =
 ///
 /// [`LogFacade::emit`] 先过级别门再调 `Display`，所以这里传惰性值而不是
 /// `format!` 出的 `String`：info 被过滤时（缺省 `loglevel: warning`）拨号路径
-/// 零分配。TCP（dispatcher）与 UDP（udp）两个拨号点共用。取不到端点时留空，
-/// 同 Go 零值 `net.Addr` 的打印形态。
+/// 零分配。TCP（dispatcher）与 UDP（udp）两个拨号点共用。
 pub(crate) struct ConnectionOpened<'a> {
     /// 拨号目标（`destinationOverride` 改写后，即 Go 的 `destination`）。
     pub(crate) dest: &'a xray_common::net::destination::Destination,
-    pub(crate) local: Option<std::net::SocketAddr>,
-    pub(crate) remote: Option<std::net::SocketAddr>,
+    /// 本/远端点按 [`xray_transport::connection::Connection`] 的原样三态带入：
+    /// 底层未提供（`Ok(None)`）与读取失败（`Err`）必须分得开，调用点不得
+    /// `.ok()` 抹平——审计行里「读端点出错」不能变成「没有端点」。
+    pub(crate) local: std::io::Result<Option<std::net::SocketAddr>>,
+    pub(crate) remote: std::io::Result<Option<std::net::SocketAddr>>,
 }
 
 impl std::fmt::Display for ConnectionOpened<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "freedom: connection opened to {}, local endpoint {}, remote endpoint {}",
-            self.dest,
-            Endpoint(self.local),
-            Endpoint(self.remote)
-        )
+        f.write_str("freedom: connection opened to ")?;
+        write!(f, "{}, local endpoint ", self.dest)?;
+        write_endpoint(f, &self.local)?;
+        f.write_str(", remote endpoint ")?;
+        write_endpoint(f, &self.remote)
     }
 }
 
-/// 可选端点：`Some` 打 `ip:port`，`None` 打空串。
-struct Endpoint(Option<std::net::SocketAddr>);
-
-impl std::fmt::Display for Endpoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Some(addr) => write!(f, "{addr}"),
-            None => Ok(()),
-        }
+/// 端点留痕：`Ok(Some)` 打 `ip:port`；`Ok(None)`（底层未提供）打 `<nil>`，即 Go
+/// 打印 nil `net.Addr` 的形态；`Err` 打 `<nil: 原因>`，读取失败显式带因。
+fn write_endpoint(
+    f: &mut std::fmt::Formatter<'_>,
+    endpoint: &std::io::Result<Option<std::net::SocketAddr>>,
+) -> std::fmt::Result {
+    match endpoint {
+        Ok(Some(addr)) => write!(f, "{addr}"),
+        Ok(None) => f.write_str("<nil>"),
+        Err(e) => write!(f, "<nil: {e}>"),
     }
 }
 
@@ -93,3 +94,46 @@ pub use error::{FreedomError, Result};
 pub use handler::FreedomHandler;
 pub use inbound::FreedomInboundHandler;
 pub use plugin::FreedomPlugin;
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use xray_common::net::{
+        address::Address, destination::Destination, network::Network, port::Port,
+    };
+
+    use super::*;
+
+    /// 审计行的端点三态：地址原样 / 底层未提供打 `<nil>`（Go 打印 nil `net.Addr`
+    /// 的形态）/ 读端点失败显式带原因——第三态不得退化成前两态（静默吞错）。
+    #[test]
+    fn connection_opened_renders_endpoint_states() {
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([192, 0, 2, 7]),
+            Port::new(8080),
+            Network::TCP,
+        );
+        let addr: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let line = |local: std::io::Result<Option<SocketAddr>>,
+                    remote: std::io::Result<Option<SocketAddr>>| {
+            ConnectionOpened { dest: &dest, local, remote }.to_string()
+        };
+
+        assert_eq!(
+            line(Ok(Some(addr)), Ok(Some(addr))),
+            "freedom: connection opened to tcp:192.0.2.7:8080, \
+             local endpoint 127.0.0.1:40000, remote endpoint 127.0.0.1:40000"
+        );
+        assert_eq!(
+            line(Ok(None), Ok(None)),
+            "freedom: connection opened to tcp:192.0.2.7:8080, \
+             local endpoint <nil>, remote endpoint <nil>"
+        );
+        assert_eq!(
+            line(Err(std::io::Error::other("addr unavailable")), Ok(Some(addr))),
+            "freedom: connection opened to tcp:192.0.2.7:8080, \
+             local endpoint <nil: addr unavailable>, remote endpoint 127.0.0.1:40000"
+        );
+    }
+}

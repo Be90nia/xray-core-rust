@@ -126,8 +126,8 @@ pub fn make_dial_fn_with_sockopt(config: Config, dialer_proxy: String) -> DialFn
             // 拨号结果 + 目标地址留痕（惰性载荷，见 [`crate::ConnectionOpened`]）。
             crate::FREEDOM_LOG.info(crate::ConnectionOpened {
                 dest: &dial_dest,
-                local: conn.local_addr().ok().flatten(),
-                remote: conn.remote_addr().ok().flatten(),
+                local: conn.local_addr(),
+                remote: conn.remote_addr(),
             });
             // fragment 配置存在时 dial 后包 writer（对齐 Go :410-418）
             let conn: Box<dyn Connection> = match fragment {

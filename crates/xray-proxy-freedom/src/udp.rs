@@ -98,10 +98,10 @@ pub async fn relay_with_noises(
 }
 
 /// UDP 拨号点失败的错误留痕（Go :374-375 `errors.New("failed to open connection to
-/// ", destination).Base(err)`）：错误文本带目标地址，由上层
-/// `freedom udp relay ended: <err>` 一行落日志；`ErrorKind` 原样保留。TCP 侧
-/// 同款措辞见 `make_dial_fn_with_sockopt`。
-fn udp_dial_failed(dest: &Destination, e: io::Error) -> io::Error {
+/// ", destination).Base(err)`）：返回带目标地址的同 `ErrorKind` 错误，由上层
+/// `freedom udp relay ended: <err>` 一行落日志。TCP 侧同款措辞见
+/// `make_dial_fn_with_sockopt`。
+fn udp_dial_error(dest: &Destination, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("failed to open connection to {dest}: {e}"))
 }
 
@@ -126,8 +126,9 @@ pub async fn relay_policy(
     let overridden =
         crate::config::apply_destination_override(dest, policy.destination_override.as_ref());
     let default_target =
-        resolve_socket_addr(&overridden, dynamic_udp_strategy(policy.domain_strategy, dest)).await;
-    let default_target = default_target.map_err(|e| udp_dial_failed(&overridden, e))?;
+        resolve_socket_addr(&overridden, dynamic_udp_strategy(policy.domain_strategy, dest))
+            .await
+            .map_err(|e| udp_dial_error(&overridden, e))?;
 
     // override 端口为 53（DNS）时首包前不注入 noises（Go :668-674：
     // `if w.UDPOverride.Port == 53` 跳过 Noise，保守不干扰 DNS 查询）
@@ -151,15 +152,15 @@ pub async fn relay_policy(
     let sock = Arc::new(
         xray_transport::system_dialer::dial_udp_packet_conn(bind_addr, default_target)
             .await
-            .map_err(|e| udp_dial_failed(&overridden, e))?,
+            .map_err(|e| udp_dial_error(&overridden, e))?,
     );
     // Go :400 `LogInfo(ctx, "connection opened to ", destination, ", local endpoint
     // ...)`：freedom 的 UDP 与 TCP 走同一个 Process 拨号点，一会话一行；目标取
     // override 后的 `overridden`（Go 的 `destination`），远端端点 = 拨号目标。
     crate::FREEDOM_LOG.info(crate::ConnectionOpened {
         dest: &overridden,
-        local: sock.local_addr().ok(),
-        remote: Some(default_target),
+        local: sock.local_addr().map(Some),
+        remote: Ok(Some(default_target)),
     });
 
     // 3. GlobalID（随机 8 字节，对应 Go xudp.NewPacketWriter 的 GlobalID）
@@ -1731,8 +1732,8 @@ mod tests {
         let lazy = || {
             crate::FREEDOM_LOG.info(crate::ConnectionOpened {
                 dest: &dest,
-                local: Some(addr),
-                remote: Some(addr),
+                local: Ok(Some(addr)),
+                remote: Ok(Some(addr)),
             });
         };
         let eager = || {
