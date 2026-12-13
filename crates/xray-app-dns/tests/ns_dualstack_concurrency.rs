@@ -400,12 +400,13 @@ async fn dot_dual_stack_is_concurrent() {
 async fn doq_dual_stack_is_concurrent() {
     let (addr, tls_config) = spawn_doq_server().await;
     let ns = DoqNameServer::new(
-        addr,
+        udp_dest(addr),
         "localhost".to_string(),
         tls_config,
         cache("dualstack-doq"),
         Vec::new(),
         Duration::from_secs(2),
+        Arc::new(xray_app_dns::dial::SystemHostResolver),
     );
     measure(&ns, "DoQ 双栈耗时").await;
 }

@@ -645,12 +645,16 @@ async fn b5_doq_ns_blackhole_upper_bound_is_one_timeout() {
     let bh = spawn_blackhole_udp_server().await;
     let cfg = xray_tls::utls::default_client_config();
     let ns = Arc::new(xray_app_dns::nameserver::quic::DoqNameServer::new(
-        bh,
+        xray_common::net::destination::Destination::udp(
+            xray_common::net::address::Address::from(bh.ip()),
+            xray_common::net::port::Port::new(bh.port()),
+        ),
         "localhost".to_string(),
         cfg,
         Arc::new(CacheController::new("probe-doq", true, false, 0, 0)),
         Vec::new(),
         Duration::from_millis(u64::from(PROBE_TIMEOUT_MS)),
+        Arc::new(xray_app_dns::dial::SystemHostResolver),
     ));
     let client = client_for(Box::new(ns) as Box<dyn Server>, PROBE_TIMEOUT_MS);
 
