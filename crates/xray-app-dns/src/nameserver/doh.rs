@@ -6,7 +6,8 @@
 //!   /dns-query。
 //! - DNS wire format 由 `hickory-proto` 处理，body 为裸 DNS message（无 2B 长度前缀，HTTP/2 自带
 //!   framing）。
-//! - RFC 8484：POST + Content-Type: application/dns-message。
+//! - RFC 8484：POST + Accept/Content-Type: application/dns-message + Go 兼容 EDNS0 PADDING 与
+//!   X-Padding 流量整形（GH #87）。
 //! - 默认端口 443。
 //! - 自动接入 cache（实现 `CachedNameserver`）。
 //!
@@ -43,7 +44,7 @@ use h2::client::{self, SendRequest};
 use hickory_proto::rr::RecordType;
 use http::{
     Method, Request, StatusCode,
-    header::{CONTENT_TYPE, LOCATION},
+    header::{ACCEPT, CONTENT_TYPE, LOCATION},
 };
 use parking_lot::Mutex;
 use skeleton_infra::fx::{FxScope, ScopeClosed};
@@ -56,7 +57,7 @@ use crate::{
     cache_controller::CacheController,
     config::IpOption,
     dnscommon::{
-        AtomicReqIdGen, IpRecord, ReqIdGen, build_dns_query, parse_dns_response,
+        AtomicReqIdGen, IpRecord, ReqIdGen, build_dns_query_with_padding, parse_dns_response,
         parsed_to_ip_record,
     },
     error::DnsError,
@@ -211,6 +212,69 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
 /// 内存核算（256MB 机 xray 预算 ~96MB）：单条空闲 h2 连接 ≈ 50KB（h2 连接态 +
 /// TLS 读写缓冲，流级缓冲随请求释放）⇒ 8 × 50KB ≈ 400KB ≤ 1MB 上限。
 const DOH_MAX_SESSIONS: usize = 8;
+
+/// 等概率随机整数，对应 Go `crypto.RandBetween`（common/crypto/crypto.go:12-20）：
+/// `[from, to)` 半开、`from > to` 交换、区间宽 ≤1 恒返回 `from`。随机源 = crate 既有的
+/// uuid v4 CSPRNG（不新增依赖）；u32 取模偏差 ≤ span/2³²，流量整形无观测意义
+/// （Go 用 rand.Int 严格均匀）。
+fn rand_between(from: u32, to: u32) -> u32 {
+    let (from, to) = if from > to { (to, from) } else { (from, to) };
+    let span = to - from;
+    if span <= 1 {
+        return from;
+    }
+    let mut bytes = [0u8; 4];
+    UuidRand::new().fill(&mut bytes);
+    from + u32::from_be_bytes(bytes) % span
+}
+
+/// HPACK Huffman 对齐的随机 base62 填充串，对应 Go `utils.H2Base62Pad`
+/// （common/utils/padding.go:16-27）：`floor(expected_len × 1.2493702770780857)` 个
+/// 随机 base62 字符，Huffman 压缩后长度 ≈ 期望字节数。
+fn h2_base62_pad(expected_len: u32) -> String {
+    const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let actual_len = (f64::from(expected_len) * 1.249_370_277_078_085_7) as usize;
+    let mut rand = UuidRand::new();
+    let mut out = String::with_capacity(actual_len);
+    // 256 % 62 = 8：弃用 ≥248 的字节保持均匀（splithttp xpadding 同一手法）。
+    while out.len() < actual_len {
+        let mut chunk = [0u8; 16];
+        rand.fill(&mut chunk);
+        for &b in &chunk {
+            if u32::from(b) < 248 {
+                out.push(BASE62[usize::from(b % 62)] as char);
+                if out.len() == actual_len {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// uuid v4 CSPRNG 的随机字节流（crate 既有唯一随机源；按需续取 16B 块）。
+struct UuidRand {
+    buf: [u8; 16],
+    pos: usize,
+}
+
+impl UuidRand {
+    fn new() -> Self {
+        // pos=buf.len() ⇒ 首次 fill 即续取。
+        Self { buf: [0; 16], pos: 16 }
+    }
+
+    fn fill(&mut self, out: &mut [u8]) {
+        for slot in out {
+            if self.pos == self.buf.len() {
+                self.buf = uuid::Uuid::new_v4().into_bytes();
+                self.pos = 0;
+            }
+            *slot = self.buf[self.pos];
+            self.pos += 1;
+        }
+    }
+}
 
 /// 热会话空闲上限（显式常量）：到点关闭，不常驻。
 const DOH_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -617,7 +681,7 @@ impl DohNameServer {
     ///
     /// `payload=None` 表示按 Go `http.Client` 的 301/302/303 语义以 GET 重放
     /// （无 body）；307/308 保留 POST + body。
-    #[allow(clippy::too_many_arguments)] // 一跳请求的全部上下文（会话/URL/方法/body/id/类型/deadline）
+    #[allow(clippy::too_many_arguments)] // 一跳请求的全部上下文（会话/URL/方法/body/id/类型/x_padding/deadline）
     async fn exchange(
         &self,
         send: &SendRequest<Bytes>,
@@ -626,6 +690,7 @@ impl DohNameServer {
         payload: Option<&[u8]>,
         req_id: u16,
         record_type: RecordType,
+        x_padding: &str,
         deadline: &BudgetDeadline,
     ) -> Result<DohExchangeOutcome, DnsError> {
         // 复用：从槽里取出的发送端每次请求前重新 ready（连接已死则此处报错）。
@@ -638,7 +703,10 @@ impl DohNameServer {
             })?
             .map_err(|e| DnsError::WireFormat(format!("doh h2 ready: {e}")))?;
 
-        // POST /dns-query + Content-Type: application/dns-message
+        // Go dohHTTPSContext（nameserver_doh.go:229-236）：Accept + Content-Type +
+        // X-Padding（H2Base62Pad(RandBetween(100, 1000))）。Go 另经
+        // TryDefaultHeadersWith 注入浏览器伪装头——那是 utls/fingerprint 域的策略面，
+        // 此处有意不带（GH #87 记录的有意省略）。
         // bd ypsl：h2 HEADERS 必须带 :authority——相对形式 uri("/dns-query") 发出的
         // 请求无 authority，真实 DoH server（cloudflare/alidns 实测）收到后不响应
         // （resp 4s 超时）。完整 URL 让 h2 拆出 :scheme/:authority/:path。
@@ -646,7 +714,9 @@ impl DohNameServer {
         let request = Request::builder()
             .method(method.clone())
             .uri(url.uri())
+            .header(ACCEPT, "application/dns-message")
             .header(CONTENT_TYPE, "application/dns-message")
+            .header("X-Padding", x_padding)
             .body(())
             .map_err(|e| DnsError::WireFormat(format!("doh build request: {e}")))?;
 
@@ -758,7 +828,18 @@ impl DohNameServer {
         }
 
         let req_id = self.id_gen.next_id();
-        let payload = build_dns_query(fqdn, record_type, req_id, &self.client_ip)?;
+        // GH #87：Go sendQuery 侧 EDNS0 PADDING（nameserver_doh.go:153，
+        // RandBetween(100, 300) 全零 option）。
+        let payload = build_dns_query_with_padding(
+            fqdn,
+            record_type,
+            req_id,
+            &self.client_ip,
+            rand_between(100, 300),
+        )?;
+        // GH #87：Go dohHTTPSContext 一次请求一个 X-Padding（nameserver_doh.go:236）；
+        // Go 重定向经 http.Client 重放同值 ⇒ 整条查询取一次，语义同 Go。
+        let x_padding = h2_base62_pad(rand_between(100, 1000));
 
         // bd ezrg4：兜底 deadline 在查询入口算一次（Go nameserver_doh.go:167-172
         // 绝对时刻），dial/TLS/h2/response 共享，慢握手不推出新预算。
@@ -804,8 +885,9 @@ impl DohNameServer {
                 send
             };
 
-            let outcome =
-                self.exchange(&send, &url, &method, body, req_id, record_type, &deadline).await;
+            let outcome = self
+                .exchange(&send, &url, &method, body, req_id, record_type, &x_padding, &deadline)
+                .await;
             // 本跳临时会话在响应读完后收尾；热会话留在槽里复用。
             drop(ephemeral);
 
@@ -950,7 +1032,10 @@ mod tests {
     use h2::server;
     use hickory_proto::{
         op::{Message, MessageType, OpCode, Query},
-        rr::{Name, RData, Record, RecordType},
+        rr::{
+            Name, RData, Record, RecordType,
+            rdata::opt::{EdnsCode, EdnsOption},
+        },
     };
     use http::Response;
     use tokio::net::TcpListener;
@@ -1957,5 +2042,175 @@ mod tests {
         assert_eq!(path_rel.path, "/alt");
         assert!(DohRequestUrl::resolve(&cur, "http://plain.example/dns-query", false).is_err());
         assert!(DohRequestUrl::resolve(&cur, "ftp://x/y", false).is_err());
+    }
+
+    /// GH #87 单元：Go RandBetween 语义——区间宽 ≤1 恒 from、from>to 交换、值域半开。
+    #[test]
+    fn rand_between_matches_go_semantics() {
+        assert_eq!(super::rand_between(100, 100), 100);
+        assert_eq!(super::rand_between(100, 101), 100);
+        for _ in 0..200 {
+            let v = super::rand_between(100, 300);
+            assert!((100..300).contains(&v), "rand_between(100, 300) = {v}");
+            let p = super::rand_between(100, 1000);
+            assert!((100..1000).contains(&p), "rand_between(100, 1000) = {p}");
+            let s = super::rand_between(300, 100);
+            assert!((100..300).contains(&s), "rand_between(300, 100) 交换后 = {s}");
+        }
+    }
+
+    /// GH #87 单元：Go H2Base62Pad——len = floor(expected × 1.2493702770780857)，
+    /// base62 字符。
+    #[test]
+    fn h2_base62_pad_length_and_charset_match_go() {
+        // 100 × 1.249370… = 124.93… → floor 124；999 × 1.249370… = 1248.12… → floor 1248。
+        assert_eq!(super::h2_base62_pad(100).len(), 124);
+        assert_eq!(super::h2_base62_pad(999).len(), 1248);
+        assert_eq!(super::h2_base62_pad(0), "");
+        for expected in [100, 999] {
+            let pad = super::h2_base62_pad(expected);
+            assert!(pad.bytes().all(|b| b.is_ascii_alphanumeric()), "X-Padding 必须 base62 字符");
+        }
+    }
+    /// GH #87 e2e 捕获：请求头 + 请求 body。
+    #[derive(Default)]
+    struct CapturedRequest {
+        headers: Option<http::HeaderMap>,
+        query: Option<Vec<u8>>,
+    }
+
+    /// h2c 明文 mock：捕获每跳请求头与请求 body 后回固定 A 应答（GH #87 e2e 用）。
+    async fn spawn_h2c_capture_server(captured: Arc<Mutex<CapturedRequest>>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        xray_common::testing::spawn("gh87-h2c-capture-accept", async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut h2_conn = server::handshake(sock).await.unwrap();
+            while let Some(req_result) = h2_conn.accept().await {
+                let Ok((req, mut respond)) = req_result else { break };
+                let captured = Arc::clone(&captured);
+                // 请求头/体排空 + 应答放独立任务：accept 环是 h2 连接 I/O 唯一驱动者
+                // （bd ll2hr 同款，环内 await data() 自堵）。
+                xray_common::testing::spawn("gh87-h2c-capture-answer", async move {
+                    captured.lock().headers = Some(req.headers().clone());
+                    let mut body = req.into_body();
+                    let mut query_buf = Vec::new();
+                    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                        while let Some(chunk) = body.data().await {
+                            query_buf.extend_from_slice(&chunk.unwrap());
+                        }
+                    })
+                    .await;
+                    assert!(drained.is_ok(), "请求体未在 5s 内收齐：h2 连接驱动被堵");
+                    let query_msg = Message::from_vec(&query_buf).unwrap();
+                    captured.lock().query = Some(query_buf);
+                    let resp_payload = make_a_response(
+                        query_msg.metadata.id,
+                        "pad.test.",
+                        vec![Ipv4Addr::new(10, 0, 0, 1)],
+                        60,
+                    );
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/dns-message")
+                        .body(())
+                        .unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    send.send_data(Bytes::from(resp_payload), true).unwrap();
+                });
+            }
+        });
+        addr
+    }
+
+    /// GH #87：DoH 查询 wire 必带 EDNS0 PADDING option（code 12，Go
+    /// `crypto.RandBetween(100, 300)` 值域全零数据），client_ip 为空也必挂 OPT
+    /// （Go `genEDNS0Options`：padding≠0 ⇒ OPT 恒在；修复前 client_ip 空 → 无 OPT）。
+    #[tokio::test]
+    async fn doh_query_wire_carries_edns0_padding() {
+        let captured = Arc::new(Mutex::new(CapturedRequest::default()));
+        let addr = spawn_h2c_capture_server(Arc::clone(&captured)).await;
+        let ns = NameServerConfig {
+            address: Address::from(addr.ip()),
+            port: addr.port(),
+            timeout_ms: 3000,
+            ..NameServerConfig::default()
+        };
+        let srv = DohNameServer::from_config_h2c(&ns).unwrap();
+        srv.start_managed_tasks(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        let (ips, _) = srv
+            .query_ip(
+                "pad.test.",
+                IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable: false },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]);
+
+        let query_buf = captured.lock().query.take().expect("服务端必须捕获到请求 body");
+        let msg = Message::from_vec(&query_buf).unwrap();
+        let edns = msg.edns.as_ref().expect("DoH 查询必须带 OPT（client_ip 空 + padding>0 也挂）");
+        let mut padding = None;
+        for (code, option) in edns.options().as_ref() {
+            assert_ne!(*code, EdnsCode::Subnet, "client_ip 为空不应有 ECS");
+            let EdnsOption::Unknown(code_u16, data) = option else {
+                panic!("padding 应编码为 Unknown(12, ..)，实得 {option:?}");
+            };
+            assert_eq!(*code_u16, 12, "PADDING option code 必为 12");
+            padding = Some(data.clone());
+        }
+        let data = padding.expect("DoH 查询必须带 EDNS0 PADDING option");
+        assert!(
+            (100..300).contains(&data.len()),
+            "padding len {} 不在 Go RandBetween(100, 300) 值域",
+            data.len()
+        );
+        assert!(data.iter().all(|&b| b == 0), "padding 数据必须全零（Go make([]byte, padding)）");
+    }
+
+    /// GH #87：DoH 请求头必带 Go 形态 Accept + X-Padding
+    /// （Go dohHTTPSContext：`Accept`/`Content-Type` + `H2Base62Pad(RandBetween(100, 1000))`，
+    /// 值域 [124, 1248] 个 base62 字符）。
+    #[tokio::test]
+    async fn doh_request_carries_go_shape_headers() {
+        let captured = Arc::new(Mutex::new(CapturedRequest::default()));
+        let addr = spawn_h2c_capture_server(Arc::clone(&captured)).await;
+        let ns = NameServerConfig {
+            address: Address::from(addr.ip()),
+            port: addr.port(),
+            timeout_ms: 3000,
+            ..NameServerConfig::default()
+        };
+        let srv = DohNameServer::from_config_h2c(&ns).unwrap();
+        srv.start_managed_tasks(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        let (ips, _) = srv
+            .query_ip(
+                "pad.test.",
+                IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable: false },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]);
+
+        let captured = captured.lock();
+        let headers = captured.headers.as_ref().expect("服务端必须捕获到请求头");
+        assert_eq!(
+            headers.get(ACCEPT).and_then(|v| v.to_str().ok()),
+            Some("application/dns-message"),
+            "Go dohHTTPSContext 设置 Accept: application/dns-message"
+        );
+        assert_eq!(
+            headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/dns-message")
+        );
+        let xp =
+            headers.get("X-Padding").and_then(|v| v.to_str().ok()).expect("必须带 X-Padding 头");
+        assert!(
+            (124..=1248).contains(&xp.len()),
+            "X-Padding len {} 不在 Go H2Base62Pad(RandBetween(100, 1000)) 值域 [124, 1248]",
+            xp.len()
+        );
+        assert!(xp.bytes().all(|b| b.is_ascii_alphanumeric()), "X-Padding 必须 base62 字符");
+        assert!(captured.query.is_some(), "PADDING wire 断言另测；此处只需查询已走通");
     }
 }
