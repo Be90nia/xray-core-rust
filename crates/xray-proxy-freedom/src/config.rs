@@ -1443,13 +1443,20 @@ fn ip_or_domain_to_address(iod: &xray_proto::xray::common::net::IpOrDomain) -> O
 
 /// 黑洞：drain 上游输入直到 `block_delay(rule)` 超时，随后关闭下游。
 ///
-/// 对应 Go `Process` blockedDest 分支 :352-366——不拨号，慢速丢弃防探测。
-pub(crate) async fn blackhole_link(link: xray_transport::link::Link, tag: &str, rule: &FinalRule) {
+/// 对应 Go `Process` blockedDest 分支 :352-366 —— 不拨号，慢速丢弃防探测。
+/// `dest` 只进审计日志：Go :253/:265 两行都带 `*dest`（目标地址留痕），
+/// 命中规则本身在 Go 侧同样按 `rule.logLevel` 分级。
+pub(crate) async fn blackhole_link(
+    link: xray_transport::link::Link,
+    tag: &str,
+    rule: &FinalRule,
+    dest: &Destination,
+) {
     let delay = block_delay(rule);
     log_blocked(
         rule,
         format!(
-            "freedom: target blocked by final rule, blackholing connection tag={tag} delay={delay:?}"
+            "freedom: target blocked by final rule: {dest}, blackholing connection for {delay:?} tag={tag}"
         ),
     );
     let xray_transport::link::Link { mut reader, writer } = link;
@@ -1464,7 +1471,13 @@ pub(crate) async fn blackhole_link(link: xray_transport::link::Link, tag: &str, 
     };
     tokio::select! {
         _ = drain => {}
-        _ = tokio::time::sleep(delay) => {}
+        _ = tokio::time::sleep(delay) => {
+            // Go :262-265 定时分支：中断连接后补一行目标留痕
+            log_blocked(
+                rule,
+                format!("freedom: closed blackholed connection to blocked target: {dest}"),
+            );
+        }
     }
     writer.shutdown();
 }
@@ -2517,6 +2530,47 @@ mod tests {
     fn final_rule_unknown_action_is_error() {
         assert!(FinalRuleConfig::from_json(&serde_json::json!({"action": "drop"})).is_err());
         assert!(FinalRuleConfig::from_json(&serde_json::json!({})).is_err());
+    }
+
+    /// GH #434（freedom 出站审计）：final rule 阻断必须留痕目标地址——命中一行
+    /// （Go :253），延时到期关闭再一行（Go :265）。改前红 = 两行都不带 `*dest`。
+    #[test]
+    fn blackhole_audits_blocked_target() {
+        let capture = crate::test_support::EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let rule = FinalRule {
+                action: RuleAction::Block,
+                network: ALL_NETWORKS,
+                port: None,
+                ip: None,
+                // 0 延时 = 立即走 Go :262 定时分支（关闭行才发得出来）
+                delay: Some(Range { min: 0, max: 0 }),
+                log_level: None,
+            };
+            let (up_r, up_w) = xray_buf::pipe::new();
+            let link = xray_transport::link::Link::new(Box::new(up_r), Box::new(up_w));
+            let dest = Destination::new(
+                Address::from_ipv4_bytes([192, 0, 2, 7]),
+                Port::new(8080),
+                Network::TCP,
+            );
+            blackhole_link(link, "direct", &rule, &dest).await;
+        });
+        assert!(
+            capture.has_line_with(&["target blocked by final rule", "tcp:192.0.2.7:8080"]),
+            "阻断行必须带目标地址，got: {:?}",
+            capture.lines()
+        );
+        assert!(
+            capture.has_line_with(&[
+                "closed blackholed connection to blocked target",
+                "tcp:192.0.2.7:8080",
+            ]),
+            "关闭行必须带目标地址，got: {:?}",
+            capture.lines()
+        );
     }
 
     // ===== 索引口径（proto 值 Tcp=2/Udp=3）=====

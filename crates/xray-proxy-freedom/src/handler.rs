@@ -128,8 +128,13 @@ impl FreedomHandler {
     ///
     /// 对应 Go `Process` 中 `blockedDest != nil` 分支——不拨号，drain input→Discard，
     /// 超时后 Interrupt + Close，防探测。
-    async fn blackhole(&self, link: Link, rule: &FinalRule) -> Result<(), ProxymanError> {
-        crate::config::blackhole_link(link, &self.tag, rule).await;
+    async fn blackhole(
+        &self,
+        link: Link,
+        rule: &FinalRule,
+        dest: &Destination,
+    ) -> Result<(), ProxymanError> {
+        crate::config::blackhole_link(link, &self.tag, rule, dest).await;
         Ok(())
     }
 }
@@ -202,7 +207,7 @@ impl ProxyOutbound for FreedomHandler {
             .await
             .map_err(|e| ProxymanError::OutboundProcessFailed(e.to_string()))?
         {
-            return self.blackhole(link, &rule).await;
+            return self.blackhole(link, &rule, dest).await;
         }
 
         // 拨号恒用原始目标（#6058：Go :339 dialer.Dial(destination)，域名由 dialer 解析）。

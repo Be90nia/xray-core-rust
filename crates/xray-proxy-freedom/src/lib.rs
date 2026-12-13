@@ -39,6 +39,43 @@ use xray_frame::LogFacade;
 pub(crate) static FREEDOM_LOG: LazyLock<LogFacade> =
     LazyLock::new(|| LogFacade::new("freedom", vec![]));
 
+/// `connection opened` 审计行的惰性载荷（Go freedom.go:400：目标 + 本/远端点）。
+///
+/// [`LogFacade::emit`] 先过级别门再调 `Display`，所以这里传惰性值而不是
+/// `format!` 出的 `String`：info 被过滤时（缺省 `loglevel: warning`）拨号路径
+/// 零分配。TCP（dispatcher）与 UDP（udp）两个拨号点共用。取不到端点时留空，
+/// 同 Go 零值 `net.Addr` 的打印形态。
+pub(crate) struct ConnectionOpened<'a> {
+    /// 拨号目标（`destinationOverride` 改写后，即 Go 的 `destination`）。
+    pub(crate) dest: &'a xray_common::net::destination::Destination,
+    pub(crate) local: Option<std::net::SocketAddr>,
+    pub(crate) remote: Option<std::net::SocketAddr>,
+}
+
+impl std::fmt::Display for ConnectionOpened<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "freedom: connection opened to {}, local endpoint {}, remote endpoint {}",
+            self.dest,
+            Endpoint(self.local),
+            Endpoint(self.remote)
+        )
+    }
+}
+
+/// 可选端点：`Some` 打 `ip:port`，`None` 打空串。
+struct Endpoint(Option<std::net::SocketAddr>);
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(addr) => write!(f, "{addr}"),
+            None => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support;
 

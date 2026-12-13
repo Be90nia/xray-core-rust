@@ -97,6 +97,14 @@ pub async fn relay_with_noises(
     relay_policy(&ctx, dest, link, noises, &UdpPolicy::default()).await
 }
 
+/// UDP 拨号点失败的错误留痕（Go :374-375 `errors.New("failed to open connection to
+/// ", destination).Base(err)`）：错误文本带目标地址，由上层
+/// `freedom udp relay ended: <err>` 一行落日志；`ErrorKind` 原样保留。TCP 侧
+/// 同款措辞见 `make_dial_fn_with_sockopt`。
+fn udp_dial_failed(dest: &Destination, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("failed to open connection to {dest}: {e}"))
+}
+
 /// Freedom UDP relay 主入口（携带 override/finalRules/defaultRule 策略）。
 ///
 /// 解析目标地址 → 绑定 UDP socket → 双向并发转发 XUDP 帧与 UDP 数据报。
@@ -118,8 +126,8 @@ pub async fn relay_policy(
     let overridden =
         crate::config::apply_destination_override(dest, policy.destination_override.as_ref());
     let default_target =
-        resolve_socket_addr(&overridden, dynamic_udp_strategy(policy.domain_strategy, dest))
-            .await?;
+        resolve_socket_addr(&overridden, dynamic_udp_strategy(policy.domain_strategy, dest)).await;
+    let default_target = default_target.map_err(|e| udp_dial_failed(&overridden, e))?;
 
     // override 端口为 53（DNS）时首包前不注入 noises（Go :668-674：
     // `if w.UDPOverride.Port == 53` 跳过 Noise，保守不干扰 DNS 查询）
@@ -141,8 +149,18 @@ pub async fn relay_policy(
         },
     };
     let sock = Arc::new(
-        xray_transport::system_dialer::dial_udp_packet_conn(bind_addr, default_target).await?,
+        xray_transport::system_dialer::dial_udp_packet_conn(bind_addr, default_target)
+            .await
+            .map_err(|e| udp_dial_failed(&overridden, e))?,
     );
+    // Go :400 `LogInfo(ctx, "connection opened to ", destination, ", local endpoint
+    // ...)`：freedom 的 UDP 与 TCP 走同一个 Process 拨号点，一会话一行；目标取
+    // override 后的 `overridden`（Go 的 `destination`），远端端点 = 拨号目标。
+    crate::FREEDOM_LOG.info(crate::ConnectionOpened {
+        dest: &overridden,
+        local: sock.local_addr().ok(),
+        remote: Some(default_target),
+    });
 
     // 3. GlobalID（随机 8 字节，对应 Go xudp.NewPacketWriter 的 GlobalID）
     let global_id: [u8; GLOBAL_ID_LEN] = rand::random();
@@ -1602,5 +1620,142 @@ mod tests {
                 "pump_response 稳态每数据报堆分配 {allocs}/{MEASURED} = {per:.2} > 上界 3（bd 1fm1l W5：修前同 harness ~5-6/包）"
             );
         });
+    }
+
+    /// GH #434（freedom 出站审计）：UDP 会话建立必须留痕目标地址（Go
+    /// freedom.go:400 的同一拨号点，UDP 会话各一行）。改前红 = 无此行。
+    #[test]
+    fn udp_session_audits_target() {
+        let capture = crate::test_support::EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let port = rt.block_on(async {
+            let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = target.local_addr().unwrap().port();
+            let pipe_opt = xray_buf::pipe::PipeOption::default();
+            let (up_r, up_w) = xray_buf::pipe::new_with_option(pipe_opt);
+            let (_dn_r, dn_w) = xray_buf::pipe::new_with_option(pipe_opt);
+            let link =
+                Link::new(Box::new(up_r) as Box<dyn Reader>, Box::new(dn_w) as Box<dyn Writer>);
+            let dest = udp_dest("127.0.0.1", port);
+            // 上行 EOF：请求泵立即收口，relay 只等 DownlinkOnly 窗（缺省 1s）
+            up_w.close().unwrap();
+            let ctx = test_ctx();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                relay_policy(&ctx, &dest, link, &[], &UdpPolicy::default()),
+            )
+            .await
+            .expect("relay must terminate after uplink EOF")
+            .expect("relay ok");
+            port
+        });
+        assert!(
+            capture.has_line_with(&[
+                "freedom: connection opened to",
+                &format!("127.0.0.1:{port}"),
+                "local endpoint",
+            ]),
+            "UDP 会话必须留痕目标地址，got: {:?}",
+            capture.lines()
+        );
+    }
+
+    /// GH #434（freedom 出站审计）：UDP 拨号失败必须留痕目标地址——经生产分发
+    /// 路径（FreedomDispatchBridge → relay_policy），错误带 Go freedom.go:375 同款
+    /// 措辞，上层的 `udp relay ended` warn 行据此成行。改前红 = 该行只有 io 原文。
+    #[test]
+    fn udp_dial_failure_audits_target_address() {
+        let capture = crate::test_support::EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let port = rt.block_on(async {
+            let port = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+            let pipe_opt = xray_buf::pipe::PipeOption::default();
+            let (up_r, up_w) = xray_buf::pipe::new_with_option(pipe_opt);
+            let (_dn_r, dn_w) = xray_buf::pipe::new_with_option(pipe_opt);
+            let link =
+                Link::new(Box::new(up_r) as Box<dyn Reader>, Box::new(dn_w) as Box<dyn Writer>);
+            up_w.close().unwrap();
+            // sendThrough 源地址取本机未配置的地址（TEST-NET-3）→ UDP socket bind 必败
+            let bridge = crate::dispatcher::FreedomDispatchBridge::from_bridge(
+                test_ctx(),
+                std::sync::Arc::new(xray_app_dispatcher::default::DialBridge::new(
+                    "freedom-out",
+                    crate::dispatcher::make_dial_fn(),
+                )),
+            )
+            .with_send_through(xray_transport::system_dialer::SendThroughSpec::Fixed(
+                "203.0.113.7".parse().unwrap(),
+            ));
+            let dest = udp_dest("127.0.0.1", port);
+            xray_app_dispatcher::DispatchHandler::dispatch_with_access(
+                &bridge,
+                &dest,
+                link,
+                Default::default(),
+            )
+            .await;
+            port
+        });
+        assert!(
+            capture.has_line_with(&[
+                "freedom udp relay ended",
+                "failed to open connection to",
+                &format!("udp:127.0.0.1:{port}:"),
+            ]),
+            "UDP 拨号失败必须留痕目标地址，got: {:?}",
+            capture.lines()
+        );
+    }
+
+    /// `connection opened` 审计行在 info 被过滤时（缺省 `loglevel: warning`、线程
+    /// 无订阅者）必须零堆分配——它是每连接/每 UDP 会话一行，调用点先 `format!`
+    /// 拼好再发射的话，默认配置下这些分配全是白付的（门面在级别门之后才格式化）。
+    ///
+    /// 两臂对照，保证零分配不是计数器没接上：同一行改成 `format!` 预拼，
+    /// 无订阅者也要分配；装上订阅者后，惰性载荷同样计到分配且真的发出。
+    #[test]
+    fn connection_opened_audit_is_alloc_free_when_info_filtered() {
+        fn counted(emit: impl Fn()) -> u64 {
+            MEASURE.with(|m| m.set(true));
+            THREAD_ALLOCS.with(|c| c.set(0));
+            emit();
+            let allocs = THREAD_ALLOCS.with(|c| c.get());
+            MEASURE.with(|m| m.set(false));
+            allocs
+        }
+
+        let dest = udp_dest("192.0.2.7", 8080);
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let lazy = || {
+            crate::FREEDOM_LOG.info(crate::ConnectionOpened {
+                dest: &dest,
+                local: Some(addr),
+                remote: Some(addr),
+            });
+        };
+        let eager = || {
+            crate::FREEDOM_LOG.info(format!(
+                "freedom: connection opened to {dest}, local endpoint {addr}, remote endpoint {addr}"
+            ));
+        };
+
+        // 预热：门面首次发射某级别才惰性建 Metadata（一次性），不计入窗口
+        lazy();
+        assert_eq!(counted(lazy), 0, "info 被过滤时审计行不得分配");
+        assert!(
+            counted(eager) > 0,
+            "同一行改成 format! 预拼后，无订阅者也必须计到分配（否则计数器没接上）"
+        );
+
+        let capture = crate::test_support::EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        assert!(counted(lazy) > 0, "装上订阅者后惰性载荷必须计到分配");
+        assert!(
+            capture.has_line_with(&["connection opened to", "192.0.2.7:8080"]),
+            "对照臂必须真的发出审计行，got: {:?}",
+            capture.lines()
+        );
     }
 }
