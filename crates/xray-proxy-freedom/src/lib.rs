@@ -64,15 +64,18 @@ impl std::fmt::Display for ConnectionOpened<'_> {
     }
 }
 
-/// 端点留痕：`Ok(Some)` 打 `ip:port`；`Ok(None)`（底层未提供）打 `<nil>`，即 Go
-/// 打印 nil `net.Addr` 的形态；`Err` 打 `<nil: 原因>`，读取失败显式带因。
+/// 端点留痕：`Ok(Some)` 打 `ip:port`；`Ok(None)`（底层未提供）打空串，同 Go
+/// freedom.go:400 里 `conn.LocalAddr()` 为 nil 时的渲染——`errors.LogInfo` 的文本
+/// 经 `serial.Concat` → `serial.ToString(nil)`，得空串而不是 fmt 的 `<nil>`。
+/// `Err` 打 `<nil: 原因>`：Go 的 `LocalAddr()` 失败只回 nil、没有错误通道，
+/// 本仓不让读取失败静默并入「未提供」。
 fn write_endpoint(
     f: &mut std::fmt::Formatter<'_>,
     endpoint: &std::io::Result<Option<std::net::SocketAddr>>,
 ) -> std::fmt::Result {
     match endpoint {
         Ok(Some(addr)) => write!(f, "{addr}"),
-        Ok(None) => f.write_str("<nil>"),
+        Ok(None) => Ok(()),
         Err(e) => write!(f, "<nil: {e}>"),
     }
 }
@@ -105,8 +108,8 @@ mod tests {
 
     use super::*;
 
-    /// 审计行的端点三态：地址原样 / 底层未提供打 `<nil>`（Go 打印 nil `net.Addr`
-    /// 的形态）/ 读端点失败显式带原因——第三态不得退化成前两态（静默吞错）。
+    /// 审计行的端点三态：地址原样 / 底层未提供打空串（同 Go `serial.ToString(nil)`）/
+    /// 读端点失败显式带原因——第三态不得退化成第二态（静默吞错）。
     #[test]
     fn connection_opened_renders_endpoint_states() {
         let dest = Destination::new(
@@ -127,8 +130,7 @@ mod tests {
         );
         assert_eq!(
             line(Ok(None), Ok(None)),
-            "freedom: connection opened to tcp:192.0.2.7:8080, \
-             local endpoint <nil>, remote endpoint <nil>"
+            "freedom: connection opened to tcp:192.0.2.7:8080, local endpoint , remote endpoint "
         );
         assert_eq!(
             line(Err(std::io::Error::other("addr unavailable")), Ok(Some(addr))),
