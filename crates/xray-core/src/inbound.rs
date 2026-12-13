@@ -11846,7 +11846,8 @@ mod tests {
     }
 
     /// GH #617：仅 level 7 开 per-user 流量统计门的 policy manager（等价配置
-    /// `policy.levels."7".stats { userUplink, userDownlink }`）。
+    /// `policy.levels."7".statsUserUplink` / `statsUserDownlink`，Go
+    /// infra/conf/policy.go:12-13）。
     struct LevelSevenUserStatsPolicy;
 
     impl xray_features::policy::PolicyManager for LevelSevenUserStatsPolicy {
