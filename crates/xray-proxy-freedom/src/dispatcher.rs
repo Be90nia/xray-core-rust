@@ -116,9 +116,19 @@ pub fn make_dial_fn_with_sockopt(config: Config, dialer_proxy: String) -> DialFn
                 std::time::Duration::from_secs(16),
             )
             .await
-            .map_err(|e| format!("freedom dial: {e}"))?;
+            // Go :374-375 `errors.New("failed to open connection to ", destination)`：
+            // 失败审计带目标地址（上层 DialBridge 以 dest 字段记 error，行文用 Go 措辞）。
+            .map_err(|e| format!("failed to open connection to {dial_dest}: {e}"))?;
             // PROXY protocol 头（Go :367-376）：拨号后、任何业务数据前写
             let conn = write_proxy_protocol_header(conn, proxy_protocol).await?;
+            // Go :400 `LogInfo(ctx, "connection opened to ", destination, ", local
+            // endpoint ", conn.LocalAddr(), ", remote endpoint ", conn.RemoteAddr())`：
+            // 拨号结果 + 目标地址留痕（惰性载荷，见 [`crate::ConnectionOpened`]）。
+            crate::FREEDOM_LOG.info(crate::ConnectionOpened {
+                dest: &dial_dest,
+                local: conn.local_addr(),
+                remote: conn.remote_addr(),
+            });
             // fragment 配置存在时 dial 后包 writer（对齐 Go :410-418）
             let conn: Box<dyn Connection> = match fragment {
                 Some(f) => Box::new(crate::fragment::FragmentConnection::new(conn, f)),
@@ -436,7 +446,7 @@ impl DispatchHandler for FreedomDispatchBridge {
                     .filter(|r| r.action == crate::config::RuleAction::Block)
                 };
                 if let Some(rule) = blocked {
-                    crate::config::blackhole_link(link, &tag, &rule).await;
+                    crate::config::blackhole_link(link, &tag, &rule, &check_dest).await;
                     return;
                 }
                 // txno-splice：入站 splice 元数据作用域（Go `session.Inbound.Conn`
@@ -1420,6 +1430,106 @@ mod tests {
         drop(g);
         uninstall();
         drop((up_w, dn_r));
+    }
+
+    /// GH #434（freedom 出站审计）：经生产分发路径连到真实 echo，载荷原样回环
+    /// （正常路径行为不变），且拨号成功留痕「目标地址 + 两端点」（Go
+    /// freedom.go:400 `LogInfo`）。改前红 = 拨号成功路径零日志。
+    #[test]
+    fn dispatcher_e2e_dial_success_audits_target_and_endpoints() {
+        let capture = crate::test_support::EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (port, echoed) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            xray_common::testing::spawn("dispatcher-e2e-dial-audit-echo", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        },
+                    }
+                }
+            });
+
+            // 生产分发路径：DefaultDispatcher → FreedomDispatchBridge → DialBridge
+            // → freedom dial_fn（与 dispatcher_e2e_freedom_to_echo 同一条链）
+            let ohm = SimpleOhm::new();
+            ohm.set_default(Arc::new(FreedomDispatchBridge::from_bridge(
+                test_ctx(),
+                Arc::new(DialBridge::new("freedom-out", make_dial_fn())),
+            )));
+            let mut dispatcher = DefaultDispatcher::new();
+            dispatcher.ohm = Some(Arc::new(ohm));
+
+            let dest = Destination::new(
+                Address::from_ipv4_bytes([127, 0, 0, 1]),
+                Port::new(port),
+                Network::TCP,
+            );
+            let inbound = dispatcher
+                .dispatch(&dest, &SniffingRequest::default(), None, None)
+                .expect("dispatch returns inbound Link");
+            let mut w = inbound.writer;
+            let mut r = inbound.reader;
+
+            let payload = b"freedom dial audit round trip";
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(payload);
+            w.write_multi_buffer(mb).await.unwrap();
+            let resp =
+                tokio::time::timeout(std::time::Duration::from_secs(10), r.read_multi_buffer())
+                    .await
+                    .expect("timeout")
+                    .unwrap();
+            w.shutdown();
+            (port, resp.to_vec() == payload)
+        });
+        assert!(echoed, "echo 载荷必须原样回环（审计行不得改变正常路径行为）");
+        assert!(
+            capture.has_line_with(&[
+                "freedom: connection opened to",
+                &format!("tcp:127.0.0.1:{port}"),
+                "local endpoint 127.0.0.1:",
+                &format!("remote endpoint 127.0.0.1:{port}"),
+            ]),
+            "拨号成功必须留痕目标地址与两端点，got: {:?}",
+            capture.lines()
+        );
+    }
+
+    /// GH #434：拨号失败的错误必须带目标地址（Go freedom.go:375
+    /// `errors.New("failed to open connection to ", destination)`），上层
+    /// DialBridge 以 `dial failed: <err>` 记 error 行。
+    #[test]
+    fn dial_failure_reports_target_address() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // 占用后释放的端口 = 无监听者（连接必被拒）
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let dest = Destination::new(
+            Address::from_ipv4_bytes([127, 0, 0, 1]),
+            Port::new(port),
+            Network::TCP,
+        );
+        let err = rt.block_on(async {
+            match make_dial_fn()(&dest).await {
+                Ok(_) => panic!("dial to a closed port must fail"),
+                Err(e) => e,
+            }
+        });
+        assert!(
+            err.contains(&format!("failed to open connection to tcp:127.0.0.1:{port}")),
+            "失败错误必须带目标地址，got: {err}"
+        );
     }
 
     /// bd r5j96：freedom 出站的 `receive_buffer_size` 必须是 **0**（= 不设置）——
