@@ -34,8 +34,9 @@
 //! `endpoint.port == dst_port`（`smoltcp/socket/udp.rs:222`、`iface/interface/udp.rs:481`），
 //! 无法"接收任意端口的 UDP"。TUN 必须截获所有 UDP 流量，绕过 smoltcp UDP socket：
 //!
-//! 1. 从 TUN recv IP 包后，先用 [`parse_udp_packet`] 解 IP+UDP 头，提取 (src, dst)。 是 UDP 包 →
-//!    走本路径；否则继续交给 smoltcp（TCP/ICMP）。
+//! 1. 从 TUN recv IP 包后先过入站地址过滤（[`crate::netstack::packet_ingress_reject_reason`]， GH
+//!    #148：4-in-6 / 回环 / 未指定目的 / 组播源整包丢弃，不进 smoltcp），再用 [`parse_udp_packet`]
+//!    解 IP+UDP 头，提取 (src, dst)。 是 UDP 包 → 走本路径；否则继续交给 smoltcp（TCP/ICMP）。
 //! 2. 按 `event.src`（IP+UDP 头的源端）作 full-cone NAT key，懒建 [`UdpDispatchSession`]，首包确定
 //!    routing。
 //! 3. session.send_packet(&dest, payload) 把数据转发到 dispatcher （`dest = event.dst`，即 IP+UDP
@@ -78,8 +79,8 @@ use crate::{
     device::TunDevice,
     error::Result,
     netstack::{
-        TcpAcceptEvent, TunNetStack, UdpPacketMeta, build_udp_response, parse_tcp_syn_dst,
-        parse_udp_packet,
+        TcpAcceptEvent, TunNetStack, UdpPacketMeta, build_udp_response,
+        packet_ingress_reject_reason, parse_tcp_syn_dst, parse_udp_packet,
     },
     sysroute::{self, AppliedSystemChanges},
 };
@@ -615,6 +616,9 @@ static UDP_REPLY_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static UDP_MULTICAST_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// 处于 relay 失败冷却中的目的地址被丢弃计数（进程级累计，票 ijn7②）。
 static UDP_COOLDOWN_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// 入站地址过滤丢弃计数（进程级累计，GH #148：组播/回环源、回环/未指定目的、
+/// 4-in-6）。
+static INGRESS_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// relay 失败后的**目的地址级**冷却表：键 = 目的 IP，值 = 冷却截止 wall-clock 纳秒。
 ///
@@ -843,6 +847,13 @@ async fn tun_driver_loop(
                         let mut tcp_pkts: Vec<Vec<u8>> = Vec::new();
                         for i in 0..count {
                             let pkt = rx.packet(i);
+                            // GH #148：入站地址过滤先于协议分发（Go `stack.input`
+                            // 同位）——被拒包一律不进 smoltcp，否则会为回环 /
+                            // 4-in-6 / 组播源回 ICMP unreachable 或 SYN-ACK。
+                            if packet_ingress_reject_reason(pkt).is_some() {
+                                INGRESS_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
                             // 先尝试按 UDP 解析：能解出 4 元组就 bypass smoltcp，
                             // 避免 smoltcp 对未 bind 端口发 ICMP port unreachable。
                             // ponytail: 直接判字节，省一次 smoltcp poll 锁。

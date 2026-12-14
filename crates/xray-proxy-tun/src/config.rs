@@ -160,6 +160,26 @@ impl Default for StackOptions {
     }
 }
 
+/// 有类型的配置字段读取（GH #162 / bd mrl42）。
+///
+/// 三态分明：字段缺失 / `null` → `Ok(None)`（调用方用默认值）；present 且类型
+/// 正确 → `Ok(Some(..))`；present 但类型不符 → `InvalidConfig("<key>: expected …")`。
+/// Go 的 `TunConfig` 是有类型结构体，JSON 解码遇类型不符即报错——静默落默认会把
+/// 手误（`"mtu":"1280"`）变成「配置没生效」的隐性故障。
+fn field<'a, T>(
+    value: &'a serde_json::Value,
+    key: &str,
+    expected: &str,
+    conv: impl FnOnce(&'a serde_json::Value) -> Option<T>,
+) -> Result<Option<T>> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(raw) => conv(raw)
+            .map(Some)
+            .ok_or_else(|| TunError::InvalidConfig(format!("{key}: expected {expected}"))),
+    }
+}
+
 impl StackOptions {
     /// 从 inbound settings JSON 解析设备参数。
     ///
@@ -172,41 +192,41 @@ impl StackOptions {
         }
         let v: serde_json::Value = serde_json::from_slice(data)
             .map_err(|e| TunError::InvalidConfig(format!("tun config: {e}")))?;
-        if let Some(s) = v.get("name").and_then(|x| x.as_str()) {
+        if let Some(s) = field(&v, "name", "string", |x| x.as_str())? {
             opts.name = s.to_string();
         }
-        if let Some(s) = v.get("desc").and_then(|x| x.as_str()) {
+        if let Some(s) = field(&v, "desc", "string", |x| x.as_str())? {
             opts.desc = s.to_string();
         }
-        if let Some(n) = v.get("mtu").and_then(|x| x.as_u64()) {
+        if let Some(n) = field(&v, "mtu", "integer", |x| x.as_u64())? {
             if n > u64::from(u16::MAX) {
                 return Err(TunError::InvalidConfig(format!("mtu: {n} exceeds 65535")));
             }
             opts.mtu = n as u32;
         }
-        if let Some(arr) = v.get("gateway").and_then(|x| x.as_array()) {
+        if let Some(arr) = field(&v, "gateway", "string array", |x| x.as_array())? {
             opts.gateway = str_list(arr, "gateway")?;
             validate_gateway(&opts.gateway)?;
         }
-        if let Some(arr) = v.get("dns").and_then(|x| x.as_array()) {
+        if let Some(arr) = field(&v, "dns", "string array", |x| x.as_array())? {
             opts.dns = str_list(arr, "dns")?;
         }
-        if let Some(n) = v.get("userLevel").and_then(|x| x.as_u64()) {
+        if let Some(n) = field(&v, "userLevel", "integer", |x| x.as_u64())? {
             // Go 字段为 uint32：超界拒绝而非静默截断（GH #161）
             opts.user_level = u32::try_from(n).map_err(|_| {
                 TunError::InvalidConfig(format!("userLevel: {n} exceeds {}", u32::MAX))
             })?;
         }
-        if let Some(arr) = v.get("autoSystemRoutingTable").and_then(|x| x.as_array()) {
+        if let Some(arr) = field(&v, "autoSystemRoutingTable", "string array", |x| x.as_array())? {
             opts.auto_system_routing_table = str_list(arr, "autoSystemRoutingTable")?;
         }
-        if let Some(s) = v.get("autoOutboundsInterface").and_then(|x| x.as_str()) {
+        if let Some(s) = field(&v, "autoOutboundsInterface", "string", |x| x.as_str())? {
             // 显式空串保留（Go 只把 `nil` 当未设置）——运行期按禁用绑定处理，
             // 不参与下面的 "auto" 归一化（GH #179）。
             opts.auto_outbounds_interface = Some(s.to_string());
         }
         // 系统 DNS 接管开关（Go config.proto field 9；默认 false=不接管）。
-        if let Some(b) = v.get("autoSystemDnsToGateway").and_then(|x| x.as_bool()) {
+        if let Some(b) = field(&v, "autoSystemDnsToGateway", "boolean", |x| x.as_bool())? {
             opts.auto_system_dns_to_gateway = b;
         }
         // autoSystemWfpBlockLeak（Go tun.go:26-49，Windows WFP 防泄漏过滤器）：值文法
@@ -215,10 +235,7 @@ impl StackOptions {
         // 展开成规范写法后存（`dns` → 53/853/windnsclient，CIDR 归一，端口归一）。
         // 空数组/null 在 Go 侧同为无操作，放行；非数组类型手误按"已设置"拒启
         // （bd zl5t 惯例）。
-        if let Some(w) = v.get("autoSystemWfpBlockLeak").filter(|x| !x.is_null()) {
-            let arr = w.as_array().ok_or_else(|| {
-                TunError::InvalidConfig("autoSystemWfpBlockLeak: expected string array".into())
-            })?;
+        if let Some(arr) = field(&v, "autoSystemWfpBlockLeak", "string array", |x| x.as_array())? {
             let raw = str_list(arr, "autoSystemWfpBlockLeak")?;
             opts.auto_system_wfp_block_leak =
                 crate::wfp::leak::expand(&raw).map_err(TunError::InvalidConfig)?;
@@ -773,6 +790,31 @@ mod tests {
         assert!(StackOptions::parse_json(br#"{"gateway":[42]}"#).is_err());
         // idleTimeout 非法后缀
         assert!(StackOptions::parse_json(br#"{"idleTimeout":"3x"}"#).is_err());
+    }
+
+    /// GH #162：识别字段存在但类型不符必须拒绝（错误带字段名），不再静默落默认。
+    #[test]
+    fn parse_json_rejects_wrong_types() {
+        for (json, key) in [
+            (r#"{"mtu":"1280"}"#, "mtu"),
+            (r#"{"gateway":"10.0.0.1/24"}"#, "gateway"),
+            (r#"{"dns":53}"#, "dns"),
+            (r#"{"userLevel":"2"}"#, "userLevel"),
+            (r#"{"autoSystemRoutingTable":{}}"#, "autoSystemRoutingTable"),
+            (r#"{"autoOutboundsInterface":7}"#, "autoOutboundsInterface"),
+            (r#"{"autoSystemDnsToGateway":"true"}"#, "autoSystemDnsToGateway"),
+            (r#"{"name":1}"#, "name"),
+            (r#"{"desc":[]}"#, "desc"),
+        ] {
+            let err = StackOptions::parse_json(json.as_bytes())
+                .err()
+                .unwrap_or_else(|| panic!("{json} must reject"));
+            assert!(err.to_string().contains(key), "{json}: 错误须带字段名，实际 {err}");
+        }
+        // 缺失 / null 仍走默认（optional 语义不变）。
+        for json in [r#"{}"#, r#"{"mtu":null,"gateway":null,"autoSystemDnsToGateway":null}"#] {
+            assert!(StackOptions::parse_json(json.as_bytes()).is_ok(), "{json} 不得误拒");
+        }
     }
 
     // ===== 设备参数派生 =====

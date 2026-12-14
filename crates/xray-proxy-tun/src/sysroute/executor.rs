@@ -15,7 +15,7 @@
 //! # 命令面与 Go 的映射（Go 走 API，此处为等价 CLI 形态）
 //!
 //! - Linux 路由：Go `netlink.RouteAdd{LinkIndex, Dst, Priority: 1}`（tun_linux.go:451-458） → `ip
-//!   route add <dst>/<p> metric 1 dev <iface>`。
+//!   {-4|-6} route add <dst>/<p> metric 1 dev <iface>`（按目标族选表，GH #174）。
 //! - Windows 路由：Go `LUID.SetRoutesForFamily{Destination, Metric: 0}`（tun_windows.go:126-149） →
 //!   v4 `route add <dst> mask <mask> metric 0 if <idx>`；
 //!
@@ -205,9 +205,15 @@ impl RouteExecutor for LinuxRoutes {
 }
 
 fn linux_route_cmd(verb: &str, plan: &RoutePlan, e: &RouteEntry) -> Cmd {
+    // GH #174：`ip route` 只操作 IPv4 表，v6 必须 `ip -6 route`（apply/rollback 同函数）。
+    let family = match e.destination {
+        std::net::IpAddr::V4(_) => "-4",
+        std::net::IpAddr::V6(_) => "-6",
+    };
     Cmd::new(
         "ip",
         vec![
+            family.into(),
             "route".into(),
             verb.into(),
             format!("{}/{}", e.destination, e.prefix),
@@ -472,7 +478,7 @@ pub fn default_executors() -> DefaultExecutors {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::*;
     use crate::sysroute::Platform;
@@ -606,5 +612,42 @@ mod tests {
         let err = TwoBadRollbacks.rollback_exec(&route_plan()).unwrap_err().to_string();
         assert!(err.contains("xray-sysrollback-missing-rb-a"), "{err}");
         assert!(err.contains("xray-sysrollback-missing-rb-b"), "首错后必须继续：{err}");
+    }
+
+    /// GH #174：Linux 路由按目标族选 `-4`/`-6` 表，apply/rollback 同函数渲染。
+    #[test]
+    fn linux_route_commands_select_address_family() {
+        let plan = RoutePlan {
+            platform: Platform::Linux,
+            interface: "xray-tun".into(),
+            interface_index: 7,
+            add: vec![
+                RouteEntry {
+                    destination: IpAddr::V4(Ipv4Addr::new(10, 9, 8, 0)),
+                    prefix: 24,
+                    metric: 1,
+                },
+                RouteEntry {
+                    destination: IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0)),
+                    prefix: 32,
+                    metric: 1,
+                },
+            ],
+            outbound_interface: None,
+        };
+        assert_eq!(
+            LinuxRoutes.apply(&plan).iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![
+                "ip -4 route add 10.9.8.0/24 metric 1 dev xray-tun",
+                "ip -6 route add 2001:db8::/32 metric 1 dev xray-tun",
+            ]
+        );
+        assert_eq!(
+            LinuxRoutes.rollback(&plan).iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![
+                "ip -6 route del 2001:db8::/32 metric 1 dev xray-tun",
+                "ip -4 route del 10.9.8.0/24 metric 1 dev xray-tun",
+            ]
+        );
     }
 }
