@@ -346,12 +346,12 @@ async fn post_until(
     let target = parse_webhook_target(url).map_err(RouterError::Webhook)?;
 
     let request = match &target {
-        WebhookTarget::Http { host, path, .. } => build_request(host, "http", path, body, headers),
+        WebhookTarget::Http { host, path, .. } => build_request(host, "http", path, body, headers)?,
         WebhookTarget::Https { host, path, .. } => {
-            build_request(host, "https", path, body, headers)
+            build_request(host, "https", path, body, headers)?
         },
         WebhookTarget::UnixSocket { http_path, .. } => {
-            build_request("localhost", "http", http_path, body, headers)
+            build_request("localhost", "http", http_path, body, headers)?
         },
     };
 
@@ -460,13 +460,20 @@ fn parse_httpish(url: &str, scheme: &str, default_port: u16) -> Result<WebhookTa
 }
 
 /// 构造 HTTP/1.1 POST 报文（含 `Host` / `Content-Type` / `Content-Length` / 自定义 headers）。
+///
+/// 自定义 header 按 Go `net/http` 客户端的发送前置校验（GH #297）：
+/// `Transport.roundTrip` → `validateHeaders` 对名跑 `ValidHeaderFieldName`、值跑
+/// `ValidHeaderFieldValue`，非法即报错且一个字节都不发；`Header.writeSubset` 自身
+/// 反而静默丢名、把 CRLF 换成空格，照抄它就留了 `"{k}: {v}\r\n"` 的头注入口。
+/// 本仓等价：名必须是 RFC 7230 `tchar` token、值不得含控制符（CR/LF 是注入形态），
+/// 否则整请求拒发并 Err 带字段名；合法值的裁剪语义见 `trim_header_value`。
 fn build_request(
     host: &str,
     scheme: &str,
     path: &str,
     body: &str,
     headers: &std::collections::HashMap<String, String>,
-) -> String {
+) -> Result<String, RouterError> {
     let mut s = format!("POST {path} HTTP/1.1\r\n");
     s.push_str(&format!("Host: {host}\r\n"));
     if scheme == "https" {
@@ -478,11 +485,39 @@ fn build_request(
     s.push_str(&format!("Content-Length: {}\r\n", body.len()));
     s.push_str("Connection: close\r\n");
     for (k, v) in headers {
-        s.push_str(&format!("{k}: {v}\r\n"));
+        if !is_token_header_name(k) {
+            return Err(RouterError::Webhook(format!(
+                "invalid webhook header name {k:?}: must be an RFC 7230 token"
+            )));
+        }
+        if has_invalid_header_value_byte(v) {
+            return Err(RouterError::Webhook(format!(
+                "invalid webhook header value for {k:?}: contains CR/LF or other control characters"
+            )));
+        }
+        s.push_str(&format!("{k}: {}\r\n", trim_header_value(v)));
     }
     s.push_str("\r\n");
     s.push_str(body);
-    s
+    Ok(s)
+}
+
+/// header 名是否 RFC 7230 `tchar` token（Go `httpguts.ValidHeaderFieldName`）：
+/// 字母数字 + RFC 7230 §3.2.6 的标点集。
+fn is_token_header_name(name: &str) -> bool {
+    const TCHAR_PUNCT: &[u8] = b"!#$%&'*+-.^_`|~";
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || TCHAR_PUNCT.contains(&b))
+}
+
+/// Go `textproto.TrimString`：只裁首尾空格与制表符（Go 写头时的 value 裁剪语义）。
+fn trim_header_value(v: &str) -> &str {
+    v.trim_matches([' ', '\t'])
+}
+
+/// 值中是否含 Go `httpguts.ValidHeaderFieldValue` 拒绝的字节：除 `\t` 外的 C0
+/// 控制符与 `DEL`（CR/LF 是其中最常见的头注入形态）。
+fn has_invalid_header_value_byte(v: &str) -> bool {
+    v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 /// TCP 连接（共享总预算 `deadline`）。
@@ -920,5 +955,110 @@ mod tests {
             .unwrap();
         assert!(req.starts_with("POST /hook HTTP/1.1"), "实得: {req}");
         assert!(req.contains("\"outboundTag\":\"direct\""), "实得: {req}");
+    }
+
+    // ── 自定义 header 注入防护（GH #297） ──
+
+    /// 一次真实 TCP POST，返回（结果, 服务端收到的原始报文）。
+    ///
+    /// 非法配置应在建连**之前**失败 ⇒ 服务端 150ms 内 accept 不到连接，报文为空
+    /// （"拒发"是行为断言，不是只看返回值）。
+    async fn post_with_headers(
+        headers: std::collections::HashMap<String, String>,
+    ) -> (Result<(), RouterError>, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_millis(150), listener.accept()).await
+            else {
+                return String::new();
+            };
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !String::from_utf8_lossy(&req).contains("\r\n\r\n") {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+            }
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            String::from_utf8_lossy(&req).to_string()
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let url = format!("http://{addr}/hook");
+        let res = post_until(deadline, &url, &headers, "{}").await;
+        (res, server.await.unwrap())
+    }
+
+    /// header 名必须是 RFC 7230 `tchar` token：空格/冒号/CRLF/空串一律 Err（含字段名），
+    /// 且**不发请求**（否则 CRLF 直接劈开报文 = 头注入）。
+    #[tokio::test]
+    async fn invalid_header_name_is_rejected_before_sending() {
+        for name in ["X Bad", "X-Token:", "X\r\nX-Injected: 1", ""] {
+            let mut headers = std::collections::HashMap::new();
+            headers.insert(name.to_string(), "v".to_string());
+            let (res, req) = post_with_headers(headers).await;
+            let err = res.expect_err("非法 header 名必须 Err");
+            let msg = err.to_string();
+            assert!(msg.contains("header name"), "错误须点名 header 名: {msg}");
+            assert!(msg.contains(&format!("{name:?}")), "错误须带字段名 {name:?}: {msg}");
+            assert!(req.is_empty(), "非法 header 名不得发出请求, 实得: {req}");
+        }
+    }
+
+    /// header 值含 CR/LF（及其它 C0/DEL 控制符，Go `ValidHeaderFieldValue` 同判）一律
+    /// Err（含字段名）且**不发请求**。
+    #[tokio::test]
+    async fn crlf_header_value_is_rejected_before_sending() {
+        for value in ["v\r\nX-Injected: 1", "a\nb", "trail\r", "nul\u{0}", "del\u{7f}"] {
+            let mut headers = std::collections::HashMap::new();
+            headers.insert("X-Token".to_string(), value.to_string());
+            let (res, req) = post_with_headers(headers).await;
+            let err = res.expect_err("含 CR/LF 的 header 值必须 Err");
+            let msg = err.to_string();
+            assert!(msg.contains("header value"), "错误须点名 header 值: {msg}");
+            assert!(msg.contains("\"X-Token\""), "错误须带字段名: {msg}");
+            assert!(req.is_empty(), "含 CR/LF 的 header 值不得发出请求, 实得: {req}");
+        }
+    }
+
+    /// 合法 header 原样上线（不裁剪、不改写、不加转义）。
+    #[tokio::test]
+    async fn valid_header_is_sent_verbatim() {
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("X-Sign".to_string(), "sha256=aGVsbG8=".to_string());
+        let (res, req) = post_with_headers(headers).await;
+        assert!(res.is_ok(), "合法 header 应发送成功: {:?}", res.err());
+        assert!(req.contains("\r\nX-Sign: sha256=aGVsbG8=\r\n"), "实得: {req}");
+    }
+
+    /// 合法值按 Go `textproto.TrimString` 只裁首尾空格/制表符（中间原样）。
+    #[test]
+    fn header_value_trimmed_like_go_textproto() {
+        assert_eq!(trim_header_value("  tok\t"), "tok");
+        assert_eq!(trim_header_value("a b"), "a b");
+        assert!(!has_invalid_header_value_byte("a\tb"), "HTAB 属合法值字符（Go 同判）");
+    }
+
+    /// 真实配置入口（`WebhookConfig.headers` → `WebhookNotifier::fire` → 旁路 POST）：
+    /// 恶意 header 配置下服务端**一条连接都收不到**。
+    #[tokio::test]
+    async fn fire_with_malicious_header_config_never_connects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("X-Token".to_string(), "v\r\nX-Injected: 1".to_string());
+        let n = WebhookNotifier::new(&WebhookConfig {
+            url: format!("http://{addr}/hook"),
+            deduplication: 0,
+            headers,
+        });
+        assert!(n.fire(&RoutingData::new().with_target_domain("example.com"), "direct"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), listener.accept()).await.is_err(),
+            "恶意 header 配置不得发出请求"
+        );
     }
 }
