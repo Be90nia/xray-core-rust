@@ -39,6 +39,7 @@ fn generate_global_id_via_public_api(source: &str) -> [u8; 8] {
         source: source.to_string(),
         source_network: Network::UDP,
         cone: true,
+        inbound: "socks".to_string(),
     };
     xray_xudp::global_id(&input)
 }

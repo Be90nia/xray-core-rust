@@ -927,14 +927,6 @@ pub(crate) fn build_protocol_handler(
     Err(BuildError::Unsupported(ob.entry.kind.clone()))
 }
 
-/// XUDP GlobalID 派生的入站协议白名单（bd kol4a）。
-///
-/// 逐字对齐 Go `xudp.GetGlobalID`（`common/xudp/xudp.go:69-70`）：
-/// `inbound.Name ∈ {dokodemo-door, socks, shadowsocks, tun}` 且源为 UDP 才派生；
-/// 其余协议（vless/vmess/trojan/tuic/hysteria/wg…）在 Go 侧恒返回零值
-/// ⇒ New 帧不带 GlobalID、服务端不按 cone 复用。
-const GO_CONE_INBOUND_WHITELIST: [&str; 4] = ["dokodemo-door", "socks", "shadowsocks", "tun"];
-
 /// Mux outbound handler（mbc/nww）。
 ///
 /// 持有 mux `ClientManager`。dispatch 时 pick worker → `ClientWorker::dispatch`
@@ -1085,8 +1077,8 @@ impl DispatchHandler for MuxBridge {
     /// UDP 目标 + cone 启用（`xray.cone.disabled` 未设）时按入站源
     /// （`access.from`）计算 XUDP GlobalID 随 New 帧下发，服务端按 GlobalID
     /// 复用 cone 会话。TCP/无源/非白名单入站走普通 dispatch。
-    /// 入站白名单逐字对齐 Go（`xudp.go:69-70`，见
-    /// `GO_CONE_INBOUND_WHITELIST`；bd kol4a 起 relay 面接线 `from` +
+    /// 入站白名单逐字对齐 Go（`xudp.go:69-70`，单一事实源
+    /// `xray_xudp::CONE_INBOUND_WHITELIST`；bd kol4a 起 relay 面接线 `from` +
     /// `inbound_name`，白名单由本方法显式判定而非「from 非空」近似）。
     fn dispatch_with_access(
         &self,
@@ -1114,7 +1106,7 @@ impl DispatchHandler for MuxBridge {
         // 此前 4jyhm 以「from 非空 + UDP dest」近似；relay 接线后 from 的填写面
         // 不再与白名单重合，白名单必须显式判定（否则 vless relay 填 from 即静默
         // 扩大 cone 面）。
-        if !GO_CONE_INBOUND_WHITELIST.contains(&access.inbound_name.as_str()) {
+        if !xray_xudp::CONE_INBOUND_WHITELIST.contains(&access.inbound_name.as_str()) {
             return self.dispatch(dest, link);
         }
         let dest = dest.clone();
@@ -1128,6 +1120,7 @@ impl DispatchHandler for MuxBridge {
             source: format!("udp:{}", access.from),
             source_network: xray_common::net::network::Network::UDP,
             cone: !xray_common::platform::env::cone_disabled(),
+            inbound: access.inbound_name,
         };
         Box::pin(async move {
             Self::dispatch_via_picker(&picker, &dest, link, Some(&input), &tag).await;
@@ -7795,6 +7788,7 @@ mod tests {
             source: "udp:10.0.0.9:5555".to_string(),
             source_network: xray_common::net::network::Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         });
         assert_ne!(expected_gid, [0u8; 8]);
         assert_eq!(
