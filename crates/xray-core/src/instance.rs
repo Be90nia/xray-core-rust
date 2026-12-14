@@ -89,16 +89,16 @@ impl Instance {
     /// 与 [`Self::add_feature`] 区别：本方法接收 `Arc<dyn Feature>`，
     /// 适合配置驱动的运行时 dispatch（如 [`Self::new_from_built`]）。
     ///
-    /// 行为与 `add_feature` 完全一致：登记 `feature_typed`（用 `feature_type()` 取 TypeId）
-    /// + 追加 `features` slice。若已 `start`，走与装配期同一的晚期注册事务 （验证依赖快照 →
+    /// 行为与 `add_feature` 完全一致（同一注册原语、同一身份口径，gh #651）：
+    /// `feature_typed` 按**具体类型**建键，`feature_type()` 覆盖值只作类别键。
+    /// 若已 `start`，走与装配期同一的晚期注册事务 （验证依赖快照 →
     ///   `init_dependencies` → `start` → 登记；失败不登记，GH #725）。
     pub fn add_feature_dyn(&mut self, feature: Arc<dyn Feature>) -> Result<()> {
         let _guard = self.state_lock.lock();
-        let tid = feature.feature_type();
         if self.running {
             self.assembly.late_register(&feature)?;
         }
-        self.assembly.register(tid, feature);
+        self.assembly.register(feature);
         Ok(())
     }
 
@@ -222,12 +222,11 @@ impl Instance {
         T: Feature,
     {
         let _guard = self.state_lock.lock();
-        let tid = TypeId::of::<T>();
+        let erased: Arc<dyn Feature> = feature;
         if self.running {
-            let erased: Arc<dyn Feature> = feature.clone();
             self.assembly.late_register(&erased)?;
         }
-        self.assembly.register(tid, feature);
+        self.assembly.register(erased);
         Ok(())
     }
 
@@ -248,6 +247,16 @@ impl Instance {
         T: Feature,
     {
         self.assembly.get_feature::<T>()
+    }
+
+    /// 按 `Feature::feature_type()` 声明值（Go `Feature.Type()` 键）取首个注册者。
+    ///
+    /// 默认 `feature_type()` 返回具体类型的 [`TypeId`]，与 [`Self::get_feature`]
+    /// 同键；覆盖为归并/类别键时，本方法是按该键查询的唯一入口——一个类别键
+    /// 可对应多个具体实现，这里返回注册序首个（枚举全部实现用 [`Self::features`]
+    /// 过滤 `feature_type()`）。typed 查询不受覆盖影响（gh #651）。
+    pub fn feature_by_type(&self, feature_type: TypeId) -> Option<Arc<dyn Feature>> {
+        self.assembly.feature_by_type(feature_type)
     }
 
     /// 获取所有已注册 feature 的不可变切片（按注册顺序）。用于诊断、统计、
@@ -451,6 +460,71 @@ mod tests {
         let got = inst.get_feature::<CountingFeature>();
         assert!(got.is_some());
         assert_eq!(got.unwrap().name, "a");
+    }
+
+    /// gh #651：声明归并键的 feature——`feature_type()` 返回共享类别 `TypeId`，
+    /// 具体类型仍是自己的（typed 查询恒按具体类型命中）。
+    struct AliasFamily;
+
+    struct AliasFeatureA;
+
+    struct AliasFeatureB;
+
+    impl Feature for AliasFeatureA {
+        fn feature_type(&self) -> TypeId {
+            TypeId::of::<AliasFamily>()
+        }
+    }
+
+    impl Feature for AliasFeatureB {
+        fn feature_type(&self) -> TypeId {
+            TypeId::of::<AliasFamily>()
+        }
+    }
+
+    #[test]
+    fn feature_type_override_keeps_typed_lookup_by_concrete_type() {
+        let mut inst = Instance::new();
+        inst.add_feature_dyn(Arc::new(AliasFeatureA)).unwrap();
+
+        assert!(inst.has_feature::<AliasFeatureA>(), "dyn 注册后 typed 面必须命中");
+        assert!(inst.get_feature::<AliasFeatureA>().is_some());
+        assert!(inst.get_feature::<AliasFeatureB>().is_none(), "未注册的具体类型仍 None");
+        let by_alias = inst.feature_by_type(TypeId::of::<AliasFamily>());
+        assert!(by_alias.is_some(), "类别键可查");
+        assert!(by_alias.unwrap().feature_name().contains("AliasFeatureA"));
+    }
+
+    #[test]
+    fn same_alias_two_concrete_features_stay_independently_retrievable() {
+        let mut inst = Instance::new();
+        // 两条注册入口混用：typed 入口 + dyn 入口，身份口径必须一致。
+        inst.add_feature(Arc::new(AliasFeatureA)).unwrap();
+        inst.add_feature_dyn(Arc::new(AliasFeatureB)).unwrap();
+
+        assert_eq!(inst.feature_count(), 2, "同类别键不得坍缩成一条");
+        assert!(inst.get_feature::<AliasFeatureA>().is_some());
+        assert!(inst.get_feature::<AliasFeatureB>().is_some());
+        // 类别键一对多：首个注册者（Go `GetFeature` 取首份）。
+        let got = inst.feature_by_type(TypeId::of::<AliasFamily>()).unwrap();
+        assert!(got.feature_name().contains("AliasFeatureA"));
+    }
+
+    #[test]
+    fn builtin_feature_hits_typed_and_type_key_lookup() {
+        let mut inst = Instance::new();
+        inst.add_feature(Arc::new(CountingFeature {
+            name: "builtin",
+            start_count: Arc::new(AtomicUsize::new(0)),
+            close_count: Arc::new(AtomicUsize::new(0)),
+            start_fails: false,
+        }))
+        .unwrap();
+
+        assert!(inst.get_feature::<CountingFeature>().is_some());
+        let by_key = inst.feature_by_type(TypeId::of::<CountingFeature>());
+        assert!(by_key.is_some(), "未覆盖 feature_type 时两种口径同键");
+        assert!(inst.feature_by_type(TypeId::of::<AliasFamily>()).is_none(), "未注册类别键 None");
     }
 
     #[test]

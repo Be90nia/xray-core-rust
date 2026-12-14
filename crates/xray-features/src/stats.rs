@@ -274,6 +274,22 @@ pub trait Manager: Send + Sync {
     /// 遍历所有 counter。回调返回 `false` 停止。
     fn visit_counters(&self, f: &mut dyn FnMut(&str, &dyn Counter) -> bool);
 
+    /// 取或注册 counter。对应 Go `Manager.GetOrRegisterCounter`（gh #359）：
+    /// 查与建必须落在同一临界区，并发同键的每个调用方都拿到**同一实例**，
+    /// 不存在「输家 AlreadyRegistered」。
+    ///
+    /// 默认实现是 get → register 两段 + 撞名回读（并发窗口内被抢先注册时
+    /// 回读赢家而非报错）；有单锁条件的实现应覆盖为真原子版本。
+    fn get_or_register_counter(&self, name: &str) -> Result<Arc<dyn Counter>, ManagerError> {
+        if let Some(c) = self.get_counter(name) {
+            return Ok(c);
+        }
+        match self.register_counter(name) {
+            Err(e @ ManagerError::AlreadyRegistered { .. }) => self.get_counter(name).ok_or(e),
+            other => other,
+        }
+    }
+
     // OnlineMap
     /// 注册新 OnlineMap。重名返回 [`ManagerError::AlreadyRegistered`]。
     fn register_online_map(&self, name: &str) -> Result<Arc<dyn OnlineMap>, ManagerError>;
@@ -287,6 +303,17 @@ pub trait Manager: Send + Sync {
     /// 遍历所有 OnlineMap。回调返回 `false` 停止。
     fn visit_online_maps(&self, f: &mut dyn FnMut(&str, &dyn OnlineMap) -> bool);
 
+    /// 取或注册 OnlineMap。语义同 [`Manager::get_or_register_counter`]。
+    fn get_or_register_online_map(&self, name: &str) -> Result<Arc<dyn OnlineMap>, ManagerError> {
+        if let Some(om) = self.get_online_map(name) {
+            return Ok(om);
+        }
+        match self.register_online_map(name) {
+            Err(e @ ManagerError::AlreadyRegistered { .. }) => self.get_online_map(name).ok_or(e),
+            other => other,
+        }
+    }
+
     // Channel
     /// 注册新 Channel。重名返回 [`ManagerError::AlreadyRegistered`]。
     fn register_channel(&self, name: &str) -> Result<Arc<dyn Channel>, ManagerError>;
@@ -296,6 +323,17 @@ pub trait Manager: Send + Sync {
 
     /// 获取 Channel。不存在返回 `None`。
     fn get_channel(&self, name: &str) -> Option<Arc<dyn Channel>>;
+
+    /// 取或注册 Channel。语义同 [`Manager::get_or_register_counter`]。
+    fn get_or_register_channel(&self, name: &str) -> Result<Arc<dyn Channel>, ManagerError> {
+        if let Some(c) = self.get_channel(name) {
+            return Ok(c);
+        }
+        match self.register_channel(name) {
+            Err(e @ ManagerError::AlreadyRegistered { .. }) => self.get_channel(name).ok_or(e),
+            other => other,
+        }
+    }
 
     /// 获取所有 `Count() > 0` 的 OnlineMap 名。
     /// 对应 Go `Manager.GetAllOnlineUsers() []string`。
@@ -332,15 +370,13 @@ pub enum ManagerError {
 
 /// 获取或注册 counter。对应 Go `GetOrRegisterCounter(m, name)`。
 ///
-/// 已存在则返回现有的；否则注册新的。
+/// 已存在则返回现有的；否则注册新的。转发到 [`Manager::get_or_register_counter`]
+/// ——并发同键在实现侧单临界区内解析（gh #359），这里不再自己做「先读后写」。
 pub fn get_or_register_counter(
     m: &dyn Manager,
     name: &str,
 ) -> Result<Arc<dyn Counter>, ManagerError> {
-    if let Some(c) = m.get_counter(name) {
-        return Ok(c);
-    }
-    m.register_counter(name)
+    m.get_or_register_counter(name)
 }
 
 /// 获取或注册 OnlineMap。对应 Go `GetOrRegisterOnlineMap(m, name)`。
@@ -348,10 +384,7 @@ pub fn get_or_register_online_map(
     m: &dyn Manager,
     name: &str,
 ) -> Result<Arc<dyn OnlineMap>, ManagerError> {
-    if let Some(om) = m.get_online_map(name) {
-        return Ok(om);
-    }
-    m.register_online_map(name)
+    m.get_or_register_online_map(name)
 }
 
 /// 获取或注册 Channel。对应 Go `GetOrRegisterChannel(m, name)`。
@@ -359,10 +392,7 @@ pub fn get_or_register_channel(
     m: &dyn Manager,
     name: &str,
 ) -> Result<Arc<dyn Channel>, ManagerError> {
-    if let Some(c) = m.get_channel(name) {
-        return Ok(c);
-    }
-    m.register_channel(name)
+    m.get_or_register_channel(name)
 }
 
 /// 订阅 Runnable Channel（首个订阅者触发 `start`）。

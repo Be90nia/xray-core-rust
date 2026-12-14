@@ -71,10 +71,15 @@ pub type Result<T> = std::result::Result<T, FeatureError>;
 /// `Send + Sync` 是硬约束：Xray 是多线程运行时，feature 必须可跨线程共享。
 /// 内部状态请用 `parking_lot::RwLock` / `dashmap` / `Arc` 等并发原语保护。
 pub trait Feature: Any + Send + Sync + 'static {
-    /// Feature 的类型标识。同一 [`TypeId`] 在 Instance 中只能注册一个实例。
+    /// Feature 的类型键，对应 Go `Feature.Type()`。默认 `TypeId::of::<Self>()`。
     ///
-    /// 默认实现返回 `TypeId::of::<Self>()`。绝大多数情况无需覆盖；仅在需要把
-    /// 多个具体类型归并到同一注册槽时（罕见），才覆盖此方法返回共同的祖先 TypeId。
+    /// **两条查询口径（gh #651，不可混用）**：
+    /// - typed 查询（`Instance::get_feature::<T>` / `has_feature::<T>`）恒按**具体
+    ///   类型**建键——条目要 downcast 回 `T`，归并键解构不出具体对象；
+    /// - 覆盖本方法只声明**归并/类别键**（多个具体类型共用一个祖先 `TypeId`， 罕见），该键经
+    ///   `Instance::feature_by_type(key)` 查询，一对多、不坍缩： 每个具体类型仍各自可 typed 查询。
+    ///
+    /// 覆盖不会让 typed 查询命中，也不会让同类别键的两个实现互相覆盖。
     fn feature_type(&self) -> TypeId {
         TypeId::of::<Self>()
     }

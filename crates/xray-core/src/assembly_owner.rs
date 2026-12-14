@@ -53,10 +53,14 @@ impl InstanceAssemblyOwner {
     /// 登记一个 feature：`feature_typed` 只首次记录（与 Go `GetFeature` 返回
     /// 首份一致），`features` 总是追加（允许同类型多实例）。
     ///
-    /// `tid` 由调用方给：typed 入口用 `TypeId::of::<T>()`，dyn 入口用
-    /// `feature.feature_type()`（两条入口的类型口径与改前逐字一致）。
-    pub(crate) fn register(&mut self, tid: TypeId, feature: Arc<dyn Feature>) {
-        self.feature_typed.entry(tid).or_insert_with(|| {
+    /// **键口径（gh #651）**：`feature_typed` 一律按**具体类型** `Any::type_id`
+    /// 建键——typed 查询要把条目 downcast 回具体类型，归并键无法解构；`feature_type()`
+    /// 的覆盖值只是别名/类别键，经 [`Self::feature_by_type`] 查询。typed / dyn
+    /// 两条注册入口共用本原语，身份口径不再分叉。
+    pub(crate) fn register(&mut self, feature: Arc<dyn Feature>) {
+        let erased_ref: &(dyn Any + Send + Sync) = feature.as_ref();
+        let concrete = erased_ref.type_id();
+        self.feature_typed.entry(concrete).or_insert_with(|| {
             let erased: Arc<dyn Any + Send + Sync> = feature.clone();
             erased
         });
@@ -170,8 +174,8 @@ impl InstanceAssemblyOwner {
         }
     }
 
-    /// 按 [`TypeId`] 判断是否已注册（注册表口径，与 `get_feature` 的可解构性
-    /// 分开：覆盖了 `feature_type()` 归并槽的 feature 未必可 downcast）。
+    /// 按具体类型的 [`TypeId`] 判断是否已注册（登记键口径，与 `feature_type()`
+    /// 的归并键无关：`get_feature` 能解构的条目这里必然命中）。
     pub(crate) fn has_feature<T>(&self) -> bool
     where
         T: Feature,
@@ -186,6 +190,15 @@ impl InstanceAssemblyOwner {
     {
         let any = self.feature_typed.get(&TypeId::of::<T>())?;
         any.clone().downcast::<T>().ok()
+    }
+
+    /// 按 `Feature::feature_type()` 声明值（Go `Feature.Type()` 键）取首个注册者。
+    ///
+    /// 归并键是一对多（gh #651 / #725），故按注册序线性扫首份而不是另立一份
+    /// map：typed 面仍按具体类型 O(1) 命中，别名面只在查询时遍历（feature 数量级
+    /// 为十）。
+    pub(crate) fn feature_by_type(&self, feature_type: TypeId) -> Option<Arc<dyn Feature>> {
+        self.features.iter().find(|f| f.feature_type() == feature_type).cloned()
     }
 
     /// 获取所有已注册 feature 的不可变切片（按注册顺序）。

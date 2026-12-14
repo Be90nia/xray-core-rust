@@ -754,6 +754,16 @@ impl xray_features::stats::Manager for AppStatsFeature {
         self.manager.unregister_counter(name)
     }
 
+    /// 转发到内层真实 Manager 的原子取舍（gh #359）：trait 默认实现是
+    /// 「先读后写」，不转发会让生产入口退回非原子路径。
+    fn get_or_register_counter(
+        &self,
+        name: &str,
+    ) -> Result<std::sync::Arc<dyn xray_features::stats::Counter>, xray_features::stats::ManagerError>
+    {
+        self.manager.get_or_register_counter(name)
+    }
+
     fn get_counter(&self, name: &str) -> Option<std::sync::Arc<dyn xray_features::stats::Counter>> {
         self.manager.get_counter(name)
     }
@@ -774,6 +784,16 @@ impl xray_features::stats::Manager for AppStatsFeature {
 
     fn unregister_online_map(&self, name: &str) {
         self.manager.unregister_online_map(name)
+    }
+
+    fn get_or_register_online_map(
+        &self,
+        name: &str,
+    ) -> Result<
+        std::sync::Arc<dyn xray_features::stats::OnlineMap>,
+        xray_features::stats::ManagerError,
+    > {
+        self.manager.get_or_register_online_map(name)
     }
 
     fn get_online_map(
@@ -800,6 +820,14 @@ impl xray_features::stats::Manager for AppStatsFeature {
 
     fn unregister_channel(&self, name: &str) {
         self.manager.unregister_channel(name)
+    }
+
+    fn get_or_register_channel(
+        &self,
+        name: &str,
+    ) -> Result<std::sync::Arc<dyn xray_features::stats::Channel>, xray_features::stats::ManagerError>
+    {
+        self.manager.get_or_register_channel(name)
     }
 
     fn get_channel(&self, name: &str) -> Option<std::sync::Arc<dyn xray_features::stats::Channel>> {
