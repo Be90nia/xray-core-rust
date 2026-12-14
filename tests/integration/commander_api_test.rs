@@ -146,16 +146,18 @@ async fn add_remove_outbound_hits_real_ohm() {
     assert!(tags.contains(&"direct"));
     assert!(tags.contains(&"api-added"));
 
-    // RemoveOutbound → 生产 ohm 中消失；再删 → NotFound
+    // RemoveOutbound → 生产 ohm 中消失；再删 → 幂等成功（GH #385：Go
+    // RemoveHandler 对非空 tag 直接 delete，未知 tag 也返 nil）
     handler
         .remove_outbound(Request::new(RemoveOutboundRequest { tag: "api-added".to_string() }))
         .await
         .unwrap();
     assert!(ohm.get_handler("api-added").is_none());
-    let gone = handler
+    handler
         .remove_outbound(Request::new(RemoveOutboundRequest { tag: "api-added".to_string() }))
-        .await;
-    assert_eq!(gone.unwrap_err().code(), tonic::Code::NotFound);
+        .await
+        .unwrap();
+    assert!(ohm.get_handler("api-added").is_none());
 }
 
 #[tokio::test]

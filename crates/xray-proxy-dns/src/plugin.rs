@@ -236,9 +236,22 @@ fn parse_dns_outbound_settings(v: &serde_json::Value) -> std::result::Result<Con
     }
 
     // 新/旧规则载体按序追加（Go rules 优先，Rust rule 兼容在后）。
+    //
+    // 类型不符 = 配置写错：Go 侧 `Rules []*DNSOutboundRuleConfig` 的 json 反序列化
+    // 硬错，静默跳过则整段规则退化成「无条规则 → Direct 全匹配」（GH #282；与
+    // `xray_core::outbound::build_dns_outbound_config` 同口径）。
     for key in ["rules", "rule"] {
-        let Some(serde_json::Value::Array(arr)) = v.get(key) else { continue };
-        for r in arr {
+        let Some(raw) = v.get(key) else { continue };
+        let arr = match raw {
+            // Go：`null` slice → nil，等价缺省。
+            serde_json::Value::Null => continue,
+            serde_json::Value::Array(arr) => arr,
+            other => return Err(format!("dns outbound: {key} must be an array, got {other}")),
+        };
+        for (i, r) in arr.iter().enumerate() {
+            if !r.is_object() {
+                return Err(format!("dns outbound: {key}[{i}] must be an object, got {r}"));
+            }
             config.rule.push(parse_dns_outbound_rule(r, &datadir, &loader)?);
         }
     }

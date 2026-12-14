@@ -74,7 +74,8 @@ pub trait OutboundRuntime: Send + Sync {
     /// 构建并注册 outbound handler。tag 已存在返回 `Err`（AlreadyExists 语义，
     /// 对应 Go `outbound.Manager.AddHandler` 的 "existing tag found"）。
     fn add_outbound(&self, cfg: &OutboundHandlerConfig) -> Result<(), String>;
-    /// 移除 tag 对应 handler。tag 不存在返回 `Err`（NotFound 语义）。
+    /// 移除 tag 对应 handler。对齐 Go `outbound.Manager.RemoveHandler`：tag 不存在
+    /// 也必须成功（幂等，GH #385）；空 tag 才是 `Err`（Go `common.ErrNoClue`）。
     fn remove_outbound(&self, tag: &str) -> Result<(), String>;
     /// 列出全部已注册 outbound 的 tag。
     fn list_outbound_tags(&self) -> Vec<String>;
