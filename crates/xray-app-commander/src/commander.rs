@@ -647,9 +647,8 @@ impl Commander {
             // 但没有任何 next-step 指引）。
             #[cfg(unix)]
             Some(Ok(grpc::ListenSpec::Unix(path))) => {
-                use tokio::net::UnixListener;
                 let listener =
-                    UnixListener::bind(&path).map_err(|e| CommanderError::InvalidListenAddr {
+                    bind_unix_listener(&path).map_err(|e| CommanderError::InvalidListenAddr {
                         addr: path.clone(),
                         reason: format!("bind unix socket: {e}"),
                     })?;
@@ -764,6 +763,25 @@ impl Commander {
         tracing::info!("commander closed (tag=`{}`)", self.tag);
         Ok(())
     }
+}
+
+/// 绑定 commander 的 unix 监听（Go `net.Listen("unix", addr)` 语义）。
+///
+/// **仅 Linux** 把前导 `@` 翻译为抽象命名空间（`\0` 前缀，不落文件系统，进程退出即
+/// 释放）；其他 unix 平台 `@name` 仍是普通相对路径文件名——与 Go 一致（`@`→NUL 的
+/// 重写只存在于 `syscall` 的 Linux 实现，BSD 不翻译）。抽象名允许多实例共存（按名
+/// 而非路径做身份），故 bind 成功不代表独占。
+#[cfg(unix)]
+fn bind_unix_listener(path: &str) -> std::io::Result<tokio::net::UnixListener> {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = path.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt;
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+        let std_listener = std::os::unix::net::UnixListener::bind_addr(&addr)?;
+        std_listener.set_nonblocking(true)?;
+        return tokio::net::UnixListener::from_std(std_listener);
+    }
+    tokio::net::UnixListener::bind(path)
 }
 
 impl std::fmt::Debug for Commander {
@@ -1469,6 +1487,56 @@ mod tests {
             .expect("retry start must own a live unix listener");
         commander.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GH #584（bd r9331）：Linux 上 `listen: "@name"` 走抽象 socket——连通性
+    /// 与字节往返证明，且工作目录不得留下同名 socket 文件（旧行为）。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn abstract_unix_bind_roundtrips_without_filesystem_socket() {
+        use std::{io::Write as _, os::linux::net::SocketAddrExt as _};
+
+        use tokio::io::AsyncReadExt as _;
+
+        let name = format!(
+            "xray-cmd-abstract-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_str()).unwrap();
+        let listener = bind_unix_listener(&format!("@{name}")).expect("abstract bind must succeed");
+        let mut client = std::os::unix::net::UnixStream::connect_addr(&addr)
+            .expect("abstract socket must accept connections");
+        client.write_all(b"ping").unwrap();
+        let (mut server, _) = listener.accept().await.expect("accept from abstract socket");
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.expect("read back from abstract socket");
+        assert_eq!(&buf, b"ping");
+        assert!(
+            !std::path::Path::new(&name).exists()
+                && !std::path::Path::new(&format!("@{name}")).exists(),
+            "abstract socket must not create a filesystem entry"
+        );
+    }
+
+    /// GH #584（bd r9331）：生产分派路径 `listen: "@name"` → 抽象 socket 可连。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn commander_start_binds_abstract_unix_socket() {
+        use std::os::linux::net::SocketAddrExt as _;
+
+        let name = format!(
+            "xray-cmd-listen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_str()).unwrap();
+        let commander = Commander::new("api", Some(format!("@{name}")));
+        commander.start().expect("abstract unix listen must bind");
+        std::os::unix::net::UnixStream::connect_addr(&addr)
+            .expect("commander must listen on the abstract name, not a filesystem path");
+        assert!(!std::path::Path::new(&format!("@{name}")).exists());
+        commander.close().unwrap();
     }
 
     /// 可切换故障的 dispatch 注册器：`fail_add` 置真时 add 报错（模拟生产
