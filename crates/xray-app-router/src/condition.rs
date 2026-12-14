@@ -445,11 +445,23 @@ impl Condition for UserMatcherCondition {
 
 // ── LocalOSMatcher ───────────────────────────────────────────
 
+/// 本机平台名 → Go `runtime.GOOS` 名。
+///
+/// Go `NewLocalOSMatcher` 比的是 GOOS，而 Rust `std::env::consts::OS` 并不处处与之一致：
+/// macOS 在 Rust 是 `macos`、在 Go 是 `darwin`（`local_os:["darwin"]` 曾因此永不命中）。
+/// windows/linux/freebsd/android/ios 等名字两边相同，原样返回。
+fn go_os_name(os: &str) -> &str {
+    match os {
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
 /// 本机 OS 匹配器（Go a12801c1 `LocalOSMatcher`，condition.go:397-415）。
 ///
 /// 运行期间 OS 不变，构造时即解析结果（`matched` 缓存），`apply` 恒返缓存值。
-/// 候选名与 `std::env::consts::OS`（= Go `runtime.GOOS`）大小写不敏感比较：
-/// Windows=`windows` / Linux=`linux` / macOS=`macos`。
+/// 候选名与 Go `runtime.GOOS`（由 [`std::env::consts::OS`] 经 `go_os_name` 映射）
+/// 大小写不敏感比较：Windows=`windows` / Linux=`linux` / macOS=`darwin`。
 pub struct LocalOsMatcherCondition {
     matched: bool,
 }
@@ -459,7 +471,8 @@ impl LocalOsMatcherCondition {
     /// `slices.ContainsFunc(names, EqualFold(runtime.GOOS))`。
     #[must_use]
     pub fn new(names: &[String]) -> Self {
-        Self { matched: names.iter().any(|n| n.eq_ignore_ascii_case(std::env::consts::OS)) }
+        let goos = go_os_name(std::env::consts::OS);
+        Self { matched: names.iter().any(|n| n.eq_ignore_ascii_case(goos)) }
     }
 }
 
@@ -1730,20 +1743,54 @@ mod tests {
     }
 
     #[test]
+    fn test_go_os_name_maps_to_go_goos() {
+        // Go runtime.GOOS 名：macOS 是 darwin（Rust 的 "macos" 在 Go 侧不存在）
+        assert_eq!(go_os_name("macos"), "darwin");
+        // 两边同名的平台原样保留
+        for same in ["windows", "linux", "freebsd", "android", "ios", "openbsd", "netbsd"] {
+            assert_eq!(go_os_name(same), same);
+        }
+    }
+
+    #[test]
     fn test_local_os_matcher_matches_runtime_goos() {
         // Go a12801c1 condition_test.go TestLocalOSMatcher：候选含 runtime.GOOS → true
-        let m = LocalOsMatcherCondition::new(&[std::env::consts::OS.to_string(), "other".into()]);
+        let goos = go_os_name(std::env::consts::OS);
+        let m = LocalOsMatcherCondition::new(&[goos.to_string(), "other".into()]);
         let ctx = RoutingData::new();
-        assert!(m.apply(&ctx));
+        assert!(m.apply(&ctx), "候选 {goos} 须命中本机 GOOS");
+    }
+
+    #[test]
+    fn test_local_os_matcher_darwin_name_only_matches_on_macos() {
+        let ctx = RoutingData::new();
+        // 规则里写 Go 侧名字 "darwin"：只在 macOS 命中，其他平台不得误命中
+        let darwin = LocalOsMatcherCondition::new(&["darwin".to_string()]);
+        assert_eq!(darwin.apply(&ctx), cfg!(target_os = "macos"));
+        // Go GOOS 表里没有 "macos"（那是 Rust 的名字）⇒ 任何平台都不得命中，与 Go 一致
+        let rust_name = LocalOsMatcherCondition::new(&["macos".to_string()]);
+        assert!(!rust_name.apply(&ctx), "Go GOOS 无 \"macos\"，不得命中");
+    }
+
+    #[test]
+    fn test_local_os_rule_darwin_at_config_entry() {
+        // 真实配置 `local_os: ["darwin"]` 经 proto 规则构建入口求值（GH #18）：
+        // 修复前 macOS 上这里恒 false，修复后与 Go 一致 = 在 macOS 命中。
+        let proto = xray_proto::xray::app::router::RoutingRule {
+            local_os: vec!["darwin".into()],
+            ..Default::default()
+        };
+        let cond = crate::rule::build_condition(&proto, None).expect("local_os 规则应构建成功");
+        assert_eq!(cond.apply(&RoutingData::new()), cfg!(target_os = "macos"));
     }
 
     #[test]
     fn test_local_os_matcher_case_insensitive() {
         // Go strings.EqualFold：大小写不敏感（"Windows"/"LINUX" 等文档写法均可）
-        let upper = std::env::consts::OS.to_uppercase();
+        let upper = go_os_name(std::env::consts::OS).to_uppercase();
         let m = LocalOsMatcherCondition::new(std::slice::from_ref(&upper));
         let ctx = RoutingData::new();
-        assert!(m.apply(&ctx), "候选 {upper} 须命中本机 OS {}", std::env::consts::OS);
+        assert!(m.apply(&ctx), "候选 {upper} 须命中本机 GOOS");
     }
 
     #[test]
