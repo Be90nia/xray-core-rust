@@ -98,9 +98,11 @@ struct Ipv4Cidr {
 }
 
 impl Ipv4Cidr {
-    fn new(addr: Ipv4Addr, prefix: u8) -> Self {
-        let prefix = prefix.min(32);
-        Self { addr: u32::from_be_bytes(addr.octets()), prefix }
+    /// 前缀越界（> 32）返回 `None`——Go `netip.PrefixFrom` + `IsValid()`：调用方
+    /// warn + skip，不钳成 /32 主机路由（GH #427）。
+    fn new(addr: Ipv4Addr, prefix: u32) -> Option<Self> {
+        let prefix = u8::try_from(prefix).ok().filter(|p| *p <= 32)?;
+        Some(Self { addr: u32::from_be_bytes(addr.octets()), prefix })
     }
 
     // 生产路径走 range() 区间匹配；contains 仅测试断言锚点用。
@@ -133,9 +135,10 @@ struct Ipv6Cidr {
 }
 
 impl Ipv6Cidr {
-    fn new(addr: Ipv6Addr, prefix: u8) -> Self {
-        let prefix = prefix.min(128);
-        Self { addr: u128::from_be_bytes(addr.octets()), prefix }
+    /// 前缀越界（> 128）返回 `None`——同 [`Ipv4Cidr::new`]。
+    fn new(addr: Ipv6Addr, prefix: u32) -> Option<Self> {
+        let prefix = u8::try_from(prefix).ok().filter(|p| *p <= 128)?;
+        Some(Self { addr: u128::from_be_bytes(addr.octets()), prefix })
     }
 
     // 生产路径走 range() 区间匹配；contains 仅测试断言锚点用。
@@ -207,6 +210,9 @@ impl IPSet {
     }
 
     /// 从 CIDR 列表构建 IPSet。
+    ///
+    /// 前缀越界条目（v4 > 32 / v6 > 128）warn + skip，不钳成 /32、/128 主机路由
+    /// （Go `netip.PrefixFrom` + `IsValid()`，GH #427）。
     pub fn from_cidrs(cidrs: &[Cidr]) -> Self {
         let mut ipv4_ranges = Vec::new();
         let mut ipv6_ranges = Vec::new();
@@ -216,8 +222,14 @@ impl IPSet {
         for cidr in cidrs {
             if cidr.ip.len() == 4 {
                 let addr = Ipv4Addr::new(cidr.ip[0], cidr.ip[1], cidr.ip[2], cidr.ip[3]);
-                let prefix = cidr.prefix.min(32) as u8;
-                let net = Ipv4Cidr::new(addr, prefix);
+                let Some(net) = Ipv4Cidr::new(addr, cidr.prefix) else {
+                    xray_common::log::warning(format!(
+                        "geodata: ignore created invalid prefix from addr {addr} and length {}",
+                        cidr.prefix
+                    ));
+                    continue;
+                };
+                let prefix = net.prefix;
 
                 if prefix == 0 {
                     max4 = IPV4_MATCH_ALL;
@@ -231,8 +243,14 @@ impl IPSet {
             } else if cidr.ip.len() == 16 {
                 let bytes: [u8; 16] = cidr.ip[..16].try_into().unwrap_or([0; 16]);
                 let addr = Ipv6Addr::from(bytes);
-                let prefix = cidr.prefix.min(128) as u8;
-                let net = Ipv6Cidr::new(addr, prefix);
+                let Some(net) = Ipv6Cidr::new(addr, cidr.prefix) else {
+                    xray_common::log::warning(format!(
+                        "geodata: ignore created invalid prefix from addr {addr} and length {}",
+                        cidr.prefix
+                    ));
+                    continue;
+                };
+                let prefix = net.prefix;
 
                 if prefix == 0 {
                     max6 = IPV6_MATCH_ALL;
@@ -580,7 +598,8 @@ impl IPMatcher for GeneralMultiIPMatcher {
     }
 
     fn matches(&self, ips: &[IpAddr]) -> bool {
-        self.matchers.iter().all(|m| m.matches(ips))
+        // 子匹配器间 OR（Go `Matches`）：任一子整组全中即 true。
+        self.matchers.iter().any(|m| m.matches(ips))
     }
 
     fn filter_ips(&self, ips: &[IpAddr]) -> Vec<IpAddr> {
@@ -588,10 +607,24 @@ impl IPMatcher for GeneralMultiIPMatcher {
     }
 
     fn reverse(&self) -> bool {
-        false
+        // Go 无 getter：全部子取反才报 true（空聚合、子极性混合时为 false）。
+        !self.matchers.is_empty() && self.matchers.iter().all(|m| m.reverse())
     }
 
-    fn set_reverse(&mut self, _reverse: bool) {}
+    fn set_reverse(&mut self, reverse: bool) {
+        // 逐子下发（Go `SetReverse`）。
+        for m in &mut self.matchers {
+            m.set_reverse(reverse);
+        }
+    }
+
+    fn toggle_reverse(&mut self) {
+        // 逐子翻转各自的当前值（Go `ToggleReverse`）：子极性可以不同（pos/neg 组），
+        // 缺省实现的 `set_reverse(!reverse())` 会把它们抹成同值。
+        for m in &mut self.matchers {
+            m.toggle_reverse();
+        }
+    }
 }
 
 // ── HeuristicMultiIPMatcher ─────────────────────────────────────
@@ -618,7 +651,7 @@ impl IPMatcher for HeuristicMultiIPMatcher {
     }
 
     fn matches(&self, ips: &[IpAddr]) -> bool {
-        self.matchers.iter().all(|m| m.matches(ips))
+        self.matchers.iter().any(|m| m.matches(ips))
     }
 
     fn filter_ips(&self, ips: &[IpAddr]) -> Vec<IpAddr> {
@@ -626,10 +659,21 @@ impl IPMatcher for HeuristicMultiIPMatcher {
     }
 
     fn reverse(&self) -> bool {
-        false
+        !self.matchers.is_empty() && self.matchers.iter().all(|m| m.reverse())
     }
 
-    fn set_reverse(&mut self, _reverse: bool) {}
+    fn set_reverse(&mut self, reverse: bool) {
+        for m in &mut self.matchers {
+            m.set_reverse(reverse);
+        }
+    }
+
+    // 同 GeneralMultiIPMatcher：逐子翻转，不走缺省的聚合赋值。
+    fn toggle_reverse(&mut self) {
+        for m in &mut self.matchers {
+            m.toggle_reverse();
+        }
+    }
 }
 
 // ── IPSetFactory ────────────────────────────────────────────────
@@ -677,7 +721,8 @@ impl IPSetFactory {
     ///
     /// 失败语义对齐 Go：文件缺失 / tag 不存在 / 解码失败 ⇒ `Err`（Go 的 err 直上
     /// `BuildIPMatcher`，消费方拒启）。tag 有效但 CIDR 全非法 ⇒ `IPSet::from_cidrs`
-    /// 跳过非 4/16 字节条目 ⇒ 空集（log-and-skip，无错），见 `ip_matcher.go:881-899`。
+    /// 跳过非 4/16 字节 / 前缀越界条目 ⇒ 空集（越界前缀 warn + skip，无错），见
+    /// `ip_matcher.go:881-899`。
     pub fn get_or_create_from_geoip_rules(
         &self,
         rules: &[GeoIpRule],
@@ -976,7 +1021,7 @@ mod tests {
 
     #[test]
     fn ipv4_cidr_contains() {
-        let cidr = Ipv4Cidr::new(Ipv4Addr::new(192, 168, 0, 0), 16);
+        let cidr = Ipv4Cidr::new(Ipv4Addr::new(192, 168, 0, 0), 16).unwrap();
         assert!(cidr.contains(Ipv4Addr::new(192, 168, 1, 1)));
         assert!(cidr.contains(Ipv4Addr::new(192, 168, 255, 255)));
         assert!(!cidr.contains(Ipv4Addr::new(192, 169, 0, 0)));
@@ -985,14 +1030,14 @@ mod tests {
 
     #[test]
     fn ipv4_cidr_prefix0() {
-        let cidr = Ipv4Cidr::new(Ipv4Addr::new(0, 0, 0, 0), 0);
+        let cidr = Ipv4Cidr::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap();
         assert!(cidr.contains(Ipv4Addr::new(1, 2, 3, 4)));
         assert!(cidr.contains(Ipv4Addr::new(255, 255, 255, 255)));
     }
 
     #[test]
     fn ipv4_cidr_prefix32() {
-        let cidr = Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 1), 32);
+        let cidr = Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 1), 32).unwrap();
         assert!(cidr.contains(Ipv4Addr::new(10, 0, 0, 1)));
         assert!(!cidr.contains(Ipv4Addr::new(10, 0, 0, 2)));
     }
@@ -1000,7 +1045,7 @@ mod tests {
     #[test]
     fn ipv6_cidr_contains() {
         let addr = Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let cidr = Ipv6Cidr::new(addr, 32);
+        let cidr = Ipv6Cidr::new(addr, 32).unwrap();
         let ip_in = Ipv6Addr::from([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
         let ip_out = Ipv6Addr::from([0x20, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         assert!(cidr.contains(ip_in));
@@ -1009,7 +1054,7 @@ mod tests {
 
     #[test]
     fn ipv6_cidr_prefix0() {
-        let cidr = Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 0);
+        let cidr = Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 0).unwrap();
         assert!(cidr.contains(Ipv6Addr::LOCALHOST));
     }
 
@@ -1061,6 +1106,62 @@ mod tests {
         let ipset = IPSet::from_cidrs(&cidrs);
         assert!(ipset.contains(IpAddr::from([127, 0, 0, 1])));
         assert!(!ipset.contains(IpAddr::from([192, 168, 1, 1])));
+    }
+
+    // ── 前缀越界条目：warn + skip，不钳成主机路由（GH #427）──
+
+    /// Go `netip.PrefixFrom` + `IsValid()`：IPv4 前缀只收 0..=32，/33 条目 skip；
+    /// 旧实现钳成 /32 主机路由 ⇒ 精确地址误命中、max4 被顶到 32（桶记忆化被禁用）。
+    #[test]
+    fn ipset_skips_out_of_range_ipv4_prefix() {
+        let v4 =
+            IPSet::from_cidrs(&[Cidr::new(vec![10, 0, 0, 0], 8), Cidr::new(vec![1, 2, 3, 4], 33)]);
+        assert!(!v4.contains_v4(Ipv4Addr::new(1, 2, 3, 4)), "IPv4 /33 必须 skip，不匹配精确地址");
+        assert!(v4.contains_v4(Ipv4Addr::new(10, 1, 2, 3)), "混入的越界条目不影响合法区间");
+        assert_eq!(v4.max4(), 8, "被 skip 的条目不得参与 max4");
+
+        let host = IPSet::from_cidrs(&[Cidr::new(vec![10, 20, 30, 40], 32)]);
+        assert!(host.contains_v4(Ipv4Addr::new(10, 20, 30, 40)), "IPv4 /32 仍精确匹配");
+        assert!(!host.contains_v4(Ipv4Addr::new(10, 20, 30, 41)));
+
+        // 判界必须按 u32 原值：先 `as u8` 会把 256 折成 0（/0 全匹配）。
+        let huge = IPSet::from_cidrs(&[Cidr::new(vec![1, 2, 3, 4], 256)]);
+        assert!(huge.is_empty_v4(), "u32 越界前缀必须 skip，而不是折成 /0 全匹配");
+    }
+
+    /// 同 [`ipset_skips_out_of_range_ipv4_prefix`]：IPv6 前缀只收 0..=128。
+    #[test]
+    fn ipset_skips_out_of_range_ipv6_prefix() {
+        let db8: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let v6 = IPSet::from_cidrs(&[
+            Cidr::new(Ipv6Addr::LOCALHOST.octets().to_vec(), 64),
+            Cidr::new(db8.octets().to_vec(), 129),
+        ]);
+        assert!(!v6.contains_v6(db8), "IPv6 /129 必须 skip，不匹配精确地址");
+        assert!(v6.contains_v6(Ipv6Addr::LOCALHOST), "混入的越界条目不影响合法区间");
+        assert_eq!(v6.max6(), 64, "被 skip 的条目不得参与 max6");
+
+        let host = IPSet::from_cidrs(&[Cidr::new(db8.octets().to_vec(), 128)]);
+        assert!(host.contains_v6(db8), "IPv6 /128 仍精确匹配");
+        assert!(!host.contains_v6("2001:db8::2".parse().unwrap()));
+
+        let huge = IPSet::from_cidrs(&[Cidr::new(db8.octets().to_vec(), 512)]);
+        assert!(huge.is_empty_v6(), "u32 越界前缀必须 skip，而不是折成 /0 全匹配");
+    }
+
+    /// GH #427 落到真实资产：`geoip.dat` 里混有 /33 条目时 `geoip:T` 规则只含合法区间
+    /// （配置里的 CIDR 由 `parse_cidr` 拒绝越界，越界前缀只能来自资产条目）。
+    #[test]
+    fn geoip_asset_out_of_range_prefix_entry_is_skipped() {
+        let dir = tmp_dir("geoip_prefix_overflow");
+        write_geoip_dat(
+            &dir,
+            &[("T", vec![Cidr::new(vec![10, 0, 0, 0], 8), Cidr::new(vec![1, 2, 3, 4], 33)])],
+        );
+        let rules = crate::rule_parser::parse_ip_rules(&["geoip:T".to_string()], &dir).unwrap();
+        let matcher = IpRegistry::with_datadir(dir).build_ip_matcher(&rules).unwrap();
+        assert!(matcher.match_ip(IpAddr::from([10, 1, 2, 3])), "合法区间照常命中");
+        assert!(!matcher.match_ip(IpAddr::from([1, 2, 3, 4])), "资产里的 /33 条目必须 skip");
     }
 
     // ── HeuristicIPMatcher 测试 ──────────────────────────────
@@ -1152,6 +1253,212 @@ mod tests {
         assert!(matcher.any_match(&hit_first));
         // 修正后门控关闭：filter_ips 等价逐 IP 线性匹配
         assert_eq!(matcher.filter_ips(&miss_first), vec![IpAddr::from([1, 2, 3, 5])]);
+    }
+
+    // ── 多匹配器聚合语义（GH #100 OR 聚合 · GH #670 reverse 逐子下发）──
+
+    /// 子匹配器 A：10.0.0.0/8。
+    fn group_a() -> HeuristicIPMatcher {
+        HeuristicIPMatcher::from_cidrs(&[Cidr::new(vec![10, 0, 0, 0], 8)])
+    }
+
+    /// 子匹配器 B：10.1.0.0/16（A 的子集）。
+    fn group_b() -> HeuristicIPMatcher {
+        HeuristicIPMatcher::from_cidrs(&[Cidr::new(vec![10, 1, 0, 0], 16)])
+    }
+
+    const IN_BOTH: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+    const IN_A_ONLY: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9));
+    const OUTSIDE: IpAddr = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+
+    /// （`reverse()` 上报，命中两组都覆盖的 IP，命中仅 A 覆盖的 IP，命中两组外的 IP）。
+    fn polarity_hits(m: &dyn IPMatcher) -> (bool, bool, bool, bool) {
+        (m.reverse(), m.match_ip(IN_BOTH), m.match_ip(IN_A_ONLY), m.match_ip(OUTSIDE))
+    }
+
+    /// 派生极性（A∪B）与逐子取反后的极性——Go 语义：聚合仍是 OR，`¬A ∪ ¬B = ¬(A∩B)`。
+    const POLARITY_DERIVED: (bool, bool, bool, bool) = (false, true, true, false);
+    const POLARITY_REVERSED: (bool, bool, bool, bool) = (true, false, true, true);
+
+    fn assert_matches_is_or_across_children(multi: &dyn IPMatcher) {
+        // 整组 IP 全在 A 内、不在 B 内 ⇒ Go 任一子全中即 true；旧实现的 AND 聚合判 false。
+        assert!(multi.matches(&[IN_A_ONLY, IpAddr::from([10, 8, 8, 8])]), "A 全中 / B 不中 ⇒ true");
+        // 一个 IP 在 A∩B 内、一个在两组外 ⇒ 无一子全中。
+        assert!(!multi.matches(&[IN_BOTH, OUTSIDE]), "无一子全中 ⇒ false");
+        assert!(!multi.matches(&[]), "空输入 ⇒ false");
+    }
+
+    /// GH #100：多匹配器 `matches` 是子匹配器间的 **OR**（Go `Matches`），
+    /// 每个子内部仍要求整组 IP 全中。
+    #[test]
+    fn general_multi_matches_is_or_across_children() {
+        let multi = GeneralMultiIPMatcher::new(vec![Box::new(group_a()), Box::new(group_b())]);
+        assert_matches_is_or_across_children(&multi);
+    }
+
+    /// GH #100：同 [`general_multi_matches_is_or_across_children`]，
+    /// `build_optimized_ip_matcher` 产出的启发式多匹配器形态。
+    #[test]
+    fn heuristic_multi_matches_is_or_across_children() {
+        let multi = HeuristicMultiIPMatcher::new(vec![group_a(), group_b()]);
+        assert_matches_is_or_across_children(&multi);
+    }
+
+    /// GH #100 落到真实规则：`geoip:CN`（GeoIP 组）+ `!192.168.0.0/16`（Custom 反向组）
+    /// = 两个子匹配器。公网 IP 列表两组都放行 ⇒ Go `Matches` true；AND 聚合漏判。
+    #[test]
+    fn optimized_multi_group_matches_is_or_across_groups() {
+        let dir = tmp_dir("multi_matches_or");
+        write_geoip_dat(&dir, &[("CN", vec![Cidr::new(vec![103, 0, 0, 0], 8)])]);
+        let rules = crate::rule_parser::parse_ip_rules(
+            &["geoip:CN".to_string(), "!192.168.0.0/16".to_string()],
+            &dir,
+        )
+        .unwrap();
+        let matcher = IpRegistry::with_datadir(dir).build_ip_matcher(&rules).unwrap();
+        let public = [IpAddr::from([8, 8, 8, 8]), IpAddr::from([1, 1, 1, 1])];
+        let partly_private = [IpAddr::from([8, 8, 8, 8]), IpAddr::from([192, 168, 1, 1])];
+        assert!(matcher.matches(&public), "两组都放行 ⇒ true（Go OR）");
+        assert!(!matcher.matches(&partly_private), "反向组不放行 192.168/16 ⇒ 无一子全中");
+        assert!(!matcher.matches(&[]));
+    }
+
+    fn assert_reverse_reaches_children(multi: &mut dyn IPMatcher) {
+        assert_eq!(polarity_hits(multi), POLARITY_DERIVED);
+        multi.set_reverse(true);
+        assert_eq!(polarity_hits(multi), POLARITY_REVERSED, "set_reverse(true) 逐子取反");
+        multi.toggle_reverse();
+        assert_eq!(polarity_hits(multi), POLARITY_DERIVED, "toggle 逐子翻回");
+        multi.toggle_reverse();
+        assert_eq!(polarity_hits(multi), POLARITY_REVERSED);
+    }
+
+    /// GH #670：`set_reverse` / `toggle_reverse` 逐子下发——实际命中随之改变，
+    /// `reverse()` 上报与命中一致（旧实现空体：命中不变）。
+    #[test]
+    fn general_multi_reverse_reaches_children() {
+        let mut multi = GeneralMultiIPMatcher::new(vec![Box::new(group_a()), Box::new(group_b())]);
+        assert_reverse_reaches_children(&mut multi);
+    }
+
+    /// GH #670：同 [`general_multi_reverse_reaches_children`] 的启发式形态。
+    #[test]
+    fn heuristic_multi_reverse_reaches_children() {
+        let mut multi = HeuristicMultiIPMatcher::new(vec![group_a(), group_b()]);
+        assert_reverse_reaches_children(&mut multi);
+    }
+
+    /// 空聚合不报取反（`all` 对空集恒真的陷阱）。
+    #[test]
+    fn empty_multi_matcher_is_not_reversed() {
+        assert!(!GeneralMultiIPMatcher::new(Vec::new()).reverse());
+        assert!(!HeuristicMultiIPMatcher::new(Vec::new()).reverse());
+    }
+
+    /// `toggle_reverse` 翻转**各自**子匹配器的当前值（Go `ToggleReverse`），不是按聚合值
+    /// 统一赋值：子极性 [false, true]（pos/neg 组形态）翻转后必须是 [true, false]。
+    #[test]
+    fn general_multi_toggle_reverse_flips_each_child() {
+        let mut b = group_b();
+        b.set_reverse(true);
+        let mut multi = GeneralMultiIPMatcher::new(vec![Box::new(group_a()), Box::new(b)]);
+        let child_polarities = |multi: &GeneralMultiIPMatcher| -> Vec<bool> {
+            multi.matchers.iter().map(|m| m.reverse()).collect()
+        };
+
+        multi.toggle_reverse();
+        assert_eq!(child_polarities(&multi), vec![true, false]);
+        assert!(
+            !multi.matchers[0].match_ip(IN_BOTH) && multi.matchers[1].match_ip(IN_BOTH),
+            "命中随各自子极性翻转"
+        );
+        multi.toggle_reverse();
+        assert_eq!(child_polarities(&multi), vec![false, true]);
+    }
+
+    /// 同 [`general_multi_toggle_reverse_flips_each_child`] 的启发式形态。
+    #[test]
+    fn heuristic_multi_toggle_reverse_flips_each_child() {
+        let mut b = group_b();
+        b.set_reverse(true);
+        let mut multi = HeuristicMultiIPMatcher::new(vec![group_a(), b]);
+        let child_polarities = |multi: &HeuristicMultiIPMatcher| -> Vec<bool> {
+            multi.matchers.iter().map(|m| m.reverse()).collect()
+        };
+
+        multi.toggle_reverse();
+        assert_eq!(child_polarities(&multi), vec![true, false]);
+        assert!(
+            !multi.matchers[0].match_ip(IN_BOTH) && multi.matchers[1].match_ip(IN_BOTH),
+            "命中随各自子极性翻转"
+        );
+        multi.toggle_reverse();
+        assert_eq!(child_polarities(&multi), vec![false, true]);
+    }
+
+    /// 两组规则 `10.0.0.0/8`（Custom 组）+ `geoip:PRV`（10.1.0.0/16，GeoIP 组）
+    /// ⇒ 两个子匹配器。
+    fn multi_group_rules(dir: &std::path::Path) -> Vec<IpRule> {
+        write_geoip_dat(dir, &[("PRV", vec![Cidr::new(vec![10, 1, 0, 0], 16)])]);
+        crate::rule_parser::parse_ip_rules(
+            &["10.0.0.0/8".to_string(), "geoip:PRV".to_string()],
+            dir,
+        )
+        .unwrap()
+    }
+
+    /// GH #670：多组规则的 `DynamicIPMatcher` 上 `set_reverse` / `toggle_reverse` / `reload`
+    /// 必须经多匹配器逐子下发——上报的 `reverse()` 与实际命中一致。
+    #[test]
+    fn dynamic_multi_group_reverse_reaches_children() {
+        let dir = tmp_dir("dynamic_multi_reverse");
+        let rules = multi_group_rules(&dir);
+        let reg = IpRegistry::with_datadir(dir);
+
+        let set = reg.build_ip_matcher(&rules).unwrap();
+        assert_eq!(polarity_hits(set.as_ref()), POLARITY_DERIVED);
+        set.set_reverse(true).unwrap();
+        assert_eq!(polarity_hits(set.as_ref()), POLARITY_REVERSED, "set_reverse 逐子取反");
+        reg.reload().unwrap();
+        assert_eq!(
+            polarity_hits(set.as_ref()),
+            POLARITY_REVERSED,
+            "reload 后 reverse 必须下发给重建的多匹配器"
+        );
+
+        let toggled = reg.build_ip_matcher(&rules).unwrap();
+        toggled.toggle_reverse().unwrap();
+        assert_eq!(polarity_hits(toggled.as_ref()), POLARITY_REVERSED, "toggle 逐子翻转");
+    }
+
+    /// GH #670 同族：`DynamicIPMatcher::toggle_reverse` 以规则派生极性重建快照，只有
+    /// 翻转后的标志为真才逐子翻转——偶数次 toggle 必须回正。
+    #[test]
+    fn dynamic_toggle_twice_returns_to_derived_polarity() {
+        let dir = tmp_dir("dynamic_toggle_twice");
+        let rules = multi_group_rules(&dir);
+        let m = IpRegistry::with_datadir(dir).build_ip_matcher(&rules).unwrap();
+
+        m.toggle_reverse().unwrap();
+        assert_eq!(polarity_hits(m.as_ref()), POLARITY_REVERSED);
+        m.toggle_reverse().unwrap();
+        assert_eq!(polarity_hits(m.as_ref()), POLARITY_DERIVED, "toggle 两次必须回正");
+    }
+
+    /// 同 [`dynamic_toggle_twice_returns_to_derived_polarity`]：toggle → reload（保留
+    /// 取反）→ 再 toggle 一次必须回正。
+    #[test]
+    fn dynamic_toggle_after_reload_returns_to_derived_polarity() {
+        let dir = tmp_dir("dynamic_toggle_after_reload");
+        let rules = multi_group_rules(&dir);
+        let reg = IpRegistry::with_datadir(dir);
+        let m = reg.build_ip_matcher(&rules).unwrap();
+
+        m.toggle_reverse().unwrap();
+        reg.reload().unwrap();
+        assert_eq!(polarity_hits(m.as_ref()), POLARITY_REVERSED, "reload 保留取反");
+        m.toggle_reverse().unwrap();
+        assert_eq!(polarity_hits(m.as_ref()), POLARITY_DERIVED, "reload 后 toggle 一次必须回正");
     }
 
     // ── build_optimized_ip_matcher 测试 ──────────────────────
@@ -1664,7 +1971,7 @@ mod tests {
             let prefix = (xorshift64(&mut rng) % 33) as u8;
             let addr = Ipv4Addr::from(raw);
             raws.push((addr, prefix));
-            ref_nets.push(Ipv4Cidr::new(addr, prefix));
+            ref_nets.push(Ipv4Cidr::new(addr, prefix.into()).unwrap());
             cidrs.push(Cidr::new(addr.octets().to_vec(), prefix as u32));
         }
         let ipset = IPSet::from_cidrs(&cidrs);
@@ -1696,7 +2003,7 @@ mod tests {
             let prefix = (xorshift64(&mut rng) % 129) as u8;
             let addr = Ipv6Addr::from(((hi as u128) << 64) | lo as u128);
             raws.push((addr, prefix));
-            ref_nets.push(Ipv6Cidr::new(addr, prefix));
+            ref_nets.push(Ipv6Cidr::new(addr, prefix.into()).unwrap());
             cidrs.push(Cidr::new(addr.octets().to_vec(), prefix as u32));
         }
         let ipset = IPSet::from_cidrs(&cidrs);
@@ -2005,8 +2312,9 @@ impl DynamicIPMatcher {
         if self.reverse_set.load(Ordering::Acquire) {
             // 已显式赋值过 ⇒ 全部 sub 同值，翻转等价于整体置反。
             fresh.set_reverse(next);
-        } else {
-            // 未赋值过 ⇒ sub 保持规则派生极性（pos 组 false / neg 组 true），逐 sub 翻转。
+        } else if next {
+            // 未赋值过 ⇒ 重建件是规则派生极性（pos 组 false / neg 组 true），翻转后的
+            // 标志为真才逐 sub 翻转：偶数次 toggle（含经 reload 保留的取反）必须回正。
             fresh.toggle_reverse();
         }
         self.reverse.store(next, Ordering::Release);
