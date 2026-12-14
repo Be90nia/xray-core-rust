@@ -324,12 +324,21 @@ impl Observer {
     }
 
     /// 停止后台探测循环（对应 Go `Observer.Close()` → finished.Close()）。
+    ///
+    /// GH #579：循环任务退出后其生命周期集条目滞留在 scope 内直到被收割（`try_reap`，
+    /// 本 crate 此前零调用）——每次 start/close 循环留一条，无界增长。这里收一次，
+    /// 滞留恒 ≤1（本轮退出的条目由下一次 close 收）。
     pub fn close(&self) -> Result<(), ObservatoryError> {
         let mut g = self.state.lock();
         if let Some(tx) = g.cancel_tx.take() {
             let _ = tx.send(true);
         }
         g.started = false;
+        drop(g);
+        for err in self.fx.try_reap() {
+            // 正常退出不留载荷；只有 panic/abort 结局到这（必须出声）。
+            tracing::warn!("observatory background task ended abnormally: {err}");
+        }
         Ok(())
     }
 
@@ -587,6 +596,41 @@ mod tests {
         let frozen = executor.count();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(executor.count(), frozen, "probe loop must stop after close");
+    }
+
+    /// GH #579：反复 start/close 不得让生命周期集上的完成条目累积。
+    ///
+    /// 走生产入口 `ObservatoryFeature`（instance 装配用的同一 Feature 面），
+    /// 判别器 = 内部 scope 的 `completed_unreaped`：修复前每轮留 1 条（5 轮 = 5），
+    /// 修复后至多 1 条（本轮退出的那条等下一次 close 收），幂等再 close 一次归零。
+    #[tokio::test]
+    async fn repeated_start_close_leaves_no_unreaped_backlog() {
+        use xray_features::Feature;
+
+        let feature = crate::feature::ObservatoryFeature::new(fast_cfg());
+        feature.set_io(
+            Arc::new(NoopOutboundSelector::new(vec!["a".into()])),
+            Arc::new(FixedProbeExecutor::new()),
+        );
+        for _ in 0..5 {
+            feature.start().unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            feature.close().unwrap();
+        }
+        let fx = &feature.observer().fx;
+        // close 是协作取消：任务在下一个 select 点退出，等 in_flight 归零再判集合。
+        for _ in 0..200 {
+            if fx.in_flight() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fx.in_flight(), 0, "close 后不得残留任务");
+        let backlog = fx.counts().completed_unreaped;
+        assert!(backlog <= 1, "完成条目至多留 1 条（本轮退出的），实余 {backlog}");
+        // 幂等再 close 一次收割本轮退出的那条（同步 close 无法等任务退出 ⇒ 分两步判）。
+        feature.close().unwrap();
+        assert_eq!(fx.counts().completed_unreaped, 0, "幂等 close 后集合必须收割干净");
     }
 
     #[test]
