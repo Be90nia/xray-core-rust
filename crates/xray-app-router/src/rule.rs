@@ -130,8 +130,14 @@ pub fn build_rule_with_pool(
         }
     }
 
-    // 构建 webhook（可选）
-    let webhook = proto.webhook.as_ref().map(|c| Arc::new(WebhookNotifier::new(c)));
+    // 构建 webhook（可选）：空 URL 视为未配置（Go `NewWebhookNotifier` 空 URL 返回
+    // nil，app/router/webhook.go:50-52）；`post_url` 同样把 trim 后为空当未配置，
+    // 两侧口径对齐，避免每次命中都走一次必败 POST + warn。
+    let webhook = proto
+        .webhook
+        .as_ref()
+        .filter(|c| !c.url.trim().is_empty())
+        .map(|c| Arc::new(WebhookNotifier::new(c)));
 
     Ok(Rule { tag, rule_tag: proto.rule_tag.clone(), balancer, condition: Some(cond), webhook })
 }
@@ -378,6 +384,42 @@ mod tests {
         assert_eq!(proto_network_to_native(2), Some(Network::TCP));
         assert_eq!(proto_network_to_native(3), Some(Network::UDP));
         assert_eq!(proto_network_to_native(4), Some(Network::Unix));
+    }
+
+    /// GH #342：空 URL webhook 视为未配置（Go `NewWebhookNotifier` 空 URL 返回
+    /// nil，app/router/webhook.go:50-52）——不得建出 notifier，否则每次命中都会
+    /// 走 post 空 URL 失败并打 warn。
+    #[test]
+    fn test_empty_url_webhook_builds_no_notifier() {
+        use std::collections::HashMap;
+
+        use xray_proto::xray::app::router::WebhookConfig;
+
+        fn with_url(url: &str) -> RoutingRule {
+            RoutingRule {
+                domain: vec![full_domain("example.com")],
+                webhook: Some(WebhookConfig {
+                    url: url.into(),
+                    deduplication: 0,
+                    headers: HashMap::new(),
+                }),
+                ..RoutingRule::default()
+            }
+        }
+        let balancers = HashMap::new();
+
+        let empty = build_rule(&with_url(""), &balancers, None).unwrap();
+        assert!(empty.webhook.is_none(), "空 URL 不得建 notifier");
+        // `post_url` 同样把 trim 后为空当未配置 ⇒ 构建期对齐，避免每次命中都 warn。
+        let blank = build_rule(&with_url("  "), &balancers, None).unwrap();
+        assert!(blank.webhook.is_none(), "trim 后为空的 URL 不得建 notifier");
+
+        let live = build_rule(&with_url("http://127.0.0.1:1/hook"), &balancers, None).unwrap();
+        assert_eq!(
+            live.webhook.as_ref().map(|w| w.url()),
+            Some("http://127.0.0.1:1/hook"),
+            "非空 URL 必须照旧建 notifier"
+        );
     }
 
     #[test]

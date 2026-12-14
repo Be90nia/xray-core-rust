@@ -1307,6 +1307,108 @@ mod tests {
         assert_eq!(dns.calls(), 1, "解析结果在同一 PickRoute 内复用，至多一次查询");
     }
 
+    /// GH #342 e2e：路由命中「webhook 空 URL」的规则时既不发起 POST、也不打 warn。
+    ///
+    /// webhook POST 在旁路任务/线程里跑 ⇒ `with_default` 的线程局部订阅抓不到，
+    /// 必须装全局订阅者。latch 先自证（直连空 URL notifier 的 POST 必须被捕获），
+    /// 否则「没有 warn」可能只是订阅者没生效的假绿。
+    #[test]
+    fn empty_url_webhook_rule_neither_posts_nor_warns() {
+        use std::{sync::LazyLock, thread::sleep, time::Duration};
+
+        use parking_lot::Mutex;
+        use xray_proto::xray::app::router::WebhookConfig;
+
+        use crate::webhook::WebhookNotifier;
+
+        #[derive(Clone, Default)]
+        struct WarnLatch(Arc<Mutex<Vec<String>>>);
+
+        impl tracing::Subscriber for WarnLatch {
+            fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+                meta.level() <= &tracing::Level::WARN
+            }
+
+            fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Fmt(String);
+                impl tracing::field::Visit for Fmt {
+                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                        self.0.push_str(&format!("{}={value} ", field.name()));
+                    }
+
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        self.0.push_str(&format!("{}={value:?} ", field.name()));
+                    }
+                }
+                let mut v = Fmt(String::new());
+                event.record(&mut v);
+                self.0.lock().push(v.0);
+            }
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        static LATCH: LazyLock<WarnLatch> = LazyLock::new(|| {
+            let latch = WarnLatch::default();
+            let _ = tracing::subscriber::set_global_default(latch.clone());
+            latch
+        });
+        let latch = LATCH.clone();
+        let empty_url_warns = || -> Vec<String> {
+            latch.0.lock().iter().filter(|w| w.contains("empty webhook url")).cloned().collect()
+        };
+
+        fn empty_url_cfg() -> WebhookConfig {
+            WebhookConfig { url: String::new(), deduplication: 0, headers: HashMap::new() }
+        }
+
+        // latch 自证：修复前的构建行为（空 URL 也建 notifier）会让 fire 打
+        // "empty webhook url" warn；旁路任务在别的线程 ⇒ 顺带证明全局订阅可见。
+        WebhookNotifier::new(&empty_url_cfg()).fire(&RoutingData::new(), "direct");
+        let deadline = Duration::from_secs(5);
+        let mut waited = Duration::ZERO;
+        while empty_url_warns().is_empty() && waited < deadline {
+            sleep(Duration::from_millis(10));
+            waited += Duration::from_millis(10);
+        }
+        assert!(
+            !empty_url_warns().is_empty(),
+            "latch 未捕获空 URL POST 的 warn（订阅者未生效 = 后续断言恒真）"
+        );
+        latch.0.lock().clear();
+
+        // 真实入口：wiring/xray-core 走 Router::init 装配规则，pick_route 命中即 fire。
+        let mut rule = simple_tag_rule("direct", "x.test");
+        rule.webhook = Some(empty_url_cfg());
+        let cfg = Config { rule: vec![rule], ..Config::default() };
+        let r = Router::init(&cfg, Arc::new(SimpleSelector::default()), None, None).unwrap();
+        assert!(
+            r.pick_route(&RoutingData::new().with_target_domain("x.test")).is_ok(),
+            "规则本身必须照旧命中（只是不带 notifier）"
+        );
+
+        // 修复前的旁路 POST 会在这段窗口内失败并 warn（RED 实测 < 50ms）；
+        // 窗口过后仍无 warn ⇒ 空 URL 完全不 fire。
+        sleep(Duration::from_millis(500));
+        let leaked = empty_url_warns();
+        assert!(leaked.is_empty(), "空 URL webhook 不得发起 POST/warn：{leaked:?}");
+    }
+
     /// IpIfNonMatch 行为不回归：第一轮全不中才解析，解析后重跑命中 IP 规则。
     #[tokio::test]
     async fn ip_if_non_match_resolves_after_full_miss() {
