@@ -46,11 +46,25 @@ use crate::{context::RoutingContext, error::RouterError};
 pub trait Condition: Send + Sync {
     /// 返回是否匹配。
     fn apply(&self, ctx: &dyn RoutingContext) -> bool;
+
+    /// 求值本条件是否要读 `ctx.get_target_ips()`。
+    ///
+    /// 只服务于 `IpOnDemand` 的惰性解析（Go `ResolvableContext` 在
+    /// `GetTargetIPs` 里才 `LookupIP`）：本仓 matcher 同步、DNS 异步，无法在
+    /// getter 内 await，故按规则粒度提前判定「这条规则会不会要 IP」。默认
+    /// `false`（不读 IP 的条件）。
+    fn needs_target_ips(&self) -> bool {
+        false
+    }
 }
 
 impl Condition for Box<dyn Condition> {
     fn apply(&self, ctx: &dyn RoutingContext) -> bool {
         (**self).apply(ctx)
+    }
+
+    fn needs_target_ips(&self) -> bool {
+        (**self).needs_target_ips()
     }
 }
 
@@ -91,11 +105,19 @@ impl Condition for ConditionChan {
     fn apply(&self, ctx: &dyn RoutingContext) -> bool {
         self.conds.iter().all(|c| c.apply(ctx))
     }
+
+    fn needs_target_ips(&self) -> bool {
+        self.conds.iter().any(|c| c.needs_target_ips())
+    }
 }
 
 impl Condition for &ConditionChan {
     fn apply(&self, ctx: &dyn RoutingContext) -> bool {
         (*self).apply(ctx)
+    }
+
+    fn needs_target_ips(&self) -> bool {
+        (*self).needs_target_ips()
     }
 }
 
@@ -267,6 +289,10 @@ impl Condition for IPMatcherCondition {
     fn apply(&self, ctx: &dyn RoutingContext) -> bool {
         let ips = self.ips_for(ctx);
         ips.iter().any(|ip| self.matcher.match_ip(*ip))
+    }
+
+    fn needs_target_ips(&self) -> bool {
+        self.as_type == IpMatchAsType::Target
     }
 }
 

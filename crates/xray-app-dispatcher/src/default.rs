@@ -1244,9 +1244,11 @@ impl DefaultDispatcher {
     /// 后走 `dispatcher.Dispatch` 完整链，消费点在 routedDispatch（default.go:443-454）：
     /// tag 无效即丢弃链路、不落默认出站。返回 Link 等价 Go `cnc.NewConnection` 包装。
     ///
-    /// `SkipDNSResolve` 未在此置位（Go taggedimpl/impl.go:20 置 true）：入参只有
-    /// dest 与 tag，无 access 上下文，且本入口的目标通常是 IP（geodata/探测）。
-    /// 出站解析面的门控见 `default::current_skip_dns_resolve`。
+    /// `SkipDNSResolve` 恒置位（Go taggedimpl/impl.go:18-22 先
+    /// `Content{SkipDNSResolve:true}` 再 Dispatch）：本入口是内部拨号（目标通常
+    /// 已是 IP，命中的往往是 IP 规则），经路由再解析会与拨号方互相递归。置位后
+    /// 路由面不再解析（Go `router.go:205` 同门）、出站解析面见
+    /// `default::current_skip_dns_resolve`。
     ///
     /// Go 消费方：geodata 下载（download.go:76）/ observatory（observer.go:146）/
     /// burst ping（ping.go:42）。
@@ -1274,7 +1276,16 @@ impl DefaultDispatcher {
         // outbound counter 由 dispatch_link 尾段按命中 handler tag 懒注册。
         let inbound = xray_transport::link::Link::new(Box::new(dn_r), Box::new(up_w));
         let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
-        self.dispatch_link(destination, outbound, &SniffingRequest::default(), None, Some(tag))?;
+        // 仅置 SkipDNSResolve（Go 同处无 AccessMessage ⇒ from/email 空）：
+        // access 日志会记一条无来源的 accepted，与「内部拨号」这一事实相符。
+        let access = AccessContext { skip_dns_resolve: true, ..AccessContext::default() };
+        self.dispatch_link(
+            destination,
+            outbound,
+            &SniffingRequest::default(),
+            Some(access),
+            Some(tag),
+        )?;
         Ok(inbound)
     }
 
@@ -2312,6 +2323,13 @@ pub struct SimpleOhm {
     /// tag → handler 唯一表：登记面（[`OutboundHandlerManager::get_handler`]）与
     /// 出站选择面（[`OutboundHandlerManager::select_handler`]）同源读取。
     tagged: parking_lot::RwLock<HandlerRegistry>,
+    /// 无 tag handler 列表（Go `Manager.untaggedHandlers`，outbound.go:21）：Go 的
+    /// 空 tag 条目追加进 slice 而不是 map（`AddHandler` 尾部分支），故**重复空 tag
+    /// 是合法配置**（GH #381）。
+    ///
+    /// 空 tag 不可寻址：Go `GetHandler("")`/`RemoveHandler("")` 都是「无此 handler」，
+    /// 本表同样不查/不摘；入表只登记「已装配」，供 `snapshot` 继承与后续列表面消费。
+    untagged: parking_lot::RwLock<Vec<Arc<dyn DispatchHandler>>>,
     /// 注册表**变更**串行闸（bd 9c8k6 ③）：`add`/`remove`/`add_if_absent` 三者
     /// 共用，保证「查重 + 插入」落在同一临界区——并发同 tag 只允许一个赢家，
     /// 输家拿到明确失败（不再 check-then-act 静默覆盖）。
@@ -2332,6 +2350,7 @@ impl SimpleOhm {
         Self {
             default: parking_lot::RwLock::new(None),
             tagged: parking_lot::RwLock::new(new_handler_registry()),
+            untagged: parking_lot::RwLock::new(Vec::new()),
             mutation: parking_lot::Mutex::new(()),
             dialer_proxy: parking_lot::RwLock::new(None),
         }
@@ -2353,6 +2372,7 @@ impl SimpleOhm {
         Self {
             default: parking_lot::RwLock::new(self.default.read().clone()),
             tagged: parking_lot::RwLock::new((*self.tagged.read()).clone()),
+            untagged: parking_lot::RwLock::new(self.untagged.read().clone()),
             // 快照是独立实例：变更闸各自独立（快照的变更不影响源表，反之亦然）。
             mutation: parking_lot::Mutex::new(()),
             // 钩子权威归 master 表（bd q1p5z）：快照不复制，避免借用路径
@@ -2382,7 +2402,20 @@ impl SimpleOhm {
     pub fn add(&self, tag: &str, handler: Arc<dyn DispatchHandler>) {
         // 变更闸：与 `remove`/`add_if_absent` 串行（查重+插入同临界区）。
         let _gate = self.mutation.lock();
-        insert_handler(&mut self.tagged.write(), tag, handler);
+        self.register(tag, handler);
+    }
+
+    /// Go `AddHandler` 的落表分支（调用方已持变更闸，outbound.go:103-128）：
+    /// 空 tag 追加 untagged 列表，非空 tag upsert 进 tagged 表。
+    fn register(&self, tag: &str, handler: Arc<dyn DispatchHandler>) {
+        if tag.is_empty() {
+            if self.default.read().is_none() {
+                *self.default.write() = Some(Arc::clone(&handler));
+            }
+            self.untagged.write().push(handler);
+        } else {
+            insert_handler(&mut self.tagged.write(), tag, handler);
+        }
     }
 
     /// 原子「不存在才插入」（bd 9c8k6 ③）：查重与插入落在**同一临界区**，
@@ -2403,6 +2436,11 @@ impl SimpleOhm {
     ) -> Result<(), String> {
         // 变更闸：第一把锁（表锁在其内）⇒ 与 add/remove 无锁序反转。
         let _gate = self.mutation.lock();
+        // 空 tag 无唯一性可言：Go 侧追加 slice（outbound.go:121-122），重复即合法。
+        if tag.is_empty() {
+            self.register(tag, handler);
+            return Ok(());
+        }
         let mut tagged = self.tagged.write();
         if tagged.get(tag).is_some() {
             return Err(format!("existing tag found: {tag}"));
@@ -2416,6 +2454,11 @@ impl SimpleOhm {
     /// default handler 的 tag 与之相同时 default 一并清空。
     /// 返回 tag 是否存在（不存在 = no-op，由调用方决定是否报错）。
     pub fn remove(&self, tag: &str) -> bool {
+        // Go `RemoveHandler` 对空 tag 直接 `ErrNoClue`（outbound.go:131-134）：
+        // 空 tag 无身份可摘，动表只会误删同 tag 者的登记（GH #381）。
+        if tag.is_empty() {
+            return false;
+        }
         // 变更闸：与 `add`/`add_if_absent` 串行（避免 remove 落在 add_if_absent 的
         // 查重与插入之间）。
         let _gate = self.mutation.lock();
@@ -2432,7 +2475,11 @@ impl SimpleOhm {
         true
     }
 
-    /// 列出全部 tagged handler 的 tag（动态 AddOutbound/ListOutbounds 用）。
+    /// 列出全部 **tag 可寻址** handler 的 tag（动态 AddOutbound/ListOutbounds 用）。
+    ///
+    /// untagged 条目不列（Go `ListHandlers`（outbound.go:149-162）会把它们列出来，
+    /// 但空 tag 无前缀语义：
+    /// 塞进本列表会让 balancer/observatory 的前缀选择命中一个不可拨号的空 tag）。
     pub fn list_tags(&self) -> Vec<String> {
         // udf 注册表迭代恒升序（HashMap 时代为任意序）；调用方无顺序依赖。
         self.tagged.read().iter().map(|(tag, _)| tag.clone()).collect()
@@ -2453,6 +2500,11 @@ impl Default for SimpleOhm {
 
 impl OutboundHandlerManager for SimpleOhm {
     fn get_handler(&self, tag: &str) -> Option<Arc<dyn DispatchHandler>> {
+        // 空 tag 恒未命中（Go `GetHandler` 只查 tagged map，outbound.go:93-101）：
+        // untagged 不可寻址。
+        if tag.is_empty() {
+            return None;
+        }
         // udf `get<Q: Borrow<Q>>`：String 键用 `&str` 借用查表，零分配。
         self.tagged.read().get(tag).cloned()
     }
@@ -3875,6 +3927,80 @@ mod tests {
             0,
             "decoy outbound must stay untouched"
         );
+    }
+
+    /// GH #117（g5sc5）：定向拨号必须置 `SkipDNSResolve`（Go
+    /// taggedimpl/impl.go:18-22 先建 `Content{SkipDNSResolve:true}` 再 Dispatch）；
+    /// 普通分发不置位（Go ctx 无 Content）。
+    #[tokio::test]
+    async fn dispatch_tagged_sets_skip_dns_resolve() {
+        use xray_common::net::{address::Address, destination::Destination};
+
+        /// 记录 dispatch future 里读到的 SkipDNSResolve（task-local 只在 future 内可见）。
+        #[derive(Debug)]
+        struct SkipProbe {
+            tag: &'static str,
+            seen: Arc<parking_lot::Mutex<Option<bool>>>,
+        }
+        impl DispatchHandler for SkipProbe {
+            fn tag(&self) -> &str {
+                self.tag
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                *self.seen.lock() = Some(current_skip_dns_resolve());
+                drop(link);
+                Box::pin(async {})
+            }
+        }
+
+        async fn wait_seen(seen: &Arc<parking_lot::Mutex<Option<bool>>>) -> Option<bool> {
+            for _ in 0..200 {
+                if let Some(v) = *seen.lock() {
+                    return Some(v);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            None
+        }
+
+        let dest = Destination::new(
+            Address::new_domain("geodata.example.com".to_string()),
+            Port::new(443),
+            Network::TCP,
+        );
+
+        // 场景 A：forced tag → skip_dns_resolve = true。
+        let tagged_seen = Arc::new(parking_lot::Mutex::new(None));
+        let ohm = SimpleOhm::new();
+        ohm.add("probe", Arc::new(SkipProbe { tag: "probe", seen: Arc::clone(&tagged_seen) }));
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        let link = d.dispatch_tagged(&dest, "probe").expect("tagged dispatch ok");
+        drop(link);
+        assert_eq!(
+            wait_seen(&tagged_seen).await,
+            Some(true),
+            "tagged 分发必须置 SkipDNSResolve（Go taggedimpl）"
+        );
+
+        // 场景 B：普通分发（默认出站）→ false。
+        let plain_seen = Arc::new(parking_lot::Mutex::new(None));
+        let ohm = SimpleOhm::new();
+        ohm.set_default(Arc::new(SkipProbe { tag: "probe", seen: Arc::clone(&plain_seen) }));
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        let (up_r, up_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+        d.dispatch_link(&dest, outbound, &SniffingRequest::default(), None, None)
+            .expect("dispatch_link ok");
+        assert_eq!(wait_seen(&plain_seen).await, Some(false), "普通分发不得置 SkipDNSResolve");
+        let _ = (dn_r, up_w);
     }
 
     /// 可参数化 tag 的计数+回显 handler（kz1 定向拨号测试）。
@@ -5942,6 +6068,56 @@ mod tests {
         snap.add("st-c", mk("st-c"));
         assert_eq!(picks(&snap, "st-c").as_deref(), Some("st-c"));
         assert_eq!(picks(&ohm, "st-c"), None, "快照变更泄漏回源表");
+    }
+
+    /// GH #381：空 tag 是 Go 的 untagged 列表（outbound.go:21），重复即合法。
+    ///
+    /// Go `AddHandler`（outbound.go:103-128）只在非空 tag 上查重；空 tag 一律
+    /// `append(untaggedHandlers)`。
+    /// 改前一律 `add_if_absent(tag)` ⇒ 第二个空 tag 拿到 `existing tag found`。
+    #[test]
+    fn simple_ohm_accepts_repeated_empty_tag() {
+        let mk = |tag: &str| {
+            Arc::new(SignalingHandler {
+                tag: tag.into(),
+                signal: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }) as Arc<dyn DispatchHandler>
+        };
+
+        let ohm = SimpleOhm::new();
+        let first = mk("untagged-1");
+        let second = mk("untagged-2");
+        ohm.add_if_absent("", Arc::clone(&first)).expect("首个空 tag 必须可登记");
+        ohm.add_if_absent("", Arc::clone(&second)).expect("第二个空 tag 不得撞 existing tag");
+
+        // Go `GetHandler("")` 恒 nil：untagged 不可按 tag 寻址。
+        assert!(ohm.get_handler("").is_none(), "空 tag 不得按 tag 查出 handler");
+        assert!(ohm.list_tags().is_empty(), "untagged 不进 tag 列表");
+        assert_eq!(ohm.untagged.read().len(), 2, "两条 untagged 都得留在册（Go slice）");
+
+        // 首个空 tag 成 default，后续空 tag 不夺 default，显式 set_default 不被覆盖。
+        let d = ohm.get_default_handler().expect("首个 untagged 应成为 default");
+        assert!(Arc::ptr_eq(&d, &first), "default 必须是第一个空 tag handler");
+        ohm.add("", mk("untagged-3"));
+        let d = ohm.get_default_handler().expect("default 不得被后续空 tag 冲掉");
+        assert!(Arc::ptr_eq(&d, &first), "default 仍首选首个 handler");
+        ohm.set_default(mk("tagged-default"));
+        ohm.add("", mk("untagged-4"));
+        assert_eq!(
+            ohm.get_default_handler().expect("default 已显式设置").tag(),
+            "tagged-default",
+            "空 tag 追加不得覆盖已设置的 default"
+        );
+
+        // Go `RemoveHandler("")` = ErrNoClue：不摘任何 untagged，也不清 default。
+        assert!(!ohm.remove(""), "空 tag remove 必须是 no-op");
+        assert_eq!(ohm.untagged.read().len(), 4, "remove 空 tag 不得误删 untagged");
+        assert!(ohm.get_default_handler().is_some(), "remove 空 tag 不得清 default");
+
+        // 非空 tag 的并发查重语义不变。
+        ohm.add_if_absent("tagged", mk("tagged")).expect("空位应插入");
+        assert!(ohm.add_if_absent("tagged", mk("tagged-dup")).is_err(), "非空 tag 重复仍须失败");
+        assert_eq!(ohm.get_handler("tagged").expect("已登记").tag(), "tagged");
     }
 
     /// `SimpleOhm::snapshot()` 靠 `BoundedRegistry::Clone` 复制注册表（不手写重建）：

@@ -45,6 +45,14 @@ impl Rule {
         Ok(self.tag.clone())
     }
 
+    /// 本规则求值是否要读 target IP（决定 `IpOnDemand` 何时解析域名）。
+    ///
+    /// 空条件 = 永真、不读 IP ⇒ `false`。
+    #[must_use]
+    pub fn needs_target_ips(&self) -> bool {
+        self.condition.as_ref().is_some_and(|c| c.needs_target_ips())
+    }
+
     /// 带 ctx 的选路：balancer 走 `pick_outbound_with_key(ctx_derived_key)`，
     /// 支持 LeastLoadStrategy ConsistentHashing 等需要稳定 affinity 的策略。
     /// 无 ctx key 字段时退化为 `get_tag()`（等同未传 key）。
