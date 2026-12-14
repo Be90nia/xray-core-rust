@@ -2,6 +2,8 @@
 //!
 //! 对应 Go 版本 `common/peer` 包，提供延迟度量和加权移动平均。
 
+use std::sync::Arc;
+
 use parking_lot::Mutex;
 
 /// 延迟度量 trait。
@@ -10,6 +12,30 @@ use parking_lot::Mutex;
 pub trait Latency: Send + Sync {
     /// 返回当前延迟值（纳秒）。
     fn value(&self) -> u64;
+}
+
+/// 同时提供连接延迟与握手延迟的能力接口。
+///
+/// 对应 Go `peer.HasLatency`（`common/peer/latency.go`）：Go 消费方通过类型断言
+/// 检测对象是否具备该能力；Rust 等价为显式实现本 trait，未实现者不能经
+/// `dyn HasLatency` 使用。
+///
+/// ```compile_fail
+/// use xray_common::peer::{HasLatency, Latency};
+///
+/// struct LatencyOnly;
+/// impl Latency for LatencyOnly {
+///     fn value(&self) -> u64 { 1 }
+/// }
+/// fn consume(_: &dyn HasLatency) {}
+/// consume(&LatencyOnly);
+/// ```
+pub trait HasLatency: Send + Sync {
+    /// 连接延迟统计（对应 Go `ConnectionLatency`）。
+    fn connection_latency(&self) -> Arc<dyn Latency>;
+
+    /// 握手延迟统计（对应 Go `HandshakeLatency`）。
+    fn handshake_latency(&self) -> Arc<dyn Latency>;
 }
 
 /// 加权移动平均延迟。
@@ -63,6 +89,48 @@ impl Default for AverageLatency {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PeerLatencyFixture {
+        connection: Arc<AverageLatency>,
+        handshake: Arc<AverageLatency>,
+    }
+
+    impl PeerLatencyFixture {
+        fn new(connection: u64, handshake: u64) -> Self {
+            Self {
+                connection: Arc::new(AverageLatency::with_value(connection)),
+                handshake: Arc::new(AverageLatency::with_value(handshake)),
+            }
+        }
+    }
+
+    impl HasLatency for PeerLatencyFixture {
+        fn connection_latency(&self) -> Arc<dyn Latency> {
+            self.connection.clone()
+        }
+
+        fn handshake_latency(&self) -> Arc<dyn Latency> {
+            self.handshake.clone()
+        }
+    }
+
+    #[test]
+    fn test_has_latency_through_trait_object() {
+        let fixture = PeerLatencyFixture::new(12, 34);
+        let has_latency: &dyn HasLatency = &fixture;
+        assert_eq!(has_latency.connection_latency().value(), 12);
+        assert_eq!(has_latency.handshake_latency().value(), 34);
+    }
+
+    #[test]
+    fn test_has_latency_returns_shared_latency() {
+        let fixture = PeerLatencyFixture::new(30, 60);
+        let has_latency: &dyn HasLatency = &fixture;
+        let connection = has_latency.connection_latency();
+        // (30 + 60 * 2) / 3 = 50；返回的 Arc 与 fixture 共享同一 AverageLatency
+        fixture.connection.update(60);
+        assert_eq!(connection.value(), 50);
+    }
 
     #[test]
     fn test_new_starts_at_zero() {
