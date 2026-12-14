@@ -8,12 +8,12 @@ use xray_buf::{
     buffer::Buffer,
     io::{self as buf_io, Writer},
     multi::MultiBuffer,
-    writer::BufferedWriter,
 };
 use xray_common::{bitmask::Bitmask, net::destination::Destination};
 
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, MuxError, OPTION_DATA, OPTION_ERROR, SessionStatus},
+    lanes::{Lane, LaneGate},
     session::TransferType,
 };
 
@@ -28,7 +28,7 @@ const STREAM_CHUNK_SIZE: usize = 8 * 1024;
 /// 路径丢弃内联 data。Option 化后 `[0;8]` → None → 仅在显式传入非零时下发。
 pub struct MuxWriter {
     dest: Option<Destination>,
-    writer: BufferedWriter,
+    writer: Box<dyn FrameSink>,
     id: u16,
     followup: bool,
     /// 上一次 I/O 写失败后禁止复用（GH #711）：失败可能发生在部分字节已落 wire
@@ -51,17 +51,17 @@ impl MuxWriter {
     ///
     /// `global_id`：UDP 会话源追踪的 8 字节标识，由 `xudp::global_id(&GlobalIdInput)`
     /// 计算；非 UDP 场景或 cone=false 时传 `None`。
-    pub fn new(
+    pub(crate) fn new(
         id: u16,
         dest: Destination,
-        writer: Box<dyn Writer>,
+        writer: Box<dyn FrameSink>,
         transfer_type: TransferType,
         global_id: Option<[u8; 8]>,
     ) -> Self {
         Self {
             id,
             dest: Some(dest),
-            writer: BufferedWriter::new(writer),
+            writer,
             followup: false,
             failed: false,
             has_error: false,
@@ -81,15 +81,15 @@ impl MuxWriter {
     }
 
     /// 创建新的响应写入器（服务端从 carrier 写到客户端方向）。
-    pub fn new_response_writer(
+    pub(crate) fn new_response_writer(
         id: u16,
-        writer: Box<dyn Writer>,
+        writer: Box<dyn FrameSink>,
         transfer_type: TransferType,
     ) -> Self {
         Self {
             id,
             dest: None,
-            writer: BufferedWriter::new(writer),
+            writer,
             followup: true,
             failed: false,
             has_error: false,
@@ -136,6 +136,7 @@ impl MuxWriter {
     /// 整帧单次落盘（Go writer.go:62-69 `WriteMultiBuffer({b})` 同形）。
     async fn write_meta_only(&mut self) -> Result<(), MuxError> {
         let meta = self.next_frame_meta(None);
+        let lane = lane_for(meta.session_status(), false)?;
         self.meta_scratch.clear();
         meta.write_bytes_into(&mut self.meta_scratch)
             .map_err(|e| MuxError::Io(format!("meta: {:?}", e)))?;
@@ -145,7 +146,7 @@ impl MuxWriter {
         let written = frame.write_from(&self.meta_scratch);
         assert_eq!(written, self.meta_scratch.len(), "mux meta exceeds buffer writable capacity");
         let mb = MultiBuffer::from_buffer(frame);
-        match self.writer.write_multi_buffer_direct(mb).await {
+        match self.writer.write_frame(lane, mb).await {
             Ok(()) => {
                 self.followup = true;
                 Ok(())
@@ -174,9 +175,16 @@ impl MuxWriter {
         })?;
         let mut meta = self.next_frame_meta(target.as_ref());
         meta.set_option(OPTION_DATA);
-        let result =
-            write_meta_with_frame(&mut self.writer, meta, data, data_len, &mut self.meta_scratch)
-                .await;
+        let lane = lane_for(meta.session_status(), true)?;
+        let result = write_meta_with_frame(
+            self.writer.as_mut(),
+            lane,
+            meta,
+            data,
+            data_len,
+            &mut self.meta_scratch,
+        )
+        .await;
         match result {
             Ok(()) => {
                 self.followup = true;
@@ -232,6 +240,7 @@ impl MuxWriter {
             option.set(OPTION_ERROR);
         }
         let meta = FrameMetadata::new(self.id, SessionStatus::End, option);
+        let lane = lane_for(meta.session_status(), false)?;
         self.meta_scratch.clear();
         meta.write_bytes_into(&mut self.meta_scratch)
             .map_err(|e| MuxError::Io(format!("close meta: {:?}", e)))?;
@@ -240,7 +249,7 @@ impl MuxWriter {
         assert_eq!(written, self.meta_scratch.len(), "mux meta exceeds buffer writable capacity");
         let mb = MultiBuffer::from_buffer(frame);
         self.writer
-            .write_multi_buffer_direct(mb)
+            .write_frame(lane, mb)
             .await
             .map_err(|e| MuxError::Io(format!("close write: {:?}", e)))
     }
@@ -268,14 +277,15 @@ impl MuxWriter {
 
 /// 写入元数据+数据帧到底层 Writer。
 ///
-/// 整帧（帧头+全部载荷）经 `write_multi_buffer_direct` 单次落盘——共享
+/// 整帧（帧头+全部载荷）经 `FrameSink::write_frame` 单次交付——共享
 /// carrier 写端的多个 MuxWriter 间帧不可拆分（Go writer.go:71-87 把
 /// frame 与 data append 进同一 mb 后一次 `WriteMultiBuffer`；Rust 旧实现
 /// 走 `write_multi_buffer_impl` 逐 Buffer 写，帧头先 flush、载荷直写，
 /// 两个锁临界区之间会被并发会话的完整帧插隔 → 读端把孤立载荷当前帧头
 /// 解析出 `meta_len too large` → 整条 carrier 静默死亡，bd txhn）。
 async fn write_meta_with_frame(
-    writer: &mut BufferedWriter,
+    writer: &mut dyn FrameSink,
+    lane: Lane,
     meta: FrameMetadata,
     data: MultiBuffer,
     // 载荷长度字段是 u16（Go `serial.WriteUint16`，writer.go:82 同样无守卫）——
@@ -305,7 +315,48 @@ async fn write_meta_with_frame(
     for buf in data.into_buffers() {
         mb.push(buf);
     }
-    writer.write_multi_buffer_direct(mb).await.map_err(|e| MuxError::Io(format!("write: {:?}", e)))
+    writer.write_frame(lane, mb).await.map_err(|e| MuxError::Io(format!("write: {:?}", e)))
+}
+
+// ========== 帧落盘端与车道分类 ==========
+
+/// 帧落盘端：调用方逐帧声明车道（GH #140）。
+///
+/// 普通 [`Writer`]（测试替身、独占写端）走默认实现——它只有一条车道；控制/数据
+/// 的仲裁只属于被多会话共享的 carrier 写端。
+pub(crate) trait FrameSink: Send {
+    fn write_frame<'a>(
+        &'a mut self,
+        lane: Lane,
+        mb: MultiBuffer,
+    ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>>;
+}
+
+impl<T: Writer> FrameSink for T {
+    fn write_frame<'a>(
+        &'a mut self,
+        _lane: Lane,
+        mb: MultiBuffer,
+    ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
+        self.write_multi_buffer(mb)
+    }
+}
+
+/// 帧种类 → 车道（唯一分类入口）。
+///
+/// New 属控制面：它建立同会话的排序前置（该会话后续数据必须排在它之后）。End
+/// 与仅带元数据的 Keep 同属控制面；带载荷的 Keep 是数据面。Go 双端从不发
+/// KeepAlive（见 `worker::ServerWorker::spawn_monitor` 注释），出口侧出现即非法
+/// 帧类型——显式拒绝，不允许静默落到数据车道。
+fn lane_for(status: SessionStatus, has_data: bool) -> Result<Lane, MuxError> {
+    match status {
+        SessionStatus::New | SessionStatus::End => Ok(Lane::Control),
+        SessionStatus::Keep if has_data => Ok(Lane::Data),
+        SessionStatus::Keep => Ok(Lane::Control),
+        SessionStatus::KeepAlive => {
+            Err(MuxError::Io("mux egress never emits KeepAlive frames".to_string()))
+        },
+    }
 }
 
 impl Writer for MuxWriter {
@@ -329,22 +380,31 @@ impl Writer for MuxWriter {
 /// mux carrier 写端被 worker 的全部 session 复用（Go 中多个 `*Writer`
 /// 直接共享同一 `buf.Writer` 指针；Rust 的 `Box<dyn Writer>` 独占所有权，
 /// 经此适配器 + `Arc<tokio::sync::Mutex<..>>` 串行化共写）。
+///
+/// 车道闸门（GH #140）在抢写端之前仲裁车道：控制帧只等当前在写的那一帧，
+/// 不排在排队中的数据帧之后。
 pub(crate) struct SharedWriter {
     inner: Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
+    gate: Arc<LaneGate>,
 }
 
 impl SharedWriter {
-    pub(crate) fn new(inner: Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>) -> Self {
-        Self { inner }
+    pub(crate) fn new(
+        inner: Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
+        gate: Arc<LaneGate>,
+    ) -> Self {
+        Self { inner, gate }
     }
 }
 
-impl Writer for SharedWriter {
-    fn write_multi_buffer<'a>(
+impl FrameSink for SharedWriter {
+    fn write_frame<'a>(
         &'a mut self,
+        lane: Lane,
         mb: MultiBuffer,
     ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            let _ticket = self.gate.acquire(lane).await;
             let mut guard = self.inner.lock().await;
             match guard.as_mut() {
                 Some(w) => w.write_multi_buffer(mb).await,
@@ -369,12 +429,12 @@ mod tests {
 
     fn create_mux_writer(tt: TransferType) -> MuxWriter {
         let w = new_writer(Cursor::new(Vec::<u8>::new()));
-        MuxWriter::new(1u16, make_tcp_dest(), w, tt, None)
+        MuxWriter::new(1u16, make_tcp_dest(), Box::new(w), tt, None)
     }
 
     fn create_response_writer(tt: TransferType) -> MuxWriter {
         let w = new_writer(Cursor::new(Vec::<u8>::new()));
-        MuxWriter::new_response_writer(1u16, w, tt)
+        MuxWriter::new_response_writer(1u16, Box::new(w), tt)
     }
 
     /// 收集落盘字节的 writer（检帧序 / 首帧状态用）。
@@ -641,16 +701,18 @@ mod tests {
             Arc::new(Mutex::new(Some(Box::new(raw_w))));
         let mut reader = BufferedReader::new(Box::new(raw_r));
 
+        let gate = Arc::new(LaneGate::default());
         let mut writers = Vec::new();
         for sid in 1..=SESSIONS {
             let shared = Arc::clone(&shared);
+            let gate = Arc::clone(&gate);
             let fill = FILL[(sid - 1) as usize];
             #[allow(clippy::disallowed_methods, reason = "测试：并发 MuxWriter 压测任务")]
             writers.push(tokio::spawn(async move {
                 let mut mw = MuxWriter::new(
                     sid,
                     make_tcp_dest(),
-                    Box::new(SharedWriter::new(shared)),
+                    Box::new(SharedWriter::new(shared, gate)),
                     TransferType::Stream,
                     None,
                 );
@@ -739,5 +801,201 @@ mod tests {
         for sid in 1..=SESSIONS {
             assert_eq!(counts[sid as usize], CHUNKS, "session {sid} frame count");
         }
+    }
+
+    /// 车道分类回归（GH #140）：未知/出口非法帧类型必须显式拒绝。
+    #[test]
+    fn egress_lane_classification_rejects_unknown_kind() {
+        assert_eq!(lane_for(SessionStatus::New, true).unwrap(), Lane::Control);
+        assert_eq!(lane_for(SessionStatus::Keep, true).unwrap(), Lane::Data);
+        assert_eq!(lane_for(SessionStatus::Keep, false).unwrap(), Lane::Control);
+        assert_eq!(lane_for(SessionStatus::End, false).unwrap(), Lane::Control);
+        // 双端从不发 KeepAlive（Go 同源，见 spawn_monitor 注释）：出口侧出现即
+        // 非法帧类型，不得静默落到数据车道。
+        assert!(lane_for(SessionStatus::KeepAlive, false).is_err());
+        // 线上未知状态字节在读侧即被拒（无对应类型，写侧也无从产生）
+        assert!(SessionStatus::from_byte(0x09).is_none());
+    }
+
+    /// 每条底层写入都要等测试发放 permit 的 writer：把 carrier 背压变成可控的
+    /// 「一帧一放」闸门，用于测控制帧在数据排队时的落盘次序。
+    struct TrickleWriter {
+        permits: Arc<tokio::sync::Semaphore>,
+        log: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl Writer for TrickleWriter {
+        fn write_multi_buffer<'a>(
+            &'a mut self,
+            mb: MultiBuffer,
+        ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                let permit =
+                    self.permits.clone().acquire_owned().await.expect("permit source stays alive");
+                permit.forget();
+                // 单 Buffer = 仅元数据的控制帧；带载荷帧 = 元数据帧 + 载荷
+                self.log.lock().unwrap().push(if mb.buffer_count() == 1 { b'C' } else { b'D' });
+                Ok(())
+            })
+        }
+    }
+
+    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        for _ in 0..2_000 {
+            if cond() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("等待超时：{what}");
+    }
+
+    /// GH #140 验收：数据背压下控制帧延迟有界。
+    ///
+    /// 4 个会话一起抢 carrier：第一帧卡在背压点，其余在闸门排队。随后放行两帧，
+    /// 第二帧必须是控制帧（End）——旧实现按 FIFO 排队，控制帧要排在全部数据帧后。
+    #[tokio::test]
+    async fn control_frame_overtakes_queued_data_under_backpressure() {
+        use tokio::sync::{Mutex, Semaphore};
+
+        let permits = Arc::new(Semaphore::new(0));
+        let log = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let shared: Arc<Mutex<Option<Box<dyn Writer>>>> =
+            Arc::new(Mutex::new(Some(Box::new(TrickleWriter {
+                permits: Arc::clone(&permits),
+                log: Arc::clone(&log),
+            }))));
+        let gate = Arc::new(LaneGate::default());
+
+        let mut data_tasks = Vec::new();
+        for sid in 1..=4u16 {
+            let (shared, gate) = (Arc::clone(&shared), Arc::clone(&gate));
+            #[allow(clippy::disallowed_methods, reason = "测试：数据背压下并发写帧任务")]
+            data_tasks.push(tokio::spawn(async move {
+                // 响应写入器首帧即 Keep ⇒ 全部落在数据车道（New 属控制车道）
+                let mut w = MuxWriter::new_response_writer(
+                    sid,
+                    Box::new(SharedWriter::new(shared, gate)),
+                    TransferType::Stream,
+                );
+                let mut mb = MultiBuffer::new();
+                mb.push(Buffer::from_vec(vec![sid as u8; 16]));
+                w.write(mb).await
+            }));
+        }
+        wait_until("三个数据帧在闸门排队", || gate.queued() == 3).await;
+
+        let control = {
+            let (shared, gate) = (Arc::clone(&shared), Arc::clone(&gate));
+            #[allow(clippy::disallowed_methods, reason = "测试：数据背压下控制帧任务")]
+            tokio::spawn(async move {
+                let mut w = MuxWriter::new_response_writer(
+                    9,
+                    Box::new(SharedWriter::new(shared, gate)),
+                    TransferType::Stream,
+                );
+                w.close().await
+            })
+        };
+        wait_until("控制帧在闸门排队", || gate.queued() == 4).await;
+
+        permits.add_permits(2);
+        wait_until("两帧落盘", || log.lock().unwrap().len() == 2).await;
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![b'D', b'C'],
+            "控制帧必须越过排队中的数据帧（FIFO 下第二帧会是数据帧）"
+        );
+
+        permits.add_permits(3);
+        for task in data_tasks {
+            task.await.expect("数据任务").expect("数据帧写入");
+        }
+        control.await.expect("控制任务").expect("End 帧写入");
+    }
+
+    /// 逐帧解析 carrier 字节流（测试用）：(会话号, 帧状态, 载荷长度)。
+    fn parse_frames(bytes: &[u8]) -> Vec<(u16, SessionStatus, usize)> {
+        let mut frames = Vec::new();
+        let mut off = 0;
+        while off < bytes.len() {
+            let meta_len = u16::from_be_bytes([bytes[off], bytes[off + 1]]) as usize;
+            let (meta, _) = FrameMetadata::read_from_bytes(&bytes[off..off + 2 + meta_len])
+                .expect("frame meta");
+            off += 2 + meta_len;
+            let payload = if meta.has_data() {
+                let len = u16::from_be_bytes([bytes[off], bytes[off + 1]]) as usize;
+                off += 2 + len;
+                len
+            } else {
+                0
+            };
+            frames.push((meta.session_id(), meta.session_status(), payload));
+        }
+        frames
+    }
+
+    /// GH #140 验收：同会话帧序在外部会话灌数据时保持不变。
+    ///
+    /// 闸门只重排不同会话之间的帧；同会话由「写完一帧才产生下一帧」保证，
+    /// 因此会话 7 的 New → Keep → End 不会被会话 2 的数据帧打乱。
+    #[tokio::test]
+    async fn same_session_frames_keep_order_under_foreign_flood() {
+        use tokio::sync::Mutex;
+
+        let out = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let shared: Arc<Mutex<Option<Box<dyn Writer>>>> =
+            Arc::new(Mutex::new(Some(Box::new(CollectWriter(Arc::clone(&out))))));
+        let gate = Arc::new(LaneGate::default());
+
+        let flood = {
+            let (shared, gate) = (Arc::clone(&shared), Arc::clone(&gate));
+            #[allow(clippy::disallowed_methods, reason = "测试：外部会话灌数据任务")]
+            tokio::spawn(async move {
+                let mut w = MuxWriter::new(
+                    2,
+                    make_tcp_dest(),
+                    Box::new(SharedWriter::new(shared, gate)),
+                    TransferType::Stream,
+                    None,
+                );
+                for _ in 0..16 {
+                    let mut mb = MultiBuffer::new();
+                    mb.push(Buffer::from_vec(vec![0x5A; 64]));
+                    w.write(mb).await.expect("flood frame");
+                }
+                w.close().await.expect("flood end");
+            })
+        };
+
+        let mut ordered = MuxWriter::new(
+            7,
+            make_tcp_dest(),
+            Box::new(SharedWriter::new(Arc::clone(&shared), Arc::clone(&gate))),
+            TransferType::Stream,
+            None,
+        );
+        for _ in 0..2 {
+            let mut mb = MultiBuffer::new();
+            mb.push(Buffer::from_vec(b"payload".to_vec()));
+            ordered.write(mb).await.expect("ordered frame");
+        }
+        ordered.close().await.expect("ordered end");
+        flood.await.expect("flood task");
+
+        let frames = parse_frames(&out.lock().unwrap());
+        let session7: Vec<_> = frames.iter().filter(|frame| frame.0 == 7).copied().collect();
+        assert_eq!(
+            session7.iter().map(|frame| frame.1).collect::<Vec<_>>(),
+            vec![SessionStatus::New, SessionStatus::Keep, SessionStatus::End],
+            "同会话帧序必须保持 New → Keep → End"
+        );
+        assert_eq!(session7[0].2, 7, "首帧载荷随 New 一起落盘");
+        assert_eq!(session7[1].2, 7, "次帧载荷随 Keep 一起落盘");
+        assert_eq!(
+            frames.iter().filter(|frame| frame.0 == 2).count(),
+            17,
+            "外部会话 16 帧数据 + End 全部落盘"
+        );
     }
 }
