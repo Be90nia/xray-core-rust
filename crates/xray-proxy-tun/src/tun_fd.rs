@@ -65,12 +65,20 @@
 //! tun-rs 的 `from_fd` 把设备记成裸包模式（读写原语 = 裸 read/write），因此
 //! virtio 头的剥除/垫放由 [`crate::device::TunDevice`] 层处理（复用其垫头
 //! free list）；`clear_offload` 在接管时清设备级 offload mask，保证继承读
-//! 路径只见单包、不会收到内核 GRO 聚合大包。
+//! 路径只见单包、不会收到内核 GRO 聚合大包。头长不假定：接管时 `TUNGETVNETHDRSZ`
+//! 实测须为定长 10B，否则报错拒启（[`vnet_size_reject`]，bd 23tec）。
 //!
 //! 该面**仅 Linux/Android**（`clear_offload` 是 `TUNSETOFFLOAD`，Apple 无对应 ioctl）；
 //! iOS 的每包垫头是 4 字节地址族头，走本模块纯函数，与 virtio 头无关。
 
 use crate::error::{Result, TunError};
+
+/// virtio 头定长 10B（Linux `struct virtio_net_hdr`）。tun-rs 的同名常量只在
+/// Linux 导出（`device.rs` 同款门控），本文件要在全平台单测故自带一份；下方
+/// const assert 把两份取值钉死。
+const VNET_HDR_LEN: usize = 10;
+#[cfg(target_os = "linux")]
+const _: () = assert!(tun_rs::VIRTIO_NET_HDR_LEN == VNET_HDR_LEN);
 
 /// Go `platform.TunFdKey` + 归一化名（`platform.NormalizeEnvName`）。
 pub const TUN_FD_KEYS: [&str; 2] = ["xray.tun.fd", "XRAY_TUN_FD"];
@@ -149,6 +157,22 @@ pub fn flags_reject_reason(policy: &InheritPolicy, flags: u16) -> Option<&'stati
         return Some("carries IFF_VNET_HDR which is not supported on this platform");
     }
     None
+}
+
+/// 接管 fd 的 virtio 头长校验（bd 23tec）：设备层按**定长** `VNET_HDR_LEN`（10B）
+/// 剥头/垫头（`device.rs`），内核协商出别的长度就会静默错帧 ⇒ 显式拒。
+///
+/// 纯函数（`TUNGETVNETHDRSZ` 只有 Linux 有）：Windows 可单测 `None`/`Some` 判定，
+/// Linux 的 `verify` 传入 ioctl 实测值。
+#[must_use]
+pub fn vnet_size_reject(size: i32) -> Option<String> {
+    if usize::try_from(size) == Ok(VNET_HDR_LEN) {
+        return None;
+    }
+    Some(format!(
+        "TUNGETVNETHDRSZ reports a {size}-byte virtio header (expected {VNET_HDR_LEN}): \
+         variable-length vnet headers are not supported"
+    ))
 }
 
 // ------------------------------------------------- iOS 每包 4 字节地址族头 --
@@ -357,6 +381,8 @@ mod linux {
     // 编码（x86_64/aarch64/riscv64 一致；mips 系不同，本仓不覆盖）。
     // TUNGETIFF = _IOR('T', 210, struct ifreq)。
     const TUNGETIFF: c_ulong = 0x8004_54d2;
+    // TUNGETVNETHDRSZ = _IOR('T', 215, int)：内核协商的 virtio 头长度。
+    const TUNGETVNETHDRSZ: c_ulong = 0x8004_54d7;
     // IFF_TUN / IFF_NO_PI 判定已上移到 `super::flags_reject_reason`（平台策略共用）；
     // 此处只留 verify 自身仍消费的 vnet 头位。
     const IFF_VNET_HDR: u16 = 0x4000;
@@ -410,6 +436,13 @@ mod linux {
             return Err(device_err(format!("fd {fd} {reason}")));
         }
         let vnet_hdr = flags & IFF_VNET_HDR != 0;
+        if vnet_hdr {
+            // 头长问内核要，不假定（bd 23tec）：设备层只认定长 10B 的剥/垫头。
+            let size = vnet_hdr_size(fd)?;
+            if let Some(reason) = super::vnet_size_reject(size) {
+                return Err(device_err(format!("fd {fd} {reason}")));
+            }
+        }
         let actual = ifreq_name(&req);
         if !expected_name.is_empty() && actual != expected_name {
             return Err(device_err(format!(
@@ -422,6 +455,21 @@ mod linux {
         // the application」）→ 核心接管副本，核心只关副本。
         let fd = if policy.dup_fd { dup_cloexec(fd)? } else { fd };
         Ok(super::InheritedTun { fd, name: actual, vnet_hdr })
+    }
+
+    /// `TUNGETVNETHDRSZ`：内核为本设备协商的 virtio 头长度（字节）。
+    fn vnet_hdr_size(fd: TunFd) -> Result<i32> {
+        let mut size: c_int = 0;
+        // SAFETY: 可变参数为 *mut c_int，与 _IOR 声明的尺寸（4 字节）一致；内核只写
+        // 这 4 字节。
+        let rc = unsafe { ioctl(fd, TUNGETVNETHDRSZ, &mut size as *mut c_int) };
+        if rc < 0 {
+            return Err(device_err(format!(
+                "fd {fd} TUNGETVNETHDRSZ failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(size)
     }
 
     /// `F_DUPFD_CLOEXEC`（Linux/Android 通用值 1030）——复制 fd 副本。
@@ -819,6 +867,19 @@ pub(crate) mod tests {
     #[test]
     fn linux_policy_still_allows_vnet_hdr() {
         assert_eq!(flags_reject_reason(&LINUX_POLICY, IFF_TUN | IFF_NO_PI | IFF_VNET_HDR), None);
+    }
+
+    /// 内核 virtio 头长只接受定长 10B（bd 23tec）：设备层剥/垫头写死该长度，
+    /// 任何其他协商值都必须显式拒，不得静默按 10B 解析。
+    #[test]
+    fn vnet_size_reject_accepts_only_fixed_virtio_header_len() {
+        assert_eq!(VNET_HDR_LEN, 10, "设备层按 10B 剥/垫头，真源不得漂移");
+        assert_eq!(vnet_size_reject(10), None);
+        for bad in [0, 4, 12, 16] {
+            let reason = vnet_size_reject(bad).expect("非 10B 必须拒绝");
+            assert!(reason.contains(&format!("{bad}-byte")), "拒绝原因须带实际长度: {reason}");
+            assert!(reason.contains("expected 10"), "拒绝原因须带期望长度: {reason}");
+        }
     }
 
     /// 三平台策略的差异点逐条钉死（防漂移）。
