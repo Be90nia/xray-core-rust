@@ -166,6 +166,27 @@ fn dns_wanted(platform: Platform, options: &StackOptions) -> bool {
     }
 }
 
+/// 本轮是否需要系统接口列表（bd 6369a）：只有路由计划消费接口——[`plan_routes`] 靠它
+/// 查 TUN 索引、挑物理出口；DNS 计划只看配置（[`plan_dns`]）。默认全关与 DNS-only 配置
+/// 下接口枚举失败不该拖垮启动（旧 `prepare` 首行无条件枚举）。
+///
+/// 未接线平台恒 `true`：平台门闸与枚举失败都要 fail-loud，不因「没配路由」放过。
+#[must_use]
+fn needs_interface_enumeration(platform: Platform, options: &StackOptions) -> bool {
+    platform == Platform::Other || !options.auto_system_routing_table.is_empty()
+}
+
+/// 按需枚举（[`prepare`] 的唯一枚举口）：不需要接口列表时返回空列表，不触碰系统。
+///
+/// # Errors
+/// 需要接口但枚举失败（[`xray_common::net::interface::interfaces`]）。
+fn interfaces_for_prepare(platform: Platform, options: &StackOptions) -> Result<Vec<Interface>> {
+    if needs_interface_enumeration(platform, options) {
+        return Ok(xray_common::net::interface::interfaces()?);
+    }
+    Ok(Vec::new())
+}
+
 /// 计划入口：接口列表 + 配置 → 变更计划。默认关闭 → `Ok(None)`；未接线平台 → `Err`
 /// （即使配置全关也不放行——见 [`Platform::Other`]）。
 ///
@@ -519,15 +540,18 @@ pub(crate) fn prepare(
     // TUN——DeviceNotFound 按路由/DNS 接管口径重试（Go startOver 缩范围；其余错误
     // 直接上抛）。非 Windows 不重试。
     const SYROUTE_ENUM_ATTEMPTS: u32 = 5;
-    let mut list = xray_common::net::interface::interfaces()?;
+    // 不需要接口列表（默认全关 / DNS-only）时跳过枚举：枚举失败不得让一个本该
+    // 不动的启动失败（bd 6369a）。
+    let platform = Platform::current();
+    let mut list = interfaces_for_prepare(platform, options)?;
     let mut outcome = None;
     for attempt in 0..SYROUTE_ENUM_ATTEMPTS {
-        match plan_changes(Platform::current(), &list, options) {
+        match plan_changes(platform, &list, options) {
             Err(TunError::DeviceNotFound(_))
                 if cfg!(target_os = "windows") && attempt + 1 < SYROUTE_ENUM_ATTEMPTS =>
             {
                 std::thread::sleep(ADAPTER_PROPS_BACKOFF);
-                list = xray_common::net::interface::interfaces()?;
+                list = interfaces_for_prepare(platform, options)?;
             },
             other => {
                 outcome = Some(other);
@@ -819,22 +843,24 @@ pub fn apply_changes_exec(
     routes: Option<&dyn RouteExecutor>,
     dns: Option<&dyn DnsExecutor>,
 ) -> std::io::Result<()> {
-    if let Some(plan) = &applied.routes {
-        let Some(rx) = routes else {
-            return Err(std::io::Error::other(format!(
-                "no route executor for platform {:?}",
-                plan.platform
-            )));
-        };
+    // 执行器预检先于任何落盘（bd 1wk9p）：两侧都确认可用才动手。旧实现先装路由、
+    // 到 DNS 阶段才发现无执行器 ⇒ 直接 Err 而不回滚，留下指向本进程 TUN 的半截路由。
+    if let (Some(plan), None) = (&applied.routes, routes) {
+        return Err(std::io::Error::other(format!(
+            "no route executor for platform {:?}",
+            plan.platform
+        )));
+    }
+    if let (Some(plan), None) = (&applied.dns, dns) {
+        return Err(std::io::Error::other(format!(
+            "no dns executor for platform {:?}",
+            plan.platform
+        )));
+    }
+    if let (Some(plan), Some(rx)) = (&applied.routes, routes) {
         rx.apply_exec(plan)?;
     }
-    if let Some(plan) = &applied.dns {
-        let Some(dx) = dns else {
-            return Err(std::io::Error::other(format!(
-                "no dns executor for platform {:?}",
-                plan.platform
-            )));
-        };
+    if let (Some(plan), Some(dx)) = (&applied.dns, dns) {
         if let Err(e) = dx.apply_exec(plan) {
             return Err(rollback_routes_after_failure(&applied.routes, routes, e));
         }
@@ -1402,6 +1428,45 @@ mod tests {
         let applied = plan_changes(Platform::Linux, &tun_and_eth(), &o).unwrap().expect("applied");
         let err = apply_changes_exec(&applied, None, None).unwrap_err();
         assert!(err.to_string().contains("no route executor"), "{err}");
+    }
+
+    /// 执行器预检先于任何落盘（bd 1wk9p）：路由有执行器、DNS 缺执行器 ⇒ 立即 Err，
+    /// 路由一条都不下发（旧实现先装路由、到 DNS 才报缺执行器且不回滚）。
+    #[test]
+    fn apply_exec_missing_dns_executor_leaves_no_side_effects() {
+        let o = opts(&["0.0.0.0/0"], &["192.168.100.2"], false);
+        let applied =
+            plan_changes(Platform::Windows, &tun_and_eth(), &o).unwrap().expect("applied");
+        assert!(applied.routes.is_some() && applied.dns.is_some(), "两侧计划都要在");
+        let rx = Recording::new(WindowsRoutes);
+        let err = apply_changes_exec(&applied, Some(&rx), None).unwrap_err();
+        assert!(err.to_string().contains("no dns executor"), "{err}");
+        assert!(rx.recorded().is_empty(), "预检失败不得下发任何路由: {:?}", rx.recorded());
+    }
+
+    /// 枚举门（bd 6369a）：只有路由计划消费接口列表；DNS-only 与默认全关都不枚举，
+    /// 未接线平台保持 fail-loud。
+    #[test]
+    fn needs_interface_enumeration_follows_route_plans() {
+        assert!(!needs_interface_enumeration(Platform::Linux, &opts(&[], &[], false)));
+        assert!(!needs_interface_enumeration(Platform::Linux, &opts(&[], &[], true)));
+        assert!(!needs_interface_enumeration(Platform::Windows, &opts(&[], &["1.1.1.1"], false)));
+        assert!(needs_interface_enumeration(Platform::Linux, &opts(&["0.0.0.0/0"], &[], false)));
+        assert!(needs_interface_enumeration(Platform::Windows, &opts(&["10.0.0.0/8"], &[], false)));
+        assert!(needs_interface_enumeration(Platform::Other, &opts(&[], &[], false)));
+    }
+
+    /// 不需要接口时的枚举口必须零系统调用（真机枚举必非空，故空列表即「没枚举」），
+    /// 且空列表进计划层仍放行——`prepare` 在这条路径上恒 `Ok(None)`。
+    #[test]
+    fn prepare_skips_enumeration_when_no_plan_needs_it() {
+        let o = opts(&[], &[], false);
+        // 显式选一个已接线平台：`Platform::current()` 在 macOS 等未接线平台是
+        // `Other`（设计上恒枚举且 fail-loud），会把「需不需要」测成恒真。
+        let platform = Platform::Linux;
+        let list = interfaces_for_prepare(platform, &o).expect("不需要接口时不得枚举");
+        assert!(list.is_empty(), "未跳过枚举: {list:?}");
+        assert_eq!(plan_changes(platform, &list, &o).unwrap(), None);
     }
 
     /// 进程级 skip 集合是全局态：涉集合的测试必须持锁串行
