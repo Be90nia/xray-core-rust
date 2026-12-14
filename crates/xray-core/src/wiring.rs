@@ -2404,6 +2404,28 @@ mod tests {
         .expect("unreferenced geo must not require assets");
     }
 
+    /// bd fgh81 / GH #196：`geoip:` 匹配器的资产目录必须跟随装配注入的 datadir，
+    /// 不再读全局 `get_asset_dir()`。旧实现读全局目录 ⇒ 注入目录里的 geoip.dat
+    /// 看不见 ⇒ 装配期拒启（RED：`加载 geoip 资产失败: 系统找不到指定的文件`）。
+    #[test]
+    fn routing_geoip_matcher_reads_injected_datadir() {
+        let dir = temp_asset_dir("geoip-injected-datadir");
+        std::fs::write(dir.join("geoip.dat"), make_geoip_dat()).unwrap();
+
+        let json = br#"{"rules":[{"outboundTag":"routed","ip":["geoip:private"]}]}"#;
+        let cfg = parse_routing_json_to_proto_in(json, &dir).expect("parse routing json");
+        let adapter = build_adapter_in(cfg, Arc::new(SimpleSelector::default()), None, &dir)
+            .expect("注入目录下的 geoip.dat 必须被选中");
+
+        // make_geoip_dat：PRIVATE 含 10.0.0.0/8 与 192.168.0.0/16。
+        let dest = Destination::new(
+            Address::IPv4(std::net::Ipv4Addr::new(192, 168, 1, 1)),
+            Port::new(443),
+            xray_common::net::network::Network::TCP,
+        );
+        assert_eq!(adapter.pick_outbound_tag(&dest).as_deref(), Some("routed"));
+    }
+
     /// vrll⑤：routing 端口字段解析失败硬错（Go router.go:236-238 解码期拒启）
     /// ——旧实现 `.ok()?` 吞错 → None → 规则端口约束静默失效。
     #[test]

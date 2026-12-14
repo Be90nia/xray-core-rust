@@ -167,11 +167,14 @@ pub fn build_condition_with_pool(
     if !proto.local_os.is_empty() {
         chan.add(Box::new(LocalOsMatcherCondition::new(&proto.local_os)));
     }
+    // 资产目录来自注入的 loader：geosite 与 geoip 同源（域名侧早已如此，IP 侧
+    // bd fgh81 / GH #196 对齐）。未注入 ⇒ 各注册表自己的 `get_asset_dir()` 缺省。
+    let datadir = geo_loader.map(GeoDataLoader::datadir);
+
     if !proto.domain.is_empty() {
         // 域名规则交给域名注册表（Go `DomainReg.BuildDomainMatcher`，bd ochlx）：
         // `geosite:` 的资产读取与展开只在注册表一处发生，重建沿用同一目录
         // ⇒ 热更直接生效。资产/代号缺失 ⇒ 构造期 Err（拒启，禁静默空集）。
-        let datadir = geo_loader.map(GeoDataLoader::datadir);
         let cond = match pool {
             Some(p) => DomainMatcherCondition::new_pooled(
                 p,
@@ -186,19 +189,19 @@ pub fn build_condition_with_pool(
     // Target IP
     if !proto.ip.is_empty() {
         let rules = convert_proto_ip_rules(&proto.ip);
-        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Target)?));
+        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Target, datadir)?));
     }
 
     // Source IP
     if !proto.source_ip.is_empty() {
         let rules = convert_proto_ip_rules(&proto.source_ip);
-        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Source)?));
+        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Source, datadir)?));
     }
 
     // Local IP
     if !proto.local_ip.is_empty() {
         let rules = convert_proto_ip_rules(&proto.local_ip);
-        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Local)?));
+        chan.add(Box::new(IPMatcherCondition::new(rules, IpMatchAsType::Local, datadir)?));
     }
 
     // Ports
@@ -296,7 +299,8 @@ fn proto_network_to_native(v: i32) -> Option<Network> {
 /// - `Custom(CidrRule)` / `Geoip(GeoIPRule)` 逐字段搬运，`geoip` 保持 tag 形态。
 ///
 /// 资产解析不在这里做——`geoip` 由 [`IPMatcherCondition::new`] 登记进
-/// `IP_REG` 后在**构造期**查表（Go `condition.go:87` `IPReg.BuildIPMatcher`）：
+/// `IP_REG` 后在**构造期**查表（Go `condition.go:87` `IPReg.BuildIPMatcher`），
+/// 目录用调用方注入的 loader datadir（未注入才回落全局 `get_asset_dir()`）：
 /// 提前展开成 CIDR 会丢 tag 身份，热更（`IpRegistry::reload`）无法就地重建。
 /// 反向匹配只取规则侧 `reverse_match`（Go 从不读资产里的 `GeoIP.ReverseMatch`）。
 fn convert_proto_ip_rules(
@@ -420,6 +424,50 @@ mod tests {
             Some("http://127.0.0.1:1/hook"),
             "非空 URL 必须照旧建 notifier"
         );
+    }
+
+    /// bd fgh81 / GH #196：`geoip:` 资产目录必须跟随注入的 `geo_loader`
+    /// （与 domain 侧 `DomainMatcherCondition` 同口径）。旧实现读全局 `IP_REG`
+    /// 的 `get_asset_dir()`，注入目录里的 .dat 被无视 ⇒ 本用例 RED。
+    #[test]
+    fn test_geoip_asset_dir_follows_geo_loader() {
+        use prost::Message;
+        use xray_proto::xray::common::geodata::{
+            Cidr, GeoIp, GeoIpList, GeoIpRule, IpRule, ip_rule::Value as IV,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("xray-router-geoip-datadir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = GeoIpList {
+            entry: vec![GeoIp {
+                code: "CN".into(),
+                cidr: vec![Cidr { ip: vec![203, 0, 113, 0], prefix: 24 }],
+                reverse_match: false,
+            }],
+        };
+        std::fs::write(dir.join("geoip.dat"), list.encode_to_vec()).unwrap();
+
+        let loader = GeoDataLoader::new(dir.clone());
+        let proto = RoutingRule {
+            ip: vec![IpRule {
+                value: Some(IV::Geoip(GeoIpRule {
+                    file: "geoip.dat".into(),
+                    code: "CN".into(),
+                    reverse_match: false,
+                })),
+            }],
+            ..RoutingRule::default()
+        };
+
+        let cond =
+            build_condition(&proto, Some(&loader)).expect("注入目录下的 geoip.dat 必须被选中");
+        let hit = RoutingData::new().with_target_ip("203.0.113.7".parse().expect("valid IP"));
+        let miss = RoutingData::new().with_target_ip("198.51.100.7".parse().expect("valid IP"));
+        assert!(cond.apply(&hit), "注入目录里的 CN 段必须命中");
+        assert!(!cond.apply(&miss), "注入目录之外的段不得命中");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

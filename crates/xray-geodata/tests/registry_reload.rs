@@ -123,6 +123,24 @@ fn ip_registry_reload_error_keeps_previous_generation() {
     assert!(cn.match_ip(ip("10.1.2.3")), "旧世代原样保留（不半切）");
 }
 
+/// `build_ip_matcher_in` 显式资产目录：matcher 从给定目录读资产，`reload` 仍用
+/// 该目录重建（注册表自身目录里没有 `geoip.dat` 也必须成功）——bd fgh81。
+#[test]
+fn ip_registry_build_in_reads_given_datadir_and_reload_keeps_it() {
+    let own = tmp_dir("build_in_own");
+    let assets = tmp_dir("build_in_assets");
+    write_geoip_dat(&assets, &[("CN", vec![cidr([10, 0, 0, 0], 8)])]);
+
+    let reg = IpRegistry::with_datadir(own);
+    let cn = reg.build_ip_matcher_in(&[geoip_rule("CN")], &assets).unwrap();
+    assert!(cn.match_ip(ip("10.1.2.3")), "必须从显式给定的目录读资产");
+
+    write_geoip_dat(&assets, &[("CN", vec![cidr([172, 16, 0, 0], 12)])]);
+    reg.reload().expect("reload 必须仍用 matcher 自己的目录重建");
+    assert!(cn.match_ip(ip("172.16.0.1")), "reload 后必须看到显式目录的新数据");
+    assert!(!cn.match_ip(ip("10.1.2.3")), "旧数据必须消失");
+}
+
 #[test]
 fn ip_registry_reload_preserves_reverse_state() {
     let reg = IpRegistry::new();
