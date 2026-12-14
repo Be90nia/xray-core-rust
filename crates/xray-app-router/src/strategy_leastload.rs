@@ -159,12 +159,9 @@ impl LeastLoadStrategy {
             selectors,
             ohm,
             observer,
-            // Go 依赖 conf 层保证顺序；此处排序保证 baseline 升序累计走查语义。
-            baselines: {
-                let mut b = config.baselines.clone();
-                b.sort_unstable();
-                b
-            },
+            // Go `infra/conf/router_strategy.go:92-98` 只丢弃非正值、**不排序**；
+            // `selectLeastLoad` 按配置原序走查 ⇒ 顺序是语义的一部分（GH #99）。
+            baselines: config.baselines.clone(),
             expected: config.expected,
             max_rtt: config.max_rtt,
             tolerance: config.tolerance,
@@ -270,7 +267,7 @@ impl LeastLoadStrategy {
         Ok(nodes)
     }
 
-    /// Go `selectLeastLoad`：baselines 升序累计上限走查（`count >= expected` 即断）。
+    /// Go `selectLeastLoad`：baselines 按**配置原序**累计上限走查（`count >= expected` 即断）。
     ///
     /// - expected > 可用数 → 全量返回（Go line 103-105）
     /// - expected <= 0 → 按 1 处理
@@ -749,7 +746,7 @@ mod tests {
         assert_eq!(s.pick_outbound().unwrap(), "fast_bad");
     }
 
-    /// baselines 累计上限走查：乱序 baselines 构造时排序，选中集 = 前 count 个，
+    /// baselines 累计上限走查：按配置原序走查，选中集 = 前 count 个，
     /// 候选只在选中集内均匀随机（Go selectLeastLoad + PickOutbound）。
     #[test]
     fn test_baselines_walk_selects_prefix_set() {
@@ -761,10 +758,10 @@ mod tests {
                 status("d", true, 400),
             ],
         };
-        // 排序后 baselines [60, 150]：walk 到 150 时 count=2 >= expected=2 即断。
+        // 原序 baselines [150ms, 60ms]（ns 单位）：walk 到 150ms 时 count=2 >= expected=2 即断。
         // 选中集 {a, b}，c/d 永不选中。
         let s = LeastLoadStrategy::new(
-            &cfg(vec![150, 60], 2, 0, 0.0),
+            &cfg(vec![150_000_000, 60_000_000], 2, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into(), "d".into()])),
             Arc::new(FixedObs(obs)),
@@ -774,6 +771,35 @@ mod tests {
             let p = s.pick_outbound().unwrap();
             assert!(p == "a" || p == "b", "picked {p} outside selected set");
         }
+    }
+
+    /// GH #99 回归：baselines 按配置原序走查（Go `selectLeastLoad`），构造期不得排序。
+    ///
+    /// `baselines = [150ms, 60ms]`、`expected = 1`，节点 cost a=50ms / b=100ms / c=200ms：
+    /// Go 首个 baseline 150ms 就纳入 a、b ⇒ count=2 ≥ expected ⇒ 选中集 {a, b}；
+    /// 旧实现排序成 [60ms, 150ms] ⇒ 只纳入 a ⇒ 永远只能选 a。
+    #[test]
+    fn test_baselines_preserve_config_order() {
+        let obs = ObservationResult {
+            status: vec![status("a", true, 50), status("b", true, 100), status("c", true, 200)],
+        };
+        let s = LeastLoadStrategy::new(
+            &cfg(vec![150_000_000, 60_000_000], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
+            Arc::new(FixedObs(obs)),
+        )
+        .unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..40 {
+            seen.insert(s.pick_outbound().unwrap());
+        }
+        assert!(
+            seen.contains("a") && seen.contains("b"),
+            "选中集应为 {{a, b}}（首个 baseline 150ms 纳入 a、b），实际 {seen:?}"
+        );
+        assert!(!seen.contains("c"), "c 超出首个命中 baseline，实际 {seen:?}");
+        assert_eq!(s.baselines, vec![150_000_000, 60_000_000], "baselines 必须保持配置原序");
     }
 
     /// expected > 可用数 → 全量返回（Go line 103-105）。
