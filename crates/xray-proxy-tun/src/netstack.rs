@@ -269,6 +269,12 @@ impl TunNetStack {
             if pkt[0] != 8 {
                 continue;
             }
+            // GH #148：源侧入站过滤（回环/4-in-6/组播源不回 reply）。dst 侧已由
+            // driver loop 在 smoltcp 之前挡下；ICMP socket 只给出对端，故以对端
+            // 代入 dst 位置再判一次源侧规则。
+            if ingress_addr_reject_reason(remote, remote).is_some() {
+                continue;
+            }
             let mut reply = pkt.to_vec();
             reply[0] = 0; // Echo Reply
             reply[2] = 0;
@@ -409,7 +415,8 @@ impl TunNetStack {
     /// 通配端口语义——smoltcp 无此能力（`listen(0)==Err(Unaddressable)`），
     /// 改为在 IP 层解析 SYN 的 dst 后按具体 (addr, port) 注册。
     ///
-    /// 缓存命中且 socket 仍处 Listen → 复用；未命中/已失效 → 新建 listen socket
+    /// 缓存命中且 socket 仍处 Listen / SYN-RECEIVED → 复用；未命中/已失效 →
+    /// 新建 listen socket
     /// 并入缓存。accept（[`Self::check_tcp_accepts`]）后条目摘除，同 dst 的新
     /// SYN 自动重建。
     ///
@@ -424,7 +431,10 @@ impl TunNetStack {
         if let Some(entry) = self.tcp_listens.get(&dst) {
             let handle = entry.handle;
             let state = self.sockets.get_mut::<tcp::Socket<'static>>(handle).state();
-            if state == tcp::State::Listen {
+            // GH #133：半开（SYN-RECEIVED）继续用同一 socket——重建会打断半握手；
+            // 重传的 SYN 由 smoltcp 忽略（SynReceived 无对应状态迁移），SYN-ACK 由
+            // 重传定时器补发。`created_nanos` 不刷新，老化仍从首个 SYN 起算。
+            if matches!(state, tcp::State::Listen | tcp::State::SynReceived) {
                 return Ok(());
             }
             // 占用（已 accept）或已失效：摘除后重建。socket 必须一并摘除——否则
@@ -827,6 +837,82 @@ pub fn is_multicast_or_broadcast_dst(addr: &IpAddress) -> bool {
     }
 }
 
+/// TUN 入站地址被拒的原因（GH #148 / bd 11xg0）。
+///
+/// 对应 Go `proxy/tun/stack.go` 的 `stack.input` 入站过滤：这些地址不可能是
+/// TUN 对端该用的源/目的，命中即整包丢弃，**不**进入协议分发（UDP bypass、
+/// TCP 惰性监听、ICMP echo 回复都不该看到它们）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngressReject {
+    /// 源或目的为 IPv4-mapped IPv6（`::ffff:a.b.c.d`）——它代表的是本机的 v4
+    /// 地址，对端无权以之通信（Go `Is4In6` 无条件拒，不按归一后的 v4 放行）。
+    Ipv4MappedIpv6,
+    /// 源或目的为回环（`127.0.0.0/8` / `::1`）。
+    Loopback,
+    /// 目的未指定（`0.0.0.0` / `::`）。
+    UnspecifiedDst,
+    /// 源为组播（目的组播不在此列，见 [`is_multicast_or_broadcast_dst`]）。
+    MulticastSrc,
+}
+
+/// TUN 入站地址过滤（GH #148 / bd 11xg0）：`Some(reason)` = 该包必须丢弃。
+///
+/// 与 Go `stack.input` 同序：4-in-6 → 回环源/目的 → 未指定目的 → 组播源。
+#[must_use]
+pub fn ingress_addr_reject_reason(src: IpAddress, dst: IpAddress) -> Option<IngressReject> {
+    fn is_loopback(addr: IpAddress) -> bool {
+        match addr {
+            IpAddress::Ipv4(v4) => v4.is_loopback(),
+            IpAddress::Ipv6(v6) => v6.is_loopback(),
+        }
+    }
+    fn is_ipv4_mapped(addr: IpAddress) -> bool {
+        matches!(addr, IpAddress::Ipv6(v6) if v6.to_ipv4_mapped().is_some())
+    }
+    if is_ipv4_mapped(src) || is_ipv4_mapped(dst) {
+        return Some(IngressReject::Ipv4MappedIpv6);
+    }
+    if is_loopback(src) || is_loopback(dst) {
+        return Some(IngressReject::Loopback);
+    }
+    if dst.is_unspecified() {
+        return Some(IngressReject::UnspecifiedDst);
+    }
+    if src.is_multicast() {
+        return Some(IngressReject::MulticastSrc);
+    }
+    None
+}
+
+/// 原始 IP 包的入站地址过滤（GH #148）：driver loop 在协议分发前逐包调用。
+///
+/// 只读 IP 头固定偏移的 src/dst（长度/校验和留给后续解析）。非 v4/v6 或过短
+/// 的包返回 `None`，保持「畸形包按既有路径处理」的原语义。
+#[must_use]
+pub fn packet_ingress_reject_reason(pkt: &[u8]) -> Option<IngressReject> {
+    let (src, dst) = match pkt.first()? >> 4 {
+        4 => {
+            let src = pkt.get(12..16)?;
+            let dst = pkt.get(16..20)?;
+            (
+                IpAddress::Ipv4(Ipv4Address::new(src[0], src[1], src[2], src[3])),
+                IpAddress::Ipv4(Ipv4Address::new(dst[0], dst[1], dst[2], dst[3])),
+            )
+        },
+        6 => {
+            let octets = |range: std::ops::Range<usize>| -> Option<[u8; 16]> {
+                pkt.get(range)?.try_into().ok()
+            };
+            (
+                IpAddress::Ipv6(Ipv6Address::from(u128::from_be_bytes(octets(8..24)?))),
+                IpAddress::Ipv6(Ipv6Address::from(u128::from_be_bytes(octets(24..40)?))),
+            )
+        },
+        _ => return None,
+    };
+    ingress_addr_reject_reason(src, dst)
+}
+
 /// 从原始 IP 包解析 UDP 4 元组 + payload。
 ///
 /// 对应 Go `stackGVisor.Start` 的 UDP handler：从 IP+UDP 头读取 src/dst，
@@ -873,9 +959,14 @@ pub fn parse_udp_packet(pkt: &[u8]) -> Option<(UdpPacketMeta, &[u8])> {
                 &smoltcp::phy::ChecksumCapabilities::ignored(),
             )
             .ok()?;
+            // GH #148：入站地址过滤（Go `stack.input` 同位），命中即整包丢弃。
+            let (src, dst) = (IpAddress::Ipv4(repr.src_addr), IpAddress::Ipv4(repr.dst_addr));
+            if ingress_addr_reject_reason(src, dst).is_some() {
+                return None;
+            }
             let meta = UdpPacketMeta {
-                src: IpEndpoint::new(IpAddress::Ipv4(repr.src_addr), udp_repr.src_port),
-                dst: IpEndpoint::new(IpAddress::Ipv4(repr.dst_addr), udp_repr.dst_port),
+                src: IpEndpoint::new(src, udp_repr.src_port),
+                dst: IpEndpoint::new(dst, udp_repr.dst_port),
             };
             Some((meta, udp_pkt.payload()))
         },
@@ -898,9 +989,14 @@ pub fn parse_udp_packet(pkt: &[u8]) -> Option<(UdpPacketMeta, &[u8])> {
                 &smoltcp::phy::ChecksumCapabilities::ignored(),
             )
             .ok()?;
+            // GH #148：入站地址过滤（Go `stack.input` 同位），命中即整包丢弃。
+            let (src, dst) = (IpAddress::Ipv6(repr.src_addr), IpAddress::Ipv6(repr.dst_addr));
+            if ingress_addr_reject_reason(src, dst).is_some() {
+                return None;
+            }
             let meta = UdpPacketMeta {
-                src: IpEndpoint::new(IpAddress::Ipv6(repr.src_addr), udp_repr.src_port),
-                dst: IpEndpoint::new(IpAddress::Ipv6(repr.dst_addr), udp_repr.dst_port),
+                src: IpEndpoint::new(src, udp_repr.src_port),
+                dst: IpEndpoint::new(dst, udp_repr.dst_port),
             };
             Some((meta, udp_pkt.payload()))
         },
@@ -933,6 +1029,15 @@ pub fn parse_tcp_syn_dst(pkt: &[u8]) -> Option<IpEndpoint> {
             if repr.next_header != IpProtocol::Tcp {
                 return None;
             }
+            // GH #148：被拒地址的 SYN 不得分配惰性 listen（Go 在分发前丢弃）。
+            if ingress_addr_reject_reason(
+                IpAddress::Ipv4(repr.src_addr),
+                IpAddress::Ipv4(repr.dst_addr),
+            )
+            .is_some()
+            {
+                return None;
+            }
             parse_syn_dst_from_tcp_header(
                 &pkt[packet.header_len() as usize..],
                 repr.dst_addr.into(),
@@ -942,6 +1047,15 @@ pub fn parse_tcp_syn_dst(pkt: &[u8]) -> Option<IpEndpoint> {
             let packet = Ipv6Packet::new_checked(pkt).ok()?;
             let repr = Ipv6Repr::parse(&packet).ok()?;
             if repr.next_header != IpProtocol::Tcp {
+                return None;
+            }
+            // GH #148：被拒地址的 SYN 不得分配惰性 listen（Go 在分发前丢弃）。
+            if ingress_addr_reject_reason(
+                IpAddress::Ipv6(repr.src_addr),
+                IpAddress::Ipv6(repr.dst_addr),
+            )
+            .is_some()
+            {
                 return None;
             }
             parse_syn_dst_from_tcp_header(&pkt[packet.header_len()..], repr.dst_addr.into())
@@ -1319,6 +1433,44 @@ mod tests {
         stack.ensure_tcp_listen(dst).expect("second ensure reuses");
         assert_eq!(stack.tcp_listens.len(), 1, "still one cached listen");
         assert_eq!(stack.tcp_listens[&dst].handle, first, "same handle reused");
+    }
+    /// GH #133：SYN 重传（socket 已进入 SYN-RECEIVED）必须复用同一 listen socket，
+    /// 重建会打断半握手；老化时刻不因重传刷新，握手仍可完成。
+    #[test]
+    fn ensure_tcp_listen_reuses_syn_received_socket() {
+        let mut stack = make_stack();
+        let src = ([10, 0, 0, 2], 5555u16);
+        let dst_addr = [93, 184, 216, 34];
+        let dst = IpEndpoint::new(
+            IpAddress::Ipv4(Ipv4Address::new(dst_addr[0], dst_addr[1], dst_addr[2], dst_addr[3])),
+            443,
+        );
+        stack.ensure_tcp_listen(dst).expect("listen");
+        let first = stack.tcp_listens[&dst].handle;
+        let created = stack.tcp_listens[&dst].created_nanos;
+        stack.ingest_rx(make_tcp_packet(src, (dst_addr, 443), TCP_SYN, 1000, 0));
+        stack.poll(Instant::now());
+        assert_eq!(
+            stack.sockets.get::<tcp::Socket<'static>>(first).state(),
+            tcp::State::SynReceived,
+            "首包 SYN 后 socket 必须处于半开态（否则本测试空转）"
+        );
+        let syn_ack_seq =
+            stack.drain_tx().iter().find_map(|p| tcp_seq(p)).expect("SYN-ACK with seq");
+        let sockets = stack.socket_count();
+
+        // 重传 SYN（与 driver loop 同序：ensure → ingest → poll）。
+        stack.ensure_tcp_listen(dst).expect("retransmitted SYN must reuse");
+        assert_eq!(stack.tcp_listens[&dst].handle, first, "SYN-RCVD 不得重建 socket");
+        assert_eq!(stack.tcp_listens[&dst].created_nanos, created, "重传不刷新老化时刻");
+        assert_eq!(stack.socket_count(), sockets, "socket 数不变");
+        stack.ingest_rx(make_tcp_packet(src, (dst_addr, 443), TCP_SYN, 1000, 0));
+        stack.poll(Instant::now());
+
+        // 半握手未被重建 ⇒ 原 SYN-ACK 的 ACK 仍能完成握手并交付 accept。
+        stack.ingest_rx(make_tcp_packet(src, (dst_addr, 443), TCP_ACK, 1001, syn_ack_seq + 1));
+        stack.poll(Instant::now());
+        assert_eq!(stack.check_tcp_accepts().len(), 1, "同一 socket 完成握手并交付");
     }
 
     #[test]
@@ -1752,6 +1904,156 @@ mod tests {
     #[test]
     fn parse_udp_packet_returns_none_for_empty() {
         assert!(parse_udp_packet(&[]).is_none());
+    }
+
+    // ===== 入站地址过滤（GH #148 / bd 11xg0） =====
+
+    fn v4_addr(o: [u8; 4]) -> IpAddress {
+        IpAddress::Ipv4(Ipv4Address::new(o[0], o[1], o[2], o[3]))
+    }
+
+    fn v6_addr(o: [u8; 16]) -> IpAddress {
+        IpAddress::Ipv6(Ipv6Address::from(u128::from_be_bytes(o)))
+    }
+
+    /// Go `stack.input` 的四条入站规则（4-in-6 → 回环 → 未指定目的 → 组播源）。
+    #[test]
+    fn ingress_addr_filter_rejects_prohibited_addresses() {
+        let unicast4 = v4_addr([8, 8, 8, 8]);
+        let unicast6 = v6_addr([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        // 组播源
+        assert_eq!(
+            ingress_addr_reject_reason(v4_addr([239, 255, 255, 250]), unicast4),
+            Some(IngressReject::MulticastSrc)
+        );
+        assert_eq!(
+            ingress_addr_reject_reason(
+                v6_addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                unicast6
+            ),
+            Some(IngressReject::MulticastSrc)
+        );
+        // 回环源 / 回环目的
+        assert_eq!(
+            ingress_addr_reject_reason(v4_addr([127, 0, 0, 1]), unicast4),
+            Some(IngressReject::Loopback)
+        );
+        assert_eq!(
+            ingress_addr_reject_reason(unicast4, v4_addr([127, 1, 2, 3])),
+            Some(IngressReject::Loopback)
+        );
+        let loopback6 = v6_addr([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(ingress_addr_reject_reason(loopback6, unicast6), Some(IngressReject::Loopback));
+        assert_eq!(ingress_addr_reject_reason(unicast6, loopback6), Some(IngressReject::Loopback));
+        // 未指定目的
+        assert_eq!(
+            ingress_addr_reject_reason(unicast4, v4_addr([0, 0, 0, 0])),
+            Some(IngressReject::UnspecifiedDst)
+        );
+        assert_eq!(
+            ingress_addr_reject_reason(unicast6, v6_addr([0; 16])),
+            Some(IngressReject::UnspecifiedDst)
+        );
+        // IPv4-mapped IPv6：源/目的都拒（不按归一后的 v4 放行）
+        let mapped = v6_addr([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8]);
+        assert_eq!(
+            ingress_addr_reject_reason(mapped, unicast6),
+            Some(IngressReject::Ipv4MappedIpv6)
+        );
+        assert_eq!(
+            ingress_addr_reject_reason(unicast6, mapped),
+            Some(IngressReject::Ipv4MappedIpv6)
+        );
+    }
+
+    /// 正常单播照常接受；目的组播/广播不在此过滤（SSDP/mDNS 目的地归 relay gate）。
+    #[test]
+    fn ingress_addr_filter_accepts_ordinary_unicast() {
+        let v4_src = v4_addr([10, 0, 0, 2]);
+        assert_eq!(ingress_addr_reject_reason(v4_src, v4_addr([8, 8, 8, 8])), None);
+        let v6_src = v6_addr([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let v6_dst = v6_addr([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(ingress_addr_reject_reason(v6_src, v6_dst), None);
+        assert_eq!(ingress_addr_reject_reason(v4_src, v4_addr([239, 255, 255, 250])), None);
+        assert_eq!(ingress_addr_reject_reason(v4_src, v4_addr([255, 255, 255, 255])), None);
+        assert_eq!(
+            ingress_addr_reject_reason(
+                v6_src,
+                v6_addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3])
+            ),
+            None
+        );
+    }
+
+    /// 原始 IP 头读取（driver loop 的逐包入口）：只认固定偏移，畸形包不拒。
+    #[test]
+    fn raw_packet_ingress_filter_reads_fixed_offsets() {
+        let multicast_src = make_ipv4_udp_packet([224, 0, 0, 1], 5000, [8, 8, 8, 8], 53, b"x");
+        assert_eq!(packet_ingress_reject_reason(&multicast_src), Some(IngressReject::MulticastSrc));
+        let loopback_dst6 = make_ipv6_tcp_packet(
+            Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2),
+            40000,
+            Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 1),
+            443,
+            0x02,
+        );
+        assert_eq!(packet_ingress_reject_reason(&loopback_dst6), Some(IngressReject::Loopback));
+        assert_eq!(packet_ingress_reject_reason(&[0x45; 10]), None, "过短包不拒（交后续解析）");
+        assert_eq!(packet_ingress_reject_reason(&[]), None);
+    }
+
+    /// UDP 解析入口自带过滤：被拒地址返回 None，正常单播照常解析。
+    #[test]
+    fn parse_udp_packet_applies_ingress_filter() {
+        let ok = make_ipv4_udp_packet([192, 168, 1, 10], 5000, [8, 8, 8, 8], 53, b"x");
+        assert!(parse_udp_packet(&ok).is_some(), "正常单播不得误伤");
+        for (src, dst) in [
+            ([224, 0, 0, 1], [8, 8, 8, 8]),      // 组播源
+            ([127, 0, 0, 1], [8, 8, 8, 8]),      // 回环源
+            ([192, 168, 1, 10], [127, 0, 0, 1]), // 回环目的
+            ([192, 168, 1, 10], [0, 0, 0, 0]),   // 未指定目的
+        ] {
+            let pkt = make_ipv4_udp_packet(src, 5000, dst, 53, b"x");
+            assert!(parse_udp_packet(&pkt).is_none(), "src={src:?} dst={dst:?} 必须被拒");
+        }
+    }
+
+    /// TCP SYN 预解析入口自带过滤：被拒地址不分配惰性 listen。
+    #[test]
+    fn parse_tcp_syn_dst_applies_ingress_filter() {
+        let ok = make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [93, 184, 216, 34], 443, 1000, 0, 0x02);
+        assert!(parse_tcp_syn_dst(&ok).is_some(), "正常单播 SYN 不得误伤");
+        let loopback_src =
+            make_ipv4_tcp_packet([127, 0, 0, 1], 40000, [93, 184, 216, 34], 443, 1000, 0, 0x02);
+        assert!(parse_tcp_syn_dst(&loopback_src).is_none(), "回环源 SYN 必须被拒");
+        let loopback_dst =
+            make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [127, 0, 0, 1], 443, 1000, 0, 0x02);
+        assert!(parse_tcp_syn_dst(&loopback_dst).is_none(), "回环目的 SYN 必须被拒");
+        let mapped_src = Ipv6Address::from(u128::from_be_bytes([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 2,
+        ]));
+        let dst6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let mapped = make_ipv6_tcp_packet(mapped_src, 40000, dst6, 443, 0x02);
+        assert!(parse_tcp_syn_dst(&mapped).is_none(), "4-in-6 源 SYN 必须被拒");
+    }
+
+    /// ICMP echo 入口自带过滤：回环/组播源的 echo request 不回 reply。
+    #[test]
+    fn icmp_echo_applies_ingress_filter() {
+        for src in [[127, 0, 0, 1], [224, 0, 0, 1]] {
+            let mut stack = make_stack();
+            let mut pkt = make_icmp_echo_request();
+            pkt[12..16].copy_from_slice(&src);
+            stack.ingest_rx(pkt);
+            stack.poll(Instant::now());
+            stack.process_icmp_echo();
+            let replies = stack
+                .drain_tx()
+                .iter()
+                .filter(|p| p.len() >= 28 && p[9] == 1 && p[20] == 0)
+                .count();
+            assert_eq!(replies, 0, "src={src:?} 的 echo request 必须被拒（不回 reply）");
+        }
     }
 
     #[test]

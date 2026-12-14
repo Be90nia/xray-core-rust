@@ -1326,7 +1326,7 @@ mod tests {
         let expect_removed: Vec<String> = added_text
             .iter()
             .rev()
-            .map(|cmd| cmd.replace("ip route add", "ip route del"))
+            .map(|cmd| cmd.replace("ip -4 route add", "ip -4 route del"))
             .collect();
         assert_eq!(render(&removed), expect_removed);
         // Recording 记录了全部渲染命令（DryRun 审计面）。
@@ -1373,7 +1373,7 @@ mod tests {
         assert_eq!(
             applied_cmds,
             vec![
-                "ip route add 0.0.0.0/0 metric 1 dev xray0",
+                "ip -4 route add 0.0.0.0/0 metric 1 dev xray0",
                 "resolvectl dns xray0 192.168.100.2",
                 "resolvectl domain xray0 ~.",
                 "resolvectl default-route xray0 true",
@@ -1381,7 +1381,7 @@ mod tests {
         );
         assert_eq!(
             reverted_cmds,
-            vec!["resolvectl revert xray0", "ip route del 0.0.0.0/0 metric 1 dev xray0"]
+            vec!["resolvectl revert xray0", "ip -4 route del 0.0.0.0/0 metric 1 dev xray0"]
         );
         assert_eq!(rr.recorded().len(), 2);
         assert_eq!(dr.recorded().len(), 4);
