@@ -4,8 +4,10 @@
 //! `reverse` 走 `PrintRemovedFeatureError`），唯一的反向形态 = VLESS Reverse
 //! Proxy，两侧 tag 都来自 VLESS settings 的 `reverse.tag`：
 //!
-//! - **bridge 侧** = 出站 user 的 `reverse.tag`（`proxy/vless/outbound/outbound.go:98-127`： vless
-//!   出站自建 `Reverse`，2s monitor 经路由拨 portal 域名 `v1.rvs.cool`）；
+//! - **bridge 侧** = 出站**简化形态顶层**的 `reverse.tag`（`infra/conf/vless.go:302-308`： 仅
+//!   simplified 形态合法，vnext 形态挂 reverse 被拒启 `:318-322`；出站见
+//!   `proxy/vless/outbound/outbound.go:98-127` 自建 `Reverse`，2s monitor 经路由拨 portal 域名
+//!   `v1.rvs.cool`）；
 //! - **portal 侧** = 入站 user 的 `reverse.tag`（`proxy/vless/inbound/inbound.go:191-215`：
 //!   `GetReverse` 按 tag 把 portal handler 登记进出站表）。
 //!
@@ -32,22 +34,19 @@ use crate::{CoreFunctionError, instance::Instance};
 
 /// VLESS 出站 settings → bridge tag。
 ///
-/// 读法与 [`crate::outbound::parse_vless_config`] 同源（`vnext[0].users[0].reverse.tag`）：
-/// 出站侧反向注册表就由那里建，两处必须同一取法，否则 bridge 拨出去的
-/// `command=Rvs` 与监听侧判据会脱节。
+/// 读法与 [`crate::outbound::parse_vless_config`] 同源：`reverse` 只在 Go 的
+/// simplified（顶层 `address`）形态合法（`infra/conf/vless.go:302-308`），
+/// vnext 形态挂 user reverse 是**拒启**配置（同文件 `:318-322`，本仓
+/// `parse_vless_config` 同拒）⇒ bridge tag 只能取顶层 `reverse.tag`。
 #[must_use]
 pub(crate) fn vless_outbound_reverse_tags(data: &[u8]) -> Vec<String> {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) else {
         return Vec::new();
     };
-    let user = v
-        .get("vnext")
-        .and_then(|x| x.as_array())
-        .and_then(|a| a.first())
-        .and_then(|x| x.get("users"))
-        .and_then(|u| u.as_array())
-        .and_then(|a| a.first());
-    user.and_then(reverse_tag_of).into_iter().collect()
+    if v.get("address").and_then(|a| a.as_str()).is_none() {
+        return Vec::new();
+    }
+    reverse_tag_of(&v).into_iter().collect()
 }
 
 /// VLESS 入站 settings → portal tag 列表（去重排序）。
@@ -150,15 +149,16 @@ pub(crate) fn install_vless_reverse(
 mod tests {
     use super::*;
 
+    /// 合法 bridge 配置（Go simplified 形态）= 顶层 address/port/id + `reverse.tag`
+    /// ——这是 Go 唯一允许 reverse 的出站形态（`infra/conf/vless.go:302-308`）：
+    /// 派生面必须从这里取到 tag，否则 assembly bridges=0、portal 无 worker（GH #968）。
     #[test]
-    fn outbound_reverse_tag_from_vnext_user() {
+    fn outbound_reverse_tag_from_simplified_form() {
         let data = serde_json::to_vec(&serde_json::json!({
-            "vnext": [{
-                "address": "portal.example.com",
-                "port": 443,
-                "users": [{ "id": "66ad4540-b58c-4ad2-9926-ea63445a9b57",
-                            "reverse": { "tag": "rvs-tag" } }],
-            }],
+            "address": "portal.example.com",
+            "port": 443,
+            "id": "66ad4540-b58c-4ad2-9926-ea63445a9b57",
+            "reverse": { "tag": "rvs-tag" },
         }))
         .unwrap();
         assert_eq!(vless_outbound_reverse_tags(&data), vec!["rvs-tag".to_string()]);
@@ -168,11 +168,28 @@ mod tests {
     fn outbound_reverse_absent_yields_empty() {
         let data = br#"{"vnext":[{"address":"a","port":1,"users":[{"id":"x"}]}]}"#;
         assert!(vless_outbound_reverse_tags(data).is_empty());
+        let flat = br#"{"address":"a","port":1,"id":"x"}"#;
+        assert!(vless_outbound_reverse_tags(flat).is_empty());
         // 空 tag 不算反向（Go `reverse.tag` 空 = 未配置）
-        let blank =
-            br#"{"vnext":[{"address":"a","port":1,"users":[{"id":"x","reverse":{"tag":""}}]}]}"#;
+        let blank = br#"{"address":"a","port":1,"id":"x","reverse":{"tag":""}}"#;
         assert!(vless_outbound_reverse_tags(blank).is_empty());
         assert!(vless_outbound_reverse_tags(b"not json").is_empty());
+    }
+
+    /// vnext 形态的 user reverse 是 Go 拒启配置（`infra/conf/vless.go:318-322`）
+    /// ⇒ 派生面不认它（拒启由 `parse_vless_config` 负责，两边同判）。
+    #[test]
+    fn outbound_vnext_form_reverse_not_derived() {
+        let data = serde_json::to_vec(&serde_json::json!({
+            "vnext": [{
+                "address": "portal.example.com",
+                "port": 443,
+                "users": [{ "id": "66ad4540-b58c-4ad2-9926-ea63445a9b57",
+                            "reverse": { "tag": "rvs-tag" } }],
+            }],
+        }))
+        .unwrap();
+        assert!(vless_outbound_reverse_tags(&data).is_empty());
     }
 
     #[test]
@@ -197,7 +214,8 @@ mod tests {
     #[test]
     fn derive_config_splits_bridge_and_portal_tags() {
         use xray_conf::{BuiltEntry, BuiltInbound, BuiltOutbound};
-        let ob_data = br#"{"vnext":[{"address":"a","port":1,"users":[{"id":"x","reverse":{"tag":"bridge1"}}]}]}"#;
+        // Go simplified 形态（顶层 address + reverse.tag）= 唯一合法的 bridge 配置。
+        let ob_data = br#"{"address":"a","port":1,"id":"x","reverse":{"tag":"bridge1"}}"#;
         let ib_data = br#"{"clients":[{"id":"y","reverse":{"tag":"portal1"}}]}"#;
         let mut built = BuiltConfig::default();
         built.outbounds.push(BuiltOutbound {
