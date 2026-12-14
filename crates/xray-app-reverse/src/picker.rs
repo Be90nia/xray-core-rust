@@ -68,8 +68,21 @@ impl<W: PickerWorker> StaticMuxPicker<W> {
     where
         W: Clone,
     {
+        self.pick_available_nth(0)
+    }
+
+    /// 选第 `rank` 优的可用 worker 并克隆（`rank = 0` 即 [`Self::pick_available`]）。
+    ///
+    /// 用于 dispatch 失败后换 worker 重试（Go `ClientManager.Dispatch` 的 16 次环，
+    /// mux client.go:30-42）：静态 picker 没有 Go `IncrementalWorkerPicker` 的新建/
+    /// 清理，重调 `pick_available` 只会拿到同一个 worker 重复同一失败。
+    /// 与 `pick_available` 同构：选择与克隆在同一 guard 内完成（GH #64）。
+    pub fn pick_available_nth(&self, rank: usize) -> Result<W, ReverseError>
+    where
+        W: Clone,
+    {
         let g = self.workers.lock();
-        let idx = Self::pick_locked(&g)?;
+        let idx = Self::pick_locked_ranked(&g, rank)?;
         Ok(g[idx].clone())
     }
 
@@ -81,43 +94,52 @@ impl<W: PickerWorker> StaticMuxPicker<W> {
         Self::pick_locked(&self.workers.lock())
     }
 
-    /// 纯算法：在给定 worker 切片上选最少连接的非满 worker。
-    ///
-    /// 空队列返回 EmptyWorkerList；无可用返回 NoWorkerAvailable。
+    /// 纯算法：在给定 worker 切片上选最少连接的非满 worker
+    /// （[`Self::pick_locked_ranked`] 的 `rank = 0`）。
     fn pick_locked(workers: &[W]) -> Result<usize, ReverseError> {
+        Self::pick_locked_ranked(workers, 0)
+    }
+
+    /// 纯算法：在给定 worker 切片上选第 `rank` 优的可用 worker。
+    ///
+    /// 次序 =（draining，活跃连接数，入列序）：非 draining 全部排在前，同档内
+    /// 活跃数最少者优先，平手取先入列者——即原两趟扫描（pass 1 非 draining 优先
+    /// → pass 2 允许 draining）按名次展开；`rank` 递增即下一个候选。
+    ///
+    /// 不分配：逐轮取「严格大于上一轮」的最小键，O(n·(rank+1))；rank 0
+    /// （每连接热路径）只扫一趟。
+    ///
+    /// 空队列返回 EmptyWorkerList；可用 worker 不足 `rank + 1` 个返回
+    /// NoWorkerAvailable。
+    ///
+    /// shortcut: 排序键取自本次调用时刻的活跃数，重试期间别的连接改变活跃数
+    /// 会让 rank 次序漂移（可能重试到已试过的 worker）；重试次数上限 16，最坏
+    /// 是白跑几次，不会死循环。需要严格"每个 worker 只试一次"时改为快照式枚举。
+    fn pick_locked_ranked(workers: &[W], rank: usize) -> Result<usize, ReverseError> {
         if workers.is_empty() {
             return Err(ReverseError::EmptyWorkerList);
         }
-
-        // Pass 1：draining=false, !is_full, !is_closed
-        let mut best_idx: Option<usize> = None;
-        let mut best_conn: u32 = u32::MAX;
-        for (i, w) in workers.iter().enumerate() {
-            if w.is_closed() || w.is_draining() || w.is_full() {
-                continue;
-            }
-            let conn = w.active_connections();
-            if conn < best_conn {
-                best_conn = conn;
-                best_idx = Some(i);
-            }
-        }
-
-        // Pass 2：!is_full（允许 draining）
-        if best_idx.is_none() {
+        let next = |prev: Option<(bool, u32, usize)>| -> Result<(bool, u32, usize), ReverseError> {
+            let mut best: Option<(bool, u32, usize)> = None;
             for (i, w) in workers.iter().enumerate() {
                 if w.is_closed() || w.is_full() {
                     continue;
                 }
-                let conn = w.active_connections();
-                if conn < best_conn {
-                    best_conn = conn;
-                    best_idx = Some(i);
+                let key = (w.is_draining(), w.active_connections(), i);
+                if prev.is_some_and(|p| key <= p) {
+                    continue;
+                }
+                if best.is_none_or(|b| key < b) {
+                    best = Some(key);
                 }
             }
+            best.ok_or(ReverseError::NoWorkerAvailable)
+        };
+        let mut key = next(None)?;
+        for _ in 0..rank {
+            key = next(Some(key))?;
         }
-
-        best_idx.ok_or(ReverseError::NoWorkerAvailable)
+        Ok(key.2)
     }
 
     /// 取不可变借用 snapshot：所有 worker 的元信息（用于测试）。
@@ -381,5 +403,47 @@ mod tests {
     #[test]
     fn equal_connections_picks_first() {
         assert_eq!(pick(&[mk(5), mk(5)]).unwrap(), 0);
+    }
+
+    /// rank 版选择（`pick_locked` 的 rank 0 即上面的 `pick`）。
+    fn pick_ranked(workers: &[MockWorker], rank: usize) -> Result<usize, ReverseError> {
+        StaticMuxPicker::<MockWorker>::pick_locked_ranked(workers, rank)
+    }
+
+    #[test]
+    fn rank_walks_available_workers_in_selection_order() {
+        // 活跃数升序；平手取先入列；满/关的不占名次。
+        let workers = [
+            mk(10),
+            mk(5),
+            MockWorker { full: true, closed: false, draining: false, conn: 0 },
+            mk(7),
+            mk(5),
+        ];
+        assert_eq!(pick_ranked(&workers, 0).unwrap(), 1);
+        assert_eq!(pick_ranked(&workers, 1).unwrap(), 4);
+        assert_eq!(pick_ranked(&workers, 2).unwrap(), 3);
+        assert_eq!(pick_ranked(&workers, 3).unwrap(), 0);
+        // draining 排在全部非 draining 之后（pass 1 → pass 2 的名次展开）。
+        let draining_last =
+            [MockWorker { full: false, closed: false, draining: true, conn: 0 }, mk(5), mk(5)];
+        assert_eq!(pick_ranked(&draining_last, 0).unwrap(), 1);
+        assert_eq!(pick_ranked(&draining_last, 1).unwrap(), 2);
+        assert_eq!(pick_ranked(&draining_last, 2).unwrap(), 0);
+        // 名次用尽 / 空队列。
+        assert!(matches!(pick_ranked(&draining_last, 3), Err(ReverseError::NoWorkerAvailable)));
+        assert!(matches!(pick_ranked(&[], 3), Err(ReverseError::EmptyWorkerList)));
+    }
+
+    #[test]
+    fn pick_available_nth_clones_ranked_worker() {
+        let p = StaticMuxPicker::new();
+        p.add_worker(mk(10));
+        p.add_worker(mk(3)); // <- rank 0
+        p.add_worker(mk(7)); // <- rank 1
+        assert_eq!(p.pick_available().unwrap().conn, 3);
+        assert_eq!(p.pick_available_nth(1).unwrap().conn, 7);
+        assert_eq!(p.pick_available_nth(2).unwrap().conn, 10);
+        assert!(matches!(p.pick_available_nth(3), Err(ReverseError::NoWorkerAvailable)));
     }
 }
