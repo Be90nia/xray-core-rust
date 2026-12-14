@@ -14,7 +14,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use xray_proto::xray::core::app::observatory::ObservationResult;
 
 use crate::error::RouterError;
@@ -97,7 +97,7 @@ pub struct RoundRobinStrategy {
     selectors: Vec<String>,
     ohm: Arc<dyn OutboundHandlerSelector>,
     observer: Option<Arc<dyn ObservationProvider>>,
-    index: AtomicU32,
+    index: Mutex<usize>,
 }
 
 impl RoundRobinStrategy {
@@ -107,7 +107,7 @@ impl RoundRobinStrategy {
         ohm: Arc<dyn OutboundHandlerSelector>,
         observer: Option<Arc<dyn ObservationProvider>>,
     ) -> Self {
-        Self { selectors, ohm, observer, index: AtomicU32::new(0) }
+        Self { selectors, ohm, observer, index: Mutex::new(0) }
     }
 
     /// 过滤出 alive 出站。
@@ -149,8 +149,16 @@ impl BalancingStrategy for RoundRobinStrategy {
         if outs.is_empty() {
             return Err(RouterError::EmptyBalancerResult);
         }
-        let idx = self.index.fetch_add(1, Ordering::Relaxed);
-        Ok(outs[(idx as usize) % outs.len()].clone())
+        // GH #95：Go `RoundRobinStrategy.PickOutbound` 在 `sync.Mutex` 临界区内
+        // 存**归一化**索引 `(index+1) % n`；取模只在选取时不归一（旧实现
+        // `fetch_add` 的裸计数）会让候选集收缩后的下一次选择与 Go 分叉
+        // （3→2 时 Go 选 0、旧实现选 1）。`fetch_add`+`store` 无法表达 Go 的
+        // 临界区（两线程可读到同一槽位），故与 Go 同为互斥量而非原子。
+        let n = outs.len();
+        let mut idx = self.index.lock();
+        let tag = outs[*idx % n].clone();
+        *idx = (*idx + 1) % n;
+        Ok(tag)
     }
 }
 
@@ -607,5 +615,37 @@ mod tests {
         let r2 = s.pick_outbound().unwrap();
         assert!(r1 == "proxy-a" || r1 == "proxy-b");
         assert!(r2 == "proxy-a" || r2 == "proxy-b");
+    }
+
+    // ── RoundRobin 索引归一（GH #95） ──
+
+    /// GH #95：候选集收缩后下一次选择须与 Go 一致。
+    ///
+    /// Go 在 `sync.Mutex` 下存归一化索引 `(index+1)%n`：3 候选整轮后 index=0，
+    /// 收缩到 2 时选 `tags[0]`；旧实现裸 `fetch_add` 计数为 3，3%2=1 会选 `tags[1]`。
+    #[test]
+    fn test_roundrobin_shrunk_candidates_resume_from_go_index() {
+        let sel = Arc::new(SimpleSelector::from_tags(["a", "b", "c"]));
+        let s =
+            RoundRobinStrategy::new(vec!["a".into(), "b".into(), "c".into()], sel.clone(), None);
+        let picks: Vec<String> = (0..3).map(|_| s.pick_outbound().unwrap()).collect();
+        assert_eq!(picks, ["a", "b", "c"], "一轮 3 候选按选择器顺序轮询");
+
+        sel.remove_tag("c"); // 3 → 2
+        let after: Vec<String> = (0..3).map(|_| s.pick_outbound().unwrap()).collect();
+        assert_eq!(after, ["a", "b", "a"], "收缩后 Go 从归一化索引 0 起选（GH #95）");
+    }
+
+    /// 单候选与零候选边界：不 panic；零候选回 `EmptyBalancerResult`。
+    #[test]
+    fn test_roundrobin_single_and_empty_candidate_bounds() {
+        let sel = Arc::new(SimpleSelector::from_tags(["only"]));
+        let s = RoundRobinStrategy::new(vec!["only".into()], sel.clone(), None);
+        for _ in 0..3 {
+            assert_eq!(s.pick_outbound().unwrap(), "only");
+        }
+
+        sel.remove_tag("only"); // 1 → 0
+        assert!(matches!(s.pick_outbound(), Err(RouterError::EmptyBalancerResult)));
     }
 }

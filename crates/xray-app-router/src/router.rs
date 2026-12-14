@@ -1063,6 +1063,30 @@ mod tests {
         assert!(picks.iter().all(|t| t == "b" || t == "c"));
     }
 
+    /// GH #95：roundrobin 候选集收缩后的下一次选择（经真实装配入口
+    /// `Router::init` → `Rule::pick_outbound` → `Balancer` → `RoundRobinStrategy`）。
+    ///
+    /// Go 存归一化索引 `(index+1)%n`：3 候选整轮后 index=0，收缩到 2 时选 `a`；
+    /// 旧实现裸 `fetch_add` 计数为 3，3%2=1 会选 `b`。
+    #[test]
+    fn test_roundrobin_pick_after_candidate_shrink_matches_go() {
+        let cfg = Config {
+            balancing_rule: vec![balancing_rule_with("roundrobin", "bl", "fb")],
+            rule: vec![simple_balance_rule("bl")],
+            ..Config::default()
+        };
+        let ohm = Arc::new(SimpleSelector::from_tags(["a", "b", "c"]));
+        let r = Router::init(&cfg, ohm.clone(), None, None).unwrap();
+        let ctx = RoutingData::new().with_target_domain("x.test");
+
+        let round: Vec<String> = (0..3).map(|_| r.pick_route(&ctx).unwrap().outbound_tag).collect();
+        assert_eq!(round, ["a", "b", "c"], "一轮 3 候选按选择器顺序轮询");
+
+        ohm.remove_tag("c"); // 候选 3 → 2
+        let after: Vec<String> = (0..3).map(|_| r.pick_route(&ctx).unwrap().outbound_tag).collect();
+        assert_eq!(after, ["a", "b", "a"], "收缩后 Go 从归一化索引 0 起选（GH #95）");
+    }
+
     #[test]
     fn test_build_balancer_empty_strategy_uses_random() {
         // 对齐 Go config.go:153-161：策略空串 fallthrough 到 RandomStrategy。
