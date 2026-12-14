@@ -1224,7 +1224,7 @@ impl AeadCipher for ChaCha20Poly1305Aead {
         })?;
         self.inner
             .decrypt(&nonce_arr, Payload { msg: ciphertext, aad })
-            .map_err(|e| CryptoError::EncryptionError(e.to_string()))
+            .map_err(|_| CryptoError::AuthenticationFailed)
     }
 
     fn seal_into(
@@ -1393,7 +1393,7 @@ impl AeadCipher for XChaCha20Poly1305Aead {
         })?;
         self.inner
             .decrypt(&nonce_arr, Payload { msg: ciphertext, aad })
-            .map_err(|e| CryptoError::EncryptionError(e.to_string()))
+            .map_err(|_| CryptoError::AuthenticationFailed)
     }
 
     fn seal_into(
@@ -2264,5 +2264,42 @@ mod tests {
         assert_eq!(ct.len(), 16); // Tag only
         let pt = cipher.open(&nonce, b"", &ct).expect("empty open");
         assert!(pt.is_empty());
+    }
+
+    /// 篡改 tag 或密文体后 open 必须归类为 AuthenticationFailed（三族 AEAD 统一，
+    /// 对齐 AES-GCM 与 Go 语义），不得泄漏成后端错误的 EncryptionError。
+    #[test]
+    fn open_tamper_returns_authentication_failed_all_aead_families() {
+        let key = [0x5Au8; 32];
+        let ciphers: Vec<(&str, Box<dyn AeadCipher>)> = vec![
+            ("aes-128-gcm", Box::new(Aes128Gcm::new(&key[..16]).expect("aes128"))),
+            ("aes-192-gcm", Box::new(Aes192Gcm::new(&key[..24]).expect("aes192"))),
+            ("aes-256-gcm", Box::new(Aes256Gcm::new(&key).expect("aes256"))),
+            ("chacha20-poly1305", Box::new(ChaCha20Poly1305Aead::new(&key).expect("chacha"))),
+            ("xchacha20-poly1305", Box::new(XChaCha20Poly1305Aead::new(&key).expect("xchacha"))),
+        ];
+        let aad = b"aead-tamper-aad";
+        let plaintext = b"authenticated payload";
+        for (name, cipher) in ciphers {
+            let nonce = vec![0x33u8; cipher.nonce_size()];
+            let sealed = cipher.seal(&nonce, aad, plaintext).expect(name);
+
+            let mut bad_tag = sealed.clone();
+            let last = bad_tag.len() - 1;
+            bad_tag[last] ^= 0x01;
+            assert_eq!(
+                cipher.open(&nonce, aad, &bad_tag),
+                Err(CryptoError::AuthenticationFailed),
+                "{name}: 篡改 tag 必须返回 AuthenticationFailed"
+            );
+
+            let mut bad_body = sealed.clone();
+            bad_body[0] ^= 0x01;
+            assert_eq!(
+                cipher.open(&nonce, aad, &bad_body),
+                Err(CryptoError::AuthenticationFailed),
+                "{name}: 篡改密文体必须返回 AuthenticationFailed"
+            );
+        }
     }
 }
