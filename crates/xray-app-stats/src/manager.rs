@@ -116,6 +116,22 @@ impl ManagerTrait for Manager {
         Ok(c)
     }
 
+    /// 取或注册 counter（gh #359）：查与建在同一写锁内，并发同键全部拿到同一
+    /// 实例——旧「先 `get_counter` 后 `register_counter`」会让输家拿到
+    /// `AlreadyRegistered` 错误而不是共享对象。触顶判定与 `register_counter`
+    /// 同口径（封顶不得被该入口绕过）。
+    fn get_or_register_counter(&self, name: &str) -> Result<Arc<dyn Counter>, ManagerError> {
+        let mut counters = self.counters.write();
+        if let Some(c) = counters.get(name) {
+            return Ok(Arc::clone(c));
+        }
+        self.check_capacity(counters.len(), "Counter")?;
+        tracing::debug!("create new counter {name}");
+        let c: Arc<dyn Counter> = Arc::new(StatsCounter::new());
+        counters.insert(name.to_string(), Arc::clone(&c));
+        Ok(c)
+    }
+
     fn unregister_counter(&self, name: &str) {
         let mut counters = self.counters.write();
         if counters.remove(name).is_some() {
@@ -154,6 +170,19 @@ impl ManagerTrait for Manager {
         Ok(om)
     }
 
+    /// 取或注册 OnlineMap，语义同 `Manager::get_or_register_counter`。
+    fn get_or_register_online_map(&self, name: &str) -> Result<Arc<dyn OnlineMap>, ManagerError> {
+        let mut maps = self.online_maps.write();
+        if let Some(om) = maps.get(name) {
+            return Ok(Arc::clone(om));
+        }
+        self.check_capacity(maps.len(), "OnlineMap")?;
+        tracing::debug!("create new OnlineMap {name}");
+        let om: Arc<dyn OnlineMap> = Arc::new(StatsOnlineMap::new());
+        maps.insert(name.to_string(), Arc::clone(&om));
+        Ok(om)
+    }
+
     fn unregister_online_map(&self, name: &str) {
         let mut maps = self.online_maps.write();
         if maps.remove(name).is_some() {
@@ -184,6 +213,24 @@ impl ManagerTrait for Manager {
                 kind: "Channel",
                 name: name.to_string(),
             });
+        }
+        self.check_capacity(channels.len(), "Channel")?;
+        tracing::debug!("create new channel {name}");
+        let c: Arc<dyn Channel> = Arc::new(StatsChannel::new(ChannelConfig::default()));
+        if self.running.load(Ordering::SeqCst) {
+            c.start().map_err(|e| ManagerError::ChannelStart(e.to_string()))?;
+        }
+        channels.insert(name.to_string(), Arc::clone(&c));
+        Ok(c)
+    }
+
+    /// 取或注册 Channel，语义同 `Manager::get_or_register_counter`；运行态下
+    /// 先 `start` 再落库（对应 Go `"Start before publishing so no goroutine can
+    /// observe an unstarted channel."`）。
+    fn get_or_register_channel(&self, name: &str) -> Result<Arc<dyn Channel>, ManagerError> {
+        let mut channels = self.channels.write();
+        if let Some(c) = channels.get(name) {
+            return Ok(Arc::clone(c));
         }
         self.check_capacity(channels.len(), "Channel")?;
         tracing::debug!("create new channel {name}");
@@ -538,6 +585,55 @@ mod tests {
     #[test]
     fn default_is_not_running() {
         let _m = Manager::default();
+    }
+
+    /// gh #359：N 线程同键取或注册必须共享**同一实例**且无人拿到 `Err`。
+    /// 旧「先 `get_*` 后 `register_*`」两段式会让并发输家拿到 `AlreadyRegistered`。
+    fn concurrent_get_or_register<F, T>(name: &str, call: F)
+    where
+        F: Fn(&Manager, &str) -> Result<Arc<T>, ManagerError> + Copy + Send + 'static,
+        T: ?Sized + Send + Sync + 'static,
+    {
+        const THREADS: usize = 8;
+        let m = Arc::new(Manager::new());
+        // 屏障让所有线程同时进入临界区，最大化「先读后写」的撞车概率。
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let m = Arc::clone(&m);
+            let barrier = Arc::clone(&barrier);
+            let name = name.to_string();
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "并发语义测试用多 OS 线程同时进临界区（无异步面可压）；按 clippy.toml 指引逐处登记"
+            )]
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                call(m.as_ref(), &name).expect("并发同键不得出现 AlreadyRegistered")
+            }));
+        }
+        barrier.wait();
+        let got: Vec<Arc<T>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for c in &got {
+            assert!(Arc::ptr_eq(c, &got[0]), "所有并发调用方共享同一实例");
+        }
+    }
+
+    #[test]
+    fn concurrent_get_or_register_counter_shares_one_instance() {
+        concurrent_get_or_register("user>>>u>>>traffic>>>uplink", |m, n| {
+            m.get_or_register_counter(n)
+        });
+    }
+
+    #[test]
+    fn concurrent_get_or_register_online_map_shares_one_instance() {
+        concurrent_get_or_register("user>>>u>>>online", |m, n| m.get_or_register_online_map(n));
+    }
+
+    #[test]
+    fn concurrent_get_or_register_channel_shares_one_instance() {
+        concurrent_get_or_register("stats", |m, n| m.get_or_register_channel(n));
     }
 
     #[test]
