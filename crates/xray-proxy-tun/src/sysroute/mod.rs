@@ -1461,7 +1461,9 @@ mod tests {
     #[test]
     fn prepare_skips_enumeration_when_no_plan_needs_it() {
         let o = opts(&[], &[], false);
-        let platform = Platform::current();
+        // 显式选一个已接线平台：`Platform::current()` 在 macOS 等未接线平台是
+        // `Other`（设计上恒枚举且 fail-loud），会把「需不需要」测成恒真。
+        let platform = Platform::Linux;
         let list = interfaces_for_prepare(platform, &o).expect("不需要接口时不得枚举");
         assert!(list.is_empty(), "未跳过枚举: {list:?}");
         assert_eq!(plan_changes(platform, &list, &o).unwrap(), None);
