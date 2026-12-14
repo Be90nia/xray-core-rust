@@ -621,10 +621,9 @@ pub fn build_request_url(scheme: &str, host: &str, path: &str, query: &str) -> S
 ///
 /// # 简化点（vs Go 原版）
 ///
-/// - **REALITY 注入**：通过 `DefaultDialerClient::new(config, tls_config)` 构造时 注入
-///   `tls_config`（REALITY 用 watfaq-rustls `with_reality()` patch 注入）。Go 在 `dialContext`
-///   闭包里 `reality.UClient(conn, ...)` 包装 TCP conn；Rust 因 hyper-rustls 自管 TLS 握手，REALITY
-///   注入点移到 `RustlsClientConfig` 构造阶段。 留 VPS REALITY 切片 F2 实际接入验证。
+/// - **REALITY 注入**：与 Go 同形——`dialContext` 层做（[`crate::client::SplitConnector::Reality`]
+///   构造的客户端在 TCP 后完成 REALITY 握手，见 `crate::client::RealityDial`），本函数的 mode 分发
+///   / xmux 池与 TLS 路径零差别（bd jf0f1）。`has_reality` 只影响 [`resolve_mode`] 的 auto 语义。
 /// - **DownloadSettings**：已接线（Go `dialer.go:355-404`）——配了 `downloadSettings` 时
 ///   **另建**下载侧 HTTP 客户端（独立 dest/tls/host/path/ALPN），下行走该客户端，
 ///   上行仍走主客户端；`auto` + REALITY + downloadSettings → mode 推断为 `stream-up` （Go
@@ -1065,6 +1064,11 @@ where
 // ===== 切片 F2: REALITY stream-one 直连路径 =====
 
 /// REALITY stream-one 直连拨号（跳过 hyper-rustls connector）。
+///
+/// **不是生产路径**（bd jf0f1）：生产 REALITY 出站走
+/// [`crate::client::SplitConnector::Reality`]，与 TLS 路径共用同一 mode 分发与 xmux
+/// 池；本函数保留为「已握手 TLS 流 → h2 stream-one」的直连形态（`tests/reality_integration.rs`
+/// 与下方单测的验证对象）。
 ///
 /// 调用方负责完成 TCP + REALITY TLS 握手（例如 `reality::client::u_client`），
 /// 把已握手的 TLS 流传入。本函数负责：
