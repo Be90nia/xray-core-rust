@@ -23,10 +23,7 @@ use xray_frame::scope::ComponentScope;
 use crate::{
     client::{Link, MUX_COOL_ADDRESS},
     frame::{FrameMetadata, MAX_METADATA_LEN, SessionStatus},
-    session::{
-        Session, SessionManager, TransferType, XUDPManager, XudpClaim, XudpStatus,
-        global_xudp_manager,
-    },
+    session::{Session, SessionManager, TransferType, XUDPManager, XudpClaim, XudpStatus},
     writer::MuxWriter,
 };
 
@@ -138,6 +135,18 @@ impl Server {
     }
 }
 
+/// 新建本 worker 私有的 XUDP 表（含 60s 过期清理任务）。
+///
+/// XUDP 表按 owner 隔离（GH #139/#710）：GlobalID 只由入站 UDP 源推导，进程级
+/// 单表会让两个 owner 的同名 GlobalID 互相认领/重绑对方的上游。需要同一 owner
+/// 下多条 carrier 共享 cone-NAT 映射时，由 owner 建一份 [`XUDPManager`] 并经
+/// [`ServerWorker::with_xudp_manager`] 注入。
+fn new_worker_xudp_manager() -> Arc<XUDPManager> {
+    let mut manager = XUDPManager::new();
+    manager.start_cleanup();
+    Arc::new(manager)
+}
+
 pub struct ServerWorker {
     dispatcher: Arc<dyn Dispatcher>,
     session_manager: Arc<SessionManager>,
@@ -161,14 +170,13 @@ pub struct ServerWorker {
 impl ServerWorker {
     pub fn new(dispatcher: Arc<dyn Dispatcher>) -> Self {
         let (done_tx, done_rx) = watch::channel(false);
-        // bd lahx / ikwxy：XUDP 表是**进程级**的（Go 包级 `XUDPManager` 变量 +
-        // `init()` 那条常驻清理 goroutine），不按 carrier 各持一份——cone NAT 要求
-        // 同一 GlobalID 跨 carrier（重连/多路连接）命中同一上游。清理任务随进程
-        // 常驻，不再每 worker 起一条。
+        // 缺省 = 本 worker 私有 XUDP 表：两条独立 carrier 的同名 GlobalID 互不
+        // 串表（GH #139/#710）。同 owner 共享 cone-NAT 映射走
+        // [`Self::with_xudp_manager`] 显式注入。
         Self {
             dispatcher,
             session_manager: Arc::new(SessionManager::new()),
-            xudp_manager: global_xudp_manager(),
+            xudp_manager: new_worker_xudp_manager(),
             closed: Arc::new(AtomicBool::new(false)),
             done_tx,
             done_rx,
@@ -178,9 +186,10 @@ impl ServerWorker {
         }
     }
 
-    /// 注入 XUDP 管理器（缺省为进程级 [`global_xudp_manager`]）。
+    /// 注入 XUDP 管理器（缺省为本 worker 私有表）。
     ///
-    /// 仅供需要隔离场景（并行测试、同进程多实例）使用；生产形态是进程全局单表。
+    /// 同一 owner 下的多条 carrier 共享同一份管理器即可复用 60s Expiring 窗口中
+    /// 的上游（cone NAT）；不同 owner 用不同管理器 = GlobalID 命名空间隔离。
     #[must_use]
     pub fn with_xudp_manager(mut self, manager: Arc<XUDPManager>) -> Self {
         self.xudp_manager = manager;
@@ -466,7 +475,8 @@ impl ServerWorker {
             .ok()
             .expect("fresh session is never closed");
         session.set_output(output).await.ok().expect("fresh session is never closed");
-        let session = match self.session_manager.add(session).await {
+        // 事务前半：只预留（Provisional），装配完成前对 Keep/End 不可见（GH #139）。
+        let session = match self.session_manager.reserve(session).await {
             Ok(session) => session,
             Err(session) => {
                 // Go `x.Mux.Close(false)`：注册失败回收新建会话的 I/O（claim
@@ -480,13 +490,20 @@ impl ServerWorker {
         xudp.status = XudpStatus::Active;
         session.set_xudp(xudp.clone(), Arc::clone(xmgr)).await;
         if session.is_closed() {
-            // add 与发布之间会话已被关（SessionManager::Close 竞态）：不能把
+            // 预留与发布之间会话已被关（SessionManager::Close 竞态）：不能把
             // 条目标成 Active，claim Drop 回滚，后续 New 可重试（GH #60）。
             return Err(ServerError::SessionAddFailed(meta.session_id()));
         }
         // 静默点先于 Active 发布登记（GH #119）：重绑方一旦能看到本会话，就必须
         // 能等到本泵退出。
         let pump_done = Self::register_output_pump(&session).await;
+        // Provisional → Ready：此后 Keep/End 才可路由到本会话（GH #139）。
+        if !self.session_manager.publish_ready(&session).await {
+            // 管理器已关：关闭会话撤销预留并回收上游 I/O；claim Drop 回滚条目。
+            session.close().await;
+            Self::interrupt_session_io(&session).await;
+            return Err(ServerError::SessionAddFailed(meta.session_id()));
+        }
         // 注册表条目与会话内快照都取 Active+mux：close 时 Active→Expiring 发布
         // 回注册表，后续同 GlobalID New 可命中复用。
         claim.commit(xudp);
@@ -576,7 +593,8 @@ impl ServerWorker {
         let session = Session::new(meta.session_id(), TransferType::Packet);
         session.set_input(input).await.ok().expect("fresh session is never closed");
         session.set_output(output).await.ok().expect("fresh session is never closed");
-        let session = match self.session_manager.add(session).await {
+        // 事务前半：只预留（Provisional），装配完成前对 Keep/End 不可见（GH #139）。
+        let session = match self.session_manager.reserve(session).await {
             Ok(session) => session,
             Err(session) => {
                 // manager 已关：注册失败会把会话原样交还，回收其转移过来的 I/O。
@@ -594,6 +612,12 @@ impl ServerWorker {
         }
         // 静默点先于 Active 发布登记（GH #119）：后续重绑方看到本会话时必须能等到本泵。
         let pump_done = Self::register_output_pump(&session).await;
+        // Provisional → Ready：此后 Keep/End 才可路由到本会话（GH #139）。
+        if !self.session_manager.publish_ready(&session).await {
+            session.close().await;
+            Self::interrupt_session_io(&session).await;
+            return false;
+        }
         claim.commit(xudp);
         Self::spawn_session_output(&session, link_writer.clone(), pump_done).await;
         true
@@ -1281,18 +1305,12 @@ mod tests {
     }
 
     /// bd lahx：ServerWorker 构造即接线 XUDP 常驻清理任务（Go init goroutine
-    /// 语义），Expiring 过期条目被周期回收。
+    /// 语义），Expiring 过期条目被周期回收。缺省表由构造器私有持有（GH #139）。
     #[tokio::test(start_paused = true)]
     // 赋值表达式语句位挂属性在本工具链 E0658（无 stmt_expr_attributes），故挂 fn 位。
     #[allow(clippy::disallowed_methods, reason = "测试：过期条目构造（1 处 Instant::now）")]
     async fn server_worker_wires_xudp_periodic_cleanup() {
-        // 生产用进程级单表（bd ikwxy），并行测试共享会互相污染 ⇒ 注入独立 manager，
-        // 清理任务归属仍由 XUDPManager 持有（与生产同形）。
-        let mut manager = XUDPManager::new();
-        manager.start_cleanup();
-        let worker = Arc::new(
-            ServerWorker::new(Arc::new(MockDispatcher)).with_xudp_manager(Arc::new(manager)),
-        );
+        let worker = Arc::new(ServerWorker::new(Arc::new(MockDispatcher)));
         let mut xudp = crate::session::XUDP::new([9u8; 8]);
         xudp.status = crate::session::XudpStatus::Expiring;
         xudp.expire = std::time::Instant::now() - Duration::from_secs(1);
@@ -1575,6 +1593,55 @@ mod tests {
             // t0ls1：dispatch link 上行 = XUDP 帧（内部表示），载荷逐字节还原
             let got = read_payload(&mut pay).await;
             assert_eq!(xudp_payloads(&got), vec![b"first-udp-packet".to_vec()]);
+        }
+
+        /// GH #139：两条 carrier（各自独立 ServerWorker）收到**同名 GlobalID** 的
+        /// XUDP New 帧时，会话表与 XUDP 表都必须独立。旧实现走进程级单表，第二条
+        /// carrier 会认领 A 的 Active 条目并把 A 的会话/上游重绑到自己身上。
+        #[tokio::test]
+        async fn two_carriers_same_global_id_keep_separate_sessions_and_tables() {
+            let gid = [0x77u8; 8];
+            let mut carriers = Vec::new();
+            for _ in 0..2 {
+                let mut meta = FrameMetadata::new_session(7, udp_dest());
+                meta.set_global_id(gid);
+                let frame = new_frame_with_data(meta, b"same-name");
+                let (dest, mut pay, server) = process_one_frame(frame).await;
+                assert_eq!(dest.network(), Network::UDP);
+                assert_eq!(
+                    xudp_payloads(&read_payload(&mut pay).await),
+                    vec![b"same-name".to_vec()]
+                );
+                carriers.push(server);
+            }
+
+            let (a, b) = (&carriers[0], &carriers[1]);
+            assert!(
+                !Arc::ptr_eq(&a.xudp_manager, &b.xudp_manager),
+                "两条 carrier 不得共享 XUDP 表（GH #139/#710）"
+            );
+            let entry_a = a.xudp_manager.get(&gid).await.expect("carrier A keeps its entry");
+            let entry_b = b.xudp_manager.get(&gid).await.expect("carrier B keeps its entry");
+            assert_eq!(entry_a.status, XudpStatus::Active);
+            assert_eq!(entry_b.status, XudpStatus::Active);
+
+            // 同一 wire ID 7 在两条 carrier 上各有一条不同的会话：谁都没被对方
+            // 摘除或重绑。
+            let session_a = a.session_manager().get(7).await.expect("A session 7");
+            let session_b = b.session_manager().get(7).await.expect("B session 7");
+            assert!(!Arc::ptr_eq(&session_a, &session_b));
+            assert!(
+                !session_a.is_closed() && !session_b.is_closed(),
+                "任一条 carrier 的会话不得被对方摘除"
+            );
+            let mux_a =
+                entry_a.mux().and_then(|w| w.upgrade()).expect("A entry binds its own session");
+            let mux_b =
+                entry_b.mux().and_then(|w| w.upgrade()).expect("B entry binds its own session");
+            assert!(Arc::ptr_eq(&mux_a, &session_a), "A 条目必须绑 A 的会话");
+            assert!(Arc::ptr_eq(&mux_b, &session_b), "B 条目必须绑 B 的会话");
+            assert_eq!(a.active_connections().await, 1);
+            assert_eq!(b.active_connections().await, 1);
         }
 
         /// 普通路径：New + UDP（无 global_id）→ handle_normal_new Packet 会话，
@@ -2002,12 +2069,9 @@ mod tests {
                 ClientStrategy::default(),
             );
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            // 生产是进程级单表（bd ikwxy）；并行用例里相同 GlobalID 会互相命中
-            // （hit-rebind 语义），故每条拓扑注入隔离实例。
-            let server = Arc::new(
-                ServerWorker::new(Arc::new(UdpCaptureDispatcher { tx }))
-                    .with_xudp_manager(Arc::new(XUDPManager::new())),
-            );
+            // 缺省 XUDP 表是 worker 私有的（GH #139）：本拓扑与并行用例的
+            // 同名 GlobalID 互不可见，无需再显式注入隔离实例。
+            let server = Arc::new(ServerWorker::new(Arc::new(UdpCaptureDispatcher { tx })));
             let mut reader = BufferedReader::new(Box::new(s_read));
             let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
                 Arc::new(AsyncMutex::new(Some(Box::new(s_write))));
