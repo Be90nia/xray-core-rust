@@ -394,15 +394,20 @@ impl Router {
     /// 规则引用未在本映射中出现的 balancerTag ⇒ 走 `build_rule_with_pool` 的
     /// "balancer not found" 错误（Go 同语义）。构建全部成功才落库（Go 先在
     /// 临时集合里建，任一失败即返回、旧规则不动）。
+    ///
+    /// **全程持规则写锁**（yul07）：旧实现「读快照 → 锁外构建 → 整份写回」会把
+    /// 构建期间并发 `add_rule` 已落库并返回 Ok 的规则静默覆盖掉。Go `ReloadRules`
+    /// 用 `r.mu` 串行化全部写者（`AddRule` 也经此路径），本仓由规则写锁承担同一
+    /// 角色——与 `add_rule` 既有的「持写锁构建」同序（规则 → 平衡器）。
     pub fn reload_rules(&self, config: &Config, should_append: bool) -> Result<(), RouterError> {
-        let old_rules = self.rules.read().clone();
+        let mut rules = self.rules.write();
         let mut new_balancers: HashMap<String, Arc<Balancer>> =
             if should_append { self.balancers.read().clone() } else { HashMap::new() };
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut new_rules: Vec<Arc<Rule>> =
-            if should_append { old_rules.clone() } else { Vec::with_capacity(config.rule.len()) };
+            if should_append { rules.clone() } else { Vec::with_capacity(config.rule.len()) };
         if should_append {
-            for r in &old_rules {
+            for r in rules.iter() {
                 if !r.rule_tag.is_empty() {
                     seen.insert(r.rule_tag.clone());
                 }
@@ -431,7 +436,7 @@ impl Router {
         }
 
         *self.balancers.write() = new_balancers;
-        *self.rules.write() = new_rules;
+        *rules = new_rules;
         Ok(())
     }
 
@@ -728,6 +733,47 @@ mod tests {
             r.list_rules(),
             vec![("t1".to_string(), "r1".to_string()), ("t2".to_string(), "r2".to_string())]
         );
+    }
+
+    /// yul07（GH #93）：`reload_rules` 旧实现「读快照 → 锁外构建 → 整份写回」会把
+    /// 构建期间并发 `add_rule` **已返回 Ok** 的规则静默覆盖（陈旧 last-writer-wins）。
+    /// 修复后 reload 全程持规则写锁（Go `r.mu` 串行化写者的同位物），已 ack 的
+    /// add 必然留在最终规则集里。
+    #[test]
+    fn test_reload_append_keeps_concurrent_add_rule() {
+        let r = Router::empty(Arc::new(SimpleSelector::default()), None);
+        // 大规则集把 reload 的构建窗口拉到远大于单次 add_rule 的量级，交错的 add
+        // 才能稳定落进窗口。旧实现下窗口内的 add 全被末尾整份写回吞掉；修复后
+        // add 阻塞到 reload 落库，随后追加在尾部。
+        let heavy = Config {
+            rule: (0..4000)
+                .map(|i| simple_tag_rule("direct", &format!("reload-{i}.test")))
+                .collect(),
+            ..Config::default()
+        };
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let adder = {
+            let (r, start) = (Arc::clone(&r), Arc::clone(&start));
+            std::thread::spawn(move || {
+                start.wait();
+                let mut acked = Vec::new();
+                for i in 0..50 {
+                    let tag = format!("ack-{i}");
+                    r.add_rule(tag.clone(), simple_tag_rule("direct", &format!("{tag}.test")))
+                        .expect("并发 add_rule 不得失败");
+                    acked.push(tag);
+                }
+                acked
+            })
+        };
+        start.wait();
+        r.reload_rules(&heavy, true).expect("append reload");
+        let acked = adder.join().unwrap();
+
+        let tags: Vec<String> = r.list_rules().into_iter().map(|(_, rt)| rt).collect();
+        let lost: Vec<&String> = acked.iter().filter(|t| !tags.contains(*t)).collect();
+        assert!(lost.is_empty(), "已 ack 的规则被 reload 覆盖: {lost:?}");
+        assert_eq!(tags.len(), 4000 + acked.len(), "规则数 = reload 批 + 已 ack 的 add");
     }
 
     #[test]
