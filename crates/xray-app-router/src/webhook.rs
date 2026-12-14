@@ -254,9 +254,11 @@ impl WebhookNotifier {
         };
         let url = self.url.clone();
         let headers = self.headers.clone();
+        // 预算起点 = 注入时钟（Go `client.Timeout` 从请求开始计时）。
+        let start = self.clock.now_instant();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if let Err(e) = post_url(&url, &headers, &body).await {
+                if let Err(e) = post_url(start, &url, &headers, &body).await {
                     tracing::warn!(target: "xray_router::webhook", url = %url, error = %e, "webhook post failed");
                 }
             });
@@ -277,7 +279,7 @@ impl WebhookNotifier {
                     return;
                 },
             };
-            if let Err(e) = rt.block_on(post_url(&url, &headers, &body)) {
+            if let Err(e) = rt.block_on(post_url(start, &url, &headers, &body)) {
                 tracing::warn!(target: "xray_router::webhook", url = %url, error = %e, "webhook post failed");
             }
         });
@@ -315,7 +317,24 @@ impl WebhookNotifier {
 /// - `http://`      → [`tokio::net::TcpStream`] + 手写 HTTP/1.1
 /// - `https://`     → TCP + [`tokio_rustls`] TLS 握手 + 手写 HTTP/1.1
 /// - `/abs/path`    → [`tokio::net::UnixStream`] 抽象拨号（UDS）+ 手写 HTTP/1.1
+///
+/// `start` = 预算起点（注入时钟）。connect / TLS / write / 读响应共享
+/// [`DEFAULT_TIMEOUT_MS`] 一个总预算，对齐 Go `webhook.go:57` 的 client 级
+/// `Timeout`——分阶段各取一次会让总时长膨胀到阶段数倍。
 async fn post_url(
+    start: Instant,
+    url: &str,
+    headers: &std::collections::HashMap<String, String>,
+    body: &str,
+) -> Result<(), RouterError> {
+    let deadline =
+        tokio::time::Instant::from_std(start) + Duration::from_millis(DEFAULT_TIMEOUT_MS);
+    post_until(deadline, url, headers, body).await
+}
+
+/// [`post_url`] 主体：全部 I/O 受 `deadline` 这一个预算约束。
+async fn post_until(
+    deadline: tokio::time::Instant,
     url: &str,
     headers: &std::collections::HashMap<String, String>,
     body: &str,
@@ -325,7 +344,6 @@ async fn post_url(
         return Err(RouterError::Webhook("empty webhook url".to_string()));
     }
     let target = parse_webhook_target(url).map_err(RouterError::Webhook)?;
-    let timeout = Duration::from_millis(DEFAULT_TIMEOUT_MS);
 
     let request = match &target {
         WebhookTarget::Http { host, path, .. } => build_request(host, "http", path, body, headers),
@@ -340,27 +358,27 @@ async fn post_url(
     // 连接 + 写 + 读 + 解析响应
     let status = match target {
         WebhookTarget::Http { host, port, .. } => {
-            let mut s = tcp_connect(&host, port, timeout).await?;
-            http_handshake(&mut s, request.as_bytes(), timeout).await?
+            let mut s = tcp_connect(&host, port, deadline).await?;
+            http_handshake(&mut s, request.as_bytes(), deadline).await?
         },
         WebhookTarget::Https { host, port, .. } => {
-            let s = tcp_connect(&host, port, timeout).await?;
+            let s = tcp_connect(&host, port, deadline).await?;
             let connector = tls_connector()?;
             let server_name = ServerName::try_from(host.clone())
                 .map_err(|e| RouterError::Webhook(format!("invalid tls server name: {e}")))?;
-            let mut tls = tokio::time::timeout(timeout, connector.connect(server_name, s))
+            let mut tls = tokio::time::timeout_at(deadline, connector.connect(server_name, s))
                 .await
-                .map_err(|e| RouterError::Webhook(format!("tls handshake timeout: {e}")))?
+                .map_err(|_| RouterError::Webhook("tls handshake timeout".to_string()))?
                 .map_err(|e| RouterError::Webhook(format!("tls handshake failed: {e}")))?;
-            http_handshake(&mut tls, request.as_bytes(), timeout).await?
+            http_handshake(&mut tls, request.as_bytes(), deadline).await?
         },
         #[cfg(unix)]
         WebhookTarget::UnixSocket { socket_path, .. } => {
-            let mut s = tokio::time::timeout(timeout, UnixStream::connect(&socket_path))
+            let mut s = tokio::time::timeout_at(deadline, UnixStream::connect(&socket_path))
                 .await
-                .map_err(|e| RouterError::Webhook(format!("unix connect timeout: {e}")))?
+                .map_err(|_| RouterError::Webhook("unix connect timeout".to_string()))?
                 .map_err(|e| RouterError::Webhook(format!("unix connect failed: {e}")))?;
-            http_handshake(&mut s, request.as_bytes(), timeout).await?
+            http_handshake(&mut s, request.as_bytes(), deadline).await?
         },
         #[cfg(not(unix))]
         WebhookTarget::UnixSocket { .. } => {
@@ -467,12 +485,16 @@ fn build_request(
     s
 }
 
-/// TCP 连接（含超时）。
-async fn tcp_connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, RouterError> {
+/// TCP 连接（共享总预算 `deadline`）。
+async fn tcp_connect(
+    host: &str,
+    port: u16,
+    deadline: tokio::time::Instant,
+) -> Result<TcpStream, RouterError> {
     let addr = format!("{host}:{port}");
-    tokio::time::timeout(timeout, TcpStream::connect(&addr))
+    tokio::time::timeout_at(deadline, TcpStream::connect(&addr))
         .await
-        .map_err(|e| RouterError::Webhook(format!("connect timeout: {e}")))?
+        .map_err(|_| RouterError::Webhook("connect timeout".to_string()))?
         .map_err(|e| RouterError::Webhook(format!("connect failed: {e}")))
 }
 
@@ -496,28 +518,53 @@ fn tls_connector() -> Result<TlsConnector, RouterError> {
     CONNECTOR.clone().map_err(|e| RouterError::Webhook(format!("tls config init failed: {e}")))
 }
 
-/// 对 plaintext stream 发 POST + 读响应头，解析 HTTP 状态码。
+/// 单次请求允许的响应头块上限（状态行 + 全部头字段）。
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// 对 plaintext stream 发 POST + 读到响应头结束（`CRLFCRLF`），解析状态码。
+///
+/// 响应可能分片到达：状态行跨两次 `read` 时，只解析首片会把 `HTTP/1.1 20`
+/// 读成状态码 20（GH #293）。这里累积到空行才解析，头块之后的响应体余量
+/// 直接丢弃（只需状态码，连接随请求结束关闭）。
 async fn http_handshake<S>(
     stream: &mut S,
     body: &[u8],
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<u16, RouterError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    tokio::time::timeout(timeout, stream.write_all(body))
+    tokio::time::timeout_at(deadline, stream.write_all(body))
         .await
-        .map_err(|e| RouterError::Webhook(format!("write timeout: {e}")))?
+        .map_err(|_| RouterError::Webhook("write timeout".to_string()))?
         .map_err(|e| RouterError::Webhook(format!("write failed: {e}")))?;
 
-    let mut buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(timeout, stream.read(&mut buf))
-        .await
-        .map_err(|e| RouterError::Webhook(format!("read timeout: {e}")))?
-        .map_err(|e| RouterError::Webhook(format!("read failed: {e}")))?;
-
-    let response = String::from_utf8_lossy(&buf[..n]);
-    parse_http_status(&response).map_err(RouterError::Webhook)
+    let mut head = Vec::with_capacity(512);
+    loop {
+        if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            return parse_http_status(&String::from_utf8_lossy(&head[..pos + 4]))
+                .map_err(RouterError::Webhook);
+        }
+        // 先定位后判大小：一次读可能连带响应体前缀，不能因此误拒完整头块。
+        if head.len() > MAX_HEAD_BYTES {
+            return Err(RouterError::Webhook(format!(
+                "response head exceeds {MAX_HEAD_BYTES} bytes"
+            )));
+        }
+        let mut chunk = [0u8; 1024];
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| RouterError::Webhook("read timeout".to_string()))?
+            .map_err(|e| RouterError::Webhook(format!("read failed: {e}")))?;
+        if n == 0 {
+            return Err(RouterError::Webhook(if head.is_empty() {
+                "server closed connection before response".to_string()
+            } else {
+                "server closed connection in response headers".to_string()
+            }));
+        }
+        head.extend_from_slice(&chunk[..n]);
+    }
 }
 
 /// 从 HTTP 响应解析状态码。
@@ -533,6 +580,9 @@ fn parse_http_status(response: &str) -> Result<u16, String> {
 
 #[cfg(test)]
 mod tests {
+    // 测试面计时（预算上限断言）不受"时钟唯一源"约束：不改生产语义。
+    #![allow(clippy::disallowed_methods)]
+
     use super::*;
     use crate::context::RoutingData;
 
@@ -757,5 +807,118 @@ mod tests {
     #[test]
     fn test_parse_http_status_error() {
         assert_eq!(parse_http_status("HTTP/1.1 500 Internal Server Error\r\n").unwrap(), 500);
+    }
+
+    // ── 分片响应 / 总预算（GH #293） ──
+
+    /// 分片到达的响应必须读到 `CRLFCRLF` 才解析。
+    ///
+    /// duplex 容量 11 = 首片长度：服务端写完首片即被背压挡住，直到客户端
+    /// 读走才继续 ⇒ 客户端首次 `read` 只可能拿到状态行前缀（确定性分片，
+    /// 不依赖调度时序）。
+    #[tokio::test]
+    async fn fragmented_response_is_parsed() {
+        let (mut client, mut server) = tokio::io::duplex(11);
+        let responder = tokio::spawn(async move {
+            let mut req = [0u8; 16];
+            let _ = server.read(&mut req).await.unwrap();
+            server.write_all(b"HTTP/1.1 20").await.unwrap();
+            server.write_all(b"0 OK\r\n\r\n").await.unwrap();
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let status = http_handshake(&mut client, b"x", deadline).await;
+        responder.await.unwrap();
+        assert_eq!(status.unwrap(), 200, "分片响应应解析出 200");
+    }
+
+    /// 分片响应（3 段小写入 + 段间延迟）经真实 TCP 服务端返回 → 成功。
+    #[tokio::test]
+    async fn fragmented_response_over_tcp_succeeds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await.unwrap();
+            for chunk in [&b"HTTP/1.1 20"[..], &b"0 OK\r\n"[..], &b"\r\n"[..]] {
+                sock.write_all(chunk).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let url = format!("http://{addr}/hook");
+        let res = post_until(deadline, &url, &std::collections::HashMap::new(), "{}").await;
+        server.await.unwrap();
+        assert!(res.is_ok(), "分片响应应成功: {:?}", res.err());
+    }
+
+    /// 服务端滴流慢回：每段间隔（200ms）都短于预算（300ms），但整段滴完要
+    /// ~4s ⇒ 必须在共享预算处显式超时。按阶段各取一次预算的实现要滴到响应
+    /// 发完才判（届时早已越过 2s 上限）。
+    #[tokio::test]
+    async fn slow_drip_response_times_out_on_shared_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            for b in b"HTTP/1.1 200 OK\r\n\r\n" {
+                if sock.write_all(&[*b]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let start = tokio::time::Instant::now();
+        let url = format!("http://{addr}/hook");
+        let err = post_until(
+            start + Duration::from_millis(300),
+            &url,
+            &std::collections::HashMap::new(),
+            "{}",
+        )
+        .await
+        .expect_err("总耗时超预算必须超时");
+        let elapsed = start.elapsed();
+        server.abort();
+        assert!(err.to_string().contains("timeout"), "应显式超时，实得: {err}");
+        assert!(elapsed < Duration::from_secs(2), "共享预算 300ms，实耗 {elapsed:?}");
+    }
+
+    /// 真实入口（`fire` → 旁路 spawn → 手写 HTTP）对分片响应的成功场景：
+    /// 服务端必须收到完整 POST 体。预算起点算错（早于请求开始）会让写阶段
+    /// 先超时，请求根本到不了服务端。
+    #[tokio::test]
+    async fn fire_delivers_post_and_accepts_fragmented_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !String::from_utf8_lossy(&req).contains("\"outboundTag\":\"direct\"") {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+            }
+            for part in [&b"HTTP/1.1 20"[..], &b"0 OK\r\n"[..], &b"\r\n"[..]] {
+                sock.write_all(part).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            String::from_utf8_lossy(&req).to_string()
+        });
+        let n = WebhookNotifier::new(&cfg(&format!("http://{addr}/hook"), 0));
+        let ctx = RoutingData::new().with_target_domain("example.com");
+        assert!(n.fire(&ctx, "direct"), "首次命中应排队发送");
+        let req = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("服务端应在预算内收到 POST")
+            .unwrap();
+        assert!(req.starts_with("POST /hook HTTP/1.1"), "实得: {req}");
+        assert!(req.contains("\"outboundTag\":\"direct\""), "实得: {req}");
     }
 }
