@@ -90,8 +90,8 @@ fn emit_probe_event(
 /// 探测事件的 peer/dest：dest = 原始 URL；peer = URL 解析出的 host:port
 /// （解析失败回退原串——观测面自身禁因探测 URL 形态异常而 panic）。
 fn probe_peer_dest(probe_url: &str) -> (String, String) {
-    match parse_url_host_port(probe_url) {
-        Ok((host, port, _tls)) => (format!("{host}:{port}"), probe_url.to_string()),
+    match parse_probe_url(probe_url) {
+        Ok(url) => (url.socket_addr(), probe_url.to_string()),
         Err(_) => (probe_url.to_string(), probe_url.to_string()),
     }
 }
@@ -850,6 +850,7 @@ mod tests {
 
     /// GH #335 验收：真实 TCP 路径上 plain 探测请求带 Go nav 浏览器头，
     /// 且探测结果判定不因新增头而变（server 按头分流，浏览器形态 → 204）。
+    /// 请求行同时锁 origin-form 请求目标（GH #305）。
     #[tokio::test]
     async fn http_probe_request_matches_go_navigation_headers() {
         use tokio::{net::TcpListener, sync::oneshot};
@@ -889,13 +890,62 @@ mod tests {
 
         let request = String::from_utf8(rx.await.expect("server captured request")).unwrap();
         server.await.unwrap();
-        assert!(request.starts_with("GET http://"), "{request}");
-        // Host 只写 hostname（请求行是 absolute-form，authority 在请求行里）；
-        // 显式端口进 Host 的差异属另一票，本票只对齐头 profile（GH #335 评论）。
-        assert!(request.contains("\r\nHost: 127.0.0.1\r\n"), "{request}");
+        // GH #305/#306：请求行是 origin-form（path + query），authority 只进 Host 头
+        // （显式端口保留，Go `Request.write` 同款）。
+        assert!(request.starts_with("GET /generate_204 HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains(&format!("\r\nHost: {addr}\r\n")), "{request}");
         assert!(request.contains("\r\nUser-Agent: Mozilla/5.0 "), "{request}");
         assert!(request.contains("\r\nAccept: text/html,"), "{request}");
         assert!(request.contains("\r\nSec-Fetch-Mode: navigate\r\n"), "{request}");
+    }
+
+    /// GH #305 验收：严格 origin server 拒绝 absolute-form 请求目标（400）。
+    /// 修复前请求行是 `HEAD http://127.0.0.1:<port>/generate_204 HTTP/1.1`
+    /// （absolute-form 只对 HTTP 代理合法），节点被误判 dead；修复后为
+    /// origin-form，探测仍 alive。
+    #[tokio::test]
+    async fn origin_form_target_survives_strict_origin_server() {
+        use tokio::{net::TcpListener, sync::oneshot};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let server = xray_common::testing::spawn(
+            "origin-form-target-survives-strict-origin-server-accept",
+            async move {
+                use tokio::io::AsyncWriteExt as _;
+
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let request = read_request_head(&mut sock).await;
+                let origin_form = request.starts_with(b"HEAD /generate_204 HTTP/1.1\r\n");
+                let status = if origin_form { "204 No Content" } else { "400 Bad Request" };
+                sock.write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+                let _ = sock.shutdown().await;
+                let _ = tx.send(request);
+            },
+        );
+
+        // burst healthping 口径（查状态码）：400 即 dead——严格 origin server 上
+        // absolute-form 误判 dead 的后果据此可见。
+        let exec = HttpProbeExecutor::new(
+            format!("http://{addr}/generate_204"),
+            "HEAD".to_string(),
+            5_000,
+        );
+        let result = tokio::task::spawn_blocking(move || exec.probe("test-tag"))
+            .await
+            .expect("spawn_blocking should not panic");
+        assert!(result.alive, "origin-form probe must stay alive, got={result:?}");
+
+        let request = String::from_utf8(rx.await.expect("server captured request")).unwrap();
+        server.await.unwrap();
+        assert!(request.starts_with("HEAD /generate_204 HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains(&format!("\r\nHost: {addr}\r\n")), "{request}");
     }
 
     /// qyo6：probe_tags 按 enable_concurrency 分支。
@@ -987,6 +1037,81 @@ mod tests {
         assert!(r.last_error_reason.contains("empty"));
     }
 
+    /// GH #465：非法 method（CR/LF 注入）在建连前拒绝。对照组先证明合法 method
+    /// 会真的连上监听器，再断言非法 method 过后积压里没有新连接。
+    #[test]
+    fn http_probe_invalid_method_fails_before_dialing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let valid = HttpProbeExecutor::new(format!("http://{addr}/"), "HEAD", 500);
+        assert!(!valid.probe("tag").alive);
+        assert!(listener.accept().is_ok(), "control: valid method must reach the listener");
+
+        let invalid = HttpProbeExecutor::new(format!("http://{addr}/"), "GET\r\nX: y", 5_000);
+        let r = invalid.probe("tag");
+        assert!(!r.alive);
+        assert!(
+            r.last_error_reason.contains("invalid http method"),
+            "got: {}",
+            r.last_error_reason
+        );
+        let pending = listener.accept().expect_err("invalid method must not open a connection");
+        assert_eq!(pending.kind(), std::io::ErrorKind::WouldBlock, "no connection may be queued");
+    }
+
+    /// GH #465：经 outbound 拨号的探测同样在 dispatch 前拒绝非法 method。
+    #[test]
+    fn real_outbound_probe_invalid_method_fails_before_dispatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use xray_app_dispatcher::{
+            Config as DispConfig,
+            default::{DialBridge, DialFn, SimpleOhm},
+        };
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&dials);
+        let dial: DialFn = Arc::new(move |_dest| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err("dial is only counted, never completes".to_string())
+                    as Result<Box<dyn Connection>, String>
+            })
+        });
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.add(
+            "out",
+            Arc::new(DialBridge::new("out", dial)) as Arc<dyn xray_app_dispatcher::DispatchHandler>,
+        );
+        let mut dispatcher = DefaultDispatcher::new();
+        dispatcher.init(
+            &DispConfig::default(),
+            ohm,
+            None,
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        let dispatcher = Arc::new(dispatcher);
+        let url = "http://127.0.0.1:9/";
+
+        // 对照组：合法 method 会走到 dial。
+        let valid = RealOutboundProbeExecutor::new(Arc::clone(&dispatcher), url, "HEAD", 500);
+        assert!(!valid.probe("out").alive);
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "control: valid method must reach dial");
+
+        let invalid = RealOutboundProbeExecutor::new(dispatcher, url, "GET\r\nX: y", 5_000);
+        let r = invalid.probe("out");
+        assert!(!r.alive);
+        assert!(
+            r.last_error_reason.contains("invalid http method"),
+            "got: {}",
+            r.last_error_reason
+        );
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "invalid method must not dispatch");
+    }
+
     /// soqc 验收：两 tag 探测结果相异性 — "good"（outbound 可达 mock HTTP
     /// 目标）alive，"dead"（outbound 恒拨号失败）dead。此前装配注入直连
     /// executor，所有 tag 探测结果 = 本机直连状况完全相同。
@@ -1003,6 +1128,7 @@ mod tests {
         let mock_addr = listener.local_addr().unwrap();
         let mock_ip = mock_addr.ip().to_string();
         let mock_port = mock_addr.port();
+        let (line_tx, line_rx) = std::sync::mpsc::channel();
         #[allow(
             clippy::disallowed_methods,
             reason = "测试脚手架 OS 线程（real_outbound_probe_two_tags_diverge）；无 PluginContext 可穿，按 clippy.toml 指引逐处登记"
@@ -1033,6 +1159,7 @@ mod tests {
                 let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
                 let _ = sock.flush();
                 let _ = sock.shutdown(std::net::Shutdown::Write);
+                let _ = line_tx.send(buf);
             }
         });
         let good: DialFn = Arc::new(move |_dest| {
@@ -1081,6 +1208,13 @@ mod tests {
 
         let good_r = exec.probe("good");
         assert!(good_r.alive, "good outbound must be alive, got: {:?}", good_r);
+        // GH #305/#306：经 outbound 拨号的 plain 探测发 origin-form 目标，Host 头
+        // 保留显式端口（Go `Request.write` 同款）。
+        let request =
+            line_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("mock captured request");
+        let request = String::from_utf8(request).expect("请求头全为 ASCII");
+        assert!(request.starts_with("GET /generate_204 HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains(&format!("\r\nHost: {mock_ip}:{mock_port}\r\n")), "{request}");
 
         let dead_r = exec.probe("dead");
         assert!(!dead_r.alive, "dead outbound must be dead, got: {:?}", dead_r);
@@ -1280,25 +1414,24 @@ impl ProbeExecutor for HttpProbeExecutor {
 
 impl HttpProbeExecutor {
     async fn probe_async(&self, _outbound_tag: &str) -> Result<i64, String> {
-        let url = self.url.trim();
-        if url.is_empty() {
+        if self.url.is_empty() {
             return Err("probe url is empty".to_string());
         }
-
-        let (host, port, use_tls) = parse_url_host_port(url)?;
-        let addr = format!("{host}:{port}");
+        // GH #465：method 在建连前校验（Go `http.NewRequest` 的 token 检查）。
+        validate_http_method(&self.method).map_err(|e| e.to_string())?;
+        let url = parse_probe_url(&self.url)?;
         // 713x6：探测起点取自注入时钟（经 from_std 桥入 tokio 预算面，语义不变）。
         let start = self.clock.now_instant();
         // Go http.Client.Timeout 口径：connect+TLS+GET 共享一个总预算。
         let deadline =
             tokio::time::Instant::from_std(start) + Duration::from_millis(self.timeout_ms);
 
-        let stream = tokio::time::timeout_at(deadline, TcpStream::connect(&addr))
+        let stream = tokio::time::timeout_at(deadline, TcpStream::connect(url.socket_addr()))
             .await
             .map_err(|_| format!("tcp connect timeout after {}ms", self.timeout_ms))?
             .map_err(|e| format!("tcp connect failed: {e}"))?;
 
-        if use_tls {
+        if url.use_tls {
             // soqc：rustls 完整握手。此前仅 TCP 建连即返回 alive——443 有
             // SYN-ACK 但 TLS 层故障（中间盒）的目标被误报 alive。根证书 =
             // 平台系统根 ∪ webpki（xray-common::tls_roots，对齐 Go nil RootCAs
@@ -1307,7 +1440,7 @@ impl HttpProbeExecutor {
                 deadline,
                 xray_tls::utls::client(
                     xray_transport::connection::TcpConnection::new(stream),
-                    &host,
+                    &url.host,
                     xray_tls::utls::default_client_config(),
                 ),
             )
@@ -1318,8 +1451,8 @@ impl HttpProbeExecutor {
             http_probe_io(
                 &mut tls,
                 &self.method,
-                url,
-                &host,
+                &url.target,
+                &url.authority,
                 deadline,
                 self.check_status,
                 self.drain_get_body,
@@ -1330,8 +1463,8 @@ impl HttpProbeExecutor {
             http_probe_io(
                 &mut conn,
                 &self.method,
-                url,
-                &host,
+                &url.target,
+                &url.authority,
                 deadline,
                 self.check_status,
                 self.drain_get_body,
@@ -1351,7 +1484,23 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// 状态行上限（含在 [`MAX_HEAD_BYTES`] 之内再收紧）。
 const MAX_STATUS_LINE_BYTES: usize = 8 * 1024;
 
+/// 配置边界校验 HTTP method：非空且全是 tchar（Go `http.NewRequest` 的 `validMethod`
+/// 同款）。method 被原样拼进请求行，CR/LF 等字节等于请求注入——两个 executor 都在
+/// 任何连接建立前调它（GH #465）。
+fn validate_http_method(method: &str) -> Result<(), ObservatoryError> {
+    if !method.is_empty() && method.bytes().all(is_tchar) {
+        return Ok(());
+    }
+    // 原因串会进日志与观测 API：控制字节转义后入账，不让 CR/LF 原样落盘。
+    Err(ObservatoryError::InvalidHttpMethod(format!("{method:?}")))
+}
+
 /// 探测请求字节：请求行 + `Host` / `Connection: close` + Go 浏览器导航头。
+///
+/// 请求行是 origin-form（GH #305）：`target` = path + `?query`，authority 只进
+/// `Host` 头——`authority` 即 URL 里的 host[:port]（显式端口与 IPv6 方括号保留），
+/// 对齐 Go `Request.write` 对直连 origin 的写法；absolute-form 只对 HTTP 代理合法，
+/// 直连目标会 400 / 断连。`method` 须已过 [`validate_http_method`]。
 ///
 /// 头集合来自 Go 两条探测路径共用的 `utils.TryDefaultHeadersWith(req.Header, "nav")`
 /// （`observer.go:182`、`burst/ping.go:65`）：UA / Sec-CH-UA / Accept / Accept-Language /
@@ -1359,9 +1508,9 @@ const MAX_STATUS_LINE_BYTES: usize = 8 * 1024;
 ///
 /// 头顺序逐字节对齐 Go `Request.write`：`Host` / `User-Agent` 单独先写
 /// （`request.go:98/115`），其余头按名排序（`header.go::writeSubset`）。
-fn probe_request_bytes(method: &str, url: &str, host: &str) -> String {
+fn probe_request_bytes(method: &str, target: &str, authority: &str) -> String {
     let mut headers = vec![
-        ("Host".to_string(), host.to_string()),
+        ("Host".to_string(), authority.to_string()),
         ("Connection".to_string(), "close".to_string()),
     ];
     xray_common::browser::try_default_headers_with(&mut headers, "nav");
@@ -1378,7 +1527,7 @@ fn probe_request_bytes(method: &str, url: &str, host: &str) -> String {
         .collect::<Vec<_>>();
     rest.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut out = format!("{method} {url} HTTP/1.1\r\nHost: {host}\r\n");
+    let mut out = format!("{method} {target} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some(user_agent) = user_agent {
         out.push_str("User-Agent: ");
         out.push_str(&user_agent);
@@ -1398,6 +1547,8 @@ fn probe_request_bytes(method: &str, url: &str, host: &str) -> String {
 ///
 /// 请求头由 [`probe_request_bytes`] 构造（含 Go nav 浏览器头）。plain 与
 /// burst 共用这一构造——Go 两侧都调 `TryDefaultHeadersWith(..., "nav")`。
+/// `target` / `authority` 取自 [`parse_probe_url`]（origin-form 请求目标与
+/// Host 头的 authority）。
 ///
 /// 对齐 Go `http.Client.Do` 语义：状态行 + 全部头字段解析到结尾 CRLFCRLF
 /// 才算请求成功（Go `net/http` 在 `ReadResponse` 完成前不返回 Response，
@@ -1411,8 +1562,8 @@ fn probe_request_bytes(method: &str, url: &str, host: &str) -> String {
 async fn http_probe_io<S>(
     stream: &mut S,
     method: &str,
-    url: &str,
-    host: &str,
+    target: &str,
+    authority: &str,
     deadline: tokio::time::Instant,
     check_status: bool,
     drain_body: bool,
@@ -1420,7 +1571,7 @@ async fn http_probe_io<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let request = probe_request_bytes(method, url, host);
+    let request = probe_request_bytes(method, target, authority);
     tokio::time::timeout_at(deadline, stream.write_all(request.as_bytes()))
         .await
         .map_err(|_| "probe write timeout".to_string())?
@@ -1955,16 +2106,23 @@ impl RealOutboundProbeExecutor {
 
 impl ProbeExecutor for RealOutboundProbeExecutor {
     fn probe(&self, outbound_tag: &str) -> ProbeResult {
-        let url = self.probe_url.trim();
-        if url.is_empty() {
+        if self.probe_url.is_empty() {
             return ProbeResult {
                 alive: false,
                 delay: 0,
                 last_error_reason: "probe url is empty".into(),
             };
         }
-        let (host, port, use_tls) = match parse_url_host_port(url) {
-            Ok(t) => t,
+        // GH #465：method 在 dispatch/拨号前校验（Go `http.NewRequest` 的 token 检查）。
+        if let Err(e) = validate_http_method(&self.method) {
+            return ProbeResult {
+                alive: false,
+                delay: 0,
+                last_error_reason: format!("outbound '{outbound_tag}' probe failed: {e}"),
+            };
+        }
+        let url = match parse_probe_url(&self.probe_url) {
+            Ok(url) => url,
             Err(e) => {
                 return ProbeResult {
                     alive: false,
@@ -1974,13 +2132,13 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
             },
         };
 
-        let addr = match host.parse::<std::net::IpAddr>() {
+        let addr = match url.host.parse::<std::net::IpAddr>() {
             Ok(ip) => xray_common::net::address::Address::from(ip),
-            Err(_) => xray_common::net::address::Address::new_domain(host.clone()),
+            Err(_) => xray_common::net::address::Address::new_domain(url.host.clone()),
         };
         let dest = xray_common::net::destination::Destination::new(
             addr,
-            xray_common::net::port::Port::from(port),
+            xray_common::net::port::Port::from(url.port),
             xray_common::net::network::Network::TCP,
         );
 
@@ -2021,12 +2179,12 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
                     };
 
                     let mut conn = LinkConn::new(link);
-                    let io_res = if use_tls {
+                    let io_res = if url.use_tls {
                         let tls_res = tokio::time::timeout_at(
                             deadline,
                             xray_tls::utls::client(
                                 conn,
-                                &host,
+                                &url.host,
                                 xray_tls::utls::default_client_config(),
                             ),
                         )
@@ -2038,8 +2196,8 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
                                 http_probe_io(
                                     &mut tls,
                                     &method,
-                                    url,
-                                    &host,
+                                    &url.target,
+                                    &url.authority,
                                     deadline,
                                     false,
                                     drain_get_body,
@@ -2052,8 +2210,8 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
                         http_probe_io(
                             &mut conn,
                             &method,
-                            url,
-                            &host,
+                            &url.target,
+                            &url.authority,
                             deadline,
                             false,
                             drain_get_body,
@@ -2084,44 +2242,86 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
     }
 }
 
-/// 从 URL 解析 host、port、是否使用 TLS。
+/// 探测 URL 的四段拆解（GH #305/#306）：拨号与 TLS SNI 用 `host` / `port`，
+/// wire 面用 `authority`（Host 头）与 `target`（origin-form 请求目标）。
+struct ProbeUrl {
+    /// 拨号 / TLS SNI 用主机名：IPv6 字面量去方括号（`2001:db8::1`）。
+    host: String,
+    /// 显式端口；URL 未写端口时取 scheme 默认端口。
+    port: u16,
+    /// scheme 为 https。
+    use_tls: bool,
+    /// Host 头 = URL 里的 authority 原样（显式端口、IPv6 方括号保留；Go `req.Host = u.Host`）。
+    authority: String,
+    /// origin-form 请求目标 = path + `?query`，无 path 时为 `/`（Go `url.URL.RequestURI`）。
+    target: String,
+}
+
+impl ProbeUrl {
+    /// 拨号地址 `host:port`，IPv6 字面量加回方括号（Go `canonicalAddr`）。
+    fn socket_addr(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// 解析探测 URL（`http::Uri` 标准解析，对齐 Go `net/url` + `http.Request.write`）。
 ///
-/// 支持 http:// 和 https:// 前缀。
-fn parse_url_host_port(url: &str) -> Result<(String, u16, bool), String> {
-    let url = url.trim();
-    if url.is_empty() {
-        return Err("url is empty".to_string());
+/// 只收 `http` / `https` 绝对 URL（scheme 大小写不敏感）。缺 scheme、其他 scheme、
+/// userinfo 一律显式拒绝，不静默当 HTTP 拨 80（Go `http.Client` 同样拒：
+/// `unsupported protocol scheme`）；userinfo 在 Go 侧会变成 Basic 认证头，探测面
+/// 不支持，按 GH #306 明拒。fragment 不上 wire。
+fn parse_probe_url(url: &str) -> Result<ProbeUrl, String> {
+    let missing_scheme = || format!("missing scheme in probe url {url:?}: only http/https");
+    let uri = match url.parse::<http::Uri>() {
+        Ok(uri) => uri,
+        // 无 scheme 的 `host/path` 会被 `http::Uri` 当成 path 解析后报 invalid format。
+        Err(_) if !url.contains("://") => return Err(missing_scheme()),
+        Err(e) => return Err(format!("invalid url {url:?}: {e}")),
+    };
+    let Some(scheme) = uri.scheme_str() else {
+        return Err(missing_scheme());
+    };
+    let use_tls = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return Err(format!("unsupported scheme {scheme:?} in probe url {url:?}: only http/https"));
+    };
+    let authority =
+        uri.authority().ok_or_else(|| format!("missing authority in probe url {url:?}"))?.as_str();
+    if authority.contains('@') {
+        return Err(format!("userinfo is not supported in probe url {url:?}"));
     }
-
-    let (scheme, rest) = if let Some(pos) = url.find("://") {
-        let scheme = &url[..pos];
-        let rest = &url[pos + 3..];
-        (scheme, rest)
-    } else {
-        ("http", url)
+    // 显式端口自己解析：`http::Uri::port` 对越界 / 非数字端口静默回 None，
+    // 会落回默认端口拨错目标。
+    let port_str = match authority.strip_prefix('[') {
+        Some(_) => authority.split_once(']').and_then(|(_, tail)| tail.strip_prefix(':')),
+        None => authority.rsplit_once(':').map(|(_, port)| port),
     };
-
-    let use_tls = scheme.eq_ignore_ascii_case("https");
-
-    // 提取 host:port
-    let host_port = if let Some(pos) = rest.find('/') { &rest[..pos] } else { rest };
-
-    let (host, port) = if let Some(pos) = host_port.rfind(':') {
-        let host = &host_port[..pos];
-        let port_str = &host_port[pos + 1..];
-        let port =
-            port_str.parse::<u16>().map_err(|e| format!("invalid port '{port_str}': {e}"))?;
-        (host.to_string(), port)
-    } else {
-        let default_port = if use_tls { 443 } else { 80 };
-        (host_port.to_string(), default_port)
+    let port = match port_str {
+        Some(port) => port
+            .parse::<u16>()
+            .map_err(|e| format!("invalid port {port:?} in probe url {url:?}: {e}"))?,
+        None if use_tls => 443,
+        None => 80,
     };
-
+    // `http::Uri::host` 对 IPv6 字面量保留方括号；拨号地址、SNI 与 IP 判定都要裸地址。
+    let host = uri.host().unwrap_or_default();
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     if host.is_empty() {
-        return Err("host is empty".to_string());
+        return Err(format!("empty host in probe url {url:?}"));
     }
-
-    Ok((host, port, use_tls))
+    let mut target = uri.path().to_string();
+    if let Some(query) = uri.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    Ok(ProbeUrl { host: host.to_string(), port, use_tls, authority: authority.to_string(), target })
 }
 
 #[cfg(test)]
@@ -2227,16 +2427,7 @@ mod head_parse_tests {
         // 时钟唯一源 = skeleton::clock（clippy 719 约束），同生产站点。
         let deadline =
             tokio::time::Instant::from_std(skeleton::clock::SystemClock.now_instant()) + budget;
-        http_probe_io(
-            &mut stream,
-            method,
-            "http://example.com/",
-            "example.com",
-            deadline,
-            check_status,
-            drain,
-        )
-        .await
+        http_probe_io(&mut stream, method, "/", "example.com", deadline, check_status, drain).await
     }
 
     fn data(bytes: &[u8]) -> Part {
@@ -2250,16 +2441,8 @@ mod head_parse_tests {
         let mut stream = MockStream { parts: Vec::new(), pos: 0, written: Vec::new() };
         let deadline = tokio::time::Instant::from_std(skeleton::clock::SystemClock.now_instant())
             + std::time::Duration::from_secs(5);
-        let _ = http_probe_io(
-            &mut stream,
-            method,
-            "http://example.com/",
-            "example.com",
-            deadline,
-            false,
-            false,
-        )
-        .await;
+        let _ =
+            http_probe_io(&mut stream, method, "/", "example.com", deadline, false, false).await;
         String::from_utf8(stream.written).expect("请求头全为 ASCII")
     }
 
@@ -2276,11 +2459,7 @@ mod head_parse_tests {
                 .strip_suffix("\r\n\r\n")
                 .unwrap_or_else(|| panic!("{method}: 请求必须以空行结束: {request:?}"));
             let mut lines = head.split("\r\n");
-            assert_eq!(
-                lines.next().unwrap(),
-                format!("{method} http://example.com/ HTTP/1.1"),
-                "{method}: 请求行"
-            );
+            assert_eq!(lines.next().unwrap(), format!("{method} / HTTP/1.1"), "{method}: 请求行");
             let headers: Vec<&str> = lines.collect();
             let names: Vec<&str> = headers.iter().map(|l| l.split(':').next().unwrap()).collect();
             assert_eq!(
@@ -2581,5 +2760,141 @@ mod link_conn_tests {
             assert_eq!(got, payload, "read capacity {cap} reordered pending bytes");
             server.await.unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_url_tests {
+    //! GH #305/#306/#465：探测 URL 四段拆解 + method 校验。期望值对照 Go
+    //! `net/http` 直连客户端实拍（`net.Pipe` 截获明文，Xray-core@676eaf66
+    //! `observer.go::probe` 同形态 Transport）。
+
+    use super::*;
+
+    const GSTATIC: &str = "https://connectivitycheck.gstatic.com/generate_204";
+    const GSTATIC_HOST: &str = "connectivitycheck.gstatic.com";
+
+    /// 拨号面：host（IPv6 去方括号）/ port（显式或 scheme 默认）/ use_tls。
+    #[test]
+    fn probe_url_dial_parts_match_go() {
+        let cases = [
+            (GSTATIC, GSTATIC_HOST, 443, true),
+            ("http://www.google.com", "www.google.com", 80, false),
+            ("https://[2001:db8::1]:8443/health", "2001:db8::1", 8443, true),
+            ("https://[2001:db8::1]/health", "2001:db8::1", 443, true),
+            ("https://h?x=1", "h", 443, true),
+            ("http://probe.example:8081/health", "probe.example", 8081, false),
+            ("https://h:443/", "h", 443, true),
+            ("HTTPS://Host.example/Path", "Host.example", 443, true),
+        ];
+        for (url, host, port, use_tls) in cases {
+            let parsed = parse_probe_url(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(parsed.host, host, "{url}: host");
+            assert_eq!(parsed.port, port, "{url}: port");
+            assert_eq!(parsed.use_tls, use_tls, "{url}: use_tls");
+        }
+        // 拨号地址的 IPv6 字面量带方括号（Go canonicalAddr 实拍 `[2001:db8::1]:8443`）。
+        assert_eq!(
+            parse_probe_url("https://[2001:db8::1]:8443/health").unwrap().socket_addr(),
+            "[2001:db8::1]:8443"
+        );
+        assert_eq!(
+            parse_probe_url("http://probe.example:8081/health").unwrap().socket_addr(),
+            "probe.example:8081"
+        );
+    }
+
+    /// wire 面：Host 头 = authority 原样（显式端口、IPv6 方括号保留）；请求行 =
+    /// origin-form 的 path + query（无 path → `/`，fragment 不上 wire，百分号编码不动）。
+    #[test]
+    fn probe_url_wire_parts_match_go() {
+        let cases = [
+            (GSTATIC, GSTATIC_HOST, "/generate_204"),
+            ("http://www.google.com", "www.google.com", "/"),
+            ("https://[2001:db8::1]:8443/health", "[2001:db8::1]:8443", "/health"),
+            ("https://[2001:db8::1]/health", "[2001:db8::1]", "/health"),
+            ("https://host/path?x=1", "host", "/path?x=1"),
+            ("https://h?x=1", "h", "/?x=1"),
+            ("http://probe.example:8081/health", "probe.example:8081", "/health"),
+            ("https://h:443/", "h:443", "/"),
+            ("HTTPS://Host.example/Path", "Host.example", "/Path"),
+            ("https://h/p%20q?a=b%2Fc", "h", "/p%20q?a=b%2Fc"),
+            ("https://h/p?a=1&b=2#frag", "h", "/p?a=1&b=2"),
+            ("https://h/trailing/", "h", "/trailing/"),
+        ];
+        for (url, authority, target) in cases {
+            let parsed = parse_probe_url(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(parsed.authority, authority, "{url}: authority (Host 头)");
+            assert_eq!(parsed.target, target, "{url}: target (请求行)");
+        }
+    }
+
+    /// 真实配置值的 wire 请求头前两行（plain / burst 默认探测 URL + IPv6 字面量）。
+    /// Go 实拍：`GET /generate_204 HTTP/1.1` + `Host: connectivitycheck.gstatic.com`；
+    /// `GET /health HTTP/1.1` + `Host: [2001:db8::1]:8443`。
+    #[test]
+    fn default_probe_urls_emit_go_origin_form_request_line() {
+        let cases = [
+            (crate::config::DEFAULT_PROBE_URL, "www.google.com", "/generate_204"),
+            (crate::burst::healthping_settings::DEFAULT_DESTINATION, GSTATIC_HOST, "/generate_204"),
+            ("https://[2001:db8::1]:8443/health", "[2001:db8::1]:8443", "/health"),
+        ];
+        for (url, authority, target) in cases {
+            let parsed = parse_probe_url(url).unwrap();
+            let request = probe_request_bytes("GET", &parsed.target, &parsed.authority);
+            let head = format!("GET {target} HTTP/1.1\r\nHost: {authority}\r\n");
+            assert!(request.starts_with(&head), "{url}\n{request}");
+        }
+    }
+
+    /// Go `http.Client` 同样不拨号的形态：缺 scheme、非 http(s) scheme、userinfo、
+    /// 控制字节、非法端口、非法 IPv6 方括号、空 host。空白：Go 对前导空白报 parse
+    /// error、尾部空白转义成 `%20` 照发；本仓两者都明拒（配置里出现空白即配置错误）。
+    #[test]
+    fn probe_url_rejects_unsupported_forms() {
+        let cases = [
+            ("www.google.com/generate_204", "missing scheme"),
+            ("//h/p", "missing scheme"),
+            ("ftp://h/p", "unsupported scheme"),
+            ("https://u:p@h/p", "userinfo"),
+            (" https://h/", "invalid url"),
+            ("https://h/ ", "invalid url"),
+            ("https://h/p\u{1}", "invalid url"),
+            ("https://h:99999/", "invalid port"),
+            ("https://h:abc/", "invalid port"),
+            ("https://h:/", "invalid port"),
+            ("https://2001:db8::1/", "invalid url"),
+            ("https://[2001:db8::1/p", "invalid url"),
+            ("https:///p", "invalid url"),
+            ("https://", "invalid url"),
+            // 空串同样落在缺 scheme（executor 在解析前已用 `probe url is empty` 短路）。
+            ("", "missing scheme"),
+        ];
+        for (url, needle) in cases {
+            let err =
+                parse_probe_url(url).err().unwrap_or_else(|| panic!("{url:?} must be rejected"));
+            assert!(err.contains(needle), "{url:?}: {err}");
+        }
+    }
+
+    /// GH #465：method 必须非空且全 tchar（Go `http.NewRequest` 的 `validMethod`）。
+    #[test]
+    fn http_method_must_be_a_non_empty_token() {
+        for method in ["GET", "HEAD", "POST", "M-SEARCH", "custom.method~v2"] {
+            assert!(validate_http_method(method).is_ok(), "{method:?} must be accepted");
+        }
+        for method in ["", "GET POST", "GET\r\nX: y", "GET\n", "G\0ET", "GET:", "GÉT"] {
+            assert!(
+                matches!(validate_http_method(method), Err(ObservatoryError::InvalidHttpMethod(_))),
+                "{method:?} must be rejected"
+            );
+        }
+    }
+
+    /// 原因串会进日志与观测 API：非法 method 转义后入账，不带裸 CR/LF。
+    #[test]
+    fn invalid_http_method_reason_has_no_raw_control_bytes() {
+        let reason = validate_http_method("GET\r\nX: y").unwrap_err().to_string();
+        assert_eq!(reason, "invalid http method: \"GET\\r\\nX: y\"");
     }
 }
