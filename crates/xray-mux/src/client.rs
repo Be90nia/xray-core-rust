@@ -35,6 +35,7 @@ use xray_common::net::{destination::Destination, network::Network};
 
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, SessionStatus},
+    lanes::LaneGate,
     session::{ClientStrategy, Session, SessionManager, TransferType},
     writer::{MuxWriter, SharedWriter},
 };
@@ -319,6 +320,8 @@ pub struct ClientWorker {
     strategy: ClientStrategy,
     /// carrier 写端共享槽：全部 session 的 [`MuxWriter`] 经 [`SharedWriter`] 共写。
     link_writer: Arc<Mutex<Option<Box<dyn Writer>>>>,
+    /// carrier 写端的控制/数据车道闸门（GH #140）：控制帧越过数据洪峰优先落盘。
+    lanes: Arc<LaneGate>,
     /// B6（bd t975）：monitor 管理任务唯一托管口（坑约束 5）。scope 随 worker
     /// drop 兜底 abort；读循环（fetch_output/fetch_input）为数据面泵热路径豁免。
     fx: Arc<FxScope>,
@@ -338,6 +341,7 @@ impl ClientWorker {
             done_rx,
             strategy,
             link_writer: Arc::new(Mutex::new(Some(link.writer))),
+            lanes: Arc::new(LaneGate::default()),
             fx: Arc::new(FxScope::new()),
         });
 
@@ -547,13 +551,14 @@ impl ClientWorker {
 
         let s = Arc::clone(&session);
         let writer_slot = Arc::clone(&self.link_writer);
+        let lanes = Arc::clone(&self.lanes);
         let target = dest.clone();
         // 显式脱管（bd hj3jf）：上行泵每会话一条，寿命由 session 输入 EOF 决定；
         // 托管记账会让条目随会话数在 worker scope 内滞留（上游无 drain）。
         // 闸关不可达：内部 scope 无 close 调用（停机走 worker.close 协作面）。
         self.fx
             .spawn_detached(async move {
-                Self::fetch_input(s, target, writer_slot, global_id, inbound).await
+                Self::fetch_input(s, target, writer_slot, lanes, global_id, inbound).await
             })
             .expect("internal FxScope is never closed");
 
@@ -574,6 +579,7 @@ impl ClientWorker {
         session: Arc<Session>,
         dest: Destination,
         link_writer: Arc<Mutex<Option<Box<dyn Writer>>>>,
+        lanes: Arc<LaneGate>,
         global_id: Option<[u8; 8]>,
         inbound: Option<(Destination, Destination)>,
     ) {
@@ -585,7 +591,7 @@ impl ClientWorker {
         let mut writer = MuxWriter::new(
             session.id(),
             dest,
-            Box::new(SharedWriter::new(link_writer)),
+            Box::new(SharedWriter::new(link_writer, lanes)),
             transfer_type,
             global_id,
         );
@@ -742,7 +748,7 @@ impl ClientWorker {
         let Some(session) = self.session_manager.get(meta.session_id()).await else {
             let mut closing = MuxWriter::new_response_writer(
                 meta.session_id(),
-                Box::new(SharedWriter::new(Arc::clone(&self.link_writer))),
+                Box::new(SharedWriter::new(Arc::clone(&self.link_writer), Arc::clone(&self.lanes))),
                 TransferType::Stream,
             );
             return closing.close().await.is_err();
@@ -1717,8 +1723,15 @@ mod tests {
             xray_common::net::port::Port::new(80),
             Network::TCP,
         );
-        ClientWorker::fetch_input(Arc::clone(&session), dest, Arc::clone(&link_writer), None, None)
-            .await;
+        ClientWorker::fetch_input(
+            Arc::clone(&session),
+            dest,
+            Arc::clone(&link_writer),
+            Arc::new(LaneGate::default()),
+            None,
+            None,
+        )
+        .await;
 
         // 对拍 End 帧原始字节：len(2B)=4 + id(2B) + status=0x03 + option=0x02
         let mb =
@@ -1881,6 +1894,7 @@ mod tests {
             Arc::clone(&session),
             dest,
             link_writer,
+            Arc::new(LaneGate::default()),
             None,
             None,
         ));

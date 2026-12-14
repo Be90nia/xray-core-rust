@@ -23,6 +23,7 @@ use xray_frame::scope::ComponentScope;
 use crate::{
     client::{Link, MUX_COOL_ADDRESS},
     frame::{FrameMetadata, MAX_METADATA_LEN, SessionStatus},
+    lanes::LaneGate,
     session::{Session, SessionManager, TransferType, XUDPManager, XudpClaim, XudpStatus},
     writer::MuxWriter,
 };
@@ -165,6 +166,8 @@ pub struct ServerWorker {
     /// 会话）。**无 close 面**（ADR-0004 §2.2 Q1）：`close()` 经 done 广播让 tick
     /// 自退出；最后一份强引用归零时 `FxScope` drop 连带 abort 在途（udf 语义）。
     scope: ComponentScope,
+    /// carrier 写端的控制/数据车道闸门（GH #140）：控制帧越过数据洪峰优先落盘。
+    lanes: Arc<LaneGate>,
 }
 
 impl ServerWorker {
@@ -183,6 +186,7 @@ impl ServerWorker {
             read_source_and_local: false,
             allowed_network: None,
             scope: ComponentScope::new("xray_frame::mux:carrier"),
+            lanes: Arc::new(LaneGate::default()),
         }
     }
 
@@ -373,7 +377,13 @@ impl ServerWorker {
             },
         };
         let pump_done = Self::register_output_pump(&session).await;
-        Self::spawn_session_output(&session, link_writer.clone(), pump_done).await;
+        Self::spawn_session_output(
+            &session,
+            link_writer.clone(),
+            Arc::clone(&self.lanes),
+            pump_done,
+        )
+        .await;
         Ok(())
     }
 
@@ -507,7 +517,13 @@ impl ServerWorker {
         // 注册表条目与会话内快照都取 Active+mux：close 时 Active→Expiring 发布
         // 回注册表，后续同 GlobalID New 可命中复用。
         claim.commit(xudp);
-        Self::spawn_session_output(&session, link_writer.clone(), pump_done).await;
+        Self::spawn_session_output(
+            &session,
+            link_writer.clone(),
+            Arc::clone(&self.lanes),
+            pump_done,
+        )
+        .await;
         Ok(())
     }
 
@@ -619,7 +635,13 @@ impl ServerWorker {
             return false;
         }
         claim.commit(xudp);
-        Self::spawn_session_output(&session, link_writer.clone(), pump_done).await;
+        Self::spawn_session_output(
+            &session,
+            link_writer.clone(),
+            Arc::clone(&self.lanes),
+            pump_done,
+        )
+        .await;
         true
     }
 
@@ -639,6 +661,7 @@ impl ServerWorker {
     async fn spawn_session_output(
         session: &Arc<Session>,
         link_writer: Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
+        lanes: Arc<LaneGate>,
         pump_done: tokio::sync::oneshot::Sender<()>,
     ) {
         let os = Arc::clone(session);
@@ -648,7 +671,7 @@ impl ServerWorker {
         )]
         tokio::spawn(async move {
             let _pump_done = pump_done;
-            Self::handle_session_output(os, link_writer).await;
+            Self::handle_session_output(os, link_writer, lanes).await;
         });
     }
 
@@ -659,10 +682,11 @@ impl ServerWorker {
     async fn handle_session_output(
         session: Arc<Session>,
         link_writer: Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
+        lanes: Arc<LaneGate>,
     ) {
         let mut rw = MuxWriter::new_response_writer(
             session.id(),
-            Box::new(crate::writer::SharedWriter::new(Arc::clone(&link_writer))),
+            Box::new(crate::writer::SharedWriter::new(Arc::clone(&link_writer), lanes)),
             session.transfer_type(),
         );
         let done = session.done_receiver();
@@ -834,7 +858,10 @@ impl ServerWorker {
         let Some(session) = self.session_manager.get(meta.session_id()).await else {
             let mut closing = MuxWriter::new_response_writer(
                 meta.session_id(),
-                Box::new(crate::writer::SharedWriter::new(Arc::clone(link_writer))),
+                Box::new(crate::writer::SharedWriter::new(
+                    Arc::clone(link_writer),
+                    Arc::clone(&self.lanes),
+                )),
                 TransferType::Stream,
             );
             // Go 忽略 Close() 的写错误（:307）：载体已死时数据本来也送不出去。
@@ -1470,7 +1497,11 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(Some(Box::new(StalledWriter))));
         xray_common::testing::spawn(
             "mux-stalled-session-output-pump",
-            ServerWorker::handle_session_output(Arc::clone(&session), link_writer),
+            ServerWorker::handle_session_output(
+                Arc::clone(&session),
+                link_writer,
+                Arc::new(crate::lanes::LaneGate::default()),
+            ),
         );
         // 等泵进入写 pending（修复前此处泵仍持 input 锁）
         tokio::time::sleep(Duration::from_millis(100)).await;
