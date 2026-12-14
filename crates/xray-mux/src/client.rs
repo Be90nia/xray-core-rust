@@ -499,12 +499,29 @@ impl ClientWorker {
         input: Option<&xray_xudp::GlobalIdInput>,
         inbound: Option<(Destination, Destination)>,
     ) -> bool {
-        if self.is_full() {
-            return false;
-        }
-        let Some(session) = self.session_manager.allocate(&self.strategy).await else {
+        let Some(session) = self.allocate_session().await else {
             return false;
         };
+        self.dispatch_on_session(session, dest, link, input, inbound).await
+    }
+
+    /// 把 link 装进**已分配**的会话并启动上行泵（Go `ClientWorker.Dispatch`
+    /// 的 Allocate 之后半段，client.go:316-330）。
+    ///
+    /// 与 [`Self::dispatch_with_source`] 拆开的意义：`link` 一旦进入安装即被
+    /// 消费（安装失败时两端已回收），装完不可再换 worker；而组装前的占位
+    /// （[`Self::allocate_session`]，不碰 link）失败是可以换 worker 重试的。
+    /// Go `ClientManager.Dispatch`（client.go:30-42）的 16 次重试正是发生在
+    /// 占位这一步（`PickAvailable` + `IsFull` 检查 + `Allocate`），此后
+    /// `DispatchLink` 只跑一次。
+    pub async fn dispatch_on_session(
+        &self,
+        session: Arc<Session>,
+        dest: &Destination,
+        link: Link,
+        input: Option<&xray_xudp::GlobalIdInput>,
+        inbound: Option<(Destination, Destination)>,
+    ) -> bool {
         // bd t0ls1：内部 dispatch link 跑 XUDP 帧、mux data 段跑裸载荷。
         // UDP 会话在边界上做表示转换（下行 carrier 载荷 → 裹帧，上行 link 帧 → 剥帧）；
         // 内部目标（reverse 控制流等）保持裸载荷，见 [`xudp_boundary_link`]。
@@ -515,6 +532,10 @@ impl ClientWorker {
         let pipe_backed = link.reader.is_pipe_reader();
         let link = xudp_boundary_link(link, dest);
         if !Self::install_link(&session, link).await {
+            // 装不上 = 本会话连同该 carrier 都不可用：占位必须显式摘除，否则
+            // 条目滞留在管理器里按"活跃"计，worker 会被假活跃顶到 is_full。
+            // （Go 的 Allocate 连 I/O 一起建，无这条失败路径。）
+            session.close().await;
             return false;
         }
 

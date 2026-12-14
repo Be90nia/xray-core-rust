@@ -23,6 +23,10 @@ use crate::{
     bridge::is_domain, error::ReverseError, picker::StaticMuxPicker, worker::PortalWorker,
 };
 
+/// 常规连接 dispatch 的换 worker 重试上限（Go `ClientManager.Dispatch`
+/// 的 `for i := 0; i < 16` 环，mux client.go:30-42）。
+const MAX_DISPATCH_RETRY: usize = 16;
+
 /// Outbound handler 注册 trait。
 ///
 /// 对应 Go `outbound.Manager.AddHandler / RemoveHandler`。
@@ -162,9 +166,30 @@ impl PortalOutbound {
         // `ClientWorker::dispatch` 现按 reader 类型分派等待语义（GH #122：pipe
         // reader 立即返回，真实连接等会话结束）；本函数恒经 spawn 立即返回，
         // 与 Go 对 pipe reader 的语义一致。
-        let worker = self.picker.pick_available()?;
         let d = dest.clone();
         let inbound = reverse_mux_inbound(access);
+        let mux_link = MuxLink { reader: link.reader, writer: link.writer };
+
+        // Go `ClientManager.Dispatch`（mux client.go:30-42）：同一 link 最多 16 次
+        // 换 worker 重选。重试落在「占位」这一步（`allocate_session` 不碰 link）；
+        // link 一旦装进会话即不可再换 worker（安装失败时两端已回收），故安装放到
+        // spawn 里做。rank 递增而非重调 `pick_available`：静态 picker 没有 Go
+        // `IncrementalWorkerPicker` 的新建/清理，重调只会拿到同一个 worker 重复
+        // 同一失败。rank 用尽（NoWorkerAvailable）即无 worker 可换，按 pick 失败上抛。
+        let mut reserved = None;
+        for rank in 0..MAX_DISPATCH_RETRY {
+            let worker = self.picker.pick_available_nth(rank)?;
+            if let Some(session) = worker.client().allocate_session().await {
+                reserved = Some((worker, session));
+                break;
+            }
+        }
+        let Some((worker, session)) = reserved else {
+            return Err(ReverseError::PortalDispatchFailed(format!(
+                "no mux worker accepted the session after {MAX_DISPATCH_RETRY} attempts"
+            )));
+        };
+
         // 闸关不可达：内部 scope 无 close 调用（任务随 dispatch 会话结束自终止）。
         // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
         xray_frame::compat::spawn_reaping(
@@ -172,15 +197,15 @@ impl PortalOutbound {
             &xray_frame::compat::log(),
             "reverse portal conn",
             async move {
-                worker
-                    .client()
-                    .dispatch_with_source(
-                        &d,
-                        MuxLink { reader: link.reader, writer: link.writer },
-                        None,
-                        inbound,
-                    )
-                    .await;
+                if !worker.client().dispatch_on_session(session, &d, mux_link, None, inbound).await
+                {
+                    // 会话已分配但 link 装不进去（carrier 在占位与安装之间死亡）：
+                    // 本连接只能丢弃，但必须可观测（旧实现丢弃 bool 静默丢连接）。
+                    tracing::warn!(
+                        target: "xray_app_reverse",
+                        "reverse portal: mux session install failed, connection dropped"
+                    );
+                }
             },
         )
         .expect("internal FxScope is never closed");
@@ -323,5 +348,114 @@ mod tests {
         let s = format!("{h:?}");
         assert!(s.contains("PortalOutbound"));
         assert!(s.contains("portal_out"));
+    }
+}
+
+#[cfg(test)]
+mod dispatch_retry_tests {
+    use xray_buf::pipe;
+
+    use super::*;
+
+    /// 可用的 mux client：carrier 两端是 pipe，`fetch_output` 挂起等数据。
+    fn mux_client() -> Arc<ClientWorker> {
+        let (r, w) = pipe::new();
+        ClientWorker::new(
+            MuxLink { reader: Box::new(r), writer: Box::new(w) },
+            ClientStrategy::default(),
+        )
+    }
+
+    /// 等 `PortalWorker::new` 派出的控制会话在管理器里落账（它走 spawn，非阻塞）。
+    ///
+    /// 计数断言依赖这个基线，所以落账失败要在这里显式失败，不能放过成后文漂移。
+    async fn settle(client: &Arc<ClientWorker>) {
+        for _ in 0..64 {
+            if client.session_count() > 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("控制会话未落账：PortalWorker::new 的 dispatch 没跑完");
+    }
+
+    /// portal worker + 控制会话落账后的累计会话数。
+    ///
+    /// `dead = true` 复现「carrier 已死、worker 关闭标志尚未收敛」的竞窗：
+    /// 会话管理器已关（`allocate_session` 必然失败），但 `is_closed`/`is_full`
+    /// 仍为 false ⇒ picker 照样把它选出来。
+    async fn portal_worker(dead: bool) -> (Arc<PortalWorker>, u16) {
+        let client = mux_client();
+        let worker = PortalWorker::new(Arc::clone(&client)).expect("portal worker");
+        settle(&client).await;
+        let before = client.session_count();
+        if dead {
+            client.session_manager().close().await;
+            // 管理器关了但 worker 标志未翻：picker 仍认为可用。
+            assert!(!client.is_full());
+        }
+        (worker, before)
+    }
+
+    fn sample_link() -> TransportLink {
+        let (r, w) = pipe::new();
+        TransportLink::new(Box::new(r), Box::new(w))
+    }
+
+    fn sample_dest() -> Destination {
+        Destination::new(Address::new_domain("target.example.com"), Port::new(80), Network::TCP)
+    }
+
+    fn outbound(picker: Arc<StaticMuxPicker<Arc<PortalWorker>>>) -> PortalOutbound {
+        PortalOutbound::new("portal".into(), picker, "d.example.com".into())
+    }
+
+    #[tokio::test]
+    async fn dispatch_retries_onto_next_worker_when_first_refuses() {
+        let (doomed, doomed_before) = portal_worker(true).await;
+        let (healthy, healthy_before) = portal_worker(false).await;
+
+        let picker = Arc::new(StaticMuxPicker::new());
+        picker.add_worker(Arc::clone(&doomed));
+        picker.add_worker(Arc::clone(&healthy));
+
+        outbound(picker)
+            .handle_connection(
+                &sample_dest(),
+                sample_link(),
+                &xray_app_dispatcher::AccessContext::default(),
+            )
+            .await
+            .expect("retry must land on the healthy worker");
+
+        // rank 0 = doomed（活跃数平手取先入列）：占位被拒 → rank 1 = healthy 装下。
+        assert_eq!(doomed.client().session_count(), doomed_before, "失败 worker 不得新增会话");
+        assert_eq!(
+            healthy.client().session_count(),
+            healthy_before + 1,
+            "次优 worker 应从第二次 pick 收到这条会话"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_errors_after_sixteen_refusals() {
+        let picker = Arc::new(StaticMuxPicker::new());
+        for _ in 0..MAX_DISPATCH_RETRY {
+            let (worker, _) = portal_worker(true).await;
+            picker.add_worker(worker);
+        }
+
+        let err = outbound(picker)
+            .handle_connection(
+                &sample_dest(),
+                sample_link(),
+                &xray_app_dispatcher::AccessContext::default(),
+            )
+            .await
+            .expect_err("16 个 worker 全部拒绝 ⇒ 必须显式失败，不得 Ok");
+
+        // 提前退出会拿到 NoWorkerAvailable（rank 用尽）；PortalDispatchFailed 才证明
+        // 16 个 rank 都被试过且都被拒。
+        assert!(matches!(err, ReverseError::PortalDispatchFailed(_)), "got {err:?}");
     }
 }
