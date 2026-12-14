@@ -9,6 +9,10 @@
 //! → 再 after；cancel 置闸 + 取消当前挂账；活跃链归零自动 close（驱动线程
 //! 退出，对齐旧「cancel 即线程退出」），close 后再 schedule 自动重建。
 //!
+//! 日/周两字段的合取语义与 Go robfig `dayMatches` 对齐（GH #392）：任一侧含
+//! `*`(`?`) 且 step<=1 ⇒ 两者 AND；两侧都受限 ⇒ OR（`0 0 1 * 0` 每月 1 号 **或**
+//! 每周日）。
+//!
 //! ponytail: 不引入 `tokio-cron-scheduler` / `cron` crate。
 //! ponytail: cron 最小粒度 1 分钟（对齐 Go robfig/cron 5-field 默认）。
 
@@ -304,6 +308,10 @@ struct CronSchedule {
     day: Field,
     month: Field,
     weekday: Field,
+    /// 日字段含 Go `starBit`（见 [`is_star_field`]）——决定日/周 AND 还是 OR。
+    day_star: bool,
+    /// 周字段含 Go `starBit`。
+    weekday_star: bool,
 }
 
 impl CronSchedule {
@@ -315,11 +323,17 @@ impl CronSchedule {
         let days = (secs / 86400) as i64;
         let (_, month, day) = civil_from_days(days);
         let weekday = (days + 4).rem_euclid(7) as u32; // 1970-01-01 是周四，0=周日
+        // GH #392：日/周与 Go robfig `dayMatches` 对齐——任一侧含 star ⇒ AND，
+        // 两侧都受限 ⇒ OR（`0 0 1 * 0` = 每月 1 号 **或** 每周日）。
+        let day_matches = if self.day_star || self.weekday_star {
+            self.day.contains(day) && self.weekday.contains(weekday)
+        } else {
+            self.day.contains(day) || self.weekday.contains(weekday)
+        };
         self.minute.contains(minute)
             && self.hour.contains(hour)
-            && self.day.contains(day)
             && self.month.contains(month)
-            && self.weekday.contains(weekday)
+            && day_matches
     }
 }
 
@@ -376,8 +390,20 @@ fn parse_cron(expr: &str) -> Result<CronSchedule, GeodataError> {
     let day = parse_field(parts[2], 1, 31)?;
     let month = parse_field(parts[3], 1, 12)?;
     let weekday = parse_field(parts[4], 0, 6)?;
+    let day_star = is_star_field(parts[2]);
+    let weekday_star = is_star_field(parts[4]);
 
-    Ok(CronSchedule { minute, hour, day, month, weekday })
+    Ok(CronSchedule { minute, hour, day, month, weekday, day_star, weekday_star })
+}
+
+/// 该字段是否含 Go robfig 的 `starBit`（parser.go `getRange`）：顶层项首字符
+/// `*`/`?` 且 step<=1。`*/n`(n>1) 会清掉 starBit，`1-5` 本就没有——所以
+/// `0 0 */2 * 0` 走 OR，而 `0 0 */1 * 0` 走 AND（GH #392）。
+fn is_star_field(field: &str) -> bool {
+    field.split(',').any(|part| match part.split_once('/') {
+        Some((base, step)) => matches!(base, "*" | "?") && step.parse::<u32>() == Ok(1),
+        None => matches!(part, "*" | "?"),
+    })
 }
 
 fn parse_field(s: &str, lo: u32, hi: u32) -> Result<Field, GeodataError> {
@@ -391,7 +417,7 @@ fn parse_field(s: &str, lo: u32, hi: u32) -> Result<Field, GeodataError> {
             if step == 0 {
                 return Err(GeodataError::InvalidCron("step must be > 0".into()));
             }
-            let start = if start_s == "*" {
+            let start = if matches!(start_s, "*" | "?") {
                 lo
             } else {
                 let v: u32 = start_s
@@ -405,7 +431,7 @@ fn parse_field(s: &str, lo: u32, hi: u32) -> Result<Field, GeodataError> {
                 v
             };
             field.set_step(start, step);
-        } else if part == "*" {
+        } else if matches!(part, "*" | "?") {
             field.set_step(lo, 1);
         } else {
             // 数字 或 数字-数字
@@ -441,6 +467,8 @@ fn parse_field(s: &str, lo: u32, hi: u32) -> Result<Field, GeodataError> {
 
 #[cfg(test)]
 mod tests {
+    use skeleton::clock::MockClock;
+
     use super::*;
 
     #[test]
@@ -526,6 +554,51 @@ mod tests {
         let mar = parse_cron("0 0 1 3 *").unwrap();
         assert!(mar.matches(t(20513)), "2026-03-01 must match `0 0 1 3 *`");
         assert!(!mar.matches(t(20512)), "2026-02-28 must not match March");
+    }
+
+    /// GH #392 / Go robfig `dayMatches`（spec.go:179-190）：日与周**两侧都受限**
+    /// （均无 star）⇒ OR。`0 0 1 * 0` = 每月 1 号 **或** 每周日。
+    #[test]
+    fn cron_day_and_weekday_both_restricted_is_or() {
+        let t = |days: i64| UNIX_EPOCH + Duration::from_secs(days as u64 * 86400);
+        let s = parse_cron("0 0 1 * 0").unwrap();
+        // 2026-09-01 周二：非周日但是 1 号 → 命中。
+        assert!(s.matches(t(20697)), "2026-09-01 (Tue) is the 1st → hit");
+        // 2026-09-06 周日：非 1 号但是周日 → 命中。
+        assert!(s.matches(t(20702)), "2026-09-06 (Sun) → hit");
+        // 2026-09-08 周二：既非 1 号也非周日 → 不命中。
+        assert!(!s.matches(t(20704)), "2026-09-08 (Tue) → miss");
+    }
+
+    /// 含 star ⇒ 仍取 AND（Go `starBit` 只要任一侧置位就 AND）。
+    #[test]
+    fn cron_star_field_keeps_and_semantics() {
+        let t = |days: i64| UNIX_EPOCH + Duration::from_secs(days as u64 * 86400);
+        // `*/1` 的 step 为 1 ⇒ Go 保留 starBit ⇒ 与周仍 AND（只有周日命中）。
+        let s = parse_cron("0 0 */1 * 0").unwrap();
+        assert!(s.day_star && !s.weekday_star);
+        assert!(!s.matches(t(20697)), "2026-09-01 (Tue) is not Sunday → miss under AND");
+        assert!(s.matches(t(20702)), "2026-09-06 (Sun) → hit");
+        // `*/2` step>1 ⇒ Go 清 starBit ⇒ 回到 OR（1 号是奇数日，命中）。
+        let s2 = parse_cron("0 0 */2 * 0").unwrap();
+        assert!(!s2.day_star && !s2.weekday_star);
+        // Go 把 `?` 视作 `*`（getRange）⇒ 同样是 star。
+        assert!(parse_cron("0 0 ? * 0").unwrap().day_star);
+        assert!(s2.matches(t(20697)), "2026-09-01 is an odd day → hit under OR");
+    }
+
+    /// 走公开入口（geodata cron 配置串 → 下一触发）：修复前 `0 4 1 * 0` 只在
+    /// 「1 号且周日」点火（下一槽 2026-11-01，54.7 天），修复后取日/周 OR，
+    /// 下一槽 = 2026-09-13 04:00（周日）。
+    #[test]
+    fn next_fire_or_semantics_through_public_entry() {
+        let clock = Arc::new(MockClock::new());
+        // 2026-09-07T12:00:00Z（周一）。
+        clock.advance(Duration::from_secs(20_703 * 86_400 + 12 * 3_600));
+        let sched = CronScheduler::with_clock(clock);
+        let delay = sched.next_fire_in("0 4 1 * 0").expect("parse + next fire");
+        // 2026-09-13T04:00:00Z（周日）= 5d16h。
+        assert_eq!(delay, Duration::from_secs(5 * 86_400 + 16 * 3_600));
     }
 
     #[test]
