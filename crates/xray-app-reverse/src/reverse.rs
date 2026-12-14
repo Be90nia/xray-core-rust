@@ -108,10 +108,7 @@ impl<B: Bridge, P: Portal> Reverse<B, P> {
 // [`ReverseFeature::set_deps`] 注入（对应 Go core.RequireFeatures）后 start。
 // ===========================================================================
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use xray_features::{Feature, FeatureError};
 
@@ -156,19 +153,15 @@ impl crate::bridge::PortalFactory for RuntimePortalFactory {
 pub struct ReverseFeature {
     config: ReverseConfig,
     deps: parking_lot::RwLock<Option<ReverseDeps>>,
-    inner: parking_lot::RwLock<Option<Reverse<RuntimeBridge, RuntimePortal>>>,
-    started: AtomicBool,
+    /// `Some` 即已启动；start/close 全程持锁串行化（并发 start 不会双启，
+    /// 失败不留假 started 标记，close 取走 inner 后允许重启）。
+    inner: parking_lot::Mutex<Option<Reverse<RuntimeBridge, RuntimePortal>>>,
 }
 
 impl ReverseFeature {
     #[must_use]
     pub fn new(config: ReverseConfig) -> Self {
-        Self {
-            config,
-            deps: parking_lot::RwLock::new(None),
-            inner: parking_lot::RwLock::new(None),
-            started: AtomicBool::new(false),
-        }
+        Self { config, deps: parking_lot::RwLock::new(None), inner: parking_lot::Mutex::new(None) }
     }
 
     /// 注入运行时依赖（对应 Go `core.RequireFeatures`，factory 时刻不可得）。
@@ -205,27 +198,29 @@ impl Feature for ReverseFeature {
                     .to_string(),
             });
         };
-        if self.started.swap(true, Ordering::AcqRel) {
+        let mut inner = self.inner.lock();
+        if inner.is_some() {
             return Ok(());
         }
+        // 失败时 inner 仍为 None ⇒ 下次 start 可重试；锁贯穿 init+start 防双启。
         let mut reverse = Reverse::new(self.config.clone());
         reverse
             .init(&RuntimeBridgeFactory(deps.dispatcher), &RuntimePortalFactory(deps.registrar))
             .map_err(err)?;
         reverse.start().map_err(err)?;
-        *self.inner.write() = Some(reverse);
+        *inner = Some(reverse);
         Ok(())
     }
 
     fn close(&self) -> Result<(), FeatureError> {
-        self.started.store(false, Ordering::Release);
-        if let Some(r) = self.inner.read().as_ref() {
-            r.close().map_err(|e| FeatureError::CloseFailed {
-                name: "ReverseFeature",
-                message: e.to_string(),
-            })?;
-        }
-        Ok(())
+        let mut inner = self.inner.lock();
+        let Some(r) = inner.take() else {
+            return Ok(());
+        };
+        r.close().map_err(|e| FeatureError::CloseFailed {
+            name: "ReverseFeature",
+            message: e.to_string(),
+        })
     }
 }
 
@@ -456,6 +451,8 @@ mod tests {
 
 #[cfg(test)]
 mod feature_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use xray_buf::pipe;
     use xray_common::net::destination::Destination;
 
@@ -465,6 +462,36 @@ mod feature_tests {
         config::{BridgeConfig, PortalConfig},
         outbound::StubOutboundRegistrar,
     };
+
+    /// 前 N 次 add_handler 失败、之后成功的注册器（验证失败后可重试）。
+    struct FlakyRegistrar {
+        inner: StubOutboundRegistrar,
+        fail_add: AtomicUsize,
+    }
+
+    impl FlakyRegistrar {
+        fn new(fail_add: usize) -> Self {
+            Self { inner: StubOutboundRegistrar::new(), fail_add: AtomicUsize::new(fail_add) }
+        }
+    }
+
+    impl crate::outbound::OutboundRegistrar for FlakyRegistrar {
+        fn add_handler(
+            &self,
+            tag: &str,
+            handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
+        ) -> Result<(), ReverseError> {
+            if self.fail_add.load(Ordering::SeqCst) > 0 {
+                self.fail_add.fetch_sub(1, Ordering::SeqCst);
+                return Err(ReverseError::WorkerStopped);
+            }
+            self.inner.add_handler(tag, handler)
+        }
+
+        fn remove_handler(&self, tag: &str) -> Result<(), ReverseError> {
+            self.inner.remove_handler(tag)
+        }
+    }
 
     #[derive(Default)]
     struct MockLinkDispatch;
@@ -545,5 +572,53 @@ mod feature_tests {
             matches!(err, FeatureError::StartFailed { .. }),
             "invalid bridge config propagates: {err:?}"
         );
+        let err2 = feature.start().unwrap_err();
+        assert!(
+            matches!(err2, FeatureError::StartFailed { .. }),
+            "invalid config must fail again on retry (no stale started flag): {err2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn feature_start_retries_after_registrar_failure() {
+        let registrar = Arc::new(FlakyRegistrar::new(1));
+        let feature = ReverseFeature::new(sample_config());
+        feature.set_deps(
+            Arc::new(MockLinkDispatch),
+            Arc::clone(&registrar) as Arc<dyn crate::outbound::OutboundRegistrar>,
+        );
+
+        let err = feature.start().unwrap_err();
+        assert!(
+            matches!(err, FeatureError::StartFailed { .. }),
+            "first start fails visibly: {err:?}"
+        );
+        assert_eq!(registrar.inner.count(), 0);
+
+        feature.start().expect("second start retries and succeeds");
+        assert_eq!(registrar.inner.count(), 1, "portal outbound registered");
+        feature.close().expect("close");
+        assert_eq!(registrar.inner.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn feature_restart_after_close() {
+        let registrar = Arc::new(StubOutboundRegistrar::new());
+        let feature = ReverseFeature::new(sample_config());
+        feature.set_deps(
+            Arc::new(MockLinkDispatch),
+            Arc::clone(&registrar) as Arc<dyn crate::outbound::OutboundRegistrar>,
+        );
+
+        feature.start().expect("first start");
+        assert_eq!(registrar.count(), 1);
+        feature.close().expect("first close");
+        assert_eq!(registrar.count(), 0);
+
+        feature.start().expect("restart after close");
+        assert_eq!(registrar.count(), 1);
+        feature.close().expect("second close");
+        assert_eq!(registrar.count(), 0);
+        feature.close().expect("close is idempotent after inner is taken");
     }
 }
