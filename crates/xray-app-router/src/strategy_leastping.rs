@@ -2,26 +2,19 @@
 //!
 //! 翻译自 `app/router/strategy_leastping.go`。
 //!
-//! 从 observer 拿到所有 alive 出站的 delay，返回 delay 最小的 tag。
-//! 无 observer 或 observer 无 alive 结果时返回空（交给 Balancer fallback）。
-//!
-//! 当 `health_ping.average` 可用时优先使用它（多次测量均值比单次 delay 更稳定）。
-//! 无 observer 或 observer 无 alive 结果时返回空（交给 Balancer fallback）。
+//! 与 Go 一致：只比 `OutboundStatus.delay`（ms）——`alive` 且 `delay < leastPing`
+//! 即选中（初值 99999999，严格 `<` 故同值先到者胜）。`delay <= 0` 照常参与比较，
+//! `health_ping` 完全不参与。无命中选择时返回空（交给 Balancer fallback）。
 
 use std::sync::Arc;
-
-use xray_proto::xray::core::app::observatory::OutboundStatus;
 
 use crate::{
     balancing::{BalancingStrategy, ObservationProvider},
     error::RouterError,
 };
 
-/// 最小延迟负载均衡策略。
-/// 有效 RTT：优先 health_ping.average（多测量均值），回退 delay。
-fn effective_rtt(s: &OutboundStatus) -> i64 {
-    s.health_ping.as_ref().filter(|h| h.average > 0).map(|h| h.average).unwrap_or(s.delay)
-}
+/// Go `LeastPingStrategy.PickOutbound` 的初值：`leastPing := int64(99999999)`。
+const GO_LEAST_PING_INIT: i64 = 99_999_999;
 
 pub struct LeastPingStrategy {
     observer: Arc<dyn ObservationProvider>,
@@ -48,7 +41,7 @@ impl BalancingStrategy for LeastPingStrategy {
     fn pick_outbound(&self) -> Result<String, RouterError> {
         let obs = self.observer.get_observation()?;
         let mut best_tag = String::new();
-        let mut best_rtt: Option<i64> = None;
+        let mut least_ping = GO_LEAST_PING_INIT;
         for s in &obs.status {
             // ga1k：必须在候选集中（Go `outboundsList.contains(v.OutboundTag)`），
             // 候选为空 = 不限制（兼容旧调用方）。
@@ -56,14 +49,9 @@ impl BalancingStrategy for LeastPingStrategy {
             {
                 continue;
             }
-            // 仅考虑 alive 且有有效 delay（>0）
-            if !s.alive || s.delay <= 0 {
-                continue;
-            }
-            let rtt = effective_rtt(s);
-            if best_rtt.is_none() || rtt < best_rtt.expect("short-circuit is_none handled on left")
-            {
-                best_rtt = Some(rtt);
+            // Go：`v.Alive && v.Delay < leastPing`——不排除 delay <= 0，也不看 health_ping。
+            if s.alive && s.delay < least_ping {
+                least_ping = s.delay;
                 best_tag = s.outbound_tag.clone();
             }
         }
@@ -130,15 +118,37 @@ mod tests {
     }
 
     #[test]
-    fn test_health_ping_average_preferred_over_delay() {
-        // a: delay=50 but health_ping.average=200 → effective RTT=200
-        // b: delay=100 but health_ping.average=80  → effective RTT=80
-        // b should win because avg(80) < avg(200)
+    fn test_health_ping_average_ignored_on_delay_tie() {
+        // Go 只比 delay 且严格 `<` ⇒ 同 delay 先到者胜，health_ping.average 无影响。
+        // （旧实现按 average 比较，会因 b 的 average 更小而错选 b。）
         let obs = ObservationResult {
-            status: vec![status_with_hp("a", true, 50, 200), status_with_hp("b", true, 100, 80)],
+            status: vec![status_with_hp("a", true, 100, 50_000), status_with_hp("b", true, 100, 1)],
         };
         let s = LeastPingStrategy::new(Arc::new(FixedObs(obs)), vec![]);
+        assert_eq!(s.pick_outbound().unwrap(), "a");
+    }
+
+    #[test]
+    fn test_zero_delay_participates_like_go() {
+        // Go 不排除 delay <= 0：0 < 100 即选中（旧实现会跳过 a，错选 b）。
+        let obs = ObservationResult { status: vec![status("a", true, 0), status("b", true, 100)] };
+        let s = LeastPingStrategy::new(Arc::new(FixedObs(obs)), vec![]);
+        assert_eq!(s.pick_outbound().unwrap(), "a");
+    }
+
+    #[test]
+    fn test_negative_delay_wins_like_go() {
+        let obs = ObservationResult { status: vec![status("a", true, 0), status("b", true, -5)] };
+        let s = LeastPingStrategy::new(Arc::new(FixedObs(obs)), vec![]);
         assert_eq!(s.pick_outbound().unwrap(), "b");
+    }
+
+    #[test]
+    fn test_delay_at_go_sentinel_not_selected() {
+        // Go `leastPing` 初值 99999999 且严格 `<` ⇒ 恰等于该值的节点永不入选（返回空串）。
+        let obs = ObservationResult { status: vec![status("a", true, 99_999_999)] };
+        let s = LeastPingStrategy::new(Arc::new(FixedObs(obs)), vec![]);
+        assert!(matches!(s.pick_outbound(), Err(RouterError::EmptyBalancerResult)));
     }
 
     #[test]
