@@ -289,6 +289,15 @@ impl BurstObserver {
         if let Some(h) = g.take() {
             let _ = h.shutdown.send(true);
         }
+        drop(g);
+        // GH #579：调度任务退出后条目滞留生命周期集 → 每次 start/stop 循环留一条。
+        // 这里收一次，滞留恒 ≤1（本轮退出的条目由下一次 stop 收）。
+        for err in self.fx.try_reap() {
+            tracing::warn!(
+                target: "xray_app_observatory",
+                "burst healthping scheduler task ended abnormally: {err}"
+            );
+        }
     }
 
     /// 是否已启动 scheduler。
@@ -623,6 +632,32 @@ mod tests {
         obs.clone().start_scheduler(s, e); // 第二次无副作用
         assert!(obs.is_scheduler_running());
         obs.stop_scheduler();
+    }
+
+    /// GH #579：反复 start/stop scheduler 不得让完成条目在生命周期集上累积
+    /// （`stop_scheduler` 收一次 ⇒ 滞留恒 ≤1，不随轮数增长）。
+    #[tokio::test]
+    async fn repeated_start_stop_scheduler_leaves_no_unreaped_backlog() {
+        let obs = observer_with_interval(2, 60_000_000_000);
+        let s: TagSelector = Arc::new(|| vec!["a".to_string()]);
+        let e: Arc<dyn ProbeExecutor> = Arc::new(FixedProbeExecutor::new());
+        for _ in 0..5 {
+            obs.clone().start_scheduler(s.clone(), e.clone());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            obs.stop_scheduler();
+        }
+        // stop 是协作取消：任务在下一个 select 点退出。
+        for _ in 0..200 {
+            if obs.fx.in_flight() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(obs.fx.in_flight(), 0, "stop 后不得残留任务");
+        let backlog = obs.fx.counts().completed_unreaped;
+        assert!(backlog <= 1, "完成条目至多留 1 条（本轮退出的），实余 {backlog}");
+        obs.stop_scheduler();
+        assert_eq!(obs.fx.counts().completed_unreaped, 0, "幂等 stop 后集合必须收割干净");
     }
 
     #[test]
