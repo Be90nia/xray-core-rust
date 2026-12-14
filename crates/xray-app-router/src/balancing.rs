@@ -170,7 +170,6 @@ impl BalancingStrategy for RoundRobinStrategy {
 pub struct Balancer {
     selectors: Vec<String>,
     strategy: Arc<dyn BalancingStrategy>,
-    #[allow(dead_code)] // Go Balancer 装配面字段：构造注入 ohm 保依赖完整，当前 pick 路径未消费
     ohm: Arc<dyn OutboundHandlerSelector>,
     fallback_tag: String,
     override_target: Override,
@@ -232,63 +231,74 @@ impl Balancer {
         &self.override_target
     }
 
-    /// PickOutbound：override > strategy > fallback。
+    /// PickOutbound：select > override > strategy > fallback。
     ///
     /// 对应 Go `Balancer.PickOutbound`。
     pub fn pick_outbound(&self) -> Result<String, RouterError> {
         self.pick_outbound_with_key(0)
     }
 
-    /// 带 key 的 PickOutbound：override > strategy(with key) > fallback。
+    /// 带 key 的 PickOutbound：select > override > strategy(with key) > fallback。
     ///
     /// key 仅对 override=空且策略支持 `pick_outbound_with_key` 的策略生效。
     /// 当前用于 LeastLoadStrategy ConsistentHashing 模式：同一 key 命中同一 tag，
     /// 实现 session-affinity。`key=0` 等价于 `pick_outbound()`（默认 trait 方法路径）。
     pub fn pick_outbound_with_key(&self, key: u64) -> Result<String, RouterError> {
+        // GH #105：Go `Balancer.PickOutbound`（balancing.go:96-103）**先** `SelectOutbounds()`，
+        // 失败即 fallback/Err，override 在其后才判——override 命中不得掩盖选择器失败。
+        // 候选本身由策略自取（Rust 策略 trait 不带 candidates 参数），此处只做失败前置校验。
+        // shortcut: 每次 pick 因此 select 两次；若 select 成为热点或需与 Go 的单一快照
+        // 严格一致，给 `BalancingStrategy` 加 candidates 参数一并下沉。
+        if let Err(e) = self.ohm.select_outbounds(&self.selectors) {
+            let reason = format!("select outbounds failed: {e}");
+            return self.fallback_or_fail(reason, e);
+        }
         let ov = self.override_target.get();
         if !ov.is_empty() {
             return Ok(ov);
         }
         match self.strategy.pick_outbound_with_key(key) {
             Ok(tag) if !tag.is_empty() => Ok(tag),
-            err => {
-                // selector/策略出错（Err）或返回空 tag 均走 fallback（Go balancing.go:96-119
-                // 的两个 fallback 分支）。
-                //
-                // epyge：fallback 日志必须带**原因**——原先只记 `fallback=<tag>`，
-                // 运维只知道「回退」不知「为何」（哪个候选 dead / 策略报了什么）。
-                // 三类可区分原因：
-                // ① 策略执行失败（Err，非 EmptyBalancerResult）→ 带策略错误文本；
-                // ② 候选全部不可用/被拒（EmptyBalancerResult 或空 tag）→ 带候选数；
-                // ③ fallback 未配置 → 不是降级而是硬失败（错误上抛 + error 日志）。
-                let reason = match &err {
-                    Err(RouterError::EmptyBalancerResult) | Ok(_) => {
-                        format!("no candidate available (candidates={})", self.selectors.len())
-                    },
-                    Err(e) => format!("strategy failed: {e}"),
-                };
-                if self.fallback_tag.is_empty() {
-                    // fallback 未配置 ⇒ 无降级可言，本次是硬失败：原因写进日志并
-                    // 留存（错误值保持原样上抛，不改既有错误契约）。
-                    let reason = format!("fallback tag not configured: {reason}");
-                    *self.last_reason.write() = Some(reason.clone());
-                    tracing::error!(reason = %reason, "balancer fallback unavailable");
-                    return Err(match err {
-                        Ok(_) => RouterError::EmptyBalancerResult,
-                        Err(e) => e,
-                    });
-                }
-                self.fallback_count.fetch_add(1, Ordering::Relaxed);
-                *self.last_reason.write() = Some(reason.clone());
-                // 降级 = warn（不是错误，但必须可见：流量走了非预期路径）。
-                tracing::warn!(
-                    fallback = %self.fallback_tag,
-                    reason = %reason,
-                    "balancer fallback"
-                );
-                Ok(self.fallback_tag.clone())
+            Err(e) => {
+                // ① 策略执行失败（Err，非 EmptyBalancerResult）→ 带策略错误文本。
+                self.fallback_or_fail(format!("strategy failed: {e}"), e)
+            },
+            Ok(_) => {
+                // ② 候选全部不可用/被拒（EmptyBalancerResult 或空 tag）→ 带候选数。
+                self.fallback_or_fail(
+                    format!("no candidate available (candidates={})", self.selectors.len()),
+                    RouterError::EmptyBalancerResult,
+                )
             },
         }
+    }
+
+    /// Go `Balancer.PickOutbound` 的两条 fallback 分支（balancing.go:97-101 / 113-118）：
+    /// `fallback_tag` 非空即降级（计数 + warn 日志），否则按 `hard_err` 硬失败。
+    ///
+    /// epyge：fallback 日志必须带**原因**——原先只记 `fallback=<tag>`，运维只知道
+    /// 「回退」不知「为何」（哪个候选 dead / 策略报了什么）。未配置 fallback 时
+    /// 不是降级而是硬失败（原因写进日志并留存，错误值保持原样上抛）。
+    fn fallback_or_fail(
+        &self,
+        reason: String,
+        hard_err: RouterError,
+    ) -> Result<String, RouterError> {
+        if self.fallback_tag.is_empty() {
+            let reason = format!("fallback tag not configured: {reason}");
+            *self.last_reason.write() = Some(reason.clone());
+            tracing::error!(reason = %reason, "balancer fallback unavailable");
+            return Err(hard_err);
+        }
+        self.fallback_count.fetch_add(1, Ordering::Relaxed);
+        *self.last_reason.write() = Some(reason.clone());
+        // 降级 = warn（不是错误，但必须可见：流量走了非预期路径）。
+        tracing::warn!(
+            fallback = %self.fallback_tag,
+            reason = %reason,
+            "balancer fallback"
+        );
+        Ok(self.fallback_tag.clone())
     }
 
     /// 显式覆盖目标。
@@ -459,6 +469,14 @@ mod tests {
         }
     }
 
+    /// 选择器失败的 stub（Go `Balancer.SelectOutbounds` 返回 error 的路径）。
+    struct FailingSelector;
+    impl OutboundHandlerSelector for FailingSelector {
+        fn select_outbounds(&self, _selectors: &[String]) -> Result<Vec<String>, RouterError> {
+            Err(RouterError::NotHandlerSelector)
+        }
+    }
+
     /// epyge：策略失败而落 fallback 时，原因必须带策略错误文本（原先只记
     /// `fallback=<tag>`，运维看不到「为何回退」）。
     #[test]
@@ -562,6 +580,113 @@ mod tests {
         );
         b.set_override_target("override-out");
         assert_eq!(b.pick_outbound().unwrap(), "override-out");
+    }
+
+    /// GH #105：Go `Balancer.PickOutbound`（balancing.go:96-103）先 `SelectOutbounds()`，
+    /// 失败即 fallback —— override 已设也不得掩掉选择器错误。
+    #[test]
+    fn test_balancer_selector_error_falls_back_despite_override() {
+        let b = Balancer::new(
+            vec!["a".into()],
+            Arc::new(FixedStrategy("strategy-out".into())),
+            Arc::new(FailingSelector),
+            "fallback",
+        );
+        b.set_override_target("override-out");
+        assert_eq!(b.pick_outbound().unwrap(), "fallback");
+        assert_eq!(b.fallback_count(), 1, "选择器失败也走降级");
+        let reason = b.last_fallback_reason().expect("fallback 必须留原因");
+        assert!(reason.contains("select outbounds failed"), "原因须标明选择器失败：{reason}");
+    }
+
+    /// GH #105 同路径的另一半：选择器失败且无 fallback ⇒ 硬失败（override 也不救）。
+    #[test]
+    fn test_balancer_selector_error_without_fallback_errors_despite_override() {
+        let b = Balancer::new(
+            vec!["a".into()],
+            Arc::new(FixedStrategy("strategy-out".into())),
+            Arc::new(FailingSelector),
+            "",
+        );
+        b.set_override_target("override-out");
+        assert!(matches!(b.pick_outbound(), Err(RouterError::NotHandlerSelector)));
+        assert_eq!(b.fallback_count(), 0, "未发生降级 ⇒ 计数不得增");
+    }
+
+    /// 候选校验通过后 override 仍胜出（Go balancing.go:104-107 的顺序）。
+    #[test]
+    fn test_balancer_override_after_candidates_selected() {
+        let b = Balancer::new(
+            vec!["a".into()],
+            Arc::new(FixedStrategy("strategy-out".into())),
+            Arc::new(SimpleSelector::from_tags(["a"])),
+            "",
+        );
+        b.set_override_target("override-out");
+        assert_eq!(b.pick_outbound().unwrap(), "override-out");
+    }
+
+    /// GH #105 端到端：真实 balancer 配置走 `Router::init` → `override_balancer`
+    /// → `pick_route`。选择器失败且配了 fallbackTag ⇒ 走 fallback；未配 ⇒ 硬失败；
+    /// 两条结论都不因 override 已设而改变（Go balancing.go:96-103）。
+    #[test]
+    fn test_router_real_config_selector_error_precedes_override() {
+        use xray_proto::xray::{
+            app::router::{BalancingRule, Config, RoutingRule, routing_rule::TargetTag},
+            common::geodata::{Domain, DomainRule, domain::Type as DomainType},
+        };
+
+        fn domain_rule_to(balancer_tag: &str) -> RoutingRule {
+            RoutingRule {
+                target_tag: Some(TargetTag::BalancingTag(balancer_tag.into())),
+                domain: vec![DomainRule {
+                    value: Some(xray_proto::xray::common::geodata::domain_rule::Value::Custom(
+                        Domain {
+                            r#type: DomainType::Full as i32,
+                            value: "x.test".into(),
+                            attribute: vec![],
+                        },
+                    )),
+                }],
+                ..Default::default()
+            }
+        }
+
+        fn balancing_rule(fallback_tag: &str) -> BalancingRule {
+            BalancingRule {
+                tag: "bl".into(),
+                outbound_selector: vec!["a".into()],
+                strategy: "roundrobin".into(),
+                strategy_settings: None,
+                fallback_tag: fallback_tag.into(),
+            }
+        }
+
+        let ctx = crate::RoutingData::new().with_target_domain("x.test");
+
+        // ① 有 fallbackTag：选择器失败 → 降级到 fallback（override 已设 "pinned"）。
+        let cfg = Config {
+            balancing_rule: vec![balancing_rule("fb")],
+            rule: vec![domain_rule_to("bl")],
+            ..Default::default()
+        };
+        let r = crate::Router::init(&cfg, Arc::new(FailingSelector), None, None).unwrap();
+        r.override_balancer("bl", "pinned").unwrap();
+        assert_eq!(
+            r.pick_route(&ctx).unwrap().outbound_tag,
+            "fb",
+            "选择器失败先于 override：走 fallback 而非 pinned"
+        );
+
+        // ② 无 fallbackTag：硬失败（既不是 override，也不是空 tag）。
+        let cfg = Config {
+            balancing_rule: vec![balancing_rule("")],
+            rule: vec![domain_rule_to("bl")],
+            ..Default::default()
+        };
+        let r = crate::Router::init(&cfg, Arc::new(FailingSelector), None, None).unwrap();
+        r.override_balancer("bl", "pinned").unwrap();
+        assert!(matches!(r.pick_route(&ctx), Err(RouterError::NotHandlerSelector)));
     }
 
     #[test]
