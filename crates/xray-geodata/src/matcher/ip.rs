@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1857,18 +1857,36 @@ impl IpRegistry {
         &self,
         rules: &[IpRule],
     ) -> Result<Arc<DynamicIPMatcher>, BuildIPMatcherError> {
+        self.build_ip_matcher_in(rules, &self.datadir)
+    }
+
+    /// 同 [`Self::build_ip_matcher`]，资产目录显式给定（对称
+    /// [`DomainRegistry::build_domain_matcher_in`](crate::matcher::domain::DomainRegistry::build_domain_matcher_in)）。
+    ///
+    /// 消费方自持 loader（router 注入 `GeoDataLoader::datadir`）时用（bd fgh81，
+    /// GH #196）；登记后 [`Self::reload`] 仍用同一目录重建。
+    pub fn build_ip_matcher_in(
+        &self,
+        rules: &[IpRule],
+        datadir: &Path,
+    ) -> Result<Arc<DynamicIPMatcher>, BuildIPMatcherError> {
         let _guard = self.sync.lock();
-        let factory = self.factory.current();
+        // 同目录复用当前世代工厂（热更共享资产缓存）；自定义目录另起一个同品工厂。
+        let factory = if datadir == self.datadir.as_path() {
+            self.factory.current()
+        } else {
+            Arc::new(IPSetFactory::new(datadir.to_path_buf()))
+        };
         let initial = build_with_factory(&factory, rules)?;
 
         let matcher =
-            Arc::new(DynamicIPMatcher::new(rules.to_vec(), initial, self.datadir.clone()));
+            Arc::new(DynamicIPMatcher::new(rules.to_vec(), initial, datadir.to_path_buf()));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.matchers.store(id, Arc::clone(&matcher));
         Ok(matcher)
     }
 
-    /// 用每个 matcher **自己的 rules** 重建（Go `IPRegistry.Reload`）。
+    /// 用每个 matcher **自己的 rules 与资产目录**重建（Go `IPRegistry.Reload`）。
     ///
     /// 失败语义：任一 matcher 重建失败 ⇒ 立即 `Err`，**不切换**任何快照与世代
     /// （Go 同：错误在切换循环之前返回）。
@@ -1876,14 +1894,23 @@ impl IpRegistry {
         let _guard = self.sync.lock();
         let registered = self.matchers.upgrade_all();
 
-        let factory = Arc::new(IPSetFactory::new(self.datadir.clone()));
+        // 目录分桶：`build_ip_matcher_in` 可登记自定义目录的 matcher，各自用本目录的
+        // 新一代工厂重建（否则会把自定义目录的 matcher 改读到注册表目录，静默换源）。
+        let mut factories: HashMap<PathBuf, Arc<IPSetFactory>> = HashMap::new();
         let mut reloaded = Vec::with_capacity(registered.len());
         for matcher in &registered {
+            let factory = factories
+                .entry(matcher.datadir.clone())
+                .or_insert_with(|| Arc::new(IPSetFactory::new(matcher.datadir.clone())))
+                .clone();
             reloaded.push((Arc::clone(matcher), build_with_factory(&factory, &matcher.rules)?));
         }
         for (matcher, fresh) in reloaded {
             matcher.replace(fresh);
         }
+        let factory = factories
+            .remove(&self.datadir)
+            .unwrap_or_else(|| Arc::new(IPSetFactory::new(self.datadir.clone())));
         self.factory.replace(factory);
         Ok(())
     }

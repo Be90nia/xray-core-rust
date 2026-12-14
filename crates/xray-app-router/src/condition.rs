@@ -268,10 +268,20 @@ impl IPMatcherCondition {
     /// `IP_REG` 登记后构造——`geoip:`/`ext:`/`ext-ip:` 在**构造期**从资产解析，
     /// 读资产失败即 `Err`（Go `BuildIPMatcher` 返 err ⇒ 规则构建失败拒启，
     /// 不退化成空集/全放行）。登记形态让 `IP_REG.reload()` 能就地换结果。
-    pub fn new(rules: Vec<IpRule>, as_type: IpMatchAsType) -> Result<Self, RouterError> {
-        let matcher = IP_REG
-            .build_ip_matcher(&rules)
-            .map_err(|e| RouterError::GeodataBuild(format!("build ip matcher: {e}")))?;
+    ///
+    /// `datadir` 与 domain 侧同口径：调用方注入的资产目录（`GeoDataLoader::datadir`）
+    /// 优先于全局 `get_asset_dir()`（bd fgh81，GH #196）。
+    pub fn new(
+        rules: Vec<IpRule>,
+        as_type: IpMatchAsType,
+        datadir: Option<&Path>,
+    ) -> Result<Self, RouterError> {
+        let built = match datadir {
+            Some(dir) => IP_REG.build_ip_matcher_in(&rules, dir),
+            None => IP_REG.build_ip_matcher(&rules),
+        };
+        let matcher =
+            built.map_err(|e| RouterError::GeodataBuild(format!("build ip matcher: {e}")))?;
         Ok(Self { matcher, as_type })
     }
 
@@ -1465,7 +1475,7 @@ mod tests {
                 reverse_match: false,
             })),
         };
-        let m = IPMatcherCondition::new(vec![rule], IpMatchAsType::Target).unwrap();
+        let m = IPMatcherCondition::new(vec![rule], IpMatchAsType::Target, None).unwrap();
         let hit = RoutingData::new().with_target_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
         let miss = RoutingData::new().with_target_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         assert!(m.apply(&hit));
