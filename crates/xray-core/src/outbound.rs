@@ -708,7 +708,14 @@ impl xray_app_commander::OutboundRuntime for ApiOutboundRuntime {
     }
 
     fn remove_outbound(&self, tag: &str) -> std::result::Result<(), String> {
-        if self.ohm.remove(tag) { Ok(()) } else { Err(format!("tag not found: {tag}")) }
+        // Go `outbound.Manager.RemoveHandler`（proxyman/outbound/outbound.go:130-145）：
+        // 空 tag 才报错（`common.ErrNoClue`），非空 tag 直接 `delete` ⇒ 不存在也返
+        // nil（幂等，GH #385）。
+        if tag.is_empty() {
+            return Err("not enough information for making a decision".to_string());
+        }
+        self.ohm.remove(tag);
+        Ok(())
     }
 
     fn list_outbound_tags(&self) -> Vec<String> {
@@ -2333,8 +2340,12 @@ async fn dispatch_dns_link(
             let mut decoder = DnsFrameDecoder::new();
             let mut frames = Vec::new();
             let mut buf = vec![0u8; 4096];
+            // 一个未成帧的字节流共享同一 deadline（Go dns.go:226/298 的同一个
+            // ActivityTimer：只在完整 ReadMessage 后 timer.Update）——逐次 read
+            // 重建超时 = 半帧滴灌无限续期（GH #276）。
+            let mut deadline = xray_frame::deadline::Budget::tokio().deadline(timeout);
             loop {
-                let n = match tokio::time::timeout(timeout, rh.read(&mut buf)).await {
+                let n = match deadline.timeout(rh.read(&mut buf)).await {
                     Ok(Ok(0)) | Err(_) => return, // EOF / idle 超时
                     Ok(Ok(n)) => n,
                     Ok(Err(e)) => {
@@ -2344,6 +2355,9 @@ async fn dispatch_dns_link(
                 };
                 frames.clear();
                 decoder.feed(&buf[..n], &mut frames);
+                if !frames.is_empty() {
+                    deadline = xray_frame::deadline::Budget::tokio().deadline(timeout);
+                }
                 for frame in frames.drain(..) {
                     let Ok(resp) = xray_proxy_dns::encode_tcp_dns_message(&frame) else {
                         continue;
@@ -2372,8 +2386,10 @@ async fn dispatch_dns_link(
     let request_loop = async move {
         let mut decoder = DnsFrameDecoder::new();
         let mut frames = Vec::new();
+        // 同上（Go dns.go:226/240）：半帧不续期，只有解出完整帧才重置 deadline。
+        let mut deadline = xray_frame::deadline::Budget::tokio().deadline(timeout);
         loop {
-            let mb = match tokio::time::timeout(timeout, link.reader.read_multi_buffer()).await {
+            let mb = match deadline.timeout(link.reader.read_multi_buffer()).await {
                 Ok(Ok(mb)) if !mb.is_empty() => mb,
                 Ok(Ok(_)) | Ok(Err(_)) | Err(_) => return, // EOF / idle 超时 / 断开
             };
@@ -2383,6 +2399,9 @@ async fn dispatch_dns_link(
             }
             frames.clear();
             decoder.feed(&chunk, &mut frames);
+            if !frames.is_empty() {
+                deadline = xray_frame::deadline::Budget::tokio().deadline(timeout);
+            }
             for query in frames.drain(..) {
                 if own_link {
                     // Go dns.go:242-247：自身流量原样转发（防环）。
@@ -3035,9 +3054,21 @@ pub(crate) fn build_dns_outbound_config(
     }
 
     // 新/旧规则载体按序追加（Go rules 优先，Rust rule 兼容在后）。
+    //
+    // 类型不符 = 配置写错：Go 侧 `Rules []*DNSOutboundRuleConfig` 的 json 反序列化
+    // 硬错，静默跳过则整段规则退化成「无条规则 → Direct 全匹配」（GH #282）。
     for key in ["rules", "rule"] {
-        let Some(serde_json::Value::Array(arr)) = v.get(key) else { continue };
-        for r in arr {
+        let Some(raw) = v.get(key) else { continue };
+        let arr = match raw {
+            // Go：`null` slice → nil，等价缺省。
+            serde_json::Value::Null => continue,
+            serde_json::Value::Array(arr) => arr,
+            other => return Err(format!("dns outbound: {key} must be an array, got {other}")),
+        };
+        for (i, r) in arr.iter().enumerate() {
+            if !r.is_object() {
+                return Err(format!("dns outbound: {key}[{i}] must be an object, got {r}"));
+            }
             config.rule.push(parse_dns_outbound_rule(r, &datadir, &loader)?);
         }
     }
@@ -7528,6 +7559,24 @@ mod tests {
         assert!(err.contains("rewritePort must be an integer"), "got: {err}");
     }
 
+    /// GH #282：`rules`/`rule` 键在场但类型不符必须拒启并点名（旧实现 `let
+    /// Some(Value::Array(..)) else { continue }` 静默跳过 ⇒ 无条规则 = Direct 全匹配）。
+    #[test]
+    fn dns_rules_type_mismatch_is_rejected() {
+        let err = build_dns_outbound_config(br#"{"rules": "x"}"#).unwrap_err();
+        assert!(err.contains("rules must be an array"), "got: {err}");
+
+        let err = build_dns_outbound_config(br#"{"rules": [1]}"#).unwrap_err();
+        assert!(err.contains("rules[0] must be an object"), "got: {err}");
+
+        let err = build_dns_outbound_config(br#"{"rule": {}}"#).unwrap_err();
+        assert!(err.contains("rule must be an array"), "got: {err}");
+
+        // `null` = Go nil slice，等价缺省，不拒。
+        let cfg = build_dns_outbound_config(br#"{"rules": null}"#).expect("null rules == absent");
+        assert!(cfg.rule.is_empty());
+    }
+
     /// alwc 验收 ③：未知键产生真实 tracing warn（WarnCapture 模式取自 xray-tls）；
     /// 已知键（双侧方言）不误报。
     #[test]
@@ -8170,6 +8219,117 @@ mod tests {
         assert_eq!(&acc[off + 2..off + 4], &0x2222u16.to_be_bytes());
         assert_eq!(l1, q1.len(), "frame1 length");
         assert_eq!(l2, q2.len(), "frame2 length");
+    }
+
+    /// GH #276：半帧滴灌不得给空闲窗续命——同一个未解出完整帧的字节流共享一个
+    /// deadline（Go dns.go:226/240：只在完整 `ReadMessage` 后 `timer.Update`）。
+    #[tokio::test]
+    async fn dns_tcp_half_frame_dribble_does_not_extend_idle_deadline() {
+        use xray_buf::{
+            io::{Reader as _, Writer as _},
+            multi::MultiBuffer,
+        };
+
+        let idle = std::time::Duration::from_millis(500);
+        let handler =
+            parse_dns_outbound_config(br#"{"rule":[{"action":"direct","qType":[1]}]}"#, idle)
+                .unwrap();
+        let bridge = DnsDispatchBridge::new(
+            "dns-dribble",
+            handler,
+            None,
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        // 半帧永不成帧 ⇒ 从不拨上游，dest 只需可解析。
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(9));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        // 每 100ms 滴一点：先发声明 64 字节的长度前缀，再逐字节滴 payload——
+        // 永不凑满一帧。持续 2s（远长于 idle 窗）并同时盯客户端读端收尾；
+        // 会话必须在**滴灌期间**关（≈idle 后）。「最后一次滴灌之后再等一个 idle
+        // 窗才关」= 每次 read 重建超时的旧行为（GH #276）。
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+        ticker.tick().await; // 吃掉 interval 的立即首拍
+        let start = std::time::Instant::now();
+        let mut closed_at = None;
+        let mut prefix_sent = false;
+        while start.elapsed() < std::time::Duration::from_millis(2000) {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let mut mb = MultiBuffer::new();
+                    if prefix_sent {
+                        mb.merge_bytes(&[0u8]);
+                    } else {
+                        // 长度前缀 0x0040 = 64 字节 payload，随后永不凑满。
+                        mb.merge_bytes(&[0u8, 0x40]);
+                        prefix_sent = true;
+                    }
+                    if up_w.write_multi_buffer(mb).await.is_err() {
+                        closed_at = Some(start.elapsed());
+                        break;
+                    }
+                },
+                r = dn_r.read_multi_buffer() => {
+                    assert!(
+                        r.is_err() || r.as_ref().is_ok_and(|mb| mb.is_empty()),
+                        "会话收尾前客户端读到过数据（半帧不该产出应答）"
+                    );
+                    closed_at = Some(start.elapsed());
+                    break;
+                },
+            }
+        }
+        let closed_at = closed_at.expect("会话必须在半帧滴灌期间收尾（GH #276）");
+        assert!(
+            closed_at <= std::time::Duration::from_millis(1200),
+            "空闲窗从总 deadline 起算（≈{idle:?}），不得被滴灌续到 {closed_at:?}"
+        );
+    }
+
+    /// 对照（同一修复不得误杀）：完整帧之间的间隔 < idle 窗时 deadline 每帧重置，
+    /// 会话继续服务（Go `timer.Update` 语义）。
+    #[tokio::test]
+    async fn dns_tcp_complete_frames_reset_idle_deadline() {
+        use xray_buf::{
+            io::{Reader as _, Writer as _},
+            multi::MultiBuffer,
+        };
+
+        let idle = std::time::Duration::from_secs(1);
+        // action=return → 直接回空响应，无需上游。
+        let handler = parse_dns_outbound_config(
+            br#"{"rule":[{"action":"return","qType":[1],"rCode":0}]}"#,
+            idle,
+        )
+        .unwrap();
+        let bridge = DnsDispatchBridge::new(
+            "dns-reset",
+            handler,
+            None,
+            Arc::new(xray_frame::PluginContext::for_plugin("dns")),
+            local_dialer(),
+        );
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(9));
+        let (mut up_w, mut dn_r) = spawn_dns_bridge(&bridge, &dest, None);
+
+        // 4 轮 × 400ms 间隔（总 1.6s > idle）：只有「每帧重置」才活得下来——
+        // 固定 deadline 的版本会在第 4 轮前收尾；单帧间隔 400ms 远小于 idle，
+        // 慢机器上也不会误判。
+        for id in 0..4u16 {
+            let query = dns_make_query(0x3000 + id, "keep.example.com", 1);
+            let framed = xray_proxy_dns::encode_tcp_dns_message(&query).unwrap();
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(&framed);
+            up_w.write_multi_buffer(mb).await.expect("write query frame");
+            let resp =
+                tokio::time::timeout(std::time::Duration::from_secs(2), dn_r.read_multi_buffer())
+                    .await
+                    .unwrap_or_else(|_| panic!("round {id}: 完整帧后 deadline 必须已重置"))
+                    .unwrap_or_else(|e| panic!("round {id}: read response: {e}"));
+            assert!(!resp.is_empty(), "round {id}: 必须有响应帧");
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
     }
 
     /// bd czwu③：freedom settings.userLevel 决定出站 DialBridge policy 档位
@@ -9150,5 +9310,21 @@ mod api_outbound_atomic_add {
         let err = runtime.add_outbound(&freedom_outbound("dup")).expect_err("dup must fail");
         assert!(err.contains("existing tag found"), "实得: {err}");
         assert!(ohm.get_handler("dup").is_some(), "首个 handler 仍在表内");
+    }
+
+    /// GH #385：非空 tag 的 RemoveOutbound 幂等（Go `RemoveHandler` 直接
+    /// `delete`，不存在也返 nil）；空 tag 才是错（Go `common.ErrNoClue`）。
+    #[tokio::test]
+    async fn remove_outbound_is_idempotent_for_unknown_tag() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let runtime = ApiOutboundRuntime::new(Arc::clone(&ohm));
+        runtime.add_outbound(&freedom_outbound("gone")).expect("add");
+        runtime.remove_outbound("gone").expect("remove existing");
+        assert!(ohm.get_handler("gone").is_none(), "handler 必须已被摘除");
+        runtime.remove_outbound("gone").expect("重复 remove 必须幂等（GH #385）");
+        runtime.remove_outbound("never-existed").expect("未知非空 tag 不得报错（GH #385）");
+
+        let err = runtime.remove_outbound("").expect_err("空 tag 必须报错");
+        assert!(err.contains("not enough information"), "Go ErrNoClue 文案，实得: {err}");
     }
 }

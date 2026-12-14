@@ -1129,10 +1129,17 @@ fn map_geodata_config(
     Ok(config)
 }
 
-/// 默认 asset 目录：`XRAY_LOCATION_ASSET` 或 std::env::temp_dir() + "xray-geodata"。
+/// 默认 geodata asset 目录：与 geodata/规则加载同一探测链
+/// （`xray.location.asset`/exe 目录 → `/usr/local/share/xray` → `/usr/share/xray`
+/// → `/opt/share/xray`，Windows 另含 exe 父目录），见
+/// [`xray_common::platform::get_asset_dir`]。
+///
+/// 旧实现取 `get_resource_path()`（只有 env/exe 目录）⇒ 非 Windows 上
+/// `/usr/local/share/xray` 里的 `.dat` 被判缺失（GH #418）。
 fn default_asset_dir() -> PathBuf {
-    xray_common::platform::get_resource_path()
+    xray_common::platform::get_asset_dir()
 }
+
 /// Version app 真实 factory：解析 `VersionConfig` JSON → [`xray_app_version::Config`]
 /// → [`xray_app_version::Version`] → [`VersionFeature`](xray_app_version::VersionFeature)。
 ///
@@ -1164,6 +1171,9 @@ fn version_factory() -> FeatureFactory {
 
 #[cfg(test)]
 mod tests {
+    /// `XRAY_LOCATION_ASSET` 是进程全局：本模块内读它的用例持同一把锁串行执行。
+    static ASSET_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// 回归钉子（审计 F2 / bd yubhp）：`register_all_transports` 之后，
     /// 五个 transport 的 unix 监听必须在注册表里可查——生产路径不得依赖
     /// e2e 测试的自注册。Windows 无 unix 监听面，跳过。
@@ -1334,6 +1344,7 @@ mod tests {
     /// 自动更新静默永不发生）。
     #[test]
     fn geodata_mapping_captures_cron_and_assets() {
+        let _env = ASSET_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = default_asset_dir();
         std::fs::create_dir_all(&dir).expect("asset dir should create");
         let asset_file = dir.join("xei2-test-geo.dat");
@@ -1352,6 +1363,34 @@ mod tests {
         assert_eq!(cfg.assets[0].file, "xei2-test-geo.dat");
 
         let _ = std::fs::remove_file(&asset_file);
+    }
+
+    /// GH #418：`default_asset_dir` 走 `get_asset_dir` 的完整回退链（旧实现只取
+    /// env/exe 目录 ⇒ 回退目录里的 `.dat` 被判缺失）。fixture：env 目录为空、
+    /// 其**父目录**有 `geoip.dat`，只有回退探测能命中。
+    ///
+    /// 仅 Windows：非 Windows 的回退链（`/usr/local/share/xray` 等）无法在测试里
+    /// 建目录，由 `xray_common::platform` 的回退链用例覆盖。
+    #[cfg(windows)]
+    #[test]
+    fn default_asset_dir_hits_geodata_fallback_dir() {
+        let _env = ASSET_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("xray-gh418-{}", std::process::id()));
+        let env_dir = root.join("bin");
+        std::fs::create_dir_all(&env_dir).expect("create env dir");
+        std::fs::write(root.join("geoip.dat"), b"probe").expect("write geodata probe");
+        let prev = std::env::var_os("XRAY_LOCATION_ASSET");
+        // SAFETY: 本模块内读该变量的用例都持 ASSET_ENV_LOCK ⇒ 无并发读写。
+        unsafe { std::env::set_var("XRAY_LOCATION_ASSET", &env_dir) };
+        let dir = super::default_asset_dir();
+        let hit = dir.join("geoip.dat").is_file();
+        match prev {
+            Some(p) => unsafe { std::env::set_var("XRAY_LOCATION_ASSET", p) },
+            None => unsafe { std::env::remove_var("XRAY_LOCATION_ASSET") },
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(dir, root, "env 目录无 .dat ⇒ 必须回退到父目录");
+        assert!(hit, "回退目录里的 geoip.dat 必须被认作存在（GH #418）");
     }
 
     /// GH #409：`geodata.outbound` 必须原样进运行时配置（装配期交给 Dispatcher

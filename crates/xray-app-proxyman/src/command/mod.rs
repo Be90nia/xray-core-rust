@@ -522,16 +522,21 @@ impl HandlerService for DefaultHandlerService {
         &self,
         req: RemoveOutboundRequest,
     ) -> Result<RemoveOutboundResponse, ProxymanError> {
+        // Go `outbound.Manager.RemoveHandler`（proxyman/outbound/outbound.go:130-145）：
+        // 空 tag 才报错（`common.ErrNoClue`），非空 tag 的 `delete` 不存在也返 nil
+        // （幂等，GH #385）。
+        if req.tag.is_empty() {
+            return Err(ProxymanError::NoClue);
+        }
         let provider = self
             .outbound_provider
             .as_ref()
             .ok_or_else(|| ProxymanError::Other("outbound provider not set".into()))?;
-        if provider.get_outbound(&req.tag).is_none() {
-            return Err(ProxymanError::HandlerNotFound(req.tag.clone()));
-        }
-        // 实际移除：委托 OutboundRemover
-        if let Some(remover) = &self.outbound_remover {
-            remover.remove_outbound_handler(&req.tag)?;
+        // 实际移除：委托 OutboundRemover（未知 tag = Go `delete` 的 no-op）
+        if provider.get_outbound(&req.tag).is_some() {
+            if let Some(remover) = &self.outbound_remover {
+                remover.remove_outbound_handler(&req.tag)?;
+            }
         }
         Ok(RemoveOutboundResponse {})
     }

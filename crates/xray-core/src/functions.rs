@@ -855,11 +855,14 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
         &self,
         req: RemoveOutboundRequest,
     ) -> Result<RemoveOutboundResponse, ProxymanError> {
-        if self.ohm.remove(&req.tag) {
-            Ok(RemoveOutboundResponse {})
-        } else {
-            Err(ProxymanError::HandlerNotFound(req.tag))
+        // Go `outbound.Manager.RemoveHandler`（proxyman/outbound/outbound.go:130-145）：
+        // 空 tag 才报错（`common.ErrNoClue`），非空 tag 直接 `delete` ⇒ 不存在也返
+        // nil（幂等，GH #385）。
+        if req.tag.is_empty() {
+            return Err(ProxymanError::NoClue);
         }
+        self.ohm.remove(&req.tag);
+        Ok(RemoveOutboundResponse {})
     }
 
     async fn alter_outbound(
