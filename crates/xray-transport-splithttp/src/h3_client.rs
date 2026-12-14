@@ -1143,8 +1143,12 @@ impl H3Conn {
                                         return;
                                     },
                                     None => {
+                                        // 上行干净结束 ≠ 下行结束：继续读响应。此处若
+                                        // 结束循环会 drop recv 半 → h3 发 STOP_SENDING，
+                                        // 服务端刚写的下行帧被重置（半关闭方向的尾巴丢失；
+                                        // GH #43 同族，CI 上 h3_stream_one_* 偶发空下行）。
                                         upload_finished = true;
-                                        None
+                                        continue;
                                     },
                                 }
                             },
