@@ -73,9 +73,8 @@ impl CronScheduler {
 
     /// 解析 cron 表达式并返回距当前时间下一次触发的 Duration。
     ///
-    /// 只认尚未越过的整分界（恰在分界瞬间返回 0）——已越过的分界不补发，
-    /// 对齐 Go robfig/cron Next 语义。失败原因：字段数 !=5 / 字段超范围 /
-    /// token 无效。
+    /// 只认严格晚于当前时间的整分界（恰在分界瞬间返回下一分界）——对齐 Go
+    /// robfig/cron Next 语义。失败原因：字段数 !=5 / 字段超范围 / token 无效。
     pub fn next_fire_in(&self, expr: &str) -> Result<Duration, GeodataError> {
         let sched = parse_cron(expr)?;
         // 713x6：挂钟取自注入时钟。
@@ -262,21 +261,23 @@ impl TestScheduleHandle {
 
 /// 纯函数核：从给定 `now` 找下一个触发的整分界，返回距 `now` 的 Duration。
 ///
-/// 搜索起点 = **注入 `now` 的整分界**（不读真实挂钟，纯函数可测）。只认尚未
-/// 越过的分界（`t >= now`，恰在分界瞬间返回 0）——当前分界已越过不补发，
-/// 对齐 Go robfig/cron Next 语义；同时根除旧实现「当前分界命中 → delay=0 →
-/// 同分界内连环补发自旋」（bd bf92 换 udf 执行面时修复：udf `after`
-/// 链继承旧计算会把自旋变成 condvar 连醒）。
+/// 搜索起点 = **严格晚于 `now` 的下一整分界**（`secs - secs % 60 + 60`，不读
+/// 真实挂钟，纯函数可测）——对齐 Go robfig/cron v3.0.1 `Next`：先
+/// `t.Add(1s - nanos)` 跳到严格未来的整秒，standard 5-field 秒字段恒 0，故
+/// 恰在分界瞬间也拿下一分界（`* * * * *` @12:00:00 返 60s，非 0）。这也根除
+/// 了旧实现「当前分界命中 → delay=0 → 同分界内连环补发自旋」（bd bf92 换 udf
+/// 执行面时修复：udf `after` 链继承旧计算会把自旋变成 condvar 连醒）。
 fn compute_next_fire_at(sched: &CronSchedule, now: SystemTime) -> Result<Duration, GeodataError> {
     let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = dur.as_secs();
-    let mut t = UNIX_EPOCH + Duration::from_secs(secs - secs % 60);
+    let mut t = UNIX_EPOCH + Duration::from_secs(secs - secs % 60 + 60);
     // cron 周=任意 + 日=任意 → 最长间隔 1 年 1 天，搜索上限取 1 年的分界数。
     for _ in 0..(60 * 24 * 366) {
         if sched.matches(t) {
-            if let Ok(delay) = t.duration_since(now) {
-                return Ok(delay);
-            }
+            // 起点恒严格大于 now 且只增不减，duration_since 不会失败。
+            return t
+                .duration_since(now)
+                .map_err(|_| GeodataError::InvalidCron("search start precedes now".into()));
         }
         t += Duration::from_secs(60);
     }
@@ -643,11 +644,25 @@ mod tests {
     }
 
     #[test]
-    fn next_fire_zero_only_at_exact_boundary() {
+    fn next_fire_at_exact_boundary_returns_next_minute() {
         let s = parse_cron("* * * * *").unwrap();
-        // 恰在分界瞬间（12:00:00.000）→ 立即触发一次（Go robfig Next 同形），
-        // 点火后重臂越过该分界，不会连环。
-        assert_eq!(compute_next_fire_at(&s, at(0)).unwrap(), Duration::from_secs(0));
+        // 恰在分界瞬间（12:00:00.000）→ robfig Next 先 Add(1s - nanos) 并要求
+        // 秒=0，故拿下一分界 12:01:00 = 60s（不是 0）。
+        assert_eq!(compute_next_fire_at(&s, at(0)).unwrap(), Duration::from_secs(60));
+        // 半分内 12:00:00.500 → 同一分界，剩 59.5s。
+        let half = at(0) + Duration::from_millis(500);
+        assert_eq!(compute_next_fire_at(&s, half).unwrap(), Duration::from_millis(59_500));
+        // 整分前 1ms → 下一分界 12:00:00，剩 1ms。
+        let just_before = at(0) - Duration::from_millis(1);
+        assert_eq!(compute_next_fire_at(&s, just_before).unwrap(), Duration::from_millis(1));
+        // 公开入口（注入 MockClock）同向量：@12:00:00.000 → 60s，
+        // @12:00:00.500 → 59.5s。
+        let mock = Arc::new(MockClock::new());
+        mock.advance(Duration::from_secs(20_707 * 86_400 + 12 * 3_600));
+        let sched = CronScheduler::with_clock(mock.clone());
+        assert_eq!(sched.next_fire_in("* * * * *").unwrap(), Duration::from_secs(60));
+        mock.advance(Duration::from_millis(500));
+        assert_eq!(sched.next_fire_in("* * * * *").unwrap(), Duration::from_millis(59_500));
     }
 
     #[test]
