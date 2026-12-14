@@ -441,3 +441,157 @@ async fn reality_transport_via_vless_e2e() {
         h.abort();
     }
 }
+
+// --- Tests 6-8: REALITY + XHTTP mode dispatch（bd jf0f1） --------------------
+// 服务端 inbound 的 `xhttpSettings.mode` 钉死，客户端 vless outbound 走
+// reality+xhttp。修前 REALITY 拨号固定 `dial_reality_stream_one`（stream-one），
+// 显式 mode 被无视：服务端钉 packet-up 时，客户端的无 session GET 命中 hub 的
+// 第一道 mode 闸（handler.rs，Go hub.go:152-158）直接 400 ⇒ 场景 a 必失败。
+// reality 客户端指纹统一 `randomizednoalpn`（避开 btls transcript 已知问题，同
+// Test 5 注记）。
+
+/// 起一对 xhttp+reality 实例（服务端 mode 钉死 + 客户端 mode 可显式可省）跑 socks5 echo。
+///
+/// `client_mode = None` ⇒ 客户端不写 mode（走 auto 推断）。
+async fn reality_xhttp_echo(server_mode: &str, client_mode: Option<&str>, payload: &[u8]) {
+    use base64::Engine;
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let echo_addr = start_echo().await;
+    ensure_crypto_provider();
+
+    let server_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let server_public = PublicKey::from(&server_secret);
+    let priv_key_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_secret.to_bytes());
+    let pub_key_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_public.to_bytes());
+    let short_id_hex = "0123456789abcdef";
+
+    let server_reality: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{"network":"xhttp","security":"reality","realitySettings":{{"privateKey":"{priv_key_b64}","shortIds":["{short_id_hex}"],"serverNames":["localhost"],"dest":"127.0.0.1:{}"}},"xhttpSettings":{{"path":"/xh","mode":"{server_mode}"}}}}"#,
+        echo_addr.port()
+    ))
+    .unwrap();
+
+    let client_mode_field = match client_mode {
+        Some(m) => format!(r#","mode":"{m}""#),
+        None => String::new(),
+    };
+    let client_reality: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{"network":"xhttp","security":"reality","realitySettings":{{"serverName":"localhost","publicKey":"{pub_key_b64}","shortId":"{short_id_hex}","fingerprint":"randomizednoalpn"}},"xhttpSettings":{{"path":"/xh"{client_mode_field}}}}}"#
+    ))
+    .unwrap();
+
+    let (sports, _si, _so, sh) = start_full_retrying(1, |ports| {
+        let vless_port = ports[0];
+        let mut server_cfg = BuiltConfig::default();
+        server_cfg.inbounds.push(vless_inbound(vless_port, "vless-xhttp-reality-in"));
+        server_cfg.outbounds.push(freedom_outbound());
+        server_cfg.inbounds[0].stream_settings_json = Some(server_reality.clone());
+        server_cfg
+    })
+    .await;
+    let vless_port = sports[0];
+    tokio::time::sleep(TRANSPORT_WARMUP).await;
+
+    let (cports, _ci, _co, ch) = start_full_retrying(1, |ports| {
+        let socks_port = ports[0];
+        let mut client_cfg = BuiltConfig::default();
+        client_cfg.inbounds.push(socks_inbound(socks_port));
+        client_cfg.outbounds.push(vless_outbound(vless_port, client_reality.clone()));
+        client_cfg
+    })
+    .await;
+    let socks_port = cports[0];
+    tokio::time::sleep(TRANSPORT_WARMUP).await;
+
+    socks5_echo_round_trip(socks_port, echo_addr.port(), payload).await;
+
+    for h in sh.iter().chain(ch.iter()) {
+        h.abort();
+    }
+}
+
+/// 显式 mode `packet-up`（两侧同值）——修前 REALITY 无视该 mode 恒走 stream-one，
+/// 服务端 mode 闸回 400。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xhttp_reality_packet_up_mode_e2e() {
+    reality_xhttp_echo("packet-up", Some("packet-up"), b"hello xhttp reality packet-up").await;
+}
+
+/// 显式 mode `stream-one`（两侧同值）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xhttp_reality_stream_one_mode_e2e() {
+    reality_xhttp_echo("stream-one", Some("stream-one"), b"hello xhttp reality stream-one").await;
+}
+
+/// 客户端不写 mode（auto）——REALITY 的 auto 语义 = stream-one（Go dialer.go:333-340）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xhttp_reality_auto_mode_e2e() {
+    reality_xhttp_echo("stream-one", None, b"hello xhttp reality auto").await;
+}
+
+/// REALITY + `downloadSettings` + auto：Go 的 auto 语义推到 `stream-up`，下载侧
+/// 走自己的 reality 客户端（`downloadSettings.realitySettings`）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xhttp_reality_download_settings_auto_mode_e2e() {
+    use base64::Engine;
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let echo_addr = start_echo().await;
+    ensure_crypto_provider();
+
+    let server_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let server_public = PublicKey::from(&server_secret);
+    let priv_key_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_secret.to_bytes());
+    let pub_key_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_public.to_bytes());
+    let short_id_hex = "0123456789abcdef";
+
+    let server_reality: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{"network":"xhttp","security":"reality","realitySettings":{{"privateKey":"{priv_key_b64}","shortIds":["{short_id_hex}"],"serverNames":["localhost"],"dest":"127.0.0.1:{}"}},"xhttpSettings":{{"path":"/xh","mode":"stream-up"}}}}"#,
+        echo_addr.port()
+    ))
+    .unwrap();
+
+    let (sports, _si, _so, sh) = start_full_retrying(1, |ports| {
+        let vless_port = ports[0];
+        let mut server_cfg = BuiltConfig::default();
+        server_cfg.inbounds.push(vless_inbound(vless_port, "vless-xhttp-reality-ds-in"));
+        server_cfg.outbounds.push(freedom_outbound());
+        server_cfg.inbounds[0].stream_settings_json = Some(server_reality.clone());
+        server_cfg
+    })
+    .await;
+    let vless_port = sports[0];
+    tokio::time::sleep(TRANSPORT_WARMUP).await;
+
+    let client_reality: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{"network":"xhttp","security":"reality","realitySettings":{{"serverName":"localhost","publicKey":"{pub_key_b64}","shortId":"{short_id_hex}","fingerprint":"randomizednoalpn"}},"xhttpSettings":{{"path":"/xh","downloadSettings":{{"address":"127.0.0.1","port":{vless_port},"network":"xhttp","security":"reality","realitySettings":{{"serverName":"localhost","publicKey":"{pub_key_b64}","shortId":"{short_id_hex}","fingerprint":"randomizednoalpn"}},"splithttpSettings":{{"path":"/xh"}}}}}}}}"#
+    ))
+    .unwrap();
+
+    let (cports, _ci, _co, ch) = start_full_retrying(1, |ports| {
+        let socks_port = ports[0];
+        let mut client_cfg = BuiltConfig::default();
+        client_cfg.inbounds.push(socks_inbound(socks_port));
+        client_cfg.outbounds.push(vless_outbound(vless_port, client_reality.clone()));
+        client_cfg
+    })
+    .await;
+    let socks_port = cports[0];
+    tokio::time::sleep(TRANSPORT_WARMUP).await;
+
+    socks5_echo_round_trip(
+        socks_port,
+        echo_addr.port(),
+        b"hello xhttp reality downloadSettings stream-up",
+    )
+    .await;
+
+    for h in sh.iter().chain(ch.iter()) {
+        h.abort();
+    }
+}

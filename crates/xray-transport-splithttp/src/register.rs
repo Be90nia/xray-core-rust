@@ -15,11 +15,10 @@ use xray_transport::{
     ignore_already_exists,
     listener_registry::{TransportListenFn, register_transport_listener},
     sockopt::SocketOptions,
-    system_dialer::dial_system,
 };
 
 use crate::{
-    client::{DefaultDialerClient, DialTarget},
+    client::{DefaultDialerClient, DialTarget, RealityDial},
     config::{
         Config, PLACEMENT_AUTO, PLACEMENT_BODY, PLACEMENT_COOKIE, PLACEMENT_HEADER, PLACEMENT_PATH,
         PLACEMENT_QUERY, PLACEMENT_QUERY_IN_HEADER,
@@ -261,123 +260,94 @@ async fn dial_splithttp(
             )
         })?
     } else {
-        // REALITY xhttp: TCP → REALITY TLS handshake (u_client + session_id/auth_key
-        // 重写 + cert HMAC) → h2 直握手 stream-one。hyper-rustls 不知道 REALITY,
-        // 必须自己做完 TLS 握手再传 TLS 流给 `dial_reality_stream_one`。
-        // 对应 Go `splithttp/dialer.go::Dial` 在 `reality.UClient(conn, ...)` 闭包里
-        // 包 TCP 触发的同一行为，Rust 端拆分到 splithttp 路径专用。
-        if has_reality {
-            let tcp_conn = dial_system(dest, sockopt).await.map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("splithttp reality dial_system: {e}"),
-                )
-            })?;
-            let remote_addr = tcp_conn.remote_addr().ok().flatten();
-            let local_addr = tcp_conn.local_addr().ok().flatten();
-            // finalmask（bd dppv）：TCP 后、REALITY TLS 前（Go dialContext 层序）。
-            let tcp_conn =
-                xray_transport::finalmask::wrap_conn_client_into_connection(&tcpmask, tcp_conn)?;
-            let tls_stream =
-                xray_reality::register::handshake_over(tcp_conn, settings).await.map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        format!("splithttp reality handshake: {e}"),
-                    )
-                })?;
-            let remote =
-                remote_addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
-            let local = local_addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
-            // base_uri 必须拼 config.path — 否则 splithttp request URL 是 host/ 而不是 host/path,
-            // 服务端 REALITY handler 找不到 path 返回 404（fix-reality-xhttp-11 子代理 25min
-            // 调研结论）。 用 normalized_path() 自动补前导 / + 加末尾 /，与 dial() 函数
-            // (line 314-318) 对齐。
-            let base_uri = format!("{scheme}://{host}{path}", path = config.normalized_path());
-            let session_id = String::new();
-            dialer::dial_reality_stream_one(tls_stream, remote, local, base_uri, session_id, config)
-                .await
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        format!("splithttp reality stream-one: {e}"),
-                    )
-                })?
-        } else {
-            // HTTP/1.1 / HTTP/2 path（hyper + hyper-rustls）。
-            // Bug A: TCP 必须恒拨 `dest`，URL authority（config.host）仅作 Host 头；
-            // 否则域名前置（home.begonia92.top→CF→sg-argo.yzswgroup.top）会连接
-            // 到错误边缘（实测 CF argo 直连 h2 GET 不回包→挂死）。
-            // Bug B: 第 5 个参数是 `has_reality`，不是 `has_tls`——否则无显式 mode 的
-            // TLS 节点（vmess+xhttp）被错判 stream-one → 服务器 400 拒绝。
-            let dial_target = DialTarget {
-                host: dest.address().to_string(),
+        // HTTP/1.1 / HTTP/2 path（hyper + hyper-rustls；REALITY 走自己的 connector）。
+        // Bug A: TCP 必须恒拨 `dest`，URL authority（config.host）仅作 Host 头；
+        // 否则域名前置（home.begonia92.top→CF→sg-argo.yzswgroup.top）会连接
+        // 到错误边缘（实测 CF argo 直连 h2 GET 不回包→挂死）。
+        // Bug B: 第 5 个参数是 `has_reality`，不是 `has_tls`——否则无显式 mode 的
+        // TLS 节点（vmess+xhttp）被错判 stream-one → 服务器 400 拒绝。
+        let dial_target = DialTarget {
+            host: dest.address().to_string(),
+            port: dest.port().value(),
+            sni: settings
+                .security_json
+                .as_ref()
+                .and_then(|j| j.get("serverName").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string(),
+            sockopt: sockopt.clone(),
+        };
+        // bd vkirx①（lf51l 已清）：此前的握手前 RTT 探针（`resolve_rtt` 一次性
+        // TCP）就是抓包看到的「stream-one 每会话多 1 条零字节 TCP」（Rust 2 条 vs
+        // Go 1 条）的唯一来源；阶梯撤掉后它零消费者，已整体删除（Go 本无此机制）。
+        // xmux 接线（bd s42cg）：Go `getHTTPClient`（dialer.go:47-79）经
+        // `globalDialerMap` + `XmuxManager.GetXmuxClient` **复用** HTTP 客户端；
+        // Rust 侧此前每拨现建（dialer.rs 对 mux:: 零引用）⇒ 每条代理连接一条新
+        // TCP。接线后：客户端按 xmux 五维判定从池里取（新建 ≤ maxConnections，
+        // 之后按 maxConcurrency 随机选），复用即**复用底层 TCP 连接**。
+        let (client, lease) = {
+            let xmux_config = config.xmux.clone().unwrap_or_default();
+            let key = crate::mux::xmux_manager_key(
+                dest,
+                &[
+                    &settings.security,
+                    &security_json_key,
+                    &transport_json_key,
+                    &sockopt_json_key,
+                    &finalmask_json_key,
+                ],
+            );
+            // REALITY（bd jf0f1）：握手下沉到出站 connector（Go `dialContext` 内
+            // `reality.UClient` 等价物）——其后的 HTTP 客户端、mode 分发与 xmux
+            // 池与 TLS 路径同一条代码。修前 REALITY 恒走
+            // `dial_reality_stream_one` stream-one，显式 mode 被无视（服务端钉
+            // packet-up 时 hub 的 mode 闸直接 400）。
+            let pool_reality = has_reality.then(|| RealityDial {
+                host: Arc::from(dest.address().to_string().as_str()),
                 port: dest.port().value(),
-                sni: settings
-                    .security_json
-                    .as_ref()
-                    .and_then(|j| j.get("serverName").and_then(|v| v.as_str()))
-                    .unwrap_or("")
-                    .to_string(),
+                settings: Arc::new(settings.clone()),
+                tcpmask: Some(Arc::clone(&tcpmask)),
                 sockopt: sockopt.clone(),
-            };
-            // bd vkirx①（lf51l 已清）：此前的握手前 RTT 探针（`resolve_rtt` 一次性
-            // TCP）就是抓包看到的「stream-one 每会话多 1 条零字节 TCP」（Rust 2 条 vs
-            // Go 1 条）的唯一来源；阶梯撤掉后它零消费者，已整体删除（Go 本无此机制）。
-            // xmux 接线（bd s42cg）：Go `getHTTPClient`（dialer.go:47-79）经
-            // `globalDialerMap` + `XmuxManager.GetXmuxClient` **复用** HTTP 客户端；
-            // Rust 侧此前每拨现建（dialer.rs 对 mux:: 零引用）⇒ 每条代理连接一条新
-            // TCP。接线后：客户端按 xmux 五维判定从池里取（新建 ≤ maxConnections，
-            // 之后按 maxConcurrency 随机选），复用即**复用底层 TCP 连接**。
-            let (client, lease) = {
-                let xmux_config = config.xmux.clone().unwrap_or_default();
-                let key = crate::mux::xmux_manager_key(
-                    dest,
-                    &[
-                        &settings.security,
-                        &security_json_key,
-                        &transport_json_key,
-                        &sockopt_json_key,
-                        &finalmask_json_key,
-                    ],
-                );
-                let pool_config = config.clone();
-                let pool_tcpmask = Arc::clone(&tcpmask);
-                let pool_security_json = settings.security_json.clone();
-                let manager = crate::mux::H2_MANAGERS.get_or(&key, || {
-                    Arc::new(crate::mux::XmuxManager::new(xmux_config, move || {
-                        Arc::new(DefaultDialerClient::new(
+            });
+            let pool_config = config.clone();
+            let pool_tcpmask = Arc::clone(&tcpmask);
+            let pool_security_json = settings.security_json.clone();
+            let manager = crate::mux::H2_MANAGERS.get_or(&key, || {
+                Arc::new(crate::mux::XmuxManager::new(xmux_config, move || {
+                    Arc::new(match pool_reality.clone() {
+                        Some(reality) => {
+                            DefaultDialerClient::new_reality(pool_config.clone(), reality)
+                        },
+                        None => DefaultDialerClient::new(
                             pool_config.clone(),
                             rustls_config.clone(),
                             dial_target.clone(),
                             fingerprint,
                             pool_security_json.clone(),
                             Some(Arc::clone(&pool_tcpmask)),
-                        ))
-                    }))
-                });
-                // POST 侧轮换句柄（Go `dialer.go:515` `getHTTPClient`）——packet-up 泵
-                // 在 `hMaxRequestTimes` 耗尽 / `hMaxReusableSecs` 过期时换一条同源
-                // 客户端（GET 下载流留在原连接上）。
-                let lease = manager.lease_provider();
-                (manager.get_xmux_client(), lease)
-            };
-            dialer::dial(
-                client,
-                Some(lease),
-                download_side.as_ref(),
-                config,
-                scheme,
-                &host,
-                has_reality,
-            )
-            .await
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("splithttp dial failed: {e}"),
-                )
-            })?
-        }
+                        ),
+                    })
+                }))
+            });
+            // POST 侧轮换句柄（Go `dialer.go:515` `getHTTPClient`）——packet-up 泵
+            // 在 `hMaxRequestTimes` 耗尽 / `hMaxReusableSecs` 过期时换一条同源
+            // 客户端（GET 下载流留在原连接上）。
+            let lease = manager.lease_provider();
+            (manager.get_xmux_client(), lease)
+        };
+        dialer::dial(
+            client,
+            Some(lease),
+            download_side.as_ref(),
+            config,
+            scheme,
+            &host,
+            has_reality,
+        )
+        .await
+        .map_err(|e| {
+            io::Error::new(io::ErrorKind::ConnectionRefused, format!("splithttp dial failed: {e}"))
+        })?
     };
 
     // finalmask 已在各拨号分支内（TCP 后、TLS 前）套上（bd dppv）；h3/QUIC 无
@@ -506,14 +476,27 @@ async fn build_download_side(
             sni: sni.clone(),
             sockopt: sockopt.clone(),
         };
-        dialer::DownloadClient::H2(Arc::new(DefaultDialerClient::new(
-            dl_config.clone(),
-            rustls_config,
-            dial_target,
-            fingerprint,
-            stream.security_json.clone(),
-            Some(Arc::clone(&dl_tcpmask)),
-        )))
+        // 下载侧自己的 security（Go `realityConfig2`）：REALITY 同样走
+        // `SplitConnector::Reality`（主路径同款，bd jf0f1）——否则 reality +
+        // downloadSettings + auto（mode = stream-up）会在下载侧握手失败。
+        let dl_reality = has_reality.then(|| RealityDial {
+            host: Arc::from(ds.destination.address().to_string().as_str()),
+            port: ds.destination.port().value(),
+            settings: Arc::new(stream.clone()),
+            tcpmask: Some(Arc::clone(&dl_tcpmask)),
+            sockopt: sockopt.clone(),
+        });
+        dialer::DownloadClient::H2(Arc::new(match dl_reality {
+            Some(reality) => DefaultDialerClient::new_reality(dl_config.clone(), reality),
+            None => DefaultDialerClient::new(
+                dl_config.clone(),
+                rustls_config,
+                dial_target,
+                fingerprint,
+                stream.security_json.clone(),
+                Some(Arc::clone(&dl_tcpmask)),
+            ),
+        }))
     };
 
     crate::hot_log!(

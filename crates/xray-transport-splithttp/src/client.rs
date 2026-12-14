@@ -120,20 +120,7 @@ impl TowerService<Uri> for DestTcpConnector {
         let tcpmask = self.tcpmask.clone();
         let sockopt = self.sockopt.clone();
         Box::pin(async move {
-            let tcp = xray_transport::sockopt::dial_client_tcp((host.as_ref(), port)).await?;
-            tcp.set_nodelay(true).ok();
-            // bd r5j96 客户端侧：缺省**不设置**下行 SO_RCVBUF（交 OS autotune；
-            // 显式 setsockopt 在两平台都是「关掉 autotune 并把窗钉在请求值」）。
-            xray_transport::sockopt::apply_client_dial_rcvbuf(&tcp)?;
-            xray_transport::sockopt::apply_explicit_receive_buffer_size(&tcp, &sockopt)?;
-            // finalmask（bd dppv）：TCP 后、TLS 前——首字节 = mask 头。
-            let conn: Box<dyn Connection> = match tcpmask.as_ref() {
-                Some(m) => xray_transport::finalmask::wrap_conn_client_into_connection(
-                    m,
-                    Box::new(TcpConnection::new(tcp)),
-                )?,
-                None => Box::new(TcpConnection::new(tcp)),
-            };
+            let conn = dial_masked_tcp(&host, port, &sockopt, tcpmask.as_ref()).await?;
             Ok(DestTcpStream(TokioIo::new(conn)))
         })
     }
@@ -205,7 +192,7 @@ pub type HyperClient = Client<SplitConnector, ReqBody>;
 /// ① `DefaultDialerClient::new` → hyper-util legacy Client **内部 spawn** 的
 ///    连接任务 + hyper h2 内部 `execute_h2_future`（ConnTask/Pipe/Send 任务，
 ///    hyper-util 把本 Executor 透传给 `hyper::client::conn::http2::Builder`）；
-/// ② `dialer::dial_reality_stream_one` → REALITY 直连路径的
+/// ② `dialer::dial_reality_stream_one` → REALITY 直连路径（非生产，见该函数文档）的
 ///    `http2::Builder::new(...)`——hyper 1.10 的 h2 client 在 handshake 末尾经
 ///    builder executor spawn ConnTask，运行期又 spawn 响应 body Pipe/Send 任务
 ///    （proto/h2/client.rs:192/556/566）——传 `TokioExecutor` 则全部落 untagged。
@@ -232,10 +219,13 @@ where
 ///   [`DestTcpConnector`] 恒拨 dest，TLS 由 hyper-rustls 完成。
 /// - [`SplitConnector::Btls`]：fingerprint 非空，TCP 后用 `xray_tls::utls::u_client` 完成 btls
 ///   真实浏览器指纹握手（对应 Go splithttp `dialContext` 的 `tls.UClient`）。
+/// - [`SplitConnector::Reality`]：`security=reality`，TCP 后用 REALITY 握手（对应 Go splithttp
+///   `dialContext` 的 `reality.UClient`）。
 #[derive(Clone)]
 pub enum SplitConnector {
     Rustls(HttpsConnector<DestTcpConnector>),
     Btls(BtlsDial),
+    Reality(RealityDial),
 }
 
 /// [`SplitConnector::Btls`] 分支的拨号参数（忽略 URI authority，恒拨 dest）。
@@ -259,6 +249,47 @@ pub struct BtlsDial {
     pub sockopt: xray_transport::sockopt::SocketOptions,
 }
 
+/// [`SplitConnector::Reality`] 分支的拨号参数（忽略 URI authority，恒拨 dest）。
+///
+/// REALITY 握手下沉到 connector 内完成（Go `splithttp/dialer.go::dialContext` 把
+/// `reality.UClient` 塞进 dialContext 的同形），其后的 HTTP 客户端、mode 分发与
+/// xmux 池与 TLS 路径完全共用一条代码——修前 REALITY 固定走 stream-one 直连路径，
+/// 显式 mode 被无视（服务端钉 packet-up 时 400）。
+#[derive(Clone)]
+pub struct RealityDial {
+    pub host: Arc<str>,
+    pub port: u16,
+    /// 握手配置来源：`handshake_over` 只消费其中的 `security_json`（realitySettings），
+    /// 按 `Arc` 共享——connector 每次新建连接都 clone 一次。
+    pub settings: Arc<xray_transport::dialer::StreamSettings>,
+    pub tcpmask: Option<Arc<xray_transport::finalmask::TcpmaskManager>>,
+    pub sockopt: xray_transport::sockopt::SocketOptions,
+}
+
+/// TCP 层（dest 恒拨 + 客户端 rcvbuf 语义 + finalmask）——三个 connector 分支共用。
+///
+/// Go `splithttp/dialer.go:127-134` dialContext 层序：拨 dest（忽略 URI authority）
+/// → 客户端 rcvbuf 语义（bd r5j96：缺省**不设置**下行 SO_RCVBUF，交 OS autotune）
+/// → finalmask WrapConnClient（首字节 = mask 头）。
+async fn dial_masked_tcp(
+    host: &str,
+    port: u16,
+    sockopt: &xray_transport::sockopt::SocketOptions,
+    tcpmask: Option<&Arc<xray_transport::finalmask::TcpmaskManager>>,
+) -> io::Result<Box<dyn Connection>> {
+    let tcp = xray_transport::sockopt::dial_client_tcp((host, port)).await?;
+    tcp.set_nodelay(true).ok();
+    xray_transport::sockopt::apply_client_dial_rcvbuf(&tcp)?;
+    xray_transport::sockopt::apply_explicit_receive_buffer_size(&tcp, sockopt)?;
+    match tcpmask {
+        Some(m) => xray_transport::finalmask::wrap_conn_client_into_connection(
+            m,
+            Box::new(TcpConnection::new(tcp)),
+        ),
+        None => Ok(Box::new(TcpConnection::new(tcp))),
+    }
+}
+
 /// [`SplitConnector`] 的统一 response 流。满足 hyper-util legacy Client 的
 /// Connect bound：`hyper::rt::Read/Write` + legacy `Connection` + Unpin + Send。
 ///
@@ -277,6 +308,9 @@ pub enum SplitStream {
         /// ALPN 协商出 `h2` 时 hyper 须走 HTTP/2（`Connected::negotiated_h2`）。
         alpn_h2: bool,
     },
+    /// REALITY 握手后的流（`RealityConnection`：tokio traits，用 `TokioIo` 桥到
+    /// hyper rt）。
+    Reality(TokioIo<Box<dyn Connection>>),
 }
 
 impl TowerService<Uri> for SplitConnector {
@@ -288,7 +322,7 @@ impl TowerService<Uri> for SplitConnector {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         match self {
             SplitConnector::Rustls(c) => c.poll_ready(cx),
-            SplitConnector::Btls(_) => Poll::Ready(Ok(())),
+            SplitConnector::Btls(_) | SplitConnector::Reality(_) => Poll::Ready(Ok(())),
         }
     }
 
@@ -302,27 +336,13 @@ impl TowerService<Uri> for SplitConnector {
                 let dial = dial.clone();
                 Box::pin(async move {
                     // Go dialContext：TCP 恒拨出站 dest，忽略 URI authority。
-                    let tcp = xray_transport::sockopt::dial_client_tcp((
-                        dial.host.to_string(),
+                    let conn = dial_masked_tcp(
+                        &dial.host,
                         dial.port,
-                    ))
-                    .await?;
-                    tcp.set_nodelay(true).ok();
-                    // bd r5j96 客户端侧：缺省**不设置**下行 SO_RCVBUF（交 OS autotune；
-                    // 显式 setsockopt 在两平台都是「关掉 autotune 并把窗钉在请求值」）。
-                    xray_transport::sockopt::apply_client_dial_rcvbuf(&tcp)?;
-                    xray_transport::sockopt::apply_explicit_receive_buffer_size(
-                        &tcp,
                         &dial.sockopt,
-                    )?;
-                    // finalmask（bd dppv）：TCP 后、指纹 TLS 前——首字节 = mask 头。
-                    let conn: Box<dyn Connection> = match dial.tcpmask.as_ref() {
-                        Some(m) => xray_transport::finalmask::wrap_conn_client_into_connection(
-                            m,
-                            Box::new(TcpConnection::new(tcp)),
-                        )?,
-                        None => Box::new(TcpConnection::new(tcp)),
-                    };
+                        dial.tcpmask.as_ref(),
+                    )
+                    .await?;
                     let conn = xray_tls::utls::u_client(
                         conn,
                         &dial.sni,
@@ -335,6 +355,20 @@ impl TowerService<Uri> for SplitConnector {
                     // ALPN 协商结果决定 hyper 的 HTTP 版本（浏览器预设 [h2, http/1.1]）。
                     let alpn_h2 = ConnInterface::negotiated_protocol(&conn).await == "h2";
                     Ok(SplitStream::Btls { io: TokioIo::new(conn), alpn_h2 })
+                })
+            },
+            SplitConnector::Reality(dial) => {
+                let dial = dial.clone();
+                Box::pin(async move {
+                    let conn = dial_masked_tcp(
+                        &dial.host,
+                        dial.port,
+                        &dial.sockopt,
+                        dial.tcpmask.as_ref(),
+                    )
+                    .await?;
+                    let conn = xray_reality::register::handshake_over(conn, &dial.settings).await?;
+                    Ok(SplitStream::Reality(TokioIo::new(conn)))
                 })
             },
         }
@@ -350,6 +384,7 @@ impl hyper::rt::Read for SplitStream {
         match self.get_mut() {
             SplitStream::Rustls(s) => Pin::new(s).poll_read(cx, buf),
             SplitStream::Btls { io, .. } => Pin::new(io).poll_read(cx, buf),
+            SplitStream::Reality(io) => Pin::new(io).poll_read(cx, buf),
         }
     }
 }
@@ -363,6 +398,7 @@ impl hyper::rt::Write for SplitStream {
         match self.get_mut() {
             SplitStream::Rustls(s) => Pin::new(s).poll_write(cx, buf),
             SplitStream::Btls { io, .. } => Pin::new(io).poll_write(cx, buf),
+            SplitStream::Reality(io) => Pin::new(io).poll_write(cx, buf),
         }
     }
 
@@ -370,6 +406,7 @@ impl hyper::rt::Write for SplitStream {
         match self.get_mut() {
             SplitStream::Rustls(s) => Pin::new(s).poll_flush(cx),
             SplitStream::Btls { io, .. } => Pin::new(io).poll_flush(cx),
+            SplitStream::Reality(io) => Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -377,6 +414,7 @@ impl hyper::rt::Write for SplitStream {
         match self.get_mut() {
             SplitStream::Rustls(s) => Pin::new(s).poll_shutdown(cx),
             SplitStream::Btls { io, .. } => Pin::new(io).poll_shutdown(cx),
+            SplitStream::Reality(io) => Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -389,6 +427,10 @@ impl HttpConnection for SplitStream {
                 let connected = Connected::new();
                 if *alpn_h2 { connected.negotiated_h2() } else { connected }
             },
+            // REALITY：Go `decideHTTPVersion` 对 reality 恒返回 "2"（h2 优先），且与
+            // 直连路径 `dial_reality_stream_one` 的无条件 h2 握手同语义——ALPN 协商
+            // 结果不改判（REALITY 指纹可完全不发 ALPN）。
+            SplitStream::Reality(_) => Connected::new().negotiated_h2(),
         }
     }
 }
@@ -578,6 +620,22 @@ impl DefaultDialerClient {
             });
             SplitConnector::Rustls(https)
         };
+        Self::with_connector(config, connector)
+    }
+
+    /// REALITY 出站客户端（Go `dialContext` 内 `reality.UClient` 等价物）。
+    ///
+    /// REALITY 握手在 connector 内完成，其后与 TLS 路径共用**同一个** hyper-util
+    /// client 装配（h2 窗 / keep-alive / 池参数全同值）⇒ mode 分发与 xmux 池无需
+    /// 为 REALITY 另立一套（bd jf0f1）。
+    #[must_use]
+    pub fn new_reality(config: Arc<Config>, reality: RealityDial) -> Self {
+        Self::with_connector(config, SplitConnector::Reality(reality))
+    }
+
+    /// hyper-util client 装配（三条 connector 分支共用同一组 h2 窗 / keep-alive /
+    /// 池参数）。
+    fn with_connector(config: Arc<Config>, connector: SplitConnector) -> Self {
         // （hyper-util 默认值，等价 Go http.Transport.IdleConnTimeout）。pool_timer
         // 必须配，否则 idle_timeout 不生效（hyper-util 已知坑）。
         // bd wz2b C2：hyper-util legacy client h2 全默认（流窗 2MB/连窗 5MB/send

@@ -188,8 +188,9 @@ def build_configs(topo, keys):
         return srv, cli
     if topo == 'vless-xhttp-h2-packetup':
         # issue #212 观测面：h2 + TLS（非 REALITY）+ 显式 packet-up。
-        # REALITY 不走本拓扑：本仓 REALITY 拨号固定走 `dial_reality_stream_one`
-        # （register.rs REALITY 分支不看 `mode`），packet-up 泵测不到。
+        # 本拓扑用 TLS 而非 REALITY：REALITY 已按显式 mode 分发（REALITY 握手在出站
+        # connector 内完成，与 TLS 同一条 dial + xmux 池），但 bench 基线历史取自 TLS，
+        # 换 security 会与既有数字不同源。
         srv = {
             'log': {'loglevel': 'warning'},
             'inbounds': [{
