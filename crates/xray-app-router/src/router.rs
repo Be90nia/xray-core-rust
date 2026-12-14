@@ -234,7 +234,20 @@ impl Router {
     /// 节点且未配 fallbackTag 等）**上抛**，不当作「不命中」继续试下一条。
     pub fn pick_route(&self, ctx: &dyn RoutingContext) -> Result<Route, RouterError> {
         let rules = self.rules.read();
-        for rule in rules.iter() {
+        self.match_rules(&rules, ctx)?.ok_or(RouterError::NoClue)
+    }
+
+    /// 按序求值规则，返回首条命中（`None` = 全不中）。
+    ///
+    /// 对应 Go `pickRouteInternal` 的规则循环：命中即中止；`GetTag` 失败上抛
+    /// （Go router.go:73-78）。`IpOnDemand` 的惰性解析也要按同一循环求值，
+    /// 故循环体独立出来共用一份。
+    fn match_rules(
+        &self,
+        rules: &[Arc<Rule>],
+        ctx: &dyn RoutingContext,
+    ) -> Result<Option<Route>, RouterError> {
+        for rule in rules {
             if let Some(tag) = rule.apply(ctx)? {
                 // Go router.go:77-79：tag 拿到之后才 Fire（fire-and-forget）。
                 if let Some(webhook) = &rule.webhook {
@@ -242,16 +255,18 @@ impl Router {
                 }
                 // qrog：Go 行为——命中即中止，空 tag 即"交由上层走默认出站"。
                 // 此前 skip-and-continue 导致后续规则静默覆盖此意图。
-                return Ok(Route { outbound_tag: tag, rule_tag: rule.rule_tag.clone() });
+                return Ok(Some(Route { outbound_tag: tag, rule_tag: rule.rule_tag.clone() }));
             }
         }
-        Err(RouterError::NoClue)
+        Ok(None)
     }
 
     /// 带 DNS 解析的路由匹配。对应 Go `pickRouteInternal` 的 domainStrategy 分支。
     ///
-    /// - `IpOnDemand`：匹配前先解析域名注入 target_ips（Go 用 ResolvableContext 懒解析， 此处
-    ///   eager——结果等价，多解析由 DnsService 缓存兜住）。
+    /// - `IpOnDemand`：**惰性**解析（Go `ResolvableContext` 只在 IP 条件求值时
+    ///   `LookupIP`，`features/routing/dns/context.go:24-48`）：前缀不含 target IP
+    ///   条件的规则同步求值、命中即返回（不解析）；求值到首条要读 target IP 的
+    ///   规则时才解析一次，其后各规则见解析结果——同一 `PickRoute` 至多一次查询。
     /// - `IpIfNonMatch`：第一轮全不中且目标为域名时，解析后重跑一轮。
     /// - `AsIs` / 无 dns / skip_dns_resolve：退化为 [`Router::pick_route`]。
     ///
@@ -269,11 +284,27 @@ impl Router {
             && ctx.get_target_ips().is_empty();
         match self.domain_strategy {
             DomainStrategy::IpOnDemand if can_resolve => {
-                if let Some(ips) = self.resolve_domain(ctx).await {
-                    self.pick_route(&ResolvedCtx { base: ctx, ips })
-                } else {
-                    self.pick_route(ctx)
-                }
+                // 解析要跨 await ⇒ 先借读锁算切点、求值**不读 IP 的前缀**（Go 同序、
+                // 不解析）；需要 IP 的那段在锁外重取快照（`Arc` 计数，规则体共享）。
+                let Some(rest) = ({
+                    let rules = self.rules.read();
+                    let first_ip_rule =
+                        rules.iter().position(|r| r.needs_target_ips()).unwrap_or(rules.len());
+                    match self.match_rules(&rules[..first_ip_rule], ctx)? {
+                        Some(route) => return Ok(route),
+                        None => {
+                            (first_ip_rule < rules.len()).then(|| rules[first_ip_rule..].to_vec())
+                        },
+                    }
+                }) else {
+                    return Err(RouterError::NoClue);
+                };
+                // 解析失败 = 无 IP 可用：与改前一致，按域名规则照旧求值（不静默改判）。
+                let hit = match self.resolve_domain(ctx).await {
+                    Some(ips) => self.match_rules(&rest, &ResolvedCtx { base: ctx, ips })?,
+                    None => self.match_rules(&rest, ctx)?,
+                };
+                hit.ok_or(RouterError::NoClue)
             },
             DomainStrategy::IpIfNonMatch => {
                 // 只有「没有规则命中」（NoClue）才值得解析域名重跑一轮；balancer
@@ -547,7 +578,11 @@ mod tests {
         clippy::disallowed_methods,
         reason = "713x6：测试计时不得改语义（契约）——unique_dir 取时保持原语义，时钟禁令只约束生产路径"
     )]
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::{
+        future::Future,
+        net::{IpAddr, Ipv4Addr},
+        pin::Pin,
+    };
 
     use super::*;
     use crate::{balancing::SimpleSelector, context::RoutingData};
@@ -1153,5 +1188,137 @@ mod tests {
             "consistent hashing should distribute across tags, got {:?}",
             uniq
         );
+    }
+
+    // ── GH #115（f07l4）：IpOnDemand 惰性解析 ──────────────────────────
+
+    /// 解析计数 DNS 桩。trait 由 `#[async_trait]` 声明，此处按脱糖形态实现：
+    /// 本 crate 没有 async-trait 依赖，不为一个测试桩加依赖。
+    struct CountingDns {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingDns {
+        fn new() -> Self {
+            Self { calls: std::sync::atomic::AtomicUsize::new(0) }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl xray_features::dns::DnsClient for CountingDns {
+        fn lookup_ip<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _domain: &'life1 str,
+            _option: xray_features::dns::IpOption,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<(Vec<IpAddr>, u32), xray_features::dns::DnsError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Ok((vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))], 60)) })
+        }
+    }
+
+    fn ip_cidr_rule(tag: &str, cidr: [u8; 4], prefix: u32) -> RoutingRule {
+        use xray_proto::xray::{
+            app::router::routing_rule::TargetTag,
+            common::geodata::{Cidr, CidrRule, IpRule, ip_rule::Value as IV},
+        };
+        RoutingRule {
+            target_tag: Some(TargetTag::Tag(tag.into())),
+            ip: vec![IpRule {
+                value: Some(IV::Custom(CidrRule {
+                    cidr: Some(Cidr { ip: cidr.to_vec(), prefix }),
+                    reverse_match: false,
+                })),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn strategy_router(
+        strategy: i32,
+        rules: Vec<RoutingRule>,
+        dns: &Arc<CountingDns>,
+    ) -> Arc<Router> {
+        let cfg = Config { domain_strategy: strategy, rule: rules, ..Config::default() };
+        let r = Router::init(&cfg, Arc::new(SimpleSelector::default()), None, None)
+            .expect("router build");
+        r.set_dns_client(Arc::clone(dns) as Arc<dyn xray_features::dns::DnsClient>);
+        r
+    }
+
+    /// 纯域名规则命中时不得解析（Go `ResolvableContext` 只在 IP 条件求值时 LookupIP）。
+    #[tokio::test]
+    async fn ip_on_demand_domain_only_rules_skip_resolver() {
+        let dns = Arc::new(CountingDns::new());
+        let r = strategy_router(
+            DomainStrategy::IpOnDemand as i32,
+            vec![simple_tag_rule("direct", "x.test")],
+            &dns,
+        );
+        let ctx = RoutingData::new().with_target_domain("x.test");
+        let route = r.pick_route_resolved(&ctx).await.expect("domain rule must hit");
+        assert_eq!(route.outbound_tag, "direct");
+        assert_eq!(dns.calls(), 0, "纯域名规则命中不得触发 DNS 解析");
+    }
+
+    /// 域名规则先命中、IP 规则在其后：仍不得解析（Go 同序，未求值到 IP 条件）。
+    #[tokio::test]
+    async fn ip_on_demand_domain_hit_before_ip_rule_skips_resolver() {
+        let dns = Arc::new(CountingDns::new());
+        let r = strategy_router(
+            DomainStrategy::IpOnDemand as i32,
+            vec![simple_tag_rule("direct", "x.test"), ip_cidr_rule("blocked", [1, 2, 3, 0], 24)],
+            &dns,
+        );
+        let ctx = RoutingData::new().with_target_domain("x.test");
+        let route = r.pick_route_resolved(&ctx).await.expect("domain rule must hit");
+        assert_eq!(route.outbound_tag, "direct");
+        assert_eq!(dns.calls(), 0, "未求值到 IP 条件时不得解析");
+    }
+
+    /// IP 条件需要 target IP 时才解析，且整个 PickRoute 只解析一次。
+    #[tokio::test]
+    async fn ip_on_demand_resolves_once_when_ip_rule_needs_it() {
+        let dns = Arc::new(CountingDns::new());
+        let r = strategy_router(
+            DomainStrategy::IpOnDemand as i32,
+            vec![
+                ip_cidr_rule("blocked", [1, 2, 3, 0], 24),
+                ip_cidr_rule("blocked2", [8, 8, 8, 0], 24),
+            ],
+            &dns,
+        );
+        let ctx = RoutingData::new().with_target_domain("probe.example");
+        let route = r.pick_route_resolved(&ctx).await.expect("resolved IP must hit ip rule");
+        assert_eq!(route.outbound_tag, "blocked");
+        assert_eq!(dns.calls(), 1, "解析结果在同一 PickRoute 内复用，至多一次查询");
+    }
+
+    /// IpIfNonMatch 行为不回归：第一轮全不中才解析，解析后重跑命中 IP 规则。
+    #[tokio::test]
+    async fn ip_if_non_match_resolves_after_full_miss() {
+        let dns = Arc::new(CountingDns::new());
+        let r = strategy_router(
+            DomainStrategy::IpIfNonMatch as i32,
+            vec![simple_tag_rule("direct", "nope.test"), ip_cidr_rule("blocked", [1, 2, 3, 0], 24)],
+            &dns,
+        );
+        let ctx = RoutingData::new().with_target_domain("probe.example");
+        let route = r.pick_route_resolved(&ctx).await.expect("resolved IP must hit ip rule");
+        assert_eq!(route.outbound_tag, "blocked");
+        assert_eq!(dns.calls(), 1, "IpIfNonMatch 只重跑一轮，解析一次");
     }
 }
