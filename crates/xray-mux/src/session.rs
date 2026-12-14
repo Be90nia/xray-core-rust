@@ -13,7 +13,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, LazyLock, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -85,6 +85,20 @@ pub enum XudpStatus {
     Expiring = 2,
 }
 
+/// 会话注册身份（GH #139）。
+///
+/// 独立于 wire u16 的单调代际号：wire 帧只带 u16，同一 ID 可能先后承载
+/// 不同注册（Carrier 命名空间边界 / 预留回滚后重排）。关闭按
+/// `(wire id, RegistrationToken)` 精确校验，旧注册的迟到 close 不得摘除
+/// 新注册；`0` = 未入册（`Session::new` 直建的会话）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RegistrationToken(u64);
+
+impl RegistrationToken {
+    /// 未注册占位身份。
+    pub(crate) const UNREGISTERED: Self = Self(0);
+}
+
 // ========== 错误类型 ==========
 
 /// 会话管理错误。
@@ -120,6 +134,9 @@ struct SessionManagerInner {
     /// 新会话关掉，且协议层无法区分。故 ID 一经使用即占用到本 Carrier 销毁
     /// （`close*` 清空）为止；耗尽即 fail-visible 拒新会话，绝不回绕复用。
     used_ids: HashSet<u16>,
+    /// 预留（Provisional）注册：wire ID → 注册身份。`get` 不查此表，
+    /// 故装配中的会话对 Keep/End 不可见（GH #139）。
+    provisional: HashMap<u16, RegistrationToken>,
     /// 计数器（已分配的会话总数，包括已关闭的）。
     count: u16,
     /// 是否已关闭。
@@ -135,6 +152,8 @@ pub(crate) struct SessionManagerShared {
     inner: RwLock<SessionManagerInner>,
     /// 计数器（原子操作，用于快速读取）。
     count: AtomicU16,
+    /// 注册身份发号器（每次入册递增，独立于 wire u16）。
+    next_registration: AtomicU64,
     /// 活跃会话数镜像（`inner.sessions.len()` 的原子副本，锁内同点维护，
     /// 供 `is_full` 等同步路径无锁读取——Go `sm.Size()` 语义）。
     size: AtomicUsize,
@@ -161,6 +180,8 @@ type WeakSession = Weak<Session>;
 pub struct Session {
     /// 会话 ID。
     id: u16,
+    /// 注册身份（入册时由 [`SessionManager`] 分配）。
+    registration: RegistrationToken,
     /// 传输类型。
     transfer_type: TransferType,
     /// 关闭标志（原子操作，用于无锁快速检查）。
@@ -194,6 +215,7 @@ impl Session {
         let (done_tx, done_rx) = watch::channel(false);
         Self {
             id,
+            registration: RegistrationToken::UNREGISTERED,
             transfer_type,
             closed_flag: Arc::new(AtomicBool::new(false)),
             done_tx,
@@ -218,6 +240,17 @@ impl Session {
     #[must_use]
     pub fn transfer_type(&self) -> TransferType {
         self.transfer_type
+    }
+
+    /// 获取注册身份（`UNREGISTERED` = 尚未入册）。
+    #[must_use]
+    pub fn registration_token(&self) -> RegistrationToken {
+        self.registration
+    }
+
+    /// 入册时由管理器写入注册身份（Arc 共享前调用）。
+    pub(crate) fn set_registration(&mut self, token: RegistrationToken) {
+        self.registration = token;
     }
 
     /// 检查会话是否已关闭。
@@ -367,11 +400,20 @@ impl Session {
             }
         }
 
-        // 从父管理器移除
+        // 从父管理器摘除（GH #139）：按 (wire id, RegistrationToken) 精确校验，
+        // 旧注册的迟到 close 不得摘掉同 u16 的新注册；尚未发布的预留在此撤销，
+        // 不留僵尸 Provisional 条目。
         if let Some(shared) = self.parent.upgrade() {
             let mut inner = shared.inner.write().await;
-            if !inner.closed && inner.sessions.remove(&self.id).is_some() {
-                shared.size.fetch_sub(1, Ordering::Release);
+            if !inner.closed {
+                let token = self.registration;
+                if inner.sessions.get(&self.id).is_some_and(|s| s.registration_token() == token) {
+                    inner.sessions.remove(&self.id);
+                    shared.size.fetch_sub(1, Ordering::Release);
+                }
+                if inner.provisional.get(&self.id) == Some(&token) {
+                    inner.provisional.remove(&self.id);
+                }
             }
         }
 
@@ -561,10 +603,12 @@ impl SessionManager {
                 inner: RwLock::new(SessionManagerInner {
                     sessions: HashMap::with_capacity(16),
                     used_ids: HashSet::new(),
+                    provisional: HashMap::new(),
                     count: 0,
                     closed: false,
                 }),
                 count: AtomicU16::new(0),
+                next_registration: AtomicU64::new(0),
                 size: AtomicUsize::new(0),
                 closed_flag: AtomicBool::new(false),
             }),
@@ -651,6 +695,7 @@ impl SessionManager {
         inner.used_ids.insert(id);
 
         let mut session = Session::new(id, TransferType::Stream);
+        session.set_registration(self.next_registration_token());
         session.set_parent(Arc::downgrade(&self.shared));
         let session = Arc::new(session);
         if inner.sessions.insert(session.id, Arc::clone(&session)).is_none() {
@@ -659,24 +704,30 @@ impl SessionManager {
         Some(session)
     }
 
-    /// 添加已存在的会话并设置父管理器弱引用。
-    ///
-    /// 对应 Go 版本 `SessionManager.Add(*Session)`。
-    ///
-    /// 接收未共享的 `Session`，Arc 包装在本方法内完成：父引用必须在首次
-    /// clone 前设置——若入参已是共享 Arc，`Arc::get_mut` 恒失败导致 parent
-    /// 缺失，会话关闭时无法从管理器摘除（条目泄漏，size 永不归零，
-    /// monitor 空闲判定 `CloseIfNoSessionAndIdle` 永不满足 → worker 不回收）。
-    ///
-    /// 返回 `Ok(Arc<Session>)` 表示添加成功（新会话的唯一强引用交还调用方），
-    /// `Err(Session)` 表示管理器已关闭、或该 wire ID 本 Carrier 已经用过（对端
-    /// New 撞已用 ID = 协议冲突，GH #128）——把会话**原样交还**，让调用方回收
-    /// 它持有的 I/O（drop 不会关闭会话管道，直接丢会泄漏，GH #59）。
-    pub async fn add(&self, mut session: Session) -> Result<Arc<Session>, Session> {
-        let mut inner = self.shared.inner.write().await;
+    /// 分配注册身份（独立于 wire u16 的单调代际号）。
+    fn next_registration_token(&self) -> RegistrationToken {
+        RegistrationToken(self.shared.next_registration.fetch_add(1, Ordering::Relaxed) + 1)
+    }
 
+    /// 预留一次会话注册（Provisional）：原子占用 wire ID + 分配注册身份。
+    ///
+    /// 事务前半（GH #139）：会话此时**不可被 Keep/End 路由**（[`Self::get`] 只查
+    /// Ready 表），等 [`Self::publish_ready`] 发布。失败（管理器已关闭 / wire ID
+    /// 本 Carrier 已用过，GH #128）把会话**原样交还**，由调用方回收持有的 I/O。
+    pub async fn reserve(&self, session: Session) -> Result<Arc<Session>, Session> {
+        let mut inner = self.shared.inner.write().await;
+        self.reserve_locked(&mut inner, session).map_err(|failed| *failed)
+    }
+
+    /// `Err` 用 `Box<Session>`：`Session` 体大，避免 clippy `result_large_err`；
+    /// 失败路径（管理器已关/ID 已用）不常走，多一次装箱可接受。
+    fn reserve_locked(
+        &self,
+        inner: &mut SessionManagerInner,
+        mut session: Session,
+    ) -> Result<Arc<Session>, Box<Session>> {
         if inner.closed {
-            return Err(session);
+            return Err(Box::new(session));
         }
 
         // GH #128：本 Carrier 用过的 wire ID 一律不收编——替换在位条目会让旧
@@ -687,7 +738,7 @@ impl SessionManager {
                 session = session.id(),
                 "duplicate mux wire session id (already used on this carrier), refusing New"
             );
-            return Err(session);
+            return Err(Box::new(session));
         }
 
         // Go session.go:85 `m.count++`：uint16 回绕（非饱和，bd gg862）。服务端
@@ -695,12 +746,60 @@ impl SessionManager {
         inner.count = inner.count.wrapping_add(1);
         self.shared.count.store(inner.count, Ordering::Release);
 
+        session.set_registration(self.next_registration_token());
         session.set_parent(Arc::downgrade(&self.shared));
-        let session = Arc::new(session);
-        // 上面已拒掉重名条目 ⇒ insert 必定是新增，活跃数与表长一一对应
-        // （GH #54 的 size 漂移面随替换语义一起消失）。
-        inner.sessions.insert(session.id(), Arc::clone(&session));
-        self.shared.size.fetch_add(1, Ordering::Release);
+        inner.provisional.insert(session.id(), session.registration_token());
+        Ok(Arc::new(session))
+    }
+
+    /// 发布预留注册（Provisional → Ready）：此后 Keep/End 才可路由到该会话。
+    ///
+    /// 仅在预留身份与会话一致时发布（重复调用是 no-op）；管理器已关闭则放弃，
+    /// 由调用方关闭会话撤销预留。
+    pub async fn publish_ready(&self, session: &Arc<Session>) -> bool {
+        let mut inner = self.shared.inner.write().await;
+        self.publish_ready_locked(&mut inner, session)
+    }
+
+    fn publish_ready_locked(
+        &self,
+        inner: &mut SessionManagerInner,
+        session: &Arc<Session>,
+    ) -> bool {
+        if inner.closed {
+            return false;
+        }
+        let token = session.registration_token();
+        if inner.provisional.get(&session.id()) != Some(&token) {
+            return false;
+        }
+        inner.provisional.remove(&session.id());
+        // 同 token 不会重复发布（预留已摘除）；`is_none` 仅作 size 记账守卫。
+        if inner.sessions.insert(session.id(), Arc::clone(session)).is_none() {
+            self.shared.size.fetch_add(1, Ordering::Release);
+        }
+        true
+    }
+
+    /// 预留并立即发布为 Ready（Go `SessionManager.Add` 语义，普通 TCP 会话路径）。
+    ///
+    /// 接收未共享的 `Session`，Arc 包装在本方法内完成：父引用必须在首次
+    /// clone 前设置——若入参已是共享 Arc，`Arc::get_mut` 恒失败导致 parent
+    /// 缺失，会话关闭时无法从管理器摘除（条目泄漏，size 永不归零，
+    /// monitor 空闲判定 `CloseIfNoSessionAndIdle` 永不满足 → worker 不回收）。
+    ///
+    /// 返回 `Ok(Arc<Session>)` 表示添加成功（新会话的唯一强引用交还调用方），
+    /// `Err(Session)` 表示管理器已关闭、或该 wire ID 本 Carrier 已经用过（对端
+    /// New 撞已用 ID = 协议冲突，GH #128）——把会话**原样交还**，让调用方回收
+    /// 它持有的 I/O（drop 不会关闭会话管道，直接丢会泄漏，GH #59）。
+    pub async fn add(&self, session: Session) -> Result<Arc<Session>, Session> {
+        let mut inner = self.shared.inner.write().await;
+        let session = self.reserve_locked(&mut inner, session).map_err(|failed| *failed)?;
+        // 同一把写锁内：reserve 已确认管理器未关闭，发布不可能失败。
+        assert!(
+            self.publish_ready_locked(&mut inner, &session),
+            "fresh reservation is always publishable under the same lock"
+        );
         Ok(session)
     }
 
@@ -745,13 +844,19 @@ impl SessionManager {
             return true;
         }
 
-        if !inner.sessions.is_empty() || check_size != 0 || check_count != inner.count {
+        // 有预留（New 装配中）同样不得关：关掉会让在途注册发布失败（GH #139）。
+        if !inner.sessions.is_empty()
+            || !inner.provisional.is_empty()
+            || check_size != 0
+            || check_count != inner.count
+        {
             return false;
         }
 
         inner.closed = true;
         self.shared.closed_flag.store(true, Ordering::Release);
         inner.sessions.clear();
+        inner.provisional.clear();
         // Carrier 销毁 = wire ID 命名空间作废：下一个 Carrier 从干净命名空间起。
         inner.used_ids.clear();
         self.shared.size.store(0, Ordering::Release);
@@ -781,6 +886,7 @@ impl SessionManager {
         // 清理映射表（wire ID 命名空间随 Carrier 一起作废，GH #128）
         let mut inner = self.shared.inner.write().await;
         inner.sessions.clear();
+        inner.provisional.clear();
         inner.used_ids.clear();
         self.shared.size.store(0, Ordering::Release);
     }
@@ -805,7 +911,11 @@ impl std::fmt::Debug for SessionManager {
 
 /// XUDP 管理器。
 ///
-/// 对应 Go 版本的 `XUDPManager` 全局变量，管理所有 XUDP 会话扩展。
+/// 对应 Go 版本 `common/mux/session.go` 的包级 `XUDPManager`，但作用域收到
+/// **owner**（一个 mux 装配/实例），不是进程：同 owner 的多条 carrier 共享
+/// GlobalID 表（cone NAT 60s Expiring 复用），不同 owner 互不可见（GH #139/#710）。
+/// 故**没有**进程级单例——GlobalID 只由入站 UDP 源推导，进程单表会让不同 owner
+/// 的同名 GlobalID 互相认领/重绑；owner 自建一份并注入其 carrier。
 ///
 /// # 并发模型
 /// 内部 `entries` 用 `parking_lot::RwLock` 替代 `tokio::sync::Mutex`：
@@ -814,7 +924,8 @@ impl std::fmt::Debug for SessionManager {
 /// 切换线程而出现锁迁移或阻塞清理任务。对应 Go `XUDPManager` 仅 `sync.Mutex`
 /// 保护 map 的语义。
 pub struct XUDPManager {
-    /// 条目映射表。
+    /// 条目映射表（**按 owner 实例化**：进程级单表会让不同 owner 的同名
+    /// GlobalID 互相认领/重绑，GH #139/#710）。
     entries: Arc<parking_lot::RwLock<HashMap<[u8; 8], XUDP>>>,
     /// 领取代际号发号器（GH #56：每次 claim 递增；提交/过期按代际校验）。
     next_generation: AtomicU64,
@@ -1057,26 +1168,6 @@ impl Default for XUDPManager {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// 进程级 XUDP 管理器（Go `common/mux/session.go` 包级 `XUDPManager` 变量 +
-/// `init()` 里那条常驻清理 goroutine）。
-///
-/// XUDP 的 cone NAT 语义要求**跨 carrier** 命中同一上游：同一 GlobalID 在 60s
-/// Expiring 窗口内换 carrier（mux 重连 / 多路连接）后必须能重建同一个上游 UDP
-/// socket，否则对端看到源端口变化 ⇒ full-cone 降级成 symmetric（打洞 / 游戏 /
-/// UDP 长连接失败，bd ikwxy）。per-worker 一份会把映射绑死在单条 carrier 上。
-///
-/// 首次调用需处于 tokio runtime 内（清理任务在此启动；生产首次触碰点是
-/// inbound 装配期）。
-#[must_use]
-pub fn global_xudp_manager() -> Arc<XUDPManager> {
-    static GLOBAL: LazyLock<Arc<XUDPManager>> = LazyLock::new(|| {
-        let mut manager = XUDPManager::new();
-        manager.start_cleanup();
-        Arc::new(manager)
-    });
-    Arc::clone(&GLOBAL)
 }
 
 impl Drop for XUDPManager {
@@ -1501,6 +1592,84 @@ mod tests {
         assert_eq!(manager.size().await, 0);
         let after_remove = manager.get(id).await;
         assert!(after_remove.is_none());
+    }
+
+    /// GH #139：Provisional 注册不可被 Keep 查找（`get` 只查 Ready 表），发布
+    /// 之后才可见；同一注册重复发布是 no-op，不能让活跃数漂移。
+    #[tokio::test]
+    async fn provisional_registration_is_not_routable_until_published() {
+        let manager = SessionManager::new();
+        let session =
+            manager.reserve(Session::new(5, TransferType::Stream)).await.expect("reserve");
+
+        assert!(manager.get(5).await.is_none(), "Provisional 不得被 Keep/End 路由");
+        assert_eq!(manager.active_count(), 0, "Provisional 不计入活跃数");
+
+        assert!(manager.publish_ready(&session).await, "预留必须可发布");
+        assert!(manager.get(5).await.is_some());
+        assert_eq!(manager.active_count(), 1);
+
+        assert!(!manager.publish_ready(&session).await, "重复发布会摘空预留后变 no-op");
+        assert_eq!(manager.active_count(), 1);
+    }
+
+    /// GH #139：预留即原子占用 wire ID——同 ID 的第二个注册被拒，且不顶掉
+    /// 在位的预留（与 GH #128 的 incoming New 拒收同源）。
+    #[tokio::test]
+    async fn reserve_rejects_duplicate_wire_id_atomically() {
+        let manager = SessionManager::new();
+        let _first =
+            manager.reserve(Session::new(3, TransferType::Stream)).await.expect("first reserve");
+
+        assert!(
+            manager.reserve(Session::new(3, TransferType::Stream)).await.is_err(),
+            "provisional 已占用该 wire ID"
+        );
+        assert_eq!(manager.active_count(), 0);
+    }
+
+    /// GH #139 取消语义：未发布即关闭必须撤销预留，不留僵尸 Provisional 条目
+    /// （否则会话计数与空闲判定会被一条永不发布的位置卡住）。
+    #[tokio::test]
+    async fn close_before_publish_revokes_provisional_reservation() {
+        let manager = SessionManager::new();
+        let session =
+            manager.reserve(Session::new(9, TransferType::Stream)).await.expect("reserve");
+
+        session.close().await;
+        assert!(manager.shared.inner.read().await.provisional.is_empty(), "预留必须被撤销");
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.publish_ready(&session).await, "已撤销的预留不可再发布");
+    }
+
+    /// GH #139：关闭按 (wire id, RegistrationToken) 精确校验——旧注册的迟到
+    /// close 不得摘除同 u16 的新注册，也不得改动活跃数。
+    #[tokio::test]
+    async fn stale_close_keeps_newer_registration_with_same_wire_id() {
+        let manager = SessionManager::new();
+        let old = manager.add(Session::new(7, TransferType::Stream)).await.expect("old");
+        let stale_token = old.registration_token();
+
+        // 同 u16 的新注册（命名空间边界/预留回滚后重排的重叠窗口）：直接落表，
+        // 模拟旧注册仍持有关闭路径、但槽位已换代。
+        let mut newer = Session::new(7, TransferType::Stream);
+        newer.set_registration(RegistrationToken(stale_token.0 + 1));
+        newer.set_parent(Arc::downgrade(&manager.shared));
+        let newer = Arc::new(newer);
+        {
+            let mut inner = manager.shared.inner.write().await;
+            inner.sessions.insert(7, Arc::clone(&newer));
+        }
+
+        old.close().await;
+        let resident = manager.get(7).await.expect("新注册必须留在位");
+        assert!(Arc::ptr_eq(&resident, &newer), "旧注册的 close 不得摘除新注册");
+        assert_eq!(manager.active_count(), 1, "活跃数不得漂移");
+
+        // 对照：当前注册自己的 close 正常摘除。
+        newer.close().await;
+        assert!(manager.get(7).await.is_none());
+        assert_eq!(manager.active_count(), 0);
     }
 
     #[tokio::test]
