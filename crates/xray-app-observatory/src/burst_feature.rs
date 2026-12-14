@@ -64,8 +64,9 @@ impl BurstObservatoryFeature {
             },
         };
         let settings = HealthPingSettings::from_config(hp_config.as_ref());
+        settings.validate()?;
         Ok(Self {
-            observer: Arc::new(BurstObserver::new(settings)),
+            observer: Arc::new(BurstObserver::new(settings)?),
             subject_selector,
             executor: Mutex::new(None),
         })
@@ -154,6 +155,21 @@ mod tests {
             "interval": 3_600_000_000_000i64,
             "timeout": 500_000_000i64,
         })
+    }
+
+    #[test]
+    fn extreme_interval_sampling_overflow_is_rejected() {
+        let ping = serde_json::json!({
+            "destination": "http://127.0.0.1:1/",
+            "interval": i64::MAX / 2,
+            "samplingCount": 10,
+            "timeout": 500_000_000i64,
+        });
+        let err = match BurstObservatoryFeature::new(vec!["out-a".to_string()], Some(&ping)) {
+            Ok(_) => panic!("overflowing interval * sampling_count must be rejected"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, ObservatoryError::InvalidConfig(_)), "got: {err}");
     }
 
     #[test]

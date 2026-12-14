@@ -172,6 +172,28 @@ impl HealthPingSettings {
         s
     }
 
+    /// 调度 tick 周期 `interval × sampling_count`（纳秒），checked 乘法。
+    /// 溢出 → [`ObservatoryError::InvalidConfig`]。
+    pub(super) fn tick_interval_nanos(&self) -> Result<i64, ObservatoryError> {
+        self.interval.checked_mul(self.sampling_count as i64).ok_or_else(|| {
+            ObservatoryError::InvalidConfig(format!(
+                "interval * sampling_count overflows i64: interval={}, sampling_count={}",
+                self.interval, self.sampling_count
+            ))
+        })
+    }
+
+    /// RTT 有效期 `interval × sampling_count × 2`（纳秒），checked 乘法。
+    /// 溢出 → [`ObservatoryError::InvalidConfig`]。
+    pub(super) fn validity_nanos(&self) -> Result<i64, ObservatoryError> {
+        self.tick_interval_nanos()?.checked_mul(2).ok_or_else(|| {
+            ObservatoryError::InvalidConfig(format!(
+                "interval * sampling_count * 2 overflows i64: interval={}, sampling_count={}",
+                self.interval, self.sampling_count
+            ))
+        })
+    }
+
     /// 校验配置自洽性。
     pub fn validate(&self) -> Result<(), ObservatoryError> {
         if self.sampling_count <= 0 {
@@ -192,6 +214,9 @@ impl HealthPingSettings {
                 self.timeout
             )));
         }
+        // 派生周期（tick / RTT 有效期）checked 乘法 + i64 上界：溢出即拒，
+        // 不让构造/调度阶段 panic（debug）或 wrap（release）。
+        self.validity_nanos()?;
         Ok(())
     }
 }
@@ -362,6 +387,15 @@ mod tests {
         let mut s = HealthPingSettings::default();
         s.interval = 0;
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // 测试/装配逐字段赋值对齐 Go 表意
+    fn validate_fails_for_interval_sampling_overflow() {
+        let mut s = HealthPingSettings::default();
+        s.interval = i64::MAX / 2;
+        s.sampling_count = 10;
+        assert!(matches!(s.validate(), Err(ObservatoryError::InvalidConfig(_))));
     }
 
     #[test]

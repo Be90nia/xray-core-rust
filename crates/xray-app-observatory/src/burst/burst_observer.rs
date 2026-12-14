@@ -39,6 +39,7 @@ use skeleton_infra::fx::FxScope;
 use super::{HealthPingRtts, HealthPingSettings, RTT_FAILED};
 use crate::{
     config::{HealthPingMeasurement, ObservationResult, OutboundStatus, ProbeResult},
+    error::ObservatoryError,
     observer::{HttpProbeExecutor, ProbeExecutor},
 };
 
@@ -101,9 +102,10 @@ impl BurstObserver {
     /// 容量 = `sampling_count`；有效期对应 Go `healthping.go:246`：
     /// `validity = interval * SamplingCount * 2`（采样在时间线上随机分布，
     /// 极端情况下早期检查偏左、晚期偏右，故取 2 倍采样周期）。
-    pub fn new(settings: HealthPingSettings) -> Self {
+    pub fn new(settings: HealthPingSettings) -> Result<Self, ObservatoryError> {
+        settings.validate()?;
         let capacity = settings.sampling_count.max(1) as usize;
-        let validity_nanos = settings.interval * settings.sampling_count.max(1) as i64 * 2;
+        let validity_nanos = settings.validity_nanos()?;
         // Go `checkConnectivity` 用 `newDirectPingClient`（直连，不经 outbound）；
         // connectivity 空串 = 不判定（Go healthping.go:275-277 恒 true）。
         let connectivity = (!settings.connectivity.is_empty()).then(|| {
@@ -114,7 +116,7 @@ impl BurstObserver {
                 timeout_ms,
             )) as Arc<dyn ProbeExecutor>
         });
-        Self {
+        Ok(Self {
             settings,
             rtts: Mutex::new(HashMap::new()),
             capacity,
@@ -124,7 +126,7 @@ impl BurstObserver {
             fx: Arc::new(FxScope::new()),
             clock: Arc::new(SystemClock),
             connectivity,
-        }
+        })
     }
 
     /// 接线时间源（bd bf92）：测试注入 `MockClock` 后样本/快照时间戳确定性
@@ -242,9 +244,15 @@ impl BurstObserver {
         if g.is_some() {
             return; // Go healthping.go:92-94：已启动直接返回
         }
-        let interval = Duration::from_nanos(
-            (self.settings.interval * self.settings.sampling_count as i64) as u64,
-        );
+        // 构造期 validate 已保证不溢出；仍用 checked 乘法避免任何路径 wrap/panic。
+        let tick_nanos = match self.settings.tick_interval_nanos() {
+            Ok(n) => n,
+            Err(err) => {
+                tracing::error!(target: "xray_app_observatory", "{err}");
+                return;
+            },
+        };
+        let interval = Duration::from_nanos(tick_nanos as u64);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         g.replace(SchedulerHandle { shutdown: shutdown_tx });
         drop(g);
@@ -447,7 +455,7 @@ mod tests {
     fn observer_with_interval(sampling_count: i32, interval: i64) -> Arc<BurstObserver> {
         let settings =
             HealthPingSettings { interval, sampling_count, ..HealthPingSettings::default() };
-        Arc::new(BurstObserver::new(settings))
+        Arc::new(BurstObserver::new(settings).expect("valid settings"))
     }
 
     /// 配了 connectivity + 注入 mock 连通性探测（`probe("")` 的返回值）的观察者。
@@ -457,9 +465,9 @@ mod tests {
             sampling_count: 3,
             ..HealthPingSettings::default()
         };
-        Arc::new(BurstObserver::new(settings).with_connectivity_probe(Arc::new(
-            FixedProbeExecutor::new().with_result("", connectivity_result),
-        )))
+        Arc::new(BurstObserver::new(settings).expect("valid settings").with_connectivity_probe(
+            Arc::new(FixedProbeExecutor::new().with_result("", connectivity_result)),
+        ))
     }
 
     /// `delay` 是毫秒（与生产面 `ProbeResult.delay` 单位一致）；样本表内部是纳秒。
@@ -709,7 +717,7 @@ mod tests {
             ..HealthPingSettings::default()
         };
         // validity = interval × count × 2 = 240s
-        let obs = BurstObserver::new(settings).with_clock(clock.clone());
+        let obs = BurstObserver::new(settings).expect("valid settings").with_clock(clock.clone());
         let executor = FixedProbeExecutor::new().with_result("a", alive(1));
         obs.check(&["a".to_string()], &executor);
         clock.advance(Duration::from_millis(245_000));
