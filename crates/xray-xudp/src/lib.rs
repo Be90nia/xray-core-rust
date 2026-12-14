@@ -143,12 +143,18 @@ pub struct GlobalIdInput {
     pub source_network: Network,
     /// 是否为 cone 模式（来自 ctx.Value("cone")）
     pub cone: bool,
+    /// 入站协议名（Go `inbound.Name`）
+    pub inbound: String,
 }
+
+/// Go `xudp.GetGlobalID`（`common/xudp/xudp.go`）的入站协议白名单：
+/// 仅这四族在 UDP + cone 下派生 GlobalID，其余入站（含空名）恒返回全零。
+pub const CONE_INBOUND_WHITELIST: [&str; 4] = ["dokodemo-door", "socks", "shadowsocks", "tun"];
 
 /// 基于入站源地址生成 8 字节 GlobalID。
 ///
-/// 对应 Go 版本 GetGlobalID。当 cone 为 alse 或源网络不是 UDP 时，
-/// 返回全零 GlobalID。
+/// 对应 Go 版本 GetGlobalID。当 cone 为 false、源网络不是 UDP 或入站协议
+/// 不在 [`CONE_INBOUND_WHITELIST`] 内时，返回全零 GlobalID。
 ///
 /// # 算法
 ///
@@ -159,7 +165,7 @@ pub struct GlobalIdInput {
 ///
 /// # 参数
 ///
-/// - input: 入站源信息（地址、网络类型、cone 标志）
+/// - input: 入站源信息（地址、网络类型、cone 标志、入站协议名）
 ///
 /// # 返回
 ///
@@ -172,7 +178,7 @@ pub fn global_id(input: &GlobalIdInput) -> [u8; GLOBAL_ID_LEN] {
 
 /// 使用指定配置计算 GlobalID（内部实现，可测试）。
 ///
-/// 当 `cone` 为 `false` 或源网络不是 UDP 时返回全零。
+/// 当 `cone` 为 `false`、源网络不是 UDP 或入站协议不在白名单内时返回全零。
 fn compute_global_id(
     input: &GlobalIdInput,
     base_key: &[u8; BASE_KEY_LEN],
@@ -182,6 +188,9 @@ fn compute_global_id(
         return [0u8; GLOBAL_ID_LEN];
     }
     if input.source_network != Network::UDP {
+        return [0u8; GLOBAL_ID_LEN];
+    }
+    if !CONE_INBOUND_WHITELIST.contains(&input.inbound.as_str()) {
         return [0u8; GLOBAL_ID_LEN];
     }
 
@@ -269,6 +278,7 @@ mod tests {
             source: "udp:1.2.3.4:1234".to_string(),
             source_network: Network::UDP,
             cone: false,
+            inbound: "socks".to_string(),
         };
         let key = [0u8; BASE_KEY_LEN];
         let id = compute_global_id(&input, &key, false);
@@ -281,6 +291,7 @@ mod tests {
             source: "tcp:1.2.3.4:1234".to_string(),
             source_network: Network::TCP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [0u8; BASE_KEY_LEN];
         let id = compute_global_id(&input, &key, false);
@@ -293,6 +304,7 @@ mod tests {
             source: "udp:1.2.3.4:1234".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [1u8; BASE_KEY_LEN];
         let id = compute_global_id(&input, &key, false);
@@ -305,6 +317,7 @@ mod tests {
             source: "udp:10.0.0.1:5678".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [7u8; BASE_KEY_LEN];
         let id1 = compute_global_id(&input, &key, false);
@@ -318,11 +331,13 @@ mod tests {
             source: "udp:1.1.1.1:1111".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let input_b = GlobalIdInput {
             source: "udp:2.2.2.2:2222".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [3u8; BASE_KEY_LEN];
         let id_a = compute_global_id(&input_a, &key, false);
@@ -336,6 +351,7 @@ mod tests {
             source: "udp:1.2.3.4:1234".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key_a = [1u8; BASE_KEY_LEN];
         let key_b = [2u8; BASE_KEY_LEN];
@@ -350,6 +366,7 @@ mod tests {
             source: "udp:1.2.3.4:1234".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [0u8; BASE_KEY_LEN];
         let id = compute_global_id(&input, &key, false);
@@ -362,6 +379,7 @@ mod tests {
             source: "udp:1.2.3.4:1234".to_string(),
             source_network: Network::UDP,
             cone: false,
+            inbound: "socks".to_string(),
         };
         let key = [99u8; BASE_KEY_LEN];
         let id = compute_global_id(&input, &key, false);
@@ -391,8 +409,12 @@ mod tests {
             ("udp:203.0.113.7:4444", [0x0c, 0x42, 0x94, 0x42, 0x46, 0xbd, 0x95, 0xac]),
         ];
         for (src, want) in cases {
-            let input =
-                GlobalIdInput { source: src.to_string(), source_network: Network::UDP, cone: true };
+            let input = GlobalIdInput {
+                source: src.to_string(),
+                source_network: Network::UDP,
+                cone: true,
+                inbound: "socks".to_string(),
+            };
             let got = compute_global_id(&input, &key, false);
             assert_eq!(got, want, "GlobalID mismatch for {src}");
         }
@@ -410,6 +432,7 @@ mod tests {
             source: "udp:1.2.3.4:5678".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         // 与 Go 同 key 下的向量不同（Go 该 key 无固化值，此处只断言"换 key 换输出"
         // 且输出不等于把 key 拼进 data 的 derive_key 结果）。
@@ -428,10 +451,37 @@ mod tests {
             source: "udp:192.168.1.1:8080".to_string(),
             source_network: Network::UDP,
             cone: true,
+            inbound: "socks".to_string(),
         };
         let key = [0xAB; BASE_KEY_LEN];
         let id1 = compute_global_id(&input, &key, false);
         let id2 = compute_global_id(&input, &key, false);
         assert_eq!(id1, id2, "deterministic output for same input+key");
+    }
+
+    /// Go `xudp.go` 白名单（dokodemo-door/socks/shadowsocks/tun）：同源同 key
+    /// 派生同一 GlobalID；白名单外入站（含空名）返回全零、不产生 GlobalID。
+    #[test]
+    fn test_global_id_whitelist_inbounds_match_and_others_zero() {
+        let key = [5u8; BASE_KEY_LEN];
+        let make = |inbound: &str| GlobalIdInput {
+            source: "udp:10.0.0.1:5678".to_string(),
+            source_network: Network::UDP,
+            cone: true,
+            inbound: inbound.to_string(),
+        };
+        let expected = compute_global_id(&make("socks"), &key, false);
+        assert_ne!(expected, [0u8; GLOBAL_ID_LEN]);
+        for inbound in CONE_INBOUND_WHITELIST {
+            let got = compute_global_id(&make(inbound), &key, false);
+            assert_eq!(got, expected, "whitelisted inbound {inbound} must yield same GlobalID");
+        }
+        for inbound in ["vless", "vmess", "trojan", "tuic", "hysteria", "wireguard", "http", ""] {
+            let got = compute_global_id(&make(inbound), &key, false);
+            assert_eq!(
+                got, [0u8; GLOBAL_ID_LEN],
+                "non-whitelisted inbound {inbound:?} must yield zero GlobalID"
+            );
+        }
     }
 }

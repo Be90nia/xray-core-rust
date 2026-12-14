@@ -2146,6 +2146,7 @@ mod tests {
                 source: "udp:10.0.0.1:5400".to_string(),
                 source_network: Network::UDP,
                 cone: true,
+                inbound: "socks".to_string(),
             };
             let gid = xray_xudp::global_id(&input);
             assert_ne!(gid, [0u8; 8], "cone UDP source must yield nonzero GlobalID");
@@ -2236,6 +2237,7 @@ mod tests {
                 source: "udp:10.0.0.99:6500".to_string(),
                 source_network: Network::UDP,
                 cone: true,
+                inbound: "socks".to_string(),
             };
             let gid = xray_xudp::global_id(&input);
             assert_ne!(gid, [0u8; 8]);
