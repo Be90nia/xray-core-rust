@@ -42,6 +42,10 @@ use crate::{
     observer::{HttpProbeExecutor, ProbeExecutor},
 };
 
+/// 毫秒 → 纳秒换算因子：`ProbeResult.delay` 是毫秒（生产面
+/// `observer.rs` 用 `as_millis()`），而样本表按纳秒建模（Go `time.Duration`）。
+const NANOS_PER_MILLI: i64 = 1_000_000;
+
 /// Clock 契约取纳秒（挂钟展示面）——healthping 时间戳统一入口（bd bf92）。
 fn unix_nanos_of(clock: &dyn Clock) -> i64 {
     clock.now_system().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
@@ -144,15 +148,19 @@ impl BurstObserver {
         self
     }
 
-    /// 单次探测结果 → 记入样本表的值。返回 `None` = 本轮不记（本机断网）。
+    /// 单次探测结果 → 记入样本表的值（纳秒）。返回 `None` = 本轮不记（本机断网）。
     ///
     /// 对齐 Go `healthping.go:190-215` + `:219-225`：探测失败时先查连通性
     /// （`checkConnectivity`，未配置 connectivity 视为连通）；断网则记 `rtt=0`，
     /// 而收集侧的 `value > 0` 过滤使其**不入表** —— 节点状态因此保活，
     /// 不像节点死那样记 RTT_FAILED。连通性正常才记 `RTT_FAILED`。
+    ///
+    /// 单位换算的唯一落点（GH #317）：`ProbeResult.delay` 是毫秒，样本表是纳秒。
+    /// 漏换会让 statistics 的 average/max/min/deviation 小 1e6 倍，`create_result`
+    /// 再 `/1_000_000` 后恒为 0。
     fn rtt_sample(&self, result: ProbeResult) -> Option<i64> {
         if result.alive {
-            return Some(result.delay);
+            return Some(result.delay.saturating_mul(NANOS_PER_MILLI));
         }
         if let Some(probe) = self.connectivity.as_ref() {
             // tag 参数对连通性探测无意义（HttpProbeExecutor 忽略它）。
@@ -177,6 +185,8 @@ impl BurstObserver {
     /// Go 语义（healthping.go:148-155）：
     /// - tags 为空 → no-op；
     /// - 否则 `doCheck(ctx, tags, 0, 1)`——每个 tag 探测一轮，RTT 记入样本表。
+    ///
+    /// 返回 tag → RTT（**纳秒**，`RTT_FAILED` 哨兵除外）。
     pub fn check(&self, tags: &[String], executor: &dyn ProbeExecutor) -> HashMap<String, i64> {
         if tags.is_empty() {
             return HashMap::new(); // Go healthping.go:149-151：空 tags no-op
@@ -205,7 +215,8 @@ impl BurstObserver {
 
     /// 查某 tag 最新 RTT 样本：
     /// - 无样本（从未 check 过）→ `None`；
-    /// - 有样本 → 最新写入值（可能是 `RTT_FAILED` 哨兵，用 [`super::is_valid_rtt`] 判断有效性）。
+    /// - 有样本 → 最新写入值（纳秒；可能是 `RTT_FAILED` 哨兵，用 [`super::is_valid_rtt`]
+    ///   判断有效性）。
     pub fn latest_rtt(&self, tag: &str) -> Option<i64> {
         self.rtts.lock().get(tag)?.latest()
     }
@@ -383,7 +394,7 @@ impl BurstObserver {
             let alive = stats.all != stats.fail;
             // Go 端用 `time.Duration.Milliseconds()`：纳秒→毫秒（i64）。
             // Rust 直接除 1_000_000（纳秒→毫秒）。
-            let delay_ms = stats.average / 1_000_000;
+            let delay_ms = stats.average / NANOS_PER_MILLI;
             result.push(OutboundStatus {
                 alive,
                 delay: delay_ms,
@@ -442,8 +453,9 @@ mod tests {
         )))
     }
 
-    fn alive(delay: i64) -> ProbeResult {
-        ProbeResult { alive: true, delay, last_error_reason: String::new() }
+    /// `delay` 是毫秒（与生产面 `ProbeResult.delay` 单位一致）；样本表内部是纳秒。
+    fn alive(delay_ms: i64) -> ProbeResult {
+        ProbeResult { alive: true, delay: delay_ms, last_error_reason: String::new() }
     }
 
     fn dead(reason: &str) -> ProbeResult {
@@ -465,8 +477,8 @@ mod tests {
         let obs = observer_with_interval(3, 60_000_000_000);
         let executor = FixedProbeExecutor::new().with_result("out-a", alive(50));
         let out = obs.check(&["out-a".to_string()], &executor);
-        assert_eq!(out.get("out-a"), Some(&50));
-        assert_eq!(obs.latest_rtt("out-a"), Some(50));
+        assert_eq!(out.get("out-a"), Some(&50_000_000), "50ms 探测延迟 → 样本表记 50_000_000ns");
+        assert_eq!(obs.latest_rtt("out-a"), Some(50_000_000));
     }
 
     #[test]
@@ -504,7 +516,7 @@ mod tests {
     fn connectivity_down_keeps_alive_sample() {
         let obs = observer_with_connectivity(dead("offline"));
         let executor = FixedProbeExecutor::new().with_result("out-a", alive(42));
-        assert_eq!(obs.check(&["out-a".to_string()], &executor).get("out-a"), Some(&42));
+        assert_eq!(obs.check(&["out-a".to_string()], &executor).get("out-a"), Some(&42_000_000));
     }
 
     /// 生产路径 `do_check`（rounds = sampling_count）同样按连通性过滤。
@@ -524,16 +536,16 @@ mod tests {
         obs.check(&["t".to_string()], &first);
         let second = FixedProbeExecutor::new().with_result("t", alive(70));
         obs.check(&["t".to_string()], &second);
-        assert_eq!(obs.latest_rtt("t"), Some(70));
+        assert_eq!(obs.latest_rtt("t"), Some(70_000_000));
     }
 
     #[test]
     fn new_derives_capacity_from_settings() {
         let obs = observer_with_interval(5, 10_000_000_000);
-        for expected in 1..=5i64 {
-            let e = FixedProbeExecutor::new().with_result("t", alive(expected));
+        for expected_ms in 1..=5i64 {
+            let e = FixedProbeExecutor::new().with_result("t", alive(expected_ms));
             obs.check(&["t".to_string()], &e);
-            assert_eq!(obs.latest_rtt("t"), Some(expected));
+            assert_eq!(obs.latest_rtt("t"), Some(expected_ms * 1_000_000));
         }
     }
 
@@ -543,9 +555,12 @@ mod tests {
 
     #[test]
     fn create_result_populates_six_health_ping_fields() {
-        // 对应 Go burstobserver.go:50-57：6 字段全填充
+        // 对应 Go burstobserver.go:50-57：6 字段全填充。
+        // 探测输入是 50ms（`ProbeResult.delay` 单位），health_ping 回纳秒、
+        // delay 回毫秒（Go `Average.Milliseconds()`）。GH #317 前这里用
+        // `alive(50_000_000)` 假装延迟已是纳秒，把单位错的 bug 焊死成假绿。
         let obs = observer_with_interval(3, 60_000_000_000);
-        let executor = FixedProbeExecutor::new().with_result("out-a", alive(50_000_000)); // 50ms in nanos
+        let executor = FixedProbeExecutor::new().with_result("out-a", alive(50)); // 50ms
         obs.check(&["out-a".to_string()], &executor);
 
         let statuses = obs.create_result();
@@ -553,14 +568,14 @@ mod tests {
         let s = &statuses[0];
         assert_eq!(s.outbound_tag, "out-a");
         assert!(s.alive, "All(1) != Fail(0) → alive=true");
-        assert_eq!(s.delay, 50, "50ms = 50_000_000ns / 1_000_000");
         let hp = s.health_ping.as_ref().expect("health_ping must be set");
         assert_eq!(hp.all, 1);
         assert_eq!(hp.fail, 0);
-        // average = 50ms in nanos
-        assert_eq!(hp.average, 50_000_000);
+        assert_eq!(hp.average, 50_000_000, "50ms → 50_000_000ns");
         assert_eq!(hp.max, 50_000_000);
         assert_eq!(hp.min, 50_000_000);
+        assert_eq!(hp.deviation, 25_000_000, "单样本 deviation = average / 2（Go 同）");
+        assert_eq!(s.delay, 50, "50_000_000ns / 1_000_000 = 50ms");
     }
 
     #[test]
@@ -587,9 +602,8 @@ mod tests {
     fn get_observation_wraps_create_result() {
         // 对应 Go burstobserver.go:30-32：ObservationResult{Status: createResult()}
         let obs = observer_with_interval(3, 60_000_000_000);
-        let executor = FixedProbeExecutor::new()
-            .with_result("a", alive(10_000_000))
-            .with_result("b", dead("x"));
+        let executor =
+            FixedProbeExecutor::new().with_result("a", alive(10)).with_result("b", dead("x"));
         obs.check(&["a".to_string(), "b".to_string()], &executor);
 
         let result = obs.get_observation();
@@ -603,11 +617,12 @@ mod tests {
     #[test]
     fn create_result_delay_converts_nanos_to_millis() {
         // 对应 Go burstobserver.go:45：Average.Milliseconds()
-        // 999_000_000 ns = 999ms (truncated, 与 Go Milliseconds() 一致)
+        // 探测 999ms → 样本 999_000_000ns → delay 999ms（与 Go Milliseconds() 一致）
         let obs = observer_with_interval(3, 60_000_000_000);
-        let executor = FixedProbeExecutor::new().with_result("t", alive(999_000_000));
+        let executor = FixedProbeExecutor::new().with_result("t", alive(999));
         obs.check(&["t".to_string()], &executor);
         assert_eq!(obs.create_result()[0].delay, 999);
+        assert_eq!(obs.create_result()[0].health_ping.as_ref().unwrap().average, 999_000_000);
     }
 
     // ===========================================================================
@@ -660,7 +675,7 @@ mod tests {
         };
         // validity = interval × count × 2 = 240s
         let obs = BurstObserver::new(settings).with_clock(clock.clone());
-        let executor = FixedProbeExecutor::new().with_result("a", alive(1_000_000));
+        let executor = FixedProbeExecutor::new().with_result("a", alive(1));
         obs.check(&["a".to_string()], &executor);
         clock.advance(Duration::from_millis(245_000));
         let stats = obs
