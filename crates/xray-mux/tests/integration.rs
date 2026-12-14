@@ -3,7 +3,7 @@
 //! 端到端测试: 帧格式序列化/反序列化、SessionManager 并发安全、
 //! ServerWorker 与 Dispatcher 集成、ClientWorker 会话分配。
 
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use xray_buf::io::Writer;
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
@@ -442,4 +442,220 @@ async fn test_e2e_process_frame_clean_eof() {
     let result = worker.process_frame(&mut br, &link_writer).await;
     assert!(result.is_ok());
     assert!(!result.unwrap()); // Ok(false) = EOF
+}
+
+// ========== 车道调度 E2E（GH #140） ==========
+
+/// carrier 上行写端探针：每帧固定耗时（模拟真实 carrier 背压），并记录落盘的
+/// 帧状态字节序（0x01 New / 0x02 Keep / 0x03 End）。
+struct CarrierProbe {
+    inner: Box<dyn Writer>,
+    frames: Arc<std::sync::Mutex<Vec<(std::time::Instant, u8)>>>,
+}
+
+const CARRIER_FRAME_DELAY: std::time::Duration = std::time::Duration::from_millis(30);
+const END_STATUS: u8 = 0x03;
+
+impl Writer for CarrierProbe {
+    fn write_multi_buffer<'a>(
+        &'a mut self,
+        mb: xray_buf::multi::MultiBuffer,
+    ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let status = {
+                let head = mb.iter().next().expect("mux frame head");
+                head.bytes()[4]
+            };
+            tokio::time::sleep(CARRIER_FRAME_DELAY).await;
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "测试：帧落盘时刻夹具（只量相对时延，不进生产时钟面）"
+            )]
+            let now = std::time::Instant::now();
+            self.frames.lock().unwrap().push((now, status));
+            self.inner.write_multi_buffer(mb).await
+        })
+    }
+}
+
+/// 服务端 sink：上游永不发数据（会话保持存活），下行丢弃。
+struct DrainDispatcher {
+    upstream: std::sync::Mutex<Vec<xray_buf::pipe::Writer>>,
+}
+
+#[async_trait::async_trait]
+impl Dispatcher for DrainDispatcher {
+    async fn dispatch(&self, _dest: Destination) -> Result<Link, DispatchError> {
+        let (reader, writer) = xray_buf::pipe::new();
+        self.upstream.lock().unwrap().push(writer);
+        Ok(Link { reader: Box::new(reader), writer: Box::new(xray_buf::writer::Discard) })
+    }
+}
+
+async fn wait_frames(frames: &Arc<std::sync::Mutex<Vec<(std::time::Instant, u8)>>>, want: usize) {
+    for _ in 0..1_000 {
+        if frames.lock().unwrap().len() >= want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    panic!("carrier 在超时内没有写出 {want} 帧");
+}
+
+async fn wait_status(
+    frames: &Arc<std::sync::Mutex<Vec<(std::time::Instant, u8)>>>,
+    status: u8,
+) -> usize {
+    for _ in 0..1_000 {
+        if let Some(index) = frames.lock().unwrap().iter().position(|frame| frame.1 == status) {
+            return index;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    panic!("carrier 在超时内没有写出状态 {status:#04X} 的帧");
+}
+
+/// 真实 mux 双流配置下的控制帧时延（GH #140 验收）：一条 carrier 承载 8 条
+/// 数据洪峰会话 + 1 条控制会话，carrier 每帧固定耗时 30 ms（模拟背压）。
+///
+/// 量的是控制会话的 End 帧落盘时越过了多少帧数据：车道闸门应让它只等当前在写
+/// 的那一帧；FIFO 排队（旧实现）下它会排在全部洪峰会话之后。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_end_frame_latency_bounded_under_data_flood() {
+    use std::{
+        sync::Mutex as StdMutex,
+        time::{Duration, Instant},
+    };
+
+    use tokio::sync::Mutex as AsyncMutex;
+    use xray_buf::{buffer::Buffer, multi::MultiBuffer, pipe, reader::BufferedReader};
+
+    const FLOOD_SESSIONS: usize = 8;
+    const FLOOD_CHUNKS: usize = 8;
+    const FLOOD_CHUNK_BYTES: usize = 8 * 1024;
+    // 车道闸门：End 只等「当前在写的一帧 + 至多一次调度插入」。FIFO 队列深度
+    // 是全洪峰会话（≥ FLOOD_SESSIONS - 1），因此本阈值足以区分两种调度。
+    const BOUNDED_FRAMES: usize = 3;
+
+    let frames = Arc::new(StdMutex::new(Vec::<(Instant, u8)>::new()));
+    let (server_read, client_write) = pipe::new();
+    let (client_read, server_write) = pipe::new();
+
+    let client = ClientWorker::new(
+        Link {
+            reader: Box::new(client_read),
+            writer: Box::new(CarrierProbe {
+                inner: Box::new(client_write),
+                frames: Arc::clone(&frames),
+            }),
+        },
+        ClientStrategy::default(),
+    );
+
+    let server = Arc::new(ServerWorker::new(Arc::new(DrainDispatcher {
+        upstream: StdMutex::new(Vec::new()),
+    })));
+    let mut frame_reader = BufferedReader::new(Box::new(server_read));
+    let link_writer: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+        Arc::new(AsyncMutex::new(Some(Box::new(server_write))));
+    let monitor = server.spawn_monitor(Arc::clone(&link_writer));
+    let frame_server = Arc::clone(&server);
+    #[allow(clippy::disallowed_methods, reason = "测试：carrier 帧处理泵")]
+    tokio::spawn(async move {
+        while matches!(frame_server.process_frame(&mut frame_reader, &link_writer).await, Ok(true))
+        {
+        }
+        frame_server.close();
+        monitor.abort();
+    });
+
+    let dest = Destination::new(Address::new_domain("drain.internal"), Port::new(80), Network::TCP);
+
+    // 8 条数据会话：每条连写 8 个 8 KiB 块（首帧 New 之后全是 Keep+数据）
+    let mut flood_inputs = Vec::new();
+    for _ in 0..FLOOD_SESSIONS {
+        let (req_rd, req_wr) = pipe::new();
+        let (resp_rd, resp_wr) = pipe::new();
+        drop(resp_rd); // 服务端不产生下行
+        let worker = Arc::clone(&client);
+        let target = dest.clone();
+        #[allow(clippy::disallowed_methods, reason = "测试：洪峰会话 dispatch 任务")]
+        tokio::spawn(async move {
+            worker
+                .dispatch(&target, Link { reader: Box::new(req_rd), writer: Box::new(resp_wr) })
+                .await
+        });
+        flood_inputs.push(req_wr);
+    }
+    for mut input in flood_inputs {
+        #[allow(clippy::disallowed_methods, reason = "测试：洪峰数据注入任务")]
+        tokio::spawn(async move {
+            for _ in 0..FLOOD_CHUNKS {
+                let mb = MultiBuffer::from_buffer(Buffer::from_vec(vec![0x5A; FLOOD_CHUNK_BYTES]));
+                if input.write_multi_buffer(mb).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    // 控制会话：小载荷 + 主动关闭 ⇒ End 帧（控制车道）
+    let (ctl_rd, mut ctl_wr) = pipe::new();
+    let (ctl_resp_rd, ctl_resp_wr) = pipe::new();
+    drop(ctl_resp_rd);
+    let worker = Arc::clone(&client);
+    let target = dest.clone();
+    #[allow(clippy::disallowed_methods, reason = "测试：控制会话 dispatch 任务")]
+    tokio::spawn(async move {
+        worker
+            .dispatch(&target, Link { reader: Box::new(ctl_rd), writer: Box::new(ctl_resp_wr) })
+            .await
+    });
+    ctl_wr
+        .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(vec![0x11; 64])))
+        .await
+        .expect("control payload");
+
+    // 等全部 New 帧出完、数据帧铺满闸门（20 帧后剩余 ~50 帧数据在排队）
+    wait_frames(&frames, 20).await;
+    let writes_at_close = frames.lock().unwrap().len();
+    #[allow(clippy::disallowed_methods, reason = "测试：控制帧时延测量起点（相对时延夹具）")]
+    let closed_at = Instant::now();
+    let _ = ctl_wr.close();
+
+    let end_index = wait_status(&frames, END_STATUS).await;
+    let elapsed = closed_at.elapsed();
+    assert!(
+        end_index >= writes_at_close,
+        "首个 End 帧早于本次关会话（基线不可比：{} < {writes_at_close}）",
+        end_index
+    );
+    let overtaken = end_index - writes_at_close;
+    if overtaken > BOUNDED_FRAMES {
+        let log = frames.lock().unwrap();
+        for (index, (at, status)) in log.iter().enumerate().skip(writes_at_close.saturating_sub(2))
+        {
+            let (sign, offset) = if *at >= closed_at {
+                ("+", at.duration_since(closed_at))
+            } else {
+                ("-", closed_at.duration_since(*at))
+            };
+            eprintln!("frame[{index}] status={status:#04X} {sign}{offset:?} rel close");
+        }
+    }
+    eprintln!(
+        "control End latency: {elapsed:?} after {overtaken} data frames \
+         (bound {BOUNDED_FRAMES}, flood {FLOOD_SESSIONS} sessions, \
+         {CARRIER_FRAME_DELAY:?}/frame)"
+    );
+    assert!(
+        overtaken <= BOUNDED_FRAMES,
+        "End 帧越过了 {overtaken} 帧数据（车道闸门失效时约为 {FLOOD_SESSIONS}）"
+    );
+    // 时延上界是兜底（区分调度形态靠上面的帧数）：FIFO 排在 8 个洪峰会话之后
+    // ≈ 8 × 帧时，车道闸门只等一帧。
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "End 帧时延 {elapsed:?} 超出兜底上限（帧时 {CARRIER_FRAME_DELAY:?} × 队列 {FLOOD_SESSIONS}）"
+    );
 }
