@@ -321,6 +321,10 @@ pub struct BridgeWorker {
     state: AtomicU8,
     timer: RwLock<Option<Arc<InactivityTimer>>>,
     self_ref: RwLock<Option<std::sync::Weak<Self>>>,
+    /// 帧循环任务是否已跑完（含 monitor 收尾）。`is_closed()` 只是 close()
+    /// 广播，循环可能还在 `join(monitor_h)`——此刻 drop 会 abort 收尾（GH #63）。
+    /// bridge 保留集据此决定何时可回收。
+    frame_loop_done: Arc<AtomicBool>,
     /// B6（bd t975）：帧循环/internal conn/inbound dispatch 唯一托管口（坑约束
     /// 5）。scope 随 Self drop 兜底 abort；帧循环靠 process_frame EOF 自终止。
     fx: Arc<FxScope>,
@@ -381,6 +385,7 @@ impl BridgeWorker {
             state: AtomicU8::new(ControlState::Active as u8),
             timer: RwLock::new(None),
             self_ref: RwLock::new(None),
+            frame_loop_done: Arc::new(AtomicBool::new(false)),
             fx,
         });
         *me.self_ref.write() = Some(Arc::downgrade(&me));
@@ -404,6 +409,7 @@ impl BridgeWorker {
         let monitor_h = server.spawn_monitor(Arc::clone(&link_writer));
         let frame_server = Arc::clone(&server);
         let frame_tag = me.tag.clone();
+        let frame_loop_done = Arc::clone(&me.frame_loop_done);
         // 闸关不可达：内部 scope 无 close 调用（循环随 carrier EOF 自终止）。
         me.fx
             .spawn_tracked(async move {
@@ -437,6 +443,7 @@ impl BridgeWorker {
                         "bridge worker monitor did not finish cleanly"
                     );
                 }
+                frame_loop_done.store(true, Ordering::Release);
             })
             .expect("internal FxScope is never closed");
 
@@ -457,6 +464,11 @@ impl BridgeWorker {
 
     pub fn server_worker(&self) -> Option<Arc<ServerWorker>> {
         self.worker.read().clone()
+    }
+
+    /// 帧循环任务（含 monitor 收尾）是否已结束。
+    pub(crate) fn frame_loop_finished(&self) -> bool {
+        self.frame_loop_done.load(Ordering::Acquire)
     }
 
     /// mux ServerWorker 是否已关闭（Go `BridgeWorker.Closed`）。

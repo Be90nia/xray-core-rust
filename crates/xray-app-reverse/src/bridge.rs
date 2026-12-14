@@ -250,6 +250,36 @@ impl LinkDispatch for DefaultDispatcherAdapter {
 // RuntimeBridge
 // ---------------------------------------------------------------------------
 
+/// Bridge worker 池：active 选择集 + draining 保留集（Go `Bridge.workers`）。
+///
+/// Go `cleanup`（bridge.go:49-66）只把非 active worker 从 `b.workers` 摘除，
+/// worker 本体仍由自身的 mux goroutine/timer 持有 ⇒ 摘除 ≠ 销毁。Rust 侧
+/// `BridgeWorker` 的 carrier 帧循环住在自持 `FxScope` 里，drop 即 abort 帧循环
+/// （carrier/会话随之断）——摘除前必须把强引用移进 `retained` 保活。
+#[derive(Default)]
+struct BridgeWorkerPool {
+    /// 参与选路/连接数统计的活跃 worker（Go `IsActive` 为真）。
+    active: Vec<std::sync::Arc<BridgeWorker>>,
+    /// 已摘出选择集、仍在 drain 的 worker：仅当 close 广播且帧循环跑完后回收。
+    retained: Vec<std::sync::Arc<BridgeWorker>>,
+}
+
+impl BridgeWorkerPool {
+    /// 一轮清理（Go `Bridge.cleanup`）：非 active 移出选择集；已 closed 且帧
+    /// 循环结束（monitor 收尾完成）的保留项才可 drop（GH #63 收尾不可砍）。
+    fn sweep(&mut self) {
+        let (active, draining): (Vec<_>, Vec<_>) =
+            self.active.drain(..).partition(|w| w.is_active());
+        self.active = active;
+        self.retained.extend(draining);
+        self.retained.retain(|w| !(w.is_closed() && w.frame_loop_finished()));
+    }
+
+    fn len(&self) -> usize {
+        self.active.len() + self.retained.len()
+    }
+}
+
 /// Bridge 编排：周期 monitor 维护 BridgeWorker 池。
 ///
 /// 对应 Go `Bridge`（bridge.go:20-99）：
@@ -259,7 +289,7 @@ pub struct RuntimeBridge {
     dispatcher: std::sync::Arc<dyn LinkDispatch>,
     tag: String,
     domain: String,
-    workers: std::sync::Arc<parking_lot::Mutex<Vec<std::sync::Arc<BridgeWorker>>>>,
+    workers: std::sync::Arc<parking_lot::Mutex<BridgeWorkerPool>>,
     /// monitor 停止信号（close 发 true 并摘除 sender；重启建新信道——旧循环
     /// 盯旧信道必然退出，close/start 往返不会叠加 monitor 循环）。
     stop_tx: parking_lot::Mutex<Option<watch::Sender<bool>>>,
@@ -279,7 +309,7 @@ impl RuntimeBridge {
             dispatcher,
             tag: config.tag.clone(),
             domain: config.domain.clone(),
-            workers: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+            workers: std::sync::Arc::new(parking_lot::Mutex::new(BridgeWorkerPool::default())),
             stop_tx: parking_lot::Mutex::new(None),
             fx: Arc::new(FxScope::new()),
         })
@@ -290,16 +320,15 @@ impl RuntimeBridge {
         dispatcher: &std::sync::Arc<dyn LinkDispatch>,
         domain: &str,
         tag: &str,
-        workers: &std::sync::Arc<parking_lot::Mutex<Vec<std::sync::Arc<BridgeWorker>>>>,
+        workers: &std::sync::Arc<parking_lot::Mutex<BridgeWorkerPool>>,
     ) -> Result<(), ReverseError> {
-        // cleanup（bridge.go:49-66）：保留 IsActive worker。
+        // cleanup（bridge.go:49-66）：非 active 移入保留集，不在此处销毁。
         // Go 对 Closed worker 调 Timer.SetTimeout(0)——terminate=worker.Close 已
         // 关闭，为幂等 no-op，此处等价省略。
-        workers.lock().retain(|w| w.is_active());
+        workers.lock().sweep();
 
         // 快照后逐个 await（parking_lot guard 不可跨 await）
-        let active: Vec<std::sync::Arc<BridgeWorker>> =
-            workers.lock().iter().filter(|w| w.is_active()).cloned().collect();
+        let active: Vec<std::sync::Arc<BridgeWorker>> = workers.lock().active.clone();
         let mut num_connections = 0u32;
         let num_worker = active.len() as u32;
         for w in &active {
@@ -308,7 +337,7 @@ impl RuntimeBridge {
 
         if should_create_bridge_worker(num_worker as usize, num_connections) {
             match BridgeWorker::new(domain, tag, std::sync::Arc::clone(dispatcher)).await {
-                Ok(w) => workers.lock().push(w),
+                Ok(w) => workers.lock().active.push(w),
                 Err(e) => {
                     // Go bridge.go:83-86：LogWarning + return nil（不中断 monitor）
                     crate::error::at_warning(&e);
@@ -358,6 +387,7 @@ impl Bridge for RuntimeBridge {
     }
 
     fn worker_count(&self) -> usize {
+        // 含 draining 保留项：它们仍活着（Go 侧 worker 对象同样存活到 terminate）。
         self.workers.lock().len()
     }
 
@@ -556,5 +586,174 @@ mod tests {
         assert!(!should_create_bridge_worker(2, 32));
         // 2 workers, 30 connections → avg 15
         assert!(!should_create_bridge_worker(2, 30));
+    }
+}
+
+/// GH #79（bd knpxp）：draining worker 的 carrier 保活语义。
+#[cfg(test)]
+mod drain_retention_tests {
+    use parking_lot::Mutex;
+    use prost::Message as _;
+    use xray_buf::{multi::MultiBuffer, pipe};
+    use xray_common::net::{
+        address::Address, destination::Destination, network::Network, port::Port,
+    };
+    use xray_mux::frame::FrameMetadata;
+    use xray_proto::xray::app::reverse::Control as ProtoControl;
+
+    use super::*;
+    use crate::{
+        config::{BridgeConfig, ControlState},
+        worker::internal_control_destination,
+    };
+
+    /// carrier + mux 子会话两用 dispatcher。port 0 = bridge carrier（写端交给
+    /// 测试喂帧），其余记录 dispatch 并返回保活 link。
+    #[derive(Default)]
+    struct CarrierDispatch {
+        carrier_writers: Mutex<Vec<pipe::Writer>>,
+        dispatched: Mutex<Vec<Destination>>,
+        keepers: Mutex<Vec<pipe::Writer>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LinkDispatch for CarrierDispatch {
+        async fn dispatch(
+            &self,
+            dest: &Destination,
+            _inbound_tag: Option<&str>,
+        ) -> Result<xray_transport::link::Link, ReverseError> {
+            let (r, w) = pipe::new();
+            if dest.port() == Port::new(0) {
+                self.carrier_writers.lock().push(w);
+            } else {
+                self.keepers.lock().push(w);
+                self.dispatched.lock().push(dest.clone());
+            }
+            let (_out_r, out_w) = pipe::new();
+            Ok(xray_transport::link::Link::new(Box::new(r), Box::new(out_w)))
+        }
+
+        async fn dispatch_link(
+            &self,
+            _dest: &Destination,
+            _link: xray_transport::link::Link,
+            _inbound_tag: Option<&str>,
+        ) -> Result<(), ReverseError> {
+            Ok(())
+        }
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !cond() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    /// Go `Bridge.cleanup`（bridge.go:49-66）只从选择集摘除、不销毁 draining
+    /// worker。旧实现 `retain(|w| w.is_active())` 直接 drop Arc → 帧循环 fx
+    /// abort → carrier/会话当场断。
+    #[tokio::test]
+    async fn draining_worker_carrier_survives_monitor_until_closed() {
+        let dispatch_impl = std::sync::Arc::new(CarrierDispatch::default());
+        let dispatcher: std::sync::Arc<dyn LinkDispatch> = dispatch_impl.clone();
+        let bridge = RuntimeBridge::new(
+            &BridgeConfig { tag: "bridge-tag".into(), domain: "t.example.com".into() },
+            std::sync::Arc::clone(&dispatcher),
+        )
+        .expect("bridge");
+
+        let worker =
+            BridgeWorker::new("t.example.com", "bridge-tag", std::sync::Arc::clone(&dispatcher))
+                .await
+                .expect("bridge worker");
+        bridge.workers.lock().active.push(std::sync::Arc::clone(&worker));
+
+        // 驱动 Control{DRAIN}：状态 Drain 但 worker 尚未 closed（非 active）。
+        let mut ctl_link =
+            xray_mux::worker::Dispatcher::dispatch(worker.as_ref(), internal_control_destination())
+                .await
+                .expect("control link");
+        let ctl = ProtoControl { state: ControlState::Drain.as_i32(), random: vec![1u8; 8] };
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&ctl.encode_to_vec());
+        ctl_link.writer.write_multi_buffer(mb).await.expect("write drain control");
+        {
+            let w = std::sync::Arc::downgrade(&worker);
+            wait_until(
+                || w.upgrade().is_some_and(|w| w.state() == ControlState::Drain),
+                "worker enters Drain",
+            )
+            .await;
+        }
+        ctl_link.writer.shutdown(); // 控制流 EOF：不再持有 worker 的 Arc
+        drop(ctl_link);
+        assert!(!worker.is_active(), "drain worker 非 active");
+        assert!(!worker.is_closed(), "drain worker 仍存活");
+
+        let weak = std::sync::Arc::downgrade(&worker);
+        drop(worker);
+
+        // 一轮 monitor：draining worker 必须进保留集，不被销毁。
+        RuntimeBridge::monitor_step(&dispatcher, "t.example.com", "bridge-tag", &bridge.workers)
+            .await
+            .expect("monitor step");
+        {
+            let pool = bridge.workers.lock();
+            assert_eq!(pool.retained.len(), 1, "draining worker 移入保留集");
+            assert_eq!(pool.active.len(), 1, "另有新建活跃 worker");
+            assert!(
+                std::sync::Arc::ptr_eq(&pool.retained[0], &weak.upgrade().expect("still alive")),
+                "保留集持有的正是 draining worker"
+            );
+        }
+
+        // 保活实证：drain 期间 carrier 仍转发一帧（New 会话 → 出站 dispatch 记录）。
+        // 第一个 carrier = 首建（现 draining）worker 的 portal→bridge 写端。
+        let mut carrier = dispatch_impl.carrier_writers.lock().remove(0);
+        let target = Destination::new(
+            Address::new_domain("service.local".to_string()),
+            Port::new(8080),
+            Network::TCP,
+        );
+        let mut frame = FrameMetadata::new_session(1, target).to_bytes().expect("meta bytes");
+        frame.extend_from_slice(&0u16.to_be_bytes()); // OPTION_DATA：空载荷
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&frame);
+        carrier.write_multi_buffer(mb).await.expect("feed new frame");
+        {
+            let dispatch_impl = std::sync::Arc::clone(&dispatch_impl);
+            wait_until(
+                || {
+                    dispatch_impl
+                        .dispatched
+                        .lock()
+                        .iter()
+                        .any(|d| d.address().as_domain() == Some("service.local"))
+                },
+                "draining carrier forwards a frame",
+            )
+            .await;
+        }
+
+        // carrier EOF → 帧循环 + monitor 收尾完成 → 下一轮 monitor 才回收。
+        carrier.close().expect("close carrier");
+        drop(carrier);
+        {
+            let w = std::sync::Arc::downgrade(&weak.upgrade().expect("still alive"));
+            wait_until(
+                || w.upgrade().is_some_and(|w| w.is_closed() && w.frame_loop_finished()),
+                "frame loop and monitor cleanup finish",
+            )
+            .await;
+        }
+        RuntimeBridge::monitor_step(&dispatcher, "t.example.com", "bridge-tag", &bridge.workers)
+            .await
+            .expect("monitor step");
+        assert!(weak.upgrade().is_none(), "closed+drained worker 最终回收");
     }
 }
