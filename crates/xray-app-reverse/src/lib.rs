@@ -55,7 +55,7 @@ pub use config::{
 pub use error::{ReverseError, at_error, at_warning};
 pub use outbound::{OutboundRegistrar, PortalOutbound, SimpleOhmRegistrar, StubOutboundRegistrar};
 pub use picker::{PickerWorker, StaticMuxPicker, WorkerSnapshot};
-pub use relay::{MuxStream, YamuxBridge, serve_portal};
+pub use relay::{MuxStream, PortalAcceptor, YamuxBridge, serve_portal, serve_portal_with_shutdown};
 pub use reverse::{
     Reverse, ReverseDeps, ReverseFeature, RuntimeBridgeFactory, RuntimePortalFactory,
 };
