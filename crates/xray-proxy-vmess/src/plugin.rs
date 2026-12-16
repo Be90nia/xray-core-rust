@@ -188,59 +188,144 @@ fn parse_section(section: &serde_json::Value) -> Result<VmessFace, PluginError> 
         .map(|config| VmessFace::Outbound(Arc::new(config)))
         .map_err(|e| PluginError::Other(format!("vmess outbound settings: {e}").into()))
     } else {
-        parse_inbound_validator(settings).map(VmessFace::Inbound)
+        parse_inbound_validator(settings)
+            .map(VmessFace::Inbound)
+            .map_err(|e| PluginError::Other(e.into()))
     }
 }
 
-/// `clients`/`users` → [`TimedUserValidator`]。
+/// 畸形 JSON 字段的错误（携带路径；Go `encoding/json` 类型不匹配的等价面）。
+fn type_error(path: &str, expected: &str, got: &serde_json::Value) -> String {
+    format!(r#"vmess "{path}": expected {expected}, got {got}"#)
+}
+
+/// `users`/`clients`：缺省/null 合法；非数组即 Err（Go `[]json.RawMessage`）。
+fn inbound_user_array<'a>(
+    obj: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    key: &str,
+) -> Result<Option<&'a [serde_json::Value]>, String> {
+    match obj.and_then(|o| o.get(key)) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(items)) => Ok(Some(items.as_slice())),
+        Some(other) => Err(type_error(key, "an array or null", other)),
+    }
+}
+
+/// 字符串字段：缺省/null 合法（Go null no-op），其余非字符串即 Err。
+fn inbound_user_str<'a>(
+    obj: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    field: &str,
+    idx: usize,
+    key: &str,
+) -> Result<&'a str, String> {
+    match obj.and_then(|o| o.get(key)) {
+        None | Some(serde_json::Value::Null) => Ok(""),
+        Some(serde_json::Value::String(s)) => Ok(s.as_str()),
+        Some(other) => Err(type_error(&format!("{field}[{idx}].{key}"), "a string or null", other)),
+    }
+}
+
+/// `clients`/`users` → [`TimedUserValidator`]（生产解析唯一实现；插件与 xray-core
+/// `build_vmess_validator` 同源）。
 ///
-/// 语义同规 `xray-core` 的 `build_vmess_validator`（权威生产解析，JSON 格式
-/// `{"clients":[{"id":"uuid","level":0,"alterId":0,"email":""}]}`）：
-/// - `clients` 键在场（非 null，含空数组）完全覆盖 `users`（Go vmess.go:73-75）；
-/// - `default.level` 是用户缺 level 时的回落（Go VMessDefaultConfig）；
-/// - `alterId`≠0 = legacy VMess 配置残留，只 warn 不拒启（Go 同语义：`infra/conf/vmess.go:20-24` 的
-///   Account 无 alterId 字段，JSON 未知键被忽略）；数字/字符串都认；
-/// - UUID 非法 / 重名 email 均硬错（Go `AddUser`：`User <email> already exists.`）。
-fn parse_inbound_validator(
+/// Go `infra/conf/vmess.go::VMessInboundConfig` 是强类型结构体（`Users/Clients
+/// []json.RawMessage`、`Defaults *VMessDefaultConfig`，每用户再解进 `protocol.User`
+/// + `VMessAccount`），故畸形形状必须在配置期拒启（GH #551）：
+/// - 顶层 settings：对象或 null（Go null no-op）；
+/// - `users`/`clients`：缺省/null 合法，非数组即 Err；二者都在场时仍各自做类型 校验（Go 先整体
+///   Unmarshal）。`clients` 非 null（含空数组）完全覆盖 `users` （Go vmess.go:73-75）；
+/// - `default`：缺省/null 合法；非对象即 Err；`level` 是 Go `byte`（uint8）；
+/// - 用户元素：对象或 null；`id`/`email`/`security`/`experiments` 为字符串 （null no-op）、`level`
+///   为 `uint32`；未知键（含 legacy `alterId`）忽略， `alterId`≠0 仅 WARN（bd fpmj8）；UUID 非法 /
+///   重名 email 硬错。
+pub fn parse_inbound_validator(
     settings: &serde_json::Value,
-) -> Result<Arc<TimedUserValidator>, PluginError> {
-    let validator = TimedUserValidator::new();
+) -> Result<Arc<TimedUserValidator>, String> {
+    let obj = match settings {
+        serde_json::Value::Null => None,
+        serde_json::Value::Object(obj) => Some(obj),
+        other => return Err(type_error("inbound settings", "an object or null", other)),
+    };
     // Go `VMessDefaultConfig.Level byte`（uint8）：>255 / 负数 / 小数 / 字符串即拒启。
-    let default_level =
-        json_uint::<u8>(settings.get("default").and_then(|d| d.get("level")), "default.level")
-            .map_err(|e| PluginError::Other(e.into()))?
-            .unwrap_or(0);
-    let clients = settings
-        .get("clients")
-        .filter(|c| !c.is_null())
-        .or_else(|| settings.get("users"))
-        .and_then(|c| c.as_array());
-    if let Some(clients) = clients {
-        for c in clients {
-            let id = c.get("id").and_then(|x| x.as_str()).unwrap_or("");
-            let email = c.get("email").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let default_level = match obj.and_then(|o| o.get("default")) {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(serde_json::Value::Object(defaults)) => {
+            json_uint::<u8>(defaults.get("level"), "default.level")?.unwrap_or(0)
+        },
+        Some(other) => return Err(type_error("default", "an object or null", other)),
+    };
+    // Go 先整体 Unmarshal 两个切片字段：即便 clients 会覆盖 users，users 的
+    // 错误类型也必须在配置期报错。
+    let users = inbound_user_array(obj, "users")?;
+    let clients = inbound_user_array(obj, "clients")?;
+    let (field, selected) = match (clients, users) {
+        (Some(clients), _) => ("clients", Some(clients)),
+        (None, Some(users)) => ("users", Some(users)),
+        (None, None) => ("clients", None),
+    };
+    let validator = TimedUserValidator::new();
+    if let Some(raw_users) = selected {
+        for (idx, raw_user) in raw_users.iter().enumerate() {
+            let user_obj = match raw_user {
+                serde_json::Value::Object(obj) => Some(obj),
+                serde_json::Value::Null => None,
+                other => {
+                    return Err(type_error(&format!("{field}[{idx}]"), "an object or null", other));
+                },
+            };
+            let id = inbound_user_str(user_obj, field, idx, "id")?;
+            let email = inbound_user_str(user_obj, field, idx, "email")?.to_string();
+            // Go `VMessAccount.Security string`：服务端不消费，但类型必须合法。
+            let _security = inbound_user_str(user_obj, field, idx, "security")?;
+            let experiments = inbound_user_str(user_obj, field, idx, "experiments")?;
+            // Go `protocol.User.Account *serial.TypedMessage`：显式携带该键时
+            // 类型必须是对象或 null（encoding/json 对错误类型报错）；VMess 入站
+            // 自身用扁平 id/security/experiments，不消费该字段。
+            match user_obj.and_then(|o| o.get("account")) {
+                None | Some(serde_json::Value::Null) | Some(serde_json::Value::Object(_)) => {},
+                Some(other) => {
+                    return Err(type_error(
+                        &format!("{field}[{idx}].account"),
+                        "an object or null",
+                        other,
+                    ));
+                },
+            }
             // Go `protocol.User.Level uint32`：越界/非无符号整数即拒启（不得回绕）。
-            let level = json_uint::<u32>(c.get("level"), "clients[].level")
-                .map_err(|e| PluginError::Other(e.into()))?
-                .unwrap_or(u32::from(default_level));
-            let alter_id = c
-                .get("alterId")
+            let level = json_uint::<u32>(
+                user_obj.and_then(|o| o.get("level")),
+                &format!("{field}[{idx}].level"),
+            )?
+            .unwrap_or(u32::from(default_level));
+            let alter_id = user_obj
+                .and_then(|o| o.get("alterId"))
                 .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse::<i64>().ok())))
                 .unwrap_or(0);
             // Go `infra/conf/vmess.go:20-24` 的 VMessAccount 无 alterId 字段 ⇒
             // encoding/json 忽略未知键、配置照常启动（AEAD 本就不用 alterId）。
-            // 同规生产 `build_vmess_validator`：只 warn 不拒启——旧 v2rayN 配置普遍带
-            // `"alterId": 64`，拒启等于整入站消失（bd fpmj8）。
+            // 旧 v2rayN 配置普遍带 `"alterId": 64`，拒启等于整入站消失（bd fpmj8）。
             if alter_id != 0 {
                 crate::VMESS_LOG
                     .warn(format!("vmess inbound: ignoring legacy alterId={alter_id} (AEAD-only)"));
             }
-            let uuid =
-                UUID::parse(id).ok_or_else(|| PluginError::Other("vmess invalid uuid".into()))?;
-            let user = MemoryUser::new(email, MemoryAccount::new(uuid)).with_level(level);
+            let uuid = UUID::parse(id).ok_or_else(|| {
+                format!(
+                    r#"vmess "{field}[{idx}].id": invalid uuid: not a parseable UUID ({} bytes)"#,
+                    id.len()
+                )
+            })?;
+            // Go `infra/conf/vmess.go:18-22`：`experiments` 写进 account
+            // （`tests_enabled`），运行期 `inbound.go:217` 消费 `NoTerminationSignal`。
+            let mut account = MemoryAccount::new(uuid);
+            if experiments.contains("AuthenticatedLength") {
+                account = account.with_authenticated_length();
+            }
+            if experiments.contains("NoTerminationSignal") {
+                account = account.with_no_termination_signal();
+            }
+            let user = MemoryUser::new(email, account).with_level(level);
             // 同 Go AddUser：重名 email 即拒（整入站 build 失败）。
-            Validator::add(&validator, user)
-                .map_err(|e| PluginError::Other(format!("vmess user: {e}").into()))?;
+            Validator::add(&validator, user).map_err(|e| format!("vmess user: {e}"))?;
         }
     }
     Ok(Arc::new(validator))
@@ -441,5 +526,50 @@ mod tests {
         let out = log.snapshot();
         assert!(out.contains("ignoring legacy alterId=64"), "warn 必须仍有诊断信息: {out}");
         assert!(!out.contains(UUID_A), "日志泄露 UUID: {out}");
+    }
+
+    /// GH #551：畸形 users/clients/default/用户字段形状拒启（插件 build 路径同规）。
+    #[test]
+    fn inbound_malformed_shapes_are_rejected() {
+        let rejected = [
+            ("users as string", json!({ "users": "not-an-array" })),
+            ("users as object", json!({ "users": { "id": UUID_A } })),
+            ("clients as number", json!({ "clients": 1 })),
+            ("default as string", json!({ "default": "3" })),
+            ("default as array", json!({ "default": [] })),
+            ("user element not object", json!({ "clients": ["bad"] })),
+            ("email wrong type", json!({ "clients": [{ "id": UUID_A, "email": 1 }] })),
+            ("security wrong type", json!({ "clients": [{ "id": UUID_A, "security": 1 }] })),
+            ("account wrong type", json!({ "clients": [{ "id": UUID_A, "account": "bad" }] })),
+            (
+                "users malformed even with clients",
+                json!({ "clients": [{ "id": UUID_A }], "users": "bad" }),
+            ),
+        ];
+        for (case, settings) in rejected {
+            let err = parse_err(&json!({ "protocol": "vmess", "settings": settings }));
+            assert!(!err.to_string().is_empty(), "GH #551: `{case}` 必须拒启");
+        }
+    }
+
+    /// GH #551：clients:[] 覆盖 users；缺省/null 保留 Go 语义。
+    #[test]
+    fn inbound_empty_clients_overrides_users_and_null_falls_back() {
+        let VmessFace::Inbound(empty) =
+            parse_section(&json!({ "clients": [], "users": [{ "id": UUID_A }] })).expect("parse")
+        else {
+            panic!("入站段必须解析为 Inbound")
+        };
+        assert_eq!(Validator::count(&*empty), 0, "clients:[] 覆盖 users");
+        let VmessFace::Inbound(null) =
+            parse_section(&json!({ "clients": null, "users": [{ "id": UUID_A }] })).expect("parse")
+        else {
+            panic!("入站段必须解析为 Inbound")
+        };
+        assert_eq!(Validator::count(&*null), 1, "clients:null 回落 users");
+        let VmessFace::Inbound(absent) = parse_section(&json!({})).expect("parse") else {
+            panic!("入站段必须解析为 Inbound")
+        };
+        assert_eq!(Validator::count(&*absent), 0, "缺省 users/clients 合法");
     }
 }

@@ -168,7 +168,10 @@ fn drains_plain_stream(header_auth: bool, masked: bool) -> bool {
 ///
 /// # 参数
 /// - `listener`：已绑定的 TCP listener
-/// - `ohm`：出站管理器（至少有 default handler）
+/// - `ohm`：出站管理器（至少有 default handler）。生产装配（xray-core `per_inbound_ohm`）把 default
+///   替换为携带 inbound tag 与 sniffing 配置的 `InboundDispatchHandler`：本函数取出的 handler 即经
+///   `DefaultDispatcher` 的路由分发入口（Go `dispatcher.DispatchLink`），`dispatch_with_access`
+///   把认证用户 email/level 带进会话（GH #538/#549）。
 /// - `validator`：VMess 用户 validator（AuthID → MemoryUser）
 ///
 /// # 错误
@@ -187,7 +190,9 @@ pub async fn serve_vmess(
     // server.go::Process SetReadDeadline(policy)）；测试可传短值。
     handshake_timeout: std::time::Duration,
 ) -> std::io::Result<()> {
-    // Go VMess inbound 无 detour 字段（未知 JSON 字段被忽略）：流量一律走默认出站 handler。
+    // Go VMess inbound 无 detour 字段：认证后经 dispatcher.DispatchLink 路由。
+    // 生产装配传入的 ohm default = per-inbound InboundDispatchHandler（DefaultDispatcher
+    // 路由包装）；此处取它作分发入口，不绕过路由/嗅探/统计（GH #549）。
     let handler = ohm
         .get_default_handler()
         .ok_or_else(|| std::io::Error::other("no default outbound handler registered"))?;
@@ -440,6 +445,9 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let access = xray_app_dispatcher::AccessContext {
         email: user.email.clone(),
         level: user.level,
+        // Go `proxy/vmess/inbound/inbound.go:265`：`inbound.Name = "vmess"`——协议名随
+        // 会话进 dispatcher（XUDP cone 白名单判定、loopback/access 透传等消费，GH #549）。
+        inbound_name: "vmess".to_string(),
         ..Default::default()
     };
     if header.command == Command::Udp {
@@ -1261,6 +1269,10 @@ mod tests {
                     assert_eq!(snapshot.len(), 1, "dispatch 必须恰好投递一次 access");
                     assert_eq!(snapshot[0].level, 2, "用户 level 必须进会话 policy 层级");
                     assert_eq!(snapshot[0].email, "alice@example.com");
+                    assert_eq!(
+                        snapshot[0].inbound_name, "vmess",
+                        "Go inbound.Name = \"vmess\" 必须进 dispatch access (GH #549)"
+                    );
                     break;
                 }
             }
