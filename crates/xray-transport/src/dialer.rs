@@ -750,7 +750,9 @@ pub async fn dial_transport(
 /// 对应 Go `transportDialerCache[protocol](ctx, dest, streamSettings)`。
 /// tcp/raw 默认注册了含 security 包装的 dialer（`xray-transport-tcp`），
 /// 故 `network:"tcp", security:"tls"` 等配置会正确包装 TLS。未注册时
-/// tcp/raw fallback 到 `system_dialer::dial_system`（裸 TCP，向后兼容）。
+/// 仅裸 TCP（security 空/`none`）允许 fallback 到 `system_dialer::dial_system`；
+/// 显式要求 TLS/REALITY 必须 fail-closed（typed `NotFound`，开 socket 前拒绝），
+/// 不得降级成明文绕过安全层（GH #576）。
 pub async fn dial_with_settings(
     protocol: &str,
     destination: &Destination,
@@ -762,8 +764,19 @@ pub async fn dial_with_settings(
         return dialer_fn(destination, sockopt, settings).await;
     }
     // fallback：未注册协议（如未调用 register_dialer 的测试环境），
-    // tcp/raw 走裸系统拨号，保持向后兼容。
+    // 仅裸 tcp/raw 走系统拨号；TLS/REALITY 由注册的 tcp dialer 应用安全层，
+    // 缺失时拒绝而不是明文降级。
     if protocol == "tcp" || protocol == "raw" {
+        settings.validate_security()?;
+        if settings.is_tls() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{protocol} dialer not registered; refusing plaintext fallback for security={}",
+                    settings.security
+                ),
+            ));
+        }
         return crate::system_dialer::dial_system(destination, sockopt).await;
     }
     Err(io::Error::new(io::ErrorKind::NotFound, format!("{protocol} dialer not registered")))
@@ -1605,5 +1618,51 @@ mod transport_cache_tests {
             assert!(result.is_ok());
             accept_task.await.unwrap();
         });
+    }
+
+    /// GH #576：TCP dialer 未注册时，显式 TLS/REALITY 必须 fail-closed（typed
+    /// NotFound）且在开 socket 前拒绝，不得降级成明文 TCP。
+    async fn assert_unregistered_tls_fails_closed(security: &str) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dest = Destination::tcp(Address::IPv4(Ipv4Addr::LOCALHOST), Port::new(addr.port()));
+        let settings = StreamSettings { security: security.to_string(), ..StreamSettings::tcp() };
+        let result = dial_with_settings("tcp", &dest, &SocketOptions::default(), &settings).await;
+        match result {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::NotFound, "must be typed NotFound"),
+            Ok(_) => panic!("security={security} must fail closed without registered tcp dialer"),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "dial must reject before opening any socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn unregistered_tls_dialer_fails_closed() {
+        assert_unregistered_tls_fails_closed("tls").await;
+    }
+
+    #[tokio::test]
+    async fn unregistered_reality_dialer_fails_closed() {
+        assert_unregistered_tls_fails_closed("reality").await;
+    }
+
+    /// GH #576：未注册 dialer 时 security=none 的裸 TCP 兼容 fallback 仍保留。
+    #[tokio::test]
+    async fn unregistered_none_security_keeps_bare_tcp_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let dest = Destination::tcp(Address::IPv4(Ipv4Addr::LOCALHOST), Port::new(addr.port()));
+        let settings = StreamSettings { security: "none".into(), ..StreamSettings::tcp() };
+        let result = dial_with_settings("tcp", &dest, &SocketOptions::default(), &settings).await;
+        assert!(result.is_ok());
+        accept_task.await.unwrap();
     }
 }
