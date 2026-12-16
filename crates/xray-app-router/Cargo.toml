@@ -26,6 +26,8 @@ rand = { workspace = true }
 regex = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
+# GH #304：Location 相对/绝对解析按 RFC 3986（禁手工切分 IPv6/query）。
+url = { workspace = true }
 prost = { workspace = true }
 sysinfo = { workspace = true }
 

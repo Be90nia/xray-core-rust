@@ -66,6 +66,33 @@ impl std::fmt::Debug for RouterAdapter {
     }
 }
 
+/// 实例停机时关闭路由 webhook 通知器（对应 Go `Router.Close` → `closeWebhooks`）。
+///
+/// `Router` 本体不是 Feature；生产装配在有 routing app 时把本 feature 注册进
+/// `Instance`，使 `Instance::close()` 的逆序 feature 关闭覆盖 Router 停机边界。
+pub struct RouterWebhookCloseFeature {
+    router: Arc<Router>,
+}
+
+impl RouterWebhookCloseFeature {
+    /// 用生产装配的 Router 创建停机 feature。
+    #[must_use]
+    pub fn new(router: Arc<Router>) -> Self {
+        Self { router }
+    }
+}
+
+impl xray_features::Feature for RouterWebhookCloseFeature {
+    fn feature_name(&self) -> &'static str {
+        "router-webhook-close"
+    }
+
+    fn close(&self) -> Result<(), xray_features::FeatureError> {
+        self.router.close();
+        Ok(())
+    }
+}
+
 /// dispatcher `RoutingContext` → router `RoutingContext` 的**零拷贝**借用桥。
 ///
 /// 旧 `bridge_context` 每次路由把上下文深拷贝进 owned `RoutingData`（3×to_vec +

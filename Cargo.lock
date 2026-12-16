@@ -5851,6 +5851,7 @@ dependencies = [
  "tracing",
  "udf-skeleton",
  "udf-skeleton-infra",
+ "url",
  "windows-sys 0.61.2",
  "xray-common",
  "xray-features",
