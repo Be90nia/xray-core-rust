@@ -285,6 +285,9 @@ impl IncrementalWorkerPicker {
             if idx != len - 1 {
                 workers.swap(idx, len - 1);
             }
+            // GH #676：本次新建的猜测 worker 不入表，必须显式 close 触发
+            // carrier 任务收尾，否则连接/任务泄漏到空闲监视超时。
+            worker.close();
             return Some(workers[len - 1].clone());
         }
         // 真的没有可用 worker → push 本次创建的结果
@@ -1604,6 +1607,100 @@ mod tests {
             "concurrent pick_internal must not create > 2 workers (N={N}, got {count})"
         );
         assert!(count >= 1, "must have created at least 1 worker");
+    }
+
+    /// GH #676：并发首建时后到的调用方复查命中既有 worker，必须显式 close
+    /// 自己猜测新建的 worker（carrier 任务随之退出），只保留被选中的一条。
+    #[tokio::test]
+    async fn concurrent_pick_closes_speculative_workers() {
+        use std::sync::Mutex as StdMutex;
+
+        /// 挂住的 carrier 并记录活跃条数：worker.close 中断管道后 dispatch 退出。
+        #[derive(Debug)]
+        struct TrackingUnderlying {
+            active: Arc<AtomicUsize>,
+        }
+        impl xray_app_dispatcher::DispatchHandler for TrackingUnderlying {
+            fn tag(&self) -> &str {
+                "tracking"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                link: xray_transport::link::Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                let active = Arc::clone(&self.active);
+                Box::pin(async move {
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    active.fetch_add(1, Ordering::SeqCst);
+                    let _guard = Guard(active);
+                    let mut reader = BufferedReader::new(link.reader);
+                    while let Ok(mb) = reader.read_multi_buffer().await {
+                        if mb.is_empty() {
+                            break;
+                        }
+                    }
+                })
+            }
+        }
+
+        struct RacingFactory {
+            inner: DialingWorkerFactory,
+            barrier: Arc<tokio::sync::Barrier>,
+            created: Arc<StdMutex<Vec<Arc<ClientWorker>>>>,
+        }
+        #[async_trait::async_trait]
+        impl ClientWorkerFactory for RacingFactory {
+            async fn create(&self) -> Arc<ClientWorker> {
+                self.barrier.wait().await;
+                let worker = self.inner.create().await;
+                self.created.lock().expect("created ledger").push(Arc::clone(&worker));
+                worker
+            }
+        }
+
+        const N: usize = 4;
+        let active = Arc::new(AtomicUsize::new(0));
+        let created = Arc::new(StdMutex::new(Vec::new()));
+        let factory = Arc::new(RacingFactory {
+            inner: DialingWorkerFactory::new(
+                Arc::new(TrackingUnderlying { active: Arc::clone(&active) }),
+                ClientStrategy::default(),
+            ),
+            barrier: Arc::new(tokio::sync::Barrier::new(N)),
+            created: Arc::clone(&created),
+        });
+        let picker = Arc::new(IncrementalWorkerPicker::new(factory));
+
+        let mut handles = Vec::new();
+        for _ in 0..N {
+            let picker = Arc::clone(&picker);
+            #[allow(clippy::disallowed_methods, reason = "测试：并发 picker 竞争任务")]
+            handles.push(tokio::spawn(async move { picker.pick_internal().await }));
+        }
+        for h in handles {
+            h.await.expect("pick task").expect("worker picked");
+        }
+
+        let workers = created.lock().expect("created ledger").clone();
+        assert_eq!(workers.len(), N, "all callers raced through factory.create");
+        let closed = workers.iter().filter(|w| w.is_closed()).count();
+        assert_eq!(closed, N - 1, "speculative workers must be closed; only picked one stays open");
+        assert_eq!(picker.worker_count().await, 1, "only the selected worker is inserted");
+        // 被 close 的 worker 的 carrier 任务必须退出（TrackingUnderlying 读管道收 EOF）。
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("speculative carrier tasks must finish after close");
     }
 
     #[test]

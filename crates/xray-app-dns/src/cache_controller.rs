@@ -447,7 +447,9 @@ impl CacheController {
             tracing::debug!(server = %self.name, "dns cleanup task skipped: no tokio runtime");
             return;
         }
-        let ctrl = Arc::clone(self);
+        // GH #709：任务只持 Weak<CacheController> 破「scope→task→controller→scope」
+        // 强环——控制器 drop 后任务不再钉住它（及其 scope），任务随 scope 收口。
+        let ctrl = Arc::downgrade(self);
         let spawned = fx.spawn_tracked(async move {
             let mut ticker = tokio::time::interval(interval);
             // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
@@ -455,6 +457,9 @@ impl CacheController {
             ticker.tick().await; // 跳过首次立即触发
             loop {
                 ticker.tick().await;
+                let Some(ctrl) = ctrl.upgrade() else {
+                    return; // 控制器已释放：任务自终
+                };
                 let now = ctrl.clock.now_instant();
                 let (cleaned, shrunk) = ctrl.run_cleanup(now);
                 if cleaned || shrunk {
@@ -913,6 +918,20 @@ mod tests {
         let (cleaned, _) = c.run_cleanup(clock.now_instant());
         assert!(cleaned);
         assert!(c.find_records("d.com.").is_none());
+    }
+
+    /// GH #709：托管 cleanup 任务不得强持有控制器（scope→task→controller→scope
+    /// 自环会让 drop 永不释放）。控制器释放后 Weak 必须失效（旧实现强 Arc 恒活）。
+    #[tokio::test]
+    async fn managed_cleanup_task_does_not_retain_controller() {
+        let ctrl = Arc::new(CacheController::new("retain", false, false, 0, 0));
+        let weak = Arc::downgrade(&ctrl);
+        let fx = Arc::new(FxScope::new());
+        ctrl.start_managed(&fx, Duration::from_secs(3600));
+        assert_eq!(fx.in_flight(), 1, "cleanup task registered in service scope");
+        drop(ctrl);
+        assert!(weak.upgrade().is_none(), "cleanup task must not keep CacheController alive");
+        drop(fx);
     }
 
     /// 9utc3 ①：键数硬上界——插满 MAX+1 后长度钉在 MAX，最旧插入键被逐，

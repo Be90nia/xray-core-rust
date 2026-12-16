@@ -10,12 +10,16 @@
 //!
 //! 这避免了 Go 端因 reflect 带来的 panic 风险与错误处理模糊。
 
-use std::{any::TypeId, sync::Arc};
+use std::{any::TypeId, sync::Arc, time::Duration};
 
+use skeleton_infra::fx::FxScope;
 use tokio_util::sync::CancellationToken;
 use xray_features::{Feature, FeatureError, Result};
 
 use crate::assembly_owner::InstanceAssemblyOwner;
+
+/// DNS 后台任务排空预算：对齐 shutdown_bridge::DEFAULT_CLOSE_TIMEOUT（P0-8 5s）。
+const DNS_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 安装 panic → tracing hook（幂等，进程一次）。
 ///
@@ -334,7 +338,51 @@ impl Instance {
     ///
     /// 装配 scope（feature 经框架 ctx 派生的任务）在 feature 关闭**之前**取消
     /// （#725 第 1 步）：任务先收到取消信号，再停 feature 自有资源。
+    ///
+    /// GH #709：同步形态在 multi-thread Tokio runtime 内经 `block_in_place`
+    /// 等待 DNS 服务 scope 排空；current_thread runtime 的唯一线程就是调用方，
+    /// 阻塞等待会自锁 ⇒ 有在途 DNS 任务时显式返回 `CloseFailed`（不静默返回），
+    /// 调用方改用 [`Self::close_async`]。
     pub fn close(&mut self) -> Result<()> {
+        let (was_running, mut result, dns_scopes) = self.begin_close();
+        if !was_running && dns_scopes.iter().all(|scope| scope.in_flight() == 0) {
+            return Ok(());
+        }
+        if let Err(err) = drain_dns_scopes_blocking(dns_scopes, DNS_DRAIN_TIMEOUT)
+            && result.is_ok()
+        {
+            result = Err(err);
+        }
+        if was_running {
+            release_shared_transports();
+        }
+        result
+    }
+
+    /// 异步权威关闭入口（GH #709）：与 [`Self::close`] 相同的关闸/取消/feature
+    /// stop 序，但等待每个 DNS 服务 scope 在预算内 abort + join 至在途归零；
+    /// 超时/panic/未确认终止显式并入 `CloseFailed`（禁把未排空报成 Stopped）。
+    pub async fn close_async(&mut self) -> Result<()> {
+        let (was_running, mut result, dns_scopes) = self.begin_close();
+        if !was_running && dns_scopes.iter().all(|scope| scope.in_flight() == 0) {
+            return Ok(());
+        }
+        if let Err(err) = drain_dns_scopes(dns_scopes, DNS_DRAIN_TIMEOUT).await
+            && result.is_ok()
+        {
+            result = Err(err);
+        }
+        if was_running {
+            release_shared_transports();
+        }
+        result
+    }
+
+    /// 同步关闭前半段（持 state lock）：摘进程级全局槽 → 置非运行态 + 取消 token
+    /// → 级联取消 inbound arm → 逆序关 feature；返回 DNS 服务 scope 快照供调用方
+    /// 做异步/阻塞排空。`running == false` 时仍返回 scope 快照：前次 current_thread
+    /// 同步 close 显式报错后，`close_async` 可据此补排空。
+    fn begin_close(&mut self) -> (bool, Result<()>, Vec<Arc<FxScope>>) {
         let _guard = self.state_lock.lock();
         // bd krogs：先摘装配期写入的进程级全局 dialer 槽（DNS 共享 dialer 由
         // `functions.rs` 注入、DialerProxy 钩子兼容槽由显式装槽方注入），再停任务——
@@ -351,7 +399,7 @@ impl Instance {
         xray_app_dns::fakedns::set_shared_multi(None);
 
         if !self.running {
-            return Ok(());
+            return (false, Ok(()), self.dns_scopes());
         }
         self.running = false;
         // 取消 shutdown token，通知所有监听此 token 的连接/任务主动终止。
@@ -372,20 +420,111 @@ impl Instance {
         }
 
         let result = self.assembly.close();
-        // 停机末段：释放进程级 QUIC 客户端 endpoint 池（每个端点 8 MiB 内核缓冲
-        // ×2）。挂在这里而非装配期全局槽清理段——那些槽只是摘引用，端点要等
-        // 在途连接自然结束后的关闭动作才好落（审计 2026-11-08 CQ P2 #2）。
-        xray_transport_quic::transport::close_shared_client_endpoints();
-        // 同段释放进程级 gRPC 客户端 h2 连接池（GH #479）：清池 + abort 驱动任务，
-        // 空闲连接不跨实例存活。
-        xray_transport_grpc::transport::close_shared_clients();
-        result
+        (true, result, self.dns_scopes())
+    }
+
+    /// 已注册 `DnsService` 的服务级 scope 快照（含同类型多条目；各实例独立）。
+    fn dns_scopes(&self) -> Vec<Arc<FxScope>> {
+        self.assembly
+            .features()
+            .iter()
+            .filter_map(|feat| {
+                let any: &dyn std::any::Any = feat.as_ref();
+                any.downcast_ref::<xray_app_dns::DnsService>().map(|svc| Arc::clone(svc.scope()))
+            })
+            .collect()
     }
 }
 
 impl Default for Instance {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 停机末段：释放进程级 QUIC 客户端 endpoint 池（每个端点 8 MiB 内核缓冲 ×2）。
+/// 挂在这里而非装配期全局槽清理段——那些槽只是摘引用，端点要等在途连接自然结束后的
+/// 关闭动作才好落（审计 2026-11-08 CQ P2 #2）。
+fn release_shared_transports() {
+    xray_transport_quic::transport::close_shared_client_endpoints();
+    // 同段释放进程级 gRPC 客户端 h2 连接池（GH #479）：清池 + abort 驱动任务，
+    // 空闲连接不跨实例存活。
+    xray_transport_grpc::transport::close_shared_clients();
+}
+
+/// 排空每个 DNS 服务 scope（关闸 → abort 在途 → 等净），共享总预算 `budget`。
+/// 任意 scope 出现超时/panic/失败/未确认终止即显式 `CloseFailed`（首个错误）。
+async fn drain_dns_scopes(scopes: Vec<Arc<FxScope>>, budget: Duration) -> Result<()> {
+    let start = xray_frame::deadline::Budget::tokio();
+    let mut first_err: Option<FeatureError> = None;
+    for (idx, scope) in scopes.into_iter().enumerate() {
+        let report = scope.shutdown_timeout(start.remaining(budget)).await;
+        let clean = report.timed_out == 0
+            && report.still_running == 0
+            && report.failed == 0
+            && report.panicked.is_empty()
+            && !report.drain_interrupted;
+        if clean {
+            tracing::info!(
+                target: "xray_frame::shutdown",
+                index = idx,
+                completed = report.completed,
+                cancelled = report.cancelled,
+                "instance close: dns scope drained"
+            );
+        } else {
+            let message = format!(
+                "dns scope #{idx} drain incomplete: completed={} cancelled={} panicked={} failed={} timed_out={} still_running={} interrupted={}",
+                report.completed,
+                report.cancelled,
+                report.panicked.len(),
+                report.failed,
+                report.timed_out,
+                report.still_running,
+                report.drain_interrupted
+            );
+            tracing::warn!(target: "xray_frame::shutdown", "{message}");
+            first_err.get_or_insert(FeatureError::CloseFailed { name: "dns", message });
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// 同步入口的 DNS 排空：无在途任务直接返回；multi-thread runtime 用
+/// `block_in_place` + `Handle::block_on` 驱动排空；无 runtime 时建临时
+/// current_thread runtime；current_thread runtime 内无法阻塞（唯一线程即调用方）
+/// ⇒ 显式报错指向 [`Instance::close_async`]。
+fn drain_dns_scopes_blocking(scopes: Vec<Arc<FxScope>>, budget: Duration) -> Result<()> {
+    if scopes.iter().all(|scope| scope.in_flight() == 0) {
+        return Ok(());
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle)
+            if matches!(handle.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) =>
+        {
+            tokio::task::block_in_place(|| handle.block_on(drain_dns_scopes(scopes, budget)))
+        },
+        Ok(_) => {
+            let pending: usize = scopes.iter().map(|scope| scope.in_flight()).sum();
+            Err(FeatureError::CloseFailed {
+                name: "dns",
+                message: format!(
+                    "{pending} dns background task(s) still in flight on current_thread runtime; use Instance::close_async"
+                ),
+            })
+        },
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(
+                |err| FeatureError::CloseFailed {
+                    name: "dns",
+                    message: format!("cannot build drain runtime: {err}"),
+                },
+            )?;
+            rt.block_on(drain_dns_scopes(scopes, budget))
+        },
     }
 }
 
@@ -1324,6 +1463,112 @@ mod tests {
                     !Arc::ptr_eq(&installed, &b_holder),
                     "B close 后其 fakeDns 引擎仍被全局槽钉住"
                 );
+            }
+        }
+    }
+
+    /// GH #709：DNS 服务后台任务生命周期——Instance 关闭必须排空 DnsService scope，
+    /// 重复实例循环不残留控制器/任务，A/B 实例互相隔离。
+    mod dns_lifecycle {
+        use std::sync::Arc;
+
+        use super::Instance;
+        use crate::outbound::{DIALER_PROXY_HOOK_TEST_LOCK, with_dialer_proxy_hook_lock};
+
+        fn instance_with_dns() -> (Instance, Arc<xray_app_dns::DnsService>) {
+            let cfg: xray_app_dns::DnsAppConfig =
+                serde_json::from_str(r#"{"servers":[{"address":"8.8.8.8","port":53}]}"#)
+                    .expect("dns config json");
+            let dns =
+                Arc::new(xray_app_dns::DnsService::new(cfg.build().expect("dns config build")));
+            let mut inst = Instance::new();
+            inst.add_feature(Arc::clone(&dns)).expect("register dns feature");
+            inst.start().expect("instance start");
+            (inst, dns)
+        }
+
+        /// 异步权威入口：DNS 服务 scope 在途任务（cleanup + 任意托管后台任务）
+        /// 必须在 close_async 返回前归零，且 scope 已关。
+        #[tokio::test]
+        #[allow(clippy::await_holding_lock)] // 测试持槽锁跨 await：close 摘进程级 dialer 钩子槽
+        async fn close_async_drains_dns_service_scope() {
+            let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
+            let (mut inst, dns) = instance_with_dns();
+            assert!(dns.scope().in_flight() >= 1, "start registers DNS cleanup task");
+            // 模拟 DoH h2 连接驱动等常驻后台任务：挂在同一服务 scope。
+            let _blocked = dns
+                .scope()
+                .spawn_tracked(async { std::future::pending::<()>().await })
+                .expect("scope open admits background task");
+            assert!(dns.scope().in_flight() >= 2);
+
+            inst.close_async().await.expect("close_async drains DNS scope");
+            assert_eq!(
+                dns.scope().in_flight(),
+                0,
+                "close_async returns only after DNS tasks drained"
+            );
+            assert!(dns.scope().is_closed(), "DNS scope gate closed on close");
+
+            // 幂等：二次 close 不 panic、仍 Ok。
+            inst.close_async().await.expect("second close_async is idempotent");
+            assert_eq!(dns.scope().in_flight(), 0);
+        }
+
+        /// 生产 CLI 走 multi-thread runtime 的同步 close：必须同样排空 DNS scope。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn sync_close_drains_dns_scope_on_multi_thread_runtime() {
+            let (mut inst, dns) = instance_with_dns();
+            assert!(dns.scope().in_flight() >= 1);
+            with_dialer_proxy_hook_lock(|| inst.close()).expect("sync close drains DNS scope");
+            assert_eq!(
+                dns.scope().in_flight(),
+                0,
+                "sync close returns only after DNS tasks drained"
+            );
+        }
+
+        /// current_thread runtime 的唯一线程即调用方：同步 close 不得阻塞自锁，
+        /// 必须显式报在途未排空；随后 close_async 可补排空至归零。
+        #[tokio::test]
+        #[allow(clippy::await_holding_lock)] // 测试持槽锁跨 await：close 摘进程级 dialer 钩子槽
+        async fn sync_close_reports_pending_on_current_thread_then_close_async_drains() {
+            let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
+            let (mut inst, dns) = instance_with_dns();
+            let err = inst.close().expect_err("current_thread sync close cannot block-wait");
+            assert!(
+                matches!(&err, xray_features::FeatureError::CloseFailed { name: "dns", .. }),
+                "unexpected error: {err}"
+            );
+            assert!(dns.scope().in_flight() >= 1, "pending DNS task explicitly reported");
+
+            inst.close_async().await.expect("close_async drains pending DNS scope");
+            assert_eq!(dns.scope().in_flight(), 0);
+        }
+
+        /// A/B DNS 实例互相隔离；重复 create/start/close 循环不累积在途任务。
+        #[tokio::test]
+        #[allow(clippy::await_holding_lock)] // 测试持槽锁跨 await：close 摘进程级 dialer 钩子槽
+        async fn dns_instances_close_independently_and_cycles_do_not_accumulate() {
+            let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
+            for cycle in 0..3 {
+                let (mut a, dns_a) = instance_with_dns();
+                let (mut b, dns_b) = instance_with_dns();
+                assert!(!Arc::ptr_eq(dns_a.scope(), dns_b.scope()), "each instance owns its scope");
+                assert!(dns_a.scope().in_flight() >= 1 && dns_b.scope().in_flight() >= 1);
+
+                a.close_async().await.expect("close A");
+                assert_eq!(dns_a.scope().in_flight(), 0, "cycle {cycle}: A drained");
+                assert!(dns_a.scope().is_closed());
+                assert!(dns_b.scope().in_flight() >= 1, "cycle {cycle}: closing A must not stop B");
+                assert!(!dns_b.scope().is_closed(), "cycle {cycle}: B gate stays open");
+
+                b.close_async().await.expect("close B");
+                assert_eq!(dns_b.scope().in_flight(), 0, "cycle {cycle}: B drained");
+                drop(a);
+                drop(b);
+                drop(dns_a);
+                drop(dns_b);
             }
         }
     }
