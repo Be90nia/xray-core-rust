@@ -688,6 +688,9 @@ fn default_feature_factory(kind: &'static str) -> FeatureFactory {
 ///
 /// counter/online_map/channel 可真实注册与计数，
 /// api/其它 feature 经 [`xray_features::stats::Manager`] trait 消费。
+///
+/// 生命周期：`start`/`close` 委托底层 Manager；close 幂等，close 后再次 start
+/// 复用同一 Manager（channels/online_maps 已清空，counters 按 Go Close 语义保留）。
 pub struct AppStatsFeature {
     manager: std::sync::Arc<xray_app_stats::Manager>,
 }
@@ -695,7 +698,7 @@ pub struct AppStatsFeature {
 impl AppStatsFeature {
     #[must_use]
     pub fn new() -> Self {
-        Self { manager: std::sync::Arc::new(xray_app_stats::Manager::new_running()) }
+        Self { manager: std::sync::Arc::new(xray_app_stats::Manager::new()) }
     }
 
     /// 内部真实 Manager（供 commander/stats service 消费）。
@@ -738,6 +741,21 @@ impl Default for AppStatsFeature {
 impl xray_features::Feature for AppStatsFeature {
     fn feature_name(&self) -> &'static str {
         "stats"
+    }
+
+    /// 启动底层 Manager（对应 Go `Manager.Start`）：置运行态并启动已注册 channels。
+    fn start(&self) -> xray_features::Result<()> {
+        self.manager
+            .start()
+            .map_err(|e| FeatureError::StartFailed { name: "stats", message: e.to_string() })
+    }
+
+    /// 关闭底层 Manager（对应 Go `Manager.Close`）：停止并移除 channels、
+    /// 清空 online_maps；同步 join worker 后返回。重复 close 幂等。
+    fn close(&self) -> xray_features::Result<()> {
+        self.manager
+            .close()
+            .map_err(|e| FeatureError::CloseFailed { name: "stats", message: e.to_string() })
     }
 }
 
@@ -1542,6 +1560,43 @@ mod tests {
         // unregister 后查询为空。
         mgr.unregister_counter(name);
         assert!(mgr.get_counter(name).is_none());
+    }
+
+    /// GH #724：Feature 生命周期必须把 start/close 委托给底层 Manager——
+    /// close 停止 channel worker、清空 channel 注册与 online_map，重复 close 幂等，
+    /// close 后可重新 start（counter 按 Go Close 语义保留）。
+    #[test]
+    fn app_stats_feature_close_delegates_to_manager_and_is_idempotent() {
+        use xray_features::stats::{ChannelError, Manager as _};
+
+        let mgr = AppStatsFeature::new();
+        mgr.start().expect("start");
+        let ch = mgr.register_channel("ch").expect("register channel");
+        let _sub = ch.subscribe().expect("subscribe");
+        let om = mgr.register_online_map("user>>>u").expect("register online map");
+        om.add_ip("10.0.0.1");
+        mgr.register_counter("kept").expect("register counter").add(7);
+        assert!(ch.running(), "channel starts while feature is running");
+
+        mgr.close().expect("close");
+        assert_eq!(
+            mgr.get_counter("kept").map(|c| c.value()),
+            Some(7),
+            "counters retained per Go Close semantics"
+        );
+        assert!(!ch.running(), "close must stop channel worker");
+        assert!(mgr.get_channel("ch").is_none(), "channel registration must be cleared");
+        assert!(mgr.get_online_map("user>>>u").is_none(), "online map must be cleared");
+        assert!(
+            matches!(ch.publish(std::sync::Arc::new(1_u32)), Err(ChannelError::Closed)),
+            "closed channel must reject publish"
+        );
+        mgr.close().expect("repeated close is idempotent");
+
+        mgr.start().expect("restart after close");
+        let ch2 = mgr.register_channel("ch2").expect("register channel after restart");
+        assert!(ch2.running(), "restarted manager auto-starts new channel");
+        assert_eq!(mgr.get_counter("kept").map(|c| c.value()), Some(7));
     }
 
     /// bd 3xmjx：AppStatsFeature 作为 metrics StatsCollector——`>>>` 命名
