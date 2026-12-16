@@ -183,13 +183,15 @@ impl PortalWorker {
         let (up_r, up_w) = pipe::new_with_option(control_pipe_option());
         let (dn_r, dn_w) = pipe::new_with_option(control_pipe_option());
 
-        if !client
-            .dispatch(
-                &internal_control_destination(),
-                MuxLink { reader: Box::new(up_r), writer: Box::new(dn_w) },
-            )
-            .await
-        {
+        if !matches!(
+            client
+                .dispatch(
+                    &internal_control_destination(),
+                    MuxLink { reader: Box::new(up_r), writer: Box::new(dn_w) },
+                )
+                .await,
+            xray_mux::client::DispatchOutcome::Accepted { .. }
+        ) {
             client.close();
             return Err(ReverseError::DispatchControlFailed);
         }

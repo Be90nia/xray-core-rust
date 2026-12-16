@@ -72,6 +72,65 @@ pub struct Link {
     pub writer: Box<dyn Writer>,
 }
 
+/// 预提交准入拒绝原因（Link 未被消费，原样归还调用方）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchRejectReason {
+    /// 并发会话容量已满（可换 worker 重试）。
+    Capacity,
+    /// 达到累计连接上限、滚动退役中（可换 worker 重试）。
+    Draining,
+    /// carrier/worker 在会话预留前已关闭（需退役该 worker，分类单列）。
+    Closed,
+}
+
+/// 会话已预留后的终端失败原因（Link 已被提交路径消费，禁重试）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchFailureReason {
+    /// 会话在 I/O 安装期间已关闭（carrier 关闭竞态）。
+    SessionClosed,
+}
+
+/// 一次 worker 调度的结果：只有预提交拒绝会归还未触碰的 Link。
+pub enum DispatchOutcome {
+    /// 会话已提交并接纳该 Link（唯一终结凭据，不可重放）。
+    Accepted {
+        /// 本 worker 上分配的会话 ID。
+        session_id: u16,
+    },
+    /// 预留前被拒，Link 原样归还，可换 worker 重试。
+    Rejected {
+        /// 拒绝原因（容量/退役可重试；Closed 需退役该 worker）。
+        reason: DispatchRejectReason,
+        /// 未被触碰的链路所有权。
+        link: Link,
+    },
+    /// 会话已预留后安装失败——终端失败，不再重试。
+    Failed {
+        /// 终端失败原因。
+        reason: DispatchFailureReason,
+        /// 已预留的会话 ID。
+        session_id: u16,
+    },
+}
+
+impl std::fmt::Debug for DispatchOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Accepted { session_id } => {
+                f.debug_struct("Accepted").field("session_id", session_id).finish()
+            },
+            Self::Rejected { reason, .. } => {
+                f.debug_struct("Rejected").field("reason", reason).finish()
+            },
+            Self::Failed { reason, session_id } => f
+                .debug_struct("Failed")
+                .field("reason", reason)
+                .field("session_id", session_id)
+                .finish(),
+        }
+    }
+}
+
 /// 是否为**内部（控制面）目标**：域名地址 + 端口 0。
 ///
 /// Xray 的内部通道用「域名 + 端口 0」标记（Go `app/reverse/portal.go:241`
@@ -396,12 +455,39 @@ impl ClientWorker {
         let _ = self.done_tx.send(true);
     }
 
+    /// 原子准入一个会话（不触碰调用方 Link）。
+    ///
+    /// 容量/连接上限判定与会话预留同锁完成（`SessionManager::allocate`）；
+    /// 失败分类供 picker 区分「可换 worker 重试」与「carrier 已关闭需退役」。
+    pub async fn admit_session(&self) -> Result<Arc<Session>, DispatchRejectReason> {
+        if self.is_closed() {
+            return Err(DispatchRejectReason::Closed);
+        }
+        let Some(session) = self.session_manager.allocate(&self.strategy).await else {
+            return Err(self.reject_reason());
+        };
+        // close() 与预留并发：worker 已翻关闭标志但 manager 尚未收尾时，回收
+        // 刚预留的空会话（未触碰任何 I/O），按 Closed 上报。
+        if self.is_closed() {
+            session.close().await;
+            return Err(DispatchRejectReason::Closed);
+        }
+        Ok(session)
+    }
+
+    fn reject_reason(&self) -> DispatchRejectReason {
+        if self.is_closed() || self.session_manager.is_closed() {
+            DispatchRejectReason::Closed
+        } else if self.is_closing() {
+            DispatchRejectReason::Draining
+        } else {
+            DispatchRejectReason::Capacity
+        }
+    }
+
     /// 分配新会话到此 Worker。
     pub async fn allocate_session(&self) -> Option<Arc<Session>> {
-        if self.is_full() {
-            return None;
-        }
-        self.session_manager.allocate(&self.strategy).await
+        self.admit_session().await.ok()
     }
 
     /// 获取会话管理器引用。
@@ -482,7 +568,7 @@ impl ClientWorker {
     /// `dest` 为子会话真实目标（New 帧携带），`link` 为调用方链路。
     /// New 帧不带 GlobalID——服务端按普通 packet 路径处理（Go ctx 无
     /// inbound/cone 时 `xudp.GetGlobalID` 返回零值的等价）。
-    pub async fn dispatch(&self, dest: &Destination, link: Link) -> bool {
+    pub async fn dispatch(&self, dest: &Destination, link: Link) -> DispatchOutcome {
         self.dispatch_with_source(dest, link, None, None).await
     }
 
@@ -502,11 +588,17 @@ impl ClientWorker {
         link: Link,
         input: Option<&xray_xudp::GlobalIdInput>,
         inbound: Option<(Destination, Destination)>,
-    ) -> bool {
-        let Some(session) = self.allocate_session().await else {
-            return false;
+    ) -> DispatchOutcome {
+        let session = match self.admit_session().await {
+            Ok(session) => session,
+            Err(reason) => return DispatchOutcome::Rejected { reason, link },
         };
-        self.dispatch_on_session(session, dest, link, input, inbound).await
+        let session_id = session.id();
+        if self.dispatch_on_session(session, dest, link, input, inbound).await {
+            DispatchOutcome::Accepted { session_id }
+        } else {
+            DispatchOutcome::Failed { reason: DispatchFailureReason::SessionClosed, session_id }
+        }
     }
 
     /// 把 link 装进**已分配**的会话并启动上行泵（Go `ClientWorker.Dispatch`
@@ -1243,6 +1335,170 @@ mod tests {
         );
     }
 
+    /// GH #720：并发抢占最后一个会话槽时，输家不得丢 Link——准入拒绝必须
+    /// 原样归还 Link 且携带原因，调用方可换另一个 worker 重试成功。
+    #[tokio::test]
+    async fn dispatch_rejection_returns_untouched_link_for_retry() {
+        let worker = loop_worker(ClientStrategy { max_concurrency: 1, max_connection: 0 });
+        let dest = Destination::new(
+            xray_common::net::address::Address::new_domain("race.internal".to_string()),
+            xray_common::net::port::Port::new(80),
+            Network::TCP,
+        );
+
+        let make_link = || {
+            let (req_rd, req_wr) = pipe::new();
+            let (resp_rd, resp_wr) = pipe::new();
+            (Link { reader: Box::new(req_rd), writer: Box::new(resp_wr) }, req_wr, resp_rd)
+        };
+        let (link_a, req_a_wr, resp_a_rd) = make_link();
+        let (link_b, req_b_wr, resp_b_rd) = make_link();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let d1 = dest.clone();
+        let h1 = {
+            let w = Arc::clone(&worker);
+            let barrier = Arc::clone(&barrier);
+            #[allow(clippy::disallowed_methods, reason = "测试：并发准入竞态")]
+            tokio::spawn(async move {
+                let _ = barrier.wait().await;
+                (0usize, w.dispatch(&d1, link_a).await)
+            })
+        };
+        let d2 = dest.clone();
+        let h2 = {
+            let w = Arc::clone(&worker);
+            let barrier = Arc::clone(&barrier);
+            #[allow(clippy::disallowed_methods, reason = "测试：并发准入竞态")]
+            tokio::spawn(async move {
+                let _ = barrier.wait().await;
+                (1usize, w.dispatch(&d2, link_b).await)
+            })
+        };
+
+        let (idx_a, out_a) = h1.await.expect("dispatch task a");
+        let (idx_b, out_b) = h2.await.expect("dispatch task b");
+        let (rejected_idx, mut rejected_link, reason) = match ((idx_a, out_a), (idx_b, out_b)) {
+            (
+                (_, DispatchOutcome::Accepted { .. }),
+                (idx, DispatchOutcome::Rejected { reason, link }),
+            )
+            | (
+                (idx, DispatchOutcome::Rejected { reason, link }),
+                (_, DispatchOutcome::Accepted { .. }),
+            ) => (idx, link, reason),
+            ((_, a), (_, b)) => {
+                panic!("expected one accepted and one capacity rejection, got {a:?} / {b:?}")
+            },
+        };
+        assert_eq!(reason, DispatchRejectReason::Capacity, "输家必须明确报容量拒绝");
+        let (mut req_peer, mut resp_peer) =
+            if rejected_idx == 0 { (req_a_wr, resp_a_rd) } else { (req_b_wr, resp_b_rd) };
+
+        // 拒绝归还的 Link 两端必须原样可用（未被消费/关闭）。
+        req_peer
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(b"probe".to_vec())))
+            .await
+            .expect("peer write into returned link reader");
+        let got =
+            tokio::time::timeout(Duration::from_secs(1), rejected_link.reader.read_multi_buffer())
+                .await
+                .expect("returned link reader must still be readable")
+                .expect("read returned link reader");
+        assert_eq!(got.to_vec(), b"probe");
+        rejected_link
+            .writer
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(b"ack".to_vec())))
+            .await
+            .expect("write returned link writer");
+        let ack = tokio::time::timeout(Duration::from_secs(1), resp_peer.read_multi_buffer())
+            .await
+            .expect("returned link writer must still be writable")
+            .expect("read returned link peer");
+        assert_eq!(ack.to_vec(), b"ack");
+
+        // 换一个 worker 重试被拒 Link：成功接纳，Link 未丢失。
+        let alternate = loop_worker(ClientStrategy::default());
+        let retried = alternate.dispatch(&dest, rejected_link).await;
+        assert!(
+            matches!(retried, DispatchOutcome::Accepted { .. }),
+            "retry must accept, got {retried:?}"
+        );
+        worker.close();
+        alternate.close();
+    }
+
+    /// GH #720：carrier 在预留前已关闭与容量拒绝分类不同（Closed），Link 原样归还。
+    #[tokio::test]
+    async fn dispatch_carrier_close_is_classified_separately_and_returns_link() {
+        let worker = loop_worker(ClientStrategy::default());
+        let dest = Destination::new(
+            xray_common::net::address::Address::new_domain("closed.internal".to_string()),
+            xray_common::net::port::Port::new(80),
+            Network::TCP,
+        );
+        let (req_rd, mut req_wr) = pipe::new();
+        let (mut resp_rd, resp_wr) = pipe::new();
+        worker.close();
+
+        let outcome = worker
+            .dispatch(&dest, Link { reader: Box::new(req_rd), writer: Box::new(resp_wr) })
+            .await;
+        let DispatchOutcome::Rejected { reason, mut link } = outcome else {
+            panic!("closed worker must reject before commit, got {outcome:?}");
+        };
+        assert_eq!(reason, DispatchRejectReason::Closed, "carrier close must be its own reason");
+
+        req_wr
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(b"still-open".to_vec())))
+            .await
+            .expect("peer write into returned link reader");
+        let got = tokio::time::timeout(Duration::from_secs(1), link.reader.read_multi_buffer())
+            .await
+            .expect("returned link reader must still be readable")
+            .expect("read returned link reader");
+        assert_eq!(got.to_vec(), b"still-open");
+        link.writer
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(
+                b"still-writable".to_vec(),
+            )))
+            .await
+            .expect("write returned link writer");
+        let echoed = tokio::time::timeout(Duration::from_secs(1), resp_rd.read_multi_buffer())
+            .await
+            .expect("returned link writer must still be writable")
+            .expect("read returned link peer");
+        assert_eq!(echoed.to_vec(), b"still-writable");
+    }
+
+    /// GH #720：会话预留后安装失败是终端失败（不归还 Link、不可重放重试）。
+    #[tokio::test]
+    async fn dispatch_on_session_install_failure_is_terminal() {
+        let worker = loop_worker(ClientStrategy::default());
+        let session = worker.admit_session().await.expect("session admitted");
+        worker.session_manager().close().await;
+        assert!(session.is_closed());
+
+        let (req_rd, _req_wr) = pipe::new();
+        let (_resp_rd, resp_wr) = pipe::new();
+        let dest = Destination::new(
+            xray_common::net::address::Address::new_domain("terminal.internal".to_string()),
+            xray_common::net::port::Port::new(80),
+            Network::TCP,
+        );
+        let accepted = worker
+            .dispatch_on_session(
+                session,
+                &dest,
+                Link { reader: Box::new(req_rd), writer: Box::new(resp_wr) },
+                None,
+                None,
+            )
+            .await;
+        assert!(!accepted, "closed session must fail after admission");
+        assert_eq!(worker.session_manager().active_count(), 0);
+    }
+
     #[test]
     fn test_dialing_worker_factory() {
         let strategy = ClientStrategy { max_concurrency: 10, max_connection: 5 };
@@ -1429,7 +1685,7 @@ mod tests {
         // 客户端半关闭 → fetch_input 发 End 帧 → session 关闭 → dispatch 返回
         let _ = req_wr.close();
         assert!(
-            handle.await.expect("dispatch task join"),
+            matches!(handle.await.expect("dispatch task join"), DispatchOutcome::Accepted { .. }),
             "worker.dispatch should accept the session"
         );
         got
@@ -1613,7 +1869,10 @@ mod tests {
 
         // 收尾：关写端 → End → dispatch 返回
         let _ = req_wr.close();
-        assert!(dispatch_task.await.expect("join"), "dispatch accepted");
+        assert!(
+            matches!(dispatch_task.await.expect("join"), DispatchOutcome::Accepted { .. }),
+            "dispatch accepted"
+        );
     }
 
     /// E2E 回归（bd txhn 残留）：carrier 读侧死亡必须级联终止全部会话的
@@ -1682,7 +1941,10 @@ mod tests {
                 .await
                 .expect("dispatch must terminate after carrier death")
                 .expect("dispatch task join");
-            assert!(accepted, "session was accepted before carrier death");
+            assert!(
+                matches!(accepted, DispatchOutcome::Accepted { .. }),
+                "session was accepted before carrier death"
+            );
         }
         // app 下行必须见到 EOF（旧实现：此读永久悬挂 = VPS 87s 冻结形态）
         for mut dn in downlinks {
@@ -1767,7 +2029,7 @@ mod tests {
         )
         .await
         .expect("pipe-backed dispatch must return without waiting for the session");
-        assert!(accepted);
+        assert!(matches!(accepted, DispatchOutcome::Accepted { .. }));
         assert_eq!(
             worker.session_manager().active_count(),
             1,
@@ -1823,7 +2085,7 @@ mod tests {
             .await
             .expect("dispatch returns once the session closes")
             .expect("dispatch task join");
-        assert!(accepted);
+        assert!(matches!(accepted, DispatchOutcome::Accepted { .. }));
     }
 
     /// GH #69：carrier 写背压期间 input 锁必须已释放——`Session::close` 不得
