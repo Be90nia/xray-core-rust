@@ -14,6 +14,7 @@
 //! - GeoSite 文件加载（domain rule 的 GeoSiteRule 变体）走 rule.rs 调用 geodata loader
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -660,32 +661,53 @@ fn find_process(
     }
 }
 
-/// `/proc/net/tcp`(+`tcp6`) 行格式纯解析（无 cfg 依赖，便于跨平台单测）。
+/// `/proc/net/tcp`(+`tcp6`) 行格式纯解析与 `/proc` 扫描序（无 cfg 依赖，便于跨平台单测）。
 #[cfg(any(target_os = "linux", test))]
 mod proc_parse {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::{
+        ffi::OsString,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    };
 
-    /// 解析 hex 编码的 IP 地址。
+    /// 解析 hex 编码的 IP 地址（按本机字节序）。
     ///
-    /// - IPv4：8 个 hex 字符，单个 `u32` 按**小端序**（kernel 写入格式）。
-    /// - IPv6：32 个 hex 字符，4 个 `u32` 字，每个按小端序。
+    /// - IPv4：8 个 hex 字符，单个 `u32`。
+    /// - IPv6：32 个 hex 字符，4 个 `u32` 字。
     pub(super) fn parse_hex_ip(hex: &str) -> Option<IpAddr> {
+        parse_hex_ip_in_byte_order(hex, cfg!(target_endian = "big"))
+    }
+
+    /// `parse_hex_ip` 的字节序显式版：`big_endian` = `/proc/net/*` 所在主机是否大端。
+    ///
+    /// `/proc/net/*` 的地址由内核按**本机字节序** `u32` 逐字打印，Go
+    /// `formatProcNetAddress` 同用 `binary.NativeEndian` 取字 ⇒ 还原也必须按本机序：
+    /// 小端机（x86 / ARM LE）`127.0.0.1` = `0100007F`，大端机（s390x 等）= `7F000001`。
+    pub(super) fn parse_hex_ip_in_byte_order(hex: &str, big_endian: bool) -> Option<IpAddr> {
+        // 按 `big_endian` 选 to_be/to_le ≡ 本机平台的 `to_ne_bytes`
+        let word_octets = |hex_word: &str| {
+            let word = u32::from_str_radix(hex_word, 16).ok()?;
+            Some(if big_endian { word.to_be_bytes() } else { word.to_le_bytes() })
+        };
         if hex.len() == 8 {
-            // IPv4：kernel 以 host-byte-order（x86/ARM LE 即小端）u32 写入
-            let n = u32::from_str_radix(hex, 16).ok()?;
-            let b = n.to_le_bytes();
+            let b = word_octets(hex)?;
             Some(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])))
         } else if hex.len() == 32 {
-            // IPv6：4 个小端 u32 字
             let mut octets = [0u8; 16];
             for i in 0..4 {
-                let word = u32::from_str_radix(&hex[i * 8..i * 8 + 8], 16).ok()?;
-                octets[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                octets[i * 4..i * 4 + 4].copy_from_slice(&word_octets(&hex[i * 8..i * 8 + 8])?);
             }
             Some(IpAddr::V6(Ipv6Addr::from(octets)))
         } else {
             None
         }
+    }
+
+    /// Go `os.ReadDir("/proc")` 的扫描序：目录项**按文件名升序**（逐字节比较，不是 PID
+    /// 数值序——`"100" < "12" < "7"`）后取数值目录名 ⇒ PID。共享 socket（fork 出的子进程、
+    /// `SCM_RIGHTS` 传过来的 fd）有多个属主时，属主由该序确定。
+    pub(super) fn pids_in_name_order(mut names: Vec<OsString>) -> impl Iterator<Item = u32> {
+        names.sort_unstable();
+        names.into_iter().filter_map(|name| name.to_str().and_then(|s| s.parse().ok()))
     }
 
     /// 解析 `/proc/net/{tcp,tcp6,udp,udp6}` 的单行 → (local_ip, local_port, inode)。
@@ -758,7 +780,10 @@ mod proc_linux {
 
     use xray_common::net::{interface::is_local_ip, network::Network};
 
-    use super::{ProcessInfo, proc_parse::find_inode_in_tables};
+    use super::{
+        ProcessInfo,
+        proc_parse::{find_inode_in_tables, pids_in_name_order},
+    };
 
     pub(super) fn find_process(
         network: Network,
@@ -813,14 +838,15 @@ mod proc_linux {
     }
 
     /// 扫描 `/proc/*/fd/*`，找到拥有该 socket inode 的 PID。
+    ///
+    /// 目录项先按文件名排序再扫（Go `os.ReadDir` 语义，见 `pids_in_name_order`）：
+    /// `fs::read_dir` 不保证返回序（Linux procfs 实测为 PID 数值升序），Go 按文件名逐字节序
+    /// （`"103" < "63" < "7"`）⇒ 共享 socket 的属主 PID 位数不同时，两边选中的进程不同。
     fn find_pid_by_inode(inode: u64) -> Option<u32> {
         let target = format!("socket:[{inode}]");
-        let entries = fs::read_dir("/proc").ok()?;
-        for entry in entries.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
-            let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+        let names = fs::read_dir("/proc").ok()?.flatten().map(|e| e.file_name()).collect();
+        for pid in pids_in_name_order(names) {
+            let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
                 continue;
             };
             for fd in fds.flatten() {
@@ -1135,13 +1161,20 @@ fn current_process_info() -> Option<ProcessInfo> {
     })
 }
 
+/// Go `filepath.ToSlash` 的纯函数形态：Windows 把 `\` 换成 `/`；Unix 上 `\` 是合法文件名字符，
+/// 原样保留。`windows` = 进程所在平台（生产传 `cfg!(windows)`）。
+fn to_slash(s: &str, windows: bool) -> Cow<'_, str> {
+    if windows { Cow::Owned(s.replace('\\', "/")) } else { Cow::Borrowed(s) }
+}
+
 impl ProcessNameMatcherCondition {
     /// 从 proto `process` 列表构造。对齐 Go `NewProcessNameMatcher`
     /// （condition.go:299-338）：
     /// - 精确 `"self/"`：`match_xray_self = true`
     /// - 精确 `"xray/"`：替换为当前可执行文件全路径（获取失败记日志并跳过该项）
-    /// - 其余项路径分隔符归一为 `/`（Go `filepath.ToSlash`）后三分： `/` 结尾 → 目录前缀集；含 `/`
-    ///   → 绝对路径集；否则进程名且裁掉 `.exe` 后缀（Windows `curl.exe` 与配置 `curl` 互通）
+    /// - 其余项经 `to_slash`（Go `filepath.ToSlash`，仅 Windows 换分隔符）后三分： `/` 结尾 →
+    ///   目录前缀集；含 `/` → 绝对路径集；否则进程名且裁掉 `.exe` 后缀（Windows `curl.exe` 与 配置
+    ///   `curl` 互通）
     #[must_use]
     pub fn new(process: Vec<String>) -> Self {
         let mut process_names = Vec::new();
@@ -1164,11 +1197,11 @@ impl ProcessNameMatcherCondition {
                     },
                 }
             }
-            let name = name.replace('\\', "/");
+            let name = to_slash(&name, cfg!(windows));
             if name.ends_with('/') {
-                folders.push(name);
+                folders.push(name.into_owned());
             } else if name.contains('/') {
-                abs_paths.push(name);
+                abs_paths.push(name.into_owned());
             } else {
                 process_names.push(name.strip_suffix(".exe").unwrap_or(&name).to_string());
             }
@@ -1178,11 +1211,12 @@ impl ProcessNameMatcherCondition {
 
     /// 判断进程信息是否匹配配置。
     ///
-    /// info 侧对齐 Go `FindProcess` 返回语义（find_process_windows.go:115-122）：
-    /// 进程名裁 `.exe` 后缀、exe 路径分隔符归一为 `/` 后再比较。
+    /// info 侧对齐 Go `FindProcess` 返回语义：进程名裁 `.exe` 后缀；exe 路径的分隔符处理与
+    /// 配置侧同规（`to_slash`）——Windows 归一为 `/`（find_process_windows.go），Linux 原样
+    /// （`getAbsPath` 直接 `Readlink`，反斜杠是合法文件名字符）。
     fn matches_info(&self, info: &ProcessInfo) -> bool {
         let name = info.name.strip_suffix(".exe").unwrap_or(&info.name);
-        let exe_path = info.exe_path.replace('\\', "/");
+        let exe_path = to_slash(&info.exe_path, cfg!(windows));
         // 匹配当前进程自身
         if self.match_xray_self {
             let current = current_process_info();
@@ -1197,7 +1231,7 @@ impl ProcessNameMatcherCondition {
             return true;
         }
         // exe 绝对路径匹配
-        if self.abs_paths.iter().any(|p| p == &exe_path) {
+        if self.abs_paths.iter().any(|p| *p == *exe_path) {
             return true;
         }
         // 目录前缀匹配
@@ -1822,8 +1856,8 @@ mod tests {
 
     #[test]
     fn test_process_name_matcher_matches_info_by_abs_path() {
-        // Go 语义：无前缀且含分隔符 → 绝对路径集；info 侧 exe_path 反斜杠
-        // 由 matches_info 归一为 slash 后比对（find_process_windows.go:115-122）。
+        // Go 语义：无前缀且含分隔符 → 绝对路径集；info 侧 exe_path 反斜杠仅 Windows
+        // 归一为 slash（Go `filepath.ToSlash`；Unix 上 `\` 是合法文件名字符，不转换）。
         let m = ProcessNameMatcherCondition::new(vec!["C:/xray.exe".into()]);
         let info = ProcessInfo {
             name: "xray".to_string(),
@@ -1836,7 +1870,11 @@ mod tests {
             exe_path: "C:\\xray.exe".to_string(),
             pid: 5679,
         };
-        assert!(m.matches_info(&win_info), "Windows 原生路径 + .exe 进程名也须命中");
+        assert_eq!(
+            m.matches_info(&win_info),
+            cfg!(windows),
+            "Windows 原生路径 + .exe 进程名只在 Windows 上归一后命中"
+        );
     }
 
     #[test]
@@ -1859,6 +1897,43 @@ mod tests {
             pid: 100,
         };
         assert!(!m.matches_info(&info));
+    }
+
+    /// Go `filepath.ToSlash` 双平台语义：Windows 把 `\` 换成 `/`；Unix 上 `\` 是合法文件名字符，
+    /// 原样保留。
+    #[test]
+    fn test_to_slash_converts_separators_only_on_windows() {
+        assert_eq!(to_slash("C:\\Windows\\curl.exe", true), "C:/Windows/curl.exe");
+        assert_eq!(to_slash("C:\\Windows\\curl.exe", false), "C:\\Windows\\curl.exe");
+        assert_eq!(to_slash("/usr/bin/curl", true), "/usr/bin/curl");
+    }
+
+    /// Unix 上配置项的反斜杠是文件名的一部分：`my\app` 仍是**进程名**（不含 `/`），不得被
+    /// 换成 `my/app` 而落进绝对路径集；目录前缀同理；info 侧 exe 路径里的反斜杠也原样参与比较。
+    #[cfg(not(windows))]
+    #[test]
+    fn test_process_name_matcher_keeps_backslashes_on_unix() {
+        let m = ProcessNameMatcherCondition::new(vec!["my\\app".into(), "/opt/my\\app/".into()]);
+        assert_eq!(m.process_names, vec!["my\\app".to_string()]);
+        assert_eq!(m.folders, vec!["/opt/my\\app/".to_string()]);
+        assert!(m.abs_paths.is_empty(), "反斜杠不得被换成 / 而归入绝对路径集");
+        let info = ProcessInfo {
+            name: "my\\app".to_string(),
+            exe_path: "/opt/my\\app/my\\app".to_string(),
+            pid: 1,
+        };
+        assert!(m.matches_info(&info));
+    }
+
+    /// Unix 真实场景差异：规则目录 `/opt/a\b/`（名字里带反斜杠的一级目录）不得误命中
+    /// `/opt/a/b/x`（真实的多级目录）。修复前两侧都被无条件换成 `/`，会跨目录误匹配。
+    #[cfg(not(windows))]
+    #[test]
+    fn test_process_name_matcher_backslash_folder_does_not_match_slash_dirs_on_unix() {
+        let m = ProcessNameMatcherCondition::new(vec!["/opt/a\\b/".into()]);
+        let info =
+            ProcessInfo { name: "x".to_string(), exe_path: "/opt/a/b/x".to_string(), pid: 1 };
+        assert!(!m.matches_info(&info), "字面反斜杠目录 ≠ 多级 slash 目录");
     }
 
     // ── find_process / proc_parse ──
@@ -1894,6 +1969,70 @@ mod tests {
     fn test_parse_hex_ip_invalid() {
         assert_eq!(proc_parse::parse_hex_ip("XYZ"), None);
         assert_eq!(proc_parse::parse_hex_ip("123"), None); // 长度非 8/32
+    }
+
+    /// 大端主机（s390x 等）上内核把 `127.0.0.1` 打成 `7F000001`——每个 u32 字按**本机序**
+    /// 打印（Go `formatProcNetAddress` 用 `binary.NativeEndian`）。硬编码小端会把它解成
+    /// `1.0.0.127`，进程反查永远对不上源地址。
+    #[test]
+    fn test_parse_hex_ip_big_endian_host_vector() {
+        assert_eq!(
+            proc_parse::parse_hex_ip_in_byte_order("7F000001", true),
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+        );
+        assert_eq!(
+            proc_parse::parse_hex_ip_in_byte_order("C0A80164", true),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)))
+        );
+        // ::1：前三个字为 0，末字按大端序 = 00000001
+        assert_eq!(
+            proc_parse::parse_hex_ip_in_byte_order("00000000000000000000000000000001", true),
+            Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+        );
+    }
+
+    /// 与 Go `formatProcNetAddress` 互逆：IP 字节每 4 字节按本机序读成 u32 再 `%08X`。
+    #[test]
+    fn test_parse_hex_ip_inverts_go_format_proc_net_address() {
+        fn go_format_proc_net_address(octets: &[u8]) -> String {
+            use std::fmt::Write as _;
+
+            let mut hex = String::new();
+            for chunk in octets.chunks_exact(4) {
+                write!(hex, "{:08X}", u32::from_ne_bytes(chunk.try_into().unwrap())).unwrap();
+            }
+            hex
+        }
+        for ip in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(192, 168, 1, 100),
+            Ipv4Addr::new(10, 1, 2, 3),
+            Ipv4Addr::BROADCAST,
+        ] {
+            assert_eq!(
+                proc_parse::parse_hex_ip(&go_format_proc_net_address(&ip.octets())),
+                Some(IpAddr::V4(ip))
+            );
+        }
+        for ip in [
+            std::net::Ipv6Addr::LOCALHOST,
+            "2001:db8::1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+            "ff02::1:ff00:1".parse().unwrap(),
+        ] {
+            assert_eq!(
+                proc_parse::parse_hex_ip(&go_format_proc_net_address(&ip.octets())),
+                Some(IpAddr::V6(ip))
+            );
+        }
+    }
+
+    /// Go `os.ReadDir("/proc")` 语义：目录项按文件名**逐字节升序**扫描——不是 readdir 返回的
+    /// PID 数值序（`"100" < "12" < "7"`）；非数值目录名跳过。
+    #[test]
+    fn test_pids_in_name_order_sorts_by_name_bytes() {
+        let names = vec!["7".into(), "self".into(), "12".into(), "100".into(), "net".into()];
+        assert_eq!(proc_parse::pids_in_name_order(names).collect::<Vec<_>>(), [100, 12, 7]);
     }
 
     #[test]
@@ -2182,5 +2321,42 @@ mod tests {
         let ip = std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
         assert!(find_process(Network::TCP, ip, 53).is_none(), "远端目标 ⇒ TCP 不得反查");
         assert!(find_process(Network::UDP, ip, 53).is_none(), "远端目标 ⇒ UDP 不得反查");
+    }
+
+    /// 端到端：真实配置规则 `process` 经 `build_condition` 入口构建，对一条本进程持有的真实
+    /// loopback TCP 连接做 OS 级进程反查（Linux `/proc` / Windows iphelper）并命中——`xray/`
+    /// 解析为当前可执行文件全路径，配置侧与 info 侧的 exe 路径按同一平台规则归一（Windows
+    /// 两侧都 ToSlash；Linux 两侧都原样）。
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn test_process_rule_at_config_entry_matches_own_process() {
+        let proto = xray_proto::xray::app::router::RoutingRule {
+            process: vec!["xray/".into()],
+            ..Default::default()
+        };
+        let cond = crate::rule::build_condition(&proto, None).expect("process 规则应构建成功");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().ok();
+        let local = client.local_addr().unwrap();
+        let ctx = RoutingData::new()
+            .with_network(Network::TCP)
+            .with_source_ip(local.ip())
+            .with_source_port(Port::new(local.port()));
+
+        // 连接表更新可能有微小延迟，重试若干次。
+        let mut hit = false;
+        for _ in 0..20 {
+            hit = cond.apply(&ctx);
+            if hit {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(hit, "`xray/` 规则应命中本进程持有的 loopback 连接");
+
+        drop(server);
+        drop(client);
     }
 }
