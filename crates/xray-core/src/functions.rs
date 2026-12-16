@@ -494,6 +494,9 @@ async fn start_full_dispatched(
                 timeout_ms,
             );
             bf.set_io(Arc::new(executor));
+            // bd 1z8m5：subjectSelector 是前缀，scheduler 每轮对 live outbound 表解析
+            // （Go burstobserver.go:71-75 `Select(o.config.SubjectSelector)`）。
+            bf.set_outbound_selector(Arc::new(OhmTagSelector(Arc::clone(&ohm))));
         }
     }
     // 依赖注入（GH #655）：provider（outbound 表 / dispatcher / observatory IO）已就绪，
