@@ -96,6 +96,34 @@ fn probe_peer_dest(probe_url: &str) -> (String, String) {
     }
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// 单次 probe 的 panic 兜底（GH #495）：Go 无 recover（`observer.go:90-106`
+/// 直调 probe，panic 会终止进程）；Rust 的 worker panic 不得被 join `.ok()`
+/// 静默吞掉——带 outbound tag 记日志，并返回 dead 结果覆盖旧 alive 状态。
+fn probe_with_panic_guard(executor: &dyn ProbeExecutor, tag: &str) -> ProbeResult {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| executor.probe(tag))) {
+        Ok(result) => result,
+        Err(payload) => {
+            let reason = panic_payload_message(payload.as_ref());
+            tracing::warn!("observatory probe for outbound {tag} panicked: {reason}");
+            ProbeResult {
+                alive: false,
+                delay: 0,
+                last_error_reason: format!("probe panicked: {reason}"),
+            }
+        },
+    }
+}
+
 /// 对给定 tag 集合探测一轮（阻塞调用线程直到全部完成），返回是否任一存活。
 ///
 /// 对应 Go `Observer.background()` 单轮探测部分（observer.go:81-110）。
@@ -103,45 +131,67 @@ fn probe_peer_dest(probe_url: &str) -> (String, String) {
 /// goroutine ↔ std::thread::spawn，scoped thread 借用非 'static 的 executor
 /// 引用）；否则串行。4j5m：观察循环经 spawn_blocking 在独立线程池调用本函数，
 /// runtime worker 不被同步 probe 占用。
+///
+/// 发布时机对齐 Go：并发 worker 完成即 `updateStatusForResult`（`observer.go:103-106`，
+/// GH #496），串行同理（`observer.go:88-95`）；时间戳取完成时 `time.Now().Unix()`
+/// （`observer.go:214`，GH #308）。
 fn probe_round_blocking(
     tags: &[String],
     executor: &dyn ProbeExecutor,
     status: &StatusStore,
     enable_concurrency: bool,
-    now: i64,
+    clock: &dyn Clock,
     observe: Option<&ObserveSink>,
     probe_url: &str,
 ) -> bool {
     let (peer, dest) = probe_peer_dest(probe_url);
+    let peer_ref = peer.as_str();
+    let dest_ref = dest.as_str();
     let mut any_alive = false;
     if enable_concurrency {
-        let results = std::thread::scope(|s| {
+        std::thread::scope(|s| {
             let handles: Vec<_> = tags
                 .iter()
                 .map(|tag| {
-                    let tag = tag.clone();
-                    s.spawn(move || {
-                        let result = executor.probe(&tag);
-                        (tag, result)
-                    })
+                    let worker_tag = tag.clone();
+                    let handle = s.spawn(move || {
+                        let result = probe_with_panic_guard(executor, &worker_tag);
+                        let now = unix_secs_of(clock);
+                        emit_probe_event(observe, peer_ref, dest_ref, &worker_tag, &result);
+                        status.update_with_probe_result(&worker_tag, &result, now);
+                        result.alive
+                    });
+                    (tag.clone(), handle)
                 })
                 .collect();
-            handles
-                .into_iter()
-                // join 失败（panic）→ None，调用方跳过该 tag
-                .map(|h| h.join().ok())
-                .collect::<Vec<_>>()
+            for (tag, handle) in handles {
+                match handle.join() {
+                    Ok(alive) => any_alive |= alive,
+                    // 兜底：worker 在发布阶段 panic（probe 自身 panic 已被
+                    // probe_with_panic_guard 处理）——不静默跳过（GH #495）。
+                    Err(payload) => {
+                        let reason = panic_payload_message(payload.as_ref());
+                        tracing::warn!(
+                            "observatory probe worker for outbound {tag} panicked: {reason}"
+                        );
+                        let result = ProbeResult {
+                            alive: false,
+                            delay: 0,
+                            last_error_reason: format!("probe panicked: {reason}"),
+                        };
+                        let now = unix_secs_of(clock);
+                        emit_probe_event(observe, peer_ref, dest_ref, &tag, &result);
+                        status.update_with_probe_result(&tag, &result, now);
+                    },
+                }
+            }
         });
-        for (tag, result) in results.into_iter().flatten() {
-            any_alive |= result.alive;
-            emit_probe_event(observe, &peer, &dest, &tag, &result);
-            status.update_with_probe_result(&tag, &result, now);
-        }
     } else {
         for tag in tags {
-            let result = executor.probe(tag);
+            let result = probe_with_panic_guard(executor, tag);
             any_alive |= result.alive;
-            emit_probe_event(observe, &peer, &dest, tag, &result);
+            let now = unix_secs_of(clock);
+            emit_probe_event(observe, peer_ref, dest_ref, tag, &result);
             status.update_with_probe_result(tag, &result, now);
         }
     }
@@ -154,6 +204,22 @@ fn probe_round_blocking(
 /// 任务要求 linear 失败退避（完整指数退避为 non-goal）。
 pub fn backoff_multiplier(consecutive_failures: u32) -> u32 {
     consecutive_failures.saturating_add(1).min(8)
+}
+
+/// 等 `delay` 或取消信号；`true` = 收到取消，调用方应退出循环。
+///
+/// 对应 Go `background()` 的 `finished.Done()` + `time.Sleep(sleepTime)`
+/// （`observer.go:92-95` / `115-117`）。biased 让 cancel 恒优先——否则 cancel
+/// 与 sleep 同时 ready 时会多 probe 一轮（close 语义破坏）。
+async fn wait_or_cancel(cancel_rx: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+    tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            let _ = changed; // 关闭或 sender drop 均退出
+            true
+        }
+        _ = tokio::time::sleep(delay) => false,
+    }
 }
 
 /// Observer：观察者编排类。
@@ -226,8 +292,9 @@ impl Observer {
     /// 启动后台定期探测循环（同步：spawn 不需要 await）。
     ///
     /// 对应 Go `Observer.Start()`（observer.go:49-55）：SubjectSelector 非空才
-    /// `go background()`；background（observer.go:64-113）每轮先 probe 后 sleep
-    /// ProbeInterval（默认 10s）。
+    /// `go background()`；并发轮（observer.go:98-117）探完所有 outbound 后 sleep
+    /// ProbeInterval（默认 10s），串行模式（observer.go:86-96）每个 outbound
+    /// 探测后各自 sleep ProbeInterval（GH #308）。
     ///
     /// 与 Go 的差异：连续失败轮（select 出错或全部 probe 死亡）触发 linear
     /// backoff——睡眠时长 = interval × [`backoff_multiplier`]（Go 固定 interval）。
@@ -261,60 +328,123 @@ impl Observer {
         let probe_url = self.config.effective_probe_url().to_string();
         let fx = Arc::clone(&self.fx);
         let clock = Arc::clone(&self.clock);
+        let interval = Duration::from_nanos(interval_ns);
         // 闸关不可达：内部 scope 无 close 调用（停机走 cancel_rx 协作退出）。
         fx.spawn_tracked(async move {
             let mut cancel_rx = cancel_rx;
             let mut fail_streak: u32 = 0;
-            loop {
-                let round_failed = match selector.select(&subject_selector) {
+            'probe_loop: loop {
+                let tags = match selector.select(&subject_selector) {
                     Ok(tags) => {
                         status.clear_removed(&tags);
-                        let now = unix_secs_of(clock.as_ref());
-                        // 4j5m：probe 是同步阻塞契约（内部自建线程 + 独立
-                        // runtime）。此前逐 tag 串行直调，async task 所在的
+                        tags
+                    },
+                    Err(e) => {
+                        at_error(&e);
+                        fail_streak = fail_streak.saturating_add(1);
+                        let delay = Duration::from_nanos(
+                            interval_ns.saturating_mul(u64::from(backoff_multiplier(fail_streak))),
+                        );
+                        if wait_or_cancel(&mut cancel_rx, delay).await {
+                            break;
+                        }
+                        continue;
+                    },
+                };
+
+                if !enable_concurrency {
+                    // Go observer.go:88-95 串行调度：sort 后逐 outbound probe →
+                    // 完成即 update → 每个 outbound 后 sleep interval（GH #308）。
+                    if tags.is_empty() {
+                        fail_streak = 0;
+                        if wait_or_cancel(&mut cancel_rx, interval).await {
+                            break;
+                        }
+                        continue;
+                    }
+                    let mut sorted = tags;
+                    sorted.sort();
+                    let delay = Duration::from_nanos(
+                        interval_ns.saturating_mul(u64::from(backoff_multiplier(fail_streak))),
+                    );
+                    let mut any_alive = false;
+                    for tag in sorted {
+                        // 4j5m：probe 是同步阻塞契约，走 spawn_blocking 不占用
+                        // runtime worker；单 tag 完成即发布（Go observer.go:90-91）。
                         let exec = executor.clone();
                         let st = status.clone();
                         let ob = observe.clone();
                         let url = probe_url.clone();
-                        let tags_empty = tags.is_empty();
-                        let any_alive = tokio::task::spawn_blocking(move || {
+                        let worker_tag = tag.clone();
+                        let clk = Arc::clone(&clock);
+                        let alive = tokio::task::spawn_blocking(move || {
                             probe_round_blocking(
-                                &tags,
+                                std::slice::from_ref(&worker_tag),
                                 exec.as_ref(),
                                 &st,
-                                enable_concurrency,
-                                now,
+                                false,
+                                clk.as_ref(),
                                 ob.as_deref(),
                                 &url,
                             )
                         })
                         .await
                         .unwrap_or_else(|e| {
-                            tracing::warn!("observatory probe round panicked: {e:?}");
+                            let reason = format!("probe task panicked: {e}");
+                            tracing::warn!(
+                                "observatory probe task for outbound {tag} panicked: {reason}"
+                            );
+                            let result =
+                                ProbeResult { alive: false, delay: 0, last_error_reason: reason };
+                            let now = unix_secs_of(clock.as_ref());
+                            let (peer, dest) = probe_peer_dest(&probe_url);
+                            emit_probe_event(observe.as_deref(), &peer, &dest, &tag, &result);
+                            status.update_with_probe_result(&tag, &result, now);
                             false
                         });
-                        // tags 非空且无一存活才算失败轮（空列表按正常间隔）
-                        !tags_empty && !any_alive
-                    },
-                    Err(e) => {
-                        at_error(&e);
-                        true
-                    },
-                };
+                        any_alive |= alive;
+                        // Go observer.go:87-95：完成检查后按本 outbound 间隔 sleep。
+                        if wait_or_cancel(&mut cancel_rx, delay).await {
+                            break 'probe_loop;
+                        }
+                    }
+                    fail_streak = if any_alive { 0 } else { fail_streak.saturating_add(1) };
+                    continue;
+                }
 
+                // 4j5m：probe 是同步阻塞契约（内部自建线程 + 独立 runtime）。
+                // 此前逐 tag 串行直调，async task 所在的线程会被 probe 阻塞；
+                // 走 spawn_blocking 后 runtime worker 不被占用。
+                let tags_empty = tags.is_empty();
+                let exec = executor.clone();
+                let st = status.clone();
+                let ob = observe.clone();
+                let url = probe_url.clone();
+                let clk = Arc::clone(&clock);
+                let any_alive = tokio::task::spawn_blocking(move || {
+                    probe_round_blocking(
+                        &tags,
+                        exec.as_ref(),
+                        &st,
+                        true,
+                        clk.as_ref(),
+                        ob.as_deref(),
+                        &url,
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("observatory probe round panicked: {e:?}");
+                    false
+                });
+                // tags 非空且无一存活才算失败轮（空列表按正常间隔）
+                let round_failed = !tags_empty && !any_alive;
                 fail_streak = if round_failed { fail_streak.saturating_add(1) } else { 0 };
                 let delay = Duration::from_nanos(
                     interval_ns.saturating_mul(u64::from(backoff_multiplier(fail_streak))),
                 );
-                tokio::select! {
-                    // biased：cancel 恒优先——否则 cancel 与 sleep 同时 ready 时
-                    // select 随机选 sleep 分支会多 probe 一轮（close 语义破坏）。
-                    biased;
-                    changed = cancel_rx.changed() => {
-                        let _ = changed; // 关闭或 sender drop 均退出
-                        break;
-                    }
-                    _ = tokio::time::sleep(delay) => {}
+                if wait_or_cancel(&mut cancel_rx, delay).await {
+                    break;
                 }
             }
         })
@@ -380,7 +510,7 @@ impl Observer {
             executor,
             &self.status,
             self.config.enable_concurrency,
-            unix_secs_of(self.clock.as_ref()),
+            self.clock.as_ref(),
             self.observe.as_deref(),
             self.config.effective_probe_url(),
         );
@@ -388,7 +518,7 @@ impl Observer {
 
     /// 仅探测单个 tag（用于按需触发）。
     pub fn probe_one(&self, tag: &str, executor: &dyn ProbeExecutor) {
-        let result = executor.probe(tag);
+        let result = probe_with_panic_guard(executor, tag);
         let (peer, dest) = probe_peer_dest(self.config.effective_probe_url());
         emit_probe_event(self.observe.as_deref(), &peer, &dest, tag, &result);
         self.status.update_with_probe_result(tag, &result, unix_secs_of(self.clock.as_ref()));
@@ -1014,6 +1144,246 @@ mod tests {
         let exec = FixedProbeExecutor::new();
         o.probe_tags(&[], &exec);
         assert!(o.get_observation().status.is_empty());
+    }
+
+    struct PanicOnTag {
+        tag: &'static str,
+    }
+
+    impl ProbeExecutor for PanicOnTag {
+        fn probe(&self, tag: &str) -> ProbeResult {
+            if tag == self.tag {
+                panic!("boom from outbound {tag}");
+            }
+            ProbeResult { alive: true, delay: 7, last_error_reason: String::new() }
+        }
+    }
+
+    struct AdvanceClockExecutor {
+        clock: Arc<skeleton::clock::MockClock>,
+        step: Duration,
+    }
+
+    impl ProbeExecutor for AdvanceClockExecutor {
+        fn probe(&self, _tag: &str) -> ProbeResult {
+            self.clock.advance(self.step);
+            ProbeResult { alive: true, delay: 1, last_error_reason: String::new() }
+        }
+    }
+
+    struct GatedExecutor {
+        slow_entered: std::sync::mpsc::SyncSender<()>,
+        slow_release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ProbeExecutor for GatedExecutor {
+        fn probe(&self, tag: &str) -> ProbeResult {
+            if tag == "slow" {
+                let _ = self.slow_entered.send(());
+                let release = self.slow_release.lock();
+                let _ = release.recv();
+            }
+            ProbeResult { alive: true, delay: 1, last_error_reason: String::new() }
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        use skeleton::clock::{Clock as _, SystemClock};
+
+        let start = SystemClock.now_instant();
+        loop {
+            if cond() {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 进程级全局 subscriber（只装一次）。不能用线程局部 `set_default`：
+    /// `tracing` 的 callsite 兴趣缓存是进程级共享的，并行测试线程在无
+    /// subscriber 时触发同一 `warn!` 调用点会把缓存标成 never，导致捕获为空
+    /// （CI 实证：本用例日志断言偶发拿到空串）。全局 subscriber 下所有线程
+    /// 的 dispatcher 都指向它，callsite 兴趣恒启用。
+    fn capture_logs() -> CapturedLogs {
+        static CAPTURE: std::sync::LazyLock<CapturedLogs> = std::sync::LazyLock::new(|| {
+            let buf = CapturedLogs::default();
+            let writer = buf.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            buf
+        });
+        CAPTURE.clone()
+    }
+
+    /// GH #496：并发轮内快 worker 完成即发布，不等慢 worker join。
+    #[test]
+    fn concurrent_probe_publishes_each_result_before_slow_peer_finishes() {
+        let cfg = ObservatoryConfig {
+            subject_selector: vec!["fast".into(), "slow".into()],
+            enable_concurrency: true,
+            ..Default::default()
+        };
+        let o = Arc::new(Observer::new(cfg));
+        let (slow_entered_tx, slow_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let exec = Arc::new(GatedExecutor {
+            slow_entered: slow_entered_tx,
+            slow_release: Mutex::new(release_rx),
+        });
+        let obs_for_thread = Arc::clone(&o);
+        let exec_for_thread = Arc::clone(&exec);
+        let tags = vec!["fast".to_string(), "slow".to_string()];
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "测试脚手架：独立线程阻塞在 probe_tags 上以观察中间发布（GH #496）；测试无 PluginContext 可穿"
+        )]
+        let handle = std::thread::spawn(move || {
+            obs_for_thread.probe_tags(&tags, exec_for_thread.as_ref());
+        });
+        slow_entered_rx.recv_timeout(Duration::from_secs(2)).expect("slow probe must start");
+        let published = wait_until(Duration::from_millis(800), || {
+            o.get_observation().status.iter().any(|s| s.outbound_tag == "fast")
+        });
+        let slow_pending = !o.get_observation().status.iter().any(|s| s.outbound_tag == "slow");
+        let _ = release_tx.send(());
+        handle.join().expect("probe_tags thread must finish");
+        assert!(published, "fast status must be published before slow probe completes (GH #496)");
+        assert!(slow_pending, "slow status must not exist while its probe is still blocked");
+    }
+
+    /// GH #308：status 时间戳取该 outbound 探测完成时刻，而非轮开始时刻。
+    #[test]
+    fn sequential_probe_timestamps_use_completion_time() {
+        use skeleton::clock::MockClock;
+
+        let clock = Arc::new(MockClock::new());
+        let cfg = ObservatoryConfig {
+            subject_selector: vec!["a".into(), "b".into()],
+            enable_concurrency: false,
+            ..Default::default()
+        };
+        let o = Observer::new(cfg).with_clock(clock.clone());
+        let exec = AdvanceClockExecutor { clock, step: Duration::from_secs(7) };
+        o.probe_tags(&["a".into(), "b".into()], &exec);
+        let status = o.status_store().snapshot();
+        let a = status.iter().find(|s| s.outbound_tag == "a").unwrap();
+        let b = status.iter().find(|s| s.outbound_tag == "b").unwrap();
+        assert_eq!(a.last_try_time, 7, "a 完成时时钟 = 7s（旧实现取轮开始 0）");
+        assert_eq!(b.last_try_time, 14, "b 完成时时钟 = 14s（旧实现取轮开始 0）");
+    }
+
+    /// GH #496/#308：并发 worker 时间戳同样取完成时刻。
+    #[test]
+    fn concurrent_probe_timestamp_uses_completion_time() {
+        use skeleton::clock::MockClock;
+
+        let clock = Arc::new(MockClock::new());
+        let cfg = ObservatoryConfig {
+            subject_selector: vec!["a".into()],
+            enable_concurrency: true,
+            ..Default::default()
+        };
+        let o = Observer::new(cfg).with_clock(clock.clone());
+        let exec = AdvanceClockExecutor { clock, step: Duration::from_secs(5) };
+        o.probe_tags(&["a".into()], &exec);
+        let status = o.status_store().snapshot();
+        assert_eq!(status[0].last_try_time, 5, "worker 完成时时钟 = 5s（旧实现取轮开始 0）");
+    }
+
+    /// GH #495 串行：panic 带 tag 可见日志，写 dead 覆盖旧 alive，后续 tag 继续探测。
+    #[test]
+    fn sequential_panicking_probe_marks_dead_logs_tag_and_continues() {
+        let cfg = ObservatoryConfig {
+            subject_selector: vec!["panicky".into(), "ok".into()],
+            enable_concurrency: false,
+            ..Default::default()
+        };
+        let o = Observer::new(cfg);
+        let seed = FixedProbeExecutor::new().with_result(
+            "panicky",
+            ProbeResult { alive: true, delay: 5, last_error_reason: String::new() },
+        );
+        o.probe_one("panicky", &seed);
+        assert!(o.get_observation().status.iter().any(|s| s.outbound_tag == "panicky" && s.alive));
+        let logs = capture_logs();
+        let exec = PanicOnTag { tag: "panicky" };
+        o.probe_tags(&["panicky".into(), "ok".into()], &exec);
+        let obs = o.get_observation();
+        let panicky = obs
+            .status
+            .iter()
+            .find(|s| s.outbound_tag == "panicky")
+            .expect("panicking tag status must be retained");
+        assert!(!panicky.alive, "panic must not retain stale alive=true (GH #495)");
+        assert!(
+            panicky.last_error_reason.contains("panicked"),
+            "dead reason must mention panic, got: {}",
+            panicky.last_error_reason
+        );
+        let ok = obs.status.iter().find(|s| s.outbound_tag == "ok").expect("other tag probed");
+        assert!(ok.alive, "panic must not abort the rest of the sequential round");
+        let text = logs.text();
+        assert!(
+            text.contains("panicky") && text.contains("panicked"),
+            "panic log must carry outbound tag and panic context, got: {text}"
+        );
+    }
+
+    /// GH #495 并发：panic 不吞（带 tag 日志）且旧 alive=true 被 dead 覆盖。
+    #[test]
+    fn concurrent_panicking_probe_marks_dead_and_continues() {
+        let cfg = ObservatoryConfig {
+            subject_selector: vec!["panicky".into(), "ok".into()],
+            enable_concurrency: true,
+            ..Default::default()
+        };
+        let o = Observer::new(cfg);
+        let seed = FixedProbeExecutor::new().with_result(
+            "panicky",
+            ProbeResult { alive: true, delay: 5, last_error_reason: String::new() },
+        );
+        o.probe_one("panicky", &seed);
+        let exec = PanicOnTag { tag: "panicky" };
+        o.probe_tags(&["panicky".into(), "ok".into()], &exec);
+        let obs = o.get_observation();
+        let panicky = obs
+            .status
+            .iter()
+            .find(|s| s.outbound_tag == "panicky")
+            .expect("panicking tag must not be silently omitted");
+        assert!(!panicky.alive, "panic must not retain stale alive=true (GH #495)");
+        assert!(panicky.last_error_reason.contains("panicked"));
+        let ok = obs.status.iter().find(|s| s.outbound_tag == "ok").expect("other tag probed");
+        assert!(ok.alive);
+        // 并发 worker 在独立 OS 线程，线程局部 subscriber 捕不到其日志；日志可见性由
+        // 串行用例 + 集成 e2e（全局 subscriber）覆盖。
     }
 
     /// soqc：RealOutboundProbeExecutor — tag 未注册 → dispatch 同步 Err → dead。
