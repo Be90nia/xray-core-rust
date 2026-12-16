@@ -535,6 +535,12 @@ async fn start_full_dispatched(
         commander.set_outbound_runtime(Arc::new(crate::outbound::ApiOutboundRuntime::new(
             Arc::clone(&ohm),
         )));
+        // GH #587：outbound 模式（api 无 listen）把 Commander handler 注册进生产
+        // SimpleOhm（Go `Commander.Start` 的 ohm.RemoveHandler + ohm.AddHandler）；
+        // 缺失该注入时 Commander start 硬错。
+        commander.set_dispatch_registrar(Arc::new(
+            xray_app_commander::server::SimpleOhmDispatchRegistrar(Arc::clone(&ohm)),
+        ));
         if let Some(log_feature) = instance.get_feature::<xray_app_log::LogFeature>() {
             commander.set_logger_service(log_feature.log_service());
         }
