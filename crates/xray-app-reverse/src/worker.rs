@@ -163,9 +163,9 @@ pub struct PortalWorker {
     draining: AtomicBool,
     counter: AtomicU8,
     timer: Arc<InactivityTimer>,
-    /// B6（bd t975）：控制 dispatch + 心跳循环唯一托管口（坑约束 5）。心跳任务
-    /// 自持 `Arc<Self>`（scope 随之存活），循环靠 heartbeat 错误自终止（Go
-    /// task.Periodic Execute 出错即停同语义）。
+    /// B6（bd t975）：心跳循环唯一托管口（坑约束 5）。心跳任务自持 `Arc<Self>`
+    /// （scope 随之存活），循环靠 heartbeat 错误自终止（Go task.Periodic Execute
+    /// 出错即停同语义）。
     // fx 仅经 drop glue 生效（JoinSet 兜底 abort），无显式读点。
     #[allow(dead_code)]
     fx: Arc<FxScope>,
@@ -174,25 +174,27 @@ pub struct PortalWorker {
 impl PortalWorker {
     /// 创建 PortalWorker 并启动心跳任务。
     ///
-    /// 对应 Go `NewPortalWorker`（portal.go:234-266）。控制连接 dispatch 经
-    /// `tokio::spawn`：`ClientWorker::dispatch` 对 pipe reader 立即返回
-    /// （GH #122，Go 同语义），spawn 只是因为 `new` 不是 async。
-    pub fn new(client: Arc<ClientWorker>) -> Result<Arc<Self>, ReverseError> {
-        if client.is_full() {
-            return Err(ReverseError::DispatchControlFailed);
-        }
+    /// 对应 Go `NewPortalWorker`（portal.go:234-266）。控制连接 dispatch 内联
+    /// await：pipe reader 装入会话即返（GH #122，Go 同语义）。dispatch 返回 false
+    /// 即关闭 client 并报 [`ReverseError::DispatchControlFailed`]——没有控制
+    /// 通道的 worker 不得入册；关 client 等价 Go `Outbound.Dispatch` 出错时的
+    /// `Interrupt(link)`（link 已并入 ClientWorker）。
+    pub async fn new(client: Arc<ClientWorker>) -> Result<Arc<Self>, ReverseError> {
         let (up_r, up_w) = pipe::new_with_option(control_pipe_option());
         let (dn_r, dn_w) = pipe::new_with_option(control_pipe_option());
 
-        let dest = internal_control_destination();
-        let c = Arc::clone(&client);
-        let fx = Arc::new(FxScope::new());
-        // 闸关不可达：内部 scope 无 close 调用（任务随控制会话结束自终止）。
-        fx.spawn_tracked(async move {
-            c.dispatch(&dest, MuxLink { reader: Box::new(up_r), writer: Box::new(dn_w) }).await;
-        })
-        .expect("internal FxScope is never closed");
+        if !client
+            .dispatch(
+                &internal_control_destination(),
+                MuxLink { reader: Box::new(up_r), writer: Box::new(dn_w) },
+            )
+            .await
+        {
+            client.close();
+            return Err(ReverseError::DispatchControlFailed);
+        }
 
+        let fx = Arc::new(FxScope::new());
         let timer_client = Arc::clone(&client);
         let timer = InactivityTimer::new(PORTAL_IDLE_TIMEOUT, move || {
             timer_client.close(); // Go terminate: client.Close()
@@ -212,10 +214,11 @@ impl PortalWorker {
         // 闸关不可达：内部 scope 无 close 调用（心跳 Execute 出错即停）。
         fx.spawn_tracked(async move {
             loop {
-                tokio::time::sleep(PORTAL_HEARTBEAT_INTERVAL).await;
                 if hb_worker.heartbeat().await.is_err() {
                     break; // Go task.Periodic：Execute 出错即停
                 }
+                // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
+                tokio::time::sleep(PORTAL_HEARTBEAT_INTERVAL).await;
             }
         })
         .expect("internal FxScope is never closed");
@@ -878,7 +881,7 @@ mod entity_tests {
             MuxLink { reader: Box::new(c_read), writer: Box::new(c_write) },
             ClientStrategy::default(),
         );
-        let worker = PortalWorker::new(client).expect("portal worker");
+        let worker = PortalWorker::new(client).await.expect("portal worker");
 
         let server = std::sync::Arc::new(
             ServerWorker::new(std::sync::Arc::new(CaptureDispatcher {
@@ -915,16 +918,19 @@ mod entity_tests {
             MuxLink { reader: Box::new(c_read), writer: Box::new(c_write) },
             ClientStrategy::default(),
         );
-        let worker = PortalWorker::new(client.clone()).expect("portal worker");
+        let worker = PortalWorker::new(client.clone()).await.expect("portal worker");
+        // 控制会话在 new 内联 dispatch 后即落账，活跃/累计数都从它起算
+        let base_active = worker.active_connections();
+        let base_count = client.session_count();
 
         let strategy = ClientStrategy::default();
         let s1 = client.session_manager().allocate(&strategy).await.expect("allocate s1");
         let _s2 = client.session_manager().allocate(&strategy).await.expect("allocate s2");
-        assert_eq!(worker.active_connections(), 2, "两条会话活跃");
+        assert_eq!(worker.active_connections(), base_active + 2, "两条会话活跃");
 
         client.session_manager().remove(s1.id()).await;
-        assert_eq!(client.session_count(), 2, "累计数不减（= 旧实现取的值）");
-        assert_eq!(worker.active_connections(), 1, "活跃数必须随会话移除递减");
+        assert_eq!(client.session_count(), base_count + 2, "累计数不减（= 旧实现取的值）");
+        assert_eq!(worker.active_connections(), base_active + 1, "活跃数必须随会话移除递减");
     }
 
     #[tokio::test]
@@ -932,7 +938,7 @@ mod entity_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let worker = spawn_portal_topology(tx).await;
 
-        // 第一个心跳（≤2s 触发 + 帧传播）：dispatch 内部域 dest + Control(ACTIVE)。
+        // 首心跳（new 后立即触发 + 帧传播）：dispatch 内部域 dest + Control(ACTIVE)。
         // bd 6z8：回归 Go portal.go:241 的 UDP dest（mux server 已转发 New 帧内联
         // data，Packet 会话直写无滞留）。
         let (dest, mut pay_r) = tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv())
@@ -992,6 +998,49 @@ mod entity_tests {
         let ctl = read_control(&mut pay).await;
         assert_eq!(ctl.state, ControlState::Drain.as_i32());
         assert!(worker.is_draining(), "worker marked draining");
+    }
+
+    /// bd 7cwt3 / GH #76：控制会话派不出去必须同步失败。会话管理器已关而 worker
+    /// 关闭标志未翻时 `is_full` 仍为 false——前置检查查不出，只有 dispatch 的返回
+    /// 值算数；旧实现把 dispatch 派到后台并丢弃返回值，没有控制通道的 worker 照样
+    /// 入册。
+    #[tokio::test]
+    async fn portal_worker_fails_when_control_dispatch_is_refused() {
+        let (c_read, _s_write) = pipe::new();
+        let (_s_read, c_write) = pipe::new();
+        let client = ClientWorker::new(
+            MuxLink { reader: Box::new(c_read), writer: Box::new(c_write) },
+            ClientStrategy::default(),
+        );
+        client.session_manager().close().await;
+        assert!(!client.is_full(), "前置检查查不出：只有 dispatch 结果能暴露");
+
+        let err = PortalWorker::new(Arc::clone(&client))
+            .await
+            .err()
+            .expect("control dispatch refused => new must fail");
+        assert!(matches!(err, ReverseError::DispatchControlFailed), "got {err:?}");
+        assert!(client.is_closed(), "失败的 client 必须拆除（carrier 不再可用）");
+    }
+
+    /// bd 7cwt3 / GH #76：首心跳立即发出（Go `task.Periodic.Start` 同步首执行），
+    /// 不得先等满一个 [`PORTAL_HEARTBEAT_INTERVAL`]。
+    ///
+    /// 虚拟时钟下超时只在 runtime 空闲时靠自动拨针到期：旧实现（循环首句
+    /// sleep 2s）的 1s 超时等不到心跳，新实现在 0 时刻送达。
+    #[tokio::test(start_paused = true)]
+    async fn portal_worker_first_heartbeat_does_not_wait_for_interval() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _worker = spawn_portal_topology(tx).await;
+
+        let (_dest, mut pay_r) = tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv())
+            .await
+            .expect("control conn dispatched")
+            .expect("channel open");
+        let ctl = tokio::time::timeout(PORTAL_HEARTBEAT_INTERVAL / 2, read_control(&mut pay_r))
+            .await
+            .expect("first heartbeat must not wait for the heartbeat interval");
+        assert_eq!(ctl.state, ControlState::Active.as_i32());
     }
 
     #[tokio::test]

@@ -149,11 +149,7 @@ impl PortalOutbound {
                 MuxLink { reader: link.reader, writer: link.writer },
                 ClientStrategy::default(),
             );
-            let worker = PortalWorker::new(client.clone()).inspect_err(|_e| {
-                // Go Outbound.Dispatch 出错时 Interrupt(link)；此处 link 已并入
-                // ClientWorker，close 等价拆除
-                client.close();
-            })?;
+            let worker = PortalWorker::new(client).await?;
             self.picker.add_worker(worker);
             // Go portal.go:87-92：reader 为 pipe 时立即返回（carrier 会话由
             // ClientWorker 内部驱动，本函数无需等待）
@@ -366,19 +362,6 @@ mod dispatch_retry_tests {
         )
     }
 
-    /// 等 `PortalWorker::new` 派出的控制会话在管理器里落账（它走 spawn，非阻塞）。
-    ///
-    /// 计数断言依赖这个基线，所以落账失败要在这里显式失败，不能放过成后文漂移。
-    async fn settle(client: &Arc<ClientWorker>) {
-        for _ in 0..64 {
-            if client.session_count() > 0 {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("控制会话未落账：PortalWorker::new 的 dispatch 没跑完");
-    }
-
     /// portal worker + 控制会话落账后的累计会话数。
     ///
     /// `dead = true` 复现「carrier 已死、worker 关闭标志尚未收敛」的竞窗：
@@ -386,8 +369,7 @@ mod dispatch_retry_tests {
     /// 仍为 false ⇒ picker 照样把它选出来。
     async fn portal_worker(dead: bool) -> (Arc<PortalWorker>, u16) {
         let client = mux_client();
-        let worker = PortalWorker::new(Arc::clone(&client)).expect("portal worker");
-        settle(&client).await;
+        let worker = PortalWorker::new(Arc::clone(&client)).await.expect("portal worker");
         let before = client.session_count();
         if dead {
             client.session_manager().close().await;

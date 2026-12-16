@@ -237,7 +237,7 @@ async fn reverse_portal_dispatch_carries_source_local_to_bridge() {
         ClientStrategy::default(),
     );
     let picker: Arc<StaticMuxPicker<Arc<PortalWorker>>> = Arc::new(StaticMuxPicker::new());
-    let portal_worker = PortalWorker::new(client).expect("portal worker");
+    let portal_worker = PortalWorker::new(client).await.expect("portal worker");
     picker.add_worker(portal_worker);
     let portal = PortalOutbound::new("portal_out".into(), picker, DOMAIN.into());
 
