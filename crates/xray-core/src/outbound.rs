@@ -1011,12 +1011,10 @@ impl MuxBridge {
     /// 按 picker 语义把 link 调度到 worker（对齐 Go `ClientManager.Dispatch`
     /// 的 16 次重试环，client.go:30-53）。
     ///
-    /// carrier 死亡（`is_closed → is_full`）与新会话到达存在竞窗：
-    /// `ClientWorker::dispatch` 一旦消费 link，false 返回路径无法归还，故
-    /// 重试以 `is_full` 预检为界——预检通过才消费 link。picker 的
-    /// `find_available` 跳过 closed worker、无可用时经 factory 新建 carrier
-    /// （死亡后的补位重建）；预检与 allocate 之间的极小竞窗仍可能拒绝，
-    /// 此时按 Go 重试耗尽语义显式 error（应用流终止可观测），绝不静默。
+    /// 准入由 worker 原子判定（`dispatch_with_source`）：只有预提交拒绝
+    /// （容量/滚动退役/carrier 预检关闭）归还未触碰的 Link，循环可换 worker
+    /// 重试至有界预算耗尽；会话预留后的终端失败不再重放。picker 的
+    /// `find_available` 跳过 closed/full worker、无可用时经 factory 新建 carrier。
     async fn dispatch_via_picker(
         picker: &Arc<IncrementalWorkerPicker>,
         dest: &Destination,
@@ -1024,24 +1022,37 @@ impl MuxBridge {
         input: Option<&xray_xudp::GlobalIdInput>,
         tag: &str,
     ) {
-        for _ in 0..MAX_DISPATCH_RETRY {
+        let mut pending = xray_mux::client::Link { reader: link.reader, writer: link.writer };
+        for attempt in 0..MAX_DISPATCH_RETRY {
             let Some(worker) = picker.pick_internal().await else {
                 tracing::error!(tag = %tag, "mux dispatch: no worker available, dropping link");
-                drop(link);
+                drop(pending);
                 return;
             };
-            if worker.is_full() {
-                continue;
+            match worker.dispatch_with_source(dest, pending, input, None).await {
+                xray_mux::client::DispatchOutcome::Accepted { .. } => return,
+                xray_mux::client::DispatchOutcome::Rejected { reason, link } => {
+                    if matches!(reason, xray_mux::client::DispatchRejectReason::Closed) {
+                        worker.close();
+                    }
+                    tracing::debug!(
+                        tag = %tag,
+                        attempt,
+                        reason = ?reason,
+                        "mux dispatch rejected before commit, retrying"
+                    );
+                    pending = link;
+                },
+                xray_mux::client::DispatchOutcome::Failed { reason, session_id } => {
+                    tracing::error!(
+                        tag = %tag,
+                        reason = ?reason,
+                        session_id,
+                        "mux dispatch failed after session admission, dropping link"
+                    );
+                    return;
+                },
             }
-            let inner = xray_mux::client::Link { reader: link.reader, writer: link.writer };
-            if worker.dispatch_with_source(dest, inner, input, None).await {
-                return;
-            }
-            tracing::error!(
-                tag = %tag,
-                "mux dispatch rejected after accept-check (carrier died mid-dispatch), dropping link"
-            );
-            return;
         }
         tracing::error!(
             tag = %tag,

@@ -19,7 +19,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU8, AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -31,7 +31,7 @@ use tokio::{
         BufReader,
     },
     net::{TcpListener, TcpStream},
-    sync::Mutex,
+    sync::{Mutex, watch},
 };
 use xray_common::net::{address::Address, destination::Destination, port::Port};
 use xray_features::inbound::{InboundError, InboundHandler};
@@ -395,6 +395,12 @@ pub fn build_forwarded_request(
     buf
 }
 
+/// 监听器生命周期状态：start/close 经 CAS 状态机串行化（不持 tokio 锁跨 await）。
+const LIFECYCLE_STOPPED: u8 = 0;
+const LIFECYCLE_STARTING: u8 = 1;
+const LIFECYCLE_RUNNING: u8 = 2;
+const LIFECYCLE_CLOSING: u8 = 3;
+
 /// HTTP proxy inbound 服务器。
 ///
 /// 切片2：listen + accept + HTTP CONNECT handshake + 认证。
@@ -411,6 +417,12 @@ pub struct HttpServer {
     /// 实际绑定端口（`start` 成功后写入，`close` 归零）；`port()` 读它，
     /// 与 async 账本解耦（同步方法读不了 async Mutex）。
     local_port: AtomicU16,
+    /// 监听器代际生命周期状态（`LIFECYCLE_*`）：start/close 经 CAS 状态机
+    /// 串行化，重复 start 在绑定前拒（GH #621），不覆盖原 listener owner；
+    /// close 排空期间并发 start 等待落定 Stopped 后才可绑定新 listener。
+    lifecycle: AtomicU8,
+    /// 状态变化唤醒源（watch：新订阅者不会漏掉已发生的变化）。
+    lifecycle_tx: watch::Sender<u8>,
     /// 监听器 + 本代组件账本（accept 环 + 每连接任务同账；ADR-0004 组件自有
     /// 账本）。`start` 每次新建一本 ⇒ 关闭后可重启（旧账本不会把新代拒之门外）；
     /// `close` = [`ComponentScope::drain`]：关闸 → abort 在途 → 等净。
@@ -425,11 +437,14 @@ impl HttpServer {
     /// GH #620）；`start` 绑它而非自造 loopback 临时端口。
     #[must_use]
     pub fn new(tag: impl Into<String>, config: ServerConfig, bind_addr: SocketAddr) -> Self {
+        let (lifecycle_tx, _lifecycle_rx) = watch::channel(LIFECYCLE_STOPPED);
         Self {
             tag: tag.into(),
             config,
             bind_addr,
             local_port: AtomicU16::new(0),
+            lifecycle: AtomicU8::new(LIFECYCLE_STOPPED),
+            lifecycle_tx,
             slot: Mutex::new(None),
             log: LogFacade::new("http", vec![]),
         }
@@ -439,15 +454,40 @@ impl HttpServer {
     pub async fn bound_port(&self) -> u16 {
         self.local_port.load(Ordering::SeqCst)
     }
-}
 
-#[async_trait]
-impl InboundHandler for HttpServer {
-    fn tag(&self) -> &str {
-        &self.tag
+    /// 等待进行中的 start/close 落到稳定态（Stopped/Running）。
+    async fn settle_lifecycle(&self) {
+        let mut rx = self.lifecycle_tx.subscribe();
+        loop {
+            let state = self.lifecycle.load(Ordering::Acquire);
+            if state != LIFECYCLE_STARTING && state != LIFECYCLE_CLOSING {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+            rx.borrow_and_update();
+        }
     }
 
-    async fn start(&self) -> std::result::Result<(), InboundError> {
+    /// CAS 迁移生命周期状态并通知等待者。
+    fn transition_lifecycle(&self, from: u8, to: u8) -> bool {
+        if self.lifecycle.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.lifecycle_tx.send_replace(to);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 落定生命周期状态并通知等待者。
+    fn set_lifecycle(&self, state: u8) {
+        self.lifecycle.store(state, Ordering::Release);
+        self.lifecycle_tx.send_replace(state);
+    }
+
+    /// 绑定 + 启动 accept 环并发布 listener owner（仅 Starting 独占权持有者调用）。
+    async fn start_listener(&self) -> std::result::Result<(), InboundError> {
         // GH #620：绑配置地址（装配/插件边界注入），端口 0 仅在配置显式要求时
         // 由 OS 选。bind 失败在登记/spawn 之前返回 ⇒ 无残留 accept 任务。
         let listener = Arc::new(
@@ -500,23 +540,78 @@ impl InboundHandler for HttpServer {
         *self.slot.lock().await = Some((listener, scope));
         Ok(())
     }
+}
+
+#[async_trait]
+impl InboundHandler for HttpServer {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    async fn start(&self) -> std::result::Result<(), InboundError> {
+        // GH #621：Stopped -> Starting 是独占权；并发 start 等待后看到 Running
+        // 返 AlreadyStarted，重复启动在绑定前即拒且不覆盖原 listener owner。
+        loop {
+            self.settle_lifecycle().await;
+            let state = self.lifecycle.load(Ordering::Acquire);
+            if state == LIFECYCLE_RUNNING {
+                return Err(InboundError::AlreadyStarted(self.tag.clone()));
+            }
+            if state == LIFECYCLE_STOPPED
+                && self.transition_lifecycle(LIFECYCLE_STOPPED, LIFECYCLE_STARTING)
+            {
+                break;
+            }
+        }
+
+        match self.start_listener().await {
+            Ok(()) => {
+                self.set_lifecycle(LIFECYCLE_RUNNING);
+                Ok(())
+            },
+            Err(err) => {
+                self.set_lifecycle(LIFECYCLE_STOPPED);
+                Err(err)
+            },
+        }
+    }
 
     async fn close(&self) -> std::result::Result<(), InboundError> {
-        let Some((_listener, scope)) = self.slot.lock().await.take() else {
-            return Ok(());
-        };
-        // 排空档（三段：关闸 → abort 在途 → 等净）：accept 环与已 accept 的
-        // 客户端/CONNECT 任务一并取消（票 GH #611）。超时 ≠ 已终止 ⇒ 上报。
-        let report = scope.drain(CLOSE_DRAIN_TIMEOUT).await;
-        self.local_port.store(0, Ordering::SeqCst);
-        self.log.info(format!("HTTP proxy server closed tag={}", self.tag));
-        if report.timed_out > 0 {
-            return Err(InboundError::Closed(format!(
-                "{}: {} task(s) unfinished after drain",
-                self.tag, report.timed_out
-            )));
+        loop {
+            self.settle_lifecycle().await;
+            let state = self.lifecycle.load(Ordering::Acquire);
+            if state == LIFECYCLE_STOPPED {
+                return Ok(());
+            }
+            if state == LIFECYCLE_RUNNING
+                && self.transition_lifecycle(LIFECYCLE_RUNNING, LIFECYCLE_CLOSING)
+            {
+                break;
+            }
         }
-        Ok(())
+
+        let entry = self.slot.lock().await.take();
+        let result = if let Some((_listener, scope)) = entry {
+            // 排空档（三段：关闸 → abort 在途 → 等净）：accept 环与已 accept 的
+            // 客户端/CONNECT 任务一并取消（票 GH #611）。状态为 Closing：并发
+            // start 在 settle 处等待，直到本代 close 落定 Stopped 才可绑定新 listener。
+            let report = scope.drain(CLOSE_DRAIN_TIMEOUT).await;
+            self.local_port.store(0, Ordering::SeqCst);
+            self.log.info(format!("HTTP proxy server closed tag={}", self.tag));
+            if report.timed_out > 0 {
+                Err(InboundError::Closed(format!(
+                    "{}: {} task(s) unfinished after drain",
+                    self.tag, report.timed_out
+                )))
+            } else {
+                Ok(())
+            }
+        } else {
+            self.local_port.store(0, Ordering::SeqCst);
+            Ok(())
+        };
+        self.set_lifecycle(LIFECYCLE_STOPPED);
+        result
     }
 
     fn port(&self) -> u16 {
@@ -3003,6 +3098,111 @@ mod tests {
             .expect("close must not hang")
             .expect("close must drain without timeout");
         assert_eq!(read_eof(&mut client).await, 0, "CONNECT tunnel must terminate on close");
+    }
+
+    /// GH #621：重复 start 必须 Err 且不覆盖原 listener owner；首次监听仍可用。
+    #[tokio::test]
+    async fn duplicate_start_rejected_and_preserves_original_listener() {
+        let server = HttpServer::new(
+            "test-duplicate",
+            ServerConfig::default(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        server.start().await.unwrap();
+        let original =
+            server.slot.lock().await.as_ref().expect("first start must publish listener").0.clone();
+        let port = server.port();
+
+        let err = server.start().await.expect_err("duplicate start must be rejected");
+        assert!(
+            matches!(err, InboundError::AlreadyStarted(_)),
+            "duplicate start must return AlreadyStarted, got {err:?}"
+        );
+        let current = server
+            .slot
+            .lock()
+            .await
+            .as_ref()
+            .expect("original listener owner must be preserved")
+            .0
+            .clone();
+        assert!(
+            Arc::ptr_eq(&original, &current),
+            "duplicate start must not replace listener owner"
+        );
+        assert_eq!(server.port(), port, "duplicate start must not change bound port");
+
+        // 首次 listener 的 accept 任务仍可服务连接（不仅端口仍绑定）。
+        let (echo, _echo_handle) = spawn_echo().await;
+        let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .expect("connect to original listener");
+        client
+            .write_all(format!("CONNECT {echo} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .expect("write CONNECT");
+        let resp = tokio::time::timeout(Duration::from_secs(5), read_response_head(&mut client))
+            .await
+            .expect("response timeout on original listener");
+        assert!(resp.contains("200"), "original listener must still handle CONNECT, got: {resp}");
+        drop(client);
+
+        server.close().await.unwrap();
+    }
+
+    /// GH #621：并发 double start 只能产生一个 listener，输家返 AlreadyStarted。
+    #[tokio::test]
+    async fn concurrent_start_creates_single_listener() {
+        let server = HttpServer::new(
+            "test-concurrent-start",
+            ServerConfig::default(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        let (first, second) = tokio::join!(server.start(), server.start());
+        let successes = usize::from(first.is_ok()) + usize::from(second.is_ok());
+        assert_eq!(successes, 1, "exactly one start must succeed: {first:?} / {second:?}");
+        let err = first.err().or_else(|| second.err()).expect("one start must fail");
+        assert!(
+            matches!(err, InboundError::AlreadyStarted(_)),
+            "losing start must return AlreadyStarted, got {err:?}"
+        );
+        let listener_port = server
+            .slot
+            .lock()
+            .await
+            .as_ref()
+            .map(|(l, _)| l.local_addr().unwrap().port())
+            .expect("exactly one listener must be registered");
+        assert_eq!(listener_port, server.port());
+        server.close().await.unwrap();
+    }
+
+    /// GH #621：close/start 并发竞态线性化——任一顺序下最终状态与操作结果一致。
+    #[tokio::test]
+    async fn close_start_race_is_linearized() {
+        let server = HttpServer::new(
+            "test-close-start-race",
+            ServerConfig::default(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        server.start().await.unwrap();
+        let (closed, restarted) = tokio::join!(server.close(), async {
+            tokio::task::yield_now().await;
+            server.start().await
+        });
+        closed.expect("close must succeed");
+        match restarted {
+            Ok(()) => {
+                assert!(server.port() > 0, "restart linearized after close must bind a listener");
+                assert!(server.slot.lock().await.is_some());
+                server.close().await.unwrap();
+            },
+            Err(InboundError::AlreadyStarted(_)) => {
+                assert_eq!(server.port(), 0, "rejected restart must not alter closed state");
+                assert!(server.slot.lock().await.is_none());
+            },
+            Err(other) => panic!("unexpected restart error: {other:?}"),
+        }
     }
 
     /// 关闭后重启：每次 start 新建本代账本，旧账本闸关不得拒发新代 accept 环。
