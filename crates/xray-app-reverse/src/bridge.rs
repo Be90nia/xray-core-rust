@@ -365,12 +365,13 @@ impl Bridge for RuntimeBridge {
         self.fx
             .spawn_tracked(async move {
                 loop {
+                    // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
+                    if Self::monitor_step(&dispatcher, &domain, &tag, &workers).await.is_err() {
+                        break;
+                    }
                     tokio::select! {
                         _ = tokio::time::sleep(BRIDGE_MONITOR_INTERVAL) => {}
                         _ = wait_stop(&mut stop_rx) => break,
-                    }
-                    if Self::monitor_step(&dispatcher, &domain, &tag, &workers).await.is_err() {
-                        break;
                     }
                 }
             })
@@ -415,7 +416,8 @@ pub struct RuntimePortal {
     tag: String,
     domain: String,
     picker: std::sync::Arc<StaticMuxPicker<std::sync::Arc<PortalWorker>>>,
-    /// picker 清理循环停止信号（语义同 [`RuntimeBridge::stop_tx`]）。
+    /// picker 清理循环在跑标记兼停止信号：`Some` = 循环在跑；sender 只随 Self
+    /// drop 摘除（GH #77：`close` 不发停止信号）。
     stop_tx: parking_lot::Mutex<Option<watch::Sender<bool>>>,
     /// B6（bd t975）：picker cleanup 循环唯一托管口（坑约束 5）。scope 随 Self
     /// drop 兜底 abort；协作停机仍走 stop_rx。
@@ -446,11 +448,8 @@ impl RuntimePortal {
 
 impl Portal for RuntimePortal {
     fn start(&self) -> Result<(), ReverseError> {
-        let mut guard = self.stop_tx.lock();
-        if guard.is_some() {
-            return Ok(()); // 已在跑
-        }
-        // Go portal.go:56-61：AddHandler；picker 30s cleanup（portal.go:145-152）
+        // Go portal.go:56-61：Start = AddHandler，先于「cleanup 循环已在跑」判定——
+        // close 不停 cleanup（见下），close→start 靠这一步重挂 handler。
         self.registrar.add_handler(
             &self.tag,
             std::sync::Arc::new(crate::outbound::PortalOutbound::new(
@@ -459,6 +458,11 @@ impl Portal for RuntimePortal {
                 self.domain.clone(),
             )),
         )?;
+        // picker 30s cleanup（portal.go:145-152）：Go 侧随 NewStaticMuxPicker 起一次
+        let mut guard = self.stop_tx.lock();
+        if guard.is_some() {
+            return Ok(()); // cleanup 循环已在跑
+        }
         let (stop_tx, mut stop_rx) = watch::channel(false);
         *guard = Some(stop_tx);
         drop(guard);
@@ -467,11 +471,12 @@ impl Portal for RuntimePortal {
         self.fx
             .spawn_tracked(async move {
                 loop {
+                    // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
+                    picker.cleanup();
                     tokio::select! {
                         _ = tokio::time::sleep(PICKER_CLEANUP_INTERVAL) => {}
                         _ = wait_stop(&mut stop_rx) => break,
                     }
-                    picker.cleanup();
                 }
             })
             .expect("internal FxScope is never closed");
@@ -479,9 +484,10 @@ impl Portal for RuntimePortal {
     }
 
     fn close(&self) -> Result<(), ReverseError> {
-        if let Some(tx) = self.stop_tx.lock().take() {
-            let _ = tx.send(true);
-        }
+        // Go portal.go:65-67：Close 只 RemoveHandler，picker cleanup 照跑（Go 侧
+        // 该 Periodic 无处 Close）。旧实现在此停掉 cleanup ⇒ close 之后才 closed
+        // 的 worker 永久留在 picker（GH #77）。cleanup 寿命 = 本对象：sender 随
+        // Self drop 摘除即协作退出，scope drop 兜底 abort。
         self.registrar.remove_handler(&self.tag)
     }
 
@@ -755,5 +761,140 @@ mod drain_retention_tests {
             .await
             .expect("monitor step");
         assert!(weak.upgrade().is_none(), "closed+drained worker 最终回收");
+    }
+}
+
+/// GH #77（bd phs1d）+ bd nrdz9：periodic 首步不等间隔、close 不停 picker cleanup。
+#[cfg(test)]
+mod periodic_lifecycle_tests {
+    use xray_buf::pipe;
+    use xray_mux::{
+        client::{ClientWorker, Link as MuxLink},
+        session::ClientStrategy,
+    };
+
+    use super::*;
+    use crate::outbound::StubOutboundRegistrar;
+
+    /// 记录每条 carrier 拨号时刻的 dispatcher（carrier = 保活 pipe，不喂帧）。
+    struct DialClockDispatch(tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>);
+
+    #[async_trait::async_trait]
+    impl LinkDispatch for DialClockDispatch {
+        async fn dispatch(
+            &self,
+            _dest: &Destination,
+            _inbound_tag: Option<&str>,
+        ) -> Result<xray_transport::link::Link, ReverseError> {
+            let _ = self.0.send(tokio::time::Instant::now());
+            let (r, w) = pipe::new();
+            Ok(xray_transport::link::Link::new(Box::new(r), Box::new(w)))
+        }
+
+        async fn dispatch_link(
+            &self,
+            _dest: &Destination,
+            _link: xray_transport::link::Link,
+            _inbound_tag: Option<&str>,
+        ) -> Result<(), ReverseError> {
+            Ok(())
+        }
+    }
+
+    fn portal_config() -> PortalConfig {
+        PortalConfig { tag: "portal-tag".into(), domain: "t.example.com".into() }
+    }
+
+    /// 一条只用到关闭标志的 carrier worker（对端写端随函数结束丢弃，永不喂帧）。
+    fn portal_worker() -> (Arc<PortalWorker>, Arc<ClientWorker>) {
+        let (c_read, _s_write) = pipe::new();
+        let (_s_read, c_write) = pipe::new();
+        let client = ClientWorker::new(
+            MuxLink { reader: Box::new(c_read), writer: Box::new(c_write) },
+            ClientStrategy::default(),
+        );
+        let worker = PortalWorker::new(Arc::clone(&client)).expect("portal worker");
+        (worker, client)
+    }
+
+    /// bd nrdz9：首步 monitor 不等间隔（Go `task.Periodic.Start` 同步首执行）。
+    /// worker 数为 0 ⇒ 首条 carrier 拨号发生在 start 后首个调度点，而非迟
+    /// 一个 [`BRIDGE_MONITOR_INTERVAL`]。
+    #[tokio::test(start_paused = true)]
+    async fn bridge_first_monitor_step_does_not_wait_for_interval() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = RuntimeBridge::new(
+            &BridgeConfig { tag: "bridge-tag".into(), domain: "t.example.com".into() },
+            Arc::new(DialClockDispatch(tx)),
+        )
+        .expect("bridge");
+        let started = tokio::time::Instant::now();
+
+        bridge.start().expect("start");
+        let dialed = tokio::time::timeout(BRIDGE_MONITOR_INTERVAL * 2, rx.recv())
+            .await
+            .expect("first carrier dial within two intervals")
+            .expect("dispatcher alive");
+        assert!(
+            dialed.duration_since(started) < BRIDGE_MONITOR_INTERVAL,
+            "first monitor_step must not wait for the interval: dialled at {:?}",
+            dialed.duration_since(started)
+        );
+        assert_eq!(bridge.worker_count(), 1);
+    }
+
+    /// bd nrdz9：首步 picker cleanup 不等间隔——start 时已在册的 closed worker
+    /// 半个 [`PICKER_CLEANUP_INTERVAL`] 内就该被摘除，而非迟 30s。
+    #[tokio::test(start_paused = true)]
+    async fn portal_first_cleanup_does_not_wait_for_interval() {
+        let portal = RuntimePortal::new(&portal_config(), Arc::new(StubOutboundRegistrar::new()))
+            .expect("portal");
+        let (worker, client) = portal_worker();
+        client.close();
+        portal.picker().add_worker(worker);
+
+        portal.start().expect("start");
+        tokio::time::sleep(PICKER_CLEANUP_INTERVAL / 2).await;
+        assert_eq!(portal.picker().len(), 0, "first cleanup must not wait for the interval");
+    }
+
+    /// GH #77：`close` 只摘 outbound handler（Go `Portal.Close`），picker cleanup
+    /// 继续——close 之后才 closed 的 worker 一个周期内被摘出 picker；close→start
+    /// 重挂 handler 且不重复起循环；cleanup 寿命 = 对象。
+    #[tokio::test(start_paused = true)]
+    async fn portal_close_keeps_picker_cleanup_running() {
+        let registrar = Arc::new(StubOutboundRegistrar::new());
+        let portal = RuntimePortal::new(&portal_config(), registrar.clone()).expect("portal");
+        portal.start().expect("start");
+        let (worker, client) = portal_worker();
+        portal.picker().add_worker(worker);
+        // 首步 cleanup 在 worker 存活时跑过：此刻仍在册
+        tokio::time::sleep(PICKER_CLEANUP_INTERVAL / 2).await;
+        assert_eq!(portal.picker().len(), 1);
+
+        portal.close().expect("close");
+        assert_eq!(registrar.count(), 0, "outbound handler removed");
+        client.close(); // carrier 在 close 之后才断
+
+        tokio::time::sleep(PICKER_CLEANUP_INTERVAL + Duration::from_millis(1)).await;
+        for _ in 0..100 {
+            if portal.picker().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            portal.picker().len(),
+            0,
+            "closed worker must be evicted within one period after close"
+        );
+
+        portal.start().expect("restart");
+        assert_eq!(registrar.count(), 1, "handler re-registered on restart");
+        assert_eq!(portal.fx.counts().active, 1, "restart must not start a second cleanup loop");
+
+        let scope = Arc::downgrade(&portal.fx);
+        drop(portal);
+        assert!(scope.upgrade().is_none(), "cleanup loop lifetime = portal object");
     }
 }
