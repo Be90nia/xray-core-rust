@@ -6,12 +6,7 @@
 //! `uds_stream`/`uds_transport` 槽登记——「协议 → 可构造监听形态」单源，入口不再
 //! 有内联 match 或手写白名单。
 
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-};
+use std::sync::Arc;
 
 use skeleton_infra::fx::FxScope;
 use tokio::task::JoinHandle;
@@ -738,108 +733,6 @@ pub(crate) async fn build_hysteria_inbound(
     })))
 }
 
-/// `DispatchHandler` → Go 阻塞语义适配（`Handler.Dispatch(ctx, link)` 契约）。
-///
-/// 生产 default handler 是 **fire-and-forget**：`InboundDispatchHandler::dispatch`
-/// 调 [`xray_app_dispatcher::default::DefaultDispatcher::dispatch_link`]（内部
-/// spawn 后立即返回，见 `crate::wiring`），future 立刻 resolve。而 anytls 服务端
-/// 把 `dispatch(..).await` 的返回当「连接已结束」——随后 `finish_session` 发 FIN
-/// 并关 socket（`xray-proxy-anytls/src/server.rs` 的 `handle_session` /
-/// `serve_uot_session`）。两者直接相接 = 出站桥接还没开始会话就被关掉
-/// （bd b5e77 e2e 实证：TCP / UoT 均立刻 `early eof`）。
-///
-/// 本适配器把「link 生命周期结束」翻译成 future 完成：处置任务 drop writer 或
-/// 调 `shutdown()`（bridge 收尾的既有动作）时才 resolve，恢复 Go 的阻塞语义。
-///
-/// shortcut: 信号只挂 writer（bridge 正常收尾必 `shutdown`，异常路径必 drop）；
-/// 若将来出现只 drop reader、长期持有 writer 的 handler，需补 reader 侧信号。
-/// 通用件——other 协议若同样「dispatch 返回即拆传输」可复用；提炼候选
-/// `xray-app-dispatcher`（同族先例：hysteria 的 [`HysteriaTcpDispatch`] 也住在
-/// 本 crate 做协议→dispatcher 适配）。
-struct DispatchUntilLinkClosed(Arc<dyn xray_app_dispatcher::DispatchHandler>);
-
-impl std::fmt::Debug for DispatchUntilLinkClosed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DispatchUntilLinkClosed").field("tag", &self.0.tag()).finish()
-    }
-}
-
-impl xray_app_dispatcher::DispatchHandler for DispatchUntilLinkClosed {
-    fn tag(&self) -> &str {
-        self.0.tag()
-    }
-
-    fn dispatch(
-        &self,
-        dest: &xray_common::net::destination::Destination,
-        link: xray_transport::link::Link,
-    ) -> xray_app_dispatcher::default::PinFuture<()> {
-        let inner = Arc::clone(&self.0);
-        let dest = dest.clone();
-        Box::pin(async move {
-            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-            let signal = Arc::new(LinkCloseSignal(parking_lot::Mutex::new(Some(tx))));
-            let link = xray_transport::link::Link::new(
-                link.reader,
-                Box::new(SignalWriter { inner: link.writer, signal }),
-            );
-            inner.dispatch(&dest, link).await;
-            // inner 是 fire-and-forget（已 spawn）；等 link 真正结束再返回。
-            let _ = rx.await;
-        })
-    }
-}
-
-/// link 关闭信号闸：一次触发（`shutdown` / `shutdown_flush` / drop 任一先到）。
-struct LinkCloseSignal(parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
-
-impl LinkCloseSignal {
-    fn fire(&self) {
-        if let Some(tx) = self.0.lock().take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
-/// writer 包装：转发全部写语义，在关闭/丢弃时触发信号。
-struct SignalWriter {
-    inner: Box<dyn xray_buf::io::Writer>,
-    signal: Arc<LinkCloseSignal>,
-}
-
-impl xray_buf::io::Writer for SignalWriter {
-    fn write_multi_buffer(
-        &mut self,
-        mb: xray_buf::multi::MultiBuffer,
-    ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + '_>> {
-        self.inner.write_multi_buffer(mb)
-    }
-
-    fn poll_write_multi_buffer(
-        &mut self,
-        cx: &mut Context<'_>,
-        mb: &mut xray_buf::multi::MultiBuffer,
-    ) -> Poll<xray_buf::io::Result<()>> {
-        self.inner.poll_write_multi_buffer(cx, mb)
-    }
-
-    fn shutdown(&self) {
-        self.signal.fire();
-        self.inner.shutdown();
-    }
-
-    fn shutdown_flush(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
-        self.signal.fire();
-        self.inner.shutdown_flush()
-    }
-}
-
-impl Drop for SignalWriter {
-    fn drop(&mut self) {
-        self.signal.fire();
-    }
-}
-
 // anytls inbound：AnytlsInboundHandler impl InboundHandler
 pub(crate) async fn build_anytls_inbound(
     ib: &BuiltInbound,
@@ -859,9 +752,11 @@ pub(crate) async fn build_anytls_inbound(
     let dispatch = ohm.get_default_handler().ok_or_else(|| {
         std::io::Error::other("anytls inbound requires a default outbound handler")
     })?;
+    // 适配器把 fire-and-forget 的 dispatch 转成「Link 双侧完成」阻塞语义（GH #602），
+    // 实现与单测在 xray-proxy-anytls::dispatch_adapter。
     let handler = xray_proxy_anytls::AnytlsInboundHandler::new(&ib.tag, bind_addr, tls_acceptor)
         .with_password(password)
-        .with_dispatch(Arc::new(DispatchUntilLinkClosed(dispatch)));
+        .with_dispatch(Arc::new(xray_proxy_anytls::DispatchUntilLinkClosed::new(dispatch)));
     handler.start().await.map_err(|e| std::io::Error::other(format!("{e}")))?;
     // start() 是 spawn-后-返回的短方法：slot.server 持 MockServer stop_tx，
     // handler drop → serve_loop 的 sender-dropped 分支退出 → listener 关闭。

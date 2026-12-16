@@ -36,7 +36,9 @@
 //! let _v = Version::new(cfg).expect("version constraints satisfied");
 //! ```
 
+pub mod build_identity;
 pub mod version;
 
+pub use build_identity::build_identity;
 pub use version::{Version, VersionError, compare_versions};
 pub use xray_proto::xray::app::version::Config;

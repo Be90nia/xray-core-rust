@@ -1189,7 +1189,7 @@ fn default_asset_dir() -> PathBuf {
 /// Version app 真实 factory：解析 `VersionConfig` JSON → [`xray_app_version::Config`]
 /// → [`xray_app_version::Version`] → [`VersionFeature`](xray_app_version::VersionFeature)。
 ///
-/// 在 build 时从 `crate::VERSION_X/Y/Z` 拼成（与 Go `core.Version_x/y/z` 同构）。
+/// 核心版本取 [`crate::version()`]——与 `xray version` 展示同源（GH #567）。
 /// `Version::new` 在版本不满足时直接返回 `Err`，factory 透传为
 /// `FeatureError::ConfigInvalid`（Go version.go:24,33 Build 硬错，bd onx4 致命）。
 fn version_factory() -> FeatureFactory {
@@ -1200,8 +1200,7 @@ fn version_factory() -> FeatureFactory {
                 name: "version",
                 message: format!("invalid version config: {e}"),
             })?;
-        let core_version =
-            format!("{}.{}.{}", crate::VERSION_X, crate::VERSION_Y, crate::VERSION_Z);
+        let core_version = crate::version();
         let feature = xray_app_version::version::VersionFeature::new(
             core_version,
             json_cfg.min,
@@ -1274,6 +1273,34 @@ mod tests {
         assert!(factory(br#"{"levels":{"0":{"handshake":5}}}"#).is_ok(), "valid levels must pass");
         // 空配置（缺省）通过。
         assert!(factory(b"").is_ok());
+    }
+
+    /// GH #567：version gate 的核心版本必须与展示版本 (`version()`) 同源。
+    ///
+    /// 旧实现（或版本常量漂移时）会用过期核心版本判 min/max——本测试钉住
+    /// `min == version()` 必过、`min == 下一修订` 必拒、`max == version()` 必过。
+    #[test]
+    fn version_factory_gate_matches_displayed_version() {
+        let factory = version_factory();
+        let shown = crate::version();
+        let min_ok = format!(r#"{{"min":"{shown}"}}"#);
+        let feature = factory(min_ok.as_bytes())
+            .unwrap_or_else(|e| panic!("min == displayed version ({shown}) must pass: {e:?}"));
+        assert_eq!(feature.feature_name(), "version");
+
+        let next = format!("{}.{}.{}", crate::VERSION_X, crate::VERSION_Y, crate::VERSION_Z + 1);
+        let min_fail = format!(r#"{{"min":"{next}"}}"#);
+        let err = match factory(min_fail.as_bytes()) {
+            Err(e) => e,
+            Ok(_) => panic!("min above displayed version ({next}) must fail"),
+        };
+        assert!(
+            matches!(err, FeatureError::ConfigInvalid { name, .. } if name == "version"),
+            "unexpected error: {err:?}"
+        );
+
+        let max_ok = format!(r#"{{"max":"{shown}"}}"#);
+        assert!(factory(max_ok.as_bytes()).is_ok(), "max == displayed version must pass");
     }
 
     /// 从 factory 结果提取 ConfigInvalid 消息（非 ConfigInvalid 时 panic）。
