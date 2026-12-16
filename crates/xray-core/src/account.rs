@@ -64,6 +64,15 @@ pub enum AccountCodecError {
     /// 加密方式名无法解析（Go `cipherFromString` 同款硬错）。
     #[error("unsupported cipher method: {0}")]
     UnsupportedCipher(String),
+    /// inbound 级 flow 不在支持集合（Go `infra/conf/vless.go:57-66`）。
+    #[error("VLESS \"settings.flow\" doesn't support \"{0}\" in this version")]
+    UnsupportedInboundFlow(String),
+    /// 用户级 flow 不在支持集合（Go `infra/conf/vless.go:71-78`）。
+    #[error("VLESS users: \"flow\" doesn't support \"{0}\" in this version")]
+    UnsupportedUserFlow(String),
+    /// 已知字段的 JSON 类型非法（Go 类型化解码失败，不得静默当缺省）。
+    #[error("account field `{0}` has invalid type")]
+    InvalidFieldType(&'static str),
 }
 
 /// 配置 JSON 用户条目 → Go 线格式的 account TypedMessage（客户端侧）。
@@ -78,15 +87,31 @@ pub fn account_typed_message_from_config_json(
 ) -> Result<TypedMessage, AccountCodecError> {
     let (type_url, value) = match kind {
         "vless" => {
+            // Go `infra/conf/vless.go:57-66`：inbound 级 flow 仅 "" / xtls-rprx-vision。
+            let inbound_flow = match settings.get("flow") {
+                None | Some(serde_json::Value::Null) => "",
+                Some(serde_json::Value::String(s)) => s.as_str(),
+                Some(_) => return Err(AccountCodecError::InvalidFieldType("settings.flow")),
+            };
+            if !inbound_flow.is_empty() && inbound_flow != xray_proxy_vless::FLOW_XRV {
+                return Err(AccountCodecError::UnsupportedInboundFlow(inbound_flow.to_string()));
+            }
+            let id = require_str(entry, "id")?;
+            // Go `infra/conf/vless.go:71-78`：用户 flow 缺省/空串继承 inbound flow，
+            // 非空仅接受 vision，其余值整配置拒绝。
+            let user_flow = match entry.get("flow") {
+                None | Some(serde_json::Value::Null) => "",
+                Some(serde_json::Value::String(s)) => s.as_str(),
+                Some(_) => return Err(AccountCodecError::InvalidFieldType("flow")),
+            };
+            let flow = match user_flow {
+                "" => inbound_flow,
+                f if f == xray_proxy_vless::FLOW_XRV => f,
+                f => return Err(AccountCodecError::UnsupportedUserFlow(f.to_string())),
+            };
             let acc = xray_proto::xray::proxy::vless::Account {
-                id: require_str(entry, "id")?,
-                // Go `infra/conf/vless.go:72-77`：用户级 flow 缺省继承 inbound 级 flow。
-                flow: entry
-                    .get("flow")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("")
-                    .to_string(),
+                id,
+                flow: flow.to_string(),
                 ..Default::default()
             };
             (TYPE_VLESS, acc.encode_to_vec())
@@ -293,6 +318,112 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&internal).expect("json");
         assert_eq!(v["id"], "27848739-7e62-4138-9fd3-098a63964b6b");
         assert_eq!(v["flow"], "xtls-rprx-vision");
+    }
+
+    /// GH #596：用户省略 flow 时继承 inbound 级 `settings.flow`（Go vless.go:72-77）。
+    #[test]
+    fn vless_user_inherits_inbound_flow_when_omitted() {
+        let settings = json!({"flow": "xtls-rprx-vision"});
+        let entry = json!({"id": "27848739-7e62-4138-9fd3-098a63964b6b"});
+        let tm =
+            account_typed_message_from_config_json("vless", &settings, &entry).expect("encode");
+        let acc = xray_proto::xray::proxy::vless::Account::decode(tm.value.as_slice())
+            .expect("proto decode");
+        assert_eq!(acc.flow, "xtls-rprx-vision");
+        let internal = account_internal_json_from_typed_message(&tm).expect("decode");
+        let v: serde_json::Value = serde_json::from_slice(&internal).expect("json");
+        assert_eq!(v["flow"], "xtls-rprx-vision");
+    }
+
+    /// GH #596：显式用户 flow 覆盖空 inbound；显式空串仍继承 inbound flow。
+    #[test]
+    fn vless_user_flow_override_and_empty_flow_inherit() {
+        let id = "27848739-7e62-4138-9fd3-098a63964b6b";
+        let tm = account_typed_message_from_config_json(
+            "vless",
+            &json!({}),
+            &json!({"id": id, "flow": "xtls-rprx-vision"}),
+        )
+        .expect("encode");
+        let acc = xray_proto::xray::proxy::vless::Account::decode(tm.value.as_slice())
+            .expect("proto decode");
+        assert_eq!(acc.flow, "xtls-rprx-vision", "显式用户 flow 必须保留");
+
+        let tm = account_typed_message_from_config_json(
+            "vless",
+            &json!({"flow": "xtls-rprx-vision"}),
+            &json!({"id": id, "flow": ""}),
+        )
+        .expect("encode");
+        let acc = xray_proto::xray::proxy::vless::Account::decode(tm.value.as_slice())
+            .expect("proto decode");
+        assert_eq!(acc.flow, "xtls-rprx-vision", "空用户 flow 必须继承 inbound flow");
+    }
+
+    /// GH #596：两侧 flow 都为空 → 编码为空串。
+    #[test]
+    fn vless_both_flows_empty_stays_empty() {
+        let tm = account_typed_message_from_config_json(
+            "vless",
+            &json!({}),
+            &json!({"id": "27848739-7e62-4138-9fd3-098a63964b6b"}),
+        )
+        .expect("encode");
+        let acc = xray_proto::xray::proxy::vless::Account::decode(tm.value.as_slice())
+            .expect("proto decode");
+        assert_eq!(acc.flow, "");
+        let internal = account_internal_json_from_typed_message(&tm).expect("decode");
+        let v: serde_json::Value = serde_json::from_slice(&internal).expect("json");
+        assert_eq!(v["flow"], "");
+    }
+
+    /// GH #596：非法 inbound flow 拒绝（Go vless.go:57-66 同款文案）。
+    #[test]
+    fn vless_unsupported_inbound_flow_rejected() {
+        let err = account_typed_message_from_config_json(
+            "vless",
+            &json!({"flow": "xtls-rprx-direct"}),
+            &json!({"id": "27848739-7e62-4138-9fd3-098a63964b6b"}),
+        )
+        .expect_err("invalid inbound flow must reject");
+        assert!(err.to_string().contains("settings.flow"), "实得: {err}");
+    }
+
+    /// GH #596：非法用户 flow 拒绝（无论 inbound flow 是否为空）。
+    #[test]
+    fn vless_unsupported_user_flow_rejected() {
+        let id = "27848739-7e62-4138-9fd3-098a63964b6b";
+        for settings in [json!({}), json!({"flow": "xtls-rprx-vision"})] {
+            let err = account_typed_message_from_config_json(
+                "vless",
+                &settings,
+                &json!({"id": id, "flow": "xtls-rprx-direct"}),
+            )
+            .expect_err("invalid user flow must reject");
+            assert!(err.to_string().contains("VLESS users: \"flow\""), "实得: {err}");
+        }
+    }
+
+    /// GH #596：flow 非字符串类型不得被静默当作空串。
+    #[test]
+    fn vless_non_string_flow_rejected() {
+        let id = "27848739-7e62-4138-9fd3-098a63964b6b";
+        assert!(
+            account_typed_message_from_config_json(
+                "vless",
+                &json!({"flow": 1}),
+                &json!({"id": id})
+            )
+            .is_err()
+        );
+        assert!(
+            account_typed_message_from_config_json(
+                "vless",
+                &json!({}),
+                &json!({"id": id, "flow": 1})
+            )
+            .is_err()
+        );
     }
 
     #[test]
