@@ -4,8 +4,9 @@
 //! `SubjectSelector` 非空时启动 background 探测循环。
 //!
 //! IO 注入：
-//! - selector：在 [`BurstObservatoryFeature::start`] 时用 `subject_selector` 闭包构造（固定筛选，与
-//!   Go `SubjectSelector` 等价）。
+//! - selector：`set_outbound_selector` / `init_dependencies` 注入 outbound 表视图，
+//!   [`BurstObservatoryFeature::start`] 用它构造 selector 闭包——每轮把 `subject_selector`
+//!   前缀解析成当前 tag 列表（Go `SubjectSelector` 语义）。
 //! - executor：通过 `set_io` 在装配阶段注入 （对应 Go `New()` 中 RequireFeatures 拿
 //!   outbound.Manager + dispatcher）。
 //!
@@ -15,10 +16,10 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use xray_features::{Feature, FeatureError, Result};
+use xray_features::{DepBag, Feature, FeatureError, OutboundTagSelector, Result};
 
 use crate::{
-    burst::{BurstObserver, HealthPingConfig, HealthPingSettings},
+    burst::{BurstObserver, HealthPingConfig, HealthPingSettings, burst_observer::TagSelector},
     error::ObservatoryError,
     observer::{HttpProbeExecutor, ProbeExecutor},
 };
@@ -26,8 +27,11 @@ use crate::{
 /// Burst Observatory app Feature 实现。包装 [`BurstObserver`] + 调度 IO。
 pub struct BurstObservatoryFeature {
     observer: Arc<BurstObserver>,
-    /// 受观察的 outbound tag 列表（Go `Config.SubjectSelector`）。
+    /// 受观察 outbound 的**前缀**列表（Go `Config.SubjectSelector`）。
     subject_selector: Vec<String>,
+    /// outbound 表视图（Go `outbound.Manager` 的 `HandlerSelector`）：每轮把
+    /// `subject_selector` 解析成当前 tag 列表，运行中增删的 outbound 即时生效。
+    tag_selector: Mutex<Option<Arc<dyn OutboundTagSelector>>>,
     /// 探测 executor，set_io 注入后 start 才启动循环。
     executor: Mutex<Option<Arc<dyn ProbeExecutor>>>,
 }
@@ -41,8 +45,11 @@ impl BurstObservatoryFeature {
     /// 归一化（默认值/最小约束）。
     ///
     /// `ping_config` 缺失 → `Err`（对应 Go `BurstObservatoryConfig.Build`
-    /// infra/conf/observatory.go:34-37 的硬错）；此前静默走默认会让观测循环
-    /// 跑在未经配置的默认探测 URL 上。
+    /// infra/conf/observatory.go:30-32 的硬错，文案 `BurstObservatory requires a
+    /// valid pingConfig`）；此前静默走默认会让观测循环跑在未经配置的默认探测 URL 上。
+    /// 字段类型非法 / Go duration 字符串解析不了 / 非对象 → 同样 `Err` 并点名出错字段
+    /// （Go 在 JSON 解码期即硬错：infra/conf/router_strategy.go:47-54 的字段类型 +
+    /// duration.go:18-34 只接受 duration 字符串）。
     pub fn new(
         subject_selector: Vec<String>,
         ping_config: Option<&serde_json::Value>,
@@ -52,22 +59,25 @@ impl BurstObservatoryFeature {
                 "burstObservatory requires a valid pingConfig".to_string(),
             ));
         };
-        // u7nu：parse 失败时整体丢弃 → warn 后回退默认；不让子字段类型偏差
-        // 致整段 pingConfig 静默弃用（如 Go `interval:"1m"` 字符串）。
-        let hp_config = match serde_json::from_value::<HealthPingConfig>(ping_config.clone()) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::warn!(
-                    "BurstObservatoryFeature: pingConfig parse failed: {e}, falling back to defaults"
-                );
-                None
-            },
-        };
-        let settings = HealthPingSettings::from_config(hp_config.as_ref());
+        // Go JSON 解码对类型偏差硬错（`cannot unmarshal string into Go struct
+        // field ...pingConfig.interval`；router_strategy.go:47-54 +
+        // duration.go:18-34）——不回退默认值，否则观测循环跑在用户没配的
+        // destination/采样数上（bd bbhu0）。
+        let hp_config =
+            serde_json::from_value::<HealthPingConfig>(ping_config.clone()).map_err(|e| {
+                ObservatoryError::InvalidConfig(match offending_ping_config_field(ping_config) {
+                    Some(field) => {
+                        format!("invalid burstObservatory pingConfig field `{field}`: {e}")
+                    },
+                    None => format!("invalid burstObservatory pingConfig: {e}"),
+                })
+            })?;
+        let settings = HealthPingSettings::from_config(Some(&hp_config));
         settings.validate()?;
         Ok(Self {
             observer: Arc::new(BurstObserver::new(settings)?),
             subject_selector,
+            tag_selector: Mutex::new(None),
             executor: Mutex::new(None),
         })
     }
@@ -82,6 +92,27 @@ impl BurstObservatoryFeature {
     pub fn set_io(&self, executor: Arc<dyn ProbeExecutor>) {
         *self.executor.lock() = Some(executor);
     }
+
+    /// 注入 outbound 表视图（对应 Go `New()` 中 RequireFeatures 拿到的
+    /// outbound.Manager；`Select` 每次读 live `taggedHandler`，见
+    /// app/proxyman/outbound/outbound.go:164-187）。scheduler 每轮经它把
+    /// `subject_selector` 前缀解析成当前 tag 列表。须在 `Feature::start` 前调用。
+    pub fn set_outbound_selector(&self, selector: Arc<dyn OutboundTagSelector>) {
+        *self.tag_selector.lock() = Some(selector);
+    }
+}
+
+/// serde 派生反序列化的错误不带字段名；整体解析失败后逐键用同一反序列化器重放，
+/// 定位出错的键（字段彼此独立，单键解析失败即该键非法）。
+fn offending_ping_config_field(ping_config: &serde_json::Value) -> Option<String> {
+    let entries = ping_config.as_object()?;
+    entries
+        .iter()
+        .find(|(key, value)| {
+            let single = std::iter::once(((*key).clone(), (*value).clone()));
+            serde_json::from_value::<HealthPingConfig>(single.collect()).is_err()
+        })
+        .map(|(key, _)| key.clone())
 }
 
 impl Feature for BurstObservatoryFeature {
@@ -90,8 +121,10 @@ impl Feature for BurstObservatoryFeature {
     }
 
     /// 对应 Go `burstobserver.go:68-82 Start()`：
-    /// - `SubjectSelector` 空 → 静默 no-op（与 Go observer.go:50 一致）。
-    /// - `SubjectSelector` 非空但未注入 executor → StartFailed（f23r 模式）。
+    /// - `SubjectSelector` 空 → 静默 no-op（Go `len(SubjectSelector) != 0` 才起调度，
+    ///   burstobserver.go:69；与 Go observer.go:50 一致）。
+    /// - `SubjectSelector` 非空但未注入 executor / outbound 表视图 → StartFailed （f23r 模式；Go 缺
+    ///   outbound.Manager 时 `New()` 的 RequireFeatures 直接报错， burstobserver.go:95-101）。
     /// - 正常启动 → `BurstObserver::start_scheduler` 进入循环。
     fn start(&self) -> Result<()> {
         if self.subject_selector.is_empty() {
@@ -99,19 +132,23 @@ impl Feature for BurstObservatoryFeature {
         }
 
         let executor = self.executor.lock().clone();
-        match executor {
-            Some(executor) => {
-                let subject = self.subject_selector.clone();
-                let selector: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
-                    Arc::new(move || subject.clone());
-                self.observer.clone().start_scheduler(selector, executor);
-                Ok(())
-            },
-            None => Err(FeatureError::StartFailed {
+        let tag_selector = self.tag_selector.lock().clone();
+        let (Some(executor), Some(tag_selector)) = (executor, tag_selector) else {
+            return Err(FeatureError::StartFailed {
                 name: "burstObservatory",
-                message: "executor not injected (call set_io before start)".to_string(),
-            }),
-        }
+                message: "executor or outbound selector not injected (call set_io and \
+                          set_outbound_selector before start, or wire init_dependencies with \
+                          DepBag.outbound_selector)"
+                    .to_string(),
+            });
+        };
+        // Go burstobserver.go:71-79：每轮 `Select(o.config.SubjectSelector)`——前缀
+        // 对 live outbound 表解析（proxyman/outbound/outbound.go:164-187），不是
+        // 启动时的字面量快照。
+        let subject = self.subject_selector.clone();
+        let selector: TagSelector = Arc::new(move || tag_selector.select_by_prefix(&subject));
+        self.observer.clone().start_scheduler(selector, executor);
+        Ok(())
     }
 
     fn close(&self) -> Result<()> {
@@ -120,16 +157,21 @@ impl Feature for BurstObservatoryFeature {
     }
 
     /// bd 2umqf：装配阶段接线（对应 Go RequireFeatures 拿 outbound.Manager +
-    /// dispatcher）。每个 Instance 装配**恰好调用一次**（GH #655），
-    /// `outbound_selector` 到场时用 health ping settings 构造 [`HttpProbeExecutor`]
-    /// 直连兜底注入——subject 非空时 `start` 不再 StartFailed。
+    /// dispatcher）。每个 Instance 装配**恰好调用一次**（GH #655）：
+    /// - `outbound_selector` 到场即存为 outbound 表视图（已显式注入的不覆盖）；
+    /// - 未注入 executor 时用 health ping settings 构造 [`HttpProbeExecutor`] 直连
+    ///   兜底注入——subject 非空时 `start` 不再 StartFailed。
     ///
-    /// soqc：**生产装配不走此兜底**——xray-core functions.rs 在同一 bag 之前
+    /// soqc：**生产装配不走 executor 兜底**——xray-core functions.rs 在同一 bag 之前
     /// `set_io` 注入 [`RealOutboundProbeExecutor`](crate::observer::RealOutboundProbeExecutor)
     /// （经 outbound 拨号，对齐 Go ping.go:42 tagged.Dialer），已注入跳过保护
     /// 使兜底不覆盖（factory 阶段仍不注入）。
-    fn init_dependencies(&self, deps: &xray_features::DepBag) -> Result<()> {
-        if deps.outbound_selector.is_none() || self.executor.lock().is_some() {
+    fn init_dependencies(&self, deps: &DepBag) -> Result<()> {
+        let Some(backend) = deps.outbound_selector.clone() else {
+            return Ok(());
+        };
+        self.tag_selector.lock().get_or_insert(backend);
+        if self.executor.lock().is_some() {
             return Ok(());
         }
         let s = self.observer.settings();
@@ -145,6 +187,14 @@ impl Feature for BurstObservatoryFeature {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
     use super::*;
     use crate::{config::ProbeResult, observer::FixedProbeExecutor};
 
@@ -174,7 +224,7 @@ mod tests {
 
     #[test]
     fn new_missing_ping_config_is_rejected() {
-        // Go BurstObservatoryConfig.Build（infra/conf/observatory.go:34-37）硬错拒启。
+        // Go BurstObservatoryConfig.Build（infra/conf/observatory.go:30-32）硬错拒启。
         let err = match BurstObservatoryFeature::new(vec!["out-a".to_string()], None) {
             Ok(_) => panic!("missing pingConfig must be rejected"),
             Err(e) => e,
@@ -216,6 +266,7 @@ mod tests {
             ProbeResult { alive: true, delay: 100, last_error_reason: String::new() },
         ));
         f.set_io(executor);
+        f.set_outbound_selector(Arc::new(LiveTags::new(vec!["out-a"])));
         f.start().expect("with executor should start");
         assert!(f.observer.is_scheduler_running());
         f.close().expect("close");
@@ -272,15 +323,150 @@ mod tests {
         let err = f.start().expect_err("no selector → no executor → StartFailed");
         assert!(matches!(err, FeatureError::StartFailed { .. }));
     }
+
+    /// bd bbhu0（GH #318）：pingConfig 类型非法 = Go JSON 解码硬错（`cannot unmarshal
+    /// string into Go struct field ...pingConfig.interval`）——此前 warn 后回退默认探测
+    /// 参数，观测循环跑在用户没配的 destination/采样数上。错误须点名出错字段。
     #[test]
-    fn new_with_unparseable_ping_config_falls_back_to_defaults() {
-        // u7nu：parse 失败必须 warn 而非静默——用 garbage 字符串强制 parse 失败。
-        let bad = serde_json::json!({"interval": "not-a-duration", "samplingCount": 5});
-        let f = BurstObservatoryFeature::new(vec!["out-a".to_string()], Some(&bad))
-            .expect("pingConfig present (parse failure keeps u7nu fallback)");
-        let s = f.observer.settings();
-        // 整段丢弃 → 走默认（DEFAULT_DESTINATION / DEFAULT_SAMPLING_COUNT=10）。
-        assert_eq!(s.sampling_count, crate::DEFAULT_SAMPLING_COUNT);
-        assert_eq!(s.destination, crate::DEFAULT_DESTINATION);
+    fn new_with_unparseable_ping_config_is_rejected_naming_the_field() {
+        for (bad, field) in [
+            (serde_json::json!({"interval": "not-a-duration", "samplingCount": 5}), "interval"),
+            (
+                serde_json::json!({"destination": "http://127.0.0.1:1/", "sampling": "five"}),
+                "sampling",
+            ),
+            (serde_json::json!("http://127.0.0.1:1/"), "pingConfig"),
+        ] {
+            let err = match BurstObservatoryFeature::new(vec!["out-a".to_string()], Some(&bad)) {
+                Ok(_) => panic!("unparseable pingConfig must be rejected: {bad}"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, ObservatoryError::InvalidConfig(_)), "got: {err}");
+            assert!(
+                err.to_string().contains(field),
+                "error must name the offending field `{field}`, got: {err}"
+            );
+        }
+    }
+
+    /// 可变的 outbound tag 表（对应 `outbound.Manager.taggedHandler` 的运行中增删）+
+    /// 生产 `OhmTagSelector` 同款前缀过滤。scheduler 每轮恰好选择一次 ⇒
+    /// `select_calls` 即已触达轮次的读数。
+    struct LiveTags {
+        tags: Mutex<Vec<String>>,
+        select_calls: AtomicUsize,
+        selected: tokio::sync::Notify,
+    }
+
+    impl LiveTags {
+        fn new(tags: Vec<&str>) -> Self {
+            Self {
+                tags: Mutex::new(tags.into_iter().map(str::to_string).collect()),
+                select_calls: AtomicUsize::new(0),
+                selected: tokio::sync::Notify::new(),
+            }
+        }
+
+        /// 等到 scheduler 第 n 次选择。`advance` 只拨快虚拟钟，到期定时器要到
+        /// 运行时 park 时才派发 ⇒ 必须真挂起；current_thread 运行时下调度任务让出
+        /// 后本任务才恢复 ⇒ 返回时该轮探测与 cleanup 已完成。
+        async fn wait_for_select_call(&self, n: usize) {
+            while self.select_calls.load(Ordering::SeqCst) < n {
+                self.selected.notified().await;
+            }
+        }
+    }
+
+    impl xray_features::OutboundTagSelector for LiveTags {
+        fn select_by_prefix(&self, prefixes: &[String]) -> Vec<String> {
+            self.select_calls.fetch_add(1, Ordering::SeqCst);
+            self.selected.notify_waiters();
+            self.tags
+                .lock()
+                .iter()
+                .filter(|tag| prefixes.iter().any(|prefix| tag.starts_with(prefix.as_str())))
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// 按调用顺序记录被探测的 tag。
+    struct RecordingExecutor(Mutex<Vec<String>>);
+
+    impl ProbeExecutor for RecordingExecutor {
+        fn probe(&self, tag: &str) -> ProbeResult {
+            self.0.lock().push(tag.to_string());
+            ProbeResult { alive: true, delay: 1, last_error_reason: String::new() }
+        }
+    }
+
+    /// 每轮只探一次（`sampling` = 1）：探测序列即「轮次 → 受观察对象」的直接读数。
+    fn tick_ping_json() -> serde_json::Value {
+        serde_json::json!({
+            "destination": "http://127.0.0.1:1/",
+            "interval": "10s",
+            "sampling": 1,
+            "timeout": "500ms",
+        })
+    }
+
+    /// bd 1z8m5（GH #440）：`subjectSelector` 是**前缀**，每轮对 live outbound 表解析
+    /// （Go burstobserver.go:71-75 每轮 `Select(o.config.SubjectSelector)`）。此前
+    /// selector 是 `subject_selector.clone()` 固定快照 ⇒ 字面量 `"proxy-"` 被当成 tag
+    /// 探测，前缀永不匹配，outbound 增删对探测对象零影响。
+    ///
+    /// 虚拟时间（start_paused）驱动 ticker：interval 下限 10s（Go 同款），不真实等待。
+    #[tokio::test(start_paused = true)]
+    async fn burst_selector_prefix_matches_live_outbounds() {
+        let backend: Arc<LiveTags> = Arc::new(LiveTags::new(vec!["proxy-a"]));
+        let f = BurstObservatoryFeature::new(vec!["proxy-".to_string()], Some(&tick_ping_json()))
+            .expect("valid pingConfig");
+        let executor = Arc::new(RecordingExecutor(Mutex::new(Vec::new())));
+        f.set_io(executor.clone());
+        f.init_dependencies(&xray_features::DepBag::new().with_outbound_selector(backend.clone()))
+            .expect("dependency injection should succeed");
+        let probed = || executor.0.lock().clone();
+
+        // 初始快测（start 内同步）：前缀解析到 live 表里的 proxy-a。
+        f.start().expect("start");
+        assert_eq!(probed(), vec!["proxy-a"], "前缀命中 live tag，而非字面量 proxy-");
+
+        // 调度循环启动即完成的首个 tick（tokio interval 首 tick 立即完成）。
+        backend.wait_for_select_call(2).await;
+        assert_eq!(probed(), vec!["proxy-a", "proxy-a"]);
+
+        // 运行中摘除 proxy-a、上线 proxy-b → 下一轮 tick 只探 proxy-b，快照同步换人。
+        *backend.tags.lock() = vec!["proxy-b".to_string()];
+        tokio::time::advance(Duration::from_secs(10)).await;
+        backend.wait_for_select_call(3).await;
+        assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-b"], "摘除的 tag 下一轮不再探");
+        let observed: Vec<String> =
+            f.observer().get_observation().status.into_iter().map(|s| s.outbound_tag).collect();
+        assert_eq!(observed, vec!["proxy-b"], "cleanup 后快照只剩当前受观察 tag");
+
+        // 全部摘除 → 该轮零探测。
+        backend.tags.lock().clear();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        backend.wait_for_select_call(4).await;
+        assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-b"], "无匹配 tag 的轮次不探测");
+
+        // 重新上线 → 恢复探测。
+        *backend.tags.lock() = vec!["proxy-a".to_string()];
+        tokio::time::advance(Duration::from_secs(10)).await;
+        backend.wait_for_select_call(5).await;
+        assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-b", "proxy-a"]);
+        f.close().expect("close");
+    }
+
+    #[tokio::test]
+    async fn start_without_outbound_selector_fails() {
+        // 前缀 subject 离开 outbound 表视图无法解析——缺 selector 即 fail-fast，
+        // 不回退成字面量 tag（那正是 GH #440 的旧缺陷）。对应 Go `New()` 缺
+        // outbound.Manager 时 RequireFeatures 硬错（burstobserver.go:95-101）。
+        let f = BurstObservatoryFeature::new(vec!["proxy-".to_string()], Some(&tick_ping_json()))
+            .expect("valid pingConfig");
+        f.set_io(Arc::new(FixedProbeExecutor::new()));
+        let err = f.start().expect_err("must fail without outbound selector");
+        assert!(matches!(err, FeatureError::StartFailed { .. }));
     }
 }

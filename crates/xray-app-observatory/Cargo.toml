@@ -34,4 +34,8 @@ async-trait = "0.1"
 [dev-dependencies]
 # observe_stream 集成测试的事件捕获（P1-5 同款 set_default + with_writer）。
 tracing-subscriber = { workspace = true }
+# bd 1z8m5：burst scheduler 跨轮验收走 `#[tokio::test(start_paused = true)]` + `time::advance`
+# （interval 下限 10s，不靠真实等待）。workspace 的 tokio `full` 不含 test-util；
+# 仅测试构建生效，不进生产依赖树。
+tokio = { workspace = true, features = ["test-util"] }
 
