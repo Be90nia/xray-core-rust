@@ -21,7 +21,7 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use parking_lot::RwLock;
 use xray_common::net::{network::Network, port::Port};
 use xray_geodata::loader::GeoDataLoader;
-use xray_proto::xray::app::router::{BalancingRule, Config, RoutingRule};
+use xray_proto::xray::app::router::{BalancingRule, Config, RoutingRule, StrategyLeastLoadConfig};
 
 use crate::{
     balancing::{Balancer, BalancingStrategy, ObservationProvider, OutboundHandlerSelector},
@@ -547,11 +547,15 @@ pub(crate) fn ctx_hash_key(ctx: &dyn RoutingContext) -> u64 {
 ///   却在直连一个固定出站，属静默降级。
 /// - 其余策略名报错（Go config.go:162-163 "unrecognized balancer type"）
 ///
-/// `strategy_settings`（TypedMessage）在 `leastload` 分支**真实解码**为
-/// `StrategyLeastLoadConfig`（装配面见 `xray-core::wiring` 的
-/// `leastload_settings_to_typed_message`）：缺失 → Go conf 层的 `{}` 等价缺省值；
-/// 解码失败 → **硬错拒启**（Go `config.go:140-145` `GetInstance` 失败即 error，
-/// 静默用缺省参数跑观测策略会让运维的调优参数无声失效）。
+/// `strategy_settings`（TypedMessage）在 `leastload` 分支必须存在、类型名等于
+/// [`crate::strategy_leastload::LEASTLOAD_CONFIG_TYPE_URL`] 且能解码为
+/// `StrategyLeastLoadConfig`：任一不满足即**硬错拒启**，对齐 Go
+/// `app/router/config.go:141-149`（`StrategySettings.GetInstance()` 失败即 Err；
+/// 实例非 `*StrategyLeastLoadConfig` 返回 "not a StrategyLeastLoadConfig"；
+/// `common/serial/typed_message.go:37-46` 按 Type 取注册类型并 Unmarshal Value）。
+/// JSON 装配面（`xray-core::{wiring}`）负责给省略 `settings` 的合法配置补默认
+/// `StrategyLeastLoadConfig` TypedMessage（Go `infra/conf/router.go:43-51` 的
+/// `{}` 语义），不在这里静默 default。
 fn build_balancer(
     br: &BalancingRule,
     ohm: &Arc<dyn OutboundHandlerSelector>,
@@ -581,15 +585,21 @@ fn build_balancer(
             ))
         },
         "leastload" => {
+            // Go config.go:141-149 顺序：先取/校验策略配置，再构造策略。
+            let ss = br.strategy_settings.as_ref().ok_or_else(|| {
+                RouterError::Other(format!(
+                    "leastload strategy_settings missing: expected TypedMessage type \"{}\"",
+                    crate::strategy_leastload::LEASTLOAD_CONFIG_TYPE_URL
+                ))
+            })?;
+            if ss.r#type != crate::strategy_leastload::LEASTLOAD_CONFIG_TYPE_URL {
+                return Err(RouterError::InvalidLeastLoadConfig);
+            }
+            let cfg: StrategyLeastLoadConfig = prost::Message::decode(ss.value.as_slice())
+                .map_err(|e| {
+                    RouterError::Other(format!("leastload strategy_settings decode: {e}"))
+                })?;
             let obs = observer.ok_or_else(|| require_observer("leastload"))?;
-            // TypedMessage.value 由装配面按 `StrategyLeastLoadConfig` 编码；解码失败
-            // = 硬错（禁 `.ok()` 吞成缺省参数，bd p9gyj）。
-            let cfg = match br.strategy_settings.as_ref() {
-                None => Default::default(),
-                Some(ss) => prost::Message::decode(ss.value.as_slice()).map_err(|e| {
-                    RouterError::Other(format!("leastload strategySettings decode: {e}"))
-                })?,
-            };
             Arc::new(
                 crate::strategy_leastload::LeastLoadStrategy::new(
                     &cfg,
@@ -672,7 +682,7 @@ mod tests {
     fn test_balancer_error_propagates_instead_of_falling_through() {
         let cfg = Config {
             // 空 fallbackTag ⇒ 策略无候选时 Balancer 硬失败（Go balancing.go:112-118）。
-            balancing_rule: vec![balancing_rule_with("leastload", "bl", "")],
+            balancing_rule: vec![leastload_rule_with_default_settings("bl", "")],
             rule: vec![
                 simple_balance_rule("bl"),
                 // 兜底规则也匹配同一域名：若错误被吞成「不命中」，就会落到这里。
@@ -1018,14 +1028,43 @@ mod tests {
         }
     }
 
-    fn balancing_rule_with(strategy: &str, tag: &str, fallback: &str) -> BalancingRule {
+    fn balance_rule_with_settings(
+        strategy: &str,
+        tag: &str,
+        fallback: &str,
+        strategy_settings: Option<xray_proto::xray::common::serial::TypedMessage>,
+    ) -> BalancingRule {
         BalancingRule {
             tag: tag.into(),
             outbound_selector: vec!["a".into(), "b".into(), "c".into()],
             strategy: strategy.into(),
-            strategy_settings: None,
+            strategy_settings,
             fallback_tag: fallback.into(),
         }
+    }
+
+    fn balancing_rule_with(strategy: &str, tag: &str, fallback: &str) -> BalancingRule {
+        balance_rule_with_settings(strategy, tag, fallback, None)
+    }
+
+    /// 正确 TypedMessage 类型名 + prost 编码字节（Go `serial.ToTypedMessage` 形态）。
+    fn leastload_typed_message(
+        cfg: &StrategyLeastLoadConfig,
+    ) -> xray_proto::xray::common::serial::TypedMessage {
+        use prost::Message;
+        xray_proto::xray::common::serial::TypedMessage {
+            r#type: crate::strategy_leastload::LEASTLOAD_CONFIG_TYPE_URL.to_string(),
+            value: cfg.encode_to_vec(),
+        }
+    }
+
+    fn leastload_rule_with_default_settings(tag: &str, fallback: &str) -> BalancingRule {
+        balance_rule_with_settings(
+            "leastload",
+            tag,
+            fallback,
+            Some(leastload_typed_message(&StrategyLeastLoadConfig::default())),
+        )
     }
 
     fn obs_with_alive(tag: &str, alive: bool, delay: i64) -> OutboundStatus {
@@ -1083,9 +1122,8 @@ mod tests {
 
     #[test]
     fn test_build_balancer_leastload_with_observer_succeeds() {
-        // 不设置 strategy_settings → build_balancer 走 unwrap_or_default 路径。
         let cfg = Config {
-            balancing_rule: vec![balancing_rule_with("leastload", "bl", "fb")],
+            balancing_rule: vec![leastload_rule_with_default_settings("bl", "fb")],
             rule: vec![simple_balance_rule("bl")],
             ..Config::default()
         };
@@ -1106,12 +1144,84 @@ mod tests {
         assert_eq!(r.pick_route(&ctx).unwrap().outbound_tag, "b");
     }
 
+    /// bd lffvu / GH #703：缺失 TypedMessage 拒绝构建（Go config.go:141-149
+    /// `StrategySettings.GetInstance()` 即配置错误，不静默 default）。
+    #[test]
+    fn test_build_balancer_leastload_missing_settings_errors() {
+        let cfg = Config {
+            balancing_rule: vec![balancing_rule_with("leastload", "bl", "fb")],
+            rule: vec![simple_balance_rule("bl")],
+            ..Config::default()
+        };
+        let obs = Arc::new(MemoryObservationProvider::new());
+        let ohm = Arc::new(SimpleSelector::from_tags(["a", "b", "c"]));
+        let err = Router::init(&cfg, ohm, Some(obs), None)
+            .map(|_| ())
+            .expect_err("missing settings must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("strategy_settings"), "error must name field: {msg}");
+        assert!(
+            msg.contains(crate::strategy_leastload::LEASTLOAD_CONFIG_TYPE_URL),
+            "error must name expected type: {msg}"
+        );
+    }
+
+    /// bd lffvu / GH #703：类型名不匹配（即使 value 能解码）拒绝构建
+    /// （Go config.go:146-148 "not a StrategyLeastLoadConfig"）。
+    #[test]
+    fn test_build_balancer_leastload_wrong_type_url_errors() {
+        use prost::Message;
+        let bad = xray_proto::xray::common::serial::TypedMessage {
+            r#type: "xray.app.router.StrategyLeastLoadConfigTypo".to_string(),
+            value: StrategyLeastLoadConfig::default().encode_to_vec(),
+        };
+        let cfg = Config {
+            balancing_rule: vec![balance_rule_with_settings("leastload", "bl", "fb", Some(bad))],
+            rule: vec![simple_balance_rule("bl")],
+            ..Config::default()
+        };
+        let obs = Arc::new(MemoryObservationProvider::new());
+        let ohm = Arc::new(SimpleSelector::from_tags(["a", "b", "c"]));
+        let err = Router::init(&cfg, ohm, Some(obs), None)
+            .map(|_| ())
+            .expect_err("wrong type URL must fail");
+        assert!(
+            matches!(err, RouterError::InvalidLeastLoadConfig),
+            "expected InvalidLeastLoadConfig, got: {err}"
+        );
+        assert!(err.to_string().contains("StrategyLeastLoadConfig"));
+    }
+
+    /// bd lffvu / GH #703：类型名正确但 payload 损坏拒绝构建
+    /// （Go typed_message.go:43 `proto.Unmarshal` 失败即 Err）。
+    #[test]
+    fn test_build_balancer_leastload_malformed_payload_errors() {
+        let bad = xray_proto::xray::common::serial::TypedMessage {
+            r#type: crate::strategy_leastload::LEASTLOAD_CONFIG_TYPE_URL.to_string(),
+            // 截断的 varint key：prost 解码必失败
+            value: vec![0xFF, 0xFF, 0xFF],
+        };
+        let cfg = Config {
+            balancing_rule: vec![balance_rule_with_settings("leastload", "bl", "fb", Some(bad))],
+            rule: vec![simple_balance_rule("bl")],
+            ..Config::default()
+        };
+        let obs = Arc::new(MemoryObservationProvider::new());
+        let ohm = Arc::new(SimpleSelector::from_tags(["a", "b", "c"]));
+        let err = Router::init(&cfg, ohm, Some(obs), None)
+            .map(|_| ())
+            .expect_err("malformed payload must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("strategy_settings"), "error must name field: {msg}");
+        assert!(msg.contains("decode"), "error must mention decode: {msg}");
+    }
+
     /// bd 2bmns G-7：`leastload` 无 observatory → 拒建（同 leastping，
     /// Go `LeastLoadStrategy.InjectContext` 的 `common.Must`）。
     #[test]
     fn test_build_balancer_leastload_without_observer_errors() {
         let cfg = Config {
-            balancing_rule: vec![balancing_rule_with("leastload", "bl", "fb-tag")],
+            balancing_rule: vec![leastload_rule_with_default_settings("bl", "fb-tag")],
             rule: vec![simple_balance_rule("bl")],
             ..Config::default()
         };
@@ -1199,7 +1309,12 @@ mod tests {
     fn test_build_balancer_strategy_case_insensitive() {
         // 对齐 Go config.go:122 strings.ToLower："LeastLoad" 不再落入 unknown。
         let cfg = Config {
-            balancing_rule: vec![balancing_rule_with("LeastLoad", "bl", "fb")],
+            balancing_rule: vec![balance_rule_with_settings(
+                "LeastLoad",
+                "bl",
+                "fb",
+                Some(leastload_typed_message(&StrategyLeastLoadConfig::default())),
+            )],
             rule: vec![simple_balance_rule("bl")],
             ..Config::default()
         };
