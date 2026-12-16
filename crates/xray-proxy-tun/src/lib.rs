@@ -69,7 +69,10 @@ pub(crate) static TUN_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new
 // 顶层 re-export。
 pub use config::{Stack, StackOptions, Tun, score};
 pub use device::TunDevice;
-pub use dns_verify::{DnsRoutingProbe, register_dns_probe, verify_dns_routing};
+pub use dns_verify::{
+    DnsProbeToken, DnsRoutingProbe, clear_dns_probe, dns_probe, register_dns_probe,
+    verify_dns_routing,
+};
 pub use error::{Result, TunError};
 pub use inbound::TunInboundHandler;
 pub use netstack::{TcpAcceptEvent, TunNetStack, UdpRecvEvent};
