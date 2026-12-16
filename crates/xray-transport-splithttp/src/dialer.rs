@@ -161,6 +161,61 @@ where
     }
 }
 
+/// 处理一条已完成的 POST 任务：成功返回 `false`；失败 / panic 经 WARN 一次性留痕
+/// （u0pe2）并返回 `true`，调用方据此终止上传。`tag` 为 `""`（h2）或 `"h3 "`。
+fn post_task_failed(
+    joined: Option<std::result::Result<Result<()>, tokio::task::JoinError>>,
+    tag: &str,
+) -> bool {
+    match joined {
+        Some(Ok(Ok(()))) | None => false,
+        Some(Ok(Err(e))) => {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "error={e} {tag}post_packet failed, terminating upload"
+            );
+            true
+        },
+        Some(Err(e)) => {
+            crate::hot_log!(tracing::Level::WARN, "error={e} {tag}upload post task join failed");
+            true
+        },
+    }
+}
+
+/// 收割 `posts` 中所有已完成任务；任一失败返回 `Err(())`（已留痕）。
+fn harvest_posts(posts: &mut JoinSet<Result<()>>, tag: &str) -> std::result::Result<(), ()> {
+    while let Some(joined) = posts.try_join_next() {
+        if post_task_failed(Some(joined), tag) {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+/// 等 `fut` 完成的同时监视在飞 POST：任一 POST 失败立即返回 `Err(())`（已留痕），
+/// 不等 `fut`（pipe 读 / 背压名额 / 投递间隔 sleep）——对齐 Go `dialer.go:528`
+/// `uploadPipeReader.Interrupt()` 立即打断挂起的 pipe 读；正常完成的 POST 只收割，
+/// `fut` 保持原进度继续被 poll（不重置计时）。
+async fn wait_or_post_failure<F: Future>(
+    posts: &mut JoinSet<Result<()>>,
+    tag: &str,
+    fut: F,
+) -> std::result::Result<F::Output, ()> {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            joined = posts.join_next(), if !posts.is_empty() => {
+                if post_task_failed(joined, tag) {
+                    return Err(());
+                }
+            }
+            out = fut.as_mut() => return Ok(out),
+        }
+    }
+}
+
 /// xmux **取用预约租约**（issue #38）：持有即占用，`Drop` 归还一次。
 ///
 /// 主 client 的预约由 `XmuxManager::get_xmux_client` 记（`reserved += 1`）。正常
@@ -301,60 +356,64 @@ pub async fn dial_packet_up(
         let mut posts: JoinSet<Result<()>> = JoinSet::new();
         let mut last_write = std::time::Instant::now();
         'pump: loop {
-            // 收割已完成的 POST（完成即释放名额）：任一失败终止上传
-            // （Go dialer.go:528-529 `uploadPipeReader.Interrupt()`）。
-            while let Some(joined) = posts.try_join_next() {
-                match joined {
-                    Ok(Ok(())) => {},
-                    Ok(Err(e)) => {
-                        // POST 失败终止上传 = 上行功能失效，一次性留痕（随即
-                        // break 'pump，无刷屏面）；DEBUG 在 warn 门下不可见（u0pe2）。
-                        crate::hot_log!(
-                            tracing::Level::WARN,
-                            "error={e} post_packet failed, terminating upload"
-                        );
-                        break 'pump;
-                    },
-                    Err(e) => {
-                        // JoinError = POST 任务 panic，一次性留痕（u0pe2）。
-                        crate::hot_log!(
-                            tracing::Level::WARN,
-                            "error={e} upload post task join failed"
-                        );
-                        break 'pump;
-                    },
-                }
+            // 收割已完成的 POST（完成即释放名额）：任一失败终止上传（Go
+            // dialer.go:528-529 `uploadPipeReader.Interrupt()`；一次性 WARN 留痕 u0pe2）。
+            if harvest_posts(&mut posts, "").is_err() {
+                break 'pump;
             }
 
-            // 背压门：在飞满则等一个 POST 完成再读下一块
-            let Ok(permit) = in_flight.clone().acquire_owned().await else {
-                // 唯一 Arc 在本任务内，永不 close()；保守终止上传
-                crate::hot_log!(DEBUG, "in-flight semaphore closed, terminating packet-up upload");
-                break;
-            };
+            // 背压门：在飞满则等一个 POST 完成再读下一块。名额等待与在飞 POST 竞速：
+            // 任一 POST 失败立即终止，不等名额/后续帧（GH #573）。
+            let permit =
+                match wait_or_post_failure(&mut posts, "", in_flight.clone().acquire_owned()).await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        // 唯一 Arc 在本任务内，永不 close()；保守终止上传
+                        crate::hot_log!(
+                            DEBUG,
+                            "in-flight semaphore closed, terminating packet-up upload"
+                        );
+                        break;
+                    },
+                    Err(()) => break,
+                };
 
             let mut block = PayloadBlock::acquire(&payload_pool);
-            let n = match pipe_server.read(block.write_slice()).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    // pipe 读失败 = 上行泵死亡，一次性留痕（随即 break，u0pe2）。
-                    crate::hot_log!(tracing::Level::WARN, "error={e} upload pipe read failed");
-                    break;
-                },
-            };
+            // pipe 读与在飞 POST 竞速：POST 失败立即打断挂起的读（Go
+            // `uploadPipeReader.Interrupt()` 等价），不等应用再写下一块（GH #573）。
+            let n =
+                match wait_or_post_failure(&mut posts, "", pipe_server.read(block.write_slice()))
+                    .await
+                {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => {
+                        // pipe 读失败 = 上行泵死亡，一次性留痕（随即 break，u0pe2）。
+                        crate::hot_log!(tracing::Level::WARN, "error={e} upload pipe read failed");
+                        break;
+                    },
+                    Err(()) => break,
+                };
 
             let payload = block.into_bytes(n);
-            let seq_str = seq.to_string();
-            seq += 1;
 
             // H11：Go dialer.go:506-508 投递**前** sleep `scMinPostsIntervalMs.rand()`
             // 毫秒（减去距上次投递的耗时）；此前恒 sleep `from` 且置于 POST 之后。
+            // sleep 同样与在飞 POST 竞速（失败立即终止，sleep 计时不重置）。
             if sc_min_posts_interval_ms.from > 0 {
                 let elapsed = last_write.elapsed().as_millis() as u64;
                 let delay = (sc_min_posts_interval_ms.rand() as u64).saturating_sub(elapsed);
-                if delay > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                if delay > 0
+                    && wait_or_post_failure(
+                        &mut posts,
+                        "",
+                        tokio::time::sleep(Duration::from_millis(delay)),
+                    )
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
             last_write = std::time::Instant::now();
@@ -362,12 +421,22 @@ pub async fn dial_packet_up(
             // issue #39：响应任务名额（与 body 写名额独立）。满额 = 对端迟迟不给
             // 响应头 → 阻塞上传泵（背压），pending POST future / HTTP 流不再无界增长。
             // 先取响应名额再判轮换：名额可能阻塞，轮换判定须尽量贴近实际投递。
-            let Ok(resp_permit) = pending_responses.clone().acquire_owned().await else {
-                crate::hot_log!(
-                    DEBUG,
-                    "pending POST response semaphore closed, terminating packet-up upload"
-                );
-                break;
+            let resp_permit = match wait_or_post_failure(
+                &mut posts,
+                "",
+                pending_responses.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(resp_permit)) => resp_permit,
+                Ok(Err(_)) => {
+                    crate::hot_log!(
+                        DEBUG,
+                        "pending POST response semaphore closed, terminating packet-up upload"
+                    );
+                    break;
+                },
+                Err(()) => break,
             };
 
             // Go dialer.go:512-515：每个 POST 扣一次 `LeftRequests`；扣到 ≤0 或
@@ -389,6 +458,12 @@ pub async fn dial_packet_up(
                 }
             }
 
+            // 投递前最后收割：POST 失败边界之后不再消耗/提交新序列（GH #573）。
+            if harvest_posts(&mut posts, "").is_err() {
+                break;
+            }
+            let seq_str = seq.to_string();
+            seq += 1;
             let conn = Arc::clone(&post_client.conn);
             let base_uri = base_uri_for_task.clone();
             let session_id = session_id_for_task.clone();
@@ -409,6 +484,10 @@ pub async fn dial_packet_up(
             });
         }
 
+        // POST 失败或 pipe EOF：立即关闭 pipe 读端——应用 writer 的挂起/后续写入
+        // 立刻得 BrokenPipe（Go `uploadPipeReader.Interrupt()` 等价），不等在飞 POST
+        // 收尾；随后按既有策略排空在飞 POST（各受 POST_RESPONSE_TIMEOUT 约束）。
+        drop(pipe_server);
         // pipe EOF（连接关闭）或上传失败：等在飞 POST 收尾再退出，不中途丢弃。
         while let Some(joined) = posts.join_next().await {
             match joined {
@@ -759,59 +838,63 @@ where
         'pump: loop {
             // 收割已完成的 POST：任一失败终止上传（Go dialer.go:528-529
             // `uploadPipeReader.Interrupt()`；同 h2 泵）。
-            while let Some(joined) = posts.try_join_next() {
-                match joined {
-                    Ok(Ok(())) => {},
-                    Ok(Err(e)) => {
-                        // POST 失败终止上传 = 上行功能失效，一次性留痕（随即
-                        // break 'pump，无刷屏面）。
-                        crate::hot_log!(
-                            tracing::Level::WARN,
-                            "error={e} h3 post_packet failed, terminating upload"
-                        );
-                        break 'pump;
-                    },
-                    Err(e) => {
-                        crate::hot_log!(
-                            tracing::Level::WARN,
-                            "error={e} h3 upload post task join failed"
-                        );
-                        break 'pump;
-                    },
-                }
+            if harvest_posts(&mut posts, "h3 ").is_err() {
+                break 'pump;
             }
 
-            // 背压门：在飞满则等一个 POST 的请求流终结再读下一块
-            let Ok(permit) = in_flight.clone().acquire_owned().await else {
-                // 唯一 Arc 在本任务内，永不 close()；保守终止上传
-                crate::hot_log!(
-                    DEBUG,
-                    "in-flight semaphore closed, terminating h3 packet-up upload"
-                );
-                break;
-            };
+            // 背压门：在飞满则等一个 POST 的请求流终结再读下一块；等待与在飞 POST
+            // 竞速：任一失败立即终止，不等名额/后续帧（GH #573）。
+            let permit =
+                match wait_or_post_failure(&mut posts, "h3 ", in_flight.clone().acquire_owned())
+                    .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        // 唯一 Arc 在本任务内，永不 close()；保守终止上传
+                        crate::hot_log!(
+                            DEBUG,
+                            "in-flight semaphore closed, terminating h3 packet-up upload"
+                        );
+                        break;
+                    },
+                    Err(()) => break,
+                };
 
             let mut block = PayloadBlock::acquire(&payload_pool);
-            let n = match pipe_server.read(block.write_slice()).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
+            // pipe 读与在飞 POST 竞速：POST 失败立即打断挂起的读（GH #573）。
+            let n = match wait_or_post_failure(
+                &mut posts,
+                "h3 ",
+                pipe_server.read(block.write_slice()),
+            )
+            .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
                     // pipe 读失败 = 上行泵死亡，一次性留痕（随即 break，u0pe2）。
                     crate::hot_log!(tracing::Level::WARN, "error={e} upload pipe read failed");
                     break;
                 },
+                Err(()) => break,
             };
             let payload = block.into_bytes(n);
-            let seq_str = seq.to_string();
-            seq += 1;
 
             // H11：同 dial_packet_up——投递**前** sleep `scMinPostsIntervalMs.rand()`
-            // 减去距上次投递耗时（Go dialer.go:506-510）。
+            // 减去距上次投递耗时（Go dialer.go:506-510）；sleep 与在飞 POST 竞速。
             if sc_min_posts_interval_ms.from > 0 {
                 let elapsed = last_write.elapsed().as_millis() as u64;
                 let delay = (sc_min_posts_interval_ms.rand() as u64).saturating_sub(elapsed);
-                if delay > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                if delay > 0
+                    && wait_or_post_failure(
+                        &mut posts,
+                        "h3 ",
+                        tokio::time::sleep(Duration::from_millis(delay)),
+                    )
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
             last_write = std::time::Instant::now();
@@ -819,12 +902,22 @@ where
             // issue #39：响应任务名额（与 body 写名额独立）。满额 = 对端迟迟不给
             // 响应头 → 阻塞上传泵（背压），pending POST future / QUIC 流不再无界增长。
             // 先取响应名额再判轮换：名额可能阻塞，轮换判定须尽量贴近实际投递。
-            let Ok(resp_permit) = pending_responses.clone().acquire_owned().await else {
-                crate::hot_log!(
-                    DEBUG,
-                    "pending POST response semaphore closed, terminating h3 packet-up upload"
-                );
-                break;
+            let resp_permit = match wait_or_post_failure(
+                &mut posts,
+                "h3 ",
+                pending_responses.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(resp_permit)) => resp_permit,
+                Ok(Err(_)) => {
+                    crate::hot_log!(
+                        DEBUG,
+                        "pending POST response semaphore closed, terminating h3 packet-up upload"
+                    );
+                    break;
+                },
+                Err(()) => break,
             };
 
             // Go dialer.go:512-515：每个 POST 扣一次 `LeftRequests`；扣到 ≤0 或
@@ -844,6 +937,12 @@ where
                 }
             }
 
+            // 投递前最后收割：POST 失败边界之后不再消耗/提交新序列（GH #573）。
+            if harvest_posts(&mut posts, "h3 ").is_err() {
+                break;
+            }
+            let seq_str = seq.to_string();
+            seq += 1;
             let client_for_post = Arc::clone(&post_client);
             let base_uri = base_uri_for_task.clone();
             let session_id = session_id_for_task.clone();
@@ -869,6 +968,10 @@ where
             });
         }
 
+        // POST 失败或 pipe EOF：立即关闭 pipe 读端——应用 writer 的挂起/后续写入
+        // 立刻得 BrokenPipe（Go `uploadPipeReader.Interrupt()` 等价），不等在飞 POST
+        // 收尾；随后按既有策略排空在飞 POST（各受 POST_RESPONSE_TIMEOUT 约束）。
+        drop(pipe_server);
         // pipe EOF（连接关闭）或上传失败：等在飞 POST 收尾再退出，不中途丢弃。
         while let Some(joined) = posts.join_next().await {
             match joined {
