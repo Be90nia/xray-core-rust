@@ -806,14 +806,14 @@ mod periodic_lifecycle_tests {
     }
 
     /// 一条只用到关闭标志的 carrier worker（对端写端随函数结束丢弃，永不喂帧）。
-    fn portal_worker() -> (Arc<PortalWorker>, Arc<ClientWorker>) {
+    async fn portal_worker() -> (Arc<PortalWorker>, Arc<ClientWorker>) {
         let (c_read, _s_write) = pipe::new();
         let (_s_read, c_write) = pipe::new();
         let client = ClientWorker::new(
             MuxLink { reader: Box::new(c_read), writer: Box::new(c_write) },
             ClientStrategy::default(),
         );
-        let worker = PortalWorker::new(Arc::clone(&client)).expect("portal worker");
+        let worker = PortalWorker::new(Arc::clone(&client)).await.expect("portal worker");
         (worker, client)
     }
 
@@ -849,7 +849,7 @@ mod periodic_lifecycle_tests {
     async fn portal_first_cleanup_does_not_wait_for_interval() {
         let portal = RuntimePortal::new(&portal_config(), Arc::new(StubOutboundRegistrar::new()))
             .expect("portal");
-        let (worker, client) = portal_worker();
+        let (worker, client) = portal_worker().await;
         client.close();
         portal.picker().add_worker(worker);
 
@@ -866,7 +866,7 @@ mod periodic_lifecycle_tests {
         let registrar = Arc::new(StubOutboundRegistrar::new());
         let portal = RuntimePortal::new(&portal_config(), registrar.clone()).expect("portal");
         portal.start().expect("start");
-        let (worker, client) = portal_worker();
+        let (worker, client) = portal_worker().await;
         portal.picker().add_worker(worker);
         // 首步 cleanup 在 worker 存活时跑过：此刻仍在册
         tokio::time::sleep(PICKER_CLEANUP_INTERVAL / 2).await;
