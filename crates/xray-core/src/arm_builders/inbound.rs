@@ -104,7 +104,7 @@ pub(crate) async fn build_socks_inbound(
             )
             .await
         }
-    })))
+    })?))
 }
 
 pub(crate) async fn build_mixed_inbound(
@@ -148,7 +148,7 @@ pub(crate) async fn build_mixed_inbound(
             )
             .await
         }
-    })))
+    })?))
 }
 
 /// portal 侧反向接入选项（bd nip4p）：settings 里的 user `reverse.tag` →
@@ -261,7 +261,7 @@ pub(crate) async fn build_vless_inbound(
                 serve_reality_vless(listener, ohm, validator, reality, Some(options), task_ctx)
                     .await
             }
-        })))
+        })?))
     } else {
         let tls = build_tls_acceptor(ib.stream_settings_json.as_ref())?;
         // VLESS fallbacks：Go napfb（name→alpn→path→dest+xver）
@@ -281,7 +281,7 @@ pub(crate) async fn build_vless_inbound(
             async move {
                 serve_vless(listener, ohm, validator, tls, fallbacks, Some(options), task_ctx).await
             }
-        })))
+        })?))
     }
 }
 
@@ -359,7 +359,7 @@ pub(crate) async fn build_trojan_inbound(
                 )
                 .await
             }
-        })))
+        })?))
     } else {
         let tls = build_tls_acceptor(ib.stream_settings_json.as_ref())?;
         let listener = InboundTcpListener::bind(addr, settings.socket_options())
@@ -385,7 +385,7 @@ pub(crate) async fn build_trojan_inbound(
                 )
                 .await
             }
-        })))
+        })?))
     }
 }
 
@@ -450,7 +450,7 @@ pub(crate) async fn build_vmess_inbound(
                 )
                 .await
             }
-        })))
+        })?))
     }
 }
 
@@ -480,7 +480,7 @@ pub(crate) async fn build_http_inbound(
         async move {
             serve_http(listener, ohm, Arc::new(config), Some(handshake_timeout), plugin_ctx).await
         }
-    })))
+    })?))
 }
 
 pub(crate) async fn build_dokodemo_inbound(
@@ -606,7 +606,7 @@ pub(crate) async fn build_dokodemo_inbound(
             }
         }
         Ok(())
-    })))
+    })?))
 }
 
 pub(crate) async fn build_shadowsocks_inbound(
@@ -676,7 +676,7 @@ pub(crate) async fn build_shadowsocks_inbound(
             )
             .await
         }
-    })))
+    })?))
 }
 
 // hysteria inbound：HysteriaInboundHandler impl InboundHandler（rxw：接 dispatcher）
@@ -735,7 +735,7 @@ pub(crate) async fn build_hysteria_inbound(
         let _keep = handler;
         std::future::pending::<()>().await;
         Ok(())
-    })))
+    })?))
 }
 
 /// `DispatchHandler` → Go 阻塞语义适配（`Handler.Dispatch(ctx, link)` 契约）。
@@ -870,7 +870,7 @@ pub(crate) async fn build_anytls_inbound(
         let _keep = handler;
         std::future::pending::<()>().await;
         Ok(())
-    })))
+    })?))
 }
 
 // tuic inbound：QUIC listener + auth + Connect → dispatcher/router 分发
@@ -888,7 +888,7 @@ pub(crate) async fn build_tuic_inbound(
         parse_tuic_inbound_config(&ib.entry.data, addr, ib.stream_settings_json.as_ref())?
             .with_dispatch(dispatch),
     );
-    Ok(Some(spawn_tuic_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, handler)))
+    Ok(Some(spawn_tuic_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, handler)?))
 }
 
 /// tuic 入站 serve 装配——生产路径与契约测试共用的唯一形态。
@@ -905,7 +905,7 @@ pub(crate) fn spawn_tuic_serve(
     tag: String,
     shutdown_token: CancellationToken,
     handler: Arc<xray_proxy_tuic::TuicInboundHandler>,
-) -> JoinHandle<()> {
+) -> std::io::Result<JoinHandle<()>> {
     let main_shutdown = {
         let token = shutdown_token.clone();
         async move { token.cancelled().await }
@@ -942,7 +942,7 @@ pub(crate) async fn build_naive_inbound(
         let _keep = handler;
         std::future::pending::<()>().await;
         Ok(())
-    })))
+    })?))
 }
 
 // masque inbound：CONNECT-IP 服务端（transport+proxy 一体，wireguard 同族）——
@@ -992,12 +992,17 @@ pub(crate) async fn build_masque_inbound(
     tracing::info!(tag = %ib.tag, addr = %addr, "masque inbound listening (h2)");
 
     // 停机面：token cancel → 关 listener（accept 闸）+ 关 server scope（隧道泵）。
-    Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token.clone(), async move {
-        shutdown_token.cancelled().await;
-        let _ = listener.close();
-        server.close();
-        Ok(())
-    })))
+    Ok(Some(spawn_inbound_serve(
+        &plugin_ctx,
+        ib.tag.clone(),
+        shutdown_token.clone(),
+        async move {
+            shutdown_token.cancelled().await;
+            let _ = listener.close();
+            server.close();
+            Ok(())
+        },
+    )?))
 }
 
 // wireguard inbound：WireguardInboundHandler impl InboundHandler
@@ -1023,7 +1028,7 @@ pub(crate) async fn build_wireguard_inbound(
     // bd hl8q6：用户热更接线（注册表与 accept loop 共享同一 Arc）。
     let handler = Arc::new(handler);
     register_wg_user_manager(api, &ib.tag, &handler);
-    Ok(Some(spawn_wireguard_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, handler)))
+    Ok(Some(spawn_wireguard_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, handler)?))
 }
 
 /// wireguard 入站 serve 装配——生产路径与契约测试共用的唯一形态。
@@ -1040,7 +1045,7 @@ pub(crate) fn spawn_wireguard_serve(
     tag: String,
     shutdown_token: CancellationToken,
     handler: Arc<xray_proxy_wireguard::WireguardInboundHandler>,
-) -> JoinHandle<()> {
+) -> std::io::Result<JoinHandle<()>> {
     let main_shutdown = {
         let token = shutdown_token.clone();
         async move { token.cancelled().await }
@@ -1074,7 +1079,7 @@ pub(crate) async fn build_dns_inbound(
     Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, {
         let plugin_ctx = Arc::clone(&plugin_ctx);
         async move { serve_dns(udp, tcp, inbound, plugin_ctx).await }
-    })))
+    })?))
 }
 
 // loopback 入站臂：**无监听、无 handler**（loopback 是出站件）。
@@ -1123,7 +1128,7 @@ pub(crate) async fn build_blackhole_inbound(
         handler.close().await.map_err(std::io::Error::other)?;
         watch.cancel();
         Ok(())
-    })))
+    })?))
 }
 
 // freedom inbound：accept 连接后 dial 预定义目标并双向转发
@@ -1141,7 +1146,7 @@ pub(crate) async fn build_freedom_inbound(
     Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, async move {
         std::future::pending::<()>().await;
         Ok(())
-    })))
+    })?))
 }
 
 // （bd 9tots 的「arm scope 闸关拒发观测」文件级 meter 已删，R3：拒发分流
