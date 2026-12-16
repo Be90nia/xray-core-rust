@@ -758,7 +758,13 @@ async fn run_mux_echo_session(
     }
 
     let _ = req_wr.close();
-    assert!(handle.await.expect("dispatch task join"), "worker.dispatch should accept the session");
+    assert!(
+        matches!(
+            handle.await.expect("dispatch task join"),
+            xray_mux::client::DispatchOutcome::Accepted { .. }
+        ),
+        "worker.dispatch should accept the session"
+    );
     got
 }
 
