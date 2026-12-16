@@ -410,6 +410,20 @@ mod tests {
         })
     }
 
+    /// 等到第 n 条探测落地。3dkvq（GH #310）后采样在 interval 内随机铺开 ⇒
+    /// 轮次 spawn 与实际探测之间有 `[0, interval)` 的随机延迟；按 1ms 虚拟步进
+    /// 轮询到计数到位（虚拟钟，无真实等待）。
+    async fn wait_probe_count(recorded: &Mutex<Vec<String>>, n: usize) {
+        for _ in 0..20_000 {
+            if recorded.lock().len() >= n {
+                return;
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        }
+        panic!("probe #{n} never recorded within one spread window");
+    }
+
     /// bd 1z8m5（GH #440）：`subjectSelector` 是**前缀**，每轮对 live outbound 表解析
     /// （Go burstobserver.go:71-75 每轮 `Select(o.config.SubjectSelector)`）。此前
     /// selector 是 `subject_selector.clone()` 固定快照 ⇒ 字面量 `"proxy-"` 被当成 tag
@@ -431,15 +445,25 @@ mod tests {
         f.start().expect("start");
         assert_eq!(probed(), vec!["proxy-a"], "前缀命中 live tag，而非字面量 proxy-");
 
-        // 调度循环启动即完成的首个 tick（tokio interval 首 tick 立即完成）。
+        // 3dkvq（GH #310）对齐 Go time.NewTicker：首 tick 在一个周期后（不再有
+        // 「启动即额外一轮」），且轮内采样在 [0, interval) 随机铺开 ⇒ 用
+        // wait_probe_count 以 1ms 虚拟步进等探测落地，不做真实等待。
+        tokio::time::advance(Duration::from_secs(10)).await;
         backend.wait_for_select_call(2).await;
+        wait_probe_count(&executor.0, 2).await;
         assert_eq!(probed(), vec!["proxy-a", "proxy-a"]);
 
         // 运行中摘除 proxy-a、上线 proxy-b → 下一轮 tick 只探 proxy-b，快照同步换人。
         *backend.tags.lock() = vec!["proxy-b".to_string()];
         tokio::time::advance(Duration::from_secs(10)).await;
         backend.wait_for_select_call(3).await;
+        wait_probe_count(&executor.0, 3).await;
         assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-b"], "摘除的 tag 下一轮不再探");
+        // 轮末 cleanup：让收尾在虚拟钟上跑完再读快照。
+        for _ in 0..50 {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        }
         let observed: Vec<String> =
             f.observer().get_observation().status.into_iter().map(|s| s.outbound_tag).collect();
         assert_eq!(observed, vec!["proxy-b"], "cleanup 后快照只剩当前受观察 tag");
@@ -454,6 +478,7 @@ mod tests {
         *backend.tags.lock() = vec!["proxy-a".to_string()];
         tokio::time::advance(Duration::from_secs(10)).await;
         backend.wait_for_select_call(5).await;
+        wait_probe_count(&executor.0, 4).await;
         assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-b", "proxy-a"]);
         f.close().expect("close");
     }
