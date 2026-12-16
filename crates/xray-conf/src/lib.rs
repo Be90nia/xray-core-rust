@@ -57,5 +57,8 @@ pub use confloader::{
 };
 pub use outbound_security::validate_outbound_transport_security;
 pub use secrets::collect_secrets;
-pub use serial::{build_config, merge_config_from_files, merge_configs};
+pub use serial::{
+    build_config, merge_config_from_files, merge_config_from_files_with_format, merge_configs,
+    merge_configs_with_format,
+};
 pub use vformat::Format;

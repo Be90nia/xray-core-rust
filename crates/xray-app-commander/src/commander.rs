@@ -287,6 +287,10 @@ pub struct Commander {
     handler_service: RwLock<Option<Arc<dyn xray_app_proxyman::command::HandlerService>>>,
     /// outbound 模式的 listener（start 后存在；close 时关闭以终止 serve）。
     outbound_listener: RwLock<Option<Arc<crate::server::OutboundListenerImpl>>>,
+    /// 本次 unix listen 绑定并拥有的文件系统 socket 守卫（GH #585）；close/回滚
+    /// 时 unlink（仅当路径仍是本 listener 创建的 inode）。抽象 socket 不设守卫。
+    #[cfg(unix)]
+    unix_socket: Mutex<Option<Arc<OwnedUnixSocket>>>,
 }
 
 impl Commander {
@@ -314,6 +318,8 @@ impl Commander {
             dispatch_registrar: RwLock::new(None),
             handler_service: RwLock::new(None),
             outbound_listener: RwLock::new(None),
+            #[cfg(unix)]
+            unix_socket: Mutex::new(None),
         }
     }
 
@@ -647,11 +653,14 @@ impl Commander {
             // 但没有任何 next-step 指引）。
             #[cfg(unix)]
             Some(Ok(grpc::ListenSpec::Unix(path))) => {
-                let listener =
+                let (listener, owned_socket) =
                     bind_unix_listener(&path).map_err(|e| CommanderError::InvalidListenAddr {
                         addr: path.clone(),
                         reason: format!("bind unix socket: {e}"),
                     })?;
+                // bind 成功后立刻登记守卫：后续任何失败回滚/close 都经 teardown 回收
+                // 本 listener 创建的路径（GH #585）。
+                *self.unix_socket.lock() = owned_socket.clone();
                 tracing::info!(
                     "commander gRPC server listening on unix:{path} (tag=`{}`)",
                     self.tag
@@ -669,6 +678,11 @@ impl Commander {
                             .await
                         {
                             tracing::error!("commander gRPC server exited with error: {e}");
+                        }
+                        // serve 正常/异常终止都回收本次绑定的路径（幂等；close 已回收
+                        // 时为 no-op）。
+                        if let Some(socket) = owned_socket {
+                            socket.remove();
                         }
                     })
                     .expect("internal FxScope is never closed");
@@ -734,6 +748,13 @@ impl Commander {
 
     /// 拆除本代 start 创建的资源（`close` 与 start 失败回滚共用，GH #696）。
     fn teardown(&self) -> Result<(), CommanderError> {
+        // unix：同步回收本 listener 创建的文件系统 socket 路径（Go
+        // `net.UnixListener` unlink-on-close，GH #585）；先于 abort 确保 close
+        // 返回时路径已消失、原地可立即重绑。
+        #[cfg(unix)]
+        if let Some(socket) = self.unix_socket.lock().take() {
+            socket.remove();
+        }
         // outbound 模式：关 listener（accept 返回 None → serve_with_incoming 结束）
         use crate::outbound::OutboundListener as _;
         if let Some(listener) = self.outbound_listener.write().take() {
@@ -765,23 +786,92 @@ impl Commander {
     }
 }
 
+/// 本 listener 绑定并拥有的文件系统 unix socket 路径（GH #585）。
+///
+/// 清理前核对 dev/ino：路径已被另一进程替换时不动替身。抽象 socket 无文件系统
+/// 节点，不建本守卫。
+#[cfg(unix)]
+struct OwnedUnixSocket {
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+    removed: AtomicBool,
+}
+
+#[cfg(unix)]
+impl OwnedUnixSocket {
+    fn from_bound_path(path: &str) -> std::io::Result<Self> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("bound unix path is not a socket: {path}"),
+            ));
+        }
+        Ok(Self {
+            path: path.into(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            removed: AtomicBool::new(false),
+        })
+    }
+
+    /// 仅当路径仍是本 listener 创建的 socket inode 时删除（幂等）。
+    fn remove(&self) {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        if self.removed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if meta.file_type().is_socket() && meta.dev() == self.dev && meta.ino() == self.ino {
+            if let Err(e) = std::fs::remove_file(&self.path) {
+                tracing::warn!("failed to remove unix socket {}: {e}", self.path.display());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnedUnixSocket {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
 /// 绑定 commander 的 unix 监听（Go `net.Listen("unix", addr)` 语义）。
 ///
 /// **仅 Linux** 把前导 `@` 翻译为抽象命名空间（`\0` 前缀，不落文件系统，进程退出即
 /// 释放）；其他 unix 平台 `@name` 仍是普通相对路径文件名——与 Go 一致（`@`→NUL 的
 /// 重写只存在于 `syscall` 的 Linux 实现，BSD 不翻译）。抽象名允许多实例共存（按名
 /// 而非路径做身份），故 bind 成功不代表独占。
+///
+/// 文件系统路径返回 [`OwnedUnixSocket`] 守卫（close/任务终止时 unlink）；抽象 socket
+/// 返回 `None`。
 #[cfg(unix)]
-fn bind_unix_listener(path: &str) -> std::io::Result<tokio::net::UnixListener> {
+fn bind_unix_listener(
+    path: &str,
+) -> std::io::Result<(tokio::net::UnixListener, Option<Arc<OwnedUnixSocket>>)> {
     #[cfg(target_os = "linux")]
     if let Some(name) = path.strip_prefix('@') {
         use std::os::linux::net::SocketAddrExt;
         let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
         let std_listener = std::os::unix::net::UnixListener::bind_addr(&addr)?;
         std_listener.set_nonblocking(true)?;
-        return tokio::net::UnixListener::from_std(std_listener);
+        return Ok((tokio::net::UnixListener::from_std(std_listener)?, None));
     }
-    tokio::net::UnixListener::bind(path)
+    let listener = tokio::net::UnixListener::bind(path)?;
+    match OwnedUnixSocket::from_bound_path(path) {
+        Ok(owned) => Ok((listener, Some(Arc::new(owned)))),
+        Err(e) => {
+            // 刚 bind 的路径必属本 listener；身份读取失败时退回直接清理。
+            drop(listener);
+            let _ = std::fs::remove_file(path);
+            Err(e)
+        },
+    }
 }
 
 impl std::fmt::Debug for Commander {
@@ -1479,6 +1569,7 @@ mod tests {
         let err = commander.start().expect_err("occupied unix socket path must fail start");
         assert!(err.to_string().contains("bind unix socket"), "unexpected error: {err}");
         assert!(!commander.running(), "failed start must not leave running=true");
+        assert!(path.exists(), "failed start must not remove the foreign path");
 
         std::fs::remove_file(&path).unwrap();
         commander.start().expect("start must be retryable once the path is free");
@@ -1504,7 +1595,9 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         );
         let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_str()).unwrap();
-        let listener = bind_unix_listener(&format!("@{name}")).expect("abstract bind must succeed");
+        let (listener, owned_socket) =
+            bind_unix_listener(&format!("@{name}")).expect("abstract bind must succeed");
+        assert!(owned_socket.is_none(), "abstract socket has no filesystem path to unlink");
         let mut client = std::os::unix::net::UnixStream::connect_addr(&addr)
             .expect("abstract socket must accept connections");
         client.write_all(b"ping").unwrap();
@@ -1537,6 +1630,59 @@ mod tests {
             .expect("commander must listen on the abstract name, not a filesystem path");
         assert!(!std::path::Path::new(&format!("@{name}")).exists());
         commander.close().unwrap();
+        assert!(
+            !std::path::Path::new(&format!("@{name}")).exists(),
+            "abstract socket close must not touch the filesystem"
+        );
+    }
+
+    /// GH #585：文件系统 unix socket 在 close 时移除路径，同一路径可立即重启。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_close_removes_socket_path_and_allows_immediate_rebind() {
+        use xray_features::Feature as _;
+
+        let dir = std::env::temp_dir().join(format!("xray-commander-585-a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let first = Commander::new("api", Some(path_str.clone()));
+        first.start().expect("first start must bind");
+        tokio::net::UnixStream::connect(&path).await.expect("first listener must accept");
+        first.close().unwrap();
+        assert!(!path.exists(), "close must remove the filesystem socket path");
+
+        let second = Commander::new("api", Some(path_str));
+        second.start().expect("restart on same path must succeed without manual cleanup");
+        tokio::net::UnixStream::connect(&path).await.expect("second listener must accept");
+        second.close().unwrap();
+        assert!(!path.exists(), "second close must remove its socket path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GH #585：路径被另一进程替换（inode 不同）时，close 不得 unlink 替身。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_close_leaves_replaced_path_untouched() {
+        use xray_features::Feature as _;
+
+        let dir = std::env::temp_dir().join(format!("xray-commander-585-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let commander = Commander::new("api", Some(path.to_string_lossy().into_owned()));
+        commander.start().expect("start must bind");
+
+        std::fs::remove_file(&path).unwrap();
+        let replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        commander.close().unwrap();
+        assert!(path.exists(), "close must not unlink a replacement path");
+        std::os::unix::net::UnixStream::connect(&path)
+            .expect("replacement listener must remain reachable");
+        drop(replacement);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 可切换故障的 dispatch 注册器：`fail_add` 置真时 add 报错（模拟生产

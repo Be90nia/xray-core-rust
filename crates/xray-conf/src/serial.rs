@@ -199,13 +199,24 @@ impl Config {
 /// W2 组，typed 域差异 0）。未知键在折叠层保留、typed 解析丢弃——终态与 Go
 /// typed 语义一致；错误文案与切换前逐字相同（`load_value` 错误构造同型）。
 pub fn merge_configs(paths: &[std::path::PathBuf]) -> Result<Config> {
+    merge_configs_with_format(paths, None)
+}
+
+/// 同 [`merge_configs`]，但允许调用方显式指定所有文件的解析格式（忽略扩展名）。
+///
+/// `format = None` 保持逐文件按扩展名识别的旧语义；`Some(format)` 对应 Go
+/// `LoadConfig(formatName, files)` 把显式格式写进每个 `ConfigSource.Format`。
+pub fn merge_configs_with_format(
+    paths: &[std::path::PathBuf],
+    format: Option<crate::vformat::Format>,
+) -> Result<Config> {
     if paths.is_empty() {
         return Err(ConfError::Read("no config files to merge".into()));
     }
     let mut layers = XrayConfigLayers::new();
     for path in paths {
         tracing::info!(target: "xray_conf", "Reading config: {}", path.display());
-        let value = crate::confloader::load_value(Path::new(path)).map_err(|e| {
+        let value = crate::confloader::load_value(Path::new(path), format).map_err(|e| {
             ConfError::Read(format!("failed to read config {}: {e}", path.display()))
         })?;
         layers.push_value_from(value, path.display().to_string());
@@ -216,7 +227,15 @@ pub fn merge_configs(paths: &[std::path::PathBuf]) -> Result<Config> {
 /// 合并多个配置文件并序列化为 JSON dump 字符串（`xray run -dump` 输出）。
 /// 对应 Go `serial.MergeConfigFromFiles`（builder.go:24-34）。
 pub fn merge_config_from_files(paths: &[std::path::PathBuf]) -> Result<String> {
-    merge_configs(paths)?.to_json_string()
+    merge_config_from_files_with_format(paths, None)
+}
+
+/// 同 [`merge_config_from_files`]，显式格式语义见 [`merge_configs_with_format`]。
+pub fn merge_config_from_files_with_format(
+    paths: &[std::path::PathBuf],
+    format: Option<crate::vformat::Format>,
+) -> Result<String> {
+    merge_configs_with_format(paths, format)?.to_json_string()
 }
 
 /// 合并多个配置文件并构建为 [`BuiltConfig`]（Go `*core.Config` 等价物）。
@@ -467,6 +486,52 @@ mod tests {
         assert_eq!(merged.inbound_count(), 1);
         let tags: Vec<&str> = merged.outbound_configs.iter().map(|o| o.tag.as_str()).collect();
         assert_eq!(tags, vec!["proxy", "direct"]);
+    }
+
+    #[test]
+    fn merge_configs_with_format_ignores_extension() {
+        let p1 = write_temp(
+            "explicit_format_1.json",
+            "[[outbounds]]\nprotocol = \"freedom\"\ntag = \"direct\"\n",
+        );
+        let p2 = write_temp(
+            "explicit_format_2.json",
+            "[[inbounds]]\nprotocol = \"vless\"\nport = 443\ntag = \"in\"\n",
+        );
+
+        assert!(
+            merge_configs(&[p1.clone(), p2.clone()]).is_err(),
+            "None format must keep extension-based json decode and reject TOML content"
+        );
+        let merged = merge_configs_with_format(
+            &[p1.clone(), p2.clone()],
+            Some(crate::vformat::Format::Toml),
+        )
+        .unwrap();
+        cleanup(&p1);
+        cleanup(&p2);
+
+        assert_eq!(merged.inbound_count(), 1);
+        assert_eq!(merged.outbound_count(), 1);
+    }
+
+    #[test]
+    fn merge_configs_with_format_error_names_file() {
+        let p1 = write_temp("explicit_err_1.json", "inbounds = []\n");
+        let p2 = write_temp("explicit_err_2.json", "inbounds = [\n");
+
+        let err = merge_configs_with_format(
+            &[p1.clone(), p2.clone()],
+            Some(crate::vformat::Format::Toml),
+        )
+        .unwrap_err();
+        cleanup(&p1);
+        cleanup(&p2);
+
+        assert!(
+            err.to_string().contains(&p2.display().to_string()),
+            "error must locate the offending file: {err}"
+        );
     }
 
     #[test]

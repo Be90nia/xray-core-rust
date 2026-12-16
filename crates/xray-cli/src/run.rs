@@ -407,7 +407,7 @@ fn resolve_config_files(args: &RunArgs) -> Result<Vec<PathBuf>> {
     };
     if let Some(dir) = confdir {
         if dir.is_dir() {
-            return Ok(scan_confdir(dir));
+            return Ok(scan_confdir(dir, &args.format));
         }
     }
 
@@ -431,19 +431,37 @@ fn resolve_config_files(args: &RunArgs) -> Result<Vec<PathBuf>> {
     Ok(Vec::new())
 }
 
-/// 扫描配置目录，返回按扩展名过滤的文件列表。对应 Go `readConfDir`。
-fn scan_confdir(dir: &Path) -> Vec<PathBuf> {
+/// 扫描配置目录，返回按当前 `--format` 过滤的文件列表。对应 Go `readConfDir`
+/// （`getRegepxByFormat`：显式格式只收该格式族的扩展名，`auto` 收全部支持的扩展名）。
+fn scan_confdir(dir: &Path, format_hint: &str) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && has_config_extension(&path) {
+            if path.is_file() && matches_config_format(&path, format_hint) {
                 files.push(path);
             }
         }
     }
     files.sort();
     files
+}
+
+/// 文件扩展名是否落在 `--format` 选择面内。`auto` 与未知显式格式走旧的全扩展名
+/// 面（Go `getRegepxByFormat` default 分支），后者由加载阶段报「不支持的格式」。
+fn matches_config_format(path: &Path, format_hint: &str) -> bool {
+    let Some(format) = parse_format_name(format_hint) else {
+        return has_config_extension(path);
+    };
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    match format {
+        xray_conf::Format::Json => matches!(ext.as_str(), "json" | "jsonc"),
+        xray_conf::Format::Yaml => matches!(ext.as_str(), "yaml" | "yml"),
+        xray_conf::Format::Toml => ext == "toml",
+    }
 }
 
 /// 检查路径是否有支持的配置扩展名。
@@ -464,10 +482,22 @@ fn load_first_config(files: &[PathBuf], format_hint: &str) -> Result<xray_conf::
     if files.len() == 1 {
         return load_one_config(&files[0], format_hint);
     }
-    // 多文件场景：合并 override（首个整体生效，其余按 tag 覆盖字段）
-    let merged = xray_conf::merge_configs(files)
+    // 多文件场景：合并 override（首个整体生效，其余按 tag 覆盖字段）；显式
+    // 格式对所有文件统一生效，`auto` 才逐文件按扩展名识别。
+    let format = explicit_format(format_hint)?;
+    let merged = xray_conf::merge_configs_with_format(files, format)
         .map_err(|e| CliError::ConfigLoadFailed(format!("merge config: {e}")))?;
     Ok(merged)
+}
+
+/// 解析显式 `--format`：`auto` → `None`（按扩展名识别）；其余返回格式枚举。
+fn explicit_format(format_hint: &str) -> Result<Option<xray_conf::Format>> {
+    if format_hint.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    parse_format_name(format_hint)
+        .map(Some)
+        .ok_or_else(|| CliError::ConfigLoadFailed(format!("不支持的格式: {format_hint}")))
 }
 
 /// 单文件加载（保留 `-format` hint + 显式扩展名检测）。
@@ -529,7 +559,8 @@ fn dump_config(args: &RunArgs) -> Result<()> {
     if files.is_empty() {
         return Err(CliError::ConfigNotFound("no config files for -dump".into()));
     }
-    let merged = xray_conf::merge_config_from_files(&files)
+    let format = explicit_format(&args.format)?;
+    let merged = xray_conf::merge_config_from_files_with_format(&files, format)
         .map_err(|e| CliError::ConfigLoadFailed(format!("merge config: {e}")))?;
     print!("{merged}");
     Ok(())
@@ -721,7 +752,7 @@ mod tests {
         std::fs::write(dir.path().join("a.json"), "{}").unwrap();
         std::fs::write(dir.path().join("c.txt"), "ignore").unwrap();
 
-        let files = scan_confdir(dir.path());
+        let files = scan_confdir(dir.path(), "auto");
         assert_eq!(files.len(), 2); // 排除 .txt
         assert!(files[0] < files[1]); // 已排序
         assert!(files[0].file_name().unwrap() == "a.json");
@@ -750,6 +781,128 @@ mod tests {
         };
         let result = dump_config(&args);
         assert!(result.is_ok(), "dump should merge both files: {result:?}");
+    }
+
+    #[test]
+    fn scan_confdir_honors_explicit_format_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("b.yaml"), "inbounds: []\n").unwrap();
+        std::fs::write(dir.path().join("c.toml"), "inbounds = []\n").unwrap();
+
+        let files_for = |format: &str| {
+            let args = RunArgs {
+                confdir: Some(dir.path().to_path_buf()),
+                format: format.into(),
+                ..Default::default()
+            };
+            resolve_config_files(&args).unwrap()
+        };
+
+        let json_files = files_for("json");
+        assert_eq!(json_files.len(), 1, "json must exclude yaml/toml: {json_files:?}");
+        assert_eq!(json_files[0].file_name().unwrap(), "a.json");
+
+        let toml_files = files_for("toml");
+        assert_eq!(toml_files.len(), 1, "toml must exclude json/yaml: {toml_files:?}");
+        assert_eq!(toml_files[0].file_name().unwrap(), "c.toml");
+
+        let yaml_files = files_for("yaml");
+        assert_eq!(yaml_files.len(), 1, "yaml must exclude json/toml: {yaml_files:?}");
+        assert_eq!(yaml_files[0].file_name().unwrap(), "b.yaml");
+
+        let auto_files = files_for("auto");
+        assert_eq!(auto_files.len(), 3, "auto must keep extension-based scan: {auto_files:?}");
+    }
+
+    #[test]
+    fn multi_config_explicit_format_parses_all_with_selected_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.json");
+        let second = dir.path().join("b.json");
+        std::fs::write(&first, "[[outbounds]]\nprotocol = \"freedom\"\ntag = \"direct\"\n")
+            .unwrap();
+        std::fs::write(&second, "[[inbounds]]\nprotocol = \"vless\"\nport = 443\ntag = \"in\"\n")
+            .unwrap();
+        let files = vec![first, second];
+
+        assert!(
+            load_first_config(&files, "auto").is_err(),
+            "auto keys off .json extension and must reject TOML content"
+        );
+        let cfg = load_first_config(&files, "toml")
+            .expect("explicit toml format must parse every -c file regardless of extension");
+        assert_eq!(cfg.outbound_count(), 1);
+        assert_eq!(cfg.inbound_count(), 1);
+    }
+
+    #[test]
+    fn multi_config_explicit_format_error_names_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.json");
+        let second = dir.path().join("bad.json");
+        std::fs::write(&first, "inbounds = []\n").unwrap();
+        std::fs::write(&second, "inbounds = [\n").unwrap();
+
+        let err = load_first_config(&[first, second.clone()], "toml").unwrap_err();
+        let CliError::ConfigLoadFailed(msg) = err else {
+            panic!("expected ConfigLoadFailed, got {err:?}");
+        };
+        assert!(
+            msg.contains(&second.display().to_string()),
+            "error must name the offending file: {msg}"
+        );
+    }
+
+    #[test]
+    fn multi_config_auto_keeps_extension_based_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("a.json");
+        let toml = dir.path().join("b.toml");
+        std::fs::write(&json, r#"{"outbounds": [{"protocol": "freedom", "tag": "direct"}]}"#)
+            .unwrap();
+        std::fs::write(&toml, "[[inbounds]]\nprotocol = \"vless\"\nport = 443\ntag = \"in\"\n")
+            .unwrap();
+
+        let cfg = load_first_config(&[json, toml], "auto")
+            .expect("auto must keep per-file extension detection");
+        assert_eq!(cfg.outbound_count(), 1);
+        assert_eq!(cfg.inbound_count(), 1);
+    }
+
+    #[test]
+    fn dump_config_honors_explicit_format_for_multiple_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.json");
+        let second = dir.path().join("b.json");
+        std::fs::write(&first, "[[outbounds]]\nprotocol = \"freedom\"\ntag = \"direct\"\n")
+            .unwrap();
+        std::fs::write(&second, "[[inbounds]]\nprotocol = \"vless\"\nport = 443\ntag = \"in\"\n")
+            .unwrap();
+
+        let args = RunArgs {
+            config: vec![first, second],
+            format: "toml".into(),
+            dump: true,
+            ..Default::default()
+        };
+        dump_config(&args).expect("dump must parse multi-file input with explicit format");
+    }
+
+    #[test]
+    fn execute_test_mode_uses_format_filtered_confdir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.json"), r#"{"log": {"loglevel": "warning"}}"#).unwrap();
+        // 非 YAML 内容的 .yaml：若未被 --format json 过滤，加载会失败。
+        std::fs::write(dir.path().join("b.yaml"), "inbounds = [\n").unwrap();
+
+        let args = RunArgs {
+            confdir: Some(dir.path().to_path_buf()),
+            format: "json".into(),
+            test: true,
+            ..Default::default()
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(execute(args)).unwrap();
     }
 
     #[test]
