@@ -67,9 +67,9 @@ fn probe(label: &str, detail: impl std::fmt::Display) {
 
 /// 生产缺省单次查询超时（`nameserver/mod.rs` Client.timeout 缺省 4000ms；
 /// DoH 缺省 5000ms，见 `nameserver/doh.rs:96-102`）。
-const DEFAULT_QUERY_TIMEOUT_MS: u32 = 4000;
+const DEFAULT_QUERY_TIMEOUT_MS: u64 = 4000;
 /// 探针用**缩短**的 query timeout（黑洞上界按此值实测，生产值另注）。
-const PROBE_TIMEOUT_MS: u32 = 400;
+const PROBE_TIMEOUT_MS: u64 = 400;
 
 /// UDP destination 构造（对齐 nameserver 单测 helper）。
 fn udp_dest(addr: SocketAddr) -> Destination {
@@ -268,35 +268,35 @@ fn h2c_doh_ns(addr: SocketAddr, tag: &str) -> Arc<xray_app_dns::nameserver::doh:
         xray_tls::utls::default_client_config(),
         Arc::new(CacheController::new(tag, true, false, 0, 0)),
         Vec::new(),
-        Duration::from_millis(u64::from(PROBE_TIMEOUT_MS)),
+        Duration::from_millis(PROBE_TIMEOUT_MS),
         true,
     ))
 }
 
 /// 构造一个 UDP NS server（禁缓存，避免跨用例污染）。
-fn udp_ns_server(addr: SocketAddr, timeout_ms: u32) -> Box<dyn Server> {
+fn udp_ns_server(addr: SocketAddr, timeout_ms: u64) -> Box<dyn Server> {
     Box::new(Arc::new(UdpNameServer::new(
         udp_dest(addr),
         Arc::new(CacheController::new("probe-udp", true, false, 0, 0)),
         Vec::new(),
-        Duration::from_millis(u64::from(timeout_ms)),
+        Duration::from_millis(timeout_ms),
         Arc::new(xray_app_dns::dial::SystemHostResolver),
     )))
 }
 
 /// 构造一个 TCP NS server（禁缓存）。
-fn tcp_ns_server(addr: SocketAddr, timeout_ms: u32) -> Box<dyn Server> {
+fn tcp_ns_server(addr: SocketAddr, timeout_ms: u64) -> Box<dyn Server> {
     Box::new(Arc::new(TcpNameServer::new(
         tcp_dest(addr),
         Arc::new(CacheController::new("probe-tcp", true, false, 0, 0)),
         Vec::new(),
-        Duration::from_millis(u64::from(timeout_ms)),
+        Duration::from_millis(timeout_ms),
         Arc::new(xray_app_dns::dial::SystemHostResolver),
     )))
 }
 
 /// 构造 `Client`（包 server + timeout）。
-fn client_for(server: Box<dyn Server>, timeout_ms: u32) -> Arc<xray_app_dns::nameserver::Client> {
+fn client_for(server: Box<dyn Server>, timeout_ms: u64) -> Arc<xray_app_dns::nameserver::Client> {
     let ns = NameServerConfig {
         address: Address::IPv4(Ipv4Addr::UNSPECIFIED),
         timeout_ms,
@@ -370,7 +370,7 @@ async fn b1c_udp_ns_reuses_one_socket_across_queries() {
         udp_dest(addr),
         Arc::new(CacheController::new("probe-udp-single-socket", true, false, 0, 0)),
         Vec::new(),
-        Duration::from_millis(u64::from(DEFAULT_QUERY_TIMEOUT_MS)),
+        Duration::from_millis(DEFAULT_QUERY_TIMEOUT_MS),
         Arc::new(xray_app_dns::dial::SystemHostResolver),
     ));
     let client = client_for(Box::new(Arc::clone(&ns)), DEFAULT_QUERY_TIMEOUT_MS);
@@ -415,11 +415,11 @@ async fn b1_udp_ns_blackhole_upper_bound_is_one_timeout() {
     assert!(r.is_err(), "黑洞查询必须失败");
     // 上界判据：≈1×timeout（不是 2×，不是无界）。
     assert!(
-        elapsed >= Duration::from_millis(u64::from(PROBE_TIMEOUT_MS)),
+        elapsed >= Duration::from_millis(PROBE_TIMEOUT_MS),
         "黑洞查询应至少吃满 timeout，实测 {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(u64::from(PROBE_TIMEOUT_MS) * 2),
+        elapsed < Duration::from_millis(PROBE_TIMEOUT_MS * 2),
         "黑洞查询应 <2×timeout（单次预算不叠加），实测 {elapsed:?}"
     );
 }
@@ -464,11 +464,11 @@ async fn b2_tcp_ns_normal_and_blackhole_latency() {
     );
     assert!(r.is_err(), "黑洞查询必须失败");
     assert!(
-        elapsed >= Duration::from_millis(u64::from(PROBE_TIMEOUT_MS)),
+        elapsed >= Duration::from_millis(PROBE_TIMEOUT_MS),
         "黑洞查询应至少吃满 timeout，实测 {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(u64::from(PROBE_TIMEOUT_MS) * 2),
+        elapsed < Duration::from_millis(PROBE_TIMEOUT_MS * 2),
         "黑洞查询应 <2×timeout，实测 {elapsed:?}"
     );
 }
@@ -488,7 +488,7 @@ async fn b3_dot_ns_blackhole_upper_bound_is_one_timeout() {
         cfg,
         Arc::new(CacheController::new("probe-dot", true, false, 0, 0)),
         Vec::new(),
-        Duration::from_millis(u64::from(PROBE_TIMEOUT_MS)),
+        Duration::from_millis(PROBE_TIMEOUT_MS),
     ));
     let client = client_for(Box::new(ns) as Box<dyn Server>, PROBE_TIMEOUT_MS);
 
@@ -506,11 +506,11 @@ async fn b3_dot_ns_blackhole_upper_bound_is_one_timeout() {
     );
     assert!(r.is_err(), "黑洞 DoT 查询必须失败");
     assert!(
-        elapsed >= Duration::from_millis(u64::from(PROBE_TIMEOUT_MS)),
+        elapsed >= Duration::from_millis(PROBE_TIMEOUT_MS),
         "DoT 黑洞查询应至少吃满 timeout，实测 {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(u64::from(PROBE_TIMEOUT_MS) * 2),
+        elapsed < Duration::from_millis(PROBE_TIMEOUT_MS * 2),
         "DoT 黑洞查询应 <2×timeout（TLS 握手不另起预算），实测 {elapsed:?}"
     );
 }
@@ -530,7 +530,7 @@ async fn b4_doh_ns_blackhole_upper_bound_is_one_timeout() {
         cfg,
         Arc::new(CacheController::new("probe-doh", true, false, 0, 0)),
         Vec::new(),
-        Duration::from_millis(u64::from(PROBE_TIMEOUT_MS)),
+        Duration::from_millis(PROBE_TIMEOUT_MS),
         false,
     ));
     // DoH 的 `query_once` 要求 cache 已附着 fx scope（生产由 `DnsService::start()`
@@ -553,11 +553,11 @@ async fn b4_doh_ns_blackhole_upper_bound_is_one_timeout() {
     );
     assert!(r.is_err(), "黑洞 DoH 查询必须失败");
     assert!(
-        elapsed >= Duration::from_millis(u64::from(PROBE_TIMEOUT_MS)),
+        elapsed >= Duration::from_millis(PROBE_TIMEOUT_MS),
         "DoH 黑洞查询应至少吃满 timeout，实测 {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(u64::from(PROBE_TIMEOUT_MS) * 2),
+        elapsed < Duration::from_millis(PROBE_TIMEOUT_MS * 2),
         "DoH 黑洞查询应 <2×timeout（单查询共享 deadline），实测 {elapsed:?}"
     );
     let _ = fx.shutdown().await;
@@ -653,7 +653,7 @@ async fn b5_doq_ns_blackhole_upper_bound_is_one_timeout() {
         cfg,
         Arc::new(CacheController::new("probe-doq", true, false, 0, 0)),
         Vec::new(),
-        Duration::from_millis(u64::from(PROBE_TIMEOUT_MS)),
+        Duration::from_millis(PROBE_TIMEOUT_MS),
         Arc::new(xray_app_dns::dial::SystemHostResolver),
     ));
     let client = client_for(Box::new(ns) as Box<dyn Server>, PROBE_TIMEOUT_MS);
@@ -672,11 +672,11 @@ async fn b5_doq_ns_blackhole_upper_bound_is_one_timeout() {
     );
     assert!(r.is_err(), "黑洞 DoQ 查询必须失败");
     assert!(
-        elapsed >= Duration::from_millis(u64::from(PROBE_TIMEOUT_MS)),
+        elapsed >= Duration::from_millis(PROBE_TIMEOUT_MS),
         "DoQ 黑洞查询应至少吃满 timeout，实测 {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(u64::from(PROBE_TIMEOUT_MS) * 2),
+        elapsed < Duration::from_millis(PROBE_TIMEOUT_MS * 2),
         "DoQ 黑洞查询应 <2×timeout，实测 {elapsed:?}"
     );
 }
@@ -811,7 +811,7 @@ async fn b7_serial_query_n_ns_total_upper_bound() {
             )
             .await;
         let elapsed = t0.elapsed();
-        let expected_min = Duration::from_millis(u64::from(PROBE_TIMEOUT_MS) * n as u64);
+        let expected_min = Duration::from_millis(PROBE_TIMEOUT_MS * n as u64);
         probe(
             &format!("B-7 serial_query N={n} 全黑洞 NS 总耗时"),
             format!("{elapsed:?} err={:?}", r.as_ref().err().map(|e| e.to_string())),
@@ -850,7 +850,7 @@ async fn b7b_parallel_query_n_ns_total_upper_bound() {
     );
     assert!(r.is_err(), "全黑洞并行查询必须失败");
     assert!(
-        elapsed < Duration::from_millis(u64::from(PROBE_TIMEOUT_MS) * 2),
+        elapsed < Duration::from_millis(PROBE_TIMEOUT_MS * 2),
         "并行总耗时应 ≈1×timeout（不按 N 累加），实测 {elapsed:?}"
     );
 }

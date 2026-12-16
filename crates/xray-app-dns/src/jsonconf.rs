@@ -97,10 +97,10 @@ pub struct NameServerJson {
     #[serde(rename = "skipFallback")]
     pub skip_fallback: bool,
     /// 自定义超时（毫秒）；0 表示默认 4000ms。对应 Go `timeoutMs`
-    /// （infra/conf/dns.go:29；此前缺 rename，Go 键被静默丢弃恒 4000ms，
+    /// （infra/conf/dns.go:30/57 为 uint64；全 u64 范围精确保留，GH #716；
     /// `timeout` 仅作 Rust 旧配置别名保留）。
     #[serde(rename = "timeoutMs", alias = "timeout")]
-    pub timeout: Option<u32>,
+    pub timeout: Option<u64>,
     /// 本 server 的查询策略覆写。
     #[serde(rename = "queryStrategy")]
     pub query_strategy: Option<String>,
@@ -1503,6 +1503,94 @@ mod tests {
         // 空串 = 未设置（Go `if c.Script != ""`），不拒绝。
         let cfg: DnsAppConfig = serde_json::from_str(r#"{"script": ""}"#).unwrap();
         cfg.build().unwrap();
+    }
+
+    /// GH #714：Go 的 serveExpiredTTL 类型为 uint32（infra/conf/dns.go:33,60），
+    /// 全 u32 范围必须一致表征——不得在缓存控制器构造时截断/调试 panic。
+    #[test]
+    fn serve_expired_ttl_over_i32_range_builds_without_overflow() {
+        for value in [i32::MAX as u32, i32::MAX as u32 + 1, u32::MAX] {
+            let json = format!(
+                r#"{{"servers":[{{"address":"8.8.8.8","serveExpiredTTL":{value}}}],"serveStale":true}}"#
+            );
+            let cfg: DnsAppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(cfg.servers[0].serve_expired_ttl, Some(value));
+            let built = cfg.build().expect("serveExpiredTTL <= u32::MAX must build");
+            assert_eq!(built.serve_expired_ttl, 0, "global default remains 0");
+        }
+        for value in [0u32, 1, i32::MAX as u32, i32::MAX as u32 + 1, u32::MAX] {
+            let json = format!(
+                r#"{{"servers":[{{"address":"8.8.8.8"}}],"serveStale":true,"serveExpiredTTL":{value}}}"#
+            );
+            let cfg: DnsAppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(cfg.serve_expired_ttl, Some(value));
+            let built = cfg.build().unwrap_or_else(|e| panic!("value {value}: {e}"));
+            assert_eq!(built.serve_expired_ttl, value);
+        }
+    }
+
+    /// GH #714：超出 Go uint32 的 serveExpiredTTL（负数 / > u32::MAX）解码期即拒
+    /// （encoding/json 对 uint32 字段同样拒绝）。
+    #[test]
+    fn serve_expired_ttl_outside_u32_range_is_rejected_like_go() {
+        for bad in ["-1", "4294967296"] {
+            let top = format!(r#"{{"servers":[{{"address":"8.8.8.8"}}],"serveExpiredTTL":{bad}}}"#);
+            assert!(
+                serde_json::from_str::<DnsAppConfig>(&top).is_err(),
+                "top-level serveExpiredTTL {bad} must be rejected"
+            );
+            let per_ns =
+                format!(r#"{{"servers":[{{"address":"8.8.8.8","serveExpiredTTL":{bad}}}]}}"#);
+            assert!(
+                serde_json::from_str::<DnsAppConfig>(&per_ns).is_err(),
+                "per-nameserver serveExpiredTTL {bad} must be rejected"
+            );
+        }
+    }
+
+    /// GH #716：Go 的 timeoutMs 是 uint64（infra/conf/dns.go:30,57）；全 u64 范围
+    /// 必须被接受且值精确保留，0 仍表示缺省 4000ms。
+    #[test]
+    fn nameserver_timeout_ms_preserves_go_u64_range() {
+        use std::time::Duration;
+        for value in [0u64, 1, u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX] {
+            let json = format!(r#"{{"servers":[{{"address":"8.8.8.8","timeoutMs":{value}}}]}}"#);
+            let cfg: DnsAppConfig = serde_json::from_str(&json)
+                .unwrap_or_else(|e| panic!("timeoutMs {value} must parse as Go uint64: {e}"));
+            let built = cfg.build().unwrap_or_else(|e| panic!("timeoutMs {value}: {e}"));
+            let expected =
+                if value == 0 { Duration::from_millis(4000) } else { Duration::from_millis(value) };
+            assert_eq!(built.clients[0].timeout, expected, "timeoutMs {value}");
+        }
+        for bad in ["-1", "18446744073709551616"] {
+            let json = format!(r#"{{"servers":[{{"address":"8.8.8.8","timeoutMs":{bad}}}]}}"#);
+            assert!(
+                serde_json::from_str::<DnsAppConfig>(&json).is_err(),
+                "timeoutMs {bad} must be rejected like Go"
+            );
+        }
+    }
+
+    /// e2e 取证：JSON 配置探测——边界内值安全构建、超界值解码期 Err。
+    #[test]
+    #[allow(clippy::print_stdout)] // e2e 取证输出（--nocapture 人眼核对）
+    fn dns_config_range_e2e_probe() {
+        let ok: DnsAppConfig = serde_json::from_str(
+            r#"{"servers":[{"address":"8.8.8.8","timeoutMs":18446744073709551615}],"serveStale":true,"serveExpiredTTL":4294967295}"#,
+        )
+        .unwrap();
+        let built = ok.build().unwrap();
+        println!(
+            "[e2e] safe: timeout={:?} serveExpiredTTL={}",
+            built.clients[0].timeout, built.serve_expired_ttl
+        );
+        for bad in [
+            r#"{"servers":[{"address":"8.8.8.8","timeoutMs":18446744073709551616}]}"#,
+            r#"{"serveExpiredTTL":4294967296}"#,
+        ] {
+            let err = serde_json::from_str::<DnsAppConfig>(bad).unwrap_err();
+            println!("[e2e] rejected: {bad} -> {err}");
+        }
     }
 
     /// Go `NameServerConfig.id`（infra/conf/dns.go:19）：Go 侧仅注入 Lua 桥

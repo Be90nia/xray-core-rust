@@ -67,8 +67,10 @@ pub struct CacheController {
     pub disable_cache: bool,
     /// 是否提供过期数据。
     pub serve_stale: bool,
-    /// 过期数据可服务的负 TTL（Go `serveExpiredTTL` 存为 `-int32(原值)`）。
-    pub serve_expired_ttl_secs: i32,
+    /// 过期数据可服务的负 TTL（Go `serveExpiredTTL` 存为负值）。
+    /// i64 承载完整 u32 范围：`-int32(原值)` 在 orig > i32::MAX 时截断/溢出，
+    /// 与独立按 u32 派生的 `stale_window` 失配（GH #714）。
+    pub serve_expired_ttl_secs: i64,
     /// 负答案缓存 TTL（秒）。0 = 不覆写（跟响应自带 TTL，Go 行为）。
     /// Go cache 无此字段（Rust 扩展，jsonconf `negativeTtlSecs`）；
     /// 大于 0 时 `nameserver::cached::fetch` 用它覆写负答案（rcode 非 NO_ERROR
@@ -179,7 +181,7 @@ impl CacheController {
             name: name.into(),
             disable_cache,
             serve_stale,
-            serve_expired_ttl_secs: -(serve_expired_ttl as i32),
+            serve_expired_ttl_secs: -i64::from(serve_expired_ttl),
             negative_ttl_secs,
             ips: SyncTtlCache::new(Arc::clone(&clock), MAX_CACHE_ENTRIES),
             write_gate: parking_lot::Mutex::new(()),
@@ -291,7 +293,10 @@ impl CacheController {
             return Vec::new();
         }
         let _gate = self.write_gate.lock();
-        let effective_now = self.effective_now(now);
+        // 宽限大于时钟纪元时提前时刻不可表示 ⇒ 无条目早于它过期，等同空集。
+        let Some(effective_now) = self.effective_now(now) else {
+            return Vec::new();
+        };
         // 扫描面：基件 `SyncTtlCache` 无键迭代 API（迭代面只在单线程 `TtlCache`
         // ——udf 基件面缺口，提炼候选见 impl 报告）。以 `pop_lru` 出栈 +
         // **正序**回插实现一次 O(n) 扫描：pop 序 = recency 序（旧→新），正序回插
@@ -346,8 +351,10 @@ impl CacheController {
             let Some(rec) = self.ips.peek(domain) else {
                 continue;
             };
-            let a_expired = rec.a.as_ref().is_some_and(|r| r.expire < effective_now);
-            let aaaa_expired = rec.aaaa.as_ref().is_some_and(|r| r.expire < effective_now);
+            let a_expired =
+                effective_now.is_some_and(|cut| rec.a.as_ref().is_some_and(|r| r.expire < cut));
+            let aaaa_expired =
+                effective_now.is_some_and(|cut| rec.aaaa.as_ref().is_some_and(|r| r.expire < cut));
             if !(a_expired || aaaa_expired) {
                 continue;
             }
@@ -492,14 +499,16 @@ impl CacheController {
         self.stale_gate.try_begin(&fqdn.to_string())
     }
 
-    /// 计算考虑 `serve_stale` 后的“有效当前时间”。
-    fn effective_now(&self, now: Instant) -> Instant {
+    /// 计算考虑 `serve_stale` 后的“有效当前时间”。`None` = 提前量超过时钟
+    /// 纪元（所有条目都不可能过期）；`checked_sub` 防 `serveExpiredTTL` 大值
+    /// 在 Instant 下溢 panic（GH #714）。
+    fn effective_now(&self, now: Instant) -> Option<Instant> {
         if self.serve_stale && self.serve_expired_ttl_secs != 0 {
             // Go: now = now.Add(time.Duration(serveExpiredTTL) * time.Second)，
             // serveExpiredTTL 已存为负值（实际是减）。
-            now - Duration::from_secs(self.serve_expired_ttl_secs.unsigned_abs() as u64)
+            now.checked_sub(Duration::from_secs(self.serve_expired_ttl_secs.unsigned_abs()))
         } else {
-            now
+            Some(now)
         }
     }
 
@@ -692,6 +701,41 @@ mod tests {
         let later = now + Duration::from_secs(20);
         let keys = c.collect_expired_keys(later);
         assert!(keys.is_empty(), "expected no expired keys due to serve_stale grace");
+    }
+
+    /// GH #714：serveExpiredTTL 全 u32 边界（0/1/i32::MAX/i32::MAX+1/u32::MAX）
+    /// 一致表征：负 TTL 与 stale 宽限同源派生，不截断、不溢出、不 panic。
+    #[test]
+    fn serve_expired_ttl_boundaries_are_overflow_free() {
+        for value in [0u32, 1, i32::MAX as u32, i32::MAX as u32 + 1, u32::MAX] {
+            let clock: Arc<dyn Clock> = Arc::new(MockClock::new());
+            let c = CacheController::with_clock("test", false, true, value, 0, Arc::clone(&clock));
+            assert_eq!(c.serve_expired_ttl_secs, -i64::from(value), "value {value}");
+            let expected_window = (value != 0).then(|| Duration::from_secs(u64::from(value)));
+            assert_eq!(c.stale_window, expected_window, "value {value}");
+
+            // 宽限内条目：大宽限不得在 Instant 上溢 panic（0 = 不偏移，另由既有测试覆盖）。
+            let now = clock.now_instant();
+            c.upsert(
+                "fresh.com.",
+                true,
+                ip_record(
+                    1,
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    Duration::from_secs(10),
+                    0,
+                    now,
+                ),
+            );
+            let later = now + Duration::from_secs(1);
+            let expired = c.collect_expired_keys(later);
+            if value != 0 {
+                assert!(expired.is_empty(), "value {value}: still in grace");
+            }
+        }
+        // serveStale=false 语义不变：任何 serveExpiredTTL 下都即时失效（零宽限）。
+        let c = CacheController::new("test", false, false, u32::MAX, 0);
+        assert_eq!(c.stale_window, Some(Duration::ZERO));
     }
 
     /// 对应 Go `cache_controller.go:255-258`：`disableCache=true` 时

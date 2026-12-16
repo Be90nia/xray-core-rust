@@ -375,12 +375,8 @@ fn h2c_server_name(ns: &NameServerConfig) -> String {
 /// deadline（`timeout_at`），而非各段独立满额计时——分段制下慢握手会把
 /// response 段的 5s 起点推后，整条查询可远超 5s（macOS CI 实测 7.5s）；Go
 /// 语义是查询自入口 5s 必有结论。
-fn effective_query_timeout(timeout_ms: u32) -> Duration {
-    if timeout_ms > 0 {
-        Duration::from_millis(u64::from(timeout_ms))
-    } else {
-        Duration::from_secs(5)
-    }
+fn effective_query_timeout(timeout_ms: u64) -> Duration {
+    if timeout_ms > 0 { Duration::from_millis(timeout_ms) } else { Duration::from_secs(5) }
 }
 
 impl DohNameServer {
@@ -1718,6 +1714,10 @@ mod tests {
         assert_eq!(effective_query_timeout(0), Duration::from_secs(5));
         assert_eq!(effective_query_timeout(4000), Duration::from_millis(4000));
         assert_eq!(effective_query_timeout(12345), Duration::from_millis(12345));
+        // GH #716：uint64 全范围精确保留，不截断。
+        let over_u32 = u64::from(u32::MAX) + 1;
+        assert_eq!(effective_query_timeout(over_u32), Duration::from_millis(over_u32));
+        assert_eq!(effective_query_timeout(u64::MAX), Duration::from_millis(u64::MAX));
     }
 
     /// 构造带托管 scope 的 DoH nameserver（生产等价 = 实例 start）。

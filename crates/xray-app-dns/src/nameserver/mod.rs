@@ -111,8 +111,8 @@ pub struct NameServerConfig {
     pub act_unprior: bool,
     /// 自定义 tag。
     pub tag: String,
-    /// 自定义超时（毫秒）。0 表示默认 4000ms。
-    pub timeout_ms: u32,
+    /// 自定义超时（毫秒）。0 表示默认 4000ms。Go `TimeoutMs` 为 uint64（GH #716）。
+    pub timeout_ms: u64,
     /// 是否最终查询。
     pub final_query: bool,
     /// 是否禁用缓存。
@@ -180,7 +180,7 @@ impl Client {
         }
 
         let timeout = if ns.timeout_ms > 0 {
-            Duration::from_millis(u64::from(ns.timeout_ms))
+            Duration::from_millis(ns.timeout_ms)
         } else {
             Duration::from_millis(4000)
         };
@@ -490,6 +490,30 @@ mod tests {
         let client = Client::new(ns, IpOption::all(), server).unwrap();
         assert_eq!(client.timeout, Duration::from_millis(1000));
         assert_eq!(client.tag, "gcp");
+    }
+
+    /// GH #716：timeoutMs 全 u64 边界精确保留（0 → 缺省 4s），deadline 构造
+    /// 不溢出/不 panic。
+    #[test]
+    fn client_new_preserves_u64_timeout_boundaries() {
+        let over_u32 = u64::from(u32::MAX) + 1;
+        for (ms, expected) in [
+            (0u64, Duration::from_millis(4000)),
+            (1, Duration::from_millis(1)),
+            (u64::from(u32::MAX), Duration::from_millis(u64::from(u32::MAX))),
+            (over_u32, Duration::from_millis(over_u32)),
+            (u64::MAX, Duration::from_millis(u64::MAX)),
+        ] {
+            let mut ns = sample_ns();
+            ns.timeout_ms = ms;
+            let server: Box<dyn Server> =
+                Box::new(StaticServer { name: "test".to_string(), ips: Vec::new(), ttl: 0 });
+            let client = Client::new(ns, IpOption::all(), server).unwrap();
+            assert_eq!(client.timeout, expected, "timeout_ms {ms}");
+        }
+        let deadline =
+            xray_frame::deadline::Budget::tokio().deadline(Duration::from_millis(u64::MAX));
+        let _ = deadline.is_expired();
     }
 
     /// S4（bd snr4r）：`geoip` 类规则由全局 `IP_REG` 在构造期解析——资产读不到即
