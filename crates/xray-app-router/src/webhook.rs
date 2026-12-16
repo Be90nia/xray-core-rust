@@ -21,7 +21,7 @@
 use std::os::android::net::SocketAddrExt;
 #[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::unix::net::SocketAddr as StdUnixSocketAddr;
 use std::{
     collections::HashSet,
