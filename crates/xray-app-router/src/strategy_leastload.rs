@@ -42,6 +42,10 @@ use crate::{
     weight::WeightManager,
 };
 
+/// `StrategyLeastLoadConfig` 的 TypedMessage 类型名（Go `serial.GetMessageType` =
+/// `protoreflect.FullName`；`common/serial/typed_message.go:19-20`）。
+pub const LEASTLOAD_CONFIG_TYPE_URL: &str = "xray.app.router.StrategyLeastLoadConfig";
+
 /// Go `node`：健康检查结果的最小拷贝（RTT 全为纳秒，与 baselines/maxRTT 单位一致）。
 #[derive(Debug, Clone)]
 struct Node {

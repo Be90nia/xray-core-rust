@@ -1037,23 +1037,15 @@ fn parse_routing_json_to_proto_in(
                 // Go router.go:30-32：空 tag 拒启，不再 continue 跳过。
                 return Err(WiringError::JsonParse("empty balancer tag".into()));
             }
-            let (mut strategy, strategy_settings) = match b.get("strategy") {
+            let (mut strategy, settings_value) = match b.get("strategy") {
                 Some(serde_json::Value::String(s)) => (s.clone(), None),
                 Some(serde_json::Value::Object(o)) => {
                     let ty = o.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let settings = o.get("settings").and_then(|v| {
-                        // leastload settings JSON → proto + TypedMessage.bytes
-                        if ty == "leastload" {
-                            leastload_settings_to_typed_message(v)
-                        } else {
-                            None
-                        }
-                    });
-                    (ty, settings)
+                    (ty, o.get("settings"))
                 },
                 _ => (String::new(), None),
             };
-            // Go router.go:35-41：ToLower；""→random；仅 4 个合法值，未知拒启。
+            // Go router.go:37-44：ToLower；""→random；仅 4 个合法值，未知拒启。
             strategy = strategy.to_ascii_lowercase();
             match strategy.as_str() {
                 "" => strategy = "random".to_string(),
@@ -1064,6 +1056,14 @@ fn parse_routing_json_to_proto_in(
                     )));
                 },
             }
+            // Go router.go:46-64：省略 settings 时 conf 层以 `{}` 解码成默认
+            // StrategyLeastLoadConfig 再 ToTypedMessage；字段类型错即 json.Unmarshal Err
+            // （infra/conf/loader.go:45-54）。生产 TypedMessage 为 None 一律拒启（lffvu）。
+            let strategy_settings = if strategy == "leastload" {
+                Some(leastload_settings_to_typed_message(settings_value)?)
+            } else {
+                None
+            };
             let selectors = json_string_list(b.get("selector"))?;
             if selectors.is_empty() {
                 // Go router.go:33-35：空 selector 列表拒启。
@@ -1326,56 +1326,126 @@ fn geodata_domain_rule_to_proto(
 /// rttb：JSON `strategy.settings`（leastload 调优参数）→ `StrategyLeastLoadConfig`
 /// proto bytes，再包成 `TypedMessage`。
 ///
-/// JSON 键对齐 Go `infra/conf/router_strategy.go:33-98`：`costs`/`baselines`/
-/// `expected`/`maxRTT`/`tolerance`（`expectedNodes` 为 Rust 旧方言别名保留）。
-/// `baselines`/`maxRTT` 接受 Go duration 字符串（`"400ms"`）或纳秒数字——
-/// 此前只认 `as_i64`，Go 文档式配置整体静默丢弃（cb0q）。
-/// 编码失败 → `None`（消费端走默认，避免 hard-error 阻断整个 balancer）。
+/// JSON 键对齐 Go `infra/conf/router_strategy.go:33-43`：`costs`/`baselines`/
+/// `expected`/`maxRTT`/`tolerance`（`expectedNodes` 为 Rust 旧方言别名保留）；
+/// 省略 settings（或 null）对齐 Go `infra/conf/router.go:46-50` 的 `{}` 默认。
+/// 字段类型错 / 非法 duration 返回带字段名的 Err（Go `encoding/json` 与
+/// `duration.go:18-32` 均拒绝这些输入，loader.go:45-54 上抛）。`baselines`/
+/// `maxRTT` 仍接受纳秒数字（既有 Rust 兼容面，Go duration 只收字符串）。
 fn leastload_settings_to_typed_message(
-    v: &serde_json::Value,
-) -> Option<xray_proto::xray::common::serial::TypedMessage> {
+    settings: Option<&serde_json::Value>,
+) -> Result<xray_proto::xray::common::serial::TypedMessage, WiringError> {
     use prost::Message;
     use xray_proto::xray::app::router::{StrategyLeastLoadConfig, StrategyWeight};
-    let obj = v.as_object()?;
+
     let mut cfg = StrategyLeastLoadConfig::default();
-    if let Some(arr) = obj.get("baselines").and_then(|x| x.as_array()) {
-        // Go router_strategy.go:92-98：非正值跳过。
-        cfg.baselines = arr.iter().filter_map(parse_duration_ns).filter(|&ns| ns > 0).collect();
-    }
-    // Go json 键 `expected`（router_strategy.go:39）；`expectedNodes` 为兼容别名。
-    if let Some(n) =
-        obj.get("expected").or_else(|| obj.get("expectedNodes")).and_then(|x| x.as_i64())
-    {
-        // Go router_strategy.go:85-87：负值归 0。
-        cfg.expected = n.clamp(0, i32::MAX as i64) as i32;
-    }
-    if let Some(ns) = obj.get("maxRTT").and_then(parse_duration_ns) {
-        // Go router_strategy.go:89-91：负值归 0。
-        cfg.max_rtt = ns.max(0);
-    }
-    if let Some(t) = obj.get("tolerance").and_then(|x| x.as_f64()) {
-        // Go router_strategy.go:78-83：clamp 到 [0, 1]。
-        cfg.tolerance = t.clamp(0.0, 1.0) as f32;
-    }
-    if let Some(arr) = obj.get("costs").and_then(|x| x.as_array()) {
-        cfg.costs = arr
-            .iter()
-            .filter_map(|c| {
-                let o = c.as_object()?;
-                Some(StrategyWeight {
-                    regexp: o.get("regexp").and_then(|v| v.as_bool()).unwrap_or(false),
-                    r#match: o.get("match").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    value: o.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+    let obj = match settings {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(o)) => Some(o),
+        Some(_) => {
+            return Err(WiringError::JsonParse("strategy.settings: expected JSON object".into()));
+        },
+    };
+    if let Some(obj) = obj {
+        if let Some(v) = obj.get("baselines").filter(|v| !v.is_null()) {
+            let arr = v.as_array().ok_or_else(|| {
+                WiringError::JsonParse("strategy.settings.baselines: expected array".into())
+            })?;
+            let parsed = arr
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    parse_duration_ns(item).ok_or_else(|| {
+                        WiringError::JsonParse(format!(
+                            "strategy.settings.baselines[{i}]: invalid duration"
+                        ))
+                    })
                 })
-            })
-            .collect();
+                .collect::<Result<Vec<_>, _>>()?;
+            // Go router_strategy.go:92-98：非正值跳过。
+            cfg.baselines = parsed.into_iter().filter(|&ns| ns > 0).collect();
+        }
+        // Go json 键 `expected`（router_strategy.go:39）；`expectedNodes` 为兼容别名。
+        let expected_key = if obj.contains_key("expected") { "expected" } else { "expectedNodes" };
+        if let Some(v) = obj.get(expected_key).filter(|v| !v.is_null()) {
+            let n = v.as_i64().ok_or_else(|| {
+                WiringError::JsonParse(format!(
+                    "strategy.settings.{expected_key}: expected integer"
+                ))
+            })?;
+            if n < i64::from(i32::MIN) || n > i64::from(i32::MAX) {
+                return Err(WiringError::JsonParse(format!(
+                    "strategy.settings.{expected_key}: integer out of int32 range ({n})"
+                )));
+            }
+            // Go router_strategy.go:84-87：负值归 0。
+            cfg.expected = n.clamp(0, i64::from(i32::MAX)) as i32;
+        }
+        if let Some(v) = obj.get("maxRTT").filter(|v| !v.is_null()) {
+            let ns = parse_duration_ns(v).ok_or_else(|| {
+                WiringError::JsonParse("strategy.settings.maxRTT: invalid duration".into())
+            })?;
+            // Go router_strategy.go:88-91：负值归 0。
+            cfg.max_rtt = ns.max(0);
+        }
+        if let Some(v) = obj.get("tolerance").filter(|v| !v.is_null()) {
+            let t = v.as_f64().ok_or_else(|| {
+                WiringError::JsonParse("strategy.settings.tolerance: expected number".into())
+            })?;
+            // Go router_strategy.go:77-83：clamp 到 [0, 1]。
+            cfg.tolerance = t.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(v) = obj.get("costs").filter(|v| !v.is_null()) {
+            let arr = v.as_array().ok_or_else(|| {
+                WiringError::JsonParse("strategy.settings.costs: expected array".into())
+            })?;
+            cfg.costs = arr
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let o = c.as_object().ok_or_else(|| {
+                        WiringError::JsonParse(format!(
+                            "strategy.settings.costs[{i}]: expected object"
+                        ))
+                    })?;
+                    let regexp = match o.get("regexp").filter(|v| !v.is_null()) {
+                        None => false,
+                        Some(v) => v.as_bool().ok_or_else(|| {
+                            WiringError::JsonParse(format!(
+                                "strategy.settings.costs[{i}].regexp: expected bool"
+                            ))
+                        })?,
+                    };
+                    let r#match = match o.get("match").filter(|v| !v.is_null()) {
+                        None => String::new(),
+                        Some(v) => v
+                            .as_str()
+                            .ok_or_else(|| {
+                                WiringError::JsonParse(format!(
+                                    "strategy.settings.costs[{i}].match: expected string"
+                                ))
+                            })?
+                            .to_string(),
+                    };
+                    let value = match o.get("value").filter(|v| !v.is_null()) {
+                        None => 0.0,
+                        Some(v) => v.as_f64().ok_or_else(|| {
+                            WiringError::JsonParse(format!(
+                                "strategy.settings.costs[{i}].value: expected number"
+                            ))
+                        })? as f32,
+                    };
+                    Ok(StrategyWeight { regexp, r#match, value })
+                })
+                .collect::<Result<Vec<_>, WiringError>>()?;
+        }
     }
     let mut buf = Vec::with_capacity(cfg.encoded_len());
-    if prost::Message::encode(&cfg, &mut buf).is_err() {
-        return None;
-    }
-    Some(xray_proto::xray::common::serial::TypedMessage {
-        r#type: "xray.app.router.StrategyLeastLoadConfig".to_string(),
+    cfg.encode(&mut buf).map_err(|e| {
+        WiringError::JsonParse(format!("strategy.settings: encode StrategyLeastLoadConfig: {e}"))
+    })?;
+    Ok(xray_proto::xray::common::serial::TypedMessage {
+        r#type: xray_app_router::strategy_leastload::LEASTLOAD_CONFIG_TYPE_URL.to_string(),
         value: buf,
     })
 }
@@ -1385,7 +1455,8 @@ fn leastload_settings_to_typed_message(
 /// 记为 `us`）。无法解析 → `None`。
 fn parse_duration_ns(v: &serde_json::Value) -> Option<i64> {
     match v {
-        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        // 仅整数纳秒数字；浮点截断会静默改阈值（Go duration 字段本身只收字符串）。
+        serde_json::Value::Number(n) => n.as_i64(),
         serde_json::Value::String(s) => parse_go_duration_str(s),
         _ => None,
     }
@@ -1748,6 +1819,66 @@ mod tests {
         assert_eq!(decoded.max_rtt, 1_000_000_000);
         // Go router_strategy.go:81-83：tolerance clamp 到 1。
         assert!((decoded.tolerance - 1.0).abs() < 1e-5, "tolerance 必须 clamp 到 [0,1]");
+    }
+
+    #[test]
+    fn parse_routing_json_leastload_missing_settings_defaults_like_go() {
+        // Go infra/conf/router.go:46-64：省略 settings = `{}` → 默认
+        // StrategyLeastLoadConfig 的 TypedMessage（合法配置，不是缺参错误）。
+        use prost::Message;
+        let json = br#"{
+            "balancers":[{
+                "tag":"bl",
+                "selector":["a"],
+                "strategy":{"type":"leastload"}
+            }]
+        }"#;
+        let cfg = parse_routing_json_to_proto(json).expect("omitted settings is valid Go config");
+        let ts = cfg.balancing_rule[0].strategy_settings.as_ref().expect("settings must be Some");
+        assert_eq!(ts.r#type, xray_app_router::strategy_leastload::LEASTLOAD_CONFIG_TYPE_URL);
+        let decoded =
+            xray_proto::xray::app::router::StrategyLeastLoadConfig::decode(ts.value.as_slice())
+                .expect("decode");
+        assert!(decoded.costs.is_empty());
+        assert!(decoded.baselines.is_empty());
+        assert_eq!(decoded.expected, 0);
+        assert_eq!(decoded.max_rtt, 0);
+        assert_eq!(decoded.tolerance, 0.0);
+
+        // 端到端：wiring 公开装配入口（带 observer）接受该合法配置。
+        let obs = Arc::new(xray_app_router::MemoryObservationProvider::new());
+        build_router_adapter_from_json_with_ohm(json, Arc::new(SimpleOhm::new()), Some(obs))
+            .expect("leastload without settings must build");
+    }
+
+    #[test]
+    fn parse_routing_json_leastload_invalid_settings_types_error() {
+        // Go loader.go:45-54 json.Unmarshal 字段类型错即 Err + 字段名定位。
+        let cases = [
+            (r#"5"#, "strategy.settings", "object"),
+            (r#"{"baselines":"1s"}"#, "strategy.settings.baselines", "array"),
+            (r#"{"baselines":["bogus"]}"#, "strategy.settings.baselines[0]", "duration"),
+            (r#"{"baselines":[1.5]}"#, "strategy.settings.baselines[0]", "duration"),
+            (r#"{"expected":"2"}"#, "strategy.settings.expected", "integer"),
+            (r#"{"expected":1.5}"#, "strategy.settings.expected", "integer"),
+            (r#"{"maxRTT":true}"#, "strategy.settings.maxRTT", "duration"),
+            (r#"{"tolerance":"0.5"}"#, "strategy.settings.tolerance", "number"),
+            (r#"{"costs":{}}"#, "strategy.settings.costs", "array"),
+            (r#"{"costs":[5]}"#, "strategy.settings.costs[0]", "object"),
+            (r#"{"costs":[{"match":1}]}"#, "strategy.settings.costs[0].match", "string"),
+            (r#"{"costs":[{"regexp":"yes"}]}"#, "strategy.settings.costs[0].regexp", "bool"),
+            (r#"{"costs":[{"value":"x"}]}"#, "strategy.settings.costs[0].value", "number"),
+        ];
+        for (settings, field, hint) in cases {
+            let json = format!(
+                r#"{{"balancers":[{{"tag":"bl","selector":["a"],"strategy":{{"type":"leastload","settings":{settings}}}}}]}}"#
+            );
+            let err = parse_routing_json_to_proto(json.as_bytes())
+                .expect_err(&format!("settings {settings} must be rejected"));
+            let msg = err.to_string();
+            assert!(msg.contains(field), "{settings}: error must name {field}, got: {msg}");
+            assert!(msg.contains(hint), "{settings}: error must hint {hint}, got: {msg}");
+        }
     }
 
     #[test]

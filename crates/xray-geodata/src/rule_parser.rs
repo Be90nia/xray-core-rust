@@ -8,7 +8,8 @@
 //! - `geosite:XX` → 从默认 geosite.dat 加载域名
 //! - `ext:file:code` / `ext-ip:file:code` → 从指定文件加载 IP
 //! - `ext-domain:file:code` → 从指定文件加载域名
-//! - `!` 前缀 → 反转匹配（可叠加，每多一个 `!` 反转一次）
+//! - `!` 前缀 → 仅 IP 规则支持反转匹配（可叠加，每多一个 `!` 反转一次）； 域名规则不剥离
+//!   `!`（`DomainRule` 无 reverse 字段，Go `common/geodata/rule_parser.go:135-192` 同）
 //! - CIDR 格式 → 自定义 IP 规则
 //! - `regexp:/domain:/full:/keyword:/dotless:` → 自定义域名规则
 
@@ -118,6 +119,11 @@ pub fn parse_ip_rules(rules: &[String], datadir: &Path) -> Result<Vec<IpRule>, R
 
 /// 解析单条域名规则。
 ///
+/// 对齐 Go `common/geodata/rule_parser.go:135-158` `ParseDomainRule`：域名规则
+/// **不**剥离前导 `!`（`cutReversePrefix` 只服务 IP 规则，见 `:22` / `:52-59`；
+/// protobuf `DomainRule` 无 reverse 字段）。`!domain:foo.com` / `!foo.com` 落
+/// [`parse_custom_domain_rule`] 按字面值保留。
+///
 /// - `geosite:XX` → 转为 `ext:geosite.dat:XX`
 /// - `ext:` / `ext-domain:` → `parse_geo_site_rule`
 /// - 其他 → [`parse_custom_domain_rule`]
@@ -126,7 +132,6 @@ pub fn parse_domain_rule(
     default_type: DomainType,
     datadir: &Path,
 ) -> Result<DomainRule, RuleParserError> {
-    let (rule, _) = cut_reverse_prefix(rule);
     if let Some(code) = rule.strip_prefix("geosite:") {
         let expanded = format!("ext:{}:{}", DEFAULT_GEOSITE_DAT, code);
         parse_geo_site_rule(&expanded, datadir)
@@ -484,6 +489,42 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bd zp1cd / GH #674：Go `ParseDomainRule` 不剥离域名规则前导 `!`
+    /// （`common/geodata/rule_parser.go:135-158`）；反例是旧 Rust 丢弃 reverse
+    /// 位后把 `!domain:example.com` 改写成正向 domain 规则。
+    #[test]
+    fn parse_domain_rule_preserves_leading_bang_like_go() {
+        let dir = Path::new("/nonexistent");
+        // Go：前导 `!` 使前缀均不匹配 → 落默认分支，类型=default_type，值=原文。
+        for (raw, default_type) in [
+            ("!example.com", DomainType::Substr),
+            ("!domain:example.com", DomainType::Substr),
+            ("!!full:example.com", DomainType::Full),
+            ("!geosite:CN", DomainType::Substr),
+        ] {
+            let parsed = parse_domain_rule(raw, default_type, dir).unwrap();
+            match parsed.value {
+                Some(DomainRuleValue::Custom(d)) => {
+                    assert_eq!(d.value, raw, "{raw}: 前导 ! 必须按字面保留");
+                    assert_eq!(
+                        d.r#type, default_type as i32,
+                        "{raw}: 不得被改写为 domain/full/geosite 规则"
+                    );
+                },
+                other => panic!("{raw}: 期望默认类型 Custom，得 {other:?}"),
+            }
+        }
+        // 对照：正向前缀仍按 Go 解析（domain: → Domain，剥前缀）。
+        let positive = parse_domain_rule("domain:example.com", DomainType::Substr, dir).unwrap();
+        match positive.value {
+            Some(DomainRuleValue::Custom(d)) => {
+                assert_eq!(d.r#type, DomainType::Domain as i32);
+                assert_eq!(d.value, "example.com");
+            },
+            other => panic!("期望 Custom，得 {other:?}"),
+        }
     }
 
     #[test]
