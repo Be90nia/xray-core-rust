@@ -105,7 +105,7 @@ impl DoqNameServer {
         // 不解析；域名留到拨号期，与 DoT/TCP 同语义）。
         let dest = Destination::udp(ns.address.clone(), Port::new(ns.port));
         let timeout_dur = if ns.timeout_ms > 0 {
-            Duration::from_millis(u64::from(ns.timeout_ms))
+            Duration::from_millis(ns.timeout_ms)
         } else {
             Duration::from_millis(4000)
         };

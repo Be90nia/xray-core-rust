@@ -98,7 +98,7 @@ impl TcpNameServer {
     pub fn from_config(ns: &NameServerConfig) -> Result<Box<dyn Server>, DnsError> {
         let dest = Destination::tcp(ns.address.clone(), Port::new(ns.port));
         let timeout_dur = if ns.timeout_ms > 0 {
-            Duration::from_millis(u64::from(ns.timeout_ms))
+            Duration::from_millis(ns.timeout_ms)
         } else {
             Duration::from_millis(4000)
         };
