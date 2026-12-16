@@ -209,6 +209,15 @@ impl DnsAppConfig {
     /// 不可构造的 nameserver（如域名地址）被跳过并告警，而非让整个 dns feature
     /// 注册失败——保持 Go 的「尽力而为」语义。
     pub fn build(self) -> Result<DnsServiceConfig, DnsError> {
+        self.build_with_system_hosts_path(&crate::hosts::system_hosts_path())
+    }
+
+    /// 同 [`build`](Self::build)，但系统 hosts 文件路径可注入（测试/嵌入缝，不依赖
+    /// 宿主真实 hosts 文件）。`useSystemHosts=false` 时不访问该路径。
+    pub fn build_with_system_hosts_path(
+        self,
+        system_hosts_path: &std::path::Path,
+    ) -> Result<DnsServiceConfig, DnsError> {
         // alwc：未知键不得静默丢弃——顶层 + 逐 server 聚合成一条 warn。
         // 已知键（含 serde alias `timeout`、Rust 扩展 actPrior/actUnprior/policyID/
         // negativeTtlSecs）已被字段消费，不会进入 unknown_keys。
@@ -359,9 +368,10 @@ impl DnsAppConfig {
         };
 
         let mut mappings = parse_hosts(&self.hosts, &datadir, &loader)?;
-        // 98g：useSystemHosts → 系统 hosts 合并（对应 Go readSystemHosts）
+        // 98g：useSystemHosts → 系统 hosts 合并（对应 Go readSystemHosts）。
+        // GH #260：读失败必须传播（不再静默当空表）。
         if self.use_system_hosts.unwrap_or(false) {
-            mappings.extend(crate::hosts::read_system_hosts());
+            mappings.extend(crate::hosts::read_system_hosts_from_path(system_hosts_path)?);
         }
         let hosts = StaticHosts::new(mappings)?;
 
@@ -805,6 +815,46 @@ mod tests {
         assert_eq!(built.query_strategy, QueryStrategy::UseIp);
         assert!(!built.disable_fallback);
         assert!(built.tag.starts_with("xray.system."));
+    }
+
+    /// GH #260：useSystemHosts 启用时不可读/缺失 hosts 文件 → build Err（保留路径与原因）。
+    /// 关闭时不访问该路径（注入不存在路径仍成功）。
+    #[test]
+    fn build_system_hosts_error_propagation_and_opt_out() {
+        let dir = std::env::temp_dir().join(format!("xray-dns-conf-hosts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("no-such-hosts");
+
+        let cfg: DnsAppConfig =
+            serde_json::from_str(r#"{"servers":[{"address":"8.8.8.8"}],"useSystemHosts":true}"#)
+                .unwrap();
+        let err = cfg
+            .build_with_system_hosts_path(&missing)
+            .map(|_| ())
+            .expect_err("missing hosts must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("failed to read system hosts"), "unexpected error: {msg}");
+        assert!(msg.contains(&missing.display().to_string()), "error must name path: {msg}");
+
+        let off: DnsAppConfig =
+            serde_json::from_str(r#"{"servers":[{"address":"8.8.8.8"}],"useSystemHosts":false}"#)
+                .unwrap();
+        assert!(off.build_with_system_hosts_path(&missing).is_ok(), "disabled must not touch fs");
+
+        let hosts_file = dir.join("hosts");
+        std::fs::write(&hosts_file, "10.9.8.7 sys.example.test\n").unwrap();
+        let on: DnsAppConfig =
+            serde_json::from_str(r#"{"servers":[{"address":"8.8.8.8"}],"useSystemHosts":true}"#)
+                .unwrap();
+        let built = on.build_with_system_hosts_path(&hosts_file).expect("readable file builds");
+        let looked_up = built
+            .hosts
+            .lookup("sys.example.test", crate::config::IpOption::all())
+            .unwrap()
+            .expect("system host mapping present");
+        assert_eq!(looked_up.len(), 1, "system hosts loaded into StaticHosts");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

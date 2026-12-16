@@ -30,7 +30,7 @@ use xray_frame::{
 
 use crate::{
     config::MemoryAccount,
-    fallback::{Fallback, FallbackPolicy},
+    fallback::{Fallback, FallbackPolicy, validate_fallback_path, validate_fallback_xver},
     server::TrojanServer,
     validator::{MemoryUser, Validator},
 };
@@ -257,11 +257,28 @@ fn parse_fallbacks(
         return Ok(None);
     };
     let mut list = Vec::with_capacity(fbs.len());
-    for fb in fbs {
+    for (i, fb) in fbs.iter().enumerate() {
         let name = fb.get("name").and_then(|x| x.as_str()).unwrap_or("").into();
         let alpn = fb.get("alpn").and_then(|x| x.as_str()).unwrap_or("").into();
-        let path = fb.get("path").and_then(|x| x.as_str()).unwrap_or("").into();
-        let xver = fb.get("xver").and_then(|x| x.as_u64()).unwrap_or(0);
+        let path = match fb.get("path") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => {
+                return Err(PluginError::Other(
+                    format!(r#"Trojan fallbacks[{i}]: invalid "path" (need string)"#).into(),
+                ));
+            },
+        };
+        validate_fallback_path(&path).map_err(|e| PluginError::Other(e.to_string().into()))?;
+        let xver_raw = match fb.get("xver") {
+            None | Some(serde_json::Value::Null) => 0u64,
+            Some(x) => x.as_u64().ok_or_else(|| {
+                PluginError::Other(
+                    format!(r#"Trojan fallbacks[{i}]: invalid "xver" (need unsigned integer)"#)
+                        .into(),
+                )
+            })?,
+        };
         let mut dest = match fb.get("dest") {
             Some(serde_json::Value::Number(n)) => n.to_string(),
             Some(serde_json::Value::String(s)) => s.clone(),
@@ -285,9 +302,11 @@ fn parse_fallbacks(
         }
         if fb_type.is_empty() {
             return Err(PluginError::Other(
-                r#"trojan fallbacks: please fill in a valid value for every "dest""#.into(),
+                r#"Trojan fallbacks: please fill in a valid value for every "dest""#.into(),
             ));
         }
+        let xver = validate_fallback_xver(xver_raw)
+            .map_err(|e| PluginError::Other(e.to_string().into()))?;
         list.push(Fallback { name, alpn, path, r#type: fb_type, dest, xver });
     }
     if list.is_empty() { Ok(None) } else { Ok(Some(FallbackPolicy::from_list(&list))) }
@@ -500,6 +519,40 @@ mod tests {
             err.to_string().contains(r#"please fill in a valid value for every "dest""#),
             "实际: {err}"
         );
+    }
+
+    /// GH #580：fallback `path` 必须空或以 `/` 开头；`xver` 仅 0/1/2
+    /// （Go `infra/conf/trojan.go:175,200`）。
+    #[test]
+    fn fallback_path_and_xver_validated() {
+        for xver in [0u64, 1, 2] {
+            let section = json!({ "fallbacks": [{ "dest": 8080, "xver": xver }] });
+            let (_, fbs) = parse_server_section(&section).expect("valid xver accepted");
+            assert_eq!(fbs.expect("fallbacks").decide("", "", "").unwrap().xver, xver as u8);
+        }
+        let section = json!({ "fallbacks": [{ "dest": 8080, "path": "/ws" }] });
+        let (_, fbs) = parse_server_section(&section).expect("slash path accepted");
+        assert_eq!(fbs.expect("fallbacks").decide("", "", "/ws").unwrap().path, "/ws");
+
+        for path in ["ws", "foo", " ws"] {
+            let section = json!({ "fallbacks": [{ "dest": 8080, "path": path }] });
+            let err = parse_server_section(&section).expect_err("non-slash path must reject");
+            assert!(err.to_string().contains(r#""path" must be empty or start with "/""#), "{err}");
+        }
+        for xver in [3u64, 255, 256, u64::MAX] {
+            let section = json!({ "fallbacks": [{ "dest": 8080, "xver": xver }] });
+            let err = parse_server_section(&section).expect_err("xver > 2 must reject");
+            assert!(
+                err.to_string().contains(r#""xver" only accepts 0, 1, 2"#),
+                "xver={xver}: {err}"
+            );
+        }
+        for bad_xver in [json!(-1), json!("1"), json!(1.5)] {
+            let section = json!({ "fallbacks": [{ "dest": 8080, "xver": bad_xver }] });
+            assert!(parse_server_section(&section).is_err(), "xver={bad_xver} must reject");
+        }
+        let section = json!({ "fallbacks": [{ "dest": 8080, "path": 123 }] });
+        assert!(parse_server_section(&section).is_err(), "non-string path must reject");
     }
 
     #[test]

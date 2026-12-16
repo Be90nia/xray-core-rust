@@ -605,6 +605,7 @@ fn clone_dns_err(e: &DnsError) -> DnsError {
         DnsError::WireFormat(s) => DnsError::WireFormat(s.clone()),
         DnsError::SkipDnsServer(s) => DnsError::SkipDnsServer(s.clone()),
         DnsError::SystemResolve(s) => DnsError::SystemResolve(s.clone()),
+        DnsError::HostsLoad(e) => DnsError::HostsLoad(e.clone()),
     }
 }
 

@@ -177,7 +177,7 @@ impl ServerConfig {
     pub fn from_proto(p: ProtoServerConfig) -> Result<Self> {
         Ok(Self {
             users: p.users.iter().map(MemoryUser::from_proto_user).collect::<Result<_>>()?,
-            fallbacks: p.fallbacks.into_iter().map(Fallback::from_proto).collect(),
+            fallbacks: p.fallbacks.into_iter().map(Fallback::from_proto).collect::<Result<_>>()?,
         })
     }
 
@@ -314,6 +314,29 @@ mod tests {
         assert_eq!(p.fallbacks[0].xver, 2);
         // 双向 round-trip
         assert_eq!(ServerConfig::from_proto(p).unwrap(), cfg);
+    }
+
+    #[test]
+    fn server_config_from_proto_rejects_bad_fallback() {
+        // GH #580：proto fallback 的 path/xver 同样校验（不静默截断/接受）。
+        let good = Fallback {
+            name: String::new(),
+            alpn: String::new(),
+            path: "/ws".into(),
+            r#type: "tcp".into(),
+            dest: "127.0.0.1:80".into(),
+            xver: 2,
+        };
+        let p = ProtoServerConfig { users: vec![], fallbacks: vec![good.to_proto()] };
+        assert!(ServerConfig::from_proto(p).is_ok());
+
+        for (path, xver) in [("ws", 0u64), ("/ws", 3)] {
+            let mut fb = good.to_proto();
+            fb.path = path.into();
+            fb.xver = xver;
+            let p = ProtoServerConfig { users: vec![], fallbacks: vec![fb] };
+            assert!(ServerConfig::from_proto(p).is_err(), "path={path} xver={xver}");
+        }
     }
 
     #[test]

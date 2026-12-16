@@ -83,7 +83,7 @@ use xray_proxy_ss::config::MemoryAccount as SsConfigMemoryAccount;
 use xray_proxy_ss::{CipherType as SsCipherType, SsInbound};
 use xray_proxy_trojan::{
     MemoryAccount as TrojanMemoryAccount, MemoryUser as TrojanMemoryUser,
-    fallback::{Fallback, FallbackPolicy},
+    fallback::{Fallback, FallbackPolicy, validate_fallback_path, validate_fallback_xver},
 };
 #[cfg(any(
     target_os = "linux",
@@ -5969,11 +5969,30 @@ pub(crate) fn build_trojan_fallbacks(
         return Ok(None);
     };
     let mut list = Vec::with_capacity(fbs.len());
-    for fb in fbs {
+    for (i, fb) in fbs.iter().enumerate() {
         let name = fb.get("name").and_then(|x| x.as_str()).unwrap_or("").into();
         let alpn = fb.get("alpn").and_then(|x| x.as_str()).unwrap_or("").into();
-        let path = fb.get("path").and_then(|x| x.as_str()).unwrap_or("").into();
-        let xver = fb.get("xver").and_then(|x| x.as_u64()).unwrap_or(0);
+        let path = match fb.get("path") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(r#"Trojan fallbacks[{i}]: invalid "path" (need string)"#),
+                ));
+            },
+        };
+        validate_fallback_path(&path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let xver_raw = match fb.get("xver") {
+            None | Some(serde_json::Value::Null) => 0u64,
+            Some(x) => x.as_u64().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(r#"Trojan fallbacks[{i}]: invalid "xver" (need unsigned integer)"#),
+                )
+            })?,
+        };
         let mut dest = match fb.get("dest") {
             Some(serde_json::Value::Number(n)) => n.to_string(),
             Some(serde_json::Value::String(s)) => s.clone(),
@@ -5998,9 +6017,11 @@ pub(crate) fn build_trojan_fallbacks(
         if fb_type.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                r#"trojan fallbacks: please fill in a valid value for every "dest""#,
+                r#"Trojan fallbacks: please fill in a valid value for every "dest""#,
             ));
         }
+        let xver = validate_fallback_xver(xver_raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         list.push(Fallback { name, alpn, path, r#type: fb_type, dest, xver });
     }
     if list.is_empty() { Ok(None) } else { Ok(Some(FallbackPolicy::from_list(&list))) }
@@ -14667,6 +14688,38 @@ mod tests {
         assert_eq!(fb.dest, "127.0.0.1:8080");
         assert_eq!(fb.r#type, "tcp");
         assert_eq!(fb.xver, 1);
+    }
+
+    /// GH #580：fallback `path` 必须空或以 `/` 开头；`xver` 仅 0/1/2
+    /// （Go `infra/conf/trojan.go:175,200`），畸形配置 Err 点名。
+    #[test]
+    fn build_trojan_fallbacks_validates_path_and_xver() {
+        for xver in [0u64, 1, 2] {
+            let settings = serde_json::json!({ "fallbacks": [{ "dest": 8080, "xver": xver }] });
+            let data = serde_json::to_vec(&settings).unwrap();
+            let policy = super::build_trojan_fallbacks(&data).unwrap().expect("fallback");
+            assert_eq!(policy.decide("", "", "").unwrap().xver, xver as u8);
+        }
+        let settings = serde_json::json!({ "fallbacks": [{ "dest": 8080, "path": "/ws" }] });
+        let data = serde_json::to_vec(&settings).unwrap();
+        let policy = super::build_trojan_fallbacks(&data).unwrap().expect("fallback");
+        assert_eq!(policy.decide("", "", "/ws").unwrap().path, "/ws");
+
+        for path in ["ws", "foo", " ws"] {
+            let settings = serde_json::json!({ "fallbacks": [{ "dest": 8080, "path": path }] });
+            let data = serde_json::to_vec(&settings).unwrap();
+            let err = super::build_trojan_fallbacks(&data).unwrap_err();
+            assert!(err.to_string().contains(r#""path" must be empty or start with "/""#), "{err}");
+        }
+        for xver in [3u64, 255, 256, u64::MAX] {
+            let settings = serde_json::json!({ "fallbacks": [{ "dest": 8080, "xver": xver }] });
+            let data = serde_json::to_vec(&settings).unwrap();
+            let err = super::build_trojan_fallbacks(&data).unwrap_err();
+            assert!(err.to_string().contains(r#""xver" only accepts 0, 1, 2"#), "{err}");
+        }
+        let settings = serde_json::json!({ "fallbacks": [{ "dest": 8080, "xver": "1" }] });
+        let data = serde_json::to_vec(&settings).unwrap();
+        assert!(super::build_trojan_fallbacks(&data).is_err());
     }
 
     /// Go trojan.go:180-186：`@@` 前缀 + type 缺省 → unix + 抽象套接字 padding。

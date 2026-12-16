@@ -682,9 +682,7 @@ async fn handle_trojan_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
                          alpn={tls_alpn} path={path}",
                         fb.dest, fb.xver
                     ));
-                    if let Err(e) =
-                        do_fallback(recorder, &fb.dest, fb.xver as u8, peer, local).await
-                    {
+                    if let Err(e) = do_fallback(recorder, &fb.dest, fb.xver, peer, local).await {
                         SERVER_LOG.warn(format!("fallback failed peer={peer} error={e}"));
                     }
                 }

@@ -75,6 +75,10 @@ pub enum DnsError {
     /// 系统 DNS 解析失败（hickory-resolver 错误）。
     #[error("system dns resolution failed: {0}")]
     SystemResolve(String),
+
+    /// 系统 hosts 文件加载失败（`useSystemHosts` 启用时 fail-visible，保留路径与 I/O 原因）。
+    #[error(transparent)]
+    HostsLoad(#[from] crate::hosts::HostsLoadError),
 }
 
 impl DnsError {
