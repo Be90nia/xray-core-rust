@@ -9,7 +9,8 @@
 //! [`set_dialer_proxy_hook`]）+ Happy Eyeballs 竞争拨号（bd 0ko，
 //! [`crate::happy_eyeballs`]）+ LookupForIP/checkAddressPortStrategy/
 //! dns.Client 注入（bd 5y8，[`lookup_for_ip`] /
-//! [`check_address_port_strategy`] / [`init_system_dialer`]）。仍留待办：
+//! [`check_address_port_strategy`]；GH #712 起 DNS 客户端随 Instance 作用域 /
+//! [`DialContext`] 传递，不再写进程级全局槽）。仍留待办：
 //!
 //! - UDP 拨号（tokio UdpSocket + PacketConnWrapper）
 //! - Go dialer.go:253-255 freedom-UDP 动态策略（GetDynamicStrategy，需会话上下文）
@@ -604,6 +605,17 @@ tokio::task_local! {
     pub static DIALER_PROXY_CHAIN: Vec<String>;
 }
 
+tokio::task_local! {
+    /// 当前拨号所属 Instance 的系统 DNS 客户端（GH #712）。
+    ///
+    /// xray-core 在本实例 outbound handler 的 dispatch future 上 `scope` 本值：
+    /// 作用域内 **Some/None 都是权威**——`None` = 本实例无客户端（`lookup_for_ip`
+    /// 报 "DNS client not initialized"），不得回退进程级兼容槽（那会借到别的
+    /// 实例/测试的解析器）。不在任何实例作用域内（直连调用/测试）才退回
+    /// 进程级 `DNS_CLIENT` 兼容槽。与 [`DIALER_PROXY`] 同款作用域语义。
+    pub static SYSTEM_DNS_CLIENT: Option<Arc<dyn DnsClient>>;
+}
+
 /// DialerProxy 单链深度预算：32 跳（#555）。
 ///
 /// 静态配置环已在装配期拒启（`xray-core::outbound::validate_dialer_proxy_chain`），
@@ -680,13 +692,15 @@ impl DialerProxyChain {
 pub struct DialContext {
     hook: Option<DialerProxyHook>,
     chain: DialerProxyChain,
+    /// 拥有本操作的实例 DNS 客户端；`None` 表示未注入（显式上下文不回退环境槽）。
+    dns_client: Option<Arc<dyn DnsClient>>,
 }
 
 impl DialContext {
     /// 顶层操作的上下文：`hook` = 拥有本操作的实例钩子（`None` = 未装）。
     #[must_use]
     pub fn new(hook: Option<DialerProxyHook>) -> Self {
-        Self { hook, chain: DialerProxyChain::new() }
+        Self { hook, chain: DialerProxyChain::new(), dns_client: None }
     }
 
     /// 无钩子的直连上下文：dialerProxy 拨号失败，不读进程级兼容槽。
@@ -707,6 +721,19 @@ impl DialContext {
         &self.chain
     }
 
+    /// 拥有本操作的实例 DNS 客户端（DomainStrategy 预解析数据源，GH #712）。
+    #[must_use]
+    pub fn dns_client(&self) -> Option<&Arc<dyn DnsClient>> {
+        self.dns_client.as_ref()
+    }
+
+    /// 显式绑定拥有本操作的实例 DNS 客户端。
+    #[must_use]
+    pub fn with_dns_client(mut self, dns_client: Option<Arc<dyn DnsClient>>) -> Self {
+        self.dns_client = dns_client;
+        self
+    }
+
     /// 显式续链（上层已校验并追加过上跳 tag 时用）。
     #[must_use]
     pub fn with_chain(mut self, chain: DialerProxyChain) -> Self {
@@ -714,8 +741,8 @@ impl DialContext {
         self
     }
 
-    /// 兼容入口的环境态视图：实例钩子取 dispatch scope（无 scope 才退回进程级
-    /// 兼容槽），链取 [`DIALER_PROXY_CHAIN`] 作用域。
+    /// 兼容入口的环境态视图：实例钩子/系统 DNS 客户端取 dispatch scope（无
+    /// scope 才退回进程级兼容槽），链取 [`DIALER_PROXY_CHAIN`] 作用域。
     fn from_ambient() -> Self {
         let hook = match DIALER_PROXY.try_with(Clone::clone) {
             Ok(scoped) => scoped,
@@ -725,7 +752,11 @@ impl DialContext {
             .try_with(Clone::clone)
             .map(DialerProxyChain::resume)
             .unwrap_or_default();
-        Self { hook, chain }
+        let dns_client = match SYSTEM_DNS_CLIENT.try_with(Clone::clone) {
+            Ok(scoped) => scoped,
+            Err(_) => DNS_CLIENT.read().clone(),
+        };
+        Self { hook, chain, dns_client }
     }
 }
 
@@ -733,6 +764,7 @@ impl std::fmt::Debug for DialContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DialContext")
             .field("has_hook", &self.hook.is_some())
+            .field("has_dns_client", &self.dns_client.is_some())
             .field("chain", &self.chain.path())
             .finish()
     }
@@ -773,27 +805,28 @@ pub fn clear_dialer_proxy_hook() {
 
 // ===== LookupForIP（bd 5y8，Go dialer.go:87-109）=====
 
-/// 全局 DNS 客户端。对应 Go dialer.go:82-85 的包级 `dnsClient`（由
-/// `InitSystemDialer(dc dns.Client, ...)` 注入）。回调注入而非直接依赖
-/// xray-app-dns（依赖方向：app-dns → transport，反向成环）。
+/// 进程级 DNS 客户端兼容槽（GH #712 起**不在 Instance 装配路径写入**）。
+///
+/// 只服务无 Instance 作用域（[`SYSTEM_DNS_CLIENT`] 未 scope）的直连调用与测试
+/// 隔离；Instance 的解析器由 `Instance::new_from_built` 持有并经实例作用域 /
+/// [`DialContext`] 传递——构造/关闭实例不读不写本槽，多实例互不覆盖。
 static DNS_CLIENT: parking_lot::RwLock<Option<Arc<dyn DnsClient>>> = parking_lot::RwLock::new(None);
 
-/// 注入全局 DNS 客户端。对应 Go `InitSystemDialer` 的 `dnsClient = dc`。
-/// `None` 清除（测试隔离）。
+/// 注入进程级兼容槽 DNS 客户端（仅测试隔离/无实例直连用；`None` 清除）。
 pub fn set_dns_client(client: Option<Arc<dyn DnsClient>>) {
     *DNS_CLIENT.write() = client;
 }
 
+/// 环境态解析客户端：实例作用域内 Some/None 权威，作用域外退回兼容槽。
 fn dns_client() -> Option<Arc<dyn DnsClient>> {
-    DNS_CLIENT.read().clone()
+    match SYSTEM_DNS_CLIENT.try_with(Clone::clone) {
+        Ok(scoped) => scoped,
+        Err(_) => DNS_CLIENT.read().clone(),
+    }
 }
 
-/// DomainStrategy 感知的 DNS 解析。对应 Go `LookupForIP`（dialer.go:87-109）：
-///
-/// - IPOption 的 v4/v6 使能按 strategy 的 prefer 列 + `local_addr` 家族共同决定
-///   （dialer.go:92-95）；`local_addr == None` 时不受家族约束。
-/// - 首查空/错 + 有回退家族 + 无 `local_addr` → 按 fallback 家族重查（dialer.go:96-103）。
-/// - 成功但 0 IP → `EmptyResponse` 错误（dialer.go:105-107）。
+/// DomainStrategy 感知的 DNS 解析（环境态入口）。对应 Go `LookupForIP`
+/// （dialer.go:87-109）。解析策略见 [`lookup_for_ip_with`]。
 ///
 /// # Errors
 /// - DNS 客户端未注入（Go "DNS client not initialized"）
@@ -803,7 +836,28 @@ pub async fn lookup_for_ip(
     strategy: DomainStrategy,
     local_addr: Option<IpAddr>,
 ) -> io::Result<Vec<IpAddr>> {
-    let Some(client) = dns_client() else {
+    let client = dns_client();
+    lookup_for_ip_with(client.as_deref(), domain, strategy, local_addr).await
+}
+
+/// DomainStrategy 感知的 DNS 解析（显式客户端入口）。对应 Go `LookupForIP`
+/// （dialer.go:87-109）：
+///
+/// - IPOption 的 v4/v6 使能按 strategy 的 prefer 列 + `local_addr` 家族共同决定
+///   （dialer.go:92-95）；`local_addr == None` 时不受家族约束。
+/// - 首查空/错 + 有回退家族 + 无 `local_addr` → 按 fallback 家族重查（dialer.go:96-103）。
+/// - 成功但 0 IP → `EmptyResponse` 错误（dialer.go:105-107）。
+///
+/// # Errors
+/// - `client == None`（未注入，Go "DNS client not initialized"）
+/// - 底层解析错误 / 空响应
+pub async fn lookup_for_ip_with(
+    client: Option<&dyn DnsClient>,
+    domain: &str,
+    strategy: DomainStrategy,
+    local_addr: Option<IpAddr>,
+) -> io::Result<Vec<IpAddr>> {
+    let Some(client) = client else {
         return Err(io::Error::other("DNS client not initialized"));
     };
 
@@ -1127,7 +1181,8 @@ pub async fn dial_system_with_context(
         let strategy = sockopt.domain_strategy;
         let Address::Domain(domain) = dest.address() else { unreachable!("is_domain 已保证") };
         let domain = domain.clone();
-        match lookup_for_ip(&domain, strategy, src.map(|s| s.ip())).await {
+        let dns_client = ctx.dns_client().map(|c| &**c);
+        match lookup_for_ip_with(dns_client, &domain, strategy, src.map(|s| s.ip())).await {
             Ok(ips) => {
                 let he = sockopt.happy_eyeballs.as_ref();
                 let he_eligible = dest.network() == Network::TCP
@@ -2328,6 +2383,53 @@ mod tests {
         set_dns_client(None);
     }
 
+    /// GH #712：实例作用域内的 DNS 客户端**权威**——Some 覆盖进程级兼容槽，
+    /// None 不得回退兼容槽（防跨实例借解析器）；显式 ctx 也不读环境态。
+    #[tokio::test]
+    async fn scoped_dns_client_overrides_process_slot_and_none_is_authoritative() {
+        let _guard = DNS_TEST_LOCK.lock();
+        let global = FakeDns::new(vec![Ok(vec![v4(9, 9, 9, 9)])]);
+        set_dns_client(Some(global.clone() as Arc<dyn DnsClient>));
+
+        let scoped = FakeDns::new(vec![Ok(vec![v4(1, 2, 3, 4)])]);
+        let ips = SYSTEM_DNS_CLIENT
+            .scope(
+                Some(scoped.clone() as Arc<dyn DnsClient>),
+                lookup_for_ip("Scoped.Example.COM", DomainStrategy::UseIPv4, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ips, vec![v4(1, 2, 3, 4)], "作用域内用实例客户端");
+        assert_eq!(
+            scoped.seen.lock().as_slice(),
+            &[("Scoped.Example.COM".into(), true, false)],
+            "域名原样传递 + Go IPOption 策略"
+        );
+        assert!(global.seen.lock().is_empty(), "作用域内不得触达进程级兼容槽");
+
+        let err = SYSTEM_DNS_CLIENT
+            .scope(None, lookup_for_ip("example.com", DomainStrategy::UseIPv4, None))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("DNS client not initialized"), "got: {err}");
+        assert!(global.seen.lock().is_empty(), "作用域内 None 不得回退兼容槽");
+
+        // 显式 DialContext：客户端只来自上下文，不读环境态（这里兼容槽有值）。
+        let explicit = FakeDns::new(vec![Ok(vec![v4(5, 6, 7, 8)])]);
+        let ctx =
+            DialContext::direct().with_dns_client(Some(explicit.clone() as Arc<dyn DnsClient>));
+        let client = ctx.dns_client().map(|c| &**c);
+        let ips =
+            lookup_for_ip_with(client, "ctx.example", DomainStrategy::UseIP, None).await.unwrap();
+        assert_eq!(ips, vec![v4(5, 6, 7, 8)]);
+        assert!(global.seen.lock().is_empty());
+        let no_client = DialContext::direct();
+        assert!(no_client.dns_client().is_none());
+        assert!(global.seen.lock().is_empty());
+
+        set_dns_client(None);
+    }
+
     /// 假 SRV/TXT resolver。
     struct FakeSrvTxt {
         srv: Vec<(String, u16)>,
@@ -2549,89 +2651,4 @@ mod tests {
         );
         set_dns_client(None);
     }
-}
-
-/// DNS 解析系统拨号器——在 DefaultSystemDialer 前增加 DNS 解析能力。
-///
-/// 当目标地址为 Domain 时，使用 `tokio::net::lookup_host` 解析为 IP，
-/// 再委托给 DefaultSystemDialer 拨号。对应 Go `InitSystemDialer` 的 DNS 解析部分。
-pub struct DnsResolvingDialer {
-    inner: DefaultSystemDialer,
-}
-
-impl Default for DnsResolvingDialer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DnsResolvingDialer {
-    /// 构造 DNS 解析拨号器。
-    #[must_use]
-    pub fn new() -> Self {
-        Self { inner: DefaultSystemDialer::new() }
-    }
-}
-
-impl SystemDialer for DnsResolvingDialer {
-    fn dial<'a>(
-        &'a self,
-        src: Option<SocketAddr>,
-        destination: &'a Destination,
-        sockopt: &'a SocketOptions,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Connection>>> + Send + 'a>> {
-        Box::pin(async move {
-            match destination.address() {
-                xray_common::net::address::Address::Domain(domain) => {
-                    let port = destination.port().value();
-                    let lookup = format!("{domain}:{port}");
-                    // 预算在解析之前起算（Go `net.Dialer.Timeout` 含名字解析，r7v5f）。
-                    let deadline = dial_deadline();
-                    crate::LOG.debug(format!("target={lookup} resolving domain via system DNS"));
-                    match resolve_within(tokio::net::lookup_host(&lookup), deadline).await {
-                        Ok(addrs) => {
-                            if addrs.is_empty() {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::AddrNotAvailable,
-                                    format!("DNS lookup returned no addresses for {domain}"),
-                                ));
-                            }
-                            crate::LOG
-                                .debug(format!("target={lookup} addrs={addrs:?} domain resolved"));
-                            // 全部解析地址顺序尝试（首个失败换下一个，Go net.Dialer 语义）。
-                            dial_first_reachable_within(src, &addrs, sockopt, deadline).await
-                        },
-                        Err(e) => {
-                            crate::LOG.warn(format!("target={domain} error={e} DNS lookup failed"));
-                            // 解析超时保持拨号超时同型（kind + 文案），不折进 DNS 类错误：
-                            // 调用方按 `TimedOut` 分流（Go ctx deadline 同语义）。
-                            if e.kind() == io::ErrorKind::TimedOut {
-                                return Err(e);
-                            }
-                            Err(io::Error::new(
-                                io::ErrorKind::AddrNotAvailable,
-                                format!("DNS lookup failed for {domain}: {e}"),
-                            ))
-                        },
-                    }
-                },
-                _ => self.inner.dial(src, destination, sockopt).await,
-            }
-        })
-    }
-}
-
-/// 初始化系统拨号器。对应 Go `InitSystemDialer(dc dns.Client, om outbound.Manager)`
-/// （dialer.go:284-287）：
-///
-/// - `dns_client`：注入全局 DNS 客户端（`LookupForIP` 数据源）；`None` 时 `LookupForIP` 报 "DNS
-///   client not initialized"，域名拨号仍走系统 resolver。 outbound manager（`obm`）等价物
-///   [`DIALER_PROXY_HOOK`](set_dialer_proxy_hook) 是**进程级兼容槽**；实例的钩子由 xray-core
-///   `register_outbounds` 装到 `SimpleOhm` 表槽、dispatcher 按 dispatch task-local 作用域绑定，
-///   `dial_system` 优先读它（bd q1p5z）。
-/// - effective dialer 替换为 [`DnsResolvingDialer`]（域名兜底解析）。
-pub fn init_system_dialer(dns_client: Option<Arc<dyn DnsClient>>) {
-    set_dns_client(dns_client);
-    use_alternative_system_dialer(Some(Box::new(DnsResolvingDialer::new())));
-    crate::LOG.info("system dialer initialized with DNS resolution");
 }

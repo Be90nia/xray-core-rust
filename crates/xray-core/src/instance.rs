@@ -95,6 +95,10 @@ pub struct Instance {
         target_os = "windows"
     ))]
     dns_probe_token: Option<xray_proxy_tun::DnsProbeToken>,
+    /// 本实例的 system dialer DNS 客户端（GH #712）：DomainStrategy 预解析
+    /// 数据源，取自 DnsService 或 essential `DefaultDnsFeature` fallback。
+    /// 实例私有——构造/关闭互不影响，不经进程级全局槽。
+    system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
 }
 
 impl Instance {
@@ -114,6 +118,7 @@ impl Instance {
                 target_os = "windows"
             ))]
             dns_probe_token: None,
+            system_dns_client: None,
         }
     }
 
@@ -225,9 +230,11 @@ impl Instance {
         // 确保最小配置也能正常启动（对应 Go xray-core essentialFeatures）。
         ensure_essential_features(&mut inst);
 
-        // InitSystemDialer: 注入 DNS 解析能力 + dnsClient（LookupForIP 数据源）。
-        // 对应 Go InitSystemDialer(dc dns.Client, om)：dc 取已配置 DNS app，
-        // 无则 essentialFeatures 的 localdns（DefaultDnsFeature）。
+        // InitSystemDialer: 本实例的 system dialer DNS 客户端（LookupForIP
+        // 数据源）。对应 Go InitSystemDialer(dc dns.Client, om)：dc 取已配置
+        // DNS app，无则 essentialFeatures 的 localdns（DefaultDnsFeature）。
+        // GH #712：客户端归本实例所有，不写进程级全局槽——构造/关闭 A 不得
+        // 覆盖或清掉 B 的解析器；启动失败亦不会把 DnsService 泄漏到全局。
         let dns_client: Option<Arc<dyn xray_features::dns::DnsClient>> = inst
             .get_feature::<xray_app_dns::DnsService>()
             .map(|d| d as Arc<dyn xray_features::dns::DnsClient>)
@@ -235,7 +242,7 @@ impl Instance {
                 inst.get_feature::<xray_features::dns::DefaultDnsFeature>()
                     .map(|d| d as Arc<dyn xray_features::dns::DnsClient>)
             });
-        xray_transport::system_dialer::init_system_dialer(dns_client);
+        inst.system_dns_client = dns_client;
 
         // 依赖注入不在此处（GH #655）：provider 尚未就绪，空 bag 也不代表最终
         // 快照。调用方在全部 provider 构建完成后调 `bind_dependencies` 恰好一次。
@@ -388,6 +395,29 @@ impl Instance {
         Arc::clone(&self.arm_scopes)
     }
 
+    /// 本实例的 system dialer DNS 客户端（GH #712，`LookupForIP` 数据源）。
+    #[must_use]
+    pub fn system_dns_client(&self) -> Option<Arc<dyn xray_features::dns::DnsClient>> {
+        self.system_dns_client.clone()
+    }
+
+    /// 显式设置本实例的 system dialer DNS 客户端（测试/自定义装配注入；
+    /// 不触碰任何进程级槽）。
+    pub fn set_system_dns_client(&mut self, client: Arc<dyn xray_features::dns::DnsClient>) {
+        self.system_dns_client = Some(client);
+    }
+
+    /// 本实例的显式拨号上下文（GH #712）：携带本实例的 system DNS 客户端。
+    ///
+    /// 显式 [`DialContext`](xray_transport::system_dialer::DialContext) 的
+    /// dialerProxy 钩子/链由调用方按操作给定（`DialContext::new`）；本入口只
+    /// 绑定实例级 DNS 解析器，供 system dial 经 `dial_system_with_context` 使用。
+    #[must_use]
+    pub fn dial_context(&self) -> xray_transport::system_dialer::DialContext {
+        xray_transport::system_dialer::DialContext::direct()
+            .with_dns_client(self.system_dns_client.clone())
+    }
+
     /// 关闭实例：按注册**逆序**调用所有 feature 的 `close`，聚合所有错误。
     ///
     /// 关闭后实例不可重启（与 Go 一致）。即使部分 feature close 失败，
@@ -469,6 +499,9 @@ impl Instance {
             target_os = "windows"
         ))]
         release_dns_probe_slot(&mut self.dns_probe_token);
+        // GH #712：只释放本实例的 DNS 客户端强引用（其他实例/作用域各持
+        // 自己的 Arc，不受影响；本实例的 Arc 不再被关闭后的对象保留）。
+        self.system_dns_client = None;
 
         if self.state != LifecycleState::Running {
             self.state = LifecycleState::Closed;
@@ -1624,13 +1657,239 @@ mod tests {
             let mut b = instance_with_one_feature();
             b.start().expect("instance B starts");
             with_dialer_proxy_hook_lock(|| b.close()).expect("instance B closes");
+        }
+    }
 
-            if let Some(installed) = xray_app_dns::fakedns::shared_multi() {
-                assert!(
-                    !Arc::ptr_eq(&installed, &b_holder),
-                    "B close 后其 fakeDns 引擎仍被全局槽钉住"
-                );
+    /// GH #712：system dialer 的 DNS 客户端随 Instance 作用域，多实例交错
+    /// 拨号各命中自己的 recording resolver；关闭 A 不清掉/不保留 B 的解析器。
+    mod system_dialer_dns_scope {
+        use std::{
+            net::{IpAddr, Ipv4Addr},
+            sync::Arc,
+        };
+
+        use parking_lot::Mutex;
+        use xray_app_dispatcher::{DispatchHandler, default::PinFuture};
+        use xray_common::net::{address::Address, destination::Destination, port::Port};
+        use xray_features::dns::{DnsClient, DnsError, IpOption};
+        use xray_transport::{
+            link::Link,
+            sockopt::{DomainStrategy, SocketOptions},
+            system_dialer::dial_system_with_context,
+        };
+
+        use super::Instance;
+        use crate::outbound::{scope_handler_system_dns, with_dialer_proxy_hook_lock};
+
+        /// recording resolver：固定返回 127.0.0.1，记录收到的 (domain, IpOption)。
+        struct RecordingDns {
+            seen: Mutex<Vec<(String, IpOption)>>,
+        }
+
+        impl RecordingDns {
+            fn new() -> Arc<Self> {
+                Arc::new(Self { seen: Mutex::new(Vec::new()) })
             }
+
+            fn queries(&self) -> Vec<(String, IpOption)> {
+                self.seen.lock().clone()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl DnsClient for RecordingDns {
+            async fn lookup_ip(
+                &self,
+                domain: &str,
+                option: IpOption,
+            ) -> Result<(Vec<IpAddr>, u32), DnsError> {
+                self.seen.lock().push((domain.to_string(), option));
+                Ok((vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], 300))
+            }
+        }
+
+        fn force_ipv4_sockopt() -> SocketOptions {
+            SocketOptions { domain_strategy: DomainStrategy::ForceIPv4, ..SocketOptions::default() }
+        }
+
+        /// 经实例显式拨号上下文跑一次 DomainStrategy 预解析 system dial。
+        async fn dial_via(inst: &Instance, domain: &str, port: u16) {
+            let dest = Destination::tcp(Address::new_domain(domain), Port::new(port));
+            let ctx = inst.dial_context();
+            let conn = dial_system_with_context(&dest, &force_ipv4_sockopt(), &ctx)
+                .await
+                .unwrap_or_else(|e| panic!("dial {domain} via instance resolver failed: {e}"));
+            drop(conn);
+        }
+
+        fn expected_force_v4_option() -> IpOption {
+            IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable: false }
+        }
+
+        #[tokio::test]
+        async fn instances_interleave_system_dials_and_use_own_resolver() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let resolver_a = RecordingDns::new();
+            let resolver_b = RecordingDns::new();
+            let mut a = Instance::new();
+            let mut b = Instance::new();
+            a.set_system_dns_client(Arc::clone(&resolver_a) as Arc<dyn DnsClient>);
+            b.set_system_dns_client(Arc::clone(&resolver_b) as Arc<dyn DnsClient>);
+
+            // 交错拨号 A/B/A/B：各 resolver 只见到自己的域名原文（大小写保留 =
+            // 域名解析不改写目标 hostname）与 Go LookupForIP 的 ForceIPv4 族策略。
+            dial_via(&a, "Alpha.example.test", port).await;
+            dial_via(&b, "beta.example.test", port).await;
+            dial_via(&a, "gamma.example.test", port).await;
+            dial_via(&b, "Delta.example.test", port).await;
+
+            let opt = expected_force_v4_option();
+            assert_eq!(
+                resolver_a.queries(),
+                vec![
+                    ("Alpha.example.test".to_string(), opt),
+                    ("gamma.example.test".to_string(), opt),
+                ],
+                "A 只命中 A 的 resolver"
+            );
+            assert_eq!(
+                resolver_b.queries(),
+                vec![
+                    ("beta.example.test".to_string(), opt),
+                    ("Delta.example.test".to_string(), opt),
+                ],
+                "B 只命中 B 的 resolver"
+            );
+            drop(listener);
+        }
+
+        #[tokio::test]
+        async fn closing_a_keeps_b_resolver_and_releases_a() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let resolver_a = RecordingDns::new();
+            let resolver_b = RecordingDns::new();
+            // 构造顺序 B 先 A 后：老全局槽最后一个写入者是 A。
+            let mut b = Instance::new();
+            b.set_system_dns_client(Arc::clone(&resolver_b) as Arc<dyn DnsClient>);
+            let mut a = Instance::new();
+            a.set_system_dns_client(Arc::clone(&resolver_a) as Arc<dyn DnsClient>);
+
+            let weak_a = Arc::downgrade(&resolver_a);
+            drop(resolver_a);
+            dial_via(&b, "b-before-close.example.test", port).await;
+            with_dialer_proxy_hook_lock(|| a.close()).expect("close A ok");
+
+            dial_via(&b, "b-after-close.example.test", port).await;
+            assert_eq!(
+                resolver_b.queries().into_iter().map(|(domain, _)| domain).collect::<Vec<_>>(),
+                vec!["b-before-close.example.test", "b-after-close.example.test"],
+                "B 的 resolver 不受 A 构造/关闭影响"
+            );
+            assert!(
+                weak_a.upgrade().is_none(),
+                "关闭 A 后其 system DNS client Arc 仍被实例/全局保留"
+            );
+            // 实例构造与关闭均未触碰进程级兼容槽（本测试未注入该槽 → 作用域外
+            // lookup 必报未初始化，而非命中 A/B 的 resolver）。
+            let err = xray_transport::system_dialer::lookup_for_ip(
+                "no-global.example.test",
+                DomainStrategy::UseIPv4,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("DNS client not initialized"), "got: {err}");
+            drop(listener);
+        }
+
+        /// 生产接线面：outbound handler 经 [`scope_handler_system_dns`] 进入实例
+        /// 作用域后，兼容入口 `dial_system` 在 dispatch future 内解析到本实例
+        /// resolver（两实例并发 dispatch 互不串扰）。
+        struct DialProbe {
+            sockopt: SocketOptions,
+            outcomes: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl std::fmt::Debug for DialProbe {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("DialProbe").finish()
+            }
+        }
+
+        impl DispatchHandler for DialProbe {
+            fn tag(&self) -> &str {
+                "probe"
+            }
+
+            fn dispatch(&self, dest: &Destination, _link: Link) -> PinFuture<()> {
+                let dest = dest.clone();
+                let sockopt = self.sockopt.clone();
+                let outcomes = Arc::clone(&self.outcomes);
+                Box::pin(async move {
+                    let outcome =
+                        match xray_transport::system_dialer::dial_system(&dest, &sockopt).await {
+                            Ok(conn) => {
+                                drop(conn);
+                                "ok".to_string()
+                            },
+                            Err(e) => format!("err: {e}"),
+                        };
+                    outcomes.lock().push(outcome);
+                })
+            }
+        }
+
+        fn probe_link() -> Link {
+            let (client, _server) = tokio::io::duplex(64);
+            let (reader, writer) = tokio::io::split(client);
+            Link::new(xray_buf::io::new_reader(reader), xray_buf::io::new_writer(writer))
+        }
+
+        #[tokio::test]
+        async fn production_handler_scope_interleaves_two_instances() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let resolver_a = RecordingDns::new();
+            let resolver_b = RecordingDns::new();
+            let mut a = Instance::new();
+            let mut b = Instance::new();
+            a.set_system_dns_client(Arc::clone(&resolver_a) as Arc<dyn DnsClient>);
+            b.set_system_dns_client(Arc::clone(&resolver_b) as Arc<dyn DnsClient>);
+
+            let outcomes_a = Arc::new(Mutex::new(Vec::new()));
+            let outcomes_b = Arc::new(Mutex::new(Vec::new()));
+            let handler_a = scope_handler_system_dns(
+                Arc::new(DialProbe {
+                    sockopt: force_ipv4_sockopt(),
+                    outcomes: Arc::clone(&outcomes_a),
+                }),
+                a.system_dns_client(),
+            );
+            let handler_b = scope_handler_system_dns(
+                Arc::new(DialProbe {
+                    sockopt: force_ipv4_sockopt(),
+                    outcomes: Arc::clone(&outcomes_b),
+                }),
+                b.system_dns_client(),
+            );
+            let dest_a =
+                Destination::tcp(Address::new_domain("scope-a.example.test"), Port::new(port));
+            let dest_b =
+                Destination::tcp(Address::new_domain("scope-b.example.test"), Port::new(port));
+
+            tokio::join!(
+                handler_a.dispatch(&dest_a, probe_link()),
+                handler_b.dispatch(&dest_b, probe_link()),
+            );
+
+            assert_eq!(outcomes_a.lock().as_slice(), &["ok".to_string()], "A 拨号成功");
+            assert_eq!(outcomes_b.lock().as_slice(), &["ok".to_string()], "B 拨号成功");
+            let opt = expected_force_v4_option();
+            assert_eq!(resolver_a.queries(), vec![("scope-a.example.test".to_string(), opt)]);
+            assert_eq!(resolver_b.queries(), vec![("scope-b.example.test".to_string(), opt)]);
+            drop(listener);
         }
     }
 

@@ -304,6 +304,10 @@ pub fn inbound_default_rules(
 /// `dns` 提供域名解析服务（对应 Go 全局 `internet.dnsClient`，由 `app/dns`
 /// 初始化后 `internet.InitDNSCache` 注入）。配置了 `targetStrategy`（非 AsIs）
 /// 的出站在拨号前经 `wrap_dial_with_target_strategy` 解析改写目标。
+///
+/// `system_dns_client` 是本实例 system dialer 的 DNS 客户端（GH #712）：
+/// 注入每个 outbound handler 的 dispatch 作用域，协议层 `dial_system` /
+/// `lookup_for_ip` 据此解析到本实例解析器（不经进程级全局槽）。
 pub fn register_outbounds<T: OutboundTable>(
     built: &BuiltConfig,
     ohm: &T,
@@ -316,6 +320,8 @@ pub fn register_outbounds<T: OutboundTable>(
     // §3.5.6 ①类托管：宿主 arm scope 登记表（None = 测试装配，scope 走 Drop 兜底）。
     // dialerProxy 钩子的 spawn ctx 经此登记进 Instance，停机逆序显式关停。
     arm_scopes: Option<&Arc<xray_frame::ArmScopeRegistry>>,
+    // GH #712：实例级 system dialer DNS 客户端（dispatch 作用域注入）。
+    system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
 ) -> std::result::Result<(), BuildError> {
     let table = ohm;
     let ohm: &SimpleOhm = table.as_ohm();
@@ -333,6 +339,7 @@ pub fn register_outbounds<T: OutboundTable>(
             dns.as_ref(),
             &inbound_default_rules,
             policy_manager,
+            system_dns_client.as_ref(),
         ) {
             Ok((handler, bridge_ref, proxy_chain_tag)) => {
                 // Go proxyman/outbound/outbound.go:109-111：首个注册成功者即默认
@@ -596,6 +603,15 @@ pub(crate) fn wrap_bridge(
 pub fn build_single_outbound(
     ob: &BuiltOutbound,
 ) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
+    build_single_outbound_with_dns(ob, None)
+}
+
+/// [`build_single_outbound`] 的实例 DNS 客户端版本（GH #712）：动态 AddOutbound
+/// 路径装配层已知所属 Instance 时传入，使 handler（含 mux 底层）解析到本实例。
+pub(crate) fn build_single_outbound_with_dns(
+    ob: &BuiltOutbound,
+    system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
     let mut mux_bridges = Vec::new();
     let (handler, _, _) = try_build_handler(
         ob,
@@ -604,6 +620,7 @@ pub fn build_single_outbound(
         None,
         &std::collections::HashMap::new(),
         None, // sm80③：API 单构建路径无 policy manager，SessionDefault 兜底
+        system_dns_client,
     )?;
     Ok(handler)
 }
@@ -683,12 +700,24 @@ pub fn built_outbound_from_proto(
 /// `app/proxyman/command/handlers.go` 的 `addOutbound`（CreateObject + ohm.AddHandler）。
 pub struct ApiOutboundRuntime {
     ohm: Arc<SimpleOhm>,
+    /// 所属实例的 system dialer DNS 客户端（GH #712，动态出站同走实例作用域）。
+    system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
 }
 
 impl ApiOutboundRuntime {
     #[must_use]
     pub fn new(ohm: Arc<SimpleOhm>) -> Self {
-        Self { ohm }
+        Self { ohm, system_dns_client: None }
+    }
+
+    /// 绑定所属实例的 system dialer DNS 客户端（GH #712）。
+    #[must_use]
+    pub fn with_system_dns_client(
+        mut self,
+        client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    ) -> Self {
+        self.system_dns_client = client;
+        self
     }
 }
 
@@ -700,7 +729,8 @@ impl xray_app_commander::OutboundRuntime for ApiOutboundRuntime {
         if self.ohm.get_handler(&cfg.tag).is_some() {
             return Err(format!("existing tag found: {}", cfg.tag));
         }
-        let handler = build_single_outbound(&ob).map_err(|e| e.to_string())?;
+        let handler = build_single_outbound_with_dns(&ob, self.system_dns_client.as_ref())
+            .map_err(|e| e.to_string())?;
         // bd 9c8k6 ③：**权威**判定在 `add_if_absent` 内（查重 + 插入同一临界区）。
         // 旧实现此处直接 `ohm.add`（upsert 覆盖）：并发同 tag 两个请求都能通过上面的
         // 快路径查重，后者静默覆盖前者的 handler ⇒ 输家拿到"成功"但 handler 被换掉。
@@ -747,6 +777,75 @@ pub(crate) fn parse_udp443_policies(
     }
     map
 }
+/// 本实例 system DNS 作用域的 outbound handler 包装（GH #712）。
+///
+/// 协议层拨号经兼容入口 `dial_system` / `lookup_for_ip` 读取环境态；本包装在
+/// 本实例 handler 的 dispatch future 上 `scope` 本实例 DNS 客户端（作用域内
+/// Some/None 权威），多实例交错拨号各命中自己的解析器。外层已 scope 时沿用
+/// 外层值（双包幂等，不覆盖实例作用域）。
+struct SystemDnsScopeHandler {
+    inner: Arc<dyn DispatchHandler>,
+    dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+}
+
+impl SystemDnsScopeHandler {
+    fn effective_client(&self) -> Option<Arc<dyn xray_features::dns::DnsClient>> {
+        match xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone) {
+            Ok(scoped) => scoped,
+            Err(_) => self.dns_client.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for SystemDnsScopeHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemDnsScopeHandler")
+            .field("inner", &self.inner)
+            .field("has_dns_client", &self.dns_client.is_some())
+            .finish()
+    }
+}
+
+impl DispatchHandler for SystemDnsScopeHandler {
+    fn tag(&self) -> &str {
+        self.inner.tag()
+    }
+
+    fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
+        let inner = Arc::clone(&self.inner);
+        let client = self.effective_client();
+        let dest = dest.clone();
+        Box::pin(
+            xray_transport::system_dialer::SYSTEM_DNS_CLIENT
+                .scope(client, async move { inner.dispatch(&dest, link).await }),
+        )
+    }
+
+    fn dispatch_with_access(
+        &self,
+        dest: &Destination,
+        link: Link,
+        access: xray_app_dispatcher::AccessContext,
+    ) -> PinFuture<()> {
+        let inner = Arc::clone(&self.inner);
+        let client = self.effective_client();
+        let dest = dest.clone();
+        Box::pin(
+            xray_transport::system_dialer::SYSTEM_DNS_CLIENT.scope(client, async move {
+                inner.dispatch_with_access(&dest, link, access).await
+            }),
+        )
+    }
+}
+
+/// 给 outbound handler 包上本实例 system DNS 作用域（GH #712）。
+pub(crate) fn scope_handler_system_dns(
+    handler: Arc<dyn DispatchHandler>,
+    dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+) -> Arc<dyn DispatchHandler> {
+    Arc::new(SystemDnsScopeHandler { inner: handler, dns_client })
+}
+
 /// 出站级 mux.enabled 包装（w1l8，Go `senderSettings.MultiplexSettings`，
 /// `app/proxyman/outbound/handler.go:123-145`）：任意协议出站带
 /// `"mux": {"enabled": true}` 时 dispatch 包一层 [`MuxBridge`]——concurrency
@@ -762,6 +861,7 @@ fn try_build_handler(
     dns: Option<&Arc<xray_app_dns::DnsService>>,
     inbound_default_rules: &std::collections::HashMap<String, xray_proxy_freedom::DefaultRuleType>,
     policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
+    system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
 ) -> std::result::Result<
     (Arc<dyn DispatchHandler>, Option<Arc<DialBridge>>, Option<String>),
     BuildError,
@@ -774,6 +874,10 @@ fn try_build_handler(
         inbound_default_rules,
         policy_manager,
     )?;
+    // GH #712：协议 handler 先入实例 DNS 作用域再交给 MuxBridge 当底层——
+    // mux worker 在独立 spawned 任务里拨 carrier 时仍持本实例解析器。
+    let handler: Arc<dyn DispatchHandler> =
+        scope_handler_system_dns(handler, system_dns_client.cloned());
     if ob.entry.kind != "mux" {
         if let Some(concurrency) = outbound_mux_concurrency(ob) {
             let (mut mux_bridge, _slot) = MuxBridge::new(ob.tag.clone(), concurrency);
@@ -4262,8 +4366,10 @@ mod tests {
         let mut cfg = BuiltConfig::default();
         cfg.outbounds.push(make_outbound("freedom", "direct", "{}"));
         let table = Arc::new(SimpleOhm::new());
-        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &table, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &table, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(table.get_handler("direct").is_some(), "前置：表里确有 handler");
 
         // 生产形态：hook 侧拿到的是 Weak 门面。
@@ -4286,8 +4392,10 @@ mod tests {
         let mut cfg = BuiltConfig::default();
         cfg.outbounds.push(make_outbound("freedom", "direct", "{}"));
         let table = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &table, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &table, None, None, None, None, None)
+        })
+        .unwrap();
 
         let (manager, keepalive) = ohm_ref_for_hook(&table);
         assert!(keepalive.is_some(), "借用路径必须持有安装期快照");
@@ -4304,8 +4412,10 @@ mod tests {
         cfg.outbounds.push(make_outbound("freedom", "proxy", "{}"));
         cfg.outbounds.push(make_outbound("freedom", "direct", "{}"));
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         let d = ohm.get_default_handler().expect("default handler set");
         assert_eq!(d.tag(), "proxy", "首个 outbound 应保持为默认出站");
     }
@@ -4362,8 +4472,10 @@ mod tests {
         built.outbounds.push(make_outbound("freedom", "direct", "{}"));
 
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         assert!(ohm.get_default_handler().is_some(), "freedom should be default");
         assert!(ohm.get_handler("direct").is_some(), "freedom should be tagged");
@@ -4376,8 +4488,10 @@ mod tests {
         built.outbounds.push(make_outbound("freedom", "direct", "{}"));
 
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         // 第一个设为 default，"direct" 也设为 default（覆盖）
         assert!(ohm.get_default_handler().is_some());
@@ -4391,7 +4505,7 @@ mod tests {
         let mut cfg = BuiltConfig::default();
         cfg.outbounds.push(dialer_proxy_outbound("a", "a"));
         let err = with_dialer_proxy_hook_lock(|| {
-            register_outbounds(&cfg, &SimpleOhm::new(), None, None, None, None)
+            register_outbounds(&cfg, &SimpleOhm::new(), None, None, None, None, None)
         })
         .expect_err("self-referential dialerProxy must be rejected at assembly");
         let msg = err.to_string();
@@ -4418,7 +4532,7 @@ mod tests {
             let mut cfg = BuiltConfig::default();
             cfg.outbounds.extend(chain);
             let err = with_dialer_proxy_hook_lock(|| {
-                register_outbounds(&cfg, &SimpleOhm::new(), None, None, None, None)
+                register_outbounds(&cfg, &SimpleOhm::new(), None, None, None, None, None)
             })
             .expect_err("cyclic dialerProxy must be rejected at assembly");
             let msg = err.to_string();
@@ -4439,8 +4553,10 @@ mod tests {
         cfg.outbounds.push(dialer_proxy_outbound("b", "c"));
         cfg.outbounds.push(make_outbound("freedom", "c", "{}"));
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
-            .expect("acyclic dialerProxy chain must assemble");
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .expect("acyclic dialerProxy chain must assemble");
         for tag in ["a", "b", "c"] {
             assert!(ohm.get_handler(tag).is_some(), "`{tag}` must be registered");
         }
@@ -4448,7 +4564,7 @@ mod tests {
         let mut dangling = BuiltConfig::default();
         dangling.outbounds.push(dialer_proxy_outbound("a", "ghost"));
         let err = with_dialer_proxy_hook_lock(|| {
-            register_outbounds(&dangling, &SimpleOhm::new(), None, None, None, None)
+            register_outbounds(&dangling, &SimpleOhm::new(), None, None, None, None, None)
         })
         .expect_err("dangling dialerProxy tag must be rejected before hook install");
         assert!(err.to_string().contains("ghost"), "error must name the tag: {err}");
@@ -4466,8 +4582,10 @@ mod tests {
         cfg.outbounds.push(dialer_proxy_outbound("a", "b"));
         cfg.outbounds.push(make_outbound("freedom", "b", "{}"));
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         let hook = ohm.dialer_proxy_hook().expect("hook installed");
         let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
         let sockopt = SocketOptions { dialer_proxy: "b".into(), ..SocketOptions::default() };
@@ -4495,8 +4613,10 @@ mod tests {
         let mut cfg = BuiltConfig::default();
         cfg.outbounds.push(make_outbound("freedom", "leaf", "{}"));
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         let hook = ohm.dialer_proxy_hook().expect("hook installed");
         let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
         let sockopt = SocketOptions { dialer_proxy: "leaf".into(), ..SocketOptions::default() };
@@ -4556,8 +4676,10 @@ mod tests {
         // 生产形态（Arc 出站表）：钩子持 Weak ⇒ 运行期动态注册对它可见。
         // 借用 &SimpleOhm 会退化为安装期快照，动态替换不可见。
         let ohm = Arc::new(SimpleOhm::new());
-        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         // 装配期无环；动态注册把 leaf 换成自环 handler。
         let outcome = Arc::new(AtomicUsize::new(0));
         ohm.add("leaf", Arc::new(SelfDialsProxy { outcome: Arc::clone(&outcome) }));
@@ -4627,8 +4749,10 @@ mod tests {
         cfg.outbounds.push(dialer_proxy_outbound("b", "leaf"));
         cfg.outbounds.push(make_outbound("freedom", "leaf", "{}"));
         let ohm = Arc::new(SimpleOhm::new());
-        with_dialer_proxy_hook_lock(|| register_outbounds(&cfg, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         ohm.add("leaf", Arc::new(CountingLeaf { calls: Arc::clone(&calls) }));
 
@@ -4705,6 +4829,7 @@ mod tests {
             &mut Vec::new(),
             None,
             &std::collections::HashMap::new(),
+            None,
             None,
         )
         .expect("build freedom handler");
@@ -4784,8 +4909,10 @@ mod tests {
         built.outbounds.push(make_outbound("vless", "vless-out", settings));
 
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         assert!(ohm.get_handler("vless-out").is_some(), "vless should be registered");
     }
@@ -4836,8 +4963,10 @@ mod tests {
         built.outbounds.push(make_outbound("trojan", "trojan-out", settings));
 
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         assert!(ohm.get_handler("trojan-out").is_some(), "trojan should be registered");
     }
@@ -4849,8 +4978,10 @@ mod tests {
         built.outbounds.push(make_outbound("dokodemo", "dokodemo-out", settings));
 
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         assert!(ohm.get_handler("dokodemo-out").is_some(), "dokodemo should be registered");
     }
@@ -4862,8 +4993,10 @@ mod tests {
         built.outbounds.push(make_outbound("tun", "tun-out", "{}"));
 
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
 
         assert!(ohm.get_handler("tun-out").is_some(), "tun should be registered");
     }
@@ -4879,7 +5012,7 @@ mod tests {
 
         let ohm = SimpleOhm::new();
         let err = with_dialer_proxy_hook_lock(|| {
-            register_outbounds(&built, &ohm, None, None, None, None)
+            register_outbounds(&built, &ohm, None, None, None, None, None)
         })
         .expect_err("tun on unsupported platform must reject the config");
         let msg = err.to_string();
@@ -4902,7 +5035,7 @@ mod tests {
 
         let ohm = SimpleOhm::new();
         let err = with_dialer_proxy_hook_lock(|| {
-            register_outbounds(&built, &ohm, None, None, None, None)
+            register_outbounds(&built, &ohm, None, None, None, None, None)
         })
         .expect_err("invalid vless uuid must reject the config");
         let msg = err.to_string();
@@ -4914,8 +5047,10 @@ mod tests {
     fn register_empty_outbounds_noop() {
         let built = BuiltConfig::default();
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_default_handler().is_none());
     }
 
@@ -5658,8 +5793,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("blackhole", "bh", "{}"));
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("bh").is_some(), "blackhole should register");
     }
 
@@ -5671,8 +5808,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("blackhole", "bh-http", settings));
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("bh-http").is_some());
     }
 
@@ -5682,8 +5821,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("socks", "socks-out", settings));
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("socks-out").is_some(), "socks outbound should register");
     }
 
@@ -5694,8 +5835,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("socks", "socks-auth", settings));
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("socks-auth").is_some());
     }
 
@@ -5705,8 +5848,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("mux", "mux-out", settings));
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("mux-out").is_some(), "mux outbound should register");
     }
 
@@ -5715,8 +5860,10 @@ mod tests {
         let mut built = BuiltConfig::default();
         built.outbounds.push(make_outbound("mux", "mux-default", "{}"));
         let ohm = SimpleOhm::new();
-        with_dialer_proxy_hook_lock(|| register_outbounds(&built, &ohm, None, None, None, None))
-            .unwrap();
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&built, &ohm, None, None, None, None, None)
+        })
+        .unwrap();
         assert!(ohm.get_handler("mux-default").is_some());
     }
 
@@ -5912,6 +6059,7 @@ mod tests {
             None,
             &std::collections::HashMap::new(),
             None,
+            None,
         )
         .expect("build muxed freedom handler");
         assert_eq!(handler.tag(), "muxed", "wrapper keeps outbound tag");
@@ -5938,6 +6086,7 @@ mod tests {
             &mut Vec::new(),
             None,
             &std::collections::HashMap::new(),
+            None,
             None,
         )
         .expect("build plain freedom handler");
@@ -6051,7 +6200,7 @@ mod tests {
         built.outbounds.push(make_outbound("socks", "bad-socks", "{}"));
         let ohm = SimpleOhm::new();
         let err = with_dialer_proxy_hook_lock(|| {
-            register_outbounds(&built, &ohm, None, None, None, None)
+            register_outbounds(&built, &ohm, None, None, None, None, None)
         })
         .expect_err("socks without servers must reject the config");
         assert!(err.to_string().contains("bad-socks"), "error must name the tag: {err}");
@@ -6070,7 +6219,7 @@ mod tests {
 
         let ohm = SimpleOhm::new();
         let err = with_dialer_proxy_hook_lock(|| {
-            register_outbounds(&built, &ohm, None, None, None, None)
+            register_outbounds(&built, &ohm, None, None, None, None, None)
         })
         .expect_err("proxySettings must reject the config (removed in Go 26.10.17)");
         let msg = err.to_string();
@@ -6641,7 +6790,7 @@ mod tests {
 
         let ohm = SimpleOhm::new();
         with_dialer_proxy_hook_lock(|| {
-            register_outbounds(&built, &ohm, None, Some(hosts_dns_service()), None, None)
+            register_outbounds(&built, &ohm, None, Some(hosts_dns_service()), None, None, None)
         })
         .unwrap();
         let handler = ohm.get_handler("out").expect("outbound registered");
@@ -6685,7 +6834,7 @@ mod tests {
         .unwrap();
         let ohm2 = SimpleOhm::new();
         with_dialer_proxy_hook_lock(|| {
-            register_outbounds(&plain, &ohm2, None, Some(hosts_dns_service()), None, None)
+            register_outbounds(&plain, &ohm2, None, Some(hosts_dns_service()), None, None, None)
         })
         .unwrap();
         let h2 = ohm2.get_handler("plain").unwrap();
@@ -6978,7 +7127,7 @@ mod tests {
             // 质量门 (i) 仍把 `register_outbounds` 归为槽写入站点（历史模型）；实例钩子
             // 已改挂本表（bd q1p5z），拨号阶段不再依赖这把进程级锁。
             with_dialer_proxy_hook_lock(|| {
-                register_outbounds(&built, &ohm, None, None, None, None)
+                register_outbounds(&built, &ohm, None, None, None, None, None)
             })
             .unwrap();
             let handler = ohm.get_handler("trojan-out").expect("trojan-out registered");
@@ -7089,7 +7238,7 @@ mod tests {
             // 质量门 (i) 仍把 `register_outbounds` 归为槽写入站点（历史模型）；实例钩子
             // 已改挂本表（bd q1p5z），拨号阶段不再依赖这把进程级锁。
             with_dialer_proxy_hook_lock(|| {
-                register_outbounds(&built, &ohm, None, None, None, None)
+                register_outbounds(&built, &ohm, None, None, None, None, None)
             })
             .unwrap();
             let handler = ohm.get_handler("freedom-out").expect("freedom-out registered");
@@ -8395,6 +8544,7 @@ mod tests {
                 None,
                 &std::collections::HashMap::new(),
                 Some(&feat),
+                None,
             )
             .unwrap()
             .0
@@ -8506,6 +8656,7 @@ mod tests {
             None,
             &std::collections::HashMap::new(),
             None,
+            None,
         )
         .expect("build tuic outbound");
 
@@ -8612,6 +8763,7 @@ mod tests {
             &mut Vec::new(),
             None,
             &std::collections::HashMap::new(),
+            None,
             None,
         )
         .expect("build tuic outbound");

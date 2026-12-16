@@ -497,6 +497,9 @@ fn prepare_start_dispatched(
     // 同一 sink 实例；framework 臂把它随返回值交给调用方 late-bind。
     let loopback_sink: Arc<dyn xray_proxy_loopback::LoopbackSink> =
         Arc::new(crate::outbound::DispatcherLoopbackSink::new(Arc::clone(&dispatcher)));
+    // GH #712：本实例 system dialer DNS 客户端随各 outbound handler 的 dispatch
+    // 作用域注入（不写进程级全局槽）。
+    let system_dns_client = instance.system_dns_client();
     match external_outbounds {
         None => {
             // DNS service 同步注入出站（bd bqm）：targetStrategy 域名解析经此生效
@@ -509,10 +512,13 @@ fn prepare_start_dispatched(
                 instance.get_feature::<xray_app_dns::DnsService>(),
                 policy_manager,
                 Some(&arm_scopes),
+                system_dns_client.clone(),
             )?;
         },
         Some(handlers) => {
             for handler in handlers {
+                let handler =
+                    crate::outbound::scope_handler_system_dns(handler, system_dns_client.clone());
                 if ohm.get_default_handler().is_none() {
                     ohm.set_default(Arc::clone(&handler));
                 }
@@ -587,9 +593,10 @@ fn prepare_start_dispatched(
         instance.arm_scopes(),
     ));
     if let Some(commander) = instance.get_feature::<xray_app_commander::Commander>() {
-        commander.set_outbound_runtime(Arc::new(crate::outbound::ApiOutboundRuntime::new(
-            Arc::clone(&ohm),
-        )));
+        commander.set_outbound_runtime(Arc::new(
+            crate::outbound::ApiOutboundRuntime::new(Arc::clone(&ohm))
+                .with_system_dns_client(system_dns_client.clone()),
+        ));
         // GH #587：outbound 模式（api 无 listen）把 Commander handler 注册进生产
         // SimpleOhm（Go `Commander.Start` 的 ohm.RemoveHandler + ohm.AddHandler）；
         // 缺失该注入时 Commander start 硬错。
@@ -613,6 +620,7 @@ fn prepare_start_dispatched(
         commander.set_handler_service(Arc::new(ApiHandlerService {
             inbounds: Arc::clone(&inbound_runtime),
             ohm: Arc::clone(&ohm),
+            system_dns_client: system_dns_client.clone(),
         }));
         // bd lu37q：RoutingService / ObservatoryService 后端注入（此前全仓零生产
         // 调用点 → `api.services` 声明了也只暴露 UNIMPLEMENTED，而后端实现齐全）。
@@ -776,6 +784,8 @@ const RECEIVER_CONFIG_TYPE_URL: &str = "xray.app.proxyman.ReceiverConfig";
 struct ApiHandlerService {
     inbounds: Arc<crate::inbound::InboundRuntime>,
     ohm: Arc<SimpleOhm>,
+    /// 所属实例的 system dialer DNS 客户端（GH #712，动态出站同走实例作用域）。
+    system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
 }
 
 /// commander `ObservatoryService` 后端桥（bd lu37q）：`ObservatoryFeature` 的观测
@@ -806,8 +816,9 @@ impl ApiHandlerService {
         }
         let ob = crate::outbound::built_outbound_from_proto(cfg)
             .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
-        let handler = crate::outbound::build_single_outbound(&ob)
-            .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
+        let handler =
+            crate::outbound::build_single_outbound_with_dns(&ob, self.system_dns_client.as_ref())
+                .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
         self.ohm.add(&cfg.tag, handler);
         Ok(())
     }
