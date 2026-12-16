@@ -81,7 +81,8 @@ pub struct DnsService {
     cfg: DnsServiceConfig,
     /// 实例托管 scope（P1-11）：构造即建（零 spawn）；`Feature::start` 经
     /// `Server::start_managed_tasks` 逐 NS 注单并 spawn cleanup 托管任务。
-    /// 停机闸 = `Feature::close`（拒新）；在途排空由宿主 `scope().shutdown()`。
+    /// 停机闸 = `Feature::close`（拒新）；`Instance::close` / `close_async` 负责
+    /// 排空在途（GH #709），不再依赖调用方记着手动 `scope().shutdown()`。
     fx: Arc<FxScope>,
     /// 域名匹配器 + 伴生索引 `(matcher, matcher_infos)`。
     ///
@@ -106,9 +107,9 @@ impl DnsService {
         }
     }
 
-    /// 实例托管 scope（宿主/测试用）：停机排空走 `scope().shutdown().await`
-    /// （`expect_body_idle` 断言在途归零）；close 语义留在 `Feature::close`。
-    /// 形态对齐 xray-frame 装配根 `Framework::scope()`。
+    /// 实例托管 scope 观察面（宿主/测试用）：`Instance::close` 路径会自动排空；
+    /// 测试收尾仍可显式 `scope().shutdown().await` 后断言 `expect_body_idle()`。
+    /// close 语义留在 `Feature::close`。形态对齐 xray-frame 装配根 `Framework::scope()`。
     #[must_use]
     pub fn scope(&self) -> &Arc<FxScope> {
         &self.fx
@@ -333,8 +334,8 @@ impl Feature for DnsService {
     }
 
     /// 停机闸（P1-11）：关闭 spawn——cleanup 不再新增、serveStale pull 与
-    /// DoH h2 conn 拒新（调用方留痕/错误归类）。在途排空由宿主经
-    /// [`DnsService::scope`] await `FxScope::shutdown`（abort+join 至归零）。
+    /// DoH h2 conn 拒新（调用方留痕/错误归类）。在途排空由所属 Instance 关闭路径
+    /// 统一执行（`Instance::close` / `close_async` 排空 [`DnsService::scope`] 至归零）。
     fn close(&self) -> xray_features::Result<()> {
         self.fx.close();
         Ok(())
