@@ -183,21 +183,62 @@ fn parse_server_section(
 /// trojan.go:124-126）。重复用户 warn + skip（同规生产两个装配分支的语义）。
 fn parse_users(settings: &serde_json::Value) -> Result<Validator, PluginError> {
     let validator = Validator::new();
-    let clients =
-        settings.get("clients").or_else(|| settings.get("users")).and_then(|c| c.as_array());
+    let field_err = |idx: usize, field: &str| {
+        PluginError::Other(
+            format!("trojan inbound settings: users[{idx}].{field} is invalid").into(),
+        )
+    };
+    // Go infra/conf/trojan.go:115-126：`clients`/`users` 必须为数组，类型错误报错；
+    // `clients` 非 null 在场覆盖 `users`。
+    let clients = match settings.get("clients") {
+        None | Some(serde_json::Value::Null) => match settings.get("users") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Array(list)) => Some(list),
+            Some(_) => {
+                return Err(PluginError::Other(
+                    "trojan inbound settings: \"users\" must be an array".into(),
+                ));
+            },
+        },
+        Some(serde_json::Value::Array(list)) => Some(list),
+        Some(_) => {
+            return Err(PluginError::Other(
+                "trojan inbound settings: \"clients\" must be an array".into(),
+            ));
+        },
+    };
     if let Some(clients) = clients {
-        for c in clients {
+        for (idx, c) in clients.iter().enumerate() {
+            if !c.is_object() {
+                return Err(PluginError::Other(
+                    format!("trojan inbound settings: users[{idx}] must be an object").into(),
+                ));
+            }
+            let field_str = |key: &str| -> Result<String, PluginError> {
+                match c.get(key) {
+                    None | Some(serde_json::Value::Null) => Ok(String::new()),
+                    Some(serde_json::Value::String(s)) => Ok(s.clone()),
+                    Some(_) => Err(field_err(idx, key)),
+                }
+            };
+            let password = field_str("password")?;
+            let email = field_str("email")?;
+            let flow = field_str("flow")?;
             // Go infra/conf/trojan.go:134-136：flow 非空 → 整配置加载失败。
-            let has_flow = c.get("flow").and_then(|f| f.as_str()).is_some_and(|f| !f.is_empty());
-            if has_flow {
+            if !flow.is_empty() {
                 return Err(PluginError::Other(
                     removed_feature_message("Flow for Trojan", "").into(),
                 ));
             }
-            let password = c.get("password").and_then(|x| x.as_str()).unwrap_or("");
-            let email = c.get("email").and_then(|x| x.as_str()).unwrap_or("");
-            let level = c.get("level").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            let user = MemoryUser::new(email, level, MemoryAccount::new(password));
+            // Go `TrojanUserConfig.Level` 为 `byte`：负/小数/字符串/越界均解码失败。
+            let level = match c.get("level") {
+                None | Some(serde_json::Value::Null) => 0u32,
+                Some(value) => match value.as_u64() {
+                    Some(n) if n <= u64::from(u8::MAX) => n as u32,
+                    _ => return Err(field_err(idx, "level")),
+                },
+            };
+            let user = MemoryUser::new(email, level, MemoryAccount::new(&password));
             if let Err(e) = validator.add(user) {
                 PLUGIN_LOG
                     .warn(format!("skip duplicate user during trojan inbound init error={e}"));
@@ -353,6 +394,66 @@ mod tests {
         let (validator, fallbacks) = parse_server_section(&json!({})).expect("parse");
         assert_eq!(validator.get_count(), 0);
         assert!(fallbacks.is_none());
+    }
+
+    /// GH #581：类型错误的 users/clients 容器（含 [null]）→ build Err。
+    #[test]
+    fn malformed_clients_containers_rejected() {
+        for section in [
+            json!({"clients": "bad"}),
+            json!({"clients": {}}),
+            json!({"clients": [null]}),
+            json!({"clients": ["bad"]}),
+            json!({"users": "bad"}),
+            json!({"users": [null]}),
+            json!({"clients": null, "users": "bad"}),
+        ] {
+            assert!(
+                parse_server_section(&section).is_err(),
+                "malformed container must reject: {section}"
+            );
+        }
+    }
+
+    /// GH #581：非字符串 password/email/flow 与非法/越界 level → build Err。
+    #[test]
+    fn malformed_user_fields_rejected() {
+        for section in [
+            json!({"clients": [{"password": 123}]}),
+            json!({"clients": [{"password": ["p"]}]}),
+            json!({"clients": [{"password": {"v": "p"}}]}),
+            json!({"clients": [{"password": "p", "email": 1}]}),
+            json!({"clients": [{"password": "p", "email": false}]}),
+            json!({"clients": [{"password": "p", "level": -1}]}),
+            json!({"clients": [{"password": "p", "level": 1.5}]}),
+            json!({"clients": [{"password": "p", "level": "3"}]}),
+            json!({"clients": [{"password": "p", "level": 256}]}),
+            json!({"clients": [{"password": "p", "level": u64::MAX}]}),
+            json!({"clients": [{"password": "p", "level": []}]}),
+            json!({"clients": [{"password": "p", "flow": 1}]}),
+            json!({"clients": [{"password": "p", "flow": []}]}),
+        ] {
+            assert!(
+                parse_server_section(&section).is_err(),
+                "malformed field must reject: {section}"
+            );
+        }
+    }
+
+    /// GH #581：level 0 / 255 合法且保留；null 按 Go 默认 0。
+    #[test]
+    fn level_boundaries_preserved() {
+        let section = json!({
+            "clients": [
+                {"password": "p0", "email": "l0", "level": 0},
+                {"password": "p255", "email": "l255", "level": 255},
+                {"password": "pnull", "email": "lnull", "level": null}
+            ]
+        });
+        let (validator, _) = parse_server_section(&section).expect("parse");
+        assert_eq!(validator.get_by_email("l0").expect("l0").level, 0);
+        assert_eq!(validator.get_by_email("l255").expect("l255").level, 255);
+        assert_eq!(validator.get_by_email("lnull").expect("lnull").level, 0);
     }
 
     #[test]

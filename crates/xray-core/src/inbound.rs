@@ -5877,21 +5877,69 @@ pub(crate) fn build_trojan_users(
     let v: serde_json::Value = serde_json::from_slice(data)
         .map_err(|e| std::io::Error::other(format!("trojan inbound settings JSON: {e}")))?;
     let mut users = HashMap::new();
-    // Go infra/conf/trojan.go:124-126：`if c.Clients != nil { c.Users = c.Clients }`
-    // — 若 `clients` 字段存在则覆盖 `users`，否则 fall back 到 `users`。
-    let client_list = v.get("clients").or_else(|| v.get("users")).and_then(|c| c.as_array());
+    let field_err = |idx: usize, field: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("trojan inbound settings: users[{idx}].{field} is invalid"),
+        )
+    };
+    // Go infra/conf/trojan.go:115-126：`clients`/`users` 是 `[]*TrojanUserConfig`，
+    // 类型错误必须报错（不能当空表）；`clients` 非 null 在场覆盖 `users`。
+    let client_list = match v.get("clients") {
+        None | Some(serde_json::Value::Null) => match v.get("users") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Array(list)) => Some(list),
+            Some(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "trojan inbound settings: \"users\" must be an array",
+                ));
+            },
+        },
+        Some(serde_json::Value::Array(list)) => Some(list),
+        Some(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "trojan inbound settings: \"clients\" must be an array",
+            ));
+        },
+    };
     if let Some(clients) = client_list {
-        for c in clients {
+        for (idx, c) in clients.iter().enumerate() {
+            if !c.is_object() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("trojan inbound settings: users[{idx}] must be an object"),
+                ));
+            }
+            let field_str = |key: &str| -> std::io::Result<String> {
+                match c.get(key) {
+                    None | Some(serde_json::Value::Null) => Ok(String::new()),
+                    Some(serde_json::Value::String(s)) => Ok(s.clone()),
+                    Some(_) => Err(field_err(idx, key)),
+                }
+            };
+            let password = field_str("password")?;
+            let email = field_str("email")?;
+            let flow = field_str("flow")?;
             // Go infra/conf/trojan.go:134-136：服务端逐用户 flow 非空 →
             // `PrintRemovedFeatureError` ⇒ 整配置加载失败。三路（入站/出站/插件）
             // 统一拒启，勿再本地降级成 warn+忽略（同 feature 两种处理 = 静默复活）。
-            if let Some(msg) = crate::outbound::trojan_flow_removed_warning(c) {
-                return Err(std::io::Error::other(msg));
+            if !flow.is_empty() {
+                return Err(std::io::Error::other(xray_common::errors::removed_feature_message(
+                    "Flow for Trojan",
+                    "",
+                )));
             }
-            let password = c.get("password").and_then(|x| x.as_str()).unwrap_or("");
-            let email = c.get("email").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let level = c.get("level").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            let account = TrojanMemoryAccount::new(password);
+            // Go `TrojanUserConfig.Level` 为 `byte`：负/小数/字符串/越界均解码失败。
+            let level = match c.get("level") {
+                None | Some(serde_json::Value::Null) => 0u32,
+                Some(value) => match value.as_u64() {
+                    Some(n) if n <= u64::from(u8::MAX) => n as u32,
+                    _ => return Err(field_err(idx, "level")),
+                },
+            };
+            let account = TrojanMemoryAccount::new(&password);
             let user = TrojanMemoryUser::new(email, level, account);
             users.insert(user.key_hash(), user);
         }
@@ -14583,6 +14631,75 @@ mod tests {
         let expected_account = TrojanMemoryAccount::new("secret");
         let expected_user = TrojanMemoryUser::new("alice", 2, expected_account);
         assert!(users.contains_key(&expected_user.key_hash()));
+    }
+
+    /// GH #581：present 但类型错误的 users/clients 容器拒启（不得当空表）。
+    #[test]
+    fn build_trojan_users_rejects_malformed_containers() {
+        for settings in [
+            serde_json::json!({"clients": "bad"}),
+            serde_json::json!({"clients": {}}),
+            serde_json::json!({"clients": [null]}),
+            serde_json::json!({"clients": ["bad"]}),
+            serde_json::json!({"users": "bad"}),
+            serde_json::json!({"users": [null]}),
+            serde_json::json!({"clients": null, "users": "bad"}),
+        ] {
+            let data = serde_json::to_vec(&settings).unwrap();
+            let err = super::build_trojan_users(&data)
+                .expect_err(&format!("malformed settings must reject: {settings}"));
+            assert!(err.to_string().contains("trojan"), "实得: {err}");
+        }
+    }
+
+    /// GH #581：非字符串 password/email/flow 与非法/越界 level 拒启。
+    #[test]
+    fn build_trojan_users_rejects_malformed_fields() {
+        for settings in [
+            serde_json::json!({"clients": [{"password": 123}]}),
+            serde_json::json!({"clients": [{"password": ["p"]}]}),
+            serde_json::json!({"clients": [{"password": {"v": "p"}}]}),
+            serde_json::json!({"clients": [{"password": "p", "email": 1}]}),
+            serde_json::json!({"clients": [{"password": "p", "email": false}]}),
+            serde_json::json!({"clients": [{"password": "p", "level": -1}]}),
+            serde_json::json!({"clients": [{"password": "p", "level": 1.5}]}),
+            serde_json::json!({"clients": [{"password": "p", "level": "3"}]}),
+            serde_json::json!({"clients": [{"password": "p", "level": 256}]}),
+            serde_json::json!({"clients": [{"password": "p", "level": u64::MAX}]}),
+            serde_json::json!({"clients": [{"password": "p", "level": []}]}),
+            serde_json::json!({"clients": [{"password": "p", "flow": 1}]}),
+            serde_json::json!({"clients": [{"password": "p", "flow": []}]}),
+        ] {
+            let data = serde_json::to_vec(&settings).unwrap();
+            let err = super::build_trojan_users(&data)
+                .expect_err(&format!("malformed field must reject: {settings}"));
+            assert!(err.to_string().contains("trojan"), "实得: {err}");
+        }
+    }
+
+    /// GH #581：level 0 / 255 合法且保留；null 按 Go 默认 0。
+    #[test]
+    fn build_trojan_users_preserves_level_boundaries() {
+        let settings = serde_json::json!({
+            "clients": [
+                {"password": "p0", "email": "l0", "level": 0},
+                {"password": "p255", "email": "l255", "level": 255},
+                {"password": "pnull", "email": "lnull", "level": null}
+            ]
+        });
+        let data = serde_json::to_vec(&settings).unwrap();
+        let users = super::build_trojan_users(&data).unwrap();
+        assert_eq!(users.len(), 3);
+        let level_of = |email: &str| {
+            users
+                .values()
+                .find(|u| u.email == email)
+                .unwrap_or_else(|| panic!("missing user {email}"))
+                .level
+        };
+        assert_eq!(level_of("l0"), 0);
+        assert_eq!(level_of("l255"), 255);
+        assert_eq!(level_of("lnull"), 0);
     }
 
     /// Go trojan.go:154-155 + 188-190：dest 数字 N → "localhost:N"，type 缺省推导 tcp。
