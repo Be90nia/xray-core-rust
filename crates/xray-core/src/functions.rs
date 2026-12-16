@@ -307,6 +307,17 @@ async fn start_full_dispatched(
             },
             None => None,
         };
+    // Router 停机边界（GH #94）：Instance::close 逆序关闭 feature 时调 Router::close，
+    // 关闭全部生效规则的 webhook notifier 并等待在途 POST 收口。
+    if let Some(adapter) = routing_adapter.as_ref() {
+        instance
+            .add_feature(Arc::new(crate::wiring::RouterWebhookCloseFeature::new(Arc::clone(
+                adapter.inner(),
+            ))))
+            .map_err(|e| {
+                CoreFunctionError::InstanceInit(format!("router webhook close feature: {e}"))
+            })?;
+    }
 
     // DNS 注入（对应 Go 装配链：instance 创建后 router.dns = core.GetFeature(dns)）：
     // routing domainStrategy（IpOnDemand/IpIfNonMatch）解析经 DnsClient 查询。

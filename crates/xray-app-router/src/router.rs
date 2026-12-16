@@ -30,6 +30,7 @@ use crate::{
     context::RoutingContext,
     error::RouterError,
     rule::{Rule, build_rule_with_pool},
+    webhook::WebhookNotifier,
 };
 
 /// 路由结果。对应 Go `router.Route`。
@@ -374,12 +375,25 @@ impl Router {
         if rule_tag.is_empty() {
             return Err(RouterError::EmptyTagName);
         }
-        let mut rules = self.rules.write();
-        let before = rules.len();
-        rules.retain(|r| r.rule_tag != rule_tag);
-        if rules.len() == before {
-            return Err(RouterError::TagNotFound);
-        }
+        let removed: Vec<Arc<Rule>> = {
+            let mut rules = self.rules.write();
+            let before = rules.len();
+            let mut removed = Vec::new();
+            rules.retain(|r| {
+                if r.rule_tag == rule_tag {
+                    removed.push(Arc::clone(r));
+                    false
+                } else {
+                    true
+                }
+            });
+            if rules.len() == before {
+                return Err(RouterError::TagNotFound);
+            }
+            removed
+        };
+        // 先发布新快照再关旧 notifier（Go RemoveRule: rules.Store 后 closeWebhooks）。
+        close_webhooks(&removed);
         Ok(())
     }
 
@@ -401,6 +415,9 @@ impl Router {
     /// 角色——与 `add_rule` 既有的「持写锁构建」同序（规则 → 平衡器）。
     pub fn reload_rules(&self, config: &Config, should_append: bool) -> Result<(), RouterError> {
         let mut rules = self.rules.write();
+        // 替换（非 append）时记住旧规则：新快照发布后关闭其 webhook notifier
+        // （Go ReloadRules: rules.Store 后 if !shouldAppend { closeWebhooks(oldRules) }）。
+        let old_rules: Vec<Arc<Rule>> = if should_append { Vec::new() } else { rules.clone() };
         let mut new_balancers: HashMap<String, Arc<Balancer>> =
             if should_append { self.balancers.read().clone() } else { HashMap::new() };
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -437,7 +454,23 @@ impl Router {
 
         *self.balancers.write() = new_balancers;
         *rules = new_rules;
+        drop(rules);
+        close_webhooks(&old_rules);
         Ok(())
+    }
+
+    /// 关闭路由：关闭所有生效规则的 webhook 通知器并等待在途 POST 完成。
+    ///
+    /// 对应 Go `Router.Close` → `closeWebhooks(*r.rules.Load())`。规则仍可匹配，
+    /// 但已关闭的 notifier 拒绝新的 `fire`（Go closed channel 同款）。
+    pub fn close(&self) {
+        let webhooks: Vec<Arc<WebhookNotifier>> = {
+            let rules = self.rules.read();
+            rules.iter().filter_map(|r| r.webhook.clone()).collect()
+        };
+        for webhook in webhooks {
+            webhook.close();
+        }
     }
 
     /// 列出当前规则的 `(出站 tag, 规则 tag)`。
@@ -465,6 +498,15 @@ impl Router {
     /// 返回平衡器句柄（仅查信息用）。
     pub fn get_balancer(&self, tag: &str) -> Option<Arc<Balancer>> {
         self.balancers.read().get(tag).cloned()
+    }
+}
+
+/// 关闭一组规则的 webhook notifier（对应 Go `closeWebhooks`，含等待在途任务）。
+fn close_webhooks(rules: &[Arc<Rule>]) {
+    for rule in rules {
+        if let Some(webhook) = &rule.webhook {
+            webhook.close();
+        }
     }
 }
 
@@ -587,6 +629,7 @@ mod tests {
         future::Future,
         net::{IpAddr, Ipv4Addr},
         pin::Pin,
+        time::Duration,
     };
 
     use super::*;
@@ -1492,5 +1535,175 @@ mod tests {
         let route = r.pick_route_resolved(&ctx).await.expect("resolved IP must hit ip rule");
         assert_eq!(route.outbound_tag, "blocked");
         assert_eq!(dns.calls(), 1, "IpIfNonMatch 只重跑一轮，解析一次");
+    }
+
+    // ── GH #94：规则删除 / 替换 / Router 停机关闭并等待 webhook 任务 ──
+
+    fn webhook_rule(url: &str) -> RoutingRule {
+        let mut rule = simple_tag_rule("direct", "example.com");
+        rule.webhook = Some(xray_proto::xray::app::router::WebhookConfig {
+            url: url.into(),
+            deduplication: 0,
+            headers: HashMap::new(),
+        });
+        rule
+    }
+
+    async fn start_blocking_webhook() -> (
+        std::net::SocketAddr,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server = {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 || buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                started.notify_one();
+                release.notified().await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            })
+        };
+        (addr, started, release, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remove_rule_closes_and_awaits_in_flight_webhook() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (addr, started, release, server) = start_blocking_webhook().await;
+        let mut rule = webhook_rule(&format!("http://{addr}/hook"));
+        rule.rule_tag = "rule1".into();
+        let cfg = Config { rule: vec![rule], ..Config::default() };
+        let r = Router::init(&cfg, Arc::new(SimpleSelector::default()), None, None).unwrap();
+        let ctx = RoutingData::new().with_target_domain("example.com");
+        assert!(r.pick_route(&ctx).is_ok(), "规则命中应触发 webhook");
+        started.notified().await;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let remover = {
+            let r = Arc::clone(&r);
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+                let res = r.remove_rule("rule1");
+                done.store(true, Ordering::SeqCst);
+                res
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "remove_rule 在在途 webhook 未完成前返回了（旧实现直接丢弃规则）"
+        );
+        release.notify_one();
+        let res = tokio::time::timeout(Duration::from_secs(2), remover)
+            .await
+            .expect("remove_rule 应等待 webhook 收口后返回")
+            .unwrap();
+        assert!(res.is_ok());
+        server.await.unwrap();
+        assert!(r.list_rules().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_replace_closes_and_awaits_in_flight_webhook() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (addr, started, release, server) = start_blocking_webhook().await;
+        let mut rule = webhook_rule(&format!("http://{addr}/hook"));
+        rule.rule_tag = "rule1".into();
+        let cfg = Config { rule: vec![rule], ..Config::default() };
+        let r = Router::init(&cfg, Arc::new(SimpleSelector::default()), None, None).unwrap();
+        let ctx = RoutingData::new().with_target_domain("example.com");
+        assert!(r.pick_route(&ctx).is_ok());
+        started.notified().await;
+
+        let mut new_rule = simple_tag_rule("direct", "other.example");
+        new_rule.rule_tag = "rule2".into();
+        let new_cfg = Config { rule: vec![new_rule], ..Config::default() };
+        let done = Arc::new(AtomicBool::new(false));
+        let reloader = {
+            let r = Arc::clone(&r);
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+                let res = r.reload_rules(&new_cfg, false);
+                done.store(true, Ordering::SeqCst);
+                res
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "reload_rules(should_append=false) 未等待旧规则 webhook 收口"
+        );
+        release.notify_one();
+        let res = tokio::time::timeout(Duration::from_secs(2), reloader)
+            .await
+            .expect("reload_rules 应等待旧 webhook 收口后返回")
+            .unwrap();
+        assert!(res.is_ok());
+        server.await.unwrap();
+        assert_eq!(r.list_rules(), vec![("direct".to_string(), "rule2".to_string())]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn router_close_awaits_in_flight_webhook() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (addr, started, release, server) = start_blocking_webhook().await;
+        let mut rule = webhook_rule(&format!("http://{addr}/hook"));
+        rule.rule_tag = "rule1".into();
+        let cfg = Config { rule: vec![rule], ..Config::default() };
+        let r = Router::init(&cfg, Arc::new(SimpleSelector::default()), None, None).unwrap();
+        let ctx = RoutingData::new().with_target_domain("example.com");
+        assert!(r.pick_route(&ctx).is_ok());
+        started.notified().await;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let closer = {
+            let r = Arc::clone(&r);
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+                r.close();
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!done.load(Ordering::SeqCst), "Router::close 在在途 webhook 未完成前返回了");
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), closer)
+            .await
+            .expect("Router::close 应等待 webhook 收口后返回")
+            .unwrap();
+        server.await.unwrap();
+        assert!(r.pick_route(&ctx).is_ok(), "Go Router.Close 不删除规则（仅关 webhook）");
     }
 }
