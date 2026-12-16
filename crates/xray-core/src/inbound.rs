@@ -5362,7 +5362,7 @@ pub(crate) fn preflight_inbounds(
                         ));
                     }
                 } else {
-                    if settings.security != "" && settings.security != "none" {
+                    if !settings.security.is_empty() && settings.security != "none" {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::Unsupported,
                             format!(
