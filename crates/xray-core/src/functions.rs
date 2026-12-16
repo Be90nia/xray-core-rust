@@ -7261,4 +7261,195 @@ mod tests {
             h.abort();
         }
     }
+
+    /// GH #551：畸形 VMess 入站 users 形状必须在 listener bind 前拒启（不得起
+    /// 监听后静默空 validator）；合法配置对照仍正常启动。
+    #[tokio::test]
+    async fn vmess_inbound_malformed_users_rejected_before_listener_bind() {
+        fn vmess_config(port: u16, settings: serde_json::Value) -> BuiltConfig {
+            let root = serde_json::json!({
+                "inbounds": [{
+                    "protocol": "vmess",
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "tag": "vmess-in",
+                    "settings": settings,
+                }],
+                "outbounds": [{
+                    "protocol": "freedom",
+                    "tag": "direct",
+                    "settings": { "finalRules": [{ "action": "allow" }] },
+                }],
+            });
+            xray_conf::Config::from_json_str(&root.to_string())
+                .expect("config JSON parses")
+                .build()
+                .expect("config builds")
+        }
+
+        let malformed_port = xray_common::testing::pick_free_ports(1).await[0];
+        let built = vmess_config(malformed_port, serde_json::json!({ "clients": "not-an-array" }));
+        let started = {
+            let _restore = RestoreEffectiveKnobs::capture();
+            with_dialer_proxy_hook_lock_async(start_full(&built)).await
+        };
+        match started {
+            Ok((_inst, _ohm, handles)) => {
+                for h in handles {
+                    h.abort();
+                }
+                panic!(
+                    "GH #551: malformed VMess clients must reject startup before binding port {malformed_port}"
+                );
+            },
+            Err(e) => {
+                let msg = format!("{e}");
+                assert!(msg.contains("clients"), "error must name malformed path: {msg}");
+            },
+        }
+        assert_port_released(malformed_port).await;
+
+        // 合法配置对照：同路径必须仍能启动。
+        let valid_port = xray_common::testing::pick_free_ports(1).await[0];
+        let valid = vmess_config(
+            valid_port,
+            serde_json::json!({
+                "clients": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }]
+            }),
+        );
+        let started_valid = {
+            let _restore = RestoreEffectiveKnobs::capture();
+            with_dialer_proxy_hook_lock_async(start_full(&valid)).await
+        };
+        let (inst, _ohm, handles) = started_valid.expect("valid VMess config must still start");
+        assert!(inst.is_running());
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    /// GH #549：VMess 入站认证后必须经 DefaultDispatcher 路由（inboundTag 规则
+    /// 选非默认出站），而不是直接落 SimpleOhm 默认出站。
+    #[tokio::test]
+    async fn vmess_inbound_dispatch_routes_to_rule_selected_outbound() {
+        use xray_common::{
+            net::{address::Address, destination::Destination, port::Port},
+            protocol::{Command, RequestHeader, SecurityType},
+            uuid::UUID,
+        };
+        use xray_proxy_vmess::{
+            MemoryAccount,
+            encoding::{VERSION, client::ClientSession},
+        };
+
+        async fn spawn_marker_echo(marker: &'static [u8]) -> (u16, StdArc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = StdArc::new(AtomicUsize::new(0));
+            let hits_task = StdArc::clone(&hits);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    hits_task.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.write_all(marker).await;
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                }
+            });
+            (port, hits)
+        }
+
+        let (default_port, default_hits) = spawn_marker_echo(b"DEFAULT\r\n").await;
+        let (routed_port, routed_hits) = spawn_marker_echo(b"ROUTED\r\n").await;
+        let uuid_str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+
+        let (ports, inst, _ohm, handles) = start_full_retrying_eaddrinuse(1, |ports| {
+            let vmess_port = ports[0];
+            let mut cfg = BuiltConfig::default();
+            cfg.inbounds.push(BuiltInbound {
+                entry: BuiltEntry {
+                    kind: "vmess".into(),
+                    data: format!(r#"{{"clients":[{{"id":"{uuid_str}"}}]}}"#).into_bytes(),
+                },
+                tag: "vmess-in".into(),
+                ports: vec![vmess_port],
+                listen: Some("127.0.0.1".into()),
+                stream_settings_json: None,
+                sniffing_json: None,
+            });
+            for (tag, redirect_port) in [("default", default_port), ("routed", routed_port)] {
+                cfg.outbounds.push(BuiltOutbound {
+                    entry: BuiltEntry {
+                        kind: "freedom".into(),
+                        data: format!(
+                            r#"{{"redirect":"127.0.0.1:{redirect_port}","finalRules":[{{"action":"allow"}}]}}"#
+                        )
+                        .into_bytes(),
+                    },
+                    tag: tag.into(),
+                    send_through: None,
+                    stream_settings_json: None,
+                    proxy_settings_json: None,
+                    mux_json: None,
+                    target_strategy: None,
+                });
+            }
+            cfg.apps.push(BuiltEntry {
+                kind: "routing".into(),
+                data: br#"{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["vmess-in"],"outboundTag":"routed"}]}"#.to_vec(),
+            });
+            cfg
+        })
+        .await;
+        assert!(inst.is_running());
+
+        let uuid = UUID::parse(uuid_str).expect("uuid");
+        let cmd_key = MemoryAccount::new(uuid).cmd_key();
+        let session = ClientSession::new();
+        // 原始目标 = 未监听的 127.0.0.1:1；两出站都用 freedom redirect 区分。
+        let dest = Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(1));
+        let header = RequestHeader::new(VERSION, Command::Tcp, dest, SecurityType::Aes128Gcm);
+        let payload = b"vmess routed payload";
+
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut client = TcpStream::connect(("127.0.0.1", ports[0])).await.unwrap();
+            let sealed =
+                session.encode_request_header(&header, &cmd_key).expect("encode request header");
+            client.write_all(&sealed).await.unwrap();
+            session
+                .decode_response_header_async(&mut client)
+                .await
+                .expect("decode response header");
+            session
+                .encode_request_body_async(&header, payload, &mut client)
+                .await
+                .expect("encode request body");
+            session
+                .decode_response_body_async(&header, &mut client)
+                .await
+                .expect("decode response body")
+        })
+        .await
+        .expect("vmess routed request timed out");
+
+        assert!(
+            response.starts_with(b"ROUTED\r\n"),
+            "VMess traffic must follow routing rule (got {:?})",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(routed_hits.load(Ordering::SeqCst), 1, "routed outbound hit once");
+        assert_eq!(default_hits.load(Ordering::SeqCst), 0, "default outbound must not be used");
+        for h in handles {
+            h.abort();
+        }
+    }
 }
