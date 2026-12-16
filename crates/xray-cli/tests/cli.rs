@@ -337,3 +337,85 @@ fn cli_base64_help_matches_go_usage_lines() {
     let bare = run_xray_with_stdin(&["base64"], b"");
     assert_eq!(bare.status.code(), Some(2), "bare `xray base64` must exit 2 like Go PrintUsage");
 }
+
+/// run -test 辅助：把配置写入临时文件并以 `xray run -test -c <path>` 执行。
+fn run_test_mode_config(config: &str) -> std::process::Output {
+    let mut tmp = tempfile::NamedTempFile::with_suffix(".json").expect("temp config");
+    std::io::Write::write_all(&mut tmp, config.as_bytes()).expect("write config");
+    std::io::Write::flush(&mut tmp).expect("flush config");
+    Command::new(xray_bin())
+        .args(["run", "-test", "-c"])
+        .arg(tmp.path())
+        .output()
+        .expect("spawn xray")
+}
+
+/// GH #574：合法配置（含入站/出站构造）经运行期构造预检后仍输出
+/// Configuration OK 并退出 0。
+#[test]
+fn cli_run_test_mode_legal_config_reports_ok() {
+    let cfg = r#"{
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 18555,
+                      "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+    }"#;
+    let output = run_test_mode_config(cfg);
+    assert!(
+        output.status.success(),
+        "legal config must pass -test: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Configuration OK."),
+        "stdout must report Configuration OK.: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+/// GH #574：畸形入站协议设置（VLESS 不支持的 flow）必须在打印
+/// Configuration OK 之前被预检拒绝并非零退出。
+#[test]
+fn cli_run_test_mode_rejects_malformed_inbound_settings() {
+    let cfg = r#"{
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "bad-in", "listen": "127.0.0.1", "port": 18556,
+                      "protocol": "vless",
+                      "settings": {"clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                                                "flow": "not-a-supported-flow"}],
+                                   "decryption": "none"}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+    }"#;
+    let output = run_test_mode_config(cfg);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "malformed inbound must fail -test: stderr={stderr}");
+    assert!(!stdout.contains("Configuration OK"), "must not report OK: {stdout}");
+    assert!(
+        stderr.contains("inbound preflight failed"),
+        "stderr must name preflight failure: {stderr}"
+    );
+}
+
+/// GH #574：畸形出站构造（mux via 指向未注册出站）必须在打印 Configuration OK
+/// 之前被预检拒绝并非零退出。
+#[test]
+fn cli_run_test_mode_rejects_malformed_outbound_construction() {
+    let cfg = r#"{
+        "log": {"loglevel": "warning"},
+        "outbounds": [
+            {"tag": "mux-out", "protocol": "mux", "settings": {"via": "missing-outbound"}},
+            {"tag": "direct", "protocol": "freedom"}
+        ]
+    }"#;
+    let output = run_test_mode_config(cfg);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "malformed outbound must fail -test: stderr={stderr}");
+    assert!(!stdout.contains("Configuration OK"), "must not report OK: {stdout}");
+    assert!(
+        stderr.contains("missing-outbound"),
+        "stderr must name the unresolved outbound dependency: {stderr}"
+    );
+}
