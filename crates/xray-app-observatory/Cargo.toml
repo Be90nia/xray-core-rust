@@ -21,6 +21,8 @@ xray-frame = { path = "../xray-frame" }
 udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }
 # bd bf92：status 时间戳走 skeleton::clock（P1-12 同款 Arc<dyn Clock> + with_clock）。
 udf-skeleton = { path = "../udf-frame/skeleton" }
+# GH #305/#306：探测 URL 走标准 HTTP URI 解析（origin-form 请求目标 + authority Host 头）。
+http = { workspace = true }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
