@@ -41,11 +41,45 @@ pub trait OutboundSelector: Send + Sync {
     fn select(&self, subject_selector: &[String]) -> Result<Vec<String>, ObservatoryError>;
 }
 
+/// 单次探测结果的纳秒精度形态（burst healthping 口径，GH #460）。
+///
+/// `ProbeResult.delay` 受 proto 契约约束为毫秒（plain observatory 同 Go
+/// `GETTime.Milliseconds()`）；burst 的 Go `MeasureDelay` 返回 `time.Duration`
+/// 纳秒，须保留亚毫秒精度直到写入 `HealthPingRtts`（内部即纳秒）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeNanosResult {
+    pub alive: bool,
+    pub duration_nanos: i64,
+    pub last_error_reason: String,
+}
+
+/// `Duration` → `i64` 纳秒（饱和转换，超界不绕回负值）。
+fn duration_nanos_i64(duration: Duration) -> i64 {
+    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
+}
+
 /// ProbeExecutor trait：对单个 outbound 执行一次 probe。
 ///
 /// 对应 Go `Observer.probe(outbound)`：通过 tagged.Dialer + http.Client 探测一次。
 pub trait ProbeExecutor: Send + Sync {
     fn probe(&self, outbound_tag: &str) -> ProbeResult;
+
+    /// 纳秒精度探测（burst healthping，GH #460）。
+    ///
+    /// 缺省由 `probe` 的毫秒结果换算，既有实现零改动；真实 HTTP executor 覆写
+    /// 以保留亚毫秒耗时（不被 `as_millis()` 截成 0）。
+    fn probe_nanos(&self, outbound_tag: &str) -> ProbeNanosResult {
+        let result = self.probe(outbound_tag);
+        ProbeNanosResult {
+            alive: result.alive,
+            duration_nanos: if result.alive {
+                result.delay.max(0).saturating_mul(1_000_000)
+            } else {
+                0
+            },
+            last_error_reason: result.last_error_reason,
+        }
+    }
 }
 
 /// Clock 契约取秒（挂钟展示面）——status 时间戳统一入口（bd bf92 时钟扩面）。
@@ -1757,12 +1791,14 @@ impl HttpProbeExecutor {
     }
 }
 
-impl ProbeExecutor for HttpProbeExecutor {
-    fn probe(&self, outbound_tag: &str) -> ProbeResult {
-        // probe 是同步契约，可能从 async 上下文（background 探测循环）调用；
-        // 在当前 runtime 上 block_on 会 panic（Cannot start a runtime from within
-        // a runtime）。专用线程 + 独立 runtime 对任何调用上下文安全。
-        let result = std::thread::scope(|s| {
+impl HttpProbeExecutor {
+    /// 同步执行一次探测，返回耗时（保留纳秒精度，GH #460）。
+    ///
+    /// probe 是同步契约，可能从 async 上下文（background 探测循环）调用；
+    /// 在当前 runtime 上 block_on 会 panic（Cannot start a runtime from within
+    /// a runtime）。专用线程 + 独立 runtime 对任何调用上下文安全。
+    fn run_probe(&self, outbound_tag: &str) -> Result<Duration, String> {
+        std::thread::scope(|s| {
             s.spawn(|| {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1772,18 +1808,38 @@ impl ProbeExecutor for HttpProbeExecutor {
             })
             .join()
             .unwrap_or_else(|e| Err(format!("thread panicked: {e:?}")))
-        });
-        match result {
-            Ok(delay_ms) => {
-                ProbeResult { alive: true, delay: delay_ms, last_error_reason: String::new() }
+        })
+    }
+}
+
+impl ProbeExecutor for HttpProbeExecutor {
+    fn probe(&self, outbound_tag: &str) -> ProbeResult {
+        match self.run_probe(outbound_tag) {
+            Ok(duration) => ProbeResult {
+                alive: true,
+                delay: duration.as_millis() as i64,
+                last_error_reason: String::new(),
             },
             Err(reason) => ProbeResult { alive: false, delay: 0, last_error_reason: reason },
+        }
+    }
+
+    fn probe_nanos(&self, outbound_tag: &str) -> ProbeNanosResult {
+        match self.run_probe(outbound_tag) {
+            Ok(duration) => ProbeNanosResult {
+                alive: true,
+                duration_nanos: duration_nanos_i64(duration),
+                last_error_reason: String::new(),
+            },
+            Err(reason) => {
+                ProbeNanosResult { alive: false, duration_nanos: 0, last_error_reason: reason }
+            },
         }
     }
 }
 
 impl HttpProbeExecutor {
-    async fn probe_async(&self, _outbound_tag: &str) -> Result<i64, String> {
+    async fn probe_async(&self, _outbound_tag: &str) -> Result<Duration, String> {
         if self.url.is_empty() {
             return Err("probe url is empty".to_string());
         }
@@ -1842,7 +1898,7 @@ impl HttpProbeExecutor {
             .await?;
         }
 
-        Ok(start.elapsed().as_millis() as i64)
+        Ok(start.elapsed())
     }
 }
 
@@ -2474,29 +2530,30 @@ impl RealOutboundProbeExecutor {
     }
 }
 
-impl ProbeExecutor for RealOutboundProbeExecutor {
-    fn probe(&self, outbound_tag: &str) -> ProbeResult {
+impl RealOutboundProbeExecutor {
+    /// 探测并返回纳秒精度结果（GH #460）；`probe`/`probe_nanos` 共用此实现。
+    fn probe_nanos_result(&self, outbound_tag: &str) -> ProbeNanosResult {
         if self.probe_url.is_empty() {
-            return ProbeResult {
+            return ProbeNanosResult {
                 alive: false,
-                delay: 0,
+                duration_nanos: 0,
                 last_error_reason: "probe url is empty".into(),
             };
         }
         // GH #465：method 在 dispatch/拨号前校验（Go `http.NewRequest` 的 token 检查）。
         if let Err(e) = validate_http_method(&self.method) {
-            return ProbeResult {
+            return ProbeNanosResult {
                 alive: false,
-                delay: 0,
+                duration_nanos: 0,
                 last_error_reason: format!("outbound '{outbound_tag}' probe failed: {e}"),
             };
         }
         let url = match parse_probe_url(&self.probe_url) {
             Ok(url) => url,
             Err(e) => {
-                return ProbeResult {
+                return ProbeNanosResult {
                     alive: false,
-                    delay: 0,
+                    duration_nanos: 0,
                     last_error_reason: format!("parse probe url: {e}"),
                 };
             },
@@ -2524,9 +2581,9 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
             s.spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
                 let Ok(rt) = rt else {
-                    return ProbeResult {
+                    return ProbeNanosResult {
                         alive: false,
-                        delay: 0,
+                        duration_nanos: 0,
                         last_error_reason: format!("outbound '{tag}': probe runtime build failed"),
                     };
                 };
@@ -2540,9 +2597,9 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
                     let link = match dispatcher.dispatch_tagged(&dest, &tag) {
                         Ok(l) => l,
                         Err(e) => {
-                            return ProbeResult {
+                            return ProbeNanosResult {
                                 alive: false,
-                                delay: 0,
+                                duration_nanos: 0,
                                 last_error_reason: format!("outbound '{tag}' dispatch failed: {e}"),
                             };
                         },
@@ -2589,26 +2646,41 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
                         .await
                     };
                     match io_res {
-                        Ok(()) => ProbeResult {
+                        Ok(()) => ProbeNanosResult {
                             alive: true,
-                            delay: start.elapsed().as_millis() as i64,
+                            duration_nanos: duration_nanos_i64(start.elapsed()),
                             last_error_reason: String::new(),
                         },
-                        Err(reason) => ProbeResult {
+                        Err(reason) => ProbeNanosResult {
                             alive: false,
-                            delay: 0,
+                            duration_nanos: 0,
                             last_error_reason: format!("outbound '{tag}' probe failed: {reason}"),
                         },
                     }
                 })
             })
             .join()
-            .unwrap_or_else(|e| ProbeResult {
+            .unwrap_or_else(|e| ProbeNanosResult {
                 alive: false,
-                delay: 0,
+                duration_nanos: 0,
                 last_error_reason: format!("probe thread panicked: {e:?}"),
             })
         })
+    }
+}
+
+impl ProbeExecutor for RealOutboundProbeExecutor {
+    fn probe(&self, outbound_tag: &str) -> ProbeResult {
+        let result = self.probe_nanos_result(outbound_tag);
+        ProbeResult {
+            alive: result.alive,
+            delay: result.duration_nanos / 1_000_000,
+            last_error_reason: result.last_error_reason,
+        }
+    }
+
+    fn probe_nanos(&self, outbound_tag: &str) -> ProbeNanosResult {
+        self.probe_nanos_result(outbound_tag)
     }
 }
 

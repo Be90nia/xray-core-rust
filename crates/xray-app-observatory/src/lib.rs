@@ -51,5 +51,6 @@ pub use error::{ObservatoryError, at_error, at_warning};
 pub use feature::ObservatoryFeature;
 pub use observer::{
     FixedProbeExecutor, HttpProbeExecutor, NoopOutboundSelector, Observer, OutboundSelector,
-    ProbeExecutor, RealOutboundProbeExecutor, RealOutboundSelector, now_unix_secs,
+    ProbeExecutor, ProbeNanosResult, RealOutboundProbeExecutor, RealOutboundSelector,
+    now_unix_secs,
 };

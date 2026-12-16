@@ -923,11 +923,19 @@ impl xray_app_metrics::ObservationCollector for ObservatoryMetricsCollector {
                 .into_iter()
                 .map(|s| xray_app_metrics::ObservationEntry {
                     outbound_tag: s.outbound_tag,
-                    extra: vec![
-                        ("alive".to_string(), s.alive.to_string()),
-                        ("delay".to_string(), s.delay.to_string()),
-                        ("lastError".to_string(), s.last_error_reason),
-                    ],
+                    alive: s.alive,
+                    delay: s.delay,
+                    last_error_reason: s.last_error_reason,
+                    last_seen_time: s.last_seen_time,
+                    last_try_time: s.last_try_time,
+                    health_ping: s.health_ping.map(|hp| xray_app_metrics::ObservationHealthPing {
+                        all: hp.all,
+                        fail: hp.fail,
+                        deviation: hp.deviation,
+                        average: hp.average,
+                        max: hp.max,
+                        min: hp.min,
+                    }),
                 })
                 .collect(),
         })
