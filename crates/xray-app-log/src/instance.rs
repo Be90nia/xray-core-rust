@@ -9,7 +9,10 @@ use std::{
     io::Write,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -733,6 +736,12 @@ struct GlobalGeneralSink {
     /// 槽位所有权：`register_channel` 成功者才同步槽位级别门；他处（如测试的
     /// 自建 capture sink）占用 General 槽时禁改写他人的门。
     owns_slot: AtomicBool,
+    /// install/clear 串行化：世代号与出口集同步换，旧代 close 不误清新 sink。
+    lifecycle: Mutex<()>,
+    /// 当前出口集所属激活世代（0 = 无激活期）。
+    active_generation: AtomicU64,
+    /// 单调世代分配器。
+    next_generation: AtomicU64,
 }
 
 impl GlobalGeneralSink {
@@ -741,18 +750,39 @@ impl GlobalGeneralSink {
             outlets: RwLock::new(Arc::new(Vec::new())),
             level: RwLock::new(log::LevelFilter::Off),
             owns_slot: AtomicBool::new(false),
+            lifecycle: Mutex::new(()),
+            active_generation: AtomicU64::new(0),
+            next_generation: AtomicU64::new(0),
         })
     }
 
-    /// 换本激活期出口集与等级门。
-    fn install(&self, outlets: Vec<Arc<dyn LogHandler>>, level: log::LevelFilter) {
+    /// 换本激活期出口集与等级门，返回本世代号（close 凭它回收）。
+    fn install(&self, outlets: Vec<Arc<dyn LogHandler>>, level: log::LevelFilter) -> u64 {
+        let _guard = self.lifecycle.lock();
+        let generation = self.next_generation.fetch_add(1, SeqCst) + 1;
         *self.level.write() = level;
         *self.outlets.write() = Arc::new(outlets);
+        self.active_generation.store(generation, SeqCst);
         // udf 通道契约「先 register 后 set_level」：槽位级别只在 register 时读一次
         // sink 初值（本壳注册那一刻恒为 `new()` 的 Off），而 emit 门读的是槽位
         // 原子、不是 `Self::level()`——不同步写回则散装 general 全族被永久滤空。
         if self.owns_slot.load(Relaxed) {
             xray_common::log::channels().set_level(Channel::General, level);
+        }
+        generation
+    }
+
+    /// 仅当本世代仍是当前激活期时清空出口集与等级门。
+    fn clear_generation(&self, generation: u64) {
+        let _guard = self.lifecycle.lock();
+        if self.active_generation.load(SeqCst) != generation {
+            return;
+        }
+        self.active_generation.store(0, SeqCst);
+        *self.level.write() = log::LevelFilter::Off;
+        *self.outlets.write() = Arc::new(Vec::new());
+        if self.owns_slot.load(Relaxed) {
+            xray_common::log::channels().set_level(Channel::General, log::LevelFilter::Off);
         }
     }
 }
@@ -808,13 +838,17 @@ static ACTIVE_DNS_INSTANCE: LazyLock<RwLock<Option<Arc<LogInstance>>>> =
 static DNS_PRODUCER_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// 装配 DNS 生产者出口（`LogFeature::start` 调，进程内一次激活期一份）。
-pub(crate) fn install_dns_producer(instance: Arc<LogInstance>) {
-    *ACTIVE_DNS_INSTANCE.write() = Some(instance);
+pub(crate) fn install_dns_producer(instance: &Arc<LogInstance>) {
+    *ACTIVE_DNS_INSTANCE.write() = Some(Arc::clone(instance));
 }
 
-/// 卸载出口（`LogFeature::close` 调）：此后 [`record_dns`] 不再写已关实例。
-pub(crate) fn uninstall_dns_producer() {
-    *ACTIVE_DNS_INSTANCE.write() = None;
+/// 卸载出口（`LogFeature::close` 调）：仅回收本实例持有的出口，旧代 close
+/// 不会清掉新一代已装配的生产者。
+pub(crate) fn uninstall_dns_producer(instance: &Arc<LogInstance>) {
+    let mut active = ACTIVE_DNS_INSTANCE.write();
+    if active.as_ref().is_some_and(|current| Arc::ptr_eq(current, instance)) {
+        *active = None;
+    }
 }
 
 /// DNS 查询日志生产者，等价 Go `log.Record(&DNSLog{...})`（common/log/dns.go）。
@@ -878,6 +912,8 @@ pub struct LogInstance {
 struct InstanceInner {
     active: bool,
     channels: Option<ChannelRegistry>,
+    /// 本激活期占用的进程级 general 出口世代（close 仅回收自己那代）。
+    generation: Option<u64>,
 }
 
 impl LogInstance {
@@ -887,7 +923,7 @@ impl LogInstance {
             config,
             mask4,
             mask6,
-            inner: RwLock::new(InstanceInner { active: false, channels: None }),
+            inner: RwLock::new(InstanceInner { active: false, channels: None, generation: None }),
         }
     }
 
@@ -978,9 +1014,11 @@ impl LogInstance {
                 at_warning(&LogError::HandlerCreate(format!("error logger init failed: {e}")));
             },
         }
-        global_general_sink().install(outlets, general_level_filter(self.config.error_log_level));
+        let generation = global_general_sink()
+            .install(outlets, general_level_filter(self.config.error_log_level));
 
         g.channels = Some(channels);
+        g.generation = Some(generation);
         g.active = true;
         Ok(())
     }
@@ -993,8 +1031,11 @@ impl LogInstance {
         }
         g.active = false;
         g.channels = None;
-        // 进程级槽只能清不能注销：出口集清空 + 等级门 Off = 后续 emit 静默。
-        global_general_sink().install(Vec::new(), log::LevelFilter::Off);
+        // 进程级槽只能清不能注销：出口集清空 + 等级门 Off = 后续 emit 静默；
+        // 仅当本激活期仍是当前世代时清，过期 close 不得清掉新一代 sink。
+        if let Some(generation) = g.generation.take() {
+            global_general_sink().clear_generation(generation);
+        }
     }
 
     /// 是否已启动。
