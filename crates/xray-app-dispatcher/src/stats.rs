@@ -131,6 +131,13 @@ impl Reader for SizeStatReader {
         }
     }
 
+    /// 中断转发（k057p：reader 腿中断必须穿透统计包装直达 pipe 读端——
+    /// 与 SizeStatWriter::shutdown 穿透对称，bd g35 同款判据；trait 默认
+    /// 空操作会让 UDP/443 reject 等中断路径在计数开启时静默失效）。
+    fn interrupt(&self) {
+        self.reader.interrupt();
+    }
+
     /// 计数包装不改变读端身份（GH #122：mux client 的 pipe 判定须穿透统计层）。
     fn is_pipe_reader(&self) -> bool {
         self.reader.is_pipe_reader()

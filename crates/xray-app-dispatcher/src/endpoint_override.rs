@@ -182,6 +182,13 @@ impl Reader for EndpointOverrideReader {
         })
     }
 
+    /// 中断转发（k057p：dispatch 拒绝分支的 reader 腿收口要求中断穿透
+    /// `Box<dyn Reader>` 链直达 pipe 读端；trait 默认空操作会吞掉中断——
+    /// 与 CachedReader/SizeStatReader 同病灶，同 XudpUnframingReader（GH #59/#67）。
+    fn interrupt(&self) {
+        self.inner.interrupt();
+    }
+
     /// 帧重写不改变读端身份（GH #122：mux client 的 pipe 判定须穿透改写层）。
     fn is_pipe_reader(&self) -> bool {
         self.inner.is_pipe_reader()

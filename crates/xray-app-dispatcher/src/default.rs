@@ -1437,8 +1437,10 @@ impl DefaultDispatcher {
                     None => {
                         // Go DO NOT CHANGE 注释：指定 tag 不存在时不得落到默认出站
                         tracing::error!(tag = %tag, "non existing tag for platform initialized detour");
-                        outbound_writer.shutdown();
-                        // outbound_reader 随 drop 关闭上行
+                        // k057p（GH #106 同形）：pipe 两端 drop 都不传播 close——
+                        // 只关下行会让入站写端静默缓冲（上行挂窗）。
+                        outbound_writer.shutdown(); // 关下行 → inbound reader EOF
+                        cr.interrupt(); // 断上行 → inbound writer 报错（pipe 转 errord）
                         return;
                     },
                 }
@@ -1495,8 +1497,10 @@ impl DefaultDispatcher {
                                 // Go default.go:469-470 DO NOT CHANGE：路由指定的 outboundTag
                                 // 不存在时不得落默认出站（如 VLESS Reverse Proxy）。
                                 tracing::warn!(tag = %route.outbound_tag, "non existing outTag");
-                                outbound_writer.shutdown();
-                                // outbound_reader 随 drop 关闭上行
+                                // k057p（GH #106 同形）：pipe 两端 drop 都不传播 close——
+                                // 只关下行会让入站写端静默缓冲（上行挂窗）。
+                                outbound_writer.shutdown(); // 关下行 → inbound reader EOF
+                                cr.interrupt(); // 断上行 → inbound writer 报错（pipe 转 errord）
                                 return;
                             },
                         }
@@ -1614,8 +1618,11 @@ impl DefaultDispatcher {
                     // Go: test(errors.New("XUDP rejected UDP/443 traffic").AtInfo()) →
                     // Interrupt 双向
                     tracing::info!(tag = %out_tag, "XUDP rejected UDP/443 traffic");
-                    writer.shutdown(); // 关闭下行 → inbound reader EOF
-                    return; // reader 随 drop 关闭上行
+                    writer.shutdown(); // 关下行 → inbound reader EOF
+                    // k057p（GH #106 同形）：reader 腿同样不靠 drop 收口；走 trait
+                    // 中断以穿透统计包装（SizeStatReader::interrupt 转发）。
+                    reader.interrupt(); // 断上行 → inbound writer 报错（pipe 转 errord）
+                    return;
                 }
                 // skip（Go goto out 直发）/ allow（xudp dispatch，mbc/nww 接入前等价直发）
             }
@@ -1811,6 +1818,14 @@ impl xray_buf::io::Reader for CachedReader {
             })?;
             inner.read_multi_buffer().await
         })
+    }
+
+    /// 中断转发（k057p：dispatch 拒绝分支的 reader 腿收口要求中断穿透
+    /// `Box<dyn Reader>` 链直达 pipe 读端；trait 默认空操作会吞掉中断）。
+    fn interrupt(&self) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.interrupt();
+        }
     }
 
     /// 嗅探缓存不改变读端身份（GH #122：mux client 的 pipe 判定须穿透 sniff 层）。
@@ -5000,6 +5015,151 @@ mod tests {
         assert!(
             matches!(write, Ok(Err(_))),
             "uplink write must error after Interrupt, got {write:?}"
+        );
+    }
+
+    // ---- k057p：其余同构拒绝分支的 reader 腿收口（GH #106 同形） ----
+
+    /// k057p：forced tag 在同步预检查后、async 执行前被摘除（Go default.go:449-454
+    /// 的 async 分支）时，必须 deterministic 关闭入站两腿——下行 reader 2s 内 EOF、
+    /// 上行 writer 报错；只靠 reader drop 时 pipe 保持 open，写入静默缓冲成功。
+    #[tokio::test]
+    async fn dispatch_link_forced_tag_missing_closes_both_legs_not_hang() {
+        let ohm = std::sync::Arc::new(SimpleOhm::new());
+        ohm.add(
+            "victim",
+            std::sync::Arc::new(TaggedEchoHandler::new(
+                "victim",
+                std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            )),
+        );
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(ohm.clone() as std::sync::Arc<dyn OutboundHandlerManager>);
+
+        let (up_r, mut up_w) =
+            xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        // current_thread runtime：spawn 的 future 在首个 await 前不执行，
+        // 此刻摘除 tag 必中 async 分支（同步预检查已按在册通过）。
+        d.dispatch_link(
+            &access_dest(),
+            outbound,
+            &SniffingRequest::default(),
+            None,
+            Some("victim"),
+        )
+        .expect("tag 在册时 dispatch_link 应成功 spawn");
+        assert!(ohm.remove("victim"), "victim 必须可摘除");
+
+        let mut r: Box<dyn xray_buf::io::Reader> = Box::new(dn_r);
+        let eof =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), r.read_multi_buffer())
+                .await
+            {
+                Err(_) => panic!("inbound reader hung: no EOF after forced-tag rejection"),
+                Ok(Err(_)) => true, // shutdown → 管道 EOF
+                Ok(Ok(mb)) => mb.is_empty(),
+            };
+        assert!(eof, "downlink must close deterministically");
+
+        // 上行（inbound writer）：Interrupt（pipe 转 errord）后写入必须报错。
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"late");
+        let write =
+            tokio::time::timeout(std::time::Duration::from_secs(2), up_w.write_multi_buffer(mb))
+                .await;
+        assert!(
+            matches!(write, Ok(Err(_))),
+            "uplink write must error after forced-tag rejection, got {write:?}"
+        );
+    }
+
+    /// k057p：路由命中的 outboundTag 不存在（Go default.go:469-470 DO NOT CHANGE
+    /// 不落默认出站）时，必须 deterministic 关闭入站两腿（同 GH #106 形）。
+    #[tokio::test]
+    async fn dispatch_link_route_tag_missing_closes_both_legs_not_hang() {
+        #[derive(Debug)]
+        struct GhostTagRouter;
+        impl RoutingRouter for GhostTagRouter {
+            fn pick_route(&self, _ctx: &dyn RoutingContext) -> Result<Route, DispatcherError> {
+                Ok(Route::new("ghost-tag"))
+            }
+        }
+
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(std::sync::Arc::new(SimpleOhm::new()));
+        d.router = Some(std::sync::Arc::new(GhostTagRouter));
+
+        let (up_r, mut up_w) =
+            xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(xray_buf::pipe::PipeOption::default());
+        let outbound = xray_transport::link::Link::new(Box::new(up_r), Box::new(dn_w));
+
+        d.dispatch_link(&access_dest(), outbound, &SniffingRequest::default(), None, None)
+            .expect("dispatch_link ok");
+
+        let mut r: Box<dyn xray_buf::io::Reader> = Box::new(dn_r);
+        let eof =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), r.read_multi_buffer())
+                .await
+            {
+                Err(_) => panic!("inbound reader hung: no EOF after route-tag rejection"),
+                Ok(Err(_)) => true, // shutdown → 管道 EOF
+                Ok(Ok(mb)) => mb.is_empty(),
+            };
+        assert!(eof, "downlink must close deterministically");
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"late");
+        let write =
+            tokio::time::timeout(std::time::Duration::from_secs(2), up_w.write_multi_buffer(mb))
+                .await;
+        assert!(
+            matches!(write, Ok(Err(_))),
+            "uplink write must error after route-tag rejection, got {write:?}"
+        );
+    }
+
+    /// k057p：UDP/443 Reject 分支此前只关下行（writer.shutdown），上行写端静默
+    /// 缓冲（pipe 两端 drop 都不传播 close）。两腿都必须 2s 内确定性收口。
+    #[tokio::test]
+    async fn udp443_reject_closes_both_legs_not_hang() {
+        let (d, called) = udp443_dispatcher(Some(Udp443Policy::Reject));
+
+        let inbound = d
+            .dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
+            .expect("dispatch returns inbound Link");
+        let mut r = inbound.reader;
+        let mut w = inbound.writer;
+
+        let eof =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), r.read_multi_buffer())
+                .await
+            {
+                Err(_) => panic!("inbound reader hung: no EOF after UDP/443 reject"),
+                Ok(Err(_)) => true, // shutdown → 管道 EOF
+                Ok(Ok(mb)) => mb.is_empty(),
+            };
+        assert!(eof, "downlink must close deterministically");
+
+        // 上行主判据（k057p）：写入端未关闭时，Interrupt 后写入必须报错。
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"late-quic");
+        let write =
+            tokio::time::timeout(std::time::Duration::from_secs(2), w.write_multi_buffer(mb)).await;
+        assert!(
+            matches!(write, Ok(Err(_))),
+            "uplink write must error after UDP/443 reject, got {write:?}"
+        );
+        assert_eq!(
+            called.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "reject must not reach handler"
         );
     }
 
