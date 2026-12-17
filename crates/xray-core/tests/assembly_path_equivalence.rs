@@ -42,7 +42,7 @@
 
 use std::collections::BTreeSet;
 
-use xray_app_dispatcher::SimpleOhm;
+use xray_app_dispatcher::{OutboundHandlerManager, SimpleOhm};
 use xray_cli::framework::{framework_family_names, project_assembly, project_derivation};
 use xray_conf::{BuiltConfig, BuiltEntry, BuiltInbound, BuiltOutbound, Config};
 use xray_core::outbound::register_outbounds;
@@ -599,4 +599,39 @@ async fn production_path_rejects_unsupported_outbound() {
     // 拒启语义：不得留下「部分注册」的假可用表（默认出站前移是本票的原始危害）。
     let tags = ohm.list_tags();
     assert!(!tags.iter().any(|t| t == "ghost"), "未知协议不得注册，实际 {tags:?}");
+}
+
+/// bd 2k2yd：生产主路同 tag 两出站 ⇒ 整配置拒启 `existing tag found`
+/// （Go `app/proxyman/outbound/outbound.go:113-117`），且拒启零污染。
+#[test]
+fn duplicate_outbound_tag_rejected_at_startup() {
+    let mut built = BuiltConfig::default();
+    built.outbounds.push(ob("freedom", "dup"));
+    built.outbounds.push(ob("freedom", "dup"));
+    let ohm = SimpleOhm::new();
+    let err = register_outbounds(&built, &ohm, None, None, None, None, None)
+        .expect_err("同 tag 两出站必须拒启（Go existing tag found）");
+    assert!(err.to_string().contains("existing tag found: dup"), "错误必须点名 tag：{err}");
+    assert!(ohm.list_tags().is_empty(), "拒启不得留下部分注册：{:?}", ohm.list_tags());
+    assert!(ohm.get_default_handler().is_none(), "拒启不得设置默认出站");
+}
+
+/// bd 2k2yd：框架路跨布局同名 tag 放行（Go 两管理器各查各的表）——出站/入站
+/// 同名两条都达桥、零失败记账；同布局重复仍由 `validate_entry_tags` 拒启。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_layout_same_tag_passes_framework_bridge() {
+    let mut built = BuiltConfig::default();
+    built.outbounds.push(ob("freedom", "same"));
+    built.inbounds.push(crate_ib("socks", "same"));
+    let root = serde_json::json!({
+        "outbounds": [{"protocol": "freedom", "tag": "same", "settings": {}}],
+        "inbounds": [{"protocol": "socks", "tag": "same", "settings": {}}]
+    });
+    let p = project_assembly(&built, root).await;
+    assert!(p.failed.iter().all(|(t, _)| t != "same"), "跨布局同名 tag 不得被拒：{:?}", p.failed);
+    assert!(
+        p.bridge_tags.iter().any(|t| t == "same"),
+        "跨布局同名 tag 必须达桥：{:?}",
+        p.bridge_tags
+    );
 }

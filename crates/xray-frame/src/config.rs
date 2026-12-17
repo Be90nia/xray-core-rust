@@ -125,10 +125,9 @@ pub struct ConfigEntry {
 ///
 /// **Go parity（R5 更正：不是 Rust-only 加固）**：Go 两管理器登记 handler 时
 /// 同布局重复 tag 返回 `existing tag found`、`core/xray.go` 原样上抛 ⇒ **Go
-/// 启动即拒**；本仓生产主路入站登记查重 ✓、gRPC `add_outbound` 查重 ✓。
-/// 与 Go 的真实差异只在：生产主路**启动时的出站**重复 tag 走 `ohm.add` 的
-/// upsert（静默后者覆盖）——既有 parity 缺口（bd 2k2yd，不在本单）；框架路
-/// 此处与 Go 对齐（fail-visible 优先于静默接受歧义路由名）。
+/// 启动即拒**；本仓生产主路入站登记查重 ✓、出站登记（`register_outbounds`
+/// 的 `add_if_absent`，bd 2k2yd）✓、gRPC `add_outbound` 查重 ✓；框架路此处
+/// 同样 fail-visible（fail-visible 优先于静默接受歧义路由名）。
 ///
 /// 返回 Err ⇒ 调用方**零 build**。
 pub fn validate_entry_tags(root: &serde_json::Value) -> Result<(), ConfigError> {

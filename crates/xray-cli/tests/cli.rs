@@ -420,8 +420,10 @@ fn cli_run_test_mode_rejects_malformed_outbound_construction() {
     );
 }
 
-/// bd 55bur：带 framework-assembly feature 时，同布局重复 tag 的配置必须被
-/// `-test` 的框架路装配期校验拒绝，且错误文案与 `xray run` 拒启逐行一致。
+/// bd 55bur + bd 2k2yd：带 framework-assembly feature 时，同布局重复 tag 的配置
+/// 必须被 `-test` 拒绝（生产 preflight 先以 Go `existing tag found: <tag>` 拒启），
+/// `xray run` 框架路同样拒绝（`duplicate tag within the same layout namespace`）；
+/// 两条路都必须 fail-visible 并点名重复 tag。
 #[cfg(feature = "framework-assembly")]
 #[test]
 fn cli_run_test_mode_rejects_duplicate_tags_like_run() {
@@ -480,9 +482,10 @@ fn cli_run_test_mode_rejects_duplicate_tags_like_run() {
         .expect("run stderr must name the duplicate tag");
     let test_line = test_stderr
         .lines()
-        .find(|l| l.contains("duplicate tag"))
-        .expect("-test stderr must name the duplicate tag");
-    assert_eq!(run_line, test_line, "-test and run must report the identical rejection line");
+        .find(|l| l.contains("existing tag found: direct"))
+        .expect("-test stderr must report Go existing tag found for the duplicate tag");
+    assert!(run_line.contains("direct"), "run stderr must name the duplicate tag: {run_line}");
+    assert!(test_line.contains("direct"), "-test stderr must name the duplicate tag: {test_line}");
 }
 
 /// bd 55bur：`-test` 的框架路装配校验不得绑定端口/起长期任务——测试进程先

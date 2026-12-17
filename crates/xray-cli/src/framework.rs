@@ -13,10 +13,11 @@
 //!   build 态 → `dispatch_handler`/`dial_fn`/`handler`）与 core 单出站构建族
 //!   （trojan/http/socks/tuic/hysteria/anytls/wireguard/dns/tun/masque——客户端解析在 xray-core
 //!   内部，经 pub `outbound::build_single_outbound` 复用）；入站 = `InboundDispatchHandler`
-//!   （生产同款 tag 面）。转换失败逐条计数 + 日志（成功几个算几个），重复 tag 拒绝（不覆盖）；
-//!   该族消费不了的条目级面（[`EntryFacet`]）在场即拒。代理链拆两态：应用层
-//!   （`proxySettings.tag`）插件缝族经 [`ChainSlot`] 装配后 late-bind（生产 `register_outbounds`
-//!   Phase 2 同款）；传输层（`sockopt.dialerProxy`）与 mux / sendThrough 仍拒（见
+//!   （生产同款 tag 面）。转换失败逐条计数 + 日志（成功几个算几个），**同布局**重复 tag
+//!   拒绝（不覆盖；跨布局同名 tag 合法——Go 两管理器各查各的表）；该族消费不了的条目级面
+//!   （[`EntryFacet`]）在场即拒。代理链拆两态：应用层 （`proxySettings.tag`）插件缝族经
+//!   [`ChainSlot`] 装配后 late-bind（生产 `register_outbounds` Phase 2
+//!   同款）；传输层（`sockopt.dialerProxy`）与 mux / sendThrough 仍拒（见
 //!   [`EntryFacet::reason`]）。
 //! - **段路由**：装配根 `with_config(config_root)`（`Config::to_json_value()`
 //!   同源投影，禁从原文件二次解析），插件 build 期经 `ctx.section()` 取自己 那段（缺段
@@ -657,30 +658,44 @@ fn derive_families(built: &BuiltConfig) -> FamilyPlan {
 
 /// handler 桥：tag → `Arc<dyn DispatchHandler>` 查表（构造后只读，克隆廉价）。
 /// dispatcher 消费面的就位形态——`get(tag)` 即未来 `SimpleOhm` 查表替换点。
+///
+/// 按布局分表（bd 2k2yd）：Go `proxyman` 的入站/出站管理器各持一张 tag 表 ⇒
+/// 跨布局同名 tag 合法；两表各自查重，同布局重复仍拒。
 #[derive(Debug, Default)]
 struct HandlerBridge {
-    handlers: HashMap<String, Arc<dyn DispatchHandler>>,
+    outbound: HashMap<String, Arc<dyn DispatchHandler>>,
+    inbound: HashMap<String, Arc<dyn DispatchHandler>>,
 }
 
 impl HandlerBridge {
-    fn insert(&mut self, tag: String, handler: Arc<dyn DispatchHandler>) {
-        self.handlers.insert(tag, handler);
+    fn insert_outbound(&mut self, tag: String, handler: Arc<dyn DispatchHandler>) {
+        self.outbound.insert(tag, handler);
+    }
+
+    fn insert_inbound(&mut self, tag: String, handler: Arc<dyn DispatchHandler>) {
+        self.inbound.insert(tag, handler);
     }
 
     /// 按 tag 查询 handler（dispatcher 消费缝：P3 真接线 `SimpleOhm` 替换点，
-    /// 集成面 API——当前 e2e/未来 dispatcher 两侧共用）。
+    /// 集成面 API——当前 e2e/未来 dispatcher 两侧共用）。跨布局同名时优先出站。
     pub fn get(&self, tag: &str) -> Option<&Arc<dyn DispatchHandler>> {
-        self.handlers.get(tag)
+        self.outbound.get(tag).or_else(|| self.inbound.get(tag))
     }
 
-    fn contains_key(&self, tag: &str) -> bool {
-        self.handlers.contains_key(tag)
+    fn contains_outbound(&self, tag: &str) -> bool {
+        self.outbound.contains_key(tag)
     }
 
-    /// 桥内容 tag 集（字典序；台账观测面 [`project_assembly`] 消费）。
+    fn contains_inbound(&self, tag: &str) -> bool {
+        self.inbound.contains_key(tag)
+    }
+
+    /// 桥内容 tag 集（两布局并集，字典序；台账观测面 [`project_assembly`] 消费）。
     fn tags(&self) -> Vec<String> {
-        let mut tags: Vec<String> = self.handlers.keys().cloned().collect();
+        let mut tags: Vec<String> =
+            self.outbound.keys().chain(self.inbound.keys()).cloned().collect();
         tags.sort();
+        tags.dedup();
         tags
     }
 }
@@ -713,8 +728,8 @@ fn guard_outbound_entry(
 }
 
 /// 把配置条目转成 dispatcher 可调 handler 填表：出站 = 族转换缝（缺缝/失败/
-/// 重复 tag 逐条记账）；入站 = [`InboundDispatchHandler`]（生产同款 tag 面，
-/// sniffing 解析复用 xray-core 权威实现）。
+/// 同布局重复 tag 逐条记账）；入站 = [`InboundDispatchHandler`]（生产同款 tag 面，
+/// sniffing 解析复用 xray-core 权威实现）。跨布局同名 tag 合法（各查各的布局表）。
 fn fill_bridge(
     built: &BuiltConfig,
     families: &[RegisteredFamily],
@@ -742,7 +757,7 @@ fn fill_bridge(
     };
 
     for ob in &built.outbounds {
-        if fill.bridge.contains_key(&ob.tag) {
+        if fill.bridge.contains_outbound(&ob.tag) {
             record_failure(&mut fill, &ob.tag, "duplicate tag".into());
             continue;
         }
@@ -792,7 +807,7 @@ fn fill_bridge(
         }
         match convert(ob) {
             Ok(handler) => {
-                fill.bridge.insert(ob.tag.clone(), Arc::clone(&handler));
+                fill.bridge.insert_outbound(ob.tag.clone(), Arc::clone(&handler));
                 fill.outbound_handlers.push(handler);
                 if !converted_protocols.contains(&family.protocol) {
                     converted_protocols.push(family.protocol);
@@ -804,13 +819,13 @@ fn fill_bridge(
     }
 
     for ib in &built.inbounds {
-        if fill.bridge.contains_key(&ib.tag) {
+        if fill.bridge.contains_inbound(&ib.tag) {
             record_failure(&mut fill, &ib.tag, "duplicate tag".into());
             continue;
         }
         let sniffing = sniffing_request_from_json(ib.sniffing_json.as_ref());
         let handler = InboundDispatchHandler::new(Arc::clone(dispatcher), sniffing, &ib.tag);
-        fill.bridge.insert(ib.tag.clone(), Arc::new(handler));
+        fill.bridge.insert_inbound(ib.tag.clone(), Arc::new(handler));
         fill.ok += 1;
     }
     fill
@@ -1296,6 +1311,54 @@ mod tests {
             let report = framework.shutdown().await;
             assert!(report.is_clean(), "shutdown unclean: {report:?}");
         });
+    }
+
+    /// bd 2k2yd：桥表按布局分表（Go 两管理器各查各的表）——跨布局同名 tag
+    /// 合法（出站/入站都达桥）；同布局重复 tag 仍逐条记账拒绝（不覆盖）。
+    #[test]
+    fn bridge_fill_allows_cross_layout_same_tag_but_rejects_same_layout_duplicate() {
+        let dispatcher = Arc::new(DefaultDispatcher::new());
+        let trojan_data = br#"{"servers":[{"address":"example.com","port":443,"password":"pw"}]}"#;
+        let family = family_catalog("trojan", &HashMap::new()).expect("trojan family");
+        let inbound = |tag: &str, port: u16| BuiltInbound {
+            entry: BuiltEntry { kind: "socks".to_string(), data: b"{}".to_vec() },
+            tag: tag.to_string(),
+            ports: vec![port],
+            listen: Some("127.0.0.1".to_string()),
+            stream_settings_json: None,
+            sniffing_json: None,
+        };
+
+        // 跨布局同名：outbound tag == inbound tag ⇒ 两条都达桥、零失败记账。
+        let mut built = xray_conf::BuiltConfig::default();
+        built.outbounds.push(outbound_entry("trojan", "same", trojan_data));
+        built.inbounds.push(inbound("same", 10808));
+        let fill = fill_bridge(&built, std::slice::from_ref(&family), &dispatcher);
+        assert!(fill.failed.is_empty(), "跨布局同名 tag 不得被拒：{:?}", fill.failed);
+        assert_eq!(fill.ok, 2);
+        assert_eq!(fill.outbound_handlers.len(), 1);
+        assert!(fill.bridge.contains_outbound("same"));
+        assert!(fill.bridge.contains_inbound("same"));
+
+        // 同布局重复（出站 + 出站、入站 + 入站）：后者记 "duplicate tag"、不覆盖前者。
+        let mut dup = xray_conf::BuiltConfig::default();
+        dup.outbounds.push(outbound_entry("trojan", "dup", trojan_data));
+        dup.outbounds.push(outbound_entry("trojan", "dup", trojan_data));
+        dup.inbounds.push(inbound("in-dup", 10808));
+        dup.inbounds.push(inbound("in-dup", 10809));
+        let fill = fill_bridge(&dup, std::slice::from_ref(&family), &dispatcher);
+        assert_eq!(fill.outbound_handlers.len(), 1, "重复出站只保留首个");
+        assert!(
+            fill.failed.iter().any(|(t, r)| t == "dup" && r == "duplicate tag"),
+            "重复出站必须记 duplicate tag：{:?}",
+            fill.failed
+        );
+        assert!(
+            fill.failed.iter().any(|(t, r)| t == "in-dup" && r == "duplicate tag"),
+            "重复入站必须记 duplicate tag：{:?}",
+            fill.failed
+        );
+        assert_eq!(fill.ok, 2, "出站首个 + 入站首个达桥");
     }
 
     /// 失败记账：族转换失败（ss 出站族在场但未 build → `built_outbound` fail-visible）
