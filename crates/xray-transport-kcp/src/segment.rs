@@ -34,28 +34,42 @@ use xray_buf::buffer::Buffer;
 
 /// KCP 命令类型（对应 Go `Command byte`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
 pub enum Command {
     /// ACK 确认（对应 `AckSegment`）。
-    Ack = 0,
+    Ack,
     /// 数据（对应 `DataSegment`）。
-    Data = 1,
+    Data,
     /// 对端终止连接。
-    Terminate = 2,
+    Terminate,
     /// 心跳。
-    Ping = 3,
+    Ping,
+    /// 未知命令字节（Go `ReadSegment` 的 default 分支按 CmdOnly 解析并保留原值）。
+    Unknown(u8),
 }
 
 impl Command {
-    /// 从 u8 还原；未知值返回 `None`（Go 直接强转，Rust 更稳健）。
+    /// 从 wire 字节还原（对应 Go `Command(buf[0])` 直接强转）：未知值落在
+    /// [`Command::Unknown`] 而非被拒（Go 按 CmdOnly 接受，GH #588 网格）。
     #[must_use]
-    pub fn from_u8(v: u8) -> Option<Self> {
+    pub fn from_u8(v: u8) -> Self {
         match v {
-            0 => Some(Self::Ack),
-            1 => Some(Self::Data),
-            2 => Some(Self::Terminate),
-            3 => Some(Self::Ping),
-            _ => None,
+            0 => Self::Ack,
+            1 => Self::Data,
+            2 => Self::Terminate,
+            3 => Self::Ping,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// wire 字节表示（未知值保留原字节）。
+    #[must_use]
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Ack => 0,
+            Self::Data => 1,
+            Self::Terminate => 2,
+            Self::Ping => 3,
+            Self::Unknown(v) => v,
         }
     }
 }
@@ -197,7 +211,7 @@ impl Segment for DataSegment {
     fn serialize(&self, buf: &mut [u8]) {
         debug_assert!(buf.len() >= self.byte_size());
         buf[0..2].copy_from_slice(&self.conv.to_be_bytes());
-        buf[2] = Command::Data as u8;
+        buf[2] = Command::Data.as_u8();
         buf[3] = self.option;
         buf[4..8].copy_from_slice(&self.timestamp.to_be_bytes());
         buf[8..12].copy_from_slice(&self.number.to_be_bytes());
@@ -330,7 +344,7 @@ impl Segment for AckSegment {
     fn serialize(&self, buf: &mut [u8]) {
         debug_assert!(buf.len() >= self.byte_size());
         buf[0..2].copy_from_slice(&self.conv.to_be_bytes());
-        buf[2] = Command::Ack as u8;
+        buf[2] = Command::Ack.as_u8();
         buf[3] = self.option;
         buf[4..8].copy_from_slice(&self.receiving_window.to_be_bytes());
         buf[8..12].copy_from_slice(&self.receiving_next.to_be_bytes());
@@ -435,7 +449,7 @@ impl Segment for CmdOnlySegment {
     fn serialize(&self, buf: &mut [u8]) {
         debug_assert!(buf.len() >= self.byte_size());
         buf[0..2].copy_from_slice(&self.conv.to_be_bytes());
-        buf[2] = self.cmd as u8;
+        buf[2] = self.cmd.as_u8();
         buf[3] = self.option;
         buf[4..8].copy_from_slice(&self.sending_next.to_be_bytes());
         buf[8..12].copy_from_slice(&self.receiving_next.to_be_bytes());
@@ -463,20 +477,22 @@ impl Segment for CmdOnlySegment {
 
 /// 从字节切片读取一个 segment（对应 Go `ReadSegment`）。
 ///
-/// 返回 `(segment, consumed_bytes)`。无足够数据或 cmd 非法返回 `None`。
+/// 返回 `(segment, consumed_bytes)`。无足够数据返回 `None`；未知 cmd 按 Go
+/// `default: NewCmdOnlySegment()` 语义作为 CmdOnly 接受。
 pub fn read_segment(buf: &[u8]) -> Option<(SegmentKind, usize)> {
     if buf.len() < 4 {
         return None;
     }
     let conv = u16::from_be_bytes([buf[0], buf[1]]);
-    let cmd = Command::from_u8(buf[2])?;
+    let cmd = Command::from_u8(buf[2]);
     let opt = buf[3];
     let body = &buf[4..];
 
     let mut seg = match cmd {
         Command::Data => SegmentKind::Data(DataSegment::new()),
         Command::Ack => SegmentKind::Ack(AckSegment::new(ACK_NUMBER_LIMIT)),
-        Command::Terminate | Command::Ping => SegmentKind::Cmd(CmdOnlySegment::new()),
+        // Go `ReadSegment` default：Terminate / Ping / 任意未知 cmd 都是 CmdOnly。
+        _ => SegmentKind::Cmd(CmdOnlySegment::new()),
     };
     let (valid, consumed_body) = match &mut seg {
         SegmentKind::Data(s) => s.parse(conv, cmd, opt, body),
@@ -534,9 +550,39 @@ mod tests {
         assert!(read_segment(&[1u8, 2, 3]).is_none());
     }
 
+    /// 未知 cmd 但 body 不足 12 字节：仍按 Go CmdOnly parse 规则拒绝。
     #[test]
-    fn read_segment_returns_none_for_invalid_cmd() {
+    fn read_segment_returns_none_for_short_cmd_only_body() {
         assert!(read_segment(&[0, 1, 99, 0]).is_none());
+    }
+
+    /// 未知 cmd + 完整 12 字节 body：Go `ReadSegment` default 按 CmdOnly 接受并
+    /// 保留原 cmd 字节（GH #588 对拍网格）。
+    #[test]
+    fn unknown_cmd_with_full_body_parses_as_cmd_only() {
+        let mut buf = vec![0u8; 16];
+        buf[0..2].copy_from_slice(&7u16.to_be_bytes());
+        buf[2] = 99;
+        buf[3] = 0;
+        buf[4..8].copy_from_slice(&11u32.to_be_bytes());
+        buf[8..12].copy_from_slice(&22u32.to_be_bytes());
+        buf[12..16].copy_from_slice(&33u32.to_be_bytes());
+
+        let (seg, consumed) = read_segment(&buf).expect("unknown cmd must be accepted as CmdOnly");
+        assert_eq!(consumed, 16);
+        match seg {
+            SegmentKind::Cmd(cmd) => {
+                assert_eq!(cmd.cmd, Command::Unknown(99));
+                assert_eq!(cmd.cmd.as_u8(), 99, "未知 cmd 原字节必须保留");
+                assert_eq!(cmd.sending_next, 11);
+                assert_eq!(cmd.receiving_next, 22);
+                assert_eq!(cmd.peer_rto, 33);
+                let mut out = vec![0u8; cmd.byte_size()];
+                cmd.serialize(&mut out);
+                assert_eq!(out, buf, "CmdOnly 序列化须逐字节还原未知 cmd");
+            },
+            other => panic!("expected CmdOnly, got {other:?}"),
+        }
     }
 
     #[test]
@@ -750,19 +796,22 @@ mod tests {
     fn read_segment_invalid_data_len_returns_none() {
         let mut buf = vec![0u8; 18];
         buf[0..2].copy_from_slice(&1u16.to_be_bytes());
-        buf[2] = Command::Data as u8;
+        buf[2] = Command::Data.as_u8();
         buf[16..18].copy_from_slice(&1000u16.to_be_bytes());
         assert!(read_segment(&buf).is_none());
     }
 
     #[test]
     fn command_from_u8_exhaustive() {
-        assert_eq!(Command::from_u8(0), Some(Command::Ack));
-        assert_eq!(Command::from_u8(1), Some(Command::Data));
-        assert_eq!(Command::from_u8(2), Some(Command::Terminate));
-        assert_eq!(Command::from_u8(3), Some(Command::Ping));
-        assert_eq!(Command::from_u8(4), None);
-        assert_eq!(Command::from_u8(255), None);
+        assert_eq!(Command::from_u8(0), Command::Ack);
+        assert_eq!(Command::from_u8(1), Command::Data);
+        assert_eq!(Command::from_u8(2), Command::Terminate);
+        assert_eq!(Command::from_u8(3), Command::Ping);
+        assert_eq!(Command::from_u8(4), Command::Unknown(4));
+        assert_eq!(Command::from_u8(255), Command::Unknown(255));
+        for v in [0u8, 1, 2, 3, 4, 99, 255] {
+            assert_eq!(Command::from_u8(v).as_u8(), v);
+        }
     }
 
     #[test]
@@ -799,7 +848,7 @@ mod tests {
     fn data_frame(conv: u16, body_len: usize, data_len: u16) -> Vec<u8> {
         let mut frame = vec![0u8; 4 + body_len];
         frame[0..2].copy_from_slice(&conv.to_be_bytes());
-        frame[2] = Command::Data as u8;
+        frame[2] = Command::Data.as_u8();
         if body_len >= 14 {
             frame[16..18].copy_from_slice(&data_len.to_be_bytes());
         }

@@ -473,6 +473,18 @@ mod tests {
         assert_eq!(listener.active_connections(), 0);
     }
 
+    /// GH #588 对拍：未知 cmd 首包在 Go 不是 Terminate ⇒ 正常建会话（CmdOnly 接受）。
+    #[test]
+    fn on_receive_unknown_cmd_creates_session_like_go() {
+        let (listener, _, handler) = make_listener();
+        let src = "127.0.0.1:8080".parse().unwrap();
+        let payload = make_cmd_packet(42, Command::Unknown(99));
+        assert!(listener.on_receive(&payload, src), "未知 cmd 必须被接受而非丢弃");
+        assert_eq!(handler.count.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.active_connections(), 1);
+        assert_eq!(handler.conns.lock()[0].state(), crate::state::State::Active);
+    }
+
     #[tokio::test]
     async fn remove_drops_session() {
         let (listener, _, _) = make_listener();
