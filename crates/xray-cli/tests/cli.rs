@@ -419,3 +419,93 @@ fn cli_run_test_mode_rejects_malformed_outbound_construction() {
         "stderr must name the unresolved outbound dependency: {stderr}"
     );
 }
+
+/// bd 55bur：带 framework-assembly feature 时，同布局重复 tag 的配置必须被
+/// `-test` 的框架路装配期校验拒绝，且错误文案与 `xray run` 拒启逐行一致。
+#[cfg(feature = "framework-assembly")]
+#[test]
+fn cli_run_test_mode_rejects_duplicate_tags_like_run() {
+    let cfg = r#"{
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 18577,
+                      "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"},
+                      {"tag": "direct", "protocol": "blackhole"}]
+    }"#;
+    let test_output = run_test_mode_config(cfg);
+    let test_stdout = String::from_utf8_lossy(&test_output.stdout);
+    let test_stderr = String::from_utf8_lossy(&test_output.stderr);
+    assert!(
+        !test_output.status.success(),
+        "duplicate tag must fail -test: stdout={test_stdout} stderr={test_stderr}"
+    );
+    assert!(!test_stdout.contains("Configuration OK"), "must not report OK: {test_stdout}");
+
+    // 对照组：同一配置 `xray run` 在框架路装配期拒起（零绑定、立即退出）。
+    // 带超时守护——若 run 回归为不拒起（开始监听）则 30s 后杀掉并判失败。
+    let mut tmp = tempfile::NamedTempFile::with_suffix(".json").expect("temp config");
+    std::io::Write::write_all(&mut tmp, cfg.as_bytes()).expect("write config");
+    std::io::Write::flush(&mut tmp).expect("flush config");
+    let mut child = Command::new(xray_bin())
+        .args(["run", "-c"])
+        .arg(tmp.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn xray run");
+    // 30s 守护 = 300 × 100ms 轮询计数（裸 Instant::now 被 disallowed-methods
+    // 门禁禁止；测试进程不接 clock 端口，轮次计数近似超时即可）。
+    let mut polls = 0usize;
+    let status = loop {
+        match child.try_wait().expect("poll xray run") {
+            Some(status) => break Some(status),
+            None if polls >= 300 => break None,
+            None => {
+                polls += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            },
+        }
+    };
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("xray run must reject duplicate-tag config at assembly time (not start serving)");
+    };
+    assert!(!status.success(), "run must reject duplicate-tag config");
+    let run_output = child.wait_with_output().expect("collect run output");
+    let run_stderr = String::from_utf8_lossy(&run_output.stderr);
+    let run_line = run_stderr
+        .lines()
+        .find(|l| l.contains("duplicate tag"))
+        .expect("run stderr must name the duplicate tag");
+    let test_line = test_stderr
+        .lines()
+        .find(|l| l.contains("duplicate tag"))
+        .expect("-test stderr must name the duplicate tag");
+    assert_eq!(run_line, test_line, "-test and run must report the identical rejection line");
+}
+
+/// bd 55bur：`-test` 的框架路装配校验不得绑定端口/起长期任务——测试进程先
+/// 占住配置端口，`-test` 仍须 OK（装配路径若尝试绑定会因端口占用而失败）；
+/// `output()` 返回即进程已退出 ⇒ 无残留任务。
+#[cfg(feature = "framework-assembly")]
+#[test]
+fn cli_run_test_mode_framework_check_binds_no_port() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let port = listener.local_addr().expect("local addr").port();
+    let cfg = format!(
+        r#"{{
+        "log": {{"loglevel": "warning"}},
+        "inbounds": [{{"tag": "in", "listen": "127.0.0.1", "port": {port},
+                      "protocol": "socks", "settings": {{}}}}],
+        "outbounds": [{{"tag": "direct", "protocol": "freedom"}}]
+    }}"#
+    );
+    let output = run_test_mode_config(&cfg);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("Configuration OK."),
+        "-test must pass while the port is held elsewhere (no bind attempt): stdout={stdout} stderr={stderr}"
+    );
+}

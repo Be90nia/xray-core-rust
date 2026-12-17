@@ -978,6 +978,26 @@ pub(crate) async fn run_framework_until(
     }
 }
 
+/// `-test` 的框架路装配期校验（bd 55bur，GH #574 同族）：真实复现
+/// [`run_framework_until`] ①② 的派生 + 装配 build 段（[`derive_families`] →
+/// [`assemble`]），**不** bring_up——无 listener、无长驻任务、无进程级副作用；
+/// 装配产物（未启动的 `Framework`）校验完即弃。装配期 Err 原样上抛：与
+/// `run` 拒启走同一条 [`assemble`] 路径 ⇒ 同错同文案。
+pub(crate) fn check_assembly(
+    built: &xray_conf::BuiltConfig,
+    config_root: serde_json::Value,
+) -> Result<()> {
+    // ① 与 run_framework_until 同款派生记账：未迁移族 warn 不静默。
+    let plan = derive_families(built);
+    for name in &plan.unregistered {
+        crate::LOG.warn(format!(
+            "framework: protocol {name:?} has no plugin family (unmigrated); its entries will not reach the bridge"
+        ));
+    }
+    // ② 装配 + build（validate_entry_tags / ctx.section() 等装配门在此触发）。
+    assemble(config_root, &plan.families).map(|_| ())
+}
+
 // ============ 台账观测面（双主路一致性，xray-core 集成测试消费） ============
 
 /// 框架路派生投影（轻量、纯同步）：只跑 [`derive_families`]（目录解析），不装配、
