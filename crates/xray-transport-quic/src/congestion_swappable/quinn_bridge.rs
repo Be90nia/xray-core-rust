@@ -12,8 +12,17 @@
 //!
 //! ## 与 Go 的差异
 //!
-//! - quinn 无 pacer 集成（Go quic-go 有 SendMode pacing）：Brutal 的速率控制仅通过
-//!   `window()`（≈2×bps×rtt）生效，sender 内部 Pacer 不被 quinn 驱动。
+//! - quinn `Controller` trait 无 pacing-rate 钩子（仅 window/on_sent/on_ack/…，
+//!   `vendor/quinn-proto/src/congestion.rs`），但 quinn **内建 Pacer**（vendored
+//!   `quinn-proto/src/connection/pacing.rs`，token bucket）的 token 补充率与突发容量 全部由
+//!   `window()` + smoothed RTT 推导：补充 1.25×window/RTT，桶容量 clamp(window×2ms/RTT, 10,
+//!   256)×MTU， 经 `Timer::Pacing` 驱动发送节律（`connection/mod.rs` poll_transmit）；持续速率期望
+//!   window/srtt （实际唤醒间隔 ~2.3ms 时容量/间隔可把实测压至 ~0.83-0.98× 目标，仍在 e2e
+//!   容差内）。因此 Brutal 的 `congestion_window()` 在本桥就是 quinn 的 **pacing
+//!   预算**：1×bps×rtt/ack_rate ⇒ 线上速率期望 bps/ack_rate，与 Go quic-go 真 pacer 的 effective
+//!   rate 一致（GH #236）。Go 字面 cwnd 是 2×bps×rtt——那是给 「cwnd 只兜底、速率由真 pacer
+//!   单独管」的 quic-go 准备的；原样照搬时 quinn 里 速率没有第二道闸，实发
+//!   ≈1.7-1.9×目标（本票修复前的缺口，e2e 容差上界可判红）。
 //! - quinn 的 `on_ack`/`on_congestion_event` 是聚合事件（批量 acked bytes），而 Go 的
 //!   `OnCongestionEventEx` 携带逐包列表：BrutalSender 的 ack/loss 计数按「批」计，
 //!   样本积累（MIN_SAMPLE_COUNT=50）略慢，方向正确。
@@ -386,7 +395,7 @@ impl Controller for QuinnCCAdapter {
         app_limited: bool,
         rtt: &quinn_proto::RttEstimator,
     ) {
-        // 喂 RTT（Brutal 窗口 = 2×bps×rtt 依赖它）。
+        // 喂 RTT（Brutal 窗口 = 1×bps×rtt/ack_rate 依赖它）。
         self.slot.rtt.update(rtt.get(), rtt.min());
         let mut st = self.slot.state.lock();
         let prior = st.in_flight;
@@ -474,7 +483,7 @@ impl Controller for QuinnCCAdapter {
             // Brutal 的 cwnd 下限恒为 max_datagram_size（Go `brutal.go` GetCongestionWindow
             // 同式）且固定速率发送器**不随 ACK 增长** ⇒ 原样透传时 cwnd==MTU 会让 quinn
             // 零包可发 = 永久停滞（不是延迟，只能等 max_idle_timeout 收场）。
-            // 生产面：低带宽 × 低 RTT（`2×bps×rtt < MTU`，如 LAN 上 brutalUp 取 64KB/s 级）
+            // 生产面：低带宽 × 低 RTT（`1×bps×rtt < MTU`，如 LAN 上 brutalUp 取 64KB/s 级）
             // 必然踩中。+mtu 补齐 Go 的许可量 ⇒ 保证在途至少一个数据报可推进。
             Some(cc) => (cc.congestion_window() + i64::from(st.mtu)).max(0) as u64,
             None => st.fallback.window(),
@@ -609,18 +618,122 @@ mod tests {
         apply_brutal(&adapter.slot, 1_000_000, false);
         assert_eq!(adapter.window(), 10_240 + 1200);
 
-        // RTT 喂样后 cwnd = 2×bps×rtt（100ms RTT，ack_rate=1 → 200_000 字节）。
+        // RTT 喂样后窗口 = 1×bps×rtt（pacing 预算；100ms RTT，ack_rate=1 → 100_000）。
+        // quinn Pacer + cwnd 闸都按它工作：持续线上速率 = window/rtt = 1 MB/s（GH #236）。
         adapter
             .slot
             .rtt
             .update(std::time::Duration::from_millis(100), std::time::Duration::from_millis(100));
-        assert_eq!(adapter.window(), 200_000 + 1200);
+        assert_eq!(adapter.window(), 100_000 + 1200);
+    }
+
+    /// GH #236 契约：Brutal 窗口是 quinn 的 **pacing 预算**——quinn Pacer 的 token
+    /// 补充率（1.25×window/rtt）与持续发送闸（`in_flight + next ≥ window`）都从
+    /// `window()` 推导，持续线上速率 = window/srtt。断言 window/srtt = bps
+    /// （ack_rate=1，多个 RTT/带宽组合），并钉住丢泡补偿腿（ack_rate 钳 0.8 ⇒
+    /// 预算 1.25×bps：线上提速 25% 交付补损，Go 同语义）。修复前窗口 = 2×bps×rtt，
+    /// rate/bps ≈ 2 ⇒ 本测试红。
+    #[test]
+    fn brutal_window_is_pacing_budget_for_quinn_pacer() {
+        use quinn_proto::congestion::Controller as _;
+
+        let cases = [(1_000_000u64, 100u32), (10_000_000, 1), (13_107_200, 169)];
+        for (bps, rtt_ms) in cases {
+            let adapter = QuinnCCAdapter { slot: Arc::new(HysteriaCCSlot::new()) };
+            apply_brutal(&adapter.slot, bps, false);
+            adapter.slot.rtt.update(
+                std::time::Duration::from_millis(u64::from(rtt_ms)),
+                std::time::Duration::from_millis(u64::from(rtt_ms)),
+            );
+            let window = adapter.window() - u64::from(adapter.slot.state.lock().mtu);
+            let rate = window as f64 / (rtt_ms as f64 / 1000.0);
+            let ratio = rate / bps as f64;
+            assert!(
+                (ratio - 1.0).abs() < 0.02,
+                "pacing 预算必须 = bps（GH #236）：bps={bps} rtt={rtt_ms}ms rate={rate:.0} ratio={ratio}"
+            );
+        }
+
+        // 丢泡补偿腿：50 ack / 50 loss → ack_rate 钳 MIN_ACK_RATE=0.8 ⇒
+        // 预算 = bps×rtt/0.8 = 100_000/0.8 = 125_000 = 1.25×(bps×rtt)（+mtu 语义桥）。
+        // 变更经由 slot 状态锁，adapter 本体无需 mut。
+        let adapter = QuinnCCAdapter { slot: Arc::new(HysteriaCCSlot::new()) };
+        apply_brutal(&adapter.slot, 1_000_000, false);
+        adapter
+            .slot
+            .rtt
+            .update(std::time::Duration::from_millis(100), std::time::Duration::from_millis(100));
+        {
+            let mut st = adapter.slot.state.lock();
+            let acked: Vec<_> = (0..60)
+                .map(|i| AckedPacketInfo {
+                    packet_number: i,
+                    bytes_acked: 100,
+                    receive_time_ns: 1_000_000_000,
+                })
+                .collect();
+            let lost: Vec<_> = (0..60)
+                .map(|i| LostPacketInfo { packet_number: 200 + i, bytes_lost: 100 })
+                .collect();
+            if let Some(cc) = st.active.as_mut() {
+                cc.on_congestion_event_ex(0, 1_000_000_000, &acked, &lost);
+            }
+        }
+        assert_eq!(adapter.window(), 125_000 + 1200, "丢泡补偿后预算 = 1.25×(bps×rtt)");
+    }
+
+    /// GH #236 突发容量契约：quinn 内建 Pacer（vendored `connection/pacing.rs`）的
+    /// token 桶容量 = clamp(window×2ms/srtt, 10×mtu, 256×mtu)。对矩阵各档断言：
+    /// ① 容量 ∈ [10, 256] 包（突发上限 256 / 下限 10 包生效）；
+    /// ② 理想 1.6ms 桶周期下补充上限 capacity/1.6ms ≥ 1.25×bps。
+    /// 真实 Windows 唤醒间隔 ~2.3ms 时容量/间隔成为实际上限（e2e 实测 0.83-0.98× 目标，
+    /// 在容差内）；本单测钉住桶容量与理想上限。
+    #[test]
+    fn pacer_capacity_bounds_and_ideal_refill_ceiling() {
+        // vendored `optimal_capacity` 的测试内复制（常量与
+        // `vendor/quinn-proto/src/connection/pacing.rs` 逐字一致）。
+        const BURST_INTERVAL_NANOS: u128 = 2_000_000;
+        const MIN_BURST_SIZE: u64 = 10;
+        const MAX_BURST_SIZE: u64 = 256;
+        const MTU: u64 = 1200;
+        fn optimal_capacity(srtt: std::time::Duration, window: u64, mtu: u64) -> u64 {
+            let rtt = srtt.as_nanos().max(1);
+            let capacity = ((window as u128 * BURST_INTERVAL_NANOS) / rtt) as u64;
+            capacity.clamp(MIN_BURST_SIZE * mtu, MAX_BURST_SIZE * mtu)
+        }
+
+        let mbps = |m: u64| m * 1_000_000 / 8;
+        let cases = [
+            (mbps(10), 20u64),
+            (mbps(50), 20),
+            (mbps(100), 20),
+            (mbps(10), 70),
+            (mbps(50), 70),
+            (mbps(100), 70),
+        ];
+        for (bps, rtt_ms) in cases {
+            // 桥接窗口（pacing 预算，ack_rate=1）= 1×bps×srtt。
+            let win = bps * rtt_ms / 1000;
+            let srtt = std::time::Duration::from_millis(rtt_ms);
+            let cap = optimal_capacity(srtt, win, MTU);
+            let cap_pkts = cap / MTU;
+            assert!(
+                (MIN_BURST_SIZE..=MAX_BURST_SIZE).contains(&cap_pkts),
+                "突发容量超界：bps={bps} rtt={rtt_ms}ms cap={cap_pkts} 包"
+            );
+            // 补充上限（容量每 1.6ms 补满一次）必须 ≥ 1.25×bps，否则 Pacer 会掐慢目标速率。
+            let ceiling_bps = cap as f64 / 0.0016;
+            assert!(
+                ceiling_bps >= 1.25 * bps as f64,
+                "理想 1.6ms 桶周期下 Pacer 补充上限 ({ceiling_bps:.0} B/s) < 1.25×bps ({bps})"
+            );
+        }
     }
 
     /// s8ti 契约：亚毫秒 RTT 钳窗口语义——回环/床测必须 MB/s 级带宽。
     ///
-    /// Brutal 窗口 = 2×bps×rtt（Go quic-go 同数学）：10 MB/s × 1ms 回环 RTT
-    /// → 20_000 B ≫ 1 MTU（1200B），数据面正常；若带宽过小（KB/s 级）×亚毫秒
+    /// Brutal 窗口（= quinn pacing 预算，GH #236）= 1×bps×rtt：10 MB/s × 1ms
+    /// 回环 RTT → 10_000 B ≫ 1 MTU（1200B），数据面正常；若带宽过小（KB/s 级）×亚毫秒
     /// RTT，窗口数学值低于 1 MTU 被钳底——钳底后不再停滞（见下条
     /// `brutal_window_at_floor_still_admits_one_datagram` 的语义桥），只是速率
     /// 退化为「一个数据报 / RTT」。TUIC 经共享槽接入 Brutal 时仍按此量级配带宽。
@@ -631,8 +744,8 @@ mod tests {
         apply_brutal(&slot, 10_000_000, false); // 10 MB/s
         assert!(slot.has_active());
         slot.rtt.update(std::time::Duration::from_millis(1), std::time::Duration::from_millis(1));
-        // 数学：2 × 10_000_000 bps × 0.001 s = 20_000 字节 ≫ 1 MTU。
-        assert_eq!(slot.current_window(), 20_000);
+        // 数学：1 × 10_000_000 B/s × 0.001 s = 10_000 字节 ≫ 1 MTU。
+        assert_eq!(slot.current_window(), 10_000);
     }
 
     /// bd gqpck 契约：**窗口下限也必须允许在途一个数据报**。
@@ -640,7 +753,7 @@ mod tests {
     /// quinn 的发送闸是严格式 `in_flight + bytes_to_send >= window()`
     /// （`vendor/quinn-proto/src/connection/mod.rs` poll_transmit），而 Brutal 的 cwnd
     /// 下限恒 = max_datagram_size 且固定速率发送器不随 ACK 增长 ⇒ 桥接层若原样透传，
-    /// `2×bps×rtt < MTU` 的路径（下限带宽 × 亚毫秒 RTT）会让连接零包可发、永久停滞到
+    /// `1×bps×rtt < MTU` 的路径（下限带宽 × 亚毫秒 RTT）会让连接零包可发、永久停滞到
     /// max_idle_timeout。本测试用配置校验允许的最小带宽钉死该不变量。
     #[test]
     fn brutal_window_at_floor_still_admits_one_datagram() {
@@ -648,7 +761,7 @@ mod tests {
 
         let mut adapter = QuinnCCAdapter { slot: Arc::new(HysteriaCCSlot::new()) };
         // 512 kbps（quic_params 的 brutalUp/brutalDown 最小允许值）⇒
-        // cwnd = 2×65536×50µs ≈ 6 字节 → 钳到 MTU 下限。
+        // cwnd = 1×65536×50µs ≈ 3 字节 → 钳到 MTU 下限。
         apply_brutal(&adapter.slot, 65_536, false);
         adapter
             .slot
@@ -689,15 +802,15 @@ mod tests {
         assert!(slot.state.lock().active.is_none());
 
         // 行为断言（Box<dyn CongestionControl> 不可 downcast）：
-        // - Brutal 无 RTT → 窗口 floor 10240；喂 RTT 后 = 2×bps×rtt（可反推 bps）。
-        // - BBR 初始 → 窗口 32×1200 = 38400。
+        // - Brutal 无 RTT → 窗口 floor 10240；喂 RTT 后 = 1×bps×rtt（可反推 bps）。
+        // - BBR 初始 → quinn BbrConfig 缺省 200×1200 = 240000。
         const RTT10S: std::time::Duration = std::time::Duration::from_secs(10);
 
-        // ""+双边非 0 → Brutal(min(500,800)=500)：10s RTT → 2×500×10 = 10000。
+        // ""+双边非 0 → Brutal(min(500,800)=500)：10s RTT → 1×500×10 = 5000。
         let slot = HysteriaCCSlot::new();
         apply_negotiated(&slot, "", "standard", 500, 800, false).unwrap();
         slot.rtt.update(RTT10S, RTT10S);
-        assert_eq!(slot.current_window(), 10_000, "min(up=500, down=800) = 500");
+        assert_eq!(slot.current_window(), 5_000, "min(up=500, down=800) = 500");
 
         // up=0 → BBR（quinn 内建；build 后初始窗口 = BbrConfig 缺省 200×1200B）。
         let slot = Arc::new(HysteriaCCSlot::new());
@@ -706,11 +819,11 @@ mod tests {
         build_factory(&slot);
         assert_eq!(slot.current_window(), 240_000, "quinn BBR 缺省初始窗口");
 
-        // force-brutal：直接 up=1234，不看 down：10s RTT → 2×1234×10 = 24680。
+        // force-brutal：直接 up=1234，不看 down：10s RTT → 1×1234×10 = 12340。
         let slot = HysteriaCCSlot::new();
         apply_negotiated(&slot, "force-brutal", "", 1234, 0, false).unwrap();
         slot.rtt.update(RTT10S, RTT10S);
-        assert_eq!(slot.current_window(), 24_680);
+        assert_eq!(slot.current_window(), 12_340);
 
         // 未知值 → Err（Go panic 的安全化）。
         assert!(apply_negotiated(&HysteriaCCSlot::new(), "vegas", "", 1, 1, false).is_err());
@@ -765,9 +878,9 @@ mod tests {
         // clone_box 共享 slot：切换对 clone 生效（path migration 语义）。
         let cloned = adapter.clone_box();
         apply_brutal(&slot, 2_000_000, false);
-        // 2MB/s 无 RTT → 仍是 10240 floor；喂 RTT 后 = 2×2MB/s×50ms。
+        // 2MB/s 无 RTT → 仍是 10240 floor；喂 RTT 后 = 1×2MB/s×50ms（pacing 预算）。
         slot.rtt.update(std::time::Duration::from_millis(50), std::time::Duration::from_millis(50));
-        assert_eq!(cloned.window(), 200_000 + 1400);
+        assert_eq!(cloned.window(), 100_000 + 1400);
     }
 
     #[test]

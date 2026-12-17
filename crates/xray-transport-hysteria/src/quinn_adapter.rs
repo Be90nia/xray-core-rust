@@ -2500,7 +2500,8 @@ mod tests {
     /// 验证协商代码路径（头解析 + apply_negotiated + adapter 热切换）不破坏
     /// 数据面。算法选择语义由 quinn_bridge 单测钉死。
     ///
-    /// 带宽取现实量级以覆盖「非钳底」路径（窗口 = 2×bps×rtt ≫ MTU）。钳底路径
+    /// 带宽取现实量级以覆盖「非钳底」路径（窗口 = 1×bps×rtt，quinn pacing 预算
+    /// （GH #236）≫ MTU）。钳底路径
     /// （小带宽 × 亚毫秒 RTT）由 `listener_factory_brutal_low_bandwidth_roundtrip`
     /// 覆盖：钳底本身不再导致停滞（bd gqpck 的窗口语义桥，见 quinn_bridge.rs）。
     // 原 `#[ignore]`（"CI Linux × rustc 1.99 brutal 协商 h3 超时"）已拆（2026-11-08）：
@@ -2634,8 +2635,9 @@ mod tests {
 
     /// 回归（bd gqpck）：**低带宽 Brutal 不得死锁**。
     ///
-    /// Brutal 的拥塞窗 = 2×bps×smoothed_rtt，下限恒为 max_datagram_size（Go
-    /// `brutal.go:79-90` 同式）；而 quinn 的发送闸是严格式
+    /// Brutal 的窗口（= quinn pacing 预算，GH #236）= 1×bps×smoothed_rtt/ack_rate，
+    /// 下限恒为 max_datagram_size（Go `brutal.go:79-90` 字面 2× 依赖 quic-go 真 pacer
+    /// 兜速率，quinn 无 pacing-rate 钩子、窗口即速率闸）；而 quinn 的发送闸是严格式
     /// `in_flight + bytes_to_send >= window()`（`vendor/quinn-proto/src/connection/mod.rs`），
     /// Go 的对应闸是 `bytesInFlight <= cwnd`（天然允许再发一个包）。桥接层若原样把 cwnd
     /// 报作 window，窗口落到 MTU 下限时 quinn 一个数据报都发不出 —— Brutal 的 cwnd 不随
