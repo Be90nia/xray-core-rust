@@ -213,7 +213,7 @@ fn validate_dialer_proxy_chain(
     outbounds: &[BuiltOutbound],
     ohm: &SimpleOhm,
 ) -> std::result::Result<(), BuildError> {
-    // tag → dialerProxy tag（重复 tag 后注册者覆盖，与 ohm.add 的 upsert 一致）。
+    // tag → dialerProxy tag（同布局重复 tag 已在 register_outbounds 入口拒启，表内唯一）。
     let mut edges: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for ob in outbounds {
         let target = ob
@@ -293,6 +293,11 @@ pub fn inbound_default_rules(
 /// 以为在走代理，实际明文直连（E1 实证：vless id 非法 → WARN skip → 兜底出站
 /// 成为默认 → sink ACCEPT）。
 ///
+/// 同布局重复非空 tag 同样**整配置拒启**（bd 2k2yd，Go
+/// `app/proxyman/outbound/outbound.go:113-117` `existing tag found: <tag>`）：
+/// 注册前先校验（零构建、不污染已注册表），落表处仍以
+/// [`SimpleOhm::add_if_absent`] 为权威判定（与入站登记 / gRPC AddOutbound 同口径）。
+///
 /// ## 代理链（Proxy Chain）
 ///
 /// 对应 Go `senderSettings.ProxySettings.Tag`。如果 outbound 配置了 `proxySettings.tag`，
@@ -325,6 +330,19 @@ pub fn register_outbounds<T: OutboundTable>(
 ) -> std::result::Result<(), BuildError> {
     let table = ohm;
     let ohm: &SimpleOhm = table.as_ohm();
+    // Go outbound.go:113-117：同布局重复非空 tag ⇒ `existing tag found: <tag>`
+    // 启动即拒。先行校验 ⇒ 零构建、零落表（拒启不污染已注册表 / 默认出站）。
+    // 空 tag 追加 untagged 表无唯一性（Go 同款），跳过。
+    let mut seen_tags: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for ob in &built.outbounds {
+        if ob.tag.is_empty() {
+            continue;
+        }
+        if ohm.get_handler(&ob.tag).is_some() || !seen_tags.insert(ob.tag.as_str()) {
+            return Err(BuildError::Parse(format!("existing tag found: {}", ob.tag))
+                .with_tag(&ob.tag, &ob.entry.kind));
+        }
+    }
     // Phase 1: 注册所有 handler，收集需要代理链的 DialBridge 引用
     let mut chain_bridges: Vec<(Arc<DialBridge>, String)> = Vec::new(); // (bridge, chain_tag)
     let mut mux_bridges: Vec<(Arc<MuxBridge>, Option<String>)> = Vec::new();
@@ -342,15 +360,18 @@ pub fn register_outbounds<T: OutboundTable>(
             system_dns_client.as_ref(),
         ) {
             Ok((handler, bridge_ref, proxy_chain_tag)) => {
+                // 权威落表：add_if_absent（查重 + 插入同一临界区，同 gRPC
+                // AddOutbound 口径）；前置校验后仍失败 = 并发写表，同样整配置拒启。
+                ohm.add_if_absent(&ob.tag, Arc::clone(&handler))
+                    .map_err(|e| BuildError::Parse(e).with_tag(&ob.tag, &ob.entry.kind))?;
                 // Go proxyman/outbound/outbound.go:109-111：首个注册成功者即默认
                 // 出站（if defaultHandler == nil），后注册者绝不覆盖、无 tag 特判。
                 // 旧实现 `i == 0 || ob.tag == "direct"` 使 [proxy, direct] 配置的
                 // default 被 direct 覆盖，无路由流量全部直连（32 节点 YouTube
                 // 实测全挂、旧 204 测试假阳性的根因）。
                 if ohm.get_default_handler().is_none() {
-                    ohm.set_default(handler.clone());
+                    ohm.set_default(handler);
                 }
-                ohm.add(&ob.tag, handler);
                 if let (Some(bridge), Some(chain_tag)) = (bridge_ref, proxy_chain_tag) {
                     chain_bridges.push((bridge, chain_tag));
                 }
@@ -4418,6 +4439,42 @@ mod tests {
         .unwrap();
         let d = ohm.get_default_handler().expect("default handler set");
         assert_eq!(d.tag(), "proxy", "首个 outbound 应保持为默认出站");
+    }
+
+    /// bd 2k2yd：Go `app/proxyman/outbound/outbound.go:113-117` —— 同 tag 两出站
+    /// 启动即拒 `existing tag found: <tag>`。拒绝必须零污染：不落表、不设默认、
+    /// 不覆盖表中已有 handler（fail-visible 先于任何构建/注册）。
+    #[test]
+    fn register_outbounds_duplicate_tag_rejects_with_existing_tag_found() {
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(make_outbound("freedom", "proxy", "{}"));
+        cfg.outbounds.push(make_outbound("freedom", "proxy", "{}"));
+        let ohm = SimpleOhm::new();
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &ohm, None, None, None, None, None)
+        })
+        .expect_err("同 tag 两出站必须整配置拒启");
+        assert!(
+            err.to_string().contains("existing tag found: proxy"),
+            "错误必须点名 existing tag found: {err}"
+        );
+        assert!(ohm.list_tags().is_empty(), "拒启不得留下部分注册：{:?}", ohm.list_tags());
+        assert!(ohm.get_default_handler().is_none(), "拒启不得设置默认出站");
+
+        // 已有表项：配置条目撞已有 tag ⇒ Err，原 handler 不被覆盖、默认不设置。
+        let existing = build_single_outbound(&make_outbound("freedom", "orig", "{}")).unwrap();
+        let table = SimpleOhm::new();
+        table.add_if_absent("proxy", Arc::clone(&existing)).expect("seed handler");
+        let mut single = BuiltConfig::default();
+        single.outbounds.push(make_outbound("freedom", "proxy", "{}"));
+        let err = with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&single, &table, None, None, None, None, None)
+        })
+        .expect_err("撞已注册 tag 必须拒启");
+        assert!(err.to_string().contains("existing tag found: proxy"), "{err}");
+        let after = table.get_handler("proxy").expect("seed handler kept");
+        assert!(Arc::ptr_eq(&existing, &after), "已注册 handler 不得被覆盖");
+        assert!(table.get_default_handler().is_none(), "拒启不得设置默认出站");
     }
 
     #[test]
