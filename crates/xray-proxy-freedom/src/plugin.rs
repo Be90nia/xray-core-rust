@@ -184,11 +184,13 @@ impl Lifecycle for FreedomLifecycle {
 /// 面现 parse-then-drop 两键，收敛属 P3 入口收口，此处不回头改 core）。
 fn parse_settings_section(section: &serde_json::Value) -> Result<Config, PluginError> {
     let settings = section.get("settings").unwrap_or(section);
-    let strategy_raw = settings
-        .get("targetStrategy")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| settings.get("domainStrategy").and_then(|s| s.as_str()));
+    let target_strategy = plugin_json_str(settings, "targetStrategy")?;
+    let strategy_raw = if target_strategy.is_empty() {
+        let domain_strategy = plugin_json_str(settings, "domainStrategy")?;
+        (!domain_strategy.is_empty()).then_some(domain_strategy)
+    } else {
+        Some(target_strategy)
+    };
     let domain_strategy = match strategy_raw {
         Some(s) => parse_domain_strategy(s)?,
         None => DomainStrategy::AsIs,
@@ -197,34 +199,43 @@ fn parse_settings_section(section: &serde_json::Value) -> Result<Config, PluginE
     // `destinationOverride` 仅在其缺省时兜底。
     let destination_override = DestinationOverride::from_settings(settings)
         .map_err(|e| PluginError::Other(e.to_string().into()))?;
-    let user_level = settings.get("userLevel").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let proxy_protocol = settings.get("proxyProtocol").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
-    let final_rules = match settings.get("finalRules").and_then(|r| r.as_array()) {
-        Some(arr) => arr
+    let user_level = plugin_json_u32(settings, "userLevel")?;
+    // Go :182-184：`if c.ProxyProtocol > 0 && c.ProxyProtocol <= 2` 才生效，其余留 0。
+    let raw_proxy_protocol = plugin_json_u32(settings, "proxyProtocol")?;
+    let proxy_protocol = if (1..=2).contains(&raw_proxy_protocol) { raw_proxy_protocol } else { 0 };
+    let final_rules = match settings.get("finalRules") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => arr
             .iter()
             .map(|rv| {
                 FinalRuleConfig::from_json(rv)
                     .map_err(|e| PluginError::Other(format!("freedom finalRule: {e}").into()))
             })
             .collect::<Result<Vec<_>, PluginError>>()?,
-        None => Vec::new(),
+        Some(other) => {
+            return Err(PluginError::Other(
+                format!("freedom finalRules: expected array, got {other}").into(),
+            ));
+        },
     };
     let fragment = match settings.get("fragment") {
+        None | Some(serde_json::Value::Null) => None,
         Some(f) => {
             Some(Fragment::from_json(f).map_err(|e| PluginError::Other(e.to_string().into()))?)
         },
-        None => None,
     };
-    let noises: Vec<Noise> = settings
-        .get("noises")
-        .and_then(|n| n.as_array())
-        .map(|arr| {
-            arr.iter()
-                .map(|n| Noise::from_json(n).map_err(|e| PluginError::Other(e.to_string().into())))
-                .collect::<Result<Vec<_>, PluginError>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
+    let noises: Vec<Noise> = match settings.get("noises") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .map(|n| Noise::from_json(n).map_err(|e| PluginError::Other(e.to_string().into())))
+            .collect::<Result<Vec<_>, PluginError>>()?,
+        Some(other) => {
+            return Err(PluginError::Other(
+                format!("freedom noises: expected array, got {other}").into(),
+            ));
+        },
+    };
     Ok(Config {
         domain_strategy: domain_strategy as i32,
         destination_override,
@@ -234,6 +245,30 @@ fn parse_settings_section(section: &serde_json::Value) -> Result<Config, PluginE
         noises,
         final_rules,
     })
+}
+
+/// Go JSON string 字段解码语义：缺省/null → 空串，string → 值，其余类型硬错。
+fn plugin_json_str<'a>(v: &'a serde_json::Value, key: &str) -> Result<&'a str, PluginError> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(""),
+        Some(serde_json::Value::String(s)) => Ok(s.as_str()),
+        Some(other) => Err(PluginError::Other(
+            format!("freedom settings: `{key}` must be a string, got {other}").into(),
+        )),
+    }
+}
+
+/// Go JSON uint32 字段解码语义：缺省/null → 0，范围内非负整数 → 值，其余硬错。
+fn plugin_json_u32(v: &serde_json::Value, key: &str) -> Result<u32, PluginError> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| {
+            PluginError::Other(
+                format!("freedom settings: `{key}` must be a non-negative 32-bit integer, got {n}")
+                    .into(),
+            )
+        }),
+    }
 }
 
 /// domainStrategy 字符串 → 枚举（Go freedom.go:65-88：ToLower + 11 值全谱，
@@ -359,5 +394,27 @@ mod tests {
             parse_settings_section(&json!({"protocol": "freedom", "domainStrategy": "UseIPv6"}))
                 .expect("parse");
         assert_eq!(parsed.domain_strategy, DomainStrategy::UseIPv6 as i32);
+    }
+
+    /// GH #434：与 core `parse_freedom_config` 同规的 null / 类型不符语义。
+    #[test]
+    fn section_null_fields_and_type_errors_match_core() {
+        let parsed = parse_settings_section(&json!({"settings": {
+            "fragment": null, "noises": null, "finalRules": null
+        }}))
+        .expect("null fields mean absent");
+        assert!(parsed.fragment.is_none());
+        assert!(parsed.noises.is_empty());
+        assert!(parsed.final_rules.is_empty());
+
+        for bad in [
+            json!({"settings": {"noises": "x"}}),
+            json!({"settings": {"noises": ["raw"]}}),
+            json!({"settings": {"finalRules": {}}}),
+            json!({"settings": {"proxyProtocol": "1"}}),
+            json!({"settings": {"domainStrategy": 123}}),
+        ] {
+            assert!(parse_settings_section(&bad).is_err(), "must reject: {bad}");
+        }
     }
 }

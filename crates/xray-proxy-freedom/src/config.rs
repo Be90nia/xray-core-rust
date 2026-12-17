@@ -412,7 +412,8 @@ fn non_negative(from: i64, to: i64) -> Result<(u64, u64)> {
 /// →`(0,0)`（全包分片）、区间字符串、方言纯整数。
 fn packets_range(v: Option<&serde_json::Value>) -> Result<(u64, u64)> {
     match v {
-        None => Ok((0, 0)),
+        // Go `Packets string`：JSON null 解码为 ""（TCP Segmentation 全包分片）。
+        None | Some(serde_json::Value::Null) => Ok((0, 0)),
         Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "tlshello" => Ok((0, 1)),
             "" => Ok((0, 0)),
@@ -489,6 +490,9 @@ impl Noise {
     /// 无 `type` 键 = 本仓历史方言：`packet:"rand"` 或给了 `lengthMin/Max` 时按
     /// rand 取长度区间，否则按字面字节；`delay` 可用 `delayMin/delayMax`。
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
+        if !v.is_object() {
+            return Err(invalid(format!("noise entry must be an object, got {v}")));
+        }
         let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
         let packet_raw = v.get("packet").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
         let (length_min, length_max, packet) = match ty.as_str() {
@@ -1482,9 +1486,43 @@ pub(crate) async fn blackhole_link(
     writer.shutdown();
 }
 
+/// Go freedom.go:423 `errors.LogDebug(ctx, "FRAGMENT", ...)` 调试行。
+pub(crate) fn log_fragment(f: &Fragment) {
+    crate::FREEDOM_LOG.debug(format!(
+        "freedom: FRAGMENT packets={}-{} length={}-{} interval={}-{} maxSplit={}-{}",
+        f.packets_from,
+        f.packets_to,
+        f.length_min,
+        f.length_max,
+        f.interval_min,
+        f.interval_max,
+        f.max_split_min,
+        f.max_split_max
+    ));
+}
+
+/// Go freedom.go:435 `errors.LogDebug(ctx, "NOISE", noises)` 调试行。
+pub(crate) fn log_noises(noises: &[Noise]) {
+    let entries: Vec<String> = noises
+        .iter()
+        .map(|n| {
+            format!(
+                "{{applyTo={} delay={}-{} length={}-{} packet={} bytes}}",
+                n.apply_to,
+                n.delay_min,
+                n.delay_max,
+                n.length_min,
+                n.length_max,
+                n.packet.len()
+            )
+        })
+        .collect();
+    crate::FREEDOM_LOG.debug(format!("freedom: NOISE [{}]", entries.join(", ")));
+}
+
 /// 按规则 `log_level` 发射阻断日志。对应 Go `FinalRule.log`（:234-250）：
 /// 未设级别 = Info；`Unknown`（`"none"`）在 Go 的 switch 里无分支 ⇒ 不打日志。
-fn log_blocked(rule: &FinalRule, message: String) {
+pub(crate) fn log_blocked(rule: &FinalRule, message: String) {
     use xray_proto::xray::common::log::Severity;
     match rule.log_level.and_then(|v| Severity::try_from(v).ok()) {
         None | Some(Severity::Info) => crate::FREEDOM_LOG.info(message),
@@ -1725,6 +1763,16 @@ mod tests {
         assert!(e.to_string().contains("PacketsFrom can't be 0"), "{e}");
     }
 
+    /// Go `Fragment.Packets string`：JSON null 解码为 ""（TCP Segmentation 全包分片）。
+    #[test]
+    fn fragment_packets_null_means_all_packets() {
+        let f = Fragment::from_json(&serde_json::json!({
+            "packets": null, "length": "100-200", "interval": "10-20"
+        }))
+        .expect("null packets means empty string");
+        assert_eq!((f.packets_from, f.packets_to), (0, 0));
+    }
+
     #[test]
     fn fragment_dialect_keys_still_parse() {
         // 存量方言（lengthMin/lengthMax 直给，interval 可缺省）。
@@ -1767,6 +1815,14 @@ mod tests {
         let e =
             Noise::from_json(&serde_json::json!({"type": "str", "applyTo": "ipv5"})).unwrap_err();
         assert!(e.to_string().contains("only ip/ipv4/ipv6"), "{e}");
+    }
+
+    /// Go 解码期类型校验：`noises` 条目必须是对象（旧实现把字符串条目静默编成
+    /// 空包噪声）。
+    #[test]
+    fn noise_entry_must_be_object() {
+        let e = Noise::from_json(&serde_json::json!("raw-string")).unwrap_err();
+        assert!(e.to_string().contains("noise entry must be an object"), "{e}");
     }
 
     #[test]

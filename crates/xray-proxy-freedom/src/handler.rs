@@ -214,6 +214,34 @@ impl ProxyOutbound for FreedomHandler {
         let mut conn = dialer.dial(dest).await.map_err(|e| {
             ProxymanError::OutboundProcessFailed(format!("freedom dial failed: {e}"))
         })?;
+        // Go freedom.go:380-386：域名目标拨号后按实际远端地址二次复查 final rule
+        // （预检可能解析失败或拨号层选了另一个 IP）；命中 Block 关连接并黑洞。
+        if dest.address().is_domain() {
+            let default_rule = self.resolve_default_rule(session);
+            if default_rule.is_some() || !self.final_rules.is_empty() {
+                if let Ok(Some(remote)) = conn.remote_addr() {
+                    let remote_dest = Destination::new(
+                        match remote.ip() {
+                            std::net::IpAddr::V4(v4) => {
+                                xray_common::net::address::Address::IPv4(v4)
+                            },
+                            std::net::IpAddr::V6(v6) => {
+                                xray_common::net::address::Address::IPv6(v6)
+                            },
+                        },
+                        xray_common::net::port::Port::new(remote.port()),
+                        xray_common::net::network::Network::TCP,
+                    );
+                    if let Some(rule) = self
+                        .match_final_rule(&remote_dest, default_rule.as_ref())
+                        .filter(|r| r.action == RuleAction::Block)
+                    {
+                        drop(conn);
+                        return self.blackhole(link, &rule, &remote_dest).await;
+                    }
+                }
+            }
+        }
 
         // PROXY protocol：在拨号连接上写入 PROXY header（v1/v2）。
         // 对应 Go `proxyproto.HeaderProxyFromAddrs(version, srcAddr, dstAddr)`。
@@ -250,7 +278,10 @@ impl ProxyOutbound for FreedomHandler {
         // noises 是 UDP 路径特性（Go NoisePacketWriter 只包 UDP PacketWriter），
         // TCP 路径不注入。
         let conn: Box<dyn xray_transport::connection::Connection> = match &self.config.fragment {
-            Some(fragment) => Box::new(FragmentConnection::new(conn, fragment.clone())),
+            Some(fragment) => {
+                crate::config::log_fragment(fragment);
+                Box::new(FragmentConnection::new(conn, fragment.clone()))
+            },
             None => conn,
         };
 
