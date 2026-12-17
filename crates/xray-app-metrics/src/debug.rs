@@ -162,10 +162,8 @@ fn traffic_map_json(counts: &HashMap<String, TrafficCount>) -> String {
 /// （app/metrics/metrics.go:148-153/206-219）。
 ///
 /// 无 observatory 时输出 `null`（Go feature == nil → marshalJSON(nil)，metrics.go:207-209）；
-/// 有数据时 `{outbound_tag: {extra...}}`。与 Go 的形状差异：Go `OutboundStatus`
-/// 字段是类型化的（alive bool / delay int64 等），本 crate 的
-/// [`ObservationSnapshot`] 把 extras 建模为字符串，此处按字符串原样输出——
-/// 不做类型猜测，避免静默类型强制。
+/// 有数据时 `{outbound_tag: <typed status>}`：`alive` 为 JSON boolean，
+/// `delay`/时间戳为 JSON number，`health_ping` 存在时为嵌套数值对象。
 pub fn observatory_json(obs: Option<&ObservationSnapshot>) -> String {
     let Some(obs) = obs else {
         return "null".to_string();
@@ -175,12 +173,20 @@ pub fn observatory_json(obs: Option<&ObservationSnapshot>) -> String {
     let parts: Vec<String> = tags
         .iter()
         .map(|e| {
-            let kvs: Vec<String> = e
-                .extra
-                .iter()
-                .map(|(k, v)| format!("\"{}\":\"{}\"", json_escape(k), json_escape(v)))
-                .collect();
-            format!("\"{}\":{{{}}}", json_escape(&e.outbound_tag), kvs.join(","))
+            let mut fields = vec![
+                format!("\"alive\":{}", e.alive),
+                format!("\"delay\":{}", e.delay),
+                format!("\"last_error_reason\":\"{}\"", json_escape(&e.last_error_reason)),
+                format!("\"last_seen_time\":{}", e.last_seen_time),
+                format!("\"last_try_time\":{}", e.last_try_time),
+            ];
+            if let Some(hp) = &e.health_ping {
+                fields.push(format!(
+                    "\"health_ping\":{{\"all\":{},\"fail\":{},\"deviation\":{},\"average\":{},\"max\":{},\"min\":{}}}",
+                    hp.all, hp.fail, hp.deviation, hp.average, hp.max, hp.min
+                ));
+            }
+            format!("\"{}\":{{{}}}", json_escape(&e.outbound_tag), fields.join(","))
         })
         .collect();
     format!("{{{}}}", parts.join(","))
@@ -307,12 +313,31 @@ mod tests {
         let obs = ObservationSnapshot {
             entries: vec![ObservationEntry {
                 outbound_tag: "proxy_a".to_string(),
-                extra: vec![("alive".to_string(), "true".to_string())],
+                alive: true,
+                delay: 42,
+                last_error_reason: String::new(),
+                last_seen_time: 100,
+                last_try_time: 101,
+                health_ping: Some(crate::metrics::ObservationHealthPing {
+                    all: 3,
+                    fail: 1,
+                    deviation: 5,
+                    average: 10,
+                    max: 20,
+                    min: 2,
+                }),
             }],
         };
         let parsed: serde_json::Value =
             serde_json::from_str(&expvars_json(&StatsSnapshot::default(), Some(&obs)))
                 .expect("valid json");
-        assert_eq!(parsed["observatory"]["proxy_a"]["alive"], "true");
+        let status = &parsed["observatory"]["proxy_a"];
+        assert_eq!(status["alive"], true);
+        assert_eq!(status["delay"], 42);
+        assert_eq!(status["last_seen_time"], 100);
+        assert_eq!(status["last_try_time"], 101);
+        assert_eq!(status["health_ping"]["all"], 3);
+        assert_eq!(status["health_ping"]["fail"], 1);
+        assert_eq!(status["health_ping"]["average"], 10);
     }
 }

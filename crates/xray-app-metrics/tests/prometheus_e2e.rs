@@ -116,7 +116,19 @@ async fn get_metrics_includes_observation_when_collector_provided() {
             let mut s = ObservationSnapshot::default();
             s.entries.push(xray_app_metrics::ObservationEntry {
                 outbound_tag: "out_e2e".into(),
-                extra: vec![("alive".into(), "true".into())],
+                alive: true,
+                delay: 42,
+                last_error_reason: "bad \"word\" \\ \nspaced error".into(),
+                last_seen_time: 1000,
+                last_try_time: 1001,
+                health_ping: Some(xray_app_metrics::ObservationHealthPing {
+                    all: 3,
+                    fail: 1,
+                    deviation: 5,
+                    average: 10,
+                    max: 20,
+                    min: 2,
+                }),
             });
             Some(s)
         }
@@ -126,8 +138,26 @@ async fn get_metrics_includes_observation_when_collector_provided() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let resp = http_get(addr, "/metrics").await;
-    assert!(resp.contains("# TYPE xray_observation_extra gauge"));
-    assert!(resp.contains("xray_observation_extra{outbound=\"out_e2e\",key=\"alive\"} true"));
+    assert!(resp.contains("# TYPE xray_observation_alive gauge"));
+    assert!(resp.contains("xray_observation_alive{outbound=\"out_e2e\"} 1"));
+    assert!(resp.contains("xray_observation_delay_ms{outbound=\"out_e2e\"} 42"));
+    assert!(resp.contains("xray_observation_last_seen_time_seconds{outbound=\"out_e2e\"} 1000"));
+    assert!(resp.contains("xray_observation_last_try_time_seconds{outbound=\"out_e2e\"} 1001"));
+    assert!(resp.contains("xray_observation_health_ping_all{outbound=\"out_e2e\"} 3"));
+    assert!(
+        resp.contains("xray_observation_health_ping_average_nanoseconds{outbound=\"out_e2e\"} 10")
+    );
+    // 错误文本只作为转义后的 label，且任何样本值都是合法有限数值。
+    assert!(resp.contains(
+        r#"xray_observation_last_error_info{outbound="out_e2e",reason="bad \"word\" \\ \nspaced error"} 1"#
+    ));
+    let body = resp.split("\r\n\r\n").nth(1).expect("response body");
+    for line in body.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let value =
+            line.rsplit_once(' ').unwrap_or_else(|| panic!("sample missing value: {line}")).1;
+        let parsed: f64 = value.parse().unwrap_or_else(|_| panic!("non-numeric sample: {line}"));
+        assert!(parsed.is_finite(), "non-finite sample: {line}");
+    }
 
     server.shutdown().await;
 }

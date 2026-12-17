@@ -148,7 +148,11 @@ async fn feature_serves_metrics_with_injected_obs_collector() {
             let mut s = ObservationSnapshot::default();
             s.entries.push(ObservationEntry {
                 outbound_tag: "out_obs".into(),
-                extra: vec![("alive".into(), "true".into())],
+                alive: true,
+                delay: 42,
+                last_seen_time: 100,
+                last_try_time: 101,
+                ..ObservationEntry::default()
             });
             Some(s)
         }
@@ -164,8 +168,9 @@ async fn feature_serves_metrics_with_injected_obs_collector() {
     .await;
 
     let resp = http_get(addr, "/metrics").await;
-    assert!(resp.contains("# HELP xray_observation_extra"));
-    assert!(resp.contains(r#"xray_observation_extra{outbound="out_obs",key="alive"} true"#));
+    assert!(resp.contains("# HELP xray_observation_alive"));
+    assert!(resp.contains(r#"xray_observation_alive{outbound="out_obs"} 1"#));
+    assert!(resp.contains(r#"xray_observation_delay_ms{outbound="out_obs"} 42"#));
 
     feature.close().expect("close ok");
 }
@@ -182,7 +187,11 @@ async fn set_obs_collector_changes_debug_vars_observatory() {
             let mut s = ObservationSnapshot::default();
             s.entries.push(ObservationEntry {
                 outbound_tag: "out_obs".into(),
-                extra: vec![("alive".into(), "true".into())],
+                alive: true,
+                delay: 42,
+                last_seen_time: 100,
+                last_try_time: 101,
+                ..ObservationEntry::default()
             });
             Some(s)
         }
@@ -219,7 +228,8 @@ async fn set_obs_collector_changes_debug_vars_observatory() {
         resp.contains("\"observatory\":{\"out_obs\":{"),
         "注入后 observatory 必须按 outbound_tag 出现: {resp}"
     );
-    assert!(resp.contains("\"alive\":\"true\""), "extra 键值必须带上: {resp}");
+    assert!(resp.contains("\"alive\":true"), "typed alive 必须带上: {resp}");
+    assert!(resp.contains("\"delay\":42"), "typed delay 必须带上: {resp}");
     injected.close().expect("close ok");
 }
 

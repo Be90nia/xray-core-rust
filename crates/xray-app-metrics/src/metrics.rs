@@ -35,14 +35,35 @@ pub struct StatsSnapshot {
     pub user: HashMap<String, TrafficCount>,
 }
 
-/// Observation 单条记录：outbound_tag + 灵活的 extra 键值对。
+/// HealthPing 统计快照（对应 proto `HealthPingMeasurementResult`）。
 ///
-/// 上层 observatory 实现负责填充 extra 字段（alive/delay/last_seen 等），
-/// metrics crate 只关心 outbound_tag 用于 map 索引。
-#[derive(Debug, Clone, Default)]
+/// 计数为样本条数；`deviation`/`average`/`max`/`min` 单位纳秒（Go `time.Duration`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObservationHealthPing {
+    pub all: i64,
+    pub fail: i64,
+    pub deviation: i64,
+    pub average: i64,
+    pub max: i64,
+    pub min: i64,
+}
+
+/// Observation 单条记录（typed，对应 Go `observatory.OutboundStatus`）。
+///
+/// 观测面值均为数值/布尔类型：Prometheus 样本值只从这些字段格式化，
+/// 错误文本只作为 info 指标 label 出现，不可能进入样本值。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObservationEntry {
     pub outbound_tag: String,
-    pub extra: Vec<(String, String)>,
+    pub alive: bool,
+    /// 最近探测延迟（毫秒；失败时为占位值）。
+    pub delay: i64,
+    pub last_error_reason: String,
+    /// 最近成功探测时刻（Unix 秒）。
+    pub last_seen_time: i64,
+    /// 最近探测尝试时刻（Unix 秒）。
+    pub last_try_time: i64,
+    pub health_ping: Option<ObservationHealthPing>,
 }
 
 /// Observation 快照。
@@ -315,15 +336,85 @@ pub fn format_prometheus(stats: &StatsSnapshot, obs: Option<&ObservationSnapshot
     emit_traffic(&mut out, "outbound", &stats.outbound);
     emit_traffic(&mut out, "user", &stats.user);
     if let Some(obs) = obs {
-        out.push_str("\n# HELP xray_observation_extra Per-outbound observation key/value pairs\n");
-        out.push_str("# TYPE xray_observation_extra gauge\n");
+        out.push_str(
+            "\n# HELP xray_observation_alive Whether the outbound is alive (1) or dead (0)\n",
+        );
+        out.push_str("# TYPE xray_observation_alive gauge\n");
+        out.push_str("# HELP xray_observation_delay_ms Last probe delay in milliseconds\n");
+        out.push_str("# TYPE xray_observation_delay_ms gauge\n");
+        out.push_str("# HELP xray_observation_last_seen_time_seconds Last successful probe time in Unix seconds\n");
+        out.push_str("# TYPE xray_observation_last_seen_time_seconds gauge\n");
+        out.push_str("# HELP xray_observation_last_try_time_seconds Last probe attempt time in Unix seconds\n");
+        out.push_str("# TYPE xray_observation_last_try_time_seconds gauge\n");
+        out.push_str(
+            "# HELP xray_observation_last_error_info Last probe error reason (value is always 1)\n",
+        );
+        out.push_str("# TYPE xray_observation_last_error_info gauge\n");
+        out.push_str("# HELP xray_observation_health_ping_all Total health-ping samples\n");
+        out.push_str("# TYPE xray_observation_health_ping_all gauge\n");
+        out.push_str("# HELP xray_observation_health_ping_fail Failed health-ping samples\n");
+        out.push_str("# TYPE xray_observation_health_ping_fail gauge\n");
+        out.push_str("# HELP xray_observation_health_ping_deviation_nanoseconds Health-ping deviation in nanoseconds\n");
+        out.push_str("# TYPE xray_observation_health_ping_deviation_nanoseconds gauge\n");
+        out.push_str("# HELP xray_observation_health_ping_average_nanoseconds Health-ping average in nanoseconds\n");
+        out.push_str("# TYPE xray_observation_health_ping_average_nanoseconds gauge\n");
+        out.push_str(
+            "# HELP xray_observation_health_ping_max_nanoseconds Health-ping max in nanoseconds\n",
+        );
+        out.push_str("# TYPE xray_observation_health_ping_max_nanoseconds gauge\n");
+        out.push_str(
+            "# HELP xray_observation_health_ping_min_nanoseconds Health-ping min in nanoseconds\n",
+        );
+        out.push_str("# TYPE xray_observation_health_ping_min_nanoseconds gauge\n");
         for entry in &obs.entries {
-            for (k, v) in &entry.extra {
+            let outbound = escape_label(entry.outbound_tag.as_str());
+            // 样本值只来自 typed i64/bool 字段：不存在非有限/非数值文本进入样本值。
+            out.push_str(&format!(
+                "xray_observation_alive{{outbound=\"{outbound}\"}} {}\n",
+                u8::from(entry.alive),
+            ));
+            out.push_str(&format!(
+                "xray_observation_delay_ms{{outbound=\"{outbound}\"}} {}\n",
+                entry.delay,
+            ));
+            out.push_str(&format!(
+                "xray_observation_last_seen_time_seconds{{outbound=\"{outbound}\"}} {}\n",
+                entry.last_seen_time,
+            ));
+            out.push_str(&format!(
+                "xray_observation_last_try_time_seconds{{outbound=\"{outbound}\"}} {}\n",
+                entry.last_try_time,
+            ));
+            if !entry.last_error_reason.is_empty() {
                 out.push_str(&format!(
-                    "xray_observation_extra{{outbound=\"{}\",key=\"{}\"}} {}\n",
-                    escape_label(entry.outbound_tag.as_str()),
-                    escape_label(k.as_str()),
-                    escape_value(v.as_str()),
+                    "xray_observation_last_error_info{{outbound=\"{outbound}\",reason=\"{}\"}} 1\n",
+                    escape_label(entry.last_error_reason.as_str()),
+                ));
+            }
+            if let Some(hp) = &entry.health_ping {
+                out.push_str(&format!(
+                    "xray_observation_health_ping_all{{outbound=\"{outbound}\"}} {}\n",
+                    hp.all,
+                ));
+                out.push_str(&format!(
+                    "xray_observation_health_ping_fail{{outbound=\"{outbound}\"}} {}\n",
+                    hp.fail,
+                ));
+                out.push_str(&format!(
+                    "xray_observation_health_ping_deviation_nanoseconds{{outbound=\"{outbound}\"}} {}\n",
+                    hp.deviation,
+                ));
+                out.push_str(&format!(
+                    "xray_observation_health_ping_average_nanoseconds{{outbound=\"{outbound}\"}} {}\n",
+                    hp.average,
+                ));
+                out.push_str(&format!(
+                    "xray_observation_health_ping_max_nanoseconds{{outbound=\"{outbound}\"}} {}\n",
+                    hp.max,
+                ));
+                out.push_str(&format!(
+                    "xray_observation_health_ping_min_nanoseconds{{outbound=\"{outbound}\"}} {}\n",
+                    hp.min,
                 ));
             }
         }
@@ -367,11 +458,6 @@ fn escape_label(s: &str) -> String {
         }
     }
     out
-}
-
-/// 转义 Prometheus 指标值（非引号/反斜杠/换行字符直接保留）。
-fn escape_value(s: &str) -> String {
-    escape_label(s)
 }
 
 /// 取消后等待任务自退的宽限；超时即 abort 残留（票 #388）。
@@ -1029,7 +1115,12 @@ mod tests {
     fn observation_entry_default_empty() {
         let e = ObservationEntry::default();
         assert!(e.outbound_tag.is_empty());
-        assert!(e.extra.is_empty());
+        assert!(!e.alive);
+        assert_eq!(e.delay, 0);
+        assert!(e.last_error_reason.is_empty());
+        assert_eq!(e.last_seen_time, 0);
+        assert_eq!(e.last_try_time, 0);
+        assert!(e.health_ping.is_none());
     }
 
     #[test]
@@ -1089,25 +1180,176 @@ mod tests {
         assert!(out.contains("tag=\"a\\\"b\\\\c\\n\""));
     }
 
+    /// 校验 Prometheus text exposition 语法：每条样本行为 `name{labels} value`，
+    /// 标签转义合法且样本值为有限数值（拒收字符串/NaN/Inf 样本值）。
+    fn assert_valid_prometheus(body: &str) {
+        for line in body.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (head, value) = line
+                .rsplit_once(' ')
+                .unwrap_or_else(|| panic!("sample line missing value: {line}"));
+            let parsed: f64 =
+                value.parse().unwrap_or_else(|_| panic!("non-numeric sample value: {line}"));
+            assert!(parsed.is_finite(), "non-finite sample value: {line}");
+            let open =
+                head.find('{').unwrap_or_else(|| panic!("sample line missing labels: {line}"));
+            assert!(head.ends_with('}'), "sample line missing closing brace: {line}");
+            let name = &head[..open];
+            assert!(
+                !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':'),
+                "invalid metric name: {line}"
+            );
+            let labels = &head[open + 1..head.len() - 1];
+            let bytes = labels.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let key_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                assert!(i > key_start, "invalid label name: {line}");
+                assert!(bytes[i..].starts_with(b"=\""), "invalid label syntax: {line}");
+                i += 2;
+                loop {
+                    assert!(i < bytes.len(), "unterminated label value: {line}");
+                    match bytes[i] {
+                        b'"' => {
+                            i += 1;
+                            break;
+                        },
+                        b'\\' => {
+                            i += 1;
+                            assert!(i < bytes.len(), "unterminated label escape: {line}");
+                            assert!(
+                                matches!(bytes[i], b'\\' | b'"' | b'n'),
+                                "invalid label escape: {line}"
+                            );
+                            i += 1;
+                        },
+                        b'\n' => panic!("raw newline in label: {line}"),
+                        _ => i += 1,
+                    }
+                }
+                if i < bytes.len() {
+                    assert_eq!(bytes[i], b',', "expected comma between labels: {line}");
+                    i += 1;
+                }
+            }
+        }
+    }
+
     #[test]
     fn format_prometheus_emits_observation_when_provided() {
         let stats = StatsSnapshot::default();
         let mut obs = ObservationSnapshot::default();
         obs.entries.push(ObservationEntry {
             outbound_tag: "out1".into(),
-            extra: vec![("alive".into(), "true".into()), ("delay".into(), "42".into())],
+            alive: true,
+            delay: 42,
+            last_error_reason: String::new(),
+            last_seen_time: 1000,
+            last_try_time: 1001,
+            health_ping: None,
         });
         let out = format_prometheus(&stats, Some(&obs));
-        assert!(out.contains("# TYPE xray_observation_extra gauge"));
-        assert!(out.contains("xray_observation_extra{outbound=\"out1\",key=\"alive\"} true"));
-        assert!(out.contains("xray_observation_extra{outbound=\"out1\",key=\"delay\"} 42"));
+        assert!(out.contains("# TYPE xray_observation_alive gauge"));
+        assert!(out.contains("xray_observation_alive{outbound=\"out1\"} 1"));
+        assert!(out.contains("xray_observation_delay_ms{outbound=\"out1\"} 42"));
+        assert!(out.contains("xray_observation_last_seen_time_seconds{outbound=\"out1\"} 1000"));
+        assert!(out.contains("xray_observation_last_try_time_seconds{outbound=\"out1\"} 1001"));
+        assert!(!out.contains("xray_observation_last_error_info{"));
+        assert_valid_prometheus(&out);
+    }
+
+    #[test]
+    fn format_prometheus_emits_zero_for_dead_outbound() {
+        let obs = ObservationSnapshot {
+            entries: vec![ObservationEntry {
+                outbound_tag: "dead".into(),
+                alive: false,
+                delay: 99_999_999,
+                last_seen_time: 10,
+                last_try_time: 20,
+                ..ObservationEntry::default()
+            }],
+        };
+        let out = format_prometheus(&StatsSnapshot::default(), Some(&obs));
+        assert!(out.contains("xray_observation_alive{outbound=\"dead\"} 0"));
+        assert_valid_prometheus(&out);
+    }
+
+    #[test]
+    fn format_prometheus_emits_health_ping_fields_numerically() {
+        let obs = ObservationSnapshot {
+            entries: vec![ObservationEntry {
+                outbound_tag: "hp".into(),
+                alive: true,
+                delay: 12,
+                last_seen_time: 100,
+                last_try_time: 101,
+                health_ping: Some(ObservationHealthPing {
+                    all: 3,
+                    fail: 1,
+                    deviation: 500,
+                    average: 1_000,
+                    max: 2_000,
+                    min: 100,
+                }),
+                ..ObservationEntry::default()
+            }],
+        };
+        let out = format_prometheus(&StatsSnapshot::default(), Some(&obs));
+        for (metric, value) in [
+            ("xray_observation_health_ping_all", 3),
+            ("xray_observation_health_ping_fail", 1),
+            ("xray_observation_health_ping_deviation_nanoseconds", 500),
+            ("xray_observation_health_ping_average_nanoseconds", 1_000),
+            ("xray_observation_health_ping_max_nanoseconds", 2_000),
+            ("xray_observation_health_ping_min_nanoseconds", 100),
+        ] {
+            assert!(
+                out.contains(&format!("{metric}{{outbound=\"hp\"}} {value}")),
+                "missing {metric} sample in: {out}"
+            );
+        }
+        assert_valid_prometheus(&out);
+    }
+
+    #[test]
+    fn format_prometheus_escapes_error_reason_as_label() {
+        let reason = "line1 \"quoted\" \\ path\nline2 with spaces";
+        let obs = ObservationSnapshot {
+            entries: vec![ObservationEntry {
+                outbound_tag: "err".into(),
+                last_error_reason: reason.into(),
+                ..ObservationEntry::default()
+            }],
+        };
+        let out = format_prometheus(&StatsSnapshot::default(), Some(&obs));
+        assert!(
+            out.contains(
+                r#"xray_observation_last_error_info{outbound="err",reason="line1 \"quoted\" \\ path\nline2 with spaces"} 1"#
+            ),
+            "error reason must be an escaped info label: {out}"
+        );
+        // 错误文本不得出现在样本值位置。
+        assert!(!out.contains("} line1"));
+        assert_valid_prometheus(&out);
+    }
+
+    #[test]
+    fn format_prometheus_without_observation_is_valid() {
+        assert_valid_prometheus(&format_prometheus(&StatsSnapshot::default(), None));
     }
 
     #[test]
     fn format_prometheus_skips_observation_section_when_none() {
         let stats = StatsSnapshot::default();
         let out = format_prometheus(&stats, None);
-        assert!(!out.contains("xray_observation_extra"));
+        assert!(!out.contains("xray_observation_"));
     }
 
     /// 票 fu4y：Prometheus 抓取句柄不随连接数累积——每连接 task 由 JoinSet

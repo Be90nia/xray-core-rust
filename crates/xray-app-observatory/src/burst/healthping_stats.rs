@@ -231,6 +231,19 @@ mod tests {
         assert_eq!(s.max, 300);
     }
 
+    /// GH #460：正亚毫秒时长（纳秒精度）写入环形缓冲后保留，不被当成零/哨兵。
+    #[test]
+    fn sub_millisecond_positive_sample_is_retained() {
+        let mut b = make_buf(3, 60_000_000_000);
+        b.put(500_000, 1000); // 0.5ms in nanoseconds
+        let s = b.statistics(2000);
+        assert_eq!(s.all, 1);
+        assert_eq!(s.fail, 0);
+        assert_eq!(s.average, 500_000);
+        assert_eq!(s.min, 500_000);
+        assert_eq!(s.max, 500_000);
+    }
+
     #[test]
     fn statistics_skips_expired() {
         let mut b = make_buf(3, 1_000); // 1us validity

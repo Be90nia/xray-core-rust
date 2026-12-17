@@ -40,9 +40,9 @@ use skeleton_infra::fx::FxScope;
 
 use super::{HealthPingRtts, HealthPingSettings, RTT_FAILED};
 use crate::{
-    config::{HealthPingMeasurement, ObservationResult, OutboundStatus, ProbeResult},
+    config::{HealthPingMeasurement, ObservationResult, OutboundStatus},
     error::ObservatoryError,
-    observer::{HttpProbeExecutor, ProbeExecutor},
+    observer::{HttpProbeExecutor, ProbeExecutor, ProbeNanosResult},
 };
 
 /// 毫秒 → 纳秒换算因子：`ProbeResult.delay` 是毫秒（生产面
@@ -188,19 +188,19 @@ impl BurstObserver {
         entry.put(rtt, now);
     }
 
-    /// 单次探测结果 → 记入样本表的值（纳秒）。返回 `None` = 本轮不记（本机断网）。
+    /// 单次探测结果 → 记入样本表的值（纳秒）。返回 `None` = 本轮不记（零时长或断网）。
     ///
     /// 对齐 Go `healthping.go:190-215` + `:219-225`：探测失败时先查连通性
     /// （`checkConnectivity`，未配置 connectivity 视为连通）；断网则记 `rtt=0`，
     /// 而收集侧的 `value > 0` 过滤使其**不入表** —— 节点状态因此保活，
     /// 不像节点死那样记 RTT_FAILED。连通性正常才记 `RTT_FAILED`。
     ///
-    /// 单位换算的唯一落点（GH #317）：`ProbeResult.delay` 是毫秒，样本表是纳秒。
-    /// 漏换会让 statistics 的 average/max/min/deviation 小 1e6 倍，`create_result`
-    /// 再 `/1_000_000` 后恒为 0。
-    fn rtt_sample(&self, result: ProbeResult) -> Option<i64> {
+    /// GH #460：alive 但耗时为 0（或负）同样被 Go 的 `rtt.value > 0` 过滤丢弃，
+    /// 不得作为 0ns 样本拉偏 average/min 或把零样本集判成已测。耗时由
+    /// [`ProbeExecutor::probe_nanos`] 直接给纳秒，亚毫秒正样本不会被截成 0。
+    fn rtt_sample(&self, result: ProbeNanosResult) -> Option<i64> {
         if result.alive {
-            return Some(result.delay.saturating_mul(NANOS_PER_MILLI));
+            return (result.duration_nanos > 0).then_some(result.duration_nanos);
         }
         if let Some(probe) = self.connectivity.as_ref() {
             // tag 参数对连通性探测无意义（HttpProbeExecutor 忽略它）。
@@ -236,7 +236,7 @@ impl BurstObserver {
         let mut out = HashMap::with_capacity(tags.len());
         for tag in tags {
             // 本机断网 ⇒ None，不记样本（Go doCheck:219-225 的 value > 0 过滤）。
-            if let Some(rtt) = self.rtt_sample(executor.probe(tag)) {
+            if let Some(rtt) = self.rtt_sample(executor.probe_nanos(tag)) {
                 self.put_sample(tag, rtt);
                 out.insert(tag.clone(), rtt);
             }
@@ -390,7 +390,7 @@ impl BurstObserver {
                     return; // 被新轮取代，提前退出（已完成样本已入表）
                 }
                 // 真实探测：probe → rtt（本机断网时 None，不记样本）
-                if let Some(rtt) = self.rtt_sample(executor.probe(tag)) {
+                if let Some(rtt) = self.rtt_sample(executor.probe_nanos(tag)) {
                     self.put_sample(tag, rtt);
                 }
             }
@@ -432,7 +432,7 @@ impl BurstObserver {
                     let probe_obs = Arc::clone(&obs);
                     let probe_tag = tag.clone();
                     let probe = tokio::task::spawn_blocking(move || {
-                        let result = exec.probe(&probe_tag);
+                        let result = exec.probe_nanos(&probe_tag);
                         probe_obs.rtt_sample(result)
                     });
                     let rtt = tokio::select! {
@@ -599,6 +599,72 @@ mod tests {
         let out = obs.check(&["out-a".to_string()], &executor);
         assert_eq!(out.get("out-a"), Some(&50_000_000), "50ms 探测延迟 → 样本表记 50_000_000ns");
         assert_eq!(obs.latest_rtt("out-a"), Some(50_000_000));
+    }
+
+    /// GH #460：alive 但零时长样本被忽略（Go `healthping.go:219-225` 的
+    /// `rtt.value > 0` 过滤）——不创建结果条目，全零样本集保持 untested。
+    #[test]
+    fn check_ignores_alive_zero_duration_sample() {
+        let obs = observer_with_interval(3, 60_000_000_000);
+        let executor = FixedProbeExecutor::new().with_result("out-zero", alive(0));
+        let out = obs.check(&["out-zero".to_string()], &executor);
+        assert!(out.is_empty(), "zero-duration alive sample must be ignored");
+        assert!(obs.latest_rtt("out-zero").is_none());
+        assert!(obs.create_result().is_empty(), "zero-only sample set stays untested");
+    }
+
+    /// GH #460：生产路径 `do_check` 同样忽略零时长样本。
+    #[test]
+    fn do_check_ignores_alive_zero_duration_samples() {
+        let obs = observer_with_interval(3, 60_000_000_000);
+        let executor = FixedProbeExecutor::new().with_result("out-zero", alive(0));
+        obs.do_check(&["out-zero".to_string()], &executor);
+        assert!(obs.latest_rtt("out-zero").is_none());
+        assert!(obs.create_result().is_empty());
+    }
+
+    /// GH #460：亚毫秒正时长以纳秒精度保留（probe_nanos 不被 as_millis 截成 0）。
+    #[test]
+    fn sub_millisecond_nanos_sample_is_retained() {
+        struct SubMsProbe;
+        impl ProbeExecutor for SubMsProbe {
+            fn probe(&self, _tag: &str) -> ProbeResult {
+                alive(0) // 毫秒旧口径会把 250µs 截成 0
+            }
+
+            fn probe_nanos(&self, _tag: &str) -> ProbeNanosResult {
+                ProbeNanosResult {
+                    alive: true,
+                    duration_nanos: 250_000,
+                    last_error_reason: String::new(),
+                }
+            }
+        }
+        let obs = observer_with_interval(3, 60_000_000_000);
+        let out = obs.check(&["sub".to_string()], &SubMsProbe);
+        assert_eq!(out.get("sub"), Some(&250_000));
+        let statuses = obs.create_result();
+        assert_eq!(statuses.len(), 1);
+        let hp = statuses[0].health_ping.as_ref().expect("health_ping");
+        assert_eq!(hp.average, 250_000);
+        assert_eq!(hp.min, 250_000);
+        assert_eq!(statuses[0].delay, 0, "250µs / 1ms = 0ms (Go Milliseconds 截断)");
+    }
+
+    /// GH #460：零时长过滤不误伤正时长样本（同轮混合时只丢零样本）。
+    #[test]
+    fn zero_duration_filtered_without_dropping_positive_samples() {
+        let obs = observer_with_interval(3, 60_000_000_000);
+        let executor =
+            FixedProbeExecutor::new().with_result("zero", alive(0)).with_result("pos", alive(5));
+        let out = obs.check(&["zero".to_string(), "pos".to_string()], &executor);
+        assert!(!out.contains_key("zero"));
+        assert_eq!(out.get("pos"), Some(&5_000_000));
+        assert!(obs.latest_rtt("zero").is_none());
+        assert_eq!(obs.latest_rtt("pos"), Some(5_000_000));
+        let statuses = obs.create_result();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].outbound_tag, "pos");
     }
 
     #[test]
