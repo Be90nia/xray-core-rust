@@ -369,19 +369,35 @@ fn attach_go_edns0(msg: &mut Message) -> Edns {
 
 /// fqdn → hickory [`Name`]，label 按**原始字节**承载（不做 IDNA / 大小写规范化）。
 ///
-/// Go 把 `domain` 直接交 `dnsmessage.MustNewName`，全链路无 lowercase——客户端发
-/// `Q01.test` 时上游收到的仍是 `Q01`（D13）。`Name::parse` 走 `LabelEncUtf8`
-/// （`to_lowercase` + IDNA），既改写大小写，也会对非 ASCII / 非法 UTF-8 label 报错
-/// 或 punycode 化（D8 上游零收包）。`Label::from_raw_bytes` 原样承载字节。
+/// Go 把 `domain` 直接交 `dnsmessage.NewName`（`buildReqMsgs`，app/dns/dnscommon.go:131），
+/// 全链路无 lowercase——客户端发 `Q01.test` 时上游收到的仍是 `Q01`（D13）。`Name::parse`
+/// 走 `LabelEncUtf8`（`to_lowercase` + IDNA），既改写大小写，也会对非 ASCII / 非法 UTF-8
+/// label 报错或 punycode 化（D8 上游零收包）。`Label::from_raw_bytes` 原样承载字节。
+///
+/// 空 label 校验对齐 Go `dnsmessage.Name.pack`（GH #259）：root `.` 是唯一特例；空串、
+/// 前导点、内部空 label、重复尾点（`""` / `.a` / `a..b` / `a..`）一律按 `errZeroSegLen`
+/// 拒绝——Go `NewName` 返 err，这里返 [`DnsError::WireFormat`]，**不得静默折叠成另一个
+/// 查询名**（畸形名被改写会造成日志/缓存键与上游 wire 查询不一致）。label >63 octet、
+/// wire 总长 >255 仍由 [`Name::from_labels`] 校验（Go `errSegTooLong`/超长语义）。
 ///
 /// shortcut: label 内嵌 `.` 的转义语法（`\.` / `\DDD`）不解析——Go 的 `NewName`
 /// 支持，但语法来源只有配置里的域名；需要时再按 Go 的转义规则预处理。
 fn name_from_fqdn(fqdn: &str) -> Result<Name, DnsError> {
-    let labels: Vec<Vec<u8>> = fqdn
-        .split('.')
-        .filter(|label| !label.is_empty())
-        .map(xray_common::text::latin1_encode)
-        .collect();
+    if fqdn.is_empty() {
+        return Err(DnsError::WireFormat("zero-length domain name (Go errZeroSegLen)".to_string()));
+    }
+    // root 名特例（Go `Name.pack` 唯一接受的单点形态；查询 root 即 QNAME=0x00）。
+    if fqdn == "." {
+        return Ok(Name::root());
+    }
+    // 合法 FQDN 至多一个尾点（绝对名）；剩余部分禁任何空 label（前导点/内部/重复尾点）。
+    let body = fqdn.strip_suffix('.').unwrap_or(fqdn);
+    if body.split('.').any(|label| label.is_empty()) {
+        return Err(DnsError::WireFormat(format!(
+            "empty label in domain name (Go errZeroSegLen): {fqdn:?}"
+        )));
+    }
+    let labels: Vec<Vec<u8>> = body.split('.').map(xray_common::text::latin1_encode).collect();
     Name::from_labels(labels).map_err(|e| DnsError::WireFormat(e.to_string()))
 }
 
@@ -894,5 +910,53 @@ mod tests {
         assert_eq!(&wire[opt + 9..opt + 11], [0x00, 0x0B], "RDLENGTH=4+7=11（仅 ECS）");
         assert_eq!(&wire[opt + 11..opt + 13], [0x00, 0x08], "option code=8（ECS）");
         assert_eq!(wire.len(), opt + 11 + 4 + 7, "无 PADDING option");
+    }
+
+    /// GH #259：`example.com` 与 `example.com.` 产生同一合法 wire question（尾点不改变 QNAME）。
+    #[test]
+    fn build_query_fqdn_trailing_dot_same_wire() {
+        let rel = build_dns_query("example.com", RecordType::A, 1, &[]).unwrap();
+        let abs = build_dns_query("example.com.", RecordType::A, 1, &[]).unwrap();
+        assert_eq!(rel, abs);
+        assert_eq!(&rel[12..], b"\x07example\x03com\x00\x00\x01\x00\x01");
+    }
+
+    /// GH #259：root `.` 按公开 API 语义显式测试——合法（Go `Name.pack` 的 root 特例），
+    /// QNAME = 单个 0 字节（总长 12+1+4=17）。
+    #[test]
+    fn build_query_root_name_wires_as_root() {
+        let wire = build_dns_query(".", RecordType::A, 1, &[]).unwrap();
+        assert_eq!(wire.len(), 17);
+        assert_eq!(&wire[12..], &[0x00, 0x00, 0x01, 0x00, 0x01]);
+    }
+
+    /// GH #259：空内部标签/前导点/重复尾点/空串按 Go `errZeroSegLen` 拒绝（wire-format/name
+    /// 错误），且不改写成其他查询名——Err 返回 ⇒ 无 wire bytes 可发上游。
+    #[test]
+    fn build_query_rejects_empty_labels_without_rewrite() {
+        for bad in ["a..example.com", ".example.com", "example.com..", "a..b", ".a", "a..", ""] {
+            let err = build_dns_query(bad, RecordType::A, 1, &[]).expect_err(bad);
+            assert!(
+                matches!(&err, DnsError::WireFormat(s) if s.contains("errZeroSegLen")),
+                "{bad:?} 应拒绝且错误可辨: {err:?}"
+            );
+        }
+    }
+
+    /// GH #259：label 长度与总长边界仍由 wire 层校验——63 octet label 合法、64 拒绝；
+    /// wire 总长 255 合法、256 拒绝（hickory `Name::MAX_LENGTH`）。
+    #[test]
+    fn name_from_fqdn_length_boundaries() {
+        let l63: String = "a".repeat(63);
+        assert!(name_from_fqdn(&l63).is_ok());
+        let l64: String = "a".repeat(64);
+        assert!(matches!(name_from_fqdn(&l64), Err(DnsError::WireFormat(_))));
+        // wire 长度 = Σ(len+1) + 1(root byte)：4 label 63+63+62+62=250 → 255 合法；
+        // 63+63+63+62=251 → 256 拒绝。
+        let ok: String = ["a".repeat(63), "a".repeat(63), "a".repeat(62), "a".repeat(62)].join(".");
+        assert!(name_from_fqdn(&ok).is_ok());
+        let too_long: String =
+            ["a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(62)].join(".");
+        assert!(matches!(name_from_fqdn(&too_long), Err(DnsError::WireFormat(_))));
     }
 }
