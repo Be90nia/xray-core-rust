@@ -624,7 +624,7 @@ fn parse_splithttp_fields(obj: &serde_json::Map<String, serde_json::Value>) -> i
     };
     let get_bool = |k: &str| obj.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
     let get_i64 = |k: &str| obj.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
-    let get_range = |k: &str| obj.get(k).and_then(parse_range);
+    let get_range = |k: &str| parse_optional_range(obj.get(k), k);
 
     let headers = parse_headers(obj.get("header"))
         .or_else(|| parse_headers(obj.get("headers")))
@@ -689,11 +689,20 @@ fn parse_splithttp_fields(obj: &serde_json::Map<String, serde_json::Value>) -> i
     // RangeConfig）逐项不变，只有「什么都没写」时的缺省不同（bd m2mmm）。
     let xmux = match obj.get("xmux").and_then(|x| x.as_object()) {
         Some(m) if !m.is_empty() => crate::config::XmuxConfig {
-            max_concurrency: m.get("maxConcurrency").and_then(parse_range),
-            max_connections: m.get("maxConnections").and_then(parse_range),
-            c_max_reuse_times: m.get("cMaxReuseTimes").and_then(parse_range),
-            h_max_request_times: m.get("hMaxRequestTimes").and_then(parse_range),
-            h_max_reusable_secs: m.get("hMaxReusableSecs").and_then(parse_range),
+            max_concurrency: parse_optional_range(m.get("maxConcurrency"), "xmux.maxConcurrency")?,
+            max_connections: parse_optional_range(m.get("maxConnections"), "xmux.maxConnections")?,
+            c_max_reuse_times: parse_optional_range(
+                m.get("cMaxReuseTimes"),
+                "xmux.cMaxReuseTimes",
+            )?,
+            h_max_request_times: parse_optional_range(
+                m.get("hMaxRequestTimes"),
+                "xmux.hMaxRequestTimes",
+            )?,
+            h_max_reusable_secs: parse_optional_range(
+                m.get("hMaxReusableSecs"),
+                "xmux.hMaxReusableSecs",
+            )?,
             h_keep_alive_period: m.get("hKeepAlivePeriod").and_then(|x| x.as_i64()).unwrap_or(0),
         },
         _ => crate::config::default_xmux_config(),
@@ -758,7 +767,7 @@ fn parse_splithttp_fields(obj: &serde_json::Map<String, serde_json::Value>) -> i
         path: get_str("path"),
         mode: get_str("mode"),
         headers,
-        x_padding_bytes: get_range("xPaddingBytes"),
+        x_padding_bytes: get_range("xPaddingBytes")?,
         x_padding_obfs_mode: get_bool("xPaddingObfsMode"),
         x_padding_key: get_str("xPaddingKey"),
         x_padding_header: get_str("xPaddingHeader"),
@@ -784,7 +793,7 @@ fn parse_splithttp_fields(obj: &serde_json::Map<String, serde_json::Value>) -> i
         seq_key: get_str("seqKey"),
         uplink_data_placement: get_str("uplinkDataPlacement"),
         uplink_data_key: get_str("uplinkDataKey"),
-        uplink_chunk_size: get_range("uplinkChunkSize"),
+        uplink_chunk_size: get_range("uplinkChunkSize")?,
         session_id_table: {
             let raw = get_str("sessionIDTable");
             // 命中预定义名（如 "HEX"）时替换为字面值，未命中按字面处理。
@@ -794,16 +803,16 @@ fn parse_splithttp_fields(obj: &serde_json::Map<String, serde_json::Value>) -> i
                 None => raw,
             }
         },
-        session_id_length: obj.get("sessionIDLength").and_then(parse_range),
+        session_id_length: parse_optional_range(obj.get("sessionIDLength"), "sessionIDLength")?,
         no_grpc_header: get_bool("noGRPCHeader"),
         no_sse_header: get_bool("noSSEHeader"),
         // scMaxEachPostBytes（Go transport_method.go:289 Int32Range；票 037f 前只从
         // proto 灌、JSON 恒回落默认 1MB）。消费点：client dialer.rs POST 切片阈值 +
         // server hub/handler.rs:291 413 拒收。
-        sc_max_each_post_bytes: get_range("scMaxEachPostBytes"),
-        sc_min_posts_interval_ms: get_range("scMinPostsIntervalMs"),
+        sc_max_each_post_bytes: get_range("scMaxEachPostBytes")?,
+        sc_min_posts_interval_ms: get_range("scMinPostsIntervalMs")?,
         sc_max_buffered_posts: get_i64("scMaxBufferedPosts"),
-        sc_stream_up_server_secs: get_range("scStreamUpServerSecs"),
+        sc_stream_up_server_secs: get_range("scStreamUpServerSecs")?,
         server_max_header_bytes: get_i64("serverMaxHeaderBytes") as i32,
         xmux: Some(xmux),
         download_settings,
@@ -847,39 +856,89 @@ fn default_xhttp_config() -> Config {
     Config::default()
 }
 
-/// Parse a RangeConfig from JSON.
+/// Parse a RangeConfig from JSON（Go `Int32Range.UnmarshalJSON`，
+/// `infra/conf/common.go:315-334`；字符串形态走 `ParseRangeString` `:355-379`）。
 ///
-/// Go `infra/conf/common.go` `Int32Range.UnmarshalJSON` 只认两种形态：**字符串**
-/// `"1-2"` / `"7"`，或**裸整数** `7`——`{from,to}` 对象在 Go 侧是硬错
-/// （"Invalid integer range, expected either string of form \"1-2\" or plain integer."）。
-/// 本函数按 Go 的两种形态解析；另保留对象形态作为 Rust 侧**宽松超集**（既有配置与
-/// 内部用例依赖；写反不会静默跨端漂移——Go 会报错）。
+/// Go 只认两种形态：**字符串** `"1-2"` / `"7"`（含负数分隔符 `"-114-514"` /
+/// `"-5--1"` / `""`）或**裸整数** `7`；其余（`"1-2-3"` / `true` / `[]` / 超 int32）
+/// 是配置硬错（"Invalid integer range, expected either string of form \"1-2\" or
+/// plain integer."）。本函数另保留对象形态作为 Rust 侧**宽松超集**（既有配置与内部
+/// 用例依赖）；写反不会静默跨端漂移——Go 会报错。
 ///
 /// 上下界写反的范围（`from > to`）**接受并交换**：Go `Int32Range.UnmarshalJSON` 带
 /// `defer ensureOrder()`（`common.go:317`、`:336-341`），`newRangeConfig` 取交换后的
 /// From/To（`transport_method.go:309-314`）⇒ Go 的 From <= To 恒成立。所有走本函数的
 /// `Int32Range` 字段同此语义。
-fn parse_range(v: &serde_json::Value) -> Option<crate::config::RangeConfig> {
+///
+/// 所有数值经 `i32::try_from` checked 转换（`as i32` 回绕会让
+/// `4294967301` 变 `5` 绕过 `scMaxEachPostBytes` 的入口校验，bd 59n5k）；解析失败
+/// 返回 `Err` 由调用点转配置硬错，不得静默落缺省。
+fn parse_range(v: &serde_json::Value) -> std::result::Result<crate::config::RangeConfig, String> {
+    const INVALID: &str =
+        "Invalid integer range, expected either string of form \"1-2\" or plain integer.";
     let (from, to) = if let Some(obj) = v.as_object() {
-        (
-            obj.get("from").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
-            obj.get("to").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
-        )
+        let bound = |key: &str| -> std::result::Result<i32, String> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(0),
+                Some(x) => x
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| INVALID.to_string()),
+            }
+        };
+        (bound("from")?, bound("to")?)
     } else if let Some(n) = v.as_i64() {
-        (n as i32, n as i32)
+        let n = i32::try_from(n).map_err(|_| INVALID.to_string())?;
+        (n, n)
+    } else if let Some(s) = v.as_str() {
+        parse_range_string(s).ok_or_else(|| INVALID.to_string())?
     } else {
-        // Go `ParseRangeString`："7" → (7,7)；"1-2" → (1,2)。
-        // shortcut: 负数为分隔符的形态（Go "-114-514" → (-114,514)）不解析——
-        // splithttp 各范围字段无负数语义，需要时按 Go `splitFromSecondDash` 补齐。
-        let s = v.as_str()?.trim();
-        if let Ok(n) = s.parse::<i64>() {
-            (n as i32, n as i32)
-        } else {
-            let (left, right) = s.split_once('-')?;
-            (left.trim().parse::<i64>().ok()? as i32, right.trim().parse::<i64>().ok()? as i32)
-        }
+        return Err(INVALID.to_string());
     };
-    Some(crate::config::RangeConfig::new(from.min(to), from.max(to)))
+    Ok(crate::config::RangeConfig::new(from.min(to), from.max(to)))
+}
+
+/// Go `ParseRangeString`（`infra/conf/common.go:355-379`）逐例对齐：`"1-2"` / `"7"` /
+/// `""`→(0,0) / 负数分隔符 `"-114-514"` / `"-1919--810"` / `"-5--1"`（`splitFromSecondDash`
+/// 从第二个 `-` 切）。数值 checked 到 `i32`（Go 字符串形态的 `int32(left)` 截断是本仓
+/// 拒绝的静默回绕，超界一律 `None`）。
+fn parse_range_string(s: &str) -> Option<(i32, i32)> {
+    if let Ok(n) = s.parse::<i64>() {
+        let n = i32::try_from(n).ok()?;
+        return Some((n, n));
+    }
+    if s.is_empty() {
+        return Some((0, 0));
+    }
+    let (left, right) = if s.starts_with('-') {
+        let parts: Vec<&str> = s.splitn(3, '-').collect();
+        if parts.len() < 3 {
+            return None;
+        }
+        let left = format!("{}-{}", parts[0], parts[1]).parse::<i64>().ok()?;
+        let right = parts[2].parse::<i64>().ok()?;
+        (left, right)
+    } else {
+        let mut parts = s.splitn(2, '-');
+        let left = parts.next()?.parse::<i64>().ok()?;
+        let right = parts.next()?.parse::<i64>().ok()?;
+        (left, right)
+    };
+    Some((i32::try_from(left).ok()?, i32::try_from(right).ok()?))
+}
+
+/// 解析可选范围字段：缺失 / `null` → `None`（保留「未设置」语义）；非法值 → 硬错
+/// 并点名字段路径（Go json.Unmarshal 错误带字段名，运维可定位）。
+fn parse_optional_range(
+    v: Option<&serde_json::Value>,
+    field: &str,
+) -> io::Result<Option<crate::config::RangeConfig>> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => parse_range(v)
+            .map(Some)
+            .map_err(|m| io::Error::new(io::ErrorKind::InvalidData, format!("{field}: {m}"))),
+    }
 }
 
 /// 把 JSON 子对象解析为 `HashMap<String, String>`。非 object 或缺失返回 `None`。
@@ -1301,6 +1360,111 @@ mod tests {
             normalized(Some(r#"{"scMaxEachPostBytes":2147483647}"#)),
             (2_147_483_647, 2_147_483_647)
         );
+    }
+
+    /// bd 59n5k：parse_range 对齐 Go `ParseRangeString`
+    /// （infra/conf/common.go:355-379）与 `Int32Range.UnmarshalJSON`（:315-334）。
+    ///
+    /// - 负数作分隔符是合法范围串：`"-114-514"` → (-114,514)、`"-5--1"` → (-5,-1)、 `"-1919--810"`
+    ///   → (-1919,-810)；负数/零下界在 `scMaxEachPostBytes` 上仍由
+    ///   `validated_sc_max_each_post_bytes` 拒（Go 是运行期 panic/全 413，本仓入口拒）。
+    /// - 空串 `""` → (0,0)（Go `ParseRangeString` 特例）。
+    /// - 非法串 / 错误类型 / 超 int32 一律配置期硬错，不得静默落缺省绕过校验面。
+    #[test]
+    fn parse_range_matches_go_and_never_falls_back_to_default() {
+        // scMaxEachPostBytes：负 From 的合法范围串解析后被下界校验拒（不再落默认 1MB）。
+        for (json, needle) in [
+            (r#""-114-514""#, "from=-114 to=514"),
+            (r#""-5--1""#, "from=-5 to=-1"),
+            (r#""-1919--810""#, "from=-1919 to=-810"),
+            (r#""-1""#, "from=-1 to=-1"),
+        ] {
+            let v: serde_json::Value =
+                serde_json::from_str(&format!(r#"{{"scMaxEachPostBytes":{json}}}"#)).unwrap();
+            let err = parse_splithttp_config(Some(&v)).expect_err(json);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{json}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scMaxEachPostBytes") && msg.contains(needle),
+                "{json}: expected `{needle}` in `{msg}`"
+            );
+        }
+
+        // 非法形态：Go 是 UnmarshalJSON 硬错（`1-2-3` ParseRangeString 失败；
+        // true/[] 不是 string/int32；4294967301 溢出 int32；1.5 非整数）。
+        for bad in [
+            r#""1-2-3""#,
+            r#""-""#,
+            r#""--1""#,
+            r#""abc""#,
+            r#"" 1-2""#,
+            "true",
+            "[]",
+            "4294967301",
+            r#""4294967301""#,
+            "1.5",
+            r#"{"from":4294967301}"#,
+            r#"{"from":"x"}"#,
+        ] {
+            let v: serde_json::Value =
+                serde_json::from_str(&format!(r#"{{"scMaxEachPostBytes":{bad}}}"#)).unwrap();
+            let err = parse_splithttp_config(Some(&v)).expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scMaxEachPostBytes")
+                    && msg.contains(
+                        "Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                    ),
+                "{bad}: unexpected msg `{msg}`"
+            );
+        }
+
+        // 其余 10 个 Int32Range 字段同一判据（不再静默忽略非法串落缺省）。
+        for key in [
+            "xPaddingBytes",
+            "uplinkChunkSize",
+            "sessionIDLength",
+            "scMaxEachPostBytes",
+            "scMinPostsIntervalMs",
+            "scStreamUpServerSecs",
+        ] {
+            for bad in [r#""1-2-3""#, "true", "[]"] {
+                let v: serde_json::Value =
+                    serde_json::from_str(&format!(r#"{{"{key}":{bad}}}"#)).unwrap();
+                let err = parse_splithttp_config(Some(&v)).expect_err(&format!("{key}:{bad}"));
+                assert!(err.to_string().contains(key), "{key}:{bad}: {err}");
+            }
+        }
+        for key in [
+            "maxConcurrency",
+            "maxConnections",
+            "cMaxReuseTimes",
+            "hMaxRequestTimes",
+            "hMaxReusableSecs",
+        ] {
+            for bad in [r#""1-2-3""#, "true", "[]"] {
+                let v: serde_json::Value =
+                    serde_json::from_str(&format!(r#"{{"xmux":{{"{key}":{bad}}}}}"#)).unwrap();
+                let err = parse_splithttp_config(Some(&v)).expect_err(&format!("xmux.{key}:{bad}"));
+                assert!(err.to_string().contains(key), "xmux.{key}:{bad}: {err}");
+            }
+        }
+
+        // 其余字段接受 Go 负数范围串（逐值对齐）："-5--1" → (-5,-1)、
+        // "-1919--810" → (-1919,-810)、"" → (0,0)。
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"xPaddingBytes":"-5--1","uplinkChunkSize":"-1919--810",
+                "xmux":{"hMaxRequestTimes":""}}"#,
+        )
+        .unwrap();
+        let cfg = parse_splithttp_config(Some(&v)).expect("Go-legal negative ranges");
+        let xp = cfg.x_padding_bytes.expect("xPaddingBytes");
+        assert_eq!((xp.from, xp.to), (-5, -1));
+        let uc = cfg.uplink_chunk_size.expect("uplinkChunkSize");
+        assert_eq!((uc.from, uc.to), (-1919, -810));
+        let h = cfg.xmux.unwrap().h_max_request_times.expect("hMaxRequestTimes");
+        assert_eq!((h.from, h.to), (0, 0));
     }
 
     /// 票 037f：extra 整体覆盖（Go transport_method.go:317-326）——extra 字段生效、
