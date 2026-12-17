@@ -4189,12 +4189,18 @@ fn record_inbound_serve_death(tag: &str, reason: &str) {
 /// ①登记（arm scope 句柄入宿主登记表，`Instance::close` 逆序显式 close）与
 /// ②停机监视（token cancel → 关 arm scope 父闸广播 → `ConnScope` 级联取消
 /// 在途连接 → arm 托管任务有界排空）。
+///
+/// **准入拒发 = 启动失败（bd ry67f）**：`ArmScope::spawn` 的 typed
+/// `AdmissionError`（容量触限 / 无 runtime / 闸已关）不得折成「已 serving」的
+/// JoinHandle——serve future 被拒即 drop，listener 随之释放，调用方若仍拿到
+/// 句柄就会零监听却报 serving（半启动）。此处 fail-visible 上抛 `io::Error`，
+/// 让启动事务拒启并回滚已起 listener（对齐 Go 入站创建失败 → core 启动失败）。
 pub(crate) fn spawn_inbound_serve(
     arm: &Arc<PluginContext>,
     tag: String,
     shutdown_token: CancellationToken,
     fut: impl Future<Output = std::io::Result<()>> + Send + 'static,
-) -> JoinHandle<()> {
+) -> std::io::Result<JoinHandle<()>> {
     // ①登记（bd a9xgp）：arm scope 句柄入宿主登记表（装配序）；未接线 ctx
     // （独立装配配方/测试 ctx）跳过——停机级联由 token 监视 + Drop 兜底。
     //
@@ -4228,7 +4234,9 @@ pub(crate) fn spawn_inbound_serve(
                 }
             }
         })
-        .at_shutdown_handle("inbound serve task");
+        .map_err(|err| {
+            std::io::Error::other(format!("inbound `{tag}` serve task spawn rejected: {err}"))
+        })?;
     // 外层壳：JoinHandle 外返契约（InboundRuntime → spawn_inbounds → functions.rs
     // 消费链，改返回类型超出本波文件面）+ panic 监督（51d50459 语义保留）+ 停机
     // 监视（bd a9xgp）。例外登记（W4 面 6）：JoinHandle 外返契约，与 tun 保留同源。
@@ -4250,19 +4258,8 @@ pub(crate) fn spawn_inbound_serve(
         clippy::disallowed_methods,
         reason = "②豁免（bd kwevg · §3.5.6）：监控壳外层：JoinHandle 外返契约（InboundRuntime→functions.rs 消费链，超出本波文件面）；panic 监督语义（51d50459）+ 停机级联监视（bd a9xgp）同壳承载，serve 任务本体已迁 arm scope；公共契约外返（§3.5.6 ②类第三项限本两站之一）：`JoinHandle` 外返 InboundRuntime→functions.rs 消费链，serve 本体已迁 arm scope，本壳只承载监督"
     )]
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let arm = arm_anchor;
-        // 启动即遇停机（arm scope 闸已关，A1）：无 serve 任务可监视——只做幂等排空，
-        // 不再 `.expect` 炸壳。
-        let Some(inner) = inner else {
-            let pending = arm.arm_scope().in_flight();
-            drain_report(
-                &tag,
-                pending,
-                arm.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await,
-            );
-            return;
-        };
         tokio::select! {
             _ = watch_token.cancelled() => {
                 let pending = arm.arm_scope().in_flight();
@@ -4298,7 +4295,8 @@ pub(crate) fn spawn_inbound_serve(
                 // 形态不排空。
             }
         }
-    })
+    });
+    Ok(handle)
 }
 
 /// 停机排空留痕（仅日志面）：**成功路径也落一条数值 INFO**（E1/F-7：`in_flight`
@@ -5079,7 +5077,7 @@ pub(crate) async fn spawn_transport_listener_inbound(
         let _listener = listener;
         std::future::pending::<()>().await;
         Ok(())
-    })))
+    })?))
 }
 
 /// `Box<dyn Connection>` 的 peer/local 地址（transport 解包层丢失时用 bind 地址兜底）。
@@ -5802,7 +5800,7 @@ async fn spawn_unix_inbound(
         plugin_ctx: Arc::clone(&plugin_ctx),
     })?;
 
-    Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, serve)))
+    Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, serve)?))
 }
 
 /// transport 协议 + unix 路径 inbound（bd lfrg 收尾）。
@@ -5868,7 +5866,7 @@ async fn spawn_unix_transport_inbound(
         let _listener = listener;
         std::future::pending::<()>().await;
         Ok(())
-    })))
+    })?))
 }
 
 /// 非 unix 平台：unix 路径监听显式 Unsupported（vodx 验收：Windows 断言），
@@ -16408,9 +16406,28 @@ mod tests {
             async {
                 panic!("simulated panic inside inbound serve");
             },
-        );
+        )
+        .expect("unbounded test ctx admits serve task");
         let joined = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
         assert!(joined.is_ok(), "serve 句柄不应挂死（panic 后必须收敛）");
+    }
+
+    /// bd ry67f：arm scope 准入拒发（闸已关 / 容量触限）必须 fail-visible 上抛，
+    /// 不得返回一个「看似已 serving」的 JoinHandle（否则零监听却报 serving）。
+    #[tokio::test]
+    async fn inbound_serve_spawn_rejection_is_fail_visible_error() {
+        let ctx = test_plugin_ctx("closed-probe");
+        ctx.arm_scope().cancel();
+        let err = spawn_inbound_serve(
+            &ctx,
+            "closed-probe".to_string(),
+            CancellationToken::new(),
+            std::future::pending(),
+        )
+        .expect_err("closed arm scope must reject serve spawn");
+        let msg = err.to_string();
+        assert!(msg.contains("serve task spawn rejected"), "错误须点名拒发面: {msg}");
+        assert!(msg.contains("closed"), "错误须保留 typed 准入原因: {msg}");
     }
 
     /// bd lh4az E1：serve 死亡必须**可观测**（计数 + `(tag, 原因)` 快照），
@@ -16424,7 +16441,8 @@ mod tests {
             "death-probe".to_string(),
             CancellationToken::new(),
             async { panic!("simulated panic inside inbound serve") },
-        );
+        )
+        .expect("unbounded test ctx admits serve task");
         tokio::time::timeout(std::time::Duration::from_secs(5), handle)
             .await
             .expect("panic 后句柄必须收敛")
@@ -16445,7 +16463,8 @@ mod tests {
             "err-probe".to_string(),
             CancellationToken::new(),
             async { Err(std::io::Error::other("listener died")) },
-        );
+        )
+        .expect("unbounded test ctx admits serve task");
         tokio::time::timeout(std::time::Duration::from_secs(5), handle)
             .await
             .expect("Err 终局后句柄必须收敛")
@@ -16460,7 +16479,8 @@ mod tests {
             "graceful-probe".to_string(),
             token.clone(),
             std::future::pending(),
-        );
+        )
+        .expect("unbounded test ctx admits serve task");
         token.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(5), handle)
             .await

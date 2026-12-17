@@ -767,7 +767,8 @@ mod wireguard_serve_death {
         let handler = new_handler(tag).await;
         let token = CancellationToken::new();
         let handle =
-            spawn_wireguard_serve(&ctx(), tag.to_string(), token.clone(), Arc::clone(&handler));
+            spawn_wireguard_serve(&ctx(), tag.to_string(), token.clone(), Arc::clone(&handler))
+                .expect("unbounded test ctx admits serve task");
         // 确定性排序：先等主任务真的被启动，再停机——否则监视壳可能先判令牌、
         // serve future 从未被 poll（主任务压根没起，后面的「已终局」断言无意义）。
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -802,7 +803,8 @@ mod wireguard_serve_death {
             tag.to_string(),
             CancellationToken::new(),
             Arc::clone(&handler),
-        );
+        )
+        .expect("unbounded test ctx admits serve task");
         // 注入「自行结束」（permit 留存 ⇒ 主任务是否已启动都不影响时序）。
         handler.inject_main_task_exit();
         tokio::time::timeout(Duration::from_secs(10), handle)
@@ -936,7 +938,8 @@ mod tuic_serve_death {
         let handler = new_handler();
         let ctx = ctx();
         let token = CancellationToken::new();
-        let handle = spawn_tuic_serve(&ctx, tag.to_string(), token.clone(), Arc::clone(&handler));
+        let handle = spawn_tuic_serve(&ctx, tag.to_string(), token.clone(), Arc::clone(&handler))
+            .expect("unbounded test ctx admits serve task");
         // 确定性排序：先等主任务真的被启动，再停机——否则监视壳可能先判令牌、
         // serve future 从未被 poll（主任务压根没起，后面的「已终局」断言无意义）。
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -972,7 +975,8 @@ mod tuic_serve_death {
             tag.to_string(),
             CancellationToken::new(),
             Arc::clone(&handler),
-        );
+        )
+        .expect("unbounded test ctx admits serve task");
         // 注入「自行结束」（permit 留存 ⇒ 主任务是否已启动都不影响时序）。
         handler.inject_main_task_exit();
         tokio::time::timeout(Duration::from_secs(10), handle)
