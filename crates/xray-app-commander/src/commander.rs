@@ -287,6 +287,9 @@ pub struct Commander {
     handler_service: RwLock<Option<Arc<dyn xray_app_proxyman::command::HandlerService>>>,
     /// outbound 模式的 listener（start 后存在；close 时关闭以终止 serve）。
     outbound_listener: RwLock<Option<Arc<crate::server::OutboundListenerImpl>>>,
+    /// 本次 outbound 模式注册进出站表的 handler（teardown 时置 closed；只关自己
+    /// 这一代，同 tag 已被后一代替换时不影响新 handler）。
+    outbound_handler: RwLock<Option<Arc<crate::server::OutboundHandlerImpl>>>,
     /// 本次 unix listen 绑定并拥有的文件系统 socket 守卫（GH #585）；close/回滚
     /// 时 unlink（仅当路径仍是本 listener 创建的 inode）。抽象 socket 不设守卫。
     #[cfg(unix)]
@@ -318,6 +321,7 @@ impl Commander {
             dispatch_registrar: RwLock::new(None),
             handler_service: RwLock::new(None),
             outbound_listener: RwLock::new(None),
+            outbound_handler: RwLock::new(None),
             #[cfg(unix)]
             unix_socket: Mutex::new(None),
         }
@@ -376,6 +380,7 @@ impl Commander {
 
     /// 注入 DispatchHandler 注册器（bd pa7）。`&self`（内部 RwLock）：
     /// outbound 模式 start 前注入，commander 把自身 handler 注册进 SimpleOhm。
+    /// outbound 模式缺失即启动失败（GH #587）。
     pub fn set_dispatch_registrar(&self, reg: Arc<dyn crate::server::DispatchRegistrar>) {
         *self.dispatch_registrar.write() = Some(reg);
     }
@@ -705,26 +710,21 @@ impl Commander {
             }),
             // outbound 模式：cnc dispatch → OutboundListener → gRPC serve
             None => {
+                // GH #587：outbound 模式没有出站注册器就没有生产路由——缺失依赖
+                // 必须启动期报错（Go RequireFeatures(outbound.Manager)），不是 warn。
+                let reg = self.dispatch_registrar.read().clone().ok_or_else(|| {
+                    CommanderError::MissingDispatchRegistrar { tag: self.tag.clone() }
+                })?;
                 let listener = Arc::new(crate::server::OutboundListenerImpl::new());
                 let handler = Arc::new(crate::server::OutboundHandlerImpl::new(
                     self.tag.clone(),
                     Arc::clone(&listener),
                 ));
                 handler.start()?;
-                match self.dispatch_registrar.read().clone() {
-                    Some(reg) => {
-                        // Go commander.go:108-110：RemoveHandler 旧 tag（忽略错误）后 AddHandler。
-                        let _ = reg.remove_dispatch_handler(&self.tag);
-                        reg.add_dispatch_handler(&self.tag, handler)?;
-                    },
-                    None => {
-                        tracing::warn!(
-                            "commander outbound mode without dispatch registrar — \
-                             connections routed to tag `{}` will not reach the API server",
-                            self.tag
-                        );
-                    },
-                }
+                *self.outbound_handler.write() = Some(Arc::clone(&handler));
+                // Go commander.go:108-110：RemoveHandler 旧 tag（忽略错误）后 AddHandler。
+                let _ = reg.remove_dispatch_handler(&self.tag);
+                reg.add_dispatch_handler(&self.tag, handler)?;
                 let incoming = grpc::ListenerIncoming::new(Arc::clone(&listener));
                 tracing::info!(
                     "commander gRPC server serving via outbound handler (tag=`{}`)",
@@ -755,7 +755,12 @@ impl Commander {
         if let Some(socket) = self.unix_socket.lock().take() {
             socket.remove();
         }
-        // outbound 模式：关 listener（accept 返回 None → serve_with_incoming 结束）
+        // outbound 模式：先关本次 handler（置 closed + 关 listener），同 tag 已被
+        // 后一代替换时只关自己这一代，不影响新登记的 handler。再关 listener
+        //（幂等；accept 返回 None → serve_with_incoming 结束）。
+        if let Some(handler) = self.outbound_handler.write().take() {
+            handler.close()?;
+        }
         use crate::outbound::OutboundListener as _;
         if let Some(listener) = self.outbound_listener.write().take() {
             listener.close()?;
@@ -1827,5 +1832,76 @@ mod tests {
         assert!(commander.grpc_task.lock().is_none());
         assert!(commander.outbound_listener.read().is_none());
         assert!(!commander.running());
+    }
+
+    // ===== GH #587：outbound 模式必须注册进生产出站表 =====
+
+    /// 无 listen 且未注入 dispatch registrar → 启动失败（typed 错误），不是
+    /// warn 后报成功却没有路由。
+    #[tokio::test]
+    async fn outbound_mode_without_dispatch_registrar_fails_start() {
+        use xray_features::Feature as _;
+
+        let commander = Commander::new("api", None);
+        let err = commander.start().expect_err("missing dispatch registrar must fail start");
+        assert!(
+            err.to_string().contains("dispatch registrar") && err.to_string().contains("`api`"),
+            "error must name the missing registrar and tag: {err}"
+        );
+        assert!(!commander.running(), "failed start must not leave running=true");
+        assert!(commander.outbound_listener.read().is_none());
+        assert!(commander.outbound_handler.read().is_none());
+        assert!(commander.grpc_task.lock().is_none());
+    }
+
+    /// 同 tag 第二代替换第一代；第一代 close 只关自己的 handler，不摘掉第二代；
+    /// 多个 Commander 不同 tag 在同一 SimpleOhm 中互不覆盖。
+    #[tokio::test]
+    async fn outbound_duplicate_tag_replacement_and_close_are_isolated() {
+        use xray_app_dispatcher::{OutboundHandlerManager as _, default::SimpleOhm};
+        use xray_features::Feature as _;
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let registrar = || {
+            Arc::new(crate::server::SimpleOhmDispatchRegistrar(Arc::clone(&ohm)))
+                as Arc<dyn crate::server::DispatchRegistrar>
+        };
+
+        let first = Commander::new("api", None);
+        first.set_dispatch_registrar(registrar());
+        first.start().expect("first commander starts");
+        let first_round = ohm.get_handler("api").expect("first generation registered");
+        let first_handler =
+            Arc::clone(first.outbound_handler.read().as_ref().expect("handler tracked"));
+
+        let second = Commander::new("api", None);
+        second.set_dispatch_registrar(registrar());
+        second.start().expect("second commander replaces tag");
+        let second_round = ohm.get_handler("api").expect("replacement registered");
+        assert!(
+            !Arc::ptr_eq(&first_round, &second_round),
+            "replacement must install a new handler"
+        );
+        let second_handler =
+            Arc::clone(second.outbound_handler.read().as_ref().expect("handler tracked"));
+
+        // 陈旧一代 close：只关自己的 handler，不删/不关第二代的登记。
+        first.close().unwrap();
+        assert!(first_handler.closed(), "closing first generation must close its own handler");
+        let current = ohm.get_handler("api").expect("stale close must not remove replacement");
+        assert!(Arc::ptr_eq(&current, &second_round), "replacement must stay registered");
+        assert!(!second_handler.closed(), "replacement handler must stay open");
+
+        // 不同 tag 在同一 SimpleOhm 中互不覆盖。
+        let other = Commander::new("api-alt", None);
+        other.set_dispatch_registrar(registrar());
+        other.start().expect("other tag commander starts");
+        assert!(ohm.get_handler("api").is_some(), "original tag must remain registered");
+        assert!(ohm.get_handler("api-alt").is_some(), "second tag must be registered too");
+
+        second.close().unwrap();
+        other.close().unwrap();
+        wait_serve_tasks_reaped(&second).await;
+        wait_serve_tasks_reaped(&other).await;
     }
 }

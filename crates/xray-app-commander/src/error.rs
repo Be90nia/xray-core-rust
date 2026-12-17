@@ -41,6 +41,13 @@ pub enum CommanderError {
     /// 即 panic（进程退出），而不是注册一个恒 UNIMPLEMENTED 的空服务。
     #[error("api service(s) declared but no backend injected: {services}")]
     ServiceNotRegistered { services: String },
+
+    /// outbound 模式（无 `listen`）未注入 dispatch registrar（GH #587）。
+    ///
+    /// 对应 Go `RequireFeatures(outbound.Manager)`：拿不到生产出站表时 API tag
+    /// 没有路由，缺失依赖必须启动期报错，不能 warn 后照样报启动成功。
+    #[error("commander outbound mode (tag=`{tag}`) requires a dispatch registrar")]
+    MissingDispatchRegistrar { tag: String },
 }
 
 /// 警告日志辅助。
