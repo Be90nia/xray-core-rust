@@ -28,6 +28,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use skeleton::clock::{Clock, SystemClock};
 use xray_features::Feature;
 
 use crate::{
@@ -64,10 +65,24 @@ pub struct MetricsFeature {
 
 impl MetricsFeature {
     /// 从配置创建 MetricsFeature。
+    ///
+    /// uptime 锚点（GH #382）在本构造调用内以真实钟捕获；确定性时钟
+    /// （测试）走 [`Self::with_clock`]。
     pub fn new(config: MetricsConfig) -> Self {
+        Self::with_clock(config, Arc::new(SystemClock))
+    }
+
+    /// 注入时钟创建 MetricsFeature（713x6 P1-12 同款 `Arc<dyn Clock>`）。
+    ///
+    /// uptime 锚点 = 本构造调用内 `clock.now_instant()` 捕获——语义 scope =
+    /// **metrics 服务构造**（字段名 `metrics_service_start_time_unix` /
+    /// `metrics_service_uptime_seconds` 与此对应）：重启 MetricsFeature
+    /// （重新构造）即复位锚点；仅重启 metrics HTTP server 不复位
+    /// （见 [`crate::debug::ServiceUptime`]）。
+    pub fn with_clock(config: MetricsConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
             handler: MetricsHandler::new(config),
-            http_server: TokioHttpServer::new(),
+            http_server: TokioHttpServer::with_clock(clock),
             stats: parking_lot::RwLock::new(Arc::new(EmptyStats)),
             obs: parking_lot::RwLock::new(None),
             registrar: parking_lot::RwLock::new(Arc::new(RecordingOutboundRegistrar::new())),

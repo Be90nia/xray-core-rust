@@ -122,8 +122,108 @@ async fn get_debug_vars_returns_valid_json_with_go_skeleton() {
         parsed.get("memstats").map(|v| v.is_object()).unwrap_or(false),
         "memstats object missing: {parsed}"
     );
-    assert!(parsed.get("uptime_seconds").and_then(|v| v.as_u64()).is_some(), "uptime missing");
-    assert!(parsed.get("start_time_unix").and_then(|v| v.as_u64()).is_some(), "start_time missing");
+    // GH #382：字段改名点名服务构造 scope
+    assert!(
+        parsed.get("metrics_service_uptime_seconds").and_then(|v| v.as_u64()).is_some(),
+        "metrics_service_uptime_seconds missing"
+    );
+    assert!(
+        parsed.get("metrics_service_start_time_unix").and_then(|v| v.as_u64()).is_some(),
+        "metrics_service_start_time_unix missing"
+    );
+
+    server.shutdown().await;
+}
+
+/// GH #382 回归（fake clock 零 sleep）：服务构造后推进 1h 才首抓——
+/// uptime 必须报 3600（锚点 = 构造；旧 LazyLock 态首抓才锚定 ⇒ ≈0，
+/// RED 探针 2026-12-17 实证 2s 延迟首抓报 0）；墙钟起点 = 构造时刻。
+#[tokio::test]
+async fn delayed_first_scrape_reports_uptime_from_construction_anchor() {
+    use std::time::Duration;
+
+    use xray_app_metrics::MetricsHttpServer;
+
+    let clock = Arc::new(skeleton::clock::MockClock::new());
+    // 服务构造（= MetricsFeature 构造链内的锚点捕获点）：锚点在本调用内捕获
+    let clock_dyn: Arc<dyn skeleton::clock::Clock> = clock.clone();
+    let (addr, server) = loop {
+        let port = xray_common::testing::pick_free_ports(1).await[0];
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let server = TokioHttpServer::with_clock(Arc::clone(&clock_dyn));
+        match server.start_http_listen(&addr.to_string(), Arc::new(EmptyStats), None) {
+            Ok(()) => break (addr, server),
+            Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+            Err(e) => panic!("start_http_listen: {e}"),
+        }
+    };
+
+    // 构造之后推进 1h，期间零抓取——延迟首抓场景
+    clock.advance(Duration::from_secs(3600));
+
+    let resp = http_get(addr, "/debug/vars").await;
+    let parsed: serde_json::Value = serde_json::from_str(body_of(&resp)).expect("valid json");
+    assert_eq!(
+        parsed["metrics_service_uptime_seconds"], 3600,
+        "延迟 1h 首抓必须报构造起算的 uptime（旧 LazyLock 态报 ≈0）: {parsed}"
+    );
+    // mock 挂钟面起点 UNIX_EPOCH：start = now_system(3600) − uptime(3600) = 0
+    assert_eq!(parsed["metrics_service_start_time_unix"], 0, "墙钟起点 = 构造时刻: {parsed}");
+
+    server.shutdown().await;
+}
+
+/// GH #382 回归：仅重启 metrics HTTP server（同一 TokioHttpServer 实例
+/// shutdown 后在新端口再 listen）**不复位** uptime 锚点——锚点随 server
+/// 实例在构造时捕获，重启后从原锚点继续累加。
+#[tokio::test]
+async fn restarting_http_server_does_not_reset_uptime_anchor() {
+    use std::time::Duration;
+
+    use xray_app_metrics::MetricsHttpServer;
+
+    let clock = Arc::new(skeleton::clock::MockClock::new());
+    let clock_dyn: Arc<dyn skeleton::clock::Clock> = clock.clone();
+    let (addr, server) = loop {
+        let port = xray_common::testing::pick_free_ports(1).await[0];
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let server = TokioHttpServer::with_clock(Arc::clone(&clock_dyn));
+        match server.start_http_listen(&addr.to_string(), Arc::new(EmptyStats), None) {
+            Ok(()) => break (addr, server),
+            Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+            Err(e) => panic!("start_http_listen: {e}"),
+        }
+    };
+
+    clock.advance(Duration::from_secs(3600));
+    let first: serde_json::Value =
+        serde_json::from_str(body_of(&http_get(addr, "/debug/vars").await)).expect("valid json");
+    assert_eq!(first["metrics_service_uptime_seconds"], 3600);
+
+    // 仅重启 HTTP server 面：优雅 shutdown + 同实例换端口再 listen（锚点不动）
+    server.shutdown().await;
+    clock.advance(Duration::from_secs(60));
+    // 同一实例再 listen（spawn_token 换新取消 pair；锚点字段随实例存活）
+    let addr2 = loop {
+        let port = xray_common::testing::pick_free_ports(1).await[0];
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        match server.start_http_listen(&addr.to_string(), Arc::new(EmptyStats), None) {
+            Ok(()) => break addr,
+            Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+            Err(e) => panic!("start_http_listen: {e}"),
+        }
+    };
+
+    let second: serde_json::Value =
+        serde_json::from_str(body_of(&http_get(addr2, "/debug/vars").await)).expect("valid json");
+    assert_eq!(
+        second["metrics_service_uptime_seconds"], 3660,
+        "重启 HTTP server 后 uptime 必须从原锚点继续累加（3660 = 3600 + 60），不得复位: {second}"
+    );
+    assert_eq!(
+        second["metrics_service_start_time_unix"], 0,
+        "墙钟起点不得因 HTTP server 重启移动（同实例锚点存活）: {second}"
+    );
 
     server.shutdown().await;
 }
