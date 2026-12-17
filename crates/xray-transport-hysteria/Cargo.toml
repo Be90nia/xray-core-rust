@@ -43,6 +43,13 @@ webpki-roots = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
+# relay OS 缓冲（SO_RCVBUF）设置：std UdpSocket 无缓冲 API；socket2 已是 quinn 依赖
+# （workspace 既有，零新增外部代码），仅测试面消费。
+socket2 = { workspace = true }
+# Windows 计时器分辨率（timeBeginPeriod(1)）：缺省 15.6ms 合并把 quinn 1.6ms pacing
+# 突发拉长数倍，e2e 线速被 host 计时器而非预算限速；另 GetProcessTimes 供进程 CPU 采样。
+# workspace 既有，仅测试面消费。
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Media", "Win32_System_Threading"] }
 # udf 契约层：测试用固定时刻 `Clock` 注入 `prune_idle_with_clock`（bd ki2vo：
 # udf #22 弃用 Instant 版；测试仍须可确定性推进，不能等真实 30s）。
 udf-skeleton = { path = "../udf-frame/skeleton" }

@@ -73,7 +73,7 @@ pub enum CongestionControl {
     NewReno,
     /// hysteria 翻译版 BBR（quic-go 完整状态机：bandwidth sampler + windowed filter）。
     HysteriaBbr,
-    /// hysteria Brutal 固定带宽发送器（窗口 = 2×bps×rtt）。
+    /// hysteria Brutal 固定带宽发送器（窗口 = 1×bps×rtt/ack_rate，即 quinn pacing 预算，GH #236）。
     ///
     /// TUIC v5 协议无 Hysteria-CC-RX/TX 协商头，带宽只能本地配置
     /// （[`TuicConnectOptions::brutal_up_bps`]）；未配置（0）时回落 BBR，
@@ -543,7 +543,7 @@ pub const TUIC_DATAGRAM_RECV_BUFFER: usize = 256 * 1024;
 ///   `Some(slot)` 供测试/遥测探针。
 ///
 /// Brutal 带宽 `brutal_up_bps` 未配置（0）时回落 BBR，对齐 hysteria
-/// `min(up, down)=0` 时选 BBR 的协商语义。Brutal 窗口 = 2×bps×rtt：
+/// `min(up, down)=0` 时选 BBR 的协商语义。Brutal 窗口 = 1×bps×rtt/ack_rate（quinn pacing 预算）：
 /// 回环/亚毫秒 RTT 下带宽必须 MB/s 级，否则窗口被钳到 1 MTU（见
 /// congestion_swappable::quinn_bridge 契约测试）。
 /// 服务端对称复用（inbound `build_server_config`），见 crate::inbound。

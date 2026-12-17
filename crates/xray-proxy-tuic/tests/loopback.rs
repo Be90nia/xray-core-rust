@@ -123,8 +123,8 @@ async fn loopback_echo_works() {
 /// s8ti：congestion_control=hysteria_brutal 客户端真实建链——共享槽预装后
 /// QUIC 握手 + 认证 + bi relay 数据面正常。CC 是每端本地行为，服务端默认
 /// CUBIC 与之互操作无影响（wire-format 不变）。带宽必须 MB/s 级：Brutal 窗口
-/// = 2×bps×rtt，回环亚毫秒 RTT 下小带宽会把窗口钳到 1 MTU 致发送停滞
-/// （语义钉死见 xray-transport-quic congestion_swappable::quinn_bridge 契约测试）。
+/// = 1×bps×rtt/ack_rate（quinn pacing 预算，GH #236），回环亚毫秒 RTT 下小带宽会把窗口钳到 1 MTU
+/// 致发送停滞 （语义钉死见 xray-transport-quic congestion_swappable::quinn_bridge 契约测试）。
 #[tokio::test]
 async fn loopback_echo_works_with_hysteria_brutal() {
     let _ = rustls::crypto::ring::default_provider().install_default();

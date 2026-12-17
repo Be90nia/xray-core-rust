@@ -2,6 +2,13 @@
 //!
 //! 算法：以恒定速率 `bps` 发送，但根据近 5 秒 ACK 率动态调整 effective rate。
 //! ACK 率 < 0.8 钳制为 0.8；样本不足时按 1.0 处理。
+//!
+//! quinn 桥（quinn_bridge）无独立 pacing-rate 钩子：`congestion_window()` 即 quinn 的
+//! **pacing 预算**——窗口 = 1×bps×rtt/ack_rate ⇒ 持续线上速率期望 window/rtt =
+//! bps/ack_rate（GH #236；实际受 quinn Pacer 桶容量/宿主计时器唤醒粒度影响，e2e 实测
+//! 0.83-0.98× 目标，在文档化容差 [0.70, 1.40] 内）。Go 字面 cwnd 是 2×bps×rtt：那是给
+//! 「cwnd 只兜底、速率由 quic-go 真 pacer 单独管」的 quic-go 准备的；quinn 下没有第二道
+//! 闸，照搬 2× 会让实发 ≈1.7-1.9×目标（e2e RED 实测）。
 
 use std::sync::Arc;
 
@@ -18,7 +25,10 @@ use super::{
 const PKT_INFO_SLOT_COUNT: usize = 5;
 const MIN_SAMPLE_COUNT: u64 = 50;
 const MIN_ACK_RATE: f64 = 0.8;
-const CONGESTION_WINDOW_MULTIPLIER: f64 = 2.0;
+/// quinn 桥的窗口即 pacing 预算：持续线上速率期望 window/rtt，故系数取 1×BDP
+/// （bps×rtt/ack_rate）。Go 字面 2× 之下速率由 quic-go 真 pacer 单独管，quinn 没有
+/// pacing-rate 钩子，2× 会让实发 ≈2×目标（GH #236）。
+const CONGESTION_WINDOW_MULTIPLIER: f64 = 1.0;
 
 /// 单个 slot 的 ACK/Loss 计数（对应 Go `pktInfo`）。
 #[derive(Debug, Default, Clone, Copy)]
@@ -326,8 +336,9 @@ mod tests {
         let mut bs = BrutalSender::new(1_000_000, false);
         let rtt = MockRttStats::new(Duration::from_millis(100));
         bs.set_rtt_stats_provider(Box::new(rtt));
-        // cwnd = bps * rtt * 2 / ack_rate = 1e6 * 0.1 * 2 / 1.0 = 200_000
-        assert_eq!(bs.congestion_window(), 200_000);
+        // cwnd（= quinn pacing 预算，GH #236）= bps * rtt / ack_rate
+        // = 1e6 * 0.1 / 1.0 = 100_000
+        assert_eq!(bs.congestion_window(), 100_000);
     }
 
     #[test]
