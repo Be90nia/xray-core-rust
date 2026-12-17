@@ -61,6 +61,10 @@ pub enum TrojanError {
 
     #[error("io: {0}")]
     Io(String),
+
+    /// fallback `path`/`xver` 配置非法（Go `infra/conf/trojan.go:175,200`）。
+    #[error(transparent)]
+    FallbackConfig(#[from] crate::fallback::FallbackConfigError),
 }
 
 impl From<std::io::Error> for TrojanError {

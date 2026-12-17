@@ -97,3 +97,38 @@ async fn trojan_malformed_settings_rejected_at_startup_and_valid_starts() {
     let built = cfg.build().expect("config builds");
     let _started = start_full(&built).await.expect("valid trojan inbound must start");
 }
+
+/// GH #580：非法 fallback path/xver 在真实启动链路拒启并点名；合法配置正常启动。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trojan_fallback_path_and_xver_rejected_at_startup_and_valid_starts() {
+    for (bad, needle) in [
+        (
+            json!({"clients": [{"password": "p"}], "fallbacks": [{"dest": "127.0.0.1:80", "path": "ws"}]}),
+            r#""path" must be empty or start with "/""#,
+        ),
+        (
+            json!({"clients": [{"password": "p"}], "fallbacks": [{"dest": "127.0.0.1:80", "xver": 3}]}),
+            r#""xver" only accepts 0, 1, 2"#,
+        ),
+        (
+            json!({"clients": [{"password": "p"}], "fallbacks": [{"dest": "127.0.0.1:80", "xver": 256}]}),
+            r#""xver" only accepts 0, 1, 2"#,
+        ),
+    ] {
+        let cfg = Config::from_json_str(&trojan_inbound_config(bad.clone())).expect("config json");
+        let built = cfg.build().expect("config builds");
+        let err = match start_full(&built).await {
+            Err(e) => e,
+            Ok(_) => panic!("malformed trojan fallback must fail startup: {bad}"),
+        };
+        assert!(err.to_string().contains(needle), "error should name field: {err}");
+    }
+
+    let valid = trojan_inbound_config(json!({
+        "clients": [{"password": "p"}],
+        "fallbacks": [{"dest": "127.0.0.1:80", "path": "/ws", "xver": 2}]
+    }));
+    let cfg = Config::from_json_str(&valid).expect("config json parses");
+    let built = cfg.build().expect("config builds");
+    let _started = start_full(&built).await.expect("valid trojan fallback must start");
+}

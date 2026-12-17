@@ -7,6 +7,34 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use crate::error::TrojanError;
+
+/// Trojan fallback 配置校验错误；文案逐字对齐 Go `infra/conf/trojan.go:175,200`。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FallbackConfigError {
+    #[error(r#"Trojan fallbacks: "path" must be empty or start with "/""#)]
+    InvalidPath,
+    #[error(r#"Trojan fallbacks: invalid PROXY protocol version, "xver" only accepts 0, 1, 2"#)]
+    InvalidXver,
+}
+
+/// 校验 fallback `path`：空或 `/` 开头（Go `infra/conf/trojan.go:174-175`）。
+pub fn validate_fallback_path(path: &str) -> Result<(), FallbackConfigError> {
+    if !path.is_empty() && !path.starts_with('/') {
+        return Err(FallbackConfigError::InvalidPath);
+    }
+    Ok(())
+}
+
+/// 校验 fallback `xver`（PROXY protocol 版本）：仅 0/1/2，返回有界 `u8`
+/// （Go `infra/conf/trojan.go:199-201`）。
+pub fn validate_fallback_xver(xver: u64) -> Result<u8, FallbackConfigError> {
+    if xver > 2 {
+        return Err(FallbackConfigError::InvalidXver);
+    }
+    Ok(xver as u8)
+}
+
 /// 单个 Fallback 配置。对应 proto `Fallback`。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Fallback {
@@ -23,24 +51,22 @@ pub struct Fallback {
     pub r#type: String,
     /// 目标地址（host:port 或 Unix socket 路径）。
     pub dest: String,
-    /// PROXY protocol 版本（0=禁用，1/2=启用）。
-    pub xver: u64,
+    /// PROXY protocol 版本（0=禁用，1/2=启用）。配置解析期已校验为 0/1/2（有界类型，
+    /// 分发期无需 `as u8` 截断）。
+    pub xver: u8,
 }
 
 impl Fallback {
     /// 从 prost `Fallback` 构造（全 6 字段）。
     ///
     /// 对应 Go `infra/conf/trojan.go:159-166` JSON→proto 的 proto 侧入口。
-    #[must_use]
-    pub fn from_proto(p: xray_proto::xray::proxy::trojan::Fallback) -> Self {
-        Self {
-            name: p.name,
-            alpn: p.alpn,
-            path: p.path,
-            r#type: p.r#type,
-            dest: p.dest,
-            xver: p.xver,
-        }
+    ///
+    /// # Errors
+    /// `path` 非法或 `xver` 超出 0/1/2 → `TrojanError::FallbackConfig`。
+    pub fn from_proto(p: xray_proto::xray::proxy::trojan::Fallback) -> Result<Self, TrojanError> {
+        validate_fallback_path(&p.path)?;
+        let xver = validate_fallback_xver(p.xver)?;
+        Ok(Self { name: p.name, alpn: p.alpn, path: p.path, r#type: p.r#type, dest: p.dest, xver })
     }
 
     /// 转换为 prost `Fallback`。
@@ -52,7 +78,7 @@ impl Fallback {
             path: self.path.clone(),
             r#type: self.r#type.clone(),
             dest: self.dest.clone(),
-            xver: self.xver,
+            xver: u64::from(self.xver),
         }
     }
 }
