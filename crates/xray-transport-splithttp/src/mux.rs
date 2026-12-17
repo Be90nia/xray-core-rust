@@ -479,9 +479,15 @@ impl<C: XmuxConn + 'static> XmuxManager<C> {
 
         // 4. maxConcurrency 模式（我们缺省预设 maxConcurrency=1 落此）。
         if self.concurrency > 0 {
-            let candidates: Vec<Arc<XmuxClient<C>>> =
-                clients.iter().filter(|c| c.effective_load() < self.concurrency).cloned().collect();
-            if candidates.is_empty() {
+            // 零分配选路（GH #207）：单遍计数合格者（占用 < M）→ 随机命中第 k 个
+            // 合格者，全程只对胜者 clone 一次 Arc——不再 collect 整个候选 Vec（每次
+            // 取用一次堆分配 + O(池) 次 Arc refcount）；合格者上均匀分布与旧
+            // collect+take_random 等价。锁覆盖面不变（判定+选中都在池锁内）。
+            // 实测对照（debug 微基准）：水塘抽样每合格者一次 rng 调用，池 32 时
+            // 延迟劣化 ~2×（4551→9494 ns/dial）被 §5 自证回退门打回，改用本方案。
+            let is_eligible = |c: &Arc<XmuxClient<C>>| c.effective_load() < self.concurrency;
+            let eligible = clients.iter().filter(|c| is_eligible(c)).count();
+            if eligible == 0 {
                 // 需求 > 现有承载 ⇒ 按需新建（**池上限内**才新建）。
                 if clients.len() < self.pool_cap() {
                     drop(clients);
@@ -490,7 +496,15 @@ impl<C: XmuxConn + 'static> XmuxManager<C> {
                 // 达池上限 ⇒ 复用最闲的 client（**不得**新建越界）。
                 return Self::take_least_busy(&clients);
             }
-            return Self::take_random(&candidates);
+            let pick = rand::rng().random_range(0..eligible);
+            match clients.iter().filter(|c| is_eligible(c)).nth(pick) {
+                Some(candidate) => return Self::take(Arc::clone(candidate)),
+                // 极窄竞态兜底：两遍扫描之间某合格者的占用可被**池外连接持有方**
+                // 顶满（inc_open_usage 不经本锁）⇒ 第二遍合格者可能比计数少、漏
+                // 命中。take_least_busy 恒回池内最闲者，语义不劣于旧实现的快照
+                // 选择（旧 collect 快照同样会把刚被顶满的 client 交出去）。
+                None => return Self::take_least_busy(&clients),
+            }
         }
 
         // 5. Go nil 语义（两旋钮皆 0）：单 client 复用，不增长。
@@ -1460,6 +1474,70 @@ mod tests {
             warnings.iter().any(|m| m.contains("xmux dial failed")),
             "建连失败必须留 WARN 痕迹，实际捕获：{warnings:?}"
         );
+    }
+
+    // ===== 候选选路语义锁（GH #207：选路段零分配改造的回归锚）=====
+
+    /// 占用 ≥ M 的 client **永不**被选中；池内存在合格者时**不误建**（不新建第三条）、
+    /// **不误删**（不合格者与合格者都留在池里）。
+    #[test]
+    fn selection_never_returns_ineligible_client() {
+        let mut config = XmuxConfig::default();
+        config.max_concurrency = Some(crate::config::RangeConfig::new(2, 2));
+        let manager = XmuxManager::new_with_capacity(config, make_factory(), fixed_capacity(100));
+
+        // c1 建池（r=1）后手动占满（r=2 ⇒ 占用达 M=2，变成不合格者）。
+        let c1 = manager.get_xmux_client();
+        c1.reserve();
+        let ineligible = Arc::as_ptr(&c1) as usize;
+
+        // c1 已满 ⇒ 本次取用走「按需新建」得到 c2（r=1，合格）。
+        let c2 = manager.get_xmux_client();
+        let eligible = Arc::as_ptr(&c2) as usize;
+        assert_ne!(ineligible, eligible, "c1 已满 ⇒ 第二次取用必须新建 c2");
+        assert_eq!(manager.pool_size(), 2);
+
+        // 连续取用：合格者存在 ⇒ 只回 c2、永不回 c1；不新建第三条、不删任何一条。
+        for _ in 0..100 {
+            let c = manager.get_xmux_client();
+            assert_eq!(Arc::as_ptr(&c) as usize, eligible, "占用 ≥ M 的 client 不得被选中");
+            assert_eq!(manager.pool_size(), 2, "合格者存在 ⇒ 不得新建，也不得误删池内成员");
+            c.dec_reserved(); // 归还本次预约（模拟请求结束），保持 c2 合格
+        }
+    }
+
+    /// 多合格者覆盖（均匀分布语义）：反复取用下每个合格者都会被选中，且未选中
+    /// 的合格者**不被误删**（持续在池、持续可选）。
+    ///
+    /// 300 次双候选覆盖漏选概率 = 2·(1/2)^300 ≈ 0（真随机注入面不存在，未加
+    /// RNG 抽象——按非目标「不加新抽象」用覆盖式统计锁）。
+    #[test]
+    fn selection_covers_all_eligible_candidates() {
+        let mut config = XmuxConfig::default();
+        config.max_concurrency = Some(crate::config::RangeConfig::new(2, 2));
+        let manager = XmuxManager::new_with_capacity(config, make_factory(), fixed_capacity(100));
+
+        // 造两条合格（占用 0 < M=2）client：dial1→c1(r=1)、dial2→c1(r=2)、
+        // dial3→c1 满新建 c2(r=1)；随后逐条归还预约 ⇒ 双双归零合格。
+        let c1 = manager.get_xmux_client();
+        let _ = manager.get_xmux_client();
+        let c2 = manager.get_xmux_client();
+        c1.dec_reserved();
+        c1.dec_reserved();
+        c2.dec_reserved();
+
+        let p1 = Arc::as_ptr(&c1) as usize;
+        let p2 = Arc::as_ptr(&c2) as usize;
+        let mut seen = HashSet::new();
+        for _ in 0..300 {
+            let c = manager.get_xmux_client();
+            let p = Arc::as_ptr(&c) as usize;
+            assert!(p == p1 || p == p2, "只能选中两条合格者之一，实得 {p}");
+            seen.insert(p);
+            assert_eq!(manager.pool_size(), 2, "未选中的合格者不得被误删/误建");
+            c.dec_reserved();
+        }
+        assert_eq!(seen.len(), 2, "两个合格者都应被覆盖（均匀性），实得 {seen:?}");
     }
 
     /// 极简 warn 捕获 subscriber（模式取自 xray-app-dns `WarnCapture`）：断言
