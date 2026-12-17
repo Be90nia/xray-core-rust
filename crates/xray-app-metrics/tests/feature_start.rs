@@ -331,3 +331,49 @@ async fn close_now_terminates_accept_loop() {
     assert_eq!(server.close_now(), 0, "accept-loop task must terminate after close_now");
     assert!(!try_connect(addr).await, "port must not accept after close_now");
 }
+
+/// GH #382 回归（fake clock 零 sleep）：uptime 锚点语义 = metrics 服务构造
+/// （字段名 `metrics_service_*` 点名 scope）——重启 MetricsFeature（重新构造）
+/// **复位**锚点：同一 mock 时钟下，旧 feature 推进 1h 后报 3600，重新构造的
+/// feature 立即抓取报 0（锚点重新捕获，不继承旧实例）。
+#[tokio::test]
+async fn restarting_feature_resets_service_uptime_anchor() {
+    use std::time::Duration;
+
+    let clock = Arc::new(skeleton::clock::MockClock::new());
+    let (addr, feature) = start_feature_retrying(|addr| {
+        let cfg = xray_app_metrics::MetricsConfig { tag: "t".into(), listen: addr.to_string() };
+        xray_app_metrics::MetricsFeature::with_clock(cfg, clock.clone())
+    })
+    .await;
+
+    clock.advance(Duration::from_secs(3600));
+    let first: serde_json::Value =
+        serde_json::from_str(body_of_vars(&http_get(addr, "/debug/vars").await).as_str())
+            .expect("valid json");
+    assert_eq!(first["metrics_service_uptime_seconds"], 3600, "首抓必须报构造起算的 1h: {first}");
+    feature.close().expect("close ok");
+    settle().await;
+
+    // 重启：重新构造 MetricsFeature（同一 mock 时钟）——锚点在本次构造重新捕获
+    let (addr2, feature2) = start_feature_retrying(|addr| {
+        let cfg = xray_app_metrics::MetricsConfig { tag: "t".into(), listen: addr.to_string() };
+        xray_app_metrics::MetricsFeature::with_clock(cfg, clock.clone())
+    })
+    .await;
+
+    // 构造到首抓之间 mock 未推进 ⇒ uptime 恰为 0（复位，而非从 3600 延续）
+    let second: serde_json::Value =
+        serde_json::from_str(body_of_vars(&http_get(addr2, "/debug/vars").await).as_str())
+            .expect("valid json");
+    assert_eq!(
+        second["metrics_service_uptime_seconds"], 0,
+        "重启 MetricsFeature 必须复位 uptime 锚点（service scope 语义）: {second}"
+    );
+    feature2.close().expect("close ok");
+}
+
+/// `/debug/vars` 响应体 JSON（`http_get` 的 body 段）。
+fn body_of_vars(resp: &str) -> String {
+    resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+}

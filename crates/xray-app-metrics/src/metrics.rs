@@ -12,10 +12,12 @@
 use std::{collections::HashMap, net::ToSocketAddrs, sync::Arc};
 
 use parking_lot::Mutex;
+use skeleton::clock::{Clock, SystemClock};
 use skeleton_infra::fx::{CancelSource, CancelToken, FxScope, Spawned, cancel_pair};
 
 use crate::{
     config::MetricsConfig,
+    debug::ServiceUptime,
     error::{MetricsError, at_error, at_warning},
     outbound::{Outbound, OutboundListener},
 };
@@ -503,16 +505,29 @@ struct TokioHttpServerInner {
     /// 停机走 `shutdown()`/`close_now()`，scope 随 server drop 兜底 abort。
     fx: Arc<FxScope>,
     join_handles: Mutex<Vec<Spawned<()>>>,
+    /// GH #382：服务运行时长（锚点 = 本 server 构造时刻，非首次抓取）。
+    /// `MetricsFeature::new` → `TokioHttpServer` 构造链即服务构造时刻；仅重启
+    /// HTTP server（同实例 close 后再 listen）不复位锚点，重新构造即复位。
+    uptime: ServiceUptime,
 }
 
 impl TokioHttpServer {
     /// 创建一个新的 TokioHttpServer，未启动任何 listener。
+    ///
+    /// uptime 锚点（GH #382）在本构造调用内以真实钟捕获；确定性时钟走
+    /// [`Self::with_clock`]。
     pub fn new() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+
+    /// 注入时钟创建（713x6 P1-12 同款 `Arc<dyn Clock>`；测试用 MockClock 零 sleep）。
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         Self {
             inner: Arc::new(TokioHttpServerInner {
                 shutdown: Mutex::new(cancel_pair()),
                 fx: Arc::new(FxScope::new()),
                 join_handles: Mutex::new(Vec::new()),
+                uptime: ServiceUptime::new(clock),
             }),
         }
     }
@@ -625,6 +640,7 @@ impl MetricsHttpServer for TokioHttpServer {
             .map_err(|e| MetricsError::ListenInvalid(format!("from_std: {e}")))?;
         let shutdown = self.spawn_token();
         let fx = Arc::clone(&self.inner.fx);
+        let uptime = self.inner.uptime.clone();
         // 闸关不可达：内部 scope 无 close 调用（停机走 cancel + drain）。
         let handle = fx
             .spawn_tracked(async move {
@@ -641,7 +657,8 @@ impl MetricsHttpServer for TokioHttpServer {
                             let stats = stats.clone();
                             let obs = obs.clone();
                             let shutdown = shutdown.clone();
-                            conn_tasks.spawn(serve_one(stream, stats, obs, shutdown));
+                            let uptime = uptime.clone();
+                            conn_tasks.spawn(serve_one(stream, stats, obs, shutdown, uptime));
                         }
                     }
                 }
@@ -662,6 +679,7 @@ impl MetricsHttpServer for TokioHttpServer {
         let shutdown = self.spawn_token();
         let listener = outbound.listener_clone();
         let fx = Arc::clone(&self.inner.fx);
+        let uptime = self.inner.uptime.clone();
         // 闸关不可达：内部 scope 无 close 调用（停机走 cancel + drain）。
         let handle = fx
             .spawn_tracked(async move {
@@ -692,7 +710,8 @@ impl MetricsHttpServer for TokioHttpServer {
                             let stats = stats.clone();
                             let obs = obs.clone();
                             let shutdown = shutdown.clone();
-                            conn_tasks.spawn(serve_boxed_conn(conn, stats, obs, shutdown));
+                            let uptime = uptime.clone();
+                            conn_tasks.spawn(serve_boxed_conn(conn, stats, obs, shutdown, uptime));
                         }
                         // 阻塞 accept 线程已退出（listener 关）且无残留连接：停。
                         else => break,
@@ -732,6 +751,7 @@ async fn serve_one<S>(
     stats: Arc<dyn StatsCollector>,
     obs: Option<Arc<dyn ObservationCollector>>,
     shutdown: CancelToken,
+    uptime: ServiceUptime,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -784,12 +804,13 @@ async fn serve_one<S>(
             ("GET", "/debug/vars") => {
                 let snapshot = stats.collect();
                 let obs_snapshot = obs.as_ref().and_then(|o| o.collect());
-                let body = crate::debug::expvars_json(&snapshot, obs_snapshot.as_ref());
+                let body = crate::debug::expvars_json(&snapshot, obs_snapshot.as_ref(), &uptime);
                 ok_response("application/json; charset=utf-8", &body)
             },
-            ("GET", "/debug/pprof/goroutine") => {
-                ok_response("text/plain; charset=utf-8", &crate::debug::pprof_goroutine_snapshot())
-            },
+            ("GET", "/debug/pprof/goroutine") => ok_response(
+                "text/plain; charset=utf-8",
+                &crate::debug::pprof_goroutine_snapshot(&uptime),
+            ),
             ("GET", "/debug/pprof") | ("GET", "/debug/pprof/") => {
                 ok_response("text/html; charset=utf-8", &crate::debug::pprof_index())
             },
@@ -878,14 +899,15 @@ async fn serve_boxed_conn(
     stats: Arc<dyn StatsCollector>,
     obs: Option<Arc<dyn ObservationCollector>>,
     shutdown: CancelToken,
+    uptime: ServiceUptime,
 ) {
     // downcast 吃所有权：tag 形态（生产路径）先试，回落 listen 形态，未命中走兜底。
     let fallback = match conn.downcast::<xray_transport::cnc::ContentNetworkConnection>() {
-        Ok(c) => return serve_one(c, stats, obs, shutdown).await,
+        Ok(c) => return serve_one(c, stats, obs, shutdown, uptime).await,
         Err(other) => other,
     };
     if let Ok(s) = fallback.downcast::<tokio::net::TcpStream>() {
-        return serve_one(*s, stats, obs, shutdown).await;
+        return serve_one(*s, stats, obs, shutdown, uptime).await;
     }
     tracing::warn!(target: "xray_app_metrics", "serve_boxed_conn: unsupported conn type, conn dropped");
 }
@@ -1402,7 +1424,8 @@ mod tests {
         let (client, server) = tokio::io::duplex(capacity);
         let stats: Arc<dyn StatsCollector> = Arc::new(ConstStats(7));
         let (_source, token) = skeleton_infra::fx::cancel_pair();
-        xray_common::testing::spawn("serve-one", serve_one(server, stats, None, token));
+        let uptime = ServiceUptime::new(Arc::new(SystemClock));
+        xray_common::testing::spawn("serve-one", serve_one(server, stats, None, token, uptime));
         client
     }
 
@@ -1462,5 +1485,31 @@ mod tests {
         client.write_all(b"GET /metrics\r\n\r\n").await.expect("write");
         let resp = read_response(&mut client).await;
         assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+    }
+
+    /// GH #382 回归（HTTP 面端到端，fake clock 零 sleep）：服务构造后推进 1h，
+    /// 首个 `/debug/vars` 请求必须报 uptime=3600——旧 LazyLock 态首抓才锚定
+    /// （报 ≈0；RED 探针 2026-12-17 实证 2s 延迟首抓报 0）。
+    #[tokio::test]
+    async fn debug_vars_reports_uptime_from_construction_anchor_not_first_scrape() {
+        let clock = Arc::new(skeleton::clock::MockClock::new());
+        let uptime = ServiceUptime::new(clock.clone());
+        clock.advance(std::time::Duration::from_secs(3600));
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let stats: Arc<dyn StatsCollector> = Arc::new(ConstStats(7));
+        let (_source, token) = skeleton_infra::fx::cancel_pair();
+        xray_common::testing::spawn("serve-one", serve_one(server, stats, None, token, uptime));
+        use tokio::io::AsyncWriteExt;
+        client.write_all(b"GET /debug/vars HTTP/1.1\r\nHost: t\r\n\r\n").await.expect("write");
+        let resp = read_response(&mut client).await;
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid json");
+        assert_eq!(
+            parsed["metrics_service_uptime_seconds"], 3600,
+            "首抓必须报构造起算的 1h（旧 LazyLock 态报 ≈0）"
+        );
+        // mock 挂钟面起点 UNIX_EPOCH：start = now_system(3600) − uptime(3600) = 0
+        assert_eq!(parsed["metrics_service_start_time_unix"], 0);
     }
 }

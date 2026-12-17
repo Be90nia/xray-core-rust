@@ -5,33 +5,60 @@
 //!   （app/metrics/metrics.go:128-146）：Go expvar 默认 var 骨架（`cmdline`/`memstats`） 加 `stats`
 //!   与 `observatory` 两个 key，顶层 key 按字母序（Go map marshal 语义）。 Rust 无
 //!   `runtime.MemStats`，仅输出 OS 可得的近似等价字段（Linux `/proc`）， 无等价物的字段一律不给。
+//! - [`ServiceUptime`]: uptime 锚点句柄——锚定 metrics 服务构造（GH #382）， 非首次抓取（旧 LazyLock
+//!   态在首抓才锚定，服务活数小时后首抓报 uptime≈0）。
 //! - [`pprof_goroutine_snapshot`]: 当前进程可得的运行时快照。Rust 无 goroutine， 非 Go pprof
 //!   格式，body 首行显式注明。
 //! - [`pprof_index`]: index 页，列出可用端点。
 
 use std::{
     collections::HashMap,
-    sync::LazyLock,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
+
+use skeleton::clock::Clock;
 
 use crate::metrics::{ObservationSnapshot, StatsSnapshot, TrafficCount};
 
-/// 进程（近似）启动时刻：首次访问时初始化。
+/// 服务运行时长句柄：单调启动锚点 + 时钟取时口（GH #382）。
 ///
-/// Rust 标准库没有进程启动时间 API；metrics server 是常驻服务，
-/// 服务构造后首个 debug 请求与真实启动的偏差在秒级以下。
+/// 锚点在 **metrics 服务（`MetricsFeature`/`TokioHttpServer`）构造时** 经
+/// [`ServiceUptime::new`] 捕获，与首次抓取时刻无关——旧 `LazyLock<Instant>`
+/// 态在首个 `/debug/vars` 请求才锚定，服务活数小时后首抓报 uptime≈0 且
+/// start_time_unix≈抓取时刻（GH #382 bug，RED 探针 2026-12-17 实证）。
 ///
-/// 713x6 语义判定：保留。进程启动锚点 = 一次性 LazyLock 初始化常量（非周期
-/// 取时，无注入语义可让渡）；std 无进程启动时间 API，Clock 端口给不出等价物。
-#[allow(
-    clippy::disallowed_methods,
-    reason = "713x6：进程启动锚点常量（一次性初始化，非周期取时），Clock 端口无等价物"
-)]
-static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// 时钟 = udf skeleton::clock 契约（713x6/L3-5 时钟唯一源；`Arc<dyn Clock>`
+/// 注入，同 xray-app-proxyman/dns P1-12 款）。两面分离不混用：
+/// - 单调面 [`ServiceUptime::uptime`]：`clock.now_instant() − started_at`；
+/// - 墙钟面：展示层经 `clock.now_system()` 单独取时，`start_unix = now_system − uptime`
+///   是纯展示换算，不参与单调测量。
+///
+/// 语义 scope：锚点 = **metrics 服务构造**，不是进程启动（std 无进程启动时间
+/// API）——`/debug/vars` 字段名带 `metrics_service_` 前缀点名 scope：
+/// 重启 MetricsFeature（重新构造）即复位锚点；仅重启 metrics HTTP server
+/// （同一 `TokioHttpServer` 实例再 listen）不复位（锚点随实例存活）。
+#[derive(Clone)]
+pub struct ServiceUptime {
+    clock: Arc<dyn Clock>,
+    started_at: Instant,
+}
 
-fn uptime() -> Duration {
-    PROCESS_START.elapsed()
+impl ServiceUptime {
+    /// 以给定时钟的当前单调时刻为服务启动锚点（构造时捕获，非首抓）。
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self { started_at: clock.now_instant(), clock }
+    }
+
+    /// 服务启动单调锚点（构造时刻捕获）。
+    pub fn started_at(&self) -> Instant {
+        self.started_at
+    }
+
+    /// 服务运行时长（单调面）：自锚点起算，与首次抓取时刻无关。
+    pub fn uptime(&self) -> Duration {
+        self.clock.now_instant().duration_since(self.started_at)
+    }
 }
 
 /// OS 线程数与常驻内存字节数，仅 Linux（`/proc/self/status`）可读；
@@ -89,10 +116,15 @@ fn json_string_array<I: IntoIterator<Item = String>>(items: I) -> String {
 /// 顶层 key 按 Go expvar handler 的字母序输出（Go `json.Marshal(map)` 语义）：
 /// `cmdline`/`memstats` 是 Go expvar 默认注册的 var 名，`observatory`/`stats`
 /// 是 handleDebugVars 追加的两个 key（metrics.go:143-144），
-/// `start_time_unix`/`uptime_seconds` 是 Rust 侧补充。
+/// `metrics_service_start_time_unix`/`metrics_service_uptime_seconds` 是 Rust 侧补充——
+/// 字段名点名 scope：锚点 = metrics 服务构造（GH #382，见 [`ServiceUptime`]）。
 /// `memstats.Sys` 为进程 RSS 近似（非 Go 堆语义），`memstats.Goroutines`
 /// 为 OS 线程数近似（tokio 任务数 stable API 不可得）；两者仅 Linux 可得。
-pub fn expvars_json(stats: &StatsSnapshot, obs: Option<&ObservationSnapshot>) -> String {
+pub fn expvars_json(
+    stats: &StatsSnapshot,
+    obs: Option<&ObservationSnapshot>,
+    uptime: &ServiceUptime,
+) -> String {
     let (threads, rss) = os_threads_and_rss();
     let mut memstats = String::new();
     if let Some(rss) = rss {
@@ -101,21 +133,18 @@ pub fn expvars_json(stats: &StatsSnapshot, obs: Option<&ObservationSnapshot>) ->
     if let Some(threads) = threads {
         memstats.push_str(&format!("\"Goroutines\":{threads},"));
     }
-    let uptime_secs = uptime().as_secs();
-    // 713x6 语义判定：保留。挂钟展示面（start_unix = now - uptime）落在纯展示
-    // 格式化函数内，pub 签名被 cfg(test) 调用方锁定（契约禁改测试）；时钟注入
-    // 随 metrics handler 结构化改造收口，本票按台账制保留。
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "713x6：纯展示格式化函数，签名锁定于测试调用方；注入随 handler 结构化改造收口（见上注释）"
-    )]
-    let start_unix = SystemTime::now()
+    // 单调面：uptime 只由 clock.now_instant() − 构造锚点得出（GH #382）。
+    let uptime_secs = uptime.uptime().as_secs();
+    // 墙钟展示面（与单调测量分离，713x6 两面不混用）：start = now_system − uptime。
+    let start_unix = uptime
+        .clock
+        .now_system()
         .duration_since(UNIX_EPOCH)
         .map(|n| n.as_secs())
         .unwrap_or(0)
         .saturating_sub(uptime_secs);
     format!(
-        "{{\"cmdline\":{},\"memstats\":{{{}}},\"observatory\":{},\"start_time_unix\":{start_unix},\"stats\":{},\"uptime_seconds\":{uptime_secs}}}",
+        "{{\"cmdline\":{},\"memstats\":{{{}}},\"metrics_service_start_time_unix\":{start_unix},\"metrics_service_uptime_seconds\":{uptime_secs},\"observatory\":{},\"stats\":{}}}",
         json_string_array(std::env::args()),
         memstats.trim_end_matches(','),
         observatory_json(obs),
@@ -209,10 +238,11 @@ pub fn pprof_index() -> String {
 /// 诚实的 rust-native 快照：当前可得的运行时量（uptime/OS 线程/RSS/CPU 并行度）
 /// 加当前 worker 线程栈。tokio 任务列表在 stable tokio 上不可得（runtime metrics
 /// 需要 tokio_unstable），不伪造；非 Go pprof 格式，首行注明。
-pub fn pprof_goroutine_snapshot() -> String {
+/// uptime 锚点 = metrics 服务构造（GH #382，见 [`ServiceUptime`]）。
+pub fn pprof_goroutine_snapshot(uptime: &ServiceUptime) -> String {
     let (threads, rss) = os_threads_and_rss();
     let mut out = String::from("rust-native snapshot, not Go pprof format\n");
-    out.push_str(&format!("uptime_seconds: {}\n", uptime().as_secs()));
+    out.push_str(&format!("metrics_service_uptime_seconds: {}\n", uptime.uptime().as_secs()));
     if let Some(t) = threads {
         out.push_str(&format!("os_threads: {t}\n"));
     }
@@ -232,8 +262,22 @@ pub fn pprof_goroutine_snapshot() -> String {
 
 #[cfg(test)]
 mod tests {
+    use skeleton::clock::{MockClock, SystemClock};
+
     use super::*;
     use crate::metrics::{ObservationEntry, aggregate_counters};
+
+    /// 真实钟锚点句柄（key 形态类测试；确定性值断言用 [`mock_uptime`]）。
+    fn system_uptime() -> ServiceUptime {
+        ServiceUptime::new(Arc::new(SystemClock))
+    }
+
+    /// GH #382 测试锚点：mock 时钟 + 构造时刻捕获（零 sleep 推进用 `advance`）。
+    fn mock_uptime() -> (std::sync::Arc<MockClock>, ServiceUptime) {
+        let clock = Arc::new(MockClock::new());
+        let up = ServiceUptime::new(clock.clone());
+        (clock, up)
+    }
 
     /// 验收①：注册计数器后导出 JSON，key 名与 Go handleDebugVars 一致。
     ///
@@ -252,14 +296,23 @@ mod tests {
             ("user>>>u@x.com>>>traffic>>>uplink", 55),
         ]);
         let parsed: serde_json::Value =
-            serde_json::from_str(&expvars_json(&snapshot, None)).expect("valid json");
+            serde_json::from_str(&expvars_json(&snapshot, None, &system_uptime()))
+                .expect("valid json");
 
         let top_keys: Vec<&str> =
             parsed.as_object().expect("top-level object").keys().map(String::as_str).collect();
-        // Go json.Marshal(map) 按字母序输出 key
+        // Go json.Marshal(map) 按字母序输出 key；uptime 两字段为 Rust 侧补充，
+        // GH #382 起改名带 metrics_service_ 前缀点名服务构造 scope
         assert_eq!(
             top_keys,
-            ["cmdline", "memstats", "observatory", "start_time_unix", "stats", "uptime_seconds"]
+            [
+                "cmdline",
+                "memstats",
+                "metrics_service_start_time_unix",
+                "metrics_service_uptime_seconds",
+                "observatory",
+                "stats"
+            ]
         );
 
         // observatory：无 feature → null（metrics.go:207-209 nil → marshalJSON(nil)）
@@ -285,11 +338,41 @@ mod tests {
     #[test]
     fn empty_stats_still_emits_three_sections() {
         let parsed: serde_json::Value =
-            serde_json::from_str(&expvars_json(&StatsSnapshot::default(), None))
+            serde_json::from_str(&expvars_json(&StatsSnapshot::default(), None, &system_uptime()))
                 .expect("valid json");
         assert_eq!(parsed["stats"]["inbound"], serde_json::json!({}));
         assert_eq!(parsed["stats"]["outbound"], serde_json::json!({}));
         assert_eq!(parsed["stats"]["user"], serde_json::json!({}));
+    }
+
+    /// GH #382 回归（fake clock 零 sleep）：锚点在服务构造捕获——构造后推进
+    /// 1h 才首抓，uptime 必须报 3600（旧 LazyLock 态首抓才锚定 ⇒ ≈0）；再推进
+    /// 继续单调累加，且墙钟起点恒定（延迟抓取不移动锚点）。
+    #[test]
+    fn uptime_anchors_at_service_construction_not_first_scrape() {
+        let (clock, up) = mock_uptime();
+        clock.advance(Duration::from_secs(3600));
+
+        // 首抓（延迟 1h）：uptime = 1h，start_unix = mock 挂钟面（UNIX_EPOCH+3600）− 3600 = 0
+        let first: serde_json::Value =
+            serde_json::from_str(&expvars_json(&StatsSnapshot::default(), None, &up))
+                .expect("valid json");
+        assert_eq!(
+            first["metrics_service_uptime_seconds"], 3600,
+            "延迟首抓必须报构造起算的 1h（旧 LazyLock 态报 ≈0）"
+        );
+        assert_eq!(first["metrics_service_start_time_unix"], 0, "墙钟起点 = 构造时刻");
+
+        // 再推进 60s 后抓取：uptime 继续累加；start_unix 恒定（锚点未被首抓移动）
+        clock.advance(Duration::from_secs(60));
+        let second: serde_json::Value =
+            serde_json::from_str(&expvars_json(&StatsSnapshot::default(), None, &up))
+                .expect("valid json");
+        assert_eq!(second["metrics_service_uptime_seconds"], 3660);
+        assert_eq!(
+            second["metrics_service_start_time_unix"], 0,
+            "延迟抓取不得移动墙钟起点（mock 两面同步推进 ⇒ 起点恒定）"
+        );
     }
 
     /// 短名计数器（<4 段）跳过——Go `len(nameSplit) < 4` 跳过（metrics.go:166-168）。
@@ -328,9 +411,12 @@ mod tests {
                 }),
             }],
         };
-        let parsed: serde_json::Value =
-            serde_json::from_str(&expvars_json(&StatsSnapshot::default(), Some(&obs)))
-                .expect("valid json");
+        let parsed: serde_json::Value = serde_json::from_str(&expvars_json(
+            &StatsSnapshot::default(),
+            Some(&obs),
+            &system_uptime(),
+        ))
+        .expect("valid json");
         let status = &parsed["observatory"]["proxy_a"];
         assert_eq!(status["alive"], true);
         assert_eq!(status["delay"], 42);

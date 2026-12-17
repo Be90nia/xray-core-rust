@@ -32,6 +32,7 @@ pub mod metrics;
 pub mod outbound;
 
 pub use config::MetricsConfig;
+pub use debug::ServiceUptime;
 pub use error::{MetricsError, at_error, at_warning};
 pub use feature::MetricsFeature;
 pub use metrics::{
