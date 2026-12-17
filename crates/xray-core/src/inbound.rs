@@ -5301,6 +5301,312 @@ pub(crate) async fn spawn_one_inbound(
     Ok(handles)
 }
 
+/// 无副作用入站预检（GH #574）：在 `xray run -test` 中复用正常启动的前置换算
+/// 与各协议配置解析，但绝不 bind listener、spawn 任务或启动 Feature。
+///
+/// 与 [`spawn_one_inbound`] 同序：协议表命中 → sockopt / listen / port 解析 →
+/// 协议 settings 校验（transport/TLS/reality/依赖均取正常构造同一批解析函数），
+/// 因此畸形协议配置在预检与真实启动给出同一错误。
+pub(crate) fn preflight_inbounds(
+    built: &BuiltConfig,
+    ohm: &Arc<SimpleOhm>,
+    policy: Option<Arc<dyn xray_features::policy::PolicyManager>>,
+) -> std::io::Result<()> {
+    let mut seen_tags = std::collections::HashSet::new();
+    for ib in &built.inbounds {
+        if !seen_tags.insert(ib.tag.as_str()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("existing tag found: {}", ib.tag),
+            ));
+        }
+        // per_inbound_ohm 在每次真实入站启动前先解析 sniffing；同源校验。
+        crate::wiring::try_sniffing_request_from_json(ib.sniffing_json.as_ref())?;
+        let Some(ctor) = crate::arm_registry::lookup_inbound_builder(ib.entry.kind.as_str()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown inbound protocol: {}", ib.entry.kind),
+            ));
+        };
+        if !ctor.needs_listen_addr {
+            let settings = xray_transport::dialer::StreamSettings::from_json(None);
+            preflight_inbound_arm(ib, "", &settings, ohm, policy.as_ref())?;
+            continue;
+        }
+        xray_transport::dialer::StreamSettings::validate_sockopt_json(
+            ib.stream_settings_json.as_ref().and_then(|v| v.get("sockopt")),
+        )?;
+        let listen = ib.listen.as_deref().unwrap_or("0.0.0.0");
+        if is_unix_listen_path(listen) {
+            #[cfg(not(unix))]
+            {
+                let _ = listen;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("unix socket inbound '{}' is only supported on unix platforms", ib.tag),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let settings = xray_transport::dialer::StreamSettings::from_json(
+                    ib.stream_settings_json.as_ref(),
+                );
+                if is_transport_listener_protocol(&settings.protocol) {
+                    if ctor.uds_transport.is_none() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            format!(
+                                "uds inbound '{}': transport protocol '{}' not supported for inbound kind '{}' over unix socket",
+                                ib.tag, settings.protocol, ib.entry.kind
+                            ),
+                        ));
+                    }
+                } else {
+                    if !settings.security.is_empty() && settings.security != "none" {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            format!(
+                                "uds inbound '{}': security='{}' not supported over unix socket",
+                                ib.tag, settings.security
+                            ),
+                        ));
+                    }
+                    if ctor.uds_stream.is_none() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            format!(
+                                "uds inbound '{}': protocol '{}' not supported over unix socket",
+                                ib.tag, ib.entry.kind
+                            ),
+                        ));
+                    }
+                }
+                preflight_inbound_arm(ib, "127.0.0.1:0", &settings, ohm, policy.as_ref())?;
+                continue;
+            }
+        }
+        if ib.ports.is_empty() {
+            tracing::warn!(
+                tag = %ib.tag,
+                protocol = %ib.entry.kind,
+                "inbound has no port, skipping"
+            );
+            continue;
+        }
+        let settings =
+            xray_transport::dialer::StreamSettings::from_json(ib.stream_settings_json.as_ref());
+        let mut first_addr = None;
+        for &port in &ib.ports {
+            let addr = parse_listen_addr(listen, port)?;
+            if first_addr.is_none() {
+                first_addr = Some(addr.to_string());
+            }
+        }
+        preflight_inbound_arm(
+            ib,
+            first_addr.as_deref().unwrap_or_default(),
+            &settings,
+            ohm,
+            policy.as_ref(),
+        )?;
+    }
+    Ok(())
+}
+
+/// 单入站协议配置解析预检（只调用各协议构造路径共用的解析/校验函数）。
+fn preflight_inbound_arm(
+    ib: &BuiltInbound,
+    addr: &str,
+    settings: &xray_transport::dialer::StreamSettings,
+    ohm: &Arc<SimpleOhm>,
+    policy: Option<&Arc<dyn xray_features::policy::PolicyManager>>,
+) -> std::io::Result<()> {
+    match ib.entry.kind.as_str() {
+        "socks" => {
+            let _ = parse_socks_http_configs(&ib.entry.data)?;
+        },
+        "mixed" => {
+            let _ = parse_socks_server_config(&ib.entry.data)?;
+            let _ = parse_http_config(&ib.entry.data)?;
+        },
+        "http" => {
+            let _ = parse_http_config(&ib.entry.data)?;
+        },
+        "vless" => {
+            let _ = build_vless_validator(&ib.entry.data)?;
+            let _ = build_vless_decryption(
+                &ib.entry.data,
+                Arc::new(PluginContext::for_plugin("vless")),
+            )?;
+            let _ = build_vless_fallbacks(&ib.entry.data)?;
+            for tag in crate::reverse::vless_inbound_reverse_tags(&ib.entry.data) {
+                if ohm.get_handler(&tag).is_none() {
+                    return Err(std::io::Error::other(format!(
+                        "vless reverse tag `{tag}`: portal outbound handler not registered \
+                         (reverse assembly missing)"
+                    )));
+                }
+            }
+            if !is_transport_listener_protocol(&settings.protocol) {
+                if settings.security == "reality" {
+                    let _ = parse_reality_config(settings)?;
+                } else {
+                    let _ = build_tls_acceptor(ib.stream_settings_json.as_ref())?;
+                }
+            }
+        },
+        "trojan" => {
+            let users = build_trojan_users(&ib.entry.data)?;
+            let _ = build_trojan_validator_shared(&users).map_err(std::io::Error::other)?;
+            let _ = build_trojan_fallbacks(&ib.entry.data)?;
+            if !is_transport_listener_protocol(&settings.protocol) {
+                if settings.security == "reality" {
+                    let _ = parse_reality_config(settings)?;
+                } else {
+                    let _ = build_tls_acceptor(ib.stream_settings_json.as_ref())?;
+                }
+            }
+        },
+        "vmess" => {
+            let _ = build_vmess_validator(&ib.entry.data)?;
+            if !is_transport_listener_protocol(&settings.protocol) {
+                let _ = build_tls_acceptor(ib.stream_settings_json.as_ref())?;
+            }
+        },
+        "dokodemo-door" | "dokodemo" | "tunnel" => {
+            let cfg = parse_dokodemo_settings(&ib.entry.data)?;
+            if !cfg.allow_tcp && !cfg.allow_udp {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "dokodemo: no valid network specified (need tcp and/or udp)",
+                ));
+            }
+            let _ = build_tls_acceptor(ib.stream_settings_json.as_ref())?;
+        },
+        "shadowsocks" => {
+            let inbound = parse_ss_inbound_config(&ib.entry.data)?;
+            let ss2022_face = matches!(
+                inbound,
+                SsInboundMode::Ss2022(_)
+                    | SsInboundMode::Ss2022Multi(_)
+                    | SsInboundMode::Ss2022Relay(_)
+            );
+            let _ = ss_udp_listen_allowed(&ib.entry.data, ss2022_face)?;
+        },
+        "hysteria" | "hysteria2" => {
+            let bind_addr: std::net::SocketAddr = addr.parse().map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("parse addr: {e}"))
+            })?;
+            let stream =
+                xray_transport::dialer::StreamSettings::from_json(ib.stream_settings_json.as_ref());
+            let (_, _, users) = parse_hysteria_inbound_config(
+                &ib.entry.data,
+                bind_addr,
+                stream.finalmask_json.as_ref(),
+            )?;
+            if !users.is_empty() {
+                let _ = xray_proxy_hysteria::MultiUserValidator::from_users(&users)
+                    .map_err(|e| std::io::Error::other(format!("hysteria inbound users: {e}")))?;
+            }
+            if ohm.get_default_handler().is_none() {
+                return Err(std::io::Error::other(
+                    "hysteria inbound requires a default outbound handler",
+                ));
+            }
+        },
+        "anytls" => {
+            let _ = parse_anytls_tls_acceptor(&ib.entry.data, ib.stream_settings_json.as_ref())?;
+            if ohm.get_default_handler().is_none() {
+                return Err(std::io::Error::other(
+                    "anytls inbound requires a default outbound handler",
+                ));
+            }
+        },
+        "tuic" => {
+            let _ = parse_tuic_inbound_settings(&ib.entry.data, addr)?;
+            if ohm.get_default_handler().is_none() {
+                return Err(std::io::Error::other(
+                    "tuic inbound requires a default outbound handler",
+                ));
+            }
+        },
+        "naive" => {
+            let _ = parse_naive_inbound_settings(&ib.entry.data, ib.stream_settings_json.as_ref())?;
+            if ohm.get_default_handler().is_none() {
+                return Err(std::io::Error::other(
+                    "naive inbound requires a default outbound handler",
+                ));
+            }
+        },
+        "masque" => {
+            let raw: serde_json::Value = serde_json::from_slice(&ib.entry.data)
+                .map_err(|e| std::io::Error::other(format!("masque inbound settings: {e}")))?;
+            let _ = xray_proxy_masque::server::parse_server_settings(&raw)
+                .map_err(std::io::Error::other)?;
+            if settings.protocol != "masque" {
+                return Err(std::io::Error::other("not masque transport"));
+            }
+            if settings.security != "tls" {
+                return Err(std::io::Error::other("masque inbound requires \"security\": \"tls\""));
+            }
+            if ohm.get_default_handler().is_none() {
+                return Err(std::io::Error::other(
+                    "masque inbound requires a default outbound handler",
+                ));
+            }
+        },
+        "wireguard" => {
+            let _ = parse_wireguard_inbound_config(&ib.entry.data)?;
+            if ohm.get_default_handler().is_none() {
+                return Err(std::io::Error::other(
+                    "wireguard inbound requires a default outbound handler",
+                ));
+            }
+        },
+        "dns" => {
+            let idle = policy
+                .map(|p| p.policy_for_level(0).timeout.connection_idle)
+                .unwrap_or(xray_features::policy::TimeoutPolicy::default().connection_idle);
+            let _ = parse_dns_inbound_config(&ib.entry.data, &ib.tag, idle)?;
+        },
+        "loopback" => {
+            crate::outbound::parse_loopback_config(&ib.entry.data)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        },
+        "blackhole" => {
+            let _ = parse_blackhole_inbound_response(&ib.entry.data)?;
+        },
+        "freedom" => {
+            let _ = parse_freedom_inbound_dest(&ib.entry.data)?;
+        },
+        "tun" => {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "windows"
+            ))]
+            {
+                let _ = parse_tun_inbound_config(&ib.entry.data)?;
+            }
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "windows"
+            )))]
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "TUN inbound is only supported on Linux/Android/FreeBSD/Windows",
+                ));
+            }
+        },
+        _ => {},
+    }
+    Ok(())
+}
+
 /// 回滚本次启动：取消监听令牌并等已起 listener 收净（listener 随 serve future
 /// drop 释放端口；对齐 Go `AlwaysOnInboundHandler.Close` 的原子回滚）。
 async fn rollback_listeners(token: &CancellationToken, handles: Vec<JoinHandle<()>>) {

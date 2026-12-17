@@ -95,7 +95,7 @@ pub mod wiring;
 // 双主路一致性台账（tests/assembly_path_equivalence.rs）的生产键枚举面
 // （arm_registry 本体 pub(crate)，仅此只读投影公开）。
 pub use arm_registry::arm_protocol_keys;
-pub use functions::{CoreFunctionError, start_from_built, start_full, start_instance};
+pub use functions::{CoreFunctionError, preflight, start_from_built, start_full, start_instance};
 pub use instance::Instance;
 pub use register::{register_all_features, register_all_transports};
 pub use version::{VERSION_X, VERSION_Y, VERSION_Z, version, version_statement};

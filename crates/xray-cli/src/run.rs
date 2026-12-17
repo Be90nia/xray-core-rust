@@ -273,8 +273,12 @@ pub async fn execute(args: RunArgs) -> Result<()> {
         ));
     }
 
-    // `-test` 模式：仅验证配置可加载 + build，不启动服务。对应 Go `main/run.go:85-88`。
+    // `-test` 模式：完整运行期构造预检（Feature factory / 路由 / 出站 /
+    // 依赖注入 / reverse / 入站协议配置），不启动 Feature、不绑定 listener。
+    // 对应 Go `main/run.go:85-88`（startXray 的 core.New(c) 在打印 OK 之前）。
     if args.test {
+        xray_core::preflight(&built)
+            .map_err(|e| CliError::StartFailed(format!("configuration preflight failed: {e}")))?;
         println!("Configuration OK.");
         return Ok(());
     }

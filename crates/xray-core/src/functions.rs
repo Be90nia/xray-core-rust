@@ -241,6 +241,50 @@ pub async fn start_full_with_outbound_handlers(
     start_full_dispatched(built, Some(handlers)).await
 }
 
+/// 启动准备阶段的产物：所有构造/校验/依赖注入已完成，尚未 `start` Feature、
+/// 尚未绑定或发布任何 listener（#574 预检与正常启动共用同一份准备结果）。
+struct PreparedStart {
+    instance: Instance,
+    ohm: Arc<SimpleOhm>,
+    dispatcher: Arc<DefaultDispatcher>,
+    inbound_runtime: Arc<crate::inbound::InboundRuntime>,
+    loopback_sink: Arc<dyn xray_proxy_loopback::LoopbackSink>,
+    routed: bool,
+}
+
+/// 运行期构造预检（`xray run -test` 入口，GH #574）：执行与正常启动完全相同的
+/// 准备阶段（Feature factory / 路由 / 出站 / 依赖注入 / reverse），再对入站做
+/// 无副作用协议配置校验，不启动 Feature、不绑定 listener、不派生长驻任务。
+///
+/// CLI 不维护第二套校验实现；准备阶段与 `start_full` 共享同一份准备函数。
+///
+/// # Errors
+///
+/// 任一构造/校验阶段失败均返回带阶段的 [`CoreFunctionError`]，调用方必须在
+/// 打印 Configuration OK 之前拒绝启动。
+pub fn preflight(built: &xray_conf::BuiltConfig) -> Result<(), CoreFunctionError> {
+    let prepared = prepare_start_dispatched(built, None)?;
+    let PreparedStart { mut instance, ohm, .. } = prepared;
+    let policy = instance
+        .get_feature::<xray_app_policy::PolicyFeature>()
+        .map(|f| f as Arc<dyn xray_features::policy::PolicyManager>);
+    let validation = crate::inbound::preflight_inbounds(built, &ohm, policy)
+        .map_err(|e| CoreFunctionError::InstanceInit(format!("inbound preflight failed: {e}")));
+    // 准备阶段写入了若干进程级槽（共享 DNS dialer / dialerProxy 钩子等）；
+    // Instance::close 在未 running 时也会先清这些槽再早退，避免预检残留串扰。
+    let cleanup = instance
+        .close()
+        .map_err(|e| CoreFunctionError::InstanceInit(format!("preflight cleanup failed: {e}")));
+    match (validation, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(e)) => Err(e),
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(c)) => {
+            Err(CoreFunctionError::InstanceInit(format!("{e}; cleanup failed: {c}")))
+        },
+    }
+}
+
 /// 共用装配路径（方案 B）：Instance + SimpleOhm + outbounds + DefaultDispatcher + inbounds。
 ///
 /// 生产 default handler 经 [`DefaultDispatcher::dispatch_link`]：
@@ -253,20 +297,28 @@ pub async fn start_full_with_outbound_handlers(
 /// `dns_router` 仅用于 DNS client 注入（domainStrategy 解析）。
 async fn start_full_dispatched(
     built: &xray_conf::BuiltConfig,
-    // B5 framework 注入（仅 feature 路径产 Some）：出站 handler 由调用方灌入，
-    // 跳过 register_outbounds 生产构建；None = 生产路径，行为不变。
     external_outbounds: Option<Vec<Arc<dyn xray_app_dispatcher::DispatchHandler>>>,
 ) -> Result<
     (
         Arc<Instance>,
         Arc<SimpleOhm>,
         Vec<tokio::task::JoinHandle<()>>,
-        // loopback 出站回注 sink（票 rdcc）：dispatcher 就绪处构造，生产臂喂
-        // register_outbounds，framework 注入臂交调用方 late-bind。
         Arc<dyn xray_proxy_loopback::LoopbackSink>,
     ),
     CoreFunctionError,
 > {
+    let prepared = prepare_start_dispatched(built, external_outbounds)?;
+    activate_prepared(prepared, built).await
+}
+
+/// 启动准备阶段（#574）：构造 Instance / routing / dispatcher / outbounds /
+/// 依赖注入 / reverse，不 start Feature、不包 listener。
+fn prepare_start_dispatched(
+    built: &xray_conf::BuiltConfig,
+    // B5 framework 注入（仅 feature 路径产 Some）：出站 handler 由调用方灌入，
+    // 跳过 register_outbounds 生产构建；None = 生产路径，行为不变。
+    external_outbounds: Option<Vec<Arc<dyn xray_app_dispatcher::DispatchHandler>>>,
+) -> Result<PreparedStart, CoreFunctionError> {
     install_secret_masking(built);
     register_all_features();
     register_all_transports();
@@ -587,6 +639,34 @@ async fn start_full_dispatched(
     // 缺 deps / 非法 tag 即启动失败（Go `core.RequireFeatures` 同款硬错）。
     crate::reverse::install_vless_reverse(&mut instance, built, &ohm, &dispatcher)?;
 
+    Ok(PreparedStart {
+        instance,
+        ohm,
+        dispatcher,
+        inbound_runtime,
+        loopback_sink,
+        routed: routing_adapter.is_some(),
+    })
+}
+
+/// 启动提交阶段（#574）：启动 Feature、绑定并发布 inbound listener、挂 dispatcher
+/// 关闭 watcher。任一阶段失败走启动事务回滚。
+async fn activate_prepared(
+    prepared: PreparedStart,
+    built: &xray_conf::BuiltConfig,
+) -> Result<
+    (
+        Arc<Instance>,
+        Arc<SimpleOhm>,
+        Vec<tokio::task::JoinHandle<()>>,
+        // loopback 出站回注 sink（票 rdcc）：dispatcher 就绪处构造，生产臂喂
+        // register_outbounds，framework 注入臂交调用方 late-bind。
+        Arc<dyn xray_proxy_loopback::LoopbackSink>,
+    ),
+    CoreFunctionError,
+> {
+    let PreparedStart { mut instance, ohm, dispatcher, inbound_runtime, loopback_sink, routed } =
+        prepared;
     // GH #592（bd o5kzo）启动事务：任一阶段失败都回滚已获资源——`Instance::close`
     // （关闸 + 取消 token + arm 级联 + Feature 逆序 close + 摘装配期全局槽）→ 显式
     // abort+join 已起 listener（Dropped JoinHandle 只是 detach，任务继续 accept、
@@ -605,7 +685,7 @@ async fn start_full_dispatched(
     };
     tracing::info!(
         inbounds = handles.len(),
-        routed = routing_adapter.is_some(),
+        routed,
         "Xray instance started via DefaultDispatcher (sniffing+stats+routing+accesslog)"
     );
 
