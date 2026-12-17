@@ -279,6 +279,17 @@ pub async fn execute(args: RunArgs) -> Result<()> {
     if args.test {
         xray_core::preflight(&built)
             .map_err(|e| CliError::StartFailed(format!("configuration preflight failed: {e}")))?;
+        // bd 55bur（GH #574 同族）：feature 开 → 追加框架路装配期校验
+        // （derive_families → assemble，不起 bring_up/listener/长驻任务），
+        // 重复 tag 等装配门在 -test 同样拒绝；Err 原样上抛 = 与 `run` 拒启
+        // 同一条 assemble 路径 ⇒ 同错同文案。feature 关 → 行为零变化。
+        #[cfg(feature = "framework-assembly")]
+        {
+            let config_root = config
+                .to_json_value()
+                .map_err(|e| CliError::StartFailed(format!("config projection failed: {e}")))?;
+            crate::framework::check_assembly(&built, config_root)?;
+        }
         println!("Configuration OK.");
         return Ok(());
     }
