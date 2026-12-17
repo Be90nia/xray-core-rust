@@ -47,13 +47,16 @@ use crate::{
 pub const LEASTLOAD_CONFIG_TYPE_URL: &str = "xray.app.router.StrategyLeastLoadConfig";
 
 /// Go `node`：健康检查结果的最小拷贝（RTT 全为纳秒，与 baselines/maxRTT 单位一致）。
+///
+/// Go `RTTDeviationCost` 是 `time.Duration`（int64 ns）：加权结果写入前即向零
+/// 截断，排序/baseline 比较都用整数（GH #501）。
 #[derive(Debug, Clone)]
 struct Node {
     tag: String,
     count_all: i64,
     count_fail: i64,
     rtt_average: i64,
-    rtt_deviation_cost: f64,
+    rtt_deviation_cost: i64,
 }
 
 /// Go `leastloadSort`：cost 升序 → RTTAverage 升序 → CountFail 升序 →
@@ -61,8 +64,7 @@ struct Node {
 fn leastload_sort(nodes: &mut [Node]) {
     nodes.sort_by(|a, b| {
         a.rtt_deviation_cost
-            .partial_cmp(&b.rtt_deviation_cost)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .cmp(&b.rtt_deviation_cost)
             .then_with(|| a.rtt_average.cmp(&b.rtt_average))
             .then_with(|| a.count_fail.cmp(&b.count_fail))
             .then_with(|| b.count_all.cmp(&a.count_all))
@@ -70,16 +72,23 @@ fn leastload_sort(nodes: &mut [Node]) {
     });
 }
 
-/// RTT-Deviation-Cost：Go `costs.Apply(tag, value) = value * sqrt(cost)`。
+/// RTT-Deviation-Cost：Go `time.Duration(costs.Apply(tag, value))` =
+/// `time.Duration(value * sqrt(cost))`。
 ///
 /// Go `getNodes`：有 health ping 时 `value = Deviation`，否则 `value = Delay`。
-/// `costs` 缺省时权重 = 1.0 → RTT-Deviation-Cost = value。
-fn rtt_deviation_cost(costs: Option<&WeightManager>, tag: &str, value: i64) -> f64 {
+/// `costs` 缺省时权重 = 1.0 → RTT-Deviation-Cost = value。结果转 `time.Duration`
+/// （int64 ns）时对 float64 向零截断，与 Go 正常值域逐位一致（GH #501）。
+///
+/// 非有限/异常输入的显式口径（Go float64→int64 越界转换是实现相关的）：
+/// 负权重或 NaN 结果归 0（`max(0.0)` 吸收 NaN），正溢出饱和到 `i64::MAX`。
+fn rtt_deviation_cost(costs: Option<&WeightManager>, tag: &str, value: i64) -> i64 {
     let w = match costs {
         Some(wm) => wm.get(tag),
         None => 1.0,
     };
-    (value as f64) * w.sqrt().max(0.0)
+    let scaled = (value as f64) * w.sqrt().max(0.0);
+    // Rust `as i64` 对正常值域向零截断；NaN→0、越界饱和（见上方口径）。
+    scaled as i64
 }
 
 /// Baseline 模式枚举。Go 不暴露此枚举；扩展为 Rust-only 三种策略变体。
@@ -291,9 +300,8 @@ impl LeastLoadStrategy {
         }
         let mut count = 0usize;
         for baseline in &self.baselines {
-            let baseline = *baseline as f64;
             for (i, node) in nodes.iter().enumerate().take(available).skip(count) {
-                if node.rtt_deviation_cost >= baseline {
+                if node.rtt_deviation_cost >= *baseline {
                     break;
                 }
                 count = i + 1;
@@ -322,9 +330,9 @@ impl LeastLoadStrategy {
         let mut state = self.ema_state.lock();
         let mut best: Option<(String, f64)> = None;
         for node in nodes {
-            let prev = state.get(&node.tag).copied().unwrap_or(node.rtt_deviation_cost);
-            let new_score =
-                self.ema_alpha * node.rtt_deviation_cost + (1.0 - self.ema_alpha) * prev;
+            let cost = node.rtt_deviation_cost as f64;
+            let prev = state.get(&node.tag).copied().unwrap_or(cost);
+            let new_score = self.ema_alpha * cost + (1.0 - self.ema_alpha) * prev;
             state.insert(node.tag.clone(), new_score);
             if best.as_ref().is_none_or(|(_, b)| new_score < *b) {
                 best = Some((node.tag.clone(), new_score));
@@ -435,7 +443,7 @@ impl BalancingStrategy for LeastLoadStrategy {
 
 #[cfg(test)]
 mod tests {
-    use xray_proto::xray::core::app::observatory::OutboundStatus;
+    use xray_proto::xray::{app::router::StrategyWeight, core::app::observatory::OutboundStatus};
 
     use super::*;
 
@@ -892,6 +900,91 @@ mod tests {
         // 默认 trait 调用走自增 key，不应 panic。
         let _ = s.pick_outbound().unwrap();
         let _ = s.pick_outbound().unwrap();
+    }
+
+    /// GH #501：加权 cost 必须按 Go `time.Duration(float64)` 语义向零截断——
+    /// 权重 0 / 0.25 / 0.5 / 1 / 2 与边界值逐项对齐 Go 结果。权重 0 经
+    /// `WeightManager` 的自动定权语义（非正 value 从命中串取数字）得到。
+    #[test]
+    fn test_weighted_cost_matches_go_duration_truncation() {
+        let wm = |tag: &str, weight: f32| {
+            WeightManager::new(
+                &[StrategyWeight { regexp: false, r#match: tag.into(), value: weight }],
+                1.0,
+            )
+            .unwrap()
+        };
+        let cases: [(f32, &str, i64, i64); 10] = [
+            // (配置权重, 匹配 tag, 原始 ns, 期望截断 ns)
+            (0.0, "tag0", 100, 0), // value<=0 → 自动权重 0
+            (0.25, "tag", 100, 50),
+            (0.5, "tag", 100, 70), // 70.710678… → 70
+            (1.0, "tag", 100, 100),
+            (2.0, "tag", 100, 141),              // 141.421356… → 141
+            (0.5, "tag", 1, 0),                  // 0.707106… → 0
+            (2.0, "tag", 1, 1),                  // 1.414213… → 1
+            (2.0, "tag", 3, 4),                  // 4.242640… → 4
+            (f32::INFINITY, "tag", 0, 0),        // 0 * inf = NaN → 显式 0
+            (f32::INFINITY, "tag", 5, i64::MAX), // 正溢出饱和
+        ];
+        for (weight, tag, value, expected) in cases {
+            let manager = wm(tag, weight);
+            assert_eq!(
+                rtt_deviation_cost(Some(&manager), tag, value),
+                expected,
+                "weight={weight} tag={tag} value={value}"
+            );
+        }
+        // 无 costs 时默认权重 1.0 → cost = value。
+        assert_eq!(rtt_deviation_cost(None, "any", 123), 123);
+    }
+
+    /// GH #501：分数 cost 被 Go 截断成同一整数 duration 时必须打平并落到下一
+    /// 排序键（RTTAverage），而不是保留分数排序。
+    ///
+    /// a: weight 2 → 10 * 1.41421356 = 14.142… → 14；average=10
+    /// b: weight 1 → 14；average=14
+    /// 截断后 cost 平 ⇒ a 以更小 average 胜出；旧 f64 实现会选 b。
+    #[test]
+    fn test_weighted_cost_truncation_ties_and_falls_through_to_average() {
+        let obs = ObservationResult {
+            status: vec![
+                ping_status("a", true, 10, 10, 10, 10, 0),
+                ping_status("b", true, 14, 14, 14, 10, 0),
+            ],
+        };
+        let mut config = cfg(vec![], 1, 0, 0.0);
+        config.costs = vec![StrategyWeight { regexp: false, r#match: "a".into(), value: 2.0 }];
+        let s = LeastLoadStrategy::new(
+            &config,
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
+            Arc::new(FixedObs(obs)),
+        )
+        .unwrap();
+        assert_eq!(s.pick_outbound().unwrap(), "a");
+    }
+
+    /// GH #501：cost / average / fail / all 全打平时落到 Tag 升序（Go leastloadSort
+    /// 最后一个 tie-breaker）——旧 f64 cost 14.142 > 14 会先选 b，截断后平局选 a。
+    #[test]
+    fn test_weighted_cost_truncation_falls_through_to_tag_tiebreak() {
+        let obs = ObservationResult {
+            status: vec![
+                ping_status("a", true, 10, 20, 10, 10, 0),
+                ping_status("b", true, 14, 20, 14, 10, 0),
+            ],
+        };
+        let mut config = cfg(vec![], 1, 0, 0.0);
+        config.costs = vec![StrategyWeight { regexp: false, r#match: "a".into(), value: 2.0 }];
+        let s = LeastLoadStrategy::new(
+            &config,
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
+            Arc::new(FixedObs(obs)),
+        )
+        .unwrap();
+        assert_eq!(s.pick_outbound().unwrap(), "a");
     }
 
     // 防 dead_code 警告

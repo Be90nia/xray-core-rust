@@ -29,6 +29,7 @@
 //! - server 端 inbound（待 dispatcher 接入后做）
 
 pub mod client;
+pub mod dispatch_adapter;
 pub mod dispatcher;
 pub mod error;
 pub mod inbound;
@@ -42,6 +43,7 @@ pub mod socks;
 pub mod uot;
 
 pub use client::{AnytlsClient, AnytlsConn, ClientConfig};
+pub use dispatch_adapter::DispatchUntilLinkClosed;
 pub use dispatcher::{AnytlsConnection, make_dial_fn as make_anytls_dial_fn};
 pub use error::{AnytlsError, Result};
 pub use inbound::AnytlsInboundHandler;
