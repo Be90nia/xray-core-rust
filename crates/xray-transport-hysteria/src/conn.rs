@@ -10,6 +10,7 @@
 //! InterConn 状态机 + UdpSessionManager 的 id 分配 + 清理逻辑。
 
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -738,8 +739,11 @@ pub struct InterConn {
             >,
         >,
     >,
-    /// 关闭回调（清理 UdpSessionManager 中的 entry）。
-    close_fn: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 关闭回调（清理 UdpSessionManager 中的 entry）。返回 future：manager 清理
+    /// hook 需等待会话表锁（GH #239），锁竞争时等待而非 try_lock 丢弃。
+    #[allow(clippy::type_complexity)] // 签名类型即业务语义，抽 type alias 反而更晦涩
+    close_fn:
+        Mutex<Option<Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for InterConn {
@@ -854,14 +858,16 @@ impl InterConn {
         if let Some(tx) = self.recv_tx_close.lock().take() {
             drop(tx);
         }
-        let mut closed = self.closed.lock();
-        if *closed {
-            return Ok(());
+        {
+            let mut closed = self.closed.lock();
+            if *closed {
+                return Ok(());
+            }
+            *closed = true;
         }
-        *closed = true;
-        drop(closed);
-        if let Some(f) = self.close_fn.lock().clone() {
-            f();
+        let hook = self.close_fn.lock().clone();
+        if let Some(f) = hook {
+            f().await;
         }
         Ok(())
     }
@@ -877,7 +883,26 @@ impl InterConn {
 
     /// 设置关闭回调。
     pub fn set_close_fn<F: Fn() + Send + Sync + 'static>(&self, f: F) {
-        *self.close_fn.lock() = Some(Arc::new(f));
+        let f = Arc::new(f);
+        *self.close_fn.lock() = Some(Arc::new(move || {
+            let f = Arc::clone(&f);
+            let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                f();
+            });
+            fut
+        }));
+    }
+
+    /// 设置可等待的关闭回调（manager 会话表清理 hook 用：等锁而非 try_lock 丢弃）。
+    fn set_close_hook<F, Fut>(&self, f: F)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        *self.close_fn.lock() = Some(Arc::new(move || {
+            let fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(f());
+            fut
+        }));
     }
 
     /// 投递一个 datagram 到接收 channel（对应 Go `udpSessionManager.feed`）。
@@ -962,6 +987,8 @@ impl Drop for InterConn {
 ///
 /// 每个 QUIC conn 一个 manager，接收 datagram → 按 session id 路由到 InterConn。
 pub struct UdpSessionManager {
+    /// 会话表锁。临界区均为同步短操作、绝不跨 await 持锁——session close hook
+    /// 会等待此锁移除表项（GH #239），若持锁 await 将死锁。
     inner: Arc<TokioMutex<UdpSessionInner>>,
     /// 本连接全部 session 共享的接收队列字节预算（GH #218，读数见
     /// [`UdpSessionManager::queue_budget`]）。
@@ -1102,7 +1129,7 @@ impl UdpSessionManager {
                     continue;
                 }
                 let id = u32::from_be_bytes([datagram[0], datagram[1], datagram[2], datagram[3]]);
-                run_inner.lock().await.feed(id, datagram, run_local, run_remote);
+                run_inner.lock().await.feed(&run_inner, id, datagram, run_local, run_remote);
             }
             // bd w06sd(d)：锁内只 drain，逐个 close 在锁外做（原实现持锁跨 N 次 await）。
             let sessions: Vec<_> = {
@@ -1140,6 +1167,26 @@ impl UdpSessionManager {
                 .map(|(id, s)| (*id, Arc::clone(s)))
                 .collect(),
         )
+    }
+
+    /// 给 session 安装 manager 会话表移除 hook。
+    ///
+    /// GH #239：等锁而非 try_lock 丢弃；GH #219：按身份（Weak→ptr_eq）仅移除自己，
+    /// Weak 同时避免 manager↔session 引用环。
+    fn install_removal_close_hook(sess: &Arc<InterConn>, inner: &Arc<TokioMutex<UdpSessionInner>>) {
+        let weak_inner = Arc::downgrade(inner);
+        let weak_sess = Arc::downgrade(sess);
+        let id = sess.id();
+        sess.set_close_hook(move || {
+            let weak_inner = weak_inner.clone();
+            let weak_sess = weak_sess.clone();
+            async move {
+                let (Some(inner), Some(sess)) = (weak_inner.upgrade(), weak_sess.upgrade()) else {
+                    return;
+                };
+                let _ = UdpSessionManager::remove_if_identical(&inner, id, &sess).await;
+            }
+        });
     }
 
     /// 仅当表项仍是快照里的**同一个** session（同一 `Arc`）才移除。
@@ -1186,14 +1233,7 @@ impl UdpSessionManager {
             let conn = Arc::clone(&conn_for_write);
             Box::pin(async move { conn.send_datagram(payload).await })
         });
-        let inner_for_close = Arc::clone(&self.inner);
-        let id_for_close = id;
-        sess.set_close_fn(move || {
-            // ponytail: 在 close_fn 中 try_lock，避免循环死锁
-            if let Ok(mut g) = inner_for_close.try_lock() {
-                g.sessions.remove(&id_for_close);
-            }
-        });
+        Self::install_removal_close_hook(&sess, &self.inner);
         g.sessions.insert(id, Arc::clone(&sess));
         Ok(sess)
     }
@@ -1225,7 +1265,14 @@ impl UdpSessionManager {
 }
 
 impl UdpSessionInner {
-    fn feed(&mut self, id: u32, datagram: Bytes, local: SocketAddr, remote: SocketAddr) {
+    fn feed(
+        &mut self,
+        inner: &Arc<TokioMutex<UdpSessionInner>>,
+        id: u32,
+        datagram: Bytes,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) {
         // 已存在的 session：投递（slice(4..) 剥 session id 前缀，零拷贝）
         if let Some(sess) = self.sessions.get(&id) {
             sess.feed(datagram.slice(4..));
@@ -1262,6 +1309,7 @@ impl UdpSessionInner {
                 Box::pin(async move { conn.send_datagram(payload).await })
             });
         }
+        UdpSessionManager::install_removal_close_hook(&sess, inner);
         sess.feed(datagram.slice(4..));
         self.sessions.insert(id, Arc::clone(&sess));
         if let Some(f) = on_new {
@@ -1484,6 +1532,231 @@ mod tests {
         assert_eq!(mgr.session_count().await, 2);
     }
 
+    /// GH #239 公开 API 行为探针：start() 泵喂 datagram 建会话 + 并发多次 close，
+    /// 会话最终从表移除（不依赖 idle 超时）。
+    #[tokio::test]
+    async fn public_api_concurrent_close_removes_session_eventually() {
+        struct ScriptedConn {
+            local: SocketAddr,
+            remote: SocketAddr,
+            rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>>,
+        }
+        impl QuicConn for ScriptedConn {
+            fn send_datagram(
+                &self,
+                _data: Bytes,
+            ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn receive_datagram(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = std::io::Result<Bytes>> + Send>> {
+                let rx = Arc::clone(&self.rx);
+                Box::pin(async move {
+                    match rx.lock().await.recv().await {
+                        Some(d) => Ok(d),
+                        None => std::future::pending::<std::io::Result<Bytes>>().await,
+                    }
+                })
+            }
+
+            fn close_with_error(&self, _code: u64, _reason: &str) {}
+
+            fn local_addr(&self) -> SocketAddr {
+                self.local
+            }
+
+            fn remote_addr(&self) -> SocketAddr {
+                self.remote
+            }
+        }
+
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let (dg_tx, dg_rx) = mpsc::unbounded_channel::<Bytes>();
+        let conn: Arc<dyn QuicConn> =
+            Arc::new(ScriptedConn { local, remote, rx: Arc::new(tokio::sync::Mutex::new(dg_rx)) });
+        let (sess_tx, mut sess_rx) = mpsc::unbounded_channel::<Arc<InterConn>>();
+        let mgr = UdpSessionManager::new(
+            Duration::from_secs(3600),
+            Some(Arc::new(move |s| {
+                let _ = sess_tx.send(s);
+            })),
+        );
+        mgr.start(Arc::clone(&conn), local, remote).await;
+
+        dg_tx.send(Bytes::from_static(&[0, 0, 0, 7, 0xAA])).unwrap();
+        let sess = sess_rx.recv().await.expect("datagram pump 建会话");
+        assert_eq!(mgr.session_count().await, 1);
+
+        let mut closes = Vec::new();
+        for _ in 0..4 {
+            let s = Arc::clone(&sess);
+            closes.push(tokio::spawn(async move { s.close().await }));
+        }
+        for c in closes {
+            c.await.unwrap().unwrap();
+        }
+
+        let removed = tokio::time::timeout(Duration::from_secs(1), async {
+            while mgr.session_count().await != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(removed.is_ok(), "并发 close 后会话最终必须出表（不等 idle 超时）");
+        mgr.close_all().await;
+    }
+
+    /// GH #239：close 回调不得在 manager 锁竞争时静默放弃——持锁期间 close，
+    /// 锁释放后条目必须被移除（不等 idle 超时）。
+    #[tokio::test]
+    async fn close_under_contended_manager_lock_removes_session_promptly() {
+        let local: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let conn: Arc<dyn QuicConn> =
+            Arc::new(NoopConn { local, remote, sent: parking_lot::Mutex::new(Vec::new()) });
+        let mgr = UdpSessionManager::new(Duration::from_secs(3600), None);
+        let sess = mgr.create_session(Arc::clone(&conn), local, remote).await.unwrap();
+        assert_eq!(mgr.session_count().await, 1);
+
+        // 确定性地占住 manager 锁，同时让 close 跑到回调处
+        let g = mgr.inner.lock().await;
+        let s = Arc::clone(&sess);
+        let close = tokio::spawn(async move { s.close().await.unwrap() });
+        tokio::task::yield_now().await;
+        drop(g);
+
+        tokio::time::timeout(Duration::from_secs(1), close).await.expect("close 不得挂起").unwrap();
+        assert_eq!(mgr.session_count().await, 0, "锁释放后条目必须及时移除（不等 idle 超时）");
+    }
+
+    /// GH #239 / #219：陈旧 close 回调只移除自己（按身份校验），不得删掉同 id 新会话。
+    #[tokio::test]
+    async fn stale_close_callback_does_not_remove_replacement_session() {
+        let local: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let conn: Arc<dyn QuicConn> =
+            Arc::new(NoopConn { local, remote, sent: parking_lot::Mutex::new(Vec::new()) });
+        let mgr = UdpSessionManager::new(Duration::from_secs(3600), None);
+        let old = mgr.create_session(Arc::clone(&conn), local, remote).await.unwrap();
+        let id = old.id();
+
+        // 旧会话已被移出表、同 id 新会话顶替（ABA）
+        let replacement = Arc::new(InterConn::new(local, remote, id, UDP_MESSAGE_CHAN_SIZE));
+        {
+            let mut g = mgr.inner.lock().await;
+            g.sessions.insert(id, Arc::clone(&replacement));
+        }
+
+        // 旧会话的延迟 close 回调此刻才跑：身份不匹配 ⇒ 不得移除替换会话
+        old.close().await.unwrap();
+        assert_eq!(mgr.session_count().await, 1);
+        let live = mgr.inner.lock().await.sessions.get(&id).cloned().expect("新会话仍在表内");
+        assert!(Arc::ptr_eq(&live, &replacement), "陈旧 close 回调不得移除替换会话");
+    }
+
+    /// GH #239：server 路径会话 close 后立即出表，同 id 可建全新会话。
+    #[tokio::test]
+    async fn server_session_close_removes_entry_and_allows_id_reuse() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Arc<InterConn>>();
+        let mgr = UdpSessionManager::new(
+            Duration::from_secs(3600),
+            Some(Arc::new(move |s| {
+                let _ = tx.send(s);
+            })),
+        );
+        {
+            let mut g = mgr.inner.lock().await;
+            g.feed(&mgr.inner, 7, Bytes::from_static(&[0, 0, 0, 7, 0xAA]), local, remote);
+        }
+        let first = rx.recv().await.unwrap();
+        assert_eq!(mgr.session_count().await, 1);
+
+        first.close().await.unwrap();
+        assert_eq!(mgr.session_count().await, 0, "server 会话 close 后必须从表中移除");
+
+        // 同 id 新会话可重新建立并正常收包
+        {
+            let mut g = mgr.inner.lock().await;
+            g.feed(&mgr.inner, 7, Bytes::from_static(&[0, 0, 0, 7, 0xBB]), local, remote);
+        }
+        let second = rx.recv().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second), "同 id 关闭后应建全新会话");
+        let mut buf = [0u8; 8];
+        let n = second.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], &[0xBB]);
+    }
+
+    /// GH #239：close 成功后会话上限名额立即归还。
+    #[tokio::test]
+    async fn close_returns_session_cap_slot_immediately() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let mgr = UdpSessionManager::new(Duration::from_secs(3600), None);
+        let last_id = MAX_UDP_SESSIONS as u32 - 1;
+        {
+            let mut g = mgr.inner.lock().await;
+            for id in 0..last_id {
+                g.sessions.insert(id, Arc::new(InterConn::new(local, remote, id, 1)));
+            }
+            g.feed(&mgr.inner, last_id, Bytes::from_static(&[0, 0, 0, 0, 0x01]), local, remote);
+        }
+        assert_eq!(mgr.session_count().await, MAX_UDP_SESSIONS);
+        let filled =
+            mgr.inner.lock().await.sessions.get(&last_id).cloned().expect("上限占满的最后一条");
+        {
+            let mut g = mgr.inner.lock().await;
+            g.feed(&mgr.inner, last_id + 1, Bytes::from_static(&[0, 0, 0, 0, 0x02]), local, remote);
+        }
+        assert_eq!(mgr.dropped_over_cap().await, 1, "满表时新 id 被丢弃");
+
+        filled.close().await.unwrap();
+        assert_eq!(mgr.session_count().await, MAX_UDP_SESSIONS - 1, "close 立即释放名额");
+
+        {
+            let mut g = mgr.inner.lock().await;
+            g.feed(&mgr.inner, last_id + 1, Bytes::from_static(&[0, 0, 0, 0, 0x02]), local, remote);
+        }
+        assert_eq!(mgr.session_count().await, MAX_UDP_SESSIONS, "名额归还后新会话可建立");
+        assert_eq!(mgr.dropped_over_cap().await, 1, "成功建立不计丢包");
+    }
+
+    /// GH #239：close 与 idle 清理并发竞争时表最终为空（恰有一次真正移除）。
+    #[tokio::test]
+    async fn close_and_idle_cleanup_race_ends_empty() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let mgr = UdpSessionManager::new(Duration::from_secs(3600), None);
+        {
+            let mut g = mgr.inner.lock().await;
+            g.feed(&mgr.inner, 7, Bytes::from_static(&[0, 0, 0, 7, 0xA1]), local, remote);
+        }
+        let sess = mgr.inner.lock().await.sessions.get(&7).cloned().expect("id 7 在表内");
+
+        let (closed, _removed) = tokio::join!(
+            sess.close(),
+            UdpSessionManager::remove_if_identical(&mgr.inner, 7, &sess),
+        );
+        closed.unwrap();
+        // 两条路径按身份移除同一表项：先到者移除，另一条无操作；最终表为空
+        assert_eq!(mgr.session_count().await, 0);
+
+        // 旧会话已关闭；同 id 新会话不受影响
+        {
+            let mut g = mgr.inner.lock().await;
+            g.feed(&mgr.inner, 7, Bytes::from_static(&[0, 0, 0, 7, 0xB2]), local, remote);
+        }
+        let live = mgr.inner.lock().await.sessions.get(&7).cloned().expect("新会话在表内");
+        assert!(!Arc::ptr_eq(&live, &sess));
+        let mut buf = [0u8; 8];
+        let n = live.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], &[0xB2]);
+    }
+
     #[tokio::test]
     async fn server_feed_path_creates_session_with_write_fn() {
         // server 路径：未知 id 的 datagram → 自动建 session + on_new_session 回调，
@@ -1504,7 +1777,7 @@ mod tests {
         // 模拟 client 上行 datagram：[id=7 BE][body...]
         {
             let mut g = mgr.inner.lock().await;
-            g.feed(7, Bytes::from_static(&[0, 0, 0, 7, 0xAA, 0xBB]), local, remote);
+            g.feed(&mgr.inner, 7, Bytes::from_static(&[0, 0, 0, 7, 0xAA, 0xBB]), local, remote);
         }
         let sess = rx.recv().await.expect("on_new_session fired");
         assert_eq!(sess.id(), 7);
@@ -1565,7 +1838,7 @@ mod tests {
         {
             let mut g = mgr.inner.lock().await;
             for id in over_id..over_id + 2 {
-                g.feed(id, Bytes::from_static(&[0, 0, 0, 0, 0xEE]), local, remote);
+                g.feed(&mgr.inner, id, Bytes::from_static(&[0, 0, 0, 0, 0xEE]), local, remote);
             }
         }
         assert_eq!(mgr.session_count().await, MAX_UDP_SESSIONS, "超限不得扩表");
@@ -1576,7 +1849,7 @@ mod tests {
             { mgr.inner.lock().await.sessions.get(&7).cloned().expect("id 7 在表内") };
         {
             let mut g = mgr.inner.lock().await;
-            g.feed(7, Bytes::from_static(&[0, 0, 0, 7, 0xAA, 0xBB]), local, remote);
+            g.feed(&mgr.inner, 7, Bytes::from_static(&[0, 0, 0, 7, 0xAA, 0xBB]), local, remote);
         }
         let mut buf = [0u8; 8];
         let n = existing.read(&mut buf).await.unwrap();
@@ -1912,7 +2185,7 @@ mod tests {
         let mgr = UdpSessionManager::new(Duration::ZERO, None);
         {
             let mut g = mgr.inner.lock().await;
-            g.feed(7, Bytes::from_static(&[0, 0, 0, 7, 0xA1]), local, remote);
+            g.feed(&mgr.inner, 7, Bytes::from_static(&[0, 0, 0, 7, 0xA1]), local, remote);
         }
         std::thread::sleep(Duration::from_millis(2));
 
@@ -1926,7 +2199,7 @@ mod tests {
         mgr.inner.lock().await.sessions.remove(&id);
         {
             let mut g = mgr.inner.lock().await;
-            g.feed(7, Bytes::from_static(&[0, 0, 0, 7, 0xB2]), local, remote);
+            g.feed(&mgr.inner, 7, Bytes::from_static(&[0, 0, 0, 7, 0xB2]), local, remote);
         }
 
         // 恢复清理：id 相同但身份不同 ⇒ 不得移除新会话

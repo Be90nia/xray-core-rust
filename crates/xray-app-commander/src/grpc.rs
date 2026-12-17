@@ -396,7 +396,8 @@ impl StatsServiceImpl {
 fn stats_status(e: xray_app_stats::command::StatsCommandError) -> Status {
     use xray_app_stats::command::StatsCommandError;
     match e {
-        StatsCommandError::NotFound(n) => Status::not_found(n),
+        // Go 文案：status.Error(codes.NotFound, request.Name+" not found.")
+        StatsCommandError::NotFound(n) => Status::not_found(format!("{n} not found.")),
         StatsCommandError::Internal(m) => Status::internal(m),
     }
 }
@@ -1141,6 +1142,46 @@ mod tests {
         assert!(resp.is_err());
         let err = resp.unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(err.message(), "nope not found.");
+    }
+
+    /// GH #362：缺 OnlineMap 的错误消息与 Go 同文案（`<name> not found.`）。
+    #[tokio::test]
+    async fn stats_get_stats_online_not_found_keeps_go_message() {
+        let svc = StatsServiceImpl::new(stats_backend());
+        let err = svc
+            .get_stats_online(Request::new(pstats::GetStatsRequest {
+                name: "missing.online".into(),
+                reset: false,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(err.message(), "missing.online not found.");
+    }
+
+    /// GH #362：GetStatsOnlineIpList 缺 OnlineMap 同样返回 Go 同文案。
+    #[tokio::test]
+    async fn stats_get_stats_online_ip_list_not_found_keeps_go_message() {
+        let svc = StatsServiceImpl::new(stats_backend());
+        let err = svc
+            .get_stats_online_ip_list(Request::new(pstats::GetStatsRequest {
+                name: "missing.online.ip".into(),
+                reset: false,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(err.message(), "missing.online.ip not found.");
+    }
+
+    /// GH #362：其他 Internal 错误消息保持原样。
+    #[test]
+    fn stats_status_internal_unchanged() {
+        let status =
+            stats_status(xray_app_stats::command::StatsCommandError::Internal("boom".into()));
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "boom");
     }
 
     #[tokio::test]
