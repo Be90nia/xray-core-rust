@@ -237,6 +237,7 @@ fn parse_network_list(v: &serde_json::Value) -> Result<Vec<Network>, PluginError
         .map(|name| match name {
             "tcp" => Ok(Network::Tcp),
             "udp" => Ok(Network::Udp),
+            "unix" => Ok(Network::Unix),
             other => Err(section_err(&format!("未知 network: {other}"))),
         })
         .collect()
@@ -335,6 +336,10 @@ mod tests {
         let alias = parse_config_section(&json!({"settings": {"allowed_network": ["udp"]}}))
             .expect("allowed_network 别名");
         assert_eq!(alias.allowed_networks, vec![Network::Udp]);
+
+        let unix =
+            parse_config_section(&json!({"settings": {"network": "tcp,unix"}})).expect("unix 网络");
+        assert_eq!(unix.allowed_networks, vec![Network::Tcp, Network::Unix]);
     }
 
     #[test]

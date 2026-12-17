@@ -251,12 +251,21 @@ pub(crate) static INBOUND_CTORS: &[(&str, InboundCtor)] = &[
     // Go 注册名是 `dokodemo-door`（infra/conf/dokodemo.go + proxy/dokodemo 的
     // ProtocolName），配置按 Go 文档写 `dokodemo-door`——只留 `dokodemo` 键会
     // 使整条入站落到「未支持协议」被静默跳过；两个键都收。
-    ("inbound:dokodemo-door", tcp(inbound::dokodemo_entry)),
-    ("inbound:dokodemo", tcp(inbound::dokodemo_entry)),
+    (
+        "inbound:dokodemo-door",
+        ctor(inbound::dokodemo_entry, true, Some(inbound::unix_dokodemo_serve), None),
+    ),
+    (
+        "inbound:dokodemo",
+        ctor(inbound::dokodemo_entry, true, Some(inbound::unix_dokodemo_serve), None),
+    ),
     // Go 老式别名：`"tunnel"` 与 `"dokodemo-door"` 在 inboundConfigLoader 里指向
     // 同一个 DokodemoConfig（Go 26.10.17 `infra/conf/xray.go:29-30`）。少这个键
     // 会让 Go 合法配置在装配期未命中 ⇒ 整配置拒启（o91s4 语义）。
-    ("inbound:tunnel", tcp(inbound::dokodemo_entry)),
+    (
+        "inbound:tunnel",
+        ctor(inbound::dokodemo_entry, true, Some(inbound::unix_dokodemo_serve), None),
+    ),
     (
         "inbound:shadowsocks",
         ctor(

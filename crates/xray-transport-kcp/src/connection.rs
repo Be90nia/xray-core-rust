@@ -1058,6 +1058,33 @@ mod tests {
         assert_eq!(conn.state(), State::PeerClosed);
     }
 
+    /// GH #588 对拍：未知 cmd 按 Go `Input` 的 CmdOnly 分支处理——不改状态，
+    /// 但更新窗口（receiving_next 清发送窗）与 ACK 队列（sending_next 清待确认）。
+    #[test]
+    fn input_unknown_cmd_updates_window_and_acks_like_go() {
+        let (conn, _) = make_connection(1);
+        let data = make_data(1, 0, b"x");
+        conn.input(vec![SegmentKind::Data(data)]);
+        assert!(conn.inner.receiving_worker.update_necessary(), "收到数据后应有待发 ACK");
+
+        conn.write(b"hello").unwrap();
+        assert!(!conn.inner.sending_worker.is_empty(), "写入后发送窗有待确认段");
+
+        let mut cmd = make_cmd(1, Command::Unknown(99));
+        cmd.sending_next = 1;
+        cmd.receiving_next = 1;
+        cmd.peer_rto = 555;
+        conn.input(vec![SegmentKind::Cmd(cmd)]);
+
+        assert_eq!(conn.state(), State::Active, "未知 cmd 不得触发 Terminate 状态迁移");
+        assert!(
+            !conn.inner.receiving_worker.update_necessary(),
+            "sending_next 必须清空已确认的 ACK 队列"
+        );
+        assert!(conn.inner.sending_worker.is_empty(), "receiving_next 必须推进并释放发送窗");
+        assert_eq!(conn.inner.sending_worker.first_unacknowledged(), 1);
+    }
+
     #[test]
     fn ping_writes_cmd_only_segment() {
         let (conn, writer) = make_connection(7);

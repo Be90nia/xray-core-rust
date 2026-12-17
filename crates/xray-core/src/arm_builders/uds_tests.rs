@@ -39,6 +39,9 @@ fn settings_for(kind: &str) -> serde_json::Value {
         "vmess" => json!({"clients": [{"id": UUID}]}),
         "trojan" => json!({"clients": [{"password": "udspw"}]}),
         "shadowsocks" => json!({"method": "aes-256-gcm", "password": "udspw"}),
+        "dokodemo" | "dokodemo-door" | "tunnel" => {
+            json!({"address": "127.0.0.1", "port": 9, "network": "tcp"})
+        },
         _ => json!({}),
     }
 }
@@ -66,13 +69,15 @@ async fn uds_table_forms_spawn_and_listen() {
     let _ = xray_transport_websocket::register::register_unix_listener();
     let ohm = freedom_ohm();
     let ws = json!({"network": "ws", "security": "none", "wsSettings": {"path": "/ws"}});
-    // 5 个裸流形态（uds_stream）+ 4 个 transport 形态（uds_transport，走 ws）。
-    let cases: [(&str, &str, Option<serde_json::Value>); 9] = [
+    // 6 个裸流形态（uds_stream，含 dokodemo GH #586）+ 4 个 transport 形态（uds_transport，走
+    // ws）。
+    let cases: [(&str, &str, Option<serde_json::Value>); 10] = [
         ("socks", "stream", None),
         ("vless", "stream", None),
         ("vmess", "stream", None),
         ("trojan", "stream", None),
         ("shadowsocks", "stream", None),
+        ("dokodemo-door", "stream", None),
         ("vless", "transport", Some(ws.clone())),
         ("vmess", "transport", Some(ws.clone())),
         ("trojan", "transport", Some(ws.clone())),

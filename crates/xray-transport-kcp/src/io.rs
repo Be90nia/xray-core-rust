@@ -58,10 +58,29 @@ mod tests {
         assert!(reader.read(&[1u8]).is_empty());
     }
 
+    /// 未知 cmd 但 CmdOnly body 不足 12 字节 → Go `CmdOnlySegment.parse` 拒绝。
     #[test]
-    fn invalid_cmd_returns_empty() {
+    fn short_cmd_only_body_returns_empty() {
         let reader = KCPPacketReader::new();
         assert!(reader.read(&[0, 1, 99, 0]).is_empty());
+    }
+
+    /// 未知 cmd + 完整 12 字节 body：Go `ReadSegment` default 分支按 CmdOnly 接受
+    /// （GH #588 网格：Rust 旧实现刻意拒绝，现对齐 Go）。
+    #[test]
+    fn unknown_cmd_with_full_body_is_accepted_as_cmd_only() {
+        let mut pkt = vec![0u8; 16];
+        pkt[0..2].copy_from_slice(&9u16.to_be_bytes());
+        pkt[2] = 99;
+        pkt[4..8].copy_from_slice(&1u32.to_be_bytes());
+        pkt[8..12].copy_from_slice(&2u32.to_be_bytes());
+        pkt[12..16].copy_from_slice(&3u32.to_be_bytes());
+
+        let reader = KCPPacketReader::new();
+        let segs = reader.read(&pkt);
+        assert_eq!(segs.len(), 1, "未知 cmd 必须按 CmdOnly 接受");
+        assert_eq!(segs[0].conversation(), 9);
+        assert_eq!(segs[0].command(), Command::Unknown(99));
     }
 
     #[test]
@@ -117,7 +136,7 @@ mod tests {
 
         let mut bad = vec![0u8; 18];
         bad[0..2].copy_from_slice(&1u16.to_be_bytes());
-        bad[2] = Command::Data as u8;
+        bad[2] = Command::Data.as_u8();
 
         let reader = KCPPacketReader::new();
         assert_eq!(reader.read(&bad).len(), 0, "仅 14 字节零长头：整包丢弃");

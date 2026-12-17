@@ -28,10 +28,11 @@ use xray_transport::{connection::Connection as _, system_listener::InboundTcpLis
 
 use crate::{
     inbound::{
-        DokodemoTcpOptions, HysteriaTcpDispatch, InboundRuntime, PeekAhead, SpawnAtShutdown as _,
-        SsInboundMode, bind_ss_udp, build_tls_acceptor, build_trojan_fallbacks, build_trojan_users,
-        build_trojan_validator_shared, build_vless_decryption, build_vless_fallbacks,
-        build_vless_validator, build_vmess_validator, handshake_timeout_for, inbound_tcpmask,
+        DokodemoConnMeta, DokodemoTcpOptions, HysteriaTcpDispatch, InboundRuntime, PeekAhead,
+        SpawnAtShutdown as _, SsInboundMode, bind_ss_udp, build_tls_acceptor,
+        build_trojan_fallbacks, build_trojan_users, build_trojan_validator_shared,
+        build_vless_decryption, build_vless_fallbacks, build_vless_validator,
+        build_vmess_validator, handle_dokodemo_conn, handshake_timeout_for, inbound_tcpmask,
         inbound_udpmask, is_transport_listener_protocol, parse_anytls_tls_acceptor,
         parse_blackhole_inbound_response, parse_dns_inbound_config, parse_dokodemo_settings,
         parse_freedom_inbound_dest, parse_http_config, parse_hysteria_inbound_config,
@@ -1442,6 +1443,85 @@ pub(crate) fn unix_trojan_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<Unix
                     .await;
                 })
                 .at_shutdown("trojan (uds) conn");
+        })
+    })))
+}
+
+/// UDS 裸流协议的 bind 前校验（必须早于 `listen_unix_system`，失败不得留下 socket 文件）。
+///
+/// 目前仅 dokodemo 有前置条件：UDP-only 配置在 Go 不创建 unix worker（`Network()`
+/// 只含 UDP，无 UNIX），必须在 bind 前显式拒绝（GH #586）。
+pub(crate) fn preflight_unix_stream(ib: &BuiltInbound) -> std::io::Result<()> {
+    if matches!(ib.entry.kind.as_str(), "dokodemo-door" | "dokodemo" | "tunnel") {
+        let settings = parse_dokodemo_settings(&ib.entry.data)?;
+        if !settings.allow_tcp && !settings.allow_unix {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "uds inbound '{}': dokodemo network excludes unix/tcp stream (UDP-only config creates no unix listener)",
+                    ib.tag
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// dokodemo over UDS 裸流：Go `DokodemoDoor.Network()` 在 TCP 放行时附带 UNIX，
+/// `Process` 把 `Network_UNIX` 映射为 `Network_TCP`（GH #586）。目标解析 /
+/// TLS-SNI / AccessContext / dispatcher 与 TCP 路径共用 [`handle_dokodemo_conn`]。
+pub(crate) fn unix_dokodemo_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<UnixServe> {
+    let UnixInboundCtx { ib, listener, handler, plugin_ctx, listen, .. } = ctx;
+    preflight_unix_stream(ib)?;
+    let settings = parse_dokodemo_settings(&ib.entry.data)?;
+    let opts = DokodemoTcpOptions {
+        dest: settings.dest.clone(),
+        port_map: settings.port_map,
+        follow_redirect: settings.follow_redirect,
+        tls: build_tls_acceptor(ib.stream_settings_json.as_ref())?,
+        user_level: settings.user_level,
+    };
+    tracing::info!(
+        tag = %ib.tag,
+        path = %listen,
+        dest = ?opts.dest,
+        follow_redirect = opts.follow_redirect,
+        tls = opts.tls.is_some(),
+        "dokodemo TCP (uds) inbound listening"
+    );
+    let access_base = xray_app_dispatcher::AccessContext {
+        inbound_name: "dokodemo-door".to_string(),
+        level: opts.user_level,
+        ..xray_app_dispatcher::AccessContext::default()
+    };
+    Ok(Box::pin(serve_unix_listener(listener, {
+        let handler = Arc::clone(&handler);
+        Arc::new(move |conn| {
+            let handler = Arc::clone(&handler);
+            let opts = opts.clone();
+            let access_base = access_base.clone();
+            let task_ctx = Arc::clone(&plugin_ctx);
+            plugin_ctx
+                .spawn(async move {
+                    let _ctx = task_ctx;
+                    // Go `UnixConnWrapper.RemoteAddr` = 0.0.0.0:0（UDS 无 TCP 源地址）。
+                    let peer = conn.remote_addr().ok().flatten().unwrap_or_else(uds_fallback_addr);
+                    let access = xray_app_dispatcher::AccessContext {
+                        from: peer.to_string(),
+                        ..access_base
+                    };
+                    // UDS 无 host:port 本地地址（Go SplitHostPort 失败）：不参与
+                    // port_map 端口映射与本地端口回填；followRedirect 无原始目标。
+                    handle_dokodemo_conn(
+                        conn,
+                        DokodemoConnMeta { local_ip: None, local_port: None, original_dst: None },
+                        opts,
+                        access,
+                        handler,
+                    )
+                    .await;
+                })
+                .at_shutdown("dokodemo (uds) conn");
         })
     })))
 }

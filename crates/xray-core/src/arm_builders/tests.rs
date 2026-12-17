@@ -261,22 +261,24 @@ fn arm_lookup_inbound_table_is_complete() {
             "{protocol}: table must map to the expected adapter"
         );
     }
-    // UDS 形态槽（bd 7y07s）：裸流 5 协议 / transport 4 协议——原
-    // `UDS_SUPPORTED_PROTOCOLS` 白名单与两处 inline match 的真源。
-    let uds_streams: Vec<&str> = ["socks", "vless", "vmess", "trojan", "shadowsocks"]
-        .into_iter()
-        .filter(|p| lookup_inbound_builder(p).expect("key").uds_stream.is_some())
-        .collect();
-    assert_eq!(uds_streams, ["socks", "vless", "vmess", "trojan", "shadowsocks"]);
+    // UDS 形态槽（bd 7y07s）：裸流 5 协议 + dokodemo（GH #586）/ transport 4 协议——
+    // 原 `UDS_SUPPORTED_PROTOCOLS` 白名单与两处 inline match 的真源。
+    let uds_streams: Vec<&str> =
+        ["socks", "vless", "vmess", "trojan", "shadowsocks", "dokodemo", "dokodemo-door", "tunnel"]
+            .into_iter()
+            .filter(|p| lookup_inbound_builder(p).expect("key").uds_stream.is_some())
+            .collect();
+    assert_eq!(
+        uds_streams,
+        ["socks", "vless", "vmess", "trojan", "shadowsocks", "dokodemo", "dokodemo-door", "tunnel"]
+    );
     let uds_transports: Vec<&str> = ["vless", "vmess", "trojan", "shadowsocks"]
         .into_iter()
         .filter(|p| lookup_inbound_builder(p).expect("key").uds_transport.is_some())
         .collect();
     assert_eq!(uds_transports, ["vless", "vmess", "trojan", "shadowsocks"]);
     // 其余协议无 UDS 形态（UDS 入口据此显式 Unsupported，不静默回落 TCP）。
-    for protocol in
-        ["mixed", "http", "dokodemo", "dokodemo-door", "anytls", "tuic", "hysteria", "dns"]
-    {
+    for protocol in ["mixed", "http", "anytls", "tuic", "hysteria", "dns"] {
         let ctor = lookup_inbound_builder(protocol).expect("key");
         assert!(
             ctor.uds_stream.is_none() && ctor.uds_transport.is_none(),

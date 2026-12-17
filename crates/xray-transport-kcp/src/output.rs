@@ -166,7 +166,7 @@ mod tests {
         let bytes = collect.collected();
         assert_eq!(bytes.len(), seg.byte_size());
         assert_eq!(u16::from_be_bytes([bytes[0], bytes[1]]), 42);
-        assert_eq!(bytes[2], Command::Ping as u8);
+        assert_eq!(bytes[2], Command::Ping.as_u8());
     }
 
     #[test]

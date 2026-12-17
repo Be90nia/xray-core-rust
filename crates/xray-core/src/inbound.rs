@@ -1726,10 +1726,12 @@ fn resolve_dokodemo_tcp_dest(
     }
     // follow_redirect=false：rewrite 缺省回填（Go dokodemo.go:86-100）：
     // address → 本机回环（依监听地址族选 v4/v6），port → 本地监听端口。
-    let mut dest = opts
-        .dest
-        .clone()
-        .unwrap_or_else(|| Destination::tcp(loopback_addr(local_ip), Port::new(0)));
+    // Go `Process` 把 UNIX 流映射为 TCP 后再构造 dest；`network: "udp,unix"` 时
+    // parse 出的 dest 是 UDP，流路径必须强制回 TCP。
+    let mut dest = opts.dest.clone().map_or_else(
+        || Destination::tcp(loopback_addr(local_ip), Port::new(0)),
+        |d| Destination::tcp(d.address().clone(), d.port()),
+    );
     if dest.port().value() == 0 {
         if let Some(lp) = local_port {
             dest = Destination::tcp(dest.address().clone(), Port::new(lp));
@@ -1761,6 +1763,85 @@ fn loopback_addr(local_ip: Option<std::net::IpAddr>) -> Address {
     match local_ip {
         Some(std::net::IpAddr::V6(_)) => Address::IPv6(std::net::Ipv6Addr::LOCALHOST),
         _ => Address::IPv4(std::net::Ipv4Addr::LOCALHOST),
+    }
+}
+
+/// 连接元数据：目标解析所需的本地地址 / Linux 原始目标。
+pub(crate) struct DokodemoConnMeta {
+    pub(crate) local_ip: Option<std::net::IpAddr>,
+    pub(crate) local_port: Option<u16>,
+    pub(crate) original_dst: Option<SocketAddr>,
+}
+
+/// 处理一条 dokodemo 流连接（TCP / UDS 共用）：TLS（含 SNI 覆盖）→ 目标解析 →
+/// Link 拼装 → dispatch（Go `DokodemoDoor.Process`）。
+///
+/// UDS 连接由 [`crate::arm_builders::inbound::unix_dokodemo_serve`] 以同一路径喂入
+/// （Go `Network_UNIX` 在 `Process` 内映射为 `Network_TCP`，GH #586）。
+pub(crate) async fn handle_dokodemo_conn<S>(
+    stream: S,
+    meta: DokodemoConnMeta,
+    opts: DokodemoTcpOptions,
+    access: xray_app_dispatcher::AccessContext,
+    handler: Arc<dyn DispatchHandler>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + InboundConnMeta + Send + 'static,
+{
+    if let Some(acc) = opts.tls.clone() {
+        // TLS 握手首包（ClientHello）读超时：静默连接占位防护
+        // （Go SessionDefault Timeouts.Handshake=60s 同源）。
+        match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, acc.accept(stream)).await {
+            Ok(Ok(tls_stream)) => {
+                // SNI 覆盖：握手完成后的 ClientHello server_name
+                // （rustls ServerConnection::server_name / btls SslRef::servername）。
+                let sni = tls_stream.server_name();
+                match resolve_dokodemo_tcp_dest(
+                    &opts,
+                    meta.local_ip,
+                    meta.local_port,
+                    meta.original_dst,
+                    sni,
+                ) {
+                    Some(dest) => {
+                        let readbuf = tls_stream.readbuf_size();
+                        let (read_half, write_half) = tokio::io::split(tls_stream);
+                        // bd 2bw8f：按入站 TLS 报告容量建读器（rustls 64K / btls 16K）。
+                        let link = Link::new(
+                            new_reader_with_capacity(read_half, readbuf),
+                            new_writer(write_half),
+                        );
+                        let _ = handler.dispatch_with_access(&dest, link, access).await;
+                    },
+                    None => tracing::warn!(
+                        "dokodemo: no valid destination (followRedirect without original dst/SNI), rejecting connection (Go dokodemo.go:137)"
+                    ),
+                }
+            },
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "dokodemo TLS accept failed");
+            },
+            Err(_) => {
+                tracing::debug!("dokodemo TLS accept timeout");
+            },
+        }
+    } else {
+        match resolve_dokodemo_tcp_dest(
+            &opts,
+            meta.local_ip,
+            meta.local_port,
+            meta.original_dst,
+            None,
+        ) {
+            Some(dest) => {
+                // 拆流按连接类型分发（裸 TCP → readv 聚合读；mask/UDS → 顺序读）
+                let (reader, writer) = stream.into_link_io();
+                let link = Link::new(reader, writer);
+                let _ = handler.dispatch_with_access(&dest, link, access).await;
+            },
+            None => tracing::warn!(
+                "dokodemo: no valid destination (followRedirect without original dst/SNI), rejecting connection (Go dokodemo.go:137)"
+            ),
+        }
     }
 }
 
@@ -1826,84 +1907,41 @@ pub async fn serve_dokodemo(
                 let _ctx = task_ctx;
                 let conn_local =
                     stream.plain().and_then(|c| c.local_addr().ok()).or(listener_local);
-            let local_ip = conn_local.map(|a| a.ip());
-            let local_port = conn_local.map(|a| a.port());
+                let local_ip = conn_local.map(|a| a.ip());
+                let local_port = conn_local.map(|a| a.port());
 
-            // follow_redirect：Linux 下从 accept 的 fd 查 SO_ORIGINAL_DST。
-            // Go 由 TPROXY listener 在 transport 层写入 session ctx（Go dokodemo.go
-            // L113-121），普通 listener 不查——无 ctx 即拒连。Rust 直连 socket 上
-            // getsockopt 在内核 conntrack 跟踪回环/直连流量时"成功"返回 current dst
-            // == 本端地址（未 NAT ⇒ original == current），恰为 listener 端口，
-            // 会把普通连接误判成透明代理流量（CI ubuntu 首跑实证：dispatch 到
-            // 127.0.0.1:<ephemeral>）。过滤 original == 本端地址：与 Go 普通
-            // listener 无 OriginalDest 的可观测行为等价；真实 REDIRECT 的
-            // original ≠ 本端不受影响。
-            #[cfg(target_os = "linux")]
-            let original_dst = if opts.follow_redirect {
-                use std::os::fd::AsRawFd;
-                // mask 生效时 fd 藏在 dyn 包装内（Go 侧 mask conn 同样丢了
-                // syscall.Conn）→ 拿不到原始目标，按无 OriginalDest 处理。
-                stream
-                    .plain()
-                    .and_then(|c| xray_transport::sockopt::get_original_dst(c.as_raw_fd()).ok())
-                    .filter(|orig| Some(*orig) != conn_local)
-            } else {
-                None
-            };
-            #[cfg(not(target_os = "linux"))]
-            let original_dst: Option<SocketAddr> = None;
+                // follow_redirect：Linux 下从 accept 的 fd 查 SO_ORIGINAL_DST。
+                // Go 由 TPROXY listener 在 transport 层写入 session ctx（Go dokodemo.go
+                // L113-121），普通 listener 不查——无 ctx 即拒连。Rust 直连 socket 上
+                // getsockopt 在内核 conntrack 跟踪回环/直连流量时"成功"返回 current dst
+                // == 本端地址（未 NAT ⇒ original == current），恰为 listener 端口，
+                // 会把普通连接误判成透明代理流量（CI ubuntu 首跑实证：dispatch 到
+                // 127.0.0.1:<ephemeral>）。过滤 original == 本端地址：与 Go 普通
+                // listener 无 OriginalDest 的可观测行为等价；真实 REDIRECT 的
+                // original ≠ 本端不受影响。
+                #[cfg(target_os = "linux")]
+                let original_dst = if opts.follow_redirect {
+                    use std::os::fd::AsRawFd;
+                    // mask 生效时 fd 藏在 dyn 包装内（Go 侧 mask conn 同样丢了
+                    // syscall.Conn）→ 拿不到原始目标，按无 OriginalDest 处理。
+                    stream
+                        .plain()
+                        .and_then(|c| xray_transport::sockopt::get_original_dst(c.as_raw_fd()).ok())
+                        .filter(|orig| Some(*orig) != conn_local)
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "linux"))]
+                let original_dst: Option<SocketAddr> = None;
 
-            if let Some(acc) = opts.tls.clone() {
-                // TLS 握手首包（ClientHello）读超时：静默连接占位防护
-                // （Go SessionDefault Timeouts.Handshake=60s 同源）。
-                match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, acc.accept(stream)).await {
-                    Ok(Ok(tls_stream)) => {
-                        // SNI 覆盖：握手完成后的 ClientHello server_name
-                        // （rustls ServerConnection::server_name / btls SslRef::servername）。
-                        let sni = tls_stream.server_name();
-                        match resolve_dokodemo_tcp_dest(
-                            &opts,
-                            local_ip,
-                            local_port,
-                            original_dst,
-                            sni,
-                        ) {
-                            Some(dest) => {
-                                let readbuf = tls_stream.readbuf_size();
-                                let (read_half, write_half) = tokio::io::split(tls_stream);
-                                // bd 2bw8f：按入站 TLS 报告容量建读器（rustls 64K / btls 16K）。
-                                let link = Link::new(
-                                    new_reader_with_capacity(read_half, readbuf),
-                                    new_writer(write_half),
-                                );
-                                let _ =
-                                    handler.dispatch_with_access(&dest, link, access.clone()).await;
-                            },
-                            None => tracing::warn!(
-                                "dokodemo: no valid destination (followRedirect without original dst/SNI), rejecting connection (Go dokodemo.go:137)"
-                            ),
-                        }
-                    },
-                    Ok(Err(e)) => {
-                        tracing::warn!(error = %e, "dokodemo TLS accept failed");
-                    },
-                    Err(_) => {
-                        tracing::debug!("dokodemo TLS accept timeout");
-                    },
-                }
-            } else {
-                match resolve_dokodemo_tcp_dest(&opts, local_ip, local_port, original_dst, None) {
-                    Some(dest) => {
-                        // 拆流按连接类型分发（裸 TCP → readv 聚合读；mask 生效 → 顺序读）
-                        let (reader, writer) = stream.into_link_io();
-                        let link = Link::new(reader, writer);
-                        let _ = handler.dispatch_with_access(&dest, link, access.clone()).await;
-                    },
-                    None => tracing::warn!(
-                        "dokodemo: no valid destination (followRedirect without original dst/SNI), rejecting connection (Go dokodemo.go:137)"
-                    ),
-                }
-            }
+                handle_dokodemo_conn(
+                    stream,
+                    DokodemoConnMeta { local_ip, local_port, original_dst },
+                    opts,
+                    access,
+                    handler,
+                )
+                .await;
             })
             .at_shutdown("dokodemo conn");
     }
@@ -5758,6 +5796,9 @@ async fn spawn_unix_inbound(
     }
     match settings.security.as_str() {
         "" | "none" => {},
+        // dokodemo 的 UDS 臂自行完成 TLS accept（Go tcp hub 在 unix conn 上包
+        // `tls.Server`）；其余裸流协议无 TLS 包装层，沿用显式拒绝。
+        "tls" if matches!(ib.entry.kind.as_str(), "dokodemo-door" | "dokodemo" | "tunnel") => {},
         other => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -5785,6 +5826,9 @@ async fn spawn_unix_inbound(
     if let Some(api) = api {
         ctx_builder = ctx_builder.with_arm_registry(Arc::clone(api.arm_scopes()));
     }
+    // bind 前协议级校验（dokodemo UDP-only 在 Go 不创建 unix worker）：必须早于
+    // `listen_unix_system`，失败不得留下 socket 文件。
+    crate::arm_builders::inbound::preflight_unix_stream(ib)?;
     let plugin_ctx = Arc::new(ctx_builder);
     let listener = listen_unix_system(listen, settings.socket_options()).await?;
     let handler = ohm
@@ -6488,6 +6532,8 @@ pub(crate) struct DokodemoInboundSettings {
     pub(crate) allow_tcp: bool,
     /// 是否允许 UDP。
     pub(crate) allow_udp: bool,
+    /// 是否显式允许 `unix` 网络（Go `network: "unix"`：`Process` 映射为 TCP 流）。
+    pub(crate) allow_unix: bool,
     /// 是否跟随 iptables REDIRECT 原始目标（透明代理）。
     pub(crate) follow_redirect: bool,
     /// 端口映射：监听端口字符串 → "host:port"。
@@ -6583,6 +6629,7 @@ pub(crate) fn parse_dokodemo_settings(data: &[u8]) -> std::io::Result<DokodemoIn
         .unwrap_or_else(|| vec!["tcp".to_string()]);
     let allow_tcp = networks.iter().any(|n| n == "tcp");
     let allow_udp = networks.iter().any(|n| n == "udp");
+    let allow_unix = networks.iter().any(|n| n == "unix");
     let follow_redirect = v.get("followRedirect").and_then(|x| x.as_bool()).unwrap_or(false);
 
     // portMap：监听端口 → "host:port"（Go infra/conf/dokodemo.go:17，值校验 L39-43
@@ -6645,6 +6692,7 @@ pub(crate) fn parse_dokodemo_settings(data: &[u8]) -> std::io::Result<DokodemoIn
         dest,
         allow_tcp,
         allow_udp,
+        allow_unix,
         follow_redirect,
         port_map,
         user_level,
@@ -8065,6 +8113,233 @@ mod tests {
         assert_eq!(&got, payload, "should receive echo through uds proxy");
 
         handle.abort();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    /// GH #586：dokodemo 的 Unix 流连接必须按 Go `Process` 语义映射为 TCP 分发，
+    /// 并携带与 TCP 路径同源的 AccessContext（userLevel / inbound_name / from）。
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct DokodemoUdsCapture {
+        dest: parking_lot::Mutex<Option<Destination>>,
+        access: parking_lot::Mutex<Option<xray_app_dispatcher::AccessContext>>,
+    }
+
+    #[cfg(unix)]
+    impl xray_app_dispatcher::DispatchHandler for DokodemoUdsCapture {
+        fn tag(&self) -> &str {
+            "dokodemo-uds-capture"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            _link: Link,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            Box::pin(std::future::ready(()))
+        }
+
+        fn dispatch_with_access(
+            &self,
+            dest: &Destination,
+            link: Link,
+            access: xray_app_dispatcher::AccessContext,
+        ) -> xray_app_dispatcher::default::PinFuture<()> {
+            *self.dest.lock() = Some(dest.clone());
+            *self.access.lock() = Some(access);
+            Box::pin(async move {
+                let Link { mut writer, mut reader } = link;
+                let mut mb = xray_buf::multi::MultiBuffer::new();
+                mb.merge_bytes(b"ok");
+                let _ = writer.write_multi_buffer(mb).await;
+                // drain 入站：socket 带未读数据关闭会触发 RST
+                loop {
+                    match reader.read_multi_buffer().await {
+                        Ok(mb) if mb.is_empty() => break,
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    async fn dokodemo_uds_roundtrip(case: &str, settings: serde_json::Value) {
+        let ohm = Arc::new(SimpleOhm::new());
+        let capture = Arc::new(DokodemoUdsCapture {
+            dest: parking_lot::Mutex::new(None),
+            access: parking_lot::Mutex::new(None),
+        });
+        ohm.set_default(Arc::clone(&capture) as Arc<dyn DispatchHandler>);
+        let sock_path = std::env::temp_dir()
+            .join(format!("xray-uds-dokodemo-{case}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let ib = BuiltInbound {
+            entry: xray_conf::BuiltEntry {
+                kind: "dokodemo-door".to_string(),
+                data: serde_json::to_vec(&settings).unwrap(),
+            },
+            tag: "uds-dokodemo".to_string(),
+            ports: Vec::new(),
+            listen: Some(sock_path.to_string_lossy().into_owned()),
+            stream_settings_json: None,
+            sniffing_json: None,
+        };
+        let mut handles = spawn_one_inbound(&ib, ohm, None, CancellationToken::new(), None)
+            .await
+            .expect("uds dokodemo inbound should spawn");
+        assert_eq!(handles.len(), 1, "uds dokodemo must spawn one serve task");
+        let handle = handles.remove(0);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut client = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+            client.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 2];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ok");
+        })
+        .await
+        .expect("uds dokodemo roundtrip timed out");
+
+        let dest = capture.dest.lock().clone().expect("dest captured");
+        assert_eq!(dest.port().value(), 8443);
+        assert!(dest.is_tcp(), "Unix 流必须映射为 TCP 分发（Go Network_UNIX→TCP）");
+        assert_eq!(dest.address(), &Address::IPv4(Ipv4Addr::new(10, 0, 0, 5)));
+        let access = capture.access.lock().clone().expect("access captured");
+        assert_eq!(access.inbound_name, "dokodemo-door");
+        assert_eq!(access.level, 3, "userLevel 必须随 access 下传");
+        assert_eq!(access.from, "0.0.0.0:0", "UDS 源地址对齐 Go UnixConnWrapper");
+
+        handle.abort();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    /// GH #586 回归 1：TCP 放行的 dokodemo 在 unix listen 路径接受 Unix 流并 TCP 分发。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_dokodemo_tcp_network_dispatches_as_tcp() {
+        dokodemo_uds_roundtrip(
+            "tcp",
+            serde_json::json!({
+                "address": "10.0.0.5", "port": 8443, "network": "tcp", "userLevel": 3
+            }),
+        )
+        .await;
+    }
+
+    /// GH #586：显式 `network: "unix"` 同义（Go `Process` 将 UNIX 映射为 TCP）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_dokodemo_unix_network_dispatches_as_tcp() {
+        dokodemo_uds_roundtrip(
+            "unix",
+            serde_json::json!({
+                "address": "10.0.0.5", "port": 8443, "network": "unix", "userLevel": 3
+            }),
+        )
+        .await;
+    }
+
+    /// GH #586 回归 3：UDP-only dokodemo 不创建 Unix listener（bind 前显式失败，
+    /// 不留 socket 文件）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_dokodemo_udp_only_is_rejected_without_socket() {
+        let sock_path =
+            std::env::temp_dir().join(format!("xray-uds-dokodemo-udp-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let ib = BuiltInbound {
+            entry: xray_conf::BuiltEntry {
+                kind: "dokodemo-door".to_string(),
+                data: serde_json::to_vec(&serde_json::json!({
+                    "address": "1.2.3.4", "port": 53, "network": "udp"
+                }))
+                .unwrap(),
+            },
+            tag: "uds-dokodemo-udp".to_string(),
+            ports: Vec::new(),
+            listen: Some(sock_path.to_string_lossy().into_owned()),
+            stream_settings_json: None,
+            sniffing_json: None,
+        };
+        let err = spawn_one_inbound(&ib, freedom_ohm(), None, CancellationToken::new(), None)
+            .await
+            .expect_err("UDP-only dokodemo must not create a unix listener");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "got: {err}");
+        assert!(err.to_string().contains("dokodemo network excludes"), "got: {err}");
+        assert!(!sock_path.exists(), "fail-fast 不得留下 socket 文件");
+    }
+
+    /// GH #586 回归 4：RemoveInbound 关闭 Unix listener 并终止已接受的会话。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_inbound_closes_dokodemo_unix_listener_and_session() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let capture = Arc::new(DokodemoUdsCapture {
+            dest: parking_lot::Mutex::new(None),
+            access: parking_lot::Mutex::new(None),
+        });
+        ohm.set_default(Arc::clone(&capture) as Arc<dyn DispatchHandler>);
+        let rt = InboundRuntime::new(
+            ohm,
+            None,
+            CancellationToken::new(),
+            Arc::new(xray_frame::ArmScopeRegistry::new()),
+        );
+        let sock_path =
+            std::env::temp_dir().join(format!("xray-uds-dokodemo-rm-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let ib = BuiltInbound {
+            entry: xray_conf::BuiltEntry {
+                kind: "dokodemo-door".to_string(),
+                data: serde_json::to_vec(&serde_json::json!({
+                    "address": "10.0.0.5", "port": 8443, "network": "tcp"
+                }))
+                .unwrap(),
+            },
+            tag: "uds-dokodemo-rm".to_string(),
+            ports: Vec::new(),
+            listen: Some(sock_path.to_string_lossy().into_owned()),
+            stream_settings_json: None,
+            sniffing_json: None,
+        };
+        let _handles = rt.start_inbound(&ib).await.expect("uds dokodemo should start");
+
+        let mut client = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 2];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        // 会话已建立（dispatch 已发生）后才移除入站。
+        assert!(capture.dest.lock().is_some(), "dispatch must have run before removal");
+
+        rt.remove_inbound("uds-dokodemo-rm").expect("remove_inbound");
+
+        // 已接受会话被终止（客户端读到 EOF/错误）。
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let mut b = [0u8; 8];
+                match client.read(&mut b).await {
+                    Ok(0) | Err(_) => break true,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(eof, "accepted unix session must terminate on inbound removal");
+
+        // listener 已关闭：新连接被拒（socket 文件可能残留为 stale，但无监听）。
+        let mut refused = false;
+        for _ in 0..100 {
+            if tokio::net::UnixStream::connect(&sock_path).await.is_err() {
+                refused = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(refused, "unix listener must stop accepting after removal");
         let _ = std::fs::remove_file(&sock_path);
     }
 
