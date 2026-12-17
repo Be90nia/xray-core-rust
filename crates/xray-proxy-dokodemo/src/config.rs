@@ -37,14 +37,15 @@ pub enum PredefinedAddress {
 
 /// 网络类型枚举。对应 proto `xray.common.net.Network`。
 ///
-/// Go 端用 `Network_TCP = 0` / `Network_UDP = 1`，Rust 端 prost 生成模块嵌套。
-/// 这里强类型化为枚举便于匹配。
+/// 数值对齐 `protos/common/net/network.proto`：`TCP = 2` / `UDP = 3` /
+/// `UNIX = 4`（`Unknown = 0` 非法）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Network {
     #[default]
-    Tcp = 0,
-    Udp = 1,
+    Tcp = 2,
+    Udp = 3,
+    Unix = 4,
 }
 
 impl Network {
@@ -52,8 +53,9 @@ impl Network {
     #[must_use]
     pub fn from_proto_value(v: i32) -> Option<Self> {
         match v {
-            0 => Some(Self::Tcp),
-            1 => Some(Self::Udp),
+            2 => Some(Self::Tcp),
+            3 => Some(Self::Udp),
+            4 => Some(Self::Unix),
             _ => None,
         }
     }
@@ -197,7 +199,7 @@ mod tests {
 
     #[test]
     fn network_roundtrip() {
-        for n in [Network::Tcp, Network::Udp] {
+        for n in [Network::Tcp, Network::Udp, Network::Unix] {
             assert_eq!(Network::from_proto_value(n.to_proto_value()), Some(n));
         }
     }
