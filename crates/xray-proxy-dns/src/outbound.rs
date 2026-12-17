@@ -262,8 +262,9 @@ impl OutboundHandler for DnsOutbound {
     }
 
     fn can_handle(&self, destination: &Destination) -> bool {
-        // 仅处理 UDP 53 端口的标准 DNS 流量
-        destination.is_udp() && destination.port().value() == 53
+        // 标准 DNS 端口 53，UDP 与 TCP 都算（GH #288：Go proxy/dns 两种传输皆支持）；
+        // 其余网络/端口不属本插件能力面。
+        (destination.is_udp() || destination.is_tcp()) && destination.port().value() == 53
     }
 }
 
@@ -464,5 +465,30 @@ mod tests {
                 Ok(socks)
             })
         }
+    }
+
+    /// GH #288：能力矩阵——UDP:53 与 TCP:53 接受；非 DNS 端口与 Unix 网络拒绝。
+    #[test]
+    fn can_handle_dns_port_53_on_udp_and_tcp_only() {
+        use xray_common::net::{address::Address, network::Network, port::Port};
+
+        let ob = DnsOutbound::new_with_servers("cap", &[]).expect("build");
+        let dest = |network: Network, port: u16| {
+            Destination::new(Address::IPv4(Ipv4Addr::LOCALHOST), Port::new(port), network)
+        };
+
+        // 接受面：两种传输的标准 DNS 端口
+        assert!(ob.can_handle(&dest(Network::UDP, 53)), "UDP:53 必须可处理");
+        assert!(ob.can_handle(&dest(Network::TCP, 53)), "TCP:53 必须可处理（GH #288）");
+        // 非 DNS 端口一律拒绝
+        assert!(!ob.can_handle(&dest(Network::UDP, 54)), "UDP:54 必须拒绝");
+        assert!(!ob.can_handle(&dest(Network::TCP, 54)), "TCP:54 必须拒绝");
+        // 不支持的网络：Unix 即使端口 53 也拒绝
+        assert!(!ob.can_handle(&dest(Network::Unix, 53)), "Unix:53 必须拒绝");
+        // 判据只看网络+端口，不按地址形态误判
+        assert!(
+            ob.can_handle(&Destination::tcp(Address::Domain("dns.example".into()), Port::new(53))),
+            "域名目的地的 TCP:53 同样接受"
+        );
     }
 }
