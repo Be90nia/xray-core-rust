@@ -103,7 +103,7 @@ pub(crate) fn install(
     built: &xray_conf::BuiltConfig,
     router: Option<Arc<dyn RoutingRouter>>,
     ohm: Arc<SimpleOhm>,
-) {
+) -> xray_proxy_tun::DnsProbeToken {
     let probe = CoreDnsRoutingProbe::from_assembly(built, router, ohm);
     tracing::info!(
         router = probe.router.is_some(),
@@ -111,7 +111,7 @@ pub(crate) fn install(
         system_resolver_risk = ?probe.resolver_risk,
         "tun system DNS probe registered"
     );
-    xray_proxy_tun::register_dns_probe(Arc::new(probe));
+    xray_proxy_tun::register_dns_probe(Arc::new(probe))
 }
 
 /// 解析环路前置判定（Go `MayUseSystemResolver` + `dns` feature 两态，

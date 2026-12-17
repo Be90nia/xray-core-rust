@@ -10,7 +10,10 @@ use std::{
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -959,12 +962,32 @@ pub type ReloadListener = Arc<dyn Fn() -> Result<(), GeodataError> + Send + Sync
 /// 全局表是装配序逼出来的：geodata feature 由 `xray-core::register` 的工厂
 /// 先造（无上下文可用），路由在装配后段才建好，两者无法互相持有。测试用
 /// [`clear_reload_listeners`] 隔离。
-static RELOAD_LISTENERS: std::sync::LazyLock<parking_lot::Mutex<Vec<ReloadListener>>> =
+static RELOAD_LISTENERS: std::sync::LazyLock<parking_lot::Mutex<Vec<(u64, ReloadListener)>>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
 
+static NEXT_RELOAD_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 热更监听注册凭据（RAII）：持有方（路由装配 / 实例生命周期）释放时按自身
+/// owner token 摘除对应条目，不误伤其它实例的注册。
+#[must_use = "dropping the guard immediately unregisters the listener"]
+pub struct ReloadListenerGuard {
+    id: u64,
+}
+
+impl Drop for ReloadListenerGuard {
+    fn drop(&mut self) {
+        RELOAD_LISTENERS.lock().retain(|(id, _)| *id != self.id);
+    }
+}
+
 /// 注册 geodata 热更监听。生产唯一注册点 = `xray-core::wiring`（路由装配后）。
-pub fn register_reload_listener(listener: ReloadListener) {
-    RELOAD_LISTENERS.lock().push(listener);
+///
+/// 返回的 guard 必须随监听方的生命周期持有；释放即按 owner token 摘除本条目
+/// （已被 [`clear_reload_listeners`] 清空时幂等无副作用）。
+pub fn register_reload_listener(listener: ReloadListener) -> ReloadListenerGuard {
+    let id = NEXT_RELOAD_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
+    RELOAD_LISTENERS.lock().push((id, listener));
+    ReloadListenerGuard { id }
 }
 
 /// 清空热更监听（测试隔离 / 停机卸载）。
@@ -1007,8 +1030,8 @@ impl GeodataReloader for ReloadBothRegistries {
         }
         // bd 2bmns G-2：真正的派生消费方（路由规则）由监听方自行从新 `.dat` 重新
         // 派生。任一失败 → 整次热更失败。
-        let listeners: Vec<ReloadListener> = RELOAD_LISTENERS.lock().clone();
-        for (idx, listener) in listeners.iter().enumerate() {
+        let listeners: Vec<(u64, ReloadListener)> = RELOAD_LISTENERS.lock().clone();
+        for (idx, (_, listener)) in listeners.iter().enumerate() {
             if let Err(e) = listener() {
                 tracing::warn!(
                     target: "xray_app_geodata",
@@ -1492,5 +1515,18 @@ mod tests {
         assert!(parse_content_length(&["+10".into()], url).is_err());
         assert!(parse_content_length(&["".into()], url).is_err());
         assert!(parse_content_length(&["12a".into()], url).is_err());
+    }
+
+    /// 监听 guard 按 owner token 摘除：释放一个只摘自己那条，不误伤另一个。
+    #[test]
+    fn reload_listener_guard_removes_only_its_own_entry() {
+        let baseline = reload_listener_count();
+        let first = register_reload_listener(Arc::new(|| Ok(())));
+        let second = register_reload_listener(Arc::new(|| Ok(())));
+        assert_eq!(reload_listener_count(), baseline + 2);
+        drop(first);
+        assert_eq!(reload_listener_count(), baseline + 1, "first guard removes one entry");
+        drop(second);
+        assert_eq!(reload_listener_count(), baseline, "second guard returns to baseline");
     }
 }

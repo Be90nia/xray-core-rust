@@ -25,7 +25,13 @@
 //! DNS 写适配器自身指向真实上游，环路防护在 dial 点 `dns_skip`）——由
 //! [`crate::sysroute`] 显式记日志跳过，不静默。
 
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use parking_lot::RwLock;
 
@@ -89,16 +95,35 @@ pub trait DnsRoutingProbe: Send + Sync {
     fn outbound_dns(&self, tag: &str) -> DnsCapability;
 }
 
-static DNS_PROBE: RwLock<Option<Arc<dyn DnsRoutingProbe>>> = RwLock::new(None);
+/// 探针注册凭据（owner token）：只标识本次注册，摘除只清自己那条。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnsProbeToken(u64);
+
+static NEXT_DNS_PROBE_ID: AtomicU64 = AtomicU64::new(1);
+
+static DNS_PROBE: RwLock<Option<(DnsProbeToken, Arc<dyn DnsRoutingProbe>)>> = RwLock::new(None);
 
 /// 注册生产探针（进程级，后注册覆盖——换配置重启语义对齐 sysroute 出站绑定状态）。
-pub fn register_dns_probe(probe: Arc<dyn DnsRoutingProbe>) {
-    *DNS_PROBE.write() = Some(probe);
+///
+/// 返回的 [`DnsProbeToken`] 交关闭方持有，经 [`clear_dns_probe`] 按 token 摘除。
+pub fn register_dns_probe(probe: Arc<dyn DnsRoutingProbe>) -> DnsProbeToken {
+    let token = DnsProbeToken(NEXT_DNS_PROBE_ID.fetch_add(1, Ordering::Relaxed));
+    *DNS_PROBE.write() = Some((token, probe));
+    token
+}
+
+/// 按注册凭据摘除探针（compare-and-clear）：槽中仍是 `token` 代表的那次注册才清空，
+/// 已被后注册覆盖时旧凭据不误伤新探针。
+pub fn clear_dns_probe(token: DnsProbeToken) {
+    let mut slot = DNS_PROBE.write();
+    if matches!(slot.as_ref(), Some((current, _)) if *current == token) {
+        *slot = None;
+    }
 }
 
 /// 当前注册的探针（接线方未注册 = `None`）。
-pub(crate) fn dns_probe() -> Option<Arc<dyn DnsRoutingProbe>> {
-    DNS_PROBE.read().clone()
+pub fn dns_probe() -> Option<Arc<dyn DnsRoutingProbe>> {
+    DNS_PROBE.read().as_ref().map(|(_, probe)| Arc::clone(probe))
 }
 
 /// 验证「系统 DNS 指向 `address`」不会形成解析环路——Go `verifyDNSRouting`
@@ -286,5 +311,23 @@ mod tests {
             .expect_err("must refuse")
             .to_string();
         assert!(err.contains("invalid source address 10.0.0.1"));
+    }
+
+    /// 探针槽 owner-token compare-and-clear：旧凭据摘不到新探针；本凭据可清自己。
+    #[test]
+    fn dns_probe_clear_is_compare_and_clear_by_owner_token() {
+        let first = register_dns_probe(Arc::new(safe_probe()));
+        let second = register_dns_probe(Arc::new(FakeProbe {
+            resolver: Some(SystemResolverUse::DnsFeature),
+            ..safe_probe()
+        }));
+        // 旧凭据不得摘掉后注册的探针。
+        clear_dns_probe(first);
+        let current = dns_probe().expect("newer probe must survive stale token clear");
+        assert!(current.system_resolver_use().is_some(), "slot still holds the second probe");
+        clear_dns_probe(second);
+        assert!(dns_probe().is_none(), "owner token clears its own probe");
+        // 重复摘除幂等。
+        clear_dns_probe(second);
     }
 }

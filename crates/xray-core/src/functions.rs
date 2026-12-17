@@ -312,7 +312,7 @@ async fn start_full_dispatched(
     if let Some(adapter) = routing_adapter.as_ref() {
         instance
             .add_feature(Arc::new(crate::wiring::RouterWebhookCloseFeature::new(Arc::clone(
-                adapter.inner(),
+                adapter,
             ))))
             .map_err(|e| {
                 CoreFunctionError::InstanceInit(format!("router webhook close feature: {e}"))
@@ -476,7 +476,10 @@ async fn start_full_dispatched(
         target_os = "freebsd",
         target_os = "windows"
     ))]
-    crate::dns_probe::install(built, routing_router_probe, Arc::clone(&ohm));
+    {
+        let token = crate::dns_probe::install(built, routing_router_probe, Arc::clone(&ohm));
+        instance.set_dns_probe_token(token);
+    }
     // soqc：observatory/burst 探测执行体切 RealOutboundProbeExecutor——经
     // dispatcher forced-tag 拨号 + rustls 完整 HTTPS GET（对齐 Go
     // observer.go:130-159 tagged.Dialer + http.Client）。此前 init_dependencies
@@ -1422,6 +1425,221 @@ mod tests {
             });
         }
         built
+    }
+
+    /// 最小 routing app：一条域名规则指向给定出站 tag。
+    fn routing_app_entry(outbound_tag: &str) -> BuiltEntry {
+        let data = serde_json::to_vec(&serde_json::json!({
+            "domainStrategy": "AsIs",
+            "rules": [{"outboundTag": outbound_tag, "domain": ["inst-leaks.invalid"]}]
+        }))
+        .expect("routing json");
+        BuiltEntry { kind: "routing".into(), data }
+    }
+
+    /// freedom 出站（显式 allow 全放行）。
+    fn freedom_outbound(tag: &str) -> BuiltOutbound {
+        BuiltOutbound {
+            entry: BuiltEntry { kind: "freedom".into(), data: FREEDOM_ALLOW_ALL_SETTINGS.to_vec() },
+            tag: tag.into(),
+            send_through: None,
+            stream_settings_json: None,
+            proxy_settings_json: None,
+            mux_json: None,
+            target_strategy: None,
+        }
+    }
+
+    /// bd zt9bv（端到端）：真实 `start_full` 两实例各自登记热更监听，close A 只摘
+    /// A 的条目（B 仍存活、互不串扰），close B 后计数回基线。
+    #[tokio::test]
+    async fn start_full_close_releases_geodata_reload_listener_per_instance() {
+        let _restore = RestoreEffectiveKnobs::capture();
+        let count = xray_app_geodata::reload_listener_count;
+        let make_built = |tag: &str| BuiltConfig {
+            outbounds: vec![freedom_outbound(tag)],
+            apps: vec![routing_app_entry(tag)],
+            ..Default::default()
+        };
+        const ATTEMPTS: usize = 30;
+        for attempt in 1..=ATTEMPTS {
+            let (after_a, after_b, after_close_a, after_close_b) =
+                with_dialer_proxy_hook_lock_async(async {
+                    let (mut a, _ohm_a, handles_a) =
+                        start_full(&make_built("inst-leaks-a")).await.expect("start A");
+                    let after_a = count();
+                    let (mut b, _ohm_b, handles_b) =
+                        start_full(&make_built("inst-leaks-b")).await.expect("start B");
+                    let after_b = count();
+                    Arc::get_mut(&mut a).expect("sole owner").close().expect("close A");
+                    let after_close_a = count();
+                    Arc::get_mut(&mut b).expect("sole owner").close().expect("close B");
+                    let after_close_b = count();
+                    for h in handles_a.into_iter().chain(handles_b) {
+                        h.abort();
+                    }
+                    (after_a, after_b, after_close_a, after_close_b)
+                })
+                .await;
+            // 兄弟用例并发增减会让读数抖动：增量全对齐才判过，否则重试。
+            if after_b == after_a + 1
+                && after_close_a == after_a
+                && after_close_b + 1 == after_close_a
+            {
+                return;
+            }
+            if attempt == ATTEMPTS {
+                panic!(
+                    "热更监听随实例生命周期不匹配（A {after_a} / B {after_b} / closeA {after_close_a} / closeB {after_close_b}）"
+                );
+            }
+        }
+    }
+
+    /// bd zt9bv（端到端）：真实启动失败（后起 inbound 端口被占 → 回滚路径）连续
+    /// N 次后，全局热更监听表计数回到启动前基线（每次失败不泄漏一条）。
+    #[tokio::test]
+    async fn failed_startup_returns_reload_listener_table_to_baseline() {
+        let _restore = RestoreEffectiveKnobs::capture();
+        const ATTEMPTS: usize = 20;
+        const FAILURES: usize = 3;
+        let count = xray_app_geodata::reload_listener_count;
+        for attempt in 1..=ATTEMPTS {
+            let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("occupier bind");
+            let port_b = occupied.local_addr().expect("occupier addr").port();
+            let (before, after) = with_dialer_proxy_hook_lock_async(async {
+                let before = count();
+                let mut failed = 0;
+                while failed < FAILURES {
+                    let port_a = xray_common::testing::pick_free_ports(1).await[0];
+                    let mut built = two_inbound_built(port_a, port_b);
+                    built.outbounds.push(freedom_outbound("inst-leaks-fail-out"));
+                    built.apps.push(routing_app_entry("inst-leaks-fail-out"));
+                    match start_full(&built).await {
+                        Ok((_, _, handles)) => {
+                            for h in handles {
+                                h.abort();
+                            }
+                            panic!("occupied port must abort startup");
+                        },
+                        Err(e) if format!("{e}").contains("inbound `a-in`") => continue,
+                        Err(e) => {
+                            assert!(
+                                format!("{e}").contains("inbound `b-in`"),
+                                "expected b-in bind failure: {e}"
+                            );
+                            failed += 1;
+                        },
+                    }
+                }
+                (before, count())
+            })
+            .await;
+            drop(occupied);
+            if before == after {
+                return;
+            }
+            if attempt == ATTEMPTS {
+                panic!("启动失败 {FAILURES} 次后热更监听残留：{before} -> {after}");
+            }
+        }
+    }
+
+    /// bd zofd0（端到端）：真实 `start_full` 装配探针后 close 必须摘空全局槽；
+    /// 再次 start_full 装新 ohm 的探针不复用旧引用，也看不到旧实例的出站。
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "windows"
+    ))]
+    #[tokio::test]
+    async fn start_full_close_clears_tun_dns_probe_and_reinstall_uses_new_ohm() {
+        use xray_proxy_tun::dns_verify::DnsCapability;
+
+        let _restore = RestoreEffectiveKnobs::capture();
+        let mut built_a = BuiltConfig::default();
+        built_a.outbounds.push(freedom_outbound("inst-leaks-old-ohm-tag"));
+        built_a.apps.push(routing_app_entry("inst-leaks-old-ohm-tag"));
+        let mut built_b = BuiltConfig::default();
+        built_b.outbounds.push(freedom_outbound("inst-leaks-new-ohm-tag"));
+
+        with_dialer_proxy_hook_lock_async(async {
+            let (mut a, _ohm_a, handles_a) = start_full(&built_a).await.expect("start A");
+            let probe_a = xray_proxy_tun::dns_probe().expect("probe registered for A");
+            assert_eq!(
+                probe_a.outbound_dns("inst-leaks-old-ohm-tag"),
+                DnsCapability::NotDns,
+                "A 的探针应持有 A 的 ohm"
+            );
+            Arc::get_mut(&mut a).expect("sole owner").close().expect("close A");
+            assert!(xray_proxy_tun::dns_probe().is_none(), "close 后全局探针槽必须摘空");
+            for h in handles_a {
+                h.abort();
+            }
+
+            let (mut b, _ohm_b, handles_b) = start_full(&built_b).await.expect("start B");
+            let probe_b = xray_proxy_tun::dns_probe().expect("probe registered for B");
+            assert!(!Arc::ptr_eq(&probe_a, &probe_b), "新实例必须装新探针，不得复用旧引用");
+            assert_eq!(
+                probe_b.outbound_dns("inst-leaks-old-ohm-tag"),
+                DnsCapability::Missing,
+                "旧 ohm 不得残留在新探针"
+            );
+            assert_eq!(
+                probe_b.outbound_dns("inst-leaks-new-ohm-tag"),
+                DnsCapability::NotDns,
+                "新探针应持有新 ohm"
+            );
+            Arc::get_mut(&mut b).expect("sole owner").close().expect("close B");
+            assert!(xray_proxy_tun::dns_probe().is_none(), "close B 后探针槽清空");
+            for h in handles_b {
+                h.abort();
+            }
+        })
+        .await;
+    }
+
+    /// bd zofd0（端到端）：失败启动路径（后起 inbound bind 失败走回滚）后全局
+    /// 探针槽无残留（旧 ohm/router 不被进程级槽钉住）。
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "windows"
+    ))]
+    #[tokio::test]
+    async fn failed_startup_leaves_no_tun_dns_probe_behind() {
+        let _restore = RestoreEffectiveKnobs::capture();
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("occupier bind");
+        let port_b = occupied.local_addr().expect("occupier addr").port();
+        with_dialer_proxy_hook_lock_async(async {
+            loop {
+                let port_a = xray_common::testing::pick_free_ports(1).await[0];
+                let mut built = two_inbound_built(port_a, port_b);
+                built.outbounds.push(freedom_outbound("inst-leaks-probe-fail"));
+                built.apps.push(routing_app_entry("inst-leaks-probe-fail"));
+                match start_full(&built).await {
+                    Ok((_, _, handles)) => {
+                        for h in handles {
+                            h.abort();
+                        }
+                        panic!("occupied port must abort startup");
+                    },
+                    Err(e) if format!("{e}").contains("inbound `a-in`") => continue,
+                    Err(e) => {
+                        assert!(
+                            format!("{e}").contains("inbound `b-in`"),
+                            "expected b-in bind failure: {e}"
+                        );
+                        break;
+                    },
+                }
+            }
+            assert!(xray_proxy_tun::dns_probe().is_none(), "失败启动回滚后全局探针槽不得残留");
+        })
+        .await;
+        drop(occupied);
     }
 
     /// 起一个必失败的两入站启动（`b-in` 被外部占住），返回 `a-in` 的端口与错误。

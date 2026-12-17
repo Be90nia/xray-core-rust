@@ -53,6 +53,20 @@ fn install_panic_hook() {
     });
 }
 
+/// 实例生命周期状态（bd s18yh）：`Constructed` → `Running` → `Closed`。
+///
+/// 区分未启动与已关闭，close 之后拒绝注册与重启（此前仅靠 `running=false`，
+/// 已关闭实例仍静默接受 `add_feature`，Feature 永不 start/close）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecycleState {
+    /// 已构造、尚未 `start`：`add_feature` 只登记。
+    Constructed,
+    /// 已 `start` 且未 `close`：`add_feature` 走晚期注册事务。
+    Running,
+    /// 已 `close`：拒绝注册与重启，重复 `close` 幂等。
+    Closed,
+}
+
 /// Xray 实例。一个实例承载一整套 Feature（dns/router/policy/stats/inbound/outbound 等），
 /// 注册顺序决定 `start` 顺序，`close` 顺序为 `start` 的逆序。
 ///
@@ -60,9 +74,9 @@ fn install_panic_hook() {
 pub struct Instance {
     /// feature 容器 + 依赖快照 + 装配 scope 存活锚（#725 第 1 步）。
     assembly: InstanceAssemblyOwner,
-    /// 是否已 `start`。`start` 后再 `add_feature` 走晚期注册事务
-    /// （注入依赖快照 → `start` → 登记；失败不登记，GH #725）。
-    running: bool,
+    /// 生命周期状态（`Constructed`/`Running`/`Closed`）。`Running` 后 `add_feature`
+    /// 走晚期注册事务（注入依赖快照 → `start` → 登记；失败不登记，GH #725）。
+    state: LifecycleState,
     /// 生命周期状态锁，保证 `start`/`close`/`add_feature` 互斥。
     state_lock: parking_lot::Mutex<()>,
     /// 关闭时取消此 token，所有监听此 token 的连接/任务应主动终止。
@@ -72,6 +86,15 @@ pub struct Instance {
     /// 在 token cancel 后**逆序 `cancel_all_reverse`**（广播父闸 → `ConnScope`
     /// 级联取消在途连接）。
     arm_scopes: Arc<xray_frame::ArmScopeRegistry>,
+    /// TUN DNS 接管探针全局槽的 owner token（bd zofd0）：close/Drop 按 token
+    /// compare-and-clear 摘除，不误伤后注册的新探针。
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "windows"
+    ))]
+    dns_probe_token: Option<xray_proxy_tun::DnsProbeToken>,
 }
 
 impl Instance {
@@ -80,11 +103,29 @@ impl Instance {
     pub fn new() -> Self {
         Self {
             assembly: InstanceAssemblyOwner::new(),
-            running: false,
+            state: LifecycleState::Constructed,
             state_lock: parking_lot::Mutex::new(()),
             shutdown_token: CancellationToken::new(),
             arm_scopes: Arc::new(xray_frame::ArmScopeRegistry::new()),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "windows"
+            ))]
+            dns_probe_token: None,
         }
+    }
+
+    /// 记录装配期注册的 TUN DNS 探针凭据（bd zofd0），关闭/销毁时摘除。
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "windows"
+    ))]
+    pub(crate) fn set_dns_probe_token(&mut self, token: xray_proxy_tun::DnsProbeToken) {
+        self.dns_probe_token = Some(token);
     }
 
     /// 运行时 type-erased 注册入口（不要求编译时知道具体类型）。
@@ -99,8 +140,15 @@ impl Instance {
     ///   `init_dependencies` → `start` → 登记；失败不登记，GH #725）。
     pub fn add_feature_dyn(&mut self, feature: Arc<dyn Feature>) -> Result<()> {
         let _guard = self.state_lock.lock();
-        if self.running {
-            self.assembly.late_register(&feature)?;
+        match self.state {
+            LifecycleState::Closed => {
+                return Err(FeatureError::StartFailed {
+                    name: feature.feature_name(),
+                    message: "instance already closed".into(),
+                });
+            },
+            LifecycleState::Running => self.assembly.late_register(&feature)?,
+            LifecycleState::Constructed => {},
         }
         self.assembly.register(feature);
         Ok(())
@@ -227,8 +275,15 @@ impl Instance {
     {
         let _guard = self.state_lock.lock();
         let erased: Arc<dyn Feature> = feature;
-        if self.running {
-            self.assembly.late_register(&erased)?;
+        match self.state {
+            LifecycleState::Closed => {
+                return Err(FeatureError::StartFailed {
+                    name: erased.feature_name(),
+                    message: "instance already closed".into(),
+                });
+            },
+            LifecycleState::Running => self.assembly.late_register(&erased)?,
+            LifecycleState::Constructed => {},
         }
         self.assembly.register(erased);
         Ok(())
@@ -276,7 +331,7 @@ impl Instance {
 
     /// 实例是否处于运行态（已 `start` 且未 `close`）。
     pub fn is_running(&self) -> bool {
-        self.running
+        self.state == LifecycleState::Running
     }
 
     /// 启动实例：标记为运行态，按注册顺序调用所有 feature 的 `start`。
@@ -290,18 +345,25 @@ impl Instance {
     /// 重复 `start` 不会重新调用 feature.start（仅切换 running 标志）。
     pub fn start(&mut self) -> Result<()> {
         let _guard = self.state_lock.lock();
-        if self.running {
-            return Ok(());
+        match self.state {
+            LifecycleState::Running => return Ok(()),
+            LifecycleState::Closed => {
+                return Err(FeatureError::StartFailed {
+                    name: "instance",
+                    message: "instance already closed".into(),
+                });
+            },
+            LifecycleState::Constructed => {},
         }
-        // 先标记 running，让 add_feature 的延迟启动路径生效。
-        // 注意：Go 是先调用 Start 再设 running；这里把 running 设到 start 调用前
+        // 先标记 Running，让 add_feature 的延迟启动路径生效。
+        // 注意：Go 是先调用 Start 再设 running；这里把状态设到 start 调用前
         // 是为了让本批 features 的 Start 内部若有 add_feature 也能立即启动。
-        self.running = true;
+        self.state = LifecycleState::Running;
         // W1-1b：启动编排权交 xray-frame（Feature→Plugin 适配壳 + Framework
         // register→build→bring_up），装配 scope 留在 owner 作存活锚（#725）。
-        // 失败路径已由框架回滚关停已启动者，running 复位 false。
+        // 失败路径已由框架回滚关停已启动者，状态复位 Constructed。
         if let Err(e) = self.assembly.bring_up() {
-            self.running = false;
+            self.state = LifecycleState::Constructed;
             return Err(e);
         }
         // 注意：本方法只启动 feature，inbound listener 由调用方随后绑定
@@ -397,11 +459,22 @@ impl Instance {
         // `fake_dns_factory` 写入 `set_shared_multi`）。不摘则 fake IP↔域名映射表
         // 被进程钉住，且热重启的新实例会继承旧实例的池状态（跨实例串扰）。
         xray_app_dns::fakedns::set_shared_multi(None);
+        // bd zofd0：第四个装配期全局槽——TUN DNS 接管探针（`dns_probe::install`
+        // 写 `register_dns_probe`）。按 owner token 摘除旧 ohm/router，关闭/失败
+        // 回滚后不钉住、不跨实例串扰。
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "windows"
+        ))]
+        release_dns_probe_slot(&mut self.dns_probe_token);
 
-        if !self.running {
+        if self.state != LifecycleState::Running {
+            self.state = LifecycleState::Closed;
             return (false, Ok(()), self.dns_scopes());
         }
-        self.running = false;
+        self.state = LifecycleState::Closed;
         // 取消 shutdown token，通知所有监听此 token 的连接/任务主动终止。
         self.shutdown_token.cancel();
 
@@ -433,6 +506,32 @@ impl Instance {
                 any.downcast_ref::<xray_app_dns::DnsService>().map(|svc| Arc::clone(svc.scope()))
             })
             .collect()
+    }
+}
+
+/// 按 owner token 摘除本实例登记的 TUN DNS 探针（幂等）。
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+fn release_dns_probe_slot(slot: &mut Option<xray_proxy_tun::DnsProbeToken>) {
+    if let Some(token) = slot.take() {
+        xray_proxy_tun::clear_dns_probe(token);
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // 启动失败早于 close 的实例（`?` 提前返回）也摘掉本实例登记的探针槽。
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "windows"
+        ))]
+        release_dns_probe_slot(&mut self.dns_probe_token);
     }
 }
 
@@ -1041,6 +1140,74 @@ mod tests {
         with_dialer_proxy_hook_lock(|| inst.close()).unwrap();
         // 二次 close 应短路返回 Ok（running=false）。
         with_dialer_proxy_hook_lock(|| inst.close()).unwrap();
+    }
+
+    /// bd s18yh：close 之后 `add_feature` 必须 Err 且不登记（此前静默登记，
+    /// Feature 永不 start 也不 close）。
+    #[test]
+    fn add_feature_after_close_is_rejected_without_registering() {
+        let mut inst = Instance::new();
+        inst.add_feature(Arc::new(CountingFeature {
+            name: "before",
+            start_count: Arc::new(AtomicUsize::new(0)),
+            close_count: Arc::new(AtomicUsize::new(0)),
+            start_fails: false,
+        }))
+        .unwrap();
+        inst.start().unwrap();
+        with_dialer_proxy_hook_lock(|| inst.close()).unwrap();
+        assert!(!inst.is_running(), "closed instance is not running");
+        let before = inst.feature_count();
+
+        let err = inst
+            .add_feature(Arc::new(CountingFeature {
+                name: "after-typed",
+                start_count: Arc::new(AtomicUsize::new(0)),
+                close_count: Arc::new(AtomicUsize::new(0)),
+                start_fails: false,
+            }))
+            .unwrap_err();
+        assert!(matches!(err, FeatureError::StartFailed { .. }), "{err:?}");
+        assert_eq!(inst.feature_count(), before, "rejected typed add_feature must not register");
+
+        let err = inst
+            .add_feature_dyn(Arc::new(CountingFeature {
+                name: "after-dyn",
+                start_count: Arc::new(AtomicUsize::new(0)),
+                close_count: Arc::new(AtomicUsize::new(0)),
+                start_fails: false,
+            }))
+            .unwrap_err();
+        assert!(matches!(err, FeatureError::StartFailed { .. }), "{err:?}");
+        assert_eq!(inst.feature_count(), before, "rejected dyn add_feature must not register");
+    }
+
+    /// bd s18yh：从未 start 的实例 close 后同样进入 Closed，注册被拒。
+    #[test]
+    fn close_before_start_rejects_registration() {
+        let mut inst = Instance::new();
+        with_dialer_proxy_hook_lock(|| inst.close()).unwrap();
+        let err = inst
+            .add_feature(Arc::new(CountingFeature {
+                name: "late",
+                start_count: Arc::new(AtomicUsize::new(0)),
+                close_count: Arc::new(AtomicUsize::new(0)),
+                start_fails: false,
+            }))
+            .unwrap_err();
+        assert!(matches!(err, FeatureError::StartFailed { .. }), "{err:?}");
+        assert_eq!(inst.feature_count(), 0);
+    }
+
+    /// bd s18yh：close 后实例不可重启（Go 同语义），start 返 Err。
+    #[test]
+    fn start_after_close_returns_err() {
+        let mut inst = Instance::new();
+        inst.start().unwrap();
+        with_dialer_proxy_hook_lock(|| inst.close()).unwrap();
+        let err = inst.start().unwrap_err();
+        assert!(matches!(err, FeatureError::StartFailed { .. }), "{err:?}");
+        assert!(!inst.is_running());
     }
 
     /// #725 第 1 步：装配 scope 必须随实例留存（改前 `Framework` 就地丢弃 ⇒

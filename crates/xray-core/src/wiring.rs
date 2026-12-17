@@ -44,13 +44,21 @@ use xray_transport::link::Link;
 /// 把 `xray_app_router::Router` 暴露为 dispatcher 的 [`RoutingRouter`]。
 pub struct RouterAdapter {
     router: Arc<Router>,
+    /// 生产装配注册的 geodata 热更监听凭据（bd zt9bv）：随适配器销毁摘除；
+    /// 停机由 `RouterWebhookCloseFeature` 提前释放，不钉死全局表。
+    reload_listener: parking_lot::Mutex<Option<xray_app_geodata::ReloadListenerGuard>>,
 }
 
 impl RouterAdapter {
     /// 用已构造的 Router 创建适配器。
     #[must_use]
     pub fn new(router: Arc<Router>) -> Self {
-        Self { router }
+        Self { router, reload_listener: parking_lot::Mutex::new(None) }
+    }
+
+    /// 释放本适配器登记的 geodata 热更监听（幂等）。
+    fn release_reload_listener(&self) {
+        *self.reload_listener.lock() = None;
     }
 
     /// 内部 Router 引用（供直接调用 add_rule / reload_rules 等 API）。
@@ -69,16 +77,17 @@ impl std::fmt::Debug for RouterAdapter {
 /// 实例停机时关闭路由 webhook 通知器（对应 Go `Router.Close` → `closeWebhooks`）。
 ///
 /// `Router` 本体不是 Feature；生产装配在有 routing app 时把本 feature 注册进
-/// `Instance`，使 `Instance::close()` 的逆序 feature 关闭覆盖 Router 停机边界。
+/// `Instance`，使 `Instance::close()` 的逆序 feature 关闭覆盖 Router 停机边界
+/// （并释放本实例登记的 geodata 热更监听，bd zt9bv）。
 pub struct RouterWebhookCloseFeature {
-    router: Arc<Router>,
+    adapter: Arc<RouterAdapter>,
 }
 
 impl RouterWebhookCloseFeature {
-    /// 用生产装配的 Router 创建停机 feature。
+    /// 用生产装配的 Router 适配器创建停机 feature。
     #[must_use]
-    pub fn new(router: Arc<Router>) -> Self {
-        Self { router }
+    pub fn new(adapter: Arc<RouterAdapter>) -> Self {
+        Self { adapter }
     }
 }
 
@@ -88,7 +97,8 @@ impl xray_features::Feature for RouterWebhookCloseFeature {
     }
 
     fn close(&self) -> Result<(), xray_features::FeatureError> {
-        self.router.close();
+        self.adapter.router.close();
+        self.adapter.release_reload_listener();
         Ok(())
     }
 }
@@ -795,8 +805,11 @@ fn build_adapter_in(
         )),
         other => WiringError::RouterInit(other.to_string()),
     })?;
-    register_geodata_router_reload(&router, &config);
-    Ok(Arc::new(RouterAdapter::new(router)))
+    let reload_listener = register_geodata_router_reload(&router, &config);
+    Ok(Arc::new(RouterAdapter {
+        router,
+        reload_listener: parking_lot::Mutex::new(Some(reload_listener)),
+    }))
 }
 
 /// 把 geodata 热更接到本 `Router`（bd 2bmns G-2）。
@@ -806,10 +819,11 @@ fn build_adapter_in(
 /// 才会反映到匹配结果上——否则「下载了、swap 了，路由照旧」。
 ///
 /// `Weak` 持有 Router：释放后监听自动 no-op（反复装配不累积活引用）。
+/// 返回的 guard 归 [`RouterAdapter`] 持有，实例关闭/销毁时按 owner token 摘除。
 fn register_geodata_router_reload(
     router: &Arc<Router>,
     config: &xray_proto::xray::app::router::Config,
-) {
+) -> xray_app_geodata::ReloadListenerGuard {
     let weak = Arc::downgrade(router);
     let config = config.clone();
     xray_app_geodata::register_reload_listener(Arc::new(move || {
@@ -819,7 +833,7 @@ fn register_geodata_router_reload(
                 "router rules rebuild after geodata reload: {e}"
             ))
         })
-    }));
+    }))
 }
 
 /// JSON → proto `Config` 转换（Go `infra/conf/router.go` `parseFieldRule` +
@@ -2356,9 +2370,10 @@ mod tests {
     /// 且 `reload_listener_count` 清空后归零（防全局表泄漏）。
     ///
     /// 全局表只暴露计数、不能按来源过滤，而同进程并行的其它装配用例不持 `RELOAD_TEST_LOCK`
-    /// 也会注册 ⇒ 相邻两条语句之间插进一条即假红（bd k3yih R6）。有界重试到「稳定轮」才判：
-    /// 装配前读数 → 装配 → 装配后读数 → 清表 → 清表后读数。兄弟用例只追加、清表只发生在本锁
-    /// 内 ⇒ 增量 0 = 装配没注册（必红）、增量 1 且清表后 0 = 稳定轮（通过）、其余 = 有兄弟插队。
+    /// 也会注册/随适配器销毁摘除（bd zt9bv RAII guard）⇒ 相邻两条语句之间插进或摘掉一条
+    /// 即假红（bd k3yih R6）。有界重试到「稳定轮」才判：装配前读数 → 装配 → 装配后读数 →
+    /// 清表 → 清表后读数。兄弟用例并发增删 ⇒ 增量 1 且清表后 0 = 稳定轮（通过）、其余 =
+    /// 被兄弟扰动，重试；连续 ATTEMPTS 轮从未稳定即判装配未注册/表泄漏。
     #[test]
     fn geodata_reload_listener_is_registered_and_clearable() {
         let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2374,15 +2389,63 @@ mod tests {
             drop(adapter);
             xray_app_geodata::clear_reload_listeners();
             let cleared = xray_app_geodata::reload_listener_count();
-            if registered == before {
-                panic!("装配没有注册热更监听（装配前 {before} 条 / 装配后 {registered} 条）");
-            }
             if registered == before + 1 && cleared == 0 {
                 return;
             }
             if attempt == ATTEMPTS {
                 panic!(
                     "热更监听表读数连续 {ATTEMPTS} 轮无法稳定（最后一轮：装配前 {before} / 装配后 {registered} / 清表后 {cleared}）"
+                );
+            }
+        }
+    }
+
+    /// bd zt9bv：热更监听条目随实例生命周期——关闭 A 只摘 A 的 owner token，
+    /// B 的仍在；两个都关后回基线；未 close 直接 drop 实例（启动失败早退形态）
+    /// 也由 RAII 摘除。
+    #[test]
+    fn router_close_releases_own_reload_listener_only() {
+        let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = temp_asset_dir("listener-owner");
+        let json = br#"{"rules":[{"outboundTag":"x","domain":["a.example"]}]}"#;
+        let make_instance = || {
+            let cfg = parse_routing_json_to_proto_in(json, &dir).expect("parse");
+            let adapter = build_adapter_in(cfg, Arc::new(SimpleSelector::default()), None, &dir)
+                .expect("adapter");
+            let mut inst = crate::Instance::new();
+            inst.add_feature(Arc::new(RouterWebhookCloseFeature::new(adapter)))
+                .expect("add close feature");
+            inst.start().expect("start");
+            inst
+        };
+        let count = xray_app_geodata::reload_listener_count;
+        const ATTEMPTS: usize = 100;
+        for attempt in 1..=ATTEMPTS {
+            let mut a = make_instance();
+            let after_a = count();
+            let mut b = make_instance();
+            let after_b = count();
+            crate::outbound::with_dialer_proxy_hook_lock(|| a.close()).expect("close A");
+            let after_close_a = count();
+            crate::outbound::with_dialer_proxy_hook_lock(|| b.close()).expect("close B");
+            let after_close_b = count();
+            // 再验 drop-without-close（启动失败早退路径的 RAII 摘除）。
+            let c = make_instance();
+            let after_c = count();
+            drop(c);
+            let after_drop = count();
+            // 兄弟用例并发注册/摘除会让读数抖动：只在增量全对齐时判过，否则重试。
+            if after_b == after_a + 1
+                && after_close_a == after_a
+                && after_close_b + 1 == after_close_a
+                && after_c == after_close_b + 1
+                && after_drop == after_close_b
+            {
+                return;
+            }
+            if attempt == ATTEMPTS {
+                panic!(
+                    "热更监听增删不匹配（A {after_a} / B {after_b} / closeA {after_close_a} / closeB {after_close_b} / C {after_c} / drop {after_drop}）"
                 );
             }
         }
