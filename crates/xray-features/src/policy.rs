@@ -285,6 +285,13 @@ impl PolicyManager for DefaultPolicyFeature {
 mod tests {
     use super::*;
 
+    /// 本模块共享 env 锁（bd 3kie7）：进程 env 与 env 派生静态
+    /// （`DEFAULT_BUFFER_CONNECTION_FROM_ENV`，首次初始化读 env）是进程级全局，
+    /// 所有触碰它们的测试必须共用这一把锁串行化——函数局部锁只串行化自己，
+    /// 与无锁读者并发时读者会在 set_var/恢复窗口内读到中间态
+    /// （CI 实证：524288 != 2097152）。
+    static ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[test]
     fn test_feature_policy_constant() {
         assert_eq!(FEATURE_POLICY, "policy");
@@ -292,6 +299,7 @@ mod tests {
 
     #[test]
     fn test_default_policy() {
+        let _g = ENV_LOCK.lock(); // 双读 static：两处 default 必须同窗一致
         let policy = Policy::default();
         assert_eq!(policy.timeout.handshake, DEFAULT_HANDSHAKE_TIMEOUT);
         assert_eq!(policy.timeout.connection_idle, DEFAULT_CONN_IDLE_TIMEOUT);
@@ -347,6 +355,7 @@ mod tests {
 
     #[test]
     fn test_system_stats_buffer_default_aligns_go_default() {
+        let _g = ENV_LOCK.lock(); // SystemStats::default 读 env 派生静态，禁与 reload 写者并发
         // 对齐 Go features/policy/policy.go:52-56 System{Buffer: defaultBufferPolicy()}。
         // Rust BufferPolicy::default() 走 env 桥 + 按 arch 对齐 Go（aarch64/mips64=4KiB，
         // 其余=512KiB，9utc3③）——SystemPolicy proto 未暴露 buffer 字段 ⇒
@@ -449,6 +458,7 @@ mod tests {
     /// buffer 字段时 `system_stats_from_proto` 仍回落到 `BufferPolicy::default()`。
     #[test]
     fn test_system_stats_buffer_default_roundtrip_via_default_policy() {
+        let _g = ENV_LOCK.lock(); // SystemStats::default 读 env 派生静态，禁与 reload 写者并发
         // 对应 Go features/policy/policy.go:52-56 System{Buffer: defaultBufferPolicy()}。
         // 走 `default_buffer_connection_from_env` 路径的反向验证：env 缺省下该值必须
         // 等于 SystemStats::default().buffer.connection（架构无关断言，9utc3③）。
@@ -481,6 +491,7 @@ mod tests {
     /// 与静态消费点同源。
     #[test]
     fn test_buffer_policy_default_follows_env_bridge() {
+        let _g = ENV_LOCK.lock(); // 读 live env + static，必须与 reload 写者互斥（bd 3kie7 CI 实证）
         let env = parse_xray_bufsize(
             xray_common::platform::env::env_first_set(BUFFER_SIZE_ENV_NAMES).as_deref(),
         );
@@ -500,8 +511,7 @@ mod tests {
     /// env.rs 测试）。
     #[test]
     fn reload_refreshes_default_buffer_connection() {
-        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let _g = LOCK.lock();
+        let _g = ENV_LOCK.lock(); // 模块级共享锁：与其它 env/static 触碰测试互斥（bd 3kie7）
 
         const NAME: &str = "xray.ray.buffer.size"; // 优先级最高（bd 037f）
         let saved = std::env::var_os(NAME);
@@ -564,6 +574,7 @@ mod tests {
     /// clamp 到默认值（与 Go 行为：proto `Some(0)` 覆盖为 0）。
     #[test]
     fn test_vmess_closing_timeout_zero_is_immediate_flush() {
+        let _g = ENV_LOCK.lock(); // BufferPolicy::default 首次初始化读 env，须持锁
         // 对应 Go testing/scenarios/policy_test.go:46 TestVMessClosing
         // policy.Config{Timeout{UplinkOnly: 0, DownlinkOnly: 0}}
         let policy = Policy {
@@ -596,6 +607,7 @@ mod tests {
     /// 本测试断言 connection=0 可正常表示，与无限（-1_i32）不冲突。
     #[test]
     fn test_zero_buffer_connection_zero_is_legal_value() {
+        let _g = ENV_LOCK.lock(); // BufferPolicy::default 首次初始化读 env，须持锁
         let policy = Policy {
             timeout: TimeoutPolicy::default(),
             stats: StatsPolicy::default(),
@@ -615,6 +627,7 @@ mod tests {
     /// 其余=512 KiB；env 桥 sm80⑤）。
     #[test]
     fn test_default_buffer_connection_is_positive_default() {
+        let _g = ENV_LOCK.lock(); // static 默认与 from_env(None) 必须同窗一致
         let buf = BufferPolicy::default();
         assert_eq!(buf.connection, default_buffer_connection_from_env(None));
         assert!(buf.connection > 0, "default must not be unlimited");
