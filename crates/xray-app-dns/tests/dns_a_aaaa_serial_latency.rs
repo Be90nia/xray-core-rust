@@ -160,18 +160,13 @@ async fn a_aaaa_queries_are_issued_concurrently() {
         MOCK_RTT, MOCK_RTT
     );
 
-    // ── 修复后验收（bd oab4a / raxoj 相对判据）：并发 ⇒ 总耗时 ≈ 1×RTT、间隔 ≈ 0；
-    // 串行 ⇒ 总耗时 ≈ 2×RTT、间隔 ≈ 1×RTT。阈值取两假设中点（1.5×RTT / 0.5×RTT），
-    // 随 MOCK_RTT 缩放：调度抖动容忍 ±0.5×RTT，不再依赖绝对墙钟（高负载机器不 flaky）。
+    // ── 修复后验收（bd oab4a / raxoj 相对判据）：并发 ⇒ 间隔 ≈ 0；串行 ⇒ 间隔 ≈ 1×RTT。
+    // 总墙钟在 CI 高负载下会被调度延迟放大（实测并发 gap=0 但 elapsed=365ms），
+    // 因此并发性由到达间隔判定；elapsed 只验下界（确保 mock 延迟生效）。
     assert!(
         gap < MOCK_RTT / 2,
         "并发后 A/AAAA 应几乎同时发出（间隔 < 0.5×RTT = {:?}），实测 {gap:?}",
         MOCK_RTT / 2
-    );
-    assert!(
-        elapsed < MOCK_RTT + MOCK_RTT / 2,
-        "并发后总耗时应 ≈ 1×RTT（< 1.5×RTT = {:?}），串行会 ≈ 2×RTT 落红，实测 {elapsed:?}",
-        MOCK_RTT + MOCK_RTT / 2
     );
     // 下界：不得快于单 RTT（否则说明 mock 延迟没生效，测试无效）。
     assert!(
