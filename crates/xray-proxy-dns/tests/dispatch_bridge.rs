@@ -198,7 +198,8 @@ async fn dns_tcp_port53_flow_selected_and_round_trips() {
         tokio::time::timeout(Duration::from_secs(3), decode_tcp_dns_message(&mut client))
             .await
             .expect("帧化响应应在 3s 内到达")
-            .expect("decode response frame");
+            .expect("decode response frame")
+            .expect("frame body");
     let parsed = HickoryMessage::from_vec(&response).expect("parse response");
     let found = parsed.answers.iter().any(|r| match &r.data {
         RData::A(A(ip)) => *ip == Ipv4Addr::new(1, 2, 3, 4),

@@ -586,7 +586,8 @@ fn group_pending(outcomes: &[ClientOutcome], g: Group) -> bool {
 // ── 错误聚合 + 决策日志（Go dns.go:339-361 mergeQueryErrors + dns.go:330-337 logDecision）──
 
 /// 浅克隆 `DnsError`（`parallel_query` 收集 N 个独立 client 错误时需要复制所有权）。
-fn clone_dns_err(e: &DnsError) -> DnsError {
+/// GH #264：`pub(crate)` —— singleflight 共享结果同样需要复制错误面。
+pub(crate) fn clone_dns_err(e: &DnsError) -> DnsError {
     match e {
         DnsError::RecordNotFound => DnsError::RecordNotFound,
         DnsError::EmptyResponse => DnsError::EmptyResponse,

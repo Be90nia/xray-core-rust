@@ -125,6 +125,7 @@ pub struct NameServerConfig {
     pub negative_ttl_secs: Option<u32>,
     /// 查询策略覆写（None 表示跟随全局）。
     pub query_strategy: Option<QueryStrategy>,
+    /// DoH 请求路径缺省（构造函数 Default 覆盖面见 impl Default）。
     /// `+local` 后缀标记：强制直连拨号（绕过共享 dialer）。对应 Go
     /// nameserver.go:51-61 传 nil dispatcher 的 Local mode——防 DNS 查询经
     /// 路由进 proxy（防回环/防污染）。修复前后缀被剥后与 remote 共用
@@ -132,6 +133,9 @@ pub struct NameServerConfig {
     pub force_local: bool,
     /// 策略 ID。
     pub policy_id: u32,
+    /// DoH 请求路径（GH #258：Go 保留完整 URL path，缺省 `/dns-query`）。
+    /// 仅 DoH（https/h2c）消费；其余 scheme 忽略。
+    pub doh_path: String,
     /// 期望 IP 规则（CIDR / geoip）。对应 Go `ExpectedIp`。
     pub expected_ip_rules: Vec<xray_geodata::pb::IpRule>,
     /// 不期望 IP 规则。对应 Go `UnexpectedIp`。
@@ -159,6 +163,7 @@ impl Default for NameServerConfig {
             policy_id: 0,
             expected_ip_rules: Vec::new(),
             unexpected_ip_rules: Vec::new(),
+            doh_path: String::new(),
         }
     }
 }
@@ -247,7 +252,15 @@ impl Client {
         Box::pin(crate::dial::scope_client_tag(
             client_tag,
             xray_transport::dns_skip::scope_dns_upstream_query(async move {
-                let (ips, ttl) = fut.await?;
+                // GH #88：Go `Client.QueryIP` 用 `context.WithTimeout(ctx, c.timeoutMs)`
+                // 包住整个 server 调用——不依赖各 server 自身超时（如 LocalNameServer
+                // 的 hickory resolver 无 deadline）。一处绝对期限，禁各段重置。
+                let (ips, ttl) = match tokio::time::timeout(self.timeout, fut).await {
+                    Ok(r) => r?,
+                    Err(_elapsed) => {
+                        return Err(DnsError::Features(xray_features::dns::DnsError::Timeout));
+                    },
+                };
                 if ips.is_empty() {
                     return Err(DnsError::EmptyResponse);
                 }
@@ -351,6 +364,9 @@ pub fn new_server_with_config(
     let scheme = scheme_raw.strip_suffix("+local").unwrap_or(scheme_raw);
     cfg.force_local = force_local;
 
+    // GH #257：Go NewServer 的 URL scheme switch 不认识 `udp`，落入 generic
+    // classic-UDP 兜底（Network_Unknown → UDP）；显式 `udp://` 是合法别名。
+    let scheme = if scheme == "udp" { "" } else { scheme };
     let default_port = match scheme {
         "" | "tcp" => 53u16,
         "tls" => 853,
@@ -360,8 +376,16 @@ pub fn new_server_with_config(
         other => return Err(DnsError::WireFormat(format!("unknown DNS scheme: {other}"))),
     };
 
-    // Strip path for DoH (https://IP/dns-query → IP:port)
-    let host_port = rest.split('/').next().unwrap_or(rest);
+    // GH #258：DoH 保留完整 URL path（Go NewDoHNameServer 存 `url.String()`）；
+    // 其余 scheme 仍只取 host:port。`/` 后的 path+query 原样进 cfg（无 path 时
+    // 由 DohNameServer 落缺省 /dns-query）。
+    let (host_port, path) = match rest.split_once('/') {
+        Some((h, p)) if !h.is_empty() => (h, Some(format!("/{p}"))),
+        _ => (rest, None),
+    };
+    if let Some(p) = path {
+        cfg.doh_path = p;
+    }
 
     let (address, port, server_name) = parse_dns_url_host(host_port, default_port)?;
     cfg.address = address;
@@ -469,6 +493,69 @@ mod tests {
             timeout_ms: 1000,
             tag: "gcp".to_string(),
             ..Default::default()
+        }
+    }
+
+    /// GH #257：显式 `udp://` 与裸地址等价（Go classic-UDP 兜底）；未知 scheme 仍拒。
+    #[test]
+    fn explicit_udp_scheme_builds_classic_udp() {
+        for url in ["udp://8.8.8.8", "udp://8.8.8.8:5353", "8.8.8.8"] {
+            new_server_with_config(url, NameServerConfig::default())
+                .unwrap_or_else(|e| panic!("{url} must build: {e}"));
+        }
+        assert!(new_server_with_config("xyz://8.8.8.8", NameServerConfig::default()).is_err());
+    }
+
+    /// GH #258：DoH 保留完整 URL path（无 path 落缺省 /dns-query，cfg 不覆写）。
+    #[test]
+    fn doh_config_path_preserved() {
+        let (_, cfg) =
+            new_server_with_config("https://8.8.8.8/resolve", NameServerConfig::default())
+                .expect("custom path");
+        assert_eq!(cfg.doh_path, "/resolve");
+        let (_, cfg) = new_server_with_config(
+            "https://8.8.8.8/dns-query/tenant-a",
+            NameServerConfig::default(),
+        )
+        .expect("deep path");
+        assert_eq!(cfg.doh_path, "/dns-query/tenant-a");
+        let (_, cfg) = new_server_with_config("https://8.8.8.8", NameServerConfig::default())
+            .expect("default path");
+        assert_eq!(cfg.doh_path, "", "no path in URL must not override default");
+    }
+
+    /// GH #88：Client 级 timeout 必须包住整个委托 future（LocalNameServer 等
+    /// 无自身 deadline 的 server 不能挂穿配置的超时）。
+    #[tokio::test(start_paused = true)]
+    async fn client_timeout_bounds_delegated_query() {
+        struct HangingServer;
+        impl Server for HangingServer {
+            fn name(&self) -> &str {
+                "hanging"
+            }
+
+            fn is_disable_cache(&self) -> bool {
+                true
+            }
+
+            fn query_ip<'a>(
+                &'a self,
+                _domain: &'a str,
+                _option: IpOption,
+            ) -> Pin<Box<dyn Future<Output = Result<(Vec<IpAddr>, u32), DnsError>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    Ok((vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)], 1))
+                })
+            }
+        }
+        let ns = NameServerConfig { timeout_ms: 50, ..NameServerConfig::default() };
+        let client = Client::new(ns, IpOption::all(), Box::new(HangingServer)).unwrap();
+        let r = client.query_ip("slow.example", IpOption::all()).await;
+        match r {
+            Err(DnsError::Features(xray_features::dns::DnsError::Timeout)) => {},
+            other => panic!("expected Features(Timeout), got {other:?}"),
         }
     }
 

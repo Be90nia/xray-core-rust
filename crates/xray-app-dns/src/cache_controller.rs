@@ -508,12 +508,18 @@ impl CacheController {
     /// 纪元（所有条目都不可能过期）；`checked_sub` 防 `serveExpiredTTL` 大值
     /// 在 Instant 下溢 panic（GH #714）。
     fn effective_now(&self, now: Instant) -> Option<Instant> {
-        if self.serve_stale && self.serve_expired_ttl_secs != 0 {
+        match self.serve_stale {
+            // GH #85：`serveStale && serveExpiredTTL == 0` = 无限期陈旧服务——Go
+            // `updateRecord` 对该组合**不启动 TTL 清理**。`None` = 无条目可判过期，
+            // collect/cleanup 两处消费点均短路，行为与「不跑清理」等价（容量上限
+            // 仍由容量淘汰独立承担，不引入无界内存）。
+            true if self.serve_expired_ttl_secs == 0 => None,
             // Go: now = now.Add(time.Duration(serveExpiredTTL) * time.Second)，
             // serveExpiredTTL 已存为负值（实际是减）。
-            now.checked_sub(Duration::from_secs(self.serve_expired_ttl_secs.unsigned_abs()))
-        } else {
-            Some(now)
+            true => {
+                now.checked_sub(Duration::from_secs(self.serve_expired_ttl_secs.unsigned_abs()))
+            },
+            false => Some(now),
         }
     }
 
@@ -1099,6 +1105,32 @@ mod tests {
         assert!(
             c.find_records("g.com.").is_some(),
             "无上限宽限窗下条目必须物理保留（至少一年，至容量淘汰）"
+        );
+    }
+
+    /// GH #85：`serveStale && serveExpiredTTL == 0`（无限期陈旧）下 TTL 清理
+    /// 不得删除记录——Go updateRecord 对该组合不启动清理；多轮 cleanup 后
+    /// 记录仍可被 `find_records` 服务（容量淘汰是另一条独立策略）。
+    #[test]
+    fn unbounded_stale_survives_cleanup_rounds() {
+        let clock = Arc::new(MockClock::new());
+        let c = CacheController::with_clock("test", false, true, 0, 0, clock.clone());
+        let now = clock.now_instant();
+        c.upsert(
+            "g.com.",
+            true,
+            ip_record(1, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Duration::from_secs(10), 0, now),
+        );
+        // 推进远超原 TTL + 多个清理周期。
+        clock.advance(Duration::from_secs(100_000));
+        let later = clock.now_instant();
+        for _ in 0..3 {
+            let keys = c.collect_expired_keys(later);
+            c.cleanup_and_maybe_shrink(keys, later);
+        }
+        assert!(
+            c.find_records("g.com.").is_some(),
+            "unlimited stale 记录禁被 TTL cleanup 删除（GH #85）"
         );
     }
 

@@ -73,7 +73,7 @@ impl Server for LocalNameServer {
                 domain: domain.to_string(),
                 result: ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
                 server: "localhost".to_string(),
-                elapsed_ms: started.elapsed().as_millis() as u64,
+                elapsed: started.elapsed(),
                 status: xray_app_log::DnsStatus::Queried,
                 error: ips.is_empty().then(|| DnsError::EmptyResponse.to_string()),
             });
