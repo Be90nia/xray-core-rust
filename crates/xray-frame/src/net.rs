@@ -88,43 +88,64 @@ mod tests {
     /// 对照组：裸 bind（未关上报）必须交回 ConnectionReset——否则探针失效。
     #[tokio::test]
     async fn bare_bind_control_receives_connreset() {
-        let dead = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind dead");
-        let dead_addr = dead.local_addr().expect("dead addr");
-        drop(dead);
+        // 高负载下刚释放的临时端口可能被兄弟进程复用并回真数据（bd 8eiqb）：
+        // 收到 Ok(Ok) 只说明探针端口被复用，换新死端口重试，不下断言。
+        for _ in 0..5 {
+            let dead = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind dead");
+            let dead_addr = dead.local_addr().expect("dead addr");
+            drop(dead);
 
-        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bare bind");
-        sock.connect(dead_addr).await.expect("connect");
-        sock.send(b"x").await.expect("send");
-        let inner = tokio::time::timeout(Duration::from_millis(1200), sock.recv(&mut [0u8; 16]))
-            .await
-            .expect("对照组：裸 bind 的 recv 必须在窗口内交回 10054（否则本机不复现）");
-        assert_eq!(
-            inner.expect_err("裸 bind 对死端口不该收到真应答").kind(),
-            std::io::ErrorKind::ConnectionReset,
-            "对照组必须拿到 WSAECONNRESET"
-        );
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bare bind");
+            sock.connect(dead_addr).await.expect("connect");
+            sock.send(b"x").await.expect("send");
+            match tokio::time::timeout(Duration::from_millis(1200), sock.recv(&mut [0u8; 16])).await
+            {
+                Err(_elapsed) => {
+                    panic!("对照组：裸 bind 的 recv 必须在窗口内交回 10054（否则本机不复现）")
+                },
+                Ok(Ok(_n)) => continue, // 端口被复用收到真应答 → 换探针重试
+                Ok(Err(e)) => {
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset,
+                        "对照组必须拿到 WSAECONNRESET"
+                    );
+                    return;
+                },
+            }
+        }
+        panic!("连续 5 个死端口探针都收到真应答：临时端口被大量复用，本机暂不适合跑本用例");
     }
 
     /// 本件关掉上报后，同一触发下 recv 不再拿到 ConnectionReset（预期超时）。
     #[tokio::test]
     async fn ioctl_suppresses_connreset() {
         let log = LogFacade::new("net-test", Vec::new());
-        let dead = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind dead");
-        let dead_addr = dead.local_addr().expect("dead addr");
-        drop(dead);
+        // 同上（bd 8eiqb）：Ok(Ok) = 探针端口被复用收到真应答，换新死端口重试；
+        // 判定依据只有「无 ConnectionReset」这一条。
+        for _ in 0..5 {
+            let dead = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind dead");
+            let dead_addr = dead.local_addr().expect("dead addr");
+            drop(dead);
 
-        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-        disable_icmp_unreachable_report(&sock, &log);
-        sock.connect(dead_addr).await.expect("connect");
-        sock.send(b"x").await.expect("send");
-        match tokio::time::timeout(Duration::from_millis(1200), sock.recv(&mut [0u8; 16])).await {
-            Err(_elapsed) => {}, // 预期：假错误被关掉，recv 干等到超时
-            Ok(Ok(_n)) => panic!("死端口不该有真应答"),
-            Ok(Err(e)) => assert_ne!(
-                e.kind(),
-                std::io::ErrorKind::ConnectionReset,
-                "ICMP 假错误必须被关掉，实际 {e}"
-            ),
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+            disable_icmp_unreachable_report(&sock, &log);
+            sock.connect(dead_addr).await.expect("connect");
+            sock.send(b"x").await.expect("send");
+            match tokio::time::timeout(Duration::from_millis(1200), sock.recv(&mut [0u8; 16])).await
+            {
+                Err(_elapsed) => return, // 预期：假错误被关掉，recv 干等到超时
+                Ok(Ok(_n)) => continue,  // 端口被复用收到真应答 → 换探针重试
+                Ok(Err(e)) => {
+                    assert_ne!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset,
+                        "ICMP 假错误必须被关掉，实际 {e}"
+                    );
+                    return;
+                },
+            }
         }
+        panic!("连续 5 个死端口探针都收到真应答：临时端口被大量复用，本机暂不适合跑本用例");
     }
 }
