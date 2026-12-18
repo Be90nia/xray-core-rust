@@ -132,6 +132,60 @@ mod tests {
         feature.close().unwrap();
     }
 
+    /// GH #374：构造后、start 前显式 replace 内建 creator，start 使用替换者。
+    #[test]
+    fn log_feature_uses_replaced_creator_on_start() {
+        use parking_lot::Mutex;
+
+        use crate::{
+            config::SeverityLevel,
+            error::LogError,
+            instance::{GeneralMessage, HandlerCreator, LogEntry, LogHandler},
+        };
+
+        struct Recording {
+            lines: Arc<Mutex<Vec<String>>>,
+        }
+        impl LogHandler for Recording {
+            fn write_line(&self, _level: log::Level, _target: &str, line: &str) {
+                self.lines.lock().push(line.to_string());
+            }
+        }
+        struct RecordingCreator {
+            handler: Arc<Recording>,
+        }
+        impl HandlerCreator for RecordingCreator {
+            fn create(
+                &self,
+                _log_type: LogType,
+                _options: &HandlerCreatorOptions,
+            ) -> std::result::Result<Option<Arc<dyn LogHandler>>, LogError> {
+                Ok(Some(self.handler.clone()))
+            }
+        }
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let feature = LogFeature::new(LogConfig {
+            error_log_type: LogType::Console,
+            error_log_level: SeverityLevel::Warning,
+            ..LogConfig::default()
+        })
+        .unwrap();
+        feature.registry().replace(
+            LogType::Console,
+            Arc::new(RecordingCreator {
+                handler: Arc::new(Recording { lines: Arc::clone(&lines) }),
+            }),
+        );
+        feature.start().unwrap();
+        feature.instance().handle(&LogEntry::General(GeneralMessage {
+            severity: SeverityLevel::Warning,
+            content: "custom".into(),
+        }));
+        assert_eq!(*lines.lock(), vec!["[Warning] custom".to_string()]);
+        feature.close().unwrap();
+    }
+
     #[test]
     fn log_feature_log_service_returns_service() {
         let cfg = LogConfig::default();

@@ -194,7 +194,20 @@ impl Instance {
         xray_common::platform::env::reload_env_settings();
         xray_features::policy::reload_default_buffer_connection();
         let mut inst = Self::new();
-        for entry in &built.apps {
+        // GH #373：logger 是启动引导依赖——无 log app 时注入默认 LogFeature，
+        // 且始终先于其它 app 注册（start 顺序 = 注册序），保证首个 Feature 启动前
+        // 已有默认 logger，不依赖配置字段顺序。
+        if !built.apps.iter().any(|e| e.kind == "log") {
+            let feature = xray_app_log::LogFeature::new(xray_app_log::LogConfig::default())?;
+            inst.add_feature_dyn(Arc::new(feature))?;
+        }
+        let log_idx = built.apps.iter().position(|e| e.kind == "log");
+        let order: Vec<usize> = log_idx
+            .into_iter()
+            .chain((0..built.apps.len()).filter(|&i| Some(i) != log_idx))
+            .collect();
+        for idx in order {
+            let entry = &built.apps[idx];
             match xray_features::registry::create_feature(&entry.kind, &entry.data) {
                 Ok(feat) => {
                     tracing::debug!(
@@ -1430,6 +1443,87 @@ mod tests {
         let inst = Instance::default();
         assert_eq!(inst.feature_count(), 0);
         assert!(!inst.is_running());
+    }
+
+    /// GH #373：log app 在配置顺序中靠后也先注册（start 序 log 首位）。
+    #[test]
+    fn new_from_built_registers_log_feature_first_regardless_of_app_order() {
+        struct Probe;
+        impl Feature for Probe {
+            fn feature_name(&self) -> &'static str {
+                "log-order-probe"
+            }
+        }
+        let _ = xray_features::registry::register_feature(
+            "xray.test.log_order_probe",
+            Arc::new(|_data: &[u8]| Ok(Arc::new(Probe) as Arc<dyn Feature>)),
+        );
+        crate::register::register_all_features();
+        let built = xray_conf::BuiltConfig {
+            apps: vec![
+                xray_conf::BuiltEntry {
+                    kind: "xray.test.log_order_probe".into(),
+                    data: b"{}".to_vec(),
+                },
+                xray_conf::BuiltEntry { kind: "log".into(), data: b"{}".to_vec() },
+            ],
+            ..Default::default()
+        };
+        let inst = Instance::new_from_built(&built).expect("build");
+        let names: Vec<&str> = inst.features().iter().map(|f| f.feature_name()).collect();
+        assert_eq!(names.first().copied(), Some("log"), "{names:?}");
+        assert!(names.contains(&"log-order-probe"), "{names:?}");
+    }
+
+    /// GH #373：logger 构造失败时在其它 Feature 构造前中止（不先占资源）。
+    #[test]
+    fn new_from_built_invalid_log_config_fails_before_other_factories() {
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let created_for_factory = Arc::clone(&created);
+        let _ = xray_features::registry::register_feature(
+            "xray.test.log_fail_probe",
+            Arc::new(move |_data: &[u8]| {
+                created_for_factory.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Arc::new(xray_features::routing::DefaultRouterFeature) as Arc<dyn Feature>)
+            }),
+        );
+        crate::register::register_all_features();
+        let built = xray_conf::BuiltConfig {
+            apps: vec![
+                xray_conf::BuiltEntry {
+                    kind: "xray.test.log_fail_probe".into(),
+                    data: b"{}".to_vec(),
+                },
+                xray_conf::BuiltEntry { kind: "log".into(), data: b"not-json".to_vec() },
+            ],
+            ..Default::default()
+        };
+        let err = Instance::new_from_built(&built).err().expect("invalid log config must fail");
+        assert!(matches!(err, FeatureError::ConfigInvalid { name: "log", .. }), "{err:?}");
+        assert_eq!(
+            created.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "other factories must not run before log bootstrap"
+        );
+    }
+
+    /// GH #373：即使先注册其它 Feature，LogFeature 也排到启动序首位。
+    #[test]
+    fn log_feature_registers_first_even_when_added_after_others() {
+        struct Probe;
+        impl Feature for Probe {
+            fn feature_name(&self) -> &'static str {
+                "log-order-probe"
+            }
+        }
+        let mut inst = Instance::new();
+        inst.add_feature(Arc::new(Probe)).unwrap();
+        inst.add_feature(Arc::new(
+            xray_app_log::LogFeature::new(xray_app_log::LogConfig::default()).unwrap(),
+        ))
+        .unwrap();
+        let names: Vec<&str> = inst.features().iter().map(|f| f.feature_name()).collect();
+        assert_eq!(names, vec!["log", "log-order-probe"]);
     }
 
     #[test]

@@ -459,14 +459,9 @@ fn prepare_start_dispatched(
     }
 
     // Access log 装配（bd 4uu，对应 Go logger 是首个启动的 App + dispatcher log.Record）：
-    // 无 log 配置块时按 Go DefaultLogConfig（access=None/error=Console/Warning）注入默认
-    // LogFeature；再把 LogInstance 适配为 dispatcher 的 AccessLogSink。
-    if instance.get_feature::<xray_app_log::LogFeature>().is_none() {
-        let feature = xray_app_log::LogFeature::new(xray_app_log::LogConfig::default())
-            .map_err(CoreFunctionError::from)?;
-        #[allow(unused_must_use)] // 存量清零批次
-        instance.add_feature(Arc::new(feature));
-    }
+    // LogFeature 已由 `Instance::new_from_built` 首位装配（含无 log 配置块时按 Go
+    // DefaultLogConfig 注入的默认实例，GH #373）；此处只把 LogInstance 适配为
+    // dispatcher 的 AccessLogSink。
     if let Some(log_feature) = instance.get_feature::<xray_app_log::LogFeature>() {
         dispatcher.access_sink =
             Some(Arc::new(LogInstanceSink(Arc::clone(log_feature.instance()))));
@@ -1989,11 +1984,12 @@ mod tests {
     }
 
     #[test]
-    fn start_from_built_with_empty_config_starts_zero_features() {
+    fn start_from_built_with_empty_config_injects_log_and_essentials() {
         let built = xray_conf::BuiltConfig::default();
         let inst = start_from_built(&built).expect("empty built should start cleanly");
         assert!(inst.is_running());
-        assert_eq!(inst.feature_count(), 4); // dns+routing+policy+stats defaults
+        assert_eq!(inst.feature_count(), 5); // log(default)+dns+routing+policy+stats
+        assert_eq!(inst.features()[0].feature_name(), "log");
     }
 
     /// bd 16uis（S4）：app kind 无 factory = 拒启（Go `core/xray.go:196-210` 对任一
@@ -2031,7 +2027,7 @@ mod tests {
             data: b"{}".to_vec(),
         });
         let inst = start_from_built(&built).expect("registered feature should start");
-        assert_eq!(inst.feature_count(), 5); // 4 defaults + 1 test app
+        assert_eq!(inst.feature_count(), 6); // 5 defaults (log+dns+routing+policy+stats) + 1 test app
         assert_eq!(counter.load(Ordering::SeqCst), 1, "feature.start should be called once");
     }
 
@@ -2300,7 +2296,7 @@ mod tests {
             data: b"{}".to_vec(),
         });
         let inst = start_from_built(&built).expect("ordered features should start");
-        assert_eq!(inst.feature_count(), 6); // 4 defaults + 2 test apps
+        assert_eq!(inst.feature_count(), 7); // 5 defaults (log+dns+routing+policy+stats) + 2 test apps
         let recorded = order.lock().clone();
         assert_eq!(recorded, vec!["first".to_string(), "second".to_string()]);
     }
