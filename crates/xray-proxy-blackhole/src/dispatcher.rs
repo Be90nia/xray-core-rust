@@ -34,9 +34,10 @@ const RESPONSE_SETTLE: Duration = Duration::from_secs(1);
 /// 客户端持续重发时按本上限退出（防单连接无限挂）。
 const UDP_DRAIN: Duration = Duration::from_secs(60);
 
-/// TCP drain 上限。Go `Process` 没有超时，靠 `common.Interrupt` defer 关 reader；
-/// Rust 用 `Duration::MAX` 与 Go 等价但永远不关易挂——折中给一个保守上限
-/// （5min 远超正常 EOF，又不至于真挂死）。客户端主动断 → EOF → 立即返回。
+/// TCP drain 总生命周期上限（从 drain 循环开始计时）。Go `Process` 没有超时，靠
+/// `common.Interrupt` defer 关 reader；Rust 用 `Duration::MAX` 与 Go 等价但永远不关
+/// 易挂——折中给一个保守上限（5min 远超正常 EOF，又不至于真挂死）。客户端主动断 →
+/// EOF → 立即返回；周期发包不刷新总 deadline。
 const TCP_DRAIN_MAX: Duration = Duration::from_secs(300);
 /// Blackhole 出站 handler，impl [`DispatchHandler`]。
 ///
@@ -117,14 +118,16 @@ impl DispatchHandler for BlackholeHandler {
             // 2. drain reader（Go Process 里 buf.Copy(link.Reader, buf.Discard)）
             // 空.MultiBuffer 是本 crate 的 EOF 约定（readv.rs:289-292）——必须 break，
             // 否则 EOF 后每次立即 Ready 自旋拖垮调度（bd 8cry 实测整条 inbound 停摆）。
-            while let Ok(Ok(mb)) =
-                tokio::time::timeout(drain_timeout, reader.read_multi_buffer()).await
-            {
-                if mb.is_empty() {
-                    break;
+            // 单次 timeout 包住整个循环 = 总生命周期上限；每次 read 重置超时会让周期发包无限续命。
+            let _ = tokio::time::timeout(drain_timeout, async {
+                while let Ok(mb) = reader.read_multi_buffer().await {
+                    if mb.is_empty() {
+                        break;
+                    }
+                    // drain 一帧
                 }
-                // drain 一帧
-            }
+            })
+            .await;
         })
     }
 }
@@ -143,6 +146,7 @@ pub fn make_blackhole_handler(
 #[cfg(test)]
 mod tests {
     use std::{
+        future::Future,
         sync::atomic::{AtomicUsize, Ordering},
         time::Instant,
     };
@@ -158,6 +162,25 @@ mod tests {
     /// 测试用 L2 句柄：for_plugin 配方（自持 scope + 独享审计环）。
     fn test_ctx() -> Arc<PluginContext> {
         Arc::new(PluginContext::for_plugin("blackhole"))
+    }
+
+    /// 周期性持续发帧的 reader（模拟永不关闭、持续发数据的对端）。
+    struct PeriodicReader {
+        period: Duration,
+        frames: Arc<AtomicUsize>,
+    }
+    impl Reader for PeriodicReader {
+        fn read_multi_buffer<'a>(
+            &'a mut self,
+        ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<MultiBuffer>> + Send + 'a>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.period).await;
+                self.frames.fetch_add(1, Ordering::Relaxed);
+                let mut mb = MultiBuffer::new();
+                mb.merge_bytes(b"x");
+                Ok(mb)
+            })
+        }
     }
 
     /// 立即返回错误的 reader（模拟 EOF / 已关闭）。
@@ -187,6 +210,37 @@ mod tests {
 
     fn tcp_dest() -> Destination {
         Destination::new(Address::new_domain("example.com"), Port::new(443), Network::TCP)
+    }
+
+    // 虚拟时钟（start_paused）下运行：TCP_DRAIN_MAX=300s 在毫秒级墙钟内走完。
+    #[allow(clippy::disallowed_methods, reason = "测试虚拟时钟耗时断言配套，非生产时钟取用")]
+    #[tokio::test(start_paused = true)]
+    async fn tcp_drain_timeout_is_total_lifetime_cap_not_per_read() {
+        let frames = Arc::new(AtomicUsize::new(0));
+        let handler = BlackholeHandler::with_response(test_ctx(), "bh", ResponseConfig::None);
+        let link = Link::new(
+            Box::new(PeriodicReader { period: Duration::from_secs(1), frames: frames.clone() }),
+            Box::new(CountingWriter(Arc::new(AtomicUsize::new(0)))),
+        );
+        let start = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            TCP_DRAIN_MAX + Duration::from_secs(120),
+            handler.dispatch(&tcp_dest(), link),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(
+            outcome.is_ok(),
+            "TCP drain 必须是总生命周期上限：周期发包不得刷新 deadline（虚拟时间 {:?} 仍未退出）",
+            elapsed
+        );
+        assert!(frames.load(Ordering::Relaxed) > 1, "reader 应已周期发送多帧，证明不是单次读超时");
+        assert!(
+            elapsed >= TCP_DRAIN_MAX && elapsed <= TCP_DRAIN_MAX + Duration::from_secs(5),
+            "drain 应在总上限 {:?} 处结束，实际 {:?}",
+            TCP_DRAIN_MAX,
+            elapsed
+        );
     }
 
     // nn8os 2b 残余豁免：测试耗时断言用 std 即时读数（墙钟差），非插件能力面。
