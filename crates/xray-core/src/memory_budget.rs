@@ -1433,7 +1433,10 @@ mod tests {
             "另一守卫持锁期间 capture 必须阻塞（锁被删即此处先完成）"
         );
         drop(held);
-        rx.recv_timeout(WAIT).expect("守卫释放后 capture 必须立即完成");
+        // 并行用例也会短暂持有同一把写方锁；释放后 waiter 只需在有界时间内拿到锁
+        // （原 200ms 在并行预算用例占锁时稳定超时，bd cpnf2）。
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("守卫释放后 capture 必须在界内完成");
         waiter.join().expect("waiter thread");
     }
 
