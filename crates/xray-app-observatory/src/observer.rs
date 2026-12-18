@@ -3,9 +3,10 @@
 //! 对应 Go `app/observatory/observer.go` 的 `Observer` struct + background loop。
 //! 实际 HTTP probe + dispatcher dial 全部留 trait 注入，避免绑定 hyper/reqwest。
 
-// 4d7t：plain observatory 的 GET 语义不再从 burst healthping 借常量——
-// 两套判定口径在此分离（见 HttpProbeExecutor::check_status）。
+// GH #319：plain 与 burst 共用「收到合法 HTTP 响应即 alive」判定——Go 两条
+// 探测路径都不看状态码（observer.go:175-186 / burst/ping.go MeasureDelay）。
 use std::{
+    future::Future,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -14,7 +15,6 @@ use std::{
 
 use parking_lot::Mutex;
 use skeleton::clock::{Clock, SystemClock};
-use skeleton_infra::fx::FxScope;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
@@ -25,7 +25,10 @@ use xray_buf::{
     io::{Reader as BufReader, Writer as BufWriter},
     multi::MultiBuffer,
 };
-use xray_frame::observe::{ObserveSink, Stage};
+use xray_frame::{
+    observe::{ObserveSink, Stage},
+    scope::ComponentScope,
+};
 use xray_transport::{connection::Connection, link::Link};
 
 use crate::{
@@ -158,6 +161,36 @@ fn probe_with_panic_guard(executor: &dyn ProbeExecutor, tag: &str) -> ProbeResul
     }
 }
 
+/// 并发档 in-flight 探测上限（GH #467）：一轮最多同时 32 个探测线程，超出按
+/// 波次分批。文档化的资源安全上限——Go goroutine 无此约束，OS 线程有。
+const MAX_CONCURRENT_PROBES: usize = 32;
+
+/// 同步驱动一个探测 future（GH #467）：调用方已在 blocking 上下文时复用当前
+/// runtime（`Handle::block_on`，不新起线程）；裸线程/测试线程（无 runtime
+/// 上下文）就地建临时 current-thread runtime 驱动。取代旧的「嵌套线程 + 每
+/// probe 一个 runtime」形态——probe 契约是同步的、调用方已让出 runtime worker，
+/// 再嵌线程只会把线程数翻倍。async worker 线程直调会在 `Handle::block_on` 处
+/// 显式 panic（fail-visible，好过静默死锁；生产调用方全在 blocking 上下文）。
+fn drive_probe_future<T>(fut: impl Future<Output = T>) -> Result<T, String> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => Ok(handle.block_on(fut)),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("probe runtime build failed: {e}"))?;
+            Ok(rt.block_on(fut))
+        },
+    }
+}
+
+/// 超时预算的展示文案：整毫秒打整毫秒，带小数毫秒去尾零（GH #447 断言锚）。
+fn fmt_timeout(d: Duration) -> String {
+    let text = format!("{:.3}", d.as_secs_f64() * 1e3);
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    format!("{text}ms")
+}
+
 /// 对给定 tag 集合探测一轮（阻塞调用线程直到全部完成），返回是否任一存活。
 ///
 /// 对应 Go `Observer.background()` 单轮探测部分（observer.go:81-110）。
@@ -183,43 +216,14 @@ fn probe_round_blocking(
     let dest_ref = dest.as_str();
     let mut any_alive = false;
     if enable_concurrency {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = tags
-                .iter()
-                .map(|tag| {
-                    let worker_tag = tag.clone();
-                    let handle = s.spawn(move || {
-                        let result = probe_with_panic_guard(executor, &worker_tag);
-                        let now = unix_secs_of(clock);
-                        emit_probe_event(observe, peer_ref, dest_ref, &worker_tag, &result);
-                        status.update_with_probe_result(&worker_tag, &result, now);
-                        result.alive
-                    });
-                    (tag.clone(), handle)
-                })
-                .collect();
-            for (tag, handle) in handles {
-                match handle.join() {
-                    Ok(alive) => any_alive |= alive,
-                    // 兜底：worker 在发布阶段 panic（probe 自身 panic 已被
-                    // probe_with_panic_guard 处理）——不静默跳过（GH #495）。
-                    Err(payload) => {
-                        let reason = panic_payload_message(payload.as_ref());
-                        tracing::warn!(
-                            "observatory probe worker for outbound {tag} panicked: {reason}"
-                        );
-                        let result = ProbeResult {
-                            alive: false,
-                            delay: 0,
-                            last_error_reason: format!("probe panicked: {reason}"),
-                        };
-                        let now = unix_secs_of(clock);
-                        emit_probe_event(observe, peer_ref, dest_ref, &tag, &result);
-                        status.update_with_probe_result(&tag, &result, now);
-                    },
-                }
-            }
-        });
+        // GH #467：并发档对 in-flight 探测设资源安全上限（固定 32）——不再为
+        // 全部 selected tag 无界起 OS 线程（Go goroutine 轻量，OS 线程不是）。
+        // 分批波次：每波 ≤ 上限个线程、join 完进下一波；单 tag 完成即发布的
+        // 语义不变。上限是文档化的有意实现约束（resource-safe cap）。
+        for chunk in tags.chunks(MAX_CONCURRENT_PROBES) {
+            any_alive |=
+                probe_chunk_blocking(chunk, executor, status, clock, observe, peer_ref, dest_ref);
+        }
     } else {
         for tag in tags {
             let result = probe_with_panic_guard(executor, tag);
@@ -232,12 +236,55 @@ fn probe_round_blocking(
     any_alive
 }
 
-/// 失败轮的 linear backoff 倍数：连续失败 n 轮 → n+1 倍间隔，上限 8。
-///
-/// Go `background()` 固定 sleepTime（observer.go:76-79），无退避；
-/// 任务要求 linear 失败退避（完整指数退避为 non-goal）。
-pub fn backoff_multiplier(consecutive_failures: u32) -> u32 {
-    consecutive_failures.saturating_add(1).min(8)
+/// 单波并发探测（≤ [`MAX_CONCURRENT_PROBES`] 个线程）：每 tag 一线程，完成即
+/// 发布（`observer.go:103-106`，GH #496）。worker 发布阶段 panic 不静默跳过
+/// （GH #495）。probe 自身 panic 由 [`probe_with_panic_guard`] 处理。
+fn probe_chunk_blocking(
+    chunk: &[String],
+    executor: &dyn ProbeExecutor,
+    status: &StatusStore,
+    clock: &dyn Clock,
+    observe: Option<&ObserveSink>,
+    peer_ref: &str,
+    dest_ref: &str,
+) -> bool {
+    let mut any_alive = false;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = chunk
+            .iter()
+            .map(|tag| {
+                let worker_tag = tag.clone();
+                let handle = s.spawn(move || {
+                    let result = probe_with_panic_guard(executor, &worker_tag);
+                    let now = unix_secs_of(clock);
+                    emit_probe_event(observe, peer_ref, dest_ref, &worker_tag, &result);
+                    status.update_with_probe_result(&worker_tag, &result, now);
+                    result.alive
+                });
+                (tag.clone(), handle)
+            })
+            .collect();
+        for (tag, handle) in handles {
+            match handle.join() {
+                Ok(alive) => any_alive |= alive,
+                Err(payload) => {
+                    let reason = panic_payload_message(payload.as_ref());
+                    tracing::warn!(
+                        "observatory probe worker for outbound {tag} panicked: {reason}"
+                    );
+                    let result = ProbeResult {
+                        alive: false,
+                        delay: 0,
+                        last_error_reason: format!("probe panicked: {reason}"),
+                    };
+                    let now = unix_secs_of(clock);
+                    emit_probe_event(observe, peer_ref, dest_ref, &tag, &result);
+                    status.update_with_probe_result(&tag, &result, now);
+                },
+            }
+        }
+    });
+    any_alive
 }
 
 /// 等 `delay` 或取消信号；`true` = 收到取消，调用方应退出循环。
@@ -269,9 +316,11 @@ pub struct Observer {
     /// P3-3 统一观测流出口：Some 时每条探测结果发 `xray_frame::observatory`
     /// 事件（xray_frame::observe::ObserveSink）；None = 零开销静默（缺省）。
     observe: Option<Arc<ObserveSink>>,
-    /// B6（bd t975）：后台观察循环唯一托管口（坑约束 5）。scope 随 Observer
-    /// drop 兜底 abort；协作停机仍走 cancel_rx（与 Go Task.Close 语义一致）。
-    fx: Arc<FxScope>,
+    /// 后台观察循环唯一托管口（bd t975 / 34nb2 ③）：component 域
+    /// `ComponentScope`（组合包装 udf `FxScope`，域上限走
+    /// `domain_limits().component`）；协作停机仍走 cancel_rx（与 Go
+    /// Task.Close 语义一致）。
+    fx: ComponentScope,
     /// 时间源契约（bd bf92）：status 时间戳走 `skeleton::clock`。生产
     /// `SystemClock`；测试注入 `MockClock` 得确定性时间线。
     clock: Arc<dyn Clock>,
@@ -289,7 +338,7 @@ impl Observer {
             status: Arc::new(StatusStore::new()),
             state: Mutex::new(ObserverState { started: false, cancel_tx: None }),
             observe: None,
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_app_observatory::observer"),
             clock: Arc::new(SystemClock),
         }
     }
@@ -330,8 +379,8 @@ impl Observer {
     /// ProbeInterval（默认 10s），串行模式（observer.go:86-96）每个 outbound
     /// 探测后各自 sleep ProbeInterval（GH #308）。
     ///
-    /// 与 Go 的差异：连续失败轮（select 出错或全部 probe 死亡）触发 linear
-    /// backoff——睡眠时长 = interval × [`backoff_multiplier`]（Go 固定 interval）。
+    /// 睡眠时长恒 = 配置 interval（GH #309：Rust 自创的失败 backoff 已移除——
+    /// 节点恢复后最多一个 interval 内被重新探测，与 Go `background()` 一致）。
     pub fn start(
         &self,
         selector: Arc<dyn OutboundSelector>,
@@ -360,13 +409,13 @@ impl Observer {
         let enable_concurrency = self.config.enable_concurrency;
         let observe = self.observe.clone();
         let probe_url = self.config.effective_probe_url().to_string();
-        let fx = Arc::clone(&self.fx);
+        let fx = self.fx.clone();
         let clock = Arc::clone(&self.clock);
         let interval = Duration::from_nanos(interval_ns);
-        // 闸关不可达：内部 scope 无 close 调用（停机走 cancel_rx 协作退出）。
-        fx.spawn_tracked(async move {
+        // 闸关不可达：内部 scope 无 close 调用（停机走 cancel_rx 协作退出）；
+        // 容量拒发 = typed Err（不再 expect，让拒绝可见，34nb2）。
+        let spawned = fx.spawn(async move {
             let mut cancel_rx = cancel_rx;
-            let mut fail_streak: u32 = 0;
             'probe_loop: loop {
                 let tags = match selector.select(&subject_selector) {
                     Ok(tags) => {
@@ -375,11 +424,7 @@ impl Observer {
                     },
                     Err(e) => {
                         at_error(&e);
-                        fail_streak = fail_streak.saturating_add(1);
-                        let delay = Duration::from_nanos(
-                            interval_ns.saturating_mul(u64::from(backoff_multiplier(fail_streak))),
-                        );
-                        if wait_or_cancel(&mut cancel_rx, delay).await {
+                        if wait_or_cancel(&mut cancel_rx, interval).await {
                             break;
                         }
                         continue;
@@ -390,7 +435,6 @@ impl Observer {
                     // Go observer.go:88-95 串行调度：sort 后逐 outbound probe →
                     // 完成即 update → 每个 outbound 后 sleep interval（GH #308）。
                     if tags.is_empty() {
-                        fail_streak = 0;
                         if wait_or_cancel(&mut cancel_rx, interval).await {
                             break;
                         }
@@ -398,9 +442,7 @@ impl Observer {
                     }
                     let mut sorted = tags;
                     sorted.sort();
-                    let delay = Duration::from_nanos(
-                        interval_ns.saturating_mul(u64::from(backoff_multiplier(fail_streak))),
-                    );
+                    let delay = interval;
                     let mut any_alive = false;
                     for tag in sorted {
                         // 4j5m：probe 是同步阻塞契约，走 spawn_blocking 不占用
@@ -442,14 +484,13 @@ impl Observer {
                             break 'probe_loop;
                         }
                     }
-                    fail_streak = if any_alive { 0 } else { fail_streak.saturating_add(1) };
+                    let _ = any_alive;
                     continue;
                 }
 
                 // 4j5m：probe 是同步阻塞契约（内部自建线程 + 独立 runtime）。
                 // 此前逐 tag 串行直调，async task 所在的线程会被 probe 阻塞；
                 // 走 spawn_blocking 后 runtime worker 不被占用。
-                let tags_empty = tags.is_empty();
                 let exec = executor.clone();
                 let st = status.clone();
                 let ob = observe.clone();
@@ -471,27 +512,27 @@ impl Observer {
                     tracing::warn!("observatory probe round panicked: {e:?}");
                     false
                 });
-                // tags 非空且无一存活才算失败轮（空列表按正常间隔）
-                let round_failed = !tags_empty && !any_alive;
-                fail_streak = if round_failed { fail_streak.saturating_add(1) } else { 0 };
-                let delay = Duration::from_nanos(
-                    interval_ns.saturating_mul(u64::from(backoff_multiplier(fail_streak))),
-                );
-                if wait_or_cancel(&mut cancel_rx, delay).await {
+                let _ = any_alive;
+                if wait_or_cancel(&mut cancel_rx, interval).await {
                     break;
                 }
             }
-        })
-        .expect("internal FxScope is never closed");
+        });
+        if let Err(err) = spawned {
+            self.state.lock().started = false;
+            return Err(ObservatoryError::Other(Box::from(format!(
+                "observatory background spawn rejected: {err}"
+            ))));
+        }
 
         Ok(())
     }
 
     /// 停止后台探测循环（对应 Go `Observer.Close()` → finished.Close()）。
     ///
-    /// GH #579：循环任务退出后其生命周期集条目滞留在 scope 内直到被收割（`try_reap`，
-    /// 本 crate 此前零调用）——每次 start/close 循环留一条，无界增长。这里收一次，
-    /// 滞留恒 ≤1（本轮退出的条目由下一次 close 收）。
+    /// GH #579：循环任务退出后其生命周期集条目滞留在 scope 内——每次 start/close
+    /// 循环留一条，无界增长。这里收一次（panic/abort 由 `ComponentScope::reap`
+    /// 内部落日志出声）。
     pub fn close(&self) -> Result<(), ObservatoryError> {
         let mut g = self.state.lock();
         if let Some(tx) = g.cancel_tx.take() {
@@ -499,10 +540,7 @@ impl Observer {
         }
         g.started = false;
         drop(g);
-        for err in self.fx.try_reap() {
-            // 正常退出不留载荷；只有 panic/abort 结局到这（必须出声）。
-            tracing::warn!("observatory background task ended abnormally: {err}");
-        }
+        self.fx.reap();
         Ok(())
     }
 
@@ -797,13 +835,47 @@ mod tests {
         assert_eq!(fx.counts().completed_unreaped, 0, "幂等 close 后集合必须收割干净");
     }
 
-    #[test]
-    fn backoff_multiplier_linear_capped() {
-        assert_eq!(backoff_multiplier(0), 1);
-        assert_eq!(backoff_multiplier(1), 2);
-        assert_eq!(backoff_multiplier(2), 3);
-        assert_eq!(backoff_multiplier(7), 8);
-        assert_eq!(backoff_multiplier(100), 8, "capped at 8x");
+    /// GH #309：失败 backoff 已移除——连续全死轮保持固定 interval（恢复后最多
+    /// 一个 interval 内被重新探测）。
+    #[tokio::test(start_paused = true)]
+    async fn failed_rounds_keep_fixed_interval() {
+        use crate::observer::CountingProbeExecutor;
+
+        struct ConstantSelector(Vec<String>);
+        impl OutboundSelector for ConstantSelector {
+            fn select(&self, _subject: &[String]) -> Result<Vec<String>, ObservatoryError> {
+                Ok(self.0.clone())
+            }
+        }
+        let interval = Duration::from_millis(100);
+        let cfg = ObservatoryConfig {
+            subject_selector: vec!["a".into()],
+            probe_interval: interval.as_nanos() as i64,
+            ..Default::default()
+        };
+        let o = Observer::new(cfg);
+        let executor = Arc::new(CountingProbeExecutor::new(false));
+        let exec_dyn: Arc<dyn ProbeExecutor> = executor.clone();
+        // 每轮恰好 1 个 tag；全死轮。旧 backoff 在全死轮后翻倍 sleep（第 2 轮
+        // 拖到 2×、3× interval）；固定 interval 下两次推进各恰好出一轮。
+        o.start(Arc::new(ConstantSelector(vec!["a".into()])), exec_dyn).unwrap();
+        // start_paused 下用 sleep（auto-advance 推进虚拟时间触发后续定时器）。
+        tokio::time::sleep(interval).await;
+        yield_until_probe_count(&executor, 1).await;
+        tokio::time::sleep(interval).await;
+        yield_until_probe_count(&executor, 2).await;
+        o.close().unwrap();
+    }
+
+    /// 等 observer 完成 n 次探测。
+    async fn yield_until_probe_count(executor: &Arc<CountingProbeExecutor>, n: usize) {
+        for _ in 0..100_000 {
+            if executor.count() >= n {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("probe round {n} never completed");
     }
 
     #[test]
@@ -1003,7 +1075,11 @@ mod tests {
             },
         );
 
-        let exec = HttpProbeExecutor::new(format!("http://{addr}/"), "GET".to_string(), 5_000);
+        let exec = HttpProbeExecutor::new(
+            format!("http://{addr}/"),
+            "GET".to_string(),
+            Duration::from_millis(5_000),
+        );
         let result = tokio::task::spawn_blocking(move || exec.probe("test-tag"))
             .await
             .expect("spawn_blocking should not panic");
@@ -1094,12 +1170,12 @@ mod tests {
             },
         );
 
-        // burst healthping 口径（查状态码）：400 即 dead——严格 origin server 上
-        // absolute-form 误判 dead 的后果据此可见。
+        // GH #319：状态码检查已移除；此处只验 origin-form 请求目标（严格
+        // origin server 对 absolute-form 回 400 仍按「合法响应」算存活）。
         let exec = HttpProbeExecutor::new(
             format!("http://{addr}/generate_204"),
             "HEAD".to_string(),
-            5_000,
+            Duration::from_millis(5_000),
         );
         let result = tokio::task::spawn_blocking(move || exec.probe("test-tag"))
             .await
@@ -1110,6 +1186,116 @@ mod tests {
         server.await.unwrap();
         assert!(request.starts_with("HEAD /generate_204 HTTP/1.1\r\n"), "{request}");
         assert!(request.contains(&format!("\r\nHost: {addr}\r\n")), "{request}");
+    }
+    /// GH #319：burst ping 语义——任何合法 HTTP 响应（404/429/500）都是成功
+    /// 样本（Go `MeasureDelay` 只看 `client.Do` 是否成功）。
+    #[tokio::test]
+    async fn burst_ping_accepts_any_status_as_success() {
+        use tokio::io::AsyncWriteExt as _;
+
+        for status in ["404 Not Found", "429 Too Many Requests", "500 Internal Server Error"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let line =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nxx");
+            let server = xray_common::testing::spawn("burst-ping-any-status", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_request_head(&mut sock).await;
+                sock.write_all(line.as_bytes()).await.unwrap();
+            });
+            let exec = HttpProbeExecutor::new(
+                format!("http://{addr}/"),
+                "GET",
+                Duration::from_millis(5_000),
+            );
+            let result = tokio::task::spawn_blocking(move || exec.probe("t")).await.unwrap();
+            assert!(result.alive, "{status} 必须按可达算存活（GH #319），got {result:?}");
+            server.await.unwrap();
+        }
+    }
+
+    /// GH #337：直连连通性客户端跟随重定向（Go `newDirectPingClient` 无
+    /// `CheckRedirect` 覆盖 ⇒ Go 默认跟随）；302 → /final 的 200 判 connected。
+    #[tokio::test]
+    async fn connectivity_client_follows_redirects() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = xray_common::testing::spawn("connectivity-follow-redirect", async move {
+            for hop in 0..2u8 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_request_head(&mut sock).await;
+                let resp = if hop == 0 {
+                    "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let exec = HttpProbeExecutor::new(
+            format!("http://{addr}/start"),
+            "GET",
+            Duration::from_millis(5_000),
+        )
+        .with_redirect_following()
+        .without_body_drain();
+        let result = tokio::task::spawn_blocking(move || exec.probe("")).await.unwrap();
+        assert!(result.alive, "302 → /final 200 必须判 connected（GH #337），got {result:?}");
+        server.await.unwrap();
+    }
+
+    /// GH #337：重定向环有界失败（Go 10 跳上限后报错）。
+    #[tokio::test]
+    async fn redirect_loop_is_bounded_failure() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = xray_common::testing::spawn("redirect-loop", async move {
+            // 恰好 11 次连接（1 初始 + 10 次跟随）；多等一次 accept 会让
+            // `server.await` 永远挂住。
+            for _ in 0..11u8 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let _ = read_request_head(&mut sock).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let exec = HttpProbeExecutor::new(
+            format!("http://{addr}/loop"),
+            "GET",
+            Duration::from_millis(5_000),
+        )
+        .with_redirect_following()
+        .without_body_drain();
+        let result = tokio::task::spawn_blocking(move || exec.probe("")).await.unwrap();
+        assert!(!result.alive, "重定向环必须判失败");
+        assert!(
+            result.last_error_reason.contains("redirect"),
+            "错误必须点名重定向：{}",
+            result.last_error_reason
+        );
+        server.await.unwrap();
+    }
+
+    /// GH #447：超时预算按 Duration 原值携带——500µs/1.5ms 不再截/抬成整毫秒；
+    /// 超时错误文案携带原值（0.5ms / 1.5ms）作确定性断言锚。
+    #[test]
+    fn timeout_budget_keeps_sub_millisecond_precision() {
+        let exec =
+            HttpProbeExecutor::new("http://127.0.0.1:1/", "GET", Duration::from_nanos(500_000));
+        assert_eq!(exec.timeout(), Duration::from_nanos(500_000), "500µs 不得被抬到 1ms");
+        let exec =
+            HttpProbeExecutor::new("http://127.0.0.1:1/", "GET", Duration::from_nanos(1_500_000));
+        assert_eq!(exec.timeout(), Duration::from_nanos(1_500_000), "1.5ms 不得被截成 1ms");
+        assert_eq!(fmt_timeout(Duration::from_nanos(500_000)), "0.5ms");
+        assert_eq!(fmt_timeout(Duration::from_nanos(1_500_000)), "1.5ms");
+        assert_eq!(fmt_timeout(Duration::from_secs(5)), "5000ms");
     }
 
     /// qyo6：probe_tags 按 enable_concurrency 分支。
@@ -1435,7 +1621,8 @@ mod tests {
     #[test]
     fn real_outbound_probe_empty_url_returns_dead() {
         let dispatcher = Arc::new(DefaultDispatcher::new());
-        let exec = RealOutboundProbeExecutor::new(dispatcher, "", "GET", 5_000);
+        let exec =
+            RealOutboundProbeExecutor::new(dispatcher, "", "GET", Duration::from_millis(5_000));
         let r = exec.probe("any");
         assert!(!r.alive);
         assert!(r.last_error_reason.contains("empty"));
@@ -1449,11 +1636,16 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let valid = HttpProbeExecutor::new(format!("http://{addr}/"), "HEAD", 500);
+        let valid =
+            HttpProbeExecutor::new(format!("http://{addr}/"), "HEAD", Duration::from_millis(500));
         assert!(!valid.probe("tag").alive);
         assert!(listener.accept().is_ok(), "control: valid method must reach the listener");
 
-        let invalid = HttpProbeExecutor::new(format!("http://{addr}/"), "GET\r\nX: y", 5_000);
+        let invalid = HttpProbeExecutor::new(
+            format!("http://{addr}/"),
+            "GET\r\nX: y",
+            Duration::from_millis(5_000),
+        );
         let r = invalid.probe("tag");
         assert!(!r.alive);
         assert!(
@@ -1501,11 +1693,21 @@ mod tests {
         let url = "http://127.0.0.1:9/";
 
         // 对照组：合法 method 会走到 dial。
-        let valid = RealOutboundProbeExecutor::new(Arc::clone(&dispatcher), url, "HEAD", 500);
+        let valid = RealOutboundProbeExecutor::new(
+            Arc::clone(&dispatcher),
+            url,
+            "HEAD",
+            Duration::from_millis(500),
+        );
         assert!(!valid.probe("out").alive);
         assert_eq!(dials.load(Ordering::SeqCst), 1, "control: valid method must reach dial");
 
-        let invalid = RealOutboundProbeExecutor::new(dispatcher, url, "GET\r\nX: y", 5_000);
+        let invalid = RealOutboundProbeExecutor::new(
+            dispatcher,
+            url,
+            "GET\r\nX: y",
+            Duration::from_millis(5_000),
+        );
         let r = invalid.probe("out");
         assert!(!r.alive);
         assert!(
@@ -1607,8 +1809,12 @@ mod tests {
             ..Default::default()
         };
         // 短预算：dead 路径要等 read timeout，5s 太拖。
-        let exec =
-            RealOutboundProbeExecutor::new(Arc::new(dispatcher), cfg.probe_url.clone(), "GET", 500);
+        let exec = RealOutboundProbeExecutor::new(
+            Arc::new(dispatcher),
+            cfg.probe_url.clone(),
+            "GET",
+            Duration::from_millis(500),
+        );
 
         let good_r = exec.probe("good");
         assert!(good_r.alive, "good outbound must be alive, got: {:?}", good_r);
@@ -1742,27 +1948,34 @@ pub struct HttpProbeExecutor {
     url: String,
     /// HTTP 方法（如 HEAD）
     method: String,
-    /// 连接超时（毫秒）
-    timeout_ms: u64,
-    /// true = 按状态码 200-399 判 alive（healthping 口径）；false = 收到合法
-    /// HTTP 响应即 alive（plain observatory 口径，Go observer.go）。
-    check_status: bool,
+    /// 探测总预算（connect+TLS+write+read 共享，Go `http.Client.Timeout`
+    /// 口径；GH #447 起按 Duration 纳秒精度携带，不再截成整毫秒）。
+    timeout: Duration,
     /// true = GET 排干响应体到完成再记录 RTT（burst healthping 口径，
     /// Go `ping.go::MeasureDelay` 的 `io.Copy(io.Discard, resp.Body)`）；
     /// false = 收到完整响应头即完成（plain observatory 口径）。#320
     drain_get_body: bool,
+    /// true = 跟随 3xx 重定向（GH #337：Go `newDirectPingClient` 的直连
+    /// 连通性客户端走 Go 默认重定向策略，共享同一总预算）；false = 收到首个
+    /// 响应即完成（Go burst `newHTTPClient` 显式禁 redirect 的口径）。
+    follow_redirects: bool,
     /// 713x6：探测 deadline 时间源；生产 `SystemClock`，测试可注入 `MockClock`。
     clock: Arc<dyn Clock>,
 }
 
 impl HttpProbeExecutor {
-    pub fn new(url: impl Into<String>, method: impl Into<String>, timeout_ms: u64) -> Self {
+    /// 构造（burst healthping 口径：GET 排干 body、不跟随重定向——Go
+    /// `newHTTPClient` `CheckRedirect: ErrUseLastResponse`）。
+    ///
+    /// GH #319：`check_status` 已移除——Go `MeasureDelay` 不查状态码，
+    /// 401/403/404/429/500 等任何合法 HTTP 响应都按成功测 RTT。
+    pub fn new(url: impl Into<String>, method: impl Into<String>, timeout: Duration) -> Self {
         Self {
             url: url.into(),
             method: method.into(),
-            timeout_ms,
-            check_status: true,
+            timeout,
             drain_get_body: true,
+            follow_redirects: false,
             clock: Arc::new(SystemClock),
         }
     }
@@ -1774,18 +1987,39 @@ impl HttpProbeExecutor {
         self
     }
 
+    /// 跟随 3xx 重定向（GH #337 直连连通性客户端口径：Go
+    /// `newDirectPingClient` 无 `CheckRedirect` 覆盖 ⇒ Go 默认跟随）。
+    #[must_use]
+    pub fn with_redirect_following(mut self) -> Self {
+        self.follow_redirects = true;
+        self
+    }
+
+    /// 不排干 GET 响应体（GH #337 直连连通性判定口径：Go `client.Do` 返回
+    /// 响应头即成、body 随 close 丢弃——排干会白耗总预算等对端发完 body）。
+    #[must_use]
+    pub fn without_body_drain(mut self) -> Self {
+        self.drain_get_body = false;
+        self
+    }
+
+    /// 探测总预算原值（诊断/测试面；GH #447：按 Duration 纳秒保真）。
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// 从 ObservatoryConfig 构造（plain observatory 语义）。
     ///
-    /// 对齐 Go `observer.go:163/175`：默认 GET、**无状态码检查**——请求完成
-    /// 即 alive。此前误用 burst healthping 的 HEAD 常量 + 200-399 判定，
-    /// CDN 对 HEAD 返回 405/403 时全节点误判 dead。
+    /// 对齐 Go `observer.go:163/175`：默认 GET 5s、无状态码检查、不跟随
+    /// 重定向（收到完整响应头即 alive）。
     pub fn from_config(config: &ObservatoryConfig) -> Self {
         Self {
             url: config.effective_probe_url().to_string(),
             method: "GET".to_string(),
-            timeout_ms: 5_000,
-            check_status: false,
+            timeout: Duration::from_millis(5_000),
             drain_get_body: false,
+            follow_redirects: false,
             clock: Arc::new(SystemClock),
         }
     }
@@ -1794,21 +2028,11 @@ impl HttpProbeExecutor {
 impl HttpProbeExecutor {
     /// 同步执行一次探测，返回耗时（保留纳秒精度，GH #460）。
     ///
-    /// probe 是同步契约，可能从 async 上下文（background 探测循环）调用；
-    /// 在当前 runtime 上 block_on 会 panic（Cannot start a runtime from within
-    /// a runtime）。专用线程 + 独立 runtime 对任何调用上下文安全。
+    /// GH #467：不再嵌套线程——probe 是同步契约，生产调用方已处在 blocking
+    /// 上下文（spawn_blocking / 探测轮 worker），经 [`drive_probe_future`]
+    /// 就地驱动 future，线程数不再翻倍。
     fn run_probe(&self, outbound_tag: &str) -> Result<Duration, String> {
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                rt.block_on(async { self.probe_async(outbound_tag).await })
-            })
-            .join()
-            .unwrap_or_else(|e| Err(format!("thread panicked: {e:?}")))
-        })
+        drive_probe_future(async { self.probe_async(outbound_tag).await }).and_then(|r| r)
     }
 }
 
@@ -1845,62 +2069,97 @@ impl HttpProbeExecutor {
         }
         // GH #465：method 在建连前校验（Go `http.NewRequest` 的 token 检查）。
         validate_http_method(&self.method).map_err(|e| e.to_string())?;
-        let url = parse_probe_url(&self.url)?;
         // 713x6：探测起点取自注入时钟（经 from_std 桥入 tokio 预算面，语义不变）。
         let start = self.clock.now_instant();
-        // Go http.Client.Timeout 口径：connect+TLS+GET 共享一个总预算。
-        let deadline =
-            tokio::time::Instant::from_std(start) + Duration::from_millis(self.timeout_ms);
+        // Go http.Client.Timeout 口径：connect+TLS+write+read（含全部 redirect
+        // 跳，GH #337）共享一个总预算；GH #447 起预算按原值携带不截毫秒。
+        let deadline = tokio::time::Instant::from_std(start) + self.timeout;
+        let timeout_text = fmt_timeout(self.timeout);
+        let mut url = parse_probe_url(&self.url)?;
+        let mut redirects_left = if self.follow_redirects { MAX_REDIRECT_HOPS } else { 0 };
+        loop {
+            let stream = tokio::time::timeout_at(deadline, TcpStream::connect(url.socket_addr()))
+                .await
+                .map_err(|_| format!("tcp connect timeout after {timeout_text}"))?
+                .map_err(|e| format!("tcp connect failed: {e}"))?;
 
-        let stream = tokio::time::timeout_at(deadline, TcpStream::connect(url.socket_addr()))
-            .await
-            .map_err(|_| format!("tcp connect timeout after {}ms", self.timeout_ms))?
-            .map_err(|e| format!("tcp connect failed: {e}"))?;
-
-        if url.use_tls {
-            // soqc：rustls 完整握手。此前仅 TCP 建连即返回 alive——443 有
-            // SYN-ACK 但 TLS 层故障（中间盒）的目标被误报 alive。根证书 =
-            // 平台系统根 ∪ webpki（xray-common::tls_roots，对齐 Go nil RootCAs
-            // 的系统根池，GH #346）。
-            let tls = tokio::time::timeout_at(
-                deadline,
-                xray_tls::utls::client(
-                    xray_transport::connection::TcpConnection::new(stream),
-                    &url.host,
-                    xray_tls::utls::default_client_config(),
-                ),
-            )
-            .await
-            .map_err(|_| format!("tls handshake timeout after {}ms", self.timeout_ms))?
-            .map_err(|e| format!("tls handshake failed: {e}"))?;
-            let mut tls = tls;
-            http_probe_io(
-                &mut tls,
-                &self.method,
-                &url.target,
-                &url.authority,
-                deadline,
-                self.check_status,
-                self.drain_get_body,
-            )
-            .await?;
-        } else {
-            let mut conn = xray_transport::connection::TcpConnection::new(stream);
-            http_probe_io(
-                &mut conn,
-                &self.method,
-                &url.target,
-                &url.authority,
-                deadline,
-                self.check_status,
-                self.drain_get_body,
-            )
-            .await?;
+            if url.use_tls {
+                // soqc：rustls 完整握手（根证书 = 平台系统根 ∪ webpki，
+                // xray-common::tls_roots，对齐 Go nil RootCAs，GH #346）。
+                let tls = tokio::time::timeout_at(
+                    deadline,
+                    xray_tls::utls::client(
+                        xray_transport::connection::TcpConnection::new(stream),
+                        &url.host,
+                        xray_tls::utls::default_client_config(),
+                    ),
+                )
+                .await
+                .map_err(|_| format!("tls handshake timeout after {timeout_text}"))?
+                .map_err(|e| format!("tls handshake failed: {e}"))?;
+                let mut tls = tls;
+                let head =
+                    http_probe_io(&mut tls, &self.method, &url.target, &url.authority, deadline)
+                        .await?;
+                if is_redirect_status(head.status_code) {
+                    Self::next_hop_or_finish(head, &mut url, &mut redirects_left)?;
+                    continue;
+                }
+                self.drain_if_get(&mut tls, &head, deadline).await?;
+            } else {
+                let mut conn = xray_transport::connection::TcpConnection::new(stream);
+                let head =
+                    http_probe_io(&mut conn, &self.method, &url.target, &url.authority, deadline)
+                        .await?;
+                if is_redirect_status(head.status_code) {
+                    Self::next_hop_or_finish(head, &mut url, &mut redirects_left)?;
+                    continue;
+                }
+                self.drain_if_get(&mut conn, &head, deadline).await?;
+            }
+            return Ok(start.elapsed());
         }
+    }
 
-        Ok(start.elapsed())
+    /// 重定向跳进下一目标或因跳数耗尽报错（Go `http.Client` 10 跳上限后
+    /// `stopped after 10 redirects` 同款）；非重定向状态直接把 head 交还。
+    fn next_hop_or_finish(
+        head: ProbeHead,
+        url: &mut ProbeUrl,
+        redirects_left: &mut u8,
+    ) -> Result<(), String> {
+        let location = head.location.clone().unwrap_or_default();
+        if *redirects_left == 0 {
+            return Err(format!(
+                "stopped after {MAX_REDIRECT_HOPS} redirects (location {location:?})"
+            ));
+        }
+        *redirects_left -= 1;
+        *url = resolve_redirect(url, &location)?;
+        Ok(())
+    }
+
+    /// 末跳 GET 排干响应体再返回（Go `io.Copy(io.Discard, resp.Body)`，#320）；
+    /// redirect 跳不排干（Go 收到 3xx 即关 body 转下一跳）。
+    async fn drain_if_get<S>(
+        &self,
+        stream: &mut S,
+        head: &ProbeHead,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), String>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        if self.drain_get_body && self.method.eq_ignore_ascii_case("GET") {
+            let content_length = parse_content_length(&head.head_block);
+            drain_response_body(stream, &head.body_prefix, content_length, deadline).await?;
+        }
+        Ok(())
     }
 }
+
+/// Go `http.Client` 缺省重定向跳数上限（`CheckRedirect` 未设 ⇒ 10 跳）。
+const MAX_REDIRECT_HOPS: u8 = 10;
 
 /// 单次探测允许的响应头块上限（状态行 + 全部头字段）。
 ///
@@ -1969,31 +2228,42 @@ fn probe_request_bytes(method: &str, target: &str, authority: &str) -> String {
     out
 }
 
+/// 一次 HTTP 探测的响应头解析结果（GH #319/#337：状态码与 Location 上浮给
+/// 调用方——重定向跟随与「任何合法响应即成功」都在调用方裁决）。
+struct ProbeHead {
+    status_code: u16,
+    /// 3xx 响应的 `Location` 头原值（未解析）。
+    location: Option<String>,
+    /// 完整响应头块（状态行 + 头字段，CRLFCRLF 止；Content-Length 解析用）。
+    head_block: Vec<u8>,
+    /// 随头块一并读入的响应体前缀（末跳 drain 用）。
+    body_prefix: Vec<u8>,
+}
+
+/// Go `http.Client` redirect 行为表：只有这五个状态码跟随（其余 3xx = 末响应）。
+#[must_use]
+fn is_redirect_status(code: u16) -> bool {
+    matches!(code, 301 | 302 | 303 | 307 | 308)
+}
 /// 在已建立的连接上完成一次 HTTP 探测请求（write + 读完整响应头）。
 ///
 /// 请求头由 [`probe_request_bytes`] 构造（含 Go nav 浏览器头）。plain 与
 /// burst 共用这一构造——Go 两侧都调 `TryDefaultHeadersWith(..., "nav")`。
-/// `target` / `authority` 取自 [`parse_probe_url`]（origin-form 请求目标与
-/// Host 头的 authority）。
 ///
 /// 对齐 Go `http.Client.Do` 语义：状态行 + 全部头字段解析到结尾 CRLFCRLF
 /// 才算请求成功（Go `net/http` 在 `ReadResponse` 完成前不返回 Response，
-/// 半截响应 / 中途 EOF 都是错误——票面 #334）。`check_status` 为 true 时
-/// 再查 2xx-3xx（burst healthping 口径）；plain observatory 不查——
-/// Go observer.go:175-186，CDN 对 HEAD/非 2xx 的 405/403 不判死节点。
+/// 半截响应 / 中途 EOF 都是错误——票面 #334）。**不查状态码**——GH #319：
+/// Go 两条探测路径（observer.go:175-186 / burst MeasureDelay）都以「收到
+/// 合法响应」为成功，401/403/404/429/500 是目标应用策略不是网络可达性。
 /// `deadline` 是共享总预算（write/read 共用，Go Client.Timeout 口径）。
-/// `drain_body` 为 true 且 method 为 GET 时，把响应体读到 framing 终点（Content-Length
-/// 到量即停，否则读到 EOF）再返回——对齐 Go `ping.go::MeasureDelay` 的
-/// `io.Copy(io.Discard, resp.Body)`（#320）。plain observatory 传 false。
+/// 响应体排干由调用方在末跳经 [`drain_response_body`] 完成（#320）。
 async fn http_probe_io<S>(
     stream: &mut S,
     method: &str,
     target: &str,
     authority: &str,
     deadline: tokio::time::Instant,
-    check_status: bool,
-    drain_body: bool,
-) -> Result<(), String>
+) -> Result<ProbeHead, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -2037,18 +2307,74 @@ where
     };
 
     let status_code = validate_response_head(&head[..head_end])?;
-    if check_status && !(200..400).contains(&status_code) {
-        return Err(format!("http status {status_code}"));
+    let location = location_from_head(&head[..head_end]);
+    Ok(ProbeHead {
+        status_code,
+        location,
+        head_block: head[..head_end].to_vec(),
+        body_prefix: head[head_end..].to_vec(),
+    })
+}
+
+/// 从响应头块提取 `Location` 值（大小写不敏感字段名，只取首个）。
+fn location_from_head(head: &[u8]) -> Option<String> {
+    head.split(|&b| b == b'\n')
+        .skip(1) // 跳过状态行
+        .filter_map(|line| {
+            let line = trim_crlf(line);
+            let colon = line.iter().position(|&b| b == b':')?;
+            let name = std::str::from_utf8(&line[..colon]).ok()?;
+            if !name.eq_ignore_ascii_case("location") {
+                return None;
+            }
+            let mut value = &line[colon + 1..];
+            while value.first() == Some(&b' ') || value.first() == Some(&b'\t') {
+                value = &value[1..];
+            }
+            String::from_utf8(value.to_vec()).ok()
+        })
+        .next()
+}
+
+/// 头字段行去 CRLF 尾（`\r` 兼容裸 `\n`）。
+fn trim_crlf(line: &[u8]) -> &[u8] {
+    let mut end = line.len();
+    while end > 0 && (line[end - 1] == b'\r' || line[end - 1] == b'\n') {
+        end -= 1;
     }
-    // head[head_end..] 是随同读入的响应体前缀。burst healthping 的 GET 必须排干
-    // 响应体再记 RTT（Go `io.Copy(io.Discard, resp.Body)`，#320）；plain observatory
-    // 不排干（Go 侧 Do 返回后立即 Close）。
-    if drain_body && method.eq_ignore_ascii_case("GET") {
-        let body_prefix = &head[head_end..];
-        let content_length = parse_content_length(&head[..head_end]);
-        drain_response_body(stream, body_prefix, content_length, deadline).await?;
+    &line[..end]
+}
+
+/// 解析重定向目标（Go `base.Parse(location)` 的常用子集）：
+/// 绝对 http(s) URL / `//host/path`（承 base scheme）/ `/path`（承 authority）/
+/// 相对路径（承 base 目录）。其余形态显式报错（探测面不静默吞）。
+fn resolve_redirect(base: &ProbeUrl, location: &str) -> Result<ProbeUrl, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("redirect response has empty Location".to_string());
     }
-    Ok(())
+    if loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://")
+        || loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://")
+    {
+        return parse_probe_url(loc);
+    }
+    if let Some(rest) = loc.strip_prefix("//") {
+        return parse_probe_url(&format!(
+            "{}://{}",
+            if base.use_tls { "https" } else { "http" },
+            rest
+        ));
+    }
+    if let Some(path) = loc.strip_prefix('/') {
+        let mut url = base.clone();
+        url.target = path.to_string();
+        return Ok(url);
+    }
+    // RFC 3986 相对引用：并入 base 目标的目录段（`/a/b` 的 `c` → `/a/c`）。
+    let dir_end = base.target.rfind('/').map_or(0, |i| i + 1);
+    let mut url = base.clone();
+    url.target = format!("{}{loc}", &base.target[..dir_end]);
+    Ok(url)
 }
 
 /// 从响应头块提取 `Content-Length`（body 的分帧长度）。
@@ -2474,8 +2800,9 @@ pub struct RealOutboundProbeExecutor {
     probe_url: String,
     /// HTTP 方法（plain observatory = GET；burst = settings.http_method）。
     method: String,
-    /// 全链路（dispatch+TLS+GET）总超时（毫秒，Go Client.Timeout 口径）。
-    timeout_ms: u64,
+    /// 全链路（dispatch+TLS+GET）总超时（Go Client.Timeout 口径；GH #447
+    /// 起按 Duration 纳秒精度携带，不再截成整毫秒）。
+    timeout: Duration,
     /// true = GET 排干响应体再记 RTT（burst healthping 口径，#320）；
     /// false = 收到完整响应头即完成（plain observatory 口径）。
     drain_get_body: bool,
@@ -2488,7 +2815,7 @@ impl std::fmt::Debug for RealOutboundProbeExecutor {
         f.debug_struct("RealOutboundProbeExecutor")
             .field("probe_url", &self.probe_url)
             .field("method", &self.method)
-            .field("timeout_ms", &self.timeout_ms)
+            .field("timeout", &self.timeout)
             .finish()
     }
 }
@@ -2500,13 +2827,13 @@ impl RealOutboundProbeExecutor {
         dispatcher: Arc<DefaultDispatcher>,
         probe_url: impl Into<String>,
         method: impl Into<String>,
-        timeout_ms: u64,
+        timeout: Duration,
     ) -> Self {
         Self {
             dispatcher,
             probe_url: probe_url.into(),
             method: method.into(),
-            timeout_ms,
+            timeout,
             drain_get_body: true,
             clock: Arc::new(SystemClock),
         }
@@ -2523,7 +2850,12 @@ impl RealOutboundProbeExecutor {
     /// GET、默认 5s，对齐 Go observer.go:163 Client.Timeout）。
     #[must_use]
     pub fn from_config(config: &ObservatoryConfig, dispatcher: Arc<DefaultDispatcher>) -> Self {
-        let mut exec = Self::new(dispatcher, config.effective_probe_url(), "GET", 5_000);
+        let mut exec = Self::new(
+            dispatcher,
+            config.effective_probe_url(),
+            "GET",
+            Duration::from_millis(5_000),
+        );
         // plain observatory 不排干 GET body（Go Do 返回后立即 Close）。
         exec.drain_get_body = false;
         exec
@@ -2572,101 +2904,112 @@ impl RealOutboundProbeExecutor {
         let dispatcher = self.dispatcher.clone();
         let tag = outbound_tag.to_string();
         let method = self.method.clone();
-        let timeout_ms = self.timeout_ms;
+        let timeout = self.timeout;
         let drain_get_body = self.drain_get_body;
+        let timeout_text = fmt_timeout(timeout);
         // probe 是同步契约，典型调用方是 spawn_blocking 探测轮（4j5m）。
-        // 专用线程 + 独立 runtime 对任何调用上下文安全（block_on 不碰外层
-        // runtime；Handle::current 在 blocking 线程池不可用）。
-        std::thread::scope(|s| {
-            s.spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
-                let Ok(rt) = rt else {
+        // GH #467：不再嵌套线程——经 [`drive_probe_future`] 在调用方所在的
+        // blocking 上下文就地驱动 future（无 runtime 上下文的裸线程就地建
+        // 临时 current-thread runtime）。
+        let clock = Arc::clone(&self.clock);
+        let tag_err = tag.clone();
+        drive_probe_future(async move {
+            // 713x6：探测起点取自注入时钟（经 from_std 桥入 tokio 预算面，语义不变）。
+            let start = clock.now_instant();
+            let deadline = tokio::time::Instant::from_std(start) + timeout;
+            // dispatch_tagged 是同步入口（内部 spawn handler）：
+            // tag 无效/no ohm 同步 Err，不落默认出站。
+            let link = match dispatcher.dispatch_tagged(&dest, &tag) {
+                Ok(l) => l,
+                Err(e) => {
                     return ProbeNanosResult {
                         alive: false,
                         duration_nanos: 0,
-                        last_error_reason: format!("outbound '{tag}': probe runtime build failed"),
+                        last_error_reason: format!("outbound '{tag}' dispatch failed: {e}"),
                     };
-                };
-                rt.block_on(async move {
-                    // 713x6：探测起点取自注入时钟（经 from_std 桥入 tokio 预算面，语义不变）。
-                    let start = self.clock.now_instant();
-                    let deadline =
-                        tokio::time::Instant::from_std(start) + Duration::from_millis(timeout_ms);
-                    // dispatch_tagged 是同步入口（内部 spawn handler）：
-                    // tag 无效/no ohm 同步 Err，不落默认出站。
-                    let link = match dispatcher.dispatch_tagged(&dest, &tag) {
-                        Ok(l) => l,
-                        Err(e) => {
-                            return ProbeNanosResult {
-                                alive: false,
-                                duration_nanos: 0,
-                                last_error_reason: format!("outbound '{tag}' dispatch failed: {e}"),
-                            };
-                        },
-                    };
+                },
+            };
 
-                    let mut conn = LinkConn::new(link);
-                    let io_res = if url.use_tls {
-                        let tls_res = tokio::time::timeout_at(
-                            deadline,
-                            xray_tls::utls::client(
-                                conn,
-                                &url.host,
-                                xray_tls::utls::default_client_config(),
-                            ),
-                        )
-                        .await
-                        .map_err(|_| format!("tls handshake timeout after {timeout_ms}ms"))
-                        .and_then(|r| r.map_err(|e| format!("tls handshake failed: {e}")));
-                        match tls_res {
-                            Ok(mut tls) => {
-                                http_probe_io(
-                                    &mut tls,
-                                    &method,
-                                    &url.target,
-                                    &url.authority,
-                                    deadline,
-                                    false,
-                                    drain_get_body,
-                                )
-                                .await
-                            },
-                            Err(reason) => Err(reason),
-                        }
-                    } else {
-                        http_probe_io(
-                            &mut conn,
+            let mut conn = LinkConn::new(link);
+            let io_res = if url.use_tls {
+                let tls_res = tokio::time::timeout_at(
+                    deadline,
+                    xray_tls::utls::client(
+                        conn,
+                        &url.host,
+                        xray_tls::utls::default_client_config(),
+                    ),
+                )
+                .await
+                .map_err(|_| format!("tls handshake timeout after {timeout_text}"))
+                .and_then(|r| r.map_err(|e| format!("tls handshake failed: {e}")));
+                match tls_res {
+                    Ok(mut tls) => {
+                        match http_probe_io(
+                            &mut tls,
                             &method,
                             &url.target,
                             &url.authority,
                             deadline,
-                            false,
-                            drain_get_body,
                         )
                         .await
-                    };
-                    match io_res {
-                        Ok(()) => ProbeNanosResult {
-                            alive: true,
-                            duration_nanos: duration_nanos_i64(start.elapsed()),
-                            last_error_reason: String::new(),
-                        },
-                        Err(reason) => ProbeNanosResult {
-                            alive: false,
-                            duration_nanos: 0,
-                            last_error_reason: format!("outbound '{tag}' probe failed: {reason}"),
-                        },
-                    }
-                })
-            })
-            .join()
-            .unwrap_or_else(|e| ProbeNanosResult {
-                alive: false,
-                duration_nanos: 0,
-                last_error_reason: format!("probe thread panicked: {e:?}"),
-            })
+                        {
+                            Ok(head) => {
+                                drain_after_get(&mut tls, &method, drain_get_body, &head, deadline)
+                                    .await
+                            },
+                            Err(reason) => Err(reason),
+                        }
+                    },
+                    Err(reason) => Err(reason),
+                }
+            } else {
+                match http_probe_io(&mut conn, &method, &url.target, &url.authority, deadline).await
+                {
+                    Ok(head) => {
+                        drain_after_get(&mut conn, &method, drain_get_body, &head, deadline).await
+                    },
+                    Err(reason) => Err(reason),
+                }
+            };
+            match io_res {
+                Ok(()) => ProbeNanosResult {
+                    alive: true,
+                    duration_nanos: duration_nanos_i64(start.elapsed()),
+                    last_error_reason: String::new(),
+                },
+                Err(reason) => ProbeNanosResult {
+                    alive: false,
+                    duration_nanos: 0,
+                    last_error_reason: format!("outbound '{tag}' probe failed: {reason}"),
+                },
+            }
+        })
+        .unwrap_or_else(|e| ProbeNanosResult {
+            alive: false,
+            duration_nanos: 0,
+            last_error_reason: format!("outbound '{tag_err}': {e}"),
         })
     }
+}
+
+/// 末跳 GET 排干（burst 口径 drain_get_body；#320）。共享小助手——两个
+/// executor 的 TLS/TCP 分支同款。
+async fn drain_after_get<S>(
+    stream: &mut S,
+    method: &str,
+    drain_get_body: bool,
+    head: &ProbeHead,
+    deadline: tokio::time::Instant,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if drain_get_body && method.eq_ignore_ascii_case("GET") {
+        let content_length = parse_content_length(&head.head_block);
+        drain_response_body(stream, &head.body_prefix, content_length, deadline).await?;
+    }
+    Ok(())
 }
 
 impl ProbeExecutor for RealOutboundProbeExecutor {
@@ -2686,6 +3029,8 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
 
 /// 探测 URL 的四段拆解（GH #305/#306）：拨号与 TLS SNI 用 `host` / `port`，
 /// wire 面用 `authority`（Host 头）与 `target`（origin-form 请求目标）。
+/// `Clone` 供重定向逐跳改写 target 复用（GH #337）。
+#[derive(Clone)]
 struct ProbeUrl {
     /// 拨号 / TLS SNI 用主机名：IPv6 字面量去方括号（`2001:db8::1`）。
     host: String,
@@ -2778,7 +3123,7 @@ mod head_parse_tests {
 
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-    use super::{MAX_HEAD_BYTES, http_probe_io};
+    use super::{MAX_HEAD_BYTES, drain_response_body, http_probe_io, parse_content_length};
 
     enum Part {
         Data(Vec<u8>),
@@ -2843,23 +3188,21 @@ mod head_parse_tests {
         }
     }
 
-    async fn probe(parts: Vec<Part>, check_status: bool) -> Result<(), String> {
-        probe_within(parts, check_status, std::time::Duration::from_secs(5)).await
+    async fn probe(parts: Vec<Part>, _check_status: bool) -> Result<(), String> {
+        // `_check_status` 是旧签名遗留：GH #319 状态码检查已移除——401/403/
+        // 404/429/500 与 200 同为「收到合法响应」，参数仅保留调用面兼容。
+        probe_within(parts, std::time::Duration::from_secs(5)).await
     }
 
-    async fn probe_within(
-        parts: Vec<Part>,
-        check_status: bool,
-        budget: std::time::Duration,
-    ) -> Result<(), String> {
+    async fn probe_within(parts: Vec<Part>, budget: std::time::Duration) -> Result<(), String> {
         // 既有头解析用例默认 GET + burst 排干口径（空 body 时无副作用）。
-        probe_mode(parts, "GET", check_status, true, budget).await
+        probe_mode(parts, "GET", false, true, budget).await
     }
 
     async fn probe_mode(
         parts: Vec<Part>,
         method: &str,
-        check_status: bool,
+        _check_status: bool,
         drain: bool,
         budget: std::time::Duration,
     ) -> Result<(), String> {
@@ -2869,7 +3212,13 @@ mod head_parse_tests {
         // 时钟唯一源 = skeleton::clock（clippy 719 约束），同生产站点。
         let deadline =
             tokio::time::Instant::from_std(skeleton::clock::SystemClock.now_instant()) + budget;
-        http_probe_io(&mut stream, method, "/", "example.com", deadline, check_status, drain).await
+        // drain 在末跳做（http_probe_io 只交回头解析结果；#320）。
+        let head = http_probe_io(&mut stream, method, "/", "example.com", deadline).await?;
+        if drain && method.eq_ignore_ascii_case("GET") {
+            let content_length = parse_content_length(&head.head_block);
+            drain_response_body(&mut stream, &head.body_prefix, content_length, deadline).await?;
+        }
+        Ok(())
     }
 
     fn data(bytes: &[u8]) -> Part {
@@ -2883,8 +3232,7 @@ mod head_parse_tests {
         let mut stream = MockStream { parts: Vec::new(), pos: 0, written: Vec::new() };
         let deadline = tokio::time::Instant::from_std(skeleton::clock::SystemClock.now_instant())
             + std::time::Duration::from_secs(5);
-        let _ =
-            http_probe_io(&mut stream, method, "/", "example.com", deadline, false, false).await;
+        let _ = http_probe_io(&mut stream, method, "/", "example.com", deadline).await;
         String::from_utf8(stream.written).expect("请求头全为 ASCII")
     }
 
@@ -2976,8 +3324,7 @@ mod head_parse_tests {
     #[tokio::test]
     async fn stall_before_terminator_hits_deadline() {
         let parts = vec![data(b"HTTP/1.1 200 OK\r\nX-A: b\r\n"), Part::Pending];
-        let err =
-            probe_within(parts, false, std::time::Duration::from_millis(50)).await.unwrap_err();
+        let err = probe_within(parts, std::time::Duration::from_millis(50)).await.unwrap_err();
         assert!(err.contains("timeout"), "got: {err}");
     }
 
@@ -3022,14 +3369,23 @@ mod head_parse_tests {
         assert!(err.contains("exceeds"), "got: {err}");
     }
 
+    /// GH #319：状态码检查已移除——Go MeasureDelay / observer.go 都不查状态码，
+    /// 404 与 200 同为「收到合法完整响应头」= 存活；状态码上浮供重定向裁决。
     #[tokio::test]
-    async fn complete_4xx_is_alive_only_without_status_check() {
+    async fn complete_4xx_is_alive_status_check_removed() {
+        use skeleton::clock::Clock as _;
+
         let response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
         probe(vec![Part::Data(response.clone())], false)
             .await
-            .expect("plain observatory accepts any complete head");
-        let err = probe(vec![Part::Data(response)], true).await.unwrap_err();
-        assert!(err.contains("404"), "got: {err}");
+            .expect("404 is a valid complete response → alive (GH #319)");
+        let mut stream =
+            MockStream { parts: vec![Part::Data(response)], pos: 0, written: Vec::new() };
+        let deadline = tokio::time::Instant::from_std(skeleton::clock::SystemClock.now_instant())
+            + std::time::Duration::from_secs(5);
+        let head =
+            http_probe_io(&mut stream, "GET", "/", "example.com", deadline).await.expect("404 ok");
+        assert_eq!(head.status_code, 404);
     }
 
     #[tokio::test]

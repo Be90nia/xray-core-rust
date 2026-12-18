@@ -116,7 +116,11 @@ impl ProbeExecutor for RoutedExecutor {
 }
 
 fn http_executor(addr: std::net::SocketAddr) -> HttpProbeExecutor {
-    HttpProbeExecutor::new(format!("http://{addr}/generate_204"), "GET", 5_000)
+    HttpProbeExecutor::new(
+        format!("http://{addr}/generate_204"),
+        "GET",
+        std::time::Duration::from_millis(5_000),
+    )
 }
 
 /// GH #496/#495：并发启动观察器——fast 结果在 slow 仍阻塞时即见；panic worker

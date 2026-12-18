@@ -562,12 +562,13 @@ fn prepare_start_dispatched(
         }
         if let Some(bf) = instance.get_feature::<xray_app_observatory::BurstObservatoryFeature>() {
             let s = bf.observer().settings();
-            let timeout_ms = (s.timeout / 1_000_000).max(1) as u64;
+            // GH #447：预算按原值（纳秒 Duration）携带——Go `http.Client.Timeout`
+            // 直接吃 time.Duration；此前截成整毫秒让亚毫秒/带小数毫秒预算变形。
             let executor = xray_app_observatory::RealOutboundProbeExecutor::new(
                 Arc::clone(&dispatcher),
                 s.destination.clone(),
                 s.http_method.clone(),
-                timeout_ms,
+                std::time::Duration::from_nanos(s.timeout.max(1) as u64),
             );
             bf.set_io(Arc::new(executor));
             // bd 1z8m5：subjectSelector 是前缀，scheduler 每轮对 live outbound 表解析

@@ -21,7 +21,7 @@ use xray_features::{DepBag, Feature, FeatureError, OutboundTagSelector, Result};
 use crate::{
     burst::{BurstObserver, HealthPingConfig, HealthPingSettings, burst_observer::TagSelector},
     error::ObservatoryError,
-    observer::{HttpProbeExecutor, ProbeExecutor},
+    observer::ProbeExecutor,
 };
 
 /// Burst Observatory app Feature 实现。包装 [`BurstObserver`] + 调度 IO。
@@ -136,9 +136,9 @@ impl Feature for BurstObservatoryFeature {
         let (Some(executor), Some(tag_selector)) = (executor, tag_selector) else {
             return Err(FeatureError::StartFailed {
                 name: "burstObservatory",
-                message: "executor or outbound selector not injected (call set_io and \
-                          set_outbound_selector before start, or wire init_dependencies with \
-                          DepBag.outbound_selector)"
+                message: "tag-aware probe executor and/or outbound selector not injected \
+                          (call set_io + set_outbound_selector before start; GH #446: \
+                          init_dependencies never installs a direct probe executor fallback)"
                     .to_string(),
             });
         };
@@ -158,29 +158,21 @@ impl Feature for BurstObservatoryFeature {
 
     /// bd 2umqf：装配阶段接线（对应 Go RequireFeatures 拿 outbound.Manager +
     /// dispatcher）。每个 Instance 装配**恰好调用一次**（GH #655）：
-    /// - `outbound_selector` 到场即存为 outbound 表视图（已显式注入的不覆盖）；
-    /// - 未注入 executor 时用 health ping settings 构造 [`HttpProbeExecutor`] 直连
-    ///   兜底注入——subject 非空时 `start` 不再 StartFailed。
+    /// - `outbound_selector` 到场即存为 outbound 表视图（已显式注入的不覆盖）。
     ///
-    /// soqc：**生产装配不走 executor 兜底**——xray-core functions.rs 在同一 bag 之前
-    /// `set_io` 注入 [`RealOutboundProbeExecutor`](crate::observer::RealOutboundProbeExecutor)
-    /// （经 outbound 拨号，对齐 Go ping.go:42 tagged.Dialer），已注入跳过保护
-    /// 使兜底不覆盖（factory 阶段仍不注入）。
+    /// GH #446：**不再装直连 probe executor 兜底**——Go burst HealthPing 每次
+    /// 探测都走 `tagged.Dialer(ctx, dispatcher, dest, handler)`，直连兜底会把
+    /// 本机网络状况冒充成每个 outbound 的健康度。只拿到 selector 而 executor
+    /// 缺席时，[`Feature::start`](Self::start) 维持既有 StartFailed（点名缺
+    /// tag-aware executor）——宿主要么显式注入，要么由生产装配面
+    /// （xray-core functions.rs，bag 之前 `set_io` 注入
+    /// [`RealOutboundProbeExecutor`](crate::observer::RealOutboundProbeExecutor)）
+    /// 供给，且显式注入优先、装配不覆盖。
     fn init_dependencies(&self, deps: &DepBag) -> Result<()> {
         let Some(backend) = deps.outbound_selector.clone() else {
             return Ok(());
         };
         self.tag_selector.lock().get_or_insert(backend);
-        if self.executor.lock().is_some() {
-            return Ok(());
-        }
-        let s = self.observer.settings();
-        let timeout_ms = (s.timeout / 1_000_000).max(1) as u64;
-        // 713x6：executor 与 observer 共享同一时钟源（单钟语义）。
-        self.set_io(Arc::new(
-            HttpProbeExecutor::new(s.destination.clone(), s.http_method.clone(), timeout_ms)
-                .with_clock(Arc::clone(self.observer.clock())),
-        ));
         Ok(())
     }
 }
@@ -298,19 +290,33 @@ mod tests {
         }
     }
 
-    /// bd 2umqf：init_dependencies 接线——DepBag 带 outbound_selector 时注入
-    /// executor，subject 非空的 start 不再 StartFailed；无 selector 时仍
-    /// fail-fast（factory 阶段无 DepBag 的 f23r 语义保持）。
+    /// bd 2umqf + GH #446：init_dependencies 只接 selector（**不再装直连
+    /// executor 兜底**）——bag 只带 outbound_selector 时 start 必须 StartFailed
+    /// 点名缺 tag-aware executor；显式 set_io 后 init 不覆盖、start 正常。
     #[tokio::test]
-    async fn init_dependencies_wires_executor_and_start_succeeds() {
+    async fn init_dependencies_with_only_selector_fails_start_until_executor_injected() {
         let f = BurstObservatoryFeature::new(vec!["out-a".to_string()], Some(&ping_json()))
             .expect("valid pingConfig");
-        f.start().expect_err("without bag injection start must still fail");
 
         let sel: Arc<dyn xray_features::OutboundTagSelector> = Arc::new(NoTags);
         let bag = xray_features::DepBag::new().with_outbound_selector(sel);
         f.init_dependencies(&bag).expect("dependency injection should succeed");
-        f.start().expect("start after init_dependencies must succeed");
+        let err = f
+            .start()
+            .expect_err("selector alone must NOT install a direct probe executor (GH #446)");
+        let FeatureError::StartFailed { message, .. } = err else {
+            panic!("expected StartFailed");
+        };
+        assert!(message.contains("executor"), "错误必须点名缺 executor：{message}");
+
+        // 显式注入 tag-aware executor 后 start 正常；init_dependencies 不覆盖。
+        let executor: Arc<dyn ProbeExecutor> = Arc::new(FixedProbeExecutor::new().with_result(
+            "out-a",
+            crate::config::ProbeResult { alive: true, delay: 5, last_error_reason: String::new() },
+        ));
+        f.set_io(executor);
+        f.init_dependencies(&bag).expect("second pass must not overwrite explicit set_io");
+        f.start().expect("start with injected executor must succeed");
         assert!(f.observer.is_scheduler_running());
         f.close().expect("close");
     }
@@ -441,24 +447,32 @@ mod tests {
             .expect("dependency injection should succeed");
         let probed = || executor.0.lock().clone();
 
-        // 初始快测（start 内同步）：前缀解析到 live 表里的 proxy-a。
+        // 初始快测（GH #311 起为托管后台任务，start 不再被探测拖住）：前缀
+        // 解析到 live 表里的 proxy-a。
         f.start().expect("start");
+        wait_probe_count(&executor.0, 1).await;
         assert_eq!(probed(), vec!["proxy-a"], "前缀命中 live tag，而非字面量 proxy-");
 
-        // 3dkvq（GH #310）对齐 Go time.NewTicker：首 tick 在一个周期后（不再有
-        // 「启动即额外一轮」），且轮内采样在 [0, interval) 随机铺开 ⇒ 用
-        // wait_probe_count 以 1ms 虚拟步进等探测落地，不做真实等待。
+        // 3dkvq（GH #310）+ GH #312：首个计划轮在 start 即并发启动（与初始
+        // 快测重叠，同 Go 先起 worker 再等 ticker），轮内采样在 [0, interval)
+        // 随机铺开 ⇒ 用 wait_probe_count 以 1ms 虚拟步进等探测落地。
+        // GH #312 后首个计划轮 t≈0 即起（tags=[a]），且 advance(0→10s) 同时
+        // 触发 tick@10（tags 仍 [a]）——本段共 3 次 a 探测。
         tokio::time::advance(Duration::from_secs(10)).await;
-        backend.wait_for_select_call(2).await;
-        wait_probe_count(&executor.0, 2).await;
-        assert_eq!(probed(), vec!["proxy-a", "proxy-a"]);
+        backend.wait_for_select_call(3).await;
+        wait_probe_count(&executor.0, 3).await;
+        assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-a"]);
 
         // 运行中摘除 proxy-a、上线 proxy-b → 下一轮 tick 只探 proxy-b，快照同步换人。
         *backend.tags.lock() = vec!["proxy-b".to_string()];
         tokio::time::advance(Duration::from_secs(10)).await;
-        backend.wait_for_select_call(3).await;
-        wait_probe_count(&executor.0, 3).await;
-        assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-b"], "摘除的 tag 下一轮不再探");
+        backend.wait_for_select_call(4).await;
+        wait_probe_count(&executor.0, 4).await;
+        assert_eq!(
+            probed(),
+            vec!["proxy-a", "proxy-a", "proxy-a", "proxy-b"],
+            "摘除的 tag 下一轮不再探"
+        );
         // 轮末 cleanup：让收尾在虚拟钟上跑完再读快照。
         for _ in 0..50 {
             tokio::time::advance(Duration::from_millis(1)).await;
@@ -471,15 +485,19 @@ mod tests {
         // 全部摘除 → 该轮零探测。
         backend.tags.lock().clear();
         tokio::time::advance(Duration::from_secs(10)).await;
-        backend.wait_for_select_call(4).await;
-        assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-b"], "无匹配 tag 的轮次不探测");
+        backend.wait_for_select_call(5).await;
+        assert_eq!(
+            probed(),
+            vec!["proxy-a", "proxy-a", "proxy-a", "proxy-b"],
+            "无匹配 tag 的轮次不探测"
+        );
 
         // 重新上线 → 恢复探测。
         *backend.tags.lock() = vec!["proxy-a".to_string()];
         tokio::time::advance(Duration::from_secs(10)).await;
-        backend.wait_for_select_call(5).await;
-        wait_probe_count(&executor.0, 4).await;
-        assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-b", "proxy-a"]);
+        backend.wait_for_select_call(6).await;
+        wait_probe_count(&executor.0, 5).await;
+        assert_eq!(probed(), vec!["proxy-a", "proxy-a", "proxy-a", "proxy-b", "proxy-a"]);
         f.close().expect("close");
     }
 
