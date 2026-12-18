@@ -249,15 +249,28 @@ pub fn encode_tcp_dns_message(msg: &[u8]) -> Result<Vec<u8>> {
 
 /// 从 TCP 流读取 DNS 消息（去除 2B BE 长度前缀）。
 ///
+/// 返回 `Ok(None)` = 新帧起点处干净 EOF（客户端正常关闭，Go `io.ReadFull`
+/// 0 字节 + EOF 语义）；帧内截断（部分前缀/身体后断流）仍为
+/// [`DnsProxyError::Io`] `UnexpectedEof`（GH #270，禁伪装成正常关闭）。
+///
 /// # Errors
-/// - 透传底层 IO 错误（包含 EOF）。
-pub async fn decode_tcp_dns_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
+/// - 透传底层 IO 错误（含帧内 EOF）。
+pub async fn decode_tcp_dns_message<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 2];
-    reader.read_exact(&mut len_buf).await?;
+    // 首前缀字节：0 字节 + EOF = 干净关闭；已消费任何帧字节后，不完整即错误。
+    let mut first = [0u8; 1];
+    let n = reader.read(&mut first).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    len_buf[0] = first[0];
+    reader.read_exact(&mut len_buf[1..]).await?;
     let len = u16::from_be_bytes(len_buf) as usize;
     let mut msg = vec![0u8; len];
     reader.read_exact(&mut msg).await?;
-    Ok(msg)
+    Ok(Some(msg))
 }
 
 /// Process 结果。切片3 会细化。
@@ -626,7 +639,7 @@ mod tests {
         assert_eq!(&framed[0..2], &(msg.len() as u16).to_be_bytes());
 
         let mut cursor = std::io::Cursor::new(framed);
-        let got = decode_tcp_dns_message(&mut cursor).await.expect("decode");
+        let got = decode_tcp_dns_message(&mut cursor).await.expect("decode").expect("frame");
         assert_eq!(got, msg);
     }
 

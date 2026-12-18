@@ -683,7 +683,10 @@ pub(crate) fn build_dns_outbound(
     // G14（Go dns.go:85）：h.timeout = ForLevel(config.UserLevel)
     // .Timeouts.ConnectionIdle——超时 policy 驱动，无 manager 显式回退 + warn。
     let dns_idle = dns_idle_timeout_for(policy_manager, cfg.user_level);
-    let handler = xray_proxy_dns::Handler::init(&cfg, dns_idle);
+    // GH #278：Go `Handler.Init` 规则编译失败即拒绝启动——用 fallible
+    // `try_init`，畸形规则不再静默变 inert 永不匹配（流量漏进默认行为）。
+    let handler = xray_proxy_dns::Handler::try_init(&cfg, dns_idle)
+        .map_err(|e| BuildError::Parse(format!("dns outbound handler init: {e}")))?;
     // GH #279：raw 上游拨号走实例 SystemDialer（Go `d.Dial(ctx, dest)` = DNS
     // 出站条目自身 sockopt + Via），不再自建 tokio socket。
     let sockopt = parse_stream_settings(&ob.stream_settings_json)

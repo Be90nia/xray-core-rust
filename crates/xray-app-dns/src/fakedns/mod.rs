@@ -141,10 +141,15 @@ impl Holder {
             return Err(DnsError::LruBiggerThanSubnet { lru: lru_size, rooms });
         }
 
+        // GH #193：显式 `poolSize: 0` 必须拒绝（Go `Holder.Start` 的
+        // `invalid fakeDNS setting`），禁静默钳成 1——容量 1 的池会把活跃域名
+        // 互相挤掉，反查/嗅探全线失灵，错误却推迟到流量期才暴露。
+        if lru_size == 0 {
+            return Err(DnsError::InvalidFakeDnsSetting);
+        }
         self.ip_range = ip_range;
         let mut inner = self.inner.lock();
-        // ponytail: lru_size 为 0 时退回 1（Go 行为是 panic；udf cap==0 panic 同禁）。
-        inner.domain_to_ip = LruCache::new(lru_size.max(1));
+        inner.domain_to_ip = LruCache::new(lru_size);
         // 值→键反查索引与主表同步重建（池重建不得残留旧映射）。
         inner.ip_to_domain.clear();
         Ok(())
@@ -222,7 +227,12 @@ impl Holder {
             return None;
         }
         // O(1) 值→键索引（Go cache.Lru.GetKeyFromValue 同款 valueToElement 面）。
-        self.inner.lock().ip_to_domain.get(&ip).cloned()
+        // GH #118：Go `GetKeyFromValue` 反查会把映射 MoveToFront（LRU touch），
+        // 活跃反查的域名不被挤出；同一 `HolderInner` 锁内完成，反查与淘汰无竞态。
+        let mut inner = self.inner.lock();
+        let domain = inner.ip_to_domain.get(&ip).cloned()?;
+        let _ = inner.domain_to_ip.get(&domain);
+        Some(domain)
     }
 
     /// 当前池类型（IPv4/IPv6）。
@@ -300,9 +310,39 @@ pub struct HolderMulti {
 
 impl HolderMulti {
     /// 从多个 pool 配置构造。
+    ///
+    /// GH #194：池地址段重叠（含完全相同）必须拒绝——各 Holder 独立分配会发出
+    /// 重复 fake IP，反查取首个命中 Holder ⇒ 同一 IP 可能对应不同域名。
     pub fn new(pools: Vec<FakeDnsPool>) -> Result<Self, DnsError> {
         if pools.is_empty() {
             return Err(DnsError::InvalidFakeDnsSetting);
+        }
+        for (i, a) in pools.iter().enumerate() {
+            let a_net: IpNet = a.ip_pool.parse().map_err(|e: ipnet::AddrParseError| {
+                DnsError::InvalidFakeDnsCidr(format!("pool[{i}] {}: {e}", a.ip_pool))
+            })?;
+            for b in pools.iter().take(i) {
+                let b_net: IpNet = b.ip_pool.parse().map_err(|e: ipnet::AddrParseError| {
+                    DnsError::InvalidFakeDnsCidr(format!("pool[{}] {}: {e}", b.ip_pool, e))
+                })?;
+                // ipnet 面差异：以「一方含另一方的网络地址」判重叠
+                // （等价 A∩B ≠ ∅：两 CIDR 有交当且仅当其一的 network 落在另一个内）。
+                let overlaps = match (&a_net, &b_net) {
+                    (IpNet::V4(x), IpNet::V4(y)) => {
+                        x.contains(&y.network()) || y.contains(&x.network())
+                    },
+                    (IpNet::V6(x), IpNet::V6(y)) => {
+                        x.contains(&y.network()) || y.contains(&x.network())
+                    },
+                    _ => false,
+                };
+                if overlaps {
+                    return Err(DnsError::InvalidFakeDnsCidr(format!(
+                        "overlapping fakeDNS pools: {} overlaps {}",
+                        a.ip_pool, b.ip_pool
+                    )));
+                }
+            }
         }
         let mut holders = Vec::with_capacity(pools.len());
         for p in pools {
@@ -489,6 +529,70 @@ mod tests {
         assert_eq!(ips.len(), 1);
         assert!(multi.is_ip_in_pool(ips[0]));
         assert_eq!(multi.get_domain_from_fake_dns(ips[0]).as_deref(), Some("x.com"));
+    }
+
+    /// GH #193：显式 `poolSize: 0` 构造期拒绝（Go Holder.Start 的 invalid
+    /// fakeDNS setting），禁静默钳成容量 1。
+    #[test]
+    fn initialize_rejects_explicit_zero_lru() {
+        let mut h =
+            Holder::with_config(FakeDnsPool { ip_pool: "240.0.0.0/4".to_string(), lru_size: 0 });
+        match h.initialize() {
+            Err(DnsError::InvalidFakeDnsSetting) => {},
+            other => panic!("expected InvalidFakeDnsSetting, got {other:?}"),
+        }
+    }
+
+    /// GH #194：重叠池（含完全相同）拒绝；不相交 v4+v6 合法。
+    #[test]
+    fn holder_multi_rejects_overlapping_pools() {
+        // 完全相同的 /30。
+        let r = HolderMulti::new(vec![
+            FakeDnsPool { ip_pool: "10.0.0.0/30".to_string(), lru_size: 2 },
+            FakeDnsPool { ip_pool: "10.0.0.0/30".to_string(), lru_size: 2 },
+        ]);
+        let Err(e) = r else { panic!("identical pools must be rejected") };
+        assert!(matches!(&e, DnsError::InvalidFakeDnsCidr(s) if s.contains("overlaps")), "{e}");
+        // 部分重叠 v4。
+        let r = HolderMulti::new(vec![
+            FakeDnsPool { ip_pool: "10.0.0.0/24".to_string(), lru_size: 2 },
+            FakeDnsPool { ip_pool: "10.0.1.0/24".to_string(), lru_size: 2 },
+        ]);
+        assert!(r.is_ok(), "disjoint v4 pools must be accepted");
+        // 部分重叠 v6。
+        let r = HolderMulti::new(vec![
+            FakeDnsPool { ip_pool: "fc00::/12".to_string(), lru_size: 2 },
+            FakeDnsPool { ip_pool: "fc00::/16".to_string(), lru_size: 2 },
+        ]);
+        let Err(e) = r else { panic!("overlapping v6 pools must be rejected") };
+        assert!(matches!(&e, DnsError::InvalidFakeDnsCidr(s) if s.contains("overlaps")), "{e}");
+        // 不相交 v4 + v6 合法，且两族各出址。
+        let multi = unwrap_multi(HolderMulti::new(vec![
+            FakeDnsPool { ip_pool: "10.0.0.0/24".to_string(), lru_size: 8 },
+            FakeDnsPool { ip_pool: "fc00::/12".to_string(), lru_size: 8 },
+        ]));
+        let ips = multi.get_fake_ip_for_domain_3("dual.example", true, true);
+        assert_eq!(ips.len(), 2, "one address per enabled family");
+    }
+
+    /// GH #118：反查须把映射在 LRU 中 touch（Go GetKeyFromValue MoveToFront）
+    /// ——cap=2 池：分配 A/B → 反查 A → 分配 C，A 保留、B 被逐。
+    #[test]
+    fn reverse_lookup_promotes_mapping_in_lru() {
+        let mut h =
+            Holder::with_config(FakeDnsPool { ip_pool: "10.0.0.0/24".to_string(), lru_size: 2 });
+        h.initialize().unwrap();
+        let a = h.get_fake_ip_for_domain("a.example")[0];
+        let b = h.get_fake_ip_for_domain("b.example")[0];
+        // 反查 A（不 touch 的话 A 是 LRU 尾，下一个分配会把 A 挤掉）。
+        assert_eq!(h.get_domain_from_fake_dns(a).as_deref(), Some("a.example"));
+        let _c = h.get_fake_ip_for_domain("c.example")[0];
+        assert_eq!(
+            h.get_domain_from_fake_dns(a).as_deref(),
+            Some("a.example"),
+            "reverse-looked-up mapping must survive (LRU promote)"
+        );
+        assert_eq!(h.get_domain_from_fake_dns(b), None, "coldest mapping must be evicted");
     }
 
     #[test]

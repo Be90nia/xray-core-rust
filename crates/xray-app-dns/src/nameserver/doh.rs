@@ -93,12 +93,12 @@ struct DohRequestUrl {
 }
 
 impl DohRequestUrl {
-    fn initial(server_name: &str, port: u16) -> Self {
+    fn initial(server_name: &str, port: u16, path: &str) -> Self {
         Self {
             scheme: "https",
             host: server_name.to_string(),
             port,
-            path: DEFAULT_DOH_PATH.to_string(),
+            path: if path.is_empty() { DEFAULT_DOH_PATH.to_string() } else { path.to_string() },
         }
     }
 
@@ -355,6 +355,8 @@ pub struct DohNameServer {
     force_local: bool,
     /// 热会话槽（bd yzhb4：同 NS 复用一条 h2 连接）。
     session: Arc<SessionSlot>,
+    /// DoH 请求路径（GH #258；空 = 缺省 `/dns-query`）。
+    path: String,
 }
 
 /// h2c authority 取目的地址字符串（bd d881①：空 `server_name` →
@@ -410,7 +412,17 @@ impl DohNameServer {
             resolver: Arc::new(crate::dial::SystemHostResolver),
             force_local: false,
             session: Arc::new(SessionSlot::new()),
+            path: String::new(),
         }
+    }
+
+    /// 设置 DoH 请求路径（GH #258：保留配置的完整 URL path）。
+    #[must_use]
+    pub fn doh_path(mut self, path: String) -> Self {
+        if !path.is_empty() {
+            self.path = path;
+        }
+        self
     }
 
     /// 标记 `+local`（强制直连，绕过共享 dialer；bd wmdn②）。
@@ -426,6 +438,7 @@ impl DohNameServer {
         server_name: String,
         tls_config: Arc<ClientConfig>,
     ) -> Result<Box<dyn Server>, DnsError> {
+        // GH #258：路径经 cfg 传入（new_server_with_config 从 URL 提取）。
         let dest = Destination::tcp(ns.address.clone(), Port::new(ns.port));
         let timeout_dur = effective_query_timeout(ns.timeout_ms);
         let cache = Arc::new(CacheController::new(
@@ -446,7 +459,8 @@ impl DohNameServer {
                 timeout_dur,
                 false,
             )
-            .force_local(ns.force_local),
+            .force_local(ns.force_local)
+            .doh_path(ns.doh_path.clone()),
         )))
     }
 
@@ -476,7 +490,8 @@ impl DohNameServer {
                 timeout_dur,
                 true,
             )
-            .force_local(ns.force_local),
+            .force_local(ns.force_local)
+            .doh_path(ns.doh_path.clone()),
         )))
     }
 
@@ -846,7 +861,8 @@ impl DohNameServer {
         // bd yzhb4：热会话复用（同 NS 1 条 h2 承载全部查询），握手成本只在重建时付。
         // GH #283：重定向逐跳演进 URL，每跳共享同一个绝对 deadline；新 authority
         // 走临时会话（仍经实例 dialer/路由），不污染本 NS 的热会话槽。
-        let mut url = DohRequestUrl::initial(&self.server_name, self.dest.port().value());
+        let mut url =
+            DohRequestUrl::initial(&self.server_name, self.dest.port().value(), &self.path);
         let mut method = Method::POST;
         let mut body: Option<&[u8]> = Some(payload.as_slice());
         let mut hop_session = self.session_sender();
@@ -2032,7 +2048,7 @@ mod tests {
     /// Location 解析：相对/绝对/根相对路径、scheme 拒绝。
     #[test]
     fn redirect_url_resolution_matches_url_semantics() {
-        let cur = DohRequestUrl::initial("dns.example", 443);
+        let cur = DohRequestUrl::initial("dns.example", 443, "");
         let rel = DohRequestUrl::resolve(&cur, "/canonical?x=1#frag", false).unwrap();
         assert_eq!(rel.uri(), "https://dns.example/canonical?x=1");
         let abs =

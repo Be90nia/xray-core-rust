@@ -18,7 +18,7 @@ use xray_common::signal::ActivityTimer;
 use xray_features::inbound::{InboundError, InboundHandler};
 
 use crate::{
-    error::{DnsProxyError, Result},
+    error::Result,
     handler::{Handler, ProcessOutcome, decode_tcp_dns_message, encode_tcp_dns_message},
     outbound::DnsOutbound,
 };
@@ -86,11 +86,11 @@ impl DnsInbound {
                     // 静默超窗 → 终止连接（Go terminate → conn.Close()）。
                     _ = done.wait() => return Ok(()),
                     q = decode_tcp_dns_message(&mut conn) => match q {
-                        // EOF = 客户端关闭，正常退出
-                        Err(DnsProxyError::Io(e))
-                            if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                        // GH #270：新帧起点处干净 EOF = 客户端关闭，正常退出；
+                        // 帧内截断（部分前缀/身体）保持 IO 错误（防伪装成正常关闭）。
+                        Ok(None) => return Ok(()),
                         Err(e) => return Err(e),
-                        Ok(q) => {
+                        Ok(Some(q)) => {
                             timer.update_activity();
                             q
                         },
@@ -170,7 +170,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::config::{Config, DnsRuleConfig, RuleAction};
+    use crate::{
+        config::{Config, DnsRuleConfig, RuleAction},
+        error::DnsProxyError,
+    };
 
     /// 构造最小 DNS A 查询消息（handler.rs tests 中同款）。
     fn make_query_bytes(domain: &str, q_type: u16) -> Vec<u8> {

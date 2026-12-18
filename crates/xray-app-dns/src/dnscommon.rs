@@ -215,11 +215,9 @@ pub fn merge_records(
     match errs.len() {
         0 => (Vec::new(), r_ttl, None),
         // Go：双家族同类失败 → 返回该错误（errors.Is 相等）。
-        _ if errs
-            .iter()
-            .skip(1)
-            .all(|e| std::mem::discriminant(e) == std::mem::discriminant(&errs[0])) =>
-        {
+        // GH #290：相等判定必须感知载荷——`RCodeError(3)` ≠ `RCodeError(2)`
+        // （Go `features/dns.RCodeError` 是 uint16 值类型，== 按值比较）。
+        _ if errs.iter().skip(1).all(|e| errors_equivalent(e, &errs[0])) => {
             (Vec::new(), r_ttl, errs.into_iter().next())
         },
         // 异类 → 聚合（Go errors.Combine；SystemResolve 承载聚合报文，
@@ -228,6 +226,18 @@ pub fn merge_records(
             let combined = errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ");
             (Vec::new(), r_ttl, Some(DnsError::SystemResolve(combined)))
         },
+    }
+}
+
+/// 错误等价判定（Go `errors.Is` 的等价面）：数值载荷变体按载荷比较，
+/// 其余变体维持 discriminant 同类判定（字符串载荷在 Go 是 `errors.New`
+/// 指针身份，跨次构造恒不等——Rust 侧无指针身份可依，保留同类折叠）。
+fn errors_equivalent(a: &DnsError, b: &DnsError) -> bool {
+    match (a, b) {
+        (DnsError::RCodeError(x), DnsError::RCodeError(y)) => x == y,
+        (DnsError::InvalidQueryStrategy(x), DnsError::InvalidQueryStrategy(y)) => x == y,
+        (DnsError::InvalidClientIpLength(x), DnsError::InvalidClientIpLength(y)) => x == y,
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }
 
@@ -397,7 +407,9 @@ fn name_from_fqdn(fqdn: &str) -> Result<Name, DnsError> {
             "empty label in domain name (Go errZeroSegLen): {fqdn:?}"
         )));
     }
-    let labels: Vec<Vec<u8>> = body.split('.').map(xray_common::text::latin1_encode).collect();
+    // GH #287：Go 把字符串里的 UTF-8 字节原样写入 wire（dnsmessage.Name.pack），
+    // Latin-1 编码会把 U+0080..U+00FF 折成单字节 ⇒ QNAME 与 Go 不同。ASCII 逐字节同形。
+    let labels: Vec<Vec<u8>> = body.split('.').map(|label| label.as_bytes().to_vec()).collect();
     Name::from_labels(labels).map_err(|e| DnsError::WireFormat(e.to_string()))
 }
 
@@ -819,11 +831,14 @@ mod tests {
         assert_eq!(&wire[12..22], b"\x03Q01\x04test\x00");
     }
 
-    /// D8 上游侧：非 UTF-8 label 按原始字节进上游（Go 原样透传 `04 713038ff`）。
+    /// D8 上游侧（GH #287 更正）：Rust `&str` 恒为 UTF-8，Go string 同——`ÿ`
+    /// (U+00FF) 以 UTF-8 两字节 `C3 BF` 上 wire（Go `dnsmessage.Name.pack` 直写
+    /// string 字节）。旧 Latin-1 单字节 `FF` 形态是错误契约，已随 GH #287 撤销。
     #[test]
-    fn build_query_keeps_non_utf8_label_bytes() {
+    fn build_query_writes_utf8_label_bytes() {
         let wire = build_dns_query(&fqdn("q08\u{ff}.test"), RecordType::A, 1, &[]).unwrap();
-        assert_eq!(&wire[12..23], b"\x04q08\xff\x04test\x00");
+        // \x05 len-prefixed label "q08" + C3 BF，随后 \x04test\x00。
+        assert_eq!(&wire[12..23], b"\x05q08\xc3\xbf\x04test");
     }
 
     /// D4：`clientIp` 在场时的 OPT 头字节对齐 Go `SetEDNS0(1350, 0xfe00, true)`
@@ -958,5 +973,39 @@ mod tests {
         let too_long: String =
             ["a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(62)].join(".");
         assert!(matches!(name_from_fqdn(&too_long), Err(DnsError::WireFormat(_))));
+    }
+
+    /// GH #287：Unicode label 按 UTF-8 上 wire（Go `dnsmessage.Name.pack` 直写
+    /// Go string 字节）——`é` = C3 A9 两字节，非 Latin-1 单字节 E9；ASCII 同形。
+    #[test]
+    fn name_from_fqdn_encodes_utf8_not_latin1() {
+        let name = name_from_fqdn("é.example").unwrap();
+        let labels: Vec<_> = name.iter().collect();
+        assert_eq!(labels[0].to_vec(), vec![0xC3u8, 0xA9u8], "é must wire as UTF-8 C3 A9");
+        // ASCII 逐字节不变。
+        let ascii = name_from_fqdn("mail.example.com").unwrap();
+        let got: Vec<Vec<u8>> = ascii.iter().map(|l| l.to_vec()).collect();
+        assert_eq!(got, vec![b"mail".to_vec(), b"example".to_vec(), b"com".to_vec()]);
+    }
+
+    /// GH #290：合并 A/AAAA 失败时 RCodeError 按载荷比较——NXDOMAIN(3)+SERVFAIL(2)
+    /// 不同类（聚合），NXDOMAIN+NXDOMAIN 同类（折叠为首条）。Go errors.Is 语义。
+    #[test]
+    fn merge_records_rcode_payload_aware_error_equivalence() {
+        let now = Instant::now();
+        let mk = |rcode: u16| IpRecord {
+            req_id: 0,
+            ips: Vec::new(),
+            expire: now + std::time::Duration::from_secs(600),
+            rcode,
+        };
+        let opt = IpOption::all();
+        // 不同 rcode → 聚合（SystemResolve 组合串，两个错误文本都在）。
+        let (_, _, e) = merge_records(opt, Some(&mk(3)), Some(&mk(2)), now);
+        let msg = e.expect("distinct rcodes must aggregate").to_string();
+        assert!(msg.contains("3") && msg.contains("2"), "aggregate must carry both: {msg}");
+        // 同 rcode → 折叠为该错误本身。
+        let (_, _, e) = merge_records(opt, Some(&mk(3)), Some(&mk(3)), now);
+        assert!(matches!(e, Some(DnsError::RCodeError(3))), "same rcode must collapse: {e:?}");
     }
 }

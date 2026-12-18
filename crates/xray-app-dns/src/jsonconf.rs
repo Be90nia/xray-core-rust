@@ -40,6 +40,8 @@ pub struct DnsAppConfig {
     #[serde(deserialize_with = "deserialize_servers")]
     pub servers: Vec<NameServerJson>,
     /// 静态 hosts：key 可带类型前缀（`domain:` / `full:`），value 为 IP 字符串或数组。
+    /// GH #265：显式 `null` 等价缺省空表（Go `*HostsWrapper` 指针 null → nil）。
+    #[serde(deserialize_with = "deserialize_hosts")]
     pub hosts: serde_json::Map<String, serde_json::Value>,
     /// 全局 EDNS0 client IP（字符串形式，如 `"1.2.3.4"`）。Go tag `clientIp`
     /// （infra/conf/dns.go:163）；此前缺 rename，camelCase 配置被静默忽略（8kha 修复）。
@@ -170,11 +172,27 @@ fn deserialize_servers<'de, D>(deserializer: D) -> Result<Vec<NameServerJson>, D
 where
     D: serde::Deserializer<'de>,
 {
-    Vec::<serde_json::Value>::deserialize(deserializer)?
-        .into_iter()
+    // GH #265：Go `[]*NameServerConfig` 切片 `null` → nil（等价缺省空表），
+    // 非 null 非数组形状仍报错。
+    let vals = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    vals.into_iter()
         .map(name_server_from_json)
         .collect::<Result<Vec<_>, _>>()
         .map_err(serde::de::Error::custom)
+}
+
+/// [`DnsAppConfig::hosts`] 的 `null` 兼容（GH #265：Go `*HostsWrapper` null → nil
+/// 等价空表；非 null 非对象形状仍报错）。
+fn deserialize_hosts<'de, D>(
+    deserializer: D,
+) -> Result<serde_json::Map<String, serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)? {
+        Some(map) => Ok(map),
+        None => Ok(serde_json::Map::new()),
+    }
 }
 
 /// Go `infra/conf.StringList.UnmarshalJSON`（infra/conf/common.go:28-46）语义的
@@ -459,7 +477,14 @@ fn build_server_url(address: &str, port: Option<u16>) -> String {
     };
     if let Some((scheme, rest)) = address.split_once("://") {
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-        if host.contains(':') {
+        // GH #269：IPv6 字面量的冒号 ≠ 端口分隔符。bracketed host 仅当 `]:数字`
+        // 才算已带端口；裸 host 维持"含冒号即视为已带端口"（裸 v6 本就歧义，不动）。
+        let has_explicit_port = if host.starts_with('[') {
+            host.rsplit_once("]:").is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        } else {
+            host.contains(':')
+        };
+        if has_explicit_port {
             return address.to_string();
         }
         if path.is_empty() {
@@ -753,7 +778,11 @@ fn parse_hosts(
                 "parse dns hosts key {key}: {e}"
             )))
         })?;
-        let (ips, proxied) = parse_host_value(value);
+        // GH #262：host value 解析可失败（Go `HostAddress.UnmarshalJSON` 的
+        // `invalid address`）——带 key 上下文上抛，禁静默丢条目。
+        let (ips, proxied) = parse_host_value(value).map_err(|e| {
+            DnsError::Features(xray_features::dns::DnsError::Other(format!("dns hosts {key}: {e}")))
+        })?;
         if ips.is_empty() && proxied.is_empty() {
             tracing::warn!(key = %key, "dns hosts: skip entry with no IPs and no redirect");
             continue;
@@ -769,23 +798,29 @@ fn parse_hosts(
 }
 
 /// 解析单个 host value：返回 (IP 列表, 域名重定向)。两者互斥（非 IP 串视为重定向）。
-fn parse_host_value(v: &serde_json::Value) -> (Vec<IpAddr>, String) {
+///
+/// GH #262：对齐 Go `HostAddress.UnmarshalJSON`——只接受 IP/域名字符串或其数组；
+/// 数组内非字符串元素、顶层其它 JSON 形状一律报错（Go `invalid address`），
+/// 禁静默丢弃。数组内首个域名串 → 域名重定向（Go `newHostMapping` 同语义，
+/// 其后元素不再消费）。空数组合法（Go：空 Ip 列表 mapping）。
+fn parse_host_value(v: &serde_json::Value) -> Result<(Vec<IpAddr>, String), String> {
     match v {
-        serde_json::Value::String(s) => parse_one_host_value(s),
+        serde_json::Value::String(s) => Ok(parse_one_host_value(s)),
         serde_json::Value::Array(arr) => {
             let mut ips = Vec::new();
             for item in arr {
-                if let serde_json::Value::String(s) = item {
-                    if let Ok(ip) = s.parse::<IpAddr>() {
-                        ips.push(ip);
-                    } else {
-                        return (Vec::new(), s.clone());
-                    }
+                let Some(s) = item.as_str() else {
+                    return Err(format!("invalid host address element: {item}"));
+                };
+                if let Ok(ip) = s.parse::<IpAddr>() {
+                    ips.push(ip);
+                } else {
+                    return Ok((Vec::new(), s.to_string()));
                 }
             }
-            (ips, String::new())
+            Ok((ips, String::new()))
         },
-        _ => (Vec::new(), String::new()),
+        other => Err(format!("invalid host address value: {other}")),
     }
 }
 
@@ -1042,6 +1077,84 @@ mod tests {
         );
         assert_eq!(build_server_url("tls://1.1.1.1", None), "tls://1.1.1.1");
         assert_eq!(build_server_url("8.8.8.8", Some(0)), "8.8.8.8");
+    }
+
+    /// GH #269：bracketed IPv6 无显式端口时仍注入 `port` 覆盖；已带端口保持。
+    #[test]
+    fn build_server_url_handles_bracketed_ipv6_port() {
+        assert_eq!(
+            build_server_url("https://[2001:db8::1]", Some(8443)),
+            "https://[2001:db8::1]:8443"
+        );
+        assert_eq!(
+            build_server_url("https://[2001:db8::1]:9443", Some(8443)),
+            "https://[2001:db8::1]:9443"
+        );
+        assert_eq!(build_server_url("tls://[2001:db8::1]", Some(8853)), "tls://[2001:db8::1]:8853");
+        assert_eq!(
+            build_server_url("https://[2001:db8::1]/resolve", Some(8443)),
+            "https://[2001:db8::1]:8443/resolve"
+        );
+    }
+
+    /// GH #265：顶层 `servers: null` / `hosts: null` 等价缺省空表（Go 切片/指针
+    /// null → nil）；错误形状仍拒绝（servers:{} / hosts:[]）。
+    #[test]
+    fn null_servers_and_hosts_are_empty_optionals() {
+        for json in ["{}", r#"{"servers":null,"hosts":null}"#] {
+            let cfg: DnsAppConfig =
+                serde_json::from_str(json).unwrap_or_else(|e| panic!("{json} must parse: {e}"));
+            assert!(cfg.servers.is_empty());
+            assert!(cfg.hosts.is_empty());
+            cfg.build().unwrap_or_else(|e| panic!("{json} must build: {e}"));
+        }
+        assert!(serde_json::from_str::<DnsAppConfig>(r#"{"servers":{}}"#).is_err());
+        assert!(serde_json::from_str::<DnsAppConfig>(r#"{"hosts":[]}"#).is_err());
+    }
+
+    /// GH #262：畸形 hosts value 必须让 build 失败（带 key 上下文），禁静默丢条目；
+    /// 合法形状（标量 IP / IP 数组 / 域名重定向）不变。
+    #[test]
+    fn malformed_hosts_values_rejected_not_dropped() {
+        // 数组内非字符串元素 → build Err。
+        let bad = r#"{"servers":["8.8.8.8"],"hosts":{"a.test":["1.2.3.4",123]}}"#;
+        let Err(err) =
+            serde_json::from_str::<DnsAppConfig>(bad).expect("json itself must parse").build()
+        else {
+            panic!("non-string array member must fail build");
+        };
+        assert!(err.to_string().contains("a.test"), "error must name key: {err}");
+        // 顶层形状错误 → build Err。
+        for v in [r#"{"a.test":123}"#, r#"{"a.test":{"x":1}}"#, r#"{"a.test":true}"#] {
+            let json = format!(r#"{{"servers":["8.8.8.8"],"hosts":{v}}}"#);
+            let Err(err) = serde_json::from_str::<DnsAppConfig>(&json)
+                .expect("json itself must parse")
+                .build()
+            else {
+                panic!("non-string/array host value must fail build: {v}");
+            };
+            assert!(err.to_string().contains("a.test"), "{v}: {err}");
+        }
+        // 合法形状照旧：IP 标量、IP 数组、域名重定向（首域名）。
+        let ok = r#"{"servers":["8.8.8.8"],"hosts":{
+            "ip.test":"1.2.3.4",
+            "ips.test":["1.2.3.4","5.6.7.8"],
+            "redir.test":"canonical.example"
+        }}"#;
+        let cfg: DnsAppConfig = serde_json::from_str(ok).unwrap();
+        let built = cfg.build().unwrap();
+        let ip = built
+            .hosts
+            .lookup("ip.test", crate::config::IpOption::all())
+            .expect("lookup ok")
+            .expect("scalar IP mapping present");
+        assert!(!ip.is_empty());
+        let redir = built
+            .hosts
+            .lookup("redir.test", crate::config::IpOption::all())
+            .expect("lookup ok")
+            .expect("redirect mapping present");
+        assert!(!redir.is_empty());
     }
 
     /// kvl：per-nameserver domains 路由——命中域名的 server 优先。

@@ -129,8 +129,10 @@ pub struct DnsLog {
     pub result: String,
     /// 来源服务器名（Go `Server`）。为空时省略。
     pub server: String,
-    /// 查询耗时毫秒（Go `Elapsed`，转毫秒便于日志展示）。
-    pub elapsed_ms: u64,
+    /// 查询耗时（Go `Elapsed` = `time.Duration`）。GH #372：纳秒精度直通，
+    /// 控制台按 Go `Duration.String()` 格式化（500µs / 1.5ms / 2s）；JSON 字段
+    /// `elapsed_ms` 维持毫秒数（单位显式，schema 不变）。
+    pub elapsed: std::time::Duration,
     /// 三态文案模板（Go `Status`）。
     pub status: DnsStatus,
     /// 错误信息字符串。`None` 时省略。
@@ -158,8 +160,8 @@ impl DnsLog {
         s.push_str(" -> [");
         s.push_str(&self.result);
         s.push(']');
-        if self.elapsed_ms > 0 {
-            let _ = write!(s, " {}ms", self.elapsed_ms);
+        if self.elapsed > std::time::Duration::ZERO {
+            let _ = write!(s, " {}", go_duration_string(self.elapsed));
         }
         if let Some(err) = &self.error {
             s.push_str(" <");
@@ -171,12 +173,14 @@ impl DnsLog {
 
     /// json 序列化（Rust 扩展）。包含所有字段，对齐 Go `DNSLog` 全字段。
     pub fn to_json(&self) -> String {
+        // JSON 字段 `elapsed_ms` 维持毫秒数（单位显式，schema 不变；GH #372 只改
+        // 控制台精度）。
         let mut obj = serde_json::json!({
             "query": self.query,
             "domain": self.domain,
             "result": self.result,
             "server": self.server,
-            "elapsed_ms": self.elapsed_ms,
+            "elapsed_ms": self.elapsed.as_millis() as u64,
             "status": self.status.as_str(),
         });
         if let Some(err) = &self.error {
@@ -184,6 +188,43 @@ impl DnsLog {
         }
         obj.to_string()
     }
+}
+
+/// Go `time.Duration.String()` 的控制台等价格式（GH #372）：
+/// `500µs` / `1.5ms` / `2s` / `0s`——按量级选单位，小数位去尾零。
+#[must_use]
+pub fn go_duration_string(d: std::time::Duration) -> String {
+    let nanos = d.as_nanos();
+    if nanos == 0 {
+        return "0s".to_string();
+    }
+    if nanos < 1_000 {
+        return format!("{nanos}ns");
+    }
+    // (纳秒数, 单位纳秒, 后缀)：<1µs→ns；<1ms→µs；<1s→ms；≥1s→s（Go 更大单位
+    // 的 h/m 仅整值时启用，DNS 耗时面覆盖不到，与 Go 语义一致的 s 段足够）。
+    let (unit, suffix) = if nanos < 1_000_000 {
+        (1_000_u128, "µs")
+    } else if nanos < 1_000_000_000 {
+        (1_000_000, "ms")
+    } else {
+        (1_000_000_000, "s")
+    };
+    let int_part = nanos / unit;
+    let frac = nanos % unit;
+    if frac == 0 {
+        return format!("{int_part}{suffix}");
+    }
+    let width = match unit {
+        1_000 => 3,
+        1_000_000 => 6,
+        _ => 9,
+    };
+    let mut digits = format!("{:0width$}", frac, width = width);
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    format!("{int_part}.{digits}{suffix}")
 }
 
 /// 通用日志消息（对应 Go `log.GeneralMessage`）。
@@ -1111,7 +1152,7 @@ impl LogInstance {
                 domain: mask_addresses(&m.domain, self.mask4, self.mask6),
                 result: mask_addresses(&m.result, self.mask4, self.mask6),
                 server: mask_addresses(&m.server, self.mask4, self.mask6),
-                elapsed_ms: m.elapsed_ms,
+                elapsed: m.elapsed,
                 status: m.status,
                 error: m.error.as_ref().map(|e| mask_addresses(e, self.mask4, self.mask6)),
             }),
@@ -1380,8 +1421,8 @@ mod tests {
         assert!(s.contains("got answer:"), "status prefix missing: {s}");
         assert!(s.contains("example.com"));
         assert!(s.contains("1.2.3.4"));
-        // elapsed_ms=0 → 不出现 "ms" 段。
-        assert!(!s.contains("ms"), "elapsed_ms=0 should omit ms: {s}");
+        // elapsed=0 → 不出现耗时段。
+        assert!(!s.contains("ms"), "elapsed=0 should omit elapsed: {s}");
     }
 
     #[test]
@@ -1392,7 +1433,7 @@ mod tests {
             domain: "foo.com".into(),
             result: "9.9.9.9".into(),
             server: "google".into(),
-            elapsed_ms: 23,
+            elapsed: std::time::Duration::from_millis(23),
             status: DnsStatus::Queried,
             error: Some("nxdomain".into()),
         };
@@ -1400,6 +1441,35 @@ mod tests {
         assert!(s.starts_with("google got answer: foo.com -> [9.9.9.9]"), "{s}");
         assert!(s.contains("23ms"), "elapsed missing: {s}");
         assert!(s.ends_with("<nxdomain>"), "error trailing missing: {s}");
+    }
+
+    /// GH #372：控制台耗时按 Go `Duration.String()` 格式（亚毫秒保留、单位自适应、
+    /// 去尾零）；0 省略。
+    #[test]
+    fn go_duration_string_matches_go_format() {
+        assert_eq!(go_duration_string(std::time::Duration::from_micros(500)), "500µs");
+        assert_eq!(go_duration_string(std::time::Duration::from_nanos(500)), "500ns");
+        assert_eq!(go_duration_string(std::time::Duration::from_secs_f64(0.0015)), "1.5ms");
+        assert_eq!(go_duration_string(std::time::Duration::from_secs(2)), "2s");
+        assert_eq!(go_duration_string(std::time::Duration::from_secs_f64(1.234)), "1.234s");
+        assert_eq!(go_duration_string(std::time::Duration::from_millis(1500)), "1.5s");
+        assert_eq!(go_duration_string(std::time::Duration::ZERO), "0s");
+    }
+
+    /// GH #372 端到端：500µs 查询不再被毫秒截断吞掉耗时段。
+    #[test]
+    fn dns_format_preserves_sub_millisecond_elapsed() {
+        let m = DnsLog {
+            query: "A fast.com".into(),
+            domain: "fast.com".into(),
+            result: "1.1.1.1".into(),
+            server: "cf".into(),
+            elapsed: std::time::Duration::from_micros(500),
+            status: DnsStatus::Queried,
+            error: None,
+        };
+        let s = m.format();
+        assert!(s.contains("500µs"), "sub-ms elapsed must survive: {s}");
     }
 
     #[test]
@@ -1422,7 +1492,7 @@ mod tests {
             result: "10.0.0.1".into(),
             server: "cached".into(),
             status: DnsStatus::CacheOptimiste,
-            elapsed_ms: 0,
+            elapsed: std::time::Duration::ZERO,
             error: Some("cached".into()),
         };
         let s = m.format();
@@ -1437,7 +1507,7 @@ mod tests {
             domain: "bar.com".into(),
             result: "8.8.8.8".into(),
             server: "cloudflare".into(),
-            elapsed_ms: 12,
+            elapsed: std::time::Duration::from_millis(12),
             status: DnsStatus::CacheHit,
             error: Some("ttl=300".into()),
         };

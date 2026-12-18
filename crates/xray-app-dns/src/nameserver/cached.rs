@@ -117,10 +117,16 @@ pub struct QueryOutcome {
     pub errors: Vec<DnsError>,
 }
 
-/// singleflight 仅 clone rec_v4/rec_v6，errors 不复制（诊断用途）。
+/// GH #264：errors 一并复制——singleflight waiter 收到的共享结果必须与
+/// leader 携带同一上游错误（Go singleflight 全体等价返回），否则 waiter
+/// 只拿到 `merge_records` 合成错误，弱化超时/连接失败等可重试分类。
 impl Clone for QueryOutcome {
     fn clone(&self) -> Self {
-        Self { rec_v4: self.rec_v4.clone(), rec_v6: self.rec_v6.clone(), errors: Vec::new() }
+        Self {
+            rec_v4: self.rec_v4.clone(),
+            rec_v6: self.rec_v6.clone(),
+            errors: self.errors.iter().map(crate::server::clone_dns_err).collect(),
+        }
     }
 }
 
@@ -155,7 +161,7 @@ pub async fn query_ip<S: CachedNameserver + 'static>(
                         &cache.name,
                         fqdn_owned,
                         &ips,
-                        0,
+                        std::time::Duration::ZERO,
                         xray_app_log::DnsStatus::CacheHit,
                         err.as_ref(),
                     );
@@ -174,7 +180,7 @@ pub async fn query_ip<S: CachedNameserver + 'static>(
                             &cache.name,
                             fqdn_owned,
                             &sips,
-                            0,
+                            std::time::Duration::ZERO,
                             xray_app_log::DnsStatus::CacheOptimiste,
                             None,
                         );
@@ -335,7 +341,7 @@ pub async fn fetch<S: CachedNameserver>(
 
     let (ips, ttl, err) =
         merge_records(option, outcome.rec_v4.as_ref(), outcome.rec_v6.as_ref(), now);
-    let elapsed_ms = now.duration_since(started).as_millis() as u64;
+    let elapsed = now.duration_since(started);
     if let Some(e) = err {
         // bd d881②：merge 只见 rec（None 一律合成 RecordNotFound，Go
         // getIPs(nil) 同款）——真实上游错误（超时/连接失败）在 outcome.errors，
@@ -361,7 +367,7 @@ pub async fn fetch<S: CachedNameserver>(
             &cache.name,
             fqdn,
             &ips,
-            elapsed_ms,
+            elapsed,
             xray_app_log::DnsStatus::Queried,
             Some(&merged),
         );
@@ -371,7 +377,7 @@ pub async fn fetch<S: CachedNameserver>(
     let r_ttl: u32 = if ttl > 0 { ttl as u32 } else { 1 };
     // Go nameserver_cached.go:126：`log.Record(&log.DNSLog{... Status: DNSQueried, Elapsed:
     // ...})`。
-    record_dns_log(&cache.name, fqdn, &ips, elapsed_ms, xray_app_log::DnsStatus::Queried, None);
+    record_dns_log(&cache.name, fqdn, &ips, elapsed, xray_app_log::DnsStatus::Queried, None);
     Ok((ips, r_ttl))
 }
 
@@ -380,11 +386,12 @@ pub async fn fetch<S: CachedNameserver>(
 /// 进程级出口（`LogFeature::start` 装、`close` 卸），未装配时 API 自身留痕后静默。
 /// `query` 取 Go 同款的 `"<qtype> <fqdn>"` 形态不在此处判定（本层不知 qtype），
 /// 只填 domain —— 与 Go `DNSLog.Domain` 一致，读者侧靠 result/status 区分。
+#[allow(clippy::too_many_arguments)]
 fn record_dns_log(
     server: &str,
     domain: &str,
     ips: &[IpAddr],
-    elapsed_ms: u64,
+    elapsed: std::time::Duration,
     status: xray_app_log::DnsStatus,
     error: Option<&DnsError>,
 ) {
@@ -393,7 +400,7 @@ fn record_dns_log(
         domain: domain.to_string(),
         result: ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
         server: server.to_string(),
-        elapsed_ms,
+        elapsed,
         status,
         error: error.map(ToString::to_string),
     });
@@ -491,6 +498,27 @@ mod tests {
 
     use super::*;
     use crate::dnscommon::ip_record;
+
+    /// GH #264：singleflight 共享结果必须携带同一错误面（leader 与 waiter 一致），
+    /// clone 不得丢 errors（否则 waiter 只拿到 merge_records 合成错误）。
+    #[test]
+    fn query_outcome_clone_preserves_errors() {
+        let outcome = QueryOutcome {
+            rec_v4: None,
+            rec_v6: None,
+            errors: vec![
+                DnsError::RCodeError(3),
+                DnsError::Features(xray_features::dns::DnsError::Timeout),
+            ],
+        };
+        let shared = outcome.clone();
+        assert_eq!(shared.errors.len(), 2, "errors must not be dropped by clone");
+        assert!(matches!(shared.errors[0], DnsError::RCodeError(3)));
+        assert!(matches!(
+            shared.errors[1],
+            DnsError::Features(xray_features::dns::DnsError::Timeout)
+        ));
+    }
 
     struct StubServer {
         cache: Arc<CacheController>,
