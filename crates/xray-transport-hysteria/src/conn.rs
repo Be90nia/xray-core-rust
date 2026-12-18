@@ -1000,13 +1000,16 @@ pub struct UdpSessionManager {
     scope: ComponentScope,
     /// 后台 recv 任务句柄（②豁免：数据面 datagram 接收泵）。
     #[allow(dead_code)] // 任务生命周期随 manager
-    run_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    run_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 struct UdpSessionInner {
     sessions: std::collections::HashMap<u32, Arc<InterConn>>,
     next_id: u32,
     closed: bool,
+    /// `start()` 已完成标记（GH #227）：start 幂等且取消安全——只有锁内一次
+    /// 同步翻转，之后（无 await 点）才 spawn 泵与清理循环。
+    started: bool,
     /// 接收 datagram 后，对新 session id 调用（注入到 dispatcher）。
     on_new_session: Option<Arc<dyn Fn(Arc<InterConn>) + Send + Sync>>,
     udp_idle_timeout: Duration,
@@ -1041,6 +1044,7 @@ impl UdpSessionManager {
             sessions: std::collections::HashMap::new(),
             next_id: 1,
             closed: false,
+            started: false,
             on_new_session,
             udp_idle_timeout,
             conn: None,
@@ -1051,7 +1055,7 @@ impl UdpSessionManager {
             inner,
             budget,
             scope: ComponentScope::new("xray_frame::transport::hysteria:udp-idle-clean"),
-            run_handle: tokio::sync::Mutex::new(None),
+            run_handle: parking_lot::Mutex::new(None),
         })
     }
 
@@ -1062,15 +1066,22 @@ impl UdpSessionManager {
     }
 
     /// 启动后台清理 + recv 任务（对应 Go `go udpSM.clean(); go udpSM.run()`）。
+    ///
+    /// GH #227：**幂等且取消安全**。锁获取是唯一 await 点；`started` 翻转与两个
+    /// 任务 spawn 都在同一同步段内完成（锁释放后无 await，future 不可能在中间被
+    /// 取消）。调用方可在首次 start 被取消后安全重试，重复调用是 no-op。
     pub async fn start(
         self: &Arc<Self>,
         conn: Arc<dyn QuicConn>,
         local: SocketAddr,
         remote: SocketAddr,
     ) {
-        let _inner = Arc::clone(&self.inner);
         {
             let mut g = self.inner.lock().await;
+            if g.started {
+                return;
+            }
+            g.started = true;
             g.conn = Some(Arc::clone(&conn));
         }
         let clean_inner = Arc::clone(&self.inner);
@@ -1141,7 +1152,7 @@ impl UdpSessionManager {
                 let _ = s.close().await;
             }
         });
-        *self.run_handle.lock().await = Some(run_handle);
+        *self.run_handle.lock() = Some(run_handle);
     }
 
     /// 空闲清理快照：返回已超 idle 超时的 `(id, session)`；`None` = manager 已关闭
@@ -1530,6 +1541,52 @@ mod tests {
         assert_eq!(s1.id(), 1);
         assert_eq!(s2.id(), 2);
         assert_eq!(mgr.session_count().await, 2);
+    }
+
+    /// GH #227：start() 幂等且取消安全——锁被占时取消首次 start 不留「已发布但未
+    /// 启动」状态；重试能真正启动泵，重复 start 不再 spawn 第二个泵/清理循环。
+    #[tokio::test]
+    async fn udp_session_manager_start_is_cancellation_safe_and_idempotent() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conn: Arc<dyn QuicConn> = Arc::new(RecvErrConn {
+            local,
+            remote,
+            make_err: Arc::new(|| io::Error::other("stop pump")),
+            calls: Arc::clone(&calls),
+        });
+        let mgr = UdpSessionManager::new(Duration::from_secs(60), None);
+
+        // 占住 inner 锁 ⇒ 首个 start 挂在 lock().await 上；取消（drop future）不得
+        // 留下任何「已启动」状态。
+        let g = mgr.inner.lock().await;
+        let mut first = Box::pin(mgr.start(Arc::clone(&conn), local, remote));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::future::Future::poll(first.as_mut(), &mut cx).is_pending(),
+            "锁被占时 start 必须挂起"
+        );
+        drop(first);
+        drop(g);
+
+        // 重试启动：泵恰好运行一次。
+        mgr.start(Arc::clone(&conn), local, remote).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("重试 start 必须真正启动 datagram 泵");
+        assert_eq!(mgr.scope.in_flight(), 1, "清理循环只 spawn 一次");
+
+        // 重复 start：no-op（不 spawn 第二个泵）。
+        mgr.start(Arc::clone(&conn), local, remote).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "重复 start 不得再起泵");
+        assert_eq!(mgr.scope.in_flight(), 1, "重复 start 不得再起清理循环");
+        mgr.close_all().await;
     }
 
     /// GH #239 公开 API 行为探针：start() 泵喂 datagram 建会话 + 并发多次 close，
@@ -2017,7 +2074,7 @@ mod tests {
         let mgr = UdpSessionManager::new(Duration::from_secs(60), None);
         mgr.start(conn, local, remote).await;
 
-        let handle = mgr.run_handle.lock().await.take().expect("泵句柄");
+        let handle = mgr.run_handle.lock().take().expect("泵句柄");
         tokio::time::timeout(Duration::from_secs(1), handle)
             .await
             .expect("连接结束后泵必须退出（1s 未退 = 挂死）")

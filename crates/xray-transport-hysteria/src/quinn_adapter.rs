@@ -442,6 +442,9 @@ pub struct QuinnQuicListener {
     /// 退出 = endpoint 自己死了（driver/IO 崩溃），端口仍绑定但永不 accept ——
     /// 该形态此前与「主动 close」不可区分，故静默（H-A1）。
     closing: Arc<AtomicBool>,
+    /// accept 泵停机信号（GH #250）：`close()` 关闸拒新，不关 endpoint——已建立
+    /// 连接必须继续存活（Go `listener.Close()` 语义）。
+    close_accept: Arc<tokio::sync::Notify>,
 }
 
 impl QuinnQuicListener {
@@ -450,9 +453,10 @@ impl QuinnQuicListener {
         endpoint: quinn::Endpoint,
         scope: xray_frame::scope::ComponentScope,
         closing: Arc<AtomicBool>,
+        close_accept: Arc<tokio::sync::Notify>,
     ) -> Option<Self> {
         let local_addr = endpoint.local_addr().ok()?;
-        Some(Self { endpoint, local_addr, scope, closing })
+        Some(Self { endpoint, local_addr, scope, closing, close_accept })
     }
 }
 
@@ -482,10 +486,14 @@ impl HysteriaQuicListener for QuinnQuicListener {
         // 连接任务账本关闸（transport 族关闸档，ADR-0004 §2.2 Q1）：停机后拒新
         // 任务；在途任务不由此口 abort（Drop-abort 时点不确定，仅为实现事实）。
         self.scope.close_gate();
-        // 先置位再关 endpoint：泵因 accept→None 退出时据此判定「预期关闭」（bd gqpck）。
+        // 先置位再唤泵：泵退出时据此判定「预期关闭」（bd gqpck）。
         self.closing.store(true, Ordering::Release);
+        self.close_accept.notify_one();
         Box::pin(async move {
-            ep.close(VarInt::from_u32(0), b"");
+            // GH #250：不调 `Endpoint::close`（那会向所有活跃连接广播 CONNECTION_CLOSE）。
+            // 清 server_config 只拒新握手（proto 对新 Initial 回 stateless reset），
+            // 已建立连接继续收发；泵已由 `close_accept` 唤醒退出。
+            ep.set_server_config(None);
             Ok(())
         })
     }
@@ -628,9 +636,9 @@ impl HysteriaListenerFactory for QuinnListenerFactory {
                 },
             };
             // spawn accept loop：每个 QUIC conn → h3 auth → CC 协商 → raw bidi streams →
-            // on_new_conn。 endpoint.close()（listener close）会让 accept 返回
-            // None，循环自然退出。 CC：每连接独立 slot（quinn 无 post-handshake 换 CC
-            // API，用 accept_with 给每个 incoming 配带独立 swappable factory 的
+            // on_new_conn。listener close 经 close_accept 停机信号退出循环（不关
+            // endpoint，已建立连接存活，GH #250）。 CC：每连接独立 slot（quinn 无 post-handshake 换
+            // CC API，用 accept_with 给每个 incoming 配带独立 swappable factory 的
             // transport config）。
             // jcnjb⑤：每监听握手并发闸 + 应用层握手窗（rd8yj① 同款配方，
             // 见 [`spawn_gated_hysteria_accept`]）。
@@ -646,6 +654,7 @@ impl HysteriaListenerFactory for QuinnListenerFactory {
             ));
             let ep = endpoint.clone();
             let closing = Arc::new(AtomicBool::new(false));
+            let close_accept = Arc::new(tokio::sync::Notify::new());
             spawn_gated_hysteria_accept(
                 ep,
                 gate,
@@ -661,11 +670,13 @@ impl HysteriaListenerFactory for QuinnListenerFactory {
                 udp_idle_timeout,
                 &scope,
                 Arc::clone(&closing),
+                Arc::clone(&close_accept),
             )?;
 
-            let listener = QuinnQuicListener::new(endpoint, scope, closing).ok_or_else(|| {
-                crate::error::HysteriaError::Io(io::Error::other("local_addr failed"))
-            })?;
+            let listener = QuinnQuicListener::new(endpoint, scope, closing, close_accept)
+                .ok_or_else(|| {
+                    crate::error::HysteriaError::Io(io::Error::other("local_addr failed"))
+                })?;
             Ok(Arc::new(listener) as Arc<dyn HysteriaQuicListener>)
         })
     }
@@ -702,12 +713,22 @@ fn spawn_gated_hysteria_accept(
     // 「endpoint 自己死了」，两者在 `ep.accept()==None` 时不可区分。
     closing: Arc<AtomicBool>,
     // 监听启动期 spawn 拒发（含容量触顶）⇒ 干净报错拒起（R3/F-2）。
+    // GH #250：listener close 的停机信号——关闸拒新，不关 endpoint（已建立连接存活）。
+    close_accept: Arc<tokio::sync::Notify>,
 ) -> io::Result<()> {
     let local = ep.local_addr().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
     // 泵住在本账本里（bd 29sgj）⇒ 泵体只持弱引用句柄（B2 破环）。
     let pump_scope = scope.downgrade();
     spawn_supervised_accept_loop(scope, local, async move {
-        while let Some(incoming) = ep.accept().await {
+        loop {
+            let incoming = tokio::select! {
+                biased;
+                _ = close_accept.notified() => break,
+                inc = ep.accept() => match inc {
+                    Some(incoming) => incoming,
+                    None => break,
+                },
+            };
             // jcnjb⑤：闸满即丢（不排队）；同步决策，超额连接不 spawn 任务。
             let Some(permit) = gate.try_admit() else {
                 gate.record_reject("hysteria");
@@ -3341,6 +3362,7 @@ mod tests {
 
         let scope = xray_frame::scope::ComponentScope::new(format!("hysteria-quinn:{label}"));
         let closing = Arc::new(AtomicBool::new(false));
+        let close_accept = Arc::new(tokio::sync::Notify::new());
         let _ = spawn_gated_hysteria_accept(
             endpoint.clone(),
             HandshakeGate::new(4),
@@ -3356,8 +3378,10 @@ mod tests {
             Duration::from_secs(60),
             &scope,
             Arc::clone(&closing),
+            Arc::clone(&close_accept),
         );
-        let listener = QuinnQuicListener::new(endpoint, scope, closing).expect("local_addr");
+        let listener =
+            QuinnQuicListener::new(endpoint, scope, closing, close_accept).expect("local_addr");
         (listener, logs)
     }
 
@@ -3404,6 +3428,108 @@ mod tests {
             got.iter().any(|m| m.contains("意外退出")),
             "endpoint 非显式关闭导致的泵退出必须留痕，实际: {got:?}"
         );
+    }
+
+    /// GH #250：listener close 只关闸拒新，**不杀已建立 QUIC 连接**（Go
+    /// `listener.Close()` 语义）。修前 `QuinnQuicListener::close` 调 `ep.close`
+    /// 向所有活跃连接广播 CONNECTION_CLOSE，已建立连接被硬断。
+    #[tokio::test]
+    async fn listener_close_keeps_established_connection_and_rejects_new() {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+        ensure_crypto_provider();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let server_tls = rustls::server::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+        let endpoint =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let scope = xray_frame::scope::ComponentScope::new("hysteria-quinn:close-keeps-conn");
+        let closing = Arc::new(AtomicBool::new(false));
+        let listener = QuinnQuicListener::new(
+            endpoint.clone(),
+            scope,
+            Arc::clone(&closing),
+            Arc::new(tokio::sync::Notify::new()),
+        )
+        .expect("local_addr");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls =
+            rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+        ));
+        let mut tc = quinn::TransportConfig::default();
+        tc.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(30_000))));
+        client_cfg.transport_config(Arc::new(tc));
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+
+        // 服务端先接受一条连接（消费一次 accept 完成握手）。
+        let ep_for_accept = endpoint.clone();
+        #[allow(clippy::disallowed_methods, reason = "测试：QUIC server 握手任务")]
+        let accept_task = tokio::spawn(async move {
+            let incoming = ep_for_accept.accept().await.unwrap();
+            incoming.await.unwrap()
+        });
+        let client_conn = client_ep.connect(addr, "localhost").unwrap().await.unwrap();
+        let server_conn = accept_task.await.unwrap();
+
+        // 关 listener：已建立连接必须存活且可收发；新握手必须失败。
+        listener.close().await.expect("close");
+        assert!(closing.load(AtomicOrdering::Acquire), "close 应置位 closing 标志");
+
+        let (mut send, _recv) =
+            client_conn.open_bi().await.expect("established conn still opens streams");
+        send.write_all(b"alive").await.expect("write on established conn");
+        send.finish().unwrap();
+        let (_s, mut r) = tokio::time::timeout(Duration::from_secs(5), server_conn.accept_bi())
+            .await
+            .expect("server must still accept streams on established conn")
+            .expect("accept_bi on established conn");
+        let mut buf = [0u8; 5];
+        r.read_exact(&mut buf).await.expect("read on established conn");
+        assert_eq!(&buf, b"alive");
+
+        // 关闸后的新握手：用 1s idle 的独立客户端（无 server_config 时 Initial 被静默
+        // 丢弃，connect 以 idle 超时失败；与 register::tests::close_rejects_new_connections
+        // 同款）。
+        let mut post_tc = quinn::TransportConfig::default();
+        post_tc.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(1_000))));
+        let mut post_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates({
+                        let mut r = rustls::RootCertStore::empty();
+                        r.add(cert.cert.der().clone()).unwrap();
+                        r
+                    })
+                    .with_no_client_auth(),
+            )
+            .unwrap(),
+        ));
+        post_cfg.transport_config(Arc::new(post_tc));
+        let mut post_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        post_ep.set_default_client_config(post_cfg);
+        let post = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_ep.connect(addr, "localhost").unwrap(),
+        )
+        .await
+        .expect("new connect must fail within client idle timeout");
+        assert!(post.is_err(), "post-close new handshake must fail");
+
+        post_ep.close(0u32.into(), b"test done");
+        client_ep.close(0u32.into(), b"test done");
+        endpoint.close(0u32.into(), b"test done");
     }
 
     /// 行为断言（jcnjb⑤，rd8yj① 判据）：hysteria accept 泵的握手闸必须在
@@ -3474,6 +3600,7 @@ mod tests {
             Duration::from_secs(300),
             &accept_scope,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
         );
 
         // 永挂验证器客户端：占住唯一名额（entered ⇒ 服务器已接纳、许可已被占）。
@@ -3642,6 +3769,7 @@ mod tests {
             Duration::from_secs(300),
             &scope,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
         );
 
         let mut client_tls = rustls::ClientConfig::builder()
@@ -3707,6 +3835,7 @@ mod tests {
             quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("endpoint"),
             xray_frame::scope::ComponentScope::new("hysteria-quinn:a2-test"),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
         )
         .expect("local_addr");
 

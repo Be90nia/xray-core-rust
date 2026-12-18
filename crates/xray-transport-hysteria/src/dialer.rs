@@ -378,24 +378,23 @@ impl HysteriaClient {
         let local = conn.local_addr();
         let remote = conn.remote_addr();
         // ponytail: parking_lot guard 不能跨 await 持有（!Send）。
-        // 锁内仅创建 manager + 标记是否需 start，锁外再调 start().await。
-        let (mgr, needs_start) = {
+        // GH #227：manager 在 start 完成前已发布（首个 caller 仍可能持锁期间就可见），
+        // 故不能靠「首次创建」决定是否 start——每次都以幂等、取消安全的 start() 对齐，
+        // 首个 caller 在 start 中被取消后，后续 caller 会重新驱动启动。
+        let mgr = {
             let mut g = self.udp_sm.lock();
             if let Some(m) = g.as_ref() {
-                (Arc::clone(m), false)
+                Arc::clone(m)
             } else {
                 let m = UdpSessionManager::new(
                     std::time::Duration::from_secs(self.config.udp_idle_timeout.max(0) as u64),
                     None,
                 );
-                let m_arc = Arc::clone(&m);
-                *g = Some(m);
-                (m_arc, true)
+                *g = Some(Arc::clone(&m));
+                m
             }
         };
-        if needs_start {
-            mgr.start(Arc::clone(&conn), local, remote).await;
-        }
+        mgr.start(Arc::clone(&conn), local, remote).await;
         mgr.create_session(conn, local, remote).await
     }
 }
@@ -690,9 +689,10 @@ mod tests {
         }
     }
 
-    /// 记录 `close_with_error` 次数的 QUIC conn 替身。
+    /// 记录 `close_with_error` 次数与 `receive_datagram` 次数的 QUIC conn 替身。
     struct RecordingConn {
         closes: Arc<std::sync::atomic::AtomicUsize>,
+        recvs: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl QuicConn for RecordingConn {
@@ -709,7 +709,9 @@ mod tests {
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = std::io::Result<bytes::Bytes>> + Send>,
         > {
-            Box::pin(async { Err(std::io::Error::other("no datagram")) })
+            self.recvs.fetch_add(1, Ordering::SeqCst);
+            // 泵保持存活（模拟连接未断），否则泵退出会置 closed 让后续 create_session 失败。
+            Box::pin(async { std::future::pending::<std::io::Result<bytes::Bytes>>().await })
         }
 
         fn close_with_error(&self, _code: u64, _reason: &str) {
@@ -742,7 +744,10 @@ mod tests {
             Arc::clone(&qp),
         );
         let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        *old.conn.lock() = Some(Arc::new(RecordingConn { closes: Arc::clone(&closes) }));
+        *old.conn.lock() = Some(Arc::new(RecordingConn {
+            closes: Arc::clone(&closes),
+            recvs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }));
         *old.udp_sm.lock() = Some(UdpSessionManager::new(std::time::Duration::from_secs(60), None));
 
         let new = mgr.get_or_create(
@@ -835,6 +840,7 @@ mod tests {
                     Some(kind) => Err(std::io::Error::new(kind, "handshake failed")),
                     None => Ok(Arc::new(RecordingConn {
                         closes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        recvs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     }) as Arc<dyn QuicConn>),
                 }
             })
@@ -950,5 +956,35 @@ mod tests {
             .expect("重试应成功");
         assert_eq!(transport.dials(), 2, "取消后重拨恰一次");
         assert_eq!(client.status(), Status::Active);
+    }
+
+    /// GH #227：首次 `udp()` 在 `start()` 中被取消后，后续 caller 不能在已发布但
+    /// 未启动的 manager 上永久跳过启动。此处把「已发布、未 start」的 manager 直接
+    /// 放进 `udp_sm` 复现取消后的现场，下一次 `udp()` 必须驱动泵启动且只启动一次。
+    #[tokio::test]
+    async fn udp_starts_published_manager_after_cancelled_startup() {
+        let client = client_with(ScriptedTransport::with(std::time::Duration::ZERO, false, None));
+        let recvs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        *client.conn.lock() = Some(Arc::new(RecordingConn {
+            closes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            recvs: Arc::clone(&recvs),
+        }));
+        *client.status.lock() = Status::Active;
+        // 首次 caller 已把 manager 写进 udp_sm，但 start() 被取消（尚未启动）。
+        *client.udp_sm.lock() =
+            Some(UdpSessionManager::new(std::time::Duration::from_secs(60), None));
+
+        client.udp().await.expect("udp");
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while recvs.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("已发布的 manager 必须被 start() 真正启动（datagram 泵收到调用）");
+
+        client.udp().await.expect("second udp");
+        tokio::task::yield_now().await;
+        assert_eq!(recvs.load(Ordering::SeqCst), 1, "重复 udp() 不得重复启动泵（start 幂等）");
     }
 }

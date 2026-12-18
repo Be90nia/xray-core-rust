@@ -116,10 +116,10 @@ async fn listen_hysteria(
     let local = listener.local_addr();
 
     // 3. spawn accept loop。listener 句柄持 endpoint（Arc clone）+ 停机信号：
-    // close() 先唤醒本循环（泵退出），再触发 HysteriaQuicListener::close()（ep.close
-    // 强杀 QUIC 栈——factory.listen 内层的 accept 循环因此 accept None 退出，
-    // endpoint 全部 clone 归零，driver 停、UDP socket 关、端口释放。修复前 close()
-    // 仅日志，endpoint 永不释放成幽灵 inbound，对齐 Go hub.go Close=listener+tr.Close）。
+    // close() 先唤醒本循环（泵退出），再触发 HysteriaQuicListener::close()（关闸拒新，
+    // 不杀已建立连接——GH #250；factory.listen 内层 accept 循环由停机信号退出，
+    // 待已建立连接结束且 endpoint 句柄归零后 driver 停、UDP socket 关、端口释放；
+    // 对齐 Go listener.Close() 语义）。
     let quic_listener = listener.clone();
     // §3.5.6 ①类托管：每 QUIC 连接的桥接任务归本 listener 的 scope（stop 面 =
     // transport 族关闸档，ADR-0004 §2.2 Q1：关闸拒新、放行在途；无 drain 面）。
@@ -127,7 +127,7 @@ async fn listen_hysteria(
     // 连接任务与 accept 泵同账（bd 29sgj）⇒ 泵体只持弱引用句柄（B2 破环）。
     let conn_scope = scope.downgrade();
 
-    // 停机信号：`close()` 唤醒 ⇒ 泵退出（`listener.close()` 关 QUIC 栈，端口释放）。
+    // 停机信号：`close()` 唤醒 ⇒ 泵退出（`listener.close()` 关闸拒新；已建立连接存活）。
     let stop = Arc::new(tokio::sync::Notify::new());
     let stop_loop = Arc::clone(&stop);
     let accept_task = scope
