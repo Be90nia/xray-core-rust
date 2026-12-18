@@ -449,10 +449,13 @@ impl TunNetStack {
             )));
         }
         let handle = self.add_tcp_socket();
-        let socket = self.sockets.get_mut::<tcp::Socket<'static>>(handle);
-        socket
-            .listen(dst)
-            .map_err(|e| crate::error::TunError::TcpListenFailed(format!("{e:?}")))?;
+        let listen = self.sockets.get_mut::<tcp::Socket<'static>>(handle).listen(dst);
+        if let Err(e) = listen {
+            // GH #135：listen 失败必须摘掉刚分配的 socket——失败条目不在
+            // `tcp_listens` 表里，容量闸与 sweep 都看不见，逐包泄漏收发缓冲。
+            self.sockets.remove(handle);
+            return Err(crate::error::TunError::TcpListenFailed(format!("{e:?}")));
+        }
         self.tcp_listens
             .insert(dst, TcpListen { handle, created_nanos: crate::inbound::now_nanos() });
         Ok(())
@@ -952,21 +955,18 @@ pub fn parse_udp_packet(pkt: &[u8]) -> Option<(UdpPacketMeta, &[u8])> {
                 return None;
             }
             let udp_pkt = UdpPacket::new_checked(&pkt[payload_start..payload_end]).ok()?;
-            let udp_repr = UdpRepr::parse(
-                &udp_pkt,
-                &IpAddress::Ipv4(repr.src_addr),
-                &IpAddress::Ipv4(repr.dst_addr),
-                &smoltcp::phy::ChecksumCapabilities::ignored(),
-            )
-            .ok()?;
+            // GH #151：不用 `UdpRepr::parse` 做验收门——它把 dst_port==0 判非法
+            //（smoltcp 政策，wire/udp.rs:229），Go `handleUDP` 只做长度校验后照发。
+            // `new_checked` 已覆盖结构校验（头 ≥8、长度字段 ≥8 且不超 IP payload），
+            // 端口直读、保留 0 值交 dispatcher 路由；校验和维持 ignored 口径不变。
             // GH #148：入站地址过滤（Go `stack.input` 同位），命中即整包丢弃。
             let (src, dst) = (IpAddress::Ipv4(repr.src_addr), IpAddress::Ipv4(repr.dst_addr));
             if ingress_addr_reject_reason(src, dst).is_some() {
                 return None;
             }
             let meta = UdpPacketMeta {
-                src: IpEndpoint::new(src, udp_repr.src_port),
-                dst: IpEndpoint::new(dst, udp_repr.dst_port),
+                src: IpEndpoint::new(src, udp_pkt.src_port()),
+                dst: IpEndpoint::new(dst, udp_pkt.dst_port()),
             };
             Some((meta, udp_pkt.payload()))
         },
@@ -982,21 +982,15 @@ pub fn parse_udp_packet(pkt: &[u8]) -> Option<(UdpPacketMeta, &[u8])> {
                 return None;
             }
             let udp_pkt = UdpPacket::new_checked(&pkt[payload_start..payload_end]).ok()?;
-            let udp_repr = UdpRepr::parse(
-                &udp_pkt,
-                &IpAddress::Ipv6(repr.src_addr),
-                &IpAddress::Ipv6(repr.dst_addr),
-                &smoltcp::phy::ChecksumCapabilities::ignored(),
-            )
-            .ok()?;
+            // GH #151：同 IPv4 臂——绕开 `UdpRepr::parse` 的 dst_port==0 拒绝。
             // GH #148：入站地址过滤（Go `stack.input` 同位），命中即整包丢弃。
             let (src, dst) = (IpAddress::Ipv6(repr.src_addr), IpAddress::Ipv6(repr.dst_addr));
             if ingress_addr_reject_reason(src, dst).is_some() {
                 return None;
             }
             let meta = UdpPacketMeta {
-                src: IpEndpoint::new(src, udp_repr.src_port),
-                dst: IpEndpoint::new(dst, udp_repr.dst_port),
+                src: IpEndpoint::new(src, udp_pkt.src_port()),
+                dst: IpEndpoint::new(dst, udp_pkt.dst_port()),
             };
             Some((meta, udp_pkt.payload()))
         },
@@ -1046,7 +1040,10 @@ pub fn parse_tcp_syn_dst(pkt: &[u8]) -> Option<IpEndpoint> {
         6 => {
             let packet = Ipv6Packet::new_checked(pkt).ok()?;
             let repr = Ipv6Repr::parse(&packet).ok()?;
-            if repr.next_header != IpProtocol::Tcp {
+            // GH #144：先走扩展头再判 TCP——改前只认紧邻 IPv6 头的 TCP，带
+            // Hop-by-Hop/Routing 等扩展头的 SYN 永远到不了惰性 listen 注册。
+            let (nh, l4_off) = walk_ipv6_next_header(pkt, packet.header_len(), repr.next_header)?;
+            if nh != IpProtocol::Tcp {
                 return None;
             }
             // GH #148：被拒地址的 SYN 不得分配惰性 listen（Go 在分发前丢弃）。
@@ -1058,8 +1055,64 @@ pub fn parse_tcp_syn_dst(pkt: &[u8]) -> Option<IpEndpoint> {
             {
                 return None;
             }
-            parse_syn_dst_from_tcp_header(&pkt[packet.header_len()..], repr.dst_addr.into())
+            parse_syn_dst_from_tcp_header(&pkt[l4_off..], repr.dst_addr.into())
         },
+        _ => None,
+    }
+}
+
+/// GH #144：有界 IPv6 扩展头遍历，返回 (L4 协议, L4 头偏移)。
+///
+/// 只穿透 Hop-by-Hop(0) / Routing(43)（8×(1+HdrExtLen) 可变长）与
+/// Destination Options(60)；Fragment(44) 及其余（AH、未知头）返回 None——
+/// 本仓不做 IP 分片重组（GH #130 单独跟踪），分片一律维持改前丢弃行为。
+/// 防环上限 8 个头，逐段做界检查，不 panic。
+fn walk_ipv6_next_header(pkt: &[u8], off: usize, proto: IpProtocol) -> Option<(IpProtocol, usize)> {
+    const HOP_BY_HOP: u8 = 0;
+    const TCP: u8 = 6;
+    const ROUTING: u8 = 43;
+    const DEST_OPTS: u8 = 60;
+    let proto_byte = |p: IpProtocol| -> Option<u8> {
+        match p {
+            IpProtocol::Tcp => Some(TCP),
+            IpProtocol::Udp => Some(17),
+            IpProtocol::Icmpv6 => Some(58),
+            IpProtocol::Icmp => Some(1),
+            IpProtocol::HopByHop => Some(HOP_BY_HOP),
+            IpProtocol::Ipv6Route => Some(ROUTING),
+            IpProtocol::Ipv6Opts => Some(DEST_OPTS),
+            _ => None,
+        }
+    };
+    let mut nh = proto_byte(proto)?;
+    let mut off = off;
+    for _ in 0..8 {
+        match nh {
+            TCP | 17 | 58 | 1 => return Some((ip_protocol_from_byte(nh)?, off)),
+            HOP_BY_HOP | ROUTING | DEST_OPTS => {
+                // 扩展头首字节 = NextHeader，次字节 = HdrExtLen（单位 8 字节，不含首 8 字节）
+                if off + 2 > pkt.len() {
+                    return None;
+                }
+                nh = pkt[off];
+                off += 8 * (1 + usize::from(pkt[off + 1]));
+            },
+            _ => return None,
+        }
+        if off >= pkt.len() {
+            return None;
+        }
+    }
+    None
+}
+
+/// 扩展头 NextHeader 字节 → smoltcp 协议枚举（本路径关心的子集）。
+fn ip_protocol_from_byte(b: u8) -> Option<IpProtocol> {
+    match b {
+        1 => Some(IpProtocol::Icmp),
+        6 => Some(IpProtocol::Tcp),
+        17 => Some(IpProtocol::Udp),
+        58 => Some(IpProtocol::Icmpv6),
         _ => None,
     }
 }
@@ -1071,9 +1124,11 @@ fn parse_syn_dst_from_tcp_header(tcp: &[u8], dst_addr: IpAddress) -> Option<IpEn
     if tcp.len() < 20 {
         return None;
     }
-    // flags 字节（低 9 位标志中的低 8 位在此）：bit1=SYN bit4=ACK
+    // flags 字节（低 9 位标志中的低 8 位在此）：bit0=FIN bit1=SYN bit2=RST bit4=ACK
     let flags = tcp[13];
-    if flags & 0x02 == 0 || flags & 0x10 != 0 {
+    // GH #146：只认纯 SYN——RST/FIN/ACK 置位的段不得分配惰性 listen
+    //（SYN+RST / SYN+FIN 以不同 dst 洪泛会占满 512 张 listen 表）。
+    if flags & 0x02 == 0 || flags & 0x15 != 0 {
         return None;
     }
     let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
@@ -1271,6 +1326,94 @@ fn icmp_checksum(data: &[u8]) -> u16 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+/// GH #149：IP 层直回 ICMP Echo（IPv4 type 8→0 / IPv6 type 128→129）。
+///
+/// 对应 Go `proxy/tun/stack.go::handleICMP`：echo request 不进 smoltcp ICMP
+/// socket（其 `Endpoint::Ident(0)` 绑定只收 ident=0 的 request，普通 ping 的
+/// 随机 identifier 在 socket 层就被丢——issue #149 评论）。driver loop 在包
+/// 进 smoltcp 前调用本函数，Some(回包) 直接写回 TUN；None（非 echo / 代码
+/// 非 0 / 带扩展头或分片的 ICMPv6 / 短包）交给既有路径。
+///
+/// IPv6 校验和按 RFC 4443 伪首部（源/目的 128-bit + 上层长度 + NH=58）计算；
+/// IPv4 同时重算 IP 头校验和（源/目的互换后头校验和必变）。hop limit / TTL
+/// 照抄请求包——回包走同一条虚拟链路，无逐跳递减语义。
+#[must_use]
+pub fn build_icmp_echo_reply(pkt: &[u8]) -> Option<Vec<u8>> {
+    if pkt.is_empty() {
+        return None;
+    }
+    match pkt[0] >> 4 {
+        4 => {
+            let packet = Ipv4Packet::new_checked(pkt).ok()?;
+            let repr =
+                Ipv4Repr::parse(&packet, &smoltcp::phy::ChecksumCapabilities::ignored()).ok()?;
+            if repr.next_header != IpProtocol::Icmp {
+                return None;
+            }
+            let hlen = packet.header_len() as usize;
+            let total = packet.total_len() as usize;
+            if total > pkt.len() || pkt.len() - hlen < 8 {
+                return None;
+            }
+            let icmp = &pkt[hlen..total];
+            // Echo Request：type 8 / code 0（Go handleICMP 同款门槛）
+            if icmp[0] != 8 || icmp[1] != 0 {
+                return None;
+            }
+            let mut reply = pkt[..total].to_vec();
+            // 源/目的互换
+            reply[12..16].copy_from_slice(&pkt[16..20]);
+            reply[16..20].copy_from_slice(&pkt[12..16]);
+            // 重算 IP 头校验和（先清零）
+            reply[10..12].copy_from_slice(&[0, 0]);
+            let ip_cksum = icmp_checksum(&reply[..hlen]);
+            reply[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+            // type 0 = Echo Reply，重算 ICMP 校验和（必须对改完 type 的回包算，
+            // 不能用请求段——type 差 8×256 会让校验和整体错位）
+            reply[hlen] = 0;
+            reply[hlen + 2..hlen + 4].copy_from_slice(&[0, 0]);
+            let cksum = icmp_checksum(&reply[hlen..total]);
+            reply[hlen + 2..hlen + 4].copy_from_slice(&cksum.to_be_bytes());
+            Some(reply)
+        },
+        6 => {
+            let packet = Ipv6Packet::new_checked(pkt).ok()?;
+            let repr = Ipv6Repr::parse(&packet).ok()?;
+            let (proto, hlen) = walk_ipv6_next_header(pkt, packet.header_len(), repr.next_header)?;
+            if proto != IpProtocol::Icmpv6 {
+                return None;
+            }
+            if pkt.len() - hlen < 8 {
+                return None;
+            }
+            let icmp = &pkt[hlen..];
+            // Echo Request：type 128 / code 0
+            if icmp[0] != 128 || icmp[1] != 0 {
+                return None;
+            }
+            let mut reply = pkt.to_vec();
+            // 源/目的互换（IPv6 头 8..24 = src，24..40 = dst）
+            reply[8..24].copy_from_slice(&pkt[24..40]);
+            reply[24..40].copy_from_slice(&pkt[8..24]);
+            // type 129 = Echo Reply
+            reply[hlen] = 129;
+            // 伪首部：回包源/目的 + 上层长度 + NH=58（RFC 4443 §2.3）。
+            // 同 v4：必须对改完 type 的回包段算（不能用请求段）。
+            reply[hlen + 2..hlen + 4].copy_from_slice(&[0, 0]);
+            let mut pseudo = Vec::with_capacity(40 + icmp.len());
+            pseudo.extend_from_slice(&reply[8..24]);
+            pseudo.extend_from_slice(&reply[24..40]);
+            pseudo.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, 58]);
+            pseudo.extend_from_slice(&reply[hlen..]);
+            let cksum = icmp_checksum(&pseudo);
+            reply[hlen + 2..hlen + 4].copy_from_slice(&cksum.to_be_bytes());
+            Some(reply)
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2347,5 +2490,181 @@ mod tests {
         let mut pkt = make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 2, 3, 4], 443, 1000, 0, 0x02);
         pkt.truncate(30); // IP 头 20 + TCP 头 10
         assert!(parse_tcp_syn_dst(&pkt).is_none());
+    }
+
+    // ===== GH #146：SYN 候选校验（只认纯 SYN）=====
+
+    #[test]
+    fn syn_dst_rejects_syn_rst_and_syn_fin() {
+        // SYN+RST / SYN+FIN 洪泛不得占满惰性 listen 表
+        let rst = make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 2, 3, 4], 443, 1000, 0, 0x06);
+        assert!(parse_tcp_syn_dst(&rst).is_none(), "SYN+RST");
+        let fin = make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 2, 3, 4], 443, 1000, 0, 0x03);
+        assert!(parse_tcp_syn_dst(&fin).is_none(), "SYN+FIN");
+        // 纯 SYN 仍放行
+        let syn = make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 2, 3, 4], 443, 1000, 0, 0x02);
+        assert!(parse_tcp_syn_dst(&syn).is_some());
+    }
+
+    // ===== GH #135：listen 失败摘除刚分配的 socket =====
+
+    #[test]
+    fn failed_listen_removes_newly_allocated_socket() {
+        let mut stack = make_stack();
+        let before = stack.socket_count();
+        // port 0：smoltcp listen 拒绝（Unaddressable）
+        let err = stack
+            .ensure_tcp_listen(IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(1, 2, 3, 4)), 0));
+        assert!(err.is_err(), "port 0 listen 必须被拒");
+        assert_eq!(stack.socket_count(), before, "失败分配的 socket 必须被摘除");
+    }
+
+    // ===== GH #144：IPv6 扩展头遍历 =====
+
+    /// IPv6 + Hop-by-Hop 扩展头（8 字节，NH=TCP）+ TCP SYN。
+    fn make_ipv6_syn_hopbyhop(src: Ipv6Address, dst: Ipv6Address, dst_port: u16) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40 + 8 + 20];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(8 + 20u16).to_be_bytes());
+        pkt[6] = 0; // next header = Hop-by-Hop
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        // Hop-by-Hop 头：NH=TCP(6)，HdrExtLen=0（总长 8），其余补 0（PadN 语义无关紧要）
+        pkt[40] = 6;
+        pkt[41] = 0;
+        let tcp = &mut pkt[48..];
+        tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        tcp[12] = 5 << 4;
+        tcp[13] = 0x02; // SYN
+        pkt
+    }
+
+    #[test]
+    fn syn_dst_walks_ipv6_hopbyhop_before_tcp() {
+        let s6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+        let d6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let pkt = make_ipv6_syn_hopbyhop(s6, d6, 8080);
+        let dst = parse_tcp_syn_dst(&pkt).expect("带扩展头的 SYN 必须注册惰性 listen");
+        assert_eq!(dst.addr, IpAddress::Ipv6(d6));
+        assert_eq!(dst.port, 8080);
+    }
+
+    // ===== GH #151：目的端口 0 数据报保留 =====
+
+    fn make_ipv6_udp_packet(
+        src: Ipv6Address,
+        dst: Ipv6Address,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40 + 8 + payload.len()];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        pkt[6] = 17; // UDP
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40..42].copy_from_slice(&12345u16.to_be_bytes());
+        pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[44..46].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        // UDP checksum 0 = 不校验（parse_udp_packet 的 ignored 口径）
+        pkt[48..].copy_from_slice(payload);
+        pkt
+    }
+
+    #[test]
+    fn parse_udp_keeps_dst_port_zero() {
+        let src4 = [203, 0, 113, 2];
+        let dst4 = [10, 0, 0, 1];
+        // IPv4 目的端口 0（Go handleUDP 不拒，改前被 smoltcp 政策丢弃）
+        let v4pkt = make_ipv4_udp_packet(src4, 1, dst4, 0, b"ping");
+        let (meta, payload) = parse_udp_packet(&v4pkt).expect("v4 port 0");
+        assert_eq!(meta.dst.port, 0);
+        assert_eq!(meta.src.port, 1);
+        assert_eq!(payload, b"ping");
+        // IPv6 目的端口 0
+        let s6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+        let d6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let (meta6, _) =
+            parse_udp_packet(&make_ipv6_udp_packet(s6, d6, 0, b"hi")).expect("v6 port 0");
+        assert_eq!(meta6.dst.port, 0);
+        // 结构校验保留：UDP 长度字段 < 8 仍拒
+        let mut bad = make_ipv4_udp_packet(src4, 1, dst4, 0, b"ping");
+        bad[24..26].copy_from_slice(&4u16.to_be_bytes());
+        assert!(parse_udp_packet(&bad).is_none(), "长度字段 < 8 必须拒");
+        // 源端口 0 仍接受
+        let (meta_src0, _) =
+            parse_udp_packet(&make_ipv4_udp_packet(src4, 0, dst4, 53, b"x")).expect("src port 0");
+        assert_eq!(meta_src0.src.port, 0);
+    }
+
+    // ===== GH #149：ICMP echo 双栈直回 =====
+
+    /// IPv6 + ICMPv6 echo request（type 128，随机 identifier）。
+    fn make_ipv6_echo_request(ident: u16) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40 + 8];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&8u16.to_be_bytes());
+        pkt[6] = 58; // ICMPv6
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).octets());
+        pkt[24..40].copy_from_slice(&Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets());
+        pkt[40] = 128; // Echo Request
+        pkt[41] = 0; // code 0
+        pkt[44..46].copy_from_slice(&ident.to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn icmp_echo_reply_v4_semantics() {
+        let mut req = make_icmp_echo_request();
+        req[24..26].copy_from_slice(&0x1234u16.to_be_bytes()); // 随机 identifier
+        let reply = build_icmp_echo_reply(&req).expect("echo request 必须直回");
+        assert_eq!(reply[20], 0, "v4 reply type = Echo Reply");
+        assert_eq!(&reply[12..16], &[10, 0, 0, 1], "源/目的互换");
+        assert_eq!(&reply[16..20], &[10, 0, 0, 2], "源/目的互换");
+        assert_eq!(&reply[24..26], &0x1234u16.to_be_bytes(), "identifier 原样回显");
+        // IP 头与 ICMP 校验和自洽（含校验和字段的再求和 = 0）
+        assert_eq!(icmp_checksum(&reply[..20]), 0, "IP 头校验和");
+        assert_eq!(icmp_checksum(&reply[20..]), 0, "ICMP 校验和");
+    }
+
+    #[test]
+    fn icmp_echo_reply_v6_semantics() {
+        let req = make_ipv6_echo_request(0xbeef);
+        let reply = build_icmp_echo_reply(&req).expect("v6 echo request 必须直回");
+        assert_eq!(reply[40], 129, "v6 reply type = Echo Reply (129)");
+        assert_eq!(&reply[8..24], &req[24..40], "源/目的互换");
+        assert_eq!(&reply[24..40], &req[8..24], "源/目的互换");
+        // RFC 4443 伪首部校验和自洽
+        let mut pseudo = Vec::with_capacity(40 + 8);
+        pseudo.extend_from_slice(&reply[8..24]);
+        pseudo.extend_from_slice(&reply[24..40]);
+        pseudo.extend_from_slice(&8u32.to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 58]);
+        pseudo.extend_from_slice(&reply[40..]);
+        assert_eq!(icmp_checksum(&pseudo), 0, "ICMPv6 伪首部校验和");
+        assert_eq!(&reply[44..46], &0xbeefu16.to_be_bytes(), "identifier 原样回显");
+    }
+
+    #[test]
+    fn icmp_echo_reply_rejects_non_echo_and_bad_code() {
+        // 非 echo（type 1 Destination Unreachable）不回
+        let mut not_echo = make_ipv6_echo_request(1);
+        not_echo[40] = 1;
+        assert!(build_icmp_echo_reply(&not_echo).is_none());
+        // code ≠ 0 不回（Go handleICMP 同款门槛）
+        let mut bad_code = make_ipv6_echo_request(1);
+        bad_code[41] = 3;
+        assert!(build_icmp_echo_reply(&bad_code).is_none());
+        // 非 ICMPv6（UDP）不回
+        let mut udp = make_ipv6_echo_request(1);
+        udp[6] = 17;
+        assert!(build_icmp_echo_reply(&udp).is_none());
+        // ICMP 段短于 8 字节安全拒
+        let mut short = make_icmp_echo_request();
+        short.truncate(26); // ICMP 段只剩 6 字节
+        assert!(build_icmp_echo_reply(&short).is_none());
     }
 }

@@ -648,6 +648,24 @@ static UDP_COOLDOWN_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// 入站地址过滤丢弃计数（进程级累计，GH #148：组播/回环源、回环/未指定目的、
 /// 4-in-6）。
 static INGRESS_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// full-cone 会话触顶被拒计数（进程级累计，GH #175：可观测容量闸）。
+static UDP_SESSION_LIMIT_REJECTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// TUN 写回失败丢弃计数（进程级累计，GH #154：写回失败不再静默）。
+static TX_WRITEBACK_FAILED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// full-cone UDP 会话表硬顶（GH #175）。
+///
+/// 改前无任何条目数上限：持续低速率发包的源端点永不过期（每次命中刷新活跃
+/// 时间戳），map 与每会话 2 个托管任务可无界增长。512 与 [`MAX_TCP_LISTENS`]
+/// 同档；触顶丢新流 + 计数（不改逐活跃会话——不作静默逐出）。
+/// 判定与插入同持一把 `sessions` 锁（[`admit_udp_packet`]），首包并发竞态下
+/// 也不会超限。
+const MAX_UDP_SESSIONS: usize = 512;
+
+/// dispatcher EOF 后等待 smoltcp 发送队列排空的上限 2000ms（GH #138）。
+///
+/// 零/小接收窗对端有界等待，不永久占 socket；到点剩余字节丢弃并 WARN。
+const TCP_DRAIN_MS: u64 = 2_000;
 
 /// relay 失败后的**目的地址级**冷却表：键 = 目的 IP，值 = 冷却截止 wall-clock 纳秒。
 ///
@@ -904,6 +922,7 @@ async fn tun_driver_loop(
                         // 锁内 ingest 只做 move——smoltcp ingest_rx 要求 owned
                         // Vec，借用视图无法进 rx queue。
                         let mut tcp_pkts: Vec<Vec<u8>> = Vec::new();
+                        let mut icmp_replies: Vec<Vec<u8>> = Vec::new();
                         for i in 0..count {
                             let pkt = rx.packet(i);
                             // GH #148：入站地址过滤先于协议分发（Go `stack.input`
@@ -927,9 +946,20 @@ async fn tun_driver_loop(
                                     &scope,
                                     user_level,
                                 );
+                            } else if let Some(reply) = crate::netstack::build_icmp_echo_reply(pkt)
+                            {
+                                // GH #149：echo request IP 层直回（任意 identifier /
+                                // 双栈），不进 smoltcp ICMP socket（Ident(0) 绑定
+                                // 只收 ident=0，普通 ping 全被丢）。
+                                icmp_replies.push(reply);
                             } else {
                                 tcp_pkts.push(pkt.to_vec());
                             }
+                        }
+                        // echo reply 写回与 TCP 批处理解耦：先回 ping（诊断面低延迟），
+                        // 失败由 write_tx_back 计数告警（GH #154）。
+                        if !icmp_replies.is_empty() {
+                            write_tx_back(&device, icmp_replies).await;
                         }
 
                         // 唯一临界区：整批 TCP ingest + 批尾一次 poll/accept/drain。
@@ -1071,16 +1101,36 @@ impl RxPackets {
 
 /// tx 队列写回 TUN（票 ukh8 平台收敛点）：Linux 走 GRO 批量写（同流
 /// TCP/UDP 小包合并后减少 write syscall 次数），其他平台逐包写。
-/// 回写失败静默忽略——与改动前行为一致（TCP 由内核重传兜底）。
+///
+/// GH #154：写回失败不再静默——TCP 可由内核重传兜底，UDP 无重传，操作员
+/// 必须有可观测信号。每轮聚合一条 WARN + [`TX_WRITEBACK_FAILED_TOTAL`]
+/// 计数（防持续设备故障把日志刷成洪水；计数仍在逐包累加）。
 async fn write_tx_back(device: &TunDevice, tx_pkts: Vec<Vec<u8>>) {
+    if tx_pkts.is_empty() {
+        return;
+    }
     #[cfg(target_os = "linux")]
     {
-        let _ = device.send_batch(tx_pkts).await;
+        if let Err(e) = device.send_batch(tx_pkts).await {
+            TX_WRITEBACK_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            crate::TUN_LOG
+                .warn(format!("tun tx: batch writeback failed, packets dropped error={e}"));
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        for pkt in tx_pkts {
-            let _ = device.send(&pkt).await;
+        let mut failed = 0usize;
+        for pkt in &tx_pkts {
+            if device.send(pkt).await.is_err() {
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            TX_WRITEBACK_FAILED_TOTAL.fetch_add(failed as u64, Ordering::Relaxed);
+            crate::TUN_LOG.warn(format!(
+                "tun tx: writeback failed {failed}/{} packets dropped this round",
+                tx_pkts.len()
+            ));
         }
     }
 }
@@ -1177,6 +1227,15 @@ fn admit_udp_packet(
         // 锁内取到的就是 map 里的那一条，无需再比对身份。
         Some(existing) if !existing.cmd_tx.is_closed() => Arc::clone(existing),
         _ => {
+            // GH #175：会话硬顶（fail-visible）。只有真新建（该 src 无活条目）
+            // 才受闸；死条目重建不增总量。判定在 map 锁内 ⇒ 并发首包不超限。
+            if !map.contains_key(&src) && map.len() >= MAX_UDP_SESSIONS {
+                UDP_SESSION_LIMIT_REJECTED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                crate::TUN_LOG.debug(format!(
+                    "tun udp: session cap reached ({MAX_UDP_SESSIONS}), packet dropped src={src}"
+                ));
+                return;
+            }
             let (cmd_tx, cmd_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAP);
             let entry = Arc::new(UdpSessionEntry {
                 cmd_tx,
@@ -1621,6 +1680,8 @@ async fn accept_tcp_connection(
         last_activity: xray_frame::compat::clock().now_instant(),
         // 票 #178：配额随 relay 存活；spawn 失败/任务取消时随 future Drop 归还。
         _permit: event.permit,
+        // GH #137：对端 FIN 的 EOF 语义已向 dispatcher 发出（只发一次）。
+        upstream_eof: false,
     };
     // §3.5.6 ①类：中继与 dispatch 任务归 tun 组件托管口（close 三段排空即 abort）。
     if scope.spawn(relay.run()).is_err() {
@@ -1659,7 +1720,23 @@ fn ip_endpoint_to_destination(local: &Option<IpEndpoint>) -> Option<Destination>
 ///
 /// # ponytail: 与 xray-proxy-wireguard/src/dispatcher.rs::TcpRelay 结构相同，
 /// 仅 netstack 类型不同（TunNetStack vs WgNetStack）。第三个消费者出现时提取 trait。
+///
+/// [`TunTcpRelay::recv_from_smoltcp`] 的三态结果——改前返回单个 bool，对端 FIN
+/// 的 EOF 语义与 socket 全关无法区分（GH #137/#141 需要三态）。
+enum SmoltcpRecv {
+    /// socket 正常（可能搬了数据）。
+    Alive,
+    /// 对端 FIN 已收（CloseWait）：EOF 已向 dispatcher 发出，socket 保留——
+    /// 本端发送半仍活着（半关闭保留反方向，GH #137/#138）。
+    PeerFin,
+    /// socket 已死（RST/全关）或 dispatcher 侧写失败——立即收尾。
+    Dead,
+}
+
 struct TunTcpRelay {
+    /// GH #137：对端 FIN（CloseWait）已收到且 EOF 已向 dispatcher 发出的标记。
+    /// 发一次 shutdown 即可，后续轮询不再重复（shutdown 已关的半是错误）。
+    upstream_eof: bool,
     /// 从 Link 写入端读取用户数据（up 方向）。
     from_client: tokio::io::DuplexStream,
     /// 向 Link 读取端写入 smoltcp 数据（down 方向）。
@@ -1699,7 +1776,11 @@ impl TunTcpRelay {
                 result = self.from_client.read(&mut user_buf) => {
                     match result {
                         Ok(0) | Err(_) => {
-                            self.finish().await;
+                            // GH #138：dispatcher EOF 后响应可能仍排在 smoltcp
+                            // 发送缓冲里（对端零/小接收窗）——优雅收尾：close()
+                            // 让 FIN 排在剩余数据之后，等发送队列排空（有界）再摘
+                            // socket，不再立即丢弃已接受的字节。
+                            self.finish_graceful().await;
                             return;
                         }
                         Ok(n) => {
@@ -1729,12 +1810,47 @@ impl TunTcpRelay {
                 }
             }
             // up: smoltcp socket recv（TUN client 请求）→ link.reader 供 dispatcher 读取
-            if self.recv_from_smoltcp().await {
-                let _ = self.to_client.shutdown().await;
-                self.finish().await;
-                return;
+            match self.recv_from_smoltcp().await {
+                SmoltcpRecv::Alive | SmoltcpRecv::PeerFin => {},
+                SmoltcpRecv::Dead => {
+                    self.finish().await;
+                    return;
+                },
             }
         }
+    }
+
+    /// GH #138：优雅收尾——摘 socket 前先排空发送队列。
+    ///
+    /// `close()` 让 FIN 排在剩余数据之后；poll 驱动发送与对端 ACK，
+    /// 队列清空或 socket 死透即摘。零/小接收窗对端至多等
+    /// [`TCP_DRAIN_MS`]，到点剩余字节丢弃并 WARN（有界，不永久占 socket）。
+    async fn finish_graceful(&mut self) {
+        let deadline =
+            xray_frame::compat::clock().now_instant() + Duration::from_millis(TCP_DRAIN_MS);
+        loop {
+            let mut stack = self.netstack.lock().await;
+            stack.poll(smoltcp::time::Instant::now());
+            let (queued, active) = stack.with_tcp_socket(self.handle, |s| {
+                // CloseWait 下 close() = 发 FIN（LastAck）；重复调用在其余状态是 no-op
+                s.close();
+                (s.send_queue(), s.is_active())
+            });
+            stack.poll(smoltcp::time::Instant::now());
+            if queued == 0 || !active {
+                break;
+            }
+            if xray_frame::compat::clock().now_instant() >= deadline {
+                crate::TUN_LOG.warn(format!(
+                    "tcp relay drain timeout, {} queued bytes dropped handle={:?}",
+                    queued, self.handle
+                ));
+                break;
+            }
+            drop(stack);
+            tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
+        }
+        self.finish().await;
     }
 
     /// 发送用户数据到 smoltcp TCP socket。
@@ -1771,7 +1887,7 @@ impl TunTcpRelay {
             // 等发送空间期间也必须收包：停收会让本端接收环堆满 ⇒ 向对端通告零
             // 窗口 ⇒ 对端中继同样停在发送等待，双向卡死（与 wireguard TcpRelay
             // 同源，bd navyq）。排空发现下行已关即交调用方收尾。
-            if self.recv_from_smoltcp().await {
+            if matches!(self.recv_from_smoltcp().await, SmoltcpRecv::Dead) {
                 break;
             }
             // 本 crate 未接 wireguard 的 per-socket tx 唤醒（见结构体 ponytail
@@ -1787,16 +1903,27 @@ impl TunTcpRelay {
         true
     }
 
-    /// 从 smoltcp TCP socket 接收数据写入 to_client。返回 true 表示 socket 已关闭。
-    async fn recv_from_smoltcp(&mut self) -> bool {
-        let (data, closed) = {
+    /// 从 smoltcp TCP socket 接收数据写入 to_client。
+    ///
+    /// 返回三态（见 [`SmoltcpRecv`]）：
+    /// - dispatcher 侧写失败 ⇒ [`SmoltcpRecv::Dead`]——GH #141：改前 `let _ =`
+    ///   静默吞掉写失败，数据已从 smoltcp 缓冲取出并在 TCP 层 ACK，却永远没人
+    ///   接收（客户端看到被接受、代理悄悄丢）。失败即停消费并收尾。
+    /// - 对端 FIN（CloseWait）⇒ [`SmoltcpRecv::PeerFin`]——GH #137：改前把 RecvError::Finished 类的
+    ///   EOF 语义吞掉，dispatcher 收不到 EOF，依赖请求 EOF 的协议（上传完成、request/response
+    ///   收口）挂到无关超时。EOF 只发 一次（`upstream_eof`），**不摘
+    ///   socket**——本端仍可发响应（半关闭）。
+    /// - socket 死透（RST/全关）⇒ [`SmoltcpRecv::Dead`]。
+    async fn recv_from_smoltcp(&mut self) -> SmoltcpRecv {
+        let (data, peer_fin, closed) = {
             let mut stack = self.netstack.lock().await;
             stack.poll(smoltcp::time::Instant::now());
             let r = stack.with_tcp_socket(self.handle, |s| {
                 let mut buf = vec![0u8; 8192];
                 let n = s.recv_slice(&mut buf).unwrap_or(0);
                 buf.truncate(n);
-                (buf, !s.is_active())
+                let peer_fin = s.state() == smoltcp::socket::tcp::State::CloseWait;
+                (buf, peer_fin, !s.is_active())
             });
             stack.poll(smoltcp::time::Instant::now());
             r
@@ -1804,9 +1931,23 @@ impl TunTcpRelay {
         if !data.is_empty() {
             // 上行 payload 已从 smoltcp socket 取出 → 空闲截止刷新（GH #177）。
             self.last_activity = xray_frame::compat::clock().now_instant();
-            let _ = self.to_client.write_all(&data).await;
+            if self.to_client.write_all(&data).await.is_err() {
+                return SmoltcpRecv::Dead;
+            }
         }
-        closed
+        if closed {
+            return SmoltcpRecv::Dead;
+        }
+        if peer_fin && !self.upstream_eof {
+            self.upstream_eof = true;
+            // EOF 语义 = 关 relay→link 写半；socket 保留（半关闭，GH #138 的
+            // 排队响应继续经 send_to_smoltcp 下行）。
+            let _ = self.to_client.shutdown().await;
+            crate::TUN_LOG
+                .debug(format!("tcp relay: peer FIN → EOF to dispatcher handle={:?}", self.handle));
+            return SmoltcpRecv::PeerFin;
+        }
+        SmoltcpRecv::Alive
     }
 
     /// 关闭 smoltcp socket 并从 SocketSet 移除（FIN 由 driver loop drain_tx 发出）。
@@ -3274,6 +3415,7 @@ mod tests {
             handle,
             idle: Duration::from_secs(1800),
             last_activity: xray_frame::compat::clock().now_instant(),
+            upstream_eof: false,
             _permit: permit,
         };
         xray_common::testing::spawn("concurrent-batch-drive-and-relay-no-deadlock", relay.run());
@@ -3476,6 +3618,7 @@ mod tests {
             handle,
             idle: Duration::from_secs(1800),
             last_activity: xray_frame::compat::clock().now_instant(),
+            upstream_eof: false,
             _permit: permit,
         };
         xray_common::testing::spawn(
@@ -3556,6 +3699,7 @@ mod tests {
             handle,
             idle: IDLE,
             last_activity: xray_frame::compat::clock().now_instant(),
+            upstream_eof: false,
             _permit: permit,
         };
         xray_common::testing::spawn("relay-closes-after-configured-idle-timeout", relay.run());
@@ -3635,6 +3779,7 @@ mod tests {
             handle,
             idle: Duration::from_secs(1800),
             last_activity: xray_frame::compat::clock().now_instant(),
+            upstream_eof: false,
             _permit: permit,
         };
         xray_common::testing::spawn("relay-send-loops-until-peer-window-drains", relay.run());
@@ -4338,5 +4483,43 @@ mod tests {
             map.contains_key(&IpAddr::V4(Ipv4Addr::from(newest))),
             "超界丢最旧：到期时间最晚的条目保留"
         );
+    }
+
+    /// GH #175：full-cone 会话表硬顶——超限后新源端点被拒（计数 + 不入表），
+    /// 已有会话不受影响；同源既有会话仍可入队。
+    #[test]
+    fn udp_session_cap_rejects_new_sources() {
+        let sessions: UdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
+        let spawn_ok = |_: &Arc<UdpSessionEntry>, _: mpsc::Receiver<SessionCmd>| true;
+        let ep = |p: u16| {
+            IpEndpoint::new(
+                smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(10, 0, 0, 9)),
+                p,
+            )
+        };
+        let cmd = |_p: u16| SessionCmd::Send {
+            dest: Destination::new(
+                Address::IPv4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+                Port::new(53),
+                Network::UDP,
+            ),
+            payload: Bytes::from_static(b"q"),
+        };
+        for i in 0..MAX_UDP_SESSIONS {
+            admit_udp_packet(&sessions, ep(i as u16), cmd(0), spawn_ok);
+        }
+        assert_eq!(sessions.lock().len(), MAX_UDP_SESSIONS, "灌满到上界");
+        // 触顶：新源被拒（fail-visible：计数 + 不入表）
+        let rejected_before = UDP_SESSION_LIMIT_REJECTED_TOTAL.load(Ordering::Relaxed);
+        admit_udp_packet(&sessions, ep(u16::MAX), cmd(0), spawn_ok);
+        assert_eq!(sessions.lock().len(), MAX_UDP_SESSIONS, "超限源不得入表");
+        assert_eq!(
+            UDP_SESSION_LIMIT_REJECTED_TOTAL.load(Ordering::Relaxed),
+            rejected_before + 1,
+            "触顶必须记账"
+        );
+        // 已有会话仍可入队（不做静默逐出）
+        admit_udp_packet(&sessions, ep(0), cmd(1), spawn_ok);
+        assert_eq!(sessions.lock().len(), MAX_UDP_SESSIONS, "已有会话不受影响");
     }
 }

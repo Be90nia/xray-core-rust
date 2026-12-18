@@ -347,6 +347,13 @@ struct PeerTable {
     allowed_cidrs: Vec<Vec<smoltcp::wire::IpCidr>>,
 }
 
+/// GH #243：多 peer roaming 源端点路由缓存硬顶。
+///
+/// `addr_route` 是进程自有 map（无 TTL/淘汰语义）；合法 roaming 可跨大量
+/// 源 IP:port 元组使其终身增长。1024 档硬顶 + 触顶整表清空重建（miss 路径
+/// 本就要全 peer 遍历，成本可接受）。
+const WG_ADDR_ROUTE_CAP: usize = 1024;
+
 /// WireGuard driver——协调 UDP socket + Tunnel + netstack。
 ///
 /// 一个 driver 对应一个 peer + 一个 UdpSocket。
@@ -567,7 +574,15 @@ impl WgDriver {
         }
         if let Some((idx, outs)) = matched {
             drop(table);
-            self.addr_route.lock().insert(src, idx);
+            // GH #243：缓存有界——合法 roaming 跨大量源 IP:port 元组时不得无限
+            // 增长（进程自有 map 无 TTL/淘汰 = 终身泄漏）。触顶整表清空重建：
+            // miss 路径本就要全 peer 遍历，重建成本可接受；LRU 语义留有真实
+            // 淘汰需求时再上 udf SyncLruCache。
+            let mut route = self.addr_route.lock();
+            if route.len() >= WG_ADDR_ROUTE_CAP {
+                route.clear();
+            }
+            route.insert(src, idx);
             return Some((idx, outs));
         }
         None
