@@ -4512,7 +4512,9 @@ mod tests {
         assert!(err.to_string().contains("existing tag found: proxy"), "{err}");
         let after = table.get_handler("proxy").expect("seed handler kept");
         assert!(Arc::ptr_eq(&existing, &after), "已注册 handler 不得被覆盖");
-        assert!(table.get_default_handler().is_none(), "拒启不得设置默认出站");
+        // add_if_absent 成功登记即填空 default（GH #379/#385）；拒启不得覆盖它。
+        let default = table.get_default_handler().expect("seed handler 为默认出站");
+        assert!(Arc::ptr_eq(&existing, &default), "拒启不得覆盖已有默认出站");
     }
 
     #[test]
