@@ -37,7 +37,7 @@ use xray_proto::xray::{
 };
 
 use crate::{
-    balancing::{BalancingStrategy, ObservationProvider, OutboundHandlerSelector},
+    balancing::{BalancingStrategy, OutboundHandlerSelector, SharedObserverSlot},
     error::RouterError,
     weight::WeightManager,
 };
@@ -107,7 +107,7 @@ pub enum BaselineMode {
 pub struct LeastLoadStrategy {
     selectors: Vec<String>,
     ohm: Arc<dyn OutboundHandlerSelector>,
-    observer: Arc<dyn ObservationProvider>,
+    observer: SharedObserverSlot,
     /// RTT 基准线（ns）。空表示不过滤。
     baselines: Vec<i64>,
     /// 期望选中的节点数（1 表示选最佳；>1 表示择优中再取最佳）。
@@ -124,8 +124,9 @@ pub struct LeastLoadStrategy {
     ema_alpha: f64,
     /// Adaptive 模式下的 EMA 状态（tag → 平滑后的 RTT-Deviation-Cost）。
     ema_state: Mutex<HashMap<String, f64>>,
-    /// ConsistentHashing 模式下的环。每个虚拟节点对应一个 (u64 hash, tag) 槽位。
-    hash_ring: Option<HashRing>,
+    /// ConsistentHashing 模式下的环（GH #482：互斥保护 + 成员集缓存——成员不变
+    /// 不重建，读取方共享同一份已建环；旧实现每次 pick clone 整环再清空重建）。
+    hash_ring: Option<Mutex<HashRing>>,
     /// ConsistentHashing trait 默认 key 自增计数器。
     default_key_counter: Mutex<u64>,
 }
@@ -136,7 +137,7 @@ impl LeastLoadStrategy {
         config: &StrategyLeastLoadConfig,
         selectors: Vec<String>,
         ohm: Arc<dyn OutboundHandlerSelector>,
-        observer: Arc<dyn ObservationProvider>,
+        observer: SharedObserverSlot,
     ) -> Result<Self, regex::Error> {
         Self::with_mode(config, selectors, ohm, observer, BaselineMode::Availability, 0.3, None, 64)
     }
@@ -150,7 +151,7 @@ impl LeastLoadStrategy {
         config: &StrategyLeastLoadConfig,
         selectors: Vec<String>,
         ohm: Arc<dyn OutboundHandlerSelector>,
-        observer: Arc<dyn ObservationProvider>,
+        observer: SharedObserverSlot,
         mode: BaselineMode,
         alpha: f64,
         hash_key_seed: Option<u64>,
@@ -163,8 +164,8 @@ impl LeastLoadStrategy {
         };
         let hash_ring = match mode {
             BaselineMode::ConsistentHashing => {
-                // 初始环为空；首次 `pick_outbound_with_key` 时根据可见候选建环。
-                Some(HashRing::empty(vnodes, hash_key_seed.unwrap_or(0)))
+                // 初始环为空；首次 pick 时根据可见候选建环（成员集不变则一直复用）。
+                Some(Mutex::new(HashRing::empty(vnodes, hash_key_seed.unwrap_or(0))))
             },
             _ => None,
         };
@@ -192,7 +193,7 @@ impl LeastLoadStrategy {
         config: &StrategyLeastLoadConfig,
         selectors: Vec<String>,
         ohm: Arc<dyn OutboundHandlerSelector>,
-        observer: Arc<dyn ObservationProvider>,
+        observer: SharedObserverSlot,
     ) -> Result<Self, regex::Error> {
         Self::with_mode(config, selectors, ohm, observer, BaselineMode::Adaptive, 0.3, None, 64)
     }
@@ -204,7 +205,7 @@ impl LeastLoadStrategy {
         config: &StrategyLeastLoadConfig,
         selectors: Vec<String>,
         ohm: Arc<dyn OutboundHandlerSelector>,
-        observer: Arc<dyn ObservationProvider>,
+        observer: SharedObserverSlot,
         vnodes: usize,
     ) -> Result<Self, regex::Error> {
         Self::with_mode(
@@ -250,8 +251,10 @@ impl LeastLoadStrategy {
     ///
     /// 无 health ping 的节点以 Delay 兜底（CountAll/CountFail 初始 1，Go 同值）；
     /// cost 取值：有 ping 用 Deviation，无 ping 用 Delay。
-    fn get_nodes(&self) -> Result<Vec<Node>, RouterError> {
-        let obs = self.observer.get_observation()?;
+    fn get_nodes(&self) -> Result<(Vec<Node>, Vec<String>), RouterError> {
+        // GH #113：共享槽动态解析（槽空 = 观测器未注入 → 走 fallback 语义）。
+        let observer = self.observer.read().clone().ok_or(RouterError::EmptyBalancerResult)?;
+        let obs = observer.get_observation()?;
         let selected = self.ohm.select_outbounds(&self.selectors)?;
         let mut nodes: Vec<Node> = Vec::new();
         for status in &obs.status {
@@ -277,7 +280,7 @@ impl LeastLoadStrategy {
             });
         }
         leastload_sort(&mut nodes);
-        Ok(nodes)
+        Ok((nodes, selected))
     }
 
     /// Go `selectLeastLoad`：baselines 按**配置原序**累计上限走查（`count >= expected` 即断）。
@@ -323,11 +326,17 @@ impl LeastLoadStrategy {
     }
 
     /// Adaptive 模式：用 EMA 平滑当前 cost，择最低分。
-    fn select_adaptive(&self, nodes: &[Node]) -> Option<String> {
+    ///
+    /// `eligible` = 当前**候选集**（ohm 展开结果，未经健康过滤）。GH #484 显式
+    /// 淘汰策略：EMA 状态按候选集对账——**离开候选集的 tag 连带历史一并淘汰**
+    /// （无界 tag 序列下不再积累）；仍属候选集但本轮被健康过滤（alive=false、
+    /// 超基线等）的 tag **保留** EMA 历史，恢复健康后继续平滑，不因瞬时故障归零。
+    fn select_adaptive(&self, nodes: &[Node], eligible: &[String]) -> Option<String> {
         if nodes.is_empty() {
             return None;
         }
         let mut state = self.ema_state.lock();
+        state.retain(|tag, _| eligible.iter().any(|t| t == tag));
         let mut best: Option<(String, f64)> = None;
         for node in nodes {
             let cost = node.rtt_deviation_cost as f64;
@@ -342,15 +351,21 @@ impl LeastLoadStrategy {
     }
 
     /// ConsistentHashing 模式：用 key 哈希 → 在环上顺时针查第一个候选。
+    ///
+    /// GH #482：环是**共享缓存**——仅当（排序后的）候选成员集变化时才重建；
+    /// 成员不变时 O(N) 比较后直接二分查找。旧实现每次 pick 先 `ring.clone()`
+    /// 整环再 `rebuild` 清空重建（O(N·V) 分配 + O(N·V log N·V) 排序），缓存形同虚设。
     fn select_consistent_hashing(&self, nodes: &[Node], key: u64) -> Option<String> {
         if nodes.is_empty() {
             return None;
         }
-        let tags: Vec<String> = nodes.iter().map(|n| n.tag.clone()).collect();
-        // 重建环：成员变化时按当前 nodes 重建（轻量级；vnodes 数默认 64）。
+        let mut tags: Vec<&str> = nodes.iter().map(|n| n.tag.as_str()).collect();
+        tags.sort_unstable();
         let ring = self.hash_ring.as_ref().expect("hash_ring set for ConsistentHashing");
-        let mut ring = ring.clone();
-        ring.rebuild(&tags);
+        let mut ring = ring.lock();
+        if ring.members().iter().map(String::as_str).ne(tags.iter().copied()) {
+            ring.rebuild(&tags);
+        }
         ring.lookup(key).map(|s| s.to_string())
     }
 
@@ -369,23 +384,41 @@ struct HashRing {
     seed: u64,
     /// 已排序的 (hash, tag) 列表。
     slots: Vec<(u64, String)>,
+    /// 当前环成员（升序）；`select_consistent_hashing` 据此判断是否需要重建。
+    members: Vec<String>,
+    /// 重建计数（GH #482 验收面：成员不变时恒不增长）。
+    rebuilds: u64,
 }
 
 impl HashRing {
     fn empty(vnodes: usize, seed: u64) -> Self {
-        Self { vnodes: vnodes.max(1), seed, slots: Vec::new() }
+        Self { vnodes: vnodes.max(1), seed, slots: Vec::new(), members: Vec::new(), rebuilds: 0 }
+    }
+
+    /// 当前环成员（升序）。
+    fn members(&self) -> &[String] {
+        &self.members
+    }
+
+    /// 重建次数（测试断言缓存命中用）。
+    #[cfg(test)]
+    fn rebuild_count(&self) -> u64 {
+        self.rebuilds
     }
 
     /// 重新建环：以给定 tags + 虚拟节点数派生 hash 槽。
-    fn rebuild(&mut self, tags: &[String]) {
+    fn rebuild(&mut self, tags: &[&str]) {
         self.slots.clear();
+        self.slots.reserve(tags.len() * self.vnodes);
         for tag in tags {
             for i in 0..self.vnodes {
-                let h = hash64(&format!("{}|{}|{}", self.seed, tag, i));
-                self.slots.push((h, tag.clone()));
+                let h = vnode_hash(self.seed, tag, i);
+                self.slots.push((h, (*tag).to_string()));
             }
         }
-        self.slots.sort_by_key(|(h, _)| *h);
+        self.slots.sort_unstable_by_key(|(h, _)| *h);
+        self.members = tags.iter().map(|t| (*t).to_string()).collect();
+        self.rebuilds += 1;
     }
 
     /// 顺时针查询第一个 tag。空环返回 None。
@@ -403,19 +436,24 @@ impl HashRing {
     }
 }
 
-fn hash64(s: &str) -> u64 {
+/// 虚拟节点 hash：结构化字节序 `(seed, tag, vnode_index)` 直接喂 Hasher，
+/// 不再为每个虚拟节点 format! 一条临时 String（GH #482；哈希值与旧 `"seed|tag|i"`
+/// 串不同 = 刻意版本化，同 key → 同 tag 的确定性契约不变）。
+fn vnode_hash(seed: u64, tag: &str, vnode: usize) -> u64 {
     let mut h: std::collections::hash_map::DefaultHasher =
         std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
+    seed.hash(&mut h);
+    tag.hash(&mut h);
+    vnode.hash(&mut h);
     h.finish()
 }
 
 impl BalancingStrategy for LeastLoadStrategy {
     fn pick_outbound(&self) -> Result<String, RouterError> {
-        let nodes = self.get_nodes()?;
+        let (nodes, eligible) = self.get_nodes()?;
         let picked = match self.mode {
             BaselineMode::Availability => self.select_availability(&nodes),
-            BaselineMode::Adaptive => self.select_adaptive(&nodes),
+            BaselineMode::Adaptive => self.select_adaptive(&nodes, &eligible),
             BaselineMode::ConsistentHashing => {
                 let key = self.next_default_key();
                 self.select_consistent_hashing(&nodes, key)
@@ -433,7 +471,7 @@ impl BalancingStrategy for LeastLoadStrategy {
         if self.mode != BaselineMode::ConsistentHashing {
             return self.pick_outbound();
         }
-        let nodes = self.get_nodes()?;
+        let (nodes, _eligible) = self.get_nodes()?;
         match self.select_consistent_hashing(&nodes, key) {
             Some(tag) => Ok(tag),
             None => Err(RouterError::EmptyBalancerResult),
@@ -446,6 +484,7 @@ mod tests {
     use xray_proto::xray::{app::router::StrategyWeight, core::app::observatory::OutboundStatus};
 
     use super::*;
+    use crate::balancing::ObservationProvider;
 
     struct FixedSelector(Vec<String>);
     impl OutboundHandlerSelector for FixedSelector {
@@ -459,6 +498,11 @@ mod tests {
         fn get_observation(&self) -> Result<ObservationResult, RouterError> {
             Ok(self.0.clone())
         }
+    }
+
+    /// 共享观测槽（GH #113 测试面）：任意观测器包成槽。
+    fn slot(obs: impl ObservationProvider + 'static) -> SharedObserverSlot {
+        Arc::new(parking_lot::RwLock::new(Some(Arc::new(obs))))
     }
 
     fn status(tag: &str, alive: bool, delay: i64) -> OutboundStatus {
@@ -491,7 +535,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "b");
@@ -504,7 +548,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["b".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "b");
@@ -519,7 +563,7 @@ mod tests {
             &cfg(vec![], 1, 100_000_000, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "b");
@@ -537,7 +581,7 @@ mod tests {
             &cfg(vec![], 1, 1_000_000_000, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["slow".into(), "fast".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         // 1000ms >= 1000ms → slow 剔除；仅剩 fast。
@@ -560,7 +604,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["no_ping_200ms".into(), "ping_100ms".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "ping_100ms");
@@ -573,7 +617,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec![])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert!(matches!(s.pick_outbound(), Err(RouterError::EmptyBalancerResult)));
@@ -591,7 +635,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "b");
@@ -619,7 +663,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
-            Arc::new(StepObs(obs_iter)),
+            slot(StepObs(obs_iter)),
         )
         .unwrap();
         let p1 = s.pick_outbound().unwrap();
@@ -636,7 +680,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec![])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert!(matches!(s.pick_outbound(), Err(RouterError::EmptyBalancerResult)));
@@ -653,7 +697,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
             64,
         )
         .unwrap();
@@ -672,7 +716,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
             128,
         )
         .unwrap();
@@ -732,7 +776,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.5),
             vec![],
             Arc::new(FixedSelector(vec!["fast_bad".into(), "slow_ok".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         // fast_bad 失败率 0.9 > 0.5 被过滤 → slow_ok 入选。
@@ -752,7 +796,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["fast_bad".into(), "slow_ok".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "fast_bad");
@@ -776,7 +820,7 @@ mod tests {
             &cfg(vec![150_000_000, 60_000_000], 2, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into(), "d".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         for _ in 0..40 {
@@ -799,7 +843,7 @@ mod tests {
             &cfg(vec![150_000_000, 60_000_000], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         let mut seen = std::collections::HashSet::new();
@@ -824,7 +868,7 @@ mod tests {
             &cfg(vec![], 5, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into(), "c".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         let mut seen = std::collections::HashSet::new();
@@ -847,7 +891,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["many_fail".into(), "few_fail".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "few_fail");
@@ -866,7 +910,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["few_samples".into(), "many_samples".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "many_samples");
@@ -879,7 +923,7 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec![])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
             64,
         )
         .unwrap();
@@ -893,13 +937,93 @@ mod tests {
             &cfg(vec![], 1, 0, 0.0),
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
             64,
         )
         .unwrap();
         // 默认 trait 调用走自增 key，不应 panic。
         let _ = s.pick_outbound().unwrap();
         let _ = s.pick_outbound().unwrap();
+    }
+
+    /// GH #482 回归：候选成员不变时环零重建（缓存命中），成员变化时重建一次
+    /// 且新环只含当前候选。
+    #[test]
+    fn test_consistent_hashing_ring_rebuilt_only_on_membership_change() {
+        let obs = ObservationResult { status: vec![status("a", true, 50), status("b", true, 50)] };
+        let s = LeastLoadStrategy::consistent_hashing(
+            &cfg(vec![], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
+            slot(FixedObs(obs)),
+            64,
+        )
+        .unwrap();
+        for k in 0..100u64 {
+            let _ = s.pick_outbound_with_key(k).unwrap();
+        }
+        assert_eq!(s.hash_ring.as_ref().unwrap().lock().rebuild_count(), 1);
+        // 环成员 = 当前候选全集：任一 key 的落点必属候选集。
+        let ring = s.hash_ring.as_ref().unwrap().lock();
+        assert_eq!(ring.members().len(), 2);
+        for k in 0..500u64 {
+            let picked = ring.lookup(k).unwrap();
+            assert!(picked == "a" || picked == "b", "stale tag {picked} in ring");
+        }
+    }
+
+    /// GH #484 回归：候选集收缩后，离开候选集的 tag 的 EMA 状态被淘汰。
+    #[test]
+    fn test_adaptive_ema_evicted_when_tag_leaves_candidate_set() {
+        let obs = ObservationResult { status: vec![status("a", true, 100), status("b", true, 50)] };
+        let s = LeastLoadStrategy::adaptive(
+            &cfg(vec![], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
+            slot(FixedObs(obs)),
+        )
+        .unwrap();
+        let _ = s.pick_outbound().unwrap();
+        assert_eq!(s.ema_state.lock().len(), 2);
+        // 出站表收缩：只剩 a ⇒ b 的 EMA 连带历史一并淘汰。
+        let obs2 = ObservationResult { status: vec![status("a", true, 100)] };
+        let s2 = LeastLoadStrategy::adaptive(
+            &cfg(vec![], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into()])),
+            slot(FixedObs(obs2)),
+        )
+        .unwrap();
+        let _ = s2.pick_outbound().unwrap();
+        let state = s2.ema_state.lock();
+        assert_eq!(state.len(), 1, "EMA state must shrink with the candidate set");
+        assert!(state.contains_key("a"));
+    }
+
+    /// GH #484 显式策略：仍属候选集但被健康过滤的 tag **保留** EMA 历史
+    /// （瞬时故障不归零），恢复后继续平滑。
+    #[test]
+    fn test_adaptive_ema_retained_for_temporarily_unhealthy_candidate() {
+        let alive_obs =
+            ObservationResult { status: vec![status("a", true, 100), status("b", true, 50)] };
+        let s = LeastLoadStrategy::adaptive(
+            &cfg(vec![], 1, 0, 0.0),
+            vec![],
+            Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
+            slot(FixedObs(alive_obs)),
+        )
+        .unwrap();
+        let _ = s.pick_outbound().unwrap();
+        assert_eq!(s.ema_state.lock().len(), 2);
+        // b 变 dead：被 should_select_node 过滤出 nodes，但仍在候选集（select_outbounds
+        // 仍展开出 b）⇒ 保留 EMA 历史。
+        let dead_b =
+            ObservationResult { status: vec![status("a", true, 100), status("b", false, 50)] };
+        *s.observer.write() = Some(Arc::new(FixedObs(dead_b)));
+        let _ = s.pick_outbound().unwrap();
+        let state = s.ema_state.lock();
+        assert_eq!(state.len(), 2, "unhealthy candidate keeps its EMA history");
+        assert!(state.contains_key("b"));
     }
 
     /// GH #501：加权 cost 必须按 Go `time.Duration(float64)` 语义向零截断——
@@ -959,7 +1083,7 @@ mod tests {
             &config,
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "a");
@@ -981,7 +1105,7 @@ mod tests {
             &config,
             vec![],
             Arc::new(FixedSelector(vec!["a".into(), "b".into()])),
-            Arc::new(FixedObs(obs)),
+            slot(FixedObs(obs)),
         )
         .unwrap();
         assert_eq!(s.pick_outbound().unwrap(), "a");

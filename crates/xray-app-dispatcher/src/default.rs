@@ -96,6 +96,28 @@ pub trait RoutingContext: Send + Sync + Debug {
     fn get_route_target(&self) -> Option<&xray_common::net::destination::Destination> {
         None
     }
+
+    // ---- GH #300：webhook 会话元数据（可选，默认 None = 未填）----
+
+    /// 用户策略层级（Go `Inbound.User.Level`；无认证用户 = None）。
+    fn get_user_level(&self) -> Option<u32> {
+        None
+    }
+
+    /// 入站名（Go `Inbound.Name`；未提供 = None）。
+    fn get_inbound_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// 原始目标（Go `Outbound.OriginalTarget.String()`；未提供 = None）。
+    fn get_original_target(&self) -> Option<&str> {
+        None
+    }
+
+    /// 路由目标的字符串形态（Go `Outbound.RouteTarget.String()`；未提供 = None）。
+    fn get_route_target_str(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// 拥有所有字段的 [`RoutingContext`] 实现，用 builder 模式构造。
@@ -131,6 +153,15 @@ pub struct DispatcherContext {
     pub skip_dns_resolve: bool,
     /// 路由目标覆盖（Go `RouteTarget`；Some 时路由用此目标，拨号仍用原 dest）。
     pub route_target: Option<xray_common::net::destination::Destination>,
+    // ---- GH #300：webhook 会话元数据（Go `enrichFromSession` 载荷面）----
+    /// 用户策略层级（Go `Inbound.User.Level`；None = 无认证用户）。
+    pub user_level: Option<u32>,
+    /// 入站名（Go `Inbound.Name`；None = 未提供）。
+    pub inbound_name: Option<String>,
+    /// 原始目标（Go `Outbound.OriginalTarget.String()`：dispatch 入口、嗅探改写前）。
+    pub original_target: Option<String>,
+    /// 路由目标字符串形态（`route_target` 的 `Destination::String()`，webhook 消费）。
+    pub route_target_str: Option<String>,
 }
 
 impl Default for DispatcherContext {
@@ -158,6 +189,10 @@ impl DispatcherContext {
             protocol: String::new(),
             skip_dns_resolve: false,
             route_target: None,
+            user_level: None,
+            inbound_name: None,
+            original_target: None,
+            route_target_str: None,
         }
     }
 
@@ -262,6 +297,22 @@ impl RoutingContext for DispatcherContext {
 
     fn get_route_target(&self) -> Option<&xray_common::net::destination::Destination> {
         self.route_target.as_ref()
+    }
+
+    fn get_user_level(&self) -> Option<u32> {
+        self.user_level
+    }
+
+    fn get_inbound_name(&self) -> Option<&str> {
+        self.inbound_name.as_deref()
+    }
+
+    fn get_original_target(&self) -> Option<&str> {
+        self.original_target.as_deref()
+    }
+
+    fn get_route_target_str(&self) -> Option<&str> {
+        self.route_target_str.as_deref()
     }
 }
 
@@ -1483,11 +1534,24 @@ impl DefaultDispatcher {
                     }
                     // DNS 查询防递归（Go `Content.SkipDNSResolve`）。
                     ctx.skip_dns_resolve = a.skip_dns_resolve;
+                    // GH #300：webhook 会话元数据——level 仅认证用户填（Go 只在
+                    // `Inbound.User != nil` 时取 Level）；inboundName 同理。
+                    if !a.email.is_empty() {
+                        ctx.user_level = Some(a.level);
+                    }
+                    if !a.inbound_name.is_empty() {
+                        ctx.inbound_name = Some(a.inbound_name.clone());
+                    }
                 }
+                // GH #300：originalTarget = dispatch 入口目的地（嗅探改写前；
+                // Go `Dispatch/DispatchLink` 均在入口 `ob.OriginalTarget = destination`）。
+                ctx.original_target = Some(dest.to_string());
                 // routeOnly（Go default.go:311-315）：路由用嗅探域名（route_target），
                 // 拨号保持 final_dest（原 dest）。
                 if let Some(rt) = &route_target {
                     ctx.route_target = Some(rt.clone());
+                    // GH #300：webhook routeTarget = Go `Outbound.RouteTarget.String()`。
+                    ctx.route_target_str = Some(rt.to_string());
                 }
                 match r.pick_route_resolved(&ctx).await {
                     Ok(route) => {

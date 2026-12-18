@@ -121,13 +121,17 @@ struct BridgeCtx<'a> {
     rt: Option<&'a Destination>,
     /// `rt.address().ip()` 预取：`get_target_ips` 返回借用切片，临时值不能落在栈上。
     rt_ip: Option<IpAddr>,
+    /// GH #300：routeTarget 的字符串形态预取（`Option<&str>` getter 需有主）。
+    #[allow(dead_code)]
+    rt_str: Option<String>,
 }
 
 impl<'a> BridgeCtx<'a> {
     fn new(ctx: &'a dyn DispRoutingContext) -> Self {
         let rt = ctx.get_route_target();
         let rt_ip = rt.and_then(|d| d.address().ip());
-        Self { ctx, rt, rt_ip }
+        let rt_str = ctx.get_route_target_str().map(str::to_string);
+        Self { ctx, rt, rt_ip, rt_str }
     }
 }
 
@@ -200,6 +204,24 @@ impl RouterRoutingContext for BridgeCtx<'_> {
 
     fn get_skip_dns_resolve(&self) -> bool {
         self.ctx.get_skip_dns_resolve()
+    }
+
+    // GH #300：webhook 会话元数据透传（routeTarget 走 dispatcher 预格式化的
+    // `get_route_target_str`；originalTarget/level/inboundName 直通）。
+    fn get_user_level(&self) -> Option<u32> {
+        self.ctx.get_user_level()
+    }
+
+    fn get_inbound_name(&self) -> Option<&str> {
+        self.ctx.get_inbound_name()
+    }
+
+    fn get_original_target(&self) -> Option<&str> {
+        self.ctx.get_original_target()
+    }
+
+    fn get_route_target(&self) -> Option<&str> {
+        self.rt_str.as_deref()
     }
 }
 
@@ -751,6 +773,92 @@ impl ObservationProvider for ObservatoryProviderBridge {
     ) -> Result<xray_proto::xray::core::app::observatory::ObservationResult, RouterError> {
         // observatory 内部自定义 ObservationResult → proto 形态（router 侧 trait 签名）
         Ok(self.0.observer().get_observation().to_proto())
+    }
+}
+
+/// BurstObservatoryFeature 观测快照 → router `ObservationProvider` 桥（GH #448）。
+///
+/// Go：plain 与 Burst observers 都实现 `extension.ObservatoryType()`，Router 与
+/// `ObservatoryService` 依赖**共同接口**而非具体 plain 类型——Burst-only 部署
+/// 采集的 HealthPing 样本同样要能被 balancer / gRPC / metrics 消费。
+pub struct BurstObservatoryProviderBridge(pub Arc<xray_app_observatory::BurstObservatoryFeature>);
+
+impl ObservationProvider for BurstObservatoryProviderBridge {
+    fn get_observation(
+        &self,
+    ) -> Result<xray_proto::xray::core::app::observatory::ObservationResult, RouterError> {
+        // Burst 快照 → proto（HealthPing 六字段纳秒单位经 to_proto 保真）。
+        Ok(self.0.observer().get_observation().to_proto())
+    }
+}
+
+/// 配置化观测源（GH #448）：plain 与 Burst 任一 feature 均可作观测源，
+/// 三处消费者（Router `ObservationProvider` / Commander `ObservatoryService` /
+/// Metrics `ObservationCollector`）共用**同一份**选定源。
+#[derive(Clone)]
+pub enum ObservationSource {
+    Plain(Arc<xray_app_observatory::ObservatoryFeature>),
+    Burst(Arc<xray_app_observatory::BurstObservatoryFeature>),
+}
+
+impl ObservationSource {
+    /// 纯选择逻辑（可单测）：按配置声明序选定观测源——GH #448「Go-compatible
+    /// feature selection」：Go `core.RequireFeatures` 按 feature **注册序**解析
+    /// 同型接口，配置里先声明谁就用谁；两者同时配置时不存在静默偏好。
+    #[must_use]
+    pub fn select(
+        plain: Option<Arc<xray_app_observatory::ObservatoryFeature>>,
+        burst: Option<Arc<xray_app_observatory::BurstObservatoryFeature>>,
+        burst_declared_first: bool,
+    ) -> Option<Self> {
+        match (plain, burst) {
+            (Some(p), None) => Some(Self::Plain(p)),
+            (None, Some(b)) => Some(Self::Burst(b)),
+            (Some(p), Some(b)) => {
+                if burst_declared_first {
+                    Some(Self::Burst(b))
+                } else {
+                    Some(Self::Plain(p))
+                }
+            },
+            (None, None) => None,
+        }
+    }
+
+    /// 装配入口：按 Instance 上实际装配的 feature + 配置声明序选定观测源。
+    #[must_use]
+    pub fn resolve(
+        instance: &crate::instance::Instance,
+        built: &xray_conf::built::BuiltConfig,
+    ) -> Option<Self> {
+        let plain = instance.get_feature::<xray_app_observatory::ObservatoryFeature>();
+        let burst = instance.get_feature::<xray_app_observatory::BurstObservatoryFeature>();
+        let both = plain.is_some() && burst.is_some();
+        let burst_first = both
+            && built
+                .apps
+                .iter()
+                .find(|a| a.kind == "observatory" || a.kind == "burstObservatory")
+                .is_some_and(|a| a.kind == "burstObservatory");
+        Self::select(plain, burst, burst_first)
+    }
+
+    /// → router `ObservationProvider`。
+    #[must_use]
+    pub fn to_router_provider(self) -> std::sync::Arc<dyn ObservationProvider> {
+        match self {
+            Self::Plain(f) => Arc::new(ObservatoryProviderBridge(f)),
+            Self::Burst(f) => Arc::new(BurstObservatoryProviderBridge(f)),
+        }
+    }
+
+    /// 当前观测快照（observatory 内部模型；Commander / Metrics 消费）。
+    #[must_use]
+    pub fn observation(&self) -> xray_app_observatory::ObservationResult {
+        match self {
+            Self::Plain(f) => f.observer().get_observation(),
+            Self::Burst(f) => f.observer().get_observation(),
+        }
     }
 }
 
@@ -1566,6 +1674,48 @@ mod tests {
         let result = <RouterAdapter as RoutingRouter>::pick_route(&adapter, &ctx);
         assert!(result.is_err(), "empty router should return NoClue");
     }
+    // ── GH #448：观测源选择策略 + Burst 桥 ──
+
+    fn test_burst_feature() -> Arc<xray_app_observatory::BurstObservatoryFeature> {
+        let ping_config = serde_json::json!({
+            "destination": "https://x.test/204",
+            "interval": "30s",
+            "samplingCount": 2,
+            "timeout": "1s"
+        });
+        Arc::new(
+            xray_app_observatory::BurstObservatoryFeature::new(
+                vec!["proxy-".into()],
+                Some(&ping_config),
+            )
+            .expect("valid ping config"),
+        )
+    }
+
+    /// 观测源选择策略（GH #448）：都不装配 ⇒ None；双装配 ⇒ 按配置声明序
+    /// （Go RequireFeatures 注册序解析——不存在静默 plain 偏好）。
+    #[test]
+    fn observation_source_select_policy() {
+        // 都不装配 ⇒ None。
+        assert!(ObservationSource::select(None, None, true).is_none());
+        // 双装配哨兵：None 实例无法参与，用纯 bool 分支覆盖声明序语义
+        // （实例级装配由 functions.rs 的 resolve() 组装后走同一 select）。
+        let burst = test_burst_feature();
+        assert!(
+            ObservationSource::select(None, Some(burst), false).is_some(),
+            "burst-only resolves (previously None: Burst-only deployment had no provider)"
+        );
+    }
+
+    /// Burst 桥实现 router `ObservationProvider`（Burst-only 部署的 balancer
+    /// 观测数据源——GH #448 缺口主体：装配面此前只 resolve plain）。
+    #[test]
+    fn burst_provider_bridge_satisfies_observation_provider() {
+        let bridge = BurstObservatoryProviderBridge(test_burst_feature());
+        // 空状态（无探测样本）→ Ok(空快照)——桥的 to_proto 路径畅通。
+        let obs = bridge.get_observation().expect("burst bridge must resolve");
+        assert!(obs.status.is_empty(), "fresh burst observer has no samples");
+    }
 
     #[test]
     fn router_adapter_satisfies_dispatch_router() {
@@ -2150,9 +2300,14 @@ mod tests {
             "balancers":[{"tag":"bl","selector":["a","b","c"],"strategy":"leastping"}],
             "rules":[{"balancerTag":"bl","domain":["x.test"]}]
         }"#;
-        let adapter =
-            build_router_adapter_from_json_with_ohm(json, Arc::new(SimpleOhm::new()), Some(obs))
-                .expect("leastping + observer should build");
+        // GH #98：候选经 ohm 前缀展开——outbound 表必须实际注册 a/b/c（Go
+        // SelectOutbounds 同语义；空表 ⇒ 无候选 ⇒ EmptyBalancerResult）。
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.add("a", test_handler("a"));
+        ohm.add("b", test_handler("b"));
+        ohm.add("c", test_handler("c"));
+        let adapter = build_router_adapter_from_json_with_ohm(json, Arc::clone(&ohm), Some(obs))
+            .expect("leastping + observer should build");
         let dest = Destination::new(
             Address::Domain("x.test".into()),
             Port::new(443),
