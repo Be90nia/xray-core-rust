@@ -7,11 +7,11 @@
 //! Go 端用 `grpc.NewServer` + `RegisterGRPCServiceServerX` 注册服务，
 //! 然后 `s.Serve(streamListener)` 接受 HTTP/2 连接。Rust 端不引入 tonic，
 //! 转而暴露 `handle_incoming_stream(stream)` 让 dispatcher 在 transport 层
-//! 完成 HTTP/2 解码后注入已建立的 `HunkStream`。
+//! 完成 HTTP/2 解码后注入已建立的收/发两半（`HunkRecv`/`HunkSend`）。
 
 use xray_transport::link::Link;
 
-use crate::encoding::{HunkReaderWriter, HunkStream, MultiHunkReaderWriter};
+use crate::encoding::{HunkReaderWriter, HunkRecv, HunkSend, MultiHunkReaderWriter};
 
 /// gRPC 服务端配置（用于注册 Tun/TunMulti 服务名）。
 #[derive(Debug, Clone)]
@@ -35,22 +35,27 @@ impl GrpcServer {
         }
     }
 
-    /// 处理一条 inbound `HunkStream`：包成 `transport::Link` 给 dispatcher。
+    /// 处理一条 inbound stream 的收发两半：包成 `transport::Link` 给 dispatcher。
     ///
     /// 对应 Go `Listener.Tun/TunMulti(server)`：
     /// 服务端 gRPC handler 收到一个双向 stream，包装为 `net.Conn` 调
     /// `l.handler(conn)`。本函数把 stream 适配为 Link 后返回，由调用方
     /// （transport server / dispatcher）进一步处理。
     ///
-    /// `multi` 为 true 时使用 MultiHunkReaderWriter（TunMulti 协议），
-    /// 否则使用 HunkReaderWriter（Tun 协议）。
-    pub fn handle_incoming_stream<S: HunkStream + 'static>(&self, stream: S, multi: bool) -> Link {
+    /// 收发两半独立传入（GH #476）。`multi` 为 true 时使用
+    /// MultiHunkReaderWriter（TunMulti 协议），否则使用 HunkReaderWriter（Tun 协议）。
+    pub fn handle_incoming_stream<R: HunkRecv + 'static, W: HunkSend + 'static>(
+        &self,
+        reader: R,
+        writer: W,
+        multi: bool,
+    ) -> Link {
         if multi {
-            let rw = MultiHunkReaderWriter::new(stream);
+            let rw = MultiHunkReaderWriter::new(reader, writer);
             let (reader, writer) = rw.into_parts();
             Link::new(Box::new(reader), Box::new(writer))
         } else {
-            let rw = HunkReaderWriter::new(stream);
+            let rw = HunkReaderWriter::new(reader, writer);
             let (reader, writer) = rw.into_parts();
             Link::new(Box::new(reader), Box::new(writer))
         }
@@ -74,17 +79,21 @@ impl GrpcServer {
 mod tests {
     use std::{future::Future, pin::Pin};
 
+    use bytes::Bytes;
+
     use super::*;
     use crate::config::Config;
 
     struct DummyStream;
-    impl HunkStream for DummyStream {
+    impl HunkRecv for DummyStream {
         fn recv_hunk(
             &mut self,
-        ) -> Pin<Box<dyn Future<Output = crate::error::Result<Vec<u8>>> + Send + '_>> {
-            Box::pin(async { Ok(Vec::new()) })
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<Bytes>> + Send + '_>> {
+            Box::pin(async { Ok(Bytes::new()) })
         }
+    }
 
+    impl HunkSend for DummyStream {
         fn send_hunk(
             &mut self,
             _data: Vec<u8>,
@@ -135,7 +144,7 @@ mod tests {
             service_name: "GunService".into(),
             ..Default::default()
         });
-        let link = server.handle_incoming_stream(DummyStream, false);
+        let link = server.handle_incoming_stream(DummyStream, DummyStream, false);
         let (_r, _w) = link.into_parts();
     }
 
@@ -145,7 +154,7 @@ mod tests {
             service_name: "GunService".into(),
             ..Default::default()
         });
-        let link = server.handle_incoming_stream(DummyStream, true);
+        let link = server.handle_incoming_stream(DummyStream, DummyStream, true);
         let (_r, _w) = link.into_parts();
     }
 }

@@ -33,10 +33,10 @@
 //!
 //! 实现协议核心层（不引入 tonic/h2 重依赖）：
 //! - [`encoding`] — gRPC wire framing + [`encoding::Hunk`] proto 手动编解码 +
-//!   [`encoding::HunkStream`] trait 抽象（由调用方注入 h2/hyper 传输）+
-//!   [`encoding::HunkReaderWriter`] 适配 [`xray_buf::io::Reader`]/[`xray_buf::io::Writer`]
-//! - [`client`] — [`client::GrpcClient`] 把已建立的 HunkStream 包成 `transport::Link`
-//! - [`server`] — [`server::GrpcServer`] 处理 inbound HunkStream + 路由匹配
+//!   [`encoding::HunkRecv`]/[`encoding::HunkSend`] 独立方向 trait 抽象（由调用方 注入 h2/hyper
+//!   传输）+ [`encoding::HunkReaderWriter`] 适配 [`xray_buf::io::Reader`]/[`xray_buf::io::Writer`]
+//! - [`client`] — [`client::GrpcClient`] 把已建立的收/发半包成 `transport::Link`
+//! - [`server`] — [`server::GrpcServer`] 处理 inbound 收/发半 + 路由匹配
 //!
 //! 实际 HTTP/2 + TLS 拨号/监听留 follow-up（依赖 tonic/h2 决策，由
 //! `k9t reality-s2` 等 TLS 切片解锁后统一接入）。
