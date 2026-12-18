@@ -520,6 +520,37 @@ pub async fn dial_udp_packet_conn(
     tokio::net::UdpSocket::from_std(std_sock)
 }
 
+/// LocalNameServer（系统 DNS 客户端）TCP 拨号（GH #90）：对应 Go
+/// `features/dns/localdns` 的自定义 `net.Resolver.Dial`——套用全局
+/// `DialerController`（等价 Go `internet.Controllers`）并拒绝 skip 集合中的
+/// DNS 服务器（Go `internet.IsSkippedDNSServer`）。
+///
+/// 返回 tokio `TcpStream`（hickory `RuntimeProvider` 需要）。源地址族与目标族
+/// 不一致时归一为同族 unspecified（Go 按服务器地址族选 tcp4/tcp6）。
+pub async fn dial_tcp_dns_server(
+    server_addr: SocketAddr,
+    bind_addr: Option<SocketAddr>,
+    timeout: std::time::Duration,
+) -> io::Result<TcpStream> {
+    if crate::dns_skip::is_skipped_dns_server(server_addr) {
+        return Err(io::Error::other(format!("skipped DNS server {server_addr}")));
+    }
+    let src = bind_addr.map(|b| match_family_bind(b, server_addr));
+    DefaultSystemDialer::dial_tcp_raw(src, server_addr, timeout, 0, false).await
+}
+
+/// 源地址与目标族不一致时换成目标族的 unspecified 同端口地址。
+fn match_family_bind(bind: SocketAddr, target: SocketAddr) -> SocketAddr {
+    if bind.is_ipv4() == target.is_ipv4() {
+        return bind;
+    }
+    if target.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], bind.port()))
+    } else {
+        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, bind.port()))
+    }
+}
+
 /// sendThrough 源地址规格。对应 Go `proxyman.SenderConfig` 的 `Via`/`ViaCidr`
 /// （infra/conf/xray.go:287-301 解析）。
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -980,11 +980,10 @@ fn fake_dns_factory() -> FeatureFactory {
                 message: format!("parse FakeDnsConfig: {e}"),
             })?;
         let holder = build_fake_dns_holder(&cfg)?;
-        // bd 9vu4：DNS 侧 fakedns nameserver 与 dispatcher 嗅探共享同一引擎
-        // （Go nameserver.go:70-79 RequireFeatures 全局唯一 FakeDNSEngine）。
-        // xray-app-dns 不能反向依赖 xray-core，经 crate 级共享槽传递，
-        // DNS 侧查询时惰性取用（dns app 可能先于本 feature 构建）。
-        xray_app_dns::fakedns::set_shared_multi(Some(holder.clone()));
+        // GH #267：引擎不再写进程级共享槽——`Instance::new_from_built` 在全部
+        // feature 创建后校验 DNS 的 fakedns 依赖，并把本 feature 持有的同一
+        // `Arc<HolderMulti>` 绑进该实例的 `FakeDnsEngineSlot`（与 dispatcher 桥
+        // 同一引擎）。多实例互不改写。
         Ok(Arc::new(FakeDnsFeature { holder }) as Arc<dyn Feature>)
     })
 }
@@ -1686,29 +1685,30 @@ mod tests {
         assert_eq!(engine.get_domain_from_fake_dns(ip).as_deref(), Some("example.com"));
     }
 
-    /// bd 9vu4 验收：fakeDns factory 把引擎注册进共享槽，DNS 侧
-    /// `new_server_with_config("fakedns")` 与 dispatcher 侧（同一 `HolderMulti`
-    /// 的桥）互通——DNS 发的 fake IP 能被 dispatcher 引擎反查命中。
+    /// GH #267：fakeDns factory 产出的引擎绑定到 DNS 侧 fakedns 槽后，DNS 发的
+    /// fake IP 来自该引擎的池且能被 dispatcher 同引擎桥反查；引擎身份同一。
     #[test]
     fn fake_dns_factory_shares_engine_with_dns_side() {
         register_all_features();
 
         let json = br#"{"ipPool":"198.18.0.0/15","poolSize":1024}"#;
-        let _slot_guard = FAKEDNS_SLOT_LOCK.lock();
         let feat = registry::create_feature("fakeDns", json).expect("fakeDns config should build");
-
-        // factory 必须把引擎写入共享槽。
-        let shared = xray_app_dns::fakedns::shared_multi().expect("factory must set shared slot");
+        let any: Arc<dyn std::any::Any + Send + Sync> = feat;
+        let typed =
+            any.downcast::<FakeDnsFeature>().expect("feature should downcast to FakeDnsFeature");
+        let shared = typed.engine();
 
         // dispatcher 侧桥（functions.rs 同路径）。
         let bridge = fake_dns_engine_bridge(shared.clone());
 
-        // DNS 侧 server：发的 fake IP 必须落在共享池 198.18.0.0/15。
+        // DNS 侧 server：槽显式绑定 feature 的同一引擎。
         let (server, _) = xray_app_dns::nameserver::new_server_with_config(
             "fakedns",
             xray_app_dns::nameserver::NameServerConfig::default(),
         )
         .expect("fakedns server should build");
+        let slot = server.fake_dns_slot().expect("production fakedns server exposes slot");
+        assert!(slot.bind(shared.clone()).is_ok(), "first bind must succeed");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (ips, _) = rt.block_on(async {
             server
@@ -1718,7 +1718,7 @@ mod tests {
         });
         assert!(
             shared.is_ip_in_pool(ips[0]),
-            "DNS-side fake IP must come from the shared pool, got {ips:?}"
+            "DNS-side fake IP must come from the bound pool, got {ips:?}"
         );
 
         // dispatcher 侧反查命中（嗅探闭环）。
@@ -1728,13 +1728,10 @@ mod tests {
             "dispatcher bridge must reverse-resolve the DNS-side fake IP"
         );
 
-        // 引擎身份一致：共享槽里的就是 feature 持有的那个。
-        let any: Arc<dyn std::any::Any + Send + Sync> = feat;
-        let typed =
-            any.downcast::<FakeDnsFeature>().expect("feature should downcast to FakeDnsFeature");
-        assert!(Arc::ptr_eq(&typed.engine(), &shared), "engine identity must match");
-
-        xray_app_dns::fakedns::set_shared_multi(None);
+        // 引擎身份一致：槽里绑定的就是 feature 持有的那个。
+        let bound = slot.get().expect("slot bound");
+        let shared_dyn: Arc<dyn xray_app_dns::nameserver::fakedns::FakeDnsEngine> = shared;
+        assert!(Arc::ptr_eq(&bound, &shared_dyn), "engine identity must match");
     }
 
     #[test]

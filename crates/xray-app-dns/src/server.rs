@@ -115,6 +115,42 @@ impl DnsService {
         &self.fx
     }
 
+    /// GH #267：本 DNS 服务是否包含需要实例级 FakeDNSEngine 的 nameserver
+    /// （配置了 `servers: ["fakedns"]`）。装配层据此做依赖校验（缺 fakeDns
+    /// feature 即拒启）并绑定同一 `Arc`。
+    #[must_use]
+    pub fn requires_fake_dns(&self) -> bool {
+        self.cfg.clients.iter().any(|c| c.server.fake_dns_slot().is_some())
+    }
+
+    /// GH #267：当前 fakedns nameserver 槽已绑定的引擎（装配测试校验与
+    /// dispatcher 桥为同一 `Arc` 用）。
+    #[must_use]
+    pub fn bound_fake_dns_engine(
+        &self,
+    ) -> Option<Arc<dyn crate::nameserver::fakedns::FakeDnsEngine>> {
+        self.cfg.clients.iter().find_map(|c| c.server.fake_dns_slot()).and_then(|s| s.get())
+    }
+
+    /// GH #267：把实例 `FakeDnsFeature` 的引擎绑定进本服务所有 fakedns nameserver
+    /// 槽（与 dispatcher 桥同一 `Arc`）。槽已绑定则报错不覆盖（防第二实例/二次
+    /// 绑定改掉本实例引擎）。
+    pub fn bind_fake_dns_engine(
+        &self,
+        engine: Arc<dyn crate::nameserver::fakedns::FakeDnsEngine>,
+    ) -> Result<(), DnsError> {
+        for client in &self.cfg.clients {
+            if let Some(slot) = client.server.fake_dns_slot() {
+                slot.bind(Arc::clone(&engine)).map_err(|_| {
+                    DnsError::Features(FeaturesDnsError::Other(
+                        "fake dns engine already bound for this DNS service".to_string(),
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// 注入域名匹配器（用于 `sort_clients`）。
     ///
     /// ponytail: 等上层 router/dispatcher 就位后调用，将 `DomainMatcher` 与
@@ -337,6 +373,9 @@ impl Feature for DnsService {
     /// DoH h2 conn 拒新（调用方留痕/错误归类）。在途排空由所属 Instance 关闭路径
     /// 统一执行（`Instance::close` / `close_async` 排空 [`DnsService::scope`] 至归零）。
     fn close(&self) -> xray_features::Result<()> {
+        for client in &self.cfg.clients {
+            client.server.close();
+        }
         self.fx.close();
         Ok(())
     }
@@ -1032,6 +1071,61 @@ mod tests {
             Err(DnsError::EmptyResponse) => {},
             other => panic!("expected EmptyResponse, got {other:?}"),
         }
+    }
+
+    /// GH #256：命中空静态 hosts（ips/proxied_domain 均空）→ EmptyResponse，
+    /// 且**不得**调用任何 nameserver 上游。
+    #[tokio::test]
+    async fn lookup_ip_matched_empty_hosts_skips_nameservers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingServer(Arc<AtomicUsize>);
+        impl Server for CountingServer {
+            fn name(&self) -> &str {
+                "counting"
+            }
+
+            fn is_disable_cache(&self) -> bool {
+                false
+            }
+
+            fn query_ip<'a>(
+                &'a self,
+                _domain: &'a str,
+                _option: IpOption,
+            ) -> Pin<Box<dyn Future<Output = Result<(Vec<IpAddr>, u32), DnsError>> + Send + 'a>>
+            {
+                let calls = Arc::clone(&self.0);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok((vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))], 60))
+                })
+            }
+        }
+        let shared = Arc::new(AtomicUsize::new(0));
+        let ns = NameServerConfig { tag: "counting".to_string(), ..Default::default() };
+        let client = Arc::new(
+            Client::new(ns, IpOption::all(), Box::new(CountingServer(Arc::clone(&shared))))
+                .unwrap(),
+        );
+        let svc = make_service(
+            vec![client],
+            vec![HostMapping {
+                domain: "blocked.test".to_string(),
+                ips: Vec::new(),
+                proxied_domain: String::new(),
+                matcher_rules: Vec::new(),
+            }],
+        );
+        match svc.lookup_ip("blocked.test", IpOption::all()).await {
+            Err(DnsError::EmptyResponse) => {},
+            other => panic!("expected EmptyResponse, got {other:?}"),
+        }
+        assert_eq!(shared.load(Ordering::SeqCst), 0, "empty hosts must not query upstream");
+        // 未命中域名仍走 nameserver。
+        let (ips, _) = svc.lookup_ip("other.test", IpOption::all()).await.unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))]);
+        assert_eq!(shared.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

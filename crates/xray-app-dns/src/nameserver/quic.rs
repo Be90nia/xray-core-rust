@@ -20,7 +20,10 @@ use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -52,6 +55,24 @@ const DOQ_RECV_MAX: usize = 65535;
 /// DoQ ALPN 协议标识（RFC 9250）。
 const DOQ_ALPN: &[u8] = b"doq";
 
+/// 缓存的 QUIC 连接（GH #13）：同一 nameserver 复用一条连接，各查询开独立流。
+struct CachedDoqConnection {
+    endpoint: Endpoint,
+    conn: quinn::Connection,
+    generation: u64,
+}
+
+/// 单次流尝试的失败分类：连接级（可丢弃连接并重试一次）vs 终局（超时/解析错）。
+enum DoqAttemptError {
+    Connection(DnsError),
+    Fatal(DnsError),
+}
+
+fn close_cached_connection(c: CachedDoqConnection) {
+    c.conn.close(0u32.into(), b"doq connection closed");
+    c.endpoint.close(0u32.into(), b"doq connection closed");
+}
+
 /// DoQ DNS nameserver。
 ///
 /// 结构与 `DotNameServer` 对称，区别：QUIC transport（quinn）替代 TCP+TLS。
@@ -68,6 +89,12 @@ pub struct DoqNameServer {
     id_gen: AtomicReqIdGen,
     /// 域名解析器（直连兜底路径）。
     resolver: Arc<dyn HostResolver>,
+    /// 复用连接槽（GH #13）：`parking_lot` 短临界（同步 close 可立即取锁）。
+    connection: Arc<parking_lot::Mutex<Option<CachedDoqConnection>>>,
+    /// 重连串行闸：同一时刻只有一个建连者，避免并发查询踩踏式握手。
+    connect_gate: tokio::sync::Mutex<()>,
+    /// 连接代号（丢弃/关闭时按代号校验，防误清新连接）。
+    next_generation: AtomicU64,
 }
 
 impl DoqNameServer {
@@ -93,6 +120,9 @@ impl DoqNameServer {
             query_timeout,
             id_gen: AtomicReqIdGen::new(),
             resolver,
+            connection: Arc::new(parking_lot::Mutex::new(None)),
+            connect_gate: tokio::sync::Mutex::new(()),
+            next_generation: AtomicU64::new(1),
         }
     }
 
@@ -164,23 +194,11 @@ impl DoqNameServer {
         Some(self.query_once(fqdn, record_type, deadline).await)
     }
 
-    /// 发送单次 DNS 查询（DoQ），等待响应。
-    ///
-    /// bd 2iauj：连接/开流/写/读全部按调用方传入的整条查询绝对 `deadline` 收场
-    /// （Go nameserver_quic.go:93-98 入口算一次、:119 每个 req 复用同一时刻）。
-    async fn query_once(
+    /// 新建一条连接（域名现解析 + 多候选回退；SNI 用配置的原始 hostname）。
+    async fn connect_new(
         &self,
-        fqdn: &str,
-        record_type: RecordType,
-        deadline: BudgetDeadline,
-    ) -> Result<IpRecord, DnsError> {
-        let req_id = self.id_gen.next_id();
-        let payload = build_dns_query(fqdn, record_type, req_id, &self.client_ip)?;
-
-        let len_be = u16::try_from(payload.len())
-            .map_err(|_| DnsError::WireFormat("query too large for DoQ".to_string()))?
-            .to_be_bytes();
-
+        deadline: &BudgetDeadline,
+    ) -> Result<(Endpoint, quinn::Connection), DnsError> {
         // 域名现解析（IP 直连 = 单候选），解析与后续各阶段共享整条查询的绝对
         // deadline。多候选按序回退（与 DoT/TCP 同一 dial 语义）：Go `quic.DialAddr`
         // 只取 `net.ResolveUDPAddr` 的首地址，本仓沿用多地址回退，v6 优先不可达时
@@ -209,7 +227,7 @@ impl DoqNameServer {
                 .map_err(|e| DnsError::WireFormat(format!("doq connect initiate: {e}")))?;
             match deadline.timeout(connect_fut).await {
                 Ok(Ok(conn)) => {
-                    connected = Some(conn);
+                    connected = Some((endpoint, conn));
                     break;
                 },
                 Ok(Err(e)) => failures.push(format!("{target}: {e}")),
@@ -217,53 +235,138 @@ impl DoqNameServer {
                     .push(format!("{target}: connect timeout after {:?}", self.query_timeout)),
             }
         }
-        let conn = match connected {
-            Some(conn) => conn,
+        match connected {
+            Some(pair) => Ok(pair),
             // 全部候选都是 TUN 接管的 DNS 服务器：保持跳过语义（不被路由系统当成
             // 普通失败重试）。
             None if failures.is_empty() && skipped > 0 => {
-                return Err(DnsError::SkipDnsServer(self.dest.to_string()));
+                Err(DnsError::SkipDnsServer(self.dest.to_string()))
             },
-            None => {
-                return Err(DnsError::WireFormat(format!(
-                    "doq connect {} failed on all candidate(s): {}",
-                    self.dest,
-                    failures.join("; ")
-                )));
-            },
-        };
+            None => Err(DnsError::WireFormat(format!(
+                "doq connect {} failed on all candidate(s): {}",
+                self.dest,
+                failures.join("; ")
+            ))),
+        }
+    }
 
+    /// 取可复用的活动连接；没有/已死则经 `connect_gate` 串行新建（防并发踩踏）。
+    async fn get_connection(
+        &self,
+        deadline: &BudgetDeadline,
+    ) -> Result<(quinn::Connection, u64), DnsError> {
+        {
+            let guard = self.connection.lock();
+            if let Some(c) = guard.as_ref() {
+                if c.conn.close_reason().is_none() {
+                    return Ok((c.conn.clone(), c.generation));
+                }
+            }
+        }
+        // 慢路径：串行重连（同刻只一个握手；其余查询持各自绝对 deadline 等闸）。
+        let _gate = deadline
+            .timeout(self.connect_gate.lock())
+            .await
+            .map_err(|_| DnsError::WireFormat("doq connect gate timeout".to_string()))?;
+        {
+            let mut guard = self.connection.lock();
+            if let Some(c) = guard.as_ref() {
+                if c.conn.close_reason().is_none() {
+                    return Ok((c.conn.clone(), c.generation));
+                }
+                if let Some(dead) = guard.take() {
+                    close_cached_connection(dead);
+                }
+            }
+        }
+        let (endpoint, conn) = self.connect_new(deadline).await?;
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        *self.connection.lock() =
+            Some(CachedDoqConnection { endpoint, conn: conn.clone(), generation });
+        Ok((conn, generation))
+    }
+
+    /// 丢弃指定代号的死连接（不误清已换上的新连接）。
+    fn discard_connection(&self, generation: u64) {
+        let mut guard = self.connection.lock();
+        if guard.as_ref().is_some_and(|c| c.generation == generation) {
+            if let Some(dead) = guard.take() {
+                close_cached_connection(dead);
+            }
+        }
+    }
+
+    /// 关闭当前连接/端点（停机路径；幂等）。
+    pub fn close_connection(&self) {
+        let taken = self.connection.lock().take();
+        if let Some(c) = taken {
+            close_cached_connection(c);
+        }
+    }
+
+    /// 在共享连接上开一条独立双向流完成一次查询。
+    async fn query_on_connection(
+        &self,
+        conn: &quinn::Connection,
+        req_id: u16,
+        record_type: RecordType,
+        len_be: [u8; 2],
+        payload: &[u8],
+        deadline: &BudgetDeadline,
+    ) -> Result<IpRecord, DoqAttemptError> {
         // open bidirectional stream。
         let (mut send, mut recv) = deadline
             .timeout(conn.open_bi())
             .await
-            .map_err(|_| DnsError::WireFormat("doq open_bi timeout".to_string()))?
-            .map_err(|e| DnsError::WireFormat(format!("doq open_bi: {e}")))?;
+            .map_err(|_| {
+                DoqAttemptError::Fatal(DnsError::WireFormat("doq open_bi timeout".to_string()))
+            })?
+            .map_err(|e| {
+                DoqAttemptError::Connection(DnsError::WireFormat(format!("doq open_bi: {e}")))
+            })?;
 
         // 写 2B 长度前缀 + payload。
         deadline
             .timeout(send.write_all(&len_be))
             .await
-            .map_err(|_| DnsError::WireFormat("doq write len timeout".to_string()))?
-            .map_err(|e| DnsError::WireFormat(format!("doq write len: {e}")))?;
+            .map_err(|_| {
+                DoqAttemptError::Fatal(DnsError::WireFormat("doq write len timeout".to_string()))
+            })?
+            .map_err(|e| {
+                DoqAttemptError::Connection(DnsError::WireFormat(format!("doq write len: {e}")))
+            })?;
         deadline
-            .timeout(send.write_all(&payload))
+            .timeout(send.write_all(payload))
             .await
-            .map_err(|_| DnsError::WireFormat("doq write payload timeout".to_string()))?
-            .map_err(|e| DnsError::WireFormat(format!("doq write payload: {e}")))?;
+            .map_err(|_| {
+                DoqAttemptError::Fatal(DnsError::WireFormat(
+                    "doq write payload timeout".to_string(),
+                ))
+            })?
+            .map_err(|e| {
+                DoqAttemptError::Connection(DnsError::WireFormat(format!("doq write payload: {e}")))
+            })?;
         // finish() 是同步调用（不等待网络），无需套 deadline。
-        send.finish().map_err(|e| DnsError::WireFormat(format!("doq finish send: {e}")))?;
+        send.finish().map_err(|e| {
+            DoqAttemptError::Connection(DnsError::WireFormat(format!("doq finish send: {e}")))
+        })?;
 
         // 读 2 字节长度前缀。
         let mut len_buf = [0u8; 2];
         deadline
             .timeout(recv.read_exact(&mut len_buf))
             .await
-            .map_err(|_| DnsError::WireFormat("doq read len timeout".to_string()))?
-            .map_err(|e| DnsError::WireFormat(format!("doq read len: {e:?}")))?;
+            .map_err(|_| {
+                DoqAttemptError::Fatal(DnsError::WireFormat("doq read len timeout".to_string()))
+            })?
+            .map_err(|e| {
+                DoqAttemptError::Fatal(DnsError::WireFormat(format!("doq read len: {e:?}")))
+            })?;
         let resp_len = usize::from(u16::from_be_bytes(len_buf));
         if resp_len == 0 || resp_len > DOQ_RECV_MAX {
-            return Err(DnsError::WireFormat(format!("invalid doq response length: {resp_len}")));
+            return Err(DoqAttemptError::Fatal(DnsError::WireFormat(format!(
+                "invalid doq response length: {resp_len}"
+            ))));
         }
 
         // 读响应 payload。
@@ -271,13 +374,81 @@ impl DoqNameServer {
         deadline
             .timeout(recv.read_exact(&mut buf))
             .await
-            .map_err(|_| DnsError::WireFormat("doq read payload timeout".to_string()))?
-            .map_err(|e| DnsError::WireFormat(format!("doq read payload: {e}")))?;
+            .map_err(|_| {
+                DoqAttemptError::Fatal(DnsError::WireFormat("doq read payload timeout".to_string()))
+            })?
+            .map_err(|e| {
+                let err = DnsError::WireFormat(format!("doq read payload: {e}"));
+                if conn.close_reason().is_some() {
+                    DoqAttemptError::Connection(err)
+                } else {
+                    DoqAttemptError::Fatal(err)
+                }
+            })?;
 
         // 713x6：解析时刻取自注入时钟（CacheController P1-12 单钟语义）。
         let now = self.cache.clock().now_instant();
-        let parsed = parse_dns_response(&buf, req_id, record_type, now)?;
+        let parsed =
+            parse_dns_response(&buf, req_id, record_type, now).map_err(DoqAttemptError::Fatal)?;
         Ok(parsed_to_ip_record(&parsed, now))
+    }
+
+    /// 发送单次 DNS 查询（DoQ），等待响应。
+    ///
+    /// bd 2iauj：连接/开流/写/读全部按调用方传入的整条查询绝对 `deadline` 收场
+    /// （Go nameserver_quic.go:93-98 入口算一次、:119 每个 req 复用同一时刻）。
+    ///
+    /// GH #13：复用 nameserver 级 QUIC 连接，各查询开独立流；建连失败或连接级
+    /// 流失败丢弃连接并有界重试一次（不延长调用方 deadline）。
+    async fn query_once(
+        &self,
+        fqdn: &str,
+        record_type: RecordType,
+        deadline: BudgetDeadline,
+    ) -> Result<IpRecord, DnsError> {
+        let req_id = self.id_gen.next_id();
+        let payload = build_dns_query(fqdn, record_type, req_id, &self.client_ip)?;
+
+        let len_be = u16::try_from(payload.len())
+            .map_err(|_| DnsError::WireFormat("query too large for DoQ".to_string()))?
+            .to_be_bytes();
+
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let (conn, generation) = match self.get_connection(&deadline).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if attempt == 0 {
+                        // Go getConnection 建连失败重试一次（受同一绝对 deadline 约束）。
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                },
+            };
+            match self
+                .query_on_connection(&conn, req_id, record_type, len_be, &payload, &deadline)
+                .await
+            {
+                Ok(rec) => return Ok(rec),
+                Err(DoqAttemptError::Connection(e)) => {
+                    self.discard_connection(generation);
+                    if attempt == 0 {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                },
+                Err(DoqAttemptError::Fatal(e)) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| DnsError::WireFormat("doq query failed".to_string())))
+    }
+}
+
+impl Drop for DoqNameServer {
+    fn drop(&mut self) {
+        self.close_connection();
     }
 }
 
@@ -342,6 +513,10 @@ impl Server for Arc<DoqNameServer> {
         self.cache.start_managed(fx, crate::cache_controller::CLEANUP_INTERVAL);
     }
 
+    fn close(&self) {
+        self.close_connection();
+    }
+
     fn query_ip<'a>(
         &'a self,
         domain: &'a str,
@@ -366,7 +541,7 @@ mod tests {
         clippy::disallowed_methods,
         reason = "713x6：测试计时不得改语义（契约）——测试取时/等待窗口保持原语义，时钟禁令只约束生产路径"
     )]
-    use std::{net::Ipv4Addr, time::Instant};
+    use std::{net::Ipv4Addr, sync::atomic::AtomicUsize, time::Instant};
 
     use hickory_proto::{
         op::{Message, MessageType, OpCode, Query},
@@ -427,6 +602,214 @@ mod tests {
             msg.add_answer(rec);
         }
         msg.to_vec().unwrap()
+    }
+
+    fn make_aaaa_response(req_id: u16, fqdn: &str, ip: std::net::Ipv6Addr, ttl: u32) -> Vec<u8> {
+        let name = Name::parse(fqdn, None).unwrap();
+        let mut msg = Message::new(req_id, MessageType::Response, OpCode::Query);
+        msg.add_query(Query::query(name.clone(), RecordType::AAAA));
+        let rec =
+            Record::from_rdata(name.clone(), ttl, RData::AAAA(hickory_proto::rr::rdata::AAAA(ip)));
+        msg.add_answer(rec);
+        msg.to_vec().unwrap()
+    }
+
+    /// 计数型 mock DoQ 服务器（GH #13）：记录接受连接数 + 接受的流数，可在
+    /// 首连接首流应答后关闭连接（测重连）。
+    #[allow(clippy::type_complexity)]
+    async fn spawn_counting_doq_server(
+        a_ip: Ipv4Addr,
+        aaaa_ip: std::net::Ipv6Addr,
+        close_first_conn: bool,
+    ) -> (
+        SocketAddr,
+        Arc<ClientConfig>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        ensure_crypto_provider();
+        let cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = cert_params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().to_vec();
+        let key_der = key_pair.serialize_der();
+
+        let key = PrivateKeyDer::try_from(key_der).unwrap();
+        let mut server_config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert_der.clone())], key)
+            .unwrap();
+        server_config.alpn_protocols = vec![DOQ_ALPN.to_vec()];
+        let quic_server_config = QuicServerConfig::try_from(Arc::new(server_config)).unwrap();
+        let quinn_server_config = QuinnServerConfig::with_crypto(Arc::new(quic_server_config));
+
+        let endpoint =
+            Endpoint::server(quinn_server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let streams = Arc::new(AtomicUsize::new(0));
+        let conns_srv = Arc::clone(&conns);
+        let streams_srv = Arc::clone(&streams);
+
+        let handle = xray_common::testing::spawn("counting-doq-server", async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let Ok(conn) = incoming.await else { continue };
+                let idx = conns_srv.fetch_add(1, Ordering::SeqCst);
+                let close_after = close_first_conn && idx == 0;
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    streams_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut len_buf = [0u8; 2];
+                    if recv.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let plen = usize::from(u16::from_be_bytes(len_buf));
+                    let mut buf = vec![0u8; plen];
+                    if recv.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    let Ok(query_msg) = Message::from_vec(&buf) else { break };
+                    let (qtype, qname) = query_msg
+                        .queries
+                        .first()
+                        .map(|q| (q.query_type(), q.name().to_string()))
+                        .unwrap_or((RecordType::A, "example.com.".to_string()));
+                    let resp = match qtype {
+                        RecordType::AAAA => {
+                            make_aaaa_response(query_msg.metadata.id, &qname, aaaa_ip, 60)
+                        },
+                        _ => make_a_response(query_msg.metadata.id, &qname, vec![a_ip], 60),
+                    };
+                    let resp_len = u16::try_from(resp.len()).unwrap().to_be_bytes();
+                    let _ = send.write_all(&resp_len).await;
+                    let _ = send.write_all(&resp).await;
+                    let _ = send.finish();
+                    if close_after {
+                        // 让客户端读完本流响应后再关连接（否则 CONNECTION_CLOSE
+                        // 可能先于/并发于响应数据到达，首个查询就失败）。
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        conn.close(0u32.into(), b"first-conn-done");
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
+        root_store.add(CertificateDer::from(cert_der)).unwrap();
+        let client_config = Arc::new(
+            ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth(),
+        );
+        (addr, client_config, conns, streams, handle)
+    }
+
+    /// GH #13：并发查询共享同一条 QUIC 连接、各开独立流（连接数=1，流数=查询数）。
+    #[tokio::test]
+    async fn doq_reuses_connection_across_concurrent_streams() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, tls_config, conns, streams, _h) = spawn_counting_doq_server(
+            Ipv4Addr::new(10, 0, 0, 7),
+            "2001:db8::7".parse().unwrap(),
+            false,
+        )
+        .await;
+        let ns = Arc::new(DoqNameServer::new(
+            udp_dest(addr),
+            "localhost".to_string(),
+            tls_config,
+            Arc::new(CacheController::new("test", true, false, 0, 0)),
+            Vec::new(),
+            Duration::from_secs(5),
+            Arc::new(crate::dial::SystemHostResolver),
+        ));
+        let dl = || Budget::tokio().deadline(Duration::from_secs(5));
+
+        let (r1, r2, r3, r4) = tokio::join!(
+            ns.query_once("q1.example.", RecordType::A, dl()),
+            ns.query_once("q2.example.", RecordType::A, dl()),
+            ns.query_once("q3.example.", RecordType::A, dl()),
+            ns.query_once("q4.example.", RecordType::A, dl()),
+        );
+        for r in [r1, r2, r3, r4] {
+            assert_eq!(r.unwrap().ips, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))]);
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 1, "concurrent queries must share one connection");
+        assert_eq!(streams.load(Ordering::SeqCst), 4, "each query opens its own stream");
+
+        // A/AAAA 并发也复用同一连接（两条独立流）。
+        let outcome = ns
+            .send_query(
+                "dual.example.",
+                IpOption { ipv4_enable: true, ipv6_enable: true, fake_enable: false },
+            )
+            .await;
+        assert!(outcome.errors.is_empty(), "dual query errors: {:?}", outcome.errors);
+        assert!(outcome.rec_v4.is_some() && outcome.rec_v6.is_some());
+        assert_eq!(conns.load(Ordering::SeqCst), 1, "A/AAAA must not create a second endpoint");
+        assert_eq!(streams.load(Ordering::SeqCst), 6);
+    }
+
+    /// GH #13：远端关闭连接后，后续并发查询只触发一次重连且共享新连接。
+    #[tokio::test]
+    async fn doq_reconnects_once_after_connection_closed() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, tls_config, conns, streams, _h) = spawn_counting_doq_server(
+            Ipv4Addr::new(10, 0, 0, 8),
+            "2001:db8::8".parse().unwrap(),
+            true,
+        )
+        .await;
+        let ns = Arc::new(DoqNameServer::new(
+            udp_dest(addr),
+            "localhost".to_string(),
+            tls_config,
+            Arc::new(CacheController::new("test", true, false, 0, 0)),
+            Vec::new(),
+            Duration::from_secs(5),
+            Arc::new(crate::dial::SystemHostResolver),
+        ));
+        let dl = || Budget::tokio().deadline(Duration::from_secs(5));
+        let first = ns.query_once("first.example.", RecordType::A, dl()).await.unwrap();
+        assert_eq!(first.ips, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8))]);
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+        // 等客户端观察到服务端 CONNECTION_CLOSE（确定性轮询连接槽）。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let closed = {
+                let guard = ns.connection.lock();
+                guard.as_ref().is_none_or(|c| c.conn.close_reason().is_some())
+            };
+            if closed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "client never observed server connection close");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let (a, b) = tokio::join!(
+            ns.query_once("a.example.", RecordType::A, dl()),
+            ns.query_once("b.example.", RecordType::A, dl()),
+        );
+        assert!(a.is_ok() && b.is_ok(), "reconnect must succeed: {a:?} {b:?}");
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            2,
+            "concurrent reconnect must create one connection"
+        );
+        assert_eq!(
+            streams.load(Ordering::SeqCst),
+            3,
+            "two queries on new connection use two streams"
+        );
+
+        ns.close_connection();
+        assert!(
+            ns.connection.lock().is_none(),
+            "close_connection must release endpoint/connection"
+        );
     }
 
     /// 启动 mock DoQ server：自签 TLS + ALPN doq + accept 一次连接 + 回一个预设 DNS 响应。

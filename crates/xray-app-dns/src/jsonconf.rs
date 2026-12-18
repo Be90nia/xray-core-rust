@@ -783,10 +783,8 @@ fn parse_hosts(
         let (ips, proxied) = parse_host_value(value).map_err(|e| {
             DnsError::Features(xray_features::dns::DnsError::Other(format!("dns hosts {key}: {e}")))
         })?;
-        if ips.is_empty() && proxied.is_empty() {
-            tracing::warn!(key = %key, "dns hosts: skip entry with no IPs and no redirect");
-            continue;
-        }
+        // GH #256：保持空映射条目（Go Build 对空 HostMapping 仍 append + 注册
+        // matcher 规则）——命中后返回空响应并短路 EmptyResponse，不得落 upstream。
         mappings.push(HostMapping {
             domain: key.to_ascii_lowercase(),
             ips,
@@ -906,6 +904,21 @@ mod tests {
         assert_eq!(built.query_strategy, QueryStrategy::UseIp4);
         assert_eq!(built.tag, "my_dns");
         // hosts lookup 走 StaticHosts::lookup，这里只验证不 panic。
+    }
+
+    /// GH #256：配置层空 hosts 映射不得被丢弃——保留为「命中但空」映射，
+    /// 供 DnsService 短路 EmptyResponse 而不是落 upstream。
+    #[test]
+    fn build_preserves_empty_hosts_mapping() {
+        let json = r#"{
+            "servers": [{"address": "8.8.8.8", "port": 53}],
+            "hosts": {"blocked.test": []}
+        }"#;
+        let cfg: DnsAppConfig = serde_json::from_str(json).unwrap();
+        let built = cfg.build().unwrap();
+        let out = built.hosts.lookup("blocked.test", IpOption::all()).unwrap();
+        assert_eq!(out, Some(Vec::new()), "matched empty mapping must be preserved");
+        assert!(built.hosts.lookup("other.test", IpOption::all()).unwrap().is_none());
     }
 
     /// bd mcpo：域名 NS 运行期解析——域名地址 server 正常构造（不再跳过），

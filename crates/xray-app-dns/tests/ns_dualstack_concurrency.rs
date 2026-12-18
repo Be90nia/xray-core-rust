@@ -230,15 +230,20 @@ async fn spawn_doq_server() -> (SocketAddr, Arc<ClientConfig>) {
             xray_common::testing::spawn("dualstack-doq-conn", async move {
                 let Ok(conn) = incoming.await else { return };
                 loop {
-                    let Ok((mut send, mut recv)) = conn.accept_bi().await else { return };
-                    let Some(buf) = read_frame(&mut recv).await else { return };
-                    let Ok(query) = Message::from_vec(&buf) else { return };
-                    let resp = make_response(&query, 60);
-                    tokio::time::sleep(MOCK_RTT).await;
-                    if !write_frame(&mut send, &resp).await {
-                        return;
-                    }
-                    let _ = send.finish();
+                    let Ok((send, recv)) = conn.accept_bi().await else { return };
+                    // 连接复用后同一条 QUIC 连接会并发承载 A/AAAA 多条流；mock 必须
+                    // 逐流并发处理（真实 DoQ 服务端语义），否则串行应答会把并发测成 2×RTT。
+                    xray_common::testing::spawn("dualstack-doq-stream", async move {
+                        let (mut send, mut recv) = (send, recv);
+                        let Some(buf) = read_frame(&mut recv).await else { return };
+                        let Ok(query) = Message::from_vec(&buf) else { return };
+                        let resp = make_response(&query, 60);
+                        tokio::time::sleep(MOCK_RTT).await;
+                        if !write_frame(&mut send, &resp).await {
+                            return;
+                        }
+                        let _ = send.finish();
+                    });
                 }
             });
         }

@@ -421,6 +421,8 @@ mod tests {
     #[tokio::test]
     async fn dual_write_diff_rate_is_zero() {
         let empty_rules: HashMap<String, xray_proxy_freedom::DefaultRuleType> = HashMap::new();
+        let default_dns: Arc<dyn xray_features::dns::DnsClient> =
+            Arc::new(xray_features::dns::DefaultDnsFeature);
         let mut diffs = 0usize;
         let mut comparisons = 0usize;
         let mut protocol_count = 0usize;
@@ -468,8 +470,15 @@ mod tests {
                 comparisons += 1;
                 let ob = ob_of(protocol, &settings, stream.as_ref());
                 let mut new_bridges = Vec::new();
-                let new_result =
-                    build_protocol_handler(&ob, None, &mut new_bridges, None, &empty_rules, None);
+                let new_result = build_protocol_handler(
+                    &ob,
+                    None,
+                    &mut new_bridges,
+                    None,
+                    Some(&default_dns),
+                    &empty_rules,
+                    None,
+                );
                 let Some(old_builder) = old else { continue };
                 let mut old_bridges = Vec::new();
                 let old_result = old_builder(crate::arm_builders::OutboundCtx {
@@ -477,6 +486,7 @@ mod tests {
                     loopback_sink: None,
                     mux_bridges: &mut old_bridges,
                     dns: None,
+                    dns_client: Some(&default_dns),
                     inbound_default_rules: &empty_rules,
                     policy_manager: None,
                     proxy_chain_tag: None,

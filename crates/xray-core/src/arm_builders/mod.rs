@@ -165,6 +165,8 @@ pub(crate) struct OutboundCtx<'a, 'b> {
     pub(crate) loopback_sink: Option<Arc<dyn xray_proxy_loopback::LoopbackSink>>,
     pub(crate) mux_bridges: &'b mut Vec<(Arc<crate::outbound::MuxBridge>, Option<String>)>,
     pub(crate) dns: Option<&'a Arc<xray_app_dns::DnsService>>,
+    /// GH #277：无 dns app 时 DNS 出站 Hijack 的默认 localdns 客户端。
+    pub(crate) dns_client: Option<&'a Arc<dyn xray_features::dns::DnsClient>>,
     pub(crate) inbound_default_rules:
         &'a std::collections::HashMap<String, xray_proxy_freedom::DefaultRuleType>,
     pub(crate) policy_manager: Option<&'a dyn xray_features::policy::PolicyManager>,

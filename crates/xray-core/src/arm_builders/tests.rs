@@ -105,12 +105,21 @@ fn ob_of(
 #[tokio::test]
 async fn arm_lookup_outbound_entry_builds_every_protocol() {
     let empty_rules: HashMap<String, xray_proxy_freedom::DefaultRuleType> = HashMap::new();
+    let default_dns: Arc<dyn xray_features::dns::DnsClient> =
+        Arc::new(xray_features::dns::DefaultDnsFeature);
     for (protocol, settings, stream) in outbound_cases() {
         let ob = ob_of(protocol, &settings, stream.as_ref());
         let mut bridges = Vec::new();
-        let (handler, _bridge_ref, proxy_chain) =
-            build_protocol_handler(&ob, None, &mut bridges, None, &empty_rules, None)
-                .unwrap_or_else(|e| panic!("{protocol}: table build failed: {e:?}"));
+        let (handler, _bridge_ref, proxy_chain) = build_protocol_handler(
+            &ob,
+            None,
+            &mut bridges,
+            None,
+            Some(&default_dns),
+            &empty_rules,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{protocol}: table build failed: {e:?}"));
         assert_eq!(
             handler.tag(),
             ob.tag.as_str(),
@@ -187,7 +196,7 @@ async fn naive_outbound_forwards_socket_options_to_server_dial() {
     let empty_rules = HashMap::new();
     let mut bridges = Vec::new();
     let (handler, _bridge_ref, _chain) =
-        build_protocol_handler(&ob, None, &mut bridges, None, &empty_rules, None)
+        build_protocol_handler(&ob, None, &mut bridges, None, None, &empty_rules, None)
             .expect("naive outbound must build");
 
     let seen: Arc<std::sync::Mutex<Vec<SocketOptions>>> = Arc::default();
@@ -343,7 +352,7 @@ async fn arm_lookup_missing_key_fails_visible() {
     let empty_rules: HashMap<String, xray_proxy_freedom::DefaultRuleType> = HashMap::new();
     let mut bridges = Vec::new();
     let ob = ob_of(UNKNOWN, &json!({}), None);
-    match build_protocol_handler(&ob, None, &mut bridges, None, &empty_rules, None) {
+    match build_protocol_handler(&ob, None, &mut bridges, None, None, &empty_rules, None) {
         Err(BuildError::Unsupported(kind)) => assert_eq!(kind, UNKNOWN),
         Err(other) => panic!("{UNKNOWN}: expected Unsupported, got {other:?}"),
         Ok(_) => panic!("{UNKNOWN}: table miss must not construct a handler"),

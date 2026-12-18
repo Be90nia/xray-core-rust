@@ -672,6 +672,7 @@ pub(crate) fn build_masque_outbound(
 pub(crate) fn build_dns_outbound(
     ob: &BuiltOutbound,
     dns: Option<&Arc<xray_app_dns::DnsService>>,
+    dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
     policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
     plugin_ctx: Arc<xray_frame::PluginContext>,
     send_through: Option<&xray_transport::system_dialer::SendThroughSpec>,
@@ -679,6 +680,10 @@ pub(crate) fn build_dns_outbound(
     (Arc<dyn DispatchHandler>, Option<Arc<DialBridge>>, Option<String>),
     BuildError,
 > {
+    // GH #277：优先配置的 DnsService；无 dns app 时用实例 essential 的
+    // DefaultDnsFeature（Go proxy/dns.Init 经 RequireFeatures 拿 localdns）；
+    // 无显式解析器时回退 DefaultDnsFeature（standalone 构建路径同语义）。
+    let resolver = crate::outbound::select_dns_resolver(dns, dns_client)?;
     let cfg = build_dns_outbound_config(&ob.entry.data)?;
     // G14（Go dns.go:85）：h.timeout = ForLevel(config.UserLevel)
     // .Timeouts.ConnectionIdle——超时 policy 驱动，无 manager 显式回退 + warn。
@@ -694,7 +699,7 @@ pub(crate) fn build_dns_outbound(
         .unwrap_or_default();
     let dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer> =
         Arc::new(SystemDnsDialer::new(sockopt, send_through.cloned()));
-    let bridge = DnsDispatchBridge::new(ob.tag.clone(), handler, dns.cloned(), plugin_ctx, dialer);
+    let bridge = DnsDispatchBridge::new(ob.tag.clone(), handler, resolver, plugin_ctx, dialer);
     Ok((Arc::new(bridge) as Arc<dyn DispatchHandler>, None, None))
 }
 
@@ -977,9 +982,9 @@ pub(crate) fn wireguard_entry<'a, 'b>(ctx: OutboundCtx<'a, 'b>) -> OutboundResul
 }
 
 pub(crate) fn dns_entry<'a, 'b>(ctx: OutboundCtx<'a, 'b>) -> OutboundResult {
-    let OutboundCtx { ob, dns, policy_manager, plugin_ctx, send_through, .. } = ctx;
+    let OutboundCtx { ob, dns, dns_client, policy_manager, plugin_ctx, send_through, .. } = ctx;
     // §3.5.6 ①类托管：Hijack 应答 spawn 面随 ctx 注入（DnsDispatchBridge 持有）。
-    build_dns_outbound(ob, dns, policy_manager, Arc::new(plugin_ctx), send_through)
+    build_dns_outbound(ob, dns, dns_client, policy_manager, Arc::new(plugin_ctx), send_through)
 }
 
 pub(crate) fn loopback_entry<'a, 'b>(ctx: OutboundCtx<'a, 'b>) -> OutboundResult {
