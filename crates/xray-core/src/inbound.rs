@@ -3966,7 +3966,10 @@ impl InboundRuntime {
     pub async fn start_inbound(&self, ib: &BuiltInbound) -> std::io::Result<Vec<JoinHandle<()>>> {
         let cancel = self.shutdown.child_token();
         let type_url = format!("xray.proxy.{}.Config", ib.entry.kind);
-        {
+        // GH #367 Go parity：Go `ihm.AddHandler` 只对**非空** tag 查重登记
+        // （`inbound.go:45-46` tag=="" 直接 append 列表）⇒ 无 tag 入站可多个并存；
+        // 无 tag 的 slot 不入表（下方三处摘除对 "" 是 map no-op，天然无害）。
+        if !ib.tag.is_empty() {
             let mut slots = self.slots.write();
             if slots.get(ib.tag.as_str()).is_some() {
                 return Err(std::io::Error::new(
@@ -17467,6 +17470,16 @@ mod user_manager_resurrection {
             stream_settings_json: None,
             sniffing_json: None,
         }
+    }
+
+    /// GH #367 Go parity：多个无 tag 入站并存（Go `ihm.AddHandler` 对 tag==""
+    /// 只 append 列表、不查重登记）。修前第二枚必 `AlreadyExists`。
+    #[tokio::test]
+    async fn start_inbound_allows_multiple_untagged_handlers() {
+        let rt = runtime();
+        rt.start_inbound(&inbound("")).await.expect("first untagged inbound starts");
+        rt.start_inbound(&inbound("")).await.expect("second untagged inbound must coexist");
+        assert!(!rt.contains(""), "无 tag 不应占用 tag 注册表槽位（Go 语义）");
     }
 
     /// 确定性用例：**先删后登记** ⇒ 已删 tag 不得复活。
