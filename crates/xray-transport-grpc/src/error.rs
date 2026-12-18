@@ -17,6 +17,12 @@ pub enum GrpcError {
     #[error("invalid grpc config: {0}")]
     InvalidConfig(String),
 
+    /// 对端线上协议错误（帧信封/长度/protobuf wire 畸形、非法压缩标志）。
+    ///
+    /// 与 [`Self::InvalidConfig`] 区分：这是对端数据问题，不是本地配置错误。
+    #[error("grpc protocol error: {0}")]
+    ProtocolError(String),
+
     /// IO 错误。
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -44,5 +50,15 @@ mod tests {
         let io_err = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof");
         let err: GrpcError = io_err.into();
         assert!(matches!(err, GrpcError::Io(_)));
+    }
+
+    #[test]
+    fn protocol_error_display_is_not_config_error() {
+        let e = GrpcError::ProtocolError(
+            "grpc frame: unexpected compressed flag 2 (expected 0 or 1)".into(),
+        );
+        let msg = format!("{e}");
+        assert!(msg.contains("protocol error"), "{msg}");
+        assert!(!msg.contains("config"), "{msg}");
     }
 }

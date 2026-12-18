@@ -58,8 +58,9 @@ impl ObservatoryService for DefaultObservatoryService {
 pub struct ObservatoryServiceDescriptor;
 
 impl ObservatoryServiceDescriptor {
-    pub const LEGACY_SERVICE_NAME: &'static str = "v2ray.core.app.observatory.ObservatoryService";
-    pub const SERVICE_NAME: &'static str = "xray.core.app.observatory.ObservatoryService";
+    pub const LEGACY_SERVICE_NAME: &'static str =
+        "v2ray.core.app.observatory.command.ObservatoryService";
+    pub const SERVICE_NAME: &'static str = "xray.core.app.observatory.command.ObservatoryService";
     pub const TYPE_URL: &'static str = "xray.core.app.observatory.command.Config";
 }
 
@@ -81,12 +82,18 @@ mod tests {
 
     #[test]
     fn descriptor_constants() {
-        assert!(ObservatoryServiceDescriptor::SERVICE_NAME.contains("ObservatoryService"));
+        assert_eq!(
+            ObservatoryServiceDescriptor::SERVICE_NAME,
+            "xray.core.app.observatory.command.ObservatoryService"
+        );
         assert_eq!(
             ObservatoryServiceDescriptor::LEGACY_SERVICE_NAME,
-            "v2ray.core.app.observatory.ObservatoryService"
+            "v2ray.core.app.observatory.command.ObservatoryService"
         );
-        assert!(ObservatoryServiceDescriptor::TYPE_URL.ends_with("Config"));
+        assert_eq!(
+            ObservatoryServiceDescriptor::TYPE_URL,
+            "xray.core.app.observatory.command.Config"
+        );
     }
 
     #[test]

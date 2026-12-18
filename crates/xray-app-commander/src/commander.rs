@@ -16,13 +16,16 @@
 //! - **Commander 仅是配置 + service 容器**：实际 gRPC server 启动 / listen / outbound handler
 //!   注册全部留 trait + stub（依赖 transport 全链路）
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use parking_lot::{Mutex, RwLock};
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::{FxScope, Spawned, TaskError};
 use xray_features::{Feature, FeatureError};
 
 use crate::{
@@ -30,6 +33,9 @@ use crate::{
     grpc,
     server::OutboundHandlerRegistry,
 };
+
+/// 关闭等待后台 gRPC serve task 终止的默认预算（GH #491，对齐默认停机预算）。
+const COMMANDER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -268,6 +274,12 @@ pub struct Commander {
     /// B6（bd t975）：gRPC serve 任务唯一托管口（坑约束 5）。scope 随 Commander
     /// drop 兜底 abort；显式停机仍走 close() 的 handle.abort()（语义不变）。
     fx: Arc<FxScope>,
+    /// 当前一代 gRPC serve task 的优雅停机信号（GH #491）：同步 close 只发信号
+    /// 请求停止；终局等待由 [`Self::close_async`] / `Instance::close_async` 负责。
+    serve_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// 已请求停止、等待终局确认的 serve task 句柄（GH #491）：同步 close 入槽
+    /// 不阻塞，`close_async` 取出做有界 await。
+    stopped_task: Mutex<Option<Spawned<()>>>,
     /// 可选的 StatsService gRPC 后端（注入后、且 `services` 声明了 StatsService
     /// 时注册到 tonic server）。`RwLock` 支持上层在 `Arc<Commander>` 上注入。
     stats_service: RwLock<Option<Arc<dyn xray_app_stats::command::StatsService>>>,
@@ -312,6 +324,8 @@ impl Commander {
             lifecycle: Mutex::new(()),
             handler_registry: Arc::new(OutboundHandlerRegistry::new()),
             grpc_task: Mutex::new(None),
+            serve_shutdown: Mutex::new(None),
+            stopped_task: Mutex::new(None),
             fx: Arc::new(FxScope::new()),
             stats_service: RwLock::new(None),
             routing_service: RwLock::new(None),
@@ -495,11 +509,19 @@ impl Commander {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.running.store(false, Ordering::SeqCst);
-                if let Err(teardown) = self.teardown() {
-                    log_error(format!(
+                match self.teardown() {
+                    Ok(Some(handle)) => {
+                        // 启动失败无异步等待者：显式取消兜底，并留待后续 close_async 确认。
+                        handle.abort();
+                        if let Some(previous) = self.stopped_task.lock().replace(handle) {
+                            previous.abort();
+                        }
+                    },
+                    Ok(None) => {},
+                    Err(teardown) => log_error(format!(
                         "commander start rollback hit an error (tag=`{}`): {teardown}",
                         self.tag
-                    ));
+                    )),
                 }
                 Err(err)
             },
@@ -602,6 +624,7 @@ impl Commander {
             observatory,
         );
 
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         match self.listen.as_deref().map(grpc::parse_listen_spec) {
             // TCP listen 模式
             Some(Ok(grpc::ListenSpec::Tcp(addr))) => {
@@ -631,15 +654,20 @@ impl Commander {
                     }
                 })?;
                 tracing::info!("commander gRPC server listening on {addr} (tag=`{}`)", self.tag);
-                // 闸关不可达：内部 scope 无 close 调用（停机走 close() 的 handle.abort）。
+                // 优雅停机信号（GH #491）：close 发信号停 accept；终局确认走 close_async。
+                let shutdown = async move {
+                    let mut rx = shutdown_rx;
+                    let _ = rx.wait_for(|stopped| *stopped).await;
+                };
                 let handle = self
                     .fx
                     .spawn_tracked(async move {
                         if let Err(e) = router
-                            .serve_with_incoming(
+                            .serve_with_incoming_shutdown(
                                 tonic::codegen::tokio_stream::wrappers::TcpListenerStream::new(
                                     listener,
                                 ),
+                                shutdown,
                             )
                             .await
                         {
@@ -647,6 +675,7 @@ impl Commander {
                         }
                     })
                     .expect("internal FxScope is never closed");
+                *self.serve_shutdown.lock() = Some(shutdown_tx);
                 *self.grpc_task.lock() = Some(handle);
                 Ok(())
             },
@@ -670,15 +699,19 @@ impl Commander {
                     "commander gRPC server listening on unix:{path} (tag=`{}`)",
                     self.tag
                 );
-                // 闸关不可达：内部 scope 无 close 调用（停机走 close() 的 handle.abort）。
+                let shutdown = async move {
+                    let mut rx = shutdown_rx;
+                    let _ = rx.wait_for(|stopped| *stopped).await;
+                };
                 let handle = self
                     .fx
                     .spawn_tracked(async move {
                         if let Err(e) = router
-                            .serve_with_incoming(
+                            .serve_with_incoming_shutdown(
                                 tonic::codegen::tokio_stream::wrappers::UnixListenerStream::new(
                                     listener,
                                 ),
+                                shutdown,
                             )
                             .await
                         {
@@ -691,6 +724,7 @@ impl Commander {
                         }
                     })
                     .expect("internal FxScope is never closed");
+                *self.serve_shutdown.lock() = Some(shutdown_tx);
                 *self.grpc_task.lock() = Some(handle);
                 Ok(())
             },
@@ -730,16 +764,22 @@ impl Commander {
                     "commander gRPC server serving via outbound handler (tag=`{}`)",
                     self.tag
                 );
-                // 闸关不可达：内部 scope 无 close 调用（停机走 close() 的 handle.abort）。
+                let shutdown = async move {
+                    let mut rx = shutdown_rx;
+                    let _ = rx.wait_for(|stopped| *stopped).await;
+                };
                 let handle = self
                     .fx
                     .spawn_tracked(async move {
-                        if let Err(e) = router.serve_with_incoming(incoming).await {
+                        if let Err(e) =
+                            router.serve_with_incoming_shutdown(incoming, shutdown).await
+                        {
                             tracing::error!("commander gRPC server exited with error: {e}");
                         }
                     })
                     .expect("internal FxScope is never closed");
                 *self.outbound_listener.write() = Some(listener);
+                *self.serve_shutdown.lock() = Some(shutdown_tx);
                 *self.grpc_task.lock() = Some(handle);
                 Ok(())
             },
@@ -747,9 +787,12 @@ impl Commander {
     }
 
     /// 拆除本代 start 创建的资源（`close` 与 start 失败回滚共用，GH #696）。
-    fn teardown(&self) -> Result<(), CommanderError> {
+    ///
+    /// 返回刚请求停止、尚未确认终局的 serve task 句柄（GH #491）：同步路径
+    /// 只发优雅停机信号并归还资源；终局确认留给 `close_async` 有界 await。
+    fn teardown(&self) -> Result<Option<Spawned<()>>, CommanderError> {
         // unix：同步回收本 listener 创建的文件系统 socket 路径（Go
-        // `net.UnixListener` unlink-on-close，GH #585）；先于 abort 确保 close
+        // `net.UnixListener` unlink-on-close，GH #585）；先于等待终止确保 close
         // 返回时路径已消失、原地可立即重绑。
         #[cfg(unix)]
         if let Some(socket) = self.unix_socket.lock().take() {
@@ -765,18 +808,24 @@ impl Commander {
         if let Some(listener) = self.outbound_listener.write().take() {
             listener.close()?;
         }
-        // abort 后台 gRPC serve task。
-        if let Some(handle) = self.grpc_task.lock().take() {
-            handle.abort();
-            tracing::info!("commander gRPC server stopped (tag=`{}`)", self.tag);
+        // 确定性停机序：先关 outbound listener（拒新）→ 发 tonic 优雅停机信号
+        // → 句柄交回调用方 await（超时由 close_async 走 abort 兜底）。
+        if let Some(shutdown) = self.serve_shutdown.lock().take() {
+            let _ = shutdown.send(true);
         }
-        Ok(())
+        let handle = self.grpc_task.lock().take();
+        if handle.is_some() {
+            tracing::info!("commander gRPC server stop requested (tag=`{}`)", self.tag);
+        }
+        Ok(handle)
     }
 
-    /// 关闭 Commander。对应 Go `Commander.Close()`。
+    /// 关闭 Commander（同步）。对应 Go `Commander.Close()` 的“请求停止”半段。
     ///
-    /// 标记 running=false，关闭 outbound listener（终止 accept stream → serve
-    /// 循环退出），abort 后台 gRPC serve task。
+    /// 标记 running=false、关闭 outbound listener、发优雅停机信号；不阻塞等待
+    /// 后台 gRPC serve task 终止（同步 `Feature::close` 在 current_thread
+    /// runtime 内无法阻塞等待，否则自锁）。终局回执走 [`Self::close_async`] /
+    /// `Instance::close_async` 的 async drain 段（GH #491）。
     pub fn close(&self) -> Result<(), CommanderError> {
         let _lifecycle = self.lifecycle.lock();
         let was_running =
@@ -785,9 +834,55 @@ impl Commander {
             log_warning("commander not running, close is no-op");
             return Ok(());
         }
-        self.teardown()?;
+        if let Some(handle) = self.teardown()? {
+            if let Some(previous) = self.stopped_task.lock().replace(handle) {
+                // 上一代也尚未确认终局：显式取消请求（仍不阻塞）。
+                previous.abort();
+            }
+        }
         tracing::info!("commander closed (tag=`{}`)", self.tag);
         Ok(())
+    }
+
+    /// 关闭 Commander 并等待后台 gRPC serve task 有界终止（GH #491）。
+    ///
+    /// 流程：发停机信号 → 优雅期等待 task 结束 → 超时则 abort 兜底 → 再确认
+    /// task future 真正 drop（`fx.in_flight()==0`）。返回 `Ok` 时 listener/
+    /// socket 已释放，可立即在同地址重启；超时未确认终止返回
+    /// [`CommanderError::CloseTimeout`]（不把未终止报成关闭成功）。
+    pub async fn close_async(&self) -> Result<(), CommanderError> {
+        if self.running() {
+            self.close()?;
+        }
+        let Some(handle) = self.stopped_task.lock().take() else {
+            return Ok(());
+        };
+        match handle.join_timeout(COMMANDER_CLOSE_TIMEOUT).await {
+            Ok(()) | Err(TaskError::Cancelled) => Ok(()),
+            Err(TaskError::Panicked(msg)) => {
+                log_error(format!(
+                    "commander gRPC server task panicked while stopping (tag=`{}`): {msg}",
+                    self.tag
+                ));
+                Ok(())
+            },
+            Err(TaskError::TimedOut) => {
+                // join_timeout 已请求 abort；再绑定等待 in_flight 归零才算终局。
+                let wait_aborted = async {
+                    while self.fx.in_flight() != 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                if tokio::time::timeout(COMMANDER_CLOSE_TIMEOUT, wait_aborted).await.is_err() {
+                    return Err(CommanderError::CloseTimeout(COMMANDER_CLOSE_TIMEOUT));
+                }
+                log_warning(format!(
+                    "commander gRPC graceful shutdown timed out; serve task aborted (tag=`{}`)",
+                    self.tag
+                ));
+                Ok(())
+            },
+        }
     }
 }
 
@@ -1903,5 +1998,63 @@ mod tests {
         other.close().unwrap();
         wait_serve_tasks_reaped(&second).await;
         wait_serve_tasks_reaped(&other).await;
+    }
+
+    // ===== GH #491：close_async 等待 serve task 终局后可同地址重启 =====
+
+    /// 异步关闭返回时 serve task 必须已真正终止（listener 释放）：同 TCP 地址
+    /// 立即重启/连接多轮不碰撞、不残留任务。
+    #[tokio::test]
+    async fn close_async_awaits_serve_task_and_allows_same_addr_restart() {
+        use xray_features::Feature as _;
+
+        let (port, commander) = start_commander_retrying(|port| {
+            Commander::new("api", Some(format!("127.0.0.1:{port}")))
+        })
+        .await;
+        for round in 0..3 {
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: connect: {e}"));
+            commander.close_async().await.expect("close_async waits serve task");
+            assert!(!commander.running());
+            assert_eq!(
+                commander.fx.in_flight(),
+                0,
+                "round {round}: serve task must be terminal before close_async returns"
+            );
+            assert!(commander.grpc_task.lock().is_none());
+            assert!(commander.stopped_task.lock().is_none());
+            if round < 2 {
+                commander.start().expect("restart on same listen address after close_async");
+            }
+        }
+    }
+
+    /// GH #491（unix）：close_async 等待 serve task 终局，socket 路径已清理、
+    /// 同一路径可立即重新绑定。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_close_async_allows_immediate_rebind() {
+        use xray_features::Feature as _;
+
+        let dir = std::env::temp_dir().join(format!("xray-commander-491-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let commander = Commander::new("api", Some(path_str.clone()));
+        commander.start().expect("first unix start");
+        tokio::net::UnixStream::connect(&path).await.expect("first listener reachable");
+        commander.close_async().await.expect("close_async waits serve task");
+        assert!(!path.exists(), "close_async must remove owned socket path");
+        assert_eq!(commander.fx.in_flight(), 0);
+
+        commander.start().expect("immediate rebind on same unix path");
+        tokio::net::UnixStream::connect(&path).await.expect("second listener reachable");
+        commander.close_async().await.expect("second close_async");
+        assert!(!path.exists(), "second close_async must remove socket path");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

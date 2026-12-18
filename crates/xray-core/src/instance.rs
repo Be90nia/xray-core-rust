@@ -456,8 +456,18 @@ impl Instance {
     /// 超时/panic/未确认终止显式并入 `CloseFailed`（禁把未排空报成 Stopped）。
     pub async fn close_async(&mut self) -> Result<()> {
         let (was_running, mut result, dns_scopes) = self.begin_close();
-        if !was_running && dns_scopes.iter().all(|scope| scope.in_flight() == 0) {
-            return Ok(());
+        // GH #491：Commander 的 gRPC serve task 由 Feature::close 请求停止，
+        // 终局回执在 async drain 段有界等待（同步 Feature::close 不阻塞）。
+        let features: Vec<Arc<dyn Feature>> = self.features().to_vec();
+        for feat in &features {
+            let any: &dyn std::any::Any = feat.as_ref();
+            if let Some(commander) = any.downcast_ref::<xray_app_commander::Commander>()
+                && let Err(err) = commander.close_async().await
+                && result.is_ok()
+            {
+                result =
+                    Err(FeatureError::CloseFailed { name: "commander", message: err.to_string() });
+            }
         }
         if let Err(err) = drain_dns_scopes(dns_scopes, DNS_DRAIN_TIMEOUT).await
             && result.is_ok()
@@ -1997,6 +2007,32 @@ mod tests {
                 drop(dns_b);
             }
         }
+    }
+
+    /// GH #491：Instance::close_async 等待 Commander gRPC serve task 终止后返回
+    /// （同步 Feature::close 只请求停止，异步 drain 段补齐终局回执）。
+    #[tokio::test]
+    async fn close_async_awaits_commander_serve_task() {
+        use std::sync::Arc;
+
+        let port = xray_common::testing::pick_free_ports(1).await[0];
+        let commander =
+            Arc::new(xray_app_commander::Commander::new("api", Some(format!("127.0.0.1:{port}"))));
+        let mut inst = Instance::new();
+        inst.add_feature(Arc::clone(&commander)).expect("register commander feature");
+        inst.start().expect("instance start");
+        assert!(commander.running());
+        let _ = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("commander must be listening");
+        inst.close_async().await.expect("instance close_async");
+        assert!(!commander.running(), "feature close marks commander stopped");
+        let rebound = tokio::net::TcpListener::bind(("127.0.0.1", port)).await;
+        assert!(
+            rebound.is_ok(),
+            "commander listener must be released before close_async returns: {:?}",
+            rebound.err()
+        );
     }
 }
 

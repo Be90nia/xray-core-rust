@@ -2,6 +2,8 @@
 //!
 //! 对应 Go `app/commander/` 各 `errors.New("...")` 与 grpc 启动错误的具体化。
 
+use std::time::Duration;
+
 use thiserror::Error;
 
 /// Commander 错误。
@@ -30,6 +32,11 @@ pub enum CommanderError {
     /// Commander 已关闭，操作不允许。
     #[error("commander closed")]
     Closed,
+
+    /// 异步关闭等待后台 gRPC serve task 终止超时（GH #491）：未确认终止，
+    /// 不能报告为已关闭。
+    #[error("commander close timed out waiting for gRPC serve task termination after {0:?}")]
+    CloseTimeout(Duration),
 
     /// 注册器（registrar）操作错误。来自 [`GrpcServerRegistrar`](crate::GrpcServerRegistrar) 实现。
     #[error("registrar error: {0}")]
@@ -105,6 +112,15 @@ mod tests {
     fn error_display_closed() {
         let e = CommanderError::Closed;
         assert_eq!(e.to_string(), "commander closed");
+    }
+
+    #[test]
+    fn error_display_close_timeout() {
+        let e = CommanderError::CloseTimeout(Duration::from_secs(5));
+        assert_eq!(
+            e.to_string(),
+            "commander close timed out waiting for gRPC serve task termination after 5s"
+        );
     }
 
     #[test]
