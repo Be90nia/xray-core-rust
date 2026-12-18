@@ -129,6 +129,49 @@ fn has_geodata_file(dir: &std::path::Path) -> bool {
     dir.join("geoip.dat").is_file() || dir.join("geosite.dat").is_file()
 }
 
+/// geodata 候选目录（按优先级，供按文件解析用）。
+fn geodata_candidate_dirs() -> Vec<PathBuf> {
+    let base = asset_env_dir();
+    #[cfg(windows)]
+    {
+        let mut dirs = vec![base.clone()];
+        // v2rayN 布局 `bin/xray/xray.exe` + `bin/*.dat`（同 `get_asset_dir`）。
+        if let Some(parent) = base.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+        dirs
+    }
+    #[cfg(not(windows))]
+    {
+        vec![
+            base,
+            PathBuf::from("/usr/local/share/xray"),
+            PathBuf::from("/usr/share/xray"),
+            PathBuf::from("/opt/share/xray"),
+        ]
+    }
+}
+
+/// 按文件名逐文件解析 geodata 资产路径（GH #419，对齐 Go
+/// `GetAssetLocation(file)`）：候选目录顺序固定，返回首个真实存在的文件；
+/// 都不存在时回落 env/exe 目录拼接结果（由调用方报错）。
+pub fn get_geodata_asset_location(file: &str) -> PathBuf {
+    let base = asset_env_dir();
+    for dir in geodata_candidate_dirs() {
+        let p = dir.join(file);
+        if p.is_file() {
+            return p;
+        }
+    }
+    base.join(file)
+}
+
+/// 解析 geodata 文件路径：注入的自定义目录原样使用；默认资产目录
+/// （`get_asset_dir()`）走按文件回退解析（GH #419）。
+pub fn resolve_geodata_file(datadir: &std::path::Path, file: &str) -> PathBuf {
+    if datadir == get_asset_dir() { get_geodata_asset_location(file) } else { datadir.join(file) }
+}
+
 /// 首个含 geodata 文件的候选目录（探测顺序即优先级）。
 fn first_geodata_dir(candidates: &[PathBuf]) -> Option<&PathBuf> {
     candidates.iter().find(|d| has_geodata_file(d))
@@ -267,6 +310,68 @@ mod tests {
                 assert_eq!(get_asset_dir(), executable_dir());
             }
         }
+    }
+
+    /// GH #419：按文件解析（Go GetAssetLocation）+ 独立 env 优先级，两文件可
+    /// 落在不同候选目录。
+    #[test]
+    fn geodata_asset_location_resolves_per_file() {
+        let _g = ENV_LOCK.lock();
+        const NAME: &str = "xray.location.asset";
+        const ALT: &str = "XRAY_LOCATION_ASSET";
+        let saved = (std::env::var_os(NAME), std::env::var_os(ALT));
+        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: 测试持进程级 env 锁
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var(NAME, v),
+                        None => std::env::remove_var(NAME),
+                    }
+                    match self.1.take() {
+                        Some(v) => std::env::set_var(ALT, v),
+                        None => std::env::remove_var(ALT),
+                    }
+                }
+            }
+        }
+        let root = std::env::temp_dir().join(format!("xray-per-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let first = root.join("child");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("geoip.dat"), b"x").unwrap();
+        #[cfg(windows)]
+        {
+            // Windows 候选 = env 目录 + 父目录（v2rayN 布局）
+            std::fs::write(root.join("geosite.dat"), b"y").unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::write(first.join("geosite.dat"), b"y").unwrap();
+        }
+        // SAFETY: 持 env 锁
+        unsafe {
+            std::env::remove_var(NAME);
+            std::env::set_var(ALT, first.to_str().unwrap());
+        }
+        let _restore = Restore(saved.0, saved.1);
+        let dir = get_asset_dir();
+        assert_eq!(dir, first, "first candidate with any dat");
+        assert_eq!(resolve_geodata_file(&dir, "geoip.dat"), first.join("geoip.dat"));
+        #[cfg(windows)]
+        assert_eq!(
+            resolve_geodata_file(&dir, "geosite.dat"),
+            root.join("geosite.dat"),
+            "per-file fallback to second candidate"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(resolve_geodata_file(&dir, "geosite.dat"), first.join("geosite.dat"));
+        // 自定义目录不走全局回退
+        let custom = root.join("custom");
+        std::fs::create_dir_all(&custom).unwrap();
+        assert_eq!(resolve_geodata_file(&custom, "geosite.dat"), custom.join("geosite.dat"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

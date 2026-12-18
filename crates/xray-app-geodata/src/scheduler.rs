@@ -21,10 +21,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    thread::ThreadId,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use skeleton::clock::{Clock, SystemClock};
 use std_ext::scheduler::{Closed, Scheduler as UdfScheduler, TaskHandle, WorkerHandle};
 
@@ -41,8 +42,8 @@ use crate::{
 pub struct CronScheduler {
     /// udf 执行面：`after` 排程 + 驱动线程 + panic 隔离（`close`/`panic_count`）。
     inner: Mutex<Arc<UdfScheduler>>,
-    /// 驱动线程句柄（惰性；Drop = detach，线程退出由 close 语义承担）。
-    worker: Mutex<Option<WorkerHandle>>,
+    /// 驱动线程句柄（惰性；由活跃归零的 cancel 负责 join，GH #390）。
+    worker: Arc<Mutex<Option<WorkerHandle>>>,
     /// 活跃 cron 链计数：归零 → close 执行面。
     active: Arc<AtomicUsize>,
     /// 713x6：cron 挂钟时间源（计算下一触发槽）；生产 `SystemClock`。
@@ -54,7 +55,7 @@ impl CronScheduler {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(Arc::new(UdfScheduler::new(Arc::new(SystemClock)))),
-            worker: Mutex::new(None),
+            worker: Arc::new(Mutex::new(None)),
             active: Arc::new(AtomicUsize::new(0)),
             clock: Arc::new(SystemClock),
         }
@@ -65,7 +66,7 @@ impl CronScheduler {
     pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         Self {
             inner: Mutex::new(Arc::new(UdfScheduler::new(Arc::clone(&clock)))),
-            worker: Mutex::new(None),
+            worker: Arc::new(Mutex::new(None)),
             active: Arc::new(AtomicUsize::new(0)),
             clock,
         }
@@ -102,11 +103,13 @@ impl CronScheduler {
             inner,
             table,
             cb: Arc::new(callback),
-            gate: AtomicBool::new(false),
+            state: Mutex::new(TaskExecState { cancelled: false, running: false, cb_thread: None }),
+            state_cv: Condvar::new(),
             current: Mutex::new(None),
             ended: AtomicBool::new(false),
             active: Arc::clone(&self.active),
             clock: Arc::clone(&self.clock),
+            worker: Arc::clone(&self.worker),
         });
         match task.arm() {
             Ok(()) => Ok(ScheduleHandle::new(move || task.cancel())),
@@ -141,7 +144,12 @@ impl CronScheduler {
         let mut worker = self.worker.lock();
         if inner.is_closed() || worker.is_none() {
             if inner.is_closed() {
-                *inner = Arc::new(UdfScheduler::new(Arc::new(SystemClock)));
+                // GH #416: rebuild with the injected clock, never SystemClock.
+                *inner = Arc::new(UdfScheduler::new(Arc::clone(&self.clock)));
+            }
+            // GH #390：旧 worker 已关闸；替换前 join，避免遗留 detached 线程。
+            if let Some(old) = worker.take() {
+                old.join();
             }
             *worker = Some(inner.spawn_worker());
         }
@@ -166,13 +174,20 @@ impl Scheduler for CronScheduler {
     }
 }
 
-/// 一条 cron 的 after 重臂链状态（cancel 线性化点 = `gate`）。
+/// 回调执行闸状态（GH #390）：cancel 与回调进入在同一把锁下线性化。
+struct TaskExecState {
+    cancelled: bool,
+    running: bool,
+    cb_thread: Option<ThreadId>,
+}
+
+/// 一条 cron 的 after 重臂链状态（cancel 线性化点 = `state.cancelled`）。
 struct CronTask {
     inner: Arc<UdfScheduler>,
     table: CronSchedule,
     cb: Arc<dyn Fn() + Send + Sync>,
-    /// cancel 闸：置位后点火不执行、不再重臂。
-    gate: AtomicBool,
+    state: Mutex<TaskExecState>,
+    state_cv: Condvar,
     /// 当前挂账的 udf 句柄（cancel 时同步取消，免等到期幽灵点火）。
     current: Mutex<Option<TaskHandle>>,
     /// 链终态幂等闸：cancel / 关闸竞态下 `end` 只生效一次。
@@ -181,26 +196,40 @@ struct CronTask {
     active: Arc<AtomicUsize>,
     /// 713x6：重臂计算下一触发槽的挂钟源（与所属 CronScheduler 同钟）。
     clock: Arc<dyn Clock>,
+    /// 共享驱动线程句柄（活跃归零时由 cancel 侧 join）。
+    worker: Arc<Mutex<Option<WorkerHandle>>>,
 }
 
 impl CronTask {
     /// 重臂：算下一槽 → udf `after` 挂起；点火后自续。执行面已关闸 → Err。
     fn arm(self: &Arc<Self>) -> Result<(), Closed> {
-        if self.gate.load(Ordering::Acquire) {
+        if self.state.lock().cancelled {
             return Ok(());
         }
         // 713x6：下一触发槽计算取自注入时钟。
         let Ok(delay) = compute_next_fire_at(&self.table, self.clock.now_system()) else {
             // parse 已验证过，实际不可达；防御性终止链（对齐旧线程 `return`）。
-            self.end();
+            let _ = self.end();
             return Ok(());
         };
         let next = Arc::clone(self);
         match self.inner.after(delay, move || {
-            if next.gate.load(Ordering::Acquire) {
-                return; // cancel 后的幽灵点火：不执行、不重臂
+            // 回调准入闸：cancel 置位后不接受新回调；正在跑的回调由 cancel 等待。
+            {
+                let mut st = next.state.lock();
+                if st.cancelled {
+                    return;
+                }
+                st.running = true;
+                st.cb_thread = Some(std::thread::current().id());
             }
             (next.cb)();
+            {
+                let mut st = next.state.lock();
+                st.running = false;
+                st.cb_thread = None;
+                next.state_cv.notify_all();
+            }
             // 重臂失败只会是执行面已关闸（活跃归零后重启重建，见 ensure_worker），
             // 幽灵链直接终止（end 幂等，不重复计数）。
             let _ = next.arm();
@@ -210,28 +239,49 @@ impl CronTask {
                 Ok(())
             },
             Err(err) => {
-                self.end();
+                let _ = self.end();
                 Err(err)
             },
         }
     }
 
+    /// cancel-and-join（GH #390）：封回调准入 → 等在途回调（自回调线程重入
+    /// 时不等待、不 join，避免自等死锁）→ 活跃归零时 close + join 驱动线程。
     fn cancel(&self) {
-        self.gate.store(true, Ordering::Release);
+        let current_thread = std::thread::current().id();
+        let reentrant = {
+            let mut st = self.state.lock();
+            st.cancelled = true;
+            st.running && st.cb_thread == Some(current_thread)
+        };
         if let Some(handle) = self.current.lock().take() {
             handle.cancel();
         }
-        self.end();
+        if !reentrant {
+            let mut st = self.state.lock();
+            while st.running {
+                self.state_cv.wait(&mut st);
+            }
+        }
+        let closed = self.end();
+        if closed && !reentrant {
+            if let Some(worker) = self.worker.lock().take() {
+                worker.join();
+            }
+        }
     }
 
-    /// 链终止（cancel / 不可重臂 / 关闸）：活跃归零时 close 执行面
-    /// （驱动线程退出，对齐旧「cancel 即线程退出」）。
-    fn end(&self) {
+    /// 链终止（cancel / 不可重臂 / 关闸）：活跃归零时 close 执行面，返回是否
+    /// 由本次调用触发关闸（驱动线程由 cancel 侧 join）。
+    fn end(&self) -> bool {
         if self.ended.swap(true, Ordering::AcqRel) {
-            return;
+            return false;
         }
         if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.inner.close();
+            true
+        } else {
+            false
         }
     }
 }
@@ -269,19 +319,129 @@ impl TestScheduleHandle {
 /// 执行面时修复：udf `after` 链继承旧计算会把自旋变成 condvar 连醒）。
 fn compute_next_fire_at(sched: &CronSchedule, now: SystemTime) -> Result<Duration, GeodataError> {
     let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = dur.as_secs();
-    let mut t = UNIX_EPOCH + Duration::from_secs(secs - secs % 60 + 60);
-    // cron 周=任意 + 日=任意 → 最长间隔 1 年 1 天，搜索上限取 1 年的分界数。
-    for _ in 0..(60 * 24 * 366) {
-        if sched.matches(t) {
-            // 起点恒严格大于 now 且只增不减，duration_since 不会失败。
-            return t
-                .duration_since(now)
-                .map_err(|_| GeodataError::InvalidCron("search start precedes now".into()));
-        }
-        t += Duration::from_secs(60);
+    // GH #394：@every = 固定间隔（Go ConstantDelaySchedule.Next：now + delay - nanosecond）。
+    if let Some(delay) = sched.every {
+        let subsec = Duration::from_nanos(u64::from(dur.subsec_nanos()));
+        return Ok(delay - subsec);
     }
-    Err(GeodataError::InvalidCron("no fire within 1 year".into()))
+    let secs = dur.as_secs();
+    let start = secs - secs % 60 + 60;
+    let days = (start / 86_400) as i64;
+    let mut minute = ((start / 60) % 60) as u32;
+    let mut hour = ((start / 3600) % 24) as u32;
+    let (mut year, mut month, mut day) = civil_from_days(days);
+    let year_limit = year + 5;
+
+    // GH #411：robfig SpecSchedule.Next 的五年来界 + 按字段推进（而非逐分钟扫描）。
+    'search: loop {
+        if year > year_limit {
+            return Err(GeodataError::InvalidCron("no fire within 5 years".into()));
+        }
+        // 月
+        while !sched.month.contains(month) {
+            month += 1;
+            day = 1;
+            hour = 0;
+            minute = 0;
+            if month > 12 {
+                month = 1;
+                year += 1;
+                if year > year_limit {
+                    return Err(GeodataError::InvalidCron("no fire within 5 years".into()));
+                }
+            }
+        }
+        // 日
+        while !sched.day_matches(year, month, day) {
+            day += 1;
+            hour = 0;
+            minute = 0;
+            if day > days_in_month(year, month) {
+                day = 1;
+                month += 1;
+                if month > 12 {
+                    month = 1;
+                    year += 1;
+                }
+                // 月/年翻转后回到搜索顶：重查年上限与月份（防 Feb 30 无限循环）。
+                continue 'search;
+            }
+        }
+        // 时
+        while !sched.hour.contains(hour) {
+            hour += 1;
+            minute = 0;
+            if hour > 23 {
+                hour = 0;
+                day += 1;
+                if day > days_in_month(year, month) {
+                    day = 1;
+                    month += 1;
+                    if month > 12 {
+                        month = 1;
+                        year += 1;
+                    }
+                }
+                continue 'search;
+            }
+        }
+        // 分
+        while !sched.minute.contains(minute) {
+            minute += 1;
+            if minute > 59 {
+                minute = 0;
+                hour += 1;
+                if hour > 23 {
+                    hour = 0;
+                    day += 1;
+                    if day > days_in_month(year, month) {
+                        day = 1;
+                        month += 1;
+                        if month > 12 {
+                            month = 1;
+                            year += 1;
+                        }
+                    }
+                }
+                continue 'search;
+            }
+        }
+        let days = days_from_civil(year, month, day);
+        let candidate = days
+            .checked_mul(86_400)
+            .and_then(|s| s.checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60))
+            .and_then(|s| u64::try_from(s).ok())
+            .ok_or_else(|| GeodataError::InvalidCron("next fire out of range".into()))?;
+        let t = UNIX_EPOCH + Duration::from_secs(candidate);
+        return t
+            .duration_since(now)
+            .map_err(|_| GeodataError::InvalidCron("search start precedes now".into()));
+    }
+}
+
+/// 公历 `(year, month, day)` → days since 1970-01-01（`civil_from_days` 的逆）。
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 31,
+    }
 }
 
 /// days since 1970-01-01 → 公历 `(year, month, day)`。
@@ -302,7 +462,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y + i64::from(m <= 2), m, d)
 }
 
-/// 解析后的 cron 调度表（5 field: 分 时 日 月 周）。
+/// 解析后的 cron 调度表（5 field: 分 时 日 月 周；或 `@every` 固定间隔）。
 struct CronSchedule {
     minute: Field,
     hour: Field,
@@ -313,28 +473,34 @@ struct CronSchedule {
     day_star: bool,
     /// 周字段含 Go `starBit`。
     weekday_star: bool,
+    /// `@every <duration>`：固定间隔（None = 日历调度）。
+    every: Option<Duration>,
 }
 
 impl CronSchedule {
+    fn day_matches(&self, year: i64, month: u32, day: u32) -> bool {
+        let weekday = (days_from_civil(year, month, day) + 4).rem_euclid(7) as u32;
+        // GH #392：日/周与 Go robfig `dayMatches` 对齐——任一侧含 star ⇒ AND，
+        // 两侧都受限 ⇒ OR（`0 0 1 * 0` = 每月 1 号 **或** 每周日）。
+        if self.day_star || self.weekday_star {
+            self.day.contains(day) && self.weekday.contains(weekday)
+        } else {
+            self.day.contains(day) || self.weekday.contains(weekday)
+        }
+    }
+
+    #[cfg(test)]
     fn matches(&self, t: SystemTime) -> bool {
         let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
         let secs = dur.as_secs();
         let minute = ((secs / 60) % 60) as u32;
         let hour = ((secs / 3600) % 24) as u32;
         let days = (secs / 86400) as i64;
-        let (_, month, day) = civil_from_days(days);
-        let weekday = (days + 4).rem_euclid(7) as u32; // 1970-01-01 是周四，0=周日
-        // GH #392：日/周与 Go robfig `dayMatches` 对齐——任一侧含 star ⇒ AND，
-        // 两侧都受限 ⇒ OR（`0 0 1 * 0` = 每月 1 号 **或** 每周日）。
-        let day_matches = if self.day_star || self.weekday_star {
-            self.day.contains(day) && self.weekday.contains(weekday)
-        } else {
-            self.day.contains(day) || self.weekday.contains(weekday)
-        };
+        let (year, month, day) = civil_from_days(days);
         self.minute.contains(minute)
             && self.hour.contains(hour)
             && self.month.contains(month)
-            && day_matches
+            && self.day_matches(year, month, day)
     }
 }
 
@@ -366,14 +532,6 @@ impl Field {
             self.values[i] = true;
         }
     }
-
-    fn set_step(&mut self, start: u32, step: u32) {
-        let mut v = start;
-        while v >= self.lo && (v - self.lo) < self.values.len() as u32 {
-            self.values[(v - self.lo) as usize] = true;
-            v += step;
-        }
-    }
 }
 
 fn parse_cron(expr: &str) -> Result<CronSchedule, GeodataError> {
@@ -381,20 +539,144 @@ fn parse_cron(expr: &str) -> Result<CronSchedule, GeodataError> {
     if expr.is_empty() {
         return Err(GeodataError::InvalidCron("empty expression".into()));
     }
+    // GH #394：robfig ParseStandard 描述符与 @every。
+    if expr.starts_with('@') {
+        let canonical = match expr {
+            "@yearly" | "@annually" => "0 0 1 1 *",
+            "@monthly" => "0 0 1 * *",
+            "@weekly" => "0 0 * * 0",
+            "@daily" | "@midnight" => "0 0 * * *",
+            "@hourly" => "0 * * * *",
+            _ => {
+                if let Some(dur_s) = expr.strip_prefix("@every ") {
+                    let total_ns = parse_go_duration(dur_s.trim())?;
+                    // Go geodata.go::New：`interval.Delay < time.Minute` 拒启。
+                    if total_ns < 60_000_000_000 {
+                        return Err(GeodataError::InvalidCron(
+                            "geodata cron interval must be at least 1 minute".into(),
+                        ));
+                    }
+                    let secs = u64::try_from(total_ns / 1_000_000_000)
+                        .map_err(|_| GeodataError::InvalidCron("duration overflow".into()))?;
+                    return Ok(CronSchedule {
+                        minute: Field::new(0, 59),
+                        hour: Field::new(0, 23),
+                        day: Field::new(1, 31),
+                        month: Field::new(1, 12),
+                        weekday: Field::new(0, 6),
+                        day_star: true,
+                        weekday_star: true,
+                        every: Some(Duration::from_secs(secs)),
+                    });
+                }
+                return Err(GeodataError::InvalidCron(format!("unrecognized descriptor: {expr}")));
+            },
+        };
+        return parse_cron(canonical);
+    }
     let parts: Vec<&str> = expr.split_whitespace().collect();
     if parts.len() != 5 {
         return Err(GeodataError::InvalidCron(format!("expected 5 fields, got {}", parts.len())));
     }
 
-    let minute = parse_field(parts[0], 0, 59)?;
-    let hour = parse_field(parts[1], 0, 23)?;
-    let day = parse_field(parts[2], 1, 31)?;
-    let month = parse_field(parts[3], 1, 12)?;
-    let weekday = parse_field(parts[4], 0, 6)?;
+    let minute = parse_field(parts[0], 0, 59, &[])?;
+    let hour = parse_field(parts[1], 0, 23, &[])?;
+    let day = parse_field(parts[2], 1, 31, &[])?;
+    let month = parse_field(parts[3], 1, 12, &MONTH_NAMES)?;
+    let weekday = parse_field(parts[4], 0, 6, &DOW_NAMES)?;
     let day_star = is_star_field(parts[2]);
     let weekday_star = is_star_field(parts[4]);
 
-    Ok(CronSchedule { minute, hour, day, month, weekday, day_star, weekday_star })
+    Ok(CronSchedule { minute, hour, day, month, weekday, day_star, weekday_star, every: None })
+}
+
+const MONTH_NAMES: [(&str, u32); 12] = [
+    ("jan", 1),
+    ("feb", 2),
+    ("mar", 3),
+    ("apr", 4),
+    ("may", 5),
+    ("jun", 6),
+    ("jul", 7),
+    ("aug", 8),
+    ("sep", 9),
+    ("oct", 10),
+    ("nov", 11),
+    ("dec", 12),
+];
+
+const DOW_NAMES: [(&str, u32); 7] =
+    [("sun", 0), ("mon", 1), ("tue", 2), ("wed", 3), ("thu", 4), ("fri", 5), ("sat", 6)];
+
+/// Go `time.ParseDuration` 兼容解析，返回总纳秒数（必须 >= 0）。
+fn parse_go_duration(input: &str) -> Result<i128, GeodataError> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(GeodataError::InvalidCron("empty duration".into()));
+    }
+    let (neg, mut rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    if rest.is_empty() {
+        return Err(GeodataError::InvalidCron(format!("invalid duration {input:?}")));
+    }
+    if rest == "0" {
+        return Ok(0);
+    }
+    let mut bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut total_ns: i128 = 0;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(GeodataError::InvalidCron(format!("invalid duration {input:?}")));
+        }
+        let num_str = &rest[num_start..i];
+        if num_str == "." || num_str.matches('.').count() > 1 {
+            return Err(GeodataError::InvalidCron(format!("invalid duration {input:?}")));
+        }
+        let unit_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_digit() && bytes[i] != b'.' {
+            i += 1;
+        }
+        let unit = &rest[unit_start..i];
+        let unit_ns: i128 = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
+            _ => return Err(GeodataError::InvalidCron(format!("invalid duration unit {unit:?}"))),
+        };
+        let (int_part, frac_part) = num_str.split_once('.').unwrap_or((num_str, ""));
+        let int_val: i128 = int_part
+            .parse()
+            .map_err(|_| GeodataError::InvalidCron(format!("invalid duration {input:?}")))?;
+        let mut frac_val: i128 = 0;
+        let mut scale: i128 = 1;
+        for b in frac_part.bytes() {
+            frac_val = frac_val * 10 + i128::from(b - b'0');
+            scale *= 10;
+        }
+        total_ns = total_ns
+            .checked_add(int_val * unit_ns + frac_val * unit_ns / scale)
+            .ok_or_else(|| GeodataError::InvalidCron("duration overflow".into()))?;
+        rest = &rest[i..];
+        bytes = rest.as_bytes();
+        i = 0;
+    }
+    if neg {
+        total_ns = -total_ns;
+    }
+    if total_ns < 0 {
+        return Err(GeodataError::InvalidCron(format!("negative duration {input:?}")));
+    }
+    Ok(total_ns)
 }
 
 /// 该字段是否含 Go robfig 的 `starBit`（parser.go `getRange`）：顶层项首字符
@@ -407,62 +689,67 @@ fn is_star_field(field: &str) -> bool {
     })
 }
 
-fn parse_field(s: &str, lo: u32, hi: u32) -> Result<Field, GeodataError> {
+fn parse_field(s: &str, lo: u32, hi: u32, names: &[(&str, u32)]) -> Result<Field, GeodataError> {
     let mut field = Field::new(lo, hi);
+    let parse_value = |expr: &str| -> Result<u32, GeodataError> {
+        if let Some(&(_, v)) = names.iter().find(|(n, _)| n.eq_ignore_ascii_case(expr)) {
+            return Ok(v);
+        }
+        expr.parse().map_err(|_| GeodataError::InvalidCron(format!("bad value: {expr}")))
+    };
     for part in s.split(',') {
-        if let Some((start_s, step_s)) = part.split_once('/') {
-            // */n or m-n/n or n
-            let step: u32 = step_s
-                .parse()
-                .map_err(|_| GeodataError::InvalidCron(format!("bad step: {step_s}")))?;
-            if step == 0 {
-                return Err(GeodataError::InvalidCron("step must be > 0".into()));
-            }
-            let start = if matches!(start_s, "*" | "?") {
-                lo
-            } else {
-                let v: u32 = start_s
-                    .parse()
-                    .map_err(|_| GeodataError::InvalidCron(format!("bad value: {start_s}")))?;
-                if v < lo || v > hi {
-                    return Err(GeodataError::InvalidCron(format!(
-                        "value {v} out of range [{lo},{hi}]"
-                    )));
-                }
-                v
-            };
-            field.set_step(start, step);
-        } else if matches!(part, "*" | "?") {
-            field.set_step(lo, 1);
+        let (range_expr, step_s) = match part.split_once('/') {
+            Some((r, st)) => (r, Some(st)),
+            None => (part, None),
+        };
+        if range_expr.matches('/').count() > 0 {
+            return Err(GeodataError::InvalidCron(format!("too many slashes: {part}")));
+        }
+        if range_expr.matches('-').count() > 1 {
+            return Err(GeodataError::InvalidCron(format!("too many hyphens: {part}")));
+        }
+        let is_star = matches!(range_expr, "*" | "?");
+        let single_digit = !range_expr.contains('-');
+        let (start, mut end) = if is_star {
+            (lo, hi)
+        } else if let Some((a_s, b_s)) = range_expr.split_once('-') {
+            (parse_value(a_s)?, parse_value(b_s)?)
         } else {
-            // 数字 或 数字-数字
-            if let Some((a_s, b_s)) = part.split_once('-') {
-                let a: u32 = a_s
-                    .parse()
-                    .map_err(|_| GeodataError::InvalidCron(format!("bad range start: {a_s}")))?;
-                let b: u32 = b_s
-                    .parse()
-                    .map_err(|_| GeodataError::InvalidCron(format!("bad range end: {b_s}")))?;
-                if a < lo || b > hi || a > b {
-                    return Err(GeodataError::InvalidCron(format!("bad range {a}-{b}")));
+            let v = parse_value(range_expr)?;
+            (v, v)
+        };
+        let step = match step_s {
+            None => 1,
+            Some(st) => {
+                let step: u32 =
+                    st.parse().map_err(|_| GeodataError::InvalidCron(format!("bad step: {st}")))?;
+                if step == 0 {
+                    return Err(GeodataError::InvalidCron("step must be > 0".into()));
                 }
-                for v in a..=b {
-                    field.set(v);
+                // Go getRange：单值 `N/step` 等价 `N-max/step`。
+                if single_digit {
+                    end = hi;
                 }
-            } else {
-                let v: u32 = part
-                    .parse()
-                    .map_err(|_| GeodataError::InvalidCron(format!("bad value: {part}")))?;
-                if v < lo || v > hi {
-                    return Err(GeodataError::InvalidCron(format!(
-                        "value {v} out of range [{lo},{hi}]"
-                    )));
-                }
-                field.set(v);
-            }
+                step
+            },
+        };
+        if start < lo {
+            return Err(GeodataError::InvalidCron(format!(
+                "value {start} out of range [{lo},{hi}]"
+            )));
+        }
+        if end > hi {
+            return Err(GeodataError::InvalidCron(format!("value {end} out of range [{lo},{hi}]")));
+        }
+        if start > end {
+            return Err(GeodataError::InvalidCron(format!("bad range {start}-{end}")));
+        }
+        let mut v = start;
+        while v <= end {
+            field.set(v);
+            v = v.saturating_add(step);
         }
     }
-    // ponytail: 不检查"全空"（如 "* *"）—— 容忍，反正 caller 用不到。
     Ok(field)
 }
 
@@ -681,6 +968,223 @@ mod tests {
         let h2 = sched
             .schedule("*/5 * * * *", Box::new(|| {}))
             .expect("reschedule after close must rebuild execution face");
+        h2.cancel();
+    }
+
+    /// GH #394：robfig ParseStandard 描述符与等价五字段表达式对齐；@every 与
+    /// Go duration 解析；非法/过小间隔在 parse 期拒绝。
+    #[test]
+    fn descriptors_and_every_match_robfig_parse_standard() {
+        for (desc, expr) in [
+            ("@yearly", "0 0 1 1 *"),
+            ("@annually", "0 0 1 1 *"),
+            ("@monthly", "0 0 1 * *"),
+            ("@weekly", "0 0 * * 0"),
+            ("@daily", "0 0 * * *"),
+            ("@midnight", "0 0 * * *"),
+            ("@hourly", "0 * * * *"),
+        ] {
+            let a = parse_cron(desc).unwrap_or_else(|e| panic!("{desc}: {e}"));
+            let b = parse_cron(expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            let t = at(0);
+            assert_eq!(
+                compute_next_fire_at(&a, t).unwrap(),
+                compute_next_fire_at(&b, t).unwrap(),
+                "{desc} must equal {expr}"
+            );
+        }
+        // @every 24h：now 在整秒 → 恰好 24h；非整秒 → 减去亚秒部分。
+        let s = parse_cron("@every 24h").unwrap();
+        assert_eq!(compute_next_fire_at(&s, at(0)).unwrap(), Duration::from_secs(86_400));
+        let s_half = compute_next_fire_at(&s, at(0) + Duration::from_millis(500)).unwrap();
+        assert_eq!(s_half, Duration::from_secs(86_400) - Duration::from_millis(500));
+        // 复合 Go duration：1h30m
+        let s2 = parse_cron("@every 1h30m").unwrap();
+        assert_eq!(compute_next_fire_at(&s2, at(0)).unwrap(), Duration::from_secs(5_400));
+        assert_eq!(
+            compute_next_fire_at(&s2, at(0) + Duration::from_millis(500)).unwrap(),
+            Duration::from_secs(5_400) - Duration::from_millis(500)
+        );
+        // 低于 Go 最小间隔 1 分钟 → 拒
+        assert!(parse_cron("@every 30s").is_err());
+        assert!(parse_cron("@every 500ms").is_err());
+        // 非法描述符/duration → 错误，不 panic
+        assert!(parse_cron("@bogus").is_err());
+        assert!(parse_cron("@every nonsense").is_err());
+        assert!(parse_cron("@every -5m").is_err());
+    }
+
+    /// GH #394 追加语法：JAN..DEC / SUN..SAT（大小写不敏感，含范围）+ `?`。
+    #[test]
+    fn month_and_weekday_names_parse() {
+        let s = parse_cron("0 0 ? * MON-FRI").unwrap();
+        assert!(!s.weekday.contains(0));
+        for d in 1..=5 {
+            assert!(s.weekday.contains(d));
+        }
+        assert!(!s.weekday.contains(6));
+        let s = parse_cron("0 0 1 JAN *").unwrap();
+        assert!(s.month.contains(1));
+        assert!(!s.month.contains(2));
+        let s = parse_cron("0 0 * * Sun").unwrap();
+        assert!(s.weekday.contains(0));
+        assert!(parse_cron("0 0 * * FUNDAY").is_err());
+        assert!(parse_cron("0 0 * FOO *").is_err());
+        // 范围/步长：JAN-MAR、MON-FRI/2
+        let s = parse_cron("0 0 * JAN-MAR *").unwrap();
+        assert!(s.month.contains(1) && s.month.contains(3) && !s.month.contains(4));
+        let s = parse_cron("0 0 * * MON-FRI/2").unwrap();
+        assert!(s.weekday.contains(1) && s.weekday.contains(3) && !s.weekday.contains(2));
+    }
+
+    /// GH #411：五年搜索窗口（robfig yearLimit=t.Year()+5）；稀疏闰日/2 月 30 日。
+    #[test]
+    fn sparse_schedule_searches_full_five_year_horizon() {
+        // 2028-03-01 00:00:00 UTC（刚过闰日）→ 下一个 2/29 是 2032-02-29。
+        let start = UNIX_EPOCH + Duration::from_secs(1_835_481_600);
+        let s = parse_cron("0 0 29 2 *").unwrap();
+        let delay = compute_next_fire_at(&s, start).unwrap();
+        let next = start + delay;
+        let secs = next.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+        assert_eq!((y, m, d), (2032, 2, 29), "next Feb 29 after 2028-03-01");
+        // 不可能日期：五年来界内无解 → Err（不是 panic/无限循环）。
+        let bad = parse_cron("0 0 30 2 *").unwrap();
+        assert!(compute_next_fire_at(&bad, start).is_err());
+    }
+
+    /// GH #390：sleep 中 cancel 及时 join；阻塞回调中 cancel 等到回调释放
+    /// 才返回；close 后不再有回调。
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试：验 cancel 返回耗时需墙钟计时，语义即耗时断言"
+    )]
+    fn cancel_joins_sleeping_worker_promptly() {
+        let sched = CronScheduler::new();
+        let h = sched.schedule("* * * * *", Box::new(|| {})).expect("schedule");
+        std::thread::sleep(Duration::from_millis(20));
+        let t0 = std::time::Instant::now();
+        h.cancel();
+        assert!(t0.elapsed() < Duration::from_secs(2), "join must be prompt: {:?}", t0.elapsed());
+    }
+
+    /// 内部测试缝隙：用任意 delay 构造 after 任务（绕过 1 分钟 cron 粒度）
+    /// 以便在 worker 线程上触发回调做 cancel-during-callback 测试。
+    fn schedule_after_for_test(
+        sched: &CronScheduler,
+        delay: Duration,
+        callback: Box<dyn Fn() + Send + Sync>,
+    ) -> ScheduleHandle {
+        let inner = sched.ensure_worker();
+        sched.active.fetch_add(1, Ordering::SeqCst);
+        let task = Arc::new(CronTask {
+            inner,
+            table: CronSchedule {
+                minute: Field::new(0, 59),
+                hour: Field::new(0, 23),
+                day: Field::new(1, 31),
+                month: Field::new(1, 12),
+                weekday: Field::new(0, 6),
+                day_star: true,
+                weekday_star: true,
+                every: Some(delay),
+            },
+            cb: Arc::new(callback),
+            state: Mutex::new(TaskExecState { cancelled: false, running: false, cb_thread: None }),
+            state_cv: Condvar::new(),
+            current: Mutex::new(None),
+            ended: AtomicBool::new(false),
+            active: Arc::clone(&sched.active),
+            clock: Arc::clone(&sched.clock),
+            worker: Arc::clone(&sched.worker),
+        });
+        task.arm().expect("arm");
+        ScheduleHandle::new(move || task.cancel())
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "测试：并发 cancel 需独立线程持 handle")]
+    fn cancel_waits_for_blocked_callback_and_joins_worker() {
+        let sched = Arc::new(CronScheduler::new());
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let cb_done = Arc::new(AtomicBool::new(false));
+        let s2 = Arc::clone(&started);
+        let r2 = Arc::clone(&release);
+        let d2 = Arc::clone(&cb_done);
+        let h = schedule_after_for_test(
+            &sched,
+            Duration::from_secs(1),
+            Box::new(move || {
+                *s2.0.lock() = true;
+                s2.1.notify_all();
+                let mut r = r2.0.lock();
+                while !*r {
+                    r2.1.wait(&mut r);
+                }
+                d2.store(true, Ordering::SeqCst);
+            }),
+        );
+        {
+            let mut st = started.0.lock();
+            while !*st {
+                started.1.wait(&mut st);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let c2 = Arc::clone(&cancelled);
+        let d3 = Arc::clone(&cb_done);
+        let joiner = std::thread::spawn(move || {
+            h.cancel();
+            // cancel 必须等回调结束后才返回
+            assert!(d3.load(Ordering::SeqCst), "cancel returned before callback finished");
+            c2.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !cancelled.load(Ordering::SeqCst),
+            "cancel must still be waiting on blocked callback"
+        );
+        *release.0.lock() = true;
+        release.1.notify_all();
+        joiner.join().unwrap();
+        assert!(cancelled.load(Ordering::SeqCst));
+        // worker 已被 join（handle 取走），重复 cancel 安全（new handle）
+        assert!(sched.worker.lock().is_none(), "worker must be joined and taken");
+    }
+
+    /// GH #416：close 重建执行面后仍使用注入时钟（以计数时钟验证 UdfScheduler
+    /// 的 now_instant 被调用；若回退 SystemClock 计数不增）。
+    #[test]
+    fn rebuild_preserves_injected_clock() {
+        struct CountingClock {
+            inner: Arc<MockClock>,
+            instants: Arc<AtomicUsize>,
+        }
+        impl Clock for CountingClock {
+            fn now_instant(&self) -> std::time::Instant {
+                self.instants.fetch_add(1, Ordering::SeqCst);
+                self.inner.now_instant()
+            }
+
+            fn now_system(&self) -> SystemTime {
+                self.inner.now_system()
+            }
+        }
+        let mock = Arc::new(MockClock::new());
+        let instants = Arc::new(AtomicUsize::new(0));
+        let clock: Arc<dyn Clock> =
+            Arc::new(CountingClock { inner: Arc::clone(&mock), instants: Arc::clone(&instants) });
+        let sched = CronScheduler::with_clock(clock);
+        let h1 = sched.schedule("* * * * *", Box::new(|| {})).expect("first");
+        h1.cancel();
+        let before = instants.load(Ordering::SeqCst);
+        let h2 = sched.schedule("*/5 * * * *", Box::new(|| {})).expect("rebuild");
+        assert!(
+            instants.load(Ordering::SeqCst) > before,
+            "rebuilt UdfScheduler must use injected clock (not SystemClock)"
+        );
         h2.cancel();
     }
 }
