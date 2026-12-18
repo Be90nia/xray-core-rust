@@ -3913,6 +3913,9 @@ pub struct InboundRuntime {
     /// 宿主 arm scope 登记表（bd a9xgp：Instance 建一份，经本件注入各 inbound
     /// arm 的 `PluginContext`；`Instance::close` 逆序显式关停全部 arm）。
     arm_scopes: Arc<xray_frame::ArmScopeRegistry>,
+    /// 本 Instance 的 MASQUE 认证闸登记表（GH #730）：masque proxy 入站登记 users
+    /// 闸，同 Instance 的 transport 形态 listener 逐请求解析；跨 Instance 互不可见。
+    masque_auth: Arc<xray_transport_masque::hub::MasqueAuthRegistry>,
     /// 已启动入站（tag → slot；xiuvr-3a：udf `BoundedRegistry` 承载——BTreeMap
     /// 确定序 = tag 升序，ListInbounds 顺序稳定；上界 fail-closed 不静默淘汰）。
     slots: parking_lot::RwLock<BoundedRegistry<String, InboundSlot>>,
@@ -3933,6 +3936,7 @@ impl InboundRuntime {
             policy,
             shutdown,
             arm_scopes,
+            masque_auth: Arc::new(xray_transport_masque::hub::MasqueAuthRegistry::new()),
             slots: parking_lot::RwLock::new(BoundedRegistry::new(
                 INBOUND_REGISTRY_CAP,
                 Eviction::Reject,
@@ -3943,6 +3947,12 @@ impl InboundRuntime {
     /// 宿主 arm scope 登记表（装配期接线 inbound arm `PluginContext` 用）。
     pub fn arm_scopes(&self) -> &Arc<xray_frame::ArmScopeRegistry> {
         &self.arm_scopes
+    }
+
+    /// 本 Instance 的 MASQUE 认证登记表（GH #730）：masque inbound 登记 users 闸，
+    /// transport 形态 listener 注入同一张表。
+    pub fn masque_auth(&self) -> &Arc<xray_transport_masque::hub::MasqueAuthRegistry> {
+        &self.masque_auth
     }
 
     /// 启动一个 inbound 并登记（配置期与 gRPC AddInbound 共用同一路径）。
@@ -5095,6 +5105,10 @@ pub(crate) fn inbound_udpmask(
 /// 由 transport hub 内部完成（grpc/ws hub 自带 accept_tls），上层 ConnHandler
 /// 收到的已是协议解包后的明文 conn。listener 移入 pending future 保活，
 /// shutdown abort 时随 task drop。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "参数为既有装配上下文原样下传（arm/tag/bind/settings/token/on_conn/api）"
+)]
 pub(crate) async fn spawn_transport_listener_inbound(
     arm: &Arc<PluginContext>,
     tag: &str,
@@ -5102,14 +5116,23 @@ pub(crate) async fn spawn_transport_listener_inbound(
     settings: xray_transport::dialer::StreamSettings,
     shutdown_token: CancellationToken,
     on_conn: xray_transport::listener_registry::ConnHandler,
+    api: Option<&InboundRuntime>,
 ) -> std::io::Result<Option<JoinHandle<()>>> {
-    let listener = xray_transport::listener_registry::listen_tcp(
-        bind_addr,
-        settings,
-        xray_transport::sockopt::SocketOptions::default(),
-        on_conn,
-    )
-    .await?;
+    let sockopt = xray_transport::sockopt::SocketOptions::default();
+    // GH #730：masque transport listener 注入本 Instance 的认证登记表（masque proxy
+    // 入站同表登记 users 闸）；通用路径 `listen_tcp` 无 Instance 上下文 = 显式未认证。
+    let listener = if settings.protocol == xray_transport_masque::register::MASQUE_PROTOCOL {
+        xray_transport_masque::register::listen_with_auth(
+            bind_addr,
+            settings,
+            sockopt,
+            on_conn,
+            api.map(|a| Arc::clone(a.masque_auth())),
+        )
+        .await?
+    } else {
+        xray_transport::listener_registry::listen_tcp(bind_addr, settings, sockopt, on_conn).await?
+    };
     tracing::info!(tag = %tag, addr = %bind_addr, "transport inbound listening");
     Ok(Some(spawn_inbound_serve(arm, tag.to_string(), shutdown_token, async move {
         let _listener = listener;

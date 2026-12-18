@@ -129,6 +129,7 @@ async fn masque_server(tag: &str, dispatch: Arc<dyn DispatchHandler>) -> MasqueS
             ComponentScope::new("b5-e2e"),
             stream.clone(),
             SocketOptions::default(),
+            None,
         )
         .await
         {
