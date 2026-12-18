@@ -162,6 +162,11 @@ pub async fn relay_policy(
         local: sock.local_addr().map(Some),
         remote: Ok(Some(default_target)),
     });
+    // Go :435 `errors.LogDebug(ctx, "NOISE", h.config.Noises)`：UDP 写端
+    // 构造时一行噪声配置调试行（配置非空才打）。
+    if !noises.is_empty() {
+        crate::config::log_noises(noises);
+    }
 
     // 3. GlobalID（随机 8 字节，对应 Go xudp.NewPacketWriter 的 GlobalID）
     let global_id: [u8; GLOBAL_ID_LEN] = rand::random();
@@ -1220,6 +1225,69 @@ mod tests {
                 .await
                 .is_err(),
             "blocked packet must not reach the target"
+        );
+    }
+
+    /// GH #434：Go freedom.go:435 的 `LogDebug(ctx, "NOISE", noises)` 调试行
+    /// （UDP 写端构造时打一行；noise 仍照常首包前注入）。
+    #[test]
+    fn udp_relay_logs_noise_debug_line() {
+        use crate::test_support::EventCapture;
+        let capture = EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target_port = target.local_addr().unwrap().port();
+            let pipe_opt = xray_buf::pipe::PipeOption::default();
+            let (up_r, up_w) = xray_buf::pipe::new_with_option(pipe_opt);
+            let (_dn_r, dn_w) = xray_buf::pipe::new_with_option(pipe_opt);
+            let link =
+                Link::new(Box::new(up_r) as Box<dyn Reader>, Box::new(dn_w) as Box<dyn Writer>);
+            let dest = udp_dest("127.0.0.1", target_port);
+            let noises = vec![crate::config::Noise {
+                packet: vec![1, 2, 3, 4],
+                apply_to: "ip".into(),
+                ..Default::default()
+            }];
+            let sess_dest = dest.clone();
+            let relay_task = xray_common::testing::spawn("udp-noise-debug-line", async move {
+                let ctx = test_ctx();
+                relay_policy(&ctx, &sess_dest, link, &noises, &UdpPolicy::default()).await
+            });
+
+            let mut client_writer = Box::new(up_w) as Box<dyn Writer>;
+            let mut frame = Vec::new();
+            {
+                let mut pw = PacketWriter::new(&mut frame, dest, [5; GLOBAL_ID_LEN]);
+                pw.write_packet(b"hello").unwrap();
+            }
+            let mut mb = MultiBuffer::new();
+            mb.merge_bytes(&frame);
+            client_writer.write_multi_buffer(mb).await.unwrap();
+            client_writer.shutdown();
+            drop(client_writer);
+
+            let mut received = 0usize;
+            let mut buf = [0u8; 64];
+            while received < 2 {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    target.recv_from(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => received += 1,
+                    _ => break,
+                }
+            }
+            assert_eq!(received, 2, "noise + payload both reach target");
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), relay_task).await;
+        });
+        assert!(
+            capture.has_line_with(&["freedom: NOISE", "applyTo=ip", "packet=4 bytes"]),
+            "NOISE debug line missing, got: {:?}",
+            capture.lines()
         );
     }
 

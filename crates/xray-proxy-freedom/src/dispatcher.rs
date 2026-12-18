@@ -119,6 +119,9 @@ pub fn make_dial_fn_with_sockopt(config: Config, dialer_proxy: String) -> DialFn
             // Go :374-375 `errors.New("failed to open connection to ", destination)`：
             // 失败审计带目标地址（上层 DialBridge 以 dest 字段记 error，行文用 Go 措辞）。
             .map_err(|e| format!("failed to open connection to {dial_dest}: {e}"))?;
+            // Go freedom.go:380-386：域名拨号后按实际远端地址再查一次 final rule
+            // （预检可能解析失败或拨号层选了另一个 IP）——命中 Block 关真实连接并黑洞。
+            let conn = apply_post_dial_block(&dial_dest, conn);
             // PROXY protocol 头（Go :367-376）：拨号后、任何业务数据前写
             let conn = write_proxy_protocol_header(conn, proxy_protocol).await?;
             // Go :400 `LogInfo(ctx, "connection opened to ", destination, ", local
@@ -129,14 +132,197 @@ pub fn make_dial_fn_with_sockopt(config: Config, dialer_proxy: String) -> DialFn
                 local: conn.local_addr(),
                 remote: conn.remote_addr(),
             });
-            // fragment 配置存在时 dial 后包 writer（对齐 Go :410-418）
+            // fragment 配置存在时 dial 后包 writer（对齐 Go :410-418）；Go :423
+            // `LogDebug(ctx, "FRAGMENT", ...)` 调试行同点发射。
             let conn: Box<dyn Connection> = match fragment {
-                Some(f) => Box::new(crate::fragment::FragmentConnection::new(conn, f)),
+                Some(f) => {
+                    crate::config::log_fragment(&f);
+                    Box::new(crate::fragment::FragmentConnection::new(conn, f))
+                },
                 None => conn,
             };
             Ok(conn)
         })
     })
+}
+
+/// 拨号后二次 final rule 快照（Go freedom.go:380-386）。
+///
+/// `DialFn` 签名只带 dest、拿不到入站默认规则与 link，故规则快照与
+/// `PROXY_PROTO_SRC` 同走 task-local（由 `FreedomDispatchBridge` 在域名目标
+/// 且有规则时 scope）。
+#[derive(Clone)]
+struct PostDialRules {
+    rules: Arc<Vec<crate::config::FinalRule>>,
+    default_rule: Option<crate::config::FinalRule>,
+}
+
+tokio::task_local! {
+    static POST_DIAL_RULES: PostDialRules;
+}
+
+/// 域名拨号后按实际远端地址再匹配 final rule（Go freedom.go:380-386）。
+///
+/// 命中 Block → 关闭真实连接并返回黑洞连接（等价 Go `conn.Close()` +
+/// `h.blackhole`）；未命中/非域名/无快照 → 原样返回连接。
+fn apply_post_dial_block(
+    dial_dest: &Destination,
+    conn: Box<dyn Connection>,
+) -> Box<dyn Connection> {
+    if !dial_dest.address().is_domain() {
+        return conn;
+    }
+    let Ok(snapshot) = POST_DIAL_RULES.try_with(Clone::clone) else {
+        return conn;
+    };
+    let Ok(Some(remote)) = conn.remote_addr() else {
+        return conn;
+    };
+    let remote_addr = match remote.ip() {
+        std::net::IpAddr::V4(v4) => xray_common::net::address::Address::IPv4(v4),
+        std::net::IpAddr::V6(v6) => xray_common::net::address::Address::IPv6(v6),
+    };
+    let remote_dest = Destination::new(
+        remote_addr,
+        xray_common::net::port::Port::new(remote.port()),
+        dial_dest.network(),
+    );
+    let Some(rule) = crate::config::match_final_rules(
+        &snapshot.rules,
+        snapshot.default_rule.as_ref(),
+        &remote_dest,
+    )
+    .filter(|r| r.action == crate::config::RuleAction::Block) else {
+        return conn;
+    };
+    // Go :383 `conn.Close()`：真实连接立即关闭，业务数据只进黑洞。
+    drop(conn);
+    let delay = crate::config::block_delay(&rule);
+    crate::config::log_blocked(
+        &rule,
+        format!(
+            "freedom: target blocked by final rule: {remote_dest}, blackholing connection for {delay:?}"
+        ),
+    );
+    Box::new(BlackholeConnection::new(remote, &rule, delay))
+}
+
+/// 拨号后 final rule 命中 Block 时的黑洞连接（Go `Handler.blackhole` :252-267）。
+///
+/// `DialFn` 拿不到 link、无法直接 drain `link.reader`，故把黑洞语义做成连接：
+/// 上行写入全部丢弃（等价 Go `buf.Copy(input, buf.Discard)`），到 `delay` 或
+/// 对端先关写（上行 EOF，等价 `<-done`）后下行返回 EOF，桥接层随即
+/// `shutdown_flush` link.writer（Go `defer common.Close(output)`）。
+struct BlackholeConnection {
+    remote: SocketAddr,
+    rule: crate::config::FinalRule,
+    /// `delay` 定时器（Go `time.After(delay)`）。
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+    /// 对端已关写（桥接层 `s_write.shutdown()` 落到 `poll_shutdown`）。
+    client_done: bool,
+    /// 已到 `delay`（一次性收尾日志用）。
+    expired: bool,
+    /// 读侧等待者：`client_done` 置位来自另一任务（split 共享同一实例），需唤醒来发 EOF。
+    read_waker: Option<std::task::Waker>,
+}
+
+impl BlackholeConnection {
+    fn new(remote: SocketAddr, rule: &crate::config::FinalRule, delay: Duration) -> Self {
+        Self {
+            remote,
+            rule: rule.clone(),
+            sleep: Box::pin(tokio::time::sleep(delay)),
+            client_done: false,
+            expired: false,
+            read_waker: None,
+        }
+    }
+
+    /// `delay` 到点 → 一次性记 Go :265 收尾日志。
+    fn expire(&mut self) {
+        if !self.expired {
+            self.expired = true;
+            crate::config::log_blocked(
+                &self.rule,
+                format!("freedom: closed blackholed connection to blocked target: {}", self.remote),
+            );
+        }
+    }
+
+    /// 轮询定时器：到点置 `expired`。
+    fn deadline_reached(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        use std::future::Future as _;
+        if !self.expired && self.sleep.as_mut().poll(cx).is_ready() {
+            self.expire();
+        }
+        self.expired
+    }
+}
+
+impl tokio::io::AsyncRead for BlackholeConnection {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.client_done {
+            // 输入先结束（Go `<-done`）：立即关下行。
+            return std::task::Poll::Ready(Ok(()));
+        }
+        this.read_waker = Some(cx.waker().clone());
+        if this.deadline_reached(cx) {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl tokio::io::AsyncWrite for BlackholeConnection {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.client_done || this.deadline_reached(cx) {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "freedom: blackholed connection closed",
+            )));
+        }
+        // drain：丢弃上行数据（Go `buf.Copy(input, buf.Discard)`）。
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.client_done = true;
+        if let Some(waker) = this.read_waker.take() {
+            waker.wake();
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl Connection for BlackholeConnection {
+    fn remote_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+        Ok(Some(self.remote))
+    }
+
+    fn local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+        Ok(None)
+    }
 }
 
 tokio::task_local! {
@@ -213,7 +399,7 @@ pub struct FreedomDispatchBridge {
     /// destinationOverride（TCP Block 检查 + UDP 逐包改写；拨号改写在 dial_fn 内）。
     destination_override: Option<crate::config::DestinationOverride>,
     /// 预构建的 final rules（`FinalRule::build` 失败的项跳过，与 Handler 口径一致）。
-    final_rules: Vec<crate::config::FinalRule>,
+    final_rules: Arc<Vec<crate::config::FinalRule>>,
     /// 入站 tag → 默认规则类型（xray-core 装配注入）。
     inbound_rules: Arc<HashMap<String, crate::config::DefaultRuleType>>,
     /// domainStrategy（proto i32， freedom Config 平行值域）。TCP finalRule
@@ -238,7 +424,7 @@ impl FreedomDispatchBridge {
             noises: Vec::new(),
             send_through: None,
             destination_override: None,
-            final_rules: Vec::new(),
+            final_rules: Arc::new(Vec::new()),
             inbound_rules: Arc::new(HashMap::new()),
             domain_strategy: 0,
             ctx,
@@ -278,7 +464,7 @@ impl FreedomDispatchBridge {
     /// 设置预构建的 final rules（TCP dial 前 + UDP 双向逐包 Block 检查）。
     #[must_use]
     pub fn with_final_rules(mut self, rules: Vec<crate::config::FinalRule>) -> Self {
-        self.final_rules = rules;
+        self.final_rules = Arc::new(rules);
         self
     }
 
@@ -323,7 +509,7 @@ impl FreedomDispatchBridge {
     fn udp_policy(&self, default_rule: Option<crate::config::FinalRule>) -> crate::udp::UdpPolicy {
         crate::udp::UdpPolicy {
             destination_override: self.destination_override.clone(),
-            final_rules: self.final_rules.clone(),
+            final_rules: (*self.final_rules).clone(),
             default_rule,
             domain_strategy: xray_transport::sockopt::DomainStrategy::from_i32(
                 self.domain_strategy,
@@ -390,7 +576,7 @@ impl DispatchHandler for FreedomDispatchBridge {
             // SocketOptions.domain_strategy → dial_system）。预检条件
             // defaultRule!=nil || len(finalRules)>0（Go :294-295）。
             let tag = self.tag.clone();
-            let final_rules = self.final_rules.clone();
+            let final_rules = Arc::clone(&self.final_rules);
             let check_dest =
                 crate::config::apply_destination_override(dest, self.destination_override.as_ref());
             let domain_strategy =
@@ -418,7 +604,7 @@ impl DispatchHandler for FreedomDispatchBridge {
                             Ok(ips) => ips.iter().find_map(|ip| {
                                 let ip_dest = crate::config::destination_with_ip(&check_dest, *ip);
                                 crate::config::match_final_rules(
-                                    &final_rules,
+                                    final_rules.as_slice(),
                                     default_rule.as_ref(),
                                     &ip_dest,
                                 )
@@ -439,7 +625,7 @@ impl DispatchHandler for FreedomDispatchBridge {
                 } else {
                     // IP 目标直接匹配（Go :331-337，不受预检条件门控）
                     crate::config::match_final_rules(
-                        &final_rules,
+                        final_rules.as_slice(),
                         default_rule.as_ref(),
                         &check_dest,
                     )
@@ -459,13 +645,22 @@ impl DispatchHandler for FreedomDispatchBridge {
                     down_out: access.splice_down_out.clone(),
                     down_in: access.splice_down_in.clone(),
                 };
-                PROXY_PROTO_SRC
-                    .scope(
-                        src,
-                        xray_app_dispatcher::INBOUND_SPLICE
-                            .scope(splice_meta, tcp.dispatch(&check_dest, link)),
-                    )
-                    .await;
+                let dispatch_fut = PROXY_PROTO_SRC.scope(
+                    src,
+                    xray_app_dispatcher::INBOUND_SPLICE
+                        .scope(splice_meta, tcp.dispatch(&check_dest, link)),
+                );
+                // Go freedom.go:380-386：域名目标拨号后按实际远端地址二次复查
+                // final rule——规则快照经 task-local 抵达 dial_fn（DialFn 无 ctx）。
+                if check_dest.address().is_domain() && has_precheck_rules {
+                    let snapshot = PostDialRules {
+                        rules: Arc::clone(&final_rules),
+                        default_rule: default_rule.clone(),
+                    };
+                    POST_DIAL_RULES.scope(snapshot, dispatch_fut).await;
+                } else {
+                    dispatch_fut.await;
+                }
             })
         }
     }
@@ -1529,6 +1724,167 @@ mod tests {
         assert!(
             err.contains(&format!("failed to open connection to tcp:127.0.0.1:{port}")),
             "失败错误必须带目标地址，got: {err}"
+        );
+    }
+
+    /// GH #434：Go freedom.go:380-386 拨号后二次 final rule 复查——预检解析出的
+    /// 公网 IP 放行，但拨号层实际连到 Block 规则内的地址（127.0.0.1）时必须关
+    /// 真实连接并黑洞（数据不进目标、下行按 blockDelay 关）。
+    ///
+    /// 改前红：无二次复查 → 真实连接把 echo payload 回环给客户端。
+    #[tokio::test]
+    async fn post_dial_remote_addr_blocked_by_final_rule() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::test_support::{FAKE_DNS_LOCK, FakeDns, install, uninstall};
+
+        let _g = FAKE_DNS_LOCK.lock();
+        // 预检（第一问）→ 公网 IP 放行；拨号层（第二问）→ 127.0.0.1（本地 echo）
+        let fake = FakeDns::ips(vec![
+            vec![std::net::IpAddr::V4("93.184.216.34".parse().unwrap())],
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+        ]);
+        install(&fake);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let received = std::sync::Arc::new(AtomicUsize::new(0));
+        let accept_task = {
+            let accepted = std::sync::Arc::clone(&accepted);
+            let received = std::sync::Arc::clone(&received);
+            xray_common::testing::spawn("post-dial-rule-blocked-echo", async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let received = std::sync::Arc::clone(&received);
+                    xray_common::testing::spawn("post-dial-rule-blocked-echo-conn", async move {
+                        let mut buf = [0u8; 1024];
+                        loop {
+                            match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    received.fetch_add(n, Ordering::SeqCst);
+                                    if sock.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                },
+                            }
+                        }
+                    });
+                }
+            })
+        };
+
+        let rule = crate::config::FinalRuleConfig::from_json(&serde_json::json!({
+            "action": "block",
+            "ip": ["127.0.0.1/32"],
+            "blockDelay": {"from": 0, "to": 0},
+        }))
+        .unwrap();
+        let config = Config {
+            domain_strategy: crate::config::DomainStrategy::UseIPv4 as i32,
+            final_rules: vec![rule.clone()],
+            ..Default::default()
+        };
+        let bridge = FreedomDispatchBridge::from_bridge(
+            test_ctx(),
+            Arc::new(DialBridge::new("direct", make_dial_fn_with_config(config))),
+        )
+        .with_domain_strategy(crate::config::DomainStrategy::UseIPv4 as i32)
+        .with_final_rules(vec![crate::config::FinalRule::build(&rule).unwrap()]);
+
+        let pipe_opt = xray_buf::pipe::PipeOption::default();
+        let (up_r, up_w) = xray_buf::pipe::new_with_option(pipe_opt);
+        let (dn_r, dn_w) = xray_buf::pipe::new_with_option(pipe_opt);
+        let link = xray_transport::link::Link::new(
+            Box::new(up_r) as Box<dyn Reader>,
+            Box::new(dn_w) as Box<dyn Writer>,
+        );
+        let dest = Destination::new(
+            Address::Domain("rebind-at-dial.test".into()),
+            Port::new(echo_port),
+            Network::TCP,
+        );
+        let task = xray_common::testing::spawn(
+            "post-dial-remote-addr-blocked",
+            bridge.dispatch(&dest, link),
+        );
+
+        let mut w = Box::new(up_w) as Box<dyn Writer>;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"must-not-reach-origin");
+        w.write_multi_buffer(mb).await.unwrap();
+        w.shutdown();
+        let mut r = Box::new(dn_r) as Box<dyn Reader>;
+        let mut echoed = 0usize;
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match r.read_multi_buffer().await {
+                    Ok(mb) if !mb.is_empty() => echoed += mb.len(),
+                    _ => break,
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "blackholed post-dial connection must close downstream");
+        assert_eq!(echoed, 0, "blocked post-dial target must not echo data back");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "dial layer did reach an address");
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            0,
+            "nothing may be sent to the blocked post-dial remote"
+        );
+        accept_task.abort();
+        let _ = task.await;
+        uninstall();
+    }
+
+    /// GH #434：Go freedom.go:423 的 `LogDebug(ctx, "FRAGMENT", ...)` 调试行。
+    #[test]
+    fn dial_fn_logs_fragment_debug_line() {
+        use crate::test_support::EventCapture;
+        let capture = EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            xray_common::testing::spawn("fragment-debug-log-accept", async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 64];
+                let _ = sock.read(&mut buf).await;
+            });
+            let config = Config {
+                fragment: Some(crate::config::Fragment {
+                    packets_from: 0,
+                    packets_to: 1,
+                    length_min: 100,
+                    length_max: 200,
+                    interval_min: 10,
+                    interval_max: 20,
+                    max_split_min: 0,
+                    max_split_max: 0,
+                }),
+                ..Default::default()
+            };
+            let dest = Destination::new(
+                Address::from_ipv4_bytes([127, 0, 0, 1]),
+                Port::new(port),
+                Network::TCP,
+            );
+            let conn = make_dial_fn_with_config(config)(&dest).await.expect("dial");
+            drop(conn);
+        });
+        assert!(
+            capture.has_line_with(&[
+                "freedom: FRAGMENT",
+                "packets=0-1",
+                "length=100-200",
+                "interval=10-20",
+                "maxSplit=0-0",
+            ]),
+            "FRAGMENT debug line missing, got: {:?}",
+            capture.lines()
         );
     }
 

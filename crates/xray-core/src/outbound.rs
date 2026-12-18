@@ -1532,11 +1532,14 @@ pub(crate) fn parse_freedom_config(data: &[u8]) -> std::io::Result<FreedomConfig
         );
     }
     // targetStrategy 非空则优先（Go freedom.go:62-64），否则回退 domainStrategy。
-    let strategy_raw = v
-        .get("targetStrategy")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| v.get("domainStrategy").and_then(|s| s.as_str()));
+    // Go 字段均为 string：非 string/非 null → 解码期硬错（旧实现静默退 AsIs）。
+    let target_strategy = freedom_json_str(&v, "targetStrategy")?;
+    let strategy_raw = if target_strategy.is_empty() {
+        let domain_strategy = freedom_json_str(&v, "domainStrategy")?;
+        (!domain_strategy.is_empty()).then_some(domain_strategy)
+    } else {
+        Some(target_strategy)
+    };
     let domain_strategy = match strategy_raw {
         Some(s) => parse_freedom_domain_strategy(s)?,
         None => DomainStrategy::AsIs,
@@ -1545,43 +1548,55 @@ pub(crate) fn parse_freedom_config(data: &[u8]) -> std::io::Result<FreedomConfig
     // （原为「解析后丢默认值」——配了不生效的静默失效；两条都是抗审查特性，
     // 静默失效比拒启危险）。解析收敛在 freedom crate 的 `Fragment::from_json`
     // / `Noise::from_json`，与 framework 插件段解析同一份代码。
+    // Go JSON：null = 缺省；类型不符 = 解码期硬错（旧实现静默当空）。
     let fragment = match v.get("fragment") {
+        None | Some(serde_json::Value::Null) => None,
         Some(f) => Some(
             Fragment::from_json(f)
                 .map_err(|e| std::io::Error::other(format!("freedom fragment: {e}")))?,
         ),
-        None => None,
     };
-    let noises: Vec<Noise> = match v.get("noises").and_then(|n| n.as_array()) {
-        Some(arr) => arr
+    let noises: Vec<Noise> = match v.get("noises") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => arr
             .iter()
             .map(|n| {
                 Noise::from_json(n)
                     .map_err(|e| std::io::Error::other(format!("freedom noises: {e}")))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?,
-        None => Vec::new(),
+        Some(other) => {
+            return Err(std::io::Error::other(format!(
+                "freedom noises: expected array, got {other}"
+            )));
+        },
     };
     // redirect（Go 键，字符串 `"host:port"`，freedom.go:23,166-180）优先；本仓旧扩展
     // `destinationOverride`（对象形态）降级为兼容键，仅在 redirect 缺省时生效。
     let destination_override = xray_proxy_freedom::DestinationOverride::from_settings(&v)
         .map_err(std::io::Error::other)?;
     // userLevel（Go infra/conf/freedom.go UserLevel json 键；czwu③ 出站 policy 档位）
-    let user_level = v.get("userLevel").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let proxy_protocol = v.get("proxyProtocol").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
+    let user_level = freedom_json_u32(&v, "userLevel")?;
+    // Go :182-184：`if c.ProxyProtocol > 0 && c.ProxyProtocol <= 2` 才生效，其余留 0。
+    let raw_proxy_protocol = freedom_json_u32(&v, "proxyProtocol")?;
+    let proxy_protocol = if (1..=2).contains(&raw_proxy_protocol) { raw_proxy_protocol } else { 0 };
     // finalRules：单条非法整出站拒启（Go freedom.go:186-191 `r.Build() 失败
     // 即 return nil, err`），不再逐条 warn+丢弃。
-    let final_rules: Vec<xray_proxy_freedom::FinalRuleConfig> =
-        match v.get("finalRules").and_then(|r| r.as_array()) {
-            Some(arr) => arr
-                .iter()
-                .map(|rv| {
-                    xray_proxy_freedom::FinalRuleConfig::from_json(rv)
-                        .map_err(|e| std::io::Error::other(format!("freedom finalRule: {e}")))
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?,
-            None => Vec::new(),
-        };
+    let final_rules: Vec<xray_proxy_freedom::FinalRuleConfig> = match v.get("finalRules") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .map(|rv| {
+                xray_proxy_freedom::FinalRuleConfig::from_json(rv)
+                    .map_err(|e| std::io::Error::other(format!("freedom finalRule: {e}")))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        Some(other) => {
+            return Err(std::io::Error::other(format!(
+                "freedom finalRules: expected array, got {other}"
+            )));
+        },
+    };
     Ok(FreedomConfig {
         domain_strategy: domain_strategy as i32,
         destination_override,
@@ -1591,6 +1606,29 @@ pub(crate) fn parse_freedom_config(data: &[u8]) -> std::io::Result<FreedomConfig
         fragment,
         noises,
     })
+}
+
+/// Go JSON string 字段解码语义：缺省/null → 空串，string → 值，其余类型硬错。
+fn freedom_json_str<'a>(v: &'a serde_json::Value, key: &str) -> std::io::Result<&'a str> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(""),
+        Some(serde_json::Value::String(s)) => Ok(s.as_str()),
+        Some(other) => Err(std::io::Error::other(format!(
+            "freedom settings: `{key}` must be a string, got {other}"
+        ))),
+    }
+}
+
+/// Go JSON uint32 字段解码语义：缺省/null → 0，范围内非负整数 → 值，其余硬错。
+fn freedom_json_u32(v: &serde_json::Value, key: &str) -> std::io::Result<u32> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "freedom settings: `{key}` must be a non-negative 32-bit integer, got {n}"
+            ))
+        }),
+    }
 }
 
 /// freedom 单数 `noise` 字段已移除（Go infra/conf/freedom.go:145-147，
@@ -5603,6 +5641,37 @@ mod tests {
         let json2 = br#"{"domainStrategy":"UseIP","targetStrategy":""}"#;
         let cfg2 = parse_freedom_config(json2).unwrap();
         assert_eq!(cfg2.domain_strategy, 1);
+    }
+
+    /// GH #434 config parity：Go `FreedomConfig.Build` 的 null / 类型不符语义。
+    #[test]
+    fn parse_freedom_config_null_and_type_parity() {
+        // Go：null 指针/切片 = 缺省（旧实现 `fragment: null` 被当非法对象拒启）。
+        let cfg = parse_freedom_config(
+            br#"{"fragment": null, "noises": null, "finalRules": null, "userLevel": null, "proxyProtocol": null}"#,
+        )
+        .expect("null fields mean absent");
+        assert!(cfg.fragment.is_none());
+        assert!(cfg.noises.is_empty());
+        assert!(cfg.final_rules.is_empty());
+        assert_eq!((cfg.user_level, cfg.proxy_protocol), (0, 0));
+
+        // Go :182-184：proxyProtocol 只在 1..=2 生效，其余留 0。
+        assert_eq!(parse_freedom_config(br#"{"proxyProtocol": 3}"#).unwrap().proxy_protocol, 0);
+        assert_eq!(parse_freedom_config(br#"{"proxyProtocol": 2}"#).unwrap().proxy_protocol, 2);
+
+        // Go json.Unmarshal 类型不符/越界 = 解码期硬错（旧实现静默退缺省）。
+        for bad in [
+            r#"{"domainStrategy": 123}"#,
+            r#"{"targetStrategy": 1}"#,
+            r#"{"noises": {"type": "str"}}"#,
+            r#"{"noises": ["raw"]}"#,
+            r#"{"finalRules": {"action": "block"}}"#,
+            r#"{"userLevel": "1"}"#,
+            r#"{"proxyProtocol": -1}"#,
+        ] {
+            assert!(parse_freedom_config(bad.as_bytes()).is_err(), "must reject: {bad}");
+        }
     }
 
     /// Go `infra/conf/hysteria.go`：客户端 settings 是扁平 `{version,address,port}`，
