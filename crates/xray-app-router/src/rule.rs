@@ -227,13 +227,15 @@ pub fn build_condition_with_pool(
         )));
     }
 
-    // Networks
+    // Networks（GH #111）：只要 `proto.networks` 非空就必须落一个 network 条件。
+    // Go `NetworkMatcher` 直接 `list[int(n)] = true`——未知枚举值（如 0）也占位，
+    // 运行时 ctx 的 network 只会是 TCP/UDP/Unix，未知槽位永不命中 ⇒ 该约束保持
+    // **fail-closed**。旧实现 filter_map 把未知值滤光后连条件都不加 ⇒ 约束整体
+    // 消失，规则被静默放宽（fail-open widening）。
     if !proto.networks.is_empty() {
         let nets =
             proto.networks.iter().filter_map(|&v| proto_network_to_native(v)).collect::<Vec<_>>();
-        if !nets.is_empty() {
-            chan.add(Box::new(NetworkMatcherCondition::new(&nets)));
-        }
+        chan.add(Box::new(NetworkMatcherCondition::new(&nets)));
     }
 
     // User
@@ -283,6 +285,10 @@ fn to_mem_port_list(pl: &PortList) -> MemoryPortList {
 /// proto Network (i32) → 原生 `Network`。
 ///
 /// Proto: Unknown=0, TCP=2, UDP=3, UNIX=4。
+///
+/// 未知值返回 `None`（GH #111）：调用方保留**空** network 条件以维持
+/// fail-closed（运行时任何 Network 都不命中空集）。Go 对越界值 `list[int(n)]`
+/// 会直接 panic（8 槽表）；本仓按「永不命中」处理——Rust 侧更严，无 panic 面。
 fn proto_network_to_native(v: i32) -> Option<Network> {
     match v {
         2 => Some(Network::TCP),
@@ -358,6 +364,48 @@ mod tests {
         let proto = RoutingRule::default();
         let r = build_condition(&proto, None);
         assert!(matches!(r, Err(RouterError::EmptyRule)));
+    }
+    /// GH #111 回归：`networks=[0]`（未知枚举）+ 域名条件 ⇒ 条件链必须包含
+    /// 一个永不命中的 network 条件（fail-closed）——TCP/UDP/Unix 都不命中，
+    /// 约束不因未知值被静默删除而放宽。
+    #[test]
+    fn test_unknown_network_only_stays_fail_closed() {
+        let proto = RoutingRule {
+            domain: vec![full_domain("example.com")],
+            networks: vec![0],
+            ..RoutingRule::default()
+        };
+        let cond = build_condition(&proto, None).unwrap();
+        let mk = |n: Network| RoutingData::new().with_target_domain("example.com").with_network(n);
+        assert!(!cond.apply(&mk(Network::TCP)), "unknown network value must never match TCP");
+        assert!(!cond.apply(&mk(Network::UDP)), "unknown network value must never match UDP");
+        assert!(!cond.apply(&mk(Network::Unix)), "unknown network value must never match Unix");
+    }
+
+    /// GH #111：`networks=[0, TCP]` ⇒ 已知值照常命中，未知值不命中。
+    #[test]
+    fn test_unknown_network_mixed_with_tcp() {
+        let proto = RoutingRule {
+            domain: vec![full_domain("example.com")],
+            networks: vec![0, 2],
+            ..RoutingRule::default()
+        };
+        let cond = build_condition(&proto, None).unwrap();
+        let base = RoutingData::new().with_target_domain("example.com");
+        assert!(cond.apply(&base), "TCP matches");
+        assert!(!cond.apply(&base.clone().with_network(Network::UDP)), "UDP must not match");
+        assert!(!cond.apply(&base.clone().with_network(Network::Unix)), "Unix must not match");
+    }
+
+    /// GH #111：`networks=[]` ⇒ 无 network 约束（网络不限）。
+    #[test]
+    fn test_empty_networks_means_no_constraint() {
+        let proto =
+            RoutingRule { domain: vec![full_domain("example.com")], ..RoutingRule::default() };
+        let cond = build_condition(&proto, None).unwrap();
+        let base = RoutingData::new().with_target_domain("example.com");
+        assert!(cond.apply(&base));
+        assert!(cond.apply(&base.with_network(Network::UDP)));
     }
 
     #[test]

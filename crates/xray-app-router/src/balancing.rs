@@ -35,6 +35,20 @@ pub trait ObservationProvider: Send + Sync {
     fn get_observation(&self) -> Result<ObservationResult, RouterError>;
 }
 
+/// 共享观测槽（GH #113）：`Router` 与全部策略持**同一份**
+/// `Arc<RwLock<Option<_>>>`，策略在每次 pick 时解析槽值。
+///
+/// 此前策略在构造期捕获观测器快照，`Router::set_observer` 只覆写 Router 自身
+/// 字段、已构建的 LeastPing/LeastLoad 永远看不到——setter 名不副实。改为共享槽
+/// 后，`set_observer` 覆写槽值即对已构建 balancer 立即生效（含再次替换观测器）。
+pub type SharedObserverSlot = Arc<RwLock<Option<Arc<dyn ObservationProvider>>>>;
+
+/// 从观测器构造共享槽。
+#[must_use]
+pub fn observer_slot(observer: Option<Arc<dyn ObservationProvider>>) -> SharedObserverSlot {
+    Arc::new(RwLock::new(observer))
+}
+
 /// 负载均衡策略 trait。
 ///
 /// 对应 Go `router.BalancingStrategy`（仅 `PickOutbound()` 方法）。
@@ -96,7 +110,10 @@ impl Override {
 pub struct RoundRobinStrategy {
     selectors: Vec<String>,
     ohm: Arc<dyn OutboundHandlerSelector>,
-    observer: Option<Arc<dyn ObservationProvider>>,
+    /// `Some(slot)` = 本策略按 Go `InjectContext` 语义被授予健康过滤（仅当规则
+    /// 配了 fallbackTag 时注入，见 `router::build_balancer`）；`None` = 永不过滤。
+    /// 槽内值为 `None` 时与「观测器拿不到结果」同路径：不过滤。
+    observer: Option<SharedObserverSlot>,
     index: Mutex<usize>,
 }
 
@@ -105,7 +122,7 @@ impl RoundRobinStrategy {
     pub fn new(
         selectors: Vec<String>,
         ohm: Arc<dyn OutboundHandlerSelector>,
-        observer: Option<Arc<dyn ObservationProvider>>,
+        observer: Option<SharedObserverSlot>,
     ) -> Self {
         Self { selectors, ohm, observer, index: Mutex::new(0) }
     }
@@ -116,12 +133,15 @@ impl RoundRobinStrategy {
     /// 有 observer 但拿不到观测结果同样返回原结果。
     fn alive_outbounds(&self) -> Result<Vec<String>, RouterError> {
         let selected = self.ohm.select_outbounds(&self.selectors)?;
-        let Some(obs) = &self.observer else {
+        let Some(slot) = &self.observer else {
             return Ok(selected);
         };
-        let observation = match obs.get_observation() {
-            Ok(o) => o,
-            Err(_) => return Ok(selected),
+        let observation = match slot.read().as_ref() {
+            Some(o) => match o.get_observation() {
+                Ok(o) => o,
+                Err(_) => return Ok(selected),
+            },
+            None => return Ok(selected),
         };
         // gbu9：Go `balancing.go:57-66` 语义——观测快照中未出现的候选视为
         // alive（unfound candidate is considered alive）。原 Rust 实现用
@@ -234,16 +254,32 @@ impl Balancer {
     /// PickOutbound：select > override > strategy > fallback。
     ///
     /// 对应 Go `Balancer.PickOutbound`。
+    ///
+    /// GH #344：本入口必须走策略的 `pick_outbound()`（无 key 语义）——旧实现
+    /// `pick_outbound_with_key(0)` 会把 LeastLoadStrategy ConsistentHashing 模式的
+    /// 默认 key 计数器整个旁路掉，所有无 key 选路恒哈希 key=0，流量钉死单节点。
+    /// key=0 是**合法的显式 key**，与「无 key」是两个语义。
     pub fn pick_outbound(&self) -> Result<String, RouterError> {
-        self.pick_outbound_with_key(0)
+        self.pick_internal(|s| s.pick_outbound())
     }
 
     /// 带 key 的 PickOutbound：select > override > strategy(with key) > fallback。
     ///
     /// key 仅对 override=空且策略支持 `pick_outbound_with_key` 的策略生效。
     /// 当前用于 LeastLoadStrategy ConsistentHashing 模式：同一 key 命中同一 tag，
-    /// 实现 session-affinity。`key=0` 等价于 `pick_outbound()`（默认 trait 方法路径）。
+    /// 实现 session-affinity（生产 `Rule::get_tag_with_ctx` 传 ctx 派生 key）。
     pub fn pick_outbound_with_key(&self, key: u64) -> Result<String, RouterError> {
+        self.pick_internal(move |s| s.pick_outbound_with_key(key))
+    }
+
+    /// 两条 PickOutbound 入口共用的前置校验/override/fallback 骨架。
+    ///
+    /// 差异只在最终调策略的哪个方法（闭参注入），select 失败前置校验、override
+    /// 命中短路、fallback 降级语义两侧逐字一致（GH #344 回归矩阵）。
+    fn pick_internal(
+        &self,
+        pick: impl FnOnce(&dyn BalancingStrategy) -> Result<String, RouterError>,
+    ) -> Result<String, RouterError> {
         // GH #105：Go `Balancer.PickOutbound`（balancing.go:96-103）**先** `SelectOutbounds()`，
         // 失败即 fallback/Err，override 在其后才判——override 命中不得掩盖选择器失败。
         // 候选本身由策略自取（Rust 策略 trait 不带 candidates 参数），此处只做失败前置校验。
@@ -257,7 +293,7 @@ impl Balancer {
         if !ov.is_empty() {
             return Ok(ov);
         }
-        match self.strategy.pick_outbound_with_key(key) {
+        match pick(self.strategy.as_ref()) {
             Ok(tag) if !tag.is_empty() => Ok(tag),
             Err(e) => {
                 // ① 策略执行失败（Err，非 EmptyBalancerResult）→ 带策略错误文本。
@@ -734,7 +770,11 @@ mod tests {
             Arc::new(SimpleSelector::from_tags(["proxy-a", "proxy-b"]));
         // 用 select_outbounds 实际能匹配上的前缀（SimpleSelector 用 contains
         // 完全等值匹配，所以 selectors 必须是完整的 tag 字符串）。
-        let s = RoundRobinStrategy::new(vec!["proxy-a".into(), "proxy-b".into()], ohm, Some(obs));
+        let s = RoundRobinStrategy::new(
+            vec!["proxy-a".into(), "proxy-b".into()],
+            ohm,
+            Some(Arc::new(parking_lot::RwLock::new(Some(obs)))),
+        );
         // 两次 pick 都应拿到 alive 候选（包括 "proxy-b"），不能掉。
         let r1 = s.pick_outbound().unwrap();
         let r2 = s.pick_outbound().unwrap();

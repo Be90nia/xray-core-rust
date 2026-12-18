@@ -24,6 +24,9 @@ parking_lot = { workspace = true }
 rand = { workspace = true }
 
 regex = "1"
+# GH #663：Go-parity `routing.Router` 契约（PickRoute 返回 Route + 动态规则管理），
+# 生产 Router 实现该 trait 需要 async-trait 脱糖。
+async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # GH #304：Location 相对/绝对解析按 RFC 3986（禁手工切分 IPv6/query）。
@@ -41,3 +44,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_Foundation",
 ] }
+[dev-dependencies]
+# GH #21/#3enes：RwLock 快照 vs ArcSwap 发布原语的基准对比（仅 bench 消费）。
+arc-swap = "1"
+
+[[bench]]
+name = "route_publication"
+harness = false

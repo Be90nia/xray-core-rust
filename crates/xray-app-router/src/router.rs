@@ -24,22 +24,32 @@ use xray_geodata::loader::GeoDataLoader;
 use xray_proto::xray::app::router::{BalancingRule, Config, RoutingRule, StrategyLeastLoadConfig};
 
 use crate::{
-    balancing::{Balancer, BalancingStrategy, ObservationProvider, OutboundHandlerSelector},
+    balancing::{
+        Balancer, BalancingStrategy, ObservationProvider, OutboundHandlerSelector,
+        SharedObserverSlot,
+    },
     condition::RouterBuildPool,
     config::DomainStrategy,
-    context::RoutingContext,
+    context::{RoutingContext, RoutingData},
     error::RouterError,
     rule::{Rule, build_rule_with_pool},
     webhook::WebhookNotifier,
 };
 
 /// 路由结果。对应 Go `router.Route`。
+///
+/// GH #663：Go `Route` 暴露 `GetOutboundGroupTags()` / `GetOutboundTag()` /
+/// `GetRuleTag()` 三面。`outbound_group_tags` = 命中 balancer 规则时的 detour
+/// 组（balancer 的 selectors，配置序）——pinned Go 的 PickRoute 不填该字段
+/// （恒空），这里按 issue 意图刻意补齐：直连规则为空向量。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     /// 出站 tag。
     pub outbound_tag: String,
     /// 命中的 ruleTag。
     pub rule_tag: String,
+    /// 命中 balancer 规则时的出站组（detour group，配置序）；直连规则为空。
+    pub outbound_group_tags: Vec<String>,
 }
 
 /// 解析结果覆盖视图：仅 `target_ips` 换成解析结果，其余字段借用透传 `base`。
@@ -107,20 +117,56 @@ impl RoutingContext for ResolvedCtx<'_> {
     fn get_skip_dns_resolve(&self) -> bool {
         self.base.get_skip_dns_resolve()
     }
+
+    // GH #300：会话元数据经 base 透传——IpOnDemand 第二轮规则求值（webhook
+    // fire 点）拿到的 ctx 是本覆盖视图，元数据不得在此丢失。
+    fn get_user_level(&self) -> Option<u32> {
+        self.base.get_user_level()
+    }
+
+    fn get_inbound_name(&self) -> Option<&str> {
+        self.base.get_inbound_name()
+    }
+
+    fn get_original_target(&self) -> Option<&str> {
+        self.base.get_original_target()
+    }
+
+    fn get_route_target(&self) -> Option<&str> {
+        self.base.get_route_target()
+    }
+}
+
+/// 一份不可变路由代（GH #112 / #424 设计 3）：rules + balancers 同生共死，
+/// 以 `Arc` 整体发布/读取——读者要么看到完整一代，要么看到完整下一代，
+/// 永不出现「新 balancers + 旧 rules」的混合态。
+struct RouterSnapshot {
+    rules: Vec<Arc<Rule>>,
+    balancers: HashMap<String, Arc<Balancer>>,
+}
+
+impl RouterSnapshot {
+    fn empty() -> Self {
+        Self { rules: Vec::new(), balancers: HashMap::new() }
+    }
 }
 
 /// 路由器。对应 Go `router.Router`。
 pub struct Router {
     domain_strategy: DomainStrategy,
-    rules: RwLock<Vec<Arc<Rule>>>,
-    balancers: RwLock<HashMap<String, Arc<Balancer>>>,
+    /// 当前代快照（GH #112）：单一锁、单指针发布。读者 `read().clone()`（一次
+    /// Arc 计数）即离开临界区，持代遍历——pick 热路径锁持有时间 O(1)。
+    snapshot: RwLock<Arc<RouterSnapshot>>,
     ohm: Arc<dyn OutboundHandlerSelector>,
     /// 可选观测器（仅 LeastPing/LeastLoad 策略需要）。
     ///
     /// 对应 Go `extension.Observatory`，由 core 装配时通过 `Router::init` 或
     /// `Router::set_observer` 注入。无观测器时 LeastPing/LeastLoad 策略在 `pick_outbound`
     /// 返回空 → Balancer 走 fallback_tag，匹配 Go 行为。
-    observer: RwLock<Option<Arc<dyn ObservationProvider>>>,
+    ///
+    /// GH #113：这是与全部策略**共享**的观测槽（[`balancing::SharedObserverSlot`]），
+    /// 策略每次 pick 动态解析——`set_observer` 覆写后已构建 balancer 下一拍即生效。
+    observer: SharedObserverSlot,
     geo_loader: Option<Arc<GeoDataLoader>>,
     /// DNS 解析能力（domainStrategy IpOnDemand/IpIfNonMatch 用）。
     dns: RwLock<Option<Arc<dyn xray_features::dns::DnsClient>>>,
@@ -145,10 +191,12 @@ impl Router {
         observer: Option<Arc<dyn ObservationProvider>>,
         geo_loader: Option<Arc<GeoDataLoader>>,
     ) -> Result<Arc<Self>, RouterError> {
+        // GH #113：观测器进共享槽；策略构造与 set_observer 后续覆写共用同一槽。
+        let observer_slot = crate::balancing::observer_slot(observer);
         // 1. 构建平衡器映射
         let mut balancers: HashMap<String, Arc<Balancer>> = HashMap::new();
         for br in &config.balancing_rule {
-            let b = build_balancer(br, &ohm, observer.as_ref().map(Arc::clone))?;
+            let b = build_balancer(br, &ohm, &observer_slot)?;
             if balancers.insert(br.tag.clone(), Arc::new(b)).is_some() {
                 return Err(RouterError::DuplicateBalancerTag);
             }
@@ -169,10 +217,9 @@ impl Router {
 
         Ok(Arc::new(Self {
             domain_strategy: DomainStrategy::from_proto_i32(config.domain_strategy),
-            rules: RwLock::new(rules),
-            balancers: RwLock::new(balancers),
+            snapshot: RwLock::new(Arc::new(RouterSnapshot { rules, balancers })),
             ohm,
-            observer: RwLock::new(observer),
+            observer: observer_slot,
             geo_loader,
             dns: RwLock::new(None),
             build_pool: Some(build_pool),
@@ -187,10 +234,9 @@ impl Router {
     ) -> Arc<Self> {
         Arc::new(Self {
             domain_strategy: DomainStrategy::default(),
-            rules: RwLock::new(Vec::new()),
-            balancers: RwLock::new(HashMap::new()),
+            snapshot: RwLock::new(Arc::new(RouterSnapshot::empty())),
             ohm,
-            observer: RwLock::new(observer),
+            observer: crate::balancing::observer_slot(observer),
             geo_loader: None,
             dns: RwLock::new(None),
             build_pool: None,
@@ -199,9 +245,11 @@ impl Router {
 
     /// 注入观测器（对应 Go `extension.Observatory`）。
     ///
-    /// 用于在 Router 已构建后再装配 observatory app。**注意**：已构建的
-    /// LeastPing/LeastLoad 策略不会回填 observer；应在 `Router::init` 阶段传入，
-    /// 或 rebuild 平衡器。此 setter 主要给 core 装配阶段使用。
+    /// GH #113：观测器住在与全部策略共享的槽里——本 setter 覆写槽值后，
+    /// **已构建的** LeastPing/LeastLoad balancer 在下一次 pick 即解析到新观测器，
+    /// 再次调用即替换（无须重建 Router）。观测依赖策略的「缺观测器拒建」
+    /// 仍由 `build_balancer` 的 `require_observer` 在构建期把关（Go
+    /// `RequireFeatures` 启动期炸的等价物）。
     pub fn set_observer(&self, observer: Arc<dyn ObservationProvider>) {
         *self.observer.write() = Some(observer);
     }
@@ -234,8 +282,10 @@ impl Router {
     /// 对应 Go `Router.PickRoute`：规则命中后 `GetTag()` 的失败（balancer 无可用
     /// 节点且未配 fallbackTag 等）**上抛**，不当作「不命中」继续试下一条。
     pub fn pick_route(&self, ctx: &dyn RoutingContext) -> Result<Route, RouterError> {
-        let rules = self.rules.read();
-        self.match_rules(&rules, ctx)?.ok_or(RouterError::NoClue)
+        // GH #112：读 = 一次 Arc 计数（锁内 O(1)），随后持**不可变代**遍历——
+        // 规则与 balancer 同代，无混合态。
+        let snap = Arc::clone(&*self.snapshot.read());
+        self.match_rules(&snap.rules, ctx)?.ok_or(RouterError::NoClue)
     }
 
     /// 按序求值规则，返回首条命中（`None` = 全不中）。
@@ -256,7 +306,14 @@ impl Router {
                 }
                 // qrog：Go 行为——命中即中止，空 tag 即"交由上层走默认出站"。
                 // 此前 skip-and-continue 导致后续规则静默覆盖此意图。
-                return Ok(Some(Route { outbound_tag: tag, rule_tag: rule.rule_tag.clone() }));
+                // GH #663：balancer 命中带 detour 组（selectors，配置序）。
+                let outbound_group_tags =
+                    rule.balancer.as_ref().map(|b| b.selectors().to_vec()).unwrap_or_default();
+                return Ok(Some(Route {
+                    outbound_tag: tag,
+                    rule_tag: rule.rule_tag.clone(),
+                    outbound_group_tags,
+                }));
             }
         }
         Ok(None)
@@ -285,10 +342,11 @@ impl Router {
             && ctx.get_target_ips().is_empty();
         match self.domain_strategy {
             DomainStrategy::IpOnDemand if can_resolve => {
-                // 解析要跨 await ⇒ 先借读锁算切点、求值**不读 IP 的前缀**（Go 同序、
-                // 不解析）；需要 IP 的那段在锁外重取快照（`Arc` 计数，规则体共享）。
+                // 解析要跨 await ⇒ 先取一代快照、求值**不读 IP 的前缀**（Go 同序、
+                // 不解析）；需要 IP 的那段持快照在锁外求值（规则体随代共享）。
                 let Some(rest) = ({
-                    let rules = self.rules.read();
+                    let snap = Arc::clone(&*self.snapshot.read());
+                    let rules = &snap.rules;
                     let first_ip_rule =
                         rules.iter().position(|r| r.needs_target_ips()).unwrap_or(rules.len());
                     match self.match_rules(&rules[..first_ip_rule], ctx)? {
@@ -351,20 +409,26 @@ impl Router {
         if rule_tag.is_empty() {
             return Err(RouterError::EmptyTagName);
         }
-        let mut rules = self.rules.write();
-        if rules.iter().any(|r| r.rule_tag == rule_tag) {
+        // GH #112/#424-#116：写者单一串行口 = snapshot 写锁（add/remove/reload
+        // 同序竞争，无锁序倒挂；旧实现 rules.write()→balancers.read() 与
+        // reload 的 balancers.write() 交叉是潜在死锁面）。构建在锁内完成，
+        // 整代一次性发布——并发读者只见旧代或新代。
+        let mut snap = self.snapshot.write();
+        let mut next: RouterSnapshot =
+            RouterSnapshot { rules: snap.rules.clone(), balancers: snap.balancers.clone() };
+        if next.rules.iter().any(|r| r.rule_tag == rule_tag) {
             return Err(RouterError::DuplicateRuleTag(rule_tag));
         }
-        let balancers = self.balancers.read();
         let mut proto = proto;
         proto.rule_tag = rule_tag.clone();
         let r = build_rule_with_pool(
             &proto,
-            &balancers,
+            &next.balancers,
             self.geo_loader.as_deref(),
             self.build_pool.as_ref(),
         )?;
-        rules.push(Arc::new(r));
+        next.rules.push(Arc::new(r));
+        *snap = Arc::new(next);
         Ok(())
     }
 
@@ -376,10 +440,12 @@ impl Router {
             return Err(RouterError::EmptyTagName);
         }
         let removed: Vec<Arc<Rule>> = {
-            let mut rules = self.rules.write();
-            let before = rules.len();
+            let mut snap = self.snapshot.write();
+            let mut next: RouterSnapshot =
+                RouterSnapshot { rules: snap.rules.clone(), balancers: snap.balancers.clone() };
+            let before = next.rules.len();
             let mut removed = Vec::new();
-            rules.retain(|r| {
+            next.rules.retain(|r| {
                 if r.rule_tag == rule_tag {
                     removed.push(Arc::clone(r));
                     false
@@ -387,12 +453,14 @@ impl Router {
                     true
                 }
             });
-            if rules.len() == before {
+            if next.rules.len() == before {
                 return Err(RouterError::TagNotFound);
             }
+            // GH #112：整代原子发布后再关旧 notifier（Go RemoveRule: rules.Store
+            // 后 closeWebhooks）。
+            *snap = Arc::new(next);
             removed
         };
-        // 先发布新快照再关旧 notifier（Go RemoveRule: rules.Store 后 closeWebhooks）。
         close_webhooks(&removed);
         Ok(())
     }
@@ -409,31 +477,35 @@ impl Router {
     /// "balancer not found" 错误（Go 同语义）。构建全部成功才落库（Go 先在
     /// 临时集合里建，任一失败即返回、旧规则不动）。
     ///
-    /// **全程持规则写锁**（yul07）：旧实现「读快照 → 锁外构建 → 整份写回」会把
+    /// **全程持 snapshot 写锁**（yul07）：旧实现「读快照 → 锁外构建 → 整份写回」会把
     /// 构建期间并发 `add_rule` 已落库并返回 Ok 的规则静默覆盖掉。Go `ReloadRules`
-    /// 用 `r.mu` 串行化全部写者（`AddRule` 也经此路径），本仓由规则写锁承担同一
-    /// 角色——与 `add_rule` 既有的「持写锁构建」同序（规则 → 平衡器）。
+    /// 用 `r.mu` 串行化全部写者（`AddRule` 也经此路径），本仓由 snapshot 写锁承担同一
+    /// 角色——`add_rule`/`remove_rule`/`reload_rules` 同一串行口（#424-#116 锁序面消失）。
     pub fn reload_rules(&self, config: &Config, should_append: bool) -> Result<(), RouterError> {
-        let mut rules = self.rules.write();
+        // GH #112：rules + balancers 装进**同一份**不可变代，单指针发布——并发
+        // 读者（pick_route/get_balancer/list_rules）永不观察「新 balancers + 旧
+        // rules」的中间态（旧实现两条独立 RwLock 写，混合态可观测）。写者仍由
+        // snapshot 写锁串行（yul07 语义保留：构建期并发 add_rule 不被覆盖），
+        // add/remove/reload 同锁序 ⇒ #424-#116 的锁序倒挂面随单锁消失。
+        let mut snap = self.snapshot.write();
         // 替换（非 append）时记住旧规则：新快照发布后关闭其 webhook notifier
         // （Go ReloadRules: rules.Store 后 if !shouldAppend { closeWebhooks(oldRules) }）。
-        let old_rules: Vec<Arc<Rule>> = if should_append { Vec::new() } else { rules.clone() };
+        let old_rules: Vec<Arc<Rule>> = if should_append { Vec::new() } else { snap.rules.clone() };
         let mut new_balancers: HashMap<String, Arc<Balancer>> =
-            if should_append { self.balancers.read().clone() } else { HashMap::new() };
+            if should_append { snap.balancers.clone() } else { HashMap::new() };
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut new_rules: Vec<Arc<Rule>> =
-            if should_append { rules.clone() } else { Vec::with_capacity(config.rule.len()) };
+            if should_append { snap.rules.clone() } else { Vec::with_capacity(config.rule.len()) };
         if should_append {
-            for r in rules.iter() {
+            for r in snap.rules.iter() {
                 if !r.rule_tag.is_empty() {
                     seen.insert(r.rule_tag.clone());
                 }
             }
         }
 
-        let observer = self.observer.read().as_ref().map(Arc::clone);
         for br in &config.balancing_rule {
-            let b = build_balancer(br, &self.ohm, observer.clone())?;
+            let b = build_balancer(br, &self.ohm, &self.observer)?;
             if new_balancers.insert(br.tag.clone(), Arc::new(b)).is_some() {
                 return Err(RouterError::DuplicateBalancerTag);
             }
@@ -452,9 +524,8 @@ impl Router {
             new_rules.push(Arc::new(r));
         }
 
-        *self.balancers.write() = new_balancers;
-        *rules = new_rules;
-        drop(rules);
+        *snap = Arc::new(RouterSnapshot { rules: new_rules, balancers: new_balancers });
+        drop(snap);
         close_webhooks(&old_rules);
         Ok(())
     }
@@ -465,8 +536,8 @@ impl Router {
     /// 但已关闭的 notifier 拒绝新的 `fire`（Go closed channel 同款）。
     pub fn close(&self) {
         let webhooks: Vec<Arc<WebhookNotifier>> = {
-            let rules = self.rules.read();
-            rules.iter().filter_map(|r| r.webhook.clone()).collect()
+            let snap = self.snapshot.read();
+            snap.rules.iter().filter_map(|r| r.webhook.clone()).collect()
         };
         for webhook in webhooks {
             webhook.close();
@@ -480,15 +551,17 @@ impl Router {
     /// Go `RoutingRule.TargetTag` 是 `Tag | BalancingTag` oneof，balancer 分支的
     /// `Tag` 就是空）。
     pub fn list_rules(&self) -> Vec<(String, String)> {
-        self.rules.read().iter().map(|r| (r.tag.clone(), r.rule_tag.clone())).collect()
+        let snap = self.snapshot.read();
+        snap.rules.iter().map(|r| (r.tag.clone(), r.rule_tag.clone())).collect()
     }
 
     /// 覆盖平衡器目标。
     ///
     /// 对应 Go `Router.OverrideBalancer`。
     pub fn override_balancer(&self, balancer_tag: &str, target: &str) -> Result<(), RouterError> {
-        let balancers = self.balancers.read();
-        let b = balancers
+        let snap = self.snapshot.read();
+        let b = snap
+            .balancers
             .get(balancer_tag)
             .ok_or_else(|| RouterError::BalancerNotFound(balancer_tag.to_string()))?;
         b.set_override_target(target);
@@ -497,7 +570,120 @@ impl Router {
 
     /// 返回平衡器句柄（仅查信息用）。
     pub fn get_balancer(&self, tag: &str) -> Option<Arc<Balancer>> {
-        self.balancers.read().get(tag).cloned()
+        self.snapshot.read().balancers.get(tag).cloned()
+    }
+
+    /// 测试面：直装一手构造的规则（条件链为空的永真规则无法经 proto 构建面
+    /// 产出——`build_condition` 对空链返回 `EmptyRule`）。
+    #[cfg(test)]
+    fn test_install_rules(&self, rules: Vec<Arc<Rule>>) {
+        let mut snap = self.snapshot.write();
+        *snap = Arc::new(RouterSnapshot { rules, balancers: snap.balancers.clone() });
+    }
+
+    /// 测试面：**同一次**快照读出的 (ruleTags, balancerTags)——GH #112 原子代
+    /// 的直接观测口（生产 API 的 list_rules/get_balancer 各自独立读，跨调用
+    /// 不构成「单代混合」判据）。
+    #[cfg(test)]
+    fn test_coherent_lists(&self) -> (Vec<String>, Vec<String>) {
+        let snap = self.snapshot.read();
+        (
+            snap.rules.iter().map(|r| r.rule_tag.clone()).collect(),
+            snap.balancers.keys().cloned().collect(),
+        )
+    }
+}
+
+/// proto `xray.app.router.Config` 的 TypedMessage 类型名（GH #663：Go
+/// `serial.GetMessageType` = protoreflect.FullName）。
+const ROUTER_CONFIG_TYPE_URL: &str = "xray.app.router.Config";
+
+/// GH #663：生产 Router 实现 Go-parity `xray_features::routing::Router` 契约。
+///
+/// - `pick_route(destination, session)`：`(dest, session) → RoutingData` 适配 （目标取自
+///   destination；源/入站 tag/用户取自 `session.inbound`——Go `routing_session.Context`
+///   同源），选路结果带出站组/规则 tag。
+/// - `add_rule`：`config.type_url == "xray.app.router.Config"` 才解码 （Go `AddRule: config type
+///   error`），解码后走 [`Router::reload_rules`]。
+/// - `remove_rule` / `list_rule`：直接委托既有实现（list_rule 面向 Go： balancer 规则 outbound tag
+///   = 空串、组为空）。
+#[async_trait::async_trait]
+impl xray_features::routing::Router for Router {
+    async fn pick_route(
+        &self,
+        destination: &xray_common::net::destination::Destination,
+        session: &xray_common::session::Session,
+    ) -> Result<xray_features::routing::Route, xray_features::routing::RoutingError> {
+        use xray_common::net::address::Address;
+        let mut data = RoutingData::new()
+            .with_target_port(destination.port())
+            .with_network(destination.network());
+        match destination.address() {
+            Address::IPv4(ip) => data = data.with_target_ip(IpAddr::V4(*ip)),
+            Address::IPv6(ip) => data = data.with_target_ip(IpAddr::V6(*ip)),
+            Address::Domain(d) => data = data.with_target_domain(d.clone()),
+        }
+        if let Some(src) = &session.inbound.source {
+            if let Some(ip) = src.address().ip() {
+                data.source_ips.push(ip);
+            }
+            data.source_port = src.port();
+        }
+        if let Some(tag) = &session.inbound.tag {
+            data.inbound_tag = tag.clone();
+        }
+        if let Some(user) = &session.inbound.user {
+            data.user = user.email().to_string();
+        }
+        match self.pick_route(&data) {
+            Ok(route) => Ok(xray_features::routing::Route {
+                outbound_group_tags: route.outbound_group_tags,
+                outbound_tag: route.outbound_tag,
+                rule_tag: route.rule_tag,
+            }),
+            Err(RouterError::NoClue) => {
+                Err(xray_features::routing::RoutingError::NoRoute(destination.to_string()))
+            },
+            Err(e) => Err(xray_features::routing::RoutingError::NoRoute(format!(
+                "route decision failed: {e}"
+            ))),
+        }
+    }
+
+    fn add_rule(
+        &self,
+        config: &xray_common::serial::TypedMessage,
+        should_append: bool,
+    ) -> Result<(), xray_features::routing::RoutingError> {
+        if config.type_url() != ROUTER_CONFIG_TYPE_URL {
+            return Err(xray_features::routing::RoutingError::NoRoute(format!(
+                "AddRule: config type error: {}",
+                config.type_url()
+            )));
+        }
+        let cfg: Config = prost::Message::decode(config.value.as_slice()).map_err(|e| {
+            xray_features::routing::RoutingError::NoRoute(format!("AddRule decode: {e}"))
+        })?;
+        self.reload_rules(&cfg, should_append)
+            .map_err(|e| xray_features::routing::RoutingError::NoRoute(format!("AddRule: {e}")))
+    }
+
+    fn remove_rule(&self, tag: &str) -> Result<(), xray_features::routing::RoutingError> {
+        self.remove_rule(tag)
+            .map_err(|e| xray_features::routing::RoutingError::NoRoute(format!("RemoveRule: {e}")))
+    }
+
+    fn list_rule(&self) -> Vec<xray_features::routing::Route> {
+        // Go `ListRule`：`Route{outboundTag: rule.Tag, ruleTag: rule.RuleTag}`，
+        // 不填出站组。
+        self.list_rules()
+            .into_iter()
+            .map(|(outbound_tag, rule_tag)| xray_features::routing::Route {
+                outbound_group_tags: Vec::new(),
+                outbound_tag,
+                rule_tag,
+            })
+            .collect()
     }
 }
 
@@ -559,7 +745,7 @@ pub(crate) fn ctx_hash_key(ctx: &dyn RoutingContext) -> u64 {
 fn build_balancer(
     br: &BalancingRule,
     ohm: &Arc<dyn OutboundHandlerSelector>,
-    observer: Option<Arc<dyn ObservationProvider>>,
+    observer: &crate::balancing::SharedObserverSlot,
 ) -> Result<Balancer, RouterError> {
     /// 观测型策略缺 observatory 的统一错误（对应 Go `common.Must` 的启动期炸）。
     fn require_observer(strategy: &str) -> RouterError {
@@ -576,12 +762,16 @@ fn build_balancer(
             ohm.clone(),
         )),
         "leastping" => {
-            let obs = observer.ok_or_else(|| require_observer("leastping"))?;
-            // ga1k：把 balancer 的 outbound_selector 作为候选列表注入策略，
-            // 与 Go `LeastPingStrategy.PickOutbound(strings []string)` 一致。
+            // GH #113：构建期把关（Go RequireFeatures 启动炸等价），策略持共享槽
+            // 动态解析——set_observer 后续覆写即时生效。
+            if observer.read().is_none() {
+                return Err(require_observer("leastping"));
+            }
+            // ga1k/GH #98：selector 由策略每次 pick 经 ohm 现场展开。
             Arc::new(crate::strategy_leastping::LeastPingStrategy::new(
-                obs,
+                Arc::clone(observer),
                 br.outbound_selector.clone(),
+                ohm.clone(),
             ))
         },
         "leastload" => {
@@ -599,13 +789,15 @@ fn build_balancer(
                 .map_err(|e| {
                     RouterError::Other(format!("leastload strategy_settings decode: {e}"))
                 })?;
-            let obs = observer.ok_or_else(|| require_observer("leastload"))?;
+            if observer.read().is_none() {
+                return Err(require_observer("leastload"));
+            }
             Arc::new(
                 crate::strategy_leastload::LeastLoadStrategy::new(
                     &cfg,
                     br.outbound_selector.clone(),
                     ohm.clone(),
-                    obs,
+                    Arc::clone(observer),
                 )
                 .map_err(|e| RouterError::Other(format!("leastload config: {e}")))?,
             )
@@ -614,11 +806,20 @@ fn build_balancer(
             br.outbound_selector.clone(),
             ohm.clone(),
         )),
-        "roundrobin" => Arc::new(crate::balancing::RoundRobinStrategy::new(
-            br.outbound_selector.clone(),
-            ohm.clone(),
-            observer.clone(),
-        )),
+        "roundrobin" => {
+            // GH #348：Go `RoundRobinStrategy.InjectContext` **只在
+            // FallbackTag 非空时**注入 Observatory（balancing.go:29-37）——
+            // 无 fallbackTag 的 RoundRobin 不做健康过滤，候选全量轮询（含观测
+            // 报 dead 的）。旧实现只要有进程级观测器就过滤 ⇒ 全 dead 时误报
+            // EmptyBalancerResult，而 Go 仍返回候选。
+            let rr_observer =
+                if br.fallback_tag.is_empty() { None } else { Some(Arc::clone(observer)) };
+            Arc::new(crate::balancing::RoundRobinStrategy::new(
+                br.outbound_selector.clone(),
+                ohm.clone(),
+                rr_observer,
+            ))
+        },
         _other => {
             // 对齐 Go config.go:162-163：未知策略拒绝启动（此前 warn 降级
             // roundrobin 会把拼错的 "LeastLoad"/"Random" 静默变成轮询）。
@@ -723,7 +924,11 @@ mod tests {
         let miss = RoutingData::new().with_target_domain("other.io");
         assert_eq!(
             r.pick_route(&hit).unwrap(),
-            Route { outbound_tag: "direct".into(), rule_tag: String::new() }
+            Route {
+                outbound_tag: "direct".into(),
+                rule_tag: String::new(),
+                outbound_group_tags: Vec::new(),
+            }
         );
         assert!(matches!(r.pick_route(&miss), Err(RouterError::NoClue)));
     }
@@ -1373,7 +1578,7 @@ mod tests {
                 &cfg,
                 vec!["a".into(), "b".into(), "c".into()],
                 ohm.clone(),
-                obs,
+                crate::balancing::observer_slot(Some(obs)),
                 64,
             )
             .unwrap(),
@@ -1390,7 +1595,7 @@ mod tests {
             webhook: None,
         };
         let r = Router::empty(Arc::new(SimpleSelector::from_tags(["a", "b", "c"])), None);
-        *r.rules.write() = vec![Arc::new(rule)];
+        r.test_install_rules(vec![Arc::new(rule)]);
 
         // 同一 ctx（target_ip）两次 pick_route → 同 outbound
         let ctx1 = RoutingData::new().with_target_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
@@ -1820,5 +2025,255 @@ mod tests {
             .unwrap();
         server.await.unwrap();
         assert!(r.pick_route(&ctx).is_ok(), "Go Router.Close 不删除规则（仅关 webhook）");
+    }
+
+    // ── GH #348：RoundRobin 仅在配 fallbackTag 时做健康过滤 ──
+
+    fn all_dead_obs() -> Arc<MemoryObservationProvider> {
+        let obs = Arc::new(MemoryObservationProvider::new());
+        obs.update(ObservationResult {
+            status: vec![
+                obs_with_alive("a", false, 100),
+                obs_with_alive("b", false, 50),
+                obs_with_alive("c", false, 200),
+            ],
+        });
+        obs
+    }
+
+    /// GH #348 回归：RoundRobin + observer + 空 fallbackTag ⇒ dead 候选留在轮询
+    /// 里（Go InjectContext 无 fallbackTag 不注入 Observatory）。旧实现会全过滤
+    /// ⇒ EmptyBalancerResult（balancer 报错）。
+    #[test]
+    fn test_roundrobin_no_fallback_tag_keeps_dead_candidates() {
+        let obs = all_dead_obs();
+        let cfg = Config {
+            balancing_rule: vec![balancing_rule_with("roundrobin", "bl", "")],
+            rule: vec![simple_balance_rule("bl")],
+            ..Config::default()
+        };
+        let ohm = Arc::new(SimpleSelector::from_tags(["a", "b", "c"]));
+        let r = Router::init(&cfg, ohm, Some(Arc::clone(&obs) as Arc<_>), None).unwrap();
+        let route = r
+            .pick_route(&RoutingData::new().with_target_domain("x.test"))
+            .expect("all-dead candidates must stay in rotation (Go parity)");
+        assert!(["a", "b", "c"].contains(&route.outbound_tag.as_str()), "got {route:?}");
+    }
+
+    /// GH #348 回归：非空 fallbackTag ⇒ 观测 dead 候选被过滤（Go 有 fallback
+    /// 才注入 Observatory）——全 dead 时降级 fallback。
+    #[test]
+    fn test_roundrobin_with_fallback_tag_filters_dead() {
+        let obs = all_dead_obs();
+        let cfg = Config {
+            balancing_rule: vec![balancing_rule_with("roundrobin", "bl", "fb")],
+            rule: vec![simple_balance_rule("bl")],
+            ..Config::default()
+        };
+        let ohm = Arc::new(SimpleSelector::from_tags(["a", "b", "c"]));
+        let r = Router::init(&cfg, ohm, Some(Arc::clone(&obs) as Arc<_>), None).unwrap();
+        let route = r.pick_route(&RoutingData::new().with_target_domain("x.test")).unwrap();
+        assert_eq!(route.outbound_tag, "fb", "all-dead with fallback → fallback tag");
+    }
+
+    // ── GH #113：set_observer 对已构建 LeastPing 生效 ──
+
+    /// 替换观测器：init 建好 leastping（观测器 obs1）→ set_observer(obs2) →
+    /// 已构建 balancer 下一拍即咨询新观测器，无须重建 Router（GH #113 主场景：
+    /// setter 是功能性注入点，不是只写 Router 自身字段的摆设）。
+    #[test]
+    fn test_replace_observer_without_rebuilding_router() {
+        let obs1 = Arc::new(MemoryObservationProvider::new());
+        obs1.update(ObservationResult {
+            status: vec![obs_with_alive("a", true, 100), obs_with_alive("b", true, 50)],
+        });
+        let cfg = Config {
+            balancing_rule: vec![balancing_rule_with("leastping", "bl", "")],
+            rule: vec![simple_balance_rule("bl")],
+            ..Config::default()
+        };
+        let ohm = Arc::new(SimpleSelector::from_tags(["a", "b", "c"]));
+        let r = Router::init(&cfg, ohm, Some(Arc::clone(&obs1) as Arc<_>), None).unwrap();
+        let ctx = RoutingData::new().with_target_domain("x.test");
+        assert_eq!(r.pick_route(&ctx).unwrap().outbound_tag, "b");
+
+        let obs2 = Arc::new(MemoryObservationProvider::new());
+        obs2.update(ObservationResult {
+            status: vec![obs_with_alive("a", true, 10), obs_with_alive("b", true, 50)],
+        });
+        r.set_observer(obs2);
+        assert_eq!(
+            r.pick_route(&ctx).unwrap().outbound_tag,
+            "a",
+            "replaced observer consulted on next pick"
+        );
+    }
+
+    /// post-construction 注入：Router 无观测器构建（roundrobin 起步）→
+    /// set_observer(mock) → reload_rules 追加 leastping balancer（构建时槽已有
+    /// mock，require_observer 通过）→ pick 咨询 mock（GH #113 验收项 1-4）。
+    #[test]
+    fn test_set_observer_feeds_already_usable_balancer() {
+        let obs = Arc::new(MemoryObservationProvider::new());
+        obs.update(ObservationResult {
+            status: vec![obs_with_alive("a", true, 100), obs_with_alive("b", true, 50)],
+        });
+        let cfg = Config {
+            balancing_rule: vec![balancing_rule_with("roundrobin", "seed", "")],
+            rule: vec![],
+            ..Config::default()
+        };
+        let ohm = Arc::new(SimpleSelector::from_tags(["a", "b", "c"]));
+        let r = Router::init(&cfg, ohm, None, None).unwrap();
+        r.set_observer(Arc::clone(&obs) as Arc<_>);
+        // 追加 reload：leastping balancer 在观测器已注入后构建。
+        let reload = Config {
+            balancing_rule: vec![balancing_rule_with("leastping", "bl", "")],
+            rule: vec![simple_balance_rule("bl")],
+            ..Config::default()
+        };
+        r.reload_rules(&reload, true).unwrap();
+        let route = r
+            .pick_route(&RoutingData::new().with_target_domain("x.test"))
+            .expect("leastping must consult the injected observer");
+        assert_eq!(route.outbound_tag, "b", "least delay from injected observer");
+    }
+
+    // ── GH #112：reload 原子代（读者永不观察混合代）──
+
+    /// 压力：写者 reload（每代新增 rule-i + balancer-i），读者反复读快照断言
+    /// 「balancers 含 bl-i ⇒ rules 含 rule-i」。单锁代发布下恒成立；旧双锁实现
+    /// （balancers 先写、rules 后写）该断言在窗口内可观测到假。
+    #[test]
+    fn test_reload_publishes_coherent_generation() {
+        let r = Router::empty(Arc::new(SimpleSelector::default()), None);
+        let writer_r = Arc::clone(&r);
+        let writer = std::thread::spawn(move || {
+            for g in 0..300u32 {
+                let cfg = Config {
+                    balancing_rule: vec![balancing_rule_with(
+                        "roundrobin",
+                        &format!("bl-{g}"),
+                        "fb",
+                    )],
+                    rule: vec![RoutingRule {
+                        target_tag: Some(
+                            xray_proto::xray::app::router::routing_rule::TargetTag::BalancingTag(
+                                format!("bl-{g}"),
+                            ),
+                        ),
+                        rule_tag: format!("rule-{g}"),
+                        domain: vec![xray_proto::xray::common::geodata::DomainRule {
+                            value: Some(
+                                xray_proto::xray::common::geodata::domain_rule::Value::Custom(
+                                    xray_proto::xray::common::geodata::Domain {
+                                        r#type:
+                                            xray_proto::xray::common::geodata::domain::Type::Full
+                                                as i32,
+                                        value: format!("gen{g}.test"),
+                                        attribute: vec![],
+                                    },
+                                ),
+                            ),
+                        }],
+                        ip: vec![],
+                        port_list: None,
+                        source_ip: vec![],
+                        source_port_list: None,
+                        networks: vec![],
+                        user_email: vec![],
+                        inbound_tag: vec![],
+                        protocol: vec![],
+                        attributes: HashMap::new(),
+                        local_ip: vec![],
+                        local_port_list: None,
+                        vless_route_list: None,
+                        process: vec![],
+                        webhook: None,
+                        local_os: vec![],
+                    }],
+                    ..Config::default()
+                };
+                writer_r.reload_rules(&cfg, true).expect("append reload must succeed");
+            }
+        });
+        let reader_r = Arc::clone(&r);
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let r = Arc::clone(&reader_r);
+                std::thread::spawn(move || {
+                    for _ in 0..2000 {
+                        // 单次快照读：同一代里 rule-i 与 bl-i 必须同生共死
+                        // （GH #112：读者永不观察「N 代 rules + N+1 代 balancers」）。
+                        let (rule_tags, balancer_tags) = r.test_coherent_lists();
+                        let rule_tags: std::collections::HashSet<_> = rule_tags.into_iter().collect();
+                        let balancer_tags: std::collections::HashSet<_> =
+                            balancer_tags.into_iter().collect();
+                        for g in 0..300u32 {
+                            if rule_tags.contains(&format!("rule-{g}")) {
+                                assert!(
+                                    balancer_tags.contains(&format!("bl-{g}")),
+                                    "mixed generation observed: rule rule-{g} without balancer bl-{g}"
+                                );
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        writer.join().unwrap();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    }
+
+    // ── GH #344：Balancer::pick_outbound 走默认 key 计数器 ──
+
+    /// 无 key pick 必须与 with_key(1) 同结果（默认 key 从 1 起自增），且不得
+    /// 退化为 with_key(0)（旧 bug：恒哈希 key=0 钉死单节点）。
+    #[test]
+    fn test_balancer_default_pick_uses_advancing_key() {
+        use crate::strategy_leastload::{BaselineMode, LeastLoadStrategy};
+        let obs = ObservationResult {
+            status: vec![
+                obs_with_alive("a", true, 50),
+                obs_with_alive("b", true, 50),
+                obs_with_alive("c", true, 50),
+            ],
+        };
+        let cfg = xray_proto::xray::app::router::StrategyLeastLoadConfig::default();
+        let obs_provider = Arc::new(MemoryObservationProvider::new());
+        obs_provider.update(obs.clone());
+        let mk = || {
+            LeastLoadStrategy::with_mode(
+                &cfg,
+                vec!["a".into(), "b".into(), "c".into()],
+                Arc::new(SimpleSelector::from_tags(["a", "b", "c"])),
+                crate::balancing::observer_slot(Some(
+                    Arc::clone(&obs_provider) as Arc<dyn ObservationProvider>
+                )),
+                BaselineMode::ConsistentHashing,
+                0.3,
+                None,
+                64,
+            )
+            .unwrap()
+        };
+        // 参照系：显式 key 1 的落点。
+        let expected_first = mk().pick_outbound_with_key(1).unwrap();
+        // Balancer 包装：第一次无 key pick == with_key(1)（计数器 1 起步），
+        // 第二次 == with_key(2)。
+        let balancer = Balancer::new(
+            vec!["a".into(), "b".into(), "c".into()],
+            Arc::new(mk()),
+            Arc::new(SimpleSelector::from_tags(["a", "b", "c"])),
+            "",
+        );
+        let first = balancer.pick_outbound().unwrap();
+        let second = balancer.pick_outbound().unwrap();
+        assert_eq!(first, expected_first, "default pick must hash key 1, not key 0");
+        // 计数器前进：第二拍结果 = 显式 key 2 的落点（同成员确定性）。
+        let expected_second = mk().pick_outbound_with_key(2).unwrap();
+        assert_eq!(second, expected_second, "default counter must advance per pick");
     }
 }

@@ -644,6 +644,11 @@ fn find_process(
     source_ip: std::net::IpAddr,
     source_port: u16,
 ) -> Option<ProcessInfo> {
+    // GH #350：IPv4-mapped IPv6 源（`::ffff:192.0.2.10`）先归一化为 IPv4 再做
+    // 本机地址校验与表族选择（Go Linux `net.IP.To4()` / Windows
+    // `netip.Addr.Unmap()`）——否则该形态源会走 tcp6/udp6 表或 AF_INET6，
+    // 同一 socket 在 Go 经 v4 表可解、Rust 静默失配。原生 v4/v6 原样透传。
+    let source_ip = unmap_ipv4_mapped(source_ip);
     #[cfg(target_os = "linux")]
     {
         proc_linux::find_process(network, source_ip, source_port)
@@ -658,6 +663,22 @@ fn find_process(
     {
         let _ = (network, source_ip, source_port);
         None
+    }
+}
+
+/// GH #350：IPv4-mapped IPv6（`::ffff:a.b.c.d`）→ IPv4；其余原样返回。
+///
+/// 对齐 Go 语义：Linux `net.IP.To4()`（v4-mapped/兼容地址都折 v4）与 Windows
+/// `netip.Addr.Unmap()`（仅 `::ffff:0:0/96` 段折 v4）。这里取 `to_ipv4_mapped()`
+/// = Unmap 口径（严格 v4-mapped 段；v4 兼容段 `::a.b.c.d` 不是现代内核的
+/// `bind` 形态，不参与折算）。
+fn unmap_ipv4_mapped(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 => v4,
     }
 }
 
@@ -903,7 +924,14 @@ mod proc_windows {
 
     const AF_INET: u32 = 2;
     const AF_INET6: u32 = 23;
-    const NO_ERROR: u32 = 0;
+    pub(super) const NO_ERROR: u32 = 0;
+    /// `MIB_TCP_STATE_ESTAB`（Go `find_process_windows.go` 只认 state==5 的 TCP 行）。
+    const MIB_TCP_STATE_ESTAB: u32 = 5;
+    /// `ERROR_INSUFFICIENT_BUFFER`（Win32 系统错误码 122）。
+    pub(super) const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    /// GH #340：size/query 重试上限（Go 无界重试；本仓取有界 3 次——表连续暴涨
+    /// 2 次以上属异常环境，耗尽后 warn 留痕并按「查找失败」处理）。
+    const MAX_TABLE_ATTEMPTS: usize = 3;
 
     pub(super) fn find_process(
         network: Network,
@@ -931,7 +959,44 @@ mod proc_windows {
         read_process_info(pid)
     }
 
-    fn find_pid_v4(ip: Ipv4Addr, port: u16) -> Option<u32> {
+    /// GH #339 纯行选（IPv4）：只接受 `dwState == MIB_TCP_STATE_ESTAB` 且 local
+    /// endpoint 匹配的**首行**。Go `searcher.Search`：`row.State != 5 → continue`——
+    /// 同 local endpoint 上的 LISTEN/TIME_WAIT 等行先出现也不得误归属 PID。
+    pub(super) fn pick_estab_v4(
+        rows: &[MIB_TCPROW_OWNER_PID],
+        want_addr: u32,
+        port: u16,
+    ) -> Option<u32> {
+        for row in rows {
+            if row.dwState != MIB_TCP_STATE_ESTAB {
+                continue;
+            }
+            // dwLocalAddr 为网络字节序；from_be 还原后与 octets 比较。
+            if u32::from_be(row.dwLocalAddr) == want_addr && ntohs(row.dwLocalPort) == port {
+                return Some(row.dwOwningPid);
+            }
+        }
+        None
+    }
+
+    /// GH #339 纯行选（IPv6）：同上，`ucLocalAddr` 已是网络序原始 16 字节。
+    pub(super) fn pick_estab_v6(
+        rows: &[MIB_TCP6ROW_OWNER_PID],
+        octets: [u8; 16],
+        port: u16,
+    ) -> Option<u32> {
+        for row in rows {
+            if row.dwState != MIB_TCP_STATE_ESTAB {
+                continue;
+            }
+            if row.ucLocalAddr == octets && ntohs(row.dwLocalPort) == port {
+                return Some(row.dwOwningPid);
+            }
+        }
+        None
+    }
+
+    pub(super) fn find_pid_v4(ip: Ipv4Addr, port: u16) -> Option<u32> {
         let buf = transport_table(TableKind::Tcp, AF_INET)?;
         // SAFETY: buf 为 Vec<u32>（align=4 ≥ 表结构对齐），由 transport_table 按
         // GetExtendedTcpTable 所需 size 分配并刚填充，布局即 MIB_TCPTABLE_OWNER_PID；
@@ -944,15 +1009,8 @@ mod proc_windows {
                 table.table.as_ptr(),
                 (table.dwNumEntries as usize).min(max_rows),
             );
-            // dwLocalAddr 为网络字节序；from_be 还原后与 octets 比较。
-            let want_addr = u32::from_be_bytes(ip.octets());
-            for row in rows {
-                if u32::from_be(row.dwLocalAddr) == want_addr && ntohs(row.dwLocalPort) == port {
-                    return Some(row.dwOwningPid);
-                }
-            }
+            pick_estab_v4(rows, u32::from_be_bytes(ip.octets()), port)
         }
-        None
     }
 
     fn find_pid_v6(ip: Ipv6Addr, port: u16) -> Option<u32> {
@@ -967,16 +1025,8 @@ mod proc_windows {
                 table.table.as_ptr(),
                 (table.dwNumEntries as usize).min(max_rows),
             );
-            let octets = ip.octets();
-            for row in rows {
-                // ucLocalAddr 已是网络序原始 16 字节，直接比较。
-                // SAFETY: row 指向 table 内有效内存，ucLocalAddr 是 [u8;16] 内联字段。
-                if row.ucLocalAddr == octets && ntohs(row.dwLocalPort) == port {
-                    return Some(row.dwOwningPid);
-                }
-            }
+            pick_estab_v6(rows, ip.octets(), port)
         }
-        None
     }
 
     /// UDP 归属查询 v4（`GetExtendedUdpTable(UDP_TABLE_OWNER_PID)`，对齐 Go
@@ -989,7 +1039,7 @@ mod proc_windows {
     ///   地址为通配地址的行也算命中，否则首包前的 UDP socket 永远查不到。
     ///
     /// 命中序 = 表内行序首个命中（Go 一致；Linux 版是「精确优先、通配兜底」）。
-    fn find_udp_pid_v4(ip: Ipv4Addr, port: u16) -> Option<u32> {
+    pub(super) fn find_udp_pid_v4(ip: Ipv4Addr, port: u16) -> Option<u32> {
         let buf = transport_table(TableKind::Udp, AF_INET)?;
         // SAFETY: 同 TCP 路径：Vec<u32>（align=4）按所需 size 分配且刚填充，布局即
         // MIB_UDPTABLE_OWNER_PID；行数按缓冲容量夹取（越界声明不越缓冲读）。
@@ -1058,67 +1108,57 @@ mod proc_windows {
     /// 返回 `Vec<u32>`（align=4）：表结构含 `u32` 字段，`Vec<u8>`（align=1）
     /// cast 结构体指针是形式对齐 UB（兄弟实现 portmap 同款修法）。
     fn transport_table(kind: TableKind, af: u32) -> Option<Vec<u32>> {
-        let row_bytes = match (kind, af) {
+        let row_u32s = match (kind, af) {
             (TableKind::Tcp, AF_INET) => std::mem::size_of::<MIB_TCPROW_OWNER_PID>(),
             (TableKind::Tcp, _) => std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>(),
             (TableKind::Udp, AF_INET) => std::mem::size_of::<MIB_UDPROW_OWNER_PID>(),
             (TableKind::Udp, _) => std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>(),
-        };
-        // SAFETY: 两段式 Win32 契约：首调 null buf 填 size，二调以该 size 分配
-        // 的缓冲接收整表（Vec<u32> 保证对齐；尾部多留一行的 u32 余量）。
-        unsafe {
-            let mut size: u32 = 0;
-            // 第一次取所需大小（返回 ERROR_INSUFFICIENT_BUFFER，size 被填入）。
+        } / std::mem::size_of::<u32>();
+        // SAFETY: 两段式 Win32 契约由 [`with_table_retries`] 承担：首调 null buf
+        // 填 size；二调起以（可能更新的）size 分配的缓冲接收整表（Vec<u32> 保证
+        // 对齐；尾部多留一行的 u32 余量）。size 指针始终指向合法 `&mut u32`。
+        with_table_retries(row_u32s, |buf, size| unsafe {
             match kind {
                 TableKind::Tcp => {
-                    GetExtendedTcpTable(
-                        std::ptr::null_mut(),
-                        &mut size,
-                        0,
-                        af,
-                        TCP_TABLE_OWNER_PID_ALL,
-                        0,
-                    );
+                    GetExtendedTcpTable(buf as *mut _, size, 0, af, TCP_TABLE_OWNER_PID_ALL, 0)
                 },
                 TableKind::Udp => {
-                    GetExtendedUdpTable(
-                        std::ptr::null_mut(),
-                        &mut size,
-                        0,
-                        af,
-                        UDP_TABLE_OWNER_PID,
-                        0,
-                    );
+                    GetExtendedUdpTable(buf as *mut _, size, 0, af, UDP_TABLE_OWNER_PID, 0)
                 },
             }
-            if size == 0 {
-                return None;
-            }
-            let mut buf = vec![
-                0u32;
-                size as usize / std::mem::size_of::<u32>()
-                    + row_bytes / std::mem::size_of::<u32>()
-            ];
-            let rc = match kind {
-                TableKind::Tcp => GetExtendedTcpTable(
-                    buf.as_mut_ptr() as *mut _,
-                    &mut size,
-                    0,
-                    af,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                ),
-                TableKind::Udp => GetExtendedUdpTable(
-                    buf.as_mut_ptr() as *mut _,
-                    &mut size,
-                    0,
-                    af,
-                    UDP_TABLE_OWNER_PID,
-                    0,
-                ),
-            };
-            (rc == NO_ERROR).then_some(buf)
+        })
+    }
+
+    /// GH #340：Go `getTransportTable` 的 size/query 重试环。表在「取 size」与
+    /// 「取数据」两次调用之间增长时，第二调报 `ERROR_INSUFFICIENT_BUFFER` 且
+    /// `*size` 被内核刷新——旧实现一次失败即 `None`（负载下进程查找随机失配，
+    /// 规则静默 fallthrough）。这里以新 size 重分配重试；非可重试错误照旧
+    /// 返回 `None`（查找失败 = 进程规则不命中，不阻断路由）。
+    pub(super) fn with_table_retries(
+        row_u32s: usize,
+        mut query: impl FnMut(*mut u32, &mut u32) -> u32,
+    ) -> Option<Vec<u32>> {
+        let mut size: u32 = 0;
+        // 第一次取所需大小（null buf：ERROR_INSUFFICIENT_BUFFER，size 被填入；
+        // 空表时也可返回 NO_ERROR 且 size=0）。
+        query(std::ptr::null_mut(), &mut size);
+        if size == 0 {
+            return None;
         }
+        for _ in 0..MAX_TABLE_ATTEMPTS {
+            let mut buf = vec![0u32; size as usize / std::mem::size_of::<u32>() + row_u32s];
+            match query(buf.as_mut_ptr(), &mut size) {
+                NO_ERROR => return Some(buf),
+                ERROR_INSUFFICIENT_BUFFER => continue,
+                _ => return None,
+            }
+        }
+        tracing::warn!(
+            target: "xray_router::process",
+            attempts = MAX_TABLE_ATTEMPTS,
+            "socket table kept growing between size and data queries; process lookup failed"
+        );
+        None
     }
 
     fn read_process_info(pid: u32) -> Option<ProcessInfo> {
@@ -2358,5 +2398,190 @@ mod tests {
 
         drop(server);
         drop(client);
+    }
+
+    /// GH #350 回归：IPv4-mapped IPv6 源归一化为 IPv4（Go `To4()`/`Unmap()`），
+    /// 原生 v4/v6 原样透传。
+    #[test]
+    fn test_unmap_ipv4_mapped_source() {
+        use std::net::{IpAddr, Ipv6Addr};
+        let mapped = IpAddr::V6("::ffff:192.0.2.10".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            unmap_ipv4_mapped(mapped),
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10)),
+            "::ffff:192.0.2.10 must normalize to 192.0.2.10 (table family selection)"
+        );
+        // 原生 v6 不折算。
+        let native = IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(unmap_ipv4_mapped(native), native);
+        // 原生 v4 原样。
+        let v4 = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert_eq!(unmap_ipv4_mapped(v4), v4);
+    }
+
+    #[cfg(target_os = "windows")]
+    use proc_windows::{
+        ERROR_INSUFFICIENT_BUFFER, NO_ERROR, find_pid_v4, find_udp_pid_v4, pick_estab_v4,
+        pick_estab_v6, with_table_retries,
+    };
+
+    /// GH #339 纯行选（Windows，无 OS 依赖）：LISTEN 行先出现也不得命中；
+    /// 各种非 ESTAB 状态全部跳过；ESTAB 行照常命中。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_pick_estab_v4_skips_non_established_rows() {
+        use windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID;
+        let row = |state: u32, addr_be: u32, port: u16, pid: u32| MIB_TCPROW_OWNER_PID {
+            dwState: state,
+            dwLocalAddr: addr_be,
+            // 表行端口 = 低 16 位按网络序字节（ntohs 还原）；fixture 用 `to_be` 合成。
+            dwLocalPort: u32::from(port.to_be()),
+            dwRemoteAddr: 0,
+            dwRemotePort: 0,
+            dwOwningPid: pid,
+        };
+        let want_addr = u32::from_be_bytes([127, 0, 0, 1]);
+        // 表行原始字节（网络序）：host 值再字节反转。
+        let raw_addr = want_addr.swap_bytes();
+        let want_port = 8443u16;
+        let rows = [
+            row(2, raw_addr, want_port, 1111), // MIB_TCP_STATE_LISTEN：先出现也不得命中
+            row(3, raw_addr, want_port, 2222), // SYN_SENT
+            row(4, raw_addr, want_port, 3333), // SYN_RCVD
+            row(6, raw_addr, want_port, 4444), // FIN_WAIT
+            row(8, raw_addr, want_port, 5555), // CLOSE_WAIT
+            row(6, raw_addr, want_port, 6666), // TIME_WAIT（dwState 同 6 族）
+            row(5, raw_addr, want_port, 9999), // ESTAB：命中
+            row(5, raw_addr, want_port, 8888), // 第二条 ESTAB 不覆盖首条
+        ];
+        assert_eq!(pick_estab_v4(&rows, want_addr, want_port), Some(9999));
+        // 端口不匹配 ⇒ None。
+        assert_eq!(pick_estab_v4(&rows, want_addr, 9999), None);
+        // 全非 ESTAB ⇒ None。
+        let dead: [MIB_TCPROW_OWNER_PID; 1] = [row(2, raw_addr, want_port, 1)];
+        assert_eq!(pick_estab_v4(&dead, want_addr, want_port), None);
+    }
+
+    /// GH #339 纯行选（IPv6 形态）：ESTAB 才命中，非 ESTAB 跳过。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_pick_estab_v6_skips_non_established_rows() {
+        use windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP6ROW_OWNER_PID;
+        let octets = [0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
+        let mkrow = |state: u32, pid: u32| MIB_TCP6ROW_OWNER_PID {
+            ucLocalAddr: octets,
+            dwLocalPort: u32::from(8443u16.to_be()),
+            ucRemoteAddr: [0u8; 16],
+            dwRemotePort: 0,
+            dwLocalScopeId: 0,
+            dwRemoteScopeId: 0,
+            dwState: state,
+            dwOwningPid: pid,
+        };
+        let rows = [mkrow(2, 1111), mkrow(5, 4242)];
+        assert_eq!(pick_estab_v6(&rows, octets, 8443), Some(4242));
+        let listening = [mkrow(2, 1111)];
+        assert_eq!(pick_estab_v6(&listening, octets, 8443), None);
+    }
+
+    /// GH #340 纯重试环（mock size/data 两段调用）：二调 INSUFFICIENT_BUFFER
+    /// 且 size 增长 ⇒ 以新 size 三调成功；连续增长耗尽上限 ⇒ None。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_with_table_retries_grows_then_succeeds() {
+        let calls = std::cell::Cell::new(0u32);
+        let query = |_buf: *mut u32, size: &mut u32| -> u32 {
+            let n = calls.get() + 1;
+            calls.set(n);
+            match n {
+                1 => {
+                    *size = 4; // 首调填 size
+                    ERROR_INSUFFICIENT_BUFFER
+                },
+                2 => {
+                    *size = 8; // 表增长：内核刷新 size
+                    ERROR_INSUFFICIENT_BUFFER
+                },
+                _ => {
+                    assert_eq!(*size, 8, "retry must use the refreshed size");
+                    NO_ERROR
+                },
+            }
+        };
+        let buf = with_table_retries(1, query);
+        assert!(buf.is_some(), "third attempt must succeed");
+        assert_eq!(calls.get(), 3);
+    }
+
+    /// GH #340：连续增长耗尽有界重试 ⇒ None（warn 留痕）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_with_table_retries_bounded() {
+        let query = |_buf: *mut u32, size: &mut u32| -> u32 {
+            *size += 4;
+            ERROR_INSUFFICIENT_BUFFER
+        };
+        assert!(with_table_retries(1, query).is_none());
+    }
+
+    /// GH #340：非可重试错误立即返回 None（size 正常、数据调用硬错——不重试）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_with_table_retries_non_retryable_error() {
+        let calls = std::cell::Cell::new(0u32);
+        let query = |_buf: *mut u32, size: &mut u32| -> u32 {
+            let n = calls.get() + 1;
+            calls.set(n);
+            match n {
+                1 => {
+                    *size = 4;
+                    ERROR_INSUFFICIENT_BUFFER
+                },
+                _ => 87, // ERROR_INVALID_PARAMETER
+            }
+        };
+        assert!(with_table_retries(1, query).is_none());
+        assert_eq!(calls.get(), 2, "size query + one data attempt, no retry");
+    }
+
+    /// GH #339 Windows API 集成：listener 的 LISTEN 行不得被归属为本进程连接
+    /// （find_pid_v4 对 listener endpoint 必须 None）；同一进程建立的 ESTAB
+    /// loopback 连接照常解析出本 PID；UDP 归属不受状态过滤影响。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_tcp_state_filter_real_table() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let lport = listener.local_addr().unwrap().port();
+        // 仅 LISTEN：状态过滤后必须查不到 PID（旧实现会命中 LISTEN 行）。
+        assert!(
+            find_pid_v4(std::net::Ipv4Addr::LOCALHOST, lport).is_none(),
+            "LISTEN row must not satisfy the ESTAB-only lookup (GH #339)"
+        );
+        // 建立真实 ESTAB 连接：客户端 socket local endpoint = 127.0.0.1:<ephemeral>。
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let cport = client.local_addr().unwrap().port();
+        let mut pid = None;
+        for _ in 0..20 {
+            if let Some(p) = find_pid_v4(std::net::Ipv4Addr::LOCALHOST, cport) {
+                pid = Some(p);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(pid, Some(std::process::id()), "ESTAB loopback row resolves own pid");
+        // UDP 行为不受 TCP 状态过滤影响：绑定 socket 可归属本进程。
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let uport = udp.local_addr().unwrap().port();
+        let mut upid = None;
+        for _ in 0..20 {
+            if let Some(p) = find_udp_pid_v4(std::net::Ipv4Addr::LOCALHOST, uport) {
+                upid = Some(p);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(upid, Some(std::process::id()), "UDP owner lookup unchanged (GH #339)");
+        drop(client);
+        drop(listener);
     }
 }

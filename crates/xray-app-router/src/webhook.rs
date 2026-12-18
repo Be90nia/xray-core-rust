@@ -70,9 +70,9 @@ pub(crate) enum WebhookTarget {
 /// 对应 Go `app/router/webhook.go:23-37` 的 `event`：13 个字段、JSON 键名逐字
 /// 对齐（Go `*T` 指针语义 → `Option`，缺值序列化为 `null`；Go 无 omitempty）。
 ///
-/// 4 个字段在 Rust 侧无来源（Go 从 `routing_session.Context` 的 Inbound/Outbound
-/// 载荷填充）——[`RoutingContext`] 不承载
-/// user level / inbound name / originalTarget / routeTarget ⇒ 恒 `null`。
+/// GH #300：`level` / `inboundName` / `originalTarget` / `routeTarget` 经
+/// [`RoutingContext`] 的可选 getter 从会话元数据填充（默认 `None` = 元数据
+/// 未 plumbing，保持 `null`——禁编造值）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebhookEvent {
     /// 用户邮箱（Go `email`；**也是去重键**）。
@@ -125,7 +125,9 @@ impl WebhookEvent {
         };
         Self {
             email: non_empty(ctx.get_user()),
-            level: None,
+            // GH #300：Go `enrichFromSession`——level 取认证用户层级，入站名/
+            // 原始目标/路由目标取 session 元数据；genuinely unavailable 保持 null。
+            level: ctx.get_user_level(),
             protocol: Some(ctx.get_protocol().to_string()),
             network: Some(ctx.get_network().as_str().to_string()),
             source: ctx
@@ -133,10 +135,10 @@ impl WebhookEvent {
                 .first()
                 .map(|ip| join_host_port(&ip.to_string(), ctx.get_source_port().value())),
             destination,
-            original_target: None,
-            route_target: None,
+            original_target: ctx.get_original_target().map(str::to_string),
+            route_target: ctx.get_route_target().map(str::to_string),
             inbound_tag: Some(ctx.get_inbound_tag().to_string()),
-            inbound_name: None,
+            inbound_name: ctx.get_inbound_name().map(str::to_string),
             inbound_local: ctx
                 .get_local_ips()
                 .first()
@@ -846,12 +848,31 @@ fn parse_httpish(url: &str, scheme: &str, default_port: u16) -> Result<WebhookTa
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let (host, port) = match host_port.rfind(':') {
-        Some(i) => {
-            let port: u16 = host_port[i + 1..].parse().map_err(|e| format!("invalid port: {e}"))?;
-            (&host_port[..i], port)
-        },
-        None => (host_port, default_port),
+    // GH #114：方括号 IPv6 字面量按 URI authority 语义切分——旧 `rfind(':')`
+    // 把 `https://[::1]/hook`（无端口）切出 `port = "1]"` 直接报 invalid port；
+    // 有端口的 `[::1]:8443` 碰巧切对。host 保留方括号（WebhookTarget 仅用于
+    // scheme/Unix socket 判别；HTTP 请求侧的 Host 头由 `host_header(&Url)` 生成）。
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some(close) = rest.find(']') else {
+            return Err(format!("unterminated IPv6 literal in webhook url: {url}"));
+        };
+        // `close` 相对 `rest`（已剥 '['）——host 含右括号须取 `close + 2`。
+        let host = &host_port[..close + 2];
+        let after = &rest[close + 1..];
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse().map_err(|e| format!("invalid port: {e}"))?,
+            None => default_port,
+        };
+        (host, port)
+    } else {
+        match host_port.rfind(':') {
+            Some(i) => {
+                let port: u16 =
+                    host_port[i + 1..].parse().map_err(|e| format!("invalid port: {e}"))?;
+                (&host_port[..i], port)
+            },
+            None => (host_port, default_port),
+        }
     };
     if host.is_empty() {
         return Err("empty host".to_string());
@@ -1047,6 +1068,8 @@ mod tests {
     // 测试面计时（预算上限断言）不受"时钟唯一源"约束：不改生产语义。
     #![allow(clippy::disallowed_methods)]
 
+    use xray_common::net::port::Port;
+
     use super::*;
     use crate::context::RoutingData;
 
@@ -1209,6 +1232,44 @@ mod tests {
         assert!(obj["originalTarget"].is_null());
         assert!(obj["routeTarget"].is_null());
     }
+    /// GH #300 回归：完整填充会话元数据的事件——13 个 JSON 键逐项对值。
+    #[test]
+    fn test_event_populates_session_metadata() {
+        let ctx = RoutingData::new()
+            .with_target_domain("example.com")
+            .with_target_port(Port::new(443))
+            .with_user("u@example.com")
+            .with_inbound_tag("in0")
+            .with_protocol("tls")
+            .with_user_level(2)
+            .with_inbound_name("vless")
+            .with_original_target("tcp:203.0.113.9:443")
+            .with_route_target("tcp:example.com:443");
+        let ev = WebhookEvent::from_context(
+            &ctx,
+            "proxy",
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        );
+        assert_eq!(ev.level, Some(2), "user level from session");
+        assert_eq!(ev.inbound_name.as_deref(), Some("vless"));
+        assert_eq!(ev.original_target.as_deref(), Some("tcp:203.0.113.9:443"));
+        assert_eq!(ev.route_target.as_deref(), Some("tcp:example.com:443"));
+        // originalTarget 与 routeTarget 改写后保持互异（Go fixture 语义）。
+        assert_ne!(ev.original_target, ev.route_target);
+        // 去重键仍只看 email（GH #300 验收项）。
+        assert_eq!(ev.email.as_deref(), Some("u@example.com"));
+    }
+
+    /// GH #300 回归：元数据缺失的字段保持 null（禁编造值）。
+    #[test]
+    fn test_event_missing_metadata_stays_null() {
+        let ctx = RoutingData::new().with_target_domain("x.test");
+        let ev = WebhookEvent::from_context(&ctx, "direct", SystemTime::UNIX_EPOCH);
+        assert!(ev.level.is_none());
+        assert!(ev.inbound_name.is_none());
+        assert!(ev.original_target.is_none());
+        assert!(ev.route_target.is_none());
+    }
 
     // ── HTTP 辅助函数 ──
 
@@ -1298,6 +1359,42 @@ mod tests {
     #[test]
     fn test_parse_target_invalid_scheme() {
         assert!(parse_webhook_target("ftp://x.com").is_err());
+    }
+
+    /// GH #114 回归：方括号 IPv6 + 显式端口按 URI authority 语义切分。
+    /// 旧 `rfind(':')` 在 `[::1]:8443` 上碰巧切对、在 `[::1]`（无端口）上
+    /// 切出 `port = "1]"` 直接报 invalid port。
+    #[test]
+    fn test_parse_target_ipv6_with_explicit_port() {
+        let t = parse_webhook_target("https://[::1]:8443/hook").unwrap();
+        assert_eq!(
+            t,
+            WebhookTarget::Https { host: "[::1]".into(), port: 8443, path: "/hook".into() }
+        );
+    }
+
+    /// GH #114 回归：方括号 IPv6 无端口 → 默认端口（旧实现 invalid port）。
+    #[test]
+    fn test_parse_target_ipv6_without_port() {
+        let t = parse_webhook_target("https://[2001:db8::1]/hook").unwrap();
+        assert_eq!(
+            t,
+            WebhookTarget::Https { host: "[2001:db8::1]".into(), port: 443, path: "/hook".into() }
+        );
+    }
+
+    /// GH #114：HTTP 请求侧 Host 头带显式端口与方括号 IPv6（host_header 按
+    /// Url 序列化，POST 主路径逐跳使用）。
+    #[test]
+    fn test_host_header_ipv6_and_ports() {
+        let u = Url::parse("http://[::1]:8443/hook").unwrap();
+        assert_eq!(host_header(&u), "[::1]:8443");
+        let u = Url::parse("https://[2001:db8::1]/x").unwrap();
+        assert_eq!(host_header(&u), "[2001:db8::1]");
+        let u = Url::parse("http://example.com:9090/h").unwrap();
+        assert_eq!(host_header(&u), "example.com:9090");
+        let u = Url::parse("http://example.com/h").unwrap();
+        assert_eq!(host_header(&u), "example.com");
     }
 
     #[test]

@@ -338,16 +338,19 @@ fn prepare_start_dispatched(
     // balancerTag 丢弃、port/network 规则全丢），再失败则 (None, None) 无路由——
     // 访问控制静默失效（E1：`port:"18500,bad-port"` 后屏蔽规则不生效、流量直连）。
     // 适配器句柄保留：commander RoutingService 注入（bd lu37q）需要同一个 Router。
+    // GH #448：观测源三消费者（Router / Commander ObservatoryService / Metrics
+    // ObservationCollector）共用同一份选定源——plain 与 Burst 任一装配即有效；
+    // 两者同时配置按配置声明序取第一（Go RequireFeatures 注册序解析的等价物）。
+    let observation_source: Option<crate::wiring::ObservationSource> =
+        crate::wiring::ObservationSource::resolve(&instance, built);
     let mut routing_adapter: Option<Arc<crate::wiring::RouterAdapter>> = None;
     let routing_router: Option<Arc<dyn xray_app_dispatcher::default::RoutingRouter>> =
         match built.apps.iter().find(|a| a.kind == "routing") {
             Some(a) => {
-                // 观测器：observatory app 存在时桥接（leastping/leastload 观测数据源，
+                // 观测器：观测源存在时桥接（leastping/leastload 观测数据源，
                 // Go RequireFeatures(observatory) 等价）。
                 let observer: Option<Arc<dyn xray_app_router::balancing::ObservationProvider>> =
-                    instance
-                        .get_feature::<xray_app_observatory::ObservatoryFeature>()
-                        .map(|f| Arc::new(crate::wiring::ObservatoryProviderBridge(f)) as Arc<_>);
+                    observation_source.as_ref().map(|src| src.clone().to_router_provider());
                 let adapter = crate::wiring::build_router_adapter_from_json_with_ohm(
                     &a.data,
                     Arc::clone(&ohm),
@@ -432,11 +435,12 @@ fn prepare_start_dispatched(
         if let Some(stats) = instance.get_feature::<crate::register::AppStatsFeature>() {
             metrics.set_stats_collector(stats);
         }
-        // bd sex3y②：`/debug/vars` 的 observatory 段接 Observatory app
+        // bd sex3y②：`/debug/vars` 的 observatory 段接观测源
         // （Go metrics `expvar.Publish("observatory", ...)` 读 observatory 快照）；
-        // 无 observatory app 时保持 None（该段导出 null，与 Go 无 app 同）。
-        if let Some(obs) = instance.get_feature::<xray_app_observatory::ObservatoryFeature>() {
-            metrics.set_obs_collector(Arc::new(ObservatoryMetricsCollector(obs)));
+        // 无观测源时保持 None（该段导出 null，与 Go 无 app 同）。
+        // GH #448：Burst-only 部署同样出数——源由上方统一选定。
+        if let Some(src) = &observation_source {
+            metrics.set_obs_collector(Arc::new(ObservatoryMetricsCollector(src.clone())));
         }
         // bd 0z7zt：tag 形态暴露——metrics outbound 注册进生产出站表（Go
         // metrics.go:82-94 `ohm.RemoveHandler(tag)` + `ohm.AddHandler(&Outbound{...})`）。
@@ -631,10 +635,14 @@ fn prepare_start_dispatched(
                 xray_app_router::command::RoutingService::with_router(Arc::clone(adapter.inner())),
             ));
         }
-        if let Some(f) = instance.get_feature::<xray_app_observatory::ObservatoryFeature>() {
+        // GH #448：plain 与 Burst 均可作 gRPC `ObservatoryService` 后端（共同
+        // 接口语义）；Burst-only 不再「采集了却无人能读」。声明了
+        // ObservatoryService 而无观测源 ⇒ Commander start 的 declared-vs-injected
+        // 门（bd lu37q）启动失败——「API 声明了但解析不到 provider」不得静默。
+        if let Some(src) = &observation_source {
             commander.set_observatory_service(Arc::new(
                 xray_app_observatory::command::DefaultObservatoryService::new(Arc::new(
-                    ObservatorySnapshotProvider(f),
+                    ObservationSourceProvider(src.clone()),
                 )),
             ));
         }
@@ -794,14 +802,14 @@ struct ApiHandlerService {
 /// 两个同名 trait 分属 router（leastping 数据源）与 observatory command（gRPC），
 /// 不能互相 impl；这里是 xray-core 装配层的最小桥（同 [`crate::wiring::
 /// ObservatoryProviderBridge`] 的定位）。
-struct ObservatorySnapshotProvider(Arc<xray_app_observatory::ObservatoryFeature>);
+struct ObservationSourceProvider(crate::wiring::ObservationSource);
 
-impl xray_app_observatory::command::ObservationProvider for ObservatorySnapshotProvider {
+impl xray_app_observatory::command::ObservationProvider for ObservationSourceProvider {
     fn get_observation(
         &self,
     ) -> Result<xray_app_observatory::ObservationResult, xray_app_observatory::ObservatoryError>
     {
-        Ok(self.0.observer().get_observation())
+        Ok(self.0.observation())
     }
 }
 
@@ -1012,11 +1020,11 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
 /// 对应 Go `app/metrics` 侧 `expvar.Publish("observatory", ...)` 读 observatory
 /// 的 `ObservationResult`；Rust 两侧类型各自独立（observatory 不依赖 metrics），
 /// 故在装配层（此处）做一次字段映射，避免任一侧反向依赖。
-struct ObservatoryMetricsCollector(Arc<xray_app_observatory::ObservatoryFeature>);
+struct ObservatoryMetricsCollector(crate::wiring::ObservationSource);
 
 impl xray_app_metrics::ObservationCollector for ObservatoryMetricsCollector {
     fn collect(&self) -> Option<xray_app_metrics::ObservationSnapshot> {
-        let obs = self.0.observer().get_observation();
+        let obs = self.0.observation();
         Some(xray_app_metrics::ObservationSnapshot {
             entries: obs
                 .status

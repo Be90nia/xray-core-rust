@@ -829,6 +829,12 @@ fn proto_routing_context_to_data(
         inbound_tag: p.inbound_tag.clone(),
         protocol: p.protocol.clone(),
         skip_dns_resolve: false,
+        // GH #300：gRPC RoutingContext proto 无这四个 session 载荷字段（Go 同——
+        // webhook 的 Inbound/Outbound 元数据不进 command proto）⇒ 全 None。
+        user_level: None,
+        inbound_name: None,
+        original_target: None,
+        route_target: None,
     }
 }
 
