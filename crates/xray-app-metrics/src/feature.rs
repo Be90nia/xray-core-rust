@@ -33,7 +33,6 @@ use xray_features::Feature;
 
 use crate::{
     config::MetricsConfig,
-    error::MetricsError,
     metrics::{
         MetricsHandler, ObservationCollector, OutboundRegistrar, RecordingOutboundRegistrar,
         StatsCollector, TokioHttpServer,
@@ -149,12 +148,18 @@ impl Feature for MetricsFeature {
         let stats = self.stats.read().clone();
         let obs = self.obs.read().clone();
         let registrar = self.registrar.read().clone();
-        self.handler.start(&self.http_server, stats, obs, registrar.as_ref()).map_err(
-            |e: MetricsError| xray_features::FeatureError::StartFailed {
-                name: "metrics",
-                message: format!("{e}"),
+        // GH #375：handler.start 失败（含内部事务回滚）必须复位 started——
+        // 否则永久标记「已启动」但不可用，后续 start 不再重试。
+        match self.handler.start(&self.http_server, stats, obs, registrar.as_ref()) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.started.store(false, Ordering::SeqCst);
+                Err(xray_features::FeatureError::StartFailed {
+                    name: "metrics",
+                    message: format!("{e}"),
+                })
             },
-        )
+        }
     }
 
     fn close(&self) -> xray_features::Result<()> {
@@ -176,5 +181,117 @@ impl Feature for MetricsFeature {
             }
         }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener as StdListener;
+
+    use xray_features::FeatureError;
+
+    use super::*;
+    use crate::{error::MetricsError, metrics::MetricsHttpServer};
+
+    /// GH #375：直接 listen bind 失败 ⇒ started 保持 false，释放端口后重试成功
+    /// （旧行为：started 先置 true，失败后永不重试）。
+    #[tokio::test]
+    async fn start_failure_keeps_started_false_and_retry_succeeds() {
+        // 先占住一个真实端口让 bind 冲突（确定性失败注入）。
+        let holder = StdListener::bind("127.0.0.1:0").expect("holder bind");
+        let port = holder.local_addr().expect("addr").port();
+
+        let f = MetricsFeature::new(MetricsConfig {
+            listen: format!("127.0.0.1:{port}"),
+            ..MetricsConfig::default()
+        });
+        f.start().expect_err("bind 冲突必须 StartFailed");
+        // started 已复位（GH #375）：再次 start 会真正重试并再次报 StartFailed；
+        // 旧行为（started 恒 true）此处会走幂等 Ok ⇒ 本断言即判别器。
+        f.start()
+            .err()
+            .map(|e| assert!(matches!(e, FeatureError::StartFailed { .. })))
+            .expect("第二次 start 必须重试并再次失败（非幂等 Ok）");
+        drop(holder);
+        f.start().expect("端口释放后重试必须成功（GH #375 retryable）");
+        f.close().expect("close");
+    }
+
+    // ---- handler 级启动事务回滚（GH #375：stub 注入失败点，验证逆序回滚）----
+
+    struct StubServer {
+        serve_ok: bool,
+        stopped: std::sync::atomic::AtomicBool,
+    }
+
+    impl MetricsHttpServer for StubServer {
+        fn start_http_listen(
+            &self,
+            _listen: &str,
+            _stats: Arc<dyn StatsCollector>,
+            _obs: Option<Arc<dyn ObservationCollector>>,
+        ) -> Result<(), MetricsError> {
+            Ok(()) // listen 恒成功——失败注入在后续段
+        }
+
+        fn stop_http_listen(&self) {
+            self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn serve_outbound(
+            &self,
+            _outbound: Arc<crate::outbound::Outbound>,
+            _stats: Arc<dyn StatsCollector>,
+            _obs: Option<Arc<dyn ObservationCollector>>,
+        ) -> Result<(), MetricsError> {
+            self.serve_ok
+                .then_some(())
+                .ok_or_else(|| MetricsError::ListenInvalid("forced serve failure".into()))
+        }
+    }
+
+    /// registrar.add 恒败的替身。
+    struct FailingAddRegistrar;
+    impl OutboundRegistrar for FailingAddRegistrar {
+        fn remove(&self, _tag: &str) -> Result<(), MetricsError> {
+            Ok(())
+        }
+
+        fn add(&self, _outbound: Arc<crate::outbound::Outbound>) -> Result<(), MetricsError> {
+            Err(MetricsError::ListenInvalid("forced add failure".into()))
+        }
+    }
+
+    fn handler() -> MetricsHandler {
+        // MetricsConfig 恰两字段——逐字段构造（needless_update 闸）。
+        MetricsHandler::new(MetricsConfig {
+            listen: "127.0.0.1:0".into(),
+            tag: "metrics-rollback".into(),
+        })
+    }
+
+    #[test]
+    fn serve_outbound_failure_rolls_back_direct_listener_and_outbound() {
+        let server = StubServer { serve_ok: false, stopped: AtomicBool::new(false) };
+        let h = handler();
+        h.start(&server, Arc::new(EmptyStats), None, &RecordingOutboundRegistrar::new())
+            .expect_err("serve 失败必须上抛");
+        assert!(
+            server.stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "直连 listener 必须已回滚"
+        );
+        assert!(h.registered_outbound().is_none(), "失败的 outbound 不得登记");
+    }
+
+    #[test]
+    fn registrar_add_failure_rolls_back_everything() {
+        let server = StubServer { serve_ok: true, stopped: AtomicBool::new(false) };
+        let h = handler();
+        h.start(&server, Arc::new(EmptyStats), None, &FailingAddRegistrar)
+            .expect_err("add 失败必须上抛");
+        assert!(
+            server.stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "直连 listener 必须已回滚"
+        );
+        assert!(h.registered_outbound().is_none(), "失败的 outbound 不得登记");
     }
 }

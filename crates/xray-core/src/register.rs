@@ -872,11 +872,22 @@ impl xray_app_metrics::StatsCollector for AppStatsFeature {
                 return true; // Go len(nameSplit) < 4 跳过
             }
             let value = counter.value();
+            // GH #387：标准三类之外的自定义命名空间进 `other`（Go
+            // `MetricsHandler.stats` 对任意 typeName 都建 map 发布）——
+            // 扩展/插件计数不再被静默丢弃。
+            if parts[0] != "inbound" && parts[0] != "outbound" && parts[0] != "user" {
+                snap.other
+                    .entry(parts[0].to_string())
+                    .or_default()
+                    .entry(parts[1].to_string())
+                    .or_default()
+                    .insert(parts[3].to_string(), value);
+                return true;
+            }
             let entry = match parts[0] {
                 "inbound" => snap.inbound.entry(parts[1].to_string()).or_default(),
                 "outbound" => snap.outbound.entry(parts[1].to_string()).or_default(),
-                "user" => snap.user.entry(parts[1].to_string()).or_default(),
-                _ => return true,
+                _ => snap.user.entry(parts[1].to_string()).or_default(),
             };
             match parts[3] {
                 "uplink" => entry.uplink = value,
@@ -1973,12 +1984,14 @@ mod tests {
         );
     }
 
-    /// bd f23r：Instance 装配路径——factory 创建的 ObservatoryFeature 经
-    /// `init_dependencies(DepBag)` 注入 IO 后 start 成功。
+    /// bd f23r + GH #497：Instance 装配路径——`init_dependencies(DepBag)` 只注入
+    /// selector（不再偷偷造直连 executor），start 必须 StartFailed 点名缺
+    /// tag-aware executor；显式 `set_io(selector, executor)` 后 start 成功。
     #[tokio::test]
-    async fn observatory_init_dependencies_wires_io_then_start_succeeds() {
-        use std::sync::Arc;
+    async fn observatory_init_dependencies_wires_selector_and_requires_tag_aware_executor() {
+        use std::{any::Any, sync::Arc as StdArc};
 
+        use xray_app_observatory::{NoopOutboundSelector, ProbeExecutor, ProbeResult};
         use xray_features::{DepBag, OutboundTagSelector};
 
         register_all_features();
@@ -1995,10 +2008,29 @@ mod tests {
             }
         }
         let bag = DepBag::new()
-            .with_outbound_selector(Arc::new(EchoBackend) as Arc<dyn OutboundTagSelector>);
+            .with_outbound_selector(StdArc::new(EchoBackend) as StdArc<dyn OutboundTagSelector>);
         feat.init_dependencies(&bag).expect("dependency injection should succeed");
-        // 注入后 start 不再 fail-fast（即使探测失败，start 本身 OK）。
-        feat.start().expect("start should succeed after IO injected");
+        // GH #497：只注 selector 时 start 必须 fail-fast，不得回退直连探测。
+        let err = feat.start().expect_err("start must fail without tag-aware executor");
+        assert!(
+            matches!(err, xray_features::FeatureError::StartFailed { name: "observatory", .. }),
+            "expected StartFailed, got: {err:?}"
+        );
+
+        struct DummyExecutor;
+        impl ProbeExecutor for DummyExecutor {
+            fn probe(&self, _tag: &str) -> ProbeResult {
+                ProbeResult { alive: true, delay: 1, last_error_reason: String::new() }
+            }
+        }
+        let any_arc: StdArc<dyn Any + Send + Sync> = feat;
+        let f = StdArc::downcast::<xray_app_observatory::ObservatoryFeature>(any_arc)
+            .expect("feature is ObservatoryFeature");
+        f.set_io(
+            StdArc::new(NoopOutboundSelector::new(vec!["node1".to_string()])),
+            StdArc::new(DummyExecutor),
+        );
+        f.start().expect("start should succeed after explicit set_io executor");
     }
 
     #[test]

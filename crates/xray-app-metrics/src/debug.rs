@@ -145,11 +145,22 @@ pub fn expvars_json(
         .saturating_sub(uptime_secs);
     format!(
         "{{\"cmdline\":{},\"memstats\":{{{}}},\"metrics_service_start_time_unix\":{start_unix},\"metrics_service_uptime_seconds\":{uptime_secs},\"observatory\":{},\"stats\":{}}}",
-        json_string_array(std::env::args()),
+        // GH #384：argv 是任意字节序列（Unix 除 NUL）——`env::args()` 对非
+        // UTF-8 参数会 panic（每次抓取必炸）。`args_os` + `to_string_lossy`
+        // 把非法序列替换成 U+FFFD，对齐 Go `encoding/json` 的 marshal 行为
+        // （Go os.Args 保原字节、JSON 化时替换非合法 UTF-8）。Windows 侧
+        // OsString 本就来自宽字符 API，lossy 转换 = 标准窄化语义。
+        json_args_lossy(std::env::args_os()),
         memstats.trim_end_matches(','),
         observatory_json(obs),
         stats_json(stats),
     )
+}
+
+/// GH #384：argv → JSON 字符串数组；非 UTF-8 序列替换为 U+FFFD（Go
+/// `encoding/json` 同语义），合法参数逐字节保留，绝不 panic。
+fn json_args_lossy<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> String {
+    json_string_array(args.into_iter().map(|arg| arg.to_string_lossy().into_owned()))
 }
 
 /// `stats` key：Go `MetricsHandler.stats()` 形态
@@ -159,12 +170,29 @@ pub fn expvars_json(
 /// metrics.go:160-164）；每项 `{tag: {downlink: n, uplink: m}}`，direction
 /// 取计数器名第 4 段（metrics.go:169），tag 取第 2 段。快照内不存在的
 /// direction（解析面已过滤，见 [`crate::metrics::parse_counter_name`]）不输出。
+/// GH #387：自定义命名空间追加在三类之后（键按字母序，值同为数值）。
 pub fn stats_json(stats: &StatsSnapshot) -> String {
+    let mut custom: Vec<(String, String)> = Vec::with_capacity(stats.other.len());
+    for (type_name, tags) in &stats.other {
+        let mut parts: Vec<String> = Vec::with_capacity(tags.len());
+        for (tag, directions) in tags {
+            let mut dirs: Vec<(&String, &i64)> = directions.iter().collect();
+            dirs.sort_by(|a, b| a.0.cmp(b.0));
+            let body: Vec<String> =
+                dirs.iter().map(|(d, v)| format!("\"{}\":{}", json_escape(d), v)).collect();
+            parts.push(format!("\"{}\":{{{}}}", json_escape(tag), body.join(",")));
+        }
+        parts.sort();
+        custom.push((json_escape(type_name), format!("{{{}}}", parts.join(","))));
+    }
+    custom.sort_by(|a, b| a.0.cmp(&b.0));
+    let custom_json: Vec<String> = custom.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
     format!(
-        "{{\"inbound\":{},\"outbound\":{},\"user\":{}}}",
+        "{{\"inbound\":{},\"outbound\":{},\"user\":{}{}}}",
         traffic_map_json(&stats.inbound),
         traffic_map_json(&stats.outbound),
         traffic_map_json(&stats.user),
+        custom_json.iter().map(|s| format!(",{s}")).collect::<Vec<_>>().join(""),
     )
 }
 
@@ -270,6 +298,31 @@ mod tests {
     /// 真实钟锚点句柄（key 形态类测试；确定性值断言用 [`mock_uptime`]）。
     fn system_uptime() -> ServiceUptime {
         ServiceUptime::new(Arc::new(SystemClock))
+    }
+    /// GH #384：非 UTF-8 argv 不 panic、非法序列变 U+FFFD、合法参数原样。
+    #[test]
+    fn cmdline_non_utf8_args_become_replacement_chars() {
+        let valid: std::ffi::OsString = "--config".into();
+        // 非 UTF-8 注入只在 Unix 有构造器（Windows OsString 来自宽字符 API，
+        // 无法注入非法 UTF-16）——分支必须用 #[cfg] 属性而非 cfg!() 布尔
+        // （bd fy8i0：cfg!() 的另一支在所有平台照样参与编译）。
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let json =
+                json_args_lossy(vec![valid, std::ffi::OsString::from_vec(vec![0xff, 0xfe, b'a'])]);
+            assert!(json.contains("\"--config\""), "合法参数必须原样：{json}");
+            assert!(json.contains('\u{FFFD}'), "非 UTF-8 序列必须替换为 U+FFFD：{json}");
+            let parsed: serde_json::Value = serde_json::from_str(&json).expect("合法 JSON");
+            assert!(parsed.is_array());
+        }
+        #[cfg(not(unix))]
+        {
+            let json = json_args_lossy(vec![valid, std::ffi::OsString::from("café")]);
+            assert!(json.contains("\"--config\""), "合法参数必须原样：{json}");
+            let parsed: serde_json::Value = serde_json::from_str(&json).expect("合法 JSON");
+            assert!(parsed.is_array());
+        }
     }
 
     /// GH #382 测试锚点：mock 时钟 + 构造时刻捕获（零 sleep 推进用 `advance`）。

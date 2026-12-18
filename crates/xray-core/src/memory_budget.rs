@@ -1740,12 +1740,22 @@ mod tests {
     fn runtime_stats_read_current_gate_figures() {
         let _writers =
             EFFECTIVE_KNOB_WRITERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 4jk72：先写一个**与当前读数不同**的哨兵降档值再采样——未写降档值时
+        // 两侧都回落档位原值，「桥读了档位原值而不是降档值」的回归在该采样上
+        // 不可见（概率性判别）。写哨兵后，桥若读档位原值必与执行点哨兵不同 ⇒
+        // 确定性红。退出前回写原读数：raw==0 时回写值=档位原值，读数语义等价
+        // （`effective_max_conns` 的 0→档位回退形态对读方不可区分）。
+        let plan = xray_frame::budget::plan::MemoryPlan::cached();
+        let previous = plan.effective_max_conns();
+        let sentinel = previous.saturating_add(1).max(1);
+        xray_frame::budget::plan::set_effective_max_conns(sentinel);
         const ATTEMPTS: usize = 200;
         let mut failure = String::new();
         for _ in 0..ATTEMPTS {
             let budget = xray_frame::budget::inflight::global();
             // `EFFECTIVE_MAX_CONNS` 快照一次到局部变量，两侧断言共用（bd 664f6）。
             let soft_limit = xray_frame::budget::plan::MemoryPlan::cached().effective_max_conns();
+            assert_eq!(soft_limit, sentinel, "执行点必须读到哨兵降档值（否则本用例失去判别力）");
             let stats = bridge_runtime_stats();
             let execution =
                 (budget.total(), budget.used(), budget.backpressure_waits(), soft_limit);
@@ -1760,11 +1770,20 @@ mod tests {
                     stats.inflight_total > 0,
                     "容量必须非零（0 = 永不放行，等于把数据面锁死）：{stats:?}"
                 );
+                // 哨兵终验（4jk72）：桥必须读到降档哨兵，不是档位原值——否则
+                // 「软上限读降档值」的语义断言没有判别力。
+                assert_eq!(
+                    stats.soft_limit, sentinel,
+                    "桥 soft_limit 必须等于哨兵降档值（读档位原值 = 回归）：{stats:?}"
+                );
+                // 回写原读数（raw==0 时 = 档位原值，读方语义等价），不污染兄弟用例。
+                xray_frame::budget::plan::set_effective_max_conns(previous);
                 return;
             }
             failure = format!("桥读数 {bridge:?} / 执行点快照 {execution:?} / 桥全量 {stats:?}");
             std::thread::yield_now();
         }
+        xray_frame::budget::plan::set_effective_max_conns(previous);
         panic!("运行期读数连续 {ATTEMPTS} 次尝试都无法与执行点稳定同源：{failure}");
     }
 

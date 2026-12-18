@@ -9,7 +9,11 @@
 //! 本 crate 只保留纯业务：counter name 解析、stats 快照结构、observation 快照结构、
 //! 启动编排顺序。
 
-use std::{collections::HashMap, net::ToSocketAddrs, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::ToSocketAddrs,
+    sync::Arc,
+};
 
 use parking_lot::Mutex;
 use skeleton::clock::{Clock, SystemClock};
@@ -30,11 +34,18 @@ pub struct TrafficCount {
 }
 
 /// Stats 快照：按 inbound/outbound/user 三类聚合的流量计数。
+///
+/// GH #387：`other` 保的自定义命名空间（Go `MetricsHandler.stats` 对任意
+/// typeName 都建 map 发布，type→tag→direction→value；扩展/插件在共享
+/// Stats Manager 注册的自有命名空间不再被静默丢弃）。`BTreeMap` 让导出
+/// 面输出键序确定。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StatsSnapshot {
     pub inbound: HashMap<String, TrafficCount>,
     pub outbound: HashMap<String, TrafficCount>,
     pub user: HashMap<String, TrafficCount>,
+    /// 自定义命名空间：typeName → tag → direction → 计数（GH #387）。
+    pub other: BTreeMap<String, HashMap<String, HashMap<String, i64>>>,
 }
 
 /// HealthPing 统计快照（对应 proto `HealthPingMeasurementResult`）。
@@ -77,25 +88,15 @@ pub struct ObservationSnapshot {
 /// Counter name 解析。
 ///
 /// 对应 Go `strings.Split(name, ">>>")`，提取 `type/tag_or_user/direction`。
-/// name 格式必须为 4 段 `{type}>>>{tag_or_user}>>>traffic>>>{direction}`；
-/// 3 段的 `user>>>{email}>>>ip` 在 Go 版会 panic，Rust 翻译稳健地跳过。
-pub fn parse_counter_name(name: &str) -> Option<(&'static str, &str, &'static str)> {
+/// Go `MetricsHandler.stats` 的口径（GH #387）：**少于 4 段跳过**；type 取
+/// `parts[0]`（任意命名空间合法——扩展/插件计数不再被拒）、tag 取 `parts[1]`、
+/// direction 取 `parts[3]`。返回值第 1 项是借用的 type 串。
+pub fn parse_counter_name(name: &str) -> Option<(&str, &str, &str)> {
     let parts: Vec<&str> = name.split(">>>").collect();
-    if parts.len() != 4 {
+    if parts.len() < 4 {
         return None;
     }
-    let type_name = match parts[0] {
-        "inbound" => "inbound",
-        "outbound" => "outbound",
-        "user" => "user",
-        _ => return None,
-    };
-    let direction = match parts[3] {
-        "uplink" => "uplink",
-        "downlink" => "downlink",
-        _ => return None,
-    };
-    Some((type_name, parts[1], direction))
+    Some((parts[0], parts[1], parts[3]))
 }
 
 /// 把一组 (counter name, value) 聚合为 StatsSnapshot。
@@ -110,17 +111,26 @@ where
         let Some((type_name, tag, direction)) = parse_counter_name(name) else {
             continue;
         };
-        let bucket = match type_name {
-            "inbound" => &mut out.inbound,
-            "outbound" => &mut out.outbound,
-            "user" => &mut out.user,
-            _ => continue,
-        };
-        let entry = bucket.entry(tag.to_string()).or_default();
-        match direction {
-            "uplink" => entry.uplink += value,
-            "downlink" => entry.downlink += value,
-            _ => {},
+        // GH #387：标准三类之外的任意命名空间进 `other`（type→tag→direction）。
+        if type_name == "inbound" || type_name == "outbound" || type_name == "user" {
+            let bucket = match type_name {
+                "inbound" => &mut out.inbound,
+                "outbound" => &mut out.outbound,
+                _ => &mut out.user,
+            };
+            let entry = bucket.entry(tag.to_string()).or_default();
+            match direction {
+                "uplink" => entry.uplink += value,
+                "downlink" => entry.downlink += value,
+                _ => {},
+            }
+        } else {
+            let tag_map = out.other.entry(type_name.to_string()).or_default();
+            *tag_map
+                .entry(tag.to_string())
+                .or_default()
+                .entry(direction.to_string())
+                .or_default() += value;
         }
     }
     out
@@ -151,6 +161,10 @@ pub trait MetricsHttpServer: Send + Sync {
         stats: Arc<dyn StatsCollector>,
         obs: Option<Arc<dyn ObservationCollector>>,
     ) -> Result<(), MetricsError>;
+
+    /// 回滚 [`Self::start_http_listen`] 已获取的资源（GH #375 启动事务）：
+    /// 停 accept loop、释放端口。默认 no-op（测试替身可记录调用）。
+    fn stop_http_listen(&self) {}
 
     /// 通过 Outbound 路由 HTTP（对应 Go 版 `http.Serve(listener, ...)` 分支）。
     /// 实现应从 outbound.listener() 接受连接并处理。
@@ -287,15 +301,27 @@ impl MetricsHandler {
         obs: Option<Arc<dyn ObservationCollector>>,
         outbound_registrar: &dyn OutboundRegistrar,
     ) -> Result<(), MetricsError> {
+        // GH #375 启动事务：逐段获取资源，任一段失败按逆序回滚已获取段——
+        // 不留半启动的 listener / outbound task，后续 start 可重试。
+        let mut direct_listening = false;
         if !self.config.listen.is_empty() {
             http_server.start_http_listen(&self.config.listen, stats.clone(), obs.clone())?;
+            direct_listening = true;
         }
 
         let listener = OutboundListener::new();
         let outbound = Arc::new(Outbound::new(self.config.tag.clone(), listener));
         outbound.start();
 
-        http_server.serve_outbound(outbound.clone(), stats, obs)?;
+        let serve = http_server.serve_outbound(outbound.clone(), stats, obs);
+        if let Err(e) = serve {
+            outbound.close();
+            if direct_listening {
+                http_server.stop_http_listen();
+            }
+            at_error(&e);
+            return Err(e);
+        }
 
         // 容忍 remove 失败（tag 可能本来就不存在，与 Go 版 `errors.LogInfo` 一致）
         if let Err(e) = outbound_registrar.remove(&self.config.tag) {
@@ -305,9 +331,14 @@ impl MetricsHandler {
             )));
         }
 
-        outbound_registrar.add(outbound.clone()).inspect_err(|e| {
-            at_error(e);
-        })?;
+        if let Err(e) = outbound_registrar.add(outbound.clone()) {
+            outbound.close();
+            if direct_listening {
+                http_server.stop_http_listen();
+            }
+            at_error(&e);
+            return Err(e);
+        }
 
         *self.outbound.lock() = Some(outbound);
         Ok(())
@@ -337,6 +368,23 @@ pub fn format_prometheus(stats: &StatsSnapshot, obs: Option<&ObservationSnapshot
     emit_traffic(&mut out, "inbound", &stats.inbound);
     emit_traffic(&mut out, "outbound", &stats.outbound);
     emit_traffic(&mut out, "user", &stats.user);
+    // GH #387：自定义命名空间不静默丢弃——同名指标 + type 标签发自定义命名空间。
+    for (type_name, tags) in &stats.other {
+        let mut tags_sorted: Vec<(&String, _)> = tags.iter().collect();
+        tags_sorted.sort_by(|a, b| a.0.cmp(b.0));
+        for (tag, directions) in tags_sorted {
+            let mut dirs: Vec<(&String, &i64)> = directions.iter().collect();
+            dirs.sort_by(|a, b| a.0.cmp(b.0));
+            for (direction, value) in dirs {
+                out.push_str(&format!(
+                    "xray_traffic_bytes{{type=\"{}\",tag=\"{}\",direction=\"{}\"}} {value}\n",
+                    escape_label(type_name),
+                    escape_label(tag),
+                    escape_label(direction),
+                ));
+            }
+        }
+    }
     if let Some(obs) = obs {
         out.push_str(
             "\n# HELP xray_observation_alive Whether the outbound is alive (1) or dead (0)\n",
@@ -670,6 +718,11 @@ impl MetricsHttpServer for TokioHttpServer {
         Ok(())
     }
 
+    /// GH #375 启动事务回滚面：abort accept-loop + 释放端口（同 `close_now`）。
+    fn stop_http_listen(&self) {
+        self.close_now();
+    }
+
     fn serve_outbound(
         &self,
         outbound: Arc<Outbound>,
@@ -916,6 +969,24 @@ async fn serve_boxed_conn(
 mod tests {
     use super::*;
 
+    /// GH #387：自定义命名空间不丢——任意 typeName 进 `other`
+    /// （type→tag→direction→value），direction 为任意串；少于 4 段照旧跳过。
+    #[test]
+    fn custom_counter_namespaces_are_preserved() {
+        let snap = aggregate_counters([
+            ("custom>>>tag_a>>>traffic>>>uplink", 5),
+            ("custom>>>tag_a>>>traffic>>>errors", 2),
+            ("plugin>>>tag_b>>>traffic>>>downlink", 7),
+        ]);
+        assert_eq!(snap.other["custom"]["tag_a"]["uplink"], 5);
+        assert_eq!(snap.other["custom"]["tag_a"]["errors"], 2);
+        assert_eq!(snap.other["plugin"]["tag_b"]["downlink"], 7);
+        assert!(snap.inbound.is_empty() && snap.user.is_empty());
+
+        let skipped = aggregate_counters([("custom>>>tag>>>uplink", 1)]);
+        assert!(skipped.other.is_empty(), "少于 4 段照旧跳过");
+    }
+
     struct ConstStats(i64);
     impl StatsCollector for ConstStats {
         fn collect(&self) -> StatsSnapshot {
@@ -958,18 +1029,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_invalid_unknown_type_returns_none() {
-        assert!(parse_counter_name("unknown>>>x>>>traffic>>>uplink").is_none());
+    fn parse_custom_type_is_accepted_into_other() {
+        // GH #387：未知 type 不再判畸形（Go stats() 对任意 typeName 建 map
+        // 发布）——`unknown` 合法，聚合时进 `other`。
+        assert_eq!(
+            parse_counter_name("unknown>>>x>>>traffic>>>uplink"),
+            Some(("unknown", "x", "uplink"))
+        );
     }
 
     #[test]
-    fn parse_invalid_unknown_direction_returns_none() {
-        assert!(parse_counter_name("inbound>>>x>>>traffic>>>sideways").is_none());
+    fn parse_arbitrary_direction_is_accepted() {
+        // GH #387：direction 取 parts[3] 原样（Go 同款，任意串都是合法键）。
+        assert_eq!(
+            parse_counter_name("inbound>>>x>>>traffic>>>sideways"),
+            Some(("inbound", "x", "sideways"))
+        );
     }
 
     #[test]
-    fn parse_invalid_5_segments_returns_none() {
-        assert!(parse_counter_name("a>>>b>>>c>>>d>>>e").is_none());
+    fn parse_5_segments_uses_first_four_fields_like_go() {
+        // GH #387：Go 只按 `len < 4` 跳过——5 段名取 parts[0]/[1]/[3] 照常发布。
+        assert_eq!(parse_counter_name("a>>>b>>>c>>>d>>>e"), Some(("a", "b", "d")));
     }
 
     #[test]
