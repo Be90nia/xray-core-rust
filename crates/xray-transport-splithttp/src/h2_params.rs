@@ -8,8 +8,8 @@
 //!
 //! 三条纪律：
 //! 1. `h2Params` 缺省 / `null` ⇒ [`H2Params::parse`] 返回 `None` ⇒ 调用方**零 setter**，
-//!    默认行为与接线前逐字节一致（性能红线，见 `transport::serve_http_conn` /
-//!    `hub::HubListener::serve` 的 `if let Some(p) = &ctx.h2_params` 门）。
+//!    默认行为与接线前逐字节一致（性能红线，见 `transport::serve_http_conn` / 明文/ unix 路径同一
+//!    `if let Some(p) = &ctx.h2_params` 门）。
 //! 2. 值域照 Go `x/net/http2.setConfigDefaults`：越界/零值 ⇒ **回退默认**（不调 setter），
 //!    不是硬错。此处「默认」= 本项目既有默认（窗 16MB/32MB、45s keep-alive 等，见 bd
 //!    wz2b/xzg3x/rjzw2），**不是** Go 归一化后的 1MB 窗——否则用户随手写个越界值
