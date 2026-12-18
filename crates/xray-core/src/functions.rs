@@ -473,15 +473,17 @@ fn prepare_start_dispatched(
     }
     let dispatcher = Arc::new(dispatcher);
 
-    // bd mcpo：DNS 查询出站接路由——dispatcher init 完成后把 DNS dialer 注入
-    // xray-app-dns 共享槽。对应 Go nameserver.go:41-78 NewServer 收
-    // routing.Dispatcher：TCP/DoH/UDP-classic 查询经 dispatcher 完整路由出站
-    // （可被规则代理，防污染拓扑下经代理转发）；域名 NS 的 dest 原样传递，
-    // 由路由/outbound 侧解析。xray-app-dns 不能反向依赖 xray-core，
-    // 比照 fakedns 9vu4 共享槽模式传递。
-    xray_app_dns::dial::set_shared_dialer(Some(Arc::new(DispatcherDnsDialer {
-        dispatcher: Arc::clone(&dispatcher),
-    })));
+    // bd mcpo：DNS 查询出站接路由——dispatcher init 完成后把 DNS dialer 绑定到
+    // 本实例的 DnsService（GH #286/#198，不再写进程级共享槽）。对应 Go
+    // nameserver.go:41-78 NewServer 收 routing.Dispatcher：TCP/DoH/UDP-classic
+    // 查询经 dispatcher 完整路由出站（可被规则代理，防污染拓扑下经代理转发）；
+    // 域名 NS 的 dest 原样传递，由路由/outbound 侧解析。多实例并存各走各的
+    // dispatcher，关闭任一实例不影响其他实例的查询路由。
+    if let Some(dns) = instance.get_feature::<xray_app_dns::DnsService>() {
+        dns.set_query_dialer(Some(Arc::new(DispatcherDnsDialer {
+            dispatcher: Arc::clone(&dispatcher),
+        })));
+    }
 
     // GH #409：geodata 资产下载同样经 Instance Dispatcher（Go `tagged.Dialer`）。
     // 装配期注入一次；缺失时 GeodataFeature::start 与拨号点都 fail-visible。
@@ -1608,6 +1610,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// GH #286/#198（端到端）：真实 `start_full` 给每个实例自己的 DnsService 绑定
+    /// 本实例 dispatcher 的查询 dialer，不写进程级槽；关 A 不影响 B。
+    #[tokio::test]
+    async fn start_full_scopes_dns_query_dialer_per_instance() {
+        let _restore = RestoreEffectiveKnobs::capture();
+        let make_built = |tag: &str| {
+            let mut b = BuiltConfig::default();
+            b.outbounds.push(freedom_outbound(tag));
+            b.apps.push(BuiltEntry {
+                kind: "dns".into(),
+                data: br#"{"servers":[{"address":"udp://127.0.0.1:9"}]}"#.to_vec(),
+            });
+            b
+        };
+        with_dialer_proxy_hook_lock_async(async {
+            xray_app_dns::dial::set_shared_dialer(None);
+            let (mut a, _ohm_a, handles_a) =
+                start_full(&make_built("dns-inst-a")).await.expect("start A");
+            let (mut b, _ohm_b, handles_b) =
+                start_full(&make_built("dns-inst-b")).await.expect("start B");
+            let dns_a = a.get_feature::<xray_app_dns::DnsService>().expect("A dns service");
+            let dns_b = b.get_feature::<xray_app_dns::DnsService>().expect("B dns service");
+            let da = dns_a.query_dialer().expect("A binds its own dialer");
+            let db = dns_b.query_dialer().expect("B binds its own dialer");
+            assert!(!Arc::ptr_eq(&da, &db), "each instance must own a distinct dialer");
+            assert!(
+                xray_app_dns::dial::shared_dialer().is_none(),
+                "start_full must not write the process-global DNS dialer slot"
+            );
+
+            Arc::get_mut(&mut a).expect("sole owner").close_async().await.expect("close A");
+            assert!(dns_b.query_dialer().is_some(), "closing A must not clear B's dialer");
+            assert!(
+                xray_app_dns::dial::shared_dialer().is_none(),
+                "closing A must not touch the process-global DNS dialer slot"
+            );
+            Arc::get_mut(&mut b).expect("sole owner").close_async().await.expect("close B");
+            for h in handles_a.into_iter().chain(handles_b) {
+                h.abort();
+            }
+        })
+        .await;
     }
 
     /// bd zt9bv（端到端）：真实启动失败（后起 inbound 端口被占 → 回滚路径）连续

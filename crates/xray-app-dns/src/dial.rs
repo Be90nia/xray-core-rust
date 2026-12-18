@@ -4,8 +4,9 @@
 //! TCP/DoH/UDP-classic 查询经 `dispatcher.Dispatch` 完整路由出站（可被规则代理，
 //! 防污染拓扑下经代理转发）。Rust 侧 xray-app-dns 不能反向依赖 xray-core/dispatcher，
 //! 比照 fakedns 共享槽（bd 9vu4）与 observatory ProbeExecutor（f23r）先例：
-//! 本 crate 定义 [`QueryDialer`] trait + 进程级共享槽，装配层（xray-core
-//! functions.rs）在 dispatcher init 完成后注入。
+//! 本 crate 定义 [`QueryDialer`] trait：拥有实例的 `DnsService` 将 dialer 绑定
+//! 到自己的 clients（query 作用域内为权威，多实例互不覆盖）；进程级槽仅作
+//! scope 外直连调用/测试的兼容入口。
 //!
 //! - 未注入（直连兜底）：nameserver 行为与既往一致（IP 直连；域名走 [`HostResolver`]
 //!   每查询现解析——弃启动期钉死 IP）。
@@ -236,9 +237,30 @@ pub fn set_shared_dialer(dialer: Option<Arc<dyn QueryDialer>>) {
 #[cfg(test)]
 pub(crate) static DIALER_SLOT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-/// 惰性取用（DNS app 可能先于 dispatcher 构建）。
+tokio::task_local! {
+    /// 拥有本次查询的 DnsService 的 dialer（GH #286/#198）。
+    ///
+    /// 与 `DNS_CLIENT_TAG` 同款任务本地作用域：作用域内
+    /// **Some/None 都是权威**（None = 本实例未注入 → 直连兜底，不得回退进程级
+    /// 槽借到别的实例的 dispatcher）。作用域外才退回 `SHARED_DIALER`。
+    static QUERY_DIALER: Option<Arc<dyn QueryDialer>>;
+}
+
+/// 在绑定实例 dialer 的作用域内执行查询（`None` 同样权威）。
+pub fn scope_query_dialer<F: Future>(
+    dialer: Option<Arc<dyn QueryDialer>>,
+    f: F,
+) -> impl Future<Output = F::Output> {
+    QUERY_DIALER.scope(dialer, f)
+}
+
+/// 取本次查询的 dialer：作用域内以实例绑定值为准（含 `None`），作用域外退回
+/// 进程级兼容槽（直连调用/测试）。
 pub fn shared_dialer() -> Option<Arc<dyn QueryDialer>> {
-    SHARED_DIALER.read().clone()
+    match QUERY_DIALER.try_with(Clone::clone) {
+        Ok(scoped) => scoped,
+        Err(_) => SHARED_DIALER.read().clone(),
+    }
 }
 
 // ========== 查询所属 client tag（Go ctx 的 `session.Inbound`） ==========
@@ -563,6 +585,33 @@ mod tests {
         );
         assert_eq!(dialer.calls.load(Ordering::SeqCst), 1, "非 local 查询必须走共享 dialer");
 
+        set_shared_dialer(None);
+    }
+
+    /// GH #286/#198：作用域内 dialer 是权威值，并发两查询各见自己的 dialer；
+    /// `None` 作用域不得回退进程级槽（别的实例的 dispatcher）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 测试全局槽位锁刻意跨 await 串行化（无争用场景）
+    async fn scoped_query_dialer_isolates_concurrent_queries() {
+        let _slot = DIALER_SLOT_LOCK.lock();
+        let a: Arc<dyn QueryDialer> = Arc::new(MarkingDialer { calls: AtomicUsize::new(0) });
+        let b: Arc<dyn QueryDialer> = Arc::new(MarkingDialer { calls: AtomicUsize::new(0) });
+        let global: Arc<dyn QueryDialer> = Arc::new(MarkingDialer { calls: AtomicUsize::new(0) });
+        set_shared_dialer(Some(global));
+
+        let (is_a, is_b, is_none) = tokio::join!(
+            scope_query_dialer(Some(Arc::clone(&a)), async {
+                shared_dialer().is_some_and(|d| Arc::ptr_eq(&d, &a))
+            }),
+            scope_query_dialer(Some(Arc::clone(&b)), async {
+                shared_dialer().is_some_and(|d| Arc::ptr_eq(&d, &b))
+            }),
+            scope_query_dialer(None, async { shared_dialer().is_none() }),
+        );
+        assert!(is_a, "A 查询必须见 A 的 dialer");
+        assert!(is_b, "B 查询必须见 B 的 dialer");
+        assert!(is_none, "作用域内 None 为权威：不得回退进程级兼容槽");
+        assert!(shared_dialer().is_some(), "离开作用域后应恢复作用域外视图（兼容槽）");
         set_shared_dialer(None);
     }
 
