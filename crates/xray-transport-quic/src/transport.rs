@@ -25,7 +25,10 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -103,8 +106,8 @@ pub async fn dial(
     // GSO 默认开（quinn-udp 构造期探测 UDP_SEGMENT，内核不支持自动回退单段）；
     // disableGSO=true 时经 NoGsoSocket 钳单段（见 udp_gso 模块 doc）。
     // bd jzwib：endpoint 按 (GSO, 缓冲) 进程内复用——每连接新 bind 会让 socket 账面
-    // 严重低估真实内核占用（见 [`shared_client_endpoint`]）。
-    let endpoint = shared_client_endpoint(qc.disable_gso, sockopt)
+    // 严重低估真实内核占用（见 [`shared_client_endpoint_leased`]）。
+    let (endpoint, lease) = shared_client_endpoint_leased(qc.disable_gso, sockopt)
         .map_err(|e| io::Error::other(format!("quinn bind: {e}")))?;
     let connecting = endpoint
         .connect_with(client_config, socket_addr, &sni)
@@ -131,7 +134,7 @@ pub async fn dial(
         recv,
         local,
         Some(remote),
-        QuicExtra::Client { _endpoint: endpoint, conn: Some(conn) },
+        QuicExtra::Client { _endpoint: endpoint, conn: Some(conn), _lease: lease },
     )))
 }
 
@@ -169,24 +172,54 @@ impl ClientEndpointKey {
     }
 }
 
-/// 进程级客户端 endpoint 池（见 [`shared_client_endpoint`]）。停机期由
-/// [`close_shared_client_endpoints`] 清空——池不是无界缓存，但**必须随实例停机释放**：
+/// 池内端点条目 + 活跃拨号连接计数（GH #216）。
+struct SharedClientEndpoint {
+    endpoint: quinn::Endpoint,
+    /// 持有本端点的在用 `QuicConn` 数（由 `ClientEndpointLease` 增减）。
+    active: Arc<AtomicUsize>,
+}
+
+/// 端点租约：随 `QuicConn` 存活，drop 时释放活跃计数。
+struct ClientEndpointLease {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ClientEndpointLease {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 进程级客户端 endpoint 池（见 [`shared_client_endpoint_leased`]）。停机期由
+/// [`close_shared_client_endpoints`] 释放空闲条目——池不是无界缓存，但**必须随实例停机释放**：
 /// 旧端点（每个 8 MiB 内核缓冲 ×2）若永不被 drop，配置热重载换缓冲/GSO 组合即泄漏
 /// 整批 UDP socket，直到进程退出。
+///
+/// GH #216：池是进程级的，而 `Instance::close()` 只应释放本实例**不再被使用**的
+/// 端点；仍有活跃连接的端点（别的实例的 QUIC 出站）保留在池内，不得被硬断。
 static SHARED_CLIENT_ENDPOINTS: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<ClientEndpointKey, quinn::Endpoint>>,
+    parking_lot::Mutex<std::collections::HashMap<ClientEndpointKey, SharedClientEndpoint>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
-/// 释放进程级客户端 endpoint 池（`Instance::close()` 停机末段调用）。
+/// 释放进程级客户端 endpoint 池中**无活跃连接**的条目（`Instance::close()` 停机末段调用）。
 ///
-/// 对每个池内端点 `close()`（quinn 停止收发并在最后一个句柄 drop 时释放 UDP
-/// socket），再清空表——之后 `shared_client_endpoint` 会重新 bind。幂等。
+/// 对每个空闲端点 `close()`（quinn 停止收发并在最后一个句柄 drop 时释放 UDP
+/// socket）并从池中移除；有活跃连接的端点保留——之后 `shared_client_endpoint` 会重新
+/// bind 或复用存活条目。幂等。
 pub fn close_shared_client_endpoints() {
-    let drained: Vec<quinn::Endpoint> = {
+    let mut to_close = Vec::new();
+    {
         let mut map = SHARED_CLIENT_ENDPOINTS.lock();
-        map.drain().map(|(_, ep)| ep).collect()
-    };
-    for ep in drained {
+        let entries: Vec<_> = map.drain().collect();
+        for (key, slot) in entries {
+            if slot.active.load(Ordering::Acquire) == 0 {
+                to_close.push(slot.endpoint);
+            } else {
+                map.insert(key, slot);
+            }
+        }
+    }
+    for ep in to_close {
         ep.close(quinn::VarInt::from_u32(0), b"instance closed");
     }
 }
@@ -201,23 +234,38 @@ pub fn close_shared_client_endpoints() {
 /// quinn `Endpoint` 天生承载多条连接（同 hysteria/TUIC 出站按配置复用的口径），故按
 /// [`ClientEndpointKey`]（全部 socket 策略）复用同一 endpoint：每个 socket 配置最终
 /// 只有 1 个 socket，账面「端点数」成为真实上界（只多记不少记）。
+#[cfg(test)]
 fn shared_client_endpoint(
     disable_gso: bool,
     sockopt: &SocketOptions,
 ) -> io::Result<quinn::Endpoint> {
+    Ok(shared_client_endpoint_leased(disable_gso, sockopt)?.0)
+}
+
+/// 取共享端点并持有活跃租约（GH #216）：拨号连接把租约存进 [`QuicConn`]，
+/// 活跃计数 > 0 的端点不会被其他实例的 `Instance::close()` 关闭。
+fn shared_client_endpoint_leased(
+    disable_gso: bool,
+    sockopt: &SocketOptions,
+) -> io::Result<(quinn::Endpoint, ClientEndpointLease)> {
     let key = ClientEndpointKey::new(disable_gso, sockopt);
     let mut map = SHARED_CLIENT_ENDPOINTS.lock();
-    if let Some(ep) = map.get(&key) {
-        return Ok(ep.clone());
-    }
-    let ep = crate::udp_gso::make_endpoint(
-        None,
-        std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-        disable_gso,
-        sockopt,
-    )?;
-    map.insert(key, ep.clone());
-    Ok(ep)
+    let (endpoint, active) = if let Some(slot) = map.get(&key) {
+        (slot.endpoint.clone(), Arc::clone(&slot.active))
+    } else {
+        let ep = crate::udp_gso::make_endpoint(
+            None,
+            std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            disable_gso,
+            sockopt,
+        )?;
+        let active = Arc::new(AtomicUsize::new(0));
+        map.insert(key, SharedClientEndpoint { endpoint: ep.clone(), active: Arc::clone(&active) });
+        (ep, active)
+    };
+    active.fetch_add(1, Ordering::AcqRel);
+    drop(map);
+    Ok((endpoint, ClientEndpointLease { active }))
 }
 
 /// 监听 QUIC 入站连接。对应 Go `quic::Listen`。
@@ -379,7 +427,12 @@ struct QuicConn {
 /// 连接归属：dial 路径持有 endpoint（socket 保活）与连接句柄；listen 路径的连接
 /// 由 accept 任务持有，本对象不持句柄。
 enum QuicExtra {
-    Client { _endpoint: quinn::Endpoint, conn: Option<quinn::Connection> },
+    Client {
+        _endpoint: quinn::Endpoint,
+        conn: Option<quinn::Connection>,
+        /// 共享 endpoint 活跃租约（GH #216）：drop 时归还活跃计数。
+        _lease: ClientEndpointLease,
+    },
     Server,
 }
 
@@ -673,6 +726,60 @@ mod tests {
             "重新取用得到的是新端点（未复用一个已关闭的句柄）"
         );
         close_shared_client_endpoints();
+    }
+
+    /// GH #216：一个实例停机（`close_shared_client_endpoints`）不得关闭别的实例仍有
+    /// 活跃连接的共享端点：存活出站连接必须继续可收发；空闲后才被释放。
+    #[tokio::test]
+    async fn close_shared_client_endpoints_keeps_live_connection_endpoint() {
+        use xray_common::net::{address::Address, port::Port};
+
+        let _guard = POOL_GUARD.lock().await;
+        close_shared_client_endpoints();
+        ensure_provider();
+        let listener = listen(
+            "127.0.0.1:0".parse().unwrap(),
+            &tls_server_settings(),
+            &Default::default(),
+            echo_handler(),
+        )
+        .await
+        .expect("listen");
+        let addr = listener.local_addr().unwrap();
+
+        let client_settings = StreamSettings {
+            protocol: "quic".into(),
+            security: "tls".into(),
+            security_json: Some(serde_json::json!({"allowInsecure": true})),
+            ..Default::default()
+        };
+        let dest =
+            Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(addr.port()));
+        let mut conn =
+            dial(&dest, &client_settings, &SocketOptions::default()).await.expect("quic dial");
+
+        // 经共享端点建立的连接先跑通一轮 echo。
+        conn.write_all(b"ping").await.expect("write before close");
+        let mut buf = [0u8; 4];
+        conn.read_exact(&mut buf).await.expect("read before close");
+        assert_eq!(&buf, b"ping");
+
+        // 模拟另一个实例关闭：有活跃连接的共享端点不得被关。
+        close_shared_client_endpoints();
+        assert_eq!(shared_client_endpoint_count(), 1, "活跃连接端点必须留在池中");
+        conn.write_all(b"pong").await.expect("write after other instance close");
+        let mut buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut buf))
+            .await
+            .expect("live connection must survive other instance close")
+            .expect("read after close");
+        assert_eq!(&buf, b"pong");
+
+        // 连接释放（租约归还）后再次停机才清池。
+        drop(conn);
+        close_shared_client_endpoints();
+        assert_eq!(shared_client_endpoint_count(), 0, "无活跃连接后停机必须释放端点");
+        listener.close().unwrap();
     }
 
     /// 服务端 StreamSettings：显式配一张自签证书。
