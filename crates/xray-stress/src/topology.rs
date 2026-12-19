@@ -46,8 +46,19 @@ pub async fn pick_free_port() -> u16 {
 /// 无状态 echo：读到什么回什么（roundtrip 语义载体）。
 pub async fn start_echo() -> std::net::SocketAddr {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let echo_port = pick_free_port().await;
-    let listener = TcpListener::bind(("127.0.0.1", echo_port)).await.expect("bind echo");
+    // pick_free_port 到 bind 之间存在窗口，端口可能被并行测试抢走监听（AddrInUse）。
+    let mut attempt = 0;
+    let listener = loop {
+        attempt += 1;
+        let echo_port = pick_free_port().await;
+        match TcpListener::bind(("127.0.0.1", echo_port)).await {
+            Ok(l) => break l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 10 => {
+                tracing::warn!("echo bind AddrInUse on port {echo_port}, retrying");
+            },
+            Err(e) => panic!("bind echo: {e}"),
+        }
+    };
     let addr = listener.local_addr().expect("echo addr");
     #[allow(
         clippy::disallowed_methods,
