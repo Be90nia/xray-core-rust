@@ -71,6 +71,10 @@ pub const READ_QUEUE_BYTES_CAP: usize = 4 * 1024 * 1024;
 /// Go 侧 UDP `WriteTo` 不阻塞，5s 已远超正常排队延迟。
 const DIALED_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// server 模式 addr→peer 路由缓存条目上限 1024（GH #243）：防漫游源地址无界增长。
+/// 超限先清空再写入（miss 走遍历全部 peer 的解密路径，正确性不变）。
+const ADDR_ROUTE_MAX_ENTRIES: usize = 1024;
+
 /// 原始 WG 数据报（reserved 已清零）+ 来源地址 + 队列字节预算许可。
 struct WgDatagram {
     data: Vec<u8>,
@@ -534,6 +538,15 @@ impl WgDriver {
         }
     }
 
+    /// 记录已认证源地址到 peer 的路由缓存，条目数封顶（GH #243）。
+    fn note_addr_route(&self, src: SocketAddr, idx: usize) {
+        let mut route = self.addr_route.lock();
+        if route.len() >= ADDR_ROUTE_MAX_ENTRIES && !route.contains_key(&src) {
+            route.clear();
+        }
+        route.insert(src, idx);
+    }
+
     /// 尝试解封装入站包，返回 (peer_idx, outputs)。
     ///
     /// 单 peer：直接解封装。
@@ -574,15 +587,7 @@ impl WgDriver {
         }
         if let Some((idx, outs)) = matched {
             drop(table);
-            // GH #243：缓存有界——合法 roaming 跨大量源 IP:port 元组时不得无限
-            // 增长（进程自有 map 无 TTL/淘汰 = 终身泄漏）。触顶整表清空重建：
-            // miss 路径本就要全 peer 遍历，重建成本可接受；LRU 语义留有真实
-            // 淘汰需求时再上 udf SyncLruCache。
-            let mut route = self.addr_route.lock();
-            if route.len() >= WG_ADDR_ROUTE_CAP {
-                route.clear();
-            }
-            route.insert(src, idx);
+            self.note_addr_route(src, idx);
             return Some((idx, outs));
         }
         None
@@ -1452,6 +1457,32 @@ mod tests {
         assert_eq!(idx, 0);
         assert_eq!(driver.peer(0).unwrap().endpoint(), Some(src), "解密验证成功后绑定 endpoint");
         assert_eq!(*driver.remote.lock(), Some(src));
+    }
+
+    /// GH #243：addr_route 缓存必须有上界并淘汰，不得随漫游源地址无限增长。
+    #[test]
+    fn addr_route_cache_is_bounded_and_evicts() {
+        let (sec_s, pub_a) = make_keypair(0x11);
+        let (_, pub_b) = make_keypair(0x33);
+        let device = DeviceConfig { secret_key: sec_s, ..Default::default() };
+        let pa = shared_peer(&device, &PeerConfig { public_key: pub_a, ..Default::default() }, 0)
+            .expect("peer a");
+        let pb = shared_peer(&device, &PeerConfig { public_key: pub_b, ..Default::default() }, 1)
+            .expect("peer b");
+        let driver = make_multi_driver(vec![pa, pb], vec![vec![], vec![]]);
+
+        for i in 0..ADDR_ROUTE_MAX_ENTRIES {
+            let src: SocketAddr =
+                format!("198.51.100.{}:{}", 1 + i / 65535, 1024 + i % 65535).parse().expect("addr");
+            driver.note_addr_route(src, i % 2);
+        }
+        assert_eq!(driver.addr_route.lock().len(), ADDR_ROUTE_MAX_ENTRIES);
+
+        let extra: SocketAddr = "203.0.113.250:40000".parse().expect("addr");
+        driver.note_addr_route(extra, 1);
+        let route = driver.addr_route.lock();
+        assert_eq!(route.len(), 1, "满额后必须清空缓存再写入，不得越界增长");
+        assert_eq!(route.get(&extra), Some(&1));
     }
 
     /// bd 250w 多 peer：伪源包遍历全部 peer 失败后不绑定任何 peer endpoint。
