@@ -77,8 +77,8 @@ fn remove_sf_entry(sf: &SfMap, key: &(Arc<str>, bool, bool), entry: &Arc<SfEntry
     }
 }
 
-/// 领导者守卫：fetch 正常返回、出错返回或被上层 abort（如 parallel_query 的
-/// `abort_all`）时，Drop 保证把本条 singleflight 条目从 map 移除——
+/// 领导者守卫：fetch 正常返回、出错返回或被上层取消/丢弃（如并行查询胜出后
+/// 取消无缓存输家，或调用方 future drop）时，Drop 保证把本条 singleflight 条目从 map 移除——
 /// 条目泄漏会让后续同 key 查询永远走「等待者」路径。
 struct SfLeaderGuard<'a> {
     sf: &'a SfMap,
@@ -296,7 +296,7 @@ fn raw_ttl_seconds(expire: Instant, now: Instant) -> i32 {
 ///   查询日志），把**已定型结果**发布进条目后等待者直接复用，不重放副作用；
 /// - 结果槽保留已发布值到条目退休，发布后、守卫 drop 前到达的晚订阅者仍读到 同一结果（不再因一次性
 ///   broadcast 错过消息而二次打上游）；
-/// - 领导者被 abort ⇒ 守卫 drop 摘条目、发送端关闭 ⇒ 等待者立即回退自查。
+/// - 领导者被取消/丢弃 ⇒ 守卫 drop 摘条目、发送端关闭 ⇒ 等待者立即回退自查。
 pub async fn fetch<S: CachedNameserver>(
     server: &S,
     fqdn: &str,
@@ -309,7 +309,7 @@ pub async fn fetch<S: CachedNameserver>(
     // singleflight：同步临界区内定身份——已有条目则订阅为等待者，否则注册条目
     // 成为领导者。parking_lot guard 非 Send：锁内零 await，guard 不越过任何
     // await 点。领导者条目由 SfLeaderGuard 在 Drop 时移除——正常完成、错误、
-    // 被上层 abort（如 parallel_query 的 abort_all）都保证不泄漏。
+    // 被上层取消/丢弃（如并行查询胜出后取消无缓存输家）都保证不泄漏。
     // 等待上限按领导者 NS 的查询超时派生（改前固定 4s = 缺省查询超时 ⇒ 必然重复）。
     let sf_wait = sf_wait_timeout(server);
     let slot = {
