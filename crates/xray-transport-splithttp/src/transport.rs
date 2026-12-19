@@ -1230,7 +1230,7 @@ fn parse_h2_params(config: &Config) -> io::Result<Option<Arc<crate::h2_params::H
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
 }
 
-/// 构造 hub handler 上下文（镜像 `HubListener::serve` 的构造）。
+/// 构造 hub handler 上下文。
 ///
 /// `scope` 为 hub 账本 owner（在 listen 入口创建、由 listener 字段持有）；本上下文
 /// 内的 `SessionMap` 只取弱引用句柄（B2 破环：任务不得持账本 owner 强引用）。
