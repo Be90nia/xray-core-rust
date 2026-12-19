@@ -171,14 +171,23 @@ async fn fatal_error_stops_recv_pump() {
 
 // ===== quznp L1：Windows socket 层根治 =====
 
-/// 往一个刚关闭的本地 UDP 端口发一包（触发 ICMP Port Unreachable），返回下一次
-/// `recv_from` 在 500ms 内交出的错误；超时（= 上报已关闭）返回 `None`。
+/// 取一个刚释放的本地 UDP 端口（bind 后立刻 drop）。
 #[cfg(windows)]
-async fn icmp_unreachable_error(sock: &tokio::net::UdpSocket) -> Option<io::Error> {
+async fn fresh_dead_udp_addr() -> std::net::SocketAddr {
     let dead = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind dead");
     let addr = dead.local_addr().expect("dead addr");
     drop(dead); // 端口无人监听 ⇒ 后续 ICMP Port Unreachable
-    sock.send_to(b"x", addr).await.expect("send_to");
+    addr
+}
+
+/// 往一个刚关闭的本地 UDP 端口发一包（触发 ICMP Port Unreachable），返回下一次
+/// `recv_from` 在 500ms 内交出的错误；超时（= 上报已关闭）返回 `None`。
+#[cfg(windows)]
+async fn icmp_unreachable_error(
+    sock: &tokio::net::UdpSocket,
+    dead: std::net::SocketAddr,
+) -> Option<io::Error> {
+    sock.send_to(b"x", dead).await.expect("send_to");
     let mut buf = [0u8; 32];
     match tokio::time::timeout(Duration::from_millis(500), sock.recv_from(&mut buf)).await {
         Ok(Err(e)) => Some(e),
@@ -187,25 +196,37 @@ async fn icmp_unreachable_error(sock: &tokio::net::UdpSocket) -> Option<io::Erro
     }
 }
 
+/// 死端口探针（bd m5o6o）：裸 bind 对照组确认该端口投递 ConnectionReset 后返回；
+/// 端口被并发用例抢到监听（超时/真应答）⇒ 换新死端口重试。
+#[cfg(windows)]
+async fn dead_addr_with_connreset_control() -> std::net::SocketAddr {
+    for _ in 0..5 {
+        let dead = fresh_dead_udp_addr().await;
+        let plain = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        match icmp_unreachable_error(&plain, dead).await {
+            Some(e) if e.kind() == io::ErrorKind::ConnectionReset => return dead,
+            Some(e) => {
+                panic!("对照组：ICMP Port Unreachable 必须以 ConnectionReset 投递，实际 {e}")
+            },
+            None => continue,
+        }
+    }
+    panic!(
+        "对照组：裸 bind 的 recv_from 必须交回 10054（连续 5 个死端口探针都被抢占，否则探针失效，本机不复现）"
+    );
+}
+
 /// L1：`bind_udp_no_connreset` 之后 `recv_from` 不再交出 `WSAECONNRESET(10054)`。
 ///
 /// 对照组用裸 `UdpSocket::bind` 证明本机确实会投递这个错误（否则探针无意义）。
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_bind_suppresses_icmp_unreachable() {
-    let plain = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-    let plain_err = icmp_unreachable_error(&plain)
-        .await
-        .expect("对照组：裸 bind 的 recv_from 必须交回 10054（否则探针失效，本机不复现）");
-    assert_eq!(
-        plain_err.kind(),
-        io::ErrorKind::ConnectionReset,
-        "对照组：ICMP Port Unreachable 必须以 ConnectionReset 投递"
-    );
+    let dead = dead_addr_with_connreset_control().await;
 
     let fixed = xray_transport::udp::bind_udp_no_connreset("127.0.0.1:0").await.expect("bind");
     assert!(
-        icmp_unreachable_error(&fixed).await.is_none(),
+        icmp_unreachable_error(&fixed, dead).await.is_none(),
         "SIO_UDP_CONNRESET/SIO_UDP_NETRESET 生效后 recv_from 不得再交出 10054"
     );
 }

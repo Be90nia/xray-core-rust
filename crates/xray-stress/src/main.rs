@@ -725,10 +725,20 @@ mod tests {
 
     #[tokio::test]
     async fn end_state_probe_fails_on_dead_link() {
-        // 已释放端口 = 链路已死（accept 泵停摆 / 进程僵死的最小复现形态）
-        let dead = topology::pick_free_port().await;
-        let err = probe_links(&[("dead-link", dead)], 9).await.unwrap_err();
-        assert!(matches!(err, StressError::Probe(_)), "unexpected: {err:?}");
+        // 已释放端口 = 链路已死（accept 泵停摆 / 进程僵死的最小复现形态）。
+        // 死端口探针（bd m5o6o）：同 binary 并发用例（scenarios 的 fake_socks）会绑
+        // 临时端口，可能抢到探针端口并应答 SOCKS ⇒ 探针不再失败；换新死端口重试。
+        for _ in 0..5 {
+            let dead = topology::pick_free_port().await;
+            match probe_links(&[("dead-link", dead)], 9).await {
+                Ok(()) => continue, // 端口被并发用例抢占并应答 → 换探针重试
+                Err(err) => {
+                    assert!(matches!(err, StressError::Probe(_)), "unexpected: {err:?}");
+                    return;
+                },
+            }
+        }
+        panic!("连续 5 个死端口探针都连通（并发用例持续抢占临时端口）");
     }
 
     #[tokio::test]

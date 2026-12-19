@@ -1510,6 +1510,15 @@ mod tests {
         Destination::tcp(Address::IPv4(Ipv4Addr::LOCALHOST), Port::new(port))
     }
 
+    /// 取一个「刚释放」的本机 TCP 端口地址（bind :0 → drop）。
+    ///
+    /// 死端口探针（bd m5o6o）：同 binary 并发用例仍可能在其被 connect 前绑走该端口
+    /// ⇒ 调用方按「意外连通」换新探针重试，断言不放宽。
+    fn fresh_dead_local_addr() -> std::net::SocketAddr {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    }
+
     /// n8abk：重试链共享一份预算（非每次重置）。假拨号前 2 次立即拒绝（消耗退避
     /// 0+100ms），第 3 次挂起吃掉剩余预算。共享形态 = 3 次尝试后预算耗尽停止
     /// （总墙钟 ≈ budget）；每次重置形态 = 后续尝试各拿满 budget（总墙钟
@@ -1599,22 +1608,27 @@ mod tests {
     async fn refused_connection_fails_fast_with_refused_error() {
         use std::time::{Duration, Instant};
 
-        // bind 后立即释放 → 该端口必然无人监听（比硬编码端口号可靠）。
-        let dead = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
-        let started = Instant::now();
-        let err = DefaultSystemDialer::dial_tcp_raw(None, dead, Duration::from_secs(2), 0, false)
-            .await
-            .expect_err("closed port must not connect");
-        let elapsed = started.elapsed();
-
-        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "got: {err}");
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "refused dial took {elapsed:?}（Windows 环回 SYN 重传没关掉？）"
-        );
+        // 死端口探针（bd m5o6o）：若并发用例在释放后被抢到监听，dial 会意外 Ok；
+        // 换新死端口重试，拒绝语义与耗时断言不变。
+        for _ in 0..5 {
+            let dead = fresh_dead_local_addr();
+            let started = Instant::now();
+            match DefaultSystemDialer::dial_tcp_raw(None, dead, Duration::from_secs(2), 0, false)
+                .await
+            {
+                Ok(_conn) => continue, // 端口被并发用例抢到监听 → 换探针重试
+                Err(err) => {
+                    let elapsed = started.elapsed();
+                    assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "got: {err}");
+                    assert!(
+                        elapsed < Duration::from_millis(500),
+                        "refused dial took {elapsed:?}（Windows 环回 SYN 重传没关掉？）"
+                    );
+                    return;
+                },
+            }
+        }
+        panic!("连续 5 个死端口探针都建立了连接（并发用例持续抢占临时端口）");
     }
 
     #[tokio::test]
@@ -1638,18 +1652,23 @@ mod tests {
     async fn dial_first_reachable_falls_back_to_second_address() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let good = listener.local_addr().unwrap();
-        // 取一个当前无人监听的端口（bind 后立即释放）。
-        let dead = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
         #[allow(clippy::disallowed_methods, reason = "测试：accept 任务")]
         let accept_task = tokio::spawn(async move { listener.accept().await });
-        let conn = dial_first_reachable(None, &[dead, good], &SocketOptions::default())
-            .await
-            .expect("second address should connect after first refused");
-        assert_eq!(conn.remote_addr().unwrap(), Some(good));
-        accept_task.await.unwrap().unwrap();
+        // 死端口探针（bd m5o6o）：若并发用例抢到监听，本轮拨号会直接连到 dead 而非
+        // good —— 换新死端口重试，仍要求最终连接落在 good。
+        for _ in 0..5 {
+            let dead = fresh_dead_local_addr();
+            let conn = dial_first_reachable(None, &[dead, good], &SocketOptions::default())
+                .await
+                .expect("second address should connect after first refused");
+            if conn.remote_addr().unwrap() == Some(dead) {
+                continue; // 死端口被并发用例抢到监听 → 换探针重试
+            }
+            assert_eq!(conn.remote_addr().unwrap(), Some(good));
+            accept_task.await.unwrap().unwrap();
+            return;
+        }
+        panic!("连续 5 个死端口探针都被并发用例抢到监听，未能验证回退到 good");
     }
 
     /// T1（Go `dialParallel`，net/dial.go:585-655）：首地址静默丢包（connect 永不
@@ -1720,20 +1739,25 @@ mod tests {
         // 两个**同时持有**的 socket 端口（先都 bind，拿到互不相同的端口，再一起释放
         // ⇒ 释放后才无人监听）。不能「bind → 取地址 → 立刻 drop → 再 bind」：那样第二次
         // bind 可以直接复用刚释放的同一端口，`assert_ne!` 偶发失败。
-        let l0 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addrs = [l0.local_addr().unwrap(), l1.local_addr().unwrap()];
-        assert_ne!(addrs[0], addrs[1]);
-        drop(l0);
-        drop(l1);
-        let err = match dial_first_reachable(None, &addrs, &SocketOptions::default()).await {
-            Ok(_) => panic!("both addresses are dead"),
-            Err(e) => e,
-        };
-        let msg = err.to_string();
-        for addr in addrs {
-            assert!(msg.contains(&addr.to_string()), "missing {addr} in: {msg}");
+        // 死端口探针（bd m5o6o）：释放后被并发用例抢到监听 ⇒ dial 会 Ok，换一对新死端口重试。
+        for _ in 0..5 {
+            let l0 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addrs = [l0.local_addr().unwrap(), l1.local_addr().unwrap()];
+            assert_ne!(addrs[0], addrs[1]);
+            drop(l0);
+            drop(l1);
+            let err = match dial_first_reachable(None, &addrs, &SocketOptions::default()).await {
+                Ok(_) => continue, // 其中一个端口被并发用例抢到监听 → 换一对探针重试
+                Err(e) => e,
+            };
+            let msg = err.to_string();
+            for addr in addrs {
+                assert!(msg.contains(&addr.to_string()), "missing {addr} in: {msg}");
+            }
+            return;
         }
+        panic!("连续 5 对死端口探针都建立了连接（并发用例持续抢占临时端口）");
     }
 
     /// r7v5f：系统解析纳入整次拨号预算——悬挂解析在 **调用方传入的** deadline 到达时

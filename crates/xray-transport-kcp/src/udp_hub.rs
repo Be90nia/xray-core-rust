@@ -330,32 +330,50 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn hub_bind_suppresses_icmp_unreachable() {
-        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let dead_addr = dead.local_addr().unwrap();
-        drop(dead); // 端口无人监听 ⇒ 后续 ICMP Port Unreachable
+        let probe =
+            |sock: &std::net::UdpSocket, dead_addr: std::net::SocketAddr| -> std::io::Result<()> {
+                sock.connect(dead_addr).unwrap();
+                sock.send(b"x").unwrap();
+                sock.set_read_timeout(Some(std::time::Duration::from_millis(600))).unwrap();
+                sock.recv(&mut [0u8; 32]).map(|_| ())
+            };
 
-        let probe = |sock: &std::net::UdpSocket| -> std::io::Result<()> {
-            sock.connect(dead_addr).unwrap();
-            sock.send(b"x").unwrap();
-            sock.set_read_timeout(Some(std::time::Duration::from_millis(600))).unwrap();
-            sock.recv(&mut [0u8; 32]).map(|_| ())
-        };
+        // 死端口探针（bd m5o6o）：并发用例可能抢到刚释放的端口 ⇒ 对照组拿不到 10054、
+        // hub 侧可能收到真应答。换新死端口重试；对照组实测 ConnectionReset 后才测 hub。
+        let mut last = String::new();
+        for _ in 0..5 {
+            let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let dead_addr = dead.local_addr().unwrap();
+            drop(dead); // 端口无人监听 ⇒ 后续 ICMP Port Unreachable
 
-        // 对照组：裸 socket 必须拿到 ConnectionReset，否则本机不复现。
-        let bare = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let err = probe(&bare).expect_err("对照组必须交回错误");
-        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "实际 {err}");
+            // 对照组：裸 socket 必须拿到 ConnectionReset，否则本机不复现。
+            let bare = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            match probe(&bare, dead_addr) {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {},
+                other => {
+                    last = format!("control: {other:?}");
+                    continue; // 端口被并发用例抢到监听（超时/真应答）→ 换探针重试
+                },
+            }
 
-        // hub socket：预期超时（WouldBlock/TimedOut），不得是 ConnectionReset。
-        let hub = StdUdpHub::bind("127.0.0.1:0").unwrap();
-        let sock = hub.socket_handle();
-        match probe(&sock) {
-            Ok(_) => panic!("死端口不该有真应答"),
-            Err(e) => assert_ne!(
-                e.kind(),
-                std::io::ErrorKind::ConnectionReset,
-                "ICMP 假错误必须被关掉，实际 {e}"
-            ),
+            // hub socket：预期超时（WouldBlock/TimedOut），不得是 ConnectionReset。
+            let hub = StdUdpHub::bind("127.0.0.1:0").unwrap();
+            let sock = hub.socket_handle();
+            match probe(&sock, dead_addr) {
+                Ok(_) => {
+                    last = "hub: 真应答（探针端口被抢占）".to_string();
+                    continue;
+                },
+                Err(e) => {
+                    assert_ne!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset,
+                        "ICMP 假错误必须被关掉，实际 {e}"
+                    );
+                    return;
+                },
+            }
         }
+        panic!("连续 5 个死端口探针都未复现 ICMP Port Unreachable（或端口被抢占）：{last}");
     }
 }

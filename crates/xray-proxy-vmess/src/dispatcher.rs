@@ -1450,29 +1450,35 @@ mod tests {
     /// 5 次环）+ 最终返回错误。
     #[tokio::test]
     async fn dial_to_closed_server_backs_off_five_times() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener); // 立即关闭 → connect 全拒
-
-        let cfg = Arc::new(VmessOutboundConfig::new(
-            UUID::new(),
-            Address::IPv4(std::net::Ipv4Addr::LOCALHOST),
-            Port::new(port),
-        ));
-        let dial_fn = make_vmess_dial_fn(cfg, test_ctx());
         let dest = Destination::tcp(Address::new_domain("example.com"), Port::new(80));
+        // 死端口探针（bd m5o6o）：端口被并发用例抢到监听则 dial 意外 Ok 或跳过退避阶梯；
+        // 换新死端口重试，错误与阶梯断言不变。
+        let mut last = String::new();
+        for _ in 0..5 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener); // 立即关闭 → connect 全拒
 
-        let start = std::time::Instant::now();
-        let r = dial_fn(&dest).await;
-        let elapsed = start.elapsed();
+            let cfg = Arc::new(VmessOutboundConfig::new(
+                UUID::new(),
+                Address::IPv4(std::net::Ipv4Addr::LOCALHOST),
+                Port::new(port),
+            ));
+            let dial_fn = make_vmess_dial_fn(cfg, test_ctx());
 
-        assert!(r.is_err(), "dial to closed listener must fail");
-        assert!(
-            elapsed >= std::time::Duration::from_millis(1200),
-            "5 attempts need the 1200ms backoff ladder, got {elapsed:?}"
-        );
-        // 上界对齐既有 freedom 重试测试的 30s 宽限（dial_system 单次可耗 ~2s）。
-        assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+            let start = std::time::Instant::now();
+            let r = dial_fn(&dest).await;
+            let elapsed = start.elapsed();
+            if r.is_err()
+                && elapsed >= std::time::Duration::from_millis(1200)
+                // 上界对齐既有 freedom 重试测试的 30s 宽限（dial_system 单次可耗 ~2s）。
+                && elapsed < std::time::Duration::from_secs(30)
+            {
+                return;
+            }
+            last = format!("is_ok={} elapsed={elapsed:?}", r.is_ok());
+        }
+        panic!("连续 5 次探针未得到「失败 + 1200ms 退避阶梯」（端口被抢占或回归）：{last}");
     }
 
     /// GH #539 测试夹具：单连接 VMess 服务端线程，解出请求头（可选继续解 body），

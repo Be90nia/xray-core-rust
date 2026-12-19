@@ -7905,34 +7905,64 @@ mod tests {
     ///
     /// 修前 `Ok((_, _)) | Err(_) => None` 全程零日志，现场只见 DNS 无响应直到超时。
     ///
-    /// 落样断言依赖全局 General 槽——整包联跑时该槽可能已被生产 sink（app-log，
-    /// 任一 `Instance::start` 装表）占用，此时只有行为断言生效；单跑本测试即得
-    /// 完整留样断言：`cargo test -p xray-core --lib hijack_ip_query_failure_is_logged`。
+    /// 全局 General 槽是一次性单例（无注销面）：整包联跑时若已被生产 sink（app-log，
+    /// 任一 `Instance::start` 装表）占用，本用例在**全新进程**里用 `current_exe` 重跑
+    /// 自己（专用 env，子进程只选本测试）——子进程 General 槽空闲，留样断言始终真实
+    /// 执行，不再出现「槽被占 ⇒ 直接 return = 零断言通过」（bd 00ndh）。留样按本用例
+    /// 域名过滤，并行用例经同一 General sink 落的其它行不混入。
     #[tokio::test]
     async fn hijack_ip_query_failure_is_logged() {
+        const CHILD_ENV: &str = "XRAY_CORE_HIJACK_LOG_CHILD";
+        const TEST_NAME: &str = "outbound::tests::hijack_ip_query_failure_is_logged";
+
+        let assert_logged = |lines: &Arc<parking_lot::Mutex<Vec<String>>>| {
+            let seen: Vec<String> = lines
+                .lock()
+                .iter()
+                .filter(|line| line.contains("ip query:") && line.contains("failing.example.com"))
+                .cloned()
+                .collect();
+            assert_eq!(seen.len(), 1, "失败必须留痕恰一条: {seen:?}");
+            assert!(seen[0].contains("failing.example.com"), "告警要带域名: {}", seen[0]);
+            assert!(seen[0].contains("record not found"), "错误分类不丢: {}", seen[0]);
+        };
+
         let lines = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let own_sink = xray_common::log::register_channel(Arc::new(GeneralCaptureSink {
             lines: Arc::clone(&lines),
         }))
         .is_ok();
 
-        let svc = make_dns_service("failing-upstream", Box::new(FailingNameServer));
-        let resolver = DnsResolver::Service(svc);
-        let query = dns_make_query(0x1234, "failing.example.com", 1);
-        assert!(
-            handle_ip_query(&query, &resolver).await.is_none(),
-            "失败路径仍不回包（Go 语义不变）"
-        );
-
-        if !own_sink {
-            eprintln!("General 槽已被生产 sink 占用：留样断言需单跑本测试（见函数文档）");
+        if own_sink {
+            let svc = make_dns_service("failing-upstream", Box::new(FailingNameServer));
+            let resolver = DnsResolver::Service(svc);
+            let query = dns_make_query(0x1234, "failing.example.com", 1);
+            assert!(
+                handle_ip_query(&query, &resolver).await.is_none(),
+                "失败路径仍不回包（Go 语义不变）"
+            );
+            assert_logged(&lines);
             return;
         }
-        let seen: Vec<String> =
-            lines.lock().iter().filter(|line| line.contains("ip query:")).cloned().collect();
-        assert_eq!(seen.len(), 1, "失败必须留痕恰一条: {seen:?}");
-        assert!(seen[0].contains("failing.example.com"), "告警要带域名: {}", seen[0]);
-        assert!(seen[0].contains("record not found"), "错误分类不丢: {}", seen[0]);
+
+        assert!(std::env::var_os(CHILD_ENV).is_none(), "子进程内 General 槽仍被占用，无法验证留样");
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .args(["--exact", TEST_NAME, "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn isolated child test process");
+        assert!(
+            output.status.success(),
+            "隔离子进程失败（留样断言必须真实通过）：\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "子进程未执行本用例（filter 失配 = 假绿）:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 
     /// dispatch bridge 并返回 (up_writer, dn_reader)。
