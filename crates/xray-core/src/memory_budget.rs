@@ -597,7 +597,8 @@ pub fn budget_report_with(
             + conns * per_conn_pipe
             + frag_booked
             + quic_windows_booked
-            + tuic_inbox_booked,
+            + tuic_inbox_booked
+            + wireguard_queue_booked,
     ) / QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES;
     let xdrive_h3_conns =
         if xdrive_h3_endpoints > 0 { max_conns.min(xdrive_h3_fit.max(1)) } else { 0 };
@@ -615,7 +616,8 @@ pub fn budget_report_with(
             + frag_booked
             + quic_windows_booked
             + tuic_inbox_booked
-            + xdrive_windows_booked,
+            + xdrive_windows_booked
+            + wireguard_queue_booked,
     ) / H2_MAX_SEND_BUF_PER_CONN_BYTES;
     let masque_tunnels = if masque_endpoints > 0 { max_conns.min(masque_fit.max(1)) } else { 0 };
     let masque_send_buf_booked = masque_tunnels * H2_MAX_SEND_BUF_PER_CONN_BYTES;
@@ -661,9 +663,10 @@ pub fn budget_report_with(
             + tuic_inbox_booked
             + xdrive_windows_booked
             + masque_send_buf_booked
-            + hysteria_conn_booked,
+            + hysteria_conn_booked
+            + wireguard_queue_booked,
     ) / UDP_SESSION_RESIDENT_BYTES;
-    let udp_sessions = xray_frame::budget::plan::set_effective_max_udp_sessions(
+    let udp_sessions = xray_frame::budget::plan::tighten_effective_max_udp_sessions(
         udp_fit.clamp(1, MAX_UDP_SESSIONS),
     );
     let udp_resident_booked = udp_sessions * UDP_SESSION_RESIDENT_BYTES;
@@ -3673,6 +3676,89 @@ mod tests {
             }
         }
         assert!(squeezed, "wireguard 占用必须能压缩 hysteria 的余量乘数（基线 {baseline} 条）");
+    }
+
+    /// GH #242（bd a491o）：WireGuard readQueue 是无条件入账面，xdrive h3 / masque /
+    /// UDP dispatch 会话三处的余量反解都必须先扣除它（与 hysteria 同口径）。
+    #[test]
+    fn wireguard_read_queue_is_deducted_from_xdrive_masque_and_udp_margins() {
+        let report_for = |wg_drivers: usize| {
+            let mut built = xray_conf::BuiltConfig::default();
+            built.inbounds.push(xdrive_inbound("xd-in", true));
+            built.outbounds.push(masque_outbound("masque-out"));
+            for i in 0..wg_drivers {
+                built.outbounds.push(wireguard_outbound(&format!("wg-out-{i}")));
+            }
+            isolated_budget_report(&built, plan_96mb()).expect("report")
+        };
+        let row =
+            |report: &BudgetReport, needle: &str| -> usize { ledger_row(&report.hard, needle).1 };
+        let check = |report: &BudgetReport| {
+            let fixed: usize =
+                report.hard.iter().filter(|(n, _)| n.starts_with("floor: ")).map(|(_, b)| *b).sum();
+            let explicit = row(report, "explicit udp sockets");
+            let conns_pipe = row(report, "conns x");
+            let frag =
+                report.hard.iter().find(|(n, _)| n.contains("xdns frag")).map_or(0, |(_, b)| *b);
+            let quic = report
+                .hard
+                .iter()
+                .find(|(n, _)| n.contains("QUIC conn receive window"))
+                .map_or(0, |(_, b)| *b);
+            let tuic = report
+                .hard
+                .iter()
+                .find(|(n, _)| n.contains("tuic dgram inbox"))
+                .map_or(0, |(_, b)| *b);
+            let wg = report
+                .hard
+                .iter()
+                .find(|(n, _)| n.contains("wireguard drivers x"))
+                .map_or(0, |(_, b)| *b);
+            let base = fixed + explicit + conns_pipe + frag + quic + tuic + wg;
+            let xdrive = report
+                .hard
+                .iter()
+                .find(|(n, _)| n.contains("xdrive h3 conn receive window"))
+                .map_or(0, |(_, b)| *b);
+            let xdrive_fit =
+                report.budget.saturating_sub(base) / QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES;
+            assert_eq!(
+                xdrive,
+                report.max_conns.min(xdrive_fit.max(1)) * QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES,
+                "xdrive h3 乘数必须扣除 wireguard 后再反解"
+            );
+            let masque = row(report, "masque tunnel h2 send_buf");
+            let masque_fit =
+                report.budget.saturating_sub(base + xdrive) / H2_MAX_SEND_BUF_PER_CONN_BYTES;
+            assert_eq!(
+                masque,
+                report.max_conns.min(masque_fit.max(1)) * H2_MAX_SEND_BUF_PER_CONN_BYTES,
+                "masque 乘数必须扣除 wireguard 后再反解"
+            );
+            let udp_resident = row(report, "udp dispatch sessions x");
+            let udp_fit =
+                report.budget.saturating_sub(base + xdrive + masque) / UDP_SESSION_RESIDENT_BYTES;
+            assert_eq!(
+                udp_resident,
+                udp_fit.clamp(1, MAX_UDP_SESSIONS) * UDP_SESSION_RESIDENT_BYTES,
+                "UDP dispatch 会话乘数必须扣除 wireguard 后再反解"
+            );
+            (xdrive, masque, udp_resident)
+        };
+
+        let baseline = check(&report_for(0));
+        let mut squeezed = false;
+        for k in [4usize, 8, 12, 16, 20, 24] {
+            let report = report_for(k);
+            let got = check(&report);
+            let expected_wg_rows = k * xray_proxy_wireguard::driver::READ_QUEUE_BYTES_CAP;
+            assert_eq!(row(&report, "wireguard drivers x"), expected_wg_rows);
+            if got.0 < baseline.0 || got.1 < baseline.1 || got.2 < baseline.2 {
+                squeezed = true;
+            }
+        }
+        assert!(squeezed, "wireguard 占用必须能压缩至少一处余量乘数（基线 {baseline:?}）");
     }
 
     /// GH #230：finalmask 混淆只在配置时入账（Salamander / Gecko）；Gecko 重组表
