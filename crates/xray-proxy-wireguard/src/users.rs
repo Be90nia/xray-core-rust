@@ -251,9 +251,10 @@ impl ProxyInboundHandler for crate::inbound::WireguardInboundHandler {
     }
 
     fn close(&self) -> PinFuture<std::result::Result<(), ProxymanError>> {
-        let result = crate::inbound::WireguardInboundHandler::do_close(self)
-            .map_err(|e| ProxymanError::Other(e.to_string()));
-        Box::pin(async move { result })
+        // do_close_future 返回 'static future（PinFuture 不能借 &self）；drain 必须
+        // await 才能声称子任务归零（GH #136）。
+        let fut = crate::inbound::WireguardInboundHandler::do_close_future(self);
+        Box::pin(async move { fut.await.map_err(|e| ProxymanError::Other(e.to_string())) })
     }
 
     fn receiver_settings(&self) -> Option<&ReceiverConfig> {

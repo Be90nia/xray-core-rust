@@ -27,7 +27,7 @@ use std::{
 
 use async_trait::async_trait;
 use parking_lot::Mutex as ParkMutex;
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::Spawned;
 use smoltcp::{iface::SocketHandle, wire::IpEndpoint};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -38,6 +38,7 @@ use xray_app_dispatcher::{AccessContext, DispatchHandler, UdpDispatchSession};
 use xray_buf::io::{new_reader, new_writer};
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
 use xray_features::inbound::{InboundError, InboundHandler};
+use xray_frame::scope::{ComponentScope, ScopeRef};
 use xray_transport::link::Link;
 
 use crate::{
@@ -46,7 +47,7 @@ use crate::{
     driver::{WgDriver, bind_udp_socket},
     error::Result,
     netstack::{WgNetStack, nanos_now},
-    peer::shared_peer,
+    peer::{SharedPeer, shared_peer},
     users::{DriverSlot, WgUserRegistry},
 };
 
@@ -73,8 +74,15 @@ const FINISH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// 单会话待发数据报队列上限（Go `udpQueueLimit = 1024` 同值，满即丢）。
 const WG_UDP_QUEUE_CAP: usize = 1024;
 
+/// 主任务/close 排空一代子账本（全 abortable 任务）的上限（GH #136）。
+const WG_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// 主任务结局：`None` = 停机信号先到；`Some(reason)` = 主任务自行结束（真实原因）。
 type MainExit = Option<&'static str>;
+
+/// 关闭 future（'static，供 proxyman `PinFuture` 适配；GH #136）。
+pub(crate) type CloseFuture =
+    std::pin::Pin<Box<dyn Future<Output = std::result::Result<(), InboundError>> + Send>>;
 
 /// WireGuard 入站 Handler。
 ///
@@ -85,12 +93,19 @@ pub struct WireguardInboundHandler {
     started: AtomicBool,
     /// driver 句柄槽——start() 后消费；与 registry 共享（动态热插）。
     driver: DriverSlot,
-    /// join handle——close() 用以终止 task。任务归组件自持 [`FxScope`] 托管
-    /// （B6，bd t975；scope 不接 close，闸关不可达，组件释放兜底 abort）。
+    /// driver 代际模板（GH #136 可重启）：每次 start 重建全新 WgDriver
+    /// （`queue_rx` 一次消费、worker/read 任务不跨代复用），并重放 registry 动态用户。
+    initial_peers: Vec<SharedPeer>,
+    initial_cidrs: Vec<Vec<smoltcp::wire::IpCidr>>,
+    sock: Arc<tokio::net::UdpSocket>,
+    num_workers: i32,
+    /// join handle——诊断用（`main_task_finished`）；任务归 `scope` 托管。
     join: ParkMutex<Option<Spawned<()>>>,
-    /// 组件内自持托管 scope（B6，app 家族同款）：start 主任务与 accept 循环内
-    /// 的 sweep/dispatch 托管面任务统一经此 spawn。
-    fx: Arc<FxScope>,
+    /// 外层代账本（GH #136）：只住主任务（driver + accept loop select）。
+    scope: ParkMutex<Option<ComponentScope>>,
+    /// 代内子账本（TCP 中继/dispatch、UDP 会话、sweeper）：主任务退出时自己
+    /// drain，`close()` 也显式级联 drain（ADR-0004 形态②，owner 两份克隆无环）。
+    flow_scope: ParkMutex<Option<ComponentScope>>,
     /// 内部终止口（`inject_main_task_exit`，生产零调用）：让主任务按「自行结束」
     /// 结局退出，供 serve 壳死亡台账契约测试用。
     injected_exit: Arc<Notify>,
@@ -146,8 +161,10 @@ impl WireguardInboundHandler {
         let mtu = config.effective_mtu() as usize;
         let netstack = Arc::new(AsyncMutex::new(WgNetStack::new(&local_cidrs, mtu)));
         // num_workers（Go server.go:52 也传 conf.NumWorkers → netBind.workers）
+        let initial_peers = peers.clone();
+        let initial_cidrs = allowed_cidrs.clone();
         let driver = Arc::new(
-            WgDriver::new_multi(peers, allowed_cidrs, sock, Arc::clone(&netstack))
+            WgDriver::new_multi(peers, allowed_cidrs, Arc::clone(&sock), Arc::clone(&netstack))
                 .with_num_workers(config.num_workers),
         );
         // driver 注入槽——此后 AddUser 可用（Go "too early" 边界与此对应）
@@ -158,9 +175,14 @@ impl WireguardInboundHandler {
             port: listen_port,
             started: AtomicBool::new(false),
             driver: driver_slot,
+            initial_peers,
+            initial_cidrs,
+            sock,
+            num_workers: config.num_workers,
             registry,
             join: ParkMutex::new(None),
-            fx: Arc::new(FxScope::new()),
+            scope: ParkMutex::new(None),
+            flow_scope: ParkMutex::new(None),
             injected_exit: Arc::new(Notify::new()),
             netstack,
             dispatch,
@@ -238,6 +260,26 @@ impl WireguardInboundHandler {
         self.injected_exit.notify_one();
     }
 
+    /// 构造新一代 WgDriver（GH #136 可重启）：`queue_rx` 一次消费 + worker/read
+    /// 任务不跨代复用 ⇒ 每代全新 driver；重放 registry 动态用户（AddUser）。
+    fn build_driver_generation(&self) -> Arc<WgDriver> {
+        let driver = Arc::new(
+            WgDriver::new_multi(
+                self.initial_peers.clone(),
+                self.initial_cidrs.clone(),
+                Arc::clone(&self.sock),
+                Arc::clone(&self.netstack),
+            )
+            .with_num_workers(self.num_workers),
+        );
+        for user in self.registry.list_users() {
+            let cidrs: Vec<smoltcp::wire::IpCidr> =
+                user.peer.allowed_ips.iter().filter_map(|s| s.parse().ok()).collect();
+            driver.add_peer(Arc::clone(&user.session), cidrs);
+        }
+        driver
+    }
+
     /// 启动主任务（driver + accept loop 同 task select），返回结局接收端。
     ///
     /// 结局：`None` = 停机先到；`Some(reason)` = 主任务自行结束（真实原因）。
@@ -251,18 +293,22 @@ impl WireguardInboundHandler {
         if self.started.swap(true, Ordering::SeqCst) {
             return Err(InboundError::AlreadyStarted(self.tag.clone()));
         }
-        let driver =
-            self.driver.lock().clone().ok_or_else(|| InboundError::Closed(self.tag.clone()))?;
+        // GH #136：每代新建 driver（上次 close 后旧 driver 的 queue_rx 已消费殆尽）。
+        let driver = self.build_driver_generation();
+        *self.driver.lock() = Some(Arc::clone(&driver));
 
         let netstack = Arc::clone(&self.netstack);
         let registry = Arc::clone(&self.registry);
         let dispatch = Arc::clone(&self.dispatch);
         let injected_exit = Arc::clone(&self.injected_exit);
+        let main_netstack = Arc::clone(&self.netstack);
 
-        // B6（bd t975）：主任务（driver + accept loop select!）经组件自持 scope
-        // 托管；close 显式 abort 语义不变，组件释放兜底 abort。
-        // 接收者（self.fx）与被 future 捕获的绑定（fx）分离，规避 E0505。
-        let fx = Arc::clone(&self.fx);
+        // GH #136：外层代账本住主任务；子账本住 accept loop 派生的中继/dispatch/
+        // UDP 会话/sweeper——主任务退出与 close 都取消+等净它们（ADR-0004 子账本）。
+        let scope = ComponentScope::new(format!("wg:{}", self.tag));
+        let flow_scope = ComponentScope::new(format!("wg-flows:{}", self.tag));
+        let flow_ref = flow_scope.downgrade();
+        let flow_owner = flow_scope.clone();
         let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
         let main_task = async move {
             // biased + 停机优先：停机瞬间 driver 恰好退出不得被误记成死亡。
@@ -273,29 +319,86 @@ impl WireguardInboundHandler {
                     Some("wireguard main task stopped by injected exit")
                 }
                 _ = driver.main_loop() => Some("wireguard driver loop exited"),
-                _ = wg_accept_loop(netstack, registry, dispatch, fx) => {
+                _ = wg_accept_loop(netstack, registry, dispatch, flow_ref) => {
                     Some("wireguard accept loop exited")
                 }
             };
+            // 任一分支持续终止（driver 失败 / accept loop 退出 / shutdown）⇒ 代终止：
+            // 关闸 → abort 在途 → 等净全部子任务，再清网栈残留 flow socket。
+            let report = flow_owner.drain(WG_DRAIN_TIMEOUT).await;
+            let cleanup_incomplete =
+                report.drain_interrupted || report.timed_out > 0 || report.still_running > 0;
+            if cleanup_incomplete {
+                crate::WG_LOG.error(format!(
+                    "wireguard main exit: child cleanup incomplete interrupted={} timed_out={} \
+                     still_running={}",
+                    report.drain_interrupted, report.timed_out, report.still_running
+                ));
+            } else {
+                main_netstack.lock().await.reset_active_flows();
+            }
             // 结局供装配路径区分停机/死亡；`do_start` 等不观察结局的路径 send
             // 失败属预期（接收端已随调用方丢弃）。
             let _ = exit_tx.send(exit);
         };
-        let handle = self.fx.spawn_tracked(main_task).expect("internal FxScope is never closed");
+        let handle = match scope.spawn(main_task) {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.started.store(false, Ordering::SeqCst);
+                return Err(InboundError::Closed(format!("wg: managed scope closed: {e}")));
+            },
+        };
+        *self.flow_scope.lock() = Some(flow_scope);
+        *self.scope.lock() = Some(scope);
         *self.join.lock() = Some(handle);
         crate::WG_LOG
             .info(format!("wireguard inbound started tag={} port={}", self.tag, self.port));
         Ok(exit_rx)
     }
 
-    /// 同步关闭核心——proxyman 适配器复用。
-    pub(crate) fn do_close(&self) -> std::result::Result<(), InboundError> {
+    /// 关闭核心（'static future：proxyman `PinFuture` 不能借 `&self`）。同步段先
+    /// 取走代账本/句柄（关 started 闸、丢弃本代 driver 引用），异步段依次排空
+    /// 子账本 → 外层 → 清 netstack 残留 flow socket。
+    pub(crate) fn do_close_future(&self) -> CloseFuture {
         self.started.store(false, Ordering::SeqCst);
-        if let Some(handle) = self.join.lock().take() {
-            handle.abort();
-        }
-        crate::WG_LOG.info(format!("wireguard inbound closed tag={}", self.tag));
-        Ok(())
+        let flow = self.flow_scope.lock().take();
+        let scope = self.scope.lock().take();
+        self.join.lock().take();
+        // 本代 driver 丢弃（新一代在下次 start 重建）；其 read/worker 任务随
+        // ShutGuard 退出，fx 随 Arc 归零 abort 兜底。
+        *self.driver.lock() = None;
+        let netstack = Arc::clone(&self.netstack);
+        let tag = self.tag.clone();
+        Box::pin(async move {
+            let mut incomplete = 0usize;
+            if let Some(flow) = flow {
+                let report = flow.drain(WG_DRAIN_TIMEOUT).await;
+                incomplete +=
+                    report.timed_out + report.still_running + usize::from(report.drain_interrupted);
+            }
+            if let Some(scope) = scope {
+                let report = scope.drain(WG_DRAIN_TIMEOUT).await;
+                incomplete +=
+                    report.timed_out + report.still_running + usize::from(report.drain_interrupted);
+            }
+            if incomplete > 0 {
+                crate::WG_LOG.error(format!(
+                    "wireguard inbound close incomplete: {incomplete} task(s) unfinished tag={tag}"
+                ));
+                return Err(InboundError::Closed(format!(
+                    "wg close incomplete: {incomplete} task(s) unfinished at deadline"
+                )));
+            }
+            // 在途未确认归零后才拆 socket（否则存活任务仍可能引用 handle）。
+            netstack.lock().await.reset_active_flows();
+            crate::WG_LOG.info(format!("wireguard inbound closed tag={tag}"));
+            Ok(())
+        })
+    }
+
+    /// 关闭核心（async 包装；trait/测试面复用 `do_close_future`）。
+    pub(crate) async fn do_close(&self) -> std::result::Result<(), InboundError> {
+        self.do_close_future().await
     }
 }
 
@@ -315,7 +418,7 @@ impl InboundHandler for WireguardInboundHandler {
 
     /// 关闭 driver task + accept loop。
     async fn close(&self) -> std::result::Result<(), InboundError> {
-        Self::do_close(self)
+        Self::do_close(self).await
     }
 
     fn port(&self) -> u16 {
@@ -356,7 +459,7 @@ async fn wg_accept_loop(
     netstack: Arc<AsyncMutex<WgNetStack>>,
     registry: Arc<WgUserRegistry>,
     dispatch: Arc<dyn DispatchHandler>,
-    fx: Arc<FxScope>,
+    scope: ScopeRef,
 ) {
     let mut timer = interval(Duration::from_millis(ACCEPT_POLL_MS));
     // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
@@ -373,10 +476,11 @@ async fn wg_accept_loop(
     let udp_sessions: WgUdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
     let sweep_netstack = Arc::clone(&netstack);
     let sweep_sessions = Arc::clone(&udp_sessions);
-    // B6（bd t975）：sweep 定时任务经组件自持 scope 托管（与 accept loop 同生命周期）。
-    let fx_sweep = Arc::clone(&fx);
-    fx_sweep
-        .spawn_tracked(async move {
+    // GH #136：sweeper 归 driver 代子账本（主任务退出/close drain 即 abort+等净，
+    // 不再随 JoinHandle drop 永久泄漏）。
+    let sweep_ref = scope.clone();
+    if sweep_ref
+        .spawn(async move {
             let mut tick = interval(Duration::from_secs(WG_UDP_SWEEP_SECS));
             // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -403,7 +507,10 @@ async fn wg_accept_loop(
                 }
             }
         })
-        .expect("internal FxScope is never closed");
+        .is_err()
+    {
+        crate::WG_LOG.warn("wg udp sweeper refused by closed flow scope");
+    }
 
     loop {
         tokio::select! {
@@ -444,17 +551,26 @@ async fn wg_accept_loop(
                 to_client: relay_to_client,
                 netstack: Arc::clone(&netstack),
                 handle: event.handle,
+                upstream_eof: false,
             };
             // 票 #247：准入配额随 relay 任务存活（正常结束 / spawn 失败 / 取消都 Drop 归还）。
             let permit = event.permit;
-            // spawn 中继 task（smoltcp socket ↔ duplex）——组件自持 FxScope
-            // 记账（B6 t975），scope drop 兜底 abort；每条 TCP 连接先收割
-            // （bd 86i4h 阶段2），条目不随累计连接数增长。
-            xray_frame::compat::spawn_reaping(&fx, &crate::WG_LOG, "wg tcp relay", async move {
-                let _permit = permit;
-                relay.run().await
-            })
-            .expect("internal FxScope is never closed");
+            // GH #136：relay 归 driver 代子账本（drain 即 abort+等净）。拒发（关闸
+            // 停机窗口）⇒ future 随 Err drop（permit 归还）并摘 socket，不静默。
+            let handle = event.handle;
+            if scope
+                .spawn(async move {
+                    let _permit = permit;
+                    relay.run().await
+                })
+                .is_err()
+            {
+                crate::WG_LOG.debug(format!(
+                    "wg tcp relay spawn refused (flow scope closed) handle={handle:?}"
+                ));
+                stack.remove_socket(handle);
+                continue;
+            }
 
             // spawn dispatch（link → outbound），挂 per-user 上下文
             // （Go server.go:352-364：GetUserByAddr(隧道内源) →
@@ -474,18 +590,16 @@ async fn wg_accept_loop(
                 ..Default::default()
             };
             let dispatch = Arc::clone(&dispatch);
-            // B6（bd t975）：per-conn dispatch 任务经组件自持 scope 托管。
-            // 每连接先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-            let fx_dispatch = Arc::clone(&fx);
-            xray_frame::compat::spawn_reaping(
-                &fx_dispatch,
-                &crate::WG_LOG,
-                "wg tcp dispatch",
-                async move {
+            // GH #136：per-conn dispatch 同归 driver 代子账本（drain abort）。
+            let dispatch_ref = scope.clone();
+            if dispatch_ref
+                .spawn(async move {
                     dispatch.dispatch_with_access(&dest, link, access).await;
-                },
-            )
-            .expect("internal FxScope is never closed");
+                })
+                .is_err()
+            {
+                crate::WG_LOG.debug("wg tcp dispatch spawn refused (flow scope closed)");
+            }
         }
 
         // 内层 UDP：drain 全部转发监听的待收数据报并路由到 per-源会话。
@@ -493,7 +607,7 @@ async fn wg_accept_loop(
         let now = nanos_now();
         for (dst, src, payload) in stack.drain_udp(now) {
             forward_wg_udp_datagram(
-                &fx,
+                &scope,
                 &udp_sessions,
                 &netstack,
                 &dispatch,
@@ -571,7 +685,7 @@ type WgUdpSessions = Arc<ParkMutex<HashMap<IpEndpoint, WgUdpSession>>>;
 /// 显式 allow + 理由）。
 #[allow(clippy::too_many_arguments, reason = "8/7 参：收包两种形态均负收益，见上函数 doc 台账")]
 fn forward_wg_udp_datagram(
-    fx: &Arc<FxScope>,
+    scope: &ScopeRef,
     sessions: &WgUdpSessions,
     netstack: &Arc<AsyncMutex<WgNetStack>>,
     dispatch: &Arc<dyn DispatchHandler>,
@@ -603,16 +717,22 @@ fn forward_wg_udp_datagram(
         return;
     }
     let (cmd_tx, cmd_rx) = mpsc::channel(WG_UDP_QUEUE_CAP);
-    // 组件自持 FxScope 记账（B6 t975）：UDP 快路 per-源会话任务（首包路径 spawn，
-    // Go udp forwarder 语义），scope drop 兜底 abort；每个新会话先收割
-    // （bd 86i4h 阶段2），条目不随累计会话数增长。
-    xray_frame::compat::spawn_reaping(
-        fx,
-        &crate::WG_LOG,
-        "wg udp session",
-        run_wg_udp_session(Arc::clone(dispatch), cmd_rx, Arc::clone(netstack), src, dest, payload),
-    )
-    .expect("internal FxScope is never closed");
+    // GH #136：UDP 快路 per-源会话任务归 driver 代子账本（drain 即 abort+等净）；
+    // 拒发不发布会话条目（无回程的 channel 入表 = 同源包全丢到 sweep）。
+    if scope
+        .spawn(run_wg_udp_session(
+            Arc::clone(dispatch),
+            cmd_rx,
+            Arc::clone(netstack),
+            src,
+            dest,
+            payload,
+        ))
+        .is_err()
+    {
+        crate::WG_LOG.debug(format!("wg udp session spawn refused (flow scope closed) src={src}"));
+        return;
+    }
     map.insert(src, WgUdpSession { cmd_tx, last_used_nanos: now });
 }
 
@@ -696,6 +816,17 @@ async fn run_wg_udp_session(
     }
 }
 
+/// [`WgTcpRelay::recv_from_smoltcp`] 的三态结果（GH #142 半关闭语义）。
+enum WgSmoltcpRecv {
+    /// socket 正常（可能搬了数据）。
+    Alive,
+    /// 对端 FIN 已收（CloseWait）：EOF 已向 dispatcher 发出，socket 保留——
+    /// 本端发送半仍活着（半关闭保留反方向）。
+    PeerFin,
+    /// socket 已死（RST/全关）或 dispatcher 侧写失败——立即收尾。
+    Dead,
+}
+
 /// smoltcp TCP socket ↔ tokio duplex 中继 task（inbound 方向）。
 ///
 /// 持有 duplex 的"远端" + netstack + socket handle，桥接 WG 侧的 smoltcp
@@ -713,10 +844,17 @@ struct WgTcpRelay {
     netstack: Arc<AsyncMutex<WgNetStack>>,
     /// 已 accept 的 smoltcp TCP socket handle。
     handle: SocketHandle,
+    /// 对端 FIN（CloseWait）的 EOF 已向 dispatcher 发出（只发一次）。
+    upstream_eof: bool,
 }
 
 impl WgTcpRelay {
     /// 运行中继循环直到 socket 关闭或出错。
+    ///
+    /// GH #142 半关闭：对端 FIN（隧道客户端关写）只关闭 smoltcp→dispatcher 方向
+    /// （`to_client.shutdown()` 一次），socket 留在 CloseWait 继续把 dispatcher
+    /// 响应经 `send_to_smoltcp` 发回客户端；dispatcher EOF（`from_client` 读 0）
+    /// 才发 FIN 并排空到终态；dispatcher I/O 错与 socket 死透走 abort 立即收尾。
     async fn run(mut self) {
         let wake = SocketWakes::new();
         let mut timer = tokio::time::interval(Duration::from_millis(RELAY_POLL_MS));
@@ -734,23 +872,37 @@ impl WgTcpRelay {
             // 先排空接收侧再等待（bd jgan9 阶段二，同 dispatcher.rs::TcpRelay）：排空的
             // 同时在栈锁内注册下行 waker，注册恒在等待之前。
             // up: smoltcp socket recv（WG client 请求）→ link.reader 供 dispatcher 读取
-            if self.recv_from_smoltcp(&mut down_buf, &wake).await {
-                self.finish().await;
-                return;
+            match self.recv_from_smoltcp(&mut down_buf, &wake).await {
+                WgSmoltcpRecv::Dead => {
+                    self.finish_abort().await;
+                    return;
+                },
+                WgSmoltcpRecv::Alive | WgSmoltcpRecv::PeerFin => {},
             }
             tokio::select! {
                 // down: dispatcher 写 link.writer 的响应数据 → smoltcp socket send → WG client
                 result = self.from_client.read(&mut user_buf) => {
                     match result {
-                        Ok(0) | Err(_) => {
+                        // dispatcher 关闭响应方向（EOF）：排空已接受数据后向客户端发 FIN，
+                        // 等 FIN 确认或超时再摘 socket。
+                        Ok(0) => {
                             self.finish().await;
                             return;
-                        }
+                        },
+                        // dispatcher I/O 失败不是优雅 EOF：立即 abort/摘除。
+                        Err(e) => {
+                            crate::WG_LOG.warn(format!(
+                                "wg tcp relay: dispatcher read failed, aborting error={e} handle={:?}",
+                                self.handle
+                            ));
+                            self.finish_abort().await;
+                            return;
+                        },
                         Ok(n) => {
-                            // 发送等待中的排空发现连接已关（下行写失败 / 对端 FIN，
+                            // 发送等待中的排空发现连接已关（下行写失败 / socket 死透，
                             // bd be294）：与循环顶部同一关闭路径收尾，不留在半死状态。
                             if self.send_to_smoltcp(&user_buf[..n], &mut down_buf, &wake).await {
-                                self.finish().await;
+                                self.finish_abort().await;
                                 return;
                             }
                         }
@@ -775,8 +927,8 @@ impl WgTcpRelay {
     ///
     /// `scratch`：等待发送空间期间排空接收侧用的缓冲（调用方循环外复用，bd navyq）。
     ///
-    /// 返回 `true` = 排空期间发现连接已关（下行写失败 / 对端 FIN，bd be294），
-    /// 调用方按关闭路径收尾。
+    /// 返回 `true` = 排空期间发现连接已死或 dispatcher 侧写失败（bd be294），
+    /// 调用方按 abort 路径收尾。
     #[must_use = "关闭信号必须交给调用方收尾，忽略即连接留在半死状态（bd be294）"]
     async fn send_to_smoltcp(
         &mut self,
@@ -803,8 +955,9 @@ impl WgTcpRelay {
                 drop(stack);
                 // 等发送空间期间也必须收包：停收会让本端接收环堆满 ⇒ 向对端通告零窗口
                 // ⇒ 对端中继同样停在发送等待，双向卡死（bd navyq）。排空发现连接已关
-                // （RST / 对端 FIN / 下行写失败）即返回，由调用方立即收尾（bd be294）。
-                if self.recv_from_smoltcp(scratch, wake).await {
+                // （RST / 写失败）即返回，由调用方立即收尾（bd be294）；对端 FIN
+                // （CloseWait）只关上行，反方向仍可发送，继续等待空间。
+                if matches!(self.recv_from_smoltcp(scratch, wake).await, WgSmoltcpRecv::Dead) {
                     return true;
                 }
                 // ACK 腾出空间走事件分支；5ms 定时器兜底（Go 对齐节拍，常量不改）
@@ -819,25 +972,21 @@ impl WgTcpRelay {
         false
     }
 
-    /// 从 smoltcp TCP socket 接收数据写入 to_client。返回 true 表示连接已关闭
-    /// （socket 关 / 对端 FIN / 下行写失败）。
+    /// 从 smoltcp TCP socket 接收数据写入 to_client（up 方向）。
     ///
     /// 循环 `recv_slice` 直到排空（bd jgan9）：一次把整窗（≤64KiB）交给链路，
     /// 不再一拍 8KiB。每轮取数前 `poll`：出队腾出的接收窗立即以窗口更新入 tx，
     /// driver 事件唤醒出线。
     ///
-    /// 关闭判据用 `may_recv()` 而非 `is_active()`（bd be294，同 masque relay 口径）：
-    /// 对端 FIN 后 socket 停在 CloseWait，`is_active()` 该态恒真 ⇒「对端已关」被挂死
-    /// 成永久等待；`may_recv()` 在 Established 下恒真（仍在传输、窗口暂空不误判），
-    /// 缓冲读尽 + CloseWait 才翻假——恰好是「读满再 EOF」的半关语义。
-    ///
-    /// 口径提示：对端 FIN ⇒ **整体关闭**，尚未搬入 smoltcp 的响应会丢（同 masque
-    /// 口径）；严格 TCP 半关（FIN 只关上行、下行继续）归 bd 5hqh7。
+    /// 三态（GH #142）：`Closed/TimeWait/RST` ⇒ Dead；对端 FIN（CloseWait，缓冲
+    /// 读尽）⇒ PeerFin，EOF 经 `to_client.shutdown()` 发一次给 dispatcher，socket
+    /// 保留以继续发送反方向数据；写失败 ⇒ Dead（立即 abort）。
     ///
     /// `scratch` 由调用方循环外复用（bd m6pkl-N6）；本函数只写 `scratch[..n]`。
-    async fn recv_from_smoltcp(&mut self, scratch: &mut [u8], wake: &SocketWakes) -> bool {
+    async fn recv_from_smoltcp(&mut self, scratch: &mut [u8], wake: &SocketWakes) -> WgSmoltcpRecv {
+        let mut peer_fin = false;
         loop {
-            let (recv_len, closed, remote) = {
+            let (recv_len, dead, is_peer_fin, remote) = {
                 let mut stack = self.netstack.lock().await;
                 stack.poll(smoltcp::time::Instant::now());
                 let r = stack.with_tcp_socket(self.handle, |s| {
@@ -846,7 +995,12 @@ impl WgTcpRelay {
                     // 唤醒下一次等待。
                     s.register_recv_waker(&wake.rx_waker);
                     let n = s.recv_slice(scratch).unwrap_or(0);
-                    (n, !s.may_recv(), s.remote_endpoint())
+                    (
+                        n,
+                        !s.is_active(),
+                        s.state() == smoltcp::socket::tcp::State::CloseWait,
+                        s.remote_endpoint(),
+                    )
                 });
                 stack.poll(smoltcp::time::Instant::now());
                 r
@@ -858,24 +1012,41 @@ impl WgTcpRelay {
                     crate::WG_LOG.warn(format!(
                         "wg tcp relay: downlink write failed, closing connection error={e} remote={remote:?}"
                     ));
-                    return true;
+                    return WgSmoltcpRecv::Dead;
                 }
             }
-            if recv_len == 0 || closed {
-                return closed;
+            if is_peer_fin {
+                peer_fin = true;
+            }
+            if dead {
+                return WgSmoltcpRecv::Dead;
+            }
+            if recv_len == 0 {
+                break;
             }
         }
+        if peer_fin && !self.upstream_eof {
+            self.upstream_eof = true;
+            // 只关「smoltcp → dispatcher」方向的写半：dispatcher 见 EOF，socket 留 CloseWait。
+            let _ = self.to_client.shutdown().await;
+            crate::WG_LOG.debug(format!(
+                "wg tcp relay: peer FIN → EOF to dispatcher handle={:?}",
+                self.handle
+            ));
+            return WgSmoltcpRecv::PeerFin;
+        }
+        WgSmoltcpRecv::Alive
     }
 
-    /// 关闭 smoltcp socket 并从 SocketSet 移除。
+    /// 优雅关闭 smoltcp socket 并从 SocketSet 移除（dispatcher EOF 路径）。
     ///
-    /// 先向上游（Link 读端）shutdown 传播 EOF（下行写失败/对端 FIN 的关闭路径共用，
-    /// bd be294）。
+    /// 先向上游（Link 读端）shutdown 传播 EOF（bd be294）。
     ///
     /// 票 97ng：`close()` 只把残留数据 + FIN 排进 tx 队列，慢客户端可能还有最多
     /// 一个 tx 缓冲（64KB）未 ACK。立即 `remove_socket` 会丢弃这部分数据、且迟到
     /// ACK 撞上无主 socket 被 smoltcp 回 RST——大响应在关闭瞬间被截断。关闭后继续
-    /// poll（driver drain_tx 发上线路）直到 FIN 被确认或超时再移除。
+    /// poll（driver drain_tx 发上线路）直到 socket 终态（FIN 被确认 / Closed）或
+    /// 超时再移除；超时如实 WARN（GH #142）。
     async fn finish(&mut self) {
         let _ = self.to_client.shutdown().await;
         let mut stack = self.netstack.lock().await;
@@ -883,8 +1054,16 @@ impl WgTcpRelay {
         let deadline = xray_frame::compat::clock().now_instant() + FINISH_DRAIN_TIMEOUT;
         loop {
             stack.poll(smoltcp::time::Instant::now());
-            let active = stack.with_tcp_socket(self.handle, |s| s.is_active());
-            if !active || xray_frame::compat::clock().now_instant() >= deadline {
+            let (active, queued) =
+                stack.with_tcp_socket(self.handle, |s| (s.is_active(), s.send_queue()));
+            if !active {
+                break;
+            }
+            if xray_frame::compat::clock().now_instant() >= deadline {
+                crate::WG_LOG.warn(format!(
+                    "wg tcp relay: drain timeout, {queued} queued bytes dropped handle={:?}",
+                    self.handle
+                ));
                 break;
             }
             // 释放锁让位给 driver drain_tx（事件唤醒 + 100ms 定时器兜底把 tx 发上线路）
@@ -892,6 +1071,15 @@ impl WgTcpRelay {
             tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
             stack = self.netstack.lock().await;
         }
+        stack.remove_socket(self.handle);
+    }
+
+    /// 异常关闭（dispatcher I/O 错 / socket 已死）：立即 reset + 摘除，不排空等待。
+    async fn finish_abort(&mut self) {
+        let _ = self.to_client.shutdown().await;
+        let mut stack = self.netstack.lock().await;
+        stack.with_tcp_socket(self.handle, |s| s.abort());
+        stack.poll(smoltcp::time::Instant::now());
         stack.remove_socket(self.handle);
     }
 }
@@ -1048,6 +1236,114 @@ mod tests {
         let result = WireguardInboundHandler::new("test", &cfg, 0, dispatch).await;
         let handler = result.expect("empty peers must construct (Go empty config + API 建户)");
         assert_eq!(handler.user_registry().users_count(), 0);
+    }
+
+    /// 假对端完成一次三次握手（持 netstack 锁避免 accept loop 抢 drain SYN-ACK）。
+    async fn wg_complete_handshake(
+        netstack: &AsyncMutex<WgNetStack>,
+        src_port: u16,
+        client_isn: u32,
+    ) -> u32 {
+        use smoltcp::time::Instant;
+
+        use crate::netstack::test_packets::{TCP_ACK, TCP_SYN, make_tcp_packet, tcp_seq_number};
+
+        let mut stack = netstack.lock().await;
+        let peer = ([10, 0, 0, 2], src_port);
+        let local = ([10, 0, 0, 1], 80);
+        stack.ingest_rx(make_tcp_packet(peer, local, TCP_SYN, client_isn, 0));
+        stack.poll(Instant::now());
+        let isn = stack.drain_tx().iter().find_map(|p| tcp_seq_number(p)).expect("SYN-ACK seq");
+        stack.ingest_rx(make_tcp_packet(peer, local, TCP_ACK, client_isn + 1, isn + 1));
+        stack.poll(Instant::now());
+        isn
+    }
+
+    /// GH #136 重启：close 后同一 handler 再次 start 必须换新 driver 代 + 恢复
+    /// accept loop（旧实现复用被消费掉 queue_rx 的 driver ⇒ 假启动）。
+    #[tokio::test]
+    async fn start_close_restart_rebuilds_driver_and_accept_loop() {
+        let (dispatch, calls) = make_dispatch();
+        let cfg = make_config(0x9b);
+        let (_port, h) = new_handler_retrying("restart", &cfg, dispatch).await;
+
+        h.start().await.expect("first start");
+        assert!(h.main_task_started());
+        h.close().await.expect("first close");
+        assert!(!h.main_task_started(), "close 清 join 句柄");
+        assert!(h.driver.lock().is_none(), "close 丢弃本代 driver");
+
+        h.start().await.expect("restart must rebuild driver generation");
+        assert!(h.main_task_started(), "新一代主任务在账");
+        assert!(h.driver.lock().is_some(), "新一代 driver 已发布");
+
+        let netstack = Arc::clone(h.netstack());
+        wg_complete_handshake(&netstack, 6100, 3000).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "重启后 accept loop 必须工作");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        h.close().await.expect("second close");
+        assert_eq!(
+            h.netstack.lock().await.socket_count(),
+            0,
+            "close 清掉 accepted socket 与补位 listen"
+        );
+    }
+
+    /// GH #136：主任务分支退出（driver/accept 失败或注入退出）⇒ 子账本关闸 +
+    /// abort 子任务 + 等净，不能把 relay/dispatch/udp/sweeper 留成孤儿。
+    #[tokio::test]
+    async fn main_task_exit_drains_child_flows() {
+        let (dispatch, _calls) = make_dispatch();
+        let cfg = make_config(0x9c);
+        let (_port, h) = new_handler_retrying("main-exit", &cfg, dispatch).await;
+        h.start().await.expect("start");
+        let flow_ref = h.flow_scope.lock().as_ref().expect("flow scope published").downgrade();
+        flow_ref.spawn(std::future::pending::<()>()).expect("child task admitted");
+        assert_eq!(h.flow_scope.lock().as_ref().map(ComponentScope::in_flight), Some(1));
+
+        h.inject_main_task_exit();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !h.main_task_finished() {
+            assert!(tokio::time::Instant::now() < deadline, "注入退出后主任务必须结束");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            h.flow_scope.lock().as_ref().map(ComponentScope::in_flight),
+            Some(0),
+            "主任务退出必须取消+等净子任务"
+        );
+        h.close().await.expect("close after main exit");
+    }
+
+    /// GH #136：重复 start/close 无泄漏（每代 driver 重建、子账本归零、flow socket 清空）。
+    #[tokio::test]
+    async fn repeated_start_close_is_leak_free() {
+        let (dispatch, _calls) = make_dispatch();
+        let cfg = make_config(0x9d);
+        let (_port, h) = new_handler_retrying("cycles", &cfg, dispatch).await;
+        for round in 0..3 {
+            h.start().await.expect("start cycle");
+            let flow_ref = h.flow_scope.lock().as_ref().expect("flow scope").downgrade();
+            flow_ref.spawn(std::future::pending::<()>()).expect("child admitted");
+            assert_eq!(
+                h.flow_scope.lock().as_ref().map(ComponentScope::in_flight),
+                Some(1),
+                "round {round}: child in flight"
+            );
+            h.close().await.expect("close cycle");
+            assert!(h.flow_scope.lock().is_none(), "round {round}: flow scope released");
+            assert!(h.scope.lock().is_none(), "round {round}: outer scope released");
+            assert!(h.driver.lock().is_none(), "round {round}: driver generation dropped");
+            assert_eq!(
+                h.netstack.lock().await.socket_count(),
+                0,
+                "round {round}: flow sockets reaped"
+            );
+            assert!(!h.started.load(Ordering::SeqCst), "round {round}: started reset");
+        }
     }
 
     #[tokio::test]
@@ -1224,14 +1520,11 @@ mod tests {
             Arc::new(AsyncMutex::new(WgNetStack::new(&[local], 1420)));
         let (dispatch, calls) = make_dispatch();
         let registry = test_registry();
+        let flow_owner = ComponentScope::new("wg-accept-test");
+        let flow_ref = flow_owner.downgrade();
         xray_common::testing::spawn(
             "accept-loop-lazy-listen-dispatches-syn",
-            wg_accept_loop(
-                Arc::clone(&netstack),
-                registry,
-                dispatch,
-                Arc::new(skeleton_infra::fx::FxScope::new()),
-            ),
+            wg_accept_loop(Arc::clone(&netstack), registry, dispatch, flow_ref),
         );
 
         // 隧道内 client 10.0.0.2:5555 → server 10.0.0.1:80 的 SYN
@@ -1335,14 +1628,11 @@ mod tests {
             Arc::new(AsyncMutex::new(WgNetStack::new(&[local], 1420)));
         let (dispatch, calls) = make_dispatch();
         let registry = test_registry();
+        let flow_owner = ComponentScope::new("wg-accept-event-test");
+        let flow_ref = flow_owner.downgrade();
         xray_common::testing::spawn(
             "accept-loop-event-driven",
-            wg_accept_loop(
-                Arc::clone(&netstack),
-                registry,
-                dispatch,
-                Arc::new(skeleton_infra::fx::FxScope::new()),
-            ),
+            wg_accept_loop(Arc::clone(&netstack), registry, dispatch, flow_ref),
         );
 
         complete_handshake(&netstack, 5555, 1000).await;
@@ -1453,6 +1743,7 @@ mod tests {
                 to_client: relay_to_client,
                 netstack,
                 handle,
+                upstream_eof: false,
             }
             .run(),
         );
@@ -1570,7 +1861,6 @@ mod tests {
     #[tokio::test]
     async fn relay_closes_on_downlink_write_failure() {
         use smoltcp::{
-            socket::tcp::State,
             time::Instant,
             wire::{IpAddress, IpCidr, Ipv4Address},
         };
@@ -1593,6 +1883,7 @@ mod tests {
                 to_client: relay_to_client,
                 netstack: Arc::clone(&netstack),
                 handle,
+                upstream_eof: false,
             }
             .run(),
         );
@@ -1624,21 +1915,16 @@ mod tests {
             "warn 必须带错误本体，got: {warns:?}"
         );
 
+        // 写失败走 abort 路径：socket 被 abort + 从 SocketSet 摘除，中继任务随即结束
+        // （GH #142「dispatcher errors abort promptly」）。
         let closed = tokio::time::timeout(HANG_GUARD, async {
-            loop {
-                let state = {
-                    let mut stack = netstack.lock().await;
-                    stack.with_tcp_socket(handle, |s| s.state())
-                };
-                if state != State::Established {
-                    break;
-                }
+            while !relay.is_finished() {
                 tokio::task::yield_now().await;
             }
         })
         .await;
         relay.abort();
-        closed.expect("写失败必须走关闭路径（socket 离开 Established）");
+        closed.expect("写失败必须走关闭/abort 路径并结束中继");
     }
 
     /// bd be294 ②：对端优雅 FIN（CloseWait）必须被识别为关闭，中继立即收尾。
@@ -1670,6 +1956,7 @@ mod tests {
                 to_client: relay_to_client,
                 netstack: Arc::clone(&netstack),
                 handle,
+                upstream_eof: false,
             }
             .run(),
         );
@@ -1739,6 +2026,7 @@ mod tests {
                 to_client: relay_to_client,
                 netstack: Arc::clone(&netstack),
                 handle,
+                upstream_eof: false,
             }
             .run(),
         );
@@ -1783,6 +2071,115 @@ mod tests {
         assert_eq!(n, 0, "关闭路径向上游传播 EOF");
     }
 
+    /// GH #142 验收：对端 FIN 只关上行（EOF 交给 dispatcher），socket 留 CloseWait
+    /// 继续把 dispatcher 响应发回客户端；dispatcher EOF 才发 FIN 并摘除。
+    #[tokio::test]
+    async fn relay_half_close_preserves_reverse_direction() {
+        use smoltcp::{
+            socket::tcp::State,
+            time::Instant,
+            wire::{IpAddress, IpCidr, Ipv4Address},
+        };
+
+        use crate::netstack::test_packets::{TCP_ACK, make_tcp_packet};
+
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        let netstack: Arc<AsyncMutex<WgNetStack>> =
+            Arc::new(AsyncMutex::new(WgNetStack::new(&[local], 1420)));
+        let (handle, server_seq) = accept_from_fake_peer(&netstack).await;
+
+        let (mut dispatcher_writer, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, mut dispatcher_reader) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = xray_common::testing::spawn(
+            "relay-half-close-reverse",
+            WgTcpRelay {
+                from_client: relay_from_client,
+                to_client: relay_to_client,
+                netstack: Arc::clone(&netstack),
+                handle,
+                upstream_eof: false,
+            }
+            .run(),
+        );
+        tokio::task::yield_now().await;
+
+        // 对端 FIN：EOF 必须传给 dispatcher……
+        {
+            let mut stack = netstack.lock().await;
+            stack.ingest_rx(make_tcp_packet(
+                FAKE_PEER,
+                FAKE_LOCAL,
+                TCP_ACK | TCP_FIN,
+                1001,
+                server_seq + 1,
+            ));
+            stack.poll(Instant::now());
+            assert_eq!(stack.with_tcp_socket(handle, |s| s.state()), State::CloseWait);
+        }
+        let mut byte = [0u8; 1];
+        let n = tokio::time::timeout(HANG_GUARD, dispatcher_reader.read(&mut byte))
+            .await
+            .expect("peer FIN must propagate EOF to dispatcher")
+            .expect("read EOF");
+        assert_eq!(n, 0, "对端 FIN 后 dispatcher 读端必须见 EOF");
+
+        // ……反方向仍活：dispatcher 写响应 → 成包发往对端。
+        let response = b"wg-half-close-reply";
+        dispatcher_writer.write_all(response).await.expect("write response after peer FIN");
+        let mut sent = Vec::new();
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
+        while sent.len() < response.len() {
+            assert!(tokio::time::Instant::now() < deadline, "reverse-direction data must be sent");
+            let tx = {
+                let mut stack = netstack.lock().await;
+                stack.poll(Instant::now());
+                stack.drain_tx()
+            };
+            for pkt in tx {
+                if pkt.len() > 40 && pkt[9] == 6 && pkt[16..20] == [10, 0, 0, 2] {
+                    let data_offset = usize::from(pkt[32] >> 4) * 4;
+                    sent.extend_from_slice(&pkt[20 + data_offset..]);
+                }
+            }
+            if sent.len() < response.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(&sent[..response.len()], response, "反方向响应必须逐字节送达对端");
+
+        // dispatcher EOF → 本端发 FIN，等对端 ACK 后 socket 摘除、中继结束。
+        drop(dispatcher_writer);
+        let fin_seq = server_seq + 1 + response.len() as u32;
+        let mut acked = false;
+        let mut finished = false;
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
+        while tokio::time::Instant::now() < deadline {
+            let tx = {
+                let mut stack = netstack.lock().await;
+                stack.poll(Instant::now());
+                stack.drain_tx()
+            };
+            if relay.is_finished() {
+                finished = true;
+                break;
+            }
+            let fin_sent = tx.iter().any(|p| {
+                p.len() == 40 && p[9] == 6 && p[16..20] == [10, 0, 0, 2] && (p[33] & 0x01) != 0
+            });
+            if fin_sent && !acked {
+                let ack = make_tcp_packet(FAKE_PEER, FAKE_LOCAL, TCP_ACK, 1002, fin_seq + 1);
+                let mut stack = netstack.lock().await;
+                stack.ingest_rx(ack);
+                stack.poll(Instant::now());
+                acked = true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        relay.abort();
+        assert!(finished, "dispatcher EOF + 对端 ACK 后中继必须结束");
+        assert_eq!(netstack.lock().await.socket_count(), 1, "只剩同端口补位 listen socket");
+    }
+
     /// I-2（PR #787 补审）：inbound 中继的下行事件唤醒——数据入 smoltcp 缓冲后必须立即
     /// 交给 Link，不等 5ms/100ms 兜底拍。删掉 `WgTcpRelay::run` 的 rx 事件分支或
     /// `recv_from_smoltcp` 的 `register_recv_waker` 即红。
@@ -1807,6 +2204,7 @@ mod tests {
                 to_client: relay_to_client,
                 netstack: Arc::clone(&netstack),
                 handle,
+                upstream_eof: false,
             }
             .run(),
         );
@@ -1860,6 +2258,7 @@ mod tests {
             to_client: relay_to_client,
             netstack: Arc::clone(&netstack),
             handle,
+            upstream_eof: false,
         };
         let mut scratch = vec![0u8; 64 * 1024];
         let sender = xray_common::testing::spawn("inbound-send-wait-resumes-on-ack", async move {

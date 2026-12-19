@@ -38,6 +38,7 @@ use xray_frame::LogFacade;
 pub mod config;
 pub mod dns_verify;
 pub mod error;
+mod fragments;
 pub mod inbound;
 pub mod netstack;
 pub mod outbound;
