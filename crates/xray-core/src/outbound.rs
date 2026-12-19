@@ -9629,7 +9629,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-rw-port",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -9659,7 +9659,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-rw-addr",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -9708,7 +9708,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-rw-net",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -9742,7 +9742,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-rw-zero",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -9773,7 +9773,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-raw-udp",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -9822,7 +9822,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-raw-tcp",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -9877,7 +9877,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-hijack-ns",
             handler,
-            Some(svc),
+            DnsResolver::Service(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -9940,7 +9940,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-hijack-hosts",
             handler,
-            Some(svc),
+            DnsResolver::Service(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -9972,7 +9972,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-hijack-rcode",
             handler,
-            Some(svc),
+            DnsResolver::Service(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -10004,7 +10004,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-hijack-fake",
             handler,
-            Some(svc),
+            DnsResolver::Service(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -10076,14 +10076,14 @@ mod tests {
         let bridge_a = DnsDispatchBridge::new(
             "dns-a",
             handler_a,
-            Some(svc_a),
+            DnsResolver::Service(svc_a),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
         let bridge_b = DnsDispatchBridge::new(
             "dns-b",
             handler_b,
-            Some(svc_b),
+            DnsResolver::Service(svc_b),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -10147,7 +10147,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-conc-direct",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -10204,7 +10204,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-conc-hijack",
             handler,
-            Some(svc),
+            DnsResolver::Service(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -10267,8 +10267,13 @@ mod tests {
         )
         .expect("dns handler");
         let ctx = Arc::new(xray_frame::PluginContext::for_plugin("dns"));
-        let bridge =
-            DnsDispatchBridge::new("dns-shutdown", handler, None, Arc::clone(&ctx), local_dialer());
+        let bridge = DnsDispatchBridge::new(
+            "dns-shutdown",
+            handler,
+            test_dns_resolver(),
+            Arc::clone(&ctx),
+            local_dialer(),
+        );
         let dest =
             Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port));
         let (up_r, up_w) = xray_buf::pipe::new();
@@ -10340,8 +10345,13 @@ mod tests {
         )
         .expect("dns handler");
         let ctx = Arc::new(xray_frame::PluginContext::for_plugin("dns"));
-        let bridge =
-            DnsDispatchBridge::new("dns-bounded", handler, None, Arc::clone(&ctx), local_dialer());
+        let bridge = DnsDispatchBridge::new(
+            "dns-bounded",
+            handler,
+            test_dns_resolver(),
+            Arc::clone(&ctx),
+            local_dialer(),
+        );
         let dest =
             Destination::udp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port));
         let (up_r, up_w) = xray_buf::pipe::new();
