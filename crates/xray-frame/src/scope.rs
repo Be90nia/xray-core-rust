@@ -696,6 +696,9 @@ struct RegistryEntry {
     tag: String,
     /// 登记代号（单调递增）：精确摘除的身份锚（GH #363）。
     generation: u64,
+    /// 调用方生命周期代号（[`ArmScopeRegistry::register_with_generation`]）：
+    /// `Some` 时旧代（较小值）的迟到登记不得替换/取消新代条目。
+    owner_generation: Option<u64>,
     /// 被登记的 arm scope（宿主停机编排面 cancel 的对象）。
     scope: Arc<ArmScope>,
 }
@@ -777,7 +780,27 @@ impl ArmScopeRegistry {
         tag: impl Into<String>,
         scope: Arc<ArmScope>,
     ) -> Option<ArmScopeRegistration> {
-        let tag = tag.into();
+        self.register_inner(tag.into(), None, scope)
+    }
+
+    /// 带调用方生命周期代号的登记（入站 start/remove 代际隔离，GH #355）：同 tag
+    /// 已登记的 `owner_generation` 更大（更新一代）时，旧代迟到登记被拒绝并当场
+    /// cancel 其 scope（不替换新代条目）。
+    pub fn register_with_generation(
+        &self,
+        tag: impl Into<String>,
+        owner_generation: u64,
+        scope: Arc<ArmScope>,
+    ) -> Option<ArmScopeRegistration> {
+        self.register_inner(tag.into(), Some(owner_generation), scope)
+    }
+
+    fn register_inner(
+        &self,
+        tag: String,
+        owner_generation: Option<u64>,
+        scope: Arc<ArmScope>,
+    ) -> Option<ArmScopeRegistration> {
         let (generation, replaced) = {
             // 毒锁容忍（装配/停机期不得因别处 panic 拒绝登记或拒关停）：
             // 同 arm_builders intern 表先例，poison = 数据仍自洽（纯 Vec）直接取用。
@@ -789,16 +812,30 @@ impl ArmScopeRegistry {
                 tracing::warn!(tag = %tag, "arm scope registration rejected (registry closing)");
                 return None;
             }
+            let existing = guard.entries.iter().position(|e| e.tag == tag);
+            // 同 tag 旧代迟到登记：不得替换/取消新代条目（GH #355）。
+            if let Some(pos) = existing
+                && let (Some(incoming), Some(current)) =
+                    (owner_generation, guard.entries[pos].owner_generation)
+                && incoming < current
+            {
+                drop(guard);
+                scope.cancel();
+                tracing::warn!(
+                    tag = %tag,
+                    incoming,
+                    current,
+                    "stale arm scope registration rejected"
+                );
+                return None;
+            }
             let generation = guard.next_generation;
             guard.next_generation = guard.next_generation.wrapping_add(1);
-            let replaced = guard
-                .entries
-                .iter()
-                .position(|e| e.tag == tag)
-                .map(|pos| guard.entries.remove(pos).scope);
+            let replaced = existing.map(|pos| guard.entries.remove(pos).scope);
             guard.entries.push(RegistryEntry {
                 tag: tag.clone(),
                 generation,
+                owner_generation,
                 scope: Arc::clone(&scope),
             });
             (generation, replaced)
@@ -1522,6 +1559,22 @@ mod tests {
         let _second = reg.register("in-1", Arc::clone(&scope));
         assert_eq!(reg.registered(), 1);
         assert!(!scope.is_closed(), "same-scope re-register must not close it");
+    }
+
+    /// GH #355：同 tag 新代条目不得被旧代迟到登记替换/取消。
+    #[test]
+    fn register_with_generation_rejects_stale_registration() {
+        let reg = ArmScopeRegistry::new();
+        let current = ArmScope::new();
+        let _current_receipt = reg.register_with_generation("in-1", 2, Arc::clone(&current));
+        let stale = ArmScope::new();
+        assert!(
+            reg.register_with_generation("in-1", 1, Arc::clone(&stale)).is_none(),
+            "旧代登记必须被拒绝"
+        );
+        assert!(stale.is_closed(), "被拒的旧代 scope 必须当场关闸（不留活体）");
+        assert!(!current.is_closed(), "新代 scope 不得被旧代取消");
+        assert_eq!(reg.registered(), 1, "表内仍只一条");
     }
 
     /// 不同 tag 各自成条（upsert 不得误伤多入站场景）。
