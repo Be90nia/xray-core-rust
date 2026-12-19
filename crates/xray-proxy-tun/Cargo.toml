@@ -18,7 +18,8 @@ parking_lot = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
-smoltcp = { workspace = true }
+# async：smoltcp per-socket waker 注册面（fc9sa，对齐 xray-proxy-wireguard 的 jgan9 阶段二）。
+smoltcp = { workspace = true, features = ["async"] }
 async-trait = { workspace = true }
 
 # P2 插件化：L1/L4 面来自装配框架（src/plugin.rs impl xray_frame::Plugin 是生产

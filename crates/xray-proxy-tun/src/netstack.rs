@@ -33,7 +33,7 @@ use smoltcp::{
         Ipv4Repr, Ipv6Address, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr,
     },
 };
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 use xray_transport::handshake_gate::ConnectionGate;
 
 /// smoltcp 协议栈 poll 一次处理的最大 RX 包数。
@@ -214,6 +214,12 @@ impl TunNetStack {
     #[must_use]
     pub fn drain_tx(&mut self) -> Vec<Vec<u8>> {
         self.device.tx_queue.drain(..).collect()
+    }
+
+    /// TX 入队唤醒句柄（fc9sa）：driver loop 等它而非只靠 100ms 定时器。
+    #[must_use]
+    pub fn tx_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.device.tx_wake)
     }
 
     /// 驱动 smoltcp 协议栈。handler loop 每次 recv 后 / 每 100ms 调一次。
@@ -685,12 +691,19 @@ pub struct VirtualDevice {
     rx_queue: VecDeque<Vec<u8>>,
     /// TX FIFO：smoltcp → handler（待写回 TUN 的出站 IP 包）
     tx_queue: VecDeque<Vec<u8>>,
+    /// TX 入队唤醒（fc9sa）：包一入队就唤醒 driver loop 立即 drain_tx。
+    tx_wake: Arc<Notify>,
 }
 
 impl VirtualDevice {
     #[must_use]
     pub fn new(mtu: usize) -> Self {
-        Self { mtu, rx_queue: VecDeque::new(), tx_queue: VecDeque::new() }
+        Self {
+            mtu,
+            rx_queue: VecDeque::new(),
+            tx_queue: VecDeque::new(),
+            tx_wake: Arc::new(Notify::new()),
+        }
     }
 }
 
@@ -711,6 +724,7 @@ impl phy::RxToken for VirtRxToken {
 /// TX token：分配缓冲给 smoltcp 写入，结束后入 TX FIFO。
 pub struct VirtTxToken {
     tx_queue_ptr: *mut VecDeque<Vec<u8>>,
+    tx_wake: Arc<Notify>,
 }
 
 // Safety: tx_queue_ptr 仅在 poll 同步调用栈中存活，由 handler task 单线程驱动。
@@ -729,6 +743,8 @@ impl phy::TxToken for VirtTxToken {
         unsafe {
             (*self.tx_queue_ptr).push_back(buf);
         }
+        // 入队即唤醒出线（fc9sa）；无等待者时只留一个 permit，不累积。
+        self.tx_wake.notify_one();
         result
     }
 }
@@ -751,14 +767,20 @@ impl phy::Device for VirtualDevice {
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         // 取一个 RX 包，同时给一个 TX token（用于立即回包，如 ICMP echo reply）
         self.rx_queue.pop_front().map(|packet| {
-            let tx_token = VirtTxToken { tx_queue_ptr: &mut self.tx_queue as *mut _ };
+            let tx_token = VirtTxToken {
+                tx_queue_ptr: &mut self.tx_queue as *mut _,
+                tx_wake: Arc::clone(&self.tx_wake),
+            };
             (VirtRxToken { packet }, tx_token)
         })
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         // 始终允许发送（缓冲在 VecDeque 中）
-        Some(VirtTxToken { tx_queue_ptr: &mut self.tx_queue as *mut _ })
+        Some(VirtTxToken {
+            tx_queue_ptr: &mut self.tx_queue as *mut _,
+            tx_wake: Arc::clone(&self.tx_wake),
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -1306,6 +1328,39 @@ mod tests {
         let mut stack = make_stack();
         let drained = stack.drain_tx();
         assert!(drained.is_empty());
+    }
+
+    /// fc9sa：tx 入队即唤醒——driver 出线不再只靠 100ms 定时器。
+    #[tokio::test]
+    async fn tx_enqueue_wakes_immediately() {
+        use std::time::Duration;
+
+        let mut stack = make_stack();
+        let wake = stack.tx_wake();
+
+        // 空栈：没有待发送包 ⇒ 无唤醒。
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), wake.notified()).await.is_err(),
+            "空栈不应产生 tx 唤醒"
+        );
+
+        // SYN 到达 ⇒ poll 产生 SYN-ACK 入 tx_queue ⇒ 唤醒必须就绪
+        // （旧形态要等 driver 的 100ms 定时器才 drain_tx）。
+        let dst = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(93, 184, 216, 34)), 443);
+        stack.ensure_tcp_listen(dst).expect("listen socket");
+        stack.ingest_rx(make_tcp_packet(
+            ([10, 0, 0, 2], 5555),
+            ([93, 184, 216, 34], 443),
+            TCP_SYN,
+            1000,
+            0,
+        ));
+        stack.poll(Instant::now());
+        assert_eq!(stack.drain_tx().len(), 1, "SYN-ACK 已入 tx_queue");
+
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("tx 入队后必须唤醒 driver（不等 100ms 定时器）");
     }
 
     /// 票 ijn7①：目的组播/广播判定——组播/广播为真，单播为假。
