@@ -469,7 +469,13 @@ where
     // stream-one 上传泵归本请求所有（GH #47）：响应 body 在自然 EOF **之前**被 drop
     // （客户端取消下行 / 发送失败 / 连接关闭）⇒ `GuardedStream` 析构时中止泵。响应的
     // 自然 EOF（dispatcher 收尾下行）只是方向性半关闭，不停泵：上行照常走。
-    let (claimed_session, pump_abort): (_, Option<tokio::task::AbortHandle>) = if has_session {
+    // 残余①：dispatcher 释放 ServerConn（上行读端 `FailureAwareReader` 析构）时上行
+    // 已无人消费 ⇒ 同一取消信号让泵退出（否则泵仍阻塞在读请求体，滞留到请求体 EOF）。
+    let (claimed_session, pump_abort, pump_cancel): (
+        _,
+        Option<tokio::task::AbortHandle>,
+        Option<tokio::sync::watch::Sender<bool>>,
+    ) = if has_session {
         // stream-down: UploadQueue → upload_tx
         let session = match ctx.sessions.upsert(session_id, ctx.max_buffered_posts).await {
             Ok(s) => s,
@@ -502,10 +508,11 @@ where
             // GH #44：只清本次 GET 认领的那个世代（幂等）。
             sessions.remove_if_current(&sid, &task_session).await;
         });
-        (Some(session), None)
+        (Some(session), None, None)
     } else {
         // stream-one: request body → upload_tx
         let failure = Arc::clone(&failure);
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
         #[allow(
             clippy::disallowed_methods,
             reason = "②豁免（bd kwevg · §3.5.6）：数据面逐包泵（坑约束⑫零改动红线）——stream-one body→上行管道任务；正常随 body EOF/连接断开自终，响应被取消时随 body 析构停机（GH #47），停机不拆在途泵，不迁托管口"
@@ -515,9 +522,19 @@ where
             let mut stream = req.into_body().into_data_stream();
             let mut tx = upload_tx;
             loop {
-                match stream.try_next().await {
+                let next = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => break,
+                    next = stream.try_next() => next,
+                };
+                match next {
                     Ok(Some(chunk)) => {
-                        if tx.write_all(&chunk).await.is_err() {
+                        let written = tokio::select! {
+                            biased;
+                            _ = wait_cancelled(&mut cancel_rx) => false,
+                            r = tx.write_all(&chunk) => r.is_ok(),
+                        };
+                        if !written {
                             break;
                         }
                     },
@@ -539,7 +556,7 @@ where
             }
             let _ = tx.shutdown().await;
         });
-        (None, Some(pump.abort_handle()))
+        (None, Some(pump.abort_handle()), Some(cancel_tx))
     };
 
     // 下行 body = mpsc 直推帧（C3）：dispatcher MultiBuffer 经 CoalescingWriter 聚合 →
@@ -562,12 +579,13 @@ where
         inner: tokio_stream::wrappers::ReceiverStream::new(dl_rx),
         _guard: guard,
         pump_abort,
+        pump_cancel: pump_cancel.clone(),
     })
     .boxed();
 
     // 构造 ServerConn 并交给 dispatcher
     let conn = ServerConn {
-        reader: Box::new(FailureAwareReader { inner: upload_rx, failure }),
+        reader: Box::new(FailureAwareReader { inner: upload_rx, failure, cancel: pump_cancel }),
         writer: Box::new(MpscDownlinkWriter::new(dl_tx)),
         remote_addr: peer_addr,
         local_addr: ctx.local_addr,
@@ -645,6 +663,19 @@ fn spawn_x_padding_stream(
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
+/// 等 stream-one 上传泵的取消信号（`true` 或发送端全部析构 = 取消），供 `select!`
+/// 使用：取消即丢弃阻塞中的请求体读 future。
+async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// 等会话终结信号（`true` = 会话已删除）。发送端被丢弃时也视为终结。
 async fn wait_terminated(rx: &mut tokio::sync::watch::Receiver<bool>) {
     loop {
@@ -704,6 +735,17 @@ fn store_failure(slot: &std::sync::Mutex<Option<io::Error>>, error: io::Error) {
 struct FailureAwareReader {
     inner: tokio::io::DuplexStream,
     failure: Arc<std::sync::Mutex<Option<io::Error>>>,
+    /// stream-one 上传泵取消信号（GH #47 残余①）：dispatcher 释放读端 = 上行已无人
+    /// 消费，析构时置 `true` 让泵退出并释放请求体接收半。
+    cancel: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for FailureAwareReader {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send_replace(true);
+        }
+    }
 }
 
 impl FailureAwareReader {
@@ -775,6 +817,8 @@ struct GuardedStream<S> {
     /// 方向性半关闭（dispatcher 收尾下行），上行照常走；在此之前被 drop 则是响应被
     /// 取消（客户端 RST_STREAM / STOP_SENDING、发送失败、连接关闭）。
     pump_abort: Option<tokio::task::AbortHandle>,
+    /// 同一取消信号的响应侧发送端：与 `pump_abort` 同刻解除/置位。
+    pump_cancel: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl<S: Stream + Unpin> Stream for GuardedStream<S> {
@@ -785,6 +829,7 @@ impl<S: Stream + Unpin> Stream for GuardedStream<S> {
         match Pin::new(&mut this.inner).poll_next(cx) {
             Poll::Ready(None) => {
                 this.pump_abort = None;
+                this.pump_cancel = None;
                 Poll::Ready(None)
             },
             other => other,
@@ -796,6 +841,9 @@ impl<S> Drop for GuardedStream<S> {
     fn drop(&mut self) {
         // 中止上传泵：请求体接收半随之释放、`upload_tx` 关闭 ⇒ dispatcher 读端立即
         // EOF，不再滞留到请求体 EOF 或桥的半关窗。
+        if let Some(cancel) = self.pump_cancel.take() {
+            let _ = cancel.send_replace(true);
+        }
         if let Some(abort) = self.pump_abort.take() {
             abort.abort();
         }
@@ -2337,6 +2385,35 @@ mod tests {
             tx.send(Ok(Frame::data(Bytes::from_static(b"late")))).await.is_err(),
             "泵中止后请求体接收半必须已释放（body rx 应关闭）"
         );
+    }
+
+    /// GH #47 残余①：dispatcher 释放整个 ServerConn（上行读端 `FailureAwareReader`
+    /// 析构）而客户端请求体仍开着且此刻不发送 ⇒ 上传泵必须立即退出并释放请求体
+    /// 接收半，不得滞留到请求体 EOF / 连接关闭。此时响应方向是自然 EOF（下行写半
+    /// 随连接一起释放），取消依据是「上行已无人消费」而非响应被 drop。
+    #[tokio::test]
+    async fn stream_one_dispatcher_release_cancels_upload_pump() {
+        let (ctx, mut conn_rx) = make_capturing_ctx();
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Frame<Bytes>>>(4);
+        let req = Request::builder()
+            .method(Method::POST)
+            .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            .unwrap();
+        let resp = handle_stream_down(req, "127.0.0.1:2".parse().unwrap(), "", &ctx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let conn = conn_rx.recv().await.expect("stream-one must hand a ServerConn to dispatcher");
+
+        // 泵此刻阻塞在请求体读上（无帧可投）。dispatcher 直接释放连接。
+        drop(conn);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !tx.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dispatcher 释放连接后上传泵必须退出：请求体接收半应被释放（滞留 = 泵仍阻塞在读请求体）");
+        drop(resp);
     }
 
     /// GH #47 回归锚：改动只落 stream-one——stream-down（有 session）响应 body
