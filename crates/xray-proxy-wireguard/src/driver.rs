@@ -351,13 +351,6 @@ struct PeerTable {
     allowed_cidrs: Vec<Vec<smoltcp::wire::IpCidr>>,
 }
 
-/// GH #243：多 peer roaming 源端点路由缓存硬顶。
-///
-/// `addr_route` 是进程自有 map（无 TTL/淘汰语义）；合法 roaming 可跨大量
-/// 源 IP:port 元组使其终身增长。1024 档硬顶 + 触顶整表清空重建（miss 路径
-/// 本就要全 peer 遍历，成本可接受）。
-const WG_ADDR_ROUTE_CAP: usize = 1024;
-
 /// WireGuard driver——协调 UDP socket + Tunnel + netstack。
 ///
 /// 一个 driver 对应一个 peer + 一个 UdpSocket。
