@@ -26,7 +26,7 @@ use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::{body::Incoming, ext::Protocol};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, oneshot};
 use xray_transport::{
     connection::Connection, dialer::StreamSettings, listener_registry::TransportListener,
     sockopt::SocketOptions,
@@ -392,9 +392,35 @@ impl TransportListener for MasqueHubListener {
 pub async fn listen_masque(
     addr: SocketAddr,
     settings: &StreamSettings,
+    sockopt: &SocketOptions,
+    gate: TunnelGate,
+    acceptor: Arc<dyn TunnelAcceptor>,
+) -> io::Result<Box<dyn TransportListener>> {
+    listen_masque_with_gates(
+        addr,
+        settings,
+        sockopt,
+        gate,
+        acceptor,
+        xray_transport::handshake_gate::HandshakeGate::new(
+            xray_transport::handshake_gate::effective_inflight_limit(),
+        ),
+        xray_transport::handshake_gate::ConnectionGate::new(
+            xray_transport::handshake_gate::effective_established_limit(),
+        ),
+    )
+    .await
+}
+
+/// 同 [`listen_masque`]，握手闸 / 已建立连接闸显式注入（测试用确定性小上限）。
+async fn listen_masque_with_gates(
+    addr: SocketAddr,
+    settings: &StreamSettings,
     _sockopt: &SocketOptions,
     gate: TunnelGate,
     acceptor: Arc<dyn TunnelAcceptor>,
+    accept_gate: Arc<xray_transport::handshake_gate::HandshakeGate>,
+    conn_gate: Arc<xray_transport::handshake_gate::ConnectionGate>,
 ) -> io::Result<Box<dyn TransportListener>> {
     // TLS 硬要求（Go hub.go:52-60 `tls config is nil`）。
     if settings.security != "tls" {
@@ -437,9 +463,6 @@ pub async fn listen_masque(
     let scope = xray_frame::scope::ComponentScope::new("masque-hub");
     let stop = Arc::new(Notify::new());
 
-    let accept_gate = xray_transport::handshake_gate::HandshakeGate::new(
-        xray_transport::handshake_gate::effective_inflight_limit(),
-    );
     let stop_loop = Arc::clone(&stop);
     let hub_scope_ref = scope.downgrade();
     let accept_task = scope
@@ -477,12 +500,26 @@ pub async fn listen_masque(
                 let acceptor = Arc::clone(&acceptor);
                 let matcher = Arc::clone(&matcher);
                 let conn_scope = hub_scope_ref.clone();
+                let conn_gate = Arc::clone(&conn_gate);
                 // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）
                 // 与计数归持有件（ScopeRef → ComponentScope 共享分流件，R3/S7）；
                 // 拒发即握手任务不入账（连接随 stream/permit 释放，对端 EOF）。
                 let _ = hub_scope_ref.spawn(async move {
-                    let _permit = permit; // 握手窗随任务体释放
-                    serve_tls_conn(stream, peer, tls, matcher, gate, acceptor, conn_scope).await;
+                    // 握手许可仅覆盖 TLS 握手窗；已建立连接额度走 conn_gate（bd 7sax4）。
+                    if let Some((tls_stream, matcher, conn_permit)) =
+                        admit_tls_conn(stream, peer, tls, matcher, permit, conn_gate).await
+                    {
+                        serve_h2_conn(
+                            tls_stream,
+                            peer,
+                            matcher,
+                            gate,
+                            acceptor,
+                            conn_scope,
+                            conn_permit,
+                        )
+                        .await;
+                    }
                 });
             }
         })
@@ -506,19 +543,23 @@ pub async fn listen_masque(
     Ok(Box::new(MasqueHubListener { local, stop, scope }))
 }
 
-/// 单连接：TLS（10s 窗 + ALPN=h2 校验）→ 纯 h2 服务（extended CONNECT 打开）。
+/// TLS 握手 + ALPN 校验 + 双闸交接（bd 7sax4）。
 ///
-/// `scope` = hub 账本的弱引用句柄（[`xray_frame::scope::ScopeRef`]）：upgrade 泵
-/// 住本账本，故只传弱引用（ADR-0004 §2.2 Q4 形态①，禁自引用环）。
-async fn serve_tls_conn(
+/// 握手票只罩 TLS 握手窗，完成后即让位；已建立连接额度改走 `conn_gate`
+/// （与 quic/hysteria 适配器同款，permit 由调用方持有到本连接任务退出）。
+/// 返回 `None` = 握手失败 / ALPN 非 h2 / 已建立连接满额（连接已 fail-fast 关闭）。
+async fn admit_tls_conn(
     stream: Box<dyn Connection>,
     peer: SocketAddr,
     tls: tokio_rustls::TlsAcceptor,
     matcher: Arc<PathMatcher>,
-    gate: TunnelGate,
-    acceptor: Arc<dyn TunnelAcceptor>,
-    scope: xray_frame::scope::ScopeRef,
-) {
+    handshake_permit: OwnedSemaphorePermit,
+    conn_gate: Arc<xray_transport::handshake_gate::ConnectionGate>,
+) -> Option<(
+    tokio_rustls::server::TlsStream<Box<dyn Connection>>,
+    Arc<PathMatcher>,
+    OwnedSemaphorePermit,
+)> {
     // TLS 握手（Go serveHTTP2Conn：HandshakeContext(http2HandshakeTimeout)）。
     let tls_stream = match xray_transport::tls_handshake_gate::accept_tls_with_timeout(
         &tls,
@@ -530,7 +571,7 @@ async fn serve_tls_conn(
         Ok(s) => s,
         Err(e) => {
             LOG.debug(format!("masque hub: tls handshake failed from {peer}: {e}"));
-            return;
+            return None;
         },
     };
     // ALPN 校验（Go：NegotiatedProtocol != h2 → 关闭）。
@@ -540,8 +581,29 @@ async fn serve_tls_conn(
             "masque hub: client negotiated {:?} instead of h2, closing",
             alpn.map(String::from_utf8_lossy)
         ));
-        return;
+        return None;
     }
+    drop(handshake_permit);
+    let Some(conn_permit) = conn_gate.try_admit() else {
+        conn_gate.record_reject("masque-hub");
+        drop(tls_stream);
+        return None;
+    };
+    Some((tls_stream, matcher, conn_permit))
+}
+
+/// 纯 h2 服务（extended CONNECT 打开）。`scope` = hub 账本的弱引用句柄
+/// （[`xray_frame::scope::ScopeRef`]）：upgrade 泵住本账本，故只传弱引用
+/// （ADR-0004 §2.2 Q4 形态①，禁自引用环）；`_conn_permit` 持有到连接结束。
+async fn serve_h2_conn(
+    tls_stream: tokio_rustls::server::TlsStream<Box<dyn Connection>>,
+    peer: SocketAddr,
+    matcher: Arc<PathMatcher>,
+    gate: TunnelGate,
+    acceptor: Arc<dyn TunnelAcceptor>,
+    scope: xray_frame::scope::ScopeRef,
+    _conn_permit: OwnedSemaphorePermit,
+) {
     // h2 服务（extended CONNECT 需 upgrades 面；TLS 层已强制 ALPN=h2，auto
     // builder 的 h1 探测分支不可达——spike 同款形态，B0 R1 已验证）。
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
@@ -879,5 +941,183 @@ mod tests {
             assert!(w.join().expect("thread"), "own receipt must revoke");
         }
         assert!(reg.gate().is_none(), "concurrent register/revoke leaves no stale gate");
+    }
+
+    // ===== bd 7sax4：握手闸只罩 TLS 握手窗；已建立连接额度归 ConnectionGate =====
+
+    struct NoopAcceptor;
+
+    impl TunnelAcceptor for NoopAcceptor {
+        fn add_tunnel(&self, conn: ServerConn) {
+            let _ = conn.reject(GateDeny::Unavailable);
+        }
+    }
+
+    async fn spawn_gate_test_listener(
+        handshake_limit: usize,
+        established_limit: usize,
+    ) -> (Box<dyn TransportListener>, String, Arc<xray_transport::handshake_gate::ConnectionGate>)
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+        let key_pair = rcgen::KeyPair::generate().expect("keypair");
+        let cert = params.self_signed(&key_pair).expect("self signed");
+        let pin = xray_tls::pin::generate_cert_hash_hex(cert.der());
+        let base = option_env!("CARGO_TARGET_TMPDIR")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let dir = base.join(format!(
+            "masque-hub-gate-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir cert dir");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, cert.pem()).expect("write cert");
+        std::fs::write(&key_path, key_pair.serialize_pem()).expect("write key");
+
+        let settings = StreamSettings {
+            protocol: "masque".into(),
+            security: "tls".into(),
+            security_json: Some(serde_json::json!({
+                "alpn": ["h2"],
+                "certificates": [{
+                    "certificateFile": cert_path.display().to_string(),
+                    "keyFile": key_path.display().to_string(),
+                }],
+            })),
+            ..StreamSettings::tcp()
+        };
+        let conn_gate = xray_transport::handshake_gate::ConnectionGate::new(established_limit);
+        // port 0：由 listener 绑定后回读真实端口（免 probe 竞态）。
+        let listener = listen_masque_with_gates(
+            "127.0.0.1:0".parse().expect("loopback addr"),
+            &settings,
+            &SocketOptions::default(),
+            unauthenticated_gate(),
+            Arc::new(NoopAcceptor),
+            xray_transport::handshake_gate::HandshakeGate::new(handshake_limit),
+            Arc::clone(&conn_gate),
+        )
+        .await
+        .expect("listen masque");
+        let _ = std::fs::remove_dir_all(&dir);
+        (listener, pin, conn_gate)
+    }
+
+    async fn tls_connect(
+        addr: SocketAddr,
+        pin: &str,
+    ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+        let security = serde_json::json!({
+            "serverName": "localhost",
+            "alpn": ["h2"],
+            "pinnedPeerCertSha256": pin,
+        });
+        let cfg = xray_tls::client_config::build_client_config("tls", Some(&security), "localhost")
+            .expect("client config")
+            .expect("tls client config");
+        let connector = tokio_rustls::TlsConnector::from(cfg);
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        let server_name =
+            rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+        connector.connect(server_name, tcp).await
+    }
+
+    /// 等 ConnectionGate 到达期望在册数（有界 5s，超时 panic 报实际值）。
+    async fn wait_gate_active(gate: &xray_transport::handshake_gate::ConnectionGate, want: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let active = gate.active();
+            if active == want {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "ConnectionGate active={active} want={want} within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// 握手闸（2）满额时第三条连接仍必须握手成功：握手票在 TLS 握手完成即让位，
+    /// 不被存活连接持有（旧实现 `_permit` 活到 `serve_tls_conn` 返回 ⇒ 64 并发上限）。
+    #[tokio::test]
+    async fn handshake_permit_released_after_tls_handshake() {
+        let (listener, pin, conn_gate) = spawn_gate_test_listener(2, 8).await;
+        let addr = listener.local_addr().expect("listener addr");
+
+        let s1 = tokio::time::timeout(Duration::from_secs(5), tls_connect(addr, &pin))
+            .await
+            .expect("tls 1 timeout")
+            .expect("tls 1 must connect");
+        let s2 = tokio::time::timeout(Duration::from_secs(5), tls_connect(addr, &pin))
+            .await
+            .expect("tls 2 timeout")
+            .expect("tls 2 must connect");
+        // 两条存活的已建立连接都记入 ConnectionGate（= 握手票已释放）。
+        wait_gate_active(&conn_gate, 2).await;
+
+        // 握手闸容量 2 已被前两条连接释放 ⇒ 第三条必须握手成功。
+        let s3 = tokio::time::timeout(Duration::from_secs(5), tls_connect(addr, &pin))
+            .await
+            .expect("tls 3 timeout (handshake permit still held by live connection?)")
+            .expect("tls 3 must connect while 2 established connections are alive");
+        wait_gate_active(&conn_gate, 3).await;
+
+        drop((s1, s2, s3));
+        wait_gate_active(&conn_gate, 0).await;
+        let _ = listener.close();
+    }
+
+    /// 已建立连接闸（2）满额 ⇒ 第三条握手后被 fail-fast 关闭（不排队、不误杀前两条）；
+    /// 关闭一条连接恰好归还一个许可，新连接立即可建。
+    #[tokio::test]
+    async fn established_gate_rejects_over_limit_and_releases_on_close() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (listener, pin, conn_gate) = spawn_gate_test_listener(8, 2).await;
+        let addr = listener.local_addr().expect("listener addr");
+        let s1 = tokio::time::timeout(Duration::from_secs(5), tls_connect(addr, &pin))
+            .await
+            .expect("tls 1 timeout")
+            .expect("tls 1 must connect");
+        let s2 = tokio::time::timeout(Duration::from_secs(5), tls_connect(addr, &pin))
+            .await
+            .expect("tls 2 timeout")
+            .expect("tls 2 must connect");
+        wait_gate_active(&conn_gate, 2).await;
+
+        // 第三条：TLS 可能握手完成但随即被关闭，或直接被拒；无论哪种都必须 fail-fast。
+        match tokio::time::timeout(Duration::from_secs(5), tls_connect(addr, &pin)).await {
+            Ok(Ok(mut s3)) => {
+                let mut b = [0u8; 1];
+                let r = tokio::time::timeout(Duration::from_secs(5), s3.read(&mut b)).await;
+                match r {
+                    Ok(Ok(0)) | Ok(Err(_)) => {},
+                    other => {
+                        panic!("over-limit connection must be closed fail-fast, got {other:?}")
+                    },
+                }
+            },
+            Ok(Err(_)) => {},
+            Err(_) => panic!("over-limit connection must not hang"),
+        }
+        assert_eq!(conn_gate.rejected(), 1, "exactly one established-limit rejection");
+        assert_eq!(conn_gate.active(), 2, "existing connections must stay admitted");
+
+        // 关一条 → 恰好归还一个许可 → 新连接可建。
+        drop(s1);
+        wait_gate_active(&conn_gate, 1).await;
+        let s3 = tokio::time::timeout(Duration::from_secs(5), tls_connect(addr, &pin))
+            .await
+            .expect("tls after release timeout")
+            .expect("new connection after one close must connect");
+        wait_gate_active(&conn_gate, 2).await;
+        drop((s2, s3));
+        wait_gate_active(&conn_gate, 0).await;
+        let _ = listener.close();
     }
 }
