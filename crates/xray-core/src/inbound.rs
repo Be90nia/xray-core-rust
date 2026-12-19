@@ -4255,88 +4255,13 @@ impl InboundRuntime {
 
 /// proto `InboundHandlerConfig`（gRPC AddInbound）→ [`BuiltInbound`]。
 ///
-/// TypedMessage 约定与 CLI（`api_exec::build_inbound_configs`）一致：
-/// - `proxy_settings.type`：`xray.proxy.{protocol}.Config`，value = settings JSON
-/// - `receiver_settings.value`：`{"listen","port"|"portList","streamSettings","sniffing"}`
-///   JSON（`portList` = Go proto JSON `{"range":[{"from","to"}]}`；本仓该字段仍按 内部 JSON
-///   契约解析，`TypedMessage.value` 的 protobuf wire 解码归 GH #396）
+/// 解码协议与类型校验由共享解码器（`proto_config::built_inbound_from_proto`）
+/// 统一承担（GH #396 / bd inv04）：标准 `xray.*` TypedMessage 按 protobuf wire
+/// 严格解码（`ReceiverConfig` / 选中 proxy Config 的类型名必须精确匹配）；仅
+/// `xray.rust.json.` 显式前缀走 Rust CLI 旧 JSON 便利方言。
 pub fn built_inbound_from_proto(cfg: &ProtoInboundConfig) -> Result<BuiltInbound, ProxymanError> {
-    let type_url = cfg.proxy_settings.as_ref().map(|m| m.r#type.as_str()).unwrap_or_default();
-    let kind =
-        type_url.strip_prefix("xray.proxy.").and_then(|s| s.strip_suffix(".Config")).ok_or_else(
-            || ProxymanError::Other(format!("unsupported inbound proxy_settings type: {type_url}")),
-        )?;
-    let settings = cfg.proxy_settings.as_ref().map(|m| m.value.as_slice()).unwrap_or_default();
-    let data = serde_json::to_vec(
-        &serde_json::from_slice::<serde_json::Value>(settings)
-            .map_err(|e| ProxymanError::Other(format!("inbound proxy_settings: {e}")))?,
-    )
-    .map_err(|e| ProxymanError::Other(e.to_string()))?;
-    let receiver: serde_json::Value = match cfg.receiver_settings.as_ref() {
-        Some(m) if !m.value.is_empty() => serde_json::from_slice(&m.value)
-            .map_err(|e| ProxymanError::Other(format!("inbound receiver_settings: {e}")))?,
-        _ => serde_json::Value::Null,
-    };
-    // 端口：Go proto JSON `portList`（`{"range":[{"from","to"}]}`，ReceiverConfig
-    // 的第一字段）优先；否则按配置文件形态的标量/字符串/数组 `port`（CLI
-    // `api add-inbound -c` 原样复制 config 的 port 字段，范围是 `"10000-10003"`）。
-    let ports = match receiver.get("portList").or_else(|| receiver.get("port_list")) {
-        Some(pl) => parse_receiver_port_list(pl)?,
-        None => match receiver.get("port") {
-            None | Some(serde_json::Value::Null) => Vec::new(),
-            Some(v) => ports_from_conf_port(v)?,
-        },
-    };
-    Ok(BuiltInbound {
-        entry: xray_conf::BuiltEntry { kind: kind.to_string(), data },
-        tag: cfg.tag.clone(),
-        ports,
-        listen: receiver.get("listen").and_then(|v| v.as_str()).map(String::from),
-        stream_settings_json: receiver.get("streamSettings").cloned(),
-        sniffing_json: receiver.get("sniffing").cloned(),
-    })
-}
-
-/// Go proto JSON `PortList`（`{"range":[{"from":..,"to":..}]}`）→ 端口集合。
-///
-/// 每 range 按闭区间展开（Go `for port := pr.From; port <= pr.To; port++`）；
-/// `from > to` 或超出 u16 即报错——fail-visible，不静默少绑端口。
-fn parse_receiver_port_list(pl: &serde_json::Value) -> Result<Vec<u16>, ProxymanError> {
-    let ranges = pl
-        .get("range")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| ProxymanError::Other(format!("invalid inbound portList: {pl}")))?;
-    let mut ports = Vec::new();
-    for range in ranges {
-        let from = range
-            .get("from")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|p| u16::try_from(p).ok())
-            .ok_or_else(|| {
-                ProxymanError::Other(format!("invalid inbound portList range: {range}"))
-            })?;
-        let to = range
-            .get("to")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|p| u16::try_from(p).ok())
-            .ok_or_else(|| {
-                ProxymanError::Other(format!("invalid inbound portList range: {range}"))
-            })?;
-        if from > to {
-            return Err(ProxymanError::Other(format!(
-                "invalid inbound portList range (from > to): {range}"
-            )));
-        }
-        ports.extend(from..=to);
-    }
-    Ok(ports)
-}
-
-/// 配置文件形态的 `port`（number / `"10000-10003"` / 数组）→ 端口集合。
-fn ports_from_conf_port(port: &serde_json::Value) -> Result<Vec<u16>, ProxymanError> {
-    let list: xray_conf::PortList = serde_json::from_value(port.clone())
-        .map_err(|e| ProxymanError::Other(format!("invalid inbound port: {e}")))?;
-    Ok(list.0.iter().flat_map(|r| r.start..=r.end).collect())
+    crate::proto_config::built_inbound_from_proto(cfg)
+        .map_err(|e| ProxymanError::Other(e.to_string()))
 }
 
 /// inbound arm scope 停机排空预算（bd a9xgp）。
@@ -18203,18 +18128,27 @@ mod port_list_multi {
         }
     }
 
-    fn proto_inbound(tag: &str, receiver: serde_json::Value) -> ProtoInboundConfig {
+    fn proto_inbound(
+        tag: &str,
+        receiver: xray_proto::xray::app::proxyman::ReceiverConfig,
+    ) -> ProtoInboundConfig {
+        use prost::Message as _;
         ProtoInboundConfig {
             tag: tag.to_string(),
             receiver_settings: Some(TypedMessage {
                 r#type: "xray.app.proxyman.ReceiverConfig".into(),
-                value: serde_json::to_vec(&receiver).expect("receiver json"),
+                value: receiver.encode_to_vec(),
             }),
             proxy_settings: Some(TypedMessage {
                 r#type: "xray.proxy.blackhole.Config".into(),
-                value: b"{}".to_vec(),
+                value: xray_proto::xray::proxy::blackhole::Config::default().encode_to_vec(),
             }),
         }
+    }
+
+    fn listen_localhost() -> xray_proto::xray::common::net::IpOrDomain {
+        use xray_proto::xray::common::net::{IpOrDomain, ip_or_domain::Address};
+        IpOrDomain { address: Some(Address::Domain("127.0.0.1".into())) }
     }
 
     /// 端口是否都已释放（可重绑）。
@@ -18257,40 +18191,74 @@ mod port_list_multi {
     /// gRPC 入口同源：proto `portList` 多 range（闭区间）→ 端口集合。
     #[test]
     fn proto_port_list_ranges_decode_to_ports() {
+        use xray_proto::xray::common::net::{PortList, PortRange};
         let cfg = proto_inbound(
             "api-multi",
-            serde_json::json!({
-                "listen": "127.0.0.1",
-                "portList": { "range": [
-                    { "from": 10000, "to": 10003 },
-                    { "from": 10005, "to": 10005 }
-                ]}
-            }),
+            xray_proto::xray::app::proxyman::ReceiverConfig {
+                listen: Some(listen_localhost()),
+                port_list: Some(PortList {
+                    range: vec![
+                        PortRange { from: 10000, to: 10003 },
+                        PortRange { from: 10005, to: 10005 },
+                    ],
+                }),
+                ..Default::default()
+            },
         );
         let ib = built_inbound_from_proto(&cfg).expect("portList must decode");
         assert_eq!(ib.ports, vec![10000, 10001, 10002, 10003, 10005]);
         assert_eq!(ib.listen.as_deref(), Some("127.0.0.1"));
     }
 
-    /// CLI `api add-inbound -c`：receiver 里的 config 形态 `port` 范围串也解成多端口。
+    /// 显式 JSON 便利方言（`xray.rust.json.` 前缀）：CLI `api add-inbound -c`
+    /// 的 config 形态 `port` 范围串仍解成多端口；标准类型名不接受 JSON。
     #[test]
-    fn proto_conf_port_range_string_decodes_to_ports() {
-        let cfg = proto_inbound("api-range", serde_json::json!({ "port": "10000-10003" }));
+    fn json_convenience_dialect_port_range_string_decodes_to_ports() {
+        let cfg = ProtoInboundConfig {
+            tag: "api-range".into(),
+            receiver_settings: Some(TypedMessage {
+                r#type: "xray.rust.json.xray.app.proxyman.ReceiverConfig".into(),
+                value: serde_json::to_vec(&serde_json::json!({ "port": "10000-10003" }))
+                    .expect("receiver json"),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.rust.json.xray.proxy.blackhole.Config".into(),
+                value: b"{}".to_vec(),
+            }),
+        };
         let ib = built_inbound_from_proto(&cfg).expect("range string must decode");
         assert_eq!(ib.ports, vec![10000, 10001, 10002, 10003]);
+        // 同一 JSON 字节挂在标准 GetMessageType 下必须按 protobuf 解码失败拒绝。
+        let standard = ProtoInboundConfig {
+            receiver_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                value: b"{\"listen\":\"127.0.0.1\"}".to_vec(),
+            }),
+            ..cfg
+        };
+        let err =
+            built_inbound_from_proto(&standard).expect_err("JSON under protobuf type rejected");
+        assert!(err.to_string().contains("protobuf"), "got {err}");
     }
 
     /// 非法 range（from > to / 超出 u16）fail-visible，不静默少绑端口。
     #[test]
     fn proto_port_list_rejects_invalid_ranges() {
+        use xray_proto::xray::common::net::{PortList, PortRange};
         let reversed = proto_inbound(
             "api-bad",
-            serde_json::json!({ "portList": { "range": [{"from": 10, "to": 5}] } }),
+            xray_proto::xray::app::proxyman::ReceiverConfig {
+                port_list: Some(PortList { range: vec![PortRange { from: 10, to: 5 }] }),
+                ..Default::default()
+            },
         );
         assert!(built_inbound_from_proto(&reversed).is_err(), "from > to must fail");
         let overflow = proto_inbound(
             "api-bad",
-            serde_json::json!({ "portList": { "range": [{"from": 70000, "to": 70001}] } }),
+            xray_proto::xray::app::proxyman::ReceiverConfig {
+                port_list: Some(PortList { range: vec![PortRange { from: 70000, to: 70001 }] }),
+                ..Default::default()
+            },
         );
         assert!(built_inbound_from_proto(&overflow).is_err(), "port > u16 must fail");
     }
@@ -18418,14 +18386,20 @@ mod port_list_multi {
         let mut started = None;
         for _ in 0..5 {
             let ports = xray_common::testing::pick_free_ports(3).await;
-            let ranges: Vec<serde_json::Value> =
-                ports.iter().map(|p| serde_json::json!({"from": p, "to": p})).collect();
+            let ranges: Vec<xray_proto::xray::common::net::PortRange> = ports
+                .iter()
+                .map(|p| xray_proto::xray::common::net::PortRange {
+                    from: u32::from(*p),
+                    to: u32::from(*p),
+                })
+                .collect();
             let cfg = proto_inbound(
                 "api-grpc-multi",
-                serde_json::json!({
-                    "listen": "127.0.0.1",
-                    "portList": { "range": ranges }
-                }),
+                xray_proto::xray::app::proxyman::ReceiverConfig {
+                    listen: Some(listen_localhost()),
+                    port_list: Some(xray_proto::xray::common::net::PortList { range: ranges }),
+                    ..Default::default()
+                },
             );
             let ib = built_inbound_from_proto(&cfg).expect("portList decode");
             match rt.start_inbound(&ib).await {
