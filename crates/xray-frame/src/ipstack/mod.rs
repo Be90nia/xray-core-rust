@@ -300,6 +300,10 @@ pub struct PacketStack {
     /// 插入、drain_accepted accept 时移除。socket 状态在 poll 前不可见（Listen 态
     /// `tuple` 未置位），不能用作建槽判重依据。
     syn_seen: HashSet<(IpEndpoint, IpEndpoint)>,
+    /// 已交付 accept（relay 持有）的 TCP socket：relay 被 scope abort 时不经过
+    /// `finish()`/`remove_socket`，代际收口（[`Self::reset_active_flows`]）需按此
+    /// 集合清理，避免残留 socket 跨 restart。
+    accepted_tcp: HashSet<SocketHandle>,
     /// UDP 转发监听表 (handle, 绑定 endpoint, 最近使用 nanos)。
     ///
     /// 对应 TCP 的 `listening`：smoltcp UDP 同样无通配监听，`ingest_rx` 嗅探
@@ -393,6 +397,7 @@ impl PacketStack {
             next_ephemeral: 0,
             listening: Vec::new(),
             syn_seen: HashSet::new(),
+            accepted_tcp: HashSet::new(),
             udp_listens: Vec::new(),
             accept_waker: None,
             admission: TcpAdmission::new(MAX_ESTABLISHED_TCP),
@@ -555,9 +560,33 @@ impl PacketStack {
 
     /// 移除 socket。
     pub fn remove_socket(&mut self, handle: SocketHandle) {
+        self.accepted_tcp.remove(&handle);
         // UDP 监听表以 handle 反查——sweep/防御性回收之外的任意移除路径都不留悬空表项
         self.udp_listens.retain(|(h, _, _)| *h != handle);
         self.sockets.remove(handle);
+    }
+
+    /// 清掉一份 driver 代际的全部活 socket（GH #136 / GH #142 收口）：
+    /// 已 accept 的 TCP 连接 + 惰性 listen（TCP/UDP）逐个 abort/摘除，并清空
+    /// `syn_seen`/监听表。被 scope abort 的 relay 不走 `finish()`，不清会留下
+    /// 收发缓冲与挂起 socket 到下次 start。
+    pub fn reset_active_flows(&mut self) {
+        let mut tcp_handles: Vec<SocketHandle> = self.accepted_tcp.drain().collect();
+        tcp_handles.extend(self.listening.drain(..).map(|(h, _, _)| h));
+        for &handle in &tcp_handles {
+            self.sockets.get_mut::<tcp::Socket<'static>>(handle).abort();
+        }
+        if !tcp_handles.is_empty() {
+            self.poll(Instant::now());
+            for handle in tcp_handles {
+                self.sockets.remove(handle);
+            }
+        }
+        for (handle, _, _) in self.udp_listens.drain(..) {
+            self.sockets.remove(handle);
+        }
+        self.syn_seen.clear();
+        let _ = self.drain_tx();
     }
 
     /// 借用指定 TCP socket 执行闭包。
@@ -756,6 +785,7 @@ impl PacketStack {
             self.syn_seen.remove(&(remote, local));
             match self.admission.try_acquire() {
                 Some(permit) => {
+                    self.accepted_tcp.insert(handle);
                     events.push(TcpAcceptEvent { handle, local: Some(local), remote, permit });
                     self.open_listen(local);
                 },
