@@ -21,9 +21,12 @@
 //! 资源即死锁 ⇒ 它会等回调返回），故 [`ChangeWatcher::drop`] 返回后不会再有回调读到
 //! 投递上下文；本模块的回调不取任何共享资源，无死锁面。
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use windows_sys::Win32::{
     Foundation::{HANDLE, NO_ERROR, WIN32_ERROR},
     NetworkManagement::IpHelper::{
@@ -83,7 +86,39 @@ pub(crate) fn plan(
     }
 }
 
-/// 执行一条通知：重选出口网卡 → 按 [`plan`] 决定是否改绑 → 重跑守卫。
+/// 一条通知的最终处置（GH #155：失败时区分保留旧绑定与清理失联绑定）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotifyAction {
+    Rebind { name: String, index: u32 },
+    Recheck { name: String, index: u32 },
+    Keep { error: String },
+    Release { error: String },
+}
+
+/// 通知结果 → 处置（纯函数）。枚举暂时失败或旧接口仍在 = 保留旧绑定；
+/// 已枚举成功但选不出且旧接口不可用 = 显式清空绑定并恢复守卫（GH #155）。
+pub(crate) fn action_for(
+    current: &Option<(u32, String)>,
+    outcome: crate::sysroute::ReselectOutcome,
+) -> NotifyAction {
+    use crate::sysroute::ReselectOutcome as Outcome;
+    match outcome {
+        Outcome::Selected { name, index } => match plan(current, &Ok((name.clone(), index))) {
+            Plan::Rebinding { name, index } => NotifyAction::Rebind { name, index },
+            Plan::Recheck { name, index } => NotifyAction::Recheck { name, index },
+            Plan::Keep { error } => NotifyAction::Keep { error },
+        },
+        Outcome::EnumerationFailed(error) => NotifyAction::Keep { error },
+        Outcome::SelectionFailed { error, bound_still_eligible: true } => {
+            NotifyAction::Keep { error }
+        },
+        Outcome::SelectionFailed { error, bound_still_eligible: false } => {
+            NotifyAction::Release { error }
+        },
+    }
+}
+
+/// 执行一条通知：重选出口网卡 → 按 [`action_for`] 决定改绑/保留/清理 → 重跑守卫。
 ///
 /// 阻塞（枚举 + 写卡）——只能在托管任务里跑，禁止在回调线程调用。
 pub(crate) fn apply(kind: ChangeKind, tun_index: u32, mode: &str, guard: &OutboundGuard) {
@@ -93,26 +128,35 @@ pub(crate) fn apply(kind: ChangeKind, tun_index: u32, mode: &str, guard: &Outbou
         return;
     }
     let current = crate::sysroute::outbound_iface();
-    let resolved =
-        crate::sysroute::reselect_outbound_interface(tun_index, mode).map_err(|e| e.to_string());
+    let outcome =
+        crate::sysroute::reselect_outbound_interface_detailed(tun_index, mode, current.as_ref());
     let was = current.as_ref().map_or("-", |(_, name)| name.as_str());
-    match plan(&current, &resolved) {
-        Plan::Rebinding { name, index } => {
+    match action_for(&current, outcome) {
+        NotifyAction::Rebind { name, index } => {
             crate::TUN_LOG.info(format!(
                 "[tun] {} change: outbound interface {was} -> {name} ({index})",
                 kind.label()
             ));
             guard.check(Some((index, name.as_str())));
         },
-        Plan::Recheck { name, index } => {
+        NotifyAction::Recheck { name, index } => {
             // 卡没换，但它的地址族/转发状态可能刚变——Go 同样无条件重跑。
             guard.check(Some((index, name.as_str())));
         },
-        Plan::Keep { error } => {
+        NotifyAction::Keep { error } => {
             crate::TUN_LOG.warn(format!(
                 "[tun] {} change: unable to update interface: {error} (keeping {was})",
                 kind.label()
             ));
+        },
+        NotifyAction::Release { error } => {
+            crate::TUN_LOG.warn(format!(
+                "[tun] {} change: outbound interface {was} is no longer eligible ({error}); \
+                 clearing stale binding and restoring weak host send",
+                kind.label()
+            ));
+            crate::sysroute::set_outbound_iface(None);
+            guard.check(None);
         },
     }
 }
@@ -131,7 +175,7 @@ pub(crate) struct OutboundWatch {
     /// `autoOutboundsInterface` 原值（`"auto"` 或固定网卡名，Go `fixedName`）。
     mode: String,
     /// 通知接收端——交给托管任务后置 None（只能取一次）。
-    events: Option<UnboundedReceiver<ChangeKind>>,
+    events: Option<ChangeReceiver>,
 }
 
 impl OutboundWatch {
@@ -154,7 +198,7 @@ impl OutboundWatch {
     /// 拆出托管任务侧参数（接收端只能取一次；再取 = None）。
     pub(crate) fn task_parts(
         &mut self,
-    ) -> Option<(UnboundedReceiver<ChangeKind>, Arc<OutboundGuard>, u32, String)> {
+    ) -> Option<(ChangeReceiver, Arc<OutboundGuard>, u32, String)> {
         let events = self.events.take()?;
         Some((events, Arc::clone(&self.guard), self.tun_index, self.mode.clone()))
     }
@@ -168,11 +212,65 @@ impl OutboundWatch {
     }
 }
 
-/// 两个通知注册的句柄集合。`Drop` = 反注册。
+/// 通知合并单槽（GH #156）：回调只置脏位并唤醒，不排队；消费者取一次信号后
+/// 只能再看到「之后」的新变化（单槽 watch 容量恒 1，突发不会堆积）。
+struct ChangeSignal {
+    tx: watch::Sender<Option<ChangeKind>>,
+    closed: Arc<AtomicBool>,
+}
+
+/// 消费端：单槽信号 + 关闭标记（杀回调后即使还有未取信号也立即结束）。
+pub(crate) struct ChangeReceiver {
+    rx: watch::Receiver<Option<ChangeKind>>,
+    closed: Arc<AtomicBool>,
+}
+
+fn coalesced_signal() -> (Arc<ChangeSignal>, ChangeReceiver) {
+    let (tx, rx) = watch::channel(None);
+    let closed = Arc::new(AtomicBool::new(false));
+    (Arc::new(ChangeSignal { tx, closed: Arc::clone(&closed) }), ChangeReceiver { rx, closed })
+}
+
+impl ChangeSignal {
+    fn post(&self, kind: ChangeKind) {
+        if !self.closed.load(Ordering::Acquire) {
+            // 覆盖单槽值并 bump watch version：一次通知即脏位，重复通知合并。
+            let _ = self.tx.send_replace(Some(kind));
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        // 唤醒在等 changed() 的消费者；接收端看到 closed 立即返回 None。
+        let _ = self.tx.send_replace(None);
+    }
+}
+
+impl ChangeReceiver {
+    /// 下一轮重检信号。停机（closed）时返回 None 且不消费/不保留待处理通知。
+    pub(crate) async fn recv(&mut self) -> Option<ChangeKind> {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            if self.rx.changed().await.is_err() {
+                return None;
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(kind) = *self.rx.borrow_and_update() {
+                return Some(kind);
+            }
+        }
+    }
+}
+
+/// 两个通知注册的句柄集合。`Drop` = 反注册 + 关闭信号。
 struct ChangeWatcher {
     /// 回调上下文的所有权（`Arc::as_ptr` 借给 iphlpapi 作 `CallerContext`）。
     /// 下划线前缀 = 只持有不读取；反注册完成后才随结构释放（见 `Drop`）。
-    _context: Arc<UnboundedSender<ChangeKind>>,
+    _context: Arc<ChangeSignal>,
     /// `NotifyRouteChange2` 的注册句柄。
     ///
     /// 按 `usize` 存而非 `HANDLE`（= `*mut c_void`）：句柄是 iphlpapi 的不透明内核
@@ -191,12 +289,9 @@ impl ChangeWatcher {
     /// 不代表发生变化，没必要为它白跑一轮枚举）；测试传 `true`，借 Windows 的
     /// 「注册完成即回调一次」证明「回调 → 通道 → 消费端」链路真的通，且不改任何
     /// 系统状态。
-    fn register(
-        initial_notification: bool,
-    ) -> Result<(Self, UnboundedReceiver<ChangeKind>), String> {
-        let (tx, events) = unbounded_channel();
-        let tx = Arc::new(tx);
-        let context = Arc::as_ptr(&tx).cast::<core::ffi::c_void>();
+    fn register(initial_notification: bool) -> Result<(Self, ChangeReceiver), String> {
+        let (signal, events) = coalesced_signal();
+        let context = Arc::as_ptr(&signal).cast::<core::ffi::c_void>();
         let initial = u8::from(initial_notification);
 
         let mut route: HANDLE = std::ptr::null_mut();
@@ -220,7 +315,7 @@ impl ChangeWatcher {
             return Err(format!("NotifyIpInterfaceChange failed: {}", os_error(status)));
         }
 
-        Ok((Self { _context: tx, route: route as usize, iface: iface as usize }, events))
+        Ok((Self { _context: signal, route: route as usize, iface: iface as usize }, events))
     }
 }
 
@@ -234,6 +329,7 @@ impl Drop for ChangeWatcher {
             CancelMibChangeNotify2(self.route as HANDLE);
             CancelMibChangeNotify2(self.iface as HANDLE);
         }
+        self._context.close();
     }
 }
 
@@ -270,10 +366,9 @@ unsafe extern "system" fn on_iface(
 fn post(context: *const core::ffi::c_void, kind: ChangeKind) {
     // SAFETY: `context` = `Arc::as_ptr(&ChangeWatcher::_context)`；所有权在会话结构里，
     // 反注册返回后（之后不会再有回调）才释放，故此处引用有效。
-    let tx = unsafe { &*context.cast::<UnboundedSender<ChangeKind>>() };
-    // 接收端已 drop ⇒ 停机窗口（`OutboundWatch::stop` 先反注册再放会话）：此时没有
-    // 需要通知的对象，丢弃即正确。
-    let _ = tx.send(kind);
+    let signal = unsafe { &*context.cast::<ChangeSignal>() };
+    // 停机后 closed=true：写脏位无意义（单槽覆盖，零内存增长）。
+    signal.post(kind);
 }
 
 /// `WIN32_ERROR` → 系统错误文本（`FormatMessage` 等价物）。
@@ -283,9 +378,10 @@ fn os_error(status: WIN32_ERROR) -> String {
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::mpsc::error::TryRecvError;
+    use std::time::Duration;
 
-    use super::{ChangeKind, Plan, plan};
+    use super::{ChangeKind, NotifyAction, Plan, action_for, coalesced_signal, plan};
+    use crate::sysroute::ReselectOutcome;
 
     fn bound(index: u32, name: &str) -> Option<(u32, String)> {
         Some((index, name.to_string()))
@@ -328,6 +424,81 @@ mod tests {
         assert_ne!(ChangeKind::Route.label(), ChangeKind::Interface.label());
     }
 
+    /// GH #155：失败分类必须显式——枚举失败/旧接口仍可用保留绑定；旧接口已
+    /// 失联（bound_still_eligible=false）则清理绑定并触发守卫恢复。
+    #[test]
+    fn failure_outcome_distinguishes_keep_from_release() {
+        let current = bound(7, "eth0");
+        assert_eq!(
+            action_for(&current, ReselectOutcome::EnumerationFailed("enum failed".into())),
+            NotifyAction::Keep { error: "enum failed".into() }
+        );
+        assert_eq!(
+            action_for(
+                &current,
+                ReselectOutcome::SelectionFailed {
+                    error: "no route".into(),
+                    bound_still_eligible: true,
+                }
+            ),
+            NotifyAction::Keep { error: "no route".into() }
+        );
+        assert_eq!(
+            action_for(
+                &current,
+                ReselectOutcome::SelectionFailed {
+                    error: "interface gone".into(),
+                    bound_still_eligible: false,
+                }
+            ),
+            NotifyAction::Release { error: "interface gone".into() }
+        );
+    }
+
+    /// GH #156：突发通知合并成单个待处理重检，不堆积；对账进行中到达的新通知
+    /// 保留为下一轮重检（不丢最终状态）。
+    #[tokio::test]
+    async fn burst_coalesces_and_keeps_final_recheck() {
+        let (signal, mut rx) = coalesced_signal();
+        for _ in 0..10_000 {
+            signal.post(ChangeKind::Route);
+            signal.post(ChangeKind::Interface);
+        }
+        let first = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .expect("burst must produce a pending signal")
+            .expect("a coalesced kind");
+        assert!(matches!(first, ChangeKind::Route | ChangeKind::Interface));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), rx.recv()).await.is_err(),
+            "burst must collapse into one pending recheck, not replay every notification"
+        );
+
+        // 模拟对账进行中又来通知：消费端回到 recv 时必须立刻拿到最终重检。
+        signal.post(ChangeKind::Route);
+        signal.post(ChangeKind::Interface);
+        let final_kind = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .expect("in-flight notification must be preserved")
+            .expect("final kind");
+        assert_eq!(
+            final_kind,
+            ChangeKind::Interface,
+            "single slot keeps latest kind for diagnostics"
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(25), rx.recv()).await.is_err());
+        drop(signal);
+    }
+
+    /// GH #156：停机关闭信号后消费端立即结束，即使还有未取的 pending 通知。
+    #[tokio::test]
+    async fn shutdown_terminates_without_retaining_pending_work() {
+        let (signal, mut rx) = super::coalesced_signal();
+        signal.post(ChangeKind::Route);
+        signal.close();
+        assert!(rx.recv().await.is_none(), "closed signal must terminate consumer immediately");
+    }
+
     /// 真机：运行期重选路径（枚举 → 解析 → 写全局绑定）真实跑一遍——选出的网卡名
     /// 非空且写进了绑定状态。无可用物理网卡的环境（沙箱）跳过，与 guard 测试同口径。
     #[test]
@@ -345,31 +516,20 @@ mod tests {
     ///
     /// 1. 两个回调注册成功，且 `InitialNotification = TRUE` 让 Windows 立刻回调一次 ⇒ 「回调 → 通道
     ///    → 消费端」链路真的通（含 `CallerContext` 所有权正确）；
-    /// 2. 会话 drop 之后通道关闭 ⇒ 反注册生效、投递端随会话释放（无悬垂上下文）。
+    /// 2. 会话 drop 之后信号关闭 ⇒ 反注册生效、消费端立即结束（无悬垂上下文）。
     #[tokio::test]
     async fn callbacks_fire_and_cancel() {
         let (watch, mut events) = super::ChangeWatcher::register(true).expect("register callbacks");
 
-        // 两条初始通知（路由 + 接口）先后到达；期间也可能夹进真实变化，故按种类收
-        // 齐而不是按条数。
-        let (mut route, mut iface) = (false, false);
-        let arrived = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !(route && iface) {
-                match events.recv().await.expect("channel must stay open while registered") {
-                    ChangeKind::Route => route = true,
-                    ChangeKind::Interface => iface = true,
-                }
-            }
-        })
-        .await;
-        assert!(arrived.is_ok(), "initial notifications missing (route={route} iface={iface})");
+        // 两条初始通知（路由 + 接口）可能合并成一条单槽信号；至少收到一条即证
+        // 回调 → 通道 → 消费端链路通。
+        let arrived = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+        assert!(
+            matches!(arrived, Ok(Some(ChangeKind::Route | ChangeKind::Interface))),
+            "initial notification missing: {arrived:?}"
+        );
 
         drop(watch);
-        // 注册到 drop 之间可能确有真实变化，先排空再判断开。
-        while events.try_recv().is_ok() {}
-        assert!(
-            matches!(events.try_recv(), Err(TryRecvError::Disconnected)),
-            "channel must be closed after deregistration"
-        );
+        assert!(events.recv().await.is_none(), "signal must close after deregistration");
     }
 }

@@ -290,20 +290,26 @@ mod tests {
     // 配套，非插件能力面（Clock 注入断言归 xray-frame l4 夹具）。
     #[allow(clippy::disallowed_methods, reason = "start_paused 虚拟钟测试配套，非生产时钟取用")]
     async fn dial_connect_refused_backs_off_five_times() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener); // 立即关闭 → connect 全拒
-
-        let client = SocksClient::new(ClientConfig::new_noauth(addr.to_string()));
         let target = SocksAddr::ipv4(std::net::Ipv4Addr::LOCALHOST, 80);
+        // 死端口探针（bd m5o6o）：探针端口可能被并发用例抢到监听 ⇒ handshake 启动/
+        // 超时，阶梯计时失真。换新死端口重试，错误与虚拟钟阶梯断言不变。
+        let mut last = String::new();
+        for _ in 0..5 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener); // 立即关闭 → connect 全拒
 
-        let start = tokio::time::Instant::now();
-        let r = client.dial(&target).await;
-        let elapsed = start.elapsed();
-
-        assert!(r.is_err(), "dial to closed listener must fail: {r:?}");
-        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        assert!((600..=800).contains(&ms), "5 attempts = 600ms virtual, got {ms}ms");
+            let client = SocksClient::new(ClientConfig::new_noauth(addr.to_string()));
+            let start = tokio::time::Instant::now();
+            let r = client.dial(&target).await;
+            let elapsed = start.elapsed();
+            let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            if r.is_err() && (600..=800).contains(&ms) {
+                return;
+            }
+            last = format!("is_ok={} ms={ms} err={:?}", r.is_ok(), r.as_ref().err());
+        }
+        panic!("连续 5 次探针未得到 600..=800ms 退避阶梯（死端口被抢占或退避回归）：{last}");
     }
 
     /// 启动一个 mock SOCKS5 server：完成 handshake，然后把 client 的流量 echo 给 target。

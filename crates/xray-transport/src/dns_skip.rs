@@ -32,6 +32,12 @@ pub fn skip_dns_servers(servers: &[IpAddr]) {
     *SKIPPED_DNS_SERVERS.write() = servers.iter().map(|ip| unmap(*ip)).collect();
 }
 
+/// 当前 skip 集合快照（GH #185：接管注册前保存/失败恢复与可测面）。
+#[must_use]
+pub fn skipped_dns_servers() -> Vec<IpAddr> {
+    SKIPPED_DNS_SERVERS.read().clone()
+}
+
 /// 拨号目标是否在 skip 集合（Go `IsSkippedDNSServer`，dns_skip.go:25-31）。
 ///
 /// Go 侧 `host:port` 字符串解析（`netip.ParseAddrPort`）由 Rust 类型系统替代：

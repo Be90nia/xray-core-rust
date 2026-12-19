@@ -244,7 +244,11 @@ mod tests {
     #[test]
     fn section_defaults_match_core() {
         let opts = parse_tun_section(&json!({ "settings": {} })).expect("empty settings");
-        assert_eq!(opts.name, "xray0"); // Go tun.go:34-36
+        assert!(
+            opts.name.starts_with("utun"),
+            "empty name resolves available utunN: {}",
+            opts.name
+        );
         assert_eq!(opts.mtu, 1500); // Go tun.go:37-39
         assert_eq!(opts.desc, "Wintun");
         assert_eq!(opts.idle_timeout, Duration::from_secs(30));

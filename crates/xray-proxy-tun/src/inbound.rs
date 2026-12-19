@@ -179,6 +179,9 @@ pub struct TunInboundHandler {
     /// `start` 建（首轮 check + 注册回调），`close`/`rollback_start` 停（反注册 → 恢复）。
     #[cfg(target_os = "windows")]
     outbound_watch: ParkMutex<Option<sysroute::notify::OutboundWatch>>,
+    /// Windows TUN-only DNS skip 刷新任务（GH #185）：随 TUN 启停，托管 scope。
+    #[cfg(target_os = "windows")]
+    dns_skip_refresh: ParkMutex<Option<sysroute::DnsSkipRefresh>>,
 }
 
 impl TunInboundHandler {
@@ -196,6 +199,11 @@ impl TunInboundHandler {
         dispatch: Arc<dyn DispatchHandler>,
     ) -> Result<Self> {
         let tag = tag.into();
+        let mut options = options;
+        // GH #163：空接口名解析为可用 utunN（Go `GetAvailableTunName` 等价）。
+        if options.name.is_empty() {
+            options.name = crate::config::get_available_tun_name()?;
+        }
 
         // 校验：必须有 tun 设备配置
         let _ = options.tun.as_ref().ok_or_else(|| {
@@ -223,6 +231,8 @@ impl TunInboundHandler {
             leak_filter: ParkMutex::new(None),
             #[cfg(target_os = "windows")]
             outbound_watch: ParkMutex::new(None),
+            #[cfg(target_os = "windows")]
+            dns_skip_refresh: ParkMutex::new(None),
         })
     }
 
@@ -237,8 +247,17 @@ impl TunInboundHandler {
     /// 对齐 Go handler.go:194-203「宁可无 TUN」：启动失败即把 TUN 拆干净，
     /// 不留半装状态（系统路由残留 = 黑洞）。
     fn rollback_start(&self, device: &Arc<TunDevice>) {
+        // GH #185：先停 DNS skip 刷新任务，避免 revert 清集合后又被重算写回。
+        #[cfg(target_os = "windows")]
+        if let Some(refresh) = self.dns_skip_refresh.lock().take() {
+            refresh.stop();
+        }
         if let Some(applied) = self.applied_sysroute.lock().take() {
             sysroute::revert(&applied);
+        }
+        // GH #187：部分应用后 DNS 清理失败时，启动回滚再试一次。
+        if let Err(e) = sysroute::retry_dirty_dns() {
+            crate::TUN_LOG.error(format!("[tun] dirty DNS cleanup retry failed: {e}"));
         }
         // 适配器地址归设备：设备关闭前清（Go Close 的 FlushIPAddresses 两族）。
         #[cfg(target_os = "windows")]
@@ -359,7 +378,7 @@ impl InboundHandler for TunInboundHandler {
             self.fail_start(None);
             return Err(InboundError::ListenError(format!("tun ipv6: {e}")));
         }
-        let (v4_addr, v4_prefix) = cfg.device_ipv4();
+        let v4_addrs = cfg.device_ipv4_addrs();
         let ipv6_addrs = cfg.ipv6_gateways();
         // 设备 MTU 边界收窄（GH #169）：超界返配置错误而非静默 wrap，netstack 复用同一值
         let mtu = match u16::try_from(cfg.mtu) {
@@ -372,14 +391,13 @@ impl InboundHandler for TunInboundHandler {
                 )));
             },
         };
-        let device =
-            match TunDevice::create(&cfg.name, &v4_addr.to_string(), v4_prefix, mtu, &ipv6_addrs) {
-                Ok(device) => Arc::new(device),
-                Err(e) => {
-                    self.fail_start(None);
-                    return Err(InboundError::ListenError(format!("tun device create: {e}")));
-                },
-            };
+        let device = match TunDevice::create(&cfg.name, &v4_addrs, mtu, &ipv6_addrs, &cfg.desc) {
+            Ok(device) => Arc::new(device),
+            Err(e) => {
+                self.fail_start(None);
+                return Err(InboundError::ListenError(format!("tun device create: {e}")));
+            },
+        };
 
         // 启动设备（失败即整台设备拆掉——半启动的设备同样是「半装状态」）
         if let Err(e) = device.start() {
@@ -401,7 +419,53 @@ impl InboundHandler for TunInboundHandler {
         // 覆盖）。失败不致命：适配器刚建时 IP 接口条目可能暂不可枚举——1s 后重试一次
         // （Go startOver 15×1s 的缩范围版，完整重试留下一片），仍失败告警继续启动。
         #[cfg(target_os = "windows")]
+        {
+            // GH #183：记录实际生效的描述（新建适配器应等于配置 desc；复用已有
+            // 适配器保留原描述，信息日志可见两者差异）。
+            if let Some(actual_desc) = sysroute::adapter_description(&cfg.name) {
+                if actual_desc != cfg.desc {
+                    crate::TUN_LOG.info(format!(
+                        "[tun] adapter {} keeps existing description {actual_desc:?} (configured {:?})",
+                        cfg.name, cfg.desc
+                    ));
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
         sysroute::apply_adapter_props(cfg);
+
+        #[cfg(target_os = "windows")]
+        let tun_if_index: u32 = match device
+            .index()
+            .map_err(|e| format!("tun interface index lookup failed: {e}"))
+            .and_then(|idx| {
+                u32::try_from(idx).map_err(|_| "tun interface index out of range".to_string())
+            }) {
+            Ok(idx) => idx,
+            Err(e) => {
+                self.fail_start(Some(&device));
+                return Err(InboundError::ListenError(e));
+            },
+        };
+
+        // GH #189：仅对配置了系统路由的地址族设 interface metric（未接管族保持自动）。
+        #[cfg(target_os = "windows")]
+        {
+            let (route4, route6) = sysroute::configured_route_families(cfg);
+            if let Err(e) = sysroute::apply_route_metric(tun_if_index, route4, route6) {
+                self.fail_start(Some(&device));
+                return Err(InboundError::ListenError(format!("tun interface metric: {e}")));
+            }
+        }
+
+        // autoOutboundsInterface（Go handler.go:130-164）：出站 socket 绑物理
+        // 网卡，freedom 拨号不再命中 TUN 路由自绕。选不出出口 = 数据面必自绕，
+        // 宁可无 TUN（对齐本函数既有的接管失败语义）。
+        // 顺序对齐 Go：先准备出口绑定 controller，再切系统路由/DNS（缩小启动窗口）。
+        if let Err(e) = configure_outbound_iface(&device, cfg) {
+            self.fail_start(Some(&device));
+            return Err(InboundError::ListenError(e));
+        }
 
         // A3/A4：系统路由表 + 系统 DNS 接管——默认关闭（配置显式开启才动作）。
         // 接管前跑防环路验证（dns_verify），接管失败宁可无 TUN（对齐 Go
@@ -416,12 +480,30 @@ impl InboundHandler for TunInboundHandler {
             },
         }
 
-        // autoOutboundsInterface（Go handler.go:130-164）：出站 socket 绑物理
-        // 网卡，freedom 拨号不再命中 TUN 路由自绕。选不出出口 = 数据面必自绕，
-        // 宁可无 TUN（对齐本函数既有的接管失败语义）。
-        if let Err(e) = configure_outbound_iface(&device, cfg) {
-            self.fail_start(Some(&device));
-            return Err(InboundError::ListenError(e));
+        // Windows post-takeover adapter hygiene: disable dynamic DNS registration
+        // (GH #186) and keep TUN-only DNS skip refreshed (GH #185).
+        #[cfg(target_os = "windows")]
+        {
+            let has_gateway = !cfg.ipv4_gateways().is_empty() || !cfg.ipv6_gateways().is_empty();
+            if has_gateway {
+                sysroute::disable_dns_registration(tun_if_index, cfg);
+            }
+            let dns_servers: Vec<std::net::IpAddr> = self
+                .applied_sysroute
+                .lock()
+                .as_ref()
+                .and_then(|a| a.dns.as_ref())
+                .and_then(|plan| match &plan.target {
+                    sysroute::DnsTarget::WindowsAdapterServers { servers } => Some(servers.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            match sysroute::start_dns_skip_refresh(&self.tag, tun_if_index, &dns_servers) {
+                Ok(refresh) => *self.dns_skip_refresh.lock() = refresh,
+                Err(e) => crate::TUN_LOG.warn(format!(
+                    "[tun] unable to start TUN-only DNS skip refresh (initial set remains): {e}"
+                )),
+            }
         }
 
         // Windows：WFP 泄漏阻断过滤器（Go tun_windows.go:254-272）——系统路由就绪
@@ -584,9 +666,20 @@ impl InboundHandler for TunInboundHandler {
         if let Some(scope) = scope {
             let _ = scope.drain(std::time::Duration::from_millis(100)).await;
         }
+        // GH #185：先排空 DNS skip 刷新任务，再回滚 DNS / 清 skip 集合（锁外 await）。
+        #[cfg(target_os = "windows")]
+        let dns_skip_refresh = self.dns_skip_refresh.lock().take();
+        #[cfg(target_os = "windows")]
+        if let Some(refresh) = dns_skip_refresh {
+            refresh.drain().await;
+        }
         // 回滚 A3/A4 系统变更（对齐 Go Close：unsetSystemDNS → unsetSystemRoutes → 设备下线）。
         if let Some(applied) = self.applied_sysroute.lock().take() {
             sysroute::revert(&applied);
+        }
+        // GH #187：关闭路径再试一次失败过的 DNS 清理。
+        if let Err(e) = sysroute::retry_dirty_dns() {
+            crate::TUN_LOG.error(format!("[tun] dirty DNS cleanup retry failed: {e}"));
         }
         // 适配器地址（Go Close 的 `FlushIPAddresses`，两族）：适配器在进程退出后仍在，
         // 地址不清就会跨配置叠加。必须在设备关闭之前（适配器还活着才能删）。

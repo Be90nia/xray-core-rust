@@ -193,18 +193,33 @@ pub trait DnsExecutor: Send + Sync {
     /// DNS 回滚是整计划幂等动作（Linux `resolvectl revert` / Windows
     /// `address=none`），故已执行任意一条即按整计划回滚——不按条数裁剪。
     ///
-    /// # Errors
-    /// 任一命令 spawn 失败或非零退出（见 [`Cmd::run`]）；回滚自身失败时与原错误合并。
-    fn apply_exec(&self, plan: &DnsPlan) -> std::io::Result<()> {
+    /// 返回值第二项 `dirty` = 部分应用后的清理回滚**自身也失败**（GH #187）：
+    /// 调用方据此登记 dirty plan，由启动回滚/关闭路径再试一次。
+    fn apply_exec_tracked(&self, plan: &DnsPlan) -> (std::io::Result<()>, bool) {
         let (applied, err) = run_until_error(&self.apply(plan));
         let Some(cause) = err else {
-            return Ok(());
+            return (Ok(()), false);
         };
         if applied == 0 {
             // 一条都没写下去 = 系统状态未变，无需回滚。
-            return Err(cause);
+            return (Err(cause), false);
         }
-        Err(cleanup_after_failure(&self.rollback(plan), cause))
+        let mut messages = vec![format!("apply failed after partial write: {cause}")];
+        match run_all_collect(&self.rollback(plan)) {
+            Ok(()) => (Err(std::io::Error::other(messages.join("; "))), false),
+            Err(e) => {
+                messages.push(format!("rollback failed: {e}"));
+                (Err(std::io::Error::other(messages.join("; "))), true)
+            },
+        }
+    }
+
+    /// 顺序真实执行接管的全部命令；**任一失败即撤销已下发状态**再上抛。
+    ///
+    /// # Errors
+    /// 任一命令 spawn 失败或非零退出（见 [`Cmd::run`]）；回滚自身失败时与原错误合并。
+    fn apply_exec(&self, plan: &DnsPlan) -> std::io::Result<()> {
+        self.apply_exec_tracked(plan).0
     }
 
     /// 顺序真实执行恢复的全部命令；**逐条收集错误**（首错不中断）。

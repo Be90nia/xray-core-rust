@@ -127,12 +127,32 @@ fn system_resolver_risk(built: &xray_conf::BuiltConfig) -> Option<SystemResolver
     let Ok(cfg) = serde_json::from_slice::<xray_app_dns::DnsAppConfig>(&app.data) else {
         return Some(SystemResolverUse::ConfiguredServer);
     };
+    // GH #185/#190：域名形 nameserver（含 DoH/DoT/DoQ URL 主机、localhost）在
+    // Linux DNS 被 TUN 接管后可能走系统解析器 bootstrap；探针无法证明其独立 ⇒
+    // 按系统解析器风险拒绝接管（fail-closed）。
     let risky = cfg.servers.is_empty()
-        || cfg
-            .servers
-            .iter()
-            .any(|s| s.address.trim().to_ascii_lowercase().starts_with("localhost"));
+        || cfg.servers.iter().any(|s| !nameserver_host_is_ip_literal(&s.address));
     risky.then_some(SystemResolverUse::ConfiguredServer)
+}
+
+/// nameserver 地址的主机部分是否为 IP 字面量（无 scheme/端口/路径）。
+/// 非 IP 主机（域名 / localhost）在系统 DNS 被接管时 bootstrap 可能回流 TUN，
+/// 属于系统解析器风险。纯字符串判定，不发起网络调用。
+fn nameserver_host_is_ip_literal(address: &str) -> bool {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) { h } else { authority }
+    } else {
+        authority
+    };
+    host.parse::<IpAddr>().is_ok()
 }
 
 #[cfg(test)]
@@ -281,5 +301,43 @@ mod tests {
         let err = verify_dns_routing(&probe, "tun-in", TAKEOVER_SOURCE, TAKEOVER_ADDRESS)
             .expect_err("system resolver dns feature must be refused");
         assert!(err.to_string().contains("DNS feature is the system resolver"), "{err}");
+    }
+
+    /// GH #190：域名形 nameserver（DoH/DoT/quic/tcp URL 主机或裸域名）在 Linux
+    /// DNS 接管下 bootstrap 可能走系统解析器 ⇒ 探针按风险拒绝；IP 字面量放行。
+    #[test]
+    fn domain_nameserver_refuses_system_resolver_risk() {
+        for address in [
+            "dns.example.com",
+            "https://dns.google/dns-query",
+            "tcp://dns.example.com:53",
+            "quic://dns.adguard.com",
+            "localhost",
+        ] {
+            let mut built = dns_app(&format!(r#"{{"servers":["{address}"]}}"#));
+            built.outbounds = vec![outbound("dns-out", "dns")];
+            let probe = CoreDnsRoutingProbe::from_assembly(
+                &built,
+                Some(Arc::new(FixedRouter("dns-out"))),
+                ohm_with(&["dns-out"]),
+            );
+            let err = verify_dns_routing(&probe, "tun-in", TAKEOVER_SOURCE, TAKEOVER_ADDRESS)
+                .expect_err("domain nameserver must refuse Linux DNS takeover");
+            assert!(
+                err.to_string().contains("may resolve through the system resolver"),
+                "{address}: {err}"
+            );
+        }
+        for address in ["8.8.8.8", "tcp://1.1.1.1:53", "https://[2606:4700:4700::1111]/dns-query"] {
+            let mut built = dns_app(&format!(r#"{{"servers":["{address}"]}}"#));
+            built.outbounds = vec![outbound("dns-out", "dns")];
+            let probe = CoreDnsRoutingProbe::from_assembly(
+                &built,
+                Some(Arc::new(FixedRouter("dns-out"))),
+                ohm_with(&["dns-out"]),
+            );
+            verify_dns_routing(&probe, "tun-in", TAKEOVER_SOURCE, TAKEOVER_ADDRESS)
+                .unwrap_or_else(|e| panic!("IP literal nameserver {address} must pass: {e}"));
+        }
     }
 }

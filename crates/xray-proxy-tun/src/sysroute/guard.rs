@@ -80,9 +80,7 @@ fn set_weak_host_send(mut row: MIB_IPINTERFACE_ROW, on: bool) -> Result<(), Stri
 struct GuardState {
     /// 被路由到 TUN 的 IP 族。
     families: Vec<ADDRESS_FAMILY>,
-    /// 上次检查的网卡索引（换卡时先恢复旧卡）。
-    index: Option<u32>,
-    /// 该网卡索引对应的 LUID（恢复时用）。
+    /// 正在守卫的接口 LUID（身份键；接口索引可复用，不能当身份，GH #157）。
     luid: u64,
     name: String,
     /// 已在哪些族上关掉过 weak host send（恢复用）。
@@ -90,6 +88,40 @@ struct GuardState {
     /// 上次是否观测到 forwarding（`true → true` 不重复告警）。
     forwarding: bool,
     stopped: bool,
+}
+
+/// 守卫的系统调用/日志接缝：生产走 Win32 IP Helper，测试可注入记录替身
+/// （GH #157：同索引/不同 LUID 的身份迁移可离线验证，不写宿主网络配置）。
+trait GuardOps {
+    fn luid_of_index(&self, index: u32) -> Result<u64, String>;
+    fn iface_row(&self, luid: u64, family: ADDRESS_FAMILY) -> Result<MIB_IPINTERFACE_ROW, String>;
+    fn set_weak(&self, row: MIB_IPINTERFACE_ROW, on: bool) -> Result<(), String>;
+    fn warn_unable_off(&self, name: &str, family: ADDRESS_FAMILY, e: &str);
+    fn info_turned_off(&self, name: &str, family: ADDRESS_FAMILY);
+}
+
+struct SystemGuardOps;
+
+impl GuardOps for SystemGuardOps {
+    fn luid_of_index(&self, index: u32) -> Result<u64, String> {
+        luid_from_index(index)
+    }
+
+    fn iface_row(&self, luid: u64, family: ADDRESS_FAMILY) -> Result<MIB_IPINTERFACE_ROW, String> {
+        ip_interface(luid, family)
+    }
+
+    fn set_weak(&self, row: MIB_IPINTERFACE_ROW, on: bool) -> Result<(), String> {
+        set_weak_host_send(row, on)
+    }
+
+    fn warn_unable_off(&self, name: &str, family: ADDRESS_FAMILY, e: &str) {
+        warn_unable_off(name, family, e);
+    }
+
+    fn info_turned_off(&self, name: &str, family: ADDRESS_FAMILY) {
+        info_turned_off(name, family);
+    }
 }
 
 /// weak host send 守卫。`Drop` 即恢复（停机、启动失败回滚、换卡都走这里）。
@@ -116,6 +148,10 @@ impl OutboundGuard {
     /// `bound` = 当前绑定的物理网卡（`sysroute::outbound_iface()`）；`None` = 未绑定，
     /// 此时只清旧卡状态。
     pub fn check(&self, bound: Option<(u32, &str)>) {
+        self.check_with(bound, &SystemGuardOps);
+    }
+
+    fn check_with(&self, bound: Option<(u32, &str)>, ops: &impl GuardOps) {
         let mut st = self.state.lock();
         if st.stopped {
             return;
@@ -124,27 +160,33 @@ impl OutboundGuard {
             Some((index, name)) => (Some(index), name.to_string()),
             None => (None, String::new()),
         };
-        if index != st.index {
-            // 换网卡：旧卡先恢复，forwarding 记账清零（新卡也要告警）。
-            restore_locked(&mut st);
-            st.index = index;
+        // GH #157：身份键是 LUID（Windows 接口索引可复用；Go `check` 同样先
+        // LUIDFromIndex 再比 luid）。解析失败按 Go 语义视作无接口（luid=0）。
+        let luid = match index {
+            Some(index) => match ops.luid_of_index(index) {
+                Ok(luid) => luid,
+                Err(e) => {
+                    crate::TUN_LOG.warn(format!(
+                        "[tun] unable to look up the interface {name} to check weak host send: {e}"
+                    ));
+                    0
+                },
+            },
+            None => 0,
+        };
+        if luid != st.luid {
+            // 换网卡（含同索引不同 LUID 的替换）：旧卡先恢复，记账清零（新卡也要告警）。
+            restore_locked_with(&mut st, ops);
+            st.luid = luid;
             st.name = name.clone();
             st.forwarding = false;
         }
-        let Some(index) = index else { return };
-        let luid = match luid_from_index(index) {
-            Ok(luid) => luid,
-            Err(e) => {
-                crate::TUN_LOG.warn(format!(
-                    "[tun] unable to look up the interface {name} to check weak host send: {e}"
-                ));
-                return;
-            },
-        };
-        st.luid = luid;
+        if luid == 0 {
+            return;
+        }
         let mut forwarding = Vec::new();
         for family in st.families.clone() {
-            let row = match ip_interface(luid, family) {
+            let row = match ops.iface_row(luid, family) {
                 Ok(row) => row,
                 // 该网卡没有这个 IP 族（Go 同：跳过）。
                 Err(_) => continue,
@@ -155,13 +197,13 @@ impl OutboundGuard {
             if row.WeakHostSend == 0 {
                 continue;
             }
-            if let Err(e) = set_weak_host_send(row, false) {
-                warn_unable_off(&name, family, &e);
+            if let Err(e) = ops.set_weak(row, false) {
+                ops.warn_unable_off(&name, family, &e);
                 continue;
             }
             if !st.turned_off.contains(&family) {
                 st.turned_off.push(family);
-                info_turned_off(&name, family);
+                ops.info_turned_off(&name, family);
             }
         }
         let was_on = st.forwarding;
@@ -215,8 +257,12 @@ impl OutboundGuard {
     ///
     /// 生产路径不需要显式调——`Drop` 已保证；公开供运行期换卡等场景复用。
     pub fn restore(&self) {
+        self.restore_with(&SystemGuardOps);
+    }
+
+    fn restore_with(&self, ops: &impl GuardOps) {
         let mut st = self.state.lock();
-        restore_locked(&mut st);
+        restore_locked_with(&mut st, ops);
         st.stopped = true;
     }
 
@@ -246,21 +292,19 @@ fn info_turned_off(name: &str, family: ADDRESS_FAMILY) {
 
 impl Drop for OutboundGuard {
     fn drop(&mut self) {
-        restore_locked(&mut self.state.lock());
+        restore_locked_with(&mut self.state.lock(), &SystemGuardOps);
     }
 }
 
 /// 恢复已关掉的族（Go `restoreLocked`）。失败只告警——卡已经不用了。
-fn restore_locked(st: &mut GuardState) {
+fn restore_locked_with(st: &mut GuardState, ops: &impl GuardOps) {
+    let luid = st.luid;
+    let name = st.name.clone();
     for family in st.turned_off.drain(..) {
-        let name = st.name.clone();
-        let result = ip_interface(st.luid, family)
-            .and_then(|row| set_weak_host_send(row, true).map(|()| row));
+        let result =
+            ops.iface_row(luid, family).and_then(|row| ops.set_weak(row, true).map(|()| row));
         if let Err(e) = result {
-            crate::TUN_LOG.warn(format!(
-                "[tun] unable to turn weak host send on again for {} on {name}: {e}",
-                family_name(family)
-            ));
+            ops.warn_unable_off(&name, family, &e);
         }
     }
 }
@@ -297,5 +341,156 @@ mod tests {
         let guard = OutboundGuard::new(true, false);
         guard.check(Some((u32::MAX, "nope")));
         guard.restore();
+    }
+
+    /// GH #157 注入替身：记录每个接口族的写入，不触碰宿主 NDIS。
+    #[derive(Default)]
+    struct FakeOps {
+        luids: parking_lot::Mutex<std::collections::HashMap<u32, u64>>,
+        rows: parking_lot::Mutex<
+            std::collections::HashMap<(u64, ADDRESS_FAMILY), MIB_IPINTERFACE_ROW>,
+        >,
+        calls: parking_lot::Mutex<Vec<(u64, ADDRESS_FAMILY, bool)>>,
+    }
+
+    impl FakeOps {
+        fn set_luid(&self, index: u32, luid: u64) {
+            self.luids.lock().insert(index, luid);
+        }
+
+        fn add_row(&self, luid: u64, family: ADDRESS_FAMILY, weak: bool) {
+            // SAFETY: 全零是 MIB_IPINTERFACE_ROW 的合法初值，随后只写本测试用字段。
+            let mut row: MIB_IPINTERFACE_ROW = unsafe { zeroed() };
+            row.Family = family;
+            row.InterfaceLuid = NET_LUID_LH { Value: luid };
+            row.WeakHostSend = u8::from(weak);
+            self.rows.lock().insert((luid, family), row);
+        }
+
+        fn weak(&self, luid: u64, family: ADDRESS_FAMILY) -> u8 {
+            self.rows.lock().get(&(luid, family)).map_or(0, |r| r.WeakHostSend)
+        }
+
+        fn take_calls(&self) -> Vec<(u64, ADDRESS_FAMILY, bool)> {
+            std::mem::take(&mut *self.calls.lock())
+        }
+    }
+
+    impl GuardOps for FakeOps {
+        fn luid_of_index(&self, index: u32) -> Result<u64, String> {
+            self.luids.lock().get(&index).copied().ok_or_else(|| "no luid".into())
+        }
+
+        fn iface_row(
+            &self,
+            luid: u64,
+            family: ADDRESS_FAMILY,
+        ) -> Result<MIB_IPINTERFACE_ROW, String> {
+            self.rows.lock().get(&(luid, family)).copied().ok_or_else(|| "no row".into())
+        }
+
+        fn set_weak(&self, mut row: MIB_IPINTERFACE_ROW, on: bool) -> Result<(), String> {
+            row.WeakHostSend = u8::from(on);
+            // SAFETY: rows 只由 add_row 写入且 InterfaceLuid 已初始化。
+            let luid = unsafe { row.InterfaceLuid.Value };
+            self.calls.lock().push((luid, row.Family, on));
+            self.rows.lock().insert((luid, row.Family), row);
+            Ok(())
+        }
+
+        fn warn_unable_off(&self, _name: &str, _family: ADDRESS_FAMILY, _e: &str) {}
+
+        fn info_turned_off(&self, _name: &str, _family: ADDRESS_FAMILY) {}
+    }
+
+    /// GH #157：同索引复用但 LUID 改变 = 换了适配器——先把旧 LUID 的
+    /// weak host send 恢复，再对替换适配器执行关闭，绝不把旧状态带到新卡。
+    #[test]
+    fn same_index_different_luid_restores_old_before_new() {
+        let ops = FakeOps::default();
+        ops.set_luid(7, 100);
+        ops.add_row(100, AF_INET, true);
+        ops.add_row(200, AF_INET, true);
+        let guard = OutboundGuard::new(true, false);
+
+        guard.check_with(Some((7, "old")), &ops);
+        assert_eq!(ops.take_calls(), vec![(100, AF_INET, false)], "old adapter turned off");
+        assert_eq!(ops.weak(100, AF_INET), 0);
+
+        // 同索引 7 被新适配器复用，LUID 变 200。
+        ops.set_luid(7, 200);
+        guard.check_with(Some((7, "replacement")), &ops);
+        assert_eq!(
+            ops.take_calls(),
+            vec![(100, AF_INET, true), (200, AF_INET, false)],
+            "old LUID must be restored before the new LUID is checked"
+        );
+        assert_eq!(ops.weak(100, AF_INET), 1, "removed adapter's weak host send restored");
+        assert_eq!(ops.weak(200, AF_INET), 0, "replacement adapter turned off");
+    }
+
+    /// GH #157：`turned_off` 记账不得跨适配器身份迁移——替换卡本来 weak=0，
+    /// 停机时不能把它'恢复'成 1。
+    #[test]
+    fn turned_off_state_is_not_carried_to_replacement() {
+        let ops = FakeOps::default();
+        ops.set_luid(7, 100);
+        ops.add_row(100, AF_INET, true);
+        ops.add_row(200, AF_INET, false);
+        let guard = OutboundGuard::new(true, false);
+
+        guard.check_with(Some((7, "old")), &ops);
+        assert_eq!(ops.take_calls(), vec![(100, AF_INET, false)]);
+
+        ops.set_luid(7, 200);
+        guard.check_with(Some((7, "replacement")), &ops);
+        assert_eq!(ops.take_calls(), vec![(100, AF_INET, true)], "only old card restored");
+
+        guard.restore_with(&ops);
+        assert!(
+            ops.take_calls().is_empty(),
+            "replacement card was never turned off; restore is a no-op"
+        );
+        assert_eq!(ops.weak(200, AF_INET), 0, "replacement's original weak=0 preserved");
+        assert_eq!(ops.weak(100, AF_INET), 1);
+    }
+
+    /// GH #155：旧接口失联后通知路径调 `check(None)` —— 旧 LUID 的 weak host send
+    /// 必须被恢复（guard 身份随之清空）。
+    #[test]
+    fn check_none_restores_previous_luid() {
+        let ops = FakeOps::default();
+        ops.set_luid(7, 100);
+        ops.add_row(100, AF_INET, true);
+        let guard = OutboundGuard::new(true, false);
+        guard.check_with(Some((7, "eth0")), &ops);
+        assert_eq!(ops.take_calls(), vec![(100, AF_INET, false)]);
+
+        guard.check_with(None, &ops);
+        assert_eq!(ops.take_calls(), vec![(100, AF_INET, true)], "lost interface must be restored");
+        assert_eq!(ops.weak(100, AF_INET), 1);
+        guard.restore_with(&ops);
+        assert!(ops.take_calls().is_empty(), "subsequent restore is a no-op");
+    }
+
+    /// 同 LUID 反复 check：不重复恢复、不重复写；restore 只恢复一次。
+    #[test]
+    fn same_luid_repeated_check_does_not_restore_or_reapply() {
+        let ops = FakeOps::default();
+        ops.set_luid(7, 100);
+        ops.add_row(100, AF_INET, true);
+        let guard = OutboundGuard::new(true, false);
+
+        guard.check_with(Some((7, "eth0")), &ops);
+        guard.check_with(Some((7, "eth0")), &ops);
+        assert_eq!(
+            ops.take_calls(),
+            vec![(100, AF_INET, false)],
+            "same LUID: no restore and no duplicate apply"
+        );
+        assert_eq!(ops.weak(100, AF_INET), 0);
+
+        guard.restore_with(&ops);
+        assert_eq!(ops.take_calls(), vec![(100, AF_INET, true)], "restore runs exactly once");
     }
 }
