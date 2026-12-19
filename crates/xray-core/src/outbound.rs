@@ -672,69 +672,15 @@ pub(crate) fn build_single_outbound_with_dns(
 #[allow(private_interfaces)] // 存量清零批次
 /// proto `OutboundHandlerConfig`（gRPC AddOutbound）→ `BuiltOutbound`。
 ///
-/// TypedMessage 约定（与 CLI `api_exec::build_typed_message` 一致）：
-/// - `proxy_settings.type`：`xray.proxy.{protocol}.Config`，value = 协议 settings JSON
-/// - `sender_settings.type`：`xray.app.proxyman.outbound`，value = sender JSON （`streamSettings`
-///   字段提升为 `BuiltOutbound.stream_settings_json`）
+/// 解码协议与类型校验由共享解码器（`proto_config::built_outbound_from_proto`）
+/// 统一承担（GH #396 / bd inv04）：标准 `xray.*` TypedMessage 按 protobuf wire
+/// 严格解码（`SenderConfig` / 选中 proxy Config 类型名必须精确匹配）；仅
+/// `xray.rust.json.` 显式前缀走 Rust CLI 旧 JSON 便利方言。
 pub fn built_outbound_from_proto(
     cfg: &OutboundHandlerConfigProto,
 ) -> std::result::Result<BuiltOutbound, BuildError> {
-    let type_url = cfg.proxy_settings.as_ref().map(|m| m.r#type.as_str()).unwrap_or_default();
-    // 协议名：`xray.proxy.freedom.Config` → `freedom`。
-    let protocol = type_url
-        .strip_prefix("xray.proxy.")
-        .and_then(|s| s.strip_suffix(".Config"))
-        .ok_or_else(|| BuildError::Unsupported(type_url.to_string()))?;
-    let proxy_json: serde_json::Value = serde_json::from_slice(
-        &cfg.proxy_settings.as_ref().map(|m| m.value.clone()).unwrap_or_default(),
-    )
-    .map_err(|e| BuildError::Parse(e.to_string()))?;
-    let mut stream_settings_json = None;
-    let mut send_through = None;
-    let mut proxy_settings_json = None;
-    let mut mux_json = None;
-    let mut target_strategy = None;
-    if let Some(sender) = &cfg.sender_settings {
-        // bd ucjcl：senderSettings 除 streamSettings 外的字段此前硬写 None（静默丢弃）
-        // → API 动态添加的出站绕过 sendThrough/mux/targetStrategy。
-        // TypedMessage 约定见上：value 是 JSON（`xray-cli` `api_exec.rs` 同款）。
-        let v: serde_json::Value = serde_json::from_slice(&sender.value).map_err(|e| {
-            BuildError::Parse(format!("senderSettings is not JSON (TypedMessage convention): {e}"))
-        })?;
-        stream_settings_json = v.get("streamSettings").cloned();
-        // `sendThrough`（本仓 CLI 形态）或 `viaCidr`（Go SenderConfig 同义键）。
-        send_through = v
-            .get("sendThrough")
-            .and_then(|x| x.as_str())
-            .or_else(|| v.get("viaCidr").and_then(|x| x.as_str()))
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        // `via`（IPOrDomain，bytes 走 base64）：未实现 → 显式拒启而非静默丢弃。
-        if v.get("via").is_some_and(|x| !x.is_null()) {
-            return Err(BuildError::Parse(
-                "senderSettings.via is not supported yet; use sendThrough/viaCidr".into(),
-            ));
-        }
-        proxy_settings_json = v.get("proxySettings").filter(|x| !x.is_null()).cloned();
-        mux_json = v.get("multiplexSettings").filter(|x| !x.is_null()).cloned();
-        target_strategy = v
-            .get("targetStrategy")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-    }
-    Ok(BuiltOutbound {
-        entry: xray_conf::BuiltEntry {
-            kind: protocol.to_string(),
-            data: serde_json::to_vec(&proxy_json).map_err(|e| BuildError::Parse(e.to_string()))?,
-        },
-        tag: cfg.tag.clone(),
-        send_through,
-        stream_settings_json,
-        proxy_settings_json,
-        mux_json,
-        target_strategy,
-    })
+    crate::proto_config::built_outbound_from_proto(cfg)
+        .map_err(|e| BuildError::Parse(e.to_string()))
 }
 
 /// commander HandlerService 的生产 outbound 运行时（bd ze3/bg7）。
@@ -4528,27 +4474,76 @@ mod tests {
         Arc::new(LocalDialer)
     }
 
-    /// bd ucjcl（DC-2）：`AddOutbound` 的 `senderSettings` 除 streamSettings 外的字段
-    /// 必须全部映射（此前硬写 None → sendThrough 不生效 = 绑定地址泄漏面）。
+    /// bd ucjcl（DC-2）+ GH #396：`senderSettings` 的 Go protobuf schema 字段
+    /// （via/viaCidr、streamSettings、multiplexSettings、targetStrategy）全部保留。
     #[test]
     fn built_outbound_from_proto_maps_all_sender_settings() {
-        use xray_proto::xray::common::serial::TypedMessage;
+        use prost::Message as _;
+        use xray_proto::xray::{
+            app::proxyman::{MultiplexingConfig, SenderConfig},
+            common::{
+                net::{IpOrDomain, ip_or_domain::Address},
+                serial::TypedMessage,
+            },
+            proxy::freedom,
+            transport::internet::{
+                DomainStrategy, SocketConfig, StreamConfig, TransportConfig, tls, websocket,
+            },
+        };
 
+        let stream = StreamConfig {
+            protocol_name: "websocket".into(),
+            transport_settings: vec![TransportConfig {
+                protocol_name: "websocket".into(),
+                settings: Some(TypedMessage {
+                    r#type: "xray.transport.internet.websocket.Config".into(),
+                    value: websocket::Config {
+                        host: "example.com".into(),
+                        path: "/ws".into(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                }),
+            }],
+            security_type: "xray.transport.internet.tls.Config".into(),
+            security_settings: vec![TypedMessage {
+                r#type: "xray.transport.internet.tls.Config".into(),
+                value: tls::Config {
+                    server_name: "example.com".into(),
+                    next_protocol: vec!["h2".into()],
+                    enable_session_resumption: true,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            }],
+            socket_settings: Some(SocketConfig { mark: 42, ..Default::default() }),
+            ..Default::default()
+        };
         let cfg = OutboundHandlerConfigProto {
             tag: "dyn-out".into(),
             proxy_settings: Some(TypedMessage {
                 r#type: "xray.proxy.freedom.Config".into(),
-                value: br#"{"domainStrategy":"AsIs"}"#.to_vec(),
+                value: freedom::Config {
+                    domain_strategy: DomainStrategy::AsIs as i32,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
             }),
             sender_settings: Some(TypedMessage {
                 r#type: "xray.app.proxyman.SenderConfig".into(),
-                value: br#"{
-                    "sendThrough": "192.0.2.123",
-                    "streamSettings": {"network": "tcp"},
-                    "multiplexSettings": {"enabled": true, "concurrency": 4},
-                    "targetStrategy": "UseIP"
-                }"#
-                .to_vec(),
+                value: SenderConfig {
+                    via: Some(IpOrDomain { address: Some(Address::Ip(vec![192, 0, 2, 123])) }),
+                    via_cidr: String::new(),
+                    stream_settings: Some(stream),
+                    multiplex_settings: Some(MultiplexingConfig {
+                        enabled: true,
+                        concurrency: 4,
+                        xudp_concurrency: 8,
+                        xudp_proxy_udp443: "reject".into(),
+                    }),
+                    target_strategy: DomainStrategy::UseIp as i32,
+                }
+                .encode_to_vec(),
             }),
             expire: 0,
             comment: String::new(),
@@ -4556,38 +4551,55 @@ mod tests {
         let ob = built_outbound_from_proto(&cfg).expect("proto config maps");
         assert_eq!(ob.tag, "dyn-out");
         assert_eq!(ob.entry.kind, "freedom");
-        assert_eq!(ob.send_through.as_deref(), Some("192.0.2.123"), "sendThrough 必须透传");
-        assert!(ob.stream_settings_json.is_some(), "streamSettings 保持原行为");
-        assert_eq!(
-            ob.mux_json.as_ref().and_then(|m| m.get("concurrency")).and_then(|c| c.as_i64()),
-            Some(4),
-            "multiplexSettings 必须透传"
-        );
+        assert_eq!(ob.send_through.as_deref(), Some("192.0.2.123"), "via 必须透传为 sendThrough");
+        let stream = ob.stream_settings_json.as_ref().expect("streamSettings 必须保留");
+        assert_eq!(stream["network"], "websocket");
+        assert_eq!(stream["wsSettings"]["host"], "example.com");
+        assert_eq!(stream["wsSettings"]["path"], "/ws");
+        assert_eq!(stream["security"], "tls");
+        assert_eq!(stream["tlsSettings"]["serverName"], "example.com");
+        assert_eq!(stream["tlsSettings"]["alpn"], serde_json::json!(["h2"]));
+        assert_eq!(stream["sockopt"]["mark"], 42);
+        let mux = ob.mux_json.as_ref().expect("multiplexSettings 必须透传");
+        assert_eq!(mux["enabled"], true);
+        assert_eq!(mux["concurrency"], 4);
+        assert_eq!(mux["xudpConcurrency"], 8);
+        assert_eq!(mux["xudpProxyUDP443"], "reject");
         assert_eq!(ob.target_strategy.as_deref(), Some("UseIP"), "targetStrategy 必须透传");
     }
 
-    /// `viaCidr`（Go SenderConfig 同义键）同样进 sendThrough；`via` 未实现 → 拒。
+    /// Go `SenderConfig.via` + `via_cidr` 还原为 sendThrough CIDR；只给 via_cidr 拒。
     #[test]
     fn built_outbound_from_proto_send_through_and_via() {
-        use xray_proto::xray::common::serial::TypedMessage;
+        use prost::Message as _;
+        use xray_proto::xray::{
+            app::proxyman::SenderConfig,
+            common::{
+                net::{IpOrDomain, ip_or_domain::Address},
+                serial::TypedMessage,
+            },
+            proxy::freedom,
+        };
 
-        let make = |sender: &str| OutboundHandlerConfigProto {
+        let make = |via: Option<IpOrDomain>, cidr: &str| OutboundHandlerConfigProto {
             tag: "o".into(),
             proxy_settings: Some(TypedMessage {
                 r#type: "xray.proxy.freedom.Config".into(),
-                value: b"{}".to_vec(),
+                value: freedom::Config::default().encode_to_vec(),
             }),
             sender_settings: Some(TypedMessage {
                 r#type: "xray.app.proxyman.SenderConfig".into(),
-                value: sender.as_bytes().to_vec(),
+                value: SenderConfig { via, via_cidr: cidr.to_string(), ..Default::default() }
+                    .encode_to_vec(),
             }),
             expire: 0,
             comment: String::new(),
         };
-        let ob = built_outbound_from_proto(&make(r#"{"viaCidr":"10.0.0.5/24"}"#)).expect("viaCidr");
+        let ip = IpOrDomain { address: Some(Address::Ip(vec![10, 0, 0, 5])) };
+        let ob = built_outbound_from_proto(&make(Some(ip.clone()), "24")).expect("viaCidr");
         assert_eq!(ob.send_through.as_deref(), Some("10.0.0.5/24"));
-        let err = built_outbound_from_proto(&make(r#"{"via":{"ip":"wAACew=="}}"#))
-            .expect_err("via must be rejected until implemented");
+        let err = built_outbound_from_proto(&make(None, "24"))
+            .expect_err("viaCidr without via must fail");
         assert!(err.to_string().contains("via"), "unexpected error: {err}");
     }
 

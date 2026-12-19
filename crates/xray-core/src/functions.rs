@@ -781,9 +781,6 @@ async fn rollback_startup(
 
 // ========== gRPC HandlerService 生产实现（bd jezb）==========
 
-/// inbound 的 receiver_settings type_url（Go `xray.app.proxyman.ReceiverConfig`）。
-const RECEIVER_CONFIG_TYPE_URL: &str = "xray.app.proxyman.ReceiverConfig";
-
 /// gRPC `HandlerService` 的生产实现（对应 Go `app/proxyman/command/handlerServer`
 /// 的 ihm/ohm 双 manager）。
 ///
@@ -941,7 +938,7 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
                 // 完整 config 需要原始 settings 载荷（Go 存 TypedMessage 原字节）；
                 // 运行时只留 type_url，value 留空（与 bd ze3 outbound 列表同口径）。
                 cfg.receiver_settings = Some(TypedMessage {
-                    r#type: RECEIVER_CONFIG_TYPE_URL.into(),
+                    r#type: crate::proto_config::RECEIVER_CONFIG_TYPE_URL.into(),
                     value: Vec::new(),
                 });
                 cfg.proxy_settings =
@@ -7877,21 +7874,24 @@ mod tests {
             loopback_sink: None,
             dispatcher: Some(Arc::clone(&dispatcher)),
         };
+        use prost::Message as _;
         let cfg = |tag: &str| OutboundHandlerConfig {
             tag: tag.to_string(),
             sender_settings: Some(TypedMessage {
-                r#type: "xray.app.proxyman.outbound".into(),
-                value: serde_json::to_vec(&serde_json::json!({
-                    "multiplexSettings": {
-                        "enabled": true,
-                        "xudpProxyUDP443": "reject"
-                    }
-                }))
-                .expect("sender settings json"),
+                r#type: "xray.app.proxyman.SenderConfig".into(),
+                value: xray_proto::xray::app::proxyman::SenderConfig {
+                    multiplex_settings: Some(xray_proto::xray::app::proxyman::MultiplexingConfig {
+                        enabled: true,
+                        xudp_proxy_udp443: "reject".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
             }),
             proxy_settings: Some(TypedMessage {
                 r#type: "xray.proxy.blackhole.Config".into(),
-                value: b"{}".to_vec(),
+                value: xray_proto::xray::proxy::blackhole::Config::default().encode_to_vec(),
             }),
             expire: 0,
             comment: String::new(),
@@ -7954,13 +7954,17 @@ mod tests {
             tokio_util::sync::CancellationToken::new(),
             Arc::new(xray_frame::ArmScopeRegistry::new()),
         ));
+        use prost::Message as _;
         let req = |tag: &str| AddOutboundRequest {
             outbound: Some(OutboundHandlerConfig {
                 tag: tag.to_string(),
                 proxy_settings: Some(TypedMessage {
                     r#type: "xray.proxy.loopback.Config".to_string(),
-                    value: serde_json::to_vec(&serde_json::json!({ "inboundTag": "target-in" }))
-                        .expect("loopback settings json"),
+                    value: xray_proto::xray::proxy::loopback::Config {
+                        inbound_tag: "target-in".into(),
+                        sniffing: None,
+                    }
+                    .encode_to_vec(),
                 }),
                 sender_settings: None,
                 expire: 0,
@@ -7996,5 +8000,114 @@ mod tests {
         assert!(ohm.get_handler("lb-ok").is_some(), "handler registered");
         svc.remove_outbound(RemoveOutboundRequest { tag: "lb-ok".into() }).await.expect("remove");
         assert!(ohm.get_handler("lb-ok").is_none(), "handler removed");
+    }
+
+    /// GH #396 / bd inv04：Go 兼容的 protobuf TypedMessage fixture 可直接走
+    /// HandlerService AddInbound / AddOutbound 真实注册路径（非 JSON 方言）。
+    #[tokio::test]
+    async fn api_handler_service_adds_go_protobuf_inbound_and_outbound() {
+        use prost::Message as _;
+        use xray_app_proxyman::command::HandlerService as _;
+        use xray_proto::xray::{
+            app::proxyman::{
+                MultiplexingConfig, ReceiverConfig, SenderConfig,
+                command::{
+                    AddInboundRequest, AddOutboundRequest, RemoveInboundRequest,
+                    RemoveOutboundRequest,
+                },
+            },
+            common::{
+                net::{IpOrDomain, PortList, PortRange, ip_or_domain::Address},
+                serial::TypedMessage,
+            },
+            core::{InboundHandlerConfig, OutboundHandlerConfig},
+            proxy::{freedom, socks},
+            transport::internet::{DomainStrategy, StreamConfig},
+        };
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+        let dispatcher = Arc::new(d);
+        let svc = ApiHandlerService {
+            inbounds: Arc::new(crate::inbound::InboundRuntime::new(
+                Arc::clone(&ohm),
+                Some(Arc::clone(&dispatcher)),
+                tokio_util::sync::CancellationToken::new(),
+                Arc::new(xray_frame::ArmScopeRegistry::new()),
+            )),
+            ohm: Arc::clone(&ohm),
+            system_dns_client: None,
+            loopback_sink: None,
+            dispatcher: Some(Arc::clone(&dispatcher)),
+        };
+
+        let port = xray_common::testing::pick_free_ports(1).await[0];
+        let inbound_cfg = InboundHandlerConfig {
+            tag: "go-in".into(),
+            receiver_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                value: ReceiverConfig {
+                    port_list: Some(PortList {
+                        range: vec![PortRange { from: u32::from(port), to: u32::from(port) }],
+                    }),
+                    listen: Some(IpOrDomain { address: Some(Address::Domain("127.0.0.1".into())) }),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.socks.ServerConfig".into(),
+                value: socks::ServerConfig::default().encode_to_vec(),
+            }),
+        };
+        svc.add_inbound(AddInboundRequest { inbound: Some(inbound_cfg) })
+            .await
+            .expect("AddInbound with Go protobuf TypedMessages");
+        assert!(svc.inbounds.contains("go-in"), "inbound registered");
+        svc.remove_inbound(RemoveInboundRequest { tag: "go-in".into() })
+            .await
+            .expect("RemoveInbound");
+
+        let outbound_cfg = OutboundHandlerConfig {
+            tag: "go-out".into(),
+            sender_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.SenderConfig".into(),
+                value: SenderConfig {
+                    stream_settings: Some(StreamConfig {
+                        protocol_name: "tcp".into(),
+                        ..Default::default()
+                    }),
+                    multiplex_settings: Some(MultiplexingConfig {
+                        enabled: true,
+                        concurrency: 4,
+                        xudp_proxy_udp443: "reject".into(),
+                        ..Default::default()
+                    }),
+                    target_strategy: DomainStrategy::UseIp as i32,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.freedom.Config".into(),
+                value: freedom::Config::default().encode_to_vec(),
+            }),
+            expire: 0,
+            comment: String::new(),
+        };
+        svc.add_outbound(AddOutboundRequest { outbound: Some(outbound_cfg) })
+            .await
+            .expect("AddOutbound with Go protobuf TypedMessages");
+        assert!(ohm.get_handler("go-out").is_some(), "outbound handler registered");
+        assert_eq!(
+            dispatcher.udp443_policy("go-out"),
+            Some(xray_app_dispatcher::default::Udp443Policy::Reject),
+            "mux protobuf settings must publish UDP/443 policy"
+        );
+        svc.remove_outbound(RemoveOutboundRequest { tag: "go-out".into() })
+            .await
+            .expect("RemoveOutbound");
+        assert!(ohm.get_handler("go-out").is_none(), "outbound handler removed");
     }
 }

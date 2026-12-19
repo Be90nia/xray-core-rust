@@ -56,6 +56,8 @@ mod arm_builders;
 pub(crate) mod arm_registry;
 // bd c89uy：协议账号载荷编解码（Go 线格式 proto Account ↔ 内部 JSON 契约）。
 pub mod account;
+// GH #396 / bd inv04：proxyman control-plane TypedMessage 共享 protobuf 解码器。
+mod proto_config;
 // #725 第 1 步：Instance 的 feature 容器与装配 scope 存活锚（features 面）。
 mod assembly_owner;
 pub mod config;

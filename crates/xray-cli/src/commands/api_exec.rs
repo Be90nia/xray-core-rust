@@ -162,9 +162,14 @@ fn go_proxy_type_url(protocol: &str) -> String {
     format!("xray.proxy.{pkg}.Config")
 }
 
+/// Rust CLI JSON 便利方言的显式类型名前缀（与服务端 `xray-core::proto_config`
+/// 的 `JSON_CONVENIENCE_PREFIX` 同源；标准 `xray.*` 类型名按 protobuf wire 严格解码）。
+const JSON_CONVENIENCE_PREFIX: &str = "xray.rust.json.";
+
 fn build_typed_message(type_name: &str, settings: Option<&serde_json::Value>) -> TypedMessage {
-    let type_url =
+    let canonical =
         if type_name.contains('.') { type_name.to_string() } else { go_proxy_type_url(type_name) };
+    let type_url = format!("{JSON_CONVENIENCE_PREFIX}{canonical}");
 
     let value = settings.map(|v| serde_json::to_vec(v).unwrap_or_default()).unwrap_or_default();
 
@@ -804,11 +809,12 @@ fn extract_users_from_inbound(
         Ok(v) => v,
         Err(_) => return Ok(Vec::new()),
     };
-    // 协议名取 type_url 的中段（"xray.proxy.<proto>.Config"）——**精确匹配**，不用
-    // `contains`：后者会让 "shadowsocks" 命中 "shadowsocks_2022"（Go 的 ss2022 走
-    // "shadowsocks" 协议名 + 2022 method，用户会被提取两遍）。
-    let Some(proto) =
-        proxy.r#type.strip_prefix("xray.proxy.").and_then(|s| s.strip_suffix(".Config"))
+    // 协议名取 type_url 的中段（"xray.proxy.<proto>.Config"，可带显式 JSON 便利前缀）
+    // ——**精确匹配**，不用 `contains`：后者会让 "shadowsocks" 命中 "shadowsocks_2022"
+    // （Go 的 ss2022 走 "shadowsocks" 协议名 + 2022 method，用户会被提取两遍）。
+    let type_url =
+        proxy.r#type.strip_prefix(JSON_CONVENIENCE_PREFIX).unwrap_or(proxy.r#type.as_str());
+    let Some(proto) = type_url.strip_prefix("xray.proxy.").and_then(|s| s.strip_suffix(".Config"))
     else {
         return Ok(Vec::new());
     };
@@ -980,6 +986,34 @@ mod tests {
             }),
         };
         assert!(extract_users_from_inbound(&ib).expect("extract users").is_empty());
+    }
+
+    /// GH #396：CLI 的 JSON 方言带显式 `xray.rust.json.` 前缀，既不被服务端
+    /// 当作标准 protobuf 类型，也能继续被 add-user 的用户提取路径识别。
+    #[test]
+    fn build_inbound_configs_uses_explicit_json_convenience_type_urls() {
+        let raw = br#"{
+            "inbounds": [{
+                "tag": "in-1",
+                "protocol": "vless",
+                "port": 443,
+                "listen": "0.0.0.0",
+                "settings": {"clients": [{"id": "66ad4540-b58c-4ad2-9926-ea63445a9b57", "email": "a@x"}]}
+            }]
+        }"#;
+        let cfgs = build_inbound_configs(raw).expect("build inbound configs");
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!(
+            cfgs[0].receiver_settings.as_ref().unwrap().r#type,
+            "xray.rust.json.xray.app.proxyman.ReceiverConfig"
+        );
+        assert_eq!(
+            cfgs[0].proxy_settings.as_ref().unwrap().r#type,
+            "xray.rust.json.xray.proxy.vless.Config"
+        );
+        let users = extract_users_from_inbound(&cfgs[0]).expect("extract users");
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].email, "a@x");
     }
 
     // ===== --json 输出形态（Go showJSONResponse / balancer_info.go:56-61）=====
