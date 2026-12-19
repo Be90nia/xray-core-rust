@@ -22,8 +22,8 @@ use std::{
 use xray_frame::{
     logging::LogFacade,
     reload::{
-        ConfigChange, ConfigReloadListener, ConfigSource, ReloadError, ReloadTx, Stage, Swap,
-        clean, swap_all,
+        ConfigChange, ConfigReloadListener, ConfigSource, RecoveryOutcome, ReloadError, ReloadTx,
+        Stage, Swap, clean, recover, swap_all,
     },
 };
 
@@ -277,4 +277,69 @@ async fn listener_apply_timeout_rolls_back() {
     let out = buf.snapshot();
     assert!(out.contains("xray_frame::reload"), "error! target 留痕: {out}");
     assert!(out.contains("cfg.dat"), "error! 留痕含 stage 路径: {out}");
+}
+
+/// GH #7：多文件事务未 commit 即崩溃 → `recover` 确定性回到完整旧代；
+/// commit 后崩溃 → 新代保留；重复恢复幂等且零残留。
+#[test]
+fn recover_multi_file_transaction_is_complete_old_or_new_generation() {
+    let guard = unique_dir("recover-multi");
+    let dir = guard.0.clone();
+    let a = dir.join("a.cfg");
+    let b = dir.join("b.cfg");
+    write_file(&a, "old-a");
+    write_file(&b, "old-b");
+    let temp_a = dir.join(".stage-a.tmp");
+    let temp_b = dir.join(".stage-b.tmp");
+    write_file(&temp_a, "new-a");
+    write_file(&temp_b, "new-b");
+
+    let log = LogFacade::new("reload", vec![]);
+    let stages =
+        [Stage { target: a.clone(), temp: temp_a }, Stage { target: b.clone(), temp: temp_b }];
+    let tx = swap_all(&stages, &log).expect("swap ok");
+    assert_eq!(read_file(&a), "new-a");
+    assert_eq!(read_file(&b), "new-b");
+    // 崩溃：内存事务丢失（未 commit / 未 rollback；ReloadTx 无 Drop 清理）。
+    drop(tx);
+    let outcome = recover(&dir, &log).expect("recover uncommitted");
+    assert_eq!(outcome, RecoveryOutcome::RolledBackOldGeneration);
+    assert_eq!(read_file(&a), "old-a", "完整旧代");
+    assert_eq!(read_file(&b), "old-b", "完整旧代");
+    assert_eq!(dir_entries(&dir), vec!["a.cfg", "b.cfg"], "零残留");
+    assert_eq!(recover(&dir, &log).expect("idempotent"), RecoveryOutcome::NothingToRecover);
+
+    // 新代：重新 stage → swap → commit。
+    let temp_a = dir.join(".stage2-a.tmp");
+    let temp_b = dir.join(".stage2-b.tmp");
+    write_file(&temp_a, "new2-a");
+    write_file(&temp_b, "new2-b");
+    let stages =
+        [Stage { target: a.clone(), temp: temp_a }, Stage { target: b.clone(), temp: temp_b }];
+    let tx = swap_all(&stages, &log).expect("swap ok");
+    tx.commit().expect("commit ok");
+    assert_eq!(read_file(&a), "new2-a");
+    assert_eq!(read_file(&b), "new2-b");
+    assert_eq!(dir_entries(&dir), vec!["a.cfg", "b.cfg"], "commit 清理备份/账本");
+    assert_eq!(recover(&dir, &log).expect("clean"), RecoveryOutcome::NothingToRecover);
+}
+
+/// GH #7（Unix）：替换保留既有权限位。
+#[cfg(unix)]
+#[test]
+fn replacement_preserves_existing_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let guard = unique_dir("perms");
+    let dir = guard.0.clone();
+    let target = dir.join("secret.dat");
+    write_file(&target, "old");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let temp = dir.join(".secret.tmp");
+    write_file(&temp, "new");
+    let log = LogFacade::new("reload", vec![]);
+    let tx = swap_all(&[Stage { target: target.clone(), temp }], &log).expect("swap ok");
+    tx.commit().expect("commit ok");
+    assert_eq!(read_file(&target), "new");
+    let mode = fs::metadata(&target).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "权限位随替换保留");
 }
