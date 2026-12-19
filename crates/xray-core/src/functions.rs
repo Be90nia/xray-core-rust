@@ -602,7 +602,8 @@ fn prepare_start_dispatched(
     if let Some(commander) = instance.get_feature::<xray_app_commander::Commander>() {
         commander.set_outbound_runtime(Arc::new(
             crate::outbound::ApiOutboundRuntime::new(Arc::clone(&ohm))
-                .with_system_dns_client(system_dns_client.clone()),
+                .with_system_dns_client(system_dns_client.clone())
+                .with_loopback_sink(Arc::clone(&loopback_sink)),
         ));
         // GH #587：outbound 模式（api 无 listen）把 Commander handler 注册进生产
         // SimpleOhm（Go `Commander.Start` 的 ohm.RemoveHandler + ohm.AddHandler）；
@@ -628,6 +629,7 @@ fn prepare_start_dispatched(
             inbounds: Arc::clone(&inbound_runtime),
             ohm: Arc::clone(&ohm),
             system_dns_client: system_dns_client.clone(),
+            loopback_sink: Some(Arc::clone(&loopback_sink)),
         }));
         // bd lu37q：RoutingService / ObservatoryService 后端注入（此前全仓零生产
         // 调用点 → `api.services` 声明了也只暴露 UNIMPLEMENTED，而后端实现齐全）。
@@ -797,6 +799,8 @@ struct ApiHandlerService {
     ohm: Arc<SimpleOhm>,
     /// 所属实例的 system dialer DNS 客户端（GH #712，动态出站同走实例作用域）。
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    /// 所属实例 dispatcher 的 loopback 回注 sink（GH #534，动态 loopback 出站用）。
+    loopback_sink: Option<Arc<dyn xray_proxy_loopback::LoopbackSink>>,
 }
 
 /// commander `ObservatoryService` 后端桥（bd lu37q）：`ObservatoryFeature` 的观测
@@ -827,9 +831,12 @@ impl ApiHandlerService {
         }
         let ob = crate::outbound::built_outbound_from_proto(cfg)
             .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
-        let handler =
-            crate::outbound::build_single_outbound_with_dns(&ob, self.system_dns_client.as_ref())
-                .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
+        let handler = crate::outbound::build_single_outbound_with_dns(
+            &ob,
+            self.system_dns_client.as_ref(),
+            self.loopback_sink.as_ref(),
+        )
+        .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
         self.ohm.add(&cfg.tag, handler);
         Ok(())
     }
@@ -7829,5 +7836,65 @@ mod tests {
         for h in handles {
             h.abort();
         }
+    }
+
+    /// GH #534：proxyman HandlerService 动态 AddOutbound 的 loopback 同口径——
+    /// 无 sink 显式拒绝，注入 sink 后可注册并可移除。
+    #[tokio::test]
+    async fn api_handler_service_dynamic_loopback_requires_and_uses_sink() {
+        use xray_app_proxyman::command::HandlerService as _;
+        use xray_proto::xray::{
+            app::proxyman::command::{AddOutboundRequest, RemoveOutboundRequest},
+            common::serial::TypedMessage,
+            core::OutboundHandlerConfig,
+        };
+
+        let ohm = Arc::new(xray_app_dispatcher::default::SimpleOhm::new());
+        let inbounds = Arc::new(crate::inbound::InboundRuntime::new(
+            Arc::clone(&ohm),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            Arc::new(xray_frame::ArmScopeRegistry::new()),
+        ));
+        let req = |tag: &str| AddOutboundRequest {
+            outbound: Some(OutboundHandlerConfig {
+                tag: tag.to_string(),
+                proxy_settings: Some(TypedMessage {
+                    r#type: "xray.proxy.loopback.Config".to_string(),
+                    value: serde_json::to_vec(&serde_json::json!({ "inboundTag": "target-in" }))
+                        .expect("loopback settings json"),
+                }),
+                sender_settings: None,
+                expire: 0,
+                comment: String::new(),
+            }),
+        };
+
+        let svc = ApiHandlerService {
+            inbounds: Arc::clone(&inbounds),
+            ohm: Arc::clone(&ohm),
+            system_dns_client: None,
+            loopback_sink: None,
+        };
+        let err = svc.add_outbound(req("lb-no-sink")).await.expect_err("must reject");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("loopback"), "error must name loopback: {msg}");
+        assert!(msg.contains("sink"), "error must name missing sink: {msg}");
+        assert!(ohm.get_handler("lb-no-sink").is_none(), "no handler registered");
+
+        let mut d = xray_app_dispatcher::default::DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+        let sink: Arc<dyn xray_proxy_loopback::LoopbackSink> =
+            Arc::new(crate::outbound::DispatcherLoopbackSink::new(Arc::new(d)));
+        let svc = ApiHandlerService {
+            inbounds,
+            ohm: Arc::clone(&ohm),
+            system_dns_client: None,
+            loopback_sink: Some(sink),
+        };
+        svc.add_outbound(req("lb-ok")).await.expect("sink-backed loopback registers");
+        assert!(ohm.get_handler("lb-ok").is_some(), "handler registered");
+        svc.remove_outbound(RemoveOutboundRequest { tag: "lb-ok".into() }).await.expect("remove");
+        assert!(ohm.get_handler("lb-ok").is_none(), "handler removed");
     }
 }

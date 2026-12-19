@@ -636,19 +636,30 @@ pub(crate) fn wrap_bridge(
 pub fn build_single_outbound(
     ob: &BuiltOutbound,
 ) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
-    build_single_outbound_with_dns(ob, None)
+    build_single_outbound_with_dns(ob, None, None)
 }
 
-/// [`build_single_outbound`] 的实例 DNS 客户端版本（GH #712）：动态 AddOutbound
-/// 路径装配层已知所属 Instance 时传入，使 handler（含 mux 底层）解析到本实例。
+/// [`build_single_outbound`] 的实例 DNS 客户端 + loopback sink 版本（GH #712 / #534）。
+///
+/// 动态 AddOutbound 路径装配层已知所属 Instance 时传入：DNS 客户端使 handler（含
+/// mux 底层）解析到本实例；loopback sink 使动态 loopback 出站能真正回注重分发。
+/// 无 sink 的 loopback 在此显式拒绝——不得注册「黑洞式」可用出站（GH #534）。
 pub(crate) fn build_single_outbound_with_dns(
     ob: &BuiltOutbound,
     system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+    loopback_sink: Option<&Arc<dyn LoopbackSink>>,
 ) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
+    if ob.entry.kind == "loopback" && loopback_sink.is_none() {
+        return Err(BuildError::Unsupported(
+            "loopback outbound requires the instance dispatcher loopback sink; \
+             this construction path has none"
+                .to_string(),
+        ));
+    }
     let mut mux_bridges = Vec::new();
     let (handler, _, _) = try_build_handler(
         ob,
-        None,
+        loopback_sink.cloned(),
         &mut mux_bridges,
         None,
         &std::collections::HashMap::new(),
@@ -735,12 +746,14 @@ pub struct ApiOutboundRuntime {
     ohm: Arc<SimpleOhm>,
     /// 所属实例的 system dialer DNS 客户端（GH #712，动态出站同走实例作用域）。
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    /// 所属实例 dispatcher 的 loopback 回注 sink（GH #534，动态 loopback 出站用）。
+    loopback_sink: Option<Arc<dyn LoopbackSink>>,
 }
 
 impl ApiOutboundRuntime {
     #[must_use]
     pub fn new(ohm: Arc<SimpleOhm>) -> Self {
-        Self { ohm, system_dns_client: None }
+        Self { ohm, system_dns_client: None, loopback_sink: None }
     }
 
     /// 绑定所属实例的 system dialer DNS 客户端（GH #712）。
@@ -750,6 +763,16 @@ impl ApiOutboundRuntime {
         client: Option<Arc<dyn xray_features::dns::DnsClient>>,
     ) -> Self {
         self.system_dns_client = client;
+        self
+    }
+
+    /// 绑定所属实例 dispatcher 的 loopback 回注 sink（GH #534）。
+    ///
+    /// 未绑定 ⇒ 动态 AddOutbound 的 loopback 在构建期显式 `Unsupported` 拒绝，
+    /// 不注册一个无法回注的黑洞 handler。
+    #[must_use]
+    pub fn with_loopback_sink(mut self, sink: Arc<dyn LoopbackSink>) -> Self {
+        self.loopback_sink = Some(sink);
         self
     }
 }
@@ -762,8 +785,12 @@ impl xray_app_commander::OutboundRuntime for ApiOutboundRuntime {
         if self.ohm.get_handler(&cfg.tag).is_some() {
             return Err(format!("existing tag found: {}", cfg.tag));
         }
-        let handler = build_single_outbound_with_dns(&ob, self.system_dns_client.as_ref())
-            .map_err(|e| e.to_string())?;
+        let handler = build_single_outbound_with_dns(
+            &ob,
+            self.system_dns_client.as_ref(),
+            self.loopback_sink.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
         // bd 9c8k6 ③：**权威**判定在 `add_if_absent` 内（查重 + 插入同一临界区）。
         // 旧实现此处直接 `ohm.add`（upsert 覆盖）：并发同 tag 两个请求都能通过上面的
         // 快路径查重，后者静默覆盖前者的 handler ⇒ 输家拿到"成功"但 handler 被换掉。
@@ -9710,5 +9737,139 @@ mod api_outbound_atomic_add {
 
         let err = runtime.remove_outbound("").expect_err("空 tag 必须报错");
         assert!(err.contains("not enough information"), "Go ErrNoClue 文案，实得: {err}");
+    }
+
+    /// GH #534：loopback 出站配置。
+    fn loopback_outbound(tag: &str, inbound_tag: &str) -> OutboundHandlerConfig {
+        OutboundHandlerConfig {
+            tag: tag.to_string(),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.loopback.Config".to_string(),
+                value: serde_json::to_vec(&serde_json::json!({ "inboundTag": inbound_tag }))
+                    .expect("loopback settings json"),
+            }),
+            sender_settings: None,
+            expire: 0,
+            comment: String::new(),
+        }
+    }
+
+    /// 回显 handler：记录重分发 access 并把收到的上行字节原样回写。
+    #[derive(Debug)]
+    struct EchoDispatch {
+        seen: Arc<parking_lot::Mutex<Vec<xray_app_dispatcher::AccessContext>>>,
+    }
+
+    impl DispatchHandler for EchoDispatch {
+        fn tag(&self) -> &str {
+            "echo-out"
+        }
+
+        fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
+            self.dispatch_with_access(dest, link, xray_app_dispatcher::AccessContext::default())
+        }
+
+        fn dispatch_with_access(
+            &self,
+            _dest: &Destination,
+            link: Link,
+            access: xray_app_dispatcher::AccessContext,
+        ) -> PinFuture<()> {
+            self.seen.lock().push(access);
+            Box::pin(async move {
+                use xray_buf::io::{Reader, Writer};
+                let Link { mut writer, mut reader } = link;
+                if let Ok(mb) = reader.read_multi_buffer().await {
+                    let _ = writer.write_multi_buffer(mb).await;
+                }
+                writer.shutdown();
+            })
+        }
+    }
+
+    /// GH #534：无 dispatcher sink 的动态 loopback AddOutbound 必须显式失败，
+    /// 不得注册一个流量黑洞式 handler（API success + data-plane failure）。
+    #[tokio::test]
+    async fn dynamic_loopback_without_sink_is_rejected_explicitly() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let runtime = ApiOutboundRuntime::new(Arc::clone(&ohm));
+        let err = runtime
+            .add_outbound(&loopback_outbound("dyn-lb", "target-in"))
+            .expect_err("sink-less loopback must fail");
+        assert!(err.contains("loopback"), "error must name loopback: {err}");
+        assert!(err.contains("sink"), "error must name missing sink: {err}");
+        assert!(ohm.get_handler("dyn-lb").is_none(), "sink-less loopback must not register");
+        assert!(ohm.list_tags().is_empty(), "no tags after rejected add");
+    }
+
+    /// GH #534：注入实例 sink 后动态 loopback AddOutbound 重分发到默认出站并
+    /// 完成回显往返；Remove 后 handler 释放。
+    #[tokio::test]
+    async fn dynamic_loopback_with_instance_sink_reinjects_and_echoes() {
+        use xray_buf::multi::MultiBuffer;
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        ohm.set_default(
+            Arc::new(EchoDispatch { seen: Arc::clone(&seen) }) as Arc<dyn DispatchHandler>
+        );
+
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+        let dispatcher = Arc::new(d);
+        let sink: Arc<dyn LoopbackSink> =
+            Arc::new(DispatcherLoopbackSink::new(Arc::clone(&dispatcher)));
+        let runtime = ApiOutboundRuntime::new(Arc::clone(&ohm)).with_loopback_sink(sink);
+
+        runtime
+            .add_outbound(&loopback_outbound("dyn-lb", "target-in"))
+            .expect("loopback with instance sink registers");
+        let handler = ohm.get_handler("dyn-lb").expect("dynamic loopback handler present");
+
+        let origin = xray_app_dispatcher::AccessContext {
+            from: "10.0.0.9:5555".to_string(),
+            email: "u@example.com".to_string(),
+            inbound_tag: "client-in".to_string(),
+            inbound_name: "vless".to_string(),
+            level: 7,
+            ..Default::default()
+        };
+        let dest = Destination::new(
+            Address::Domain("loopback.test".to_string()),
+            Port::new(80),
+            xray_common::net::network::Network::TCP,
+        );
+        let (up_r, mut up_w) = xray_buf::pipe::new();
+        let (dn_r, dn_w) = xray_buf::pipe::new();
+        let outbound_link = Link::new(Box::new(up_r), Box::new(dn_w));
+
+        handler.dispatch_with_access(&dest, outbound_link, origin).await;
+
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"ping-loopback");
+        up_w.write_multi_buffer(mb).await.expect("write upstream ping");
+
+        let mut down = dn_r;
+        let resp =
+            tokio::time::timeout(std::time::Duration::from_secs(5), down.read_multi_buffer())
+                .await
+                .expect("loopback echo within 5s")
+                .expect("read echo");
+        let got: Vec<u8> = resp.iter().flat_map(|b| b.bytes().to_vec()).collect();
+        assert_eq!(got, b"ping-loopback".to_vec(), "dynamic loopback must echo payload");
+
+        let captured = seen.lock().first().cloned().expect("reinjected access recorded");
+        assert_eq!(captured.inbound_tag, "target-in", "inbound tag replaced");
+        assert!(captured.skip_dns_resolve, "loopback sets SkipDNSResolve");
+        assert_eq!(captured.from, "10.0.0.9:5555", "source preserved");
+        assert_eq!(captured.email, "u@example.com", "user preserved");
+        assert_eq!(captured.level, 7, "level preserved");
+
+        runtime.remove_outbound("dyn-lb").expect("remove dynamic loopback");
+        assert!(ohm.get_handler("dyn-lb").is_none(), "handler removed from table");
+        let weak = Arc::downgrade(&handler);
+        drop(handler);
+        tokio::task::yield_now().await;
+        assert!(weak.upgrade().is_none(), "removed dynamic handler must be released");
     }
 }
