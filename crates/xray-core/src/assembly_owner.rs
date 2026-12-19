@@ -64,7 +64,17 @@ impl InstanceAssemblyOwner {
             let erased: Arc<dyn Any + Send + Sync> = feature.clone();
             erased
         });
-        self.features.push(feature);
+        // GH #373：LogFeature 是启动引导依赖——始终排在其它 Feature 之前启动
+        // （start 顺序 = 注册序），不依赖调用方注册顺序/配置字段顺序。
+        let is_log = concrete == TypeId::of::<xray_app_log::LogFeature>();
+        let has_log = self.features.iter().any(|f| {
+            (&**f as &(dyn Any + Send + Sync)).type_id() == TypeId::of::<xray_app_log::LogFeature>()
+        });
+        if is_log && !has_log {
+            self.features.insert(0, feature);
+        } else {
+            self.features.push(feature);
+        }
     }
 
     /// 实例已 running 时的注册事务（GH #725）：验证依赖快照 → 注入依赖 →

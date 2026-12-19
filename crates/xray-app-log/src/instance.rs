@@ -14,7 +14,7 @@ use std::{
             Ordering::{Relaxed, SeqCst},
         },
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use parking_lot::{Mutex, RwLock};
@@ -60,7 +60,8 @@ impl AccessMessage {
     /// （common/log/access.go:32-59）：
     /// `from {From} {status} {To}[ [{Detour}]][ {Reason}][ email: {Email}]`
     pub fn format(&self) -> String {
-        let st = self.status.map(|s| s.as_str()).unwrap_or("unknown");
+        // GH #366：Go zero value of AccessStatus is "" (not the Rust-only "unknown").
+        let st = self.status.map(|s| s.as_str()).unwrap_or("");
         let mut s = format!("from {} {} {}", self.from, st, self.to);
         if !self.detour.is_empty() {
             s.push_str(&format!(" [{}]", self.detour));
@@ -235,8 +236,9 @@ pub struct GeneralMessage {
 }
 
 impl GeneralMessage {
+    /// Go `GeneralMessage.String()`：`[<Severity enum name>] <content>`（GH #366）。
     pub fn format(&self) -> String {
-        format!("[{}] {}", self.severity.as_i32(), self.content)
+        format!("[{}] {}", self.severity.go_name(), self.content)
     }
 
     /// json 序列化（Rust 扩展）。severity 用小写名称（对齐 Go Severity_String）。
@@ -320,28 +322,71 @@ pub trait HandlerCreator: Send + Sync {
 
 /// 全局 handler creator 注册表。
 ///
-/// 对应 Go `handlerCreatorMap` + `handlerCreatorMapLock`。
+/// 对应 Go `handlerCreatorMap` + `handlerCreatorMapLock`。`register` 拒绝冲突注册
+/// （同一 Arc 重复注册幂等）；`replace` 是显式覆盖操作（对齐 Go `RegisterHandlerCreator`
+/// 的赋值语义，GH #374）。
 pub struct HandlerCreatorRegistry {
     inner: RwLock<HashMap<LogType, Arc<dyn HandlerCreator>>>,
+    generation: AtomicU64,
+}
+
+/// 激活期读取的不可变 creator 快照：一次 start 内 access/error 两个创建点看到同一代。
+struct HandlerCreatorSnapshot {
+    creators: HashMap<LogType, Arc<dyn HandlerCreator>>,
+}
+
+impl HandlerCreatorSnapshot {
+    fn create(
+        &self,
+        log_type: LogType,
+        options: &HandlerCreatorOptions,
+    ) -> Result<Option<Arc<dyn LogHandler>>, LogError> {
+        let Some(creator) = self.creators.get(&log_type) else {
+            return Err(LogError::NoHandlerCreator(log_type));
+        };
+        let creator = creator.clone();
+        creator.create(log_type, options)
+    }
 }
 
 impl HandlerCreatorRegistry {
     pub fn new() -> Self {
-        Self { inner: RwLock::new(HashMap::new()) }
+        Self { inner: RwLock::new(HashMap::new()), generation: AtomicU64::new(0) }
     }
 
-    /// 注册 creator；若已存在则返回 DuplicateHandlerCreator。
+    /// 注册 creator：首次注册成功；同一 Arc 重复注册幂等；冲突注册返回
+    /// DuplicateHandlerCreator（显式覆盖须走 [`Self::replace`]）。
     pub fn register(
         &self,
         log_type: LogType,
         creator: Arc<dyn HandlerCreator>,
     ) -> Result<(), LogError> {
         let mut g = self.inner.write();
-        if g.contains_key(&log_type) {
+        if let Some(existing) = g.get(&log_type) {
+            if Arc::ptr_eq(existing, &creator) {
+                return Ok(());
+            }
             return Err(LogError::DuplicateHandlerCreator(log_type));
         }
         g.insert(log_type, creator);
+        self.generation.fetch_add(1, SeqCst);
         Ok(())
+    }
+
+    /// 显式替换 creator（Go `RegisterHandlerCreator` 语义，GH #374）。
+    pub fn replace(&self, log_type: LogType, creator: Arc<dyn HandlerCreator>) {
+        self.inner.write().insert(log_type, creator);
+        self.generation.fetch_add(1, SeqCst);
+    }
+
+    /// 当前注册表代数（每次成功 register/replace 递增；用于快照语义测试）。
+    pub fn generation(&self) -> u64 {
+        self.generation.load(SeqCst)
+    }
+
+    /// 快照当前 creator 表：新激活期整段使用同一代 creator。
+    fn snapshot(&self) -> HandlerCreatorSnapshot {
+        HandlerCreatorSnapshot { creators: self.inner.read().clone() }
     }
 
     /// 创建 handler；未注册则返回 NoHandlerCreator。
@@ -350,13 +395,7 @@ impl HandlerCreatorRegistry {
         log_type: LogType,
         options: &HandlerCreatorOptions,
     ) -> Result<Option<Arc<dyn LogHandler>>, LogError> {
-        let g = self.inner.read();
-        let Some(creator) = g.get(&log_type) else {
-            return Err(LogError::NoHandlerCreator(log_type));
-        };
-        let creator = creator.clone();
-        drop(g);
-        creator.create(log_type, options)
+        self.snapshot().create(log_type, options)
     }
 }
 
@@ -384,36 +423,71 @@ impl HandlerCreator for NoneHandlerCreator {
 /// `LogType_Console` creator 一律用 `CreateStdoutLogWriter`（access 与 error
 /// 都写 stdout，`CreateStderrLogWriter` 未被 app/log 使用），此处保持一致不分流。
 /// 级别→宏的映射沿用改前 General 匹配臂口径（`Unknown` 落 Info），target 由
-/// emit 侧给定（与改前逐字同值），行文本在 emit 侧已按改前口径格式化。
-pub struct ConsoleHandler;
+/// emit 侧给定（与改前逐字同值）。GH #366：行文本在 emit 侧已按 Go
+/// `Message.String()` 格式化，此处补 Go `Ldate|Ltime|Lmicroseconds` 本地时间前缀
+/// （tracing 订阅者仍独立负责 RUST_LOG 门控，不改变消息文本）。
+pub struct ConsoleHandler {
+    format: LogFormat,
+    clock: Arc<dyn Clock>,
+    local_offset: LocalOffsetResolver,
+}
+
+impl ConsoleHandler {
+    pub fn new(format: LogFormat) -> Self {
+        Self { format, clock: Arc::new(SystemClock), local_offset: Arc::new(host_local_offset) }
+    }
+
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    #[must_use]
+    pub fn with_local_offset(mut self, local_offset: LocalOffsetResolver) -> Self {
+        self.local_offset = local_offset;
+        self
+    }
+
+    fn timestamped_line(&self, body: &str) -> String {
+        format_line(self.format, &self.clock, &self.local_offset, body)
+    }
+}
+
+impl Default for ConsoleHandler {
+    fn default() -> Self {
+        Self::new(LogFormat::Console)
+    }
+}
 
 impl LogHandler for ConsoleHandler {
     fn write_line(&self, level: log::Level, target: &str, line: &str) {
+        let full = self.timestamped_line(line);
         // tracing callsite 的 target/level 必须编译期常量（tracing-0.1.44
         // macros.rs:885，同 xray-frame logging.rs E0435 实证）：运行期 target
         // 折回 emit 侧固定三字面量分派，宏内逐字重写同值。
         match (target, level) {
-            ("xray", log::Level::Error) => tracing::error!(target: "xray", "{line}"),
-            ("xray", log::Level::Warn) => tracing::warn!(target: "xray", "{line}"),
-            ("xray", log::Level::Info) => tracing::info!(target: "xray", "{line}"),
-            ("xray", _) => tracing::debug!(target: "xray", "{line}"),
-            ("xray.access", _) => tracing::info!(target: "xray.access", "{line}"),
-            ("xray.dns", _) => tracing::info!(target: "xray.dns", "{line}"),
+            ("xray", log::Level::Error) => tracing::error!(target: "xray", "{full}"),
+            ("xray", log::Level::Warn) => tracing::warn!(target: "xray", "{full}"),
+            ("xray", log::Level::Info) => tracing::info!(target: "xray", "{full}"),
+            ("xray", _) => tracing::debug!(target: "xray", "{full}"),
+            ("xray.access", _) => tracing::info!(target: "xray.access", "{full}"),
+            ("xray.dns", _) => tracing::info!(target: "xray.dns", "{full}"),
             // 散装 general 通道（`xray_common::log::*` 的 target；宏的 target 需
             // 编译期字面量，无法引用那侧常量——值漂移由
             // tests/general_visibility.rs 的 target 断言兜住）。
             ("xray_frame::log", log::Level::Error) => {
-                tracing::error!(target: "xray_frame::log", "{line}")
+                tracing::error!(target: "xray_frame::log", "{full}")
             },
             ("xray_frame::log", log::Level::Warn) => {
-                tracing::warn!(target: "xray_frame::log", "{line}")
+                tracing::warn!(target: "xray_frame::log", "{full}")
             },
             ("xray_frame::log", log::Level::Info) => {
-                tracing::info!(target: "xray_frame::log", "{line}")
+                tracing::info!(target: "xray_frame::log", "{full}")
             },
-            ("xray_frame::log", _) => tracing::debug!(target: "xray_frame::log", "{line}"),
+            ("xray_frame::log", _) => tracing::debug!(target: "xray_frame::log", "{full}"),
             // emit 侧目标集固定四值；未知 target 兜底 "xray"（防御臂，不可达）。
-            (_, _) => tracing::info!(target: "xray", "{line}"),
+            (_, _) => tracing::info!(target: "xray", "{full}"),
         }
     }
 }
@@ -425,9 +499,9 @@ impl HandlerCreator for ConsoleHandlerCreator {
     fn create(
         &self,
         _log_type: LogType,
-        _options: &HandlerCreatorOptions,
+        options: &HandlerCreatorOptions,
     ) -> Result<Option<Arc<dyn LogHandler>>, LogError> {
-        Ok(Some(Arc::new(ConsoleHandler)))
+        Ok(Some(Arc::new(ConsoleHandler::new(options.format))))
     }
 }
 
@@ -440,14 +514,57 @@ impl HandlerCreator for ConsoleHandlerCreator {
 /// 构造期捕获策略快照，此后 TZ 环境变化不突变在飞 handler（issue #365 G4 契约）。
 pub type LocalOffsetResolver = Arc<dyn Fn(SystemTime) -> i32 + Send + Sync>;
 
+/// 默认轮转检测周期（GH #489）：维护边界每 1s 最多一次 path metadata 检查，
+/// 外部 rename/create 轮转在该上界内被下一行写入感知。
+const DEFAULT_ROTATION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 统一文件打开助手（GH #371）：所有创建/预检/重开/轮转路径共用；Unix 新建
+/// 文件 mode 0600（受 umask 只能更严），已存在文件权限原样保留。
+fn open_log_file(path: &str) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// 文件身份快照：用于轮转判定（只在维护边界比较，不进入每行热路径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    a: u64,
+    b: u64,
+}
+
+fn file_identity_from_metadata(md: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity { a: md.dev(), b: md.ino() }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        FileIdentity { a: md.creation_time(), b: 0 }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        FileIdentity { a: md.len(), b: 0 }
+    }
+}
+
+fn path_file_identity(path: &str) -> Option<FileIdentity> {
+    std::fs::metadata(path).ok().map(|md| file_identity_from_metadata(&md))
+}
+
 /// File handler：追加写入文件。
 ///
 /// 对应 Go `log.FileHandler`。持有一个由 `Mutex<File>` 守护的可重用句柄，
-/// 避免每次写入走 open/write/close 三 syscall（高 QPS 写放大）。
-///
-/// Rotate 兼容：调用方执行 `rename(path, path.1)` 后，下一次 `handle` 写入
-/// 会通过 `Metadata::len()` 探测 inode 不匹配则 reopen——保证旧 fd 不再写入
-/// 已 rotate 的旧 inode，新行进入新 inode。
+/// 避免每次写入走 open/write/close（高 QPS 写放大）。GH #489：每行热路径
+/// 不调用 metadata/open；轮转检测只在 `rotation_interval` 维护边界比较文件
+/// 身份，外部 rename/create 在区间内由下一行写入感知并重开。
 pub struct FileHandler {
     path: String,
     format: LogFormat,
@@ -460,30 +577,20 @@ pub struct FileHandler {
     /// GH #365：本地时区偏移解析（事件时刻 → UTC 偏移秒）；生产默认
     /// `host_local_offset`，测试注入固定偏移（UTC 兼容路径注入恒 0）。
     local_offset: LocalOffsetResolver,
-    // inner 及其字段仅在 unix 分支的 write_line() 中读写；Windows 分支走
-    // per-write open，不经过该状态，故非 unix 平台下 allow dead_code。
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// GH #489：轮转身份检查的最小间隔（默认 1s）。
+    rotation_interval: Duration,
     inner: Mutex<FileHandleState>,
 }
 
-// 同上：字段仅在 unix 分支 write_line() 读写，非 unix 平台整结构体无消费点
-#[cfg_attr(not(unix), allow(dead_code))]
 struct FileHandleState {
     file: Option<File>,
-    open_inode: u64,
+    identity: Option<FileIdentity>,
+    last_rotation_check: Option<SystemTime>,
 }
 
 impl FileHandler {
     pub fn new(path: String) -> Self {
-        Self {
-            path,
-            format: LogFormat::Console,
-            dropped: AtomicU64::new(0),
-            warned: AtomicBool::new(false),
-            clock: Arc::new(SystemClock),
-            local_offset: Arc::new(host_local_offset),
-            inner: Mutex::new(FileHandleState { file: None, open_inode: 0 }),
-        }
+        Self::with_format(path, LogFormat::Console)
     }
 
     /// 写失败可见化（bd sex3y）：旧形态只 `dropped += 1`，进程静默丢行、零日志。
@@ -501,17 +608,7 @@ impl FileHandler {
 
     /// 组装带前缀的输出行：Console 加 Go 风格时间戳，Json 原样。
     fn timestamped_line(&self, body: &str) -> String {
-        match self.format {
-            // 713x6：挂钟取自注入时钟（原 std 直通语义）。
-            LogFormat::Console => {
-                // GH #365：偏移按事件时刻解析（DST 前后各自取规则）；本地化只在
-                // 格式化层生效——事件瞬时值/排序/轮转判定均不读偏移。
-                let instant = self.clock.now_system();
-                let offset_secs = (self.local_offset)(instant);
-                format!("{}{}", log_timestamp_prefix(instant, offset_secs), body)
-            },
-            LogFormat::Json => body.to_string(),
-        }
+        format_line(self.format, &self.clock, &self.local_offset, body)
     }
 
     /// 713x6：注入时钟（`new`/`with_format` 缺省 `SystemClock`，行为不变）。
@@ -528,6 +625,13 @@ impl FileHandler {
         self
     }
 
+    /// GH #489：注入轮转身份检查间隔（测试用 `Duration::ZERO` 可恢复逐行探测）。
+    #[must_use]
+    pub fn with_rotation_check_interval(mut self, interval: Duration) -> Self {
+        self.rotation_interval = interval;
+        self
+    }
+
     /// 带输出格式构造。
     pub fn with_format(path: String, format: LogFormat) -> Self {
         Self {
@@ -537,7 +641,12 @@ impl FileHandler {
             warned: AtomicBool::new(false),
             clock: Arc::new(SystemClock),
             local_offset: Arc::new(host_local_offset),
-            inner: Mutex::new(FileHandleState { file: None, open_inode: 0 }),
+            rotation_interval: DEFAULT_ROTATION_CHECK_INTERVAL,
+            inner: Mutex::new(FileHandleState {
+                file: None,
+                identity: None,
+                last_rotation_check: None,
+            }),
         }
     }
 }
@@ -549,6 +658,24 @@ impl FileHandler {
 /// 测试固定偏移）；本函数保持纯函数（显式入参，不私接全局钟/时区）。OS 查询
 /// 失败的回退语义由 `host_local_offset` 承担（→ 0 = UTC），格式化层不二次兜底。
 /// 713x6：挂钟时刻由调用方从注入时钟取。
+fn format_line(
+    format: LogFormat,
+    clock: &Arc<dyn Clock>,
+    local_offset: &LocalOffsetResolver,
+    body: &str,
+) -> String {
+    match format {
+        // GH #365：偏移按事件时刻解析（DST 前后各自取规则）；本地化只在
+        // 格式化层生效——事件瞬时值/排序/轮转判定均不读偏移。
+        LogFormat::Console => {
+            let instant = clock.now_system();
+            let offset_secs = (local_offset)(instant);
+            format!("{}{}", log_timestamp_prefix(instant, offset_secs), body)
+        },
+        LogFormat::Json => body.to_string(),
+    }
+}
+
 fn log_timestamp_prefix(now_system: SystemTime, offset_secs: i32) -> String {
     let now = now_system.duration_since(UNIX_EPOCH).unwrap_or_default();
     // 负偏移可把时刻回拨到 epoch 前：钳回 0（同改前 pre-epoch 钳制语义）。
@@ -625,63 +752,46 @@ fn host_local_offset(_at: SystemTime) -> i32 {
     0
 }
 
-#[cfg(unix)]
-fn inode_of(md: &std::fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    md.ino()
-}
-
 impl LogHandler for FileHandler {
-    #[cfg(unix)]
     fn write_line(&self, _level: log::Level, _target: &str, line: &str) {
         // 4d7t：对齐 Go fileLogWriter（common/log/logger.go:176）——Console 行带
         // 日期时间前缀（access.log 无时间戳则事件排序/审计不可用）。Json 行保持
         // 纯 JSON（Rust 扩展格式，机器可读优先）。
         let full = self.timestamped_line(line);
+        let now = self.clock.now_system();
         let mut state = self.inner.lock();
-        let path = std::path::Path::new(&self.path);
-        let current_inode = std::fs::metadata(path).map(|m| inode_of(&m)).unwrap_or(0);
-        if state.file.is_none() || state.open_inode != current_inode {
-            let f = OpenOptions::new().create(true).append(true).open(&self.path);
-            match f {
-                Ok(file) => {
-                    state.file = Some(file);
-                    state.open_inode = current_inode;
-                },
-                Err(e) => {
-                    self.warn_write_failed(&e);
-                    self.dropped.fetch_add(1, Relaxed);
-                    return;
-                },
+        let check_due = state.file.is_none()
+            || match state.last_rotation_check {
+                None => true,
+                Some(last) => now
+                    .duration_since(last)
+                    .map_or(true, |elapsed| elapsed >= self.rotation_interval),
+            };
+        if check_due {
+            let current = path_file_identity(&self.path);
+            if state.file.is_none() || current != state.identity {
+                match open_log_file(&self.path) {
+                    Ok(file) => {
+                        let opened =
+                            file.metadata().ok().map(|md| file_identity_from_metadata(&md));
+                        state.file = Some(file);
+                        state.identity = opened.or(current);
+                    },
+                    Err(e) => {
+                        self.warn_write_failed(&e);
+                        self.dropped.fetch_add(1, Relaxed);
+                        state.last_rotation_check = Some(now);
+                        return;
+                    },
+                }
             }
+            state.last_rotation_check = Some(now);
         }
         if let Some(f) = state.file.as_mut()
             && let Err(e) = writeln!(f, "{full}")
         {
             self.warn_write_failed(&e);
             self.dropped.fetch_add(1, Relaxed);
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn write_line(&self, _level: log::Level, _target: &str, line: &str) {
-        // ponytail: Windows 无稳定 inode API 探测 rename；保持 Go 兼容的 per-write
-        // open 行为。高 QPS 写放大场景仍依赖 ReopenMutex<File> 升级——见
-        // xray-app-log/src/instance.rs unix 分支；Windows 升级路径：
-        // 1) 用 GetFileInformationByHandle 比 ByHandleFileInformation.nFileIndexHigh/Low
-        // 2) 引入 winapi/windows-sys 依赖,FOkens 代价大，保留现状。
-        let full = self.timestamped_line(line);
-        match OpenOptions::new().create(true).append(true).open(&self.path) {
-            Ok(mut f) => {
-                if let Err(e) = writeln!(f, "{full}") {
-                    self.warn_write_failed(&e);
-                    self.dropped.fetch_add(1, Relaxed);
-                }
-            },
-            Err(e) => {
-                self.warn_write_failed(&e);
-                self.dropped.fetch_add(1, Relaxed);
-            },
         }
     }
 
@@ -708,7 +818,7 @@ impl HandlerCreator for FileHandlerCreator {
         // CreateFileLogWriter）→ 路径不可写在**启动期**失败；旧形态只在写入时
         // per-write open 失败、只 `dropped += 1`，进程照常启动且零告警。
         // 此处同参数探测一次（create+append，句柄即弃），把该失败提到启动期。
-        if let Err(e) = OpenOptions::new().create(true).append(true).open(&options.path) {
+        if let Err(e) = open_log_file(&options.path) {
             return Err(LogError::HandlerCreate(format!(
                 "cannot open log file {:?}: {e}",
                 options.path
@@ -732,6 +842,42 @@ fn general_message_level(severity: SeverityLevel) -> log::Level {
         SeverityLevel::Warning => log::Level::Warn,
         SeverityLevel::Info | SeverityLevel::Unknown => log::Level::Info,
         SeverityLevel::Debug => log::Level::Debug,
+        SeverityLevel::Other(v) => match v {
+            1 => log::Level::Error,
+            2 => log::Level::Warn,
+            3 => log::Level::Info,
+            _ => log::Level::Debug,
+        },
+    }
+}
+
+/// 散装 general 通道（`xray_common::log::*`）出口壳：把通道 level 还原成 Go
+/// `GeneralMessage.String()` 文本（GH #366），再交给真实 handler（时间戳由
+/// Console/File handler 各自补上）。
+struct GeneralOutlet {
+    inner: Arc<dyn LogHandler>,
+    format: LogFormat,
+}
+
+fn severity_from_log_level(level: log::Level) -> SeverityLevel {
+    match level {
+        log::Level::Error => SeverityLevel::Error,
+        log::Level::Warn => SeverityLevel::Warning,
+        log::Level::Info => SeverityLevel::Info,
+        log::Level::Debug | log::Level::Trace => SeverityLevel::Debug,
+    }
+}
+
+impl LogHandler for GeneralOutlet {
+    fn write_line(&self, level: log::Level, target: &str, line: &str) {
+        let message =
+            GeneralMessage { severity: severity_from_log_level(level), content: line.to_string() };
+        let formatted = LogEntry::General(message).format_with(self.format);
+        self.inner.write_line(level, target, &formatted);
+    }
+
+    fn dropped_lines(&self) -> u64 {
+        self.inner.dropped_lines()
     }
 }
 
@@ -838,7 +984,9 @@ impl ChannelSink for GlobalGeneralSink {
     }
 
     fn write(&self, level: log::Level, target: &str, message: &str) {
-        let outlets = self.outlets.read().clone();
+        // GH #364 in-flight boundary：持读锁完成同步写，close 的写锁等待在飞
+        // 写入排空后才返回（对齐 Go Handle RLock vs Close Lock）。
+        let outlets = self.outlets.read();
         for outlet in outlets.iter() {
             outlet.write_line(level, target, message);
         }
@@ -921,6 +1069,12 @@ fn general_level_filter(level: SeverityLevel) -> log::LevelFilter {
         SeverityLevel::Unknown | SeverityLevel::Warning => log::LevelFilter::Warn,
         SeverityLevel::Info => log::LevelFilter::Info,
         SeverityLevel::Debug => log::LevelFilter::Debug,
+        SeverityLevel::Other(v) => match v {
+            0 | 2 => log::LevelFilter::Warn,
+            1 => log::LevelFilter::Error,
+            3 => log::LevelFilter::Info,
+            _ => log::LevelFilter::Debug,
+        },
     }
 }
 
@@ -994,13 +1148,17 @@ impl LogInstance {
         }
 
         let channels = ChannelRegistry::new();
+        // GH #374：一次激活期对 access/error 两个创建点使用同一代 creator 快照。
+        let creators = registry.snapshot();
 
         let access_opts = HandlerCreatorOptions {
             path: self.config.access_log_path.clone(),
             format: self.config.format,
         };
-        match registry.create(self.config.access_log_type, &access_opts) {
-            Ok(Some(h)) => {
+        // GH #370：任何 creator 错误都上抛（Go startInternal 无按 LogType 容忍分支）。
+        let access_handler = creators.create(self.config.access_log_type, &access_opts)?;
+        let access_handler = match access_handler {
+            Some(h) => {
                 // 每激活期新表，首注不可能重复（expect 带证据，非静默吞错）。
                 channels
                     .register(Arc::new(HandlerSink {
@@ -1011,49 +1169,47 @@ impl LogInstance {
                 if self.config.enable_dns_log {
                     // DNS 与 Access 同汇：改前 Dns 路由到 access_logger（Go 同）。
                     channels
-                        .register(Arc::new(HandlerSink { channel: Channel::Dns, inner: h }))
+                        .register(Arc::new(HandlerSink {
+                            channel: Channel::Dns,
+                            inner: Arc::clone(&h),
+                        }))
                         .expect("fresh per-activation registry: Dns 首注恒 Ok");
                 }
+                Some(h)
             },
-            Ok(None) => {},
-            Err(e) => {
-                // bd sex3y：**文件**日志打不开 = 配置/环境错，Go 在启动期即失败
-                // （common/log/logger.go CreateFileLogWriter 回错）→ 硬错上抛，
-                // 禁「照常启动 + 静默丢行」。非 File 类（creator 未注册等装配面
-                // 问题）沿用既有 warn 容忍，改前行为不变。
-                if self.config.access_log_type == LogType::File {
-                    return Err(e);
-                }
-                at_warning(&LogError::HandlerCreate(format!("access logger init failed: {e}")));
-            },
-        }
+            None => None,
+        };
 
         let error_opts = HandlerCreatorOptions {
             path: self.config.error_log_path.clone(),
             format: self.config.format,
         };
+        let error_handler = match creators.create(self.config.error_log_type, &error_opts) {
+            Ok(h) => h,
+            Err(e) => {
+                // 第二个 creator 失败：释放已创建的第一个候选，不发布任何状态。
+                drop(access_handler);
+                return Err(e);
+            },
+        };
         // 散装 general 消息（`xray_common::log::*`）的全局出口集：File 配置下
         // 台面仍恢复（改前那些消息恒走 tracing 台面，与 error_log_type 无关），
         // 文件另加一路；None/Event 留空集 = 静默。
         let mut outlets: Vec<Arc<dyn LogHandler>> = Vec::new();
-        match registry.create(self.config.error_log_type, &error_opts) {
-            Ok(Some(h)) => {
-                if self.config.error_log_type == LogType::File {
-                    outlets.push(Arc::new(ConsoleHandler));
-                }
-                outlets.push(Arc::clone(&h));
-                channels
-                    .register(Arc::new(HandlerSink { channel: Channel::General, inner: h }))
-                    .expect("fresh per-activation registry: General 首注恒 Ok");
-            },
-            Ok(None) => {},
-            Err(e) => {
-                // bd sex3y：error 日志路径不可写同属启动期配置错（Go 同义硬错）。
-                if self.config.error_log_type == LogType::File {
-                    return Err(e);
-                }
-                at_warning(&LogError::HandlerCreate(format!("error logger init failed: {e}")));
-            },
+        if let Some(h) = error_handler {
+            if self.config.error_log_type == LogType::File {
+                outlets.push(Arc::new(GeneralOutlet {
+                    inner: Arc::new(ConsoleHandler::new(self.config.format)),
+                    format: self.config.format,
+                }));
+            }
+            outlets.push(Arc::new(GeneralOutlet {
+                inner: Arc::clone(&h),
+                format: self.config.format,
+            }));
+            channels
+                .register(Arc::new(HandlerSink { channel: Channel::General, inner: h }))
+                .expect("fresh per-activation registry: General 首注恒 Ok");
         }
         let generation = global_general_sink()
             .install(outlets, general_level_filter(self.config.error_log_level));
@@ -1168,16 +1324,14 @@ impl LogInstance {
         self.mask_entry(entry).format_with(self.config.format)
     }
 
-    /// General 行文本：改前双 handler 口径本就分叉，逐字保留——
-    /// Console 台面 = 掩码后裸 content（旧 ConsoleHandler 经 tracing 级别宏
-    /// 直印 content，无 `[i32]` 前缀、无视 format）；File 台面 =
-    /// `[i32] content`（旧 FileHandler `format_with`，Go `Message.String()`
-    /// 等价；json 时 to_json）。
+    /// General 行文本：Go `GeneralMessage.String()` 口径 `[<Severity>] <content>`
+    /// （GH #366），Console/File 同一消息体；时间戳前缀由 handler 按 format 补。
     fn general_line(&self, m: &GeneralMessage) -> String {
-        if self.config.error_log_type == LogType::File {
-            return self.mask_entry(&LogEntry::General(m.clone())).format_with(self.config.format);
-        }
-        mask_addresses(&m.content, self.mask4, self.mask6)
+        let masked = GeneralMessage {
+            severity: m.severity,
+            content: mask_addresses(&m.content, self.mask4, self.mask6),
+        };
+        LogEntry::General(masked).format_with(self.config.format)
     }
 
     /// 重启：close + start。
@@ -1277,6 +1431,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(m.format(), "from 1.1.1.1 accepted tcp:2.2.2.2:443 [direct]");
+
+        // GH #366：status 缺省 = Go AccessStatus 零值空串，不是 "unknown"
+        let m = AccessMessage {
+            from: "1.1.1.1".into(),
+            to: "tcp:2.2.2.2:443".into(),
+            ..Default::default()
+        };
+        assert_eq!(m.format(), "from 1.1.1.1  tcp:2.2.2.2:443");
     }
 
     /// json 格式（Rust 扩展，字段名对齐 Go AccessMessage 小写）。
@@ -1383,7 +1545,11 @@ mod tests {
         let path = dir.join("access.log");
         let _ = std::fs::remove_file(&path);
 
-        let h = FileHandler::new(path.to_string_lossy().into_owned());
+        let clock = Arc::new(MockClock::new());
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let h = FileHandler::new(path.to_string_lossy().into_owned())
+            .with_clock(clock_dyn)
+            .with_rotation_check_interval(Duration::from_secs(1));
         h.write_line(log::Level::Info, "xray", "[3] before-rotate");
         let before = std::fs::read_to_string(&path).unwrap();
         assert!(before.contains("before-rotate"));
@@ -1393,10 +1559,18 @@ mod tests {
         std::fs::rename(&path, &rotated).unwrap();
         std::fs::write(&path, b"").unwrap();
 
+        // GH #489：维护边界内不探测（无每行 metadata syscall），写仍落旧 fd。
+        h.write_line(log::Level::Info, "xray", "[3] within-window");
+        let rotated_content = std::fs::read_to_string(&rotated).unwrap();
+        assert!(rotated_content.contains("within-window"), "{rotated_content}");
+
+        // 越过检测上界后的下一行感知新 inode 并重开。
+        clock.advance(Duration::from_secs(1));
         h.write_line(log::Level::Info, "xray", "[3] after-rotate");
 
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(after.contains("after-rotate"), "new entry must land in new file: {after}");
+        assert!(!after.contains("within-window"), "window line belongs to old file: {after}");
         let rotated_content = std::fs::read_to_string(&rotated).unwrap();
         assert!(
             !rotated_content.contains("after-rotate"),
@@ -1405,6 +1579,56 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&rotated);
+    }
+
+    /// GH #371：Unix 新建日志 0600（预检/写入/轮转重开同助手），已有文件权限不动。
+    #[cfg(unix)]
+    #[test]
+    fn file_creation_uses_mode_0600_and_preserves_existing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("xray-log-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 预检路径创建 0600
+        let preflight = dir.join("preflight.log");
+        let creator = FileHandlerCreator;
+        let handler = creator
+            .create(
+                LogType::File,
+                &HandlerCreatorOptions {
+                    path: preflight.to_string_lossy().into_owned(),
+                    format: LogFormat::Console,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&preflight), 0o600, "preflight create must use 0600");
+        handler.write_line(log::Level::Info, "xray", "line");
+        assert_eq!(mode(&preflight), 0o600);
+
+        // 已有文件 0644 不被加宽/收紧
+        let existing = dir.join("existing.log");
+        std::fs::write(&existing, b"").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let h = FileHandler::new(existing.to_string_lossy().into_owned());
+        h.write_line(log::Level::Info, "xray", "line");
+        assert_eq!(mode(&existing), 0o644, "existing file permissions must be preserved");
+
+        // 轮转重开新建 replacement 同为 0600
+        let recreated = dir.join("recreated.log");
+        let rotated = dir.join("recreated.log.1");
+        let h = FileHandler::new(recreated.to_string_lossy().into_owned())
+            .with_rotation_check_interval(Duration::ZERO);
+        h.write_line(log::Level::Info, "xray", "first");
+        assert_eq!(mode(&recreated), 0o600);
+        std::fs::rename(&recreated, &rotated).unwrap();
+        h.write_line(log::Level::Info, "xray", "second");
+        assert_eq!(mode(&recreated), 0o600, "reopen create must use 0600");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1535,6 +1759,38 @@ mod tests {
         assert!(s.contains("watch out"));
     }
 
+    /// GH #366：Go `GeneralMessage.String()` = `[<Severity enum name>] <content>`。
+    #[test]
+    fn general_format_uses_go_severity_names() {
+        for (severity, name) in [
+            (SeverityLevel::Unknown, "Unknown"),
+            (SeverityLevel::Error, "Error"),
+            (SeverityLevel::Warning, "Warning"),
+            (SeverityLevel::Info, "Info"),
+            (SeverityLevel::Debug, "Debug"),
+            (SeverityLevel::Other(99), "99"),
+        ] {
+            let m = GeneralMessage { severity, content: "body".into() };
+            assert_eq!(m.format(), format!("[{name}] body"));
+        }
+    }
+
+    /// GH #366：Console 与 File 同用 Go 本地时间前缀（固定时钟/偏移）。
+    #[test]
+    fn console_handler_applies_go_local_timestamp_prefix() {
+        let clock = Arc::new(MockClock::new());
+        clock.advance(Duration::new(TS_UNIX_SECS, 500_000_000));
+        let h = ConsoleHandler::new(LogFormat::Console)
+            .with_clock(clock)
+            .with_local_offset(Arc::new(|_| 28_800));
+        assert_eq!(
+            h.timestamped_line("[Warning] body"),
+            "2026/06/16 04:30:05.500000 [Warning] body"
+        );
+        let json = ConsoleHandler::new(LogFormat::Json);
+        assert_eq!(json.timestamped_line("{\"a\":1}"), "{\"a\":1}");
+    }
+
     #[test]
     fn entry_format_dispatches() {
         let a = LogEntry::Access(AccessMessage::default());
@@ -1562,6 +1818,114 @@ mod tests {
         r.register(LogType::Console, Arc::new(NoneHandlerCreator)).unwrap();
         let err = r.register(LogType::Console, Arc::new(NoneHandlerCreator)).unwrap_err();
         assert!(matches!(err, LogError::DuplicateHandlerCreator(LogType::Console)));
+    }
+
+    /// GH #374：同一 Arc 重复注册幂等；显式 replace 对齐 Go 赋值语义；
+    /// 已取得的快照在 replace 后仍用旧代 creator。
+    #[test]
+    fn registry_replace_and_snapshot_semantics() {
+        let old_handler = CapturingHandler::new();
+        let old_capture = old_handler.clone();
+        let new_handler = CapturingHandler::new();
+        let new_capture = new_handler.clone();
+        let r = HandlerCreatorRegistry::new();
+        let old_creator: Arc<dyn HandlerCreator> = Arc::new(FixedCreator { handler: old_handler });
+        r.register(LogType::Console, Arc::clone(&old_creator)).unwrap();
+        let g1 = r.generation();
+        r.register(LogType::Console, old_creator).expect("same Arc re-register is idempotent");
+        assert_eq!(r.generation(), g1, "idempotent re-register must not bump generation");
+
+        let snapshot = r.snapshot();
+        r.replace(LogType::Console, Arc::new(FixedCreator { handler: new_handler }));
+        assert!(r.generation() > g1, "replace bumps generation");
+
+        snapshot
+            .create(LogType::Console, &HandlerCreatorOptions::default())
+            .unwrap()
+            .unwrap()
+            .write_line(log::Level::Info, "xray", "snapshot");
+        r.create(LogType::Console, &HandlerCreatorOptions::default()).unwrap().unwrap().write_line(
+            log::Level::Info,
+            "xray",
+            "current",
+        );
+        assert_eq!(old_capture.snapshot(), vec!["snapshot".to_string()]);
+        assert_eq!(new_capture.snapshot(), vec!["current".to_string()]);
+    }
+
+    /// GH #370：非 File 类型（Event/未注册 creator）错误同样 fail-fast。
+    #[test]
+    fn instance_start_propagates_non_file_creator_failure() {
+        let registry = HandlerCreatorRegistry::new();
+        register_default_creators(&registry).unwrap();
+        let cfg = LogConfig { access_log_type: LogType::Event, ..LogConfig::default() };
+        let inst = LogInstance::new(cfg).unwrap();
+        let err = inst.start(&registry).expect_err("Event access creator missing must fail");
+        assert!(matches!(err, LogError::NoHandlerCreator(LogType::Event)), "{err}");
+        assert!(!inst.is_active());
+
+        let cfg = LogConfig { error_log_type: LogType::Event, ..LogConfig::default() };
+        let inst = LogInstance::new(cfg).unwrap();
+        let err = inst.start(&registry).expect_err("Event error creator missing must fail");
+        assert!(matches!(err, LogError::NoHandlerCreator(LogType::Event)), "{err}");
+        assert!(!inst.is_active());
+    }
+
+    /// GH #370：error creator 失败时释放已创建的 access handler 且不发布状态。
+    #[test]
+    fn instance_start_rolls_back_first_handler_when_second_creator_fails() {
+        struct DropTrackingHandler {
+            drops: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Drop for DropTrackingHandler {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Relaxed);
+            }
+        }
+        impl LogHandler for DropTrackingHandler {
+            fn write_line(&self, _level: log::Level, _target: &str, _line: &str) {}
+        }
+        struct FailingCreator;
+        impl HandlerCreator for FailingCreator {
+            fn create(
+                &self,
+                _log_type: LogType,
+                _options: &HandlerCreatorOptions,
+            ) -> Result<Option<Arc<dyn LogHandler>>, LogError> {
+                Err(LogError::HandlerCreate("boom".into()))
+            }
+        }
+
+        struct DropTrackingCreator {
+            drops: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl HandlerCreator for DropTrackingCreator {
+            fn create(
+                &self,
+                _log_type: LogType,
+                _options: &HandlerCreatorOptions,
+            ) -> Result<Option<Arc<dyn LogHandler>>, LogError> {
+                Ok(Some(Arc::new(DropTrackingHandler { drops: Arc::clone(&self.drops) })))
+            }
+        }
+
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = HandlerCreatorRegistry::new();
+        registry
+            .register(LogType::Console, Arc::new(DropTrackingCreator { drops: Arc::clone(&drops) }))
+            .unwrap();
+        registry.register(LogType::File, Arc::new(FailingCreator)).unwrap();
+        let cfg = LogConfig {
+            access_log_type: LogType::Console,
+            error_log_type: LogType::File,
+            error_log_path: "unused-because-creator-fails".into(),
+            ..LogConfig::default()
+        };
+        let inst = LogInstance::new(cfg).unwrap();
+        let err = inst.start(&registry).expect_err("error creator failure must propagate");
+        assert!(format!("{err}").contains("boom"), "{err}");
+        assert!(!inst.is_active());
+        assert_eq!(drops.load(Relaxed), 1, "first candidate handler must be dropped");
     }
 
     #[test]
@@ -1701,6 +2065,7 @@ mod tests {
         let snap = h.clone();
         let r = HandlerCreatorRegistry::new();
         r.register(LogType::Console, Arc::new(FixedCreator { handler: h })).unwrap();
+        r.register(LogType::None, Arc::new(NoneHandlerCreator)).unwrap();
 
         let cfg = LogConfig {
             error_log_type: LogType::Console,
@@ -1723,6 +2088,7 @@ mod tests {
         let snap = h.clone();
         let r = HandlerCreatorRegistry::new();
         r.register(LogType::Console, Arc::new(FixedCreator { handler: h })).unwrap();
+        r.register(LogType::None, Arc::new(NoneHandlerCreator)).unwrap();
 
         let cfg = LogConfig {
             error_log_type: LogType::Console,
@@ -1747,6 +2113,7 @@ mod tests {
         let snap = h.clone();
         let r = HandlerCreatorRegistry::new();
         r.register(LogType::Console, Arc::new(FixedCreator { handler: h })).unwrap();
+        r.register(LogType::None, Arc::new(NoneHandlerCreator)).unwrap();
 
         let cfg = LogConfig {
             error_log_type: LogType::Console,
@@ -1773,6 +2140,7 @@ mod tests {
         let snap = h.clone();
         let r = HandlerCreatorRegistry::new();
         r.register(LogType::Console, Arc::new(FixedCreator { handler: h })).unwrap();
+        r.register(LogType::None, Arc::new(NoneHandlerCreator)).unwrap();
 
         let cfg = LogConfig {
             error_log_type: LogType::Console,
@@ -1885,7 +2253,7 @@ mod tests {
             vec![
                 ("xray.access".to_string(), "from 1.1.1.1 accepted tcp:2.2.2.2:443".to_string()),
                 ("xray.dns".to_string(), "got answer: d.io -> [9.9.9.9]".to_string()),
-                ("xray".to_string(), "G-CONTENT".to_string()),
+                ("xray".to_string(), "[Warning] G-CONTENT".to_string()),
             ],
             "三事件各进对应通道，target/行文本逐字 = 改前 ConsoleHandler 口径: {lines:?}"
         );
