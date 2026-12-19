@@ -85,11 +85,10 @@ impl QuicStream for QuinnQuicStream {
         Box::pin(std::future::poll_fn(move |cx| {
             let mut recv = self.recv.lock();
             match recv.poll_read(cx, buf) {
-                // quinn `poll_read` 返回 Ok(0) = 流结束（旧 async 版的 `Ok(None)`）。
-                std::task::Poll::Ready(Ok(0)) => std::task::Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "stream ended",
-                ))),
+                // quinn `poll_read` 返回 Ok(0) = 干净流结束（FIN，旧 async 版的
+                // `Ok(None)`）：按 QuicStream 约定原样返回 EOF，不得映射成错误——
+                // 错误会被 bridge 当真实 I/O 失败 abort 对向写腿，截断响应尾部
+                // （bd 2jxr8）。Reset/连接失败仍走下方错误分支。
                 std::task::Poll::Ready(Ok(n)) => std::task::Poll::Ready(Ok(n)),
                 std::task::Poll::Ready(Err(quinn::ReadError::Reset(code))) => {
                     std::task::Poll::Ready(Err(io::Error::new(
@@ -2168,6 +2167,84 @@ mod tests {
             QuinnQuicStream::new(c_send, c_recv, client.local_addr(), client.remote_addr());
         assert_eq!(stream.local_addr(), client.local_addr());
         assert_eq!(stream.remote_addr(), client.remote_addr());
+    }
+
+    /// bd 2jxr8：QUIC 干净 FIN（`poll_read` 返回 Ok(0)）必须按 EOF 传播——
+    /// `HysteriaConn` 读到 0 字节而不是 `UnexpectedEof` 错误（后者让 bridge 误判
+    /// 真实 I/O 错误并 abort 对向写腿，origin 响应尾部被截断）；stream reset 仍报错。
+    #[tokio::test]
+    async fn clean_fin_is_eof_and_reset_stays_error() {
+        use std::time::Duration;
+
+        use tokio::io::AsyncReadExt;
+
+        use crate::conn::{HysteriaConn, QuicStream};
+
+        ensure_crypto_provider();
+
+        // —— 干净 FIN：server 写尾部字节后 finish；client 读尽后必须 Ok(0) EOF ——
+        let (client, server, _ep) = make_loopback_conn_pair().await;
+        let (mut c_send, c_recv) = client.inner().open_bi().await.expect("open_bi");
+        // quinn open_bi 懒发帧：先写一字节让 server accept_bi 收到流。
+        c_send.write_all(b"x").await.expect("open stream");
+        let (mut s_send, _s_recv) =
+            tokio::time::timeout(Duration::from_secs(10), server.inner().accept_bi())
+                .await
+                .expect("accept_bi timeout")
+                .expect("accept_bi");
+        let tail = b"origin-close-tail-bytes";
+        s_send.write_all(tail).await.expect("server write tail");
+        s_send.finish().expect("server finish");
+
+        let qs: Arc<dyn QuicStream> = Arc::new(QuinnQuicStream::new(
+            c_send,
+            c_recv,
+            client.local_addr(),
+            client.remote_addr(),
+        ));
+        let isc =
+            Arc::new(InterStreamConn::new(qs, client.local_addr(), client.remote_addr(), false));
+        let mut conn = HysteriaConn::new(isc);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut got = vec![0u8; tail.len()];
+            conn.read_exact(&mut got).await.expect("read tail");
+            assert_eq!(&got, &tail[..], "FIN 前的尾部字节必须完整到达");
+            let mut eof = [0u8; 1];
+            assert_eq!(
+                conn.read(&mut eof).await.expect("clean FIN must be EOF, not error"),
+                0,
+                "clean FIN 必须映射为 EOF(0)，不得是 UnexpectedEof"
+            );
+        })
+        .await
+        .expect("clean FIN 读路径超时");
+
+        // —— reset：仍是错误（不得吞成 EOF） ——
+        let (client, server, _ep) = make_loopback_conn_pair().await;
+        let (mut c_send, c_recv) = client.inner().open_bi().await.expect("open_bi");
+        c_send.write_all(b"x").await.expect("open stream");
+        let (mut s_send, _s_recv) =
+            tokio::time::timeout(Duration::from_secs(10), server.inner().accept_bi())
+                .await
+                .expect("accept_bi timeout")
+                .expect("accept_bi");
+        s_send.write_all(b"partial").await.expect("write partial");
+        s_send.reset(quinn::VarInt::from_u32(7)).expect("reset stream");
+
+        let qs = QuinnQuicStream::new(c_send, c_recv, client.local_addr(), client.remote_addr());
+        let mut buf = [0u8; 32];
+        let err = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match qs.read(&mut buf).await {
+                    Ok(0) => panic!("reset 不得被当作干净 EOF"),
+                    Ok(_) => continue,
+                    Err(e) => break e,
+                }
+            }
+        })
+        .await
+        .expect("reset error 超时");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset, "reset 仍须是显式错误: {err:?}");
     }
 
     /// 集成测试：QuinnListenerFactory (server) ↔ QuinnHysteriaTransport (client) 全链路。
