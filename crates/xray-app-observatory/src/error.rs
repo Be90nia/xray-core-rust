@@ -37,6 +37,9 @@ pub enum ObservatoryError {
     #[error("failed to produce report")]
     FailedToProduceReport,
 
+    #[error("in-flight probes still running (incomplete): {active}")]
+    ProbesIncomplete { active: usize },
+
     #[error(transparent)]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }

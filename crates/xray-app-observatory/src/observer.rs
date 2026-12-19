@@ -8,17 +8,17 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Condvar},
     task::{Context, Poll},
     time::{Duration, UNIX_EPOCH},
 };
 
 use parking_lot::Mutex;
 use skeleton::clock::{Clock, SystemClock};
+use skeleton_infra::fx::{CancelSource, CancelToken, cancel_pair};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
-    sync::watch,
 };
 use xray_app_dispatcher::DefaultDispatcher;
 use xray_buf::{
@@ -82,6 +82,32 @@ pub trait ProbeExecutor: Send + Sync {
             },
             last_error_reason: result.last_error_reason,
         }
+    }
+
+    /// 可取消探测（GH #329/#433）：收到取消即返回 `None`（incomplete，不发布）。
+    ///
+    /// 默认实现只在阻塞 `probe` 前后检查取消态；会阻塞于 dial/TLS/读响应的
+    /// executor 必须覆写并在 I/O future 上竞速取消（`HttpProbeExecutor` /
+    /// `RealOutboundProbeExecutor` 已覆写）。
+    fn probe_with_cancel(&self, outbound_tag: &str, cancel: &CancelToken) -> Option<ProbeResult> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let result = self.probe(outbound_tag);
+        (!cancel.is_cancelled()).then_some(result)
+    }
+
+    /// 纳秒精度可取消探测（GH #329/#433）；取消语义同 [`Self::probe_with_cancel`]。
+    fn probe_nanos_with_cancel(
+        &self,
+        outbound_tag: &str,
+        cancel: &CancelToken,
+    ) -> Option<ProbeNanosResult> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let result = self.probe_nanos(outbound_tag);
+        (!cancel.is_cancelled()).then_some(result)
     }
 }
 
@@ -161,6 +187,121 @@ fn probe_with_panic_guard(executor: &dyn ProbeExecutor, tag: &str) -> ProbeResul
     }
 }
 
+/// 可取消探针的 panic 兜底：取消返回 `None`（incomplete，不发布）。
+fn probe_with_panic_guard_cancellable(
+    executor: &dyn ProbeExecutor,
+    tag: &str,
+    cancel: &CancelToken,
+) -> Option<ProbeResult> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        executor.probe_with_cancel(tag, cancel)
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            let reason = panic_payload_message(payload.as_ref());
+            tracing::warn!("observatory probe for outbound {tag} panicked: {reason}");
+            Some(ProbeResult {
+                alive: false,
+                delay: 0,
+                last_error_reason: format!("probe panicked: {reason}"),
+            })
+        },
+    }
+}
+
+/// 后台代际发布围栏：close/restart 递增代号后，旧代际结果（含 panic 兜底）
+/// 不再写 status 或发观测事件。持 `state` 锁完成「校验代号 + 发布」，与
+/// close 的代号递增严格串行。
+#[derive(Clone, Copy)]
+struct ProbeFence<'a> {
+    state: &'a Arc<Mutex<ObserverState>>,
+    generation: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_probe_result(
+    fence: Option<ProbeFence<'_>>,
+    status: &StatusStore,
+    clock: &dyn Clock,
+    observe: Option<&ObserveSink>,
+    peer_ref: &str,
+    dest_ref: &str,
+    tag: &str,
+    result: &ProbeResult,
+) -> bool {
+    if let Some(fence) = fence {
+        let g = fence.state.lock();
+        if !g.started || g.generation != fence.generation {
+            return false;
+        }
+        let now = unix_secs_of(clock);
+        emit_probe_event(observe, peer_ref, dest_ref, tag, result);
+        status.update_with_probe_result(tag, result, now);
+        return result.alive;
+    }
+    let now = unix_secs_of(clock);
+    emit_probe_event(observe, peer_ref, dest_ref, tag, result);
+    status.update_with_probe_result(tag, result, now);
+    result.alive
+}
+
+/// 在途后台 probe 的同步排空屏障（GH #433）：close 在返回前等待计数归零，
+/// 不依赖 tokio 调度（current_thread 运行时下同步 close 不会自锁）。
+pub(crate) struct ProbeDrain {
+    active: std::sync::Mutex<usize>,
+    idle: Condvar,
+}
+
+/// close 等待在途 probe 终止的上界；超时返回 [`ObservatoryError::ProbesIncomplete`]。
+pub(crate) const PROBE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+impl ProbeDrain {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self { active: std::sync::Mutex::new(0), idle: Condvar::new() })
+    }
+
+    pub(crate) fn enter(self: &Arc<Self>) -> ProbeDrainGuard {
+        *self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        ProbeDrainGuard { drain: Arc::clone(self) }
+    }
+
+    pub(crate) fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = SystemClock.now_instant() + timeout;
+        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active > 0 {
+            let now = SystemClock.now_instant();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .idle
+                .wait_timeout(active, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active = guard;
+        }
+        true
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        *self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+pub(crate) struct ProbeDrainGuard {
+    drain: Arc<ProbeDrain>,
+}
+
+impl Drop for ProbeDrainGuard {
+    fn drop(&mut self) {
+        let mut active =
+            self.drain.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.drain.idle.notify_all();
+        }
+    }
+}
+
 /// 并发档 in-flight 探测上限（GH #467）：一轮最多同时 32 个探测线程，超出按
 /// 波次分批。文档化的资源安全上限——Go goroutine 无此约束，OS 线程有。
 const MAX_CONCURRENT_PROBES: usize = 32;
@@ -202,6 +343,7 @@ fn fmt_timeout(d: Duration) -> String {
 /// 发布时机对齐 Go：并发 worker 完成即 `updateStatusForResult`（`observer.go:103-106`，
 /// GH #496），串行同理（`observer.go:88-95`）；时间戳取完成时 `time.Now().Unix()`
 /// （`observer.go:214`，GH #308）。
+#[allow(clippy::too_many_arguments, reason = "内部单轮探测助手：既有参数与生命周期/代际围栏并列")]
 fn probe_round_blocking(
     tags: &[String],
     executor: &dyn ProbeExecutor,
@@ -210,6 +352,8 @@ fn probe_round_blocking(
     clock: &dyn Clock,
     observe: Option<&ObserveSink>,
     probe_url: &str,
+    cancel: Option<&CancelToken>,
+    fence: Option<ProbeFence<'_>>,
 ) -> bool {
     let (peer, dest) = probe_peer_dest(probe_url);
     let peer_ref = peer.as_str();
@@ -221,16 +365,28 @@ fn probe_round_blocking(
         // 分批波次：每波 ≤ 上限个线程、join 完进下一波；单 tag 完成即发布的
         // 语义不变。上限是文档化的有意实现约束（resource-safe cap）。
         for chunk in tags.chunks(MAX_CONCURRENT_PROBES) {
-            any_alive |=
-                probe_chunk_blocking(chunk, executor, status, clock, observe, peer_ref, dest_ref);
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                break;
+            }
+            any_alive |= probe_chunk_blocking(
+                chunk, executor, status, clock, observe, peer_ref, dest_ref, cancel, fence,
+            );
         }
     } else {
         for tag in tags {
-            let result = probe_with_panic_guard(executor, tag);
-            any_alive |= result.alive;
-            let now = unix_secs_of(clock);
-            emit_probe_event(observe, peer_ref, dest_ref, tag, &result);
-            status.update_with_probe_result(tag, &result, now);
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                break;
+            }
+            let result = match cancel {
+                Some(c) => match probe_with_panic_guard_cancellable(executor, tag, c) {
+                    Some(result) => result,
+                    None => break,
+                },
+                None => probe_with_panic_guard(executor, tag),
+            };
+            any_alive |= commit_probe_result(
+                fence, status, clock, observe, peer_ref, dest_ref, tag, &result,
+            );
         }
     }
     any_alive
@@ -239,6 +395,7 @@ fn probe_round_blocking(
 /// 单波并发探测（≤ [`MAX_CONCURRENT_PROBES`] 个线程）：每 tag 一线程，完成即
 /// 发布（`observer.go:103-106`，GH #496）。worker 发布阶段 panic 不静默跳过
 /// （GH #495）。probe 自身 panic 由 [`probe_with_panic_guard`] 处理。
+#[allow(clippy::too_many_arguments, reason = "内部单波探测助手：既有参数与生命周期/代际围栏并列")]
 fn probe_chunk_blocking(
     chunk: &[String],
     executor: &dyn ProbeExecutor,
@@ -247,6 +404,8 @@ fn probe_chunk_blocking(
     observe: Option<&ObserveSink>,
     peer_ref: &str,
     dest_ref: &str,
+    cancel: Option<&CancelToken>,
+    fence: Option<ProbeFence<'_>>,
 ) -> bool {
     let mut any_alive = false;
     std::thread::scope(|s| {
@@ -255,11 +414,28 @@ fn probe_chunk_blocking(
             .map(|tag| {
                 let worker_tag = tag.clone();
                 let handle = s.spawn(move || {
-                    let result = probe_with_panic_guard(executor, &worker_tag);
-                    let now = unix_secs_of(clock);
-                    emit_probe_event(observe, peer_ref, dest_ref, &worker_tag, &result);
-                    status.update_with_probe_result(&worker_tag, &result, now);
-                    result.alive
+                    if cancel.is_some_and(|c| c.is_cancelled()) {
+                        return false;
+                    }
+                    let result = match cancel {
+                        Some(c) => {
+                            match probe_with_panic_guard_cancellable(executor, &worker_tag, c) {
+                                Some(result) => result,
+                                None => return false,
+                            }
+                        },
+                        None => probe_with_panic_guard(executor, &worker_tag),
+                    };
+                    commit_probe_result(
+                        fence,
+                        status,
+                        clock,
+                        observe,
+                        peer_ref,
+                        dest_ref,
+                        &worker_tag,
+                        &result,
+                    )
                 });
                 (tag.clone(), handle)
             })
@@ -277,9 +453,9 @@ fn probe_chunk_blocking(
                         delay: 0,
                         last_error_reason: format!("probe panicked: {reason}"),
                     };
-                    let now = unix_secs_of(clock);
-                    emit_probe_event(observe, peer_ref, dest_ref, &tag, &result);
-                    status.update_with_probe_result(&tag, &result, now);
+                    commit_probe_result(
+                        fence, status, clock, observe, peer_ref, dest_ref, &tag, &result,
+                    );
                 },
             }
         }
@@ -292,15 +468,29 @@ fn probe_chunk_blocking(
 /// 对应 Go `background()` 的 `finished.Done()` + `time.Sleep(sleepTime)`
 /// （`observer.go:92-95` / `115-117`）。biased 让 cancel 恒优先——否则 cancel
 /// 与 sleep 同时 ready 时会多 probe 一轮（close 语义破坏）。
-async fn wait_or_cancel(cancel_rx: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+async fn wait_or_cancel(cancel: &CancelToken, delay: Duration) -> bool {
+    if cancel.is_cancelled() {
+        return true;
+    }
     tokio::select! {
         biased;
-        changed = cancel_rx.changed() => {
-            let _ = changed; // 关闭或 sender drop 均退出
-            true
-        }
-        _ = tokio::time::sleep(delay) => false,
+        _ = cancel.cancelled() => true,
+        _ = tokio::time::sleep(delay) => cancel.is_cancelled(),
     }
+}
+
+/// 在 `state` 锁内校验代际并在同一临界区登记在途 probe（与 close 的代际
+/// 递增串行，close 不可能在返回后漏掉新登记的在途 probe）。
+fn enter_fenced_probe(
+    state: &Arc<Mutex<ObserverState>>,
+    drain: &Arc<ProbeDrain>,
+    generation: u64,
+) -> Option<ProbeDrainGuard> {
+    let g = state.lock();
+    if !g.started || g.generation != generation {
+        return None;
+    }
+    Some(drain.enter())
 }
 
 /// Observer：观察者编排类。
@@ -312,13 +502,16 @@ async fn wait_or_cancel(cancel_rx: &mut watch::Receiver<bool>, delay: Duration) 
 pub struct Observer {
     config: ObservatoryConfig,
     status: Arc<StatusStore>,
-    state: Mutex<ObserverState>,
+    /// 后台探测代际状态（`start`/`close` 与 probe 发布围栏共用同一把锁）。
+    state: Arc<Mutex<ObserverState>>,
+    /// 在途后台 probe 排空屏障（GH #433：close 返回前等待归零）。
+    drain: Arc<ProbeDrain>,
     /// P3-3 统一观测流出口：Some 时每条探测结果发 `xray_frame::observatory`
     /// 事件（xray_frame::observe::ObserveSink）；None = 零开销静默（缺省）。
     observe: Option<Arc<ObserveSink>>,
     /// 后台观察循环唯一托管口（bd t975 / 34nb2 ③）：component 域
     /// `ComponentScope`（组合包装 udf `FxScope`，域上限走
-    /// `domain_limits().component`）；协作停机仍走 cancel_rx（与 Go
+    /// `domain_limits().component`）；协作停机走 cancel token（与 Go
     /// Task.Close 语义一致）。
     fx: ComponentScope,
     /// 时间源契约（bd bf92）：status 时间戳走 `skeleton::clock`。生产
@@ -328,7 +521,9 @@ pub struct Observer {
 
 struct ObserverState {
     started: bool,
-    cancel_tx: Option<watch::Sender<bool>>,
+    /// 当前代际：每次 start/close 递增；旧代际 probe 结果被围栏丢弃。
+    generation: u64,
+    cancel: Option<CancelSource>,
 }
 
 impl Observer {
@@ -336,7 +531,12 @@ impl Observer {
         Self {
             config,
             status: Arc::new(StatusStore::new()),
-            state: Mutex::new(ObserverState { started: false, cancel_tx: None }),
+            state: Arc::new(Mutex::new(ObserverState {
+                started: false,
+                generation: 0,
+                cancel: None,
+            })),
+            drain: ProbeDrain::new(),
             observe: None,
             fx: ComponentScope::new("xray_app_observatory::observer"),
             clock: Arc::new(SystemClock),
@@ -398,10 +598,16 @@ impl Observer {
         // 任何状态突变——不再钳 0 / `as u64` cast 成巨型 sleep。0 → 10s 默认
         // 的解析仍走 validated_probe_interval_nanos（GH #512 单位 = ns）。
         let interval_ns = self.config.validated_probe_interval_nanos()?;
+        // GH #433：上一代 probe 尚未终端前不得开新代际（避免新旧轮重叠）。
+        let active = self.drain.active();
+        if active > 0 {
+            return Err(ObservatoryError::ProbesIncomplete { active });
+        }
+        let generation = g.generation.wrapping_add(1);
+        let (cancel_src, cancel_token) = cancel_pair();
         g.started = true;
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        g.cancel_tx = Some(cancel_tx);
+        g.generation = generation;
+        g.cancel = Some(cancel_src);
         drop(g);
 
         let subject_selector = self.config.subject_selector.clone();
@@ -412,19 +618,30 @@ impl Observer {
         let fx = self.fx.clone();
         let clock = Arc::clone(&self.clock);
         let interval = Duration::from_nanos(interval_ns);
-        // 闸关不可达：内部 scope 无 close 调用（停机走 cancel_rx 协作退出）；
+        let state = Arc::clone(&self.state);
+        let drain = Arc::clone(&self.drain);
+        let loop_token = cancel_token.clone();
+        // 闸关不可达：内部 scope 无 close 调用（停机走 cancel token 协作退出）；
         // 容量拒发 = typed Err（不再 expect，让拒绝可见，34nb2）。
         let spawned = fx.spawn(async move {
-            let mut cancel_rx = cancel_rx;
             'probe_loop: loop {
+                if loop_token.is_cancelled() {
+                    break;
+                }
                 let tags = match selector.select(&subject_selector) {
                     Ok(tags) => {
+                        // 与 close/restart 串行：清理也在 state 锁内做代际校验。
+                        let g = state.lock();
+                        if !g.started || g.generation != generation {
+                            break;
+                        }
                         status.clear_removed(&tags);
+                        drop(g);
                         tags
                     },
                     Err(e) => {
                         at_error(&e);
-                        if wait_or_cancel(&mut cancel_rx, interval).await {
+                        if wait_or_cancel(&loop_token, interval).await {
                             break;
                         }
                         continue;
@@ -435,7 +652,7 @@ impl Observer {
                     // Go observer.go:88-95 串行调度：sort 后逐 outbound probe →
                     // 完成即 update → 每个 outbound 后 sleep interval（GH #308）。
                     if tags.is_empty() {
-                        if wait_or_cancel(&mut cancel_rx, interval).await {
+                        if wait_or_cancel(&loop_token, interval).await {
                             break;
                         }
                         continue;
@@ -443,8 +660,15 @@ impl Observer {
                     let mut sorted = tags;
                     sorted.sort();
                     let delay = interval;
-                    let mut any_alive = false;
                     for tag in sorted {
+                        if loop_token.is_cancelled() {
+                            break 'probe_loop;
+                        }
+                        // 在 state 锁内校验代际并登记在途 probe：close 递增代际
+                        // 后不可能漏掉新登记的 probe，也不会在返回后发起新 probe。
+                        let Some(guard) = enter_fenced_probe(&state, &drain, generation) else {
+                            break 'probe_loop;
+                        };
                         // 4j5m：probe 是同步阻塞契约，走 spawn_blocking 不占用
                         // runtime worker；单 tag 完成即发布（Go observer.go:90-91）。
                         let exec = executor.clone();
@@ -453,7 +677,11 @@ impl Observer {
                         let url = probe_url.clone();
                         let worker_tag = tag.clone();
                         let clk = Arc::clone(&clock);
+                        let token = loop_token.clone();
+                        let st_ctx = Arc::clone(&state);
                         let alive = tokio::task::spawn_blocking(move || {
+                            let _guard = guard;
+                            let fence = ProbeFence { state: &st_ctx, generation };
                             probe_round_blocking(
                                 std::slice::from_ref(&worker_tag),
                                 exec.as_ref(),
@@ -462,6 +690,8 @@ impl Observer {
                                 clk.as_ref(),
                                 ob.as_deref(),
                                 &url,
+                                Some(&token),
+                                Some(fence),
                             )
                         })
                         .await
@@ -472,22 +702,31 @@ impl Observer {
                             );
                             let result =
                                 ProbeResult { alive: false, delay: 0, last_error_reason: reason };
+                            let g = state.lock();
+                            if !g.started || g.generation != generation {
+                                return false;
+                            }
                             let now = unix_secs_of(clock.as_ref());
                             let (peer, dest) = probe_peer_dest(&probe_url);
                             emit_probe_event(observe.as_deref(), &peer, &dest, &tag, &result);
                             status.update_with_probe_result(&tag, &result, now);
                             false
                         });
-                        any_alive |= alive;
+                        let _ = alive;
                         // Go observer.go:87-95：完成检查后按本 outbound 间隔 sleep。
-                        if wait_or_cancel(&mut cancel_rx, delay).await {
+                        if wait_or_cancel(&loop_token, delay).await {
                             break 'probe_loop;
                         }
                     }
-                    let _ = any_alive;
                     continue;
                 }
 
+                if loop_token.is_cancelled() {
+                    break;
+                }
+                let Some(guard) = enter_fenced_probe(&state, &drain, generation) else {
+                    break;
+                };
                 // 4j5m：probe 是同步阻塞契约（内部自建线程 + 独立 runtime）。
                 // 此前逐 tag 串行直调，async task 所在的线程会被 probe 阻塞；
                 // 走 spawn_blocking 后 runtime worker 不被占用。
@@ -496,7 +735,11 @@ impl Observer {
                 let ob = observe.clone();
                 let url = probe_url.clone();
                 let clk = Arc::clone(&clock);
+                let token = loop_token.clone();
+                let st_ctx = Arc::clone(&state);
                 let any_alive = tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    let fence = ProbeFence { state: &st_ctx, generation };
                     probe_round_blocking(
                         &tags,
                         exec.as_ref(),
@@ -505,6 +748,8 @@ impl Observer {
                         clk.as_ref(),
                         ob.as_deref(),
                         &url,
+                        Some(&token),
+                        Some(fence),
                     )
                 })
                 .await
@@ -513,13 +758,18 @@ impl Observer {
                     false
                 });
                 let _ = any_alive;
-                if wait_or_cancel(&mut cancel_rx, interval).await {
+                if wait_or_cancel(&loop_token, interval).await {
                     break;
                 }
             }
         });
         if let Err(err) = spawned {
-            self.state.lock().started = false;
+            let mut g = self.state.lock();
+            g.started = false;
+            g.generation = g.generation.wrapping_add(1);
+            if let Some(src) = g.cancel.take() {
+                src.cancel();
+            }
             return Err(ObservatoryError::Other(Box::from(format!(
                 "observatory background spawn rejected: {err}"
             ))));
@@ -534,14 +784,22 @@ impl Observer {
     /// 循环留一条，无界增长。这里收一次（panic/abort 由 `ComponentScope::reap`
     /// 内部落日志出声）。
     pub fn close(&self) -> Result<(), ObservatoryError> {
-        let mut g = self.state.lock();
-        if let Some(tx) = g.cancel_tx.take() {
-            let _ = tx.send(true);
+        let cancel = {
+            let mut g = self.state.lock();
+            g.started = false;
+            // 递增代际：已入队的旧 probe 迟到结果被发布围栏拒绝。
+            g.generation = g.generation.wrapping_add(1);
+            g.cancel.take()
+        };
+        if let Some(src) = cancel {
+            src.cancel();
         }
-        g.started = false;
-        drop(g);
+        // GH #433：返回前取消并排空在途 probe（同步等待 OS blocking worker
+        // 终止，不依赖 tokio 调度器推进；current_thread 运行时下亦可安全调用）。
+        let drained = self.drain.wait_idle(PROBE_DRAIN_TIMEOUT);
+        let active = self.drain.active();
         self.fx.reap();
-        Ok(())
+        if drained { Ok(()) } else { Err(ObservatoryError::ProbesIncomplete { active }) }
     }
 
     pub fn is_started(&self) -> bool {
@@ -585,6 +843,8 @@ impl Observer {
             self.clock.as_ref(),
             self.observe.as_deref(),
             self.config.effective_probe_url(),
+            None,
+            None,
         );
     }
 
@@ -690,9 +950,153 @@ impl ProbeExecutor for CountingProbeExecutor {
     }
 }
 
+/// 测试用可控闸门 probe（GH #329/#433）：阻塞到取消或测试放行，用于确定性
+/// 断言「close 返回前取消并排空在途 probe」，不靠 sleep 赌时序。
+#[cfg(test)]
+pub(crate) struct GateProbe {
+    started: std::sync::atomic::AtomicUsize,
+    cancelled: std::sync::atomic::AtomicUsize,
+    finished: std::sync::atomic::AtomicUsize,
+    release_tx: tokio::sync::watch::Sender<bool>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+    nanos: i64,
+    return_on_cancel: bool,
+}
+
+#[cfg(test)]
+impl GateProbe {
+    pub(crate) fn new() -> Arc<Self> {
+        Self::with(5_000_000, false)
+    }
+
+    /// 取消时仍返回结果（模拟取消竞态中已完成的 probe），用于代际围栏断言。
+    pub(crate) fn returning_on_cancel(nanos: i64) -> Arc<Self> {
+        Self::with(nanos, true)
+    }
+
+    fn with(nanos: i64, return_on_cancel: bool) -> Arc<Self> {
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        Arc::new(Self {
+            started: std::sync::atomic::AtomicUsize::new(0),
+            cancelled: std::sync::atomic::AtomicUsize::new(0),
+            finished: std::sync::atomic::AtomicUsize::new(0),
+            release_tx,
+            release_rx,
+            nanos,
+            return_on_cancel,
+        })
+    }
+
+    pub(crate) fn release(&self) {
+        let _ = self.release_tx.send(true);
+    }
+
+    pub(crate) fn started(&self) -> usize {
+        self.started.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn cancelled(&self) -> usize {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn finished(&self) -> usize {
+        self.finished.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.block_on(fut),
+            Err(_) => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test probe runtime");
+                rt.block_on(fut)
+            },
+        }
+    }
+
+    /// true = 被取消；false = 测试放行。
+    fn wait(&self, cancel: Option<&CancelToken>) -> bool {
+        self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut release = self.release_rx.clone();
+        let cancelled = Self::block_on(async move {
+            let released = async {
+                let _ = release.wait_for(|v| *v).await;
+            };
+            match cancel {
+                Some(token) => tokio::select! {
+                    biased;
+                    _ = token.cancelled() => true,
+                    _ = released => false,
+                },
+                None => {
+                    released.await;
+                    false
+                },
+            }
+        });
+        if cancelled {
+            self.cancelled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        cancelled
+    }
+
+    fn probe_result(&self) -> ProbeResult {
+        ProbeResult { alive: true, delay: self.nanos / 1_000_000, last_error_reason: String::new() }
+    }
+
+    fn probe_nanos_result(&self) -> ProbeNanosResult {
+        ProbeNanosResult {
+            alive: true,
+            duration_nanos: self.nanos,
+            last_error_reason: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl ProbeExecutor for GateProbe {
+    fn probe(&self, _tag: &str) -> ProbeResult {
+        let _ = self.wait(None);
+        self.probe_result()
+    }
+
+    fn probe_nanos(&self, _tag: &str) -> ProbeNanosResult {
+        let _ = self.wait(None);
+        self.probe_nanos_result()
+    }
+
+    fn probe_with_cancel(&self, _tag: &str, cancel: &CancelToken) -> Option<ProbeResult> {
+        let cancelled = self.wait(Some(cancel));
+        if cancelled && !self.return_on_cancel { None } else { Some(self.probe_result()) }
+    }
+
+    fn probe_nanos_with_cancel(
+        &self,
+        _tag: &str,
+        cancel: &CancelToken,
+    ) -> Option<ProbeNanosResult> {
+        let cancelled = self.wait(Some(cancel));
+        if cancelled && !self.return_on_cancel { None } else { Some(self.probe_nanos_result()) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn yield_until_async(mut cond: impl FnMut() -> bool) {
+        for _ in 0..100_000 {
+            if cond() {
+                return;
+            }
+            tokio::task::yield_now().await;
+            std::thread::yield_now();
+        }
+        assert!(cond(), "condition not reached within yield budget");
+    }
 
     fn cfg_with_selector(tags: &[&str]) -> ObservatoryConfig {
         ObservatoryConfig {
@@ -876,6 +1280,140 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("probe round {n} never completed");
+    }
+
+    /// GH #433：close 必须取消并排空在途 probe 后才能返回；取消的 probe 不得发布状态。
+    #[tokio::test]
+    async fn close_cancels_and_drains_inflight_probe_before_return() {
+        let o = Observer::new(fast_cfg());
+        let probe = GateProbe::new();
+        let exec: Arc<dyn ProbeExecutor> = probe.clone();
+        o.start(Arc::new(NoopOutboundSelector::new(vec!["a".into()])), exec).unwrap();
+        yield_until_async(|| probe.started() >= 1).await;
+
+        let result = o.close();
+        let finished = probe.finished();
+        let cancelled = probe.cancelled();
+        probe.release(); // RED 清理：旧实现不取消时放行阻塞探测
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(result.is_ok(), "close must drain cancellable probe: {result:?}");
+        assert!(cancelled >= 1, "close must cancel the in-flight probe");
+        assert!(finished >= 1, "close must await probe termination before returning");
+        assert!(o.get_observation().status.is_empty(), "cancelled probe must not publish status");
+    }
+
+    /// GH #433：阻塞在响应读取上的真实 HTTP probe 必须被 close 中断并排空。
+    #[tokio::test]
+    async fn close_interrupts_blocked_http_response_read() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local server");
+        let addr = listener.local_addr().expect("local addr");
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "测试：本地阻塞 HTTP 服务器 OS 线程，无 PluginContext 可穿"
+        )]
+        let server = std::thread::spawn(move || {
+            let Ok((_sock, _)) = listener.accept() else { return };
+            let _ = accepted_tx.send(());
+            // 保持连接且不写响应：客户端阻塞在响应读，直到 close 取消。
+            let _ = done_rx.recv();
+        });
+        let url = format!("http://{addr}/generate_204");
+        let cfg = ObservatoryConfig {
+            subject_selector: vec!["a".into()],
+            probe_interval: 50_000_000,
+            probe_url: url.clone(),
+            ..Default::default()
+        };
+        let o = Observer::new(cfg);
+        let exec: Arc<dyn ProbeExecutor> =
+            Arc::new(HttpProbeExecutor::new(url, "GET", Duration::from_secs(5)));
+        o.start(Arc::new(NoopOutboundSelector::new(vec!["a".into()])), exec).unwrap();
+        let deadline = SystemClock.now_instant() + Duration::from_secs(5);
+        loop {
+            if accepted_rx.try_recv().is_ok() {
+                break;
+            }
+            assert!(SystemClock.now_instant() < deadline, "probe did not connect to local server");
+            tokio::task::yield_now().await;
+            std::thread::yield_now();
+        }
+
+        let result = o.close();
+        let _ = done_tx.send(());
+        let _ = server.join();
+        assert!(result.is_ok(), "close must interrupt blocked response read: {result:?}");
+        assert!(
+            o.get_observation().status.is_empty(),
+            "interrupted HTTP probe must not publish status"
+        );
+    }
+
+    /// GH #433：旧代际 probe 迟到完成也不得覆盖 close/restart 后的新代际状态。
+    #[tokio::test]
+    async fn old_generation_probe_result_does_not_overwrite_restarted_status() {
+        let o = Observer::new(fast_cfg());
+        let old_probe = GateProbe::returning_on_cancel(999_000_000);
+        let old_exec: Arc<dyn ProbeExecutor> = old_probe.clone();
+        o.start(Arc::new(NoopOutboundSelector::new(vec!["a".into()])), old_exec).unwrap();
+        yield_until_async(|| old_probe.started() >= 1).await;
+
+        let close_result = o.close();
+        old_probe.release();
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(close_result.is_ok(), "close must drain cancellable probe: {close_result:?}");
+        assert!(
+            o.get_observation().status.is_empty(),
+            "old generation result must not publish after close"
+        );
+
+        let new_probe = Arc::new(FixedProbeExecutor::new().with_result(
+            "a",
+            ProbeResult { alive: true, delay: 7, last_error_reason: String::new() },
+        ));
+        let new_exec: Arc<dyn ProbeExecutor> = new_probe;
+        o.start(Arc::new(NoopOutboundSelector::new(vec!["a".into()])), new_exec).unwrap();
+        yield_until_async(|| o.get_observation().status.iter().any(|s| s.outbound_tag == "a"))
+            .await;
+        let observed = o.get_observation();
+        let a = observed
+            .status
+            .iter()
+            .find(|s| s.outbound_tag == "a")
+            .expect("new generation status must be published");
+        assert!(a.alive);
+        assert_eq!(a.delay, 7, "stale 999ms result must not overwrite the new generation");
+        o.close().unwrap();
+    }
+
+    /// GH #433：重复 close/restart 每次取消并排空在途 probe，不泄漏 probe 任务。
+    #[tokio::test]
+    async fn repeated_close_restart_drains_inflight_probes() {
+        let o = Observer::new(fast_cfg());
+        for _ in 0..3 {
+            let probe = GateProbe::new();
+            let exec: Arc<dyn ProbeExecutor> = probe.clone();
+            o.start(Arc::new(NoopOutboundSelector::new(vec!["a".into()])), exec).unwrap();
+            yield_until_async(|| probe.started() >= 1).await;
+
+            let result = o.close();
+            probe.release();
+            assert!(result.is_ok(), "close must drain probe: {result:?}");
+            assert_eq!(
+                probe.finished(),
+                probe.started(),
+                "every started probe must terminate before close returns"
+            );
+            yield_until_async(|| o.fx.in_flight() == 0).await;
+            o.fx.reap();
+        }
+        assert_eq!(o.fx.in_flight(), 0, "repeated close/restart must leave no probe tasks");
     }
 
     #[test]
@@ -2034,6 +2572,30 @@ impl HttpProbeExecutor {
     fn run_probe(&self, outbound_tag: &str) -> Result<Duration, String> {
         drive_probe_future(async { self.probe_async(outbound_tag).await }).and_then(|r| r)
     }
+
+    /// 可取消探测：dial / TLS handshake / 请求写 / 响应读整个 future 与取消
+    /// 令牌竞速，取消即 drop（关闭 socket，中断阻塞 I/O）返回 `None`。
+    fn run_probe_cancellable(
+        &self,
+        outbound_tag: &str,
+        cancel: &CancelToken,
+    ) -> Option<Result<Duration, String>> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let token = cancel.clone();
+        match drive_probe_future(async move {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => None,
+                result = self.probe_async(outbound_tag) => Some(result),
+            }
+        }) {
+            Ok(Some(result)) => Some(result),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
 }
 
 impl ProbeExecutor for HttpProbeExecutor {
@@ -2058,6 +2620,36 @@ impl ProbeExecutor for HttpProbeExecutor {
             Err(reason) => {
                 ProbeNanosResult { alive: false, duration_nanos: 0, last_error_reason: reason }
             },
+        }
+    }
+
+    fn probe_with_cancel(&self, outbound_tag: &str, cancel: &CancelToken) -> Option<ProbeResult> {
+        match self.run_probe_cancellable(outbound_tag, cancel)? {
+            Ok(duration) => Some(ProbeResult {
+                alive: true,
+                delay: duration.as_millis() as i64,
+                last_error_reason: String::new(),
+            }),
+            Err(reason) => Some(ProbeResult { alive: false, delay: 0, last_error_reason: reason }),
+        }
+    }
+
+    fn probe_nanos_with_cancel(
+        &self,
+        outbound_tag: &str,
+        cancel: &CancelToken,
+    ) -> Option<ProbeNanosResult> {
+        match self.run_probe_cancellable(outbound_tag, cancel)? {
+            Ok(duration) => Some(ProbeNanosResult {
+                alive: true,
+                duration_nanos: duration_nanos_i64(duration),
+                last_error_reason: String::new(),
+            }),
+            Err(reason) => Some(ProbeNanosResult {
+                alive: false,
+                duration_nanos: 0,
+                last_error_reason: reason,
+            }),
         }
     }
 }
@@ -2865,29 +3457,48 @@ impl RealOutboundProbeExecutor {
 impl RealOutboundProbeExecutor {
     /// 探测并返回纳秒精度结果（GH #460）；`probe`/`probe_nanos` 共用此实现。
     fn probe_nanos_result(&self, outbound_tag: &str) -> ProbeNanosResult {
+        self.probe_nanos_result_with_cancel(outbound_tag, None).unwrap_or_else(|| {
+            ProbeNanosResult {
+                alive: false,
+                duration_nanos: 0,
+                last_error_reason: format!("outbound '{outbound_tag}' probe cancelled"),
+            }
+        })
+    }
+
+    /// 可取消版本（GH #329/#433）：取消返回 `None`；取消竞速覆盖 dispatch 后的
+    /// TLS/TCP 握手、请求写与响应读（drop future 关闭连接，中断阻塞 I/O）。
+    fn probe_nanos_result_with_cancel(
+        &self,
+        outbound_tag: &str,
+        cancel: Option<CancelToken>,
+    ) -> Option<ProbeNanosResult> {
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return None;
+        }
         if self.probe_url.is_empty() {
-            return ProbeNanosResult {
+            return Some(ProbeNanosResult {
                 alive: false,
                 duration_nanos: 0,
                 last_error_reason: "probe url is empty".into(),
-            };
+            });
         }
         // GH #465：method 在 dispatch/拨号前校验（Go `http.NewRequest` 的 token 检查）。
         if let Err(e) = validate_http_method(&self.method) {
-            return ProbeNanosResult {
+            return Some(ProbeNanosResult {
                 alive: false,
                 duration_nanos: 0,
                 last_error_reason: format!("outbound '{outbound_tag}' probe failed: {e}"),
-            };
+            });
         }
         let url = match parse_probe_url(&self.probe_url) {
             Ok(url) => url,
             Err(e) => {
-                return ProbeNanosResult {
+                return Some(ProbeNanosResult {
                     alive: false,
                     duration_nanos: 0,
                     last_error_reason: format!("parse probe url: {e}"),
-                };
+                });
             },
         };
 
@@ -2913,7 +3524,7 @@ impl RealOutboundProbeExecutor {
         // 临时 current-thread runtime）。
         let clock = Arc::clone(&self.clock);
         let tag_err = tag.clone();
-        drive_probe_future(async move {
+        let fut = async move {
             // 713x6：探测起点取自注入时钟（经 from_std 桥入 tokio 预算面，语义不变）。
             let start = clock.now_instant();
             let deadline = tokio::time::Instant::from_std(start) + timeout;
@@ -2984,12 +3595,26 @@ impl RealOutboundProbeExecutor {
                     last_error_reason: format!("outbound '{tag}' probe failed: {reason}"),
                 },
             }
-        })
-        .unwrap_or_else(|e| ProbeNanosResult {
-            alive: false,
-            duration_nanos: 0,
-            last_error_reason: format!("outbound '{tag_err}': {e}"),
-        })
+        };
+        let outcome = match cancel {
+            Some(token) => drive_probe_future(async move {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => None,
+                    result = fut => Some(result),
+                }
+            }),
+            None => drive_probe_future(async move { Some(fut.await) }),
+        };
+        match outcome {
+            Ok(Some(result)) => Some(result),
+            Ok(None) => None,
+            Err(e) => Some(ProbeNanosResult {
+                alive: false,
+                duration_nanos: 0,
+                last_error_reason: format!("outbound '{tag_err}': {e}"),
+            }),
+        }
     }
 }
 
@@ -3024,6 +3649,23 @@ impl ProbeExecutor for RealOutboundProbeExecutor {
 
     fn probe_nanos(&self, outbound_tag: &str) -> ProbeNanosResult {
         self.probe_nanos_result(outbound_tag)
+    }
+
+    fn probe_with_cancel(&self, outbound_tag: &str, cancel: &CancelToken) -> Option<ProbeResult> {
+        let result = self.probe_nanos_result_with_cancel(outbound_tag, Some(cancel.clone()))?;
+        Some(ProbeResult {
+            alive: result.alive,
+            delay: result.duration_nanos / 1_000_000,
+            last_error_reason: result.last_error_reason,
+        })
+    }
+
+    fn probe_nanos_with_cancel(
+        &self,
+        outbound_tag: &str,
+        cancel: &CancelToken,
+    ) -> Option<ProbeNanosResult> {
+        self.probe_nanos_result_with_cancel(outbound_tag, Some(cancel.clone()))
     }
 }
 

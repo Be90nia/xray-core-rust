@@ -187,6 +187,10 @@ impl InflightBudget {
     /// `bytes` 全额归还，账面终归零）。该机制为本仓原生设计（Go 上游无 in-flight
     /// 预算对应物），`cur == 0` 逃逸语义是刻意设定，**不是 Go 对拍偏差**。诊断口诀：
     /// 峰值超容量先查本分支（探针场景 E 即测该交界），再查泄漏。
+    ///
+    /// shortcut (bd pnwer): CAS 占账无 FIFO barging——预算 ≤ 单块时新到者可一直
+    /// 抢赢已登记等待者（后手完全饥饿由先手顺序决定）。生产比例（4MiB/512KiB=8 槽）
+    /// 实测 0 等待不构成缺陷；出现 ≤1 槽预算或公平调度需求时改本方法调度语义。
     fn try_take(&self, bytes: usize) -> bool {
         let Ok(prev) = self.used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             // 单块超预算永不阻塞（预算软上界，堵死 = 连接挂死）：只在本来空账
