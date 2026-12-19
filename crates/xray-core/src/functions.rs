@@ -872,7 +872,7 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
             .map_err(|e| ProxymanError::ListenSocketFailed(e.to_string()))?;
         if started.is_empty() {
             // 无监听端口的入站（API 语义下等于什么都没起）——不静默成功。
-            let _ = self.inbounds.remove_inbound(&ib.tag);
+            let _ = self.inbounds.remove_inbound(&ib.tag).await;
             return Err(ProxymanError::ListenSocketFailed(format!(
                 "inbound `{}` ({}) has no listen port",
                 ib.tag, ib.entry.kind
@@ -886,7 +886,8 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
         &self,
         req: RemoveInboundRequest,
     ) -> Result<RemoveInboundResponse, ProxymanError> {
-        self.inbounds.remove_inbound(&req.tag)?;
+        // GH #369 Go parity：RemoveHandler 返回前 listener 已关 + arm 已排空。
+        self.inbounds.remove_inbound(&req.tag).await?;
         tracing::info!(tag = %req.tag, "commander: inbound removed via gRPC");
         Ok(RemoveInboundResponse {})
     }
