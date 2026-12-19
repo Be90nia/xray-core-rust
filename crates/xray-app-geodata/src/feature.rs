@@ -36,7 +36,7 @@ pub struct GeodataFeature {
     scheduler: Arc<dyn Scheduler>,
     downloader: Arc<dyn AssetDownloader>,
     reloader: Arc<dyn GeodataReloader>,
-    load_pool: GeodataLoadPool,
+    load_pool: Arc<GeodataLoadPool>,
 }
 
 impl GeodataFeature {
@@ -54,7 +54,7 @@ impl GeodataFeature {
             scheduler,
             downloader,
             reloader,
-            load_pool: GeodataLoadPool::from_env(),
+            load_pool: Arc::new(GeodataLoadPool::from_env()),
         }
     }
 
@@ -65,7 +65,7 @@ impl GeodataFeature {
 
     /// 互喂池句柄（启动期 geodata 加载/低频更新专用；数据面 IO 禁入）。
     pub fn load_pool(&self) -> &GeodataLoadPool {
-        &self.load_pool
+        self.load_pool.as_ref()
     }
 
     /// 注入 Dispatcher 背书的资产拨号器（GH #409；Go `newClient` 的
@@ -105,8 +105,15 @@ impl Feature for GeodataFeature {
         let instance = Arc::clone(&self.instance);
         let downloader = Arc::clone(&self.downloader);
         let reloader = Arc::clone(&self.reloader);
+        let pool = Arc::clone(&self.load_pool);
         let callback = Box::new(move || {
-            let _ = instance.execute(downloader.as_ref(), reloader.as_ref());
+            // GH #417/#722：错误在更新路径按阶段记录（download=Info，reload=Error）；
+            // 生产更新走已装配的 GeodataLoadPool。
+            let _ = instance.execute_with_pool(
+                Arc::clone(&downloader),
+                reloader.as_ref(),
+                pool.as_ref(),
+            );
         });
         self.instance
             .start_with_callback(self.scheduler.as_ref(), callback)
@@ -118,7 +125,11 @@ impl Feature for GeodataFeature {
         self.downloader.cancel_in_flight();
         self.instance
             .close()
-            .map_err(|e| FeatureError::CloseFailed { name: "geodata", message: e.to_string() })
+            .map_err(|e| FeatureError::CloseFailed { name: "geodata", message: e.to_string() })?;
+        // GH #390/#722：instance.close 已封回调准入并 join 调度 worker；
+        // 随后关闭并 join 解码/下载池，返回即无残留 worker。
+        self.load_pool.shutdown_join();
+        Ok(())
     }
 }
 
@@ -320,5 +331,150 @@ mod tests {
     #[test]
     fn feature_is_send_sync() {
         _assert_send_sync::<GeodataFeature>();
+    }
+
+    /// GH #722：生产更新路径真的走 GeodataLoadPool（回调触发后池已建），
+    /// 且 close 会 shutdown_join 池（之后 submit 拒绝）。
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试 unique_dir 取时保持原语义（测试断言不得改语义）"
+    )]
+    fn production_update_uses_load_pool_and_close_joins_it() {
+        use std::io::Write as _;
+
+        struct FileDownloader(std::path::PathBuf);
+        impl AssetDownloader for FileDownloader {
+            fn download_to(
+                &self,
+                url: &str,
+                temp: &std::path::Path,
+            ) -> std::result::Result<(), GeodataError> {
+                let mut f = std::fs::OpenOptions::new().append(true).open(temp).unwrap();
+                f.write_all(url.as_bytes()).unwrap();
+                Ok(())
+            }
+
+            fn resolve_target(
+                &self,
+                file: &str,
+            ) -> std::result::Result<std::path::PathBuf, GeodataError> {
+                Ok(self.0.join(file))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "xray-geodata-feature-pool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scheduler: Arc<CallbackCapturingScheduler> = CallbackCapturingScheduler::new();
+        let reload_count = Arc::new(AtomicUsize::new(0));
+        let downloader: Arc<dyn AssetDownloader> = Arc::new(FileDownloader(dir.clone()));
+        let reloader: Arc<dyn GeodataReloader> =
+            Arc::new(CountingReloader(Arc::clone(&reload_count)));
+        let feature = GeodataFeature::new(
+            GeodataConfig {
+                cron: "* * * * *".into(),
+                assets: vec![
+                    crate::config::GeodataAsset { url: "one".into(), file: "one.dat".into() },
+                    crate::config::GeodataAsset { url: "two".into(), file: "two.dat".into() },
+                ],
+                outbound: String::new(),
+            },
+            scheduler.clone() as Arc<dyn Scheduler>,
+            downloader,
+            reloader,
+        );
+        feature.start().expect("start");
+        assert!(feature.load_pool().threads().is_none(), "pool is lazy before first update");
+        let cb = scheduler.captured.lock().take().expect("callback captured");
+        cb();
+        assert_eq!(reload_count.load(Ordering::SeqCst), 1);
+        assert!(
+            feature.load_pool().threads().is_some(),
+            "production update path must use the configured GeodataLoadPool"
+        );
+        assert!(dir.join("one.dat").exists() && dir.join("two.dat").exists());
+        feature.close().expect("close");
+        assert!(feature.load_pool().is_closed(), "close must shut down the load pool");
+        assert!(
+            feature.load_pool().submit(|_| {}).is_err(),
+            "closed pool must reject new submissions"
+        );
+        // 幂等 close
+        feature.close().expect("second close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GH #414/#722：并行更新任一资产失败时清掉全部暂存、不换文件、不 reload。
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试 unique_dir 取时保持原语义（测试断言不得改语义）"
+    )]
+    fn failed_production_update_preserves_old_assets_and_leaves_no_temp() {
+        use std::io::Write as _;
+
+        struct MixedDownloader(std::path::PathBuf);
+        impl AssetDownloader for MixedDownloader {
+            fn download_to(
+                &self,
+                url: &str,
+                temp: &std::path::Path,
+            ) -> std::result::Result<(), GeodataError> {
+                if url == "fail" {
+                    return Err(GeodataError::Other("boom".into()));
+                }
+                let mut f = std::fs::OpenOptions::new().append(true).open(temp).unwrap();
+                f.write_all(url.as_bytes()).unwrap();
+                Ok(())
+            }
+
+            fn resolve_target(
+                &self,
+                file: &str,
+            ) -> std::result::Result<std::path::PathBuf, GeodataError> {
+                Ok(self.0.join(file))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "xray-geodata-feature-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("good.dat"), b"old").unwrap();
+        let scheduler: Arc<CallbackCapturingScheduler> = CallbackCapturingScheduler::new();
+        let reload_count = Arc::new(AtomicUsize::new(0));
+        let downloader: Arc<dyn AssetDownloader> = Arc::new(MixedDownloader(dir.clone()));
+        let reloader: Arc<dyn GeodataReloader> =
+            Arc::new(CountingReloader(Arc::clone(&reload_count)));
+        let feature = GeodataFeature::new(
+            GeodataConfig {
+                cron: "* * * * *".into(),
+                assets: vec![
+                    crate::config::GeodataAsset { url: "fail".into(), file: "first.dat".into() },
+                    crate::config::GeodataAsset { url: "good".into(), file: "good.dat".into() },
+                ],
+                outbound: String::new(),
+            },
+            scheduler.clone() as Arc<dyn Scheduler>,
+            downloader,
+            reloader,
+        );
+        feature.start().expect("start");
+        let cb = scheduler.captured.lock().take().expect("callback captured");
+        cb();
+        assert_eq!(reload_count.load(Ordering::SeqCst), 0, "failed update must not reload");
+        assert_eq!(std::fs::read(dir.join("good.dat")).unwrap(), b"old");
+        let tmp: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+            .collect();
+        assert!(tmp.is_empty(), "staged temps must be cleaned: {tmp:?}");
+        feature.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

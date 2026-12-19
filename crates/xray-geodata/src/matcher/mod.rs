@@ -97,6 +97,11 @@ pub enum MatcherError {
     /// 未知的匹配器类型
     #[error("未知的匹配器类型")]
     UnknownMatcherType,
+
+    /// MPH 匹配器构建失败（GH #423：非空规则集构建失败必须传播，不得静默
+    /// 退化成永不匹配的空 matcher）。
+    #[error("MPH 匹配器构建失败: {0}")]
+    MphBuild(String),
 }
 
 /// 基础匹配器 trait。

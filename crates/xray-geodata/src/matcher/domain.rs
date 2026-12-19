@@ -286,9 +286,8 @@ impl MphDomainMatcher {
             }
         }
 
-        // MPH 构建可能失败（空规则等），忽略错误
-        // 空 MPH 在 match_str/match_any 中安全返回空结果
-        let _ = mph.build();
+        // GH #423：仅空组（全 Substr/Regex）可忽略；非空构建失败必须传播。
+        super::matcher_groups::finish_mph_build(&mut mph)?;
 
         Ok(Self { mph, simple })
     }
@@ -1259,5 +1258,39 @@ mod tests {
         assert_eq!(matcher.match_domain("sub.b.example"), vec![0u32]);
         assert_eq!(matcher.match_domain("custom.example"), vec![1u32]);
         assert!(matcher.match_domain("skip.example").is_empty(), "非法条目必须跳过");
+    }
+
+    /// GH #423：全 Substr/Regex 规则允许空 MPH 组；Full/Domain 规则正常匹配。
+    #[test]
+    fn test_mph_domain_matcher_empty_group_and_mixed_rules() {
+        let only_simple = MphDomainMatcher::build(&[
+            DomainRule::substr("abc", 1),
+            DomainRule::regex(r"^re[0-9]+$", 2),
+        ])
+        .expect("empty MPH group is benign");
+        assert_eq!(only_simple.match_domain("xabcx"), vec![1]);
+        assert_eq!(only_simple.match_domain("re42"), vec![2]);
+        assert!(only_simple.match_domain("zzz").is_empty());
+
+        let mixed = MphDomainMatcher::build(&[
+            DomainRule::full("exact.example", 1),
+            DomainRule::domain("sub.example", 2),
+            DomainRule::substr("abc", 3),
+        ])
+        .unwrap();
+        assert_eq!(mixed.match_domain("exact.example"), vec![1]);
+        assert_eq!(mixed.match_domain("sub.example"), vec![2]);
+        assert_eq!(mixed.match_domain("a.sub.example"), vec![2]);
+        assert_eq!(mixed.match_domain("xabc"), vec![3]);
+    }
+
+    /// GH #423：非空 MPH 构建失败经 finish_mph_build 映射为 MatcherError::MphBuild。
+    #[test]
+    fn test_mph_build_failure_maps_to_mph_build_error() {
+        let mut group = MPHMatcherGroup::new();
+        group.add_full_matcher("a.example", 1);
+        group.build().unwrap();
+        let err = super::super::matcher_groups::finish_mph_build(&mut group).unwrap_err();
+        assert!(matches!(err, MatcherError::MphBuild(_)), "got {err:?}");
     }
 }

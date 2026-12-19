@@ -22,13 +22,17 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::{Arc, OnceLock, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 use prost::Message as _;
 use skeleton_infra::{
     objpool::ObjectPool,
-    pool::{RejectedTask, ThreadPool, ThreadPoolTuning},
+    pool::{RejectCause, RejectedTask, ThreadPool, ThreadPoolTuning},
     pooled_thread_pool::PooledThreadPool,
 };
 use xray_geodata::{
@@ -124,6 +128,8 @@ pub struct GeodataLoadPool {
     pool: OnceLock<LoadPool>,
     /// 建池参数（首次建池时读）。
     params: PoolParams,
+    /// 已 shutdown（GH #722）：关闭后提交一律拒绝，绝不内联执行。
+    closed: AtomicBool,
 }
 
 impl GeodataLoadPool {
@@ -141,7 +147,17 @@ impl GeodataLoadPool {
         assert!(max > 0, "GeodataLoadPool::new: max == 0 (a pool that cannot run is a bug)");
         assert!(core <= max, "GeodataLoadPool::new: core > max (illegal tuning)");
         assert!(queue_cap > 0, "GeodataLoadPool::new: queue_cap == 0 (queue must have room)");
-        Self { pool: OnceLock::new(), params: PoolParams { core, max, queue_cap } }
+        Self {
+            pool: OnceLock::new(),
+            params: PoolParams { core, max, queue_cap },
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// 池是否已进入 shutdown（关闭后不得再受理/内联执行任务）。
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// 取池体（首次调用才组装 ⇒ 首次组装才 spawn worker 线程）。
@@ -195,6 +211,7 @@ impl GeodataLoadPool {
     /// 停机面：停止接收新任务 → 排空已入队任务 → 等 worker 退役
     /// （契约坑约束 5：后台任务必托管）。幂等。未建池 ⇒ 空操作（零线程）。
     pub fn shutdown_join(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         if let Some(p) = self.pool.get() {
             p.threads().shutdown();
             p.threads().join();
@@ -239,11 +256,20 @@ impl GeodataLoadPool {
             });
             match submitted {
                 Ok(()) => queued += 1,
-                Err(_) => {
-                    // RejectedTask 已退还（此处置即不执行池内副本）：
-                    // CallerRuns 等价，本线程自带 scratch 内联补位。
-                    let mut scratch = Vec::new();
-                    inline.push((idx, catch_load(load.as_ref(), datadir, req, &mut scratch)));
+                Err(rejected) => {
+                    // GH #722：queue-full 策略拒绝才 CallerRuns 内联；shutdown 后
+                    // 或 worker 创建失败必须显式报错，绝不内联执行。
+                    if self.is_closed() || matches!(rejected.cause(), RejectCause::SpawnFailed(_)) {
+                        inline.push((
+                            idx,
+                            Err(LoaderError::PoolUnavailable {
+                                message: format!("{:?}", rejected.cause()),
+                            }),
+                        ));
+                    } else {
+                        let mut scratch = Vec::new();
+                        inline.push((idx, catch_load(load.as_ref(), datadir, req, &mut scratch)));
+                    }
                 },
             }
         }
@@ -310,7 +336,8 @@ fn run_load(
     req: &LoadRequest,
     buf: &mut Vec<u8>,
 ) -> Result<LoadedEntry, LoaderError> {
-    let mut f = std::fs::File::open(datadir.join(&req.file))?;
+    let path = xray_common::platform::resolve_geodata_file(datadir, &req.file);
+    let mut f = std::fs::File::open(path)?;
     match req.kind {
         LoadKind::Ip => {
             find_into(&mut f, &req.code, true, buf)?;
@@ -368,9 +395,23 @@ pub fn download_assets_parallel(
         });
         match submitted {
             Ok(()) => queued += 1,
-            Err(_) => {
-                let r = catch_stage(downloader.as_ref(), asset);
-                inline.push((idx, r));
+            Err(rejected) => {
+                if pool.is_closed() || matches!(rejected.cause(), RejectCause::SpawnFailed(_)) {
+                    inline.push((
+                        idx,
+                        Err(GeodataError::Other(
+                            format!(
+                                "asset[{idx}] {:?}: pool unavailable: {:?}",
+                                asset.file,
+                                rejected.cause()
+                            )
+                            .into(),
+                        )),
+                    ));
+                } else {
+                    let r = catch_stage(downloader.as_ref(), asset);
+                    inline.push((idx, r));
+                }
             },
         }
     }
@@ -384,7 +425,10 @@ pub fn download_assets_parallel(
     for (idx, r) in inline {
         slots[idx] = Some(r);
     }
+    // GH #414：先收完全部结果，再决定成功/失败——不可在首个 Err 处提前返回，
+    // 否则排在后面的成功 Stage 的 temp 文件会泄漏。
     let mut staged: Vec<Stage> = Vec::with_capacity(assets.len());
+    let mut first_err: Option<GeodataError> = None;
     for (idx, slot) in slots.into_iter().enumerate() {
         // 缺项 = 任务未发布终态（GH #412）：结构化错误，不 expect panic。
         let result = slot.unwrap_or_else(|| {
@@ -395,18 +439,24 @@ pub fn download_assets_parallel(
         match result {
             Ok(stage) => staged.push(stage),
             Err(GeodataError::WorkerPanicked { message }) => {
-                swap::clean(&staged);
-                return Err(GeodataError::WorkerPanicked {
-                    message: format!("asset[{idx}] {:?}: {message}", assets[idx].file),
-                });
+                if first_err.is_none() {
+                    first_err = Some(GeodataError::WorkerPanicked {
+                        message: format!("asset[{idx}] {:?}: {message}", assets[idx].file),
+                    });
+                }
             },
             Err(e) => {
-                swap::clean(&staged);
-                return Err(GeodataError::Other(
-                    format!("asset[{}] {:?}: {e}", idx, assets[idx].file).into(),
-                ));
+                if first_err.is_none() {
+                    first_err = Some(GeodataError::Other(
+                        format!("asset[{}] {:?}: {e}", idx, assets[idx].file).into(),
+                    ));
+                }
             },
         }
+    }
+    if let Some(err) = first_err {
+        swap::clean(&staged);
+        return Err(err);
     }
     Ok(staged)
 }
@@ -803,6 +853,30 @@ mod tests {
             .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
             .collect();
         assert!(leftovers.is_empty(), "failed run must clean staged temps: {leftovers:?}");
+        pool.shutdown_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GH #414：首个 asset 失败时，后续已成功的 temp 也必须全部清掉；多个
+    /// 失败时返回按 asset 序的首个错误，与完成顺序无关。
+    #[test]
+    fn download_assets_parallel_cleans_later_successes_when_earlier_asset_fails() {
+        let dir = unique_dir("dl-clean-late");
+        let pool = GeodataLoadPool::new(2, 2, 8);
+        let dl: Arc<dyn AssetDownloader> = Arc::new(CountingDownloader { root: dir.clone() });
+        let assets = vec![
+            GeodataAsset { url: "boom-first".into(), file: "a.dat".into() },
+            GeodataAsset { url: "u2".into(), file: "b.dat".into() },
+            GeodataAsset { url: "u3".into(), file: "c.dat".into() },
+        ];
+        let err = download_assets_parallel(&pool, dl, &assets).unwrap_err();
+        assert!(err.to_string().contains("a.dat"), "{err}");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "later successful stages leaked: {leftovers:?}");
         pool.shutdown_join();
         let _ = std::fs::remove_dir_all(&dir);
     }

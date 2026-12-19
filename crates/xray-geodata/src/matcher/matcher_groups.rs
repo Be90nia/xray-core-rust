@@ -19,7 +19,7 @@ use std::{
 
 use aho_corasick::AhoCorasick;
 
-use super::{DomainMatcher, FullMatcher, Matcher, MatcherGroup, MatcherType};
+use super::{DomainMatcher, FullMatcher, Matcher, MatcherError, MatcherGroup, MatcherType};
 
 // ===== FullMatcherGroup =====
 
@@ -287,29 +287,47 @@ struct ACMatcherEntry {
 /// 三种匹配类型。Domain 类型模式会自动添加 `.` 前缀以匹配子域名边界。
 ///
 /// 对应 Go 版本 `strmatcher.ACAutomatonMatcherGroup`。
+/// Regex 规则不进 AC 自动机，单独保留真实正则求值（GH #428）。
 pub struct ACMatcherGroup {
     patterns: Vec<String>,
     entries: Vec<ACMatcherEntry>,
     ac: Option<AhoCorasick>,
+    /// AC pattern 下标 → `entries` 下标（Domain 各占两条：精确 + `.` 前缀）。
+    ac_owner: Vec<usize>,
+    /// 待编译的 Regex 规则与对应 value。
+    regex_patterns: Vec<(String, u32)>,
+    /// 编译后的 Regex 规则（build 期构造，查询期直接求值）。
+    regexes: Vec<(super::RegexMatcher, u32)>,
 }
 
 impl ACMatcherGroup {
     /// 创建新的 AC 自动机匹配器组。
     #[must_use]
     pub fn new() -> Self {
-        Self { patterns: Vec::new(), entries: Vec::new(), ac: None }
+        Self {
+            patterns: Vec::new(),
+            entries: Vec::new(),
+            ac: None,
+            ac_owner: Vec::new(),
+            regex_patterns: Vec::new(),
+            regexes: Vec::new(),
+        }
     }
 
     /// 添加匹配规则。
     pub fn add(&mut self, matcher: impl Matcher, value: u32) {
+        let pattern = matcher.pattern().to_owned();
         let kind = match matcher.matcher_type() {
             MatcherType::Full => ACMatchKind::Full,
             MatcherType::Domain => ACMatchKind::Domain,
             MatcherType::Substr => ACMatchKind::Substr,
-            MatcherType::Regex => ACMatchKind::Substr,
+            MatcherType::Regex => {
+                // GH #428：Regex 不得降级成字面子串；保留独立正则组。
+                self.regex_patterns.push((pattern, value));
+                return;
+            },
         };
 
-        let pattern = matcher.pattern().to_owned();
         self.entries.push(ACMatcherEntry { value, kind });
         self.patterns.push(pattern);
     }
@@ -317,23 +335,39 @@ impl ACMatcherGroup {
     /// 构建 Aho-Corasick 自动机。
     ///
     /// 必须在添加所有模式后、使用 `match_str` 之前调用。
-    /// Domain 类型模式会添加 `.` 前缀。
+    /// Domain 类型模式同时索引精确域名与 `.` 前缀子域模式。
     pub fn build(&mut self) -> Result<(), ACMatcherGroupError> {
-        let ac_patterns: Vec<String> = self
-            .entries
-            .iter()
-            .zip(self.patterns.iter())
-            .map(|(entry, pattern)| match entry.kind {
-                ACMatchKind::Domain => format!(".{pattern}"),
-                _ => pattern.clone(),
-            })
-            .collect();
+        let mut ac_patterns: Vec<String> = Vec::with_capacity(self.entries.len() * 2);
+        let mut ac_owner: Vec<usize> = Vec::with_capacity(self.entries.len() * 2);
+        for (idx, (entry, pattern)) in self.entries.iter().zip(self.patterns.iter()).enumerate() {
+            match entry.kind {
+                ACMatchKind::Domain => {
+                    // 精确 base domain 本身没有前导 `.`，必须单独索引（GH #428）。
+                    ac_patterns.push(pattern.clone());
+                    ac_owner.push(idx);
+                    ac_patterns.push(format!(".{pattern}"));
+                    ac_owner.push(idx);
+                },
+                _ => {
+                    ac_patterns.push(pattern.clone());
+                    ac_owner.push(idx);
+                },
+            }
+        }
 
+        self.regexes = self
+            .regex_patterns
+            .iter()
+            .map(|(pattern, value)| {
+                super::RegexMatcher::new(pattern)
+                    .map(|m| (m, *value))
+                    .map_err(|e| ACMatcherGroupError::BuildFailed(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        self.ac_owner = ac_owner;
         if ac_patterns.is_empty() {
-            self.ac = Some(
-                AhoCorasick::new([""])
-                    .map_err(|e| ACMatcherGroupError::BuildFailed(e.to_string()))?,
-            );
+            self.ac = None;
             return Ok(());
         }
 
@@ -361,45 +395,56 @@ pub enum ACMatcherGroupError {
     NotBuilt,
 }
 
+impl ACMatcherGroup {
+    /// Go Domain 语义：匹配 base domain 本身或其子域名（标签边界 `.`）。
+    fn domain_matches(input: &str, pattern: &str) -> bool {
+        if input == pattern {
+            return true;
+        }
+        input.strip_suffix(pattern).is_some_and(|prefix| prefix.ends_with('.'))
+    }
+}
+
 impl MatcherGroup for ACMatcherGroup {
     fn match_str(&self, input: &str) -> Vec<u32> {
-        let ac = match &self.ac {
-            Some(ac) => ac,
-            None => return Vec::new(),
-        };
-
         let mut full_matches: Vec<(usize, u32)> = Vec::new();
         let mut domain_matches: Vec<(usize, u32)> = Vec::new();
         let mut substr_matches: Vec<(usize, u32)> = Vec::new();
+        // 同一 entry 可能被精确模式与 `.` 模式同时命中，按 entry 去重（保留同
+        // pattern 不同 entry 的全部 value）。
+        let mut seen = vec![false; self.entries.len()];
 
-        for mat in ac.find_iter(input) {
-            let idx = mat.pattern().as_usize();
-            if idx >= self.entries.len() {
-                continue;
+        if let Some(ac) = &self.ac {
+            // GH #428：重叠模式（foo / foobar）都要报告 → 用 overlapping 迭代。
+            for mat in ac.find_overlapping_iter(input) {
+                let ac_idx = mat.pattern().as_usize();
+                let Some(&idx) = self.ac_owner.get(ac_idx) else {
+                    continue;
+                };
+                if seen[idx] {
+                    continue;
+                }
+                let entry = &self.entries[idx];
+                let end_pos = mat.end();
+                let matched = match entry.kind {
+                    ACMatchKind::Full => input == self.patterns[idx],
+                    ACMatchKind::Domain => Self::domain_matches(input, &self.patterns[idx]),
+                    ACMatchKind::Substr => true,
+                };
+                if !matched {
+                    continue;
+                }
+                seen[idx] = true;
+                match entry.kind {
+                    ACMatchKind::Full => full_matches.push((end_pos, entry.value)),
+                    ACMatchKind::Domain => domain_matches.push((end_pos, entry.value)),
+                    ACMatchKind::Substr => substr_matches.push((end_pos, entry.value)),
+                }
             }
-            let entry = &self.entries[idx];
-            let end_pos = mat.end();
-
-            match entry.kind {
-                ACMatchKind::Full => {
-                    if input == self.patterns[idx] {
-                        full_matches.push((end_pos, entry.value));
-                    }
-                },
-                ACMatchKind::Domain => {
-                    let pattern = &self.patterns[idx];
-                    if input == pattern {
-                        domain_matches.push((end_pos, entry.value));
-                    } else if input.ends_with(pattern) {
-                        let prefix_pos = input.len() - pattern.len();
-                        if prefix_pos > 0 && input.as_bytes()[prefix_pos - 1] == b'.' {
-                            domain_matches.push((end_pos, entry.value));
-                        }
-                    }
-                },
-                ACMatchKind::Substr => {
-                    substr_matches.push((end_pos, entry.value));
-                },
+        }
+        for (matcher, value) in &self.regexes {
+            if matcher.match_str(input) {
+                substr_matches.push((input.len(), *value));
             }
         }
 
@@ -421,42 +466,24 @@ impl MatcherGroup for ACMatcherGroup {
     }
 
     fn match_any(&self, input: &str) -> bool {
-        let ac = match &self.ac {
-            Some(ac) => ac,
-            None => return false,
-        };
-
-        for mat in ac.find_iter(input) {
-            let idx = mat.pattern().as_usize();
-            if idx >= self.entries.len() {
-                continue;
-            }
-            let entry = &self.entries[idx];
-
-            match entry.kind {
-                ACMatchKind::Full => {
-                    if input == self.patterns[idx] {
-                        return true;
-                    }
-                },
-                ACMatchKind::Domain => {
-                    let pattern = &self.patterns[idx];
-                    if input == pattern {
-                        return true;
-                    }
-                    if input.ends_with(pattern) {
-                        let prefix_pos = input.len() - pattern.len();
-                        if prefix_pos > 0 && input.as_bytes()[prefix_pos - 1] == b'.' {
-                            return true;
-                        }
-                    }
-                },
-                ACMatchKind::Substr => {
+        if let Some(ac) = &self.ac {
+            for mat in ac.find_overlapping_iter(input) {
+                let ac_idx = mat.pattern().as_usize();
+                let Some(&idx) = self.ac_owner.get(ac_idx) else {
+                    continue;
+                };
+                let entry = &self.entries[idx];
+                let matched = match entry.kind {
+                    ACMatchKind::Full => input == self.patterns[idx],
+                    ACMatchKind::Domain => Self::domain_matches(input, &self.patterns[idx]),
+                    ACMatchKind::Substr => true,
+                };
+                if matched {
                     return true;
-                },
+                }
             }
         }
-        false
+        self.regexes.iter().any(|(matcher, _)| matcher.match_str(input))
     }
 }
 
@@ -767,6 +794,15 @@ impl Default for MPHMatcherGroup {
     }
 }
 
+/// 收口 MPH build 的语义（GH #423）：仅 `Empty`（没有任何 Full/Domain 规则）
+/// 是良性空组；其它构建失败必须向上传播。
+pub(crate) fn finish_mph_build(mph: &mut MPHMatcherGroup) -> Result<(), MatcherError> {
+    match mph.build() {
+        Ok(()) | Err(MPHMatcherGroupError::Empty) => Ok(()),
+        Err(err) => Err(MatcherError::MphBuild(err.to_string())),
+    }
+}
+
 impl MatcherGroup for MPHMatcherGroup {
     fn match_str(&self, input: &str) -> Vec<u32> {
         if !self.is_built() {
@@ -1025,5 +1061,77 @@ mod tests_mph {
         assert_eq!(group.match_str("domain99.com"), vec![99u32]);
         assert!(group.match_any("sub.domain42.com"));
         assert!(group.match_str("nonexistent.com").is_empty());
+    }
+
+    /// GH #423：MPH 构建映射只容忍 Empty（无 Full/Domain 规则的良性空组）；
+    /// 其它构建失败（如 rule_infos 已被消费）必须映射为 MatcherError::MphBuild。
+    #[test]
+    fn finish_mph_build_propagates_non_empty_failure() {
+        let mut empty = MPHMatcherGroup::new();
+        assert!(finish_mph_build(&mut empty).is_ok(), "empty group is benign");
+
+        let mut failed = MPHMatcherGroup::new();
+        failed.add_full_matcher("a.example", 1);
+        failed.build().unwrap();
+        let err = finish_mph_build(&mut failed).expect_err("second build must fail");
+        assert!(matches!(err, MatcherError::MphBuild(_)), "got {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests_ac {
+    use super::*;
+    use crate::matcher::{DomainMatcher, FullMatcher, RegexMatcher, SubstrMatcher};
+
+    /// GH #428：Domain 规则同时匹配 base domain 与子域名，不匹配后缀碰撞。
+    #[test]
+    fn ac_domain_matches_exact_base_and_subdomain_only() {
+        let mut g = ACMatcherGroup::new();
+        g.add(DomainMatcher::new("example.com"), 1);
+        g.build().unwrap();
+        assert_eq!(g.match_str("example.com"), vec![1]);
+        assert_eq!(g.match_str("sub.example.com"), vec![1]);
+        assert_eq!(g.match_str("a.b.example.com"), vec![1]);
+        assert!(g.match_str("notexample.com").is_empty());
+        assert!(!g.match_any("notexample.com"));
+        assert!(g.match_any("example.com"));
+    }
+
+    /// GH #428：Regex 按正则语义求值，不是字面子串。
+    #[test]
+    fn ac_regex_uses_real_regex_semantics() {
+        let mut g = ACMatcherGroup::new();
+        g.add(RegexMatcher::new(r"^api[0-9]+\.example\.com$").unwrap(), 7);
+        g.build().unwrap();
+        assert_eq!(g.match_str("api12.example.com"), vec![7]);
+        assert!(g.match_str("api.example.com").is_empty());
+        assert!(g.match_str("xapi12.example.com").is_empty());
+        assert!(g.match_str(r"^api[0-9]+\.example\.com$").is_empty());
+        assert!(g.match_any("api9.example.com"));
+    }
+
+    /// GH #428：重叠模式（foo / foobar）都要报告；重复 pattern 的不同 value 全保留。
+    #[test]
+    fn ac_overlapping_and_duplicate_values_reported() {
+        let mut g = ACMatcherGroup::new();
+        g.add(SubstrMatcher::new("foo"), 1);
+        g.add(SubstrMatcher::new("foobar"), 2);
+        g.add(FullMatcher::new("foobar"), 2);
+        g.add(FullMatcher::new("foobar"), 3);
+        g.build().unwrap();
+        let vals = g.match_str("foobar");
+        assert!(vals.contains(&1), "foo must match inside foobar: {vals:?}");
+        assert!(vals.contains(&2), "shared value must be present: {vals:?}");
+        assert!(vals.contains(&3), "duplicate pattern values kept: {vals:?}");
+        // Domain 精确命中 + 子域命中只报一次该 entry
+        let mut d = ACMatcherGroup::new();
+        d.add(DomainMatcher::new("example.com"), 9);
+        d.build().unwrap();
+        assert_eq!(d.match_str("sub.example.com"), vec![9]);
+        // 仅 Regex：无 AC 模式也正常工作
+        let mut r = ACMatcherGroup::new();
+        r.add(RegexMatcher::new(r"^re[0-9]+$").unwrap(), 5);
+        r.build().unwrap();
+        assert_eq!(r.match_str("re42"), vec![5]);
     }
 }

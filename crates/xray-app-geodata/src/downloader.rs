@@ -197,20 +197,55 @@ pub fn reload_with_update<D: AssetDownloader + ?Sized, R: GeodataReloader + ?Siz
     reloader: &R,
     assets: &[GeodataAsset],
 ) -> Result<(), GeodataError> {
-    let staged = download_assets(downloader, assets)?;
+    let staged = match download_assets(downloader, assets) {
+        Ok(staged) => staged,
+        Err(err) => {
+            crate::error::at_info(&err);
+            return Err(err);
+        },
+    };
+    apply_staged_assets(reloader, staged)
+}
 
+/// 并行下载版更新路径（GH #722）：从 [`crate::loader::download_assets_parallel`]
+/// 走池下载/暂存，之后与串行路径共用同一 swap/reload/commit/rollback 实现。
+pub fn reload_with_update_parallel(
+    downloader: Arc<dyn AssetDownloader>,
+    reloader: &dyn GeodataReloader,
+    assets: &[GeodataAsset],
+    pool: &crate::loader::GeodataLoadPool,
+) -> Result<(), GeodataError> {
+    let staged = match crate::loader::download_assets_parallel(pool, downloader, assets) {
+        Ok(staged) => staged,
+        Err(err) => {
+            crate::error::at_info(&err);
+            return Err(err);
+        },
+    };
+    apply_staged_assets(reloader, staged)
+}
+
+fn apply_staged_assets<R: GeodataReloader + ?Sized>(
+    reloader: &R,
+    staged: Vec<Stage>,
+) -> Result<(), GeodataError> {
     // 无论后续 swap 成功与否，staged.temp 都已被 rename，不再是 temp。
     // 仅在 swap 失败时清理 staged.temp 残留。
     let tx = match swap_all(&staged) {
         Ok(tx) => tx,
         Err(e) => {
+            crate::error::at_error(&e);
             clean(&staged);
             return Err(e);
         },
     };
 
     match reloader.reload() {
-        Ok(()) => tx.commit().map_err(crate::swap::map_err),
+        Ok(()) => tx.commit().map_err(|e| {
+            let mapped = crate::swap::map_err(e);
+            crate::error::at_error(&mapped);
+            mapped
+        }),
         Err(reload_err) => {
             crate::error::at_error(&reload_err);
             // 回滚走 frame 唯一实现（每次回滚失败由 ReloadTx::rollback 内 error! 留痕）。
@@ -524,7 +559,10 @@ impl RealAssetDownloader {
 
     fn parse_url(&self, raws: &str) -> Result<ParsedUrl, GeodataError> {
         let raw = raws.trim();
-        let fail = |reason: String| GeodataError::DownloadFailed { url: raw.to_string(), reason };
+        let fail = |reason: String| GeodataError::DownloadFailed {
+            url: crate::error::redact_url(raw),
+            reason,
+        };
         let url = Url::parse(raw).map_err(|e| fail(format!("invalid url: {e}")))?;
         // Go v26.11.9 `app/geodata/download.go`：非 TLS 客户端已删除，只剩 https
         // 路径（`downloader.httpsClient` 单一 client）。故 http:// 一律拒收。
@@ -579,7 +617,7 @@ impl ParsedUrl {
     /// 根相对 / 相对路径全部覆盖），比手写拼接更接近 Go。
     fn resolve_location(&self, location: &str) -> Result<String, GeodataError> {
         let next = self.url.join(location.trim()).map_err(|e| GeodataError::DownloadFailed {
-            url: self.url.to_string(),
+            url: crate::error::redact_url(self.url.as_str()),
             reason: format!("invalid redirect location {location}: {e}"),
         })?;
         // Go CheckRedirect：`req.URL.Scheme != "https"` 一律拒绝（含 http→http）。
@@ -621,6 +659,16 @@ impl AssetDownloader for RealAssetDownloader {
     }
 
     fn resolve_target(&self, file: &str) -> Result<PathBuf, GeodataError> {
+        let default_dir = xray_common::platform::get_asset_dir();
+        if self.asset_dir == default_dir {
+            if file.is_empty() {
+                return Err(GeodataError::InvalidFilePath("empty asset file".into()));
+            }
+            validate_local_name(file)
+                .map_err(|e| GeodataError::InvalidFilePath(format!("{file}: {e}")))?;
+            // GH #419：下载目标与 loader 用同一按文件解析结果，避免写错目录。
+            return Ok(xray_common::platform::get_geodata_asset_location(file));
+        }
         resolve_under_dir(&self.asset_dir, file)
     }
 
@@ -683,7 +731,7 @@ fn build_request(parsed: &ParsedUrl) -> Result<http::Request<()>, GeodataError> 
 }
 
 fn download_failed(url: &str, reason: impl Into<String>) -> GeodataError {
-    GeodataError::DownloadFailed { url: url.to_string(), reason: reason.into() }
+    GeodataError::DownloadFailed { url: crate::error::redact_url(url), reason: reason.into() }
 }
 
 /// 下载运行的载体：生产用装配期注入的进程 runtime；同步 `#[test]` 自建
@@ -798,18 +846,18 @@ fn parse_content_length(values: &[String], url: &str) -> Result<Option<u64>, Geo
     let first = first.trim();
     if values[1..].iter().any(|v| v.trim() != first) {
         return Err(GeodataError::DownloadFailed {
-            url: url.to_string(),
+            url: crate::error::redact_url(url),
             reason: format!("message cannot contain multiple Content-Length headers: {values:?}"),
         });
     }
     if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
         return Err(GeodataError::DownloadFailed {
-            url: url.to_string(),
+            url: crate::error::redact_url(url),
             reason: format!("bad Content-Length: {first:?}"),
         });
     }
     first.parse::<u64>().map(Some).map_err(|e| GeodataError::DownloadFailed {
-        url: url.to_string(),
+        url: crate::error::redact_url(url),
         reason: format!("bad Content-Length {first:?}: {e}"),
     })
 }
@@ -905,7 +953,7 @@ fn write_body<R: Read>(
         copy_body(&mut body, &mut out, url, max_size)?
     };
     if total == 0 {
-        return Err(GeodataError::EmptyResponse(url.to_string()));
+        return Err(GeodataError::EmptyResponse(crate::error::redact_url(url)));
     }
     Ok(())
 }

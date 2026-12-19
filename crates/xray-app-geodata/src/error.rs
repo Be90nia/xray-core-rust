@@ -101,6 +101,27 @@ pub fn at_warning(err: &GeodataError) {
     tracing::warn!(target: "xray_app_geodata", "{err}");
 }
 
+/// GH #417：下载/暂存类瞬时失败按 Go `errors.LogInfo` 记 Info（不抬成 Error，
+/// 也不静默吞）；reload/commit 仍走 [`at_error`]。
+pub fn at_info(err: &GeodataError) {
+    tracing::info!(target: "xray_app_geodata", "geodata update failed: {err}");
+}
+
+/// GH #417：日志/错误里对 URL 去凭证与 query token（保留 scheme/host/path）。
+pub fn redact_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            if parsed.query().is_some() {
+                parsed.set_query(Some("REDACTED"));
+            }
+            parsed.to_string()
+        },
+        Err(_) => raw.to_string(),
+    }
+}
+
 /// panic 载荷转可读消息（`panic!("…")` 的 `&str` / `String` 两种形态）。
 ///
 /// 加载任务与下载任务的 panic 隔离共用一处实现（GH #412）。
@@ -230,5 +251,15 @@ mod tests {
     fn at_warning_and_error_no_panic() {
         at_warning(&GeodataError::NotRunning);
         at_error(&GeodataError::AlreadyRunning);
+    }
+
+    /// GH #417：日志/错误 URL 必须去掉 userinfo 与 query token。
+    #[test]
+    fn redact_url_strips_credentials_and_query() {
+        let redacted = redact_url("https://user:secret@example.com/geoip.dat?token=abc123");
+        assert!(!redacted.contains("secret"), "{redacted}");
+        assert!(!redacted.contains("token"), "{redacted}");
+        assert!(!redacted.contains("abc123"), "{redacted}");
+        assert!(redacted.contains("example.com/geoip.dat"), "{redacted}");
     }
 }
