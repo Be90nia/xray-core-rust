@@ -1796,6 +1796,139 @@ mod tests {
                 "A's engine must own A's newly allocated fake IP"
             );
         }
+
+        /// GH #192：并发 A/B 两实例各自 DNS 侧分配与 dispatcher 侧反查互不串——
+        /// A 的池只产 A 的 IP、A 的桥只反查 A 的域名，B 同理。
+        #[tokio::test]
+        async fn concurrent_instances_keep_fake_dns_allocation_and_reverse_lookup_isolated() {
+            register_all_features();
+            let mut inst_a = Instance::new_from_built(&built_with_dns_and_fakedns(Some(
+                r#"{"ipPool":"198.18.0.0/15","poolSize":1024}"#,
+            )))
+            .expect("instance A");
+            let mut inst_b = Instance::new_from_built(&built_with_dns_and_fakedns(Some(
+                r#"{"ipPool":"172.16.0.0/12","poolSize":1024}"#,
+            )))
+            .expect("instance B");
+            inst_a.start().expect("instance A start");
+            inst_b.start().expect("instance B start");
+
+            let fake_a =
+                inst_a.get_feature::<crate::register::FakeDnsFeature>().expect("A fakeDns");
+            let fake_b =
+                inst_b.get_feature::<crate::register::FakeDnsFeature>().expect("B fakeDns");
+            let bridge_a = crate::register::fake_dns_engine_bridge(fake_a.engine());
+            let bridge_b = crate::register::fake_dns_engine_bridge(fake_b.engine());
+
+            let (a1, a2, b1, b2) = tokio::join!(
+                query_fake_ip(&inst_a, "a1.example"),
+                query_fake_ip(&inst_a, "a2.example"),
+                query_fake_ip(&inst_b, "b1.example"),
+                query_fake_ip(&inst_b, "b2.example"),
+            );
+            for (ip, domain) in
+                [(a1, "a1.example"), (a2, "a2.example"), (b1, "b1.example"), (b2, "b2.example")]
+            {
+                let is_a = domain.starts_with('a');
+                let (own, other, own_bridge, other_bridge) = if is_a {
+                    (&fake_a, &fake_b, &bridge_a, &bridge_b)
+                } else {
+                    (&fake_b, &fake_a, &bridge_b, &bridge_a)
+                };
+                assert!(own.engine().is_ip_in_pool(ip), "{domain}: {ip} must be in own pool");
+                assert!(
+                    !other.engine().is_ip_in_pool(ip),
+                    "{domain}: {ip} must not be in the other instance's pool"
+                );
+                assert_eq!(
+                    own_bridge.get_domain_from_fake_dns(&ip),
+                    domain,
+                    "{domain}: own dispatcher bridge must reverse-resolve {ip}"
+                );
+                assert_eq!(
+                    other_bridge.get_domain_from_fake_dns(&ip),
+                    "",
+                    "{domain}: other instance's bridge must not resolve {ip}"
+                );
+            }
+
+            inst_a.close_async().await.expect("close A");
+            inst_b.close_async().await.expect("close B");
+        }
+
+        /// GH #192：A 启动 → B 启动 → 关 A → B 继续用 B 池；再启动替换实例 C，
+        /// B 的分配/反查仍不受影响（无进程级共享槽可被关闭/替换清空）。
+        #[tokio::test]
+        async fn closing_a_keeps_b_and_replacement_instance_isolated() {
+            register_all_features();
+            let mut inst_a = Instance::new_from_built(&built_with_dns_and_fakedns(Some(
+                r#"{"ipPool":"198.18.0.0/15","poolSize":1024}"#,
+            )))
+            .expect("instance A");
+            let mut inst_b = Instance::new_from_built(&built_with_dns_and_fakedns(Some(
+                r#"{"ipPool":"172.16.0.0/12","poolSize":1024}"#,
+            )))
+            .expect("instance B");
+            inst_a.start().expect("instance A start");
+            inst_b.start().expect("instance B start");
+
+            let fake_a =
+                inst_a.get_feature::<crate::register::FakeDnsFeature>().expect("A fakeDns");
+            let fake_b =
+                inst_b.get_feature::<crate::register::FakeDnsFeature>().expect("B fakeDns");
+            let bridge_a = crate::register::fake_dns_engine_bridge(fake_a.engine());
+            let bridge_b = crate::register::fake_dns_engine_bridge(fake_b.engine());
+
+            let ip_a = query_fake_ip(&inst_a, "a-before-close.example").await;
+            assert!(fake_a.engine().is_ip_in_pool(ip_a));
+            assert_eq!(bridge_a.get_domain_from_fake_dns(&ip_a), "a-before-close.example");
+
+            let ip_b_before = query_fake_ip(&inst_b, "b-before-close.example").await;
+            assert!(fake_b.engine().is_ip_in_pool(ip_b_before));
+            assert_eq!(bridge_b.get_domain_from_fake_dns(&ip_b_before), "b-before-close.example");
+
+            inst_a.close_async().await.expect("close A");
+            drop(inst_a);
+
+            let ip_b_after = query_fake_ip(&inst_b, "b-after-close.example").await;
+            assert!(
+                fake_b.engine().is_ip_in_pool(ip_b_after),
+                "B must keep allocating from pool B"
+            );
+            assert!(!fake_a.engine().is_ip_in_pool(ip_b_after), "B must not drift into A's pool");
+            assert_eq!(
+                bridge_b.get_domain_from_fake_dns(&ip_b_after),
+                "b-after-close.example",
+                "B's dispatcher bridge must keep reverse-resolving after A closes"
+            );
+
+            // 替换/热重载顺序：A 关闭后启动 C，C 池独立且不改写 B。
+            let mut inst_c = Instance::new_from_built(&built_with_dns_and_fakedns(Some(
+                r#"{"ipPool":"192.168.0.0/16","poolSize":1024}"#,
+            )))
+            .expect("replacement instance C");
+            inst_c.start().expect("instance C start");
+            let fake_c =
+                inst_c.get_feature::<crate::register::FakeDnsFeature>().expect("C fakeDns");
+            let bridge_c = crate::register::fake_dns_engine_bridge(fake_c.engine());
+
+            let ip_c = query_fake_ip(&inst_c, "c-replacement.example").await;
+            assert!(fake_c.engine().is_ip_in_pool(ip_c));
+            assert!(!fake_b.engine().is_ip_in_pool(ip_c), "C must not allocate from B's pool");
+            assert_eq!(bridge_c.get_domain_from_fake_dns(&ip_c), "c-replacement.example");
+
+            let ip_b_still = query_fake_ip(&inst_b, "b-after-c.example").await;
+            assert!(
+                fake_b.engine().is_ip_in_pool(ip_b_still),
+                "B must remain on pool B after C starts"
+            );
+            assert!(!fake_c.engine().is_ip_in_pool(ip_b_still));
+            assert_eq!(bridge_b.get_domain_from_fake_dns(&ip_b_still), "b-after-c.example");
+            assert_eq!(bridge_c.get_domain_from_fake_dns(&ip_b_still), "");
+
+            inst_b.close_async().await.expect("close B");
+            inst_c.close_async().await.expect("close C");
+        }
     }
 
     /// GH #712：system dialer 的 DNS 客户端随 Instance 作用域，多实例交错
