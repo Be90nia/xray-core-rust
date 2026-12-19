@@ -38,14 +38,20 @@
 //! 只执行效果并把结果写入共享槽位，驱动层再把结果作为一次外部派发落账本 + 迁移相位。
 //! 回灌链深度恒为 0（无同栈回灌），不随插件数增长（udf 回灌预算 64 的纪律）。
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use skeleton::{Effect, EffectBuf, EffectId, Fragment, JournalPort, Reducer, Store};
 use skeleton_infra::{
     combine,
     journal::JournalError,
-    runtime::SyncStore,
+    runtime::{AdmissionOutcome, CloseReportOutcome, DispatchOutcome, SyncStore},
     shutdown::{ComponentOutcome, OutcomeKind, ShutdownCoordinator, ShutdownReport},
 };
 
@@ -144,6 +150,25 @@ pub enum AssemblyOp {
     BeginStop,
 }
 
+/// 轨迹行语义（明确区分尝试 / 已准入 / 完成 / 被拒 / 停放 / 失败）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrailPhase {
+    /// 尝试行（尚未判定准入）。
+    #[default]
+    Attempt,
+    /// 已通过相位门并准入（写前记录）。
+    Admitted,
+    /// 完成的转移 / 结果。
+    Completed,
+    /// 被相位门拒绝（状态未变）。
+    Rejected,
+    /// 因果后代被预算停放（未完成）。
+    Deferred,
+    /// 执行失败（效果或解释器）。
+    Failed,
+}
+
 /// 审计轨迹条目（journal 落盘单位；JSON 对象）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrailEntry {
@@ -151,6 +176,9 @@ pub struct TrailEntry {
     pub seq: u64,
     /// 轨迹种类。
     pub kind: AuditKind,
+    /// 行语义（写前/结果；旧快照缺省按 [`TrailPhase::Attempt`] 解读）。
+    #[serde(default)]
+    pub phase: TrailPhase,
     /// 关联插件名（无关联时缺省）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
@@ -183,34 +211,78 @@ pub enum AuditKind {
 /// 不互相覆盖。
 fn entries_for(action: &LifecycleAction, base: u64) -> Vec<TrailEntry> {
     let mut out: Vec<TrailEntry> = Vec::new();
-    let mut push = |kind: AuditKind, plugin: Option<String>, detail: Option<String>| {
-        out.push(TrailEntry { seq: base + out.len() as u64, kind, plugin, detail });
-    };
+    let mut push =
+        |kind: AuditKind, phase: TrailPhase, plugin: Option<String>, detail: Option<String>| {
+            out.push(TrailEntry { seq: base + out.len() as u64, kind, phase, plugin, detail });
+        };
     match action {
         LifecycleAction::Register { name } => {
-            push(AuditKind::Register, Some(name.clone()), None);
+            push(AuditKind::Register, TrailPhase::Attempt, Some(name.clone()), None);
         },
         LifecycleAction::Start => {
-            push(AuditKind::Start, None, None);
+            push(AuditKind::Start, TrailPhase::Attempt, None, None);
         },
         LifecycleAction::StartOutcome { started, failed, .. } => {
             for name in started {
-                push(AuditKind::PluginStarted, Some(name.clone()), None);
+                push(AuditKind::PluginStarted, TrailPhase::Completed, Some(name.clone()), None);
             }
             if let Some((name, reason)) = failed {
-                push(AuditKind::PluginFailed, Some(name.clone()), Some(reason.clone()));
+                push(
+                    AuditKind::PluginFailed,
+                    TrailPhase::Failed,
+                    Some(name.clone()),
+                    Some(reason.clone()),
+                );
             }
         },
         LifecycleAction::Stop => {
-            push(AuditKind::Stop, None, None);
+            push(AuditKind::Stop, TrailPhase::Attempt, None, None);
         },
         LifecycleAction::StopOutcome { stopped } => {
             for name in stopped {
-                push(AuditKind::PluginStopped, Some(name.clone()), None);
+                push(AuditKind::PluginStopped, TrailPhase::Completed, Some(name.clone()), None);
             }
         },
     }
     out
+}
+
+/// 动作的相位门（唯一来源：reducer 与驱动层写前判定共用）。
+fn action_gate(action: &LifecycleAction) -> (&'static [AssemblyPhase], &'static str) {
+    match action {
+        LifecycleAction::Register { .. } => {
+            (&[AssemblyPhase::Empty, AssemblyPhase::Registered], "register")
+        },
+        LifecycleAction::Start => (&[AssemblyPhase::Registered], "start"),
+        LifecycleAction::StartOutcome { .. } => (&[AssemblyPhase::Starting], "start outcome"),
+        LifecycleAction::Stop => (&[AssemblyPhase::Running], "stop"),
+        LifecycleAction::StopOutcome { .. } => (&[AssemblyPhase::Stopping], "stop outcome"),
+    }
+}
+
+/// 当前相位下的拒绝原因（`None` = 允许；不读写全局拒绝计数）。
+fn gate_reason(phase: AssemblyPhase, action: &LifecycleAction) -> Option<String> {
+    let (allowed, what) = action_gate(action);
+    if allowed.contains(&phase) { None } else { Some(format!("{what} while phase {phase:?}")) }
+}
+
+/// 把动作行从 `Attempt` 归一为 `Admitted` / `Rejected`（驱动层 journal 与
+/// 审计分片共用，保证两边逐字段一致）。
+fn stamp_gate_phase(entries: &mut [TrailEntry], gate_rejection: Option<&str>) {
+    for entry in entries {
+        if entry.phase != TrailPhase::Attempt {
+            continue;
+        }
+        match gate_rejection {
+            Some(reason) => {
+                entry.phase = TrailPhase::Rejected;
+                if entry.detail.is_none() {
+                    entry.detail = Some(reason.to_string());
+                }
+            },
+            None => entry.phase = TrailPhase::Admitted,
+        }
+    }
 }
 
 /// 生命周期分片（compose 子片 A；装配相位 + 插件账本）。
@@ -354,22 +426,16 @@ impl Reducer for LifecycleReducer {
         out: &mut EffectBuf<LifecycleAction, AssemblyOp>,
     ) -> LifecycleSlice {
         let mut next = state.clone();
+        let (allowed, what) = action_gate(&action);
+        if !Self::gate(&mut next, allowed, what) {
+            return next;
+        }
         match action {
             LifecycleAction::Register { name } => {
-                if !Self::gate(
-                    &mut next,
-                    &[AssemblyPhase::Empty, AssemblyPhase::Registered],
-                    "register",
-                ) {
-                    return next;
-                }
                 next.phase = AssemblyPhase::Registered;
                 next.plugins.push(PluginEntry { name, phase: Phase::Pending });
             },
             LifecycleAction::Start => {
-                if !Self::gate(&mut next, &[AssemblyPhase::Registered], "start") {
-                    return next;
-                }
                 next.phase = AssemblyPhase::Starting;
                 for name in self.plan.names() {
                     let id = EffectId::new(next.next_effect_id);
@@ -381,9 +447,6 @@ impl Reducer for LifecycleReducer {
                 out.push(Effect::Run { id, op: AssemblyOp::FinishStart });
             },
             LifecycleAction::StartOutcome { init_ok, started, failed } => {
-                if !Self::gate(&mut next, &[AssemblyPhase::Starting], "start outcome") {
-                    return next;
-                }
                 for name in &init_ok {
                     if let Some(entry) = next.plugins.iter_mut().find(|p| &p.name == name) {
                         entry.phase = Phase::Init;
@@ -418,18 +481,12 @@ impl Reducer for LifecycleReducer {
                 }
             },
             LifecycleAction::Stop => {
-                if !Self::gate(&mut next, &[AssemblyPhase::Running], "stop") {
-                    return next;
-                }
                 next.phase = AssemblyPhase::Stopping;
                 let id = EffectId::new(next.next_effect_id);
                 next.next_effect_id += 1;
                 out.push(Effect::Run { id, op: AssemblyOp::BeginStop });
             },
             LifecycleAction::StopOutcome { stopped } => {
-                if !Self::gate(&mut next, &[AssemblyPhase::Stopping], "stop outcome") {
-                    return next;
-                }
                 for name in &stopped {
                     if let Some(entry) = next.plugins.iter_mut().find(|p| &p.name == name) {
                         entry.phase = Phase::Stopped;
@@ -539,8 +596,89 @@ impl Reducer for AssemblyRoot {
         action: AssemblyAction,
         out: &mut EffectBuf<AssemblyAction, AssemblyOp>,
     ) -> AssemblyState {
+        let gate_rejection = match &action {
+            AssemblyAction::Lifecycle(inner) => gate_reason(state.lifecycle.phase, inner),
+        };
         let after_lifecycle = self.lifecycle.reduce(state, action.clone(), out);
-        self.audit.reduce(&after_lifecycle, action, out)
+        let mut after_audit = self.audit.reduce(&after_lifecycle, action, out);
+        let before_len = state.audit.entries.len();
+        stamp_gate_phase(&mut after_audit.audit.entries[before_len..], gate_rejection.as_deref());
+        after_audit
+    }
+}
+
+/// 生命周期处理的归类结果（与 UDF [`DispatchOutcome`] 对齐；deferred/rejected 分立）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleOutcome {
+    /// 转移已应用（根与全部因果后代完成）。
+    Applied,
+    /// 相位门拒绝（状态未变）。
+    Rejected {
+        /// 拒绝原因（含相位）。
+        reason: String,
+    },
+    /// 因果后代被回灌预算停放：**不是**完成，恢复须显式 resume。
+    Deferred {
+        /// 留存的停放记录数。
+        retained: u64,
+    },
+    /// 停放队列满：续接无法留存（与 [`Self::Deferred`] 分立）。
+    CapacityRejected {
+        /// 仍留存的记录数。
+        retained: u64,
+        /// 被拒收的记录数。
+        rejected: u64,
+    },
+    /// reducer 转换因暂存超界整次被拒（无部分进展）。
+    BudgetRejected {
+        /// 被拒转换数。
+        rejected: u64,
+    },
+    /// 准入队列已满（store 未闭门，但本次未入队）。
+    AdmissionFull,
+    /// store 停机闸已闭（本次未入队）。
+    Closed,
+    /// 解释器/效果失败（状态可能已部分提交，见失败消息）。
+    Failed {
+        /// 失败摘要。
+        message: String,
+    },
+}
+
+/// 一次生命周期命令的回执（调用方自己的命令身份 + 归类结果）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleReceipt {
+    /// 线性化命令号（单调；串行化后序号序 = 事务顺序）。
+    pub command_id: u64,
+    /// 本命令首条审计轨迹序号（未准入 / 闭门时 `None`）。
+    pub seq: Option<u64>,
+    /// 归类结果（每调用方拿到自己的结果，不观全局计数）。
+    pub outcome: LifecycleOutcome,
+}
+
+/// UDF 终局 → xray 归类（相位门拒绝优先于 reducer 的 Completed）。
+fn outcome_from_dispatch(
+    outcome: DispatchOutcome,
+    gate_rejection: Option<String>,
+) -> LifecycleOutcome {
+    match outcome {
+        DispatchOutcome::Completed => match gate_rejection {
+            Some(reason) => LifecycleOutcome::Rejected { reason },
+            None => LifecycleOutcome::Applied,
+        },
+        DispatchOutcome::Deferred { retained } => LifecycleOutcome::Deferred { retained },
+        DispatchOutcome::CapacityRejected { retained, rejected } => {
+            LifecycleOutcome::CapacityRejected { retained, rejected }
+        },
+        DispatchOutcome::BudgetRejected { rejected } => {
+            LifecycleOutcome::BudgetRejected { rejected }
+        },
+        DispatchOutcome::Failed(failure) => LifecycleOutcome::Failed {
+            message: format!(
+                "lifecycle dispatch failed at {:?} (seq {}, committed={}): {}",
+                failure.phase, failure.seq, failure.state_committed, failure.cause
+            ),
+        },
     }
 }
 
@@ -552,6 +690,12 @@ impl Reducer for AssemblyRoot {
 pub struct AssemblyLoop {
     store: SyncStore<AssemblyState, AssemblyAction, AssemblyOp>,
     journal: Mutex<Option<AssemblyJournal>>,
+    /// 命令事务串行化门：快照 → 写前落盘 → UDF 准入/排空 → 回执归因整段互斥
+    /// （锁序固定：dispatch_gate → journal → store 内部锁；回调执行期间不持
+    /// store/journal 内部锁，也不在此门内做数据面工作）。
+    dispatch_gate: Mutex<()>,
+    /// 线性化命令号（仅在 gate 内取号）。
+    command_counter: AtomicU64,
     /// 停机协调器（停机编排 + 启动结果未能回灌时的就地回滚，bd rznvx）。
     coordinator: Arc<ShutdownCoordinator>,
     /// 解释器产出的失败（原始 `PluginError`，保 source 链）。
@@ -589,6 +733,8 @@ impl AssemblyLoop {
         Self {
             store: SyncStore::new(reducer, fx),
             journal: Mutex::new(journal),
+            dispatch_gate: Mutex::new(()),
+            command_counter: AtomicU64::new(0),
             coordinator,
             failure,
             outcome,
@@ -596,14 +742,69 @@ impl AssemblyLoop {
         }
     }
 
-    /// 派发一个生命周期动作（**先落盘后 apply**）。
+    /// 派发一个生命周期动作（**先落盘后 apply**；旧同步结果面）。
     ///
     /// - 落盘半边：轨迹条目先入账本（`Err` → **不 apply**，内存态不领先持久前缀）。
     /// - apply 半边：进 store 排空环（同步至 idle：效果已执行）。
     /// - 非法转移 → `Err`（相位不变；状态面记 `rejected` + 计数）。
+    ///
+    /// 串行化不变式：整段“读快照 → 判定相位门 → 写前落盘 → UDF 准入并取回执
+    /// → 结果归因”在 `dispatch_gate` 内一次完成；并发调用方的轨迹序号
+    /// 唯一且与 apply 序一致，回执只属于调用方自己的动作（绝不从全局拒绝计数
+    /// 的差值推断）。日志行带 [`TrailPhase`] 标明写前/完成/被拒语义，append
+    /// 失败发生在状态变更之前。
     pub fn dispatch(&self, action: LifecycleAction) -> Result<(), PluginError> {
+        let receipt = self.dispatch_with_receipt(action)?;
+        match receipt.outcome {
+            LifecycleOutcome::Applied => Ok(()),
+            LifecycleOutcome::Rejected { reason } => Err(PluginError::Other(reason.into())),
+            LifecycleOutcome::Deferred { retained } => Err(PluginError::Other(
+                format!("lifecycle dispatch deferred (retained {retained})").into(),
+            )),
+            LifecycleOutcome::CapacityRejected { retained, rejected } => Err(PluginError::Other(
+                format!(
+                    "lifecycle dispatch capacity rejected (retained {retained}, rejected {rejected})"
+                )
+                .into(),
+            )),
+            LifecycleOutcome::BudgetRejected { rejected } => Err(PluginError::Other(
+                format!("lifecycle dispatch budget rejected (rejected {rejected})").into(),
+            )),
+            LifecycleOutcome::AdmissionFull => {
+                Err(PluginError::Other("lifecycle dispatch rejected: queue full".into()))
+            },
+            LifecycleOutcome::Closed => {
+                Err(PluginError::Other("lifecycle dispatch rejected: store closed".into()))
+            },
+            LifecycleOutcome::Failed { message } => {
+                Err(PluginError::Other(message.into()))
+            },
+        }
+    }
+
+    /// 派发并返回调用方自己的回执（串行化事务 + UDF typed outcome）。
+    ///
+    /// `Err` 仅在写前落盘失败（状态未变更）时返回；准入/拒绝/停放/失败均以
+    /// [`LifecycleOutcome`] 在 `Ok` 回执中显式区分。
+    pub fn dispatch_with_receipt(
+        &self,
+        action: LifecycleAction,
+    ) -> Result<LifecycleReceipt, PluginError> {
+        let _gate = lock(&self.dispatch_gate);
+        let command_id = self.command_counter.fetch_add(1, Ordering::SeqCst);
+        if self.store.is_closed() {
+            return Ok(LifecycleReceipt {
+                command_id,
+                seq: None,
+                outcome: LifecycleOutcome::Closed,
+            });
+        }
         let before = self.store.snapshot();
-        let entries = entries_for(&action, before.audit.entries.len() as u64);
+        let gate_rejection = gate_reason(before.lifecycle.phase, &action);
+        let mut entries = entries_for(&action, before.audit.entries.len() as u64);
+        stamp_gate_phase(&mut entries, gate_rejection.as_deref());
+        let seq = entries.first().map(|entry| entry.seq);
+        // 写前落盘：append 失败直接返回 Err，状态一行都未变更。
         {
             let mut guard = lock(&self.journal);
             if let Some(journal) = guard.as_mut() {
@@ -612,13 +813,45 @@ impl AssemblyLoop {
                 }
             }
         }
-        self.store.dispatch(AssemblyAction::Lifecycle(action));
-        let after = self.store.snapshot();
-        if after.lifecycle.rejections > before.lifecycle.rejections {
-            let reason = after.lifecycle.rejected.clone().unwrap_or_default();
-            return Err(PluginError::Other(reason.into()));
-        }
-        Ok(())
+        let receipt = match self.store.dispatch_with_receipt(AssemblyAction::Lifecycle(action)) {
+            Ok(receipt) => receipt,
+            Err(AdmissionOutcome::Closed) => {
+                return Ok(LifecycleReceipt { command_id, seq, outcome: LifecycleOutcome::Closed });
+            },
+            Err(AdmissionOutcome::Full) => {
+                return Ok(LifecycleReceipt {
+                    command_id,
+                    seq,
+                    outcome: LifecycleOutcome::AdmissionFull,
+                });
+            },
+            Err(AdmissionOutcome::Accepted) => {
+                return Ok(LifecycleReceipt {
+                    command_id,
+                    seq,
+                    outcome: LifecycleOutcome::Failed {
+                        message: "dispatch_with_receipt returned Accepted without a receipt".into(),
+                    },
+                });
+            },
+        };
+        let udf_outcome = receipt.wait();
+        Ok(LifecycleReceipt {
+            command_id,
+            seq,
+            outcome: outcome_from_dispatch(udf_outcome, gate_rejection),
+        })
+    }
+
+    /// 关闭准入并等待静止，返回 UDF 的诚实三态报告（`Drained` / `Reentrant` /
+    /// `TimedOutStillRunning`）；超时/重入不声称终态。
+    pub fn close_wait_with_report(&self, timeout: Duration) -> CloseReportOutcome {
+        self.store.close_wait_with_report(timeout)
+    }
+
+    /// 关闭准入（best-effort drain；要终态证据用 [`Self::close_wait_with_report`]）。
+    pub fn close(&self) {
+        self.store.close();
     }
 
     /// 启动一批（注册 → 依赖序带起 → 结果回灌）。
@@ -1155,6 +1388,7 @@ mod tests {
             entries: vec![TrailEntry {
                 seq: 0,
                 kind: AuditKind::Start,
+                phase: TrailPhase::Attempt,
                 plugin: None,
                 detail: None,
             }],
@@ -1520,5 +1754,438 @@ mod tests {
         assert!(state.audit.entries.iter().any(|e| e.kind == AuditKind::PluginStarted));
         // 收尾净空（fx::expect_body_idle 同款锚）。
         let _ = scope.shutdown().await;
+    }
+
+    // =========================================================================
+    // GH #5 / 6gs4z：完整 dispatch 事务串行化 + 每调用方回执 + 诚实 close 报告
+    // =========================================================================
+
+    /// 内存账本替身：记录 append 顺序（append 在 gate 内调用 ⇒ 记录序 = apply 序）。
+    struct RecordingJournal {
+        entries: Arc<Mutex<Vec<TrailEntry>>>,
+    }
+
+    impl JournalPort<TrailEntry> for RecordingJournal {
+        type Err = JournalError;
+        type State = AuditSlice;
+
+        fn append(&mut self, action: &TrailEntry) -> Result<(), JournalError> {
+            lock(&self.entries).push(action.clone());
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), JournalError> {
+            Ok(())
+        }
+
+        fn persist_snapshot(&mut self, _state: &AuditSlice) -> Result<(), JournalError> {
+            Ok(())
+        }
+
+        fn restore(&self) -> Result<skeleton::Restore<TrailEntry, AuditSlice>, JournalError> {
+            Ok(skeleton::Restore::Empty)
+        }
+    }
+
+    struct CloseProbePlugin {
+        name: &'static str,
+        slot: Arc<Mutex<Option<Arc<AssemblyLoop>>>>,
+        probe: Probe,
+    }
+
+    impl Lifecycle for CloseProbePlugin {
+        fn init(&self, _ctx: &PluginContext) -> Result<(), PluginError> {
+            let outcome = {
+                let guard = lock(&self.slot);
+                guard.as_ref().map(|loop_| loop_.close_wait_with_report(Duration::from_millis(20)))
+            };
+            self.probe.record(&format!("close:{outcome:?}"));
+            Ok(())
+        }
+
+        fn start(&self, _ctx: &PluginContext) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    impl Plugin for CloseProbePlugin {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn version(&self) -> &'static str {
+            "0.0.0"
+        }
+
+        fn deps(&self) -> &'static [PluginDep] {
+            NO_DEPS
+        }
+
+        fn contract(&self) -> &PluginContract {
+            static CONTRACT: PluginContract =
+                PluginContract { clauses: &[], extra: &[], not_applicable: &[] };
+            &CONTRACT
+        }
+
+        fn lifecycle(&self) -> &dyn Lifecycle {
+            self
+        }
+
+        fn build(&self, _ctx: &mut PluginContext) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    struct BlockingPlugin {
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        probe: Probe,
+    }
+
+    impl Lifecycle for BlockingPlugin {
+        fn init(&self, _ctx: &PluginContext) -> Result<(), PluginError> {
+            self.probe.record("enter");
+            if let Some(tx) = lock(&self.entered).take() {
+                let _ = tx.send(());
+            }
+            let _ = lock(&self.release).recv();
+            self.probe.record("exit");
+            Ok(())
+        }
+
+        fn start(&self, _ctx: &PluginContext) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    impl Plugin for BlockingPlugin {
+        fn name(&self) -> &'static str {
+            "A"
+        }
+
+        fn version(&self) -> &'static str {
+            "0.0.0"
+        }
+
+        fn deps(&self) -> &'static [PluginDep] {
+            NO_DEPS
+        }
+
+        fn contract(&self) -> &PluginContract {
+            static CONTRACT: PluginContract =
+                PluginContract { clauses: &[], extra: &[], not_applicable: &[] };
+            &CONTRACT
+        }
+
+        fn lifecycle(&self) -> &dyn Lifecycle {
+            self
+        }
+
+        fn build(&self, _ctx: &mut PluginContext) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    /// 归类映射：Completed/Deferred/CapacityRejected/BudgetRejected/Failed/Rejected
+    /// 全部可区分（deferred 不是成功、容量拒收不是 deferred）。
+    #[test]
+    fn lifecycle_outcomes_are_distinct() {
+        let failure = skeleton_infra::runtime::DispatchFailure {
+            seq: 7,
+            phase: skeleton_infra::runtime::DispatchPhase::Reducing,
+            state_committed: false,
+            cause: "boom",
+        };
+        assert_eq!(
+            outcome_from_dispatch(DispatchOutcome::Completed, None),
+            LifecycleOutcome::Applied
+        );
+        assert_eq!(
+            outcome_from_dispatch(DispatchOutcome::Deferred { retained: 2 }, None),
+            LifecycleOutcome::Deferred { retained: 2 }
+        );
+        assert_eq!(
+            outcome_from_dispatch(
+                DispatchOutcome::CapacityRejected { retained: 1, rejected: 3 },
+                None
+            ),
+            LifecycleOutcome::CapacityRejected { retained: 1, rejected: 3 }
+        );
+        assert_eq!(
+            outcome_from_dispatch(DispatchOutcome::BudgetRejected { rejected: 4 }, None),
+            LifecycleOutcome::BudgetRejected { rejected: 4 }
+        );
+        assert!(matches!(
+            outcome_from_dispatch(DispatchOutcome::Failed(failure), None),
+            LifecycleOutcome::Failed { .. }
+        ));
+        assert_eq!(
+            outcome_from_dispatch(
+                DispatchOutcome::Completed,
+                Some("start while phase Empty".to_string())
+            ),
+            LifecycleOutcome::Rejected { reason: "start while phase Empty".to_string() }
+        );
+        assert_ne!(
+            LifecycleOutcome::Deferred { retained: 1 },
+            LifecycleOutcome::CapacityRejected { retained: 1, rejected: 1 }
+        );
+    }
+
+    /// barrier 并发：两调用方各自拿到自己的回执；轨迹序号唯一、顺序 = apply 序；
+    /// journal 行与内存审计逐字段一致且动作行标 `Admitted`。
+    #[test]
+    fn concurrent_dispatch_receipts_and_journal_sequences_are_owned_and_ordered() {
+        let probe = Probe::default();
+        let registry = registry_of(vec![fake("A", NO_DEPS, &probe), fake("B", NO_DEPS, &probe)]);
+        let plan = Plan::from_registry(&registry).expect("plan");
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let loop_ = Arc::new(AssemblyLoop::new(
+            plan,
+            ctx_factory(),
+            Arc::new(ShutdownCoordinator::new()),
+            Some(Box::new(RecordingJournal { entries: Arc::clone(&entries) })),
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["A", "B"]
+            .into_iter()
+            .map(|name| {
+                let loop_ = Arc::clone(&loop_);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let receipt = loop_
+                        .dispatch_with_receipt(LifecycleAction::Register { name: name.to_string() })
+                        .expect("append ok");
+                    (name.to_string(), receipt)
+                })
+            })
+            .collect();
+        let mut results: Vec<(String, LifecycleReceipt)> =
+            handles.into_iter().map(|h| h.join().expect("thread join")).collect();
+        results.sort_by_key(|(_, receipt)| receipt.command_id);
+        assert_eq!(
+            results.iter().map(|(_, r)| r.command_id).collect::<Vec<_>>(),
+            vec![0, 1],
+            "命令号唯一单调"
+        );
+        assert_eq!(results[0].1.outcome, LifecycleOutcome::Applied);
+        assert_eq!(results[1].1.outcome, LifecycleOutcome::Applied);
+        let seqs: Vec<u64> = results.iter().map(|(_, r)| r.seq.expect("seq")).collect();
+        assert_eq!(seqs, vec![0, 1], "轨迹序号唯一且与命令序一致");
+        let journal = lock(&entries).clone();
+        let audit = loop_.trail();
+        assert_eq!(journal, audit, "journal 行与内存审计一致（journal = apply 序）");
+        assert!(journal.iter().all(|e| e.phase == TrailPhase::Admitted), "{journal:?}");
+        for (name, receipt) in &results {
+            let seq = receipt.seq.expect("seq");
+            let row =
+                journal.iter().find(|entry| entry.seq == seq).expect("本调用方序号指向自己的行");
+            assert_eq!(row.plugin.as_deref(), Some(name.as_str()), "回执只归属自己的动作");
+        }
+        let state_names: Vec<String> = loop_.plugins().into_iter().map(|(name, _)| name).collect();
+        let journal_names: Vec<String> =
+            journal.iter().map(|entry| entry.plugin.clone().expect("plugin name")).collect();
+        assert_eq!(journal_names, state_names, "journal 序 = 状态 apply 序");
+    }
+
+    /// barrier 并发：Start 与 Stop 同时派发（Registered 相位）——Start 拿 Applied，
+    /// Stop 拿自己的 Rejected（不得误归因到别人），相位按 Start 推进。
+    #[test]
+    fn concurrent_dispatch_attributes_rejection_to_own_caller() {
+        let probe = Probe::default();
+        let registry = registry_of(vec![fake("A", NO_DEPS, &probe)]);
+        let plan = Plan::from_registry(&registry).expect("plan");
+        let loop_ = Arc::new(AssemblyLoop::new(
+            plan,
+            ctx_factory(),
+            Arc::new(ShutdownCoordinator::new()),
+            None,
+        ));
+        loop_
+            .dispatch_with_receipt(LifecycleAction::Register { name: "A".into() })
+            .expect("register ok");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let start = {
+            let loop_ = Arc::clone(&loop_);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                loop_.dispatch_with_receipt(LifecycleAction::Start).expect("start call")
+            })
+        };
+        let stop = {
+            let loop_ = Arc::clone(&loop_);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                loop_.dispatch_with_receipt(LifecycleAction::Stop).expect("stop call")
+            })
+        };
+        let start_receipt = start.join().expect("start join");
+        let stop_receipt = stop.join().expect("stop join");
+        assert_eq!(start_receipt.outcome, LifecycleOutcome::Applied, "Start 必被受理");
+        match stop_receipt.outcome {
+            LifecycleOutcome::Rejected { ref reason } => {
+                assert!(reason.contains("stop while phase"), "拒绝原因归本动作: {reason}")
+            },
+            other => panic!("Stop 必须拿自己的 Rejected 回执: {other:?}"),
+        }
+        assert_eq!(loop_.phase(), AssemblyPhase::Starting, "Start 推进、Stop 不改相位");
+    }
+
+    /// 重复并发随机化：3 线程反复并发 Register（允许相位），轨迹序号始终唯一有序。
+    #[test]
+    fn repeated_concurrent_register_sequences_stay_unique_and_ordered() {
+        for iteration in 0..20 {
+            let probe = Probe::default();
+            let registry = registry_of(vec![
+                fake("A", NO_DEPS, &probe),
+                fake("B", NO_DEPS, &probe),
+                fake("C", NO_DEPS, &probe),
+            ]);
+            let plan = Plan::from_registry(&registry).expect("plan");
+            let entries = Arc::new(Mutex::new(Vec::new()));
+            let loop_ = Arc::new(AssemblyLoop::new(
+                plan,
+                ctx_factory(),
+                Arc::new(ShutdownCoordinator::new()),
+                Some(Box::new(RecordingJournal { entries: Arc::clone(&entries) })),
+            ));
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let handles: Vec<_> = ["A", "B", "C"]
+                .into_iter()
+                .map(|name| {
+                    let loop_ = Arc::clone(&loop_);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        loop_
+                            .dispatch_with_receipt(LifecycleAction::Register {
+                                name: name.to_string(),
+                            })
+                            .expect("append ok")
+                    })
+                })
+                .collect();
+            let mut receipts: Vec<LifecycleReceipt> =
+                handles.into_iter().map(|h| h.join().expect("join")).collect();
+            receipts.sort_by_key(|r| r.command_id);
+            assert_eq!(
+                receipts.iter().map(|r| r.command_id).collect::<Vec<_>>(),
+                vec![0, 1, 2],
+                "iter {iteration}: command ids"
+            );
+            assert!(receipts.iter().all(|r| r.outcome == LifecycleOutcome::Applied));
+            let seqs: Vec<u64> = receipts.iter().map(|r| r.seq.expect("seq")).collect();
+            assert_eq!(seqs, vec![0, 1, 2], "iter {iteration}: seq unique/ordered");
+            let journal = lock(&entries).clone();
+            assert_eq!(journal.len(), 3, "iter {iteration}");
+            assert_eq!(
+                journal.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                vec![0, 1, 2],
+                "iter {iteration}: journal seq"
+            );
+        }
+    }
+
+    /// append 失败（多行动作的第 2 行失败）：状态完全不变，失败行之后不再写。
+    #[test]
+    fn append_failure_mid_action_does_not_mutate_state() {
+        let probe = Probe::default();
+        let loop_ = one_plugin_loop(
+            &probe,
+            BrokenJournal { fail_append_at: 0, fail_snapshot: false, appends: 0 },
+        );
+        let err = loop_
+            .dispatch_with_receipt(LifecycleAction::Register { name: "A".into() })
+            .expect_err("append 失败必须显式报错");
+        assert!(err.to_string().contains("version mismatch"), "{err}");
+        assert_eq!(loop_.phase(), AssemblyPhase::Empty, "写盘失败不 apply");
+        assert!(loop_.trail().is_empty(), "审计分片不得推进");
+        assert!(loop_.plugins().is_empty(), "插件账本不得推进");
+    }
+
+    /// close 报告三态之一：空闲 store → Drained（携带终态报告）。
+    #[test]
+    fn close_wait_reports_drained_on_idle_loop() {
+        let probe = Probe::default();
+        let registry = registry_of(vec![fake("A", NO_DEPS, &probe)]);
+        let loop_ = AssemblyLoop::new(
+            Plan::from_registry(&registry).expect("plan"),
+            ctx_factory(),
+            Arc::new(ShutdownCoordinator::new()),
+            None,
+        );
+        let outcome = loop_.close_wait_with_report(Duration::from_millis(100));
+        assert!(matches!(outcome, CloseReportOutcome::Drained(_)), "{outcome:?}");
+        let receipt = loop_
+            .dispatch_with_receipt(LifecycleAction::Register { name: "A".into() })
+            .expect("dispatch call");
+        assert_eq!(receipt.outcome, LifecycleOutcome::Closed, "闭门后显式 Closed");
+    }
+
+    /// close 报告三态之二：在排空帧回调内调用 → Reentrant（准入已关、不声称终态）。
+    #[test]
+    fn close_wait_reports_reentrant_from_drain_callback() {
+        let probe = Probe::default();
+        let slot: Arc<Mutex<Option<Arc<AssemblyLoop>>>> = Arc::new(Mutex::new(None));
+        let plugin =
+            Arc::new(CloseProbePlugin { name: "A", slot: Arc::clone(&slot), probe: probe.clone() });
+        let registry = registry_of(vec![plugin]);
+        let loop_ = Arc::new(AssemblyLoop::new(
+            Plan::from_registry(&registry).expect("plan"),
+            ctx_factory(),
+            Arc::new(ShutdownCoordinator::new()),
+            None,
+        ));
+        *lock(&slot) = Some(Arc::clone(&loop_));
+        let err = loop_.start(&["A"]).expect_err("闭门后结果回灌被拒");
+        assert!(err.to_string().contains("closed"), "{err}");
+        let events = probe.events();
+        assert!(
+            events.iter().any(|event| event.contains("Reentrant")),
+            "回调内 close_wait 必须报 Reentrant: {events:?}"
+        );
+    }
+
+    /// close 报告三态之三：排空在飞时超时 → TimedOutStillRunning，结束后再等 → Drained。
+    #[test]
+    fn close_wait_reports_timed_out_still_running_then_drained() {
+        let probe = Probe::default();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let plugin = Arc::new(BlockingPlugin {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+            probe: probe.clone(),
+        });
+        let registry = registry_of(vec![plugin]);
+        let loop_ = Arc::new(AssemblyLoop::new(
+            Plan::from_registry(&registry).expect("plan"),
+            ctx_factory(),
+            Arc::new(ShutdownCoordinator::new()),
+            None,
+        ));
+        let worker = {
+            let loop_ = Arc::clone(&loop_);
+            std::thread::spawn(move || loop_.start(&["A"]))
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("plugin entered callback");
+        let timed_out = loop_.close_wait_with_report(Duration::from_millis(50));
+        assert!(matches!(timed_out, CloseReportOutcome::TimedOutStillRunning), "{timed_out:?}");
+        release_tx.send(()).expect("release callback");
+        let start_result = worker.join().expect("worker join");
+        assert!(start_result.is_err(), "闭门后 StartOutcome 回灌必须被拒");
+        let drained = loop_.close_wait_with_report(Duration::from_secs(5));
+        assert!(matches!(drained, CloseReportOutcome::Drained(_)), "{drained:?}");
     }
 }
