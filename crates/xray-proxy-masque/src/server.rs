@@ -1370,6 +1370,7 @@ mod tests {
             scope,
             StreamSettings::default(), // security ≠ "tls" ⇒ listen_masque 硬错
             SocketOptions::default(),
+            None,
         )
         .await;
         assert!(result.is_err(), "non-tls settings must fail serve");
