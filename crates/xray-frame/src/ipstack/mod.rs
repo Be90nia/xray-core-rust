@@ -85,11 +85,50 @@ type RxQueueBudget = crate::budget::QueueByteBudget;
 static GLOBAL_RX_QUEUE_BUDGET: LazyLock<Arc<RxQueueBudget>> =
     LazyLock::new(|| Arc::new(RxQueueBudget::new(MAX_RX_QUEUE_BYTES_GLOBAL)));
 
-/// TCP/UDP socket 缓冲大小。
+/// TCP/UDP socket 缓冲缺省大小（64 KiB/方向：每只 socket 收/发各一块）。
 const SOCKET_BUF_SIZE: usize = 64 * 1024;
 
-/// UDP socket metadata 槽位数。
+/// UDP socket metadata 缺省槽位数（每方向）。
 const UDP_META_SLOTS: usize = 32;
+
+/// TCP/UDP socket 收发缓冲配置（每只 socket 收/发各一块；[`PacketStack::with_socket_bufs`] 消费）。
+///
+/// 缺省 = 每方向 64 KiB / 32 个 UDP metadata 槽位（行为与旧常量一致）：
+/// - **TCP**：缓冲容量即 smoltcp 的收发窗口上限；收到 64 KiB 是保守的 BDP 取舍 （高 RTT
+///   链路上单流上限 ≈ 窗口 / RTT），调小会按比例降低高延迟单流吞吐。
+/// - **UDP 收**：合法单数据报上限 65,507 字节 ⇒ 小于它时大报文被 smoltcp 丢包 （入站无 MTU
+///   校验，对端栈 mtu 可配到 65,535）。
+/// - **UDP 发**：`udp::Socket::send_slice` 要求载荷整块放入 tx 缓冲；但实际发送 还要过本栈
+///   `ip_mtu()`（本仓未启 IPv4 分片 ⇒ 超 MTU 报文在 dispatch 丢弃）， 故客户端栈（mtu=1280）的 tx
+///   缓冲只需覆盖 MTU 级报文。
+///
+/// 面向「每隧道一栈、单连接 + 小流量」的部署可显式选保守档（如 TCP 32 KiB
+/// 每隧道省 64 KiB），代价是 BDP 上限减半。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketBufConfig {
+    /// TCP 接收缓冲字节数（> 0；决定通告窗口上限）。
+    pub tcp_rx_bytes: usize,
+    /// TCP 发送缓冲字节数（> 0；决定未 ACK 在途上限）。
+    pub tcp_tx_bytes: usize,
+    /// UDP 接收缓冲字节数（> 0；< 65,507 时无法接收最大合法数据报）。
+    pub udp_rx_bytes: usize,
+    /// UDP 发送缓冲字节数（> 0；< 单条报文时 `send_slice` 报 `Exhausted`）。
+    pub udp_tx_bytes: usize,
+    /// UDP 每方向 `PacketMetadata` 槽位数（> 0）。
+    pub udp_meta_slots: usize,
+}
+
+impl Default for SocketBufConfig {
+    fn default() -> Self {
+        Self {
+            tcp_rx_bytes: SOCKET_BUF_SIZE,
+            tcp_tx_bytes: SOCKET_BUF_SIZE,
+            udp_rx_bytes: SOCKET_BUF_SIZE,
+            udp_tx_bytes: SOCKET_BUF_SIZE,
+            udp_meta_slots: UDP_META_SLOTS,
+        }
+    }
+}
 
 /// 惰性监听表容量上限（SYN 扫描防护）。
 ///
@@ -276,6 +315,8 @@ pub struct PacketStack {
     accept_waker: Option<Waker>,
     /// 已受理 TCP 连接准入账本（票 #247；permit 随 relay 生命周期释放）。
     admission: Arc<TcpAdmission>,
+    /// 新 socket 的收发缓冲配置（[`Self::with_socket_bufs`] 设置）。
+    socket_bufs: SocketBufConfig,
 }
 impl PacketStack {
     /// 构造网栈。
@@ -287,6 +328,25 @@ impl PacketStack {
     #[must_use]
     pub fn new(local_addrs: &[IpCidr], mtu: usize) -> Self {
         Self::with_rx_budget(local_addrs, mtu, Arc::clone(&GLOBAL_RX_QUEUE_BUDGET))
+    }
+
+    /// 设置之后新建 socket 的收发缓冲配置（构造期 builder；已建 socket 不受影响）。
+    ///
+    /// # Panics
+    ///
+    /// 任一尺寸/槽位数为 0 即 panic（smoltcp 缓冲容量必须非 0，fail-visible）。
+    #[must_use]
+    pub fn with_socket_bufs(mut self, config: SocketBufConfig) -> Self {
+        assert!(
+            config.tcp_rx_bytes > 0
+                && config.tcp_tx_bytes > 0
+                && config.udp_rx_bytes > 0
+                && config.udp_tx_bytes > 0
+                && config.udp_meta_slots > 0,
+            "SocketBufConfig sizes/slots must be non-zero: {config:?}"
+        );
+        self.socket_bufs = config;
+        self
     }
 
     /// 构造网栈并注入 RX 字节账本（测试面：进程级上限可确定性断言）。
@@ -336,6 +396,7 @@ impl PacketStack {
             udp_listens: Vec::new(),
             accept_waker: None,
             admission: TcpAdmission::new(MAX_ESTABLISHED_TCP),
+            socket_bufs: SocketBufConfig::default(),
         }
     }
 
@@ -426,13 +487,26 @@ impl PacketStack {
         }
     }
 
+    /// 距离下一次协议定时器（重传 / 延迟 ACK / TIME-WAIT 等）需要 [`Self::poll`] 的
+    /// 剩余等待时间；`None` = 无定时器，只需等事件（入站包 / 应用 send）。
+    ///
+    /// 供事件驱动的中继远离固定 5 ms 轮询：调用方 poll 后取本值，在
+    /// `sleep_until(now + delay)` 与 socket/设备事件间 select。`Some(ZERO)` 表示
+    /// smoltcp 要求立即再 poll（调用方应立刻 poll 并处理，不得当睡眠时长）。
+    #[must_use]
+    pub fn poll_delay(&mut self, now: Instant) -> Option<std::time::Duration> {
+        self.iface
+            .poll_delay(now, &self.sockets)
+            .map(|d| std::time::Duration::from_micros(d.total_micros()))
+    }
+
     /// 创建一个 TCP socket 加入 socket set，返回 handle。
     ///
     /// driver outbound 建立连接时调用。socket 初始为 closed，需要 [`Self::tcp_connect`]。
     #[must_use]
     pub fn add_tcp_socket(&mut self) -> SocketHandle {
-        let recv_buf = tcp::SocketBuffer::new(vec![0; SOCKET_BUF_SIZE]);
-        let send_buf = tcp::SocketBuffer::new(vec![0; SOCKET_BUF_SIZE]);
+        let recv_buf = tcp::SocketBuffer::new(vec![0; self.socket_bufs.tcp_rx_bytes]);
+        let send_buf = tcp::SocketBuffer::new(vec![0; self.socket_bufs.tcp_tx_bytes]);
         let socket = tcp::Socket::new(recv_buf, send_buf);
         self.sockets.add(socket)
     }
@@ -441,12 +515,12 @@ impl PacketStack {
     #[must_use]
     pub fn add_udp_socket(&mut self) -> SocketHandle {
         let rx_buf = udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
-            vec![0; SOCKET_BUF_SIZE],
+            vec![udp::PacketMetadata::EMPTY; self.socket_bufs.udp_meta_slots],
+            vec![0; self.socket_bufs.udp_rx_bytes],
         );
         let tx_buf = udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
-            vec![0; SOCKET_BUF_SIZE],
+            vec![udp::PacketMetadata::EMPTY; self.socket_bufs.udp_meta_slots],
+            vec![0; self.socket_bufs.udp_tx_bytes],
         );
         let socket = udp::Socket::new(rx_buf, tx_buf);
         self.sockets.add(socket)
@@ -2377,5 +2451,150 @@ mod tests {
         assert_eq!(budget.used(), 0, "第一栈排空后归还账本");
         assert_eq!(b.ingest_rx(pkt()), RxIngestOutcome::Queued, "账本释放后第二栈恢复");
         assert_eq!(budget.used(), 400);
+    }
+
+    // ===== GH #205：可配置 socket 缓冲 + poll_delay（事件驱动中继的定时器面）=====
+
+    #[test]
+    fn socket_buf_config_defaults_and_overrides_capacities() {
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 32);
+        let mut stack = PacketStack::new(&[local], 1420);
+        let tcp = stack.add_tcp_socket();
+        assert_eq!(
+            stack.with_tcp_socket(tcp, |s| (s.recv_capacity(), s.send_capacity())),
+            (SOCKET_BUF_SIZE, SOCKET_BUF_SIZE),
+            "缺省 TCP 缓冲 = 64 KiB/方向"
+        );
+        let udp = stack.add_udp_socket();
+        assert_eq!(
+            stack.with_udp_socket(udp, |s| (s.payload_recv_capacity(), s.payload_send_capacity())),
+            (SOCKET_BUF_SIZE, SOCKET_BUF_SIZE),
+            "缺省 UDP 缓冲 = 64 KiB/方向"
+        );
+
+        let mut small = PacketStack::new(&[local], 1420).with_socket_bufs(SocketBufConfig {
+            tcp_rx_bytes: 32 * 1024,
+            tcp_tx_bytes: 24 * 1024,
+            udp_rx_bytes: 8 * 1024,
+            udp_tx_bytes: 4 * 1024,
+            udp_meta_slots: 4,
+        });
+        let tcp = small.add_tcp_socket();
+        assert_eq!(
+            small.with_tcp_socket(tcp, |s| (s.recv_capacity(), s.send_capacity())),
+            (32 * 1024, 24 * 1024),
+            "TCP 收发缓冲按配置生效"
+        );
+        let udp = small.add_udp_socket();
+        assert_eq!(
+            small.with_udp_socket(udp, |s| (s.payload_recv_capacity(), s.payload_send_capacity())),
+            (8 * 1024, 4 * 1024),
+            "UDP 收发缓冲按配置生效"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must be non-zero")]
+    fn socket_buf_config_rejects_zero_sizes() {
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 32);
+        let _ = PacketStack::new(&[local], 1420)
+            .with_socket_bufs(SocketBufConfig { udp_tx_bytes: 0, ..SocketBufConfig::default() });
+    }
+
+    /// 缺省 64 KiB 缓冲承载 60,000 字节合法大 UDP 数据报（mtu=65,535 时 TX 整块
+    /// 入缓冲并出线；入站无 MTU 校验，RX 整块收进缓冲）。缩到 8 KiB 的档位收发同样
+    /// 报文都被 smoltcp 丢弃——这是 TCP 可显式缩、UDP 收缺省必须保持 64 KiB 的判据。
+    #[test]
+    fn udp_jumbo_datagram_requires_default_buffer_size() {
+        use smoltcp::wire::UdpPacket;
+
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 32);
+        let payload = vec![0x5Au8; 60_000];
+
+        // TX：mtu 放大到 65,535（服务端可配档）⇒ 60,000 字节载荷整包出线、不截断。
+        let dst = IpEndpoint { addr: IpAddress::Ipv4(Ipv4Address::new(1, 2, 3, 4)), port: 9999 };
+        let mut stack = PacketStack::new(&[local], 65_535);
+        let h = stack.add_udp_socket();
+        assert_eq!(stack.with_udp_socket(h, |s| s.bind(40000)), Ok(()));
+        assert!(
+            stack.with_udp_socket(h, |s| s.send_slice(&payload, dst)).is_ok(),
+            "缺省 64 KiB UDP tx 缓冲必须接受 60,000 字节载荷"
+        );
+        stack.poll(Instant::now());
+        let tx = stack.drain_tx();
+        assert_eq!(tx.len(), 1, "大 UDP 报文应产出一个 IP 包");
+        let v4 = Ipv4Packet::new_checked(&tx[0]).expect("ipv4");
+        let udp = UdpPacket::new_checked(v4.payload()).expect("udp");
+        assert_eq!(udp.payload().len(), payload.len(), "载荷不得截断");
+
+        // RX：60,000 字节入站数据报整包落进 socket 缓冲并可被 drain_udp 取出。
+        let mut rx_stack = PacketStack::new(&[local], 1280);
+        rx_stack.ingest_rx(make_udp_packet(([10, 0, 0, 1], 5555), ([1, 2, 3, 4], 53), &payload));
+        rx_stack.poll(Instant::now());
+        let got = rx_stack.drain_udp(nanos_now());
+        assert_eq!(got.len(), 1, "缺省 64 KiB UDP rx 缓冲必须收下 60,000 字节数据报");
+        assert_eq!(got[0].2.len(), payload.len(), "接收载荷不得截断");
+
+        // 判据：8 KiB 收发缓冲档位收、发 60,000 字节均不可行（整包容量校验）。
+        let mut small = PacketStack::new(&[local], 65_535).with_socket_bufs(SocketBufConfig {
+            udp_rx_bytes: 8 * 1024,
+            udp_tx_bytes: 8 * 1024,
+            ..SocketBufConfig::default()
+        });
+        let h = small.add_udp_socket();
+        assert_eq!(small.with_udp_socket(h, |s| s.bind(40000)), Ok(()));
+        assert!(
+            small.with_udp_socket(h, |s| s.send_slice(&payload, dst)).is_err(),
+            "8 KiB UDP tx 缓冲拒收 60,000 字节载荷"
+        );
+        small.ingest_rx(make_udp_packet(([10, 0, 0, 1], 5555), ([1, 2, 3, 4], 53), &payload));
+        small.poll(Instant::now());
+        assert!(small.drain_udp(nanos_now()).is_empty(), "8 KiB UDP rx 缓冲丢大报文");
+    }
+
+    /// 握手完成后的空闲连接：全量 poll 之后不得要求零延迟再次 poll（否则事件驱动
+    /// 中继会退化成忙等）；对端未 ACK 的数据必须给出正的重传截止时间，且推进到该
+    /// 时刻 poll 确实重传（取代 5 ms 固定轮询的定时器依据）。
+    #[test]
+    fn poll_delay_no_zero_deadline_when_idle_and_retransmits_at_deadline() {
+        use crate::ipstack::test_packets::{TCP_ACK, TCP_SYN, make_tcp_packet, tcp_seq_number};
+
+        let mut stack = make_stack();
+        let src = ([10, 0, 0, 1], 5555u16);
+        let dst = ([10, 0, 0, 2], 443u16);
+        stack.ingest_rx(make_tcp_packet(src, dst, TCP_SYN, 1000, 0));
+        stack.poll(Instant::now());
+        let server_seq =
+            stack.drain_tx().iter().find_map(|p| tcp_seq_number(p)).expect("SYN-ACK seq");
+        stack.ingest_rx(make_tcp_packet(src, dst, TCP_ACK, 1001, server_seq + 1));
+        stack.poll(Instant::now());
+        let events = stack.drain_accepted();
+        assert_eq!(events.len(), 1, "handshake must establish one socket");
+        let handle = events[0].handle;
+
+        let now = Instant::now();
+        stack.poll(now);
+        let idle_delay = stack.poll_delay(now);
+        assert!(
+            idle_delay.is_none_or(|d| d > std::time::Duration::ZERO),
+            "idle established stack must not request immediate re-poll: {idle_delay:?}"
+        );
+
+        stack.with_tcp_socket(handle, |s| s.send_slice(b"hello")).expect("enqueue data");
+        stack.poll(now);
+        assert!(!stack.drain_tx().is_empty(), "data segment must be transmitted");
+        let delay =
+            stack.poll_delay(now).expect("unacknowledged data must arm a retransmission deadline");
+        assert!(delay > std::time::Duration::ZERO, "retransmission deadline must be in the future");
+
+        let later = now + smoltcp::time::Duration::from_micros(delay.as_micros() as u64);
+        stack.poll(later);
+        let retx = stack.drain_tx();
+        assert!(
+            retx.iter().any(|p| Ipv4Packet::new_checked(p).is_ok_and(|v4| {
+                v4.next_header() == IpProtocol::Tcp && v4.payload().len() >= 20
+            })),
+            "polling at the poll_delay deadline must retransmit the unacked segment"
+        );
     }
 }
