@@ -11030,7 +11030,7 @@ mod api_outbound_atomic_add {
             tag: tag.to_string(),
             proxy_settings: Some(TypedMessage {
                 r#type: "xray.proxy.freedom.Config".to_string(),
-                value: b"{}".to_vec(),
+                value: Vec::new(),
             }),
             sender_settings: None,
             expire: 0,
@@ -11234,14 +11234,19 @@ mod api_outbound_atomic_add {
             .expect("dns outbound with fallback client must construct");
     }
 
-    /// GH #534：loopback 出站配置。
+    /// GH #534：loopback 出站配置（GH #396：标准类型名下 TypedMessage.value 必须是 protobuf
+    /// wire）。
     fn loopback_outbound(tag: &str, inbound_tag: &str) -> OutboundHandlerConfig {
+        use prost::Message as _;
         OutboundHandlerConfig {
             tag: tag.to_string(),
             proxy_settings: Some(TypedMessage {
                 r#type: "xray.proxy.loopback.Config".to_string(),
-                value: serde_json::to_vec(&serde_json::json!({ "inboundTag": inbound_tag }))
-                    .expect("loopback settings json"),
+                value: xray_proto::xray::proxy::loopback::Config {
+                    inbound_tag: inbound_tag.to_string(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
             }),
             sender_settings: None,
             expire: 0,
