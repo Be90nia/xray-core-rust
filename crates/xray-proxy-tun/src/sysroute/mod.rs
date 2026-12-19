@@ -29,7 +29,8 @@
 //!   （`adapter_props_cmds`）；DNS 按族（[`executor::WindowsDns`]）；关闭侧清地址
 //!   （`flush_address_cmds` = Go `FlushIPAddresses`）。**配了 IPv6 而系统 `DisabledComponents`
 //!   关掉它 ⇒ 拒启**（`ensure_ipv6_supported`，Go 那边只记日志—— 本仓按票判 fail-loud）。
-//! - 出口接口：`findDefaultInterface` 排除回环/未 Up/TUN 自身/索引 0 （tun_linux.go:545-576）。
+//! - 出口接口：`auto` 从默认路由表选择（GH #165；Linux v4 优先最小 metric，Windows route+interface
+//!   metric 且 Wi-Fi 显式优先），排除回环/未 Up/TUN 自身/索引 0。
 //! - 系统 DNS：`autoSystemDnsToGateway`（默认 false，仅 Linux 语义）→ 源=gateway
 //!   首地址、指向=gateway 后继（tun_linux.go:47-64）→ **应用前防环路验证**
 //!   （`dns_verify::verify_dns_routing`，tun_system_dns.go:29-96；验证不过拒启）→ `resolvectl
@@ -38,6 +39,9 @@
 //!   TUN，不动物理网卡；无验证语义， 显式记日志跳过）。
 
 pub mod executor;
+mod netinfo;
+#[cfg(target_os = "windows")]
+pub(crate) use netinfo::{DnsSkipRefresh, start_dns_skip_refresh};
 /// weak host send 守卫（Go `tun_windows_outbound.go`）——仅 Windows。
 #[cfg(target_os = "windows")]
 pub mod guard;
@@ -54,7 +58,7 @@ pub use executor::{
     Cmd, DnsExecutor, LinuxDns, LinuxRoutes, Recording, RouteExecutor, WindowsDns, WindowsRoutes,
     default_executors,
 };
-use xray_common::net::interface::{Interface, InterfaceAddr, InterfaceFlags};
+use xray_common::net::interface::Interface;
 use xray_transport::dns_skip::skip_dns_servers;
 
 use crate::{
@@ -236,6 +240,17 @@ pub fn plan_routes(
     interfaces: &[Interface],
     options: &StackOptions,
 ) -> Result<RoutePlan> {
+    let routes = default_routes_or_empty(platform, interfaces);
+    plan_routes_with_default_routes(platform, interfaces, options, &routes)
+}
+
+/// 纯路由计划核（测试注入默认路由表，GH #165）。
+pub(crate) fn plan_routes_with_default_routes(
+    platform: Platform,
+    interfaces: &[Interface],
+    options: &StackOptions,
+    routes: &[netinfo::DefaultRoute],
+) -> Result<RoutePlan> {
     if platform == Platform::Other {
         return Err(TunError::InvalidConfig(UNWIRED_PLATFORM.into()));
     }
@@ -273,7 +288,8 @@ pub fn plan_routes(
         }
     }
     let outbound_interface =
-        select_outbound_interface(interfaces, tun.index).map(|i| i.name.clone());
+        select_outbound_interface_with_default_routes(platform, interfaces, tun.index, routes)
+            .map(|i| i.name.clone());
     Ok(RoutePlan {
         platform,
         interface: options.name.clone(),
@@ -283,38 +299,35 @@ pub fn plan_routes(
     })
 }
 
-/// 物理出口接口选择：Go `findDefaultInterface`（tun_linux.go:545-576）的排除规则
-/// （跳过未 Up、回环、TUN 自身、索引 0）。选优 Go 用内核路由 metric（if-addrs
-/// 数据源不提供路由表）——以 [`score`](crate::config::score) 启发式替代，高分胜出。
+/// 默认路由表枚举（路由选择失败必须可见；这里包装成空表仅用于计划层展示字段，
+/// 真正的拨号接口解析走 [`resolve_outbound_interface`] 的显式错误通道）。
+fn default_routes_or_empty(
+    platform: Platform,
+    interfaces: &[Interface],
+) -> Vec<netinfo::DefaultRoute> {
+    netinfo::default_routes(platform, interfaces).unwrap_or_default()
+}
+
+/// 物理出口接口选择（GH #165）：基于平台默认路由表，不再用接口名/地址启发式。
+///
+/// Linux：先 IPv4 默认路由、无则 IPv6，取 metric 最小；Windows：metric =
+/// 路由 metric + 接口 metric，Wi-Fi 显式优先（Go `findOutboundInterface`）。
 #[must_use]
 pub fn select_outbound_interface(interfaces: &[Interface], tun_index: u32) -> Option<&Interface> {
-    let mut best: Option<(&Interface, i32)> = None;
-    for iface in interfaces {
-        if !iface.is_up() || iface.flags.contains(InterfaceFlags::LOOPBACK) {
-            continue;
-        }
-        if iface.index == tun_index || iface.index == 0 {
-            continue;
-        }
-        let addr_strs: Vec<String> = iface
-            .addresses
-            .iter()
-            .map(|a| match a {
-                InterfaceAddr::V4(v4) => format!("{}/{}", v4.ip, v4.prefixlen),
-                InterfaceAddr::V6(v6) => format!("{}/{}", v6.ip, v6.prefixlen),
-            })
-            .collect();
-        let strs: Vec<&str> = addr_strs.iter().map(String::as_str).collect();
-        let s = crate::config::score(&iface.name, &strs);
-        let better = match best {
-            None => true,
-            Some((_, best_score)) => s > best_score,
-        };
-        if better {
-            best = Some((iface, s));
-        }
-    }
-    best.map(|(iface, _)| iface)
+    let platform = Platform::current();
+    let routes = default_routes_or_empty(platform, interfaces);
+    select_outbound_interface_with_default_routes(platform, interfaces, tun_index, &routes)
+}
+
+/// 纯选择核（测试注入默认路由表）。
+#[must_use]
+pub(crate) fn select_outbound_interface_with_default_routes<'a>(
+    platform: Platform,
+    interfaces: &'a [Interface],
+    tun_index: u32,
+    routes: &[netinfo::DefaultRoute],
+) -> Option<&'a Interface> {
+    netinfo::select_default_route_interface(platform, interfaces, tun_index, routes)
 }
 
 // ===== 出站接口绑定（Go InterfaceUpdater + RegisterDialerController，handler.go:130-164）=====
@@ -380,8 +393,8 @@ fn outbound_iface_controller() -> xray_transport::system_dialer::DialerControlle
 }
 
 /// 物理出口接口解析（Go `findOutboundInterface`，tun_windows.go:578 /
-/// tun_linux.go:511）。`"auto"` 走 [`select_outbound_interface`]（排除回环/
-/// 未 Up/TUN 自身/索引 0）；其余值 = 固定网卡名按名查找，命中 TUN 自身拒绝
+/// tun_linux.go:511）。`"auto"` 从默认路由表选（GH #165：排除回环/未 Up/TUN
+/// 自身/索引 0）；其余值 = 固定网卡名按名查找，命中 TUN 自身拒绝
 /// （Go Linux 语义，tun_linux.go:519-521；Go Windows 缺该校验，Rust 从严）。
 /// 返回 (名字, 索引)。
 pub fn resolve_outbound_interface(
@@ -389,10 +402,32 @@ pub fn resolve_outbound_interface(
     tun_index: u32,
     mode: &str,
 ) -> Result<(String, u32)> {
+    let platform = Platform::current();
+    let routes = if mode == "auto" {
+        netinfo::default_routes(platform, interfaces)
+            .map_err(|e| TunError::InterfaceUpdateFailed(format!("default routes: {e}")))?
+    } else {
+        Vec::new()
+    };
+    resolve_outbound_interface_with_default_routes(interfaces, tun_index, mode, platform, &routes)
+}
+
+/// 纯解析核（注入默认路由表；测试与生产共用同一策略）。
+pub(crate) fn resolve_outbound_interface_with_default_routes(
+    interfaces: &[Interface],
+    tun_index: u32,
+    mode: &str,
+    platform: Platform,
+    routes: &[netinfo::DefaultRoute],
+) -> Result<(String, u32)> {
     if mode == "auto" {
-        return select_outbound_interface(interfaces, tun_index)
+        return netinfo::select_default_route_interface(platform, interfaces, tun_index, routes)
             .map(|i| (i.name.clone(), i.index))
-            .ok_or_else(|| TunError::DeviceNotFound("no usable outbound interface found".into()));
+            .ok_or_else(|| {
+                TunError::DeviceNotFound(
+                    "no usable outbound interface found from default routes".into(),
+                )
+            });
     }
     let iface = interfaces.iter().find(|i| i.name == mode).ok_or_else(|| {
         TunError::DeviceNotFound(format!("outbound interface {mode:?} not found"))
@@ -405,18 +440,68 @@ pub fn resolve_outbound_interface(
     Ok((iface.name.clone(), iface.index))
 }
 
+/// 运行期重选结果（GH #155）：区分「枚举暂时失败」与「已枚举但选不出/旧卡失联」，
+/// 后者由通知路径显式清理绑定并恢复 weak host send。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReselectOutcome {
+    Selected { name: String, index: u32 },
+    EnumerationFailed(String),
+    SelectionFailed { error: String, bound_still_eligible: bool },
+}
+
 /// 重选物理出口网卡并写全局绑定（启动与运行期通知共用；Go
-/// `InterfaceUpdater.Update()`，proxy/tun/config.go:28）。
-///
-/// 只做「枚举 → 解析 → 写状态」，失败原样返回：调用方决定是拒启动（`start`）还是
-/// 保留旧绑定（运行期通知，见 `notify::plan` 的 `Keep`）。
+/// `InterfaceUpdater.Update()`，proxy/tun/config.go:28）。失败按
+/// [`ReselectOutcome`] 区分返回；`bound` = 当前绑定（用于判定旧接口是否仍可用）。
+pub(crate) fn reselect_outbound_interface_detailed(
+    tun_index: u32,
+    mode: &str,
+    bound: Option<&(u32, String)>,
+) -> ReselectOutcome {
+    let interfaces = match xray_common::net::interface::interfaces() {
+        Ok(v) => v,
+        Err(e) => {
+            return ReselectOutcome::EnumerationFailed(format!(
+                "interface enumeration failed: {e}"
+            ));
+        },
+    };
+    let platform = Platform::current();
+    let result = if mode == "auto" {
+        match netinfo::default_routes(platform, &interfaces) {
+            Ok(routes) => resolve_outbound_interface_with_default_routes(
+                &interfaces,
+                tun_index,
+                mode,
+                platform,
+                &routes,
+            ),
+            Err(e) => Err(TunError::InterfaceUpdateFailed(format!("default routes: {e}"))),
+        }
+    } else {
+        resolve_outbound_interface_with_default_routes(&interfaces, tun_index, mode, platform, &[])
+    };
+    match result {
+        Ok((name, index)) => {
+            set_outbound_iface(Some((index, name.clone())));
+            ReselectOutcome::Selected { name, index }
+        },
+        Err(e) => ReselectOutcome::SelectionFailed {
+            error: e.to_string(),
+            bound_still_eligible: bound
+                .is_some_and(|b| netinfo::bound_interface_eligible(&interfaces, tun_index, b)),
+        },
+    }
+}
+
+/// 重选物理出口网卡并写全局绑定（失败转 typed [`TunError::InterfaceUpdateFailed`]）。
 pub(crate) fn reselect_outbound_interface(tun_index: u32, mode: &str) -> Result<(String, u32)> {
-    let interfaces = xray_common::net::interface::interfaces().map_err(|e| {
-        TunError::InterfaceUpdateFailed(format!("interface enumeration failed: {e}"))
-    })?;
-    let (name, index) = resolve_outbound_interface(&interfaces, tun_index, mode)?;
-    set_outbound_iface(Some((index, name.clone())));
-    Ok((name, index))
+    match reselect_outbound_interface_detailed(tun_index, mode, None) {
+        ReselectOutcome::Selected { name, index } => Ok((name, index)),
+        ReselectOutcome::EnumerationFailed(e)
+        | ReselectOutcome::SelectionFailed { error: e, .. } => {
+            Err(TunError::InterfaceUpdateFailed(e))
+        },
+    }
 }
 
 /// A4：按平台生成 DNS 计划（见 `dns_wanted` 的平台分派）。
@@ -582,9 +667,35 @@ pub(crate) fn prepare(
         let probe = crate::dns_verify::dns_probe();
         verify_dns_plan(inbound_tag, plan, probe.as_deref())?;
     }
+    // GH #185：候选 skip 先于系统 DNS 变更写入（消除「系统 DNS 已切、skip 未生效」
+    // 的启动窗口）；系统变更失败时恢复原集合。
+    let previous_skip = xray_transport::dns_skip::skipped_dns_servers();
+    #[cfg(target_os = "windows")]
+    let skip_ctx = windows_dns_skip_context(&applied);
+    #[cfg(not(target_os = "windows"))]
+    let skip_ctx: Option<(u64, Vec<netinfo::AdapterDnsState>)> = None;
+    let candidates = dns_skip_candidates(
+        &applied,
+        skip_ctx.as_ref().map(|(luid, states)| (*luid, states.as_slice())),
+    );
+    if candidates.is_some() {
+        claim_dns_skip_owner(inbound_tag)?;
+    }
+    if let Some(servers) = &candidates {
+        skip_dns_servers(servers);
+    }
+    let dirty_before = DIRTY_DNS.lock().len();
     let (routes, dns) = default_executors();
-    apply_changes_exec(&applied, routes.as_deref(), dns.as_deref())?;
-    register_dns_skip(&applied);
+    if let Err(e) = apply_changes_exec(&applied, routes.as_deref(), dns.as_deref()) {
+        let dirty = DIRTY_DNS.lock().len() > dirty_before;
+        if candidates.is_some() && !dirty {
+            // 回滚已成功：恢复原 skip 集合并释放 owner。
+            skip_dns_servers(&previous_skip);
+            release_dns_skip_owner();
+        }
+        // 回滚失败（dirty）：保留候选 skip 与 owner，等 rollback_start/close 重试清理。
+        return Err(e.into());
+    }
     Ok(Some(applied))
 }
 
@@ -601,9 +712,9 @@ const ADAPTER_PROPS_BACKOFF: std::time::Duration = std::time::Duration::ZERO;
 /// Windows 适配器属性残余项的命令渲染（cv3w 纯函数面，测试断言命令行文本）。
 ///
 /// Go `ipif.RouterDiscoveryBehavior = RouterDiscoveryDisabled` + `DadTransmits = 0`
-/// （tun_windows.go:180-181），按族各下发一次；IP/`NLMTU`/`UseAutomaticMetric=false +
-/// Metric=0` 已由 tun-rs builder（`ipv4`/`ipv6`/`mtu`/`metric`，
-/// `CreateUnicastIpAddressEntry` / `SetIpInterfaceEntry` API 面）覆盖，无需 netsh 重复。
+/// （tun_windows.go:180-181），按族各下发一次；地址/MTU 由 tun-rs builder 覆盖，
+/// 接口 metric 按路由地址族由 [`apply_route_metric`] 经 `SetIpInterfaceEntry` 覆盖
+/// （GH #189：不再无条件双族设 0），无需 netsh 重复。
 ///
 /// `ipv6` = 配置里真有 v6（[`ipv6_configured`]）：仅在此时下发 v6 命令——IPv6 被系统
 /// 关掉的机器上 `netsh interface ipv6` 必败，无条件下发只是白发告警。
@@ -796,6 +907,246 @@ fn ipv6_off() -> bool {
     code == ERROR_SUCCESS && ty == REG_DWORD && data & 0x10 != 0
 }
 
+/// 配置的 `autoSystemRoutingTable` 是否覆盖各地址族（GH #189：per-family metric 启用条件）。
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(crate) fn configured_route_families(options: &StackOptions) -> (bool, bool) {
+    let mut v4 = false;
+    let mut v6 = false;
+    for cidr in &options.auto_system_routing_table {
+        if let Some((addr, _)) = parse_ip_cidr(cidr) {
+            match addr {
+                IpAddr::V4(_) => v4 = true,
+                IpAddr::V6(_) => v6 = true,
+            }
+        }
+    }
+    (v4, v6)
+}
+
+/// Windows：仅对确实配置了系统路由的地址族设 `UseAutomaticMetric=false + Metric=0`
+/// （GH #189，Go `tun_windows.go:174-191` 按 route4/route6 条件设置）；未接管族保持
+/// 系统自动 metric 不动。纯 FFI 接缝供测试注入断言「只写指定族」。
+#[cfg(target_os = "windows")]
+fn apply_route_metric_with(
+    index: u32,
+    route4: bool,
+    route6: bool,
+    mut get: impl FnMut(
+        u16,
+        &mut windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW,
+    ) -> std::result::Result<(), String>,
+    mut set: impl FnMut(
+        &mut windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW,
+    ) -> std::result::Result<(), String>,
+) -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::NO_ERROR,
+        NetworkManagement::{
+            IpHelper::{ConvertInterfaceIndexToLuid, MIB_IPINTERFACE_ROW},
+            Ndis::NET_LUID_LH,
+        },
+        Networking::WinSock::{AF_INET, AF_INET6},
+    };
+    let mut luid = NET_LUID_LH { Value: 0 };
+    let code = unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) };
+    if code != NO_ERROR {
+        return Err(TunError::DeviceCreateFailed(format!(
+            "ConvertInterfaceIndexToLuid({index}) failed: {code}"
+        )));
+    }
+    // SAFETY: 上一步成功后 union 的 Value 分支有效。
+    let luid_value = unsafe { luid.Value };
+    for (family, enabled) in [(AF_INET, route4), (AF_INET6, route6)] {
+        if !enabled {
+            continue;
+        }
+        // SAFETY: 全零行作为 GetIpInterfaceEntry 的合法输出缓冲。
+        let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+        row.Family = family;
+        row.InterfaceIndex = index;
+        row.InterfaceLuid = NET_LUID_LH { Value: luid_value };
+        get(family, &mut row).map_err(|e| {
+            TunError::DeviceCreateFailed(format!("get IP interface metric (family={family}): {e}"))
+        })?;
+        row.UseAutomaticMetric = 0;
+        row.Metric = 0;
+        row.SitePrefixLength = 0;
+        set(&mut row).map_err(|e| {
+            TunError::DeviceCreateFailed(format!("set IP interface metric (family={family}): {e}"))
+        })?;
+    }
+    Ok(())
+}
+
+/// Windows：应用按族接口 metric（GH #189）。失败上抛（启动失败回滚，不静默）。
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_route_metric(index: u32, route4: bool, route6: bool) -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::NO_ERROR,
+        NetworkManagement::IpHelper::{
+            GetIpInterfaceEntry, MIB_IPINTERFACE_ROW, SetIpInterfaceEntry,
+        },
+    };
+    apply_route_metric_with(
+        index,
+        route4,
+        route6,
+        |_, row| {
+            let code = unsafe { GetIpInterfaceEntry(row) };
+            if code == NO_ERROR {
+                Ok(())
+            } else {
+                Err(format!("GetIpInterfaceEntry failed: {code}"))
+            }
+        },
+        |row: &mut MIB_IPINTERFACE_ROW| {
+            let code = unsafe { SetIpInterfaceEntry(row) };
+            if code == NO_ERROR {
+                Ok(())
+            } else {
+                Err(format!("SetIpInterfaceEntry failed: {code}"))
+            }
+        },
+    )
+}
+
+/// Windows：关闭 TUN 适配器地址的动态 DNS 注册（GH #186，Go `disableDNSRegistration`）。
+/// 首选 `SetInterfaceDnsSettings`（RegistrationEnabled=false）；不可用/失败时回退 netsh
+/// `register=none` 并恢复配置的 IPv4 DNS 服务器。best-effort：失败仅记日志不阻启动。
+#[cfg(target_os = "windows")]
+fn disable_dns_registration_primary(if_index: u32) -> std::result::Result<(), String> {
+    use windows_sys::Win32::{
+        Foundation::NO_ERROR,
+        NetworkManagement::{
+            IpHelper::{
+                ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, DNS_INTERFACE_SETTINGS,
+                DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_REGISTRATION_ENABLED,
+                SetInterfaceDnsSettings,
+            },
+            Ndis::NET_LUID_LH,
+        },
+    };
+    let mut luid = NET_LUID_LH { Value: 0 };
+    let code = unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) };
+    if code != NO_ERROR {
+        return Err(format!("ConvertInterfaceIndexToLuid failed: {code}"));
+    }
+    let mut guid: windows_sys::core::GUID = unsafe { std::mem::zeroed() };
+    let code = unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) };
+    if code != NO_ERROR {
+        return Err(format!("ConvertInterfaceLuidToGuid failed: {code}"));
+    }
+    // SAFETY: 全零 DNS_INTERFACE_SETTINGS 合法；Flags 选 RegistrationEnabled 字段，
+    // RegistrationEnabled 保持 0 = 关闭动态 DNS 注册（Go 同款 Version1 语义）。
+    let mut settings: DNS_INTERFACE_SETTINGS = unsafe { std::mem::zeroed() };
+    settings.Version = DNS_INTERFACE_SETTINGS_VERSION1;
+    settings.Flags = u64::from(DNS_SETTING_REGISTRATION_ENABLED);
+    let code = unsafe { SetInterfaceDnsSettings(guid, &settings) };
+    if code == NO_ERROR { Ok(()) } else { Err(format!("SetInterfaceDnsSettings failed: {code}")) }
+}
+
+/// netsh 回退命令渲染（GH #186）：`register=none` 后必须恢复配置的 IPv4 DNS 列表，
+/// 不得把用户配置的 IPv4 DNS 覆盖成占位地址。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn dns_registration_fallback_cmds(options: &StackOptions) -> Vec<Cmd> {
+    let iface = &options.name;
+    let v4: Vec<IpAddr> = options
+        .dns
+        .iter()
+        .filter_map(|s| s.parse::<IpAddr>().ok())
+        .filter(|ip| ip.is_ipv4())
+        .collect();
+    let first = v4.first().copied().unwrap_or(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+    let mut cmds = vec![Cmd::new(
+        "netsh",
+        vec![
+            "interface".into(),
+            "ipv4".into(),
+            "set".into(),
+            "dnsservers".into(),
+            format!("name={iface}"),
+            "source=static".into(),
+            format!("address={first}"),
+            "register=none".into(),
+            "validate=no".into(),
+        ],
+    )];
+    if v4.is_empty() {
+        cmds.push(Cmd::new(
+            "netsh",
+            vec![
+                "interface".into(),
+                "ipv4".into(),
+                "set".into(),
+                "dnsservers".into(),
+                format!("name={iface}"),
+                "source=static".into(),
+                "address=none".into(),
+                "validate=no".into(),
+            ],
+        ));
+    } else {
+        cmds.push(Cmd::new(
+            "netsh",
+            vec![
+                "interface".into(),
+                "ipv4".into(),
+                "set".into(),
+                "dnsservers".into(),
+                format!("name={iface}"),
+                "source=static".into(),
+                format!("address={}", v4[0]),
+                "validate=no".into(),
+            ],
+        ));
+        for (i, addr) in v4.iter().enumerate().skip(1) {
+            cmds.push(Cmd::new(
+                "netsh",
+                vec![
+                    "interface".into(),
+                    "ipv4".into(),
+                    "add".into(),
+                    "dnsservers".into(),
+                    format!("name={iface}"),
+                    format!("address={addr}"),
+                    format!("index={}", i + 1),
+                    "validate=no".into(),
+                ],
+            ));
+        }
+    }
+    cmds
+}
+
+/// 查询指定接口（FriendlyName）的描述（GH #183 测试/诊断观测面）。
+#[cfg(target_os = "windows")]
+pub(crate) fn adapter_description(name: &str) -> Option<String> {
+    netinfo::windows_adapters()
+        .ok()?
+        .into_iter()
+        .find(|a| a.friendly_name == name)
+        .map(|a| a.description)
+}
+
+/// Windows：关闭 TUN 适配器动态 DNS 注册（best-effort，失败仅日志）。
+#[cfg(target_os = "windows")]
+pub(crate) fn disable_dns_registration(if_index: u32, options: &StackOptions) {
+    if let Err(primary_err) = disable_dns_registration_primary(if_index) {
+        crate::TUN_LOG.info(format!(
+            "[tun] SetInterfaceDnsSettings unavailable/failed ({primary_err}); falling back to \
+             netsh register=none"
+        ));
+        for cmd in dns_registration_fallback_cmds(options) {
+            if let Err(e) = cmd.run() {
+                crate::TUN_LOG.debug(format!(
+                    "[tun] unable to disable DNS registration with netsh: {cmd}: {e}"
+                ));
+            }
+        }
+    }
+}
+
 /// 关闭侧地址清理命令（Go Close `FlushIPAddresses(AF_INET/AF_INET6)`，tun_windows.go:379-384）。
 ///
 /// wintun 适配器在进程退出后仍然存在（下次启动按名复用）⇒ 地址不清就会跨配置叠加。
@@ -828,19 +1179,156 @@ pub(crate) fn flush_address_cmds(interface: &str, addrs: &[IpAddr]) -> Vec<Cmd> 
         .collect()
 }
 
+/// 计算本次接管应写入 skip 集合的服务器（不写入；GH #185 `tunOnlyDNS`）。
+///
+/// Windows：`windows` = 当前适配器快照 + TUN LUID；共享 DNS（其他 Up 且有
+/// gateway 的接口也在用）不跳过。快照枚举失败（`None`）= Go `tunOnlyDNS err`
+/// 语义回退为跳过全部 TUN DNS 服务器。
+fn dns_skip_candidates(
+    applied: &AppliedSystemChanges,
+    windows: Option<(u64, &[netinfo::AdapterDnsState])>,
+) -> Option<Vec<IpAddr>> {
+    let plan = applied.dns.as_ref()?;
+    match &plan.target {
+        DnsTarget::WindowsAdapterServers { servers } => Some(match windows {
+            Some((tun_luid, adapters)) => netinfo::tun_only_dns(tun_luid, servers, adapters),
+            None => servers.clone(),
+        }),
+        // Linux：接管指向的地址（gateway 后继，属 TUN 内部）。
+        DnsTarget::LinuxTakeover { dns, .. } => Some(vec![*dns]),
+    }
+}
+
+/// Windows：枚举适配器并定位 TUN LUID，供 `tunOnlyDNS` 过滤。
+#[cfg(target_os = "windows")]
+fn windows_dns_skip_context(
+    applied: &AppliedSystemChanges,
+) -> Option<(u64, Vec<netinfo::AdapterDnsState>)> {
+    let plan = applied.dns.as_ref()?;
+    if !matches!(plan.target, DnsTarget::WindowsAdapterServers { .. }) {
+        return None;
+    }
+    let adapters = netinfo::windows_adapters().ok()?;
+    let tun_index = applied.routes.as_ref().map(|r| r.interface_index).or_else(|| {
+        xray_common::net::interface::interfaces()
+            .ok()?
+            .into_iter()
+            .find(|i| i.name == plan.interface)
+            .map(|i| i.index)
+    })?;
+    let tun = adapters.iter().find(|a| a.index == tun_index)?;
+    let luid = tun.luid;
+    let states = adapters
+        .iter()
+        .map(|a| netinfo::AdapterDnsState {
+            luid: a.luid,
+            up: a.up,
+            has_gateway: a.has_gateway,
+            dns: a.dns.clone(),
+        })
+        .collect();
+    Some((luid, states))
+}
+
 /// 把本次接管的 DNS 服务器登记进进程级 skip 集合（Go `internet.SkipDNSServers`，
 /// tun_windows.go:222）：接管后这些服务器经系统路由指向 TUN，Xray 自身对它们的查询
 /// 会绕回 TUN 内，拨号点据此拒拨（`xray_transport::dns_skip::is_skipped_dns_query`）。
 ///
 /// 无 DNS 计划（未接管 DNS）→ 零调用，进程级集合保持原样（Go `if len(dns) > 0`）。
 /// 整体替换语义，重复启动幂等（Go 每次 `SkipDNSServers` 覆盖上一轮）。
+#[cfg(test)]
 fn register_dns_skip(applied: &AppliedSystemChanges) {
-    let Some(plan) = &applied.dns else { return };
-    match &plan.target {
-        // Windows：TUN 适配器 DNS 列表（= 配置 `dns`）。
-        DnsTarget::WindowsAdapterServers { servers } => skip_dns_servers(servers),
-        // Linux：接管指向的地址（gateway 后继，属 TUN 内部）。
-        DnsTarget::LinuxTakeover { dns, .. } => skip_dns_servers(&[*dns]),
+    #[cfg(target_os = "windows")]
+    let ctx = windows_dns_skip_context(applied);
+    #[cfg(not(target_os = "windows"))]
+    let ctx: Option<(u64, Vec<netinfo::AdapterDnsState>)> = None;
+    if let Some(servers) =
+        dns_skip_candidates(applied, ctx.as_ref().map(|(luid, s)| (*luid, s.as_slice())))
+    {
+        skip_dns_servers(&servers);
+    }
+}
+
+/// 进程级 dirty DNS 计划（GH #187）：部分应用后回滚也失败时留存，启动回滚/关闭
+/// 再试一次 `resolvectl revert`，成功前保留 skip 保护。
+static DIRTY_DNS: parking_lot::Mutex<Vec<DnsPlan>> = parking_lot::Mutex::new(Vec::new());
+
+/// 进程级 skip 集合 owner（GH #185）：单进程只允许一个 TUN DNS 接管 owner；
+/// 第二个实例在启动期显式拒绝（比静默覆盖 skip 集合安全）。
+static DNS_SKIP_OWNER: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+fn claim_dns_skip_owner(tag: &str) -> Result<()> {
+    let mut owner = DNS_SKIP_OWNER.lock();
+    if let Some(active) = owner.as_ref() {
+        if active != tag {
+            return Err(TunError::InvalidConfig(format!(
+                "multiple TUN DNS takeover instances are not supported \
+                 (active owner={active}, requested={tag})"
+            )));
+        }
+    }
+    *owner = Some(tag.to_string());
+    Ok(())
+}
+
+fn release_dns_skip_owner() {
+    *DNS_SKIP_OWNER.lock() = None;
+}
+
+fn record_dirty_dns(plan: &DnsPlan) {
+    let mut q = DIRTY_DNS.lock();
+    if !q.contains(plan) {
+        q.push(plan.clone());
+    }
+}
+
+fn take_dirty_dns() -> Vec<DnsPlan> {
+    std::mem::take(&mut *DIRTY_DNS.lock())
+}
+
+/// 重试清理 dirty DNS 计划（GH #187；默认执行器）。成功项移除，失败项保留并上报。
+pub(crate) fn retry_dirty_dns() -> std::io::Result<()> {
+    let (_, dns) = default_executors();
+    retry_dirty_dns_with(dns.as_deref())
+}
+
+fn retry_dirty_dns_with(dns: Option<&dyn DnsExecutor>) -> std::io::Result<()> {
+    let pending = take_dirty_dns();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut remaining = Vec::new();
+    let mut errors = Vec::new();
+    for plan in pending {
+        let result = match dns {
+            Some(exec) => exec.rollback_exec(&plan),
+            None => Err(std::io::Error::other(format!(
+                "no dns executor for platform {:?}",
+                plan.platform
+            ))),
+        };
+        if let Err(e) = result {
+            errors.push(format!("{}: {e}", plan.interface));
+            if !remaining.contains(&plan) {
+                remaining.push(plan);
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        let mut q = DIRTY_DNS.lock();
+        for plan in remaining {
+            if !q.contains(&plan) {
+                q.push(plan);
+            }
+        }
+    }
+    if errors.is_empty() {
+        // 清理成功：系统 DNS 已不再指向 TUN，释放保护与 owner。
+        skip_dns_servers(&[]);
+        release_dns_skip_owner();
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("DNS cleanup retry failed: {}", errors.join("; "))))
     }
 }
 
@@ -892,7 +1380,11 @@ pub fn apply_changes_exec(
         rx.apply_exec(plan)?;
     }
     if let (Some(plan), Some(dx)) = (&applied.dns, dns) {
-        if let Err(e) = dx.apply_exec(plan) {
+        let (result, dirty) = dx.apply_exec_tracked(plan);
+        if let Err(e) = result {
+            if dirty {
+                record_dirty_dns(plan);
+            }
             return Err(rollback_routes_after_failure(&applied.routes, routes, e));
         }
     }
@@ -977,14 +1469,48 @@ pub fn revert_changes_exec(
 /// 地址归设备、不归计划，且没配路由/DNS 时本函数根本不会被调用。
 pub(crate) fn revert(applied: &AppliedSystemChanges) {
     let (routes, dns) = default_executors();
-    if let Err(e) = revert_changes_exec(applied, routes.as_deref(), dns.as_deref()) {
-        crate::TUN_LOG.error(format!(
-            "tun system route/dns revert FAILED; system state may remain dirty error={e}"
-        ));
+    let mut dns_ok = applied.dns.is_none();
+    if let Some(plan) = &applied.dns {
+        match dns.as_deref() {
+            Some(dx) => match dx.rollback_exec(plan) {
+                Ok(()) => dns_ok = true,
+                Err(e) => {
+                    record_dirty_dns(plan);
+                    crate::TUN_LOG.error(format!(
+                        "tun system DNS revert FAILED; keeping DNS skip set until cleanup succeeds \
+                         error={e}"
+                    ));
+                },
+            },
+            None => {
+                crate::TUN_LOG.error(format!(
+                    "tun system DNS revert FAILED: no dns executor for platform {:?}; keeping DNS \
+                     skip set",
+                    plan.platform
+                ));
+            },
+        }
     }
-    // Go Close 无条件清除 skip 集合（tun_windows.go:360）：DNS 已不再指向 TUN，
-    // 上一步 revert 失败也照样清（残留 skip 会让 Xray 的查询永久拒拨该服务器）。
-    skip_dns_servers(&[]);
+    if let Some(plan) = &applied.routes {
+        match routes.as_deref() {
+            Some(rx) => {
+                if let Err(e) = rx.rollback_exec(plan) {
+                    crate::TUN_LOG.error(format!(
+                        "tun system route revert FAILED; system state may remain dirty error={e}"
+                    ));
+                }
+            },
+            None => crate::TUN_LOG.error(format!(
+                "tun system route revert FAILED: no route executor for platform {:?}",
+                plan.platform
+            )),
+        }
+    }
+    // GH #185：仅确认 DNS 已恢复（或本来无 DNS 计划）才释放 skip/owner；回滚失败时保留保护。
+    if dns_ok {
+        skip_dns_servers(&[]);
+        release_dns_skip_owner();
+    }
 }
 
 /// 删除本进程装到 TUN 适配器上的地址（Windows）。
@@ -1001,14 +1527,23 @@ pub(crate) fn revert(applied: &AppliedSystemChanges) {
 /// 但**不静默**。
 #[cfg(target_os = "windows")]
 pub(crate) fn flush_adapter_addresses(options: &StackOptions) {
-    let (v4, _) = options.device_ipv4();
-    let mut addrs = vec![IpAddr::V4(v4)];
-    addrs.extend(options.ipv6_gateways().into_iter().map(|(a, _)| IpAddr::V6(a)));
+    let addrs = installed_adapter_addrs(options);
     for cmd in flush_address_cmds(&options.name, &addrs) {
         if let Err(e) = cmd.run() {
             crate::TUN_LOG.warn(format!("tun adapter address cleanup failed: {cmd}: {e}"));
         }
     }
+}
+
+/// 本进程实际装到适配器上的地址集合（GH #164）：全部配置 IPv4 gateway（无则设备默认
+/// IPv4）∪ 全部配置 IPv6 gateway；关闭清理必须与安装集对称。
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(crate) fn installed_adapter_addrs(options: &StackOptions) -> Vec<IpAddr> {
+    let mut addrs: Vec<IpAddr> =
+        options.device_ipv4_addrs().into_iter().map(|(a, _)| IpAddr::V4(a)).collect();
+    addrs.extend(options.ipv6_gateways().into_iter().map(|(a, _)| IpAddr::V6(a)));
+    addrs
 }
 
 /// `dnsOutsideTUN` 的覆盖集合：gateway 全部 CIDR ∪ autoSystemRoutingTable 目的地
@@ -1083,7 +1618,7 @@ unsafe extern "system" {
 
 #[cfg(test)]
 mod tests {
-    use xray_common::net::interface::{InterfaceAddr, InterfaceAddrV4};
+    use xray_common::net::interface::{InterfaceAddr, InterfaceAddrV4, InterfaceFlags};
 
     use super::*;
     use crate::sysroute::executor::{LinuxDns, LinuxRoutes, WindowsDns, WindowsRoutes};
@@ -1164,7 +1699,16 @@ mod tests {
                 },
             ]
         );
-        // 出口接口：TUN 自身被排除，eth0 带 192.168 得分入选。
+        // 出口接口来自默认路由（GH #165），不再按地址启发式。
+        let routes = vec![netinfo::DefaultRoute {
+            interface_index: 5,
+            metric: 100,
+            interface_metric: 0,
+            is_wifi: false,
+            family_v4: true,
+        }];
+        let plan = plan_routes_with_default_routes(Platform::Linux, &tun_and_eth(), &o, &routes)
+            .expect("plan");
         assert_eq!(plan.outbound_interface.as_deref(), Some("eth0"));
     }
 
@@ -1241,6 +1785,16 @@ mod tests {
 
     // ===== 验收 2：排除回环与未 Up 接口 =====
 
+    fn route(index: u32, metric: u32, is_wifi: bool, family_v4: bool) -> netinfo::DefaultRoute {
+        netinfo::DefaultRoute {
+            interface_index: index,
+            metric,
+            interface_metric: 0,
+            is_wifi,
+            family_v4,
+        }
+    }
+
     #[test]
     fn select_outbound_excludes_loopback_down_tun_and_zero_index() {
         let interfaces = vec![
@@ -1248,19 +1802,134 @@ mod tests {
             iface("lo", 1, UP | LOOPBACK, vec![v4_addr([127, 0, 0, 1], 8)]), // 回环
             iface("dead0", 7, InterfaceFlags::empty(), vec![v4_addr([10, 1, 1, 1], 24)]), // 未 Up
             iface("zero0", 0, UP, vec![v4_addr([10, 2, 2, 2], 24)]),  // 索引哨兵 0
-            iface("eth1", 9, UP, vec![v4_addr([10, 3, 3, 3], 24)]),   // 候选（score 0）
-            iface("wlan0", 8, UP, vec![v4_addr([192, 168, 50, 2], 24)]), // 最优（score 3）
+            iface("eth1", 9, UP, vec![v4_addr([10, 3, 3, 3], 24)]),
+            iface("wlan0", 8, UP, vec![v4_addr([192, 168, 50, 2], 24)]),
+        ];
+        let routes = vec![
+            route(24, 1, false, true), // TUN 自身被排除
+            route(1, 1, false, true),  // 回环被排除
+            route(7, 1, false, true),  // 未 Up 被排除
+            route(0, 1, false, true),  // 索引 0 被排除
+            route(9, 5, false, true),
+            route(8, 100, true, true), // Windows: Wi-Fi 显式优先（即使 metric 更高）
         ];
         assert_eq!(
-            select_outbound_interface(&interfaces, 24).map(|i| i.name.as_str()),
+            select_outbound_interface_with_default_routes(
+                Platform::Windows,
+                &interfaces,
+                24,
+                &routes
+            )
+            .map(|i| i.name.as_str()),
             Some("wlan0")
+        );
+        // Linux: 最小 metric 胜出，不偏袒名字/地址。
+        assert_eq!(
+            select_outbound_interface_with_default_routes(
+                Platform::Linux,
+                &interfaces,
+                24,
+                &routes
+            )
+            .map(|i| i.name.as_str()),
+            Some("eth1")
         );
     }
 
     #[test]
-    fn select_outbound_none_when_only_loopback() {
+    fn select_outbound_none_when_only_loopback_or_no_routes() {
         let interfaces = vec![iface("lo", 1, UP | LOOPBACK, vec![v4_addr([127, 0, 0, 1], 8)])];
-        assert!(select_outbound_interface(&interfaces, 24).is_none());
+        let routes = vec![route(1, 0, false, true)];
+        assert!(
+            select_outbound_interface_with_default_routes(
+                Platform::Linux,
+                &interfaces,
+                24,
+                &routes
+            )
+            .is_none()
+        );
+        assert!(
+            select_outbound_interface_with_default_routes(Platform::Linux, &tun_and_eth(), 24, &[])
+                .is_none()
+        );
+    }
+
+    /// GH #165 回归：Wi-Fi 有 192.168 私有地址但**没有默认路由**时不得胜出；
+    /// 默认路由表选中拥有默认路由的 eth0。
+    #[test]
+    fn auto_selection_uses_default_route_not_address_heuristics() {
+        let interfaces = vec![
+            iface("xray0", 24, UP, vec![v4_addr([10, 0, 0, 1], 24)]),
+            iface("wlan0", 8, UP, vec![v4_addr([192, 168, 50, 2], 24)]),
+            iface("eth0", 5, UP, vec![v4_addr([10, 3, 3, 3], 24)]),
+        ];
+        let routes = vec![route(5, 200, false, true)];
+        assert_eq!(
+            select_outbound_interface_with_default_routes(
+                Platform::Linux,
+                &interfaces,
+                24,
+                &routes
+            )
+            .map(|i| i.name.as_str()),
+            Some("eth0")
+        );
+    }
+
+    /// GH #165：Linux 先 IPv4 默认路由（最小 metric），无 v4 时用 IPv6；Windows
+    /// 按 route metric + interface metric 选，并保留 Wi-Fi 显式优先。
+    #[test]
+    fn default_route_policy_linux_family_and_windows_metrics() {
+        let interfaces = vec![
+            iface("xray0", 24, UP, vec![v4_addr([10, 0, 0, 1], 24)]),
+            iface("eth0", 5, UP, vec![v4_addr([10, 1, 1, 1], 24)]),
+            iface("wlan0", 8, UP, vec![v4_addr([10, 2, 2, 2], 24)]),
+        ];
+        // Linux v4 present -> lowest v4 metric wins even if v6 metric lower.
+        let routes = vec![route(5, 100, false, true), route(8, 50, false, false)];
+        assert_eq!(
+            select_outbound_interface_with_default_routes(
+                Platform::Linux,
+                &interfaces,
+                24,
+                &routes
+            )
+            .map(|i| i.name.as_str()),
+            Some("eth0")
+        );
+        // Linux no v4 -> IPv6 fallback.
+        let routes = vec![route(8, 50, false, false)];
+        assert_eq!(
+            select_outbound_interface_with_default_routes(
+                Platform::Linux,
+                &interfaces,
+                24,
+                &routes
+            )
+            .map(|i| i.name.as_str()),
+            Some("wlan0")
+        );
+        // Windows sums route + interface metric; non-wifi eth0 beats wlan by total.
+        let routes = vec![
+            netinfo::DefaultRoute { interface_metric: 10, ..route(5, 100, false, true) },
+            netinfo::DefaultRoute {
+                interface_metric: 0,
+                is_wifi: true,
+                ..route(8, 50, true, true)
+            },
+        ];
+        // wifi explicit preference still wins on Windows (Go upstream behavior).
+        assert_eq!(
+            select_outbound_interface_with_default_routes(
+                Platform::Windows,
+                &interfaces,
+                24,
+                &routes
+            )
+            .map(|i| i.name.as_str()),
+            Some("wlan0")
+        );
     }
 
     // ===== 验收 5：配置未开启 → 不生成任何计划 =====
@@ -1766,15 +2435,22 @@ mod tests {
 
     // ===== AI4：出站接口绑定（Go handler.go:130-164）=====
 
-    /// 验收⑤①（选择层）：auto 模式排除 TUN 自身，选出 Up 的物理网卡 index。
+    /// 验收⑤①（选择层）：auto 模式从默认路由选物理网卡（排除 TUN 自身）。
     #[test]
     fn resolve_auto_selects_physical_nic_excluding_tun() {
-        let (name, index) =
-            resolve_outbound_interface(&tun_and_eth(), 24, "auto").expect("resolve");
+        let routes = vec![route(5, 10, false, true)];
+        let (name, index) = resolve_outbound_interface_with_default_routes(
+            &tun_and_eth(),
+            24,
+            "auto",
+            Platform::Linux,
+            &routes,
+        )
+        .expect("resolve");
         assert_eq!((name.as_str(), index), ("eth0", 5));
     }
 
-    /// auto 模式：除 TUN 外无候选（全回环/未 Up）→ 显式报错（宁可无 TUN）。
+    /// auto 模式：无默认路由/除 TUN 外无候选 → 显式报错，不按地址启发式兜底。
     #[test]
     fn resolve_auto_without_candidate_errors() {
         let only_tun = vec![iface(
@@ -1784,9 +2460,30 @@ mod tests {
             vec![v4_addr([10, 0, 0, 1], 24)],
         )];
         assert!(matches!(
-            resolve_outbound_interface(&only_tun, 24, "auto"),
+            resolve_outbound_interface_with_default_routes(
+                &only_tun,
+                24,
+                "auto",
+                Platform::Windows,
+                &[]
+            ),
             Err(TunError::DeviceNotFound(_))
         ));
+    }
+
+    /// GH #155：绑定接口在最新接口表中仍可用/已失联的判定。
+    #[test]
+    fn bound_interface_eligibility_detects_lost_interface() {
+        let interfaces = tun_and_eth();
+        let bound = (5u32, "eth0".to_string());
+        assert!(netinfo::bound_interface_eligible(&interfaces, 24, &bound));
+        let gone = (6u32, "eth-gone".to_string());
+        assert!(!netinfo::bound_interface_eligible(&interfaces, 24, &gone));
+        // TUN 自身/回环/未 Up 均非可用物理出口。
+        assert!(!netinfo::bound_interface_eligible(&interfaces, 24, &(24, "xray0".into())));
+        let mut down = interfaces.clone();
+        down[1].flags = InterfaceFlags::empty();
+        assert!(!netinfo::bound_interface_eligible(&down, 24, &bound));
     }
 
     /// 固定名：按名解析出 index；命中 TUN 自身 / 名字不存在 → 显式报错
@@ -2058,5 +2755,213 @@ mod tests {
     fn flush_result_maps_false_to_err() {
         assert!(flush_result(0).is_err());
         assert!(flush_result(1).is_ok());
+    }
+
+    // ===== GH #185：tunOnlyDNS 共享 DNS 语义 =====
+
+    #[test]
+    fn tun_only_dns_keeps_shared_servers_and_tun_owned_ones() {
+        use netinfo::{AdapterDnsState, tun_only_dns};
+        let tun = 100u64;
+        let servers = vec![
+            "192.168.1.1".parse::<IpAddr>().unwrap(), // shared with a physical up+gateway adapter
+            "10.0.0.2".parse::<IpAddr>().unwrap(),    // TUN-only
+            "172.16.0.2".parse::<IpAddr>().unwrap(),  /* only used by down / gateway-less
+                                                       * adapter -> TUN-only */
+        ];
+        let adapters = vec![
+            AdapterDnsState {
+                luid: tun,
+                up: true,
+                has_gateway: true,
+                dns: vec!["10.0.0.2".parse().unwrap()],
+            },
+            AdapterDnsState {
+                luid: 200,
+                up: true,
+                has_gateway: true,
+                dns: vec!["192.168.1.1".parse().unwrap()],
+            },
+            AdapterDnsState {
+                luid: 300,
+                up: false,
+                has_gateway: true,
+                dns: vec!["172.16.0.2".parse().unwrap()],
+            },
+            AdapterDnsState {
+                luid: 400,
+                up: true,
+                has_gateway: false,
+                dns: vec!["172.16.0.2".parse().unwrap()],
+            },
+        ];
+        assert_eq!(
+            tun_only_dns(tun, &servers, &adapters),
+            vec!["10.0.0.2".parse::<IpAddr>().unwrap(), "172.16.0.2".parse::<IpAddr>().unwrap(),],
+            "shared DNS must stay usable via physical interface; down/gateway-less ignored"
+        );
+        let cfg = dns_skip_candidates(
+            &windows_dns_applied(&["192.168.1.1", "10.0.0.2"]),
+            Some((tun, &adapters)),
+        )
+        .expect("candidates");
+        assert_eq!(cfg, vec!["10.0.0.2".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn installed_adapter_addrs_covers_all_configured_gateways() {
+        let options =
+            StackOptions::parse_json(br#"{"gateway":["10.0.0.1/24","10.0.1.1/24","fd00::1/64"]}"#)
+                .unwrap();
+        assert_eq!(
+            installed_adapter_addrs(&options),
+            vec![
+                "10.0.0.1".parse::<IpAddr>().unwrap(),
+                "10.0.1.1".parse::<IpAddr>().unwrap(),
+                "fd00::1".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    // ===== GH #189：按族 metric =====
+
+    #[test]
+    fn configured_route_families_split_v4_and_v6() {
+        assert_eq!(configured_route_families(&opts(&[], &[], false)), (false, false));
+        assert_eq!(configured_route_families(&opts(&["0.0.0.0/0"], &[], false)), (true, false));
+        assert_eq!(configured_route_families(&opts(&["::/0"], &[], false)), (false, true));
+        assert_eq!(
+            configured_route_families(&opts(&["0.0.0.0/0", "::/0"], &[], false)),
+            (true, true)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn apply_route_metric_touches_only_configured_families() {
+        use std::cell::RefCell;
+
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+        let calls = RefCell::new(Vec::<(u16, u32, u8)>::new());
+        let run = |route4: bool, route6: bool| -> Vec<(u16, u32, u8)> {
+            calls.borrow_mut().clear();
+            super::apply_route_metric_with(
+                1u32,
+                route4,
+                route6,
+                |_, _| Ok(()),
+                |row: &mut windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW| {
+                    calls.borrow_mut().push((row.Family, row.Metric, row.UseAutomaticMetric));
+                    Ok(())
+                },
+            )
+            .expect("apply metric");
+            calls.borrow().clone()
+        };
+        assert!(run(false, false).is_empty(), "no routes: neither family touched");
+        assert_eq!(
+            run(true, false),
+            vec![(AF_INET, 0, 0)],
+            "v4-only: only AF_INET metric=0/auto=off"
+        );
+        assert_eq!(run(false, true), vec![(AF_INET6, 0, 0)], "v6-only: only AF_INET6 touched");
+        assert_eq!(run(true, true).len(), 2);
+    }
+
+    // ===== GH #186：DNS 注册关闭回退命令保留配置 DNS =====
+
+    #[test]
+    fn dns_registration_fallback_restores_configured_ipv4_servers() {
+        let options = StackOptions::parse_json(
+            br#"{"name":"xray0","dns":["1.1.1.1","8.8.8.8","2606:4700:4700::1111"]}"#,
+        )
+        .unwrap();
+        let cmds = render(&dns_registration_fallback_cmds(&options));
+        assert!(cmds[0].contains("register=none"), "first disables registration: {cmds:?}");
+        assert!(cmds[0].contains("address=1.1.1.1"), "uses first v4 server: {cmds:?}");
+        let restored: Vec<&str> = cmds[1..].iter().map(String::as_str).collect();
+        assert!(
+            restored.iter().any(|c| c.contains("set dnsservers") && c.contains("address=1.1.1.1")),
+            "must restore configured IPv4 primary: {restored:?}"
+        );
+        assert!(
+            restored.iter().any(|c| c.contains("add dnsservers")
+                && c.contains("address=8.8.8.8")
+                && c.contains("index=2")),
+            "must restore configured IPv4 secondary: {restored:?}"
+        );
+        // no IPv4 configured: register=none uses 127.0.0.1 then clears IPv4 DNS.
+        let options =
+            StackOptions::parse_json(br#"{"name":"xray0","dns":["2606:4700:4700::1111"]}"#)
+                .unwrap();
+        let cmds = render(&dns_registration_fallback_cmds(&options));
+        assert!(cmds[0].contains("address=127.0.0.1") && cmds[0].contains("register=none"));
+        assert!(cmds[1].contains("address=none"), "must clear placeholder: {cmds:?}");
+    }
+
+    // ===== GH #187：部分应用后 revert 失败 -> dirty 第二次成功 =====
+
+    struct FlakyRevertDns {
+        rollbacks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DnsExecutor for FlakyRevertDns {
+        fn apply(&self, _plan: &DnsPlan) -> Vec<Cmd> {
+            #[cfg(target_os = "windows")]
+            let ok = Cmd::new("cmd", vec!["/c".into(), "exit 0".into()]);
+            #[cfg(not(target_os = "windows"))]
+            let ok = Cmd::new("true", Vec::new());
+            vec![ok, missing_cmd("dns-apply-second")]
+        }
+
+        fn rollback(&self, _plan: &DnsPlan) -> Vec<Cmd> {
+            let n = self.rollbacks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 { vec![missing_cmd("dns-revert-first")] } else { Vec::new() }
+        }
+    }
+
+    #[test]
+    fn dirty_dns_retry_cleans_after_first_revert_failure() {
+        let _g = DNS_SKIP_TEST_LOCK.lock();
+        // Clean residual queue from other tests.
+        while !take_dirty_dns().is_empty() {}
+        let plan = DnsPlan {
+            platform: Platform::Linux,
+            interface: "dirty-test-iface".into(),
+            target: DnsTarget::LinuxTakeover {
+                source: "10.0.0.1".parse().unwrap(),
+                dns: "10.0.0.2".parse().unwrap(),
+            },
+        };
+        let applied = AppliedSystemChanges { routes: None, dns: Some(plan.clone()) };
+        let ex = FlakyRevertDns { rollbacks: std::sync::atomic::AtomicUsize::new(0) };
+        let err = apply_changes_exec(&applied, None, Some(&ex))
+            .expect_err("partial apply + failed rollback")
+            .to_string();
+        assert!(
+            err.contains("apply failed after partial write"),
+            "retain original apply error: {err}"
+        );
+        assert!(err.contains("rollback failed"), "retain first revert failure: {err}");
+        assert!(DIRTY_DNS.lock().contains(&plan), "dirty plan must be recorded");
+        retry_dirty_dns_with(Some(&ex)).expect("second revert succeeds");
+        assert!(!DIRTY_DNS.lock().contains(&plan), "dirty plan cleared after success");
+        assert_eq!(ex.rollbacks.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // cleanup
+        while !take_dirty_dns().is_empty() {}
+    }
+
+    /// GH #185 多实例：skip 集合单 owner；第二 owner 启动期显式拒绝，释放后可再占用。
+    #[test]
+    fn dns_skip_owner_rejects_second_active_instance() {
+        let _g = DNS_SKIP_TEST_LOCK.lock();
+        release_dns_skip_owner();
+        claim_dns_skip_owner("tun-a").expect("first owner");
+        claim_dns_skip_owner("tun-a").expect("same owner idempotent");
+        let err = claim_dns_skip_owner("tun-b").expect_err("second owner rejected");
+        assert!(err.to_string().contains("multiple TUN DNS takeover"), "{err}");
+        release_dns_skip_owner();
+        claim_dns_skip_owner("tun-b").expect("owner released");
+        release_dns_skip_owner();
     }
 }

@@ -106,7 +106,8 @@ pub struct StackOptions {
     /// 空闲回收：UDP full-cone 会话（sweeper）与 TCP 中继（双方向无数据即关）。
     /// 0 = 立即到期（Go `signal.SetTimeout(0)` 语义）；超大值按 `i64` 纳秒饱和。
     pub idle_timeout: Duration,
-    /// 设备名。JSON `"name"`，空/缺省 → `"xray0"`（Go infra/conf/tun.go:34-36）。
+    /// 设备名。JSON `"name"`，空/缺省 → 系统可用的 `utun10`–`utun1024`
+    /// （Go `infra/conf/tun.go::GetAvailableTunName`）。
     pub name: String,
     /// 设备描述。JSON `"desc"`，空/缺省 → `"Wintun"`（Go infra/conf/tun.go:16/49-51；
     /// 此前 JSON 键被静默忽略，hfwq）。
@@ -146,7 +147,9 @@ impl Default for StackOptions {
             tun: None,
             // 与 Go 默认一致：30 秒空闲超时（Go 端在实际使用时由上层设置）。
             idle_timeout: Duration::from_secs(30),
-            name: "xray0".to_string(),
+            // Go `TunConfig` 零值 Name 为空，由 Build 阶段解析可用名（见
+            // `parse_json`/`from_proto`）。
+            name: String::new(),
             desc: "Wintun".to_string(),
             mtu: 1500,
             gateway: Vec::new(),
@@ -187,11 +190,12 @@ impl StackOptions {
     /// `tun` 设备 trait 不来自 JSON，由调用方注入。
     pub fn parse_json(data: &[u8]) -> Result<Self> {
         let mut opts = Self::default();
-        if data.is_empty() {
-            return Ok(opts);
-        }
-        let v: serde_json::Value = serde_json::from_slice(data)
-            .map_err(|e| TunError::InvalidConfig(format!("tun config: {e}")))?;
+        let v: serde_json::Value = if data.is_empty() {
+            serde_json::Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_slice(data)
+                .map_err(|e| TunError::InvalidConfig(format!("tun config: {e}")))?
+        };
         if let Some(s) = field(&v, "name", "string", |x| x.as_str())? {
             opts.name = s.to_string();
         }
@@ -278,7 +282,7 @@ impl StackOptions {
             opts.auto_outbounds_interface = Some("auto".to_string());
         }
         if opts.name.is_empty() {
-            opts.name = "xray0".to_string();
+            opts.name = get_available_tun_name()?;
         }
         // Go infra/conf/tun.go:49-51：desc 空归一化 "Wintun"。
         if opts.desc.is_empty() {
@@ -298,20 +302,42 @@ impl StackOptions {
         Ok(opts)
     }
 
+    /// gateway 中全部 IPv4 CIDR（保持配置顺序，去重）。
+    ///
+    /// 消费点：设备 IPv4 地址下发与关闭清理（Go `SetIPAddressesForFamily(AF_INET)`
+    /// 遍历全部 gateway，tun_windows.go:192-204 / tun_linux.go setInterfaceAddresses）。
+    #[must_use]
+    pub fn ipv4_gateways(&self) -> Vec<(std::net::Ipv4Addr, u8)> {
+        let mut out: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
+        for g in &self.gateway {
+            if let Some((std::net::IpAddr::V4(a), p)) = parse_ip_cidr(g) {
+                if !out.contains(&(a, p)) {
+                    out.push((a, p));
+                }
+            }
+        }
+        out
+    }
+
     /// 首个 IPv4 gateway CIDR → (addr, prefix)。
     #[must_use]
     pub fn ipv4_gateway(&self) -> Option<(std::net::Ipv4Addr, u8)> {
-        self.gateway.iter().find_map(|g| match parse_ip_cidr(g) {
-            Some((std::net::IpAddr::V4(a), p)) => Some((a, p)),
-            _ => None,
-        })
+        self.ipv4_gateways().into_iter().next()
     }
 
-    /// 设备 IPv4 地址：gateway 首个 v4 CIDR；无 v4 gateway 时默认 10.0.0.1/24
+    /// 设备 IPv4 地址（首个）：gateway 首个 v4 CIDR；无 v4 gateway 时默认 10.0.0.1/24
     /// （Go 无此默认——Linux 由外部配置地址；smoltcp netstack 需要本地地址）。
     #[must_use]
     pub fn device_ipv4(&self) -> (std::net::Ipv4Addr, u8) {
         self.ipv4_gateway().unwrap_or((std::net::Ipv4Addr::new(10, 0, 0, 1), 24))
+    }
+
+    /// 设备要安装的全部 IPv4 地址：gateway 全部 v4 CIDR；无 v4 gateway 时回落到
+    /// `device_ipv4()`（与 netstack `local_cidrs` 的 IPv4 集合一致）。
+    #[must_use]
+    pub fn device_ipv4_addrs(&self) -> Vec<(std::net::Ipv4Addr, u8)> {
+        let addrs = self.ipv4_gateways();
+        if addrs.is_empty() { vec![self.device_ipv4()] } else { addrs }
     }
 
     /// gateway 中全部 IPv6 CIDR（保持配置顺序）。
@@ -384,6 +410,7 @@ impl StackOptions {
     /// 非 unicast/unspecified 地址（GH #180）→ [`TunError::InvalidConfig`]。
     pub fn from_proto(p: &ProtoConfig) -> Result<Self> {
         let mut name = p.name.clone();
+        let mut desc = p.desc.clone();
         let mut mtu = p.mtu;
         let auto_outbounds_interface = if p.auto_outbounds_interface.is_empty() {
             None
@@ -398,7 +425,10 @@ impl StackOptions {
                 auto_outbounds_interface
             };
         if name.is_empty() {
-            name = "xray0".to_string();
+            name = get_available_tun_name()?;
+        }
+        if desc.is_empty() {
+            desc = "Wintun".to_string();
         }
         if mtu == 0 {
             mtu = 1500;
@@ -417,7 +447,7 @@ impl StackOptions {
             auto_outbounds_interface,
             // GH #172：schema fields 8–10 原样映射（改前静默丢弃，proto 调用方
             // 无法启用 DNS 接管 / WFP 泄漏阻断，round trip 还会抹掉 desc）。
-            desc: p.desc.clone(),
+            desc,
             auto_system_dns_to_gateway: p.auto_system_dns_to_gateway,
             auto_system_wfp_block_leak: p.auto_system_wfp_block_leak.clone(),
             ..Self::default()
@@ -444,6 +474,31 @@ impl StackOptions {
             auto_system_wfp_block_leak: self.auto_system_wfp_block_leak.clone(),
         }
     }
+}
+
+/// `GetAvailableTunName`（Go `infra/conf/tun.go:72-106`）：从既有接口名中选一个
+/// 未占用的 `utun10`–`utun1024`。上游在范围内随机起点；此处按最小下标确定性
+/// 扫描——冲突语义相同（不撞已有名），测试可复现。
+pub fn available_tun_name<'a, I>(used_names: I) -> Result<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let used: std::collections::HashSet<&str> = used_names.into_iter().collect();
+    for index in 10..=1024u32 {
+        let name = format!("utun{index}");
+        if !used.contains(name.as_str()) {
+            return Ok(name);
+        }
+    }
+    Err(TunError::InvalidConfig("no available TUN interface name in range utun10-utun1024".into()))
+}
+
+/// 从本机接口表选取可用 TUN 名（Go `GetAvailableTunName`，配置构建阶段）。
+pub fn get_available_tun_name() -> Result<String> {
+    let interfaces = xray_common::net::interface::interfaces().map_err(|e| {
+        TunError::InvalidConfig(format!("fail to get system interface information: {e}"))
+    })?;
+    available_tun_name(interfaces.iter().map(|i| i.name.as_str()))
 }
 
 /// JSON 字符串数组 → Vec<String>。
@@ -616,7 +671,11 @@ mod tests {
     #[test]
     fn parse_json_empty_data_returns_defaults() {
         let opts = StackOptions::parse_json(b"").unwrap();
-        assert_eq!(opts.name, "xray0"); // Go tun.go:34-36
+        assert!(
+            opts.name.starts_with("utun"),
+            "empty config must resolve an available utun name: {}",
+            opts.name
+        );
         assert_eq!(opts.mtu, 1500); // Go tun.go:37-39
         assert_eq!(opts.idle_timeout, Duration::from_secs(30));
         assert!(opts.gateway.is_empty());
@@ -648,10 +707,33 @@ mod tests {
 
     #[test]
     fn parse_json_empty_name_and_zero_mtu_normalized() {
-        // Go Build()：name==""→xray0、MTU==0→1500（tun.go:34-39）
+        // Go Build()：name==""→可用名、MTU==0→1500（tun.go:34-39）
         let opts = StackOptions::parse_json(br#"{"name":"","mtu":0}"#).unwrap();
-        assert_eq!(opts.name, "xray0");
+        assert!(
+            opts.name.starts_with("utun"),
+            "empty name resolves to available utunN: {}",
+            opts.name
+        );
         assert_eq!(opts.mtu, 1500);
+    }
+
+    #[test]
+    fn available_tun_name_skips_occupied_and_reports_exhaustion() {
+        assert_eq!(available_tun_name([]).unwrap(), "utun10");
+        assert_eq!(available_tun_name(["utun10", "utun11"]).unwrap(), "utun12");
+        let all: Vec<String> = (10..=1024).map(|i| format!("utun{i}")).collect();
+        let all_refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let err = available_tun_name(all_refs).unwrap_err();
+        assert!(err.to_string().contains("utun10-utun1024"), "{err}");
+    }
+
+    #[test]
+    fn empty_name_resolution_is_shared_by_json_and_proto() {
+        let json = StackOptions::parse_json(br#"{"name":""}"#).unwrap();
+        let proto = StackOptions::from_proto(&ProtoConfig::default()).unwrap();
+        assert!(json.name.starts_with("utun"));
+        assert!(proto.name.starts_with("utun"));
+        assert_eq!(json.desc, proto.desc);
     }
 
     #[test]
@@ -828,6 +910,28 @@ mod tests {
     }
 
     // ===== 设备参数派生 =====
+
+    #[test]
+    fn device_ipv4_addrs_keeps_every_configured_ipv4_gateway() {
+        let opts =
+            StackOptions::parse_json(br#"{"gateway":["10.0.0.1/24","10.0.1.1/24","fd00::1/64"]}"#)
+                .unwrap();
+        assert_eq!(
+            opts.device_ipv4_addrs(),
+            vec![
+                (std::net::Ipv4Addr::new(10, 0, 0, 1), 24),
+                (std::net::Ipv4Addr::new(10, 0, 1, 1), 24)
+            ]
+        );
+        let cidrs = opts.local_cidrs();
+        assert_eq!(cidrs.len(), 3, "netstack must keep all configured CIDRs: {cidrs:?}");
+    }
+
+    #[test]
+    fn device_ipv4_addrs_falls_back_to_default_without_v4_gateway() {
+        let opts = StackOptions::parse_json(br#"{"gateway":["fd00::1/64"]}"#).unwrap();
+        assert_eq!(opts.device_ipv4_addrs(), vec![(std::net::Ipv4Addr::new(10, 0, 0, 1), 24)]);
+    }
 
     #[test]
     fn device_ipv4_from_gateway() {
@@ -1050,12 +1154,16 @@ mod tests {
 
     #[test]
     fn from_proto_applies_go_build_defaults() {
-        // Go infra/conf/tun.go:30-39：name 空→xray0、mtu 0→1500、
-        // routing table 非空且未指定 interface→auto
+        // Go infra/conf/tun.go:30-39：name 空→可用 utunN（GetAvailableTunName）、
+        // mtu 0→1500、routing table 非空且未指定 interface→auto
         let p =
             ProtoConfig { auto_system_routing_table: vec!["60".into()], ..ProtoConfig::default() };
         let opts = StackOptions::from_proto(&p).expect("valid proto config");
-        assert_eq!(opts.name, "xray0");
+        assert!(
+            opts.name.starts_with("utun"),
+            "empty proto name resolves available utunN: {}",
+            opts.name
+        );
         assert_eq!(opts.mtu, 1500);
         assert_eq!(opts.auto_outbounds_interface.as_deref(), Some("auto"));
     }
