@@ -109,7 +109,8 @@ pub struct BufferPolicy {
     /// Connection buffer size.
     ///
     /// `i32` 对齐 Go `Buffer.PerConnection int32`。约定：
-    /// - `>= 0`：每连接字节数（**仅 dispatch 用作 pipe limit，policy 本身不起分配**）。
+    /// - `>= 0`：每连接字节数（**dispatch 仅用作 pipe limit：IPC/DNS 路一侧建 pipe、 主路中继经
+    ///   `InboundDispatchHandler` 插有界 pipe，policy 本身不起分配**）。
     /// - `-1`：无限缓冲。Go `pipe.OptionsFromContext` 见 `bp.PerConnection < 0` 分支跳过
     ///   SizeLimit； Rust 由 `xray_app_dispatcher` 直接透传到
     ///   `pipe.limit`，`pipe::PipeOption::is_full` 在 `limit < 0` 时永不触发（已对齐 Go 行为）。
@@ -247,6 +248,17 @@ pub trait PolicyManager: Send + Sync {
     ///
     /// Corresponds to Go's `(*Manager).ForSystem()`.
     fn for_system(&self) -> SystemStats;
+
+    /// 该 level 显式配置的 per-connection 缓冲上限（`levels.<n>.bufferSize`，字节）。
+    ///
+    /// `Some(bytes)` = 显式配置（`>= 0` 字节上限、`< 0` 显式无限）；`None` = 未配置
+    /// （回落 session 默认）——主路中继 pipe 限界只在显式配置时启用（bd b7acj：
+    /// 未认证 / 未设置保持原行为）。默认实现以「与 [`BufferPolicy::default`] 不同」
+    /// 判定显式配置，生产 manager 覆写为按配置原始字段判定。
+    fn configured_buffer_size(&self, level: u32) -> Option<i32> {
+        let connection = self.policy_for_level(level).buffer.connection;
+        (connection != BufferPolicy::default().connection).then_some(connection)
+    }
 }
 
 /// 默认 Policy Feature 实现（essentialFeatures fallback）。
