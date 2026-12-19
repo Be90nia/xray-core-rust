@@ -18,10 +18,7 @@ use std::{
     collections::HashMap,
     io,
     net::IpAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
 
@@ -29,7 +26,7 @@ use tokio::sync::mpsc;
 use xray_app_dispatcher::{AccessContext, DispatchHandler, UdpDispatchSession};
 use xray_buf::io::{new_reader, new_writer};
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
-use xray_frame::{ipstack::PacketStack, scope::ComponentScope};
+use xray_frame::{budget::QueueByteBudget, ipstack::PacketStack, scope::ComponentScope};
 use xray_transport::{
     dialer::StreamSettings,
     finalmask::{self, TcpmaskManager},
@@ -219,68 +216,8 @@ impl Validator {
 
 // ===== 隧道句柄与服务器 =====
 
-/// 非阻塞队列的字节账本（票 #252 隧道间转发队列 / 票 #244 源 UDP 会话队列共用）：
-/// 单队列上限 + 服务端聚合上限。
-///
-/// 入队前预扣、出队/丢弃时归还；原子计数使写泵（dequeue）与读泵（enqueue）无需
-/// 同一把锁。`total` 是同一份预算的聚合账本，`queued`（在 [`TunnelQueue`] /
-/// [`UdpSessionEntry`] 里）是单队列账本。
-#[derive(Debug)]
-struct QueueByteBudget {
-    total: AtomicUsize,
-    high_water: AtomicUsize,
-    dropped: AtomicU64,
-    total_cap: usize,
-}
-
-impl QueueByteBudget {
-    fn new(total_cap: usize) -> Arc<Self> {
-        Arc::new(Self {
-            total: AtomicUsize::new(0),
-            high_water: AtomicUsize::new(0),
-            dropped: AtomicU64::new(0),
-            total_cap,
-        })
-    }
-
-    /// 预扣 `len` 字节：先过单隧道上限，再过聚合上限；任一失败即回滚并记一次丢弃。
-    fn reserve(&self, queued: &AtomicUsize, per_tunnel_cap: usize, len: usize) -> bool {
-        if !try_reserve(queued, per_tunnel_cap, len) {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        if !try_reserve(&self.total, self.total_cap, len) {
-            let _ = queued.fetch_sub(len, Ordering::AcqRel);
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        self.high_water.fetch_max(self.total.load(Ordering::Relaxed), Ordering::Relaxed);
-        true
-    }
-
-    /// 归还 `len` 字节（出队 / 发送失败 / 队列关闭时恰好一次）。
-    fn release(&self, queued: &AtomicUsize, len: usize) {
-        let _ = queued.fetch_sub(len, Ordering::AcqRel);
-        let _ = self.total.fetch_sub(len, Ordering::AcqRel);
-    }
-}
-
-/// 原子加法带上限（compare_exchange 循环，失败重读重试）。
-fn try_reserve(counter: &AtomicUsize, cap: usize, len: usize) -> bool {
-    let mut cur = counter.load(Ordering::Relaxed);
-    loop {
-        let next = cur.saturating_add(len);
-        if next > cap {
-            return false;
-        }
-        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
-/// 单隧道的转发队列 + 字节账本（票 #252）。
+/// 单隧道的转发队列 + 字节账本（票 #252）；字节账本 = 公共
+/// `xray_frame::budget::QueueByteBudget`（bd es91v 起与 IPStack 同源）。
 #[derive(Debug)]
 struct TunnelQueue {
     tx: mpsc::Sender<Vec<u8>>,
@@ -317,7 +254,7 @@ impl TunnelQueue {
             Err(_) => {
                 // channel 满/关闭：包不占内存，归还预扣并记一次丢弃。
                 self.budget.release(&self.queued, len);
-                self.budget.dropped.fetch_add(1, Ordering::Relaxed);
+                self.budget.record_drop();
                 false
             },
         }
@@ -462,10 +399,10 @@ impl MasqueServer {
             local,
             tunnels: std::sync::Mutex::new(HashMap::new()),
             stack,
-            queue_budget: QueueByteBudget::new(TUNNEL_TOTAL_QUEUE_BYTES),
+            queue_budget: Arc::new(QueueByteBudget::new(TUNNEL_TOTAL_QUEUE_BYTES)),
             tunnel_queue_bytes_per_tunnel: TUNNEL_QUEUE_SIZE.saturating_mul(settings.mtu),
             udp_sessions: std::sync::Mutex::new(HashMap::new()),
-            udp_budget: QueueByteBudget::new(UDP_TOTAL_QUEUE_BYTES),
+            udp_budget: Arc::new(QueueByteBudget::new(UDP_TOTAL_QUEUE_BYTES)),
             udp_queue_bytes_per_session: UDP_QUEUE_CAP.saturating_mul(settings.mtu),
             dispatch,
             scope,
@@ -614,9 +551,9 @@ impl MasqueServer {
     #[must_use]
     pub fn tunnel_queue_stats(&self) -> TunnelQueueStats {
         TunnelQueueStats {
-            queued_bytes: self.queue_budget.total.load(Ordering::Relaxed),
-            high_water_bytes: self.queue_budget.high_water.load(Ordering::Relaxed),
-            dropped_packets: self.queue_budget.dropped.load(Ordering::Relaxed),
+            queued_bytes: self.queue_budget.used(),
+            high_water_bytes: self.queue_budget.high_water(),
+            dropped_packets: self.queue_budget.dropped(),
         }
     }
 
@@ -629,9 +566,9 @@ impl MasqueServer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len(),
-            queued_bytes: self.udp_budget.total.load(Ordering::Relaxed),
-            high_water_bytes: self.udp_budget.high_water.load(Ordering::Relaxed),
-            dropped_packets: self.udp_budget.dropped.load(Ordering::Relaxed),
+            queued_bytes: self.udp_budget.used(),
+            high_water_bytes: self.udp_budget.high_water(),
+            dropped_packets: self.udp_budget.dropped(),
         }
     }
 
@@ -1113,7 +1050,7 @@ fn forward_udp_datagram(
             payload,
         ) {
             if reason != UdpDropReason::Budget {
-                server.udp_budget.dropped.fetch_add(1, Ordering::Relaxed);
+                server.udp_budget.record_drop();
             }
             LOG.debug(format!("masque udp: packet dropped src={src} dst={dst} reason={reason:?}"));
             if reason == UdpDropReason::QueueClosed {
@@ -1124,7 +1061,7 @@ fn forward_udp_datagram(
         return;
     }
     if map.len() >= UDP_MAX_SESSIONS {
-        server.udp_budget.dropped.fetch_add(1, Ordering::Relaxed);
+        server.udp_budget.record_drop();
         LOG.warn(format!(
             "masque udp: session table full ({UDP_MAX_SESSIONS}), new source rejected src={src}"
         ));
@@ -1292,6 +1229,8 @@ pub fn build_tcpmask(settings: &StreamSettings) -> io::Result<Option<Arc<Tcpmask
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     fn user(email: &str, pass: &str) -> MasqueUser {
@@ -1458,7 +1397,7 @@ mod tests {
         assert_eq!(free_addrs(&server).len(), 4, "gate 已租走 1 条");
         // 模拟已注册后早退：表条目也必须随租约 Drop 摘除。
         let (queue_tx, _queue_rx) = mpsc::channel(1);
-        let queue = TunnelQueue::new(queue_tx, 1024, QueueByteBudget::new(1024));
+        let queue = TunnelQueue::new(queue_tx, 1024, Arc::new(QueueByteBudget::new(1024)));
         server.tunnels.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(
             leased[0],
             Arc::new(TunnelHandle { queue, user_email: "u@t".into(), user_level: 0 }),
@@ -1477,7 +1416,7 @@ mod tests {
     /// 票 #252：单隧道字节上限 + 服务端聚合上限；出队归还后聚合预算可再用。
     #[tokio::test]
     async fn tunnel_queue_bounds_bytes_per_tunnel_and_aggregate() {
-        let budget = QueueByteBudget::new(100);
+        let budget = Arc::new(QueueByteBudget::new(100));
         let (tx1, mut rx1) = mpsc::channel(64);
         let q1 = TunnelQueue::new(tx1, 60, Arc::clone(&budget));
         let (tx2, _rx2) = mpsc::channel(64);
@@ -1486,19 +1425,19 @@ mod tests {
         assert!(q1.send(vec![0; 40]), "首包应在两重上限内");
         assert!(!q1.send(vec![0; 30]), "单隧道 70 > 60 必须拒");
         assert!(q1.send(vec![0; 20]), "单隧道恰好 60 应放行");
-        assert_eq!(budget.total.load(Ordering::Relaxed), 60);
-        assert_eq!(budget.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(budget.used(), 60);
+        assert_eq!(budget.dropped(), 1);
 
         assert!(q2.send(vec![0; 40]), "聚合 100 恰好触顶应放行");
         assert!(!q2.send(vec![0; 1]), "聚合 101 > 100 必须拒");
-        assert_eq!(budget.total.load(Ordering::Relaxed), 100);
-        assert_eq!(budget.high_water.load(Ordering::Relaxed), 100);
-        assert_eq!(budget.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(budget.used(), 100);
+        assert_eq!(budget.high_water(), 100);
+        assert_eq!(budget.dropped(), 2);
 
         // 出队归还：聚合预算立即回填，其他隧道可继续入队。
         let pkt = rx1.try_recv().expect("首包可出队");
         budget.release(&q1.queued, pkt.len());
-        assert_eq!(budget.total.load(Ordering::Relaxed), 60);
+        assert_eq!(budget.used(), 60);
         assert!(q2.send(vec![0; 20]), "归还后聚合 80 应放行");
         assert_eq!(q1.queued.load(Ordering::Relaxed), 20, "单隧道账本亦归还");
     }
@@ -1506,21 +1445,21 @@ mod tests {
     /// 票 #252：channel 满（包计数上限）时 `try_send` 失败——预扣字节必须归还且记丢弃。
     #[tokio::test]
     async fn tunnel_queue_channel_full_releases_reserved_bytes() {
-        let budget = QueueByteBudget::new(1024);
+        let budget = Arc::new(QueueByteBudget::new(1024));
         let (tx, _rx) = mpsc::channel(1);
         let q = TunnelQueue::new(tx, 1024, Arc::clone(&budget));
         assert!(q.send(vec![0; 10]));
         assert!(!q.send(vec![0; 10]), "channel 满 = 丢弃（Go 非阻塞语义）");
-        assert_eq!(budget.total.load(Ordering::Relaxed), 10, "失败包不得占账本");
+        assert_eq!(budget.used(), 10, "失败包不得占账本");
         assert_eq!(q.queued.load(Ordering::Relaxed), 10);
-        assert_eq!(budget.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(budget.dropped(), 1);
     }
 
     /// 票 #252：写泵侧的账本句柄不得持有 sender——表内句柄全 drop 后 channel 必须
     /// 关闭，否则写泵任务永不退出（曾把 `Arc<TunnelQueue>`（含 tx）传给写泵）。
     #[tokio::test]
     async fn tunnel_queue_ledger_handle_does_not_keep_channel_open() {
-        let budget = QueueByteBudget::new(1024);
+        let budget = Arc::new(QueueByteBudget::new(1024));
         let (tx, mut rx) = mpsc::channel(4);
         let q = TunnelQueue::new(tx, 1024, Arc::clone(&budget));
         let (queued, ledger) = q.ledger();
@@ -1530,7 +1469,7 @@ mod tests {
         let pkt = rx.recv().await.expect("关闭前残留包仍可取出");
         ledger.release(&queued, pkt.len());
         assert!(rx.recv().await.is_none(), "表内句柄全 drop 后写泵必须能退出");
-        assert_eq!(budget.total.load(Ordering::Relaxed), 0, "残留字节必须归还");
+        assert_eq!(budget.used(), 0, "残留字节必须归还");
     }
 
     /// 源 UDP 会话条目夹具（channel 上界 = `UDP_QUEUE_CAP`；receiver 即 owner task 面）。
@@ -1554,7 +1493,7 @@ mod tests {
     /// 票 #244：单源字节上限 + 聚合上限；出队（owner task 消费）即归还。
     #[tokio::test]
     async fn udp_session_queue_bounds_bytes_per_source_and_aggregate() {
-        let budget = QueueByteBudget::new(100);
+        let budget = Arc::new(QueueByteBudget::new(100));
         let (e1, mut rx1) = udp_entry();
         let (e2, _rx2) = udp_entry();
 
@@ -1565,9 +1504,9 @@ mod tests {
             "单源 70 > 60 必须拒"
         );
         assert!(try_enqueue_datagram(&budget, &e1, 60, udp_dest(), vec![0; 20]).is_ok());
-        assert_eq!(budget.total.load(Ordering::Relaxed), 60);
+        assert_eq!(budget.used(), 60);
         assert_eq!(e1.queued.load(Ordering::Relaxed), 60);
-        assert_eq!(budget.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(budget.dropped(), 1);
 
         assert!(try_enqueue_datagram(&budget, &e2, 60, udp_dest(), vec![0; 40]).is_ok());
         assert_eq!(
@@ -1575,20 +1514,20 @@ mod tests {
             Err(UdpDropReason::Budget),
             "聚合 101 > 100 必须拒"
         );
-        assert_eq!(budget.high_water.load(Ordering::Relaxed), 100);
-        assert_eq!(budget.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(budget.high_water(), 100);
+        assert_eq!(budget.dropped(), 2);
 
         // 出队即归还（租约随命令 Drop）：聚合与单源账本同步回填。
         let cmd = rx1.try_recv().expect("首包可出队");
         drop(cmd);
-        assert_eq!(budget.total.load(Ordering::Relaxed), 60);
+        assert_eq!(budget.used(), 60);
         assert_eq!(e1.queued.load(Ordering::Relaxed), 20, "单源账本亦归还");
     }
 
     /// 票 #244 公平性：吵闹源只能占满自己的配额，聚合余额仍留给别的源。
     #[tokio::test]
     async fn noisy_udp_source_cannot_take_other_sources_quota() {
-        let budget = QueueByteBudget::new(200);
+        let budget = Arc::new(QueueByteBudget::new(200));
         let (noisy, _rn) = udp_entry();
         let (quiet, _rq) = udp_entry();
 
@@ -1602,20 +1541,20 @@ mod tests {
             try_enqueue_datagram(&budget, &quiet, 60, udp_dest(), vec![0; 60]).is_ok(),
             "安静源不得被吵闹源挤占"
         );
-        assert_eq!(budget.total.load(Ordering::Relaxed), 120);
+        assert_eq!(budget.used(), 120);
     }
 
     /// 票 #244 归还口径：会话关停（receiver drop = owner task 退出 / 清扫 / 停机
     /// 后的同一终态）时在队命令随之 drop，账本回到基线。
     #[tokio::test]
     async fn udp_queue_bytes_return_to_baseline_on_session_teardown() {
-        let budget = QueueByteBudget::new(1024);
+        let budget = Arc::new(QueueByteBudget::new(1024));
         let (entry, rx) = udp_entry();
         assert!(try_enqueue_datagram(&budget, &entry, 1024, udp_dest(), vec![0; 100]).is_ok());
-        assert_eq!(budget.total.load(Ordering::Relaxed), 100);
+        assert_eq!(budget.used(), 100);
 
         drop(rx);
-        assert_eq!(budget.total.load(Ordering::Relaxed), 0, "在队命令必须归还字节");
+        assert_eq!(budget.used(), 0, "在队命令必须归还字节");
         assert_eq!(entry.queued.load(Ordering::Relaxed), 0);
     }
 

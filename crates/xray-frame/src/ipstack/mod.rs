@@ -74,55 +74,12 @@ const MAX_RX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// [`crate::budget::XRAY_BUDGET_BYTES`] 的量级一致）。
 const MAX_RX_QUEUE_BYTES_GLOBAL: usize = 32 * 1024 * 1024;
 
-// udf-promotion-candidate: 真统一需把「带上限的字节账本」上浮 xray-frame 公共面，并改
-// xray-proxy-masque 的 `QueueByteBudget` 与其合流（第二消费方出现时做）。
 /// 进程级 RX 队列字节账本（票 #248）：跨全部 [`PacketStack`] 共享一份上限。
 ///
 /// 入队前预扣、出队/丢弃/Drop 时归还（每包恰一次）；单栈入/出队全在 `&mut self`
-/// 之下故本栈账本无需原子，跨栈合计只能走原子账本。
-///
-/// **为何现在不复用**：`QueueByteBudget`（#252/#244）住 masque 协议 crate 且私有——
-/// xray-frame 依赖它即骨架反向依赖血肉（§3.5.3），且它是给无共享锁 mpsc 泵用的
-/// 「每队列原子 + 服务端聚合」两级账；`InflightBudget` 是 async 等待式背压，不适配
-/// 持锁同步的 drop-newest 路径。两者记的也不是同一份内存。
-#[derive(Debug)]
-struct RxQueueBudget {
-    used: AtomicUsize,
-    cap: usize,
-}
-
-impl RxQueueBudget {
-    fn new(cap: usize) -> Self {
-        Self { used: AtomicUsize::new(0), cap }
-    }
-
-    /// 预扣 `bytes`（超过账本容量返回 false，调用方零记账）。
-    fn try_reserve(&self, bytes: usize) -> bool {
-        let mut cur = self.used.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_add(bytes);
-            if next > self.cap {
-                return false;
-            }
-            match self.used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    /// 归还 `bytes`（与 [`Self::try_reserve`] 成对，每包恰一次）。
-    fn release(&self, bytes: usize) {
-        if bytes > 0 {
-            let prev = self.used.fetch_sub(bytes, Ordering::AcqRel);
-            debug_assert!(prev >= bytes, "rx queue budget underflow (bookkeeping bug)");
-        }
-    }
-
-    fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
-    }
-}
+/// 之下故本栈账本无需原子，跨栈合计走公共 `crate::budget::QueueByteBudget`
+/// （bd es91v 起与 MASQUE 队列账本同源，禁两份实现）。
+type RxQueueBudget = crate::budget::QueueByteBudget;
 
 /// 进程级 RX 字节账本单例（[`PacketStack::new`] 的缺省；测试可注入独立实例）。
 static GLOBAL_RX_QUEUE_BUDGET: LazyLock<Arc<RxQueueBudget>> =
@@ -1030,7 +987,7 @@ impl VirtualDevice {
     /// RX 出队记账（与 [`Self::try_push_rx`] 成对）：本栈字节与进程级账本各减一次。
     fn release_rx(&mut self, len: usize) {
         self.rx_bytes = self.rx_bytes.saturating_sub(len);
-        self.rx_budget.release(len);
+        self.rx_budget.release_bytes(len);
     }
 
     fn rx_stats(&self) -> RxQueueStats {
@@ -1051,7 +1008,7 @@ impl Drop for VirtualDevice {
         // 栈销毁/停机：残留包随队列一起释放，进程级账本必须同额归还。
         let remaining = self.rx_bytes;
         self.rx_bytes = 0;
-        self.rx_budget.release(remaining);
+        self.rx_budget.release_bytes(remaining);
     }
 }
 
