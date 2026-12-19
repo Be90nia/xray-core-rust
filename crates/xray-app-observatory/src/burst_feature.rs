@@ -152,8 +152,12 @@ impl Feature for BurstObservatoryFeature {
     }
 
     fn close(&self) -> Result<()> {
-        self.observer.stop_scheduler();
-        Ok(())
+        // GH #329：返回前取消并排空在途 probe；超时仍有残留显式 CloseFailed
+        // （不把未排空报成已停）。
+        self.observer.stop_scheduler_draining().map_err(|e| FeatureError::CloseFailed {
+            name: "burstObservatory",
+            message: e.to_string(),
+        })
     }
 
     /// bd 2umqf：装配阶段接线（对应 Go RequireFeatures 拿 outbound.Manager +
@@ -188,7 +192,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::{config::ProbeResult, observer::FixedProbeExecutor};
+    use crate::{
+        config::ProbeResult,
+        observer::{FixedProbeExecutor, GateProbe},
+    };
 
     /// 最小合法 pingConfig：destination 指向本地必败端口，探测循环不碰外网。
     fn ping_json() -> serde_json::Value {
@@ -511,5 +518,45 @@ mod tests {
         f.set_io(Arc::new(FixedProbeExecutor::new()));
         let err = f.start().expect_err("must fail without outbound selector");
         assert!(matches!(err, FeatureError::StartFailed { .. }));
+    }
+
+    /// GH #329：Feature::close 返回前取消并排空在途 probe；取消的探测不得写样本。
+    #[tokio::test]
+    async fn feature_close_cancels_and_drains_inflight_probe() {
+        let f = BurstObservatoryFeature::new(vec!["out-a".to_string()], Some(&tick_ping_json()))
+            .expect("valid pingConfig");
+        let probe = GateProbe::new();
+        let exec: Arc<dyn ProbeExecutor> = probe.clone();
+        f.set_io(exec);
+        f.set_outbound_selector(Arc::new(LiveTags::new(vec!["out-a"])));
+        f.start().expect("start");
+        for _ in 0..100_000 {
+            if probe.started() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            std::thread::yield_now();
+        }
+        assert!(probe.started() >= 1, "initial burst probe must start");
+
+        let result = f.close();
+        let finished_at_return = probe.finished();
+        let cancelled_at_return = probe.cancelled();
+        probe.release(); // RED 清理：旧实现不取消时放行阻塞探测
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(result.is_ok(), "feature close must drain cancellable probe: {result:?}");
+        assert!(cancelled_at_return >= 1, "feature close must cancel in-flight probe");
+        assert!(
+            finished_at_return >= 1,
+            "feature close must await probe termination before returning"
+        );
+        assert!(!f.observer().is_scheduler_running());
+        assert!(
+            f.observer().get_observation().status.is_empty(),
+            "cancelled probe must not publish a sample"
+        );
     }
 }

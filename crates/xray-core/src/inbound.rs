@@ -3887,11 +3887,19 @@ impl ApiUserManager for HysteriaUserManager {
 }
 
 struct InboundSlot {
+    /// 启动代际（GH #355）：同 tag 旧代的迟到回滚/登记不得触及新代 slot。
+    generation: u64,
     /// proxy_settings 的 type_url（`xray.proxy.{kind}.Config`），ListInbounds 回填。
     proxy_type_url: String,
     /// 单入站取消令牌——shutdown token 的子令牌，RemoveInbound 只停这一个。
     cancel: CancellationToken,
     users: Option<Arc<dyn ApiUserManager>>,
+}
+
+tokio::task_local! {
+    /// 当前 task 正在启动的入站代际：协议 builder 的用户管理器登记与 arm scope
+    /// 登记都按它做代际校验（GH #355/363）。
+    static INBOUND_START_GENERATION: u64;
 }
 
 /// 生产注册表容量上界（xiuvr-3a）：配置文件 inbound 数量工程上远小于此；
@@ -3916,6 +3924,8 @@ pub struct InboundRuntime {
     /// 已启动入站（tag → slot；xiuvr-3a：udf `BoundedRegistry` 承载——BTreeMap
     /// 确定序 = tag 升序，ListInbounds 顺序稳定；上界 fail-closed 不静默淘汰）。
     slots: parking_lot::RwLock<BoundedRegistry<String, InboundSlot>>,
+    /// 入站启动代际分配器（单调递增，同 tag 换代亦换号）。
+    next_generation: AtomicU64,
 }
 
 impl InboundRuntime {
@@ -3937,6 +3947,7 @@ impl InboundRuntime {
                 INBOUND_REGISTRY_CAP,
                 Eviction::Reject,
             )),
+            next_generation: AtomicU64::new(0),
         }
     }
 
@@ -3965,6 +3976,7 @@ impl InboundRuntime {
     /// - 启动期间被取消 → [`std::io::ErrorKind::Interrupted`]
     pub async fn start_inbound(&self, ib: &BuiltInbound) -> std::io::Result<Vec<JoinHandle<()>>> {
         let cancel = self.shutdown.child_token();
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let type_url = format!("xray.proxy.{}.Config", ib.entry.kind);
         // GH #367 Go parity：Go `ihm.AddHandler` 只对**非空** tag 查重登记
         // （`inbound.go:45-46` tag=="" 直接 append 列表）⇒ 无 tag 入站可多个并存；
@@ -3982,7 +3994,12 @@ impl InboundRuntime {
             slots
                 .insert(
                     ib.tag.clone(),
-                    InboundSlot { proxy_type_url: type_url, cancel: cancel.clone(), users: None },
+                    InboundSlot {
+                        generation,
+                        proxy_type_url: type_url,
+                        cancel: cancel.clone(),
+                        users: None,
+                    },
                 )
                 .map_err(|e| std::io::Error::other(format!("inbound registry full: {e}")))?;
         }
@@ -3991,16 +4008,21 @@ impl InboundRuntime {
             match per_inbound_ohm(&self.ohm, self.dispatcher.as_ref(), ib, &self.arm_scopes) {
                 Ok(o) => o,
                 Err(e) => {
-                    self.slots.write().remove(ib.tag.as_str());
+                    self.remove_slot_if_generation(&ib.tag, generation);
                     return Err(e);
                 },
             };
-        match spawn_one_inbound(ib, per_ohm, self.policy.clone(), cancel.clone(), Some(self)).await
-        {
+        let started = INBOUND_START_GENERATION
+            .scope(
+                generation,
+                spawn_one_inbound(ib, per_ohm, self.policy.clone(), cancel.clone(), Some(self)),
+            )
+            .await;
+        match started {
             Ok(handles) => {
                 // 启动期间被 RemoveInbound 取消：listener 已随 token 收起，报 Err。
                 if cancel.is_cancelled() {
-                    self.slots.write().remove(ib.tag.as_str());
+                    self.remove_slot_if_generation(&ib.tag, generation);
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
                         format!("inbound {} cancelled during start", ib.tag),
@@ -4009,10 +4031,22 @@ impl InboundRuntime {
                 Ok(handles)
             },
             Err(e) => {
-                // udf `remove<Q: Borrow<Q>>`：String 键以 `&str` 借用摘除，零分配。
-                self.slots.write().remove(ib.tag.as_str());
+                // 仅摘本代 slot：旧代迟到失败不得删掉同 tag 新代替换者（GH #355）。
+                self.remove_slot_if_generation(&ib.tag, generation);
                 Err(e)
             },
+        }
+    }
+
+    /// 代际校验摘 slot：仅当表内同 tag 仍是本代时才摘除（GH #355）。
+    fn remove_slot_if_generation(&self, tag: &str, generation: u64) -> bool {
+        let mut slots = self.slots.write();
+        if slots.get(tag).is_some_and(|slot| slot.generation == generation) {
+            // udf `remove<Q: Borrow<Q>>`：String 键以 `&str` 借用摘除，零分配。
+            slots.remove(tag);
+            true
+        } else {
+            false
         }
     }
 
@@ -4069,9 +4103,18 @@ impl InboundRuntime {
     /// 与 `RemoveInbound`（同一把写锁摘 slot）交错时会把已删 tag 的 slot
     /// 重新插回去（复活已删 tag + 泄漏孤儿 slot）。
     fn register_user_manager(&self, tag: &str, users: Arc<dyn ApiUserManager>) {
+        let expected = INBOUND_START_GENERATION.try_with(|g| *g).ok();
         let mut slots = self.slots.write();
         match slots.get_mut(tag) {
-            Some(slot) => slot.users = Some(users),
+            // 旧代迟到登记不得挂到同 tag 新代 slot 上（GH #355）。
+            Some(slot) if expected.is_none_or(|g| slot.generation == g) => slot.users = Some(users),
+            Some(_) => {
+                tracing::debug!(
+                    tag = %tag,
+                    ?expected,
+                    "stale user manager registration rejected"
+                );
+            },
             // tag 已被 RemoveInbound 摘除：丢弃登记，不复活。
             None => tracing::debug!(tag = %tag, "user manager registration skipped: tag removed"),
         }
@@ -4251,9 +4294,17 @@ pub(crate) fn spawn_inbound_serve(
     //
     // 登记表另在 **scope 关停**时强制摘除同一条目（xray-frame `ArmScope` 自持
     // 凭据）⇒ 两条释放路径互为兜底，任一先到都只摘一次（幂等）。
-    let registration = arm
-        .arm_registry()
-        .and_then(|registry| registry.register(tag.as_str(), Arc::clone(arm.arm_scope())));
+    let registration = arm.arm_registry().and_then(|registry| {
+        let start_generation = INBOUND_START_GENERATION.try_with(|g| *g).ok();
+        match start_generation {
+            Some(generation) => registry.register_with_generation(
+                tag.as_str(),
+                generation,
+                Arc::clone(arm.arm_scope()),
+            ),
+            None => registry.register(tag.as_str(), Arc::clone(arm.arm_scope())),
+        }
+    });
     // 停机监视令牌（先于 inner 克隆：shutdown_token 本体随 inner future move）。
     let watch_token = shutdown_token.clone();
     // 内层：serve + shutdown select —— 托管 arm scope。
@@ -17555,6 +17606,44 @@ mod user_manager_resurrection {
             assert!(!rt.contains(&tag), "round {round}: 已删 tag 不得复活");
             assert!(rt.list().is_empty(), "round {round}: 注册表必须为空");
         }
+    }
+
+    /// GH #355：同 tag 旧代迟到登记/回滚不得触及新代 slot。
+    #[tokio::test]
+    async fn stale_generation_cannot_touch_replacement_slot() {
+        let rt = runtime();
+        let tag = "t-gen";
+        rt.start_inbound(&inbound(tag)).await.expect("old generation registers");
+        let old_gen = rt.slots.read().get(tag).expect("old slot").generation;
+        rt.remove_inbound(tag).expect("remove old generation");
+
+        rt.start_inbound(&inbound(tag)).await.expect("replacement registers");
+        let new_gen = rt.slots.read().get(tag).expect("new slot").generation;
+        assert!(new_gen > old_gen, "replacement must have a newer generation");
+
+        // 旧代 task-local 用户管理器登记不得挂到新代 slot 上。
+        INBOUND_START_GENERATION
+            .scope(old_gen, async {
+                rt.register_user_manager(tag, Arc::new(StubUserManager));
+            })
+            .await;
+        assert!(
+            matches!(rt.user_manager(tag), Err(ProxymanError::NotUserManager)),
+            "旧代登记不得挂到新代替换上"
+        );
+
+        // 旧代失败回滚（按代摘 slot）不得删掉新代 slot。
+        assert!(!rt.remove_slot_if_generation(tag, old_gen), "旧代不得摘新替代");
+        assert!(rt.contains(tag), "新代替换必须仍在册");
+
+        // 当前代登记仍正常生效。
+        INBOUND_START_GENERATION
+            .scope(new_gen, async {
+                rt.register_user_manager(tag, Arc::new(StubUserManager));
+            })
+            .await;
+        assert!(rt.user_manager(tag).is_ok(), "当前代登记必须生效");
+        rt.remove_inbound(tag).expect("cleanup");
     }
 }
 

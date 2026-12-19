@@ -276,12 +276,15 @@ where
     // （见 `drive_portal`），否则单条 carrier 结束只 drop 克隆、其子流泄漏到
     // 进程级 scope（GH #718）。
     let fx = Arc::new(FxScope::new());
+    let carriers: Arc<std::sync::Mutex<Vec<Arc<ComponentScope>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut backoff = PortalAcceptBackoff::new();
+    let mut terminal_err: Option<io::Error> = None;
     tokio::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
             biased;
-            () = &mut shutdown => return Ok(()),
+            () = &mut shutdown => break,
             result = acceptor.accept() => result,
         };
         let (tcp, peer) = match accepted {
@@ -291,13 +294,14 @@ where
             },
             Err(e) => {
                 if !is_transient_accept_error(&e) {
-                    tracing::debug!(error = %e, "portal accept terminal error, returning");
-                    return Err(e);
+                    tracing::debug!(error = %e, "portal accept terminal error, closing");
+                    terminal_err = Some(e);
+                    break;
                 }
                 let wait = backoff.on_transient_error(&e);
                 tokio::select! {
                     biased;
-                    () = &mut shutdown => return Ok(()),
+                    () = &mut shutdown => break,
                     () = tokio::time::sleep(wait) => {}
                 }
                 continue;
@@ -306,8 +310,9 @@ where
         tcp.set_nodelay(true).ok();
 
         let cb = Arc::clone(&on_stream);
+        let carrier_list = Arc::clone(&carriers);
         // 内部 scope 无 close 调用：闸关不可达，拒发走 spawn_reaping 的 panic
-        // 上报口径；任务寿命 = bridge TCP 连接，随 loop 结束被 abort。
+        // 上报口径；任务寿命 = bridge TCP 连接，随 loop 结束显式关停。
         let _ = xray_frame::compat::spawn_reaping(
             &fx,
             &xray_frame::compat::log(),
@@ -320,12 +325,31 @@ where
                     yamux::Mode::Server,
                 );
                 // 每 carrier 一本账（ADR-0004 §2.2 Q5 单账本）：owner 恒为本会话
-                // 任务，子流决定不了它的寿命。
-                let scope = ComponentScope::new(format!("reverse portal {peer}"));
-                drive_portal(conn, cb, &scope).await;
+                // 任务，子流决定不了它的寿命；登记进 carriers 供 portal 级停机
+                // 显式排空（不只靠 Drop，GH #718）。
+                let scope = Arc::new(ComponentScope::new(format!("reverse portal {peer}")));
+                carrier_list.lock().unwrap().push(Arc::clone(&scope));
+                drive_portal(conn, cb, scope.as_ref(), Some(&carrier_list)).await;
                 tracing::debug!(peer = %peer, "portal bridge session done");
             },
         );
+    }
+    // portal 级停机：先关闸+等 bridge session（超时 abort 兜底），再显式排空
+    // 每条 carrier 的子流账本（不再把「子流取消」只压在 Drop 上）。
+    let report = fx.shutdown_timeout(CARRIER_DRAIN_TIMEOUT).await;
+    if report.timed_out > 0 {
+        tracing::warn!(
+            unfinished = report.timed_out,
+            "portal session shutdown timed out; residual tasks aborted"
+        );
+    }
+    let scopes: Vec<Arc<ComponentScope>> = std::mem::take(&mut *carriers.lock().unwrap());
+    for scope in scopes {
+        let _ = scope.drain(CARRIER_DRAIN_TIMEOUT).await;
+    }
+    match terminal_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -337,6 +361,7 @@ async fn drive_portal<F, Fut>(
     mut conn: yamux::Connection<CompatTcp>,
     on_stream: Arc<F>,
     scope: &ComponentScope,
+    carriers: Option<&Arc<std::sync::Mutex<Vec<Arc<ComponentScope>>>>>,
 ) where
     F: Fn(MuxStream) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -367,6 +392,11 @@ async fn drive_portal<F, Fut>(
     drop(conn);
     // 超时 / panic 由 `ComponentScope::drain` 自身上报，报告无后续消费者。
     let _ = scope.drain(CARRIER_DRAIN_TIMEOUT).await;
+    // carrier 已排空：从 portal 级登记表摘除（停机表已取走时为空，无副作用）。
+    if let Some(carriers) = carriers {
+        let target: *const ComponentScope = scope;
+        carriers.lock().unwrap().retain(|s| !std::ptr::eq(Arc::as_ptr(s), target));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -482,7 +512,7 @@ mod tests {
                 );
                 let scope = ComponentScope::new("portal-streams-share-one-tcp");
                 xray_common::testing::spawn("portal-streams-share-one-tcp-echo", async move {
-                    drive_portal(conn, Arc::new(echo_fn), &scope).await;
+                    drive_portal(conn, Arc::new(echo_fn), &scope, None).await;
                 });
             }
         });
@@ -569,7 +599,7 @@ mod tests {
                     );
                     let cb = Arc::clone(&cb);
                     xray_common::testing::spawn("carrier-scope-drive", async move {
-                        drive_portal(conn, cb, &scope).await;
+                        drive_portal(conn, cb, &scope, None).await;
                     });
                 }
             });
@@ -661,6 +691,53 @@ mod tests {
             drop(bridge);
             wait_until("reconnect substream released", || active.load(Ordering::SeqCst) == 0).await;
         }
+    }
+
+    /// GH #718：portal 级停机显式关停 bridge session 并排空在途 carrier 子流
+    /// （不再只靠 Drop），子流回调任务全部取消归零。
+    #[tokio::test]
+    async fn serve_portal_shutdown_drains_active_carrier_substreams() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let active_cb = Arc::clone(&active);
+        let portal = xray_common::testing::spawn("portal-shutdown-drain", async move {
+            serve_portal_with_shutdown(
+                listener,
+                move |_sock| {
+                    let active = Arc::clone(&active_cb);
+                    async move {
+                        active.fetch_add(1, Ordering::SeqCst);
+                        let _guard = ActiveGuard(active);
+                        std::future::pending::<()>().await;
+                    }
+                },
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        let bridge = Arc::new(YamuxBridge::connect(addr.to_string()).await.unwrap());
+        let mut stream = bridge.open_stream().await.unwrap();
+        stream.write_all(b"x").await.unwrap();
+        wait_until("substream running before portal shutdown", || {
+            active.load(Ordering::SeqCst) == 1
+        })
+        .await;
+
+        shutdown_tx.send(()).expect("signal shutdown");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), portal)
+            .await
+            .expect("portal shutdown must complete within timeout")
+            .expect("portal task join");
+        result.expect("portal shutdown clean");
+        wait_until("active substream drained on portal shutdown", || {
+            active.load(Ordering::SeqCst) == 0
+        })
+        .await;
     }
 
     enum ScriptStep {
