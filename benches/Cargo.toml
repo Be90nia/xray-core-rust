@@ -9,10 +9,15 @@ publish = false
 xray-crypto = { path = "../crates/xray-crypto" }
 xray-buf = { path = "../crates/xray-buf" }
 xray-app-router = { path = "../crates/xray-app-router" }
+xray-app-dispatcher = { path = "../crates/xray-app-dispatcher" }
 xray-common = { path = "../crates/xray-common" }
+xray-frame = { path = "../crates/xray-frame" }
+xray-proxy-vmess = { path = "../crates/xray-proxy-vmess" }
+xray-transport = { path = "../crates/xray-transport" }
 criterion = { version = "0.5", features = ["html_reports"] }
 rand = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "macros", "net"] }
+sysinfo = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "macros", "net", "sync", "time"] }
 
 [[bench]]
 name = "crypto_bench"
@@ -37,4 +42,9 @@ harness = false
 [[bench]]
 name = "readv_bench"
 path = "readv_bench.rs"
+harness = false
+
+[[bench]]
+name = "vmess_bench"
+path = "vmess_bench.rs"
 harness = false

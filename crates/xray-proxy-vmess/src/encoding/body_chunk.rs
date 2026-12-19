@@ -221,6 +221,20 @@ pub fn make_authenticated_length_size_parser(
 pub trait ChunkNonce {
     /// 生成下一个 nonce（自增 count）。
     fn next(&mut self) -> Vec<u8>;
+
+    /// 把下一个 nonce 写入 `out` 并返回实际长度；默认回落 [`Self::next`]，
+    /// 热路径实现可覆写为零分配版本。
+    fn next_into(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let nonce = self.next();
+        if nonce.len() > out.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "vmess nonce exceeds scratch buffer",
+            ));
+        }
+        out[..nonce.len()].copy_from_slice(&nonce);
+        Ok(nonce.len())
+    }
 }
 
 /// 包装 `ChunkNonceGenerator` 为 `ChunkNonce`。
@@ -236,6 +250,18 @@ impl ChunkNonceAdapter {
 impl ChunkNonce for ChunkNonceAdapter {
     fn next(&mut self) -> Vec<u8> {
         self.inner.next()
+    }
+
+    fn next_into(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let nonce = self.inner.next_ref();
+        if nonce.len() > out.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "vmess nonce exceeds scratch buffer",
+            ));
+        }
+        out[..nonce.len()].copy_from_slice(nonce);
+        Ok(nonce.len())
     }
 }
 
@@ -695,30 +721,43 @@ pub async fn decode_single_chunk_async<R: AsyncRead + Unpin + Send>(
     // SHAKE128 流顺序对齐 decode_chunk_stream：next_padding_len 先于 decode。
     let padding_size = if global_padding { usize::from(size_parser.next_padding_len()) } else { 0 };
 
+    // Plain/Shake = 2B；AuthenticatedLength = 2B + 16B AEAD length；栈上零分配。
+    let mut size_field = [0u8; 18];
     let sb = size_parser.size_bytes();
-    let mut size_field = vec![0u8; sb];
-    match read_size_field_or_eof_async(reader, &mut size_field).await {
+    if sb > size_field.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "vmess chunk size field exceeds 18 bytes",
+        ));
+    }
+    match read_size_field_or_eof_async(reader, &mut size_field[..sb]).await {
         Ok(true) => {},
         Ok(false) => return Ok(None), // 干净 EOF = 流结束
         Err(e) => return Err(e),
     }
-    let total_size = size_parser.decode(&size_field)?;
+    let total_size = size_parser.decode(&size_field[..sb])?;
     if total_size == 0 {
         return Ok(None); // 终止信号（对齐 Go AuthenticationReader size==0）
     }
 
     let ciphertext_size = usize::from(total_size).saturating_sub(padding_size);
+    // 唯一一次分配交给交付给调用方的 packet Vec；原地解密后截掉 tag/padding。
     let mut ciphertext = vec![0u8; usize::from(total_size)];
     reader.read_exact(&mut ciphertext).await?;
 
-    let nonce = nonce_gen.next();
-    let plaintext = cipher
-        .open(&nonce, &[], &ciphertext[..ciphertext_size])
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-    if plaintext.is_empty() {
+    let mut nonce_buf = [0u8; 24];
+    let nonce_len = nonce_gen.next_into(&mut nonce_buf)?;
+    let plaintext_len = {
+        let plaintext = cipher
+            .open_in_place(&nonce_buf[..nonce_len], &[], &mut ciphertext[..ciphertext_size])
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        plaintext.len()
+    };
+    if plaintext_len == 0 {
         return Ok(None); // 终止 chunk（seal([])）
     }
-    Ok(Some(plaintext))
+    ciphertext.truncate(plaintext_len);
+    Ok(Some(ciphertext))
 }
 
 /// 把一个明文 packet 编码为**恰好一个** chunk 写入 `std::io::Write`（同步，
@@ -1594,5 +1633,51 @@ mod tests {
             }
         });
         assert_eq!(after, 0, "改后 0 alloc/包（持久缓冲 + next_ref）; got {after}");
+    }
+
+    /// 判别器（NF-2）：UDP 单包解码路径每包堆分配数。
+    ///
+    /// 改前 4 alloc/包（size_field Vec + ciphertext Vec + nonce Vec + `open()`
+    /// 返回的 plaintext Vec）；改后 1 alloc/包（仅交付所有权的 packet Vec）——
+    /// size field / nonce 走栈，`open_in_place` 就地解密后 truncate 掉 tag/padding
+    /// 直接复用该 Vec。
+    #[test]
+    fn udp_single_packet_decode_alloc_budget() {
+        const PACKETS: u64 = 8;
+        const PAYLOAD_LEN: usize = 1200;
+        let cipher_w = make_cipher();
+        let mut nw = make_nonce_gen();
+        let mut sp_w = PlainSizeParser;
+        let payload = vec![3u8; PAYLOAD_LEN];
+        let mut wire = Vec::new();
+        for _ in 0..PACKETS {
+            encode_single_chunk(&mut wire, &payload, &cipher_w, &mut nw, &mut sp_w, false)
+                .expect("encode");
+        }
+
+        let cipher_r = Aes128Gcm::new(&[0x42u8; 16]).expect("aes");
+        let mut nr = make_nonce_gen();
+        let mut sp_r = PlainSizeParser;
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        let mut cursor = std::io::Cursor::new(wire);
+        let (allocs, ()) = alloc_probe::measure(|| {
+            rt.block_on(async {
+                for _ in 0..PACKETS {
+                    let pkt = decode_single_chunk_async(
+                        &mut cursor,
+                        &cipher_r,
+                        &mut nr,
+                        &mut sp_r,
+                        false,
+                    )
+                    .await
+                    .expect("decode")
+                    .expect("packet");
+                    assert_eq!(pkt.len(), PAYLOAD_LEN);
+                    std::hint::black_box(pkt);
+                }
+            });
+        });
+        assert_eq!(allocs, PACKETS, "改后 1 alloc/包（仅 packet Vec）; got {allocs}");
     }
 }
