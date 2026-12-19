@@ -123,26 +123,47 @@ fn install_capture() -> Arc<Mutex<Vec<String>>> {
 ///   字节/EOF），**没有任何错误信息**。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn c1_fallback_to_dest_unreachable_dest_fails_visible_to_caller() {
-    let dest = closed_port().await;
     // bd wue5s：修复后契约要求拨号失败留痕（修复前三处调用方 `let _ =` 吞错 ⇒ 静默）。
     let logs = install_capture();
 
-    // 客户端侧：duplex 的一端当客户端。
-    let (mut client, mut server) = tokio::io::duplex(4096);
+    // 死端口探针（bd m5o6o）：closed_port 的端口可能被并发用例抢到监听；一旦 connect
+    // 成功，fallback 会进入双向拷贝挂住（超时）或返回 Ok。换新死端口重试，判据不变。
     let first = b"GET / HTTP/1.1\r\n";
-
-    let dest_str = format!("{}:{}", dest.ip(), dest.port());
-    let t0 = Instant::now();
-    let result = fallback_to_dest(
-        &mut server,
-        first,
-        &dest_str,
-        "127.0.0.1:1234".parse().expect("peer"),
-        "127.0.0.1:443".parse().expect("local"),
-        0,
-    )
-    .await;
-    let elapsed = t0.elapsed();
+    let mut last = String::new();
+    let mut chosen = None;
+    for _ in 0..5 {
+        let dest = closed_port().await;
+        let dest_str = format!("{}:{}", dest.ip(), dest.port());
+        // 客户端侧：duplex 的一端当客户端。
+        let (client, mut server) = tokio::io::duplex(4096);
+        let t0 = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            fallback_to_dest(
+                &mut server,
+                first,
+                &dest_str,
+                "127.0.0.1:1234".parse().expect("peer"),
+                "127.0.0.1:443".parse().expect("local"),
+                0,
+            ),
+        )
+        .await;
+        let Ok(result) = outcome else {
+            last = "timeout（端口被抢占后 dial 成功进入双向拷贝）".to_string();
+            continue;
+        };
+        let refused = matches!(&result, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+        if !refused {
+            last = format!("{result:?}");
+            continue;
+        }
+        chosen = Some((dest_str, result, t0.elapsed(), client));
+        break;
+    }
+    let (dest_str, result, elapsed, mut client) = chosen.unwrap_or_else(|| {
+        panic!("连续 5 个死端口探针都被并发用例抢占（fallback dial 未返回 refused）：{last}")
+    });
 
     probe(
         "C-1 fallback_to_dest dest 不可达 → 返回值",
@@ -193,8 +214,8 @@ async fn c1_fallback_to_dest_unreachable_dest_fails_visible_to_caller() {
     // 客户端可见行为：服务端既没转发数据也没回错误 ⇒ 客户端读到 EOF（0 字节）。
     // （真实 VLESS 路径：`do_fallback` 拿到 read_half/write_half 后调用
     //   `fallback_to_dest`；失败返回 ⇒ 两半随函数返回被 drop ⇒ 客户端见 EOF。
-    //   这里同样在 fallback 失败后 drop 服务端半边以复现该语义。）
-    drop(server);
+    //   这里同样在 fallback 失败后 drop 服务端半边以复现该语义；server 半边
+    //   已在循环体收尾 drop。）
     let mut buf = [0u8; 16];
     let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf)).await;
     match read {
@@ -262,23 +283,44 @@ async fn c1c_blackhole_dest_capped_by_total_budget() {
 async fn c1d_failure_logging_is_throttled_not_silent() {
     const N: usize = 10;
     let logs = install_capture();
-    let dest = closed_port().await;
-    let dest_str = format!("{}:{}", dest.ip(), dest.port());
-    let key = format!("fallback dest={dest_str} ");
-
-    for _ in 0..N {
-        let (_client, mut server) = tokio::io::duplex(64);
-        let r = fallback_to_dest(
-            &mut server,
-            b"x",
-            &dest_str,
-            "127.0.0.1:1234".parse().expect("peer"),
-            "127.0.0.1:443".parse().expect("local"),
-            0,
-        )
-        .await;
-        assert!(r.is_err(), "refused dest 必须 Err");
+    // 死端口探针（bd m5o6o）：10 次失败共用同一死 dest（留痕按该 dest 过滤）；若某次
+    // 落入「端口被并发用例抢到监听」的非 refused 形态，换新死端口重跑整批，断言不变。
+    let mut dest_str = None;
+    for _ in 0..5 {
+        let dest = closed_port().await;
+        let candidate = format!("{}:{}", dest.ip(), dest.port());
+        let mut complete = true;
+        for _ in 0..N {
+            let (_client, mut server) = tokio::io::duplex(64);
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                fallback_to_dest(
+                    &mut server,
+                    b"x",
+                    &candidate,
+                    "127.0.0.1:1234".parse().expect("peer"),
+                    "127.0.0.1:443".parse().expect("local"),
+                    0,
+                ),
+            )
+            .await;
+            let refused = matches!(
+                &outcome,
+                Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused
+            );
+            if !refused {
+                complete = false;
+                break;
+            }
+        }
+        if complete {
+            dest_str = Some(candidate);
+            break;
+        }
     }
+    let dest_str =
+        dest_str.expect("连续 5 个死端口探针批次都被并发用例抢占（fallback dial 未返回 refused）");
+    let key = format!("fallback dest={dest_str} ");
 
     let captured = logs.lock().unwrap().clone();
     let mine: Vec<&String> = captured.iter().filter(|l| l.contains(&key)).collect();

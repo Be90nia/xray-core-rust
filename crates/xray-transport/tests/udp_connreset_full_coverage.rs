@@ -45,8 +45,10 @@ fn dead_loopback_addr_std() -> SocketAddr {
 /// tokio connected socket：发一包到死端口，返回 recv 在窗口内交出的错误；
 /// 超时（= 上报已关）或收到不可能存在的数据报 ⇒ None。
 #[cfg(windows)]
-async fn tokio_connected_recv_error(sock: &tokio::net::UdpSocket) -> Option<io::Error> {
-    let dead = dead_loopback_addr_tokio().await;
+async fn tokio_connected_recv_error(
+    sock: &tokio::net::UdpSocket,
+    dead: SocketAddr,
+) -> Option<io::Error> {
     sock.connect(dead).await.expect("connect");
     sock.send(b"x").await.expect("send");
     match tokio::time::timeout(Duration::from_millis(600), sock.recv(&mut [0u8; 32])).await {
@@ -55,23 +57,31 @@ async fn tokio_connected_recv_error(sock: &tokio::net::UdpSocket) -> Option<io::
     }
 }
 
+/// 死端口探针（bd m5o6o）：用裸 socket 对照组确认该端口确实投递 ConnectionReset；
+/// 端口被并发用例抢到监听（超时/真应答）⇒ 换新死端口重试，连续 5 次不复现则失败。
+#[cfg(windows)]
+async fn tokio_dead_addr_with_connreset_control() -> SocketAddr {
+    for _ in 0..5 {
+        let dead = dead_loopback_addr_tokio().await;
+        let plain = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bare bind");
+        match tokio_connected_recv_error(&plain, dead).await {
+            Some(e) if e.kind() == io::ErrorKind::ConnectionReset => return dead,
+            Some(e) => panic!("对照组必须拿到 WSAECONNRESET，实际 {e}"),
+            None => continue,
+        }
+    }
+    panic!("对照组：裸 bind 的 recv 必须交回 10054（连续 5 个死端口探针都被抢占，否则探针失效）");
+}
+
 /// 类别 2：tokio connected 出站——helper 关掉上报后 recv 不得再拿 ConnectionReset。
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tokio_connected_suppresses_connreset() {
     // 对照组：裸 bind 必须交回 10054，否则本机不复现、探针失效。
-    let plain = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bare bind");
-    let plain_err = tokio_connected_recv_error(&plain)
-        .await
-        .expect("对照组：裸 bind 的 recv 必须交回 10054（否则探针失效）");
-    assert_eq!(
-        plain_err.kind(),
-        io::ErrorKind::ConnectionReset,
-        "对照组必须拿到 WSAECONNRESET，实际 {plain_err}"
-    );
+    let dead = tokio_dead_addr_with_connreset_control().await;
 
     let fixed = bind_udp_no_connreset("127.0.0.1:0").await.expect("helper bind");
-    if let Some(e) = tokio_connected_recv_error(&fixed).await {
+    if let Some(e) = tokio_connected_recv_error(&fixed, dead).await {
         assert_ne!(
             e.kind(),
             io::ErrorKind::ConnectionReset,
@@ -94,17 +104,29 @@ fn std_connected_recv_error(sock: &std::net::UdpSocket, dead: SocketAddr) -> Opt
     }
 }
 
+/// 死端口探针（bd m5o6o）：裸 std socket 对照组确认后返回该死端口；被抢占则换探针重试。
+#[cfg(windows)]
+fn std_dead_addr_with_connreset_control() -> SocketAddr {
+    for _ in 0..5 {
+        let dead = dead_loopback_addr_std();
+        let bare = std::net::UdpSocket::bind("127.0.0.1:0").expect("bare bind");
+        match std_connected_recv_error(&bare, dead) {
+            Some(e) if e.kind() == io::ErrorKind::ConnectionReset => return dead,
+            Some(e) => panic!("对照组：裸 std bind 必须交回 ConnectionReset，实际 {e}"),
+            None => continue,
+        }
+    }
+    panic!("对照组：裸 std bind 必须交回 10054（连续 5 个死端口探针都被抢占，否则探针失效）");
+}
+
 /// 类别 3：std 同步 connected（kcp dialer `bind_std_udp_no_connreset` 路径）。
 #[cfg(windows)]
 #[test]
 fn std_connected_suppresses_connreset() {
-    let bare = std::net::UdpSocket::bind("127.0.0.1:0").expect("bare bind");
-    let bare_err = std_connected_recv_error(&bare, dead_loopback_addr_std())
-        .expect("对照组：裸 std bind 必须交回 10054（否则探针失效）");
-    assert_eq!(bare_err.kind(), io::ErrorKind::ConnectionReset, "实际 {bare_err}");
+    let dead = std_dead_addr_with_connreset_control();
 
     let fixed = bind_std_udp_no_connreset("127.0.0.1:0").expect("helper bind");
-    if let Some(e) = std_connected_recv_error(&fixed, dead_loopback_addr_std()) {
+    if let Some(e) = std_connected_recv_error(&fixed, dead) {
         assert_ne!(e.kind(), io::ErrorKind::ConnectionReset, "helper 后仍投递假错误：{e}");
     }
 }
@@ -114,8 +136,7 @@ fn std_connected_suppresses_connreset() {
 #[cfg(windows)]
 #[test]
 fn std_unconnected_suppresses_connreset() {
-    let probe_err = |sock: &std::net::UdpSocket| {
-        let dead = dead_loopback_addr_std();
+    let probe_err = |sock: &std::net::UdpSocket, dead: SocketAddr| {
         sock.send_to(b"x", dead).expect("send_to");
         sock.set_read_timeout(Some(Duration::from_millis(600))).expect("read_timeout");
         match sock.recv_from(&mut [0u8; 32]) {
@@ -127,12 +148,25 @@ fn std_unconnected_suppresses_connreset() {
         }
     };
 
-    let bare = std::net::UdpSocket::bind("127.0.0.1:0").expect("bare bind");
-    let bare_err = probe_err(&bare).expect("对照组：裸 std bind 必须交回 10054");
-    assert_eq!(bare_err.kind(), io::ErrorKind::ConnectionReset, "实际 {bare_err}");
+    // 死端口探针（bd m5o6o）：裸 socket 对照组确认后才用同一死端口测 helper；
+    // 端口被并发用例抢占（超时/真应答）⇒ 换新死端口重试。
+    let mut dead = None;
+    for _ in 0..5 {
+        let candidate = dead_loopback_addr_std();
+        let bare = std::net::UdpSocket::bind("127.0.0.1:0").expect("bare bind");
+        match probe_err(&bare, candidate) {
+            Some(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                dead = Some(candidate);
+                break;
+            },
+            Some(e) => panic!("对照组：裸 std bind 必须交回 ConnectionReset，实际 {e}"),
+            None => continue,
+        }
+    }
+    let dead = dead.expect("对照组：裸 std bind 必须交回 10054（连续 5 个死端口探针都被抢占）");
 
     let fixed = bind_std_udp_no_connreset("127.0.0.1:0").expect("helper bind");
-    if let Some(e) = probe_err(&fixed) {
+    if let Some(e) = probe_err(&fixed, dead) {
         assert_ne!(e.kind(), io::ErrorKind::ConnectionReset, "helper 后仍投递假错误：{e}");
     }
 }
@@ -165,14 +199,10 @@ fn quic_endpoint_suppresses_connreset() {
     use xray_transport::sockopt::{SocketOptions, bind_udp_endpoint};
 
     // 对照组：裸 std socket（阻塞读超时 600ms）必须交回 10054。
-    let bare = std::net::UdpSocket::bind("127.0.0.1:0").expect("bare bind");
-    let bare_err = std_connected_recv_error(&bare, dead_loopback_addr_std())
-        .expect("对照组：裸 bind 必须交回 10054（否则探针失效）");
-    assert_eq!(bare_err.kind(), io::ErrorKind::ConnectionReset, "实际 {bare_err}");
+    let dead = std_dead_addr_with_connreset_control();
 
     let fixed = bind_udp_endpoint("127.0.0.1:0".parse().unwrap(), &SocketOptions::default())
         .expect("endpoint bind");
-    let dead = dead_loopback_addr_std();
     fixed.connect(dead).expect("connect");
     fixed.send(b"x").expect("send");
     let errs = nonblocking_recv_errors(&fixed, 45); // 45 × 20ms ≈ 900ms 预算
