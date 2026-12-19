@@ -556,6 +556,30 @@ pub fn set_effective_max_udp_sessions(limit: usize) -> usize {
     limit
 }
 
+/// 以「只收紧不放宽」语义登记一个 Instance 的 UDP dispatch 会话上限（GH #597）。
+///
+/// 进程级计数与执行点读数都是全局的：后启动的轻配置 Instance 不得用更大的
+/// 自算上限覆盖先前重配置 Instance 已写入的更严格硬限。返回当前生效上限
+/// （= 历次登记的最小值，`0` 未写入视同无穷），调用方据此回填报告。
+pub fn tighten_effective_max_udp_sessions(limit: usize) -> usize {
+    let limit = limit.max(1);
+    let mut cur = EFFECTIVE_MAX_UDP_SESSIONS.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        if cur != 0 && cur <= limit {
+            return cur;
+        }
+        match EFFECTIVE_MAX_UDP_SESSIONS.compare_exchange_weak(
+            cur,
+            limit,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return limit,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// 解析 `XRAY_MEM_LIMIT_MB` 值（`"256"` → 256；空/非数字 → `None`）。
 fn parse_mb(raw: &str) -> Option<u64> {
     let mb: u64 = raw.trim().parse().ok()?;
@@ -754,6 +778,29 @@ mod tests {
                 .store(self.udp_sessions, std::sync::atomic::Ordering::Relaxed);
             crate::budget::set_effective_handshake_inflight(self.handshake_inflight);
         }
+    }
+
+    /// GH #597：任一 Instance 的登记只能收紧进程级 UDP 会话硬限，不得被较轻配置
+    /// 的后写者抬高（顺序无关的 min 语义）。
+    #[test]
+    fn tighten_udp_session_cap_is_order_independent_min() {
+        let _guard = RestoreEffectiveKnobs::capture();
+        super::set_effective_max_udp_sessions(usize::MAX);
+        assert_eq!(super::tighten_effective_max_udp_sessions(4000), 4000);
+        assert_eq!(super::tighten_effective_max_udp_sessions(120), 120, "更严格的上限必须生效");
+        assert_eq!(
+            super::tighten_effective_max_udp_sessions(4000),
+            120,
+            "较松的 Instance 上限不得覆盖更严格的进程级硬限"
+        );
+
+        super::set_effective_max_udp_sessions(usize::MAX);
+        assert_eq!(super::tighten_effective_max_udp_sessions(120), 120);
+        assert_eq!(
+            super::tighten_effective_max_udp_sessions(4000),
+            120,
+            "重/轻顺序反置结果必须相同"
+        );
     }
 
     /// 四档总预算 + 闸 + 连接数上限（对应验收 5：256/512/1024/不设 四档）。
