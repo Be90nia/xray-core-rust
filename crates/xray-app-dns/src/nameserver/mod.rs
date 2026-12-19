@@ -50,6 +50,15 @@ pub trait Server: Send + Sync {
     /// `CacheController::start_managed` → 实例 `FxScope` 托管）。
     fn start_managed_tasks(&self, _fx: &Arc<FxScope>) {}
 
+    /// GH #267：FakeDNS 引擎槽（仅 fakedns nameserver 返回 Some）。装配层据此
+    /// 发现「本 DNS 服务需要实例级 FakeDNSEngine」并做依赖校验 + 绑定。
+    fn fake_dns_slot(&self) -> Option<Arc<fakedns::FakeDnsEngineSlot>> {
+        None
+    }
+
+    /// 停机收尾（GH #13）：关闭长活连接/端点（如 DoQ 复用连接）。默认无资源。
+    fn close(&self) {}
+
     /// 查询域名对应的 IP。
     ///
     /// 返回 `(ips, ttl_seconds)`。
@@ -362,13 +371,11 @@ pub fn new_server_with_config(
         return Ok((local::new_local_name_server()?, cfg));
     }
     if lower == "fakedns" {
-        // 9vu4：共享引擎 + `new_default` 兜底（Go nameserver.go:70-79
-        // RequireFeatures 全局唯一 FakeDNSEngine；无 fakeDns app 时保持兼容）。
-        let holder = crate::fakedns::Holder::new_default()?;
-        return Ok((
-            Box::new(fakedns::FakeDnsServer::new(fakedns::SharedFakeDnsEngine::new(holder))),
-            cfg,
-        ));
+        // GH #267：生产构造只给实例级空槽（由 Instance 依赖校验绑定 fakeDns
+        // 引擎）；不再创建私有 `new_default` 兜底（其 fake IP 不在 dispatcher
+        // 反查表内）。未绑定查询 fail-closed。
+        let slot = fakedns::FakeDnsEngineSlot::new();
+        return Ok((Box::new(fakedns::FakeDnsServer::from_slot(slot)), cfg));
     }
 
     let (scheme_raw, rest) = url.split_once("://").unwrap_or(("", url));

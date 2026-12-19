@@ -107,9 +107,12 @@ pub struct CacheController {
 
 /// singleflight 表：`Mutex` 换 `parking_lot` 短临界（guard 非 Send，锁内零 await），
 /// key 用 `Arc<str>` 让领导者路径的 key 复制退化为引用计数。
-pub type SfMap = parking_lot::Mutex<
-    HashMap<(Arc<str>, bool, bool), broadcast::Sender<crate::nameserver::cached::QueryOutcome>>,
->;
+///
+/// GH #263/#86：条目 = 可重放共享结果槽（`watch` 保留已发布结果到条目退休，
+/// 晚到订阅者仍能读到）而非一次性 broadcast；发布者（领导者）独占整条 fetch
+/// 事务（缓存写/事件/查询日志）。
+pub type SfMap =
+    parking_lot::Mutex<HashMap<(Arc<str>, bool, bool), Arc<crate::nameserver::cached::SfEntry>>>;
 
 /// singleflight 表条目软上界（bd 3pj18 / PM-08）。
 ///

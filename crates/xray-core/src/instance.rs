@@ -226,6 +226,11 @@ impl Instance {
             }
         }
 
+        // GH #267：DNS 服务若含 `servers: ["fakedns"]`，在发布/启动前校验
+        // provider 并绑定本实例 `FakeDnsFeature` 的同一引擎（缺 provider 即
+        // 构造失败，不落入任何未登记 fake IP 兜底）。
+        bind_fake_dns_dependency(&inst)?;
+
         // essentialFeatures: 当配置中缺少关键 app 时，注入默认空实现，
         // 确保最小配置也能正常启动（对应 Go xray-core essentialFeatures）。
         ensure_essential_features(&mut inst);
@@ -486,14 +491,9 @@ impl Instance {
     /// current_thread 同步 close 显式报错后，`close_async` 可据此补排空。
     fn begin_close(&mut self) -> (bool, Result<()>, Vec<Arc<FxScope>>) {
         let _guard = self.state_lock.lock();
-        // GH #198/#286：本实例的 DNS 查询 dialer 归本实例 DnsService 所有（随
-        // 实例释放）、DialerProxy 钩子挂本实例出站表槽（bd q1p5z，dispatch
-        // task-local 消费）——二者均非进程级共享资源，关闭本实例不得摘别的活
-        // 实例的槽（旧实现清全局槽会把并发实例的查询打回直连/换表）。
-        // bd rvvez：第三个装配期全局槽同上——fakeDns 引擎（`register.rs` 的
-        // `fake_dns_factory` 写入 `set_shared_multi`）。不摘则 fake IP↔域名映射表
-        // 被进程钉住，且热重启的新实例会继承旧实例的池状态（跨实例串扰）。
-        xray_app_dns::fakedns::set_shared_multi(None);
+        // GH #198/#286/#267：本实例 DNS 查询 dialer 归本实例 DnsService 所有、
+        // DialerProxy 钩子挂本实例出站表槽，fakeDns 也已实例级绑定（旧进程级
+        // 共享槽已删除）——关闭本实例不得摘其他活实例的槽。
         // bd zofd0：第四个装配期全局槽——TUN DNS 接管探针（`dns_probe::install`
         // 写 `register_dns_probe`）。按 owner token 摘除旧 ohm/router，关闭/失败
         // 回滚后不钉住、不跨实例串扰。
@@ -1579,61 +1579,128 @@ mod tests {
         }
     }
 
-    /// bd rvvez：`Instance::close` 必须摘掉第三个装配期全局槽——fakeDns 共享引擎
-    /// （`register.rs::fake_dns_factory` → `set_shared_multi`）。不摘则 fake IP↔域名
-    /// 映射表被进程钉住，热重启的新实例会继承旧实例的池状态（跨实例串扰）。
-    mod global_fakedns_slot {
-        use std::sync::{Arc, atomic::AtomicUsize};
+    /// GH #267：FakeDNS 引擎按实例绑定（无进程级共享槽）——缺 provider 拒启、
+    /// 配置后同引擎可分配+反查、第二实例不能改写第一实例引擎。
+    mod fakedns_instance_dependency {
+        use std::sync::Arc;
 
-        use xray_app_dns::fakedns::{FakeDnsPool, HolderMulti};
+        use xray_conf::{BuiltConfig, BuiltEntry};
+        use xray_features::FeatureError;
 
-        use super::{CountingFeature, Instance};
-        use crate::outbound::with_dialer_proxy_hook_lock;
+        use super::Instance;
+        use crate::register::register_all_features;
 
-        fn holder() -> Arc<HolderMulti> {
-            Arc::new(HolderMulti::new(vec![FakeDnsPool::default_v4()]).expect("fake dns holder"))
-        }
-
-        fn instance_with_one_feature() -> Instance {
-            let mut inst = Instance::new();
-            inst.add_feature(Arc::new(CountingFeature {
-                name: "rvvez",
-                start_count: Arc::new(AtomicUsize::new(0)),
-                close_count: Arc::new(AtomicUsize::new(0)),
-                start_fails: false,
-            }))
-            .expect("add feature");
-            inst
+        fn built_with_dns_and_fakedns(fake_dns_json: Option<&str>) -> BuiltConfig {
+            let mut apps = vec![BuiltEntry {
+                kind: "dns".to_string(),
+                data: br#"{"servers":["fakedns"]}"#.to_vec(),
+            }];
+            if let Some(json) = fake_dns_json {
+                apps.push(BuiltEntry {
+                    kind: "fakeDns".to_string(),
+                    data: json.as_bytes().to_vec(),
+                });
+            }
+            BuiltConfig { apps, ..Default::default() }
         }
 
         #[tokio::test]
-        async fn close_releases_process_global_fakedns_slot() {
-            // 实例 A：模拟装配期写入槽后关闭（生产写点 register.rs fake_dns_factory）。
-            let a_holder = holder();
-            xray_app_dns::fakedns::set_shared_multi(Some(Arc::clone(&a_holder)));
-
-            let mut a = instance_with_one_feature();
-            a.start().expect("instance A starts");
-            // close 顺带清 DialerProxy 钩子槽（bd 4esho）：测试里关实例一律持钩子锁。
-            with_dialer_proxy_hook_lock(|| a.close()).expect("instance A closes");
-            with_dialer_proxy_hook_lock(|| a.close()).expect("close 幂等：重复关闭仍 Ok");
-
-            // 用引用身份而非绝对空态：槽是进程级全局，本测试二进制里 fakeDns factory
-            // 测试会在并行线程改写它——他测写入不改变本结论。
-            if let Some(installed) = xray_app_dns::fakedns::shared_multi() {
-                assert!(
-                    !Arc::ptr_eq(&installed, &a_holder),
-                    "A close 后其 fakeDns 引擎仍被全局槽钉住"
-                );
+        async fn missing_fakedns_provider_rejects_dns_service_publication() {
+            register_all_features();
+            let built = built_with_dns_and_fakedns(None);
+            match Instance::new_from_built(&built) {
+                Err(FeatureError::ConfigInvalid { name, message }) => {
+                    assert_eq!(name, "dns");
+                    assert!(
+                        message.contains("fakeDns") && message.contains("fakedns"),
+                        "error must name the missing provider: {message}"
+                    );
+                },
+                Ok(_) => panic!("missing fakeDns must reject instance construction"),
+                Err(other) => {
+                    panic!("missing fakeDns must reject with ConfigInvalid, got {other:?}")
+                },
             }
+        }
 
-            // 实例 B：A 摘槽后新建实例装配自己的引擎，close 同样必须摘除。
-            let b_holder = holder();
-            xray_app_dns::fakedns::set_shared_multi(Some(Arc::clone(&b_holder)));
+        async fn query_fake_ip(inst: &Instance, domain: &str) -> std::net::IpAddr {
+            use xray_app_dns::config::IpOption;
+            let dns = inst.get_feature::<xray_app_dns::DnsService>().expect("dns service");
+            let (ips, ttl) = dns
+                .lookup_ip(
+                    domain,
+                    IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable: true },
+                )
+                .await
+                .expect("fakedns lookup must succeed");
+            assert_eq!(ttl, 1);
+            assert_eq!(ips.len(), 1);
+            ips[0]
+        }
 
-            let mut b = instance_with_one_feature();
-            b.start().expect("instance B starts");
-            with_dialer_proxy_hook_lock(|| b.close()).expect("instance B closes");
+        #[tokio::test]
+        async fn configured_provider_allows_allocation_and_dispatcher_reverse_lookup() {
+            register_all_features();
+            let built =
+                built_with_dns_and_fakedns(Some(r#"{"ipPool":"198.18.0.0/15","poolSize":1024}"#));
+            let inst = Instance::new_from_built(&built).expect("configured fakeDns must build");
+            let fake = inst.get_feature::<crate::register::FakeDnsFeature>().expect("fakeDns");
+            let bridge = crate::register::fake_dns_engine_bridge(fake.engine());
+
+            let ip = query_fake_ip(&inst, "example.com").await;
+            assert!(fake.engine().is_ip_in_pool(ip), "IP must come from configured pool: {ip}");
+            assert_eq!(bridge.get_domain_from_fake_dns(&ip), "example.com");
+
+            // DNS 侧槽已绑定该引擎（再次绑定被拒，不替换），且与 dispatcher 桥同一 Arc。
+            let dns = inst.get_feature::<xray_app_dns::DnsService>().expect("dns service");
+            let dns_engine = dns.bound_fake_dns_engine().expect("dns fakedns slot bound");
+            let feature_engine: Arc<dyn xray_app_dns::nameserver::fakedns::FakeDnsEngine> =
+                fake.engine();
+            assert!(
+                Arc::ptr_eq(&dns_engine, &feature_engine),
+                "DNS-side fakedns engine and dispatcher bridge must be the same Arc"
+            );
+            let other: Arc<dyn xray_app_dns::nameserver::fakedns::FakeDnsEngine> =
+                Arc::new(xray_app_dns::fakedns::Holder::new_default().expect("holder"));
+            assert!(
+                dns.bind_fake_dns_engine(other).is_err(),
+                "already-bound slot must reject replacement"
+            );
+            let ip_again = query_fake_ip(&inst, "example.com").await;
+            assert_eq!(ip, ip_again, "engine must remain the same instance-owned one");
+        }
+
+        #[tokio::test]
+        async fn second_instance_cannot_change_first_instance_engine() {
+            register_all_features();
+            let built_a =
+                built_with_dns_and_fakedns(Some(r#"{"ipPool":"198.18.0.0/15","poolSize":1024}"#));
+            let built_b =
+                built_with_dns_and_fakedns(Some(r#"{"ipPool":"172.16.0.0/12","poolSize":1024}"#));
+            let inst_a = Instance::new_from_built(&built_a).expect("instance A");
+            let fake_a =
+                inst_a.get_feature::<crate::register::FakeDnsFeature>().expect("A fakeDns");
+            let ip_a_before = query_fake_ip(&inst_a, "first.example").await;
+            assert!(fake_a.engine().is_ip_in_pool(ip_a_before));
+
+            let inst_b = Instance::new_from_built(&built_b).expect("instance B");
+            let fake_b =
+                inst_b.get_feature::<crate::register::FakeDnsFeature>().expect("B fakeDns");
+            let ip_b = query_fake_ip(&inst_b, "second.example").await;
+            assert!(fake_b.engine().is_ip_in_pool(ip_b));
+            assert!(!fake_a.engine().is_ip_in_pool(ip_b), "B's IP must not be in A's pool");
+            assert!(!fake_b.engine().is_ip_in_pool(ip_a_before), "A's IP must not be in B's pool");
+
+            let ip_a_after = query_fake_ip(&inst_a, "third.example").await;
+            assert!(
+                fake_a.engine().is_ip_in_pool(ip_a_after),
+                "instance B must not change instance A's engine: {ip_a_after}"
+            );
+            assert_eq!(
+                fake_a.engine().get_domain_from_fake_dns(ip_a_after).as_deref(),
+                Some("third.example"),
+                "A's engine must own A's newly allocated fake IP"
+            );
         }
     }
 
@@ -2001,6 +2068,33 @@ mod tests {
             rebound.err()
         );
     }
+}
+
+/// GH #267：校验并绑定本实例 FakeDNS 依赖（对应 Go `nodeserver.go` 经
+/// `RequireFeatures` 取 `FakeDNSEngine`，缺失即 nameserver 构造失败）。
+///
+/// 只在 DNS 服务含 `servers: ["fakedns"]` 时动作：缺 `FakeDnsFeature` 返回
+/// `ConfigInvalid` 拒启；在则把该 feature 的同一 `Arc<HolderMulti>` 绑进
+/// DNS 侧槽（与 dispatcher 桥同引擎）。槽按实例独立，第二实例无法改写本实例。
+fn bind_fake_dns_dependency(inst: &Instance) -> Result<()> {
+    let Some(dns) = inst.get_feature::<xray_app_dns::DnsService>() else {
+        return Ok(());
+    };
+    if !dns.requires_fake_dns() {
+        return Ok(());
+    }
+    let Some(fake) = inst.get_feature::<crate::register::FakeDnsFeature>() else {
+        return Err(FeatureError::ConfigInvalid {
+            name: "dns",
+            message: "dns nameserver \"fakedns\" requires a configured fakeDns app/feature"
+                .to_string(),
+        });
+    };
+    let engine: Arc<dyn xray_app_dns::nameserver::fakedns::FakeDnsEngine> = fake.engine();
+    dns.bind_fake_dns_engine(engine).map_err(|e| FeatureError::ConfigInvalid {
+        name: "dns",
+        message: format!("bind fakeDns engine: {e}"),
+    })
 }
 
 /// essentialFeatures: 当配置中缺少关键 app 时，注入默认实现。

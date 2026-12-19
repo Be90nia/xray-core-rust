@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use xray_frame::cache::RefreshPermit;
 
 use crate::{
@@ -44,16 +44,35 @@ fn sf_wait_timeout<S: CachedNameserver + ?Sized>(server: &S) -> Duration {
 /// 后台 pull 的兜底超时。对应 Go `pull` 的 `context.WithTimeout(..., 8s)`。
 const PULL_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// 按 key 移除 singleflight 条目；`same_channel` 校验防止误删后来领导者的新条目。
+/// singleflight 共享结果：已完成整条 fetch 事务后的最终返回（成功/错误均已定型）。
+pub type SharedFetchResult = Result<(Vec<IpAddr>, u32), DnsError>;
+
+/// singleflight 条目：保留已发布结果到条目退休（GH #263）。`watch` 让发布后
+/// 订阅的晚到调用者仍读到 `Some(result)`，不会像一次性 broadcast 那样错过消息。
+///
+/// 发送端随 map 条目 + 领导者守卫存活：领导者被 abort 时守卫 drop 摘条目，
+/// 发送端全灭 ⇒ 等待者立即得 Closed（回退自查）而非干等超时。
+pub struct SfEntry {
+    result: watch::Sender<Option<SharedFetchResult>>,
+}
+
+impl SfEntry {
+    fn new() -> Self {
+        let (result, _rx) = watch::channel(None);
+        Self { result }
+    }
+}
+
+/// 按 key 移除 singleflight 条目；`Arc::ptr_eq` 防止误删后来领导者的新条目。
 ///
 /// `single_flight` 是 `parking_lot::Mutex`（**同步锁**）：临界区只有 HashMap 查/
 /// 删（无 await、无分配），故 Drop 里 `lock()` 阻塞到拿到锁即可真删。改前用
 /// `try_lock`，抢不到就静默放弃——而「等待者兜底删」从未存在（等待者不删），
 /// 被抢占时该 fqdn 条目**永久滞留**，后续同 key 查询全落等待者路径、每次白等
 /// 一个 `sf_wait` 超时（bd n6jqu F6）。
-fn remove_sf_entry(sf: &SfMap, key: &(Arc<str>, bool, bool), tx: &broadcast::Sender<QueryOutcome>) {
+fn remove_sf_entry(sf: &SfMap, key: &(Arc<str>, bool, bool), entry: &Arc<SfEntry>) {
     let mut sf = sf.lock();
-    if sf.get(key).is_some_and(|t| t.same_channel(tx)) {
+    if sf.get(key).is_some_and(|e| Arc::ptr_eq(e, entry)) {
         sf.remove(key);
     }
 }
@@ -64,23 +83,53 @@ fn remove_sf_entry(sf: &SfMap, key: &(Arc<str>, bool, bool), tx: &broadcast::Sen
 struct SfLeaderGuard<'a> {
     sf: &'a SfMap,
     key: (Arc<str>, bool, bool),
-    tx: broadcast::Sender<QueryOutcome>,
+    entry: Arc<SfEntry>,
 }
 
 impl Drop for SfLeaderGuard<'_> {
     fn drop(&mut self) {
         // Drop 不能 await，但 `single_flight` 是同步锁：`lock()` 阻塞（微秒级）
         // 后真删，不放弃清理（见 `remove_sf_entry`）。
-        remove_sf_entry(self.sf, &self.key, &self.tx);
+        remove_sf_entry(self.sf, &self.key, &self.entry);
     }
 }
 
-/// singleflight 临界区结果：等待者拿接收端，领导者拿条目 sender，表满走直连。
+/// singleflight 临界区结果：等待者拿 receiver，领导者拿条目，表满走直连。
+///
+/// 等待者只持 receiver（不持条目 Arc）：map 条目 + 领导者守卫是发送端唯一持有者，
+/// 领导者被 abort 时发送端关闭，receiver 立刻 Closed，不会因条目 Arc 存活而死等。
 enum SfSlot {
-    Waiter(broadcast::Receiver<QueryOutcome>),
-    Leader(broadcast::Sender<QueryOutcome>),
+    Waiter(watch::Receiver<Option<SharedFetchResult>>),
+    Leader(Arc<SfEntry>),
     /// 表已达 [`SF_MAX_ENTRIES`]：不登记条目，本次查询不做去重。
     Direct,
+}
+
+/// GH #263 确定性测试缝：领导者在「已发布结果、尚未 drop 守卫」窗口内暂停。
+#[cfg(test)]
+struct PostPublishHook {
+    fqdn: &'static str,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+static POST_PUBLISH_HOOK: parking_lot::Mutex<Option<PostPublishHook>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+async fn post_publish_barrier(fqdn: &str) {
+    let hook = {
+        let guard = POST_PUBLISH_HOOK.lock();
+        guard
+            .as_ref()
+            .filter(|h| h.fqdn == fqdn)
+            .map(|h| (Arc::clone(&h.entered), Arc::clone(&h.release)))
+    };
+    if let Some((entered, release)) = hook {
+        entered.notify_one();
+        release.notified().await;
+    }
 }
 
 /// 缓存型 nameserver 接口。对应 Go `CachedNameserver` interface。
@@ -242,16 +291,18 @@ fn raw_ttl_seconds(expire: Instant, now: Instant) -> i32 {
 
 /// 实际查询 + 缓存写入。对应 Go `fetch` + `doFetch`。
 ///
-/// singleflight 去重：同 key 并发查询合并为一次 `send_query`，等待者共享
-/// 领导者结果（领导者条目由 `SfLeaderGuard` 保证移除）；pubsub 订阅仍由
-/// `CacheEvent` 广播承担。
+/// singleflight 去重（GH #86/#263）：
+/// - 领导者独占整条 fetch 事务（`send_query` + 负 TTL 改写 + 缓存写/事件 +
+///   查询日志），把**已定型结果**发布进条目后等待者直接复用，不重放副作用；
+/// - 结果槽保留已发布值到条目退休，发布后、守卫 drop 前到达的晚订阅者仍读到 同一结果（不再因一次性
+///   broadcast 错过消息而二次打上游）；
+/// - 领导者被 abort ⇒ 守卫 drop 摘条目、发送端关闭 ⇒ 等待者立即回退自查。
 pub async fn fetch<S: CachedNameserver>(
     server: &S,
     fqdn: &str,
     option: IpOption,
-) -> Result<(Vec<IpAddr>, u32), DnsError> {
+) -> SharedFetchResult {
     let cache = server.cache_controller();
-    let started = cache.clock().now_instant();
     // Arc<str> 让 leader 路径的 key 复制退化为引用计数（String clone 是全量拷贝）。
     let sf_key = (Arc::from(fqdn), option.ipv4_enable, option.ipv6_enable);
 
@@ -261,49 +312,72 @@ pub async fn fetch<S: CachedNameserver>(
     // 被上层 abort（如 parallel_query 的 abort_all）都保证不泄漏。
     // 等待上限按领导者 NS 的查询超时派生（改前固定 4s = 缺省查询超时 ⇒ 必然重复）。
     let sf_wait = sf_wait_timeout(server);
-    let mut outcome = {
-        let slot = {
-            let mut sf = cache.single_flight.lock();
-            match sf.get(&sf_key).cloned() {
-                Some(tx) => {
-                    let rx = tx.subscribe();
-                    // 丢弃自己的 sender 克隆：channel 关闭只取决于 map 内（领导者
-                    // 侧）的 sender——领导者被 abort 时 guard Drop 移除它，等待者
-                    // 的 recv 才能立即得到 Closed 而非空等。
-                    drop(tx);
-                    SfSlot::Waiter(rx)
-                },
-                None if sf.len() >= SF_MAX_ENTRIES => SfSlot::Direct,
-                None => {
-                    let (tx, _) = broadcast::channel(1);
-                    sf.insert(sf_key.clone(), tx.clone());
-                    SfSlot::Leader(tx)
-                },
-            }
-        };
-        match slot {
-            SfSlot::Waiter(mut rx) => {
-                // 等待者兜底超时：领导者异常挂起时不被无限拖住。
-                // 条目统一由领导者侧 guard 移除（等待者不清理，避免误删超时
-                // 期间新领导者的条目；Go singleflight 同为领导者单点删除）。
-                match tokio::time::timeout(sf_wait, rx.recv()).await {
-                    Ok(Ok(o)) => o,
-                    _ => server.send_query(fqdn, option).await,
-                }
+    let slot = {
+        let mut sf = cache.single_flight.lock();
+        match sf.get(&sf_key).cloned() {
+            Some(entry) => {
+                let rx = entry.result.subscribe();
+                // 只拿 receiver：发送端随 map 条目 + 领导者守卫存活，abort 时
+                // 关闭 channel 唤醒等待者。
+                drop(entry);
+                SfSlot::Waiter(rx)
             },
-            SfSlot::Direct => server.send_query(fqdn, option).await,
-            SfSlot::Leader(tx) => {
-                let _guard =
-                    SfLeaderGuard { sf: &cache.single_flight, key: sf_key, tx: tx.clone() };
-
-                let outcome = server.send_query(fqdn, option).await;
-
-                // 广播给等待者（条目移除由 guard Drop 完成）。
-                let _ = tx.send(outcome.clone());
-                outcome
+            None if sf.len() >= SF_MAX_ENTRIES => SfSlot::Direct,
+            None => {
+                let entry = Arc::new(SfEntry::new());
+                sf.insert(sf_key.clone(), Arc::clone(&entry));
+                SfSlot::Leader(entry)
             },
         }
     };
+    match slot {
+        SfSlot::Leader(entry) => {
+            let guard =
+                SfLeaderGuard { sf: &cache.single_flight, key: sf_key, entry: Arc::clone(&entry) };
+            // 领导者独占整条事务：缓存写/事件/日志各只发生一次。
+            let shared = run_fetch_transaction(server, fqdn, option).await;
+            // 发布已定型结果（watch 保留值；晚到订阅者也能立即读到）。
+            entry.result.send_replace(Some(shared.clone()));
+            // GH #263 测试缝：在「已发布、尚未摘条目」窗口暂停（仅测试 fqdn）。
+            #[cfg(test)]
+            post_publish_barrier(fqdn).await;
+            drop(guard);
+            shared
+        },
+        SfSlot::Waiter(mut rx) => {
+            // 等待者兜底超时：领导者异常挂起时不被无限拖住。
+            // 条目统一由领导者侧 guard 移除（等待者不清理，避免误删超时
+            // 期间新领导者的条目；Go singleflight 同为领导者单点删除）。
+            let waited = tokio::time::timeout(sf_wait, async {
+                match rx.wait_for(Option::is_some).await {
+                    Ok(v) => (*v).clone(),
+                    Err(_) => None,
+                }
+            })
+            .await;
+            match waited {
+                // 共享已定型结果：不再重放缓存写/事件/日志（GH #86）。
+                Ok(Some(shared)) => shared,
+                // 领导者被 abort/超时：本次自跑整条事务（副作用归本调用者）。
+                _ => run_fetch_transaction(server, fqdn, option).await,
+            }
+        },
+        SfSlot::Direct => run_fetch_transaction(server, fqdn, option).await,
+    }
+}
+
+/// 实际执行一次完整上游查询事务（singleflight 领导者或回退自查路径共用）。
+///
+/// 对应 Go `doFetch`：`send_query` → `negative_ttl_secs` 覆写 → 缓存事件与写入 →
+/// 合并结果 → 记录一条 DNS 查询日志。
+async fn run_fetch_transaction<S: CachedNameserver>(
+    server: &S,
+    fqdn: &str,
+    option: IpOption,
+) -> SharedFetchResult {
+    let cache = server.cache_controller();
+    let started = cache.clock().now_instant();
+    let mut outcome = server.send_query(fqdn, option).await;
     let now = cache.clock().now_instant();
 
     // bd 2bmns G-5：`negativeTtlSecs`（Rust 扩展，Go 无此 JSON 字段）覆写**负答案**
@@ -386,6 +460,10 @@ pub async fn fetch<S: CachedNameserver>(
 /// 进程级出口（`LogFeature::start` 装、`close` 卸），未装配时 API 自身留痕后静默。
 /// `query` 取 Go 同款的 `"<qtype> <fqdn>"` 形态不在此处判定（本层不知 qtype），
 /// 只填 domain —— 与 Go `DNSLog.Domain` 一致，读者侧靠 result/status 区分。
+#[cfg(test)]
+static TEST_RECORDED_DNS_LOGS: parking_lot::Mutex<Vec<String>> =
+    parking_lot::Mutex::new(Vec::new());
+
 #[allow(clippy::too_many_arguments)]
 fn record_dns_log(
     server: &str,
@@ -395,6 +473,8 @@ fn record_dns_log(
     status: xray_app_log::DnsStatus,
     error: Option<&DnsError>,
 ) {
+    #[cfg(test)]
+    TEST_RECORDED_DNS_LOGS.lock().push(domain.to_string());
     xray_app_log::record_dns(xray_app_log::DnsLog {
         query: String::new(),
         domain: domain.to_string(),
@@ -571,8 +651,10 @@ mod tests {
             // 预填到软上界（模拟历史泄漏累积的条目）
             let mut sf = cache.single_flight.lock();
             for i in 0..SF_MAX_ENTRIES {
-                let (tx, _) = broadcast::channel(1);
-                sf.insert((Arc::from(format!("n{i}.example.")), true, false), tx);
+                sf.insert(
+                    (Arc::from(format!("n{i}.example.")), true, false),
+                    Arc::new(SfEntry::new()),
+                );
             }
             assert_eq!(sf.len(), SF_MAX_ENTRIES);
         }
@@ -596,10 +678,10 @@ mod tests {
     fn sf_leader_guard_removes_entry_under_lock_contention() {
         let cache = CacheController::new("test", false, false, 0, 0);
         let key = (Arc::from("contended.example."), true, false);
-        let (tx, _) = broadcast::channel(1);
-        cache.single_flight.lock().insert(key.clone(), tx.clone());
+        let entry = Arc::new(SfEntry::new());
+        cache.single_flight.lock().insert(key.clone(), Arc::clone(&entry));
 
-        let guard = SfLeaderGuard { sf: &cache.single_flight, key: key.clone(), tx };
+        let guard = SfLeaderGuard { sf: &cache.single_flight, key: key.clone(), entry };
 
         std::thread::scope(|s| {
             let sf = &cache.single_flight;
@@ -1273,5 +1355,163 @@ mod tests {
             "领导者 1 次 + 等待者自查询 1 次"
         );
         let _ = leader.await;
+    }
+
+    /// GH #86：singleflight 领导者独占整条 fetch 事务——N 个并发调用者共享一次
+    /// 上游查询时，缓存记录事件与 Queried 查询日志各只发生一次，所有调用者拿到
+    /// 同一答案。
+    #[tokio::test]
+    async fn singleflight_leader_owns_cache_events_and_query_log_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BarrierServer {
+            cache: Arc<CacheController>,
+            calls: AtomicUsize,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl CachedNameserver for BarrierServer {
+            fn cache_controller(&self) -> &CacheController {
+                &self.cache
+            }
+
+            async fn send_query(&self, _fqdn: &str, _option: IpOption) -> QueryOutcome {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                self.release.notified().await;
+                QueryOutcome {
+                    rec_v4: Some(v4_record(60)),
+                    rec_v6: Some(ip_record(
+                        1,
+                        vec![IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))],
+                        Duration::from_secs(60),
+                        0,
+                        Instant::now(),
+                    )),
+                    errors: Vec::new(),
+                }
+            }
+        }
+
+        let cache = Arc::new(CacheController::new("test", false, false, 0, 0));
+        let mut events_rx = cache.subscribe();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server = Arc::new(BarrierServer {
+            cache: Arc::clone(&cache),
+            calls: AtomicUsize::new(0),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let fqdn = "sf-once.example.";
+        TEST_RECORDED_DNS_LOGS.lock().retain(|d| d != fqdn);
+        let dual = IpOption { ipv4_enable: true, ipv6_enable: true, fake_enable: false };
+
+        let leader = xray_common::testing::spawn("sf-once-leader", {
+            let server = Arc::clone(&server);
+            async move { fetch(&*server, fqdn, dual).await }
+        });
+        entered.notified().await;
+
+        // 4 个等待者全部订阅到同一 in-flight 条目（确定性等 receiver_count）。
+        let mut waiters = Vec::new();
+        for i in 0..4 {
+            let server = Arc::clone(&server);
+            waiters.push(xray_common::testing::spawn("sf-once-waiter", async move {
+                (i, fetch(&*server, fqdn, dual).await)
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let subscribed =
+                cache.single_flight.lock().values().next().map(|e| e.result.receiver_count());
+            if subscribed.is_some_and(|n| n >= 4) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "waiters failed to subscribe: {subscribed:?}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        release.notify_one();
+
+        let leader_res = leader.await.unwrap().expect("leader ok");
+        let mut results = vec![leader_res];
+        for w in waiters {
+            let (_i, r) = w.await.unwrap();
+            results.push(r.expect("waiter ok"));
+        }
+        assert_eq!(server.calls.load(Ordering::SeqCst), 1, "singleflight must query upstream once");
+        for r in &results {
+            assert_eq!(r.0.len(), 2, "all callers must get both families");
+            assert_eq!(r.1, results[0].1);
+        }
+
+        // 缓存事件：v4 + v6 各一次（不是每个调用者各一次）。
+        let mut events = Vec::new();
+        while let Ok(ev) = events_rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 2, "exactly one CacheEvent::Record per family, got {events:?}");
+
+        // DNS Queried 日志：共享上游查询只记一条。
+        let logged = TEST_RECORDED_DNS_LOGS.lock().iter().filter(|d| d.as_str() == fqdn).count();
+        assert_eq!(logged, 1, "shared upstream fetch must record exactly one DNS query log");
+        assert!(cache.single_flight.lock().is_empty());
+    }
+
+    /// GH #263：领导者在「已发布结果、守卫尚未摘条目」窗口里暂停，此时新到的
+    /// 调用者必须直接读到已发布结果，不得再打一次 `send_query`。
+    #[tokio::test]
+    async fn late_subscriber_in_publish_window_gets_shared_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingServer {
+            cache: Arc<CacheController>,
+            calls: AtomicUsize,
+        }
+        impl CachedNameserver for CountingServer {
+            fn cache_controller(&self) -> &CacheController {
+                &self.cache
+            }
+
+            async fn send_query(&self, _fqdn: &str, _option: IpOption) -> QueryOutcome {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                QueryOutcome { rec_v4: Some(v4_record(60)), rec_v6: None, errors: Vec::new() }
+            }
+        }
+
+        let fqdn = "late-window.example.";
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *POST_PUBLISH_HOOK.lock() = Some(PostPublishHook {
+            fqdn,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let cache = Arc::new(CacheController::new("test", false, false, 0, 0));
+        let server =
+            Arc::new(CountingServer { cache: Arc::clone(&cache), calls: AtomicUsize::new(0) });
+
+        let leader = xray_common::testing::spawn("late-window-leader", {
+            let server = Arc::clone(&server);
+            async move { fetch(&*server, fqdn, v4_only_option()).await }
+        });
+        // 等领导者发布结果并停在 guard drop 之前。
+        entered.notified().await;
+        assert!(!cache.single_flight.lock().is_empty(), "entry must still exist in publish window");
+
+        let late =
+            tokio::time::timeout(Duration::from_secs(1), fetch(&*server, fqdn, v4_only_option()))
+                .await
+                .expect("late subscriber must not hang or fall back")
+                .expect("late subscriber gets shared result");
+        assert_eq!(late.0, vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
+        assert_eq!(server.calls.load(Ordering::SeqCst), 1, "late subscriber must not re-query");
+
+        release.notify_one();
+        let leader_res = leader.await.unwrap().expect("leader ok");
+        assert_eq!(leader_res, late);
+        assert_eq!(server.calls.load(Ordering::SeqCst), 1);
+        assert!(cache.single_flight.lock().is_empty(), "guard drop must retire entry");
+        *POST_PUBLISH_HOOK.lock() = None;
     }
 }

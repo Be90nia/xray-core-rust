@@ -904,6 +904,7 @@ fn try_build_handler(
         loopback_sink,
         mux_bridges,
         dns,
+        system_dns_client,
         inbound_default_rules,
         policy_manager,
     )?;
@@ -1006,6 +1007,8 @@ pub(crate) fn build_protocol_handler(
     loopback_sink: Option<Arc<dyn LoopbackSink>>,
     mux_bridges: &mut Vec<(Arc<MuxBridge>, Option<String>)>,
     dns: Option<&Arc<xray_app_dns::DnsService>>,
+    // GH #277：无 dns app 时 DNS 出站 Hijack 走默认 localdns 客户端。
+    dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
     // 入站 tag → 默认 final rule 类型（freedom 默认规则按入站协议名推导，
     // Go getDefaultFinalRule；API 单构建路径传空表 = 无默认规则）
     inbound_default_rules: &std::collections::HashMap<String, xray_proxy_freedom::DefaultRuleType>,
@@ -1053,6 +1056,7 @@ pub(crate) fn build_protocol_handler(
             loopback_sink,
             mux_bridges,
             dns,
+            dns_client,
             inbound_default_rules,
             policy_manager,
             proxy_chain_tag,
@@ -1966,21 +1970,56 @@ type DnsUpstreamReader = tokio::io::ReadHalf<Box<dyn xray_proxy_dns::DnsUpstream
 /// lazy 上游写槽（首拨安装，坏写端随会话收尾）。
 type DnsUpstreamSlot = Arc<tokio::sync::Mutex<Option<DnsUpstreamWriter>>>;
 
+/// DNS 出站实际解析器：配置了 dns app 用 `DnsService`（hosts/缓存/nameserver/
+/// FakeDNS 全语义），否则用 essential 的 `DefaultDnsFeature`（Go localdns）。
+///
+/// GH #277：此前 Hijack 分支仅接受 `Option<Arc<DnsService>>`，无 dns app 时
+/// 直接丢弃查询；Go 侧 `proxy/dns.Handler.Init` 经 RequireFeatures 拿
+/// essential `localdns.New()` 兜底。
+#[derive(Clone)]
+pub(crate) enum DnsResolver {
+    Service(Arc<xray_app_dns::server::DnsService>),
+    Client(Arc<dyn xray_features::dns::DnsClient>),
+}
+
+/// GH #277：选 DNS 出站解析器——配置的 DnsService 优先；否则实例默认 client；
+/// 两者皆无时回退 essential `DefaultDnsFeature`（Go localdns）。
+pub(crate) fn select_dns_resolver(
+    dns: Option<&Arc<xray_app_dns::server::DnsService>>,
+    dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+) -> Result<DnsResolver, BuildError> {
+    if let Some(svc) = dns {
+        Ok(DnsResolver::Service(Arc::clone(svc)))
+    } else if let Some(client) = dns_client {
+        Ok(DnsResolver::Client(Arc::clone(client)))
+    } else {
+        Ok(DnsResolver::Client(Arc::new(xray_features::dns::DefaultDnsFeature)))
+    }
+}
+
+/// Hijack 查询的统一错误分类（app/features 两层 DnsError 对齐到同一响应映射）。
+enum DnsLookupFailure {
+    EmptyResponse,
+    RCode(u16),
+    Other(String),
+}
+
 #[allow(clippy::doc_lazy_continuation)] // 存量清零批次
 /// DNS outbound handler：拦截 dispatcher 转发的 DNS 查询 → 规则匹配 → 转发/丢弃/返回/劫持。
 ///
 /// 对应 Go `proxy/dns/dns.go::Handler.Process`：
 /// - ownLink 防环（dns.go:242-247）：本 DNS 服务自身的上游查询原样转发
 /// - 规则匹配 → Drop / Return（rCode 空响应）/ Hijack（DnsService.lookup_ip， fake_enable=true
-///   可触发 FakeDNS）/ Direct（原样字节转发到 rewrite 后的 dest）
+///   可触发 FakeDNS；无 dns app 时经 DefaultDnsFeature localdns）/ Direct（原样字节转发到 rewrite
+///   后的 dest）
 /// - UDP 单请求-响应；TCP 双路 IO loop（request 帧 → 决策，response 帧 → 回写）
 /// DNS 不走标准 DialBridge（无 dial 语义），而是直接实现 DispatchHandler。
 pub(crate) struct DnsDispatchBridge {
     tag: String,
     /// 规则匹配 Handler（qType + domain → action + rCode）。
     handler: xray_proxy_dns::Handler,
-    /// xray-app-dns 服务：Hijack 动作 lookup_ip + ownLink 判定。
-    dns_service: Option<Arc<xray_app_dns::server::DnsService>>,
+    /// Hijack 解析器 + ownLink 判定（Service 变体）。
+    dns: DnsResolver,
     /// §3.5.6 ①类托管：Hijack 应答 spawn 的 ctx（arm scope，停机关闸拒新）。
     plugin_ctx: Arc<xray_frame::PluginContext>,
     /// 上游拨号（GH #279）：DNS 出站条目的 sockopt/sendThrough 经实例
@@ -1992,16 +2031,20 @@ impl DnsDispatchBridge {
     pub(crate) fn new(
         tag: impl Into<String>,
         handler: xray_proxy_dns::Handler,
-        dns_service: Option<Arc<xray_app_dns::server::DnsService>>,
+        dns: DnsResolver,
         plugin_ctx: Arc<xray_frame::PluginContext>,
         dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer>,
     ) -> Self {
-        Self { tag: tag.into(), handler, dns_service, plugin_ctx, dialer }
+        Self { tag: tag.into(), handler, dns, plugin_ctx, dialer }
     }
 
     /// Go `isOwnLink`（dns.go:118-120）：DnsService 实现 ownLinkVerifier。
+    /// 默认 localdns 无自身出站客户端表，恒 false。
     fn is_own_link(&self, inbound_tag: &str) -> bool {
-        self.dns_service.as_ref().is_some_and(|s| s.is_own_link(inbound_tag))
+        match &self.dns {
+            DnsResolver::Service(s) => s.is_own_link(inbound_tag),
+            DnsResolver::Client(_) => false,
+        }
     }
 }
 
@@ -2192,28 +2235,54 @@ async fn forward_raw(
 /// 可命中 FakeDNS client）构造响应。对应 Go `handleIPQuery`（dns.go:313-391）。
 ///
 /// 返回 `None` = 静默不回包（Go：err 非 RCodeError/EmptyResponse 时不响应）。
-async fn handle_ip_query(
-    query: &[u8],
-    svc: &Arc<xray_app_dns::server::DnsService>,
-) -> Option<Vec<u8>> {
+async fn handle_ip_query(query: &[u8], resolver: &DnsResolver) -> Option<Vec<u8>> {
     use xray_app_dns::config::IpOption;
 
     let (header, question) = xray_proxy_dns::parse_dns_query(query).ok()?;
+    // FakeDNS 仅配置了 dns app（DnsService）时启用；localdns 无 FakeDNS 语义。
+    let fake_enable = matches!(resolver, DnsResolver::Service(_));
     let option = if question.q_type == xray_proxy_dns::QTYPE_A {
-        IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable: true }
+        IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable }
     } else {
-        IpOption { ipv4_enable: false, ipv6_enable: true, fake_enable: true }
+        IpOption { ipv4_enable: false, ipv6_enable: true, fake_enable }
     };
-    match svc.lookup_ip(&question.name, option).await {
+    let lookup: Result<(Vec<std::net::IpAddr>, u32), DnsLookupFailure> = match resolver {
+        DnsResolver::Service(svc) => svc.lookup_ip(&question.name, option).await.map_err(|e| {
+            use xray_app_dns::error::DnsError as A;
+            match e {
+                A::EmptyResponse => DnsLookupFailure::EmptyResponse,
+                A::RCodeError(0) => DnsLookupFailure::EmptyResponse,
+                A::RCodeError(rc) => DnsLookupFailure::RCode(rc),
+                other => DnsLookupFailure::Other(other.to_string()),
+            }
+        }),
+        DnsResolver::Client(client) => {
+            let option = xray_features::dns::IpOption {
+                ipv4_enable: option.ipv4_enable,
+                ipv6_enable: option.ipv6_enable,
+                fake_enable: option.fake_enable,
+            };
+            client.lookup_ip(&question.name, option).await.map_err(|e| {
+                use xray_features::dns::DnsError as F;
+                match e {
+                    F::EmptyResponse => DnsLookupFailure::EmptyResponse,
+                    F::Rcode(0) => DnsLookupFailure::EmptyResponse,
+                    F::Rcode(rc) => DnsLookupFailure::RCode(rc),
+                    other => DnsLookupFailure::Other(other.to_string()),
+                }
+            })
+        },
+    };
+    match lookup {
         Ok((ips, ttl)) if !ips.is_empty() => {
             Some(xray_proxy_dns::build_ip_response(&header, &question, &ips, ttl))
         },
         // Go: ErrEmptyResponse → rCode 0 空响应（dns.go:334 构造空 answer）。
-        Err(xray_app_dns::error::DnsError::EmptyResponse) => {
+        Err(DnsLookupFailure::EmptyResponse) => {
             Some(xray_proxy_dns::build_dns_response(&header, &question, 0))
         },
         // Go: RCodeFromError 提取 RCodeError → 响应带该 rCode。
-        Err(xray_app_dns::error::DnsError::RCodeError(rc)) => {
+        Err(DnsLookupFailure::RCode(rc)) => {
             Some(xray_proxy_dns::build_dns_response(&header, &question, rc as u8))
         },
         // Go dns.go:334-337：rCode 0 + ips 空 + 非 EmptyResponse → 留痕后不回包。
@@ -2226,10 +2295,10 @@ async fn handle_ip_query(
             ));
             None
         },
-        Err(e) => {
+        Err(DnsLookupFailure::Other(msg)) => {
             // 错误分类不丢：DnsError 的 Display 逐字带出（RecordNotFound/超时/上游异常）。
             xray_common::log::warning(format!(
-                "ip query: {} (qType {}): {e}",
+                "ip query: {} (qType {}): {msg}",
                 question.name, question.q_type
             ));
             None
@@ -2243,12 +2312,8 @@ impl DispatchHandler for DnsDispatchBridge {
     }
 
     fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
-        let (tag, handler, dns_service, plugin_ctx) = (
-            self.tag.clone(),
-            self.handler.clone(),
-            self.dns_service.clone(),
-            self.plugin_ctx.clone(),
-        );
+        let (tag, handler, resolver, plugin_ctx) =
+            (self.tag.clone(), self.handler.clone(), self.dns.clone(), self.plugin_ctx.clone());
         let dialer = Arc::clone(&self.dialer);
         let upstream = handler.rewrite_dest(dest);
         let timeout = handler.timeout;
@@ -2261,7 +2326,7 @@ impl DispatchHandler for DnsDispatchBridge {
             dispatch_dns_link(
                 tag,
                 handler,
-                dns_service,
+                resolver,
                 plugin_ctx,
                 dialer,
                 upstream,
@@ -2282,12 +2347,8 @@ impl DispatchHandler for DnsDispatchBridge {
         access: xray_app_dispatcher::default::AccessContext,
     ) -> PinFuture<()> {
         let own_link = self.is_own_link(&access.inbound_tag);
-        let (tag, handler, dns_service, plugin_ctx) = (
-            self.tag.clone(),
-            self.handler.clone(),
-            self.dns_service.clone(),
-            self.plugin_ctx.clone(),
-        );
+        let (tag, handler, resolver, plugin_ctx) =
+            (self.tag.clone(), self.handler.clone(), self.dns.clone(), self.plugin_ctx.clone());
         let dialer = Arc::clone(&self.dialer);
         let upstream = handler.rewrite_dest(dest);
         let timeout = handler.timeout;
@@ -2296,7 +2357,7 @@ impl DispatchHandler for DnsDispatchBridge {
             dispatch_dns_link(
                 tag,
                 handler,
-                dns_service,
+                resolver,
                 plugin_ctx,
                 dialer,
                 upstream,
@@ -2333,7 +2394,7 @@ enum ClientWrite {
 async fn dispatch_dns_link(
     tag: String,
     handler: xray_proxy_dns::Handler,
-    dns_service: Option<Arc<xray_app_dns::server::DnsService>>,
+    resolver: DnsResolver,
     plugin_ctx: Arc<xray_frame::PluginContext>,
     dialer: Arc<dyn xray_proxy_dns::DnsUpstreamDialer>,
     upstream: Destination,
@@ -2427,10 +2488,7 @@ async fn dispatch_dns_link(
                             forward_raw(&query, &upstream, timeout, dialer.as_ref()).await
                         },
                         Ok(xray_proxy_dns::ProcessOutcome::Hijack { query }) => {
-                            match &dns_service {
-                                Some(svc) => handle_ip_query(&query, svc).await,
-                                None => None,
-                            }
+                            handle_ip_query(&query, &resolver).await
                         },
                         Err(e) => {
                             tracing::warn!(tag = %tag, "dns udp process: {e}");
@@ -2633,27 +2691,26 @@ async fn dispatch_dns_link(
                     },
                     Ok(xray_proxy_dns::ProcessOutcome::Hijack { query }) => {
                         // Go: go h.handleIPQuery(...)——异步不阻塞请求循环。
-                        if let Some(svc) = dns_service.clone() {
-                            let w = client_tx_for_req.clone();
-                            let t = tag.clone();
-                            let abort = abort_tx.clone();
-                            // §3.5.6 ①类：应答任务归 DNS outbound 托管 ctx（arm
-                            // scope，停机关闸拒新）。拒发分流（预期停机 DEBUG /
-                            // 容量限频 WARN / NoRuntime ERROR）与计数归
-                            // ArmScope::spawn（xray-frame R3 共享件）；拒发 =
-                            // 本次查询应答丢失（持有件留痕，禁静默——此处不
-                            // 复述「scope closed」，容量拒绝不是停机）。
-                            let _ = plugin_ctx.spawn(async move {
-                                if let Some(resp) = handle_ip_query(&query, &svc).await {
-                                    if write_client_frame(&w, &t, &resp, timeout).await {
-                                        // GH #280：Hijack 应答在 request loop 之外，
-                                        // 无法直接 return——置旗收尾整会话（背压
-                                        // 超窗同理，同 `write_client_frame`）。
-                                        let _ = abort.send(true);
-                                    }
+                        let resolver = resolver.clone();
+                        let w = client_tx_for_req.clone();
+                        let t = tag.clone();
+                        let abort = abort_tx.clone();
+                        // §3.5.6 ①类：应答任务归 DNS outbound 托管 ctx（arm
+                        // scope，停机关闸拒新）。拒发分流（预期停机 DEBUG /
+                        // 容量限频 WARN / NoRuntime ERROR）与计数归
+                        // ArmScope::spawn（xray-frame R3 共享件）；拒发 =
+                        // 本次查询应答丢失（持有件留痕，禁静默——此处不
+                        // 复述「scope closed」，容量拒绝不是停机）。
+                        let _ = plugin_ctx.spawn(async move {
+                            if let Some(resp) = handle_ip_query(&query, &resolver).await {
+                                if write_client_frame(&w, &t, &resp, timeout).await {
+                                    // GH #280：Hijack 应答在 request loop 之外，
+                                    // 无法直接 return——置旗收尾整会话（背压
+                                    // 超窗同理，同 `write_client_frame`）。
+                                    let _ = abort.send(true);
                                 }
-                            });
-                        }
+                            }
+                        });
                     },
                     Err(e) => {
                         tracing::debug!(tag = %tag, "dns tcp process: {e}");
@@ -7603,6 +7660,10 @@ mod tests {
         }))
     }
 
+    fn test_dns_resolver() -> DnsResolver {
+        DnsResolver::Client(Arc::new(xray_features::dns::DefaultDnsFeature))
+    }
+
     /// 恒失败的上游 nameserver（bd lvjw1：非 EmptyResponse/RCodeError 失败）。
     struct FailingNameServer;
 
@@ -7673,8 +7734,12 @@ mod tests {
         .is_ok();
 
         let svc = make_dns_service("failing-upstream", Box::new(FailingNameServer));
+        let resolver = DnsResolver::Service(svc);
         let query = dns_make_query(0x1234, "failing.example.com", 1);
-        assert!(handle_ip_query(&query, &svc).await.is_none(), "失败路径仍不回包（Go 语义不变）");
+        assert!(
+            handle_ip_query(&query, &resolver).await.is_none(),
+            "失败路径仍不回包（Go 语义不变）"
+        );
 
         if !own_sink {
             eprintln!("General 槽已被生产 sink 占用：留样断言需单跑本测试（见函数文档）");
@@ -8046,7 +8111,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-out",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -8073,7 +8138,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-out",
             handler,
-            Some(svc),
+            DnsResolver::Service(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -8362,7 +8427,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-out",
             handler,
-            Some(svc),
+            DnsResolver::Service(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -8395,7 +8460,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-out",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -8443,7 +8508,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-out",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -8481,7 +8546,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-out",
             handler,
-            Some(svc),
+            DnsResolver::Service(svc),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -8551,7 +8616,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-out",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -8620,7 +8685,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-dribble",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -8689,7 +8754,7 @@ mod tests {
         let bridge = DnsDispatchBridge::new(
             "dns-reset",
             handler,
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
         );
@@ -9086,6 +9151,10 @@ mod dns_client_writer_queue {
 
     use super::{tests::local_dialer, *};
 
+    fn test_dns_resolver() -> DnsResolver {
+        DnsResolver::Client(std::sync::Arc::new(xray_features::dns::DefaultDnsFeature))
+    }
+
     /// 客户端 TCP 长度前缀查询帧（`Return` 规则命中 → 规则应答，不碰上游）。
     fn query_frame() -> Vec<u8> {
         let mut query = vec![0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
@@ -9144,7 +9213,7 @@ mod dns_client_writer_queue {
         let session = tokio::spawn(dispatch_dns_link(
             "uwq9n-stalled".into(),
             respond_handler(idle),
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
             stalled_dest(),
@@ -9187,7 +9256,7 @@ mod dns_client_writer_queue {
         let healthy = tokio::spawn(dispatch_dns_link(
             "uwq9n-healthy".into(),
             respond_handler(idle),
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
             stalled_dest(),
@@ -9241,6 +9310,10 @@ mod dns_tcp_failure_policy {
     use xray_buf::{buffer::Buffer, io, multi::MultiBuffer, pipe};
 
     use super::{tests::local_dialer, *};
+
+    fn test_dns_resolver() -> DnsResolver {
+        DnsResolver::Client(Arc::new(xray_features::dns::DefaultDnsFeature))
+    }
 
     /// 客户端 TCP 长度前缀查询帧（可带自定义 id 便于多帧连发）。
     fn query_frame(id: u16) -> Vec<u8> {
@@ -9340,7 +9413,7 @@ mod dns_tcp_failure_policy {
         let session = tokio::spawn(dispatch_dns_link(
             "gh280-client-gone".into(),
             respond_handler(idle),
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
             Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
@@ -9385,7 +9458,7 @@ mod dns_tcp_failure_policy {
         let session = tokio::spawn(dispatch_dns_link(
             "gh280-stalled".into(),
             respond_handler(idle),
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
             Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
@@ -9459,7 +9532,7 @@ mod dns_tcp_failure_policy {
         let session = tokio::spawn(dispatch_dns_link(
             "gh280-no-drop".into(),
             respond_handler(idle),
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
             Destination::udp(Address::Domain("8.8.8.8".into()), Port::new(53)),
@@ -9583,7 +9656,7 @@ mod dns_tcp_failure_policy {
         let session = tokio::spawn(dispatch_dns_link(
             "gh285-e2e".into(),
             respond_handler(idle),
-            None,
+            test_dns_resolver(),
             Arc::new(xray_frame::PluginContext::for_plugin("dns")),
             local_dialer(),
             Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(upstream_port)),
@@ -9712,5 +9785,135 @@ mod api_outbound_atomic_add {
 
         let err = runtime.remove_outbound("").expect_err("空 tag 必须报错");
         assert!(err.contains("not enough information"), "Go ErrNoClue 文案，实得: {err}");
+    }
+
+    // ===== GH #277：DNS outbound 无 dns app 时用 DefaultDnsFeature =====
+
+    fn raw_dns_query(domain: &str, qtype: u16) -> Vec<u8> {
+        let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in domain.trim_end_matches('.').split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&qtype.to_be_bytes());
+        q.extend_from_slice(&[0, 1]);
+        q
+    }
+
+    struct StubDnsClient {
+        seen: parking_lot::Mutex<Vec<(String, bool, bool, bool)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl xray_features::dns::DnsClient for StubDnsClient {
+        async fn lookup_ip(
+            &self,
+            domain: &str,
+            option: xray_features::dns::IpOption,
+        ) -> Result<(Vec<std::net::IpAddr>, u32), xray_features::dns::DnsError> {
+            self.seen.lock().push((
+                domain.to_string(),
+                option.ipv4_enable,
+                option.ipv6_enable,
+                option.fake_enable,
+            ));
+            match domain.trim_end_matches('.') {
+                "empty.test" => Err(xray_features::dns::DnsError::EmptyResponse),
+                "nx.test" => Err(xray_features::dns::DnsError::Rcode(3)),
+                _ if option.ipv4_enable => {
+                    Ok((vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 2, 3, 4))], 77))
+                },
+                _ => Ok((vec![std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)], 77)),
+            }
+        }
+    }
+
+    /// GH #277：无 dns app 时 Hijack A/AAAA 经 DefaultDnsFeature 客户端解析并返回，
+    /// localdns 不启用 FakeDNS。
+    #[tokio::test]
+    async fn dns_hijack_uses_fallback_client_without_dns_app() {
+        let stub = Arc::new(StubDnsClient { seen: parking_lot::Mutex::new(Vec::new()) });
+        let resolver = DnsResolver::Client(stub.clone());
+
+        let query_a = raw_dns_query("fallback.test", xray_proxy_dns::QTYPE_A);
+        let resp = handle_ip_query(&query_a, &resolver).await.expect("A response");
+        assert_eq!(&resp[..2], &[0xAB, 0xCD], "ID echoed");
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1, "one answer");
+        assert_eq!(&resp[resp.len() - 4..], &[10, 2, 3, 4], "A rdata from fallback client");
+
+        let query_aaaa = raw_dns_query("fallback.test", xray_proxy_dns::QTYPE_AAAA);
+        let resp6 = handle_ip_query(&query_aaaa, &resolver).await.expect("AAAA response");
+        assert_eq!(u16::from_be_bytes([resp6[6], resp6[7]]), 1);
+        assert_eq!(
+            &resp6[resp6.len() - 16..],
+            &std::net::Ipv6Addr::LOCALHOST.octets(),
+            "AAAA rdata"
+        );
+
+        let seen = stub.seen.lock().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "fallback.test");
+        assert!(seen[0].1);
+        assert!(!seen[0].2, "A query enables only v4");
+        assert!(!seen[0].3, "default localdns must not enable FakeDNS");
+        assert!(!seen[1].1 && seen[1].2, "AAAA query enables only v6");
+    }
+
+    /// GH #277：fallback 客户端的 EmptyResponse/Rcode 映射为 DNS 响应码。
+    #[tokio::test]
+    async fn dns_hijack_maps_fallback_client_errors_to_rcodes() {
+        let stub = Arc::new(StubDnsClient { seen: parking_lot::Mutex::new(Vec::new()) });
+        let resolver = DnsResolver::Client(stub);
+
+        let resp = handle_ip_query(&raw_dns_query("empty.test", 1), &resolver)
+            .await
+            .expect("empty response still replies");
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0, "no answers");
+        assert_eq!(resp[3] & 0x0F, 0, "rcode 0");
+
+        let resp = handle_ip_query(&raw_dns_query("nx.test", 1), &resolver)
+            .await
+            .expect("NXDOMAIN still replies");
+        assert_eq!(resp[3] & 0x0F, 3, "rcode propagated");
+    }
+
+    /// GH #277：配置的 DnsService 优先于默认客户端；两者皆无时回退 DefaultDnsFeature（Go
+    /// localdns）。
+    #[tokio::test]
+    async fn dns_outbound_requires_resolver_and_prefers_configured_service() {
+        let stub: Arc<dyn xray_features::dns::DnsClient> =
+            Arc::new(StubDnsClient { seen: parking_lot::Mutex::new(Vec::new()) });
+        let svc = Arc::new(xray_app_dns::DnsService::new(
+            serde_json::from_str::<xray_app_dns::DnsAppConfig>("{}").unwrap().build().unwrap(),
+        ));
+
+        assert!(matches!(select_dns_resolver(None, None).unwrap(), DnsResolver::Client(_)));
+        assert!(matches!(select_dns_resolver(None, Some(&stub)).unwrap(), DnsResolver::Client(_)));
+        assert!(matches!(
+            select_dns_resolver(Some(&svc), Some(&stub)).unwrap(),
+            DnsResolver::Service(_)
+        ));
+
+        // 生产构造入口：无显式解析器时回退 DefaultDnsFeature（Go localdns）也能构造。
+        let ob = xray_conf::BuiltOutbound {
+            entry: xray_conf::BuiltEntry {
+                kind: "dns".to_string(),
+                data: br#"{"servers":["8.8.8.8"]}"#.to_vec(),
+            },
+            tag: "dns-out".to_string(),
+            send_through: None,
+            stream_settings_json: None,
+            proxy_settings_json: None,
+            mux_json: None,
+            target_strategy: None,
+        };
+        let mut bridges = Vec::new();
+        let empty_rules = std::collections::HashMap::new();
+        build_protocol_handler(&ob, None, &mut bridges, None, None, &empty_rules, None)
+            .expect("dns outbound without explicit resolver must fall back to DefaultDnsFeature");
+        let mut bridges = Vec::new();
+        build_protocol_handler(&ob, None, &mut bridges, None, Some(&stub), &empty_rules, None)
+            .expect("dns outbound with fallback client must construct");
     }
 }

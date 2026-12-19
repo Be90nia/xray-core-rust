@@ -6,7 +6,7 @@
 ///
 /// 单一 crate 级错误枚举，聚合 nameserver / hosts / cache_controller / fakedns
 /// 等子模块的错误，避免业务代码到处字符串匹配。
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum DnsError {
     /// 缓存中未找到记录（对应 Go `errRecordNotFound`）。
     #[error("record not found")]

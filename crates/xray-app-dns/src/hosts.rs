@@ -141,8 +141,13 @@ impl StaticHosts {
         let lower = domain.to_lowercase();
         let matched_ids = matcher.match_domain(&lower);
 
+        // GH #256：区分「无规则命中」与「命中但规则无响应条目」。Go
+        // hosts.go::lookupInternal 对每个命中规则置 found=true，空映射也返回
+        // 非 nil 空切片 ⇒ 上层短路 EmptyResponse 而非继续走 upstream。
+        let mut matched = false;
         let mut entries: Vec<&ResponseEntry> = Vec::new();
         for id in matched_ids {
+            matched = true;
             let idx = id as usize;
             if idx < self.responses.len() {
                 for e in &self.responses[idx] {
@@ -152,7 +157,7 @@ impl StaticHosts {
         }
 
         if entries.is_empty() {
-            return Ok(None);
+            return Ok(matched.then(Vec::new));
         }
 
         // 先处理首个 RCode（Go 行为：单返回匹配返回 rcode）。
@@ -558,5 +563,40 @@ mod tests {
         let addrs =
             out.expect("kzmx: matched entry must yield Some, not None (server短路 EmptyResponse)");
         assert!(addrs.is_empty(), "kzmx: ipv6-only filter on ipv4-only entry must yield empty vec");
+    }
+
+    /// GH #256：命中规则但响应为空（ips/proxied_domain 都空）必须返回
+    /// `Some(vec![])`（"记录但空"），不能折叠成 None 让上层落 upstream。
+    #[test]
+    fn lookup_preserves_matched_empty_mapping() {
+        let h = StaticHosts::new(vec![HostMapping {
+            domain: "blocked.test".to_string(),
+            ips: Vec::new(),
+            proxied_domain: String::new(),
+            matcher_rules: Vec::new(),
+        }])
+        .unwrap();
+        let out = h.lookup("blocked.test", IpOption::all()).unwrap();
+        assert_eq!(out, Some(Vec::new()), "matched empty mapping must be Some(empty), not None");
+        // 未命中仍 None。
+        assert!(h.lookup("other.test", IpOption::all()).unwrap().is_none());
+    }
+
+    /// GH #256：多条命中规则中一条为空、一条有有效 IP → 保留有效 IP（Go 聚合）。
+    #[test]
+    fn lookup_aggregates_empty_and_nonempty_matched_rules() {
+        let h = StaticHosts::new(vec![
+            HostMapping {
+                domain: "multi.test".to_string(),
+                ips: Vec::new(),
+                proxied_domain: String::new(),
+                matcher_rules: Vec::new(),
+            },
+            mapping_ip("multi.test", &["5.6.7.8"]),
+        ])
+        .unwrap();
+        let out = h.lookup("multi.test", IpOption::all()).unwrap().unwrap();
+        assert_eq!(out.len(), 1, "valid IP from non-empty matched rule must survive aggregation");
+        assert!(out[0].is_ipv4());
     }
 }
