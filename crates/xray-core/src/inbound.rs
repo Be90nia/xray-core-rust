@@ -23,7 +23,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -3893,13 +3893,115 @@ struct InboundSlot {
     proxy_type_url: String,
     /// 单入站取消令牌——shutdown token 的子令牌，RemoveInbound 只停这一个。
     cancel: CancellationToken,
+    /// 停止完成信号（GH #369）：RemoveInbound 取消令牌后等它排空再返回。
+    stop: Arc<InboundStopSignal>,
     users: Option<Arc<dyn ApiUserManager>>,
+}
+
+/// 单入站停止完成信号（GH #369）。
+///
+/// 每个逻辑入站的 serve 监视壳（[`spawn_inbound_serve`] 外层任务）进入时
+/// `begin()` 记账、结束（listener 已 drop + arm scope 已排空）时 `complete()`
+/// 记账；[`InboundRuntime::start_inbound`] 在全部 serve 壳提交完（含失败回滚）
+/// 后 `seal()`。`RemoveInbound` 取消 per-inbound token 后等 `sealed && pending == 0`，
+/// 再按 `timed_out` 区分「排空成功」与「超时兜底」——绝不提前报成功。
+#[derive(Default)]
+struct InboundStopSignal {
+    state: parking_lot::Mutex<StopState>,
+    notify: tokio::sync::Notify,
+    timed_out: AtomicBool,
+}
+
+#[derive(Default)]
+struct StopState {
+    sealed: bool,
+    pending: usize,
+}
+
+impl InboundStopSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// 一个 serve 监视壳开始（在 spawn 前置记账，防 remove 先观察到 pending==0）。
+    fn begin(&self) {
+        self.state.lock().pending += 1;
+    }
+
+    /// 一个 serve 监视壳结束（含被 abort / panic 展开，由 Drop 守卫调用）。
+    fn complete(&self, timed_out: bool) {
+        if timed_out {
+            self.timed_out.store(true, Ordering::Release);
+        }
+        {
+            let mut s = self.state.lock();
+            s.pending = s.pending.saturating_sub(1);
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// 启动阶段已结束（之后不会再有本代 serve 壳登记）。
+    fn seal(&self) {
+        self.state.lock().sealed = true;
+        self.notify.notify_waiters();
+    }
+
+    fn is_drained(&self) -> bool {
+        let s = self.state.lock();
+        s.sealed && s.pending == 0
+    }
+
+    /// 等启动封口且本代全部 serve 壳结束（listener drop + arm drain 完成）。
+    async fn wait_drained(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_drained() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// [`InboundRuntime::start_inbound`] 退出（含任何错误返回）时封口停止信号。
+struct StartStopSeal(Arc<InboundStopSignal>);
+
+impl Drop for StartStopSeal {
+    fn drop(&mut self) {
+        self.0.seal();
+    }
+}
+
+/// serve 监视壳的完成记账守卫（GH #369）：任务结束（含提前 return / panic 展开 /
+/// 被 abort）时必减 pending 并唤醒等待者；`timed_out` 记排空超时结果。
+struct ServeStopCompletion {
+    signal: Option<Arc<InboundStopSignal>>,
+    timed_out: bool,
+}
+
+impl ServeStopCompletion {
+    fn mark_timed_out(&mut self) {
+        self.timed_out = true;
+    }
+}
+
+impl Drop for ServeStopCompletion {
+    fn drop(&mut self) {
+        if let Some(signal) = &self.signal {
+            signal.complete(self.timed_out);
+        }
+    }
 }
 
 tokio::task_local! {
     /// 当前 task 正在启动的入站代际：协议 builder 的用户管理器登记与 arm scope
     /// 登记都按它做代际校验（GH #355/363）。
     static INBOUND_START_GENERATION: u64;
+    /// 当前 task 正在启动的入站停止信号（GH #369）：`spawn_inbound_serve`
+    /// 取它把每个 serve 监视壳的完成记账进 slot 信号。
+    static INBOUND_STOP_SIGNAL: Arc<InboundStopSignal>;
 }
 
 /// 生产注册表容量上界（xiuvr-3a）：配置文件 inbound 数量工程上远小于此；
@@ -3977,6 +4079,10 @@ impl InboundRuntime {
     pub async fn start_inbound(&self, ib: &BuiltInbound) -> std::io::Result<Vec<JoinHandle<()>>> {
         let cancel = self.shutdown.child_token();
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let stop = InboundStopSignal::new();
+        // 无论从哪个分支返回（含 pre-spawn 失败）都要封口：并发 RemoveInbound
+        // 可能已摘走本代 slot 并在等停止信号（GH #369）。
+        let _seal = StartStopSeal(Arc::clone(&stop));
         let type_url = format!("xray.proxy.{}.Config", ib.entry.kind);
         // GH #367 Go parity：Go `ihm.AddHandler` 只对**非空** tag 查重登记
         // （`inbound.go:45-46` tag=="" 直接 append 列表）⇒ 无 tag 入站可多个并存；
@@ -3998,6 +4104,7 @@ impl InboundRuntime {
                         generation,
                         proxy_type_url: type_url,
                         cancel: cancel.clone(),
+                        stop: Arc::clone(&stop),
                         users: None,
                     },
                 )
@@ -4015,7 +4122,10 @@ impl InboundRuntime {
         let started = INBOUND_START_GENERATION
             .scope(
                 generation,
-                spawn_one_inbound(ib, per_ohm, self.policy.clone(), cancel.clone(), Some(self)),
+                INBOUND_STOP_SIGNAL.scope(
+                    Arc::clone(&stop),
+                    spawn_one_inbound(ib, per_ohm, self.policy.clone(), cancel.clone(), Some(self)),
+                ),
             )
             .await;
         match started {
@@ -4056,22 +4166,34 @@ impl InboundRuntime {
         self.slots.read().get(tag).is_some()
     }
 
-    /// 停止并注销一个入站。对应 Go `ihm.RemoveHandler`。
+    /// 停止并注销一个入站。对应 Go `ihm.RemoveHandler`（同步 `handler.Close()`）。
+    ///
+    /// GH #369：返回前必须观测到本代 serve 监视壳全部结束 = listener 已 drop
+    /// （同地址端口可立即重绑）+ arm scope 已按停机策略排空；排空超时单独报错，
+    /// 不伪装成成功。摘 slot 后立刻释放注册表写锁，等待在锁外进行。
     ///
     /// # Errors
     ///
-    /// tag 不存在 → [`ProxymanError::HandlerNotFound`]。
-    pub fn remove_inbound(&self, tag: &str) -> Result<(), ProxymanError> {
+    /// - tag 不存在 → [`ProxymanError::HandlerNotFound`]
+    /// - 排空超时（剩余任务已 abort 兜底）→ [`ProxymanError::Other`]
+    pub async fn remove_inbound(&self, tag: &str) -> Result<(), ProxymanError> {
         // udf `remove<Q: Borrow<Q>>`：String 键以 `&str` 借用摘除，零分配
-        // （改前每次摘除 1 次 `to_string()` 堆分配）。
-        let slot = self.slots.write().remove(tag);
-        match slot {
-            Some(s) => {
-                s.cancel.cancel();
-                Ok(())
-            },
-            None => Err(ProxymanError::HandlerNotFound(tag.to_string())),
+        // （改前每次摘除 1 次 `to_string()` 堆分配）。写锁只覆盖摘除这一步，
+        // 等待不在锁内（GH #369）。
+        let slot = { self.slots.write().remove(tag) };
+        let Some(s) = slot else {
+            return Err(ProxymanError::HandlerNotFound(tag.to_string()));
+        };
+        s.cancel.cancel();
+        // 旧代晚到的 serve 壳只完成本 slot 的 stop 信号（Arc 所有权随 slot 摘除
+        // 带走），摸不到同 tag 新代 slot ⇒ 不会关掉替换者（GH #355 + #369）。
+        s.stop.wait_drained().await;
+        if s.stop.timed_out.load(Ordering::Acquire) {
+            return Err(ProxymanError::Other(format!(
+                "inbound `{tag}` removed but arm drain timed out (residual tasks aborted)"
+            )));
         }
+        Ok(())
     }
 
     /// 已启动入站的 (tag, proxy_settings type_url)，tag 升序（BTreeMap 确定序）。
@@ -4345,17 +4467,30 @@ pub(crate) fn spawn_inbound_serve(
     // → `ArmScope::shutdown_timeout` 关父闸 + watch 广播 → `ConnScope` 级联取消
     // 在途连接（SS 泵等）→ arm 托管任务 abort_all + 超时兜底排空。监视与 panic
     // 监督同壳承载，零新增任务。
+    // 停止信号（GH #369）：仅 `start_inbound` 派生的启动上下文有（无该 task-local
+    // 的直接调用不受影响）。在 spawn 监视壳**之前**记账，确保 remove 等待者不会
+    // 把「尚未 spawn」误判成「已排空」。
+    let stop_signal = INBOUND_STOP_SIGNAL.try_with(Arc::clone).ok();
+    if let Some(signal) = &stop_signal {
+        signal.begin();
+    }
+    let completion = ServeStopCompletion { signal: stop_signal, timed_out: false };
     let arm_anchor = Arc::clone(arm);
     #[allow(
         clippy::disallowed_methods,
         reason = "②豁免（bd kwevg · §3.5.6）：监控壳外层：JoinHandle 外返契约（InboundRuntime→functions.rs 消费链，超出本波文件面）；panic 监督语义（51d50459）+ 停机级联监视（bd a9xgp）同壳承载，serve 任务本体已迁 arm scope；公共契约外返（§3.5.6 ②类第三项限本两站之一）：`JoinHandle` 外返 InboundRuntime→functions.rs 消费链，serve 本体已迁 arm scope，本壳只承载监督"
     )]
     let handle = tokio::spawn(async move {
+        let mut completion = completion;
         let arm = arm_anchor;
         tokio::select! {
             _ = watch_token.cancelled() => {
                 let pending = arm.arm_scope().in_flight();
-                drain_report(&tag, pending, arm.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await);
+                let report = arm.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await;
+                if report.timed_out > 0 {
+                    completion.mark_timed_out();
+                }
+                drain_report(&tag, pending, report);
             }
             joined = inner.join() => {
                 // select! 双臂同就绪随机裁决（serve 与监视令牌同听一个 token，
@@ -4364,11 +4499,11 @@ pub(crate) fn spawn_inbound_serve(
                 // 停机形态 → 幂等排空、不计失败（任务被关闸结束是预期结局）。
                 if watch_token.is_cancelled() {
                     let pending = arm.arm_scope().in_flight();
-                    drain_report(
-                        &tag,
-                        pending,
-                        arm.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await,
-                    );
+                    let report = arm.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await;
+                    if report.timed_out > 0 {
+                        completion.mark_timed_out();
+                    }
+                    drain_report(&tag, pending, report);
                     return;
                 }
                 // token 未取消而 serve 任务已结束 = 该入站死了（listener 随 future
@@ -8368,7 +8503,7 @@ mod tests {
         // 会话已建立（dispatch 已发生）后才移除入站。
         assert!(capture.dest.lock().is_some(), "dispatch must have run before removal");
 
-        rt.remove_inbound("uds-dokodemo-rm").expect("remove_inbound");
+        rt.remove_inbound("uds-dokodemo-rm").await.expect("remove_inbound");
 
         // 已接受会话被终止（客户端读到 EOF/错误）。
         let eof = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -17027,7 +17162,7 @@ mod tests {
         // 无孤儿：注册表恰好 1 条，且能被正常摘除（旧实现此处会是 HandlerNotFound）。
         let listed: Vec<String> = rt.list().into_iter().map(|(t, _)| t).collect();
         assert_eq!(listed, vec![tag.to_string()], "slot 不得重复登记/丢失");
-        rt.remove_inbound(tag).expect("winner slot must be removable");
+        rt.remove_inbound(tag).await.expect("winner slot must be removable");
         assert!(rt.list().is_empty(), "摘除后注册表必须清空（无孤儿 slot）");
     }
 
@@ -17056,7 +17191,7 @@ mod tests {
             rt.arm_scopes().registered()
         );
 
-        rt.remove_inbound(tag).expect("slot must be removable");
+        rt.remove_inbound(tag).await.expect("slot must be removable");
         // 监督壳排空 ⇒ arm scope 关停 ⇒ 条目摘除（异步：等排空完成）。
         let mut released = false;
         for _ in 0..250 {
@@ -17068,6 +17203,88 @@ mod tests {
         }
         assert!(released, "入站移除后 arm scope 条目必须摘除（不得永久滞留）");
         handles.clear();
+    }
+
+    /// GH #369 Go parity：`InboundRuntime::remove_inbound` 返回前必须已关 listener
+    /// （本代 serve 监视壳全部结束 = listener 已 drop + arm scope 已排空）。
+    ///
+    /// 断言全部**同步立即成立**（无 sleep/重试）：改前去等待的旧行为在这里必红——
+    /// 当前线程 runtime 上 remove 返回时 serve 壳还没被调度，端口仍被占。
+    #[tokio::test]
+    async fn remove_inbound_closes_listener_before_returning_and_allows_immediate_rebind() {
+        let rt = xiuvr3a_runtime();
+        let tag = "t-close-before-return";
+        let mut started = None;
+        for _ in 0..5 {
+            let port = xray_common::testing::pick_free_ports(1).await[0];
+            let mut ib = xiuvr3a_inbound("blackhole", tag, serde_json::json!({}));
+            ib.ports = vec![port];
+            match rt.start_inbound(&ib).await {
+                Ok(handles) => {
+                    started = Some((port, handles));
+                    break;
+                },
+                Err(e) if xray_common::testing::is_addr_in_use_err(&e) => continue,
+                Err(e) => panic!("blackhole inbound start failed: {e}"),
+            }
+        }
+        let (port, handles) = started.expect("inbound could not bind a free port");
+        assert!(rt.arm_scopes().registered() >= 1, "入站必须登记 arm scope");
+
+        rt.remove_inbound(tag).await.expect("remove must succeed");
+
+        // ① 旧 listener 已关闭：同地址**同步立即**重绑成功（无 retry/sleep）。
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", port))
+            .expect("old listener must be closed before RemoveInbound returns");
+        drop(rebound);
+        // ② arm scope 已排空并摘除登记（不轮询等回落）。
+        assert_eq!(
+            rt.arm_scopes().registered(),
+            0,
+            "RemoveInbound 返回时 arm scope 必须已完成关停排空"
+        );
+        // ③ 同 tag 同端口立即重加成功（Go 替换监听流程无需等待/重试）。
+        let readded = rt
+            .start_inbound(&{
+                let mut ib = xiuvr3a_inbound("blackhole", tag, serde_json::json!({}));
+                ib.ports = vec![port];
+                ib
+            })
+            .await
+            .expect("re-add on the same address/tag immediately after remove must succeed");
+        assert!(rt.contains(tag), "replacement inbound must be registered");
+        assert_eq!(readded.len(), 1, "replacement must listen on the same port");
+        rt.remove_inbound(tag).await.expect("cleanup remove must succeed");
+        drop(handles);
+        drop(readded);
+    }
+
+    /// GH #369：serve 监视壳结束前必须等 arm 托管任务排空（对齐 Go 同步
+    /// `handler.Close()`）：join 句柄返回时 listener 已 drop、在途任务已收净。
+    #[tokio::test]
+    async fn inbound_serve_stop_drains_in_flight_arm_tasks_and_releases_listener() {
+        let ctx = test_plugin_ctx("stop-drain-probe");
+        let token = CancellationToken::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind probe listener");
+        let addr = listener.local_addr().expect("probe addr");
+        // 模拟在途连接任务（pending 只能靠停机 abort 收口）。
+        let _in_flight = ctx.spawn(std::future::pending::<()>()).expect("arm admits task");
+        let handle =
+            spawn_inbound_serve(&ctx, "stop-drain-probe".to_string(), token.clone(), async move {
+                let _listener = listener;
+                std::future::pending::<std::io::Result<()>>().await
+            })
+            .expect("serve spawn admitted");
+        assert_eq!(ctx.arm_scope().in_flight(), 2, "serve + 在途任务都记账");
+
+        token.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("stop shell must complete within drain budget")
+            .expect("stop shell must not panic");
+        assert_eq!(ctx.arm_scope().in_flight(), 0, "返回时 arm 在途任务必须已排空");
+        std::net::TcpListener::bind(addr)
+            .expect("serve future 持有的 listener 必须在监视壳结束前 drop");
     }
 
     /// 生命周期全操作回归（xiuvr-3a 切 BoundedRegistry 后）：登记/查询/摘除/
@@ -17094,7 +17311,10 @@ mod tests {
         assert!(!rt.contains("t-unsup"), "failed start must roll back the slot");
 
         // 摘除 miss 路径对照（HandlerNotFound）
-        assert!(matches!(rt.remove_inbound("t-unsup"), Err(ProxymanError::HandlerNotFound(_))));
+        assert!(matches!(
+            rt.remove_inbound("t-unsup").await,
+            Err(ProxymanError::HandlerNotFound(_))
+        ));
 
         // 畸形 settings（非法 JSON）经 loopback builder：parse_loopback_config
         // `?` 上抛 → start_inbound Err → 回滚 ⇒ contains 必 false。
@@ -17167,7 +17387,7 @@ mod tests {
             match res {
                 Ok(_) => {
                     assert!(rt.contains(tag), "{kind}: Ok ⇒ slot registered");
-                    if let Err(e) = rt.remove_inbound(tag) {
+                    if let Err(e) = rt.remove_inbound(tag).await {
                         panic!("{kind}: registered tag must remove, got {e}");
                     }
                 },
@@ -17220,8 +17440,8 @@ mod tests {
             .expect("blackhole minimal registers");
         let tags: Vec<String> = rt.list().into_iter().map(|(tag, _)| tag).collect();
         assert_eq!(tags, vec!["aa-order", "zz-order"], "list() must be tag-ascending (D1)");
-        rt.remove_inbound("aa-order").expect("cleanup");
-        rt.remove_inbound("zz-order").expect("cleanup");
+        rt.remove_inbound("aa-order").await.expect("cleanup");
+        rt.remove_inbound("zz-order").await.expect("cleanup");
         assert!(rt.list().is_empty());
     }
 
@@ -17463,7 +17683,7 @@ mod tests {
             "must be relayed byte-for-byte via the production dispatch path"
         );
 
-        rt.remove_inbound(tag).expect("cleanup");
+        rt.remove_inbound(tag).await.expect("cleanup");
     }
 }
 
@@ -17543,7 +17763,7 @@ mod user_manager_resurrection {
         rt.start_inbound(&inbound(tag)).await.expect("blackhole inbound registers");
         assert!(rt.contains(tag));
 
-        rt.remove_inbound(tag).expect("remove must succeed");
+        rt.remove_inbound(tag).await.expect("remove must succeed");
         assert!(!rt.contains(tag), "删除后表内不应再有该 tag");
 
         // 删除之后到达的用户管理器登记（协议侧 accept 循环里的晚到登记）。
@@ -17552,7 +17772,7 @@ mod user_manager_resurrection {
         assert!(!rt.contains(tag), "已删 tag 不得被登记复活");
         assert!(rt.list().is_empty(), "注册表必须仍为空（无孤儿 slot）");
         assert!(
-            matches!(rt.remove_inbound(tag), Err(ProxymanError::HandlerNotFound(_))),
+            matches!(rt.remove_inbound(tag).await, Err(ProxymanError::HandlerNotFound(_))),
             "复活的话第二次删除会成功——这里必须报 HandlerNotFound"
         );
         assert!(
@@ -17570,7 +17790,7 @@ mod user_manager_resurrection {
         rt.register_user_manager(tag, Arc::new(StubUserManager));
         assert!(rt.user_manager(tag).is_ok(), "在册入站应能取到用户管理器");
 
-        rt.remove_inbound(tag).expect("remove must succeed");
+        rt.remove_inbound(tag).await.expect("remove must succeed");
         assert!(!rt.contains(tag));
         assert!(rt.list().is_empty(), "注册表必须清空");
         assert!(matches!(rt.user_manager(tag), Err(ProxymanError::HandlerNotFound(_))));
@@ -17593,15 +17813,10 @@ mod user_manager_resurrection {
                     rt.register_user_manager(&tag, Arc::new(StubUserManager));
                 })
             };
-            let remover = {
-                let rt = Arc::clone(&rt);
-                let tag = tag.clone();
-                std::thread::spawn(move || {
-                    rt.remove_inbound(&tag).expect("remove must succeed");
-                })
-            };
+            // remove_inbound 现在是 async（等 listener 关闭 + arm 排空）；registrar
+            // 仍在独立线程上与它并行争同一把写锁（保持原并发交错意图）。
+            rt.remove_inbound(&tag).await.expect("remove must succeed");
             registrar.join().expect("registrar join");
-            remover.join().expect("remover join");
 
             assert!(!rt.contains(&tag), "round {round}: 已删 tag 不得复活");
             assert!(rt.list().is_empty(), "round {round}: 注册表必须为空");
@@ -17615,7 +17830,7 @@ mod user_manager_resurrection {
         let tag = "t-gen";
         rt.start_inbound(&inbound(tag)).await.expect("old generation registers");
         let old_gen = rt.slots.read().get(tag).expect("old slot").generation;
-        rt.remove_inbound(tag).expect("remove old generation");
+        rt.remove_inbound(tag).await.expect("remove old generation");
 
         rt.start_inbound(&inbound(tag)).await.expect("replacement registers");
         let new_gen = rt.slots.read().get(tag).expect("new slot").generation;
@@ -17643,7 +17858,7 @@ mod user_manager_resurrection {
             })
             .await;
         assert!(rt.user_manager(tag).is_ok(), "当前代登记必须生效");
-        rt.remove_inbound(tag).expect("cleanup");
+        rt.remove_inbound(tag).await.expect("cleanup");
     }
 }
 
@@ -18079,7 +18294,7 @@ mod port_list_multi {
         assert!(rt.contains("t-multi"));
         assert!(all_listening(&ports).await, "全部端口必须真在监听：{ports:?}");
 
-        rt.remove_inbound("t-multi").expect("remove must succeed");
+        rt.remove_inbound("t-multi").await.expect("remove must succeed");
         assert!(!rt.contains("t-multi"));
         wait_released(&ports).await;
         handles.clear();
@@ -18169,7 +18384,7 @@ mod port_list_multi {
         assert_eq!(handles.len(), 2, "range 两端口各一个 listener");
         assert_eq!(rt.list().len(), 1);
         assert!(all_listening(&[p0, p1]).await, "range 端口必须真在监听");
-        rt.remove_inbound("range-in").expect("remove must succeed");
+        rt.remove_inbound("range-in").await.expect("remove must succeed");
         wait_released(&[p0, p1]).await;
     }
 
@@ -18204,7 +18419,7 @@ mod port_list_multi {
         assert_eq!(handles.len(), ports.len(), "portList 每 range 起一个 listener");
         assert_eq!(rt.list().len(), 1);
         assert!(all_listening(&ports).await, "gRPC portList 端口必须真在监听");
-        rt.remove_inbound("api-grpc-multi").expect("remove must succeed");
+        rt.remove_inbound("api-grpc-multi").await.expect("remove must succeed");
         wait_released(&ports).await;
         handles.clear();
     }
