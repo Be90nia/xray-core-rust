@@ -53,10 +53,10 @@ impl TunDevice {
     /// 创建 `/dev/net/tun`）⇒ 显式报错要求宿主注入。
     pub fn create(
         _name: impl Into<String>,
-        _ipv4_addr: &str,
-        _ipv4_prefix: u8,
+        _ipv4_addrs: &[(std::net::Ipv4Addr, u8)],
         _mtu: u16,
         _ipv6_addrs: &[(std::net::Ipv6Addr, u8)],
+        _desc: &str,
     ) -> Result<Self> {
         let Some(inherited) = crate::tun_fd::inherit_from_env("")? else {
             return Err(TunError::DeviceCreateFailed(format!(
@@ -242,9 +242,15 @@ mod tests {
             // SAFETY: 持 `lock_env` 串行，本进程内无并发读写这两个键。
             unsafe { std::env::remove_var(key) }
         }
-        let err = TunDevice::create("xray0", "10.0.0.1", 24, 1500, &[])
-            .err()
-            .expect("无注入 fd 必须报错");
+        let err = TunDevice::create(
+            "xray0",
+            &[(std::net::Ipv4Addr::new(10, 0, 0, 1), 24)],
+            1500,
+            &[],
+            "Wintun",
+        )
+        .err()
+        .expect("无注入 fd 必须报错");
         let msg = format!("{err}");
         assert!(msg.contains("xray.tun.fd"), "got: {msg}");
         assert!(msg.contains("VpnService"), "got: {msg}");
@@ -256,8 +262,15 @@ mod tests {
         let _guard = crate::tun_fd::tests::lock_env();
         // SAFETY: 持 `lock_env` 串行，本进程内无并发读写这两个键。
         unsafe { std::env::set_var(crate::tun_fd::TUN_FD_KEYS[0], "nope") }
-        let err =
-            TunDevice::create("xray0", "10.0.0.1", 24, 1500, &[]).err().expect("非法 env 必须报错");
+        let err = TunDevice::create(
+            "xray0",
+            &[(std::net::Ipv4Addr::new(10, 0, 0, 1), 24)],
+            1500,
+            &[],
+            "Wintun",
+        )
+        .err()
+        .expect("非法 env 必须报错");
         // SAFETY: 同上。
         unsafe { std::env::remove_var(crate::tun_fd::TUN_FD_KEYS[0]) }
         assert!(format!("{err}").contains("is not a file descriptor number"), "got: {err}");

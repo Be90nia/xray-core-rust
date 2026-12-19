@@ -88,20 +88,23 @@ impl TunDevice {
     /// # 参数
     ///
     /// - `name`：设备名（Linux 自由命名；macOS 用 `utun` 前缀；Windows 由 wintun 决定）
-    /// - `ipv4_addr`/`ipv4_prefix`：IPv4 地址与掩码长度（如 `("10.0.0.1", 24)`）
+    /// - `ipv4_addrs`：全部 IPv4 地址与掩码长度（首条交给 builder；其余在创建后补装， 覆盖 Go
+    ///   `SetIPAddressesForFamily(AF_INET)` 全量语义，GH #164）
     /// - `mtu`：MTU，常见 1500
     /// - `ipv6_addrs`：IPv6 地址与掩码长度（如 `[("fd00::1", 64)]`）。**仅 Windows 消费** （票
     ///   1qmer B-8：Go `SetIPAddressesForFamily(AF_INET6)`，tun_windows.go:192-204）；
     ///   其它平台地址归宿主/外部配置（Go Linux 同）。
+    /// - `desc`：设备描述（GH #183；Windows Wintun 创建时通过 `DeviceBuilder::description`
+    ///   下发，已有适配器复用时保留其原描述，对齐 Go open-existing-first）。
     ///
     /// env 给了已打开 TUN fd（`xray.tun.fd`）时接管该 fd，地址/MTU 参数不生效；
     /// 非 Linux 平台直接报错。
     pub fn create(
         name: impl Into<String>,
-        ipv4_addr: &str,
-        ipv4_prefix: u8,
+        ipv4_addrs: &[(std::net::Ipv4Addr, u8)],
         mtu: u16,
         ipv6_addrs: &[(std::net::Ipv6Addr, u8)],
+        desc: &str,
     ) -> Result<Self> {
         let name_str = name.into();
         // Go NewTun 首行（tun_linux.go:202 → openFromEnv）：env 给了既开 TUN fd 即
@@ -113,10 +116,13 @@ impl TunDevice {
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         crate::tun_fd::refuse_unsupported()?;
 
+        let (first_v4, first_prefix) = ipv4_addrs.first().copied().ok_or_else(|| {
+            TunError::InvalidConfig("tun device requires at least one IPv4 address".into())
+        })?;
         let builder = DeviceBuilder::new()
             .name(&name_str)
             .layer(Layer::L3)
-            .ipv4(ipv4_addr, ipv4_prefix, None)
+            .ipv4(first_v4, first_prefix, None)
             .mtu(mtu)
             .with(|b| {
                 // 票 ukh8：Linux 开 vnet_hdr offload——批量读写
@@ -124,18 +130,21 @@ impl TunDevice {
                 // tun-rs 自动退化为 vnet_hdr=false（见 send/recv_batch）。
                 #[cfg(target_os = "linux")]
                 b.offload(true);
-                // cv3w：Go `UseAutomaticMetric=false + Metric=0`（tun_windows.go:190-191）。
-                // 路由有效 metric = 路由 metric + 接口 metric——自动度量会让 TUN 的
-                // metric-0 路由输给物理网卡。tun-rs 经 SetIpInterfaceEntry 双族设置
-                // （ffi.rs set_interface_metric：Metric + UseAutomaticMetric=false）。
+                // GH #183：Wintun 创建时应用配置描述（Go `CreateAdapter(name, desc)`）；
+                // 既有适配器由 tun-rs open-existing-first 复用并保留原描述。
                 #[cfg(target_os = "windows")]
-                b.metric(0);
+                if !desc.is_empty() {
+                    b.description(desc);
+                }
+                // GH #189：接口 metric 不再在此无条件双族设置——按
+                // `autoSystemRoutingTable` 的地址族在 `start` 侧经
+                // `sysroute::apply_route_metric` 逐族应用（未接管族保持自动 metric）。
                 // Windows 启用态无需显式设置：`DeviceBuilder::new()` 默认
                 // `.enable(true)`（builder.rs:902-903）→ `config()` 调
                 // `device.enabled(true)` → `WintunStartSession` 开 ring buffer
                 // （tun/mod.rs:110-137；不启用则 send/recv 全报
                 // "The interface has been disabled"，tun/mod.rs:147-162）。
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                 let _ = b;
             });
         // 票 1qmer B-8：适配器 IPv6 地址 = Go `SetIPAddressesForFamily(AF_INET6)`
@@ -147,8 +156,21 @@ impl TunDevice {
         // 非 Windows：IPv6 地址归宿主/外部配置（Go Linux 同），本参数不消费。
         #[cfg(not(target_os = "windows"))]
         let _ = ipv6_addrs;
+        #[cfg(not(target_os = "windows"))]
+        let _ = desc;
         let dev =
             builder.build_async().map_err(|e| TunError::DeviceCreateFailed(format!("{e}")))?;
+        // GH #164：首个 IPv4 由 builder 安装，其余按配置顺序补装（Linux/Windows
+        // 同路径；其它平台未接线系统地址）。
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        for &(addr, prefix) in ipv4_addrs.iter().skip(1) {
+            dev.add_address_v4(addr, prefix).map_err(|e| {
+                TunError::DeviceCreateFailed(format!(
+                    "add IPv4 address {addr}/{prefix} to TUN device: {e}"
+                ))
+            })?;
+        }
+        let _ = ipv4_addrs;
         Ok(Self {
             dev,
             name: name_str,
@@ -405,7 +427,13 @@ mod tests {
             format!("xray{}", std::process::id() % 100)
         };
 
-        let dev = match TunDevice::create(&device_name, "10.0.99.1", 24, 1280, &[]) {
+        let dev = match TunDevice::create(
+            &device_name,
+            &[(std::net::Ipv4Addr::new(10, 0, 99, 1), 24)],
+            1280,
+            &[],
+            "Wintun",
+        ) {
             Ok(d) => d,
             Err(e) => {
                 // CI/无权限环境——跳过而不失败（Go 端同样可能在 build_async 处失败）
@@ -420,6 +448,68 @@ mod tests {
         let idx = dev.index().expect("index");
         assert!(idx >= 0, "device index should be non-negative (Go: tun_windows.go:220)");
         dev.start().expect("start");
+        dev.close().expect("close");
+    }
+
+    /// GH #183：Windows 创建新 Wintun 适配器时应用配置 `desc`；无管理员/无
+    /// wintun.dll 环境跳过（与既有真机测试同口径）。已有适配器复用路径由
+    /// tun-rs `DeviceImpl::new` open-existing-first 保留原描述（不覆盖）。
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[allow(clippy::print_stderr)] // 无权限环境 skip 探针
+    async fn wintun_create_applies_configured_description() {
+        let name = format!("xray_desc_{}", std::process::id() % 10_000);
+        let desc = format!("XrayDescTest {}", std::process::id() % 1_000);
+        let dev = match TunDevice::create(
+            &name,
+            &[(std::net::Ipv4Addr::new(10, 0, 97, 1), 24)],
+            1280,
+            &[],
+            &desc,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIP: TUN create failed (likely no permission): {e}");
+                return;
+            },
+        };
+        assert_eq!(
+            crate::sysroute::adapter_description(&name).as_deref(),
+            Some(desc.as_str()),
+            "configured desc must be applied to newly created Wintun adapter"
+        );
+        dev.close().expect("close");
+    }
+
+    /// GH #164：多个 IPv4 gateway 地址全部安装到设备（Linux/Windows 同路径）；
+    /// 无权限环境跳过。netstack/清理对称性另由 config/sysroute 单测覆盖。
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[allow(clippy::print_stderr)] // 无权限环境 skip 探针
+    async fn device_create_installs_all_ipv4_addresses() {
+        let device_name = if cfg!(target_os = "linux") {
+            format!("xray_mv4_{}", std::process::id() % 1000)
+        } else {
+            format!("xray_mv4_{}", std::process::id() % 100)
+        };
+        let first = std::net::Ipv4Addr::new(10, 0, 96, 1);
+        let second = std::net::Ipv4Addr::new(10, 0, 95, 1);
+        let dev = match TunDevice::create(
+            &device_name,
+            &[(first, 24), (second, 24)],
+            1280,
+            &[],
+            "Wintun",
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIP: TUN create failed (likely no permission): {e}");
+                return;
+            },
+        };
+        let addrs = dev.dev.addresses().expect("query installed addresses");
+        assert!(addrs.contains(&std::net::IpAddr::V4(first)), "first IPv4 missing: {addrs:?}");
+        assert!(addrs.contains(&std::net::IpAddr::V4(second)), "second IPv4 missing: {addrs:?}");
         dev.close().expect("close");
     }
 
@@ -441,7 +531,13 @@ mod tests {
             format!("xray_io_{}", std::process::id() % 100)
         };
 
-        let dev = match TunDevice::create(&device_name, "10.0.98.1", 24, 1280, &[]) {
+        let dev = match TunDevice::create(
+            &device_name,
+            &[(std::net::Ipv4Addr::new(10, 0, 98, 1), 24)],
+            1280,
+            &[],
+            "Wintun",
+        ) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("SKIP: TUN create failed (likely no permission): {e}");
@@ -753,7 +849,7 @@ mod inherit_vnet_tests {
         let guard = crate::tun_fd::tests::lock_env();
         // SAFETY（edition 2024 set_var 为 unsafe）：测试进程内单键独占（持锁）。
         unsafe { std::env::set_var(TUN_FD_KEYS[0], tun_file.as_raw_fd().to_string()) };
-        let dev = TunDevice::create(&name, &tun_ip.to_string(), 24, 1500, &[])
+        let dev = TunDevice::create(&name, &[(tun_ip, 24)], 1500, &[], "Wintun")
             .expect("继承 fd 必须被接管（bd y93up）");
         unsafe { std::env::remove_var(TUN_FD_KEYS[0]) };
         drop(guard);
