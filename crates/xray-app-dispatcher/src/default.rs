@@ -2263,6 +2263,31 @@ impl DispatchHandler for DialBridge {
     }
 }
 
+/// 把当前任务的实例拨号作用域（dialerProxy 钩子/链、system DNS 客户端）跨
+/// `spawn` 边界重种到子任务 future（GH #198/#555）。外层 `Some(None)` 保持
+/// 权威语义——子任务内不退回进程级兼容槽。
+fn propagate_dial_scope<F>(
+    fut: F,
+    hook: Option<Option<xray_transport::system_dialer::DialerProxyHook>>,
+    chain: Option<Vec<String>>,
+    dns: Option<Option<Arc<dyn xray_features::dns::DnsClient>>>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(fut);
+    if let Some(chain) = chain {
+        fut = Box::pin(xray_transport::system_dialer::DIALER_PROXY_CHAIN.scope(chain, fut));
+    }
+    if let Some(hook) = hook {
+        fut = Box::pin(xray_transport::system_dialer::DIALER_PROXY.scope(hook, fut));
+    }
+    if let Some(dns) = dns {
+        fut = Box::pin(xray_transport::system_dialer::SYSTEM_DNS_CLIENT.scope(dns, fut));
+    }
+    fut
+}
+
 impl DialBridge {
     /// 代理链 dispatch：通过 chained handler 拨号。
     ///
@@ -2347,11 +2372,21 @@ impl DialBridge {
 
             // spawn chained handler dispatch
             let chained_tag = chained_handler.tag().to_string();
+            // task-local 不跨 spawn：把外层实例拨号作用域快照重新 seed 进被投递的
+            // chained handler 任务（GH #198/#555 嵌套 spawn 边界；Some(None) 权威）。
+            let hook_scope =
+                xray_transport::system_dialer::DIALER_PROXY.try_with(Clone::clone).ok();
+            let chain_scope =
+                xray_transport::system_dialer::DIALER_PROXY_CHAIN.try_with(Clone::clone).ok();
+            let dns_scope =
+                xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone).ok();
             let chained_fut = chained_handler.dispatch(&dest, chained_link);
-            let _ = scope.spawn(async move {
+            let chained_task = async move {
                 let _ = chained_fut.await;
                 tracing::trace!(tag = %chained_tag, "chained handler dispatch done");
-            });
+            };
+            let _ =
+                scope.spawn(propagate_dial_scope(chained_task, hook_scope, chain_scope, dns_scope));
             // 立即释放 scope 引用：否则本 future 持 Arc 到桥接结束，
             // bridge drop 时 chained task 不会被 abort。
             drop(scope);
@@ -3324,6 +3359,101 @@ mod tests {
             matches!(read, Ok(Err(xray_buf::io::Error::Eof))),
             "下行关闭后必须读到 EOF，实际：{read:?}"
         );
+    }
+
+    /// GH #198/#555：proxy chain 把 chained handler 投递到新任务（task-local 不跨
+    /// spawn）——外层实例的 DIALER_PROXY 作用域必须重种进去，否则 chained 出站
+    /// 的 dialerProxy 拨号会丢实例钩子（退回全局兼容槽/报无 manager）。
+    #[tokio::test]
+    async fn chained_dispatch_inherits_dialer_proxy_scope_across_spawn() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        use xray_transport::{
+            connection::DuplexConnection,
+            link::Link,
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, DialerProxyChain},
+        };
+
+        #[derive(Debug)]
+        struct ScopeProbe {
+            outcome: Arc<parking_lot::Mutex<Option<String>>>,
+        }
+
+        impl DispatchHandler for ScopeProbe {
+            fn tag(&self) -> &str {
+                "scope-probe-chain"
+            }
+
+            fn dispatch(&self, dest: &Destination, _link: Link) -> PinFuture<()> {
+                let dest = dest.clone();
+                let outcome = Arc::clone(&self.outcome);
+                Box::pin(async move {
+                    let sockopt =
+                        SocketOptions { dialer_proxy: "hop".into(), ..SocketOptions::default() };
+                    let result =
+                        match xray_transport::system_dialer::dial_system(&dest, &sockopt).await {
+                            Ok(_) => "ok".to_string(),
+                            Err(e) => e.to_string(),
+                        };
+                    *outcome.lock() = Some(result);
+                })
+            }
+        }
+
+        let outcome = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let ohm = SimpleOhm::new();
+        ohm.add("scope-probe-chain", Arc::new(ScopeProbe { outcome: Arc::clone(&outcome) }));
+        let dial: DialFn = Arc::new(|_dest: &Destination| {
+            Box::pin(async { Err("unused: outer bridge chains".to_string()) })
+        });
+        let bridge = DialBridge::new("outer", dial);
+        bridge.set_proxy_chain("scope-probe-chain", Arc::new(ohm));
+
+        let hook_reached = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&hook_reached);
+        let hook: xray_transport::system_dialer::DialerProxyHook =
+            Arc::new(move |_tag: &str, _dest: &Destination, _chain: &DialerProxyChain| {
+                reached.store(true, Ordering::SeqCst);
+                Box::pin(async {
+                    let (client, _server) = tokio::io::duplex(64);
+                    Ok(Box::new(DuplexConnection::new(client))
+                        as Box<dyn xray_transport::connection::Connection>)
+                })
+            });
+
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1), Network::TCP);
+        let (client, server) = tokio::io::duplex(64);
+        drop(server);
+        let (reader, writer) = tokio::io::split(client);
+        let link = Link::new(xray_buf::io::new_reader(reader), xray_buf::io::new_writer(writer));
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            DIALER_PROXY.scope(Some(hook), bridge.dispatch(&dest, link)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while outcome.lock().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("chained handler must run");
+
+        assert_eq!(
+            outcome.lock().as_deref(),
+            Some("ok"),
+            "chained handler 的 dialerProxy 拨号必须命中外层实例钩子，不得丢作用域"
+        );
+        assert!(hook_reached.load(Ordering::SeqCst), "hook 必须被触达");
     }
 
     use xray_features::stats::Manager as _;
