@@ -10,14 +10,17 @@
 //! `shortcut:`（规划 R15/非目标 5）：每 outbound 连接一条隧道（Go 用 xmux
 //! 池化握手；本批不接池——握手成本 A/B 证据成立时另批移动 `splithttp::mux`）。
 
-use std::{future::Future, io, net::IpAddr, sync::Arc};
+use std::{future::Future, io, net::IpAddr, sync::Arc, task::Waker};
 
 use rand::Rng as _;
 use skeleton_infra::fx::Spawned;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use xray_app_dispatcher::default::DialFn;
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
-use xray_frame::{context::PluginContext, ipstack::PacketStack};
+use xray_frame::{
+    context::PluginContext,
+    ipstack::{PacketStack, SocketBufConfig},
+};
 use xray_transport::{connection::Connection, dialer::StreamSettings, sockopt::SocketOptions};
 use xray_transport_masque::{config::Config as MasqueConfig, connect::MIN_PACKET_SIZE};
 use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
@@ -34,6 +37,16 @@ pub struct MasqueClientSettings {
     /// 隧道内 DNS 服务器（Go `remoteDNS`；空 = Go 缺省四址）。
     pub remote_dns: Vec<IpAddr>,
 }
+
+/// 每隧道出站栈的 socket 缓冲档案（GH #205；数值含义见 `SocketBufConfig` 文档）。
+const CLIENT_SOCKET_BUFS: SocketBufConfig = SocketBufConfig {
+    tcp_rx_bytes: 64 * 1024,
+    tcp_tx_bytes: 64 * 1024,
+    udp_rx_bytes: 64 * 1024,
+    // 出站 UDP 报文受栈 mtu=MIN_PACKET_SIZE(1280) 约束（无分片），4 KiB 足够多报文排队。
+    udp_tx_bytes: 4 * 1024,
+    udp_meta_slots: 32,
+};
 
 /// Go `client.go:113-115` 缺省 remoteDNS。
 const DEFAULT_REMOTE_DNS: [IpAddr; 4] = [
@@ -231,8 +244,15 @@ pub fn make_masque_dial_fn(
             }
             // 2. 隧道栈 + 双泵（下行泵独占会话本体；abort = drop → fd 回收）。
             let cidrs: Vec<smoltcp::wire::IpCidr> = local.iter().map(|a| ip_to_cidr(*a)).collect();
-            let stack =
-                Arc::new(tokio::sync::Mutex::new(PacketStack::new(&cidrs, MIN_PACKET_SIZE)));
+            // 每隧道栈 socket 缓冲档案（GH #205）：
+            // - TCP 收发与 UDP 收保持 64 KiB 缺省：TCP 缩窗按比例压低高 RTT 单流上限； UDP rx
+            //   必须覆盖 65,507 字节合法大报文（服务端 mtu 可配到 65,535）。
+            // - UDP tx 收到 4 KiB：本栈 mtu = MIN_PACKET_SIZE(1280) 且未启分片 ⇒ 出站 UDP 报文
+            //   >1252 字节在 smoltcp dispatch 本来就丢，tx 缓冲只需容纳 MTU 级报文（4 KiB ≥ 3 个满
+            //   MTU 报文）⇒ 每 UDP 隧道省 60 KiB。
+            let stack = Arc::new(tokio::sync::Mutex::new(
+                PacketStack::new(&cidrs, MIN_PACKET_SIZE).with_socket_bufs(CLIENT_SOCKET_BUFS),
+            ));
             let up_writer = session.writer().ok();
             let down_stack = Arc::clone(&stack);
             let down_pump = ctx
@@ -249,32 +269,44 @@ pub fn make_masque_dial_fn(
                     }
                 })
                 .map_err(|_| "masque: scope closed".to_string())?;
-            // 上行泵：栈出站包 → 会话（写面 SessionWriter 共享句柄）。
+            // 上行泵：栈出站包 → 会话（写面 SessionWriter 共享句柄）。事件/deadline
+            // 驱动（GH #205）：新出站包走 `tx_wake`（smoltcp 每次入 tx_queue 即通知），
+            // 重传/延迟 ACK 走 `poll_delay` deadline；空闲栈零定时唤醒。
             let up_stack = Arc::clone(&stack);
             let up_pump = ctx
                 .spawn(async move {
                     let mut writer = up_writer;
-                    let mut timer = tokio::time::interval(std::time::Duration::from_millis(5));
-                    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    timer.tick().await;
+                    let up_wake = up_stack.lock().await.tx_wake();
                     loop {
-                        timer.tick().await;
                         let Some(writer) = writer.as_mut() else { return };
-                        // 栈锁内只 poll + 取出出站包；写隧道（send_packet）在锁外，
-                        // 否则隧道写窗一堵就把栈互斥锁连同下行泵一起钉住。
-                        let out: Vec<Vec<u8>> = {
+                        // 栈锁内只 poll + 取出出站包 + 下次协议 deadline；写隧道
+                        // （send_packet）在锁外，否则隧道写窗一堵就把栈互斥锁连同下行泵一起钉住。
+                        let (out, deadline) = {
                             let mut s = up_stack.lock().await;
                             s.poll(smoltcp::time::Instant::now());
-                            s.drain_tx()
+                            let out = s.drain_tx();
+                            let deadline = relay::next_protocol_deadline(&mut s);
+                            (out, deadline)
                         };
                         for pkt in out {
                             match writer.send_packet(&pkt).await {
                                 Ok(Some(icmp)) => {
-                                    up_stack.lock().await.ingest_rx(icmp);
+                                    let mut s = up_stack.lock().await;
+                                    s.ingest_rx(icmp);
+                                    s.poll(smoltcp::time::Instant::now());
                                 },
                                 Ok(None) => {},
                                 Err(_) => return,
                             }
+                        }
+                        match deadline {
+                            Some(dl) => {
+                                tokio::select! {
+                                    _ = up_wake.notified() => {},
+                                    _ = tokio::time::sleep_until(dl) => {},
+                                }
+                            },
+                            None => up_wake.notified().await,
                         }
                     }
                 })
@@ -381,35 +413,54 @@ pub fn make_masque_dial_fn(
                     let default_dest = dest.clone();
                     ctx.spawn(async move {
                         let mut acc = Vec::new();
-                        let mut scratch = vec![0u8; 65535];
+                        // 上行读缓冲循环外复用（8 KiB；帧不完整由 acc 重组）——替代旧
+                        // 65,535 字节常驻 scratch（GH #205：idle 每隧道省 ~56 KiB，大帧按
+                        // 流量经 acc 增长）。下行无 scratch：recv() 零拷贝借用 socket 缓冲。
+                        let mut read_buf = vec![0u8; 8192];
+                        let (rx_notify, rx_waker) = relay::notify_waker();
                         loop {
-                            tokio::select! {
-                                read = relay_from_client.read(&mut scratch) => {
-                                    let ended = match read {
-                                        // 读端 EOF / 读错误 / 流结束帧（End）：同一路径收尾
-                                        Ok(0) | Err(_) => true,
-                                        Ok(n) => {
-                                            pump_client_to_udp(
-                                                &stack_for_relay, handle,
-                                                &scratch[..n], &default_dest,
-                                                &mut acc,
-                                            ).await
-                                        }
-                                    };
-                                    if ended {
-                                        return;
-                                    }
+                            // 下行排空（锁内注册 rx waker，注册恒在等待之前）。
+                            let (frames, deadline) = pump_udp_to_client(
+                                &stack_for_relay,
+                                handle,
+                                &default_dest,
+                                &rx_waker,
+                            )
+                            .await;
+                            for frame in frames {
+                                if relay_to_client.write_all(&frame).await.is_err() {
+                                    return;
+                                }
+                            }
+                            // 等：上行帧到达 / socket 下行事件 / 协议 deadline（UDP 通常无）。
+                            let read = match deadline {
+                                Some(dl) => tokio::select! {
+                                    read = relay_from_client.read(&mut read_buf) => Some(read),
+                                    _ = rx_notify.notified() => None,
+                                    _ = tokio::time::sleep_until(dl) => None,
                                 },
-                                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
-                                    if let Some(out) = pump_udp_to_client(
-                                        &stack_for_relay, handle, &default_dest,
-                                        &mut scratch,
-                                    ).await {
-                                        if relay_to_client.write_all(&out).await.is_err() {
-                                            return;
-                                        }
-                                    }
+                                None => tokio::select! {
+                                    read = relay_from_client.read(&mut read_buf) => Some(read),
+                                    _ = rx_notify.notified() => None,
                                 },
+                            };
+                            let Some(read) = read else { continue };
+                            let ended = match read {
+                                // 读端 EOF / 读错误：同一路径收尾
+                                Ok(0) | Err(_) => true,
+                                Ok(n) => {
+                                    pump_client_to_udp(
+                                        &stack_for_relay,
+                                        handle,
+                                        &read_buf[..n],
+                                        &default_dest,
+                                        &mut acc,
+                                    )
+                                    .await
+                                },
+                            };
+                            if ended {
+                                return;
                             }
                         }
                     })
@@ -517,30 +568,31 @@ async fn pump_client_to_udp(
     false
 }
 
-/// 下行：栈内 UDP socket → XUDP 帧字节（帧 target = 回包源；wireguard
-/// `pump_udp_to_client` 同构）。返回 None = 无数据。
+/// 下行：栈内 UDP socket 当前所有待收数据报 → XUDP 帧字节（帧 target = 回包源；
+/// wireguard `pump_udp_to_client` 同构形态）。锁内注册 rx waker 再 `recv()`
+/// 零拷贝取数（无 65,535 scratch 常驻）；返回 `(帧列表, 下次协议 deadline)`。
 async fn pump_udp_to_client(
     stack: &Arc<tokio::sync::Mutex<PacketStack>>,
     handle: smoltcp::iface::SocketHandle,
     default_dest: &Destination,
-    scratch: &mut [u8],
-) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    {
-        let mut s = stack.lock().await;
-        s.poll(smoltcp::time::Instant::now());
-        let received = s.with_udp_socket(handle, |sock| {
-            sock.recv_slice(scratch).ok().map(|(n, meta)| (n, meta.endpoint))
-        });
-        if let Some((n, remote)) = received {
-            let target =
-                relay::endpoint_to_destination(&remote).unwrap_or_else(|| default_dest.clone());
+    rx_waker: &Waker,
+) -> (Vec<Vec<u8>>, Option<tokio::time::Instant>) {
+    let mut frames = Vec::new();
+    let mut s = stack.lock().await;
+    s.poll(smoltcp::time::Instant::now());
+    s.with_udp_socket(handle, |sock| {
+        sock.register_recv_waker(rx_waker);
+        while let Ok((data, meta)) = sock.recv() {
+            let target = relay::endpoint_to_destination(&meta.endpoint)
+                .unwrap_or_else(|| default_dest.clone());
             let mut writer = PacketWriter::new(Vec::new(), default_dest.clone(), [0u8; 8]);
-            let _ = writer.write_packet_with_udp_target(&scratch[..n], &target);
-            out.extend_from_slice(&writer.into_inner());
-        } else {
-            return None;
+            let _ = writer.write_packet_with_udp_target(data, &target);
+            frames.push(writer.into_inner());
         }
-    }
-    (!out.is_empty()).then_some(out)
+    });
+    // 出队腾出的缓冲可能有后续协议动作；poll 一次并取下次 deadline。
+    s.poll(smoltcp::time::Instant::now());
+    let deadline = relay::next_protocol_deadline(&mut s);
+    drop(s);
+    (frames, deadline)
 }

@@ -39,3 +39,7 @@ xray-tls = { path = "../xray-tls" }
 # bd g3cr：生产代码零 unwrap（测试代码由 root clippy.toml allow-unwrap-in-tests 豁免）
 [lints.clippy]
 unwrap_used = "warn"
+
+[[bench]]
+name = "masque_tunnel_overhead"
+harness = false

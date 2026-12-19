@@ -838,3 +838,201 @@ async fn probe_raw_tcp_handshake_fires_dispatch() {
         accepts.load(Ordering::SeqCst)
     );
 }
+
+// ===== GH #205 回归：TCP 背压/取消清理 + 大 UDP 数据报（MTU 满边界 / 60 KB 入站） =====
+
+/// 从客户端请求 IP 包构造 UDP 回包（交换 IP/端口 + 指定载荷；Rust 栈 RX 校验和
+/// 不校验，0 校验和即可）。请求须为 IPv4/UDP（header_len=20）。
+fn udp_reply_from(request: &[u8], payload: &[u8]) -> Vec<u8> {
+    assert!(request.len() >= 28 && request[0] == 0x45 && request[9] == 17, "IPv4/UDP request");
+    let total = 20 + 8 + payload.len();
+    assert!(total <= u16::MAX as usize, "payload must fit in one IPv4 packet");
+    let mut p = vec![0u8; total];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&request[16..20]); // src = request dst（seed）
+    p[16..20].copy_from_slice(&request[12..16]); // dst = request src（production client）
+    p[20..22].copy_from_slice(&request[22..24]); // sport = request dport
+    p[22..24].copy_from_slice(&request[20..22]); // dport = request sport
+    p[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    p[28..].copy_from_slice(payload);
+    p
+}
+
+/// GH #205 回归 1：TCP 双向背压 + 取消/清理。
+///
+/// 客户端 2 MiB 并发写、读侧 1 KiB 慢读（yield 制造 duplex/socket 双向背压）→
+/// 全量字节无损回显（中继 `send_to_stack` 等待 tx 空间时同步排空 rx，避免零窗口
+/// 互锁）。随后丢弃连接：`TunnelGuard` abort 泵 + 中继 EOF 收尾 → 客户端 scope
+/// 在途任务归零（5s 内）。
+#[tokio::test]
+async fn tcp_backpressure_roundtrip_and_drop_releases_client_tasks() {
+    let (echo_addr, _accepts) = echo_listener().await;
+    let (_dials, dial) = counting_dial(echo_addr);
+    let ctx_freedom = Arc::new(xray_frame::PluginContext::for_plugin("masque-e2e-freedom"));
+    let bridge = FreedomDispatchBridge::from_bridge(
+        Arc::clone(&ctx_freedom),
+        Arc::new(DialBridge::new("freedom-out", dial)),
+    );
+    let srv = masque_server("masque-in", Arc::new(bridge)).await;
+    let ctx_client = Arc::new(xray_frame::PluginContext::for_plugin("masque-e2e-client"));
+    assert_eq!(ctx_client.arm_scope().in_flight(), 0, "fresh client scope has no tasks");
+    let client = masque_client(srv.port(), &srv.pin, &ctx_client);
+    let dest = Destination::tcp(Address::ipv4(Ipv4Addr::new(203, 0, 113, 1)), Port::new(9999));
+
+    let conn = tokio::time::timeout(Duration::from_secs(15), client(&dest))
+        .await
+        .expect("dial timeout")
+        .expect("tcp dial through tunnel");
+    assert!(ctx_client.arm_scope().in_flight() > 0, "tunnel must spawn client tasks");
+
+    const TOTAL: usize = 2 * 1024 * 1024;
+    let (mut rd, mut wr) = tokio::io::split(conn);
+    let writer = tokio::spawn(async move {
+        let data: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+        wr.write_all(&data).await.expect("write through tunnel");
+        // 保持写半开着直到读侧收完：TunnelConn 的 shutdown 会触发对端 close
+        // （既有半关语义，bd 5hqh7），测背压不能提前关写。
+        wr
+    });
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 1024];
+        let mut got = 0usize;
+        while got < TOTAL {
+            let n = rd.read(&mut buf).await.expect("read through tunnel");
+            assert!(n > 0, "unexpected EOF at {got}/{TOTAL}");
+            for (i, &b) in buf[..n].iter().enumerate() {
+                assert_eq!(b, ((got + i) % 251) as u8, "byte mismatch at {}", got + i);
+            }
+            got += n;
+            tokio::task::yield_now().await; // 慢读制造双向背压
+        }
+        got
+    });
+    let wr = tokio::time::timeout(Duration::from_secs(30), async {
+        let wr = writer.await.expect("writer task");
+        let got = reader.await.expect("reader task");
+        assert_eq!(got, TOTAL, "all echoed bytes must arrive");
+        wr
+    })
+    .await
+    .expect("2 MiB backpressure roundtrip must complete (possible relay zero-window deadlock)");
+
+    // 取消/清理：丢弃连接 → 客户端 scope 在途任务归零（中继 finish 最多 500 ms 排空）。
+    drop(wr);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ctx_client.arm_scope().in_flight() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "client tasks leaked after tunnel drop: in_flight={}",
+            ctx_client.arm_scope().in_flight()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(srv);
+}
+
+/// GH #205 回归 2：大 UDP 数据报。
+///
+/// 生产客户端 UDP 隧道 → 服务端隧道间转发 → 原始 seed 隧道：
+/// - 出站 1252 字节 = 客户端栈 mtu(1280) 满边界（IPv4 20 + UDP 8 + 1252），seed 逐字节校验；
+/// - 入站 60,000 字节（> 原 65,535 scratch 之外的 jumbo 区间）由 seed 直接注入，客户端 栈 64 KiB rx
+///   缓冲 + `recv()` 零拷贝帧化不得截断。
+#[tokio::test]
+async fn large_udp_datagram_roundtrip_through_production_client() {
+    use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
+
+    #[derive(Debug)]
+    struct NoopDispatch;
+    impl DispatchHandler for NoopDispatch {
+        fn tag(&self) -> &str {
+            "netbuf-noop"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            _link: xray_transport::link::Link,
+        ) -> PinFuture<()> {
+            Box::pin(async {})
+        }
+    }
+
+    let srv = masque_server("masque-in", Arc::new(NoopDispatch)).await;
+    let mut seed = dial_seed(srv.port(), &srv.pin).await;
+    let seed_ip = seed_v4(&seed);
+    let ctx_client = Arc::new(xray_frame::PluginContext::for_plugin("masque-e2e-client"));
+    let client = masque_client(srv.port(), &srv.pin, &ctx_client);
+    let dest = Destination::udp(Address::ipv4(seed_ip), Port::new(7777));
+    let mut conn = tokio::time::timeout(Duration::from_secs(15), client(&dest))
+        .await
+        .expect("udp tunnel dial timeout")
+        .expect("udp tunnel dial");
+
+    const MTU_BOUND_MAX: usize = 1252; // 20 + 8 + 1252 = 1280 = 客户端栈 mtu 满边界
+    const JUMBO_IN: usize = 60_000;
+    let request_payload: Vec<u8> = (0..MTU_BOUND_MAX).map(|i| (i % 251) as u8).collect();
+    let mut frame = Vec::new();
+    {
+        let mut w = PacketWriter::new(&mut frame, dest.clone(), [0u8; 8]);
+        w.write_packet(&request_payload).expect("encode XUDP frame");
+    }
+    conn.write_all(&frame).await.expect("write UDP request frame");
+
+    let echo_expect = request_payload.clone();
+    let seed_task = tokio::spawn(async move {
+        let req = tokio::time::timeout(Duration::from_secs(10), seed.recv_packet())
+            .await
+            .expect("seed recv timeout")
+            .expect("seed recv request");
+        assert_eq!(req[9], 17, "expected IPv4/UDP packet");
+        let got = req[28..].to_vec();
+        assert_eq!(got.len(), MTU_BOUND_MAX, "出站满 MTU 数据报必须完整到达服务端");
+        assert_eq!(got, echo_expect, "出站载荷逐字节一致");
+        seed.send_packet(&udp_reply_from(&req, &got)).await.expect("seed send echo");
+        let jumbo: Vec<u8> = (0..JUMBO_IN).map(|i| (i % 251) as u8).collect();
+        seed.send_packet(&udp_reply_from(&req, &jumbo)).await.expect("seed send jumbo");
+        // 会话须存活到写泵把两帧 flush 完（drop = 中止写泵，未 flush 的帧会丢）。
+        (seed, jumbo)
+    });
+
+    let mut acc: Vec<u8> = Vec::new();
+    let mut small: Option<Vec<u8>> = None;
+    let mut big: Option<Vec<u8>> = None;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while big.is_none() {
+        assert!(Instant::now() < deadline, "timed out reading UDP response frames");
+        let mut buf = vec![0u8; 65_536];
+        let n = tokio::time::timeout(Duration::from_secs(10), conn.read(&mut buf))
+            .await
+            .expect("response read timeout")
+            .expect("response read");
+        assert!(n > 0, "unexpected EOF on UDP tunnel connection");
+        acc.extend_from_slice(&buf[..n]);
+        loop {
+            let next = match classify_frame(&acc) {
+                ParsedFrame::Frame(pkt) => Some((pkt.consumed, pkt.data.to_vec())),
+                ParsedFrame::NeedMore => None,
+                ParsedFrame::Ended => panic!("unexpected XUDP End frame"),
+                ParsedFrame::Invalid(e, _) => panic!("invalid XUDP frame: {e}"),
+            };
+            let Some((consumed, data)) = next else { break };
+            acc.drain(..consumed);
+            if data.len() == MTU_BOUND_MAX {
+                small = Some(data);
+            } else if data.len() == JUMBO_IN {
+                big = Some(data);
+            } else {
+                panic!("unexpected UDP payload size {}", data.len());
+            }
+        }
+    }
+    let (seed, jumbo_expect) = seed_task.await.expect("seed task");
+    assert_eq!(small.expect("echo frame"), request_payload, "满 MTU 出站报文原样回显");
+    assert_eq!(big.expect("jumbo frame"), jumbo_expect, "60 KB 入站数据报不得截断");
+    drop(seed);
+    drop(conn);
+    drop(srv);
+}
