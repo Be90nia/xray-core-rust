@@ -793,6 +793,14 @@ pub async fn dial_h3_packet_up<C>(
 where
     C: crate::h3_client::H3ClientLike + crate::mux::XmuxConn + 'static,
 {
+    // 切片阈值契约 ≥ 1（bd jixvn）：0 ⇒ 读缓冲为空，首读即 0 字节当 EOF、上行泵静默
+    // 退出。配置来源由 `Config::sampled_sc_max_each_post_bytes` 在分发前校验，这里只兜
+    // 直接调用方（同 [`dial_packet_up`] 的契约守卫）。
+    if sc_max_each_post_bytes == 0 {
+        return Err(SplitHttpError::InvalidConfig(
+            "scMaxEachPostBytes slice threshold must be greater than 0, got 0".into(),
+        ));
+    }
     // 1. GET 下载流（close 信号 + 连接级关闭见下方 on_close 注释）。
     //
     // 下载侧通道（Go `dialer.go:400-405`）：配了 `downloadSettings` 时 GET 走**下载侧**

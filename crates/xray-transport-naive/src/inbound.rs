@@ -493,13 +493,110 @@ async fn relay_mock_direct(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::atomic::AtomicUsize, time::Duration};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use xray_tls::{fingerprint::get_fingerprint, server_config::build_server_config};
 
     use super::*;
-    use crate::{dial::dial_naive, uri::NaiveConfig};
+    use crate::{
+        dial::{NaiveH2Pool, dial_naive},
+        dispatcher::make_naive_dial_fn,
+        uri::NaiveConfig,
+    };
+
+    /// 计数中继：每条客户端 TCP 连接 → 一条到 naive 入站的 TCP（观察真实连接数）。
+    /// `fail()` 关闭中继侧全部 socket，用于模拟连接/驱动失败。
+    struct CountingRelay {
+        addr: SocketAddr,
+        accepted: Arc<AtomicUsize>,
+        active: Arc<AtomicUsize>,
+        shutdown: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl CountingRelay {
+        async fn start(upstream: SocketAddr) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let active = Arc::new(AtomicUsize::new(0));
+            let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            let (acc, act) = (Arc::clone(&accepted), Arc::clone(&active));
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "测试：计数中继 accept 任务（测试结束随 runtime 回收）"
+            )]
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        },
+                        res = listener.accept() => {
+                            let Ok((mut client, _)) = res else { break };
+                            acc.fetch_add(1, Ordering::SeqCst);
+                            act.fetch_add(1, Ordering::SeqCst);
+                            let act = Arc::clone(&act);
+                            let mut rx = shutdown_rx.clone();
+                            #[allow(
+                                clippy::disallowed_methods,
+                                reason = "测试：计数中继转发任务（随连接/关闭结束）"
+                            )]
+                            tokio::spawn(async move {
+                                if let Ok(mut server) = tokio::net::TcpStream::connect(upstream).await {
+                                    tokio::select! {
+                                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {},
+                                        _ = async { let _ = rx.wait_for(|s| *s).await; } => {},
+                                    }
+                                }
+                                act.fetch_sub(1, Ordering::SeqCst);
+                            });
+                        },
+                    }
+                }
+            });
+            Self { addr, accepted, active, shutdown }
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+
+        fn active(&self) -> usize {
+            self.active.load(Ordering::SeqCst)
+        }
+
+        fn fail(&self) {
+            let _ = self.shutdown.send(true);
+        }
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+        let deadline = xray_frame::compat::clock().now_instant() + Duration::from_secs(5);
+        while !cond() {
+            assert!(
+                xray_frame::compat::clock().now_instant() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn echo_roundtrip(
+        conn: &mut Box<dyn xray_transport::connection::Connection>,
+        payload: &[u8],
+    ) {
+        conn.write_all(payload).await.unwrap();
+        conn.flush().await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut got))
+            .await
+            .expect("echo read timeout")
+            .unwrap();
+        assert_eq!(got, payload, "echo payload mismatch");
+    }
 
     /// 自签证书 TLS：`(server config, 证书 pin hex, 证书 DER)`。
     fn test_tls() -> (Arc<rustls::ServerConfig>, String, Vec<u8>) {
@@ -1186,6 +1283,108 @@ mod tests {
             expected.len()
         );
         assert_eq!(got, expected, "echo must be byte-for-byte");
+    }
+
+    /// GH #490：同一出站 handler 的多条隧道复用一条 h2 连接；drop 单隧道不伤兄弟；
+    /// drop DialFn（handler/Instance close）关闭底层 socket、无残留连接。
+    #[tokio::test]
+    async fn pooled_tunnels_multiplex_one_h2_connection_and_drop_is_isolated() {
+        let (addr, pin, _) = start_test_inbound(test_auth(), Some(Arc::new(EchoDispatch))).await;
+        let relay = CountingRelay::start(addr).await;
+        let cfg = client_config(relay.addr.port(), &pin, "pass");
+        let dial = make_naive_dial_fn(cfg, xray_transport::sockopt::SocketOptions::default());
+        let dest =
+            |h: &str| Destination::new(Address::Domain(h.into()), Port::new(443), Network::TCP);
+
+        let mut t0 = dial(&dest("t0.test")).await.expect("tunnel 0");
+        let mut t1 = dial(&dest("t1.test")).await.expect("tunnel 1");
+        let t2 = dial(&dest("t2.test")).await.expect("tunnel 2");
+        assert_eq!(relay.accepted(), 1, "3 条隧道必须复用同一条 h2 连接（只 1 条 TCP）");
+
+        echo_roundtrip(&mut t0, b"tunnel-0").await;
+        echo_roundtrip(&mut t1, b"tunnel-1").await;
+        // drop 一条隧道：兄弟隧道继续可用。
+        drop(t0);
+        echo_roundtrip(&mut t1, b"tunnel-1-after-sibling-drop").await;
+
+        drop(t1);
+        drop(t2);
+        drop(dial); // handler close ⇒ 池释放 ⇒ H2Slot Drop 实现显式 driver.abort() + socket 关闭
+        wait_until(|| relay.active() == 0, "relay sockets closed after dial fn drop").await;
+        assert_eq!(relay.accepted(), 1, "close 不得建立新连接");
+    }
+
+    /// GH #490：h2 driver 失败唤醒所有在途隧道（read 完成于 EOF/Err，不挂死），
+    /// 且池标记旧连接已死（下次拨号重建而非复用僵尸连接）。
+    #[tokio::test]
+    async fn pooled_driver_failure_wakes_all_streams() {
+        let (addr, pin, _) = start_test_inbound(test_auth(), Some(Arc::new(EchoDispatch))).await;
+        let relay = CountingRelay::start(addr).await;
+        let cfg = client_config(relay.addr.port(), &pin, "pass");
+        let pool = Arc::new(NaiveH2Pool::new());
+        let sock = xray_transport::sockopt::SocketOptions::default();
+        let mut t0 = pool.dial(&cfg, "a.test", 443, &sock).await.expect("tunnel 0");
+        let mut t1 = pool.dial(&cfg, "b.test", 443, &sock).await.expect("tunnel 1");
+        assert_eq!(relay.accepted(), 1, "两条隧道一条连接");
+        assert!(pool.has_live_connection());
+        echo_roundtrip(&mut t0, b"before-failure").await;
+
+        relay.fail();
+        for (i, t) in [&mut t0, &mut t1].into_iter().enumerate() {
+            let mut buf = [0u8; 8];
+            let res = tokio::time::timeout(Duration::from_secs(3), t.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("tunnel {i} 未被 driver 失败唤醒"));
+            assert!(matches!(res, Ok(0) | Err(_)), "tunnel {i} 应 EOF/Err，得到 {res:?}");
+        }
+        wait_until(|| !pool.has_live_connection(), "pool drops dead connection").await;
+    }
+
+    /// GH #490：不同凭据 / sockopt 不共享连接（各池各建一条）。
+    #[tokio::test]
+    async fn pools_isolate_credentials_and_socket_policy() {
+        let auth = NaiveInboundConfig::from_settings_json(
+            br#"{"users":[{"name":"alice","pass":"pw-a"},{"name":"bob","pass":"pw-b"}]}"#,
+        )
+        .unwrap();
+        let (addr, pin, _) = start_test_inbound(auth, Some(Arc::new(EchoDispatch))).await;
+        let relay = CountingRelay::start(addr).await;
+        let port = relay.addr.port();
+        let mut alice = client_config(port, &pin, "pw-a");
+        alice.username = "alice".into();
+        let mut bob = client_config(port, &pin, "pw-b");
+        bob.username = "bob".into();
+        let sock_default = xray_transport::sockopt::SocketOptions::default();
+        let sock_strict =
+            xray_transport::sockopt::SocketOptions { tcp_nodelay: false, ..Default::default() };
+        let pool_a = Arc::new(NaiveH2Pool::new());
+        let pool_b = Arc::new(NaiveH2Pool::new());
+        let pool_sock = Arc::new(NaiveH2Pool::new());
+        let mut ta = pool_a.dial(&alice, "a.test", 443, &sock_default).await.expect("alice");
+        let mut tb = pool_b.dial(&bob, "b.test", 443, &sock_default).await.expect("bob");
+        let mut ts = pool_sock.dial(&alice, "s.test", 443, &sock_strict).await.expect("sock");
+
+        assert_eq!(relay.accepted(), 3, "不同凭据 / sockopt 必须各建一条连接，不得共享");
+        echo_roundtrip(&mut ta, b"alice").await;
+        echo_roundtrip(&mut tb, b"bob").await;
+        echo_roundtrip(&mut ts, b"strict-sock").await;
+    }
+
+    /// GH #490：单隧道 `dial_naive` 的 driver 生命周期绑定 CONNECT 流——drop 隧道
+    /// 即关底层 socket（旧实现 detach 保活任务，连接在隧道结束后仍存活）。
+    #[tokio::test]
+    async fn single_shot_tunnel_drop_closes_h2_connection() {
+        let (addr, pin, _) = start_test_inbound(test_auth(), Some(Arc::new(EchoDispatch))).await;
+        let relay = CountingRelay::start(addr).await;
+        let cfg = client_config(relay.addr.port(), &pin, "pass");
+        let mut conn =
+            dial_naive(&cfg, "echo.test", 443, &xray_transport::sockopt::SocketOptions::default())
+                .await
+                .expect("one-shot tunnel");
+        assert_eq!(relay.accepted(), 1);
+        echo_roundtrip(&mut conn, b"one-shot").await;
+        drop(conn);
+        wait_until(|| relay.active() == 0, "relay socket closed with tunnel drop").await;
     }
 
     /// 非 CONNECT 请求 → 404 fallback（raw h2 client 验证伪装面）。
