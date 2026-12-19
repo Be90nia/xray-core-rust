@@ -60,13 +60,27 @@ impl LogType {
 ///
 /// 对应 proto `xray.common.log.Severity`：数值越大越详细
 /// （与 `xray_common::log::Severity` 顺序相反，后者数值越大越严重）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// `Other` 保留 Go int32-backed enum 的未知数值（GH #368：不静默改写为 Warning）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SeverityLevel {
-    Unknown = 0,
-    Error = 1,
-    Warning = 2,
-    Info = 3,
-    Debug = 4,
+    Unknown,
+    Error,
+    Warning,
+    Info,
+    Debug,
+    Other(i32),
+}
+
+impl PartialOrd for SeverityLevel {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SeverityLevel {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_i32().cmp(&other.as_i32())
+    }
 }
 
 impl SeverityLevel {
@@ -87,6 +101,7 @@ impl SeverityLevel {
             Self::Warning => ProtoSeverity::Warning,
             Self::Info => ProtoSeverity::Info,
             Self::Debug => ProtoSeverity::Debug,
+            Self::Other(_) => ProtoSeverity::Unknown,
         }
     }
 
@@ -102,7 +117,14 @@ impl SeverityLevel {
     }
 
     pub fn as_i32(self) -> i32 {
-        self as i32
+        match self {
+            Self::Unknown => 0,
+            Self::Error => 1,
+            Self::Warning => 2,
+            Self::Info => 3,
+            Self::Debug => 4,
+            Self::Other(v) => v,
+        }
     }
 
     /// 小写名称（对齐 Go proto `Severity_String`：unknown/error/warning/info/debug）。
@@ -113,6 +135,19 @@ impl SeverityLevel {
             Self::Warning => "warning",
             Self::Info => "info",
             Self::Debug => "debug",
+            Self::Other(_) => "unknown",
+        }
+    }
+
+    /// Go `GeneralMessage.String()` 的 severity 文本（proto enum 名；未知数值按十进制）。
+    pub fn go_name(self) -> String {
+        match self {
+            Self::Unknown => "Unknown".into(),
+            Self::Error => "Error".into(),
+            Self::Warning => "Warning".into(),
+            Self::Info => "Info".into(),
+            Self::Debug => "Debug".into(),
+            Self::Other(v) => v.to_string(),
         }
     }
 }
@@ -166,18 +201,27 @@ impl Default for LogConfig {
 }
 
 impl LogConfig {
-    pub fn from_proto(p: &ProtoConfig) -> Self {
-        Self {
-            error_log_type: LogType::from_proto_i32(p.error_log_type).unwrap_or(LogType::Console),
-            error_log_level: SeverityLevel::from_proto_i32(p.error_log_level)
-                .unwrap_or(SeverityLevel::Warning),
+    /// proto → 配置。未知 LogType 是配置错误（GH #368）；未知 severity 数值原样保留
+    /// （Go int32-backed enum 语义：不静默改写为 Warning）。
+    pub fn from_proto(p: &ProtoConfig) -> Result<Self, LogError> {
+        let error_log_type = LogType::from_proto_i32(p.error_log_type).map_err(|_| {
+            LogError::InvalidLogTypeField { field: "error_log_type", value: p.error_log_type }
+        })?;
+        let access_log_type = LogType::from_proto_i32(p.access_log_type).map_err(|_| {
+            LogError::InvalidLogTypeField { field: "access_log_type", value: p.access_log_type }
+        })?;
+        let error_log_level = SeverityLevel::from_proto_i32(p.error_log_level)
+            .unwrap_or(SeverityLevel::Other(p.error_log_level));
+        Ok(Self {
+            error_log_type,
+            error_log_level,
             error_log_path: p.error_log_path.clone(),
-            access_log_type: LogType::from_proto_i32(p.access_log_type).unwrap_or(LogType::None),
+            access_log_type,
             access_log_path: p.access_log_path.clone(),
             enable_dns_log: p.enable_dns_log,
             mask_address: p.mask_address.clone(),
             format: LogFormat::Console,
-        }
+        })
     }
 
     pub fn to_proto(&self) -> ProtoConfig {
@@ -244,18 +288,33 @@ mod tests {
     }
 
     #[test]
-    fn config_from_proto_invalid_falls_back_to_default() {
-        let p = ProtoConfig {
-            error_log_type: 99,  // invalid
-            error_log_level: 99, // invalid
-            access_log_type: 99, // invalid
-            ..ProtoConfig::default()
-        };
-        let c = LogConfig::from_proto(&p);
-        // 应回退到 default 值
-        assert_eq!(c.error_log_type, LogType::Console);
-        assert_eq!(c.error_log_level, SeverityLevel::Warning);
-        assert_eq!(c.access_log_type, LogType::None);
+    fn config_from_proto_rejects_unknown_log_type_with_field_context() {
+        let p = ProtoConfig { error_log_type: 99, ..ProtoConfig::default() };
+        let err = LogConfig::from_proto(&p).expect_err("unknown error_log_type must be rejected");
+        assert!(
+            matches!(err, LogError::InvalidLogTypeField { field: "error_log_type", value: 99 }),
+            "unexpected error: {err}"
+        );
+
+        let p = ProtoConfig { access_log_type: 99, ..ProtoConfig::default() };
+        let err = LogConfig::from_proto(&p).expect_err("unknown access_log_type must be rejected");
+        assert!(
+            matches!(err, LogError::InvalidLogTypeField { field: "access_log_type", value: 99 }),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// GH #368：未知 severity 数值保留原值（Go int32-backed enum 语义），不改写为 Warning。
+    #[test]
+    fn config_from_proto_preserves_unknown_severity_numeric() {
+        let p = ProtoConfig { error_log_level: 99, ..ProtoConfig::default() };
+        let c = LogConfig::from_proto(&p).expect("valid log types");
+        assert_eq!(c.error_log_level, SeverityLevel::Other(99));
+        assert_eq!(c.error_log_level.as_i32(), 99);
+        // 比较语义与 Go 数值序一致：99 比任何已知消息级别都宽松。
+        assert!(SeverityLevel::Debug < c.error_log_level);
+        // proto roundtrip 保留原始数值。
+        assert_eq!(c.to_proto().error_log_level, 99);
     }
 
     #[test]
@@ -271,7 +330,7 @@ mod tests {
             format: LogFormat::Console,
         };
         let p = c.to_proto();
-        let c2 = LogConfig::from_proto(&p);
+        let c2 = LogConfig::from_proto(&p).expect("known enums");
         assert_eq!(c, c2);
     }
 
@@ -287,7 +346,7 @@ mod tests {
     #[test]
     fn config_from_proto_dns_flag() {
         let p = ProtoConfig { enable_dns_log: true, ..ProtoConfig::default() };
-        let c = LogConfig::from_proto(&p);
+        let c = LogConfig::from_proto(&p).expect("default enums valid");
         assert!(c.enable_dns_log);
     }
 

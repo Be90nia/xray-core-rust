@@ -7,6 +7,9 @@ pub enum LogError {
     #[error("invalid log type: {0}")]
     InvalidLogType(i32),
 
+    #[error("invalid log type for {field}: {value}")]
+    InvalidLogTypeField { field: &'static str, value: i32 },
+
     #[error("invalid severity: {0}")]
     InvalidSeverity(i32),
 

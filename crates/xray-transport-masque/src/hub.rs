@@ -105,31 +105,83 @@ pub struct GateGrant {
 pub type TunnelGate =
     Arc<dyn Fn(&RequestMeta) -> std::result::Result<GateGrant, GateDeny> + Send + Sync>;
 
-// ===== 共享认证闸（bd anygg G2：transport 注册表形态的 users 校验委托面） =====
+// ===== 实例级认证闸登记表（GH #730；取代旧进程级首写胜全局槽） =====
 
-/// 进程级共享 masque users 闸：proxy 层（`xray_proxy_masque::server::serve`）装配时
-/// 注册首个 users gate；transport 注册表形态（`register::register_listener`）查此槽
-/// 委托认证。单槽 + 首个成功：同实例多 masque 入站时委托面取首张 users 表（各
-/// listener 自身的直连 gate 不经此槽，不受影响）。槽随进程存活不注销——与
-/// transport listener/dialer 注册表同生命周期语义。
-static SHARED_AUTH_GATE: std::sync::LazyLock<std::sync::RwLock<Option<TunnelGate>>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
-
-/// proxy 层注册共享 users 闸。首个注册返回 `true`；已有注册时忽略（返回 `false`
-/// ——注册方自身 listener 仍用自己的直连 gate，行为不变）。
-pub fn register_shared_auth_gate(gate: TunnelGate) -> bool {
-    let mut slot = SHARED_AUTH_GATE.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slot.is_some() {
-        return false;
-    }
-    *slot = Some(gate);
-    true
+/// 实例级 MASQUE 认证闸登记表。
+///
+/// 归属 = 一个 `xray-core` `Instance`（经 `InboundRuntime` 持有并注入各 inbound
+/// arm）⇒ 两个 Instance 的 users 表互不可见。登记返回世代凭据
+/// [`MasqueAuthRegistration`]；[`Self::revoke`] 按世代 compare-and-clear——旧
+/// server 的 close 摘不掉新 server 已登记的闸，也不会留下陈旧闸给后续实例。
+///
+/// 活跃闸 = 仍存活登记中最早的一条（保留旧「首写胜」语义；活跃闸撤销后下一条
+/// 自动接任）。
+#[derive(Default)]
+pub struct MasqueAuthRegistry {
+    entries: std::sync::RwLock<Vec<AuthEntry>>,
+    next_generation: std::sync::atomic::AtomicU64,
 }
 
-/// 查共享 users 闸（transport listener 形态消费；`None` = 本进程无 masque users
-/// 源，调用方按 Go `hub.go:53` 语义放行——transport 层无认证，协议层自认证）。
-pub(crate) fn shared_auth_gate() -> Option<TunnelGate> {
-    SHARED_AUTH_GATE.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+struct AuthEntry {
+    generation: u64,
+    gate: TunnelGate,
+}
+
+/// 登记收据（世代凭据）：只能撤销自己那次登记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MasqueAuthRegistration(u64);
+
+impl MasqueAuthRegistry {
+    /// 建空登记表。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 登记一个认证闸；返回本条世代收据。
+    pub fn register(&self, gate: TunnelGate) -> MasqueAuthRegistration {
+        let generation =
+            self.next_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(AuthEntry { generation, gate });
+        MasqueAuthRegistration(generation)
+    }
+
+    /// 按世代凭据撤销登记；返回是否真的移除了一条（重复/陈旧凭据 = `false`）。
+    pub fn revoke(&self, receipt: MasqueAuthRegistration) -> bool {
+        let mut entries = self.entries.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = entries.len();
+        entries.retain(|e| e.generation != receipt.0);
+        entries.len() != before
+    }
+
+    /// 当前活跃认证闸（最早仍存活的登记）；`None` = 无登记。
+    #[must_use]
+    pub fn gate(&self) -> Option<TunnelGate> {
+        self.entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .map(|e| Arc::clone(&e.gate))
+    }
+}
+
+/// 显式未认证策略（Go `hub.go:53` transport 形态：无凭据源即放行，协议层自认证）。
+#[must_use]
+pub fn unauthenticated_gate() -> TunnelGate {
+    Arc::new(|_| Ok(GateGrant { email: String::new(), level: 0, extra: None }))
+}
+
+/// 以登记表为策略源的闸：逐请求解析当前活跃登记（listener 先于 proxy 入站绑定
+/// 也不丢认证；撤销/接任原子可见）。
+#[must_use]
+pub fn registry_gate(registry: Arc<MasqueAuthRegistry>) -> TunnelGate {
+    Arc::new(move |meta| match registry.gate() {
+        Some(gate) => gate(meta),
+        None => Ok(GateGrant { email: String::new(), level: 0, extra: None }),
+    })
 }
 
 /// 隧道接受器（Go `internet.ConnHandler` 的强类型对应）：hub 校验/gate 通过后
@@ -711,5 +763,121 @@ mod tests {
         assert_eq!(r.headers().get("www-authenticate").unwrap(), WWW_AUTHENTICATE);
         let r2 = empty_response(StatusCode::SERVICE_UNAVAILABLE, None);
         assert!(r2.headers().get("www-authenticate").is_none());
+    }
+
+    fn marker_gate(marker: &'static str) -> TunnelGate {
+        Arc::new(move |_| Ok(GateGrant { email: marker.to_string(), level: 0, extra: None }))
+    }
+
+    fn auth_meta() -> RequestMeta {
+        RequestMeta {
+            method: Method::CONNECT,
+            path: "/".into(),
+            query: None,
+            protocol: "connect-ip".into(),
+            authority: "localhost".into(),
+            auth_user: Some("u".into()),
+            auth_pass: Some("p".into()),
+            peer: "127.0.0.1:1".parse().unwrap(),
+        }
+    }
+
+    fn gate_marker(gate: &TunnelGate) -> String {
+        gate(&auth_meta()).expect("test gate grants").email
+    }
+
+    /// GH #730：登记表按实例隔离；世代收据 compare-and-clear——旧 owner 的撤销
+    /// 摘不掉新 owner 的闸；活跃闸撤销后无陈旧残留。
+    #[test]
+    fn auth_registry_instance_scoped_and_generation_safe() {
+        let a = MasqueAuthRegistry::new();
+        let b = MasqueAuthRegistry::new();
+        assert!(a.gate().is_none());
+        let ra = a.register(marker_gate("a"));
+        assert_eq!(gate_marker(&a.gate().expect("a active")), "a");
+        assert!(b.gate().is_none(), "separate registries must not share credentials");
+
+        // 同实例第二条登记：首写胜（活跃仍是 a），撤销非活跃条目不影响活跃闸。
+        let rb = a.register(marker_gate("b"));
+        assert_eq!(gate_marker(&a.gate().expect("a still active")), "a");
+        assert!(a.revoke(rb), "revoke non-active entry");
+        assert_eq!(gate_marker(&a.gate().expect("a active")), "a");
+
+        // 活跃闸撤销 ⇒ 空（不留给未来实例/请求）；重复撤销 = no-op。
+        assert!(a.revoke(ra));
+        assert!(a.gate().is_none(), "no stale gate after owner close");
+        assert!(!a.revoke(ra), "double revoke must be a no-op");
+
+        // 新 owner 登记后，旧世代收据不得 clear 它。
+        let _rb2 = a.register(marker_gate("b"));
+        assert!(!a.revoke(ra), "stale generation must not clear the new owner");
+        assert_eq!(gate_marker(&a.gate().expect("b active")), "b");
+    }
+
+    /// GH #730：并发登记/撤销——每个线程拿独立世代收据；活跃闸始终是某条仍存活
+    /// 登记；全部撤销后归零且无陈旧残闸。
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试：并发登记/撤销竞态（短命 OS 线程 + barrier 同步 + join 收口，非托管任务面）"
+    )]
+    fn auth_registry_concurrent_registration_and_close() {
+        use std::sync::Barrier;
+
+        let reg = Arc::new(MasqueAuthRegistry::new());
+        let n = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let reg = Arc::clone(&reg);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let marker: &'static str = match i % 4 {
+                    0 => "g0",
+                    1 => "g1",
+                    2 => "g2",
+                    _ => "g3",
+                };
+                barrier.wait();
+                reg.register(marker_gate(marker))
+            }));
+        }
+        let receipts: Vec<MasqueAuthRegistration> =
+            handles.into_iter().map(|h| h.join().expect("thread")).collect();
+        let mut unique = std::collections::HashSet::new();
+        for r in &receipts {
+            assert!(unique.insert(*r), "generation receipts must be unique");
+        }
+        let active = gate_marker(&reg.gate().expect("one of the registrations is active"));
+        assert!(matches!(active.as_str(), "g0" | "g1" | "g2" | "g3"));
+        // 逐条撤销：只剩存活登记时活跃闸仍可用，全部撤销后归零（无残闸）。
+        let mut remaining = receipts.len();
+        for r in &receipts {
+            assert!(reg.revoke(*r), "each receipt revokes exactly its own entry");
+            remaining -= 1;
+            if remaining == 0 {
+                assert!(reg.gate().is_none(), "all revoked => no gate");
+            } else {
+                let m = gate_marker(
+                    &reg.gate().expect("a live registration must stay active until all close"),
+                );
+                assert!(matches!(m.as_str(), "g0" | "g1" | "g2" | "g3"));
+            }
+        }
+
+        // 并发登记 + 立即撤销：最终表必须为空（无残留/无 panic）。
+        let mut workers = Vec::new();
+        for i in 0..n {
+            let reg = Arc::clone(&reg);
+            workers.push(std::thread::spawn(move || {
+                let marker: &'static str = if i % 2 == 0 { "x" } else { "y" };
+                let receipt = reg.register(marker_gate(marker));
+                reg.revoke(receipt)
+            }));
+        }
+        for w in workers {
+            assert!(w.join().expect("thread"), "own receipt must revoke");
+        }
+        assert!(reg.gate().is_none(), "concurrent register/revoke leaves no stale gate");
     }
 }

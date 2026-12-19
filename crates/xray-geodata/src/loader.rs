@@ -37,6 +37,10 @@ pub enum LoaderError {
     /// 调用线程不崩。
     #[error("geodata 加载任务 panic: {message}")]
     WorkerPanicked { message: String },
+
+    /// 池已关闭或 worker 创建失败（GH #722）：不再内联执行，显式失败。
+    #[error("geodata 加载池不可用: {message}")]
+    PoolUnavailable { message: String },
 }
 
 // 手动 Clone：`io::Error` 不可 Clone，按 kind + 消息重建（同类型、同展示文本），
@@ -50,6 +54,7 @@ impl Clone for LoaderError {
             Self::VarintOverflow => Self::VarintOverflow,
             Self::Malformed { reason } => Self::Malformed { reason: reason.clone() },
             Self::WorkerPanicked { message } => Self::WorkerPanicked { message: message.clone() },
+            Self::PoolUnavailable { message } => Self::PoolUnavailable { message: message.clone() },
         }
     }
 }
@@ -70,6 +75,11 @@ fn decode_varint<R: Read>(reader: &mut R) -> Result<(u64, usize), LoaderError> {
         read += 1;
         let b = buf[0];
         if shift >= 64 {
+            return Err(LoaderError::VarintOverflow);
+        }
+        // Go `decodeVarint`: tenth byte may carry only bit 0 of a u64; any
+        // higher payload bit or continuation bit overflows 64 bits.
+        if shift == 63 && b > 1 {
             return Err(LoaderError::VarintOverflow);
         }
         x |= ((b & 0x7f) as u64) << shift;
@@ -265,8 +275,12 @@ impl GeoDataLoader {
     /// 检查 dat 文件中是否存在指定代码的条目。
     ///
     /// 对应 Go 版本 `checkFile`。
+    fn asset_path(&self, filename: &str) -> std::path::PathBuf {
+        xray_common::platform::resolve_geodata_file(&self.datadir, filename)
+    }
+
     pub fn check_file(&self, filename: &str, code: &str) -> Result<(), LoaderError> {
-        let path = self.datadir.join(filename);
+        let path = self.asset_path(filename);
         let mut file = std::fs::File::open(&path)?;
         find(&mut file, code, false)?;
         Ok(())
@@ -276,7 +290,7 @@ impl GeoDataLoader {
     ///
     /// 对应 Go 版本 `loadFile`。
     pub fn load_file(&self, filename: &str, code: &str) -> Result<Vec<u8>, LoaderError> {
-        let path = self.datadir.join(filename);
+        let path = self.asset_path(filename);
         let mut file = std::fs::File::open(&path)?;
         find(&mut file, code, true)
     }
@@ -310,7 +324,7 @@ impl GeoDataLoader {
         code: &str,
         attrs: &str,
     ) -> Result<GeoSite, LoaderError> {
-        let path = self.datadir.join(filename);
+        let path = self.asset_path(filename);
         let mut file = std::fs::File::open(&path)?;
         find_geo_site_stream(&mut file, code, attrs)
     }
@@ -659,6 +673,29 @@ mod tests {
         let mut cursor = io::Cursor::new(&data[..]);
         let (val, used) = decode_varint(&mut cursor).unwrap();
         assert_eq!((val, used), (u64::MAX, 10));
+    }
+
+    /// GH #421：第十字节只允许 0x00/0x01；更大载荷或续位都必须判溢出，
+    /// 不得静默截断成更小的长度。
+    #[test]
+    fn decode_varint_rejects_tenth_byte_overflow() {
+        for tenth in [0x02u8, 0x7f, 0x80, 0x81, 0xff] {
+            let mut data = [0xffu8; 10];
+            data[9] = tenth;
+            let mut cursor = io::Cursor::new(&data[..]);
+            assert!(
+                matches!(decode_varint(&mut cursor), Err(LoaderError::VarintOverflow)),
+                "tenth byte 0x{tenth:02x} must overflow"
+            );
+        }
+        // 合法 9 字节全续位 + 第十字节 0x00 仍是合法值（高 7 位为 1 的 63 位）。
+        let mut data = [0xffu8; 10];
+        data[9] = 0x00;
+        let mut cursor = io::Cursor::new(&data[..]);
+        assert_eq!(decode_varint(&mut cursor).unwrap(), ((1u64 << 63) - 1, 10));
+        // 十一字节续位编码：第十字节 0x80 已溢出，不再接受续读。
+        let mut cursor = io::Cursor::new(&[0x80u8; 11][..]);
+        assert!(matches!(decode_varint(&mut cursor), Err(LoaderError::VarintOverflow)));
     }
 
     // ── find() 测试 ─────────────────────────────────────────

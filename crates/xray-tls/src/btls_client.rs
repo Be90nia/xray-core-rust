@@ -102,6 +102,44 @@ fn install_keylog(builder: &mut SslContextBuilder, keylog: Option<&KeylogSink>) 
     builder.set_keylog_callback(move |_ssl, line| sink(line));
 }
 
+/// Go uTLS 各 profile 均声明 `status_request` (0x0005) + SCT (0x0012)；BoringSSL
+/// 默认不发这两枚扩展，装配期统一打开（GH #748）。
+fn enable_status_and_sct(builder: &mut SslContextBuilder) {
+    builder.enable_ocsp_stapling();
+    builder.enable_signed_cert_timestamps();
+}
+
+/// TLS wire extension 类型（单一真源，GH #748 / bd bhq31）。
+///
+/// 全部取自 btls 命名常量（值 = BoringSSL `TLSEXT_TYPE_*` / IANA 注册表）；
+/// 指纹阵列禁再写裸 `0xNNNN` 数字——旧阵列把 `0x0038`/`0x0039`/`0x001b` 等
+/// 错 ID 当成别的扩展，目标扩展落进 BTLS 随机后缀（gh #748 审计表）。
+mod ext {
+    use btls::ssl::ExtensionType as E;
+
+    pub(super) const SNI: E = E::SERVER_NAME;
+    pub(super) const STATUS_REQUEST: E = E::STATUS_REQUEST;
+    pub(super) const SUPPORTED_GROUPS: E = E::SUPPORTED_GROUPS;
+    pub(super) const EC_POINT_FORMATS: E = E::EC_POINT_FORMATS;
+    pub(super) const SIGNATURE_ALGORITHMS: E = E::SIGNATURE_ALGORITHMS;
+    pub(super) const ALPN: E = E::APPLICATION_LAYER_PROTOCOL_NEGOTIATION;
+    pub(super) const CERTIFICATE_TIMESTAMP: E = E::CERTIFICATE_TIMESTAMP;
+    pub(super) const PADDING: E = E::PADDING;
+    pub(super) const EXTENDED_MASTER_SECRET: E = E::EXTENDED_MASTER_SECRET;
+    pub(super) const CERT_COMPRESSION: E = E::CERT_COMPRESSION;
+    pub(super) const RECORD_SIZE_LIMIT: E = E::RECORD_SIZE_LIMIT;
+    pub(super) const DELEGATED_CREDENTIAL: E = E::DELEGATED_CREDENTIAL;
+    pub(super) const SESSION_TICKET: E = E::SESSION_TICKET;
+    pub(super) const SUPPORTED_VERSIONS: E = E::SUPPORTED_VERSIONS;
+    pub(super) const PSK_KEY_EXCHANGE_MODES: E = E::PSK_KEY_EXCHANGE_MODES;
+    pub(super) const KEY_SHARE: E = E::KEY_SHARE;
+    pub(super) const RENEGOTIATION_INFO: E = E::RENEGOTIATE;
+    pub(super) const APPLICATION_SETTINGS: E = E::APPLICATION_SETTINGS;
+    pub(super) const APPLICATION_SETTINGS_OLD: E = E::APPLICATION_SETTINGS_OLD;
+    pub(super) const ENCRYPTED_CLIENT_HELLO: E = E::ENCRYPTED_CLIENT_HELLO;
+    pub(super) const CHANNEL_ID: E = E::CHANNEL_ID;
+}
+
 /// 指纹配置：SslConnector + 握手时 per-connection 参数。
 ///
 /// `connector_for_fingerprint()` 返回此结构体，`connect()` 据此配置
@@ -110,9 +148,14 @@ pub(crate) struct FingerprintConfig {
     pub(crate) connector: SslConnector,
     /// 握手时发送的 key shares。
     pub(crate) key_shares: &'static [KeyShare],
-    /// ALPS (Application-Layer Protocol Settings, 0xfe0d) 数据。
-    /// Chrome 使用，Firefox/Safari 不使用（传空切片跳过）。
+    /// ALPS 协议标识（原始 ALPN token，如 `b"h2"`——**不是** length-prefixed
+    /// ALPN 列表 `b"\x02h2"`）。Chrome/Edge/QQ 使用，Firefox/Safari 传空切片跳过。
     pub(crate) alps: &'static [u8],
+    /// ALPS 扩展码点：`true` = 新码点 0x44cd（Chrome 133），`false` = 旧 0x4469。
+    pub(crate) alps_new_codepoint: bool,
+    /// ECH GREASE（`SSL_set_enable_ech_grease`）：Go uTLS Chrome/Firefox profile
+    /// 在无真实 ECH 配置时发 GREASE ECH；Safari/Edge/360/QQ 不发。
+    pub(crate) ech_grease: bool,
 }
 
 // ============================================================
@@ -170,33 +213,40 @@ const CHROME_133_ALPN: &[u8] = b"\x02h2\x08http/1.1";
 /// 现在补回真 MLKEM768 key share 后 server 选 X25519 仍工作（xtls/reality 容忍）。
 const CHROME_133_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519_MLKEM768, KeyShare::X25519];
 
-/// Chrome 133 ALPS 数据（h2）。
-const CHROME_133_ALPS: &[u8] = b"\x02h2";
+/// Chrome 133 ALPS 协议 token（`h2`，原始 ALPN token 而非 length-prefixed 列表）。
+const CHROME_133_ALPS: &[u8] = b"h2";
 
-/// Chrome 133 extension permutation 顺序。
-/// 参考 Go uTLS HelloChrome_120 + BoringSSL extension IDs。
+/// 指纹段公共前缀（Go uTLS Chrome 120/131/133 共有扩展顺序，除 ALPS 码点与
+/// Chrome 120 的 padding 外一致）。Go 侧 `ShuffleChromeTLSExtensions` 会打乱
+/// 非 invariant 项；pinned BTLS 的静态前缀表达不了该分布（gh #748 缺口）。
+fn chrome_ext_perm(alps: btls::ssl::ExtensionType, padding: bool) -> Vec<btls::ssl::ExtensionType> {
+    let mut v = vec![
+        ext::SNI,
+        ext::EXTENDED_MASTER_SECRET,
+        ext::RENEGOTIATION_INFO,
+        ext::SUPPORTED_GROUPS,
+        ext::EC_POINT_FORMATS,
+        ext::SESSION_TICKET,
+        ext::ALPN,
+        ext::STATUS_REQUEST,
+        ext::SIGNATURE_ALGORITHMS,
+        ext::CERTIFICATE_TIMESTAMP,
+        ext::KEY_SHARE,
+        ext::PSK_KEY_EXCHANGE_MODES,
+        ext::SUPPORTED_VERSIONS,
+        ext::CERT_COMPRESSION,
+        alps,
+        ext::ENCRYPTED_CLIENT_HELLO, // ECH GREASE
+    ];
+    if padding {
+        v.push(ext::PADDING);
+    }
+    v
+}
+
+/// Chrome 133 extension permutation 顺序（Go uTLS HelloChrome_133）。
 fn chrome_133_ext_perm() -> Vec<btls::ssl::ExtensionType> {
-    vec![
-        btls::ssl::ExtensionType::from(0x0000), // SSL_EXT_tls_supported_versions
-        btls::ssl::ExtensionType::from(0x0033), // SSL_EXT_tls_key_share
-        btls::ssl::ExtensionType::from(0x0010), // SSL_EXT_tls_alpn
-        btls::ssl::ExtensionType::from(0x000d), // SSL_EXT_tls_signature_algorithms
-        btls::ssl::ExtensionType::from(0x0038), // SSL_EXT_tls_supported_groups
-        btls::ssl::ExtensionType::from(0x0005), // SSL_EXT_tls_status_request
-        btls::ssl::ExtensionType::from(0x0012), // SSL_EXT_tls_signed_cert_timestamp
-        btls::ssl::ExtensionType::from(0x002b), // SSL_EXT_tls_compress_certificate
-        btls::ssl::ExtensionType::from(0x0039), // SSL_EXT_tls_pre_shared_key
-        btls::ssl::ExtensionType::from(0x002d), // SSL_EXT_tls_psk_key_exchange_modes
-        btls::ssl::ExtensionType::from(0x0017), // SSL_EXT_tls_extended_master_secret
-        btls::ssl::ExtensionType::from(0x0023), // SSL_EXT_tls_session_ticket
-        btls::ssl::ExtensionType::from(0x000b), // SSL_EXT_tls_ec_point_formats
-        btls::ssl::ExtensionType::from(0xff01), // SSL_EXT_tls_renegotiation_info
-        btls::ssl::ExtensionType::from(0x001b), // SSL_EXT_tls_record_size_limit
-        btls::ssl::ExtensionType::from(0x0015), // SSL_EXT_tls_padding
-        btls::ssl::ExtensionType::from(0xfe0d), // SSL_EXT_tls_application_settings
-        btls::ssl::ExtensionType::from(0x0044), // SSL_EXT_tls_delegated_credentials
-        btls::ssl::ExtensionType::from(0x003a), // SSL_EXT_tls_encrypted_client_hello
-    ]
+    chrome_ext_perm(ext::APPLICATION_SETTINGS, false)
 }
 
 /// 构建带 Chrome 133 指纹的 SslConnector。
@@ -224,6 +274,8 @@ fn chrome_133_connector_alpn(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
+    // 保留 Go 侧 TLS 1.3 cipher 偏好顺序（须在 set_cipher_list 之前调用）。
+    builder.set_preserve_tls13_cipher_list(true);
     builder.set_cipher_list(CHROME_133_CIPHER_LIST).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(CHROME_133_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(CHROME_133_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
@@ -235,14 +287,13 @@ fn chrome_133_connector_alpn(
     builder
         .set_extension_permutation(&chrome_133_ext_perm())
         .map_err(|e| io::Error::other(e.to_string()))?;
-    builder.set_record_size_limit(0x4001);
-    builder
-        .set_delegated_credentials(CHROME_133_SIGALGS)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    // Go HelloChrome_133 不含 record_size_limit / delegated_credentials（gh #748）：
+    // 不再启用真实 enforcement API，避免给 ClientHello 加不存在的扩展。
     // PQ key share (X25519MLKEM768) 通过 set_curves_list 中的组顺序自动生成。
     // Chrome 133+ 将 PQ 组排在首位以启用 post-quantum TLS.
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
+    enable_status_and_sct(&mut builder);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -272,29 +323,9 @@ const CHROME_131_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519_MLKEM768, KeyShare
 /// Chrome 131 ALPS 数据（h2，与 Chrome 133 相同）。
 const CHROME_131_ALPS: &[u8] = CHROME_133_ALPS;
 
-/// Chrome 131 extension permutation 顺序。
-/// 与 Chrome 133 的差异：无 delegated_credentials (0x0044)，无 record_size_limit (0x001b)。
-/// Chrome 131 有 ECH (0x003a) 和 ApplicationSettings (0xfe0d)。
+/// Chrome 131 extension permutation 顺序（Go uTLS HelloChrome_131）：旧 ALPS 码点。
 fn chrome_131_ext_perm() -> Vec<btls::ssl::ExtensionType> {
-    vec![
-        btls::ssl::ExtensionType::from(0x0000), // supported_versions
-        btls::ssl::ExtensionType::from(0x0033), // key_share
-        btls::ssl::ExtensionType::from(0x0010), // alpn
-        btls::ssl::ExtensionType::from(0x000d), // signature_algorithms
-        btls::ssl::ExtensionType::from(0x0038), // supported_groups
-        btls::ssl::ExtensionType::from(0x0005), // status_request
-        btls::ssl::ExtensionType::from(0x0012), // signed_cert_timestamp
-        btls::ssl::ExtensionType::from(0x002b), // compress_certificate
-        btls::ssl::ExtensionType::from(0x0039), // pre_shared_key
-        btls::ssl::ExtensionType::from(0x002d), // psk_key_exchange_modes
-        btls::ssl::ExtensionType::from(0x0017), // extended_master_secret
-        btls::ssl::ExtensionType::from(0x0023), // session_ticket
-        btls::ssl::ExtensionType::from(0x000b), // ec_point_formats
-        btls::ssl::ExtensionType::from(0xff01), // renegotiation_info
-        btls::ssl::ExtensionType::from(0x0015), // padding
-        btls::ssl::ExtensionType::from(0xfe0d), // application_settings
-        btls::ssl::ExtensionType::from(0x003a), // encrypted_client_hello
-    ]
+    chrome_ext_perm(ext::APPLICATION_SETTINGS_OLD, false)
 }
 
 /// 构建带 Chrome 131 指纹的 SslConnector。
@@ -306,6 +337,7 @@ fn chrome_131_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
+    builder.set_preserve_tls13_cipher_list(true);
     builder.set_cipher_list(CHROME_131_CIPHER_LIST).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(CHROME_131_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(CHROME_131_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
@@ -318,6 +350,7 @@ fn chrome_131_connector(
     // Chrome 131 无 record_size_limit / delegated_credentials
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
+    enable_status_and_sct(&mut builder);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -329,28 +362,52 @@ fn chrome_131_connector(
 // Chrome 120 指纹配置
 // ============================================================
 
+/// Chrome 120 cipher/sigalgs 与 Chrome 131 相同。
+const CHROME_120_CIPHER_LIST: &str = CHROME_131_CIPHER_LIST;
+const CHROME_120_SIGALGS: &str = CHROME_131_SIGALGS;
+
+/// Chrome 120 supported groups：无 ML-KEM（`GREASE, X25519, P-256, P-384`）。
+const CHROME_120_CURVES: &str = "X25519:P-256:P-384";
+
+/// Chrome 120 ALPN（与 Chrome 131 相同）。
+const CHROME_120_ALPN: &[u8] = CHROME_131_ALPN;
+
 /// Chrome 120 key shares（仅 X25519，无 PQ）。
 const CHROME_120_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519];
 
-/// Chrome 120 ALPS 数据（h2，与 Chrome 133 相同）。
+/// Chrome 120 ALPS 协议 token（h2，旧码点）。
 const CHROME_120_ALPS: &[u8] = CHROME_133_ALPS;
 
-/// Chrome 120 extension permutation 顺序。
-/// 与 Chrome 131 相同：无 record_size_limit，无 delegated_credentials。
-/// 有 ECH (0x003a) 和 ApplicationSettings (0xfe0d)。
-#[cfg(test)]
-#[allow(dead_code)] // Chrome 指纹模板对齐保留
+/// Chrome 120 extension permutation 顺序（Go uTLS HelloChrome_120）：旧 ALPS + padding。
 fn chrome_120_ext_perm() -> Vec<btls::ssl::ExtensionType> {
-    chrome_131_ext_perm()
+    chrome_ext_perm(ext::APPLICATION_SETTINGS_OLD, true)
 }
 
-/// 构建带 Chrome 120 指纹的 SslConnector。
-/// 与 Chrome 131 相同（cipher/sigalgs/ext_perm 一致）。
+/// 构建带 Chrome 120 指纹的 SslConnector（独立 profile：无 MLKEM768）。
 fn chrome_120_connector(
     keylog: Option<&KeylogSink>,
     session_key: Option<&str>,
 ) -> io::Result<SslConnector> {
-    chrome_131_connector(keylog, session_key)
+    let mut builder =
+        SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
+
+    builder.set_preserve_tls13_cipher_list(true);
+    builder.set_cipher_list(CHROME_120_CIPHER_LIST).map_err(|e| io::Error::other(e.to_string()))?;
+    builder.set_sigalgs_list(CHROME_120_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
+    builder.set_curves_list(CHROME_120_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
+    builder.set_alpn_protos(CHROME_120_ALPN).map_err(|e| io::Error::other(e.to_string()))?;
+    builder.set_grease_enabled(true);
+    builder.set_permute_extensions(true);
+    builder
+        .set_extension_permutation(&chrome_120_ext_perm())
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    enable_status_and_sct(&mut builder);
+    builder.set_verify(btls::ssl::SslVerifyMode::NONE);
+    install_session_cache_hook(&mut builder, session_key);
+    install_keylog(&mut builder, keylog);
+
+    Ok(builder.build())
 }
 
 // ============================================================
@@ -418,25 +475,26 @@ const FIREFOX_148_KEY_SHARES: &[KeyShare] =
 /// Firefox 148 不使用 ALPS。
 const FIREFOX_148_ALPS: &[u8] = &[];
 
-/// Firefox 148 extension permutation 顺序。
+/// Firefox 148 extension permutation 顺序（Go uTLS HelloFirefox_148 显式序）。
+/// 无 session_ticket / padding / PSK；含 fake DC (0x0022) + fake RSL (0x001c) +
+/// ECH GREASE (0xfe0d)。
 fn firefox_148_ext_perm() -> Vec<btls::ssl::ExtensionType> {
     vec![
-        btls::ssl::ExtensionType::from(0x0000), // supported_versions
-        btls::ssl::ExtensionType::from(0x001b), // record_size_limit
-        btls::ssl::ExtensionType::from(0x0033), // key_share
-        btls::ssl::ExtensionType::from(0x002b), // compress_certificate
-        btls::ssl::ExtensionType::from(0x000d), // signature_algorithms
-        btls::ssl::ExtensionType::from(0x0012), // signed_cert_timestamp
-        btls::ssl::ExtensionType::from(0x000b), // ec_point_formats
-        btls::ssl::ExtensionType::from(0x0015), // padding
-        btls::ssl::ExtensionType::from(0x0017), // extended_master_secret
-        btls::ssl::ExtensionType::from(0x0023), // session_ticket
-        btls::ssl::ExtensionType::from(0x002d), // psk_key_exchange_modes
-        btls::ssl::ExtensionType::from(0x001c), // ALPS (Firefox 也发)
-        btls::ssl::ExtensionType::from(0x001d), // ? (0x001d)
-        btls::ssl::ExtensionType::from(0x0029), // ? (0x0029)
-        btls::ssl::ExtensionType::from(0x002a), // ? (0x002a)
-        btls::ssl::ExtensionType::from(0xfe0d), // application_settings
+        ext::SNI,
+        ext::EXTENDED_MASTER_SECRET,
+        ext::RENEGOTIATION_INFO,
+        ext::SUPPORTED_GROUPS,
+        ext::EC_POINT_FORMATS,
+        ext::ALPN,
+        ext::STATUS_REQUEST,
+        ext::DELEGATED_CREDENTIAL,
+        ext::CERTIFICATE_TIMESTAMP,
+        ext::KEY_SHARE,
+        ext::SUPPORTED_VERSIONS,
+        ext::SIGNATURE_ALGORITHMS,
+        ext::RECORD_SIZE_LIMIT,
+        ext::CERT_COMPRESSION,
+        ext::ENCRYPTED_CLIENT_HELLO,
     ]
 }
 
@@ -448,13 +506,20 @@ fn firefox_148_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
+    builder.set_preserve_tls13_cipher_list(true);
     builder
         .set_cipher_list(FIREFOX_148_CIPHER_LIST)
         .map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(FIREFOX_148_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(FIREFOX_148_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_alpn_protos(FIREFOX_148_ALPN).map_err(|e| io::Error::other(e.to_string()))?;
-    builder.set_grease_enabled(true);
+    // Go HelloFirefox_148 无 generic GREASE（无 GREASE cipher/group/version 值与两枚
+    // GREASE 扩展）；只有 ECH GREASE（per-connection `set_enable_ech_grease`）。
+    builder.set_grease_enabled(false);
+    // Go HelloFirefox_148 无 SessionTicket / PSKKeyExchangeModes 扩展：关票据与
+    // PSK-DHE-KE，避免 BoringSSL 默认补发 0x0023 / 0x002d（gh #748）。
+    let _ = builder
+        .set_options(btls::ssl::SslOptions::NO_TICKET | btls::ssl::SslOptions::NO_PSK_DHE_KE);
     builder.set_permute_extensions(true);
     builder
         .set_extension_permutation(&firefox_148_ext_perm())
@@ -462,6 +527,7 @@ fn firefox_148_connector(
     // Firefox 不使用 record_size_limit / delegated_credentials
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
+    enable_status_and_sct(&mut builder);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -492,9 +558,26 @@ const FIREFOX_120_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519, KeyShare::P256];
 /// Firefox 120 不使用 ALPS。
 const FIREFOX_120_ALPS: &[u8] = &[];
 
-/// Firefox 120 extension permutation 顺序（与 Firefox 148 相同）。
+/// Firefox 120 extension permutation 顺序（Go uTLS HelloFirefox_120）：
+/// 比 148 多 session_ticket + PSK modes，无 compress_certificate。
 fn firefox_120_ext_perm() -> Vec<btls::ssl::ExtensionType> {
-    firefox_148_ext_perm()
+    vec![
+        ext::SNI,
+        ext::EXTENDED_MASTER_SECRET,
+        ext::RENEGOTIATION_INFO,
+        ext::SUPPORTED_GROUPS,
+        ext::EC_POINT_FORMATS,
+        ext::SESSION_TICKET,
+        ext::ALPN,
+        ext::STATUS_REQUEST,
+        ext::DELEGATED_CREDENTIAL,
+        ext::KEY_SHARE,
+        ext::SUPPORTED_VERSIONS,
+        ext::SIGNATURE_ALGORITHMS,
+        ext::PSK_KEY_EXCHANGE_MODES,
+        ext::RECORD_SIZE_LIMIT,
+        ext::ENCRYPTED_CLIENT_HELLO,
+    ]
 }
 
 /// 构建带 Firefox 120 指纹的 SslConnector。
@@ -507,13 +590,15 @@ fn firefox_120_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
+    builder.set_preserve_tls13_cipher_list(true);
     builder
         .set_cipher_list(FIREFOX_120_CIPHER_LIST)
         .map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(FIREFOX_120_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(FIREFOX_120_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_alpn_protos(FIREFOX_120_ALPN).map_err(|e| io::Error::other(e.to_string()))?;
-    builder.set_grease_enabled(true);
+    // 同 Firefox 148：无 generic GREASE，只有 ECH GREASE。
+    builder.set_grease_enabled(false);
     builder.set_permute_extensions(true);
     builder
         .set_extension_permutation(&firefox_120_ext_perm())
@@ -521,6 +606,7 @@ fn firefox_120_connector(
     // Firefox 不使用 record_size_limit / delegated_credentials
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
+    enable_status_and_sct(&mut builder);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -588,9 +674,24 @@ const SAFARI_26_3_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519_MLKEM768, KeyShar
 /// Safari 26.3 不使用 ALPS。
 const SAFARI_26_3_ALPS: &[u8] = &[];
 
-/// Safari 26.3 extension permutation 顺序（与 Firefox 148 相同）。
+/// Safari 26.3 extension permutation 顺序（Go uTLS HelloSafari_26_3）：
+/// 有 generic GREASE、无 RSL/DC/session_ticket/ECH GREASE。
 fn safari_26_3_ext_perm() -> Vec<btls::ssl::ExtensionType> {
-    firefox_148_ext_perm()
+    vec![
+        ext::SNI,
+        ext::EXTENDED_MASTER_SECRET,
+        ext::RENEGOTIATION_INFO,
+        ext::SUPPORTED_GROUPS,
+        ext::EC_POINT_FORMATS,
+        ext::ALPN,
+        ext::STATUS_REQUEST,
+        ext::SIGNATURE_ALGORITHMS,
+        ext::CERTIFICATE_TIMESTAMP,
+        ext::KEY_SHARE,
+        ext::PSK_KEY_EXCHANGE_MODES,
+        ext::SUPPORTED_VERSIONS,
+        ext::CERT_COMPRESSION,
+    ]
 }
 
 /// 构建带 Safari 26.3 指纹的 SslConnector。
@@ -601,6 +702,7 @@ fn safari_26_3_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
+    builder.set_preserve_tls13_cipher_list(true);
     builder
         .set_cipher_list(SAFARI_26_3_CIPHER_LIST)
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -608,6 +710,8 @@ fn safari_26_3_connector(
     builder.set_curves_list(SAFARI_26_3_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_alpn_protos(SAFARI_26_3_ALPN).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_grease_enabled(true);
+    // Go HelloSafari_26_3 无 SessionTicketExtension（保留 PSK modes）：只关票据。
+    let _ = builder.set_options(btls::ssl::SslOptions::NO_TICKET);
     builder.set_permute_extensions(true);
     builder
         .set_extension_permutation(&safari_26_3_ext_perm())
@@ -615,6 +719,7 @@ fn safari_26_3_connector(
     // Safari 不使用 record_size_limit / delegated_credentials
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
+    enable_status_and_sct(&mut builder);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -677,27 +782,26 @@ const EDGE_106_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519];
 /// Edge 106 ALPS 数据（h2，与 Chrome 133 相同）。
 const EDGE_106_ALPS: &[u8] = CHROME_133_ALPS;
 
-/// Edge 106 extension permutation 顺序。
-/// Chrome 106 时代：无 record_size_limit，无 delegated_credentials，无 ECH。
-/// 有 ApplicationSettings (0xfe0d)。
+/// Edge 106 extension permutation 顺序（Go uTLS HelloEdge_106）：旧 ALPS + padding，
+/// 无 ECH / RSL / DC。
 fn edge_106_ext_perm() -> Vec<btls::ssl::ExtensionType> {
     vec![
-        btls::ssl::ExtensionType::from(0x0000), // supported_versions
-        btls::ssl::ExtensionType::from(0x0033), // key_share
-        btls::ssl::ExtensionType::from(0x0010), // alpn
-        btls::ssl::ExtensionType::from(0x000d), // signature_algorithms
-        btls::ssl::ExtensionType::from(0x0038), // supported_groups
-        btls::ssl::ExtensionType::from(0x0005), // status_request
-        btls::ssl::ExtensionType::from(0x0012), // signed_cert_timestamp
-        btls::ssl::ExtensionType::from(0x002b), // compress_certificate
-        btls::ssl::ExtensionType::from(0x0039), // pre_shared_key
-        btls::ssl::ExtensionType::from(0x002d), // psk_key_exchange_modes
-        btls::ssl::ExtensionType::from(0x0017), // extended_master_secret
-        btls::ssl::ExtensionType::from(0x0023), // session_ticket
-        btls::ssl::ExtensionType::from(0x000b), // ec_point_formats
-        btls::ssl::ExtensionType::from(0xff01), // renegotiation_info
-        btls::ssl::ExtensionType::from(0x0015), // padding
-        btls::ssl::ExtensionType::from(0xfe0d), // application_settings
+        ext::SNI,
+        ext::EXTENDED_MASTER_SECRET,
+        ext::RENEGOTIATION_INFO,
+        ext::SUPPORTED_GROUPS,
+        ext::EC_POINT_FORMATS,
+        ext::SESSION_TICKET,
+        ext::ALPN,
+        ext::STATUS_REQUEST,
+        ext::SIGNATURE_ALGORITHMS,
+        ext::CERTIFICATE_TIMESTAMP,
+        ext::KEY_SHARE,
+        ext::PSK_KEY_EXCHANGE_MODES,
+        ext::SUPPORTED_VERSIONS,
+        ext::CERT_COMPRESSION,
+        ext::APPLICATION_SETTINGS_OLD,
+        ext::PADDING,
     ]
 }
 
@@ -710,6 +814,7 @@ fn edge_106_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
+    builder.set_preserve_tls13_cipher_list(true);
     builder.set_cipher_list(EDGE_106_CIPHER_LIST).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(EDGE_106_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(EDGE_106_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
@@ -722,6 +827,7 @@ fn edge_106_connector(
     // Edge 106 无 record_size_limit / delegated_credentials / ECH
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
+    enable_status_and_sct(&mut builder);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -751,26 +857,26 @@ const QIHOO_360_11_0_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519];
 /// 360 11.0 不使用 ALPS。
 const QIHOO_360_11_0_ALPS: &[u8] = &[];
 
-/// 360 11.0 extension permutation 顺序。
-/// Chrome-like 但无 ALPS/ECH/delegated_credentials/record_size_limit。
-/// 有 ChannelID (0x754f) 和 CompressCert (Brotli only)。
+/// 360 11.0 extension permutation 顺序（Go uTLS Hello360_11_0）：无 ALPS/ECH，
+/// 含当前 FakeChannelID 0x7550（非旧 0x754f）与 padding。
 fn qihoo_360_11_0_ext_perm() -> Vec<btls::ssl::ExtensionType> {
     vec![
-        btls::ssl::ExtensionType::from(0x0000), // supported_versions
-        btls::ssl::ExtensionType::from(0x0033), // key_share
-        btls::ssl::ExtensionType::from(0x0010), // alpn
-        btls::ssl::ExtensionType::from(0x000d), // signature_algorithms
-        btls::ssl::ExtensionType::from(0x0038), // supported_groups
-        btls::ssl::ExtensionType::from(0x0005), // status_request
-        btls::ssl::ExtensionType::from(0x0012), // signed_cert_timestamp
-        btls::ssl::ExtensionType::from(0x002b), // compress_certificate
-        btls::ssl::ExtensionType::from(0x0039), // pre_shared_key
-        btls::ssl::ExtensionType::from(0x002d), // psk_key_exchange_modes
-        btls::ssl::ExtensionType::from(0x0017), // extended_master_secret
-        btls::ssl::ExtensionType::from(0x0023), // session_ticket
-        btls::ssl::ExtensionType::from(0x000b), // ec_point_formats
-        btls::ssl::ExtensionType::from(0xff01), // renegotiation_info
-        btls::ssl::ExtensionType::from(0x0015), // padding
+        ext::SNI,
+        ext::EXTENDED_MASTER_SECRET,
+        ext::RENEGOTIATION_INFO,
+        ext::SUPPORTED_GROUPS,
+        ext::EC_POINT_FORMATS,
+        ext::SESSION_TICKET,
+        ext::ALPN,
+        ext::STATUS_REQUEST,
+        ext::SIGNATURE_ALGORITHMS,
+        ext::CERTIFICATE_TIMESTAMP,
+        ext::CHANNEL_ID,
+        ext::KEY_SHARE,
+        ext::PSK_KEY_EXCHANGE_MODES,
+        ext::SUPPORTED_VERSIONS,
+        ext::CERT_COMPRESSION,
+        ext::PADDING,
     ]
 }
 
@@ -783,6 +889,7 @@ fn qihoo_360_11_0_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
+    builder.set_preserve_tls13_cipher_list(true);
     builder
         .set_cipher_list(QIHOO_360_11_0_CIPHER_LIST)
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -799,6 +906,7 @@ fn qihoo_360_11_0_connector(
     // 360 无 record_size_limit / delegated_credentials / ECH / ALPS
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
+    enable_status_and_sct(&mut builder);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -850,29 +958,29 @@ const QQ_11_1_ALPN: &[u8] = b"\x02h2\x08http/1.1";
 /// QQ 11.1 key shares（仅 X25519）。
 const QQ_11_1_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519];
 
-/// QQ 11.1 ALPS 数据（h2）。
-const QQ_11_1_ALPS: &[u8] = b"\x02h2";
+/// QQ 11.1 ALPS 协议 token（h2，旧码点）。
+const QQ_11_1_ALPS: &[u8] = b"h2";
 
-/// QQ 11.1 extension permutation 顺序。
-/// Chrome-like，有 ApplicationSettings (0xfe0d)，无 ECH/delegated_credentials/record_size_limit。
+/// QQ 11.1 extension permutation 顺序（Go uTLS HelloQQ_11_1）：旧 ALPS + padding，
+/// 无 ECH / RSL / DC。
 fn qq_11_1_ext_perm() -> Vec<btls::ssl::ExtensionType> {
     vec![
-        btls::ssl::ExtensionType::from(0x0000), // supported_versions
-        btls::ssl::ExtensionType::from(0x0033), // key_share
-        btls::ssl::ExtensionType::from(0x0010), // alpn
-        btls::ssl::ExtensionType::from(0x000d), // signature_algorithms
-        btls::ssl::ExtensionType::from(0x0038), // supported_groups
-        btls::ssl::ExtensionType::from(0x0005), // status_request
-        btls::ssl::ExtensionType::from(0x0012), // signed_cert_timestamp
-        btls::ssl::ExtensionType::from(0x002b), // compress_certificate
-        btls::ssl::ExtensionType::from(0x0039), // pre_shared_key
-        btls::ssl::ExtensionType::from(0x002d), // psk_key_exchange_modes
-        btls::ssl::ExtensionType::from(0x0017), // extended_master_secret
-        btls::ssl::ExtensionType::from(0x0023), // session_ticket
-        btls::ssl::ExtensionType::from(0x000b), // ec_point_formats
-        btls::ssl::ExtensionType::from(0xff01), // renegotiation_info
-        btls::ssl::ExtensionType::from(0x0015), // padding
-        btls::ssl::ExtensionType::from(0xfe0d), // application_settings
+        ext::SNI,
+        ext::EXTENDED_MASTER_SECRET,
+        ext::RENEGOTIATION_INFO,
+        ext::SUPPORTED_GROUPS,
+        ext::EC_POINT_FORMATS,
+        ext::SESSION_TICKET,
+        ext::ALPN,
+        ext::STATUS_REQUEST,
+        ext::SIGNATURE_ALGORITHMS,
+        ext::CERTIFICATE_TIMESTAMP,
+        ext::KEY_SHARE,
+        ext::PSK_KEY_EXCHANGE_MODES,
+        ext::SUPPORTED_VERSIONS,
+        ext::CERT_COMPRESSION,
+        ext::APPLICATION_SETTINGS_OLD,
+        ext::PADDING,
     ]
 }
 
@@ -885,6 +993,7 @@ fn qq_11_1_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
+    builder.set_preserve_tls13_cipher_list(true);
     builder.set_cipher_list(QQ_11_1_CIPHER_LIST).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(QQ_11_1_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(QQ_11_1_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
@@ -897,6 +1006,7 @@ fn qq_11_1_connector(
     // QQ 无 record_size_limit / delegated_credentials / ECH
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
+    enable_status_and_sct(&mut builder);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -1167,6 +1277,8 @@ fn build_fingerprint_config(
                 connector: c,
                 key_shares: CHROME_133_KEY_SHARES,
                 alps: if no_alpn { b"" } else { CHROME_133_ALPS },
+                alps_new_codepoint: true,
+                ech_grease: true,
             })
         },
         Fingerprint::HelloChrome131 => {
@@ -1174,6 +1286,8 @@ fn build_fingerprint_config(
                 connector: c,
                 key_shares: CHROME_131_KEY_SHARES,
                 alps: CHROME_131_ALPS,
+                alps_new_codepoint: false,
+                ech_grease: true,
             })
         },
         Fingerprint::HelloChrome120 => {
@@ -1181,6 +1295,8 @@ fn build_fingerprint_config(
                 connector: c,
                 key_shares: CHROME_120_KEY_SHARES,
                 alps: CHROME_120_ALPS,
+                alps_new_codepoint: false,
+                ech_grease: true,
             })
         },
         Fingerprint::Firefox | Fingerprint::HelloFirefox148 => {
@@ -1188,6 +1304,8 @@ fn build_fingerprint_config(
                 connector: c,
                 key_shares: FIREFOX_148_KEY_SHARES,
                 alps: FIREFOX_148_ALPS,
+                alps_new_codepoint: false,
+                ech_grease: true,
             })
         },
         Fingerprint::HelloFirefox120 => {
@@ -1195,6 +1313,8 @@ fn build_fingerprint_config(
                 connector: c,
                 key_shares: FIREFOX_120_KEY_SHARES,
                 alps: FIREFOX_120_ALPS,
+                alps_new_codepoint: false,
+                ech_grease: true,
             })
         },
         Fingerprint::Safari | Fingerprint::HelloSafari26_3 => {
@@ -1202,28 +1322,42 @@ fn build_fingerprint_config(
                 connector: c,
                 key_shares: SAFARI_26_3_KEY_SHARES,
                 alps: SAFARI_26_3_ALPS,
+                alps_new_codepoint: false,
+                ech_grease: false,
             })
         },
-        Fingerprint::HelloIos13 => safari_26_3_connector(keylog, session_key).map(|c| {
-            FingerprintConfig { connector: c, key_shares: IOS_13_KEY_SHARES, alps: IOS_13_ALPS }
-        }),
+        Fingerprint::HelloIos13 => {
+            safari_26_3_connector(keylog, session_key).map(|c| FingerprintConfig {
+                connector: c,
+                key_shares: IOS_13_KEY_SHARES,
+                alps: IOS_13_ALPS,
+                alps_new_codepoint: false,
+                ech_grease: false,
+            })
+        },
         Fingerprint::Ios | Fingerprint::HelloIos14 => safari_26_3_connector(keylog, session_key)
             .map(|c| FingerprintConfig {
                 connector: c,
                 key_shares: IOS_14_KEY_SHARES,
                 alps: IOS_14_ALPS,
+                alps_new_codepoint: false,
+                ech_grease: false,
             }),
         Fingerprint::Edge | Fingerprint::HelloEdge106 => edge_106_connector(keylog, session_key)
             .map(|c| FingerprintConfig {
                 connector: c,
                 key_shares: EDGE_106_KEY_SHARES,
                 alps: EDGE_106_ALPS,
+                alps_new_codepoint: false,
+                ech_grease: false,
             }),
         Fingerprint::Qihoo360 | Fingerprint::Hello360_11_0 => {
             qihoo_360_11_0_connector(keylog, session_key).map(|c| FingerprintConfig {
                 connector: c,
                 key_shares: QIHOO_360_11_0_KEY_SHARES,
                 alps: QIHOO_360_11_0_ALPS,
+                alps_new_codepoint: false,
+                ech_grease: false,
             })
         },
         Fingerprint::Qq | Fingerprint::HelloQq_11_1 => {
@@ -1231,12 +1365,66 @@ fn build_fingerprint_config(
                 connector: c,
                 key_shares: QQ_11_1_KEY_SHARES,
                 alps: QQ_11_1_ALPS,
+                alps_new_codepoint: false,
+                ech_grease: false,
             })
         },
         // 穷尽性由 effective_fingerprint 保证（测试锁死），此处不可达；
         // 显式失败优于悄悄吞。
         other => unreachable!("unmapped effective fingerprint {other:?}"),
     }
+}
+
+/// `wire`（ALPN length-prefixed 列表）是否含协议 token `token`。
+fn alpn_wire_contains(wire: &[u8], token: &[u8]) -> bool {
+    let mut rest = wire;
+    while let Some((&len, tail)) = rest.split_first() {
+        let len = usize::from(len);
+        if len == 0 || tail.len() < len {
+            return false;
+        }
+        let (proto, next) = tail.split_at(len);
+        if proto == token {
+            return true;
+        }
+        rest = next;
+    }
+    false
+}
+
+/// 逐连接指纹参数（GH #748）：key shares、ALPN 覆盖、ALPS（token + 码点）、
+/// 真实 ECH / ECH GREASE。`connect_with_alpn` 与 wire 捕获测试共用此单点。
+fn configure_connection_ssl(
+    ssl: &mut btls::ssl::Ssl,
+    fp_config: &FingerprintConfig,
+    alpn_wire: Option<&[u8]>,
+    ech_config_list: Option<&str>,
+) -> io::Result<()> {
+    use crate::ech::ApplyEch as _;
+
+    ssl.set_client_key_shares(fp_config.key_shares).map_err(|e| io::Error::other(e.to_string()))?;
+    // ALPN 覆盖（md5i ws/httpupgrade）：SSL_set_alpn_protos 覆盖连接器模板的 ALPN
+    //（BoringSSL per-SSL 优先于 per-CTX）。
+    if let Some(alpn) = alpn_wire {
+        ssl.set_alpn_protos(alpn).map_err(|e| io::Error::other(e.to_string()))?;
+    }
+    // ALPS 跟随最终 ALPN：覆盖后不含 h2 就不再宣告 h2 ALPS（gh #748）。
+    let h2_offered = match alpn_wire {
+        Some(wire) => alpn_wire_contains(wire, b"h2"),
+        None => !fp_config.alps.is_empty(),
+    };
+    if !fp_config.alps.is_empty() && h2_offered {
+        ssl.add_application_settings(fp_config.alps)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        ssl.set_alps_use_new_codepoint(fp_config.alps_new_codepoint);
+    }
+    // 真实 ECH 与 ECH GREASE 互斥：配置了真实 ECH 就不发 GREASE。
+    if let Some(list) = ech_config_list {
+        ssl.apply_ech(&[], list).map_err(|e| io::Error::other(e.to_string()))?;
+    } else if fp_config.ech_grease {
+        ssl.set_enable_ech_grease(true);
+    }
+    Ok(())
 }
 
 // ============================================================
@@ -1488,8 +1676,6 @@ impl<S: Connection + Unpin> BtlsConn<S> {
         enable_session_resumption: bool,
         keylog: Option<&KeylogSink>,
     ) -> io::Result<Self> {
-        use crate::ech::ApplyEch;
-
         // 会话缓存键 = 真实目标权威 + SNI + ALPN + 指纹 + 策略摘要（GH #208）。
         // 端口/策略进入键 ⇒ 同 SNI 不同目的地的 ticket 不互相投递。对端地址
         // 不可知时用占位（只与同样不可知的共享）。
@@ -1540,22 +1726,8 @@ impl<S: Connection + Unpin> BtlsConn<S> {
         let early_data_armed = early_data && session_set;
         let offered_early_data = early_data_armed;
 
-        // per-connection 配置：key shares 和 ALPS 按指纹不同
-        ssl.set_client_key_shares(fp_config.key_shares)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        if !fp_config.alps.is_empty() {
-            ssl.add_application_settings(fp_config.alps)
-                .map_err(|e| io::Error::other(e.to_string()))?;
-        }
-        // ALPN 覆盖（md5i ws/httpupgrade）：SSL_set_alpn_protos 覆盖连接器
-        // 模板的 ALPN（BoringSSL per-SSL 优先于 per-CTX）。指纹其余形态不变。
-        if let Some(alpn) = alpn_wire {
-            ssl.set_alpn_protos(alpn).map_err(|e| io::Error::other(e.to_string()))?;
-        }
-        // ECH（加密 ClientHello）：握手前设置 config list
-        if let Some(list) = ech_config_list {
-            ssl.apply_ech(&[], list).map_err(|e| io::Error::other(e.to_string()))?;
-        }
+        // per-connection 配置：key shares / ALPN / ALPS / ECH 按指纹不同
+        configure_connection_ssl(&mut ssl, &fp_config, alpn_wire, ech_config_list)?;
         debug!(
             target: "xray_tls::btls",
             fingerprint = ?fingerprint,
@@ -2459,5 +2631,278 @@ mod tests {
                 warm[N / 2],
             );
         }
+    }
+
+    /// GH #748：命名常量必须等于 IANA / BoringSSL 注册 wire ID（防 fork 定义漂移）。
+    #[test]
+    fn extension_type_constants_match_wire_ids() {
+        use btls::ssl::ExtensionType as E;
+        let table: &[(E, u16, &str)] = &[
+            (ext::SNI, 0x0000, "server_name"),
+            (ext::STATUS_REQUEST, 0x0005, "status_request"),
+            (ext::SUPPORTED_GROUPS, 0x000a, "supported_groups"),
+            (ext::EC_POINT_FORMATS, 0x000b, "ec_point_formats"),
+            (ext::SIGNATURE_ALGORITHMS, 0x000d, "signature_algorithms"),
+            (ext::ALPN, 0x0010, "alpn"),
+            (ext::CERTIFICATE_TIMESTAMP, 0x0012, "signed_certificate_timestamp"),
+            (ext::PADDING, 0x0015, "padding"),
+            (ext::EXTENDED_MASTER_SECRET, 0x0017, "extended_master_secret"),
+            (ext::CERT_COMPRESSION, 0x001b, "compress_certificate"),
+            (ext::RECORD_SIZE_LIMIT, 0x001c, "record_size_limit"),
+            (ext::DELEGATED_CREDENTIAL, 0x0022, "delegated_credentials"),
+            (ext::SESSION_TICKET, 0x0023, "session_ticket"),
+            (E::PRE_SHARED_KEY, 0x0029, "pre_shared_key"),
+            (E::EARLY_DATA, 0x002a, "early_data"),
+            (ext::SUPPORTED_VERSIONS, 0x002b, "supported_versions"),
+            (ext::PSK_KEY_EXCHANGE_MODES, 0x002d, "psk_key_exchange_modes"),
+            (ext::KEY_SHARE, 0x0033, "key_share"),
+            (ext::APPLICATION_SETTINGS_OLD, 0x4469, "application_settings_old"),
+            (ext::APPLICATION_SETTINGS, 0x44cd, "application_settings"),
+            (ext::CHANNEL_ID, 0x7550, "channel_id"),
+            (ext::ENCRYPTED_CLIENT_HELLO, 0xfe0d, "encrypted_client_hello"),
+            (ext::RENEGOTIATION_INFO, 0xff01, "renegotiation_info"),
+        ];
+        for &(got, wire, name) in table {
+            assert_eq!(got, E::from(wire), "{name} must be wire 0x{wire:04x}");
+        }
+    }
+
+    /// GH #748：每个 profile 的扩展阵列只用已注册 ID、无重复，且 profile 集差异
+    /// 与 Go uTLS 源一致（Firefox/Safari 不再共用 Chrome/Firefox 阵列）。
+    #[test]
+    fn profile_extension_permutations_match_go_spec() {
+        use btls::ssl::ExtensionType as E;
+
+        let profiles: &[(&str, Vec<E>)] = &[
+            ("chrome133", chrome_133_ext_perm()),
+            ("chrome131", chrome_131_ext_perm()),
+            ("chrome120", chrome_120_ext_perm()),
+            ("firefox148", firefox_148_ext_perm()),
+            ("firefox120", firefox_120_ext_perm()),
+            ("safari26_3", safari_26_3_ext_perm()),
+            ("edge106", edge_106_ext_perm()),
+            ("360_11_0", qihoo_360_11_0_ext_perm()),
+            ("qq11_1", qq_11_1_ext_perm()),
+        ];
+        let registered = [
+            E::SERVER_NAME,
+            E::STATUS_REQUEST,
+            E::SUPPORTED_GROUPS,
+            E::EC_POINT_FORMATS,
+            E::SIGNATURE_ALGORITHMS,
+            E::APPLICATION_LAYER_PROTOCOL_NEGOTIATION,
+            E::CERTIFICATE_TIMESTAMP,
+            E::PADDING,
+            E::EXTENDED_MASTER_SECRET,
+            E::CERT_COMPRESSION,
+            E::RECORD_SIZE_LIMIT,
+            E::DELEGATED_CREDENTIAL,
+            E::SESSION_TICKET,
+            E::SUPPORTED_VERSIONS,
+            E::PSK_KEY_EXCHANGE_MODES,
+            E::KEY_SHARE,
+            E::RENEGOTIATE,
+            E::APPLICATION_SETTINGS,
+            E::APPLICATION_SETTINGS_OLD,
+            E::ENCRYPTED_CLIENT_HELLO,
+            E::CHANNEL_ID,
+        ];
+        // 旧阵列的错 ID（gh #748 审计表）不得再出现在任何 profile。
+        let bogus =
+            [E::from(0x0038), E::from(0x0039), E::from(0x003a), E::from(0x0044), E::from(0x001d)];
+        for (name, ids) in profiles {
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                assert!(registered.contains(id), "{name}: unregistered extension id in array");
+                assert!(seen.insert(*id), "{name}: duplicate extension id in array");
+                assert!(!bogus.contains(id), "{name}: legacy bogus id in array: {id:?}");
+            }
+        }
+
+        // Chrome 133：新 ALPS 码点；无 RSL / DC（Go HelloChrome_133 不含）。
+        let c133 = chrome_133_ext_perm();
+        assert!(c133.contains(&ext::APPLICATION_SETTINGS));
+        assert!(!c133.contains(&ext::APPLICATION_SETTINGS_OLD));
+        assert!(!c133.contains(&ext::RECORD_SIZE_LIMIT));
+        assert!(!c133.contains(&ext::DELEGATED_CREDENTIAL));
+        assert!(!c133.contains(&ext::PADDING));
+
+        // Chrome 131/120：旧 ALPS；120 独有 padding。
+        let c131 = chrome_131_ext_perm();
+        assert!(c131.contains(&ext::APPLICATION_SETTINGS_OLD));
+        assert!(!c131.contains(&ext::PADDING));
+        let c120 = chrome_120_ext_perm();
+        assert!(c120.contains(&ext::APPLICATION_SETTINGS_OLD));
+        assert!(c120.contains(&ext::PADDING));
+
+        // Firefox 148：多 DC/RSL/ECH，无 session_ticket / padding。
+        let ff148 = firefox_148_ext_perm();
+        assert!(ff148.contains(&ext::DELEGATED_CREDENTIAL));
+        assert!(ff148.contains(&ext::RECORD_SIZE_LIMIT));
+        assert!(ff148.contains(&ext::ENCRYPTED_CLIENT_HELLO));
+        assert!(!ff148.contains(&ext::SESSION_TICKET));
+        assert!(!ff148.contains(&ext::PADDING));
+        assert!(ff148.contains(&ext::CERT_COMPRESSION));
+
+        // Firefox 120 是独立 list：session_ticket + PSK modes，无 cert_compression。
+        let ff120 = firefox_120_ext_perm();
+        assert!(ff120.contains(&ext::SESSION_TICKET));
+        assert!(ff120.contains(&ext::PSK_KEY_EXCHANGE_MODES));
+        assert!(!ff120.contains(&ext::CERT_COMPRESSION));
+        assert_ne!(ff120, ff148, "Firefox 120 must not alias Firefox 148");
+
+        // Safari 不得复用 Firefox 阵列：无 DC/RSL/session_ticket/ECH，无 ALPS。
+        let safari = safari_26_3_ext_perm();
+        assert_ne!(safari, ff148, "Safari must not alias Firefox 148");
+        assert!(!safari.contains(&ext::DELEGATED_CREDENTIAL));
+        assert!(!safari.contains(&ext::RECORD_SIZE_LIMIT));
+        assert!(!safari.contains(&ext::SESSION_TICKET));
+        assert!(!safari.contains(&ext::ENCRYPTED_CLIENT_HELLO));
+        assert!(!safari.contains(&ext::APPLICATION_SETTINGS_OLD));
+
+        // Edge/QQ：旧 ALPS + padding，无 ECH；360：FakeChannelID + padding，无 ALPS/ECH。
+        for ids in [edge_106_ext_perm(), qq_11_1_ext_perm()] {
+            assert!(ids.contains(&ext::APPLICATION_SETTINGS_OLD));
+            assert!(ids.contains(&ext::PADDING));
+            assert!(!ids.contains(&ext::ENCRYPTED_CLIENT_HELLO));
+        }
+        let q360 = qihoo_360_11_0_ext_perm();
+        assert!(q360.contains(&ext::CHANNEL_ID));
+        assert!(q360.contains(&ext::PADDING));
+        assert!(!q360.contains(&ext::APPLICATION_SETTINGS_OLD));
+        assert!(!q360.contains(&ext::ENCRYPTED_CLIENT_HELLO));
+    }
+
+    /// ALPN length-prefixed 列表解析：h2 存在性判定。
+    #[test]
+    fn alpn_wire_contains_h2() {
+        assert!(alpn_wire_contains(b"\x02h2\x08http/1.1", b"h2"));
+        assert!(!alpn_wire_contains(b"\x08http/1.1", b"h2"));
+        assert!(!alpn_wire_contains(b"", b"h2"));
+        assert!(!alpn_wire_contains(b"\x05h2", b"h2"), "truncated token must not match");
+    }
+
+    fn parse_client_hello_extensions(record: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        assert_eq!(record[0], 0x16, "TLS handshake record");
+        let rec_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+        let body = &record[5..5 + rec_len];
+        assert_eq!(body[0], 0x01, "ClientHello handshake type");
+        let hs_len = ((body[1] as usize) << 16) | ((body[2] as usize) << 8) | body[3] as usize;
+        let ch = &body[4..4 + hs_len];
+        let mut p = 2 + 32; // legacy_version + random
+        let sid_len = ch[p] as usize;
+        p += 1 + sid_len;
+        let cs_len = u16::from_be_bytes([ch[p], ch[p + 1]]) as usize;
+        p += 2 + cs_len;
+        let comp_len = ch[p] as usize;
+        p += 1 + comp_len;
+        let ext_len = u16::from_be_bytes([ch[p], ch[p + 1]]) as usize;
+        p += 2;
+        let mut exts = &ch[p..p + ext_len];
+        let mut out = Vec::new();
+        while exts.len() >= 4 {
+            let id = u16::from_be_bytes([exts[0], exts[1]]);
+            let len = u16::from_be_bytes([exts[2], exts[3]]) as usize;
+            out.push((id, exts[4..4 + len].to_vec()));
+            exts = &exts[4 + len..];
+        }
+        assert!(exts.is_empty(), "extension block must parse cleanly");
+        out
+    }
+
+    fn is_grease_id(id: u16) -> bool {
+        (id & 0x0f0f) == 0x0a0a && (id >> 8) == (id & 0xff)
+    }
+
+    /// 抓一条真实 ClientHello 首记录的扩展 (id, payload) 序列（服务端读完即关，
+    /// 握手必败属预期；捕获的 ClientHello 是完整 TLS record）。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试：loopback 抓包 reader 任务，只读一条 ClientHello 记录并随测试函数结束"
+    )]
+    async fn capture_client_hello(
+        fp: Fingerprint,
+        tag: &str,
+        alpn_wire: Option<&[u8]>,
+    ) -> Vec<(u16, Vec<u8>)> {
+        use tokio::io::AsyncReadExt as _;
+
+        let lsn = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = lsn.local_addr().expect("addr");
+        let reader = tokio::spawn(async move {
+            let (mut sock, _) = lsn.accept().await.expect("accept");
+            let mut record = vec![0u8; 5];
+            sock.read_exact(&mut record).await.expect("read record header");
+            let len = u16::from_be_bytes([record[3], record[4]]) as usize;
+            record.resize(5 + len, 0);
+            sock.read_exact(&mut record[5..]).await.expect("read record body");
+            record
+        });
+        let fp_config = connector_for_fingerprint(&fp, None, Some(tag)).expect("connector");
+        let mut cfg = fp_config.connector.configure().expect("configure");
+        cfg.set_verify_hostname(false);
+        let mut ssl = cfg.into_ssl("wire-capture.test").expect("ssl");
+        configure_connection_ssl(&mut ssl, &fp_config, alpn_wire, None).expect("per-conn ssl");
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let stream = xray_transport::connection::TcpConnection::new(tcp);
+        let mut pinned = Box::pin(TokioSslStream::new(ssl, stream).expect("tls stream"));
+        let _ = pinned.as_mut().connect().await;
+        let record = reader.await.expect("capture task");
+        parse_client_hello_extensions(&record)
+    }
+
+    /// GH #748 主证据：真实 btls ClientHello 字节里扩展 ID 与 profile 阵列一致
+    /// （无旧错 ID；ALPS token = `h2` 且码点按 profile；ALPS 跟随 ALPN 覆盖）。
+    #[tokio::test]
+    async fn client_hello_wire_extension_ids_match_profiles() {
+        // Firefox 148：显式序，无 generic GREASE / session_ticket / padding，含 ECH GREASE。
+        let ff = capture_client_hello(Fingerprint::HelloFirefox148, "wire-ff148", None).await;
+        let ff_ids: Vec<u16> = ff.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ff_ids,
+            vec![
+                0x0000, 0x0017, 0xff01, 0x000a, 0x000b, 0x0010, 0x0005, 0x0012, 0x0033, 0x002b,
+                0x000d, 0xfe0d,
+            ],
+            "Firefox148 emitted extension order (fake DC/RSL/compression not enabled by pinned btls)"
+        );
+        assert!(
+            !ff_ids.iter().any(|id| is_grease_id(*id)),
+            "Firefox148 must not emit generic GREASE"
+        );
+
+        // Chrome 133：旧错 ID 不得出现；ALPS 新码点 0x44cd payload = h2；ECH GREASE 在。
+        let c133 = capture_client_hello(Fingerprint::HelloChrome133, "wire-c133", None).await;
+        let c133_ids: Vec<u16> = c133.iter().map(|(id, _)| *id).collect();
+        for bogus in [0x0038u16, 0x0039, 0x003a, 0x0044, 0x001c, 0x0022] {
+            assert!(
+                !c133_ids.contains(&bogus),
+                "Chrome133 emitted legacy/bogus id 0x{bogus:04x}: {c133_ids:?}"
+            );
+        }
+        let alps = c133.iter().find(|(id, _)| *id == 0x44cd).expect("Chrome133 new ALPS 0x44cd");
+        assert_eq!(
+            alps.1,
+            vec![0x00, 0x03, 0x02, b'h', b'2'],
+            "ALPS protocol token must be raw \"h2\""
+        );
+        assert!(c133_ids.contains(&0xfe0d), "Chrome133 must emit ECH GREASE 0xfe0d");
+
+        // ALPN 覆盖为 http/1.1-only：ALPS 不再宣告（h2 不在最终 ALPN）。
+        let c133_h1 = capture_client_hello(
+            Fingerprint::HelloChrome133,
+            "wire-c133-h1",
+            Some(b"\x08http/1.1"),
+        )
+        .await;
+        let h1_ids: Vec<u16> = c133_h1.iter().map(|(id, _)| *id).collect();
+        assert!(!h1_ids.contains(&0x44cd), "ALPS must be dropped when ALPN has no h2");
+
+        // Safari：无 ALPS / ECH GREASE；Safari 阵列不再复用 Firefox。
+        let safari = capture_client_hello(Fingerprint::HelloSafari26_3, "wire-safari", None).await;
+        let safari_ids: Vec<u16> = safari.iter().map(|(id, _)| *id).collect();
+        assert!(!safari_ids.contains(&0x44cd) && !safari_ids.contains(&0x4469));
+        assert!(!safari_ids.contains(&0xfe0d), "Safari must not emit ECH GREASE");
+        assert!(safari_ids.iter().any(|id| is_grease_id(*id)), "Safari emits generic GREASE ext");
     }
 }

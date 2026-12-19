@@ -92,7 +92,7 @@ impl IndexMatcher for MphIndexMatcher {
 
     fn build(&mut self) -> Result<(), MatcherError> {
         // MPH 构建可能因空规则失败，忽略以保持兼容
-        let _ = self.mph.build();
+        super::matcher_groups::finish_mph_build(&mut self.mph)?;
         self.ac
             .build()
             .map_err(|e| MatcherError::RegexCompile(regex::Error::Syntax(e.to_string())))?;

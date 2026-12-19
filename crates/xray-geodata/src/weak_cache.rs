@@ -21,10 +21,18 @@
 use std::{
     collections::HashMap,
     hash::Hash,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use parking_lot::Mutex;
+
+/// GH #430：每 N 次 store 做一次整表 retain 清扫（分摊 O(1)/insert；避免
+/// 每次 lookup/insert 全表扫描，也让仅靠 insert 的正常 matcher rebuild 就能
+/// 回收已 drop 的弱条目，不必等 geodata 全量 reload）。
+const PRUNE_INTERVAL: u64 = 16;
 
 /// 弱引用缓存。
 ///
@@ -36,6 +44,8 @@ where
     V: Send + Sync + 'static,
 {
     inner: Mutex<HashMap<K, Weak<V>>>,
+    /// store 计数（驱动周期性清扫）。
+    stores: AtomicU64,
 }
 
 impl<K, V> Default for WeakCacheMap<K, V>
@@ -56,7 +66,7 @@ where
     /// 构造空缓存。
     #[must_use]
     pub fn new() -> Self {
-        Self { inner: Mutex::new(HashMap::new()) }
+        Self { inner: Mutex::new(HashMap::new()), stores: AtomicU64::new(0) }
     }
 
     /// 取 `Weak<V>`：值已被回收（外部 `Arc` 全部释放）则返回 `None`，
@@ -79,6 +89,13 @@ where
         let weak = Arc::downgrade(&value);
         let mut guard = self.inner.lock();
         guard.insert(key, weak.clone());
+        // 锁内清扫保证与并发 store 线性化：只删 strong_count()==0 的条目，
+        // 并发替换的新 live 条目不会被误删（Weak identity 由本锁串行化）。
+        if self.stores.fetch_add(1, Ordering::Relaxed) % PRUNE_INTERVAL == PRUNE_INTERVAL - 1
+            && guard.len() > 1
+        {
+            guard.retain(|_, w| w.strong_count() > 0);
+        }
         weak
     }
 
@@ -110,10 +127,17 @@ where
         guard.values().filter_map(Weak::upgrade).collect()
     }
 
-    /// 内部表条目数（含已失效弱引用），仅供监控/调试。
+    /// 内部表条目数（含已失效弱引用），仅供监控/调试。需要有效条目数用
+    /// [`Self::live_len`]。
     #[must_use]
     pub fn len(&self) -> usize {
         self.inner.lock().len()
+    }
+
+    /// 仍可升级（强引用存活）的条目数；不计死弱引用。
+    #[must_use]
+    pub fn live_len(&self) -> usize {
+        self.inner.lock().values().filter(|w| w.strong_count() > 0).count()
     }
 
     /// 是否空表（条目数为 0）。
@@ -124,8 +148,8 @@ where
 
     /// 显式清理已失效弱引用条目。
     ///
-    /// 不需要周期性调用（Go 端 `runtime.AddCleanup` 自动清理）。
-    /// 测试或调试场景可显式触发。
+    /// 正常写入路径已周期性清理失效条目；本方法用于测试或
+    /// 需要立即回收的场景。
     pub fn cleanup_expired(&self) -> usize {
         let mut guard = self.inner.lock();
         let before = guard.len();
@@ -179,6 +203,50 @@ mod tests {
         });
         assert_eq!(*arc2, vec![1, 2, 3]);
         assert_eq!(*counter.lock(), 1);
+    }
+
+    /// GH #430：不靠 geodata reload，仅靠正常 store（matcher rebuild）也能把
+    /// 已 drop 的 dead 条目清掉；live 条目保留且可升级。
+    #[test]
+    fn periodic_prune_on_store_reclaims_dead_entries() {
+        let cache: WeakCacheMap<String, i32> = WeakCacheMap::new();
+        let live = cache.get_or_insert_with("live".to_string(), || Arc::new(1));
+        for i in 0..100 {
+            let v = Arc::new(i);
+            cache.store(format!("dead-{i}"), v);
+        }
+        // 100 次 store 期间已周期性清扫，但最后几项可能还活着/刚死。
+        assert!(cache.len() <= 120, "len={}", cache.len());
+        for i in 0..PRUNE_INTERVAL {
+            let v = Arc::new(999);
+            cache.store(format!("trigger-{i}"), v);
+        }
+        assert_eq!(cache.live_len(), 1, "only live entry remains (raw len={})", cache.len());
+        assert!(
+            cache.len() <= PRUNE_INTERVAL as usize + 1,
+            "dead weak keys pruned on normal stores: {}",
+            cache.len()
+        );
+        assert_eq!(*cache.load(&"live".to_string()).unwrap().upgrade().unwrap(), 1);
+        assert_eq!(*live, 1);
+    }
+
+    /// GH #430：替换同一 key 后，清扫不能删掉新 live Weak 条目。
+    #[test]
+    fn prune_does_not_remove_replaced_live_entry() {
+        let cache: WeakCacheMap<String, i32> = WeakCacheMap::new();
+        let old = Arc::new(1);
+        cache.store("k".to_string(), Arc::clone(&old));
+        drop(old);
+        let new = Arc::new(2);
+        cache.store("k".to_string(), Arc::clone(&new));
+        for i in 0..64 {
+            let v = Arc::new(i);
+            cache.store(format!("other-{i}"), v);
+        }
+        let weak = cache.load(&"k".to_string()).expect("live replacement kept");
+        assert_eq!(*weak.upgrade().unwrap(), 2);
+        drop(new);
     }
 
     #[test]

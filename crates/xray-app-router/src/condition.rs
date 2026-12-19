@@ -232,9 +232,16 @@ impl Condition for DomainMatcherCondition {
         }
         // hloi：Go `domainMatcher` 内部对输入统一 ToLower（router.go:165）。
         // Rust geodata MphDomainMatcher 假设输入已规范化；混合大小写域名会漏匹配。
-        // 性能：to_lowercase 在 ASCII 域名上是 O(n) 且 alloc-free 在小字符串上；
-        // 已在 condition.rs 注释"非 hot path"故无需再降级。
-        self.matcher.match_any(&d.to_lowercase())
+        // 性能（GH #12）：`str::to_lowercase` 恒返回 owned String，每条规则评估
+        // 一次堆分配；线上域名绝对多数为纯小写 ASCII——此时借用直传（语义等价，
+        // ToLower 对纯小写 ASCII 是恒等），含大写/非 ASCII 才走归一化分配路径，
+        // Unicode 折叠语义不变。
+        if d.is_ascii() && !d.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.matcher.match_any(d)
+        } else {
+            let lower = d.to_lowercase();
+            self.matcher.match_any(&lower)
+        }
     }
 }
 
@@ -572,17 +579,13 @@ impl AttributeMatcherCondition {
         }
         Ok(Self { patterns })
     }
-}
 
-impl Condition for AttributeMatcherCondition {
-    fn apply(&self, ctx: &dyn RoutingContext) -> bool {
-        let attrs = ctx.get_attributes();
+    /// 对 (key → value) 视图逐 pattern 直查（key 均已折叠到小写）。
+    fn match_all<V: AsRef<str>>(&self, attrs: &HashMap<String, V>) -> bool {
         for (k, re) in &self.patterns {
-            // key 已在构造时 ToLower，attrs 侧也 ToLower 再查。
-            let folded = attrs.keys().find(|orig| orig.to_lowercase() == *k);
-            match folded.and_then(|orig| attrs.get(orig)) {
+            match attrs.get(k) {
                 Some(v) => {
-                    if !re.is_match(v) {
+                    if !re.is_match(v.as_ref()) {
                         return false;
                     }
                 },
@@ -590,6 +593,25 @@ impl Condition for AttributeMatcherCondition {
             }
         }
         true
+    }
+}
+
+impl Condition for AttributeMatcherCondition {
+    fn apply(&self, ctx: &dyn RoutingContext) -> bool {
+        let attrs = ctx.get_attributes();
+        // 性能（GH #12）：原先 pattern×key 嵌套扫描对每个组合各 to_lowercase 一次。
+        // 现在：ctx key 全为小写 ASCII（HTTP header 常态）时零分配直查；
+        // 否则走 Go AttributeMatcher.Match（condition.go）同形的临时折叠 map
+        // ——每个 key 只折叠一次，再逐 pattern 直查。
+        let needs_fold =
+            attrs.keys().any(|k| !k.is_ascii() || k.bytes().any(|b| b.is_ascii_uppercase()));
+        if needs_fold {
+            let folded: HashMap<String, &String> =
+                attrs.iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
+            self.match_all(&folded)
+        } else {
+            self.match_all(attrs)
+        }
     }
 }
 
@@ -729,6 +751,13 @@ mod proc_parse {
     pub(super) fn pids_in_name_order(mut names: Vec<OsString>) -> impl Iterator<Item = u32> {
         names.sort_unstable();
         names.into_iter().filter_map(|name| name.to_str().and_then(|s| s.parse().ok()))
+    }
+
+    /// 进程名 = exe 路径的 basename（Go `FindProcess` 语义：
+    /// `nameSplit := strings.Split(absPath, "/"); procName := nameSplit[len-1]`）。
+    /// 不用 `/proc/<pid>/comm`——comm 可被进程改写且截断到 15 字节（GH #19 / o6mit）。
+    pub(super) fn proc_name_from_exe(exe_path: &str) -> String {
+        exe_path.rsplit('/').next().unwrap_or(exe_path).to_string()
     }
 
     /// 解析 `/proc/net/{tcp,tcp6,udp,udp6}` 的单行 → (local_ip, local_port, inode)。
@@ -881,15 +910,21 @@ mod proc_linux {
         None
     }
 
-    /// 读 `/proc/<pid>/comm`（进程名）+ `/proc/<pid>/exe`（exe 路径）。
+    /// 读 `/proc/<pid>/exe`（exe 路径）；进程名 = exe basename（Go 同语义）。
+    /// exe 链接不可读（权限/退出竞态）时才回退 comm——维持既有可用性，
+    /// 可读时不再拿可变的 comm 名（GH #19 / o6mit）。
     fn read_process_info(pid: u32) -> Option<ProcessInfo> {
-        let name = fs::read_to_string(format!("/proc/{pid}/comm"))
-            .ok()
-            .map(|s| s.trim_end_matches('\n').to_string())
-            .unwrap_or_default();
         let exe_path = fs::read_link(format!("/proc/{pid}/exe"))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let name = if exe_path.is_empty() {
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .ok()
+                .map(|s| s.trim_end_matches('\n').to_string())
+                .unwrap_or_default()
+        } else {
+            super::proc_parse::proc_name_from_exe(&exe_path)
+        };
         if name.is_empty() && exe_path.is_empty() {
             return None;
         }
@@ -1472,6 +1507,18 @@ mod tests {
         assert!(m.apply(&ctx_target_domain("my.example.io")));
     }
 
+    /// GH #12：混合大小写输入走归一化路径，与纯小写输入结果一致
+    /// （快路径只是跳过恒等分配，不改变折叠语义）。
+    #[test]
+    fn test_domain_matcher_mixed_case_parity() {
+        use xray_proto::xray::common::geodata::domain::Type as ProtoType;
+        let rules = [proto_domain(ProtoType::Full, "example.com")];
+        let m = DomainMatcherCondition::new(&rules, None).unwrap();
+        assert!(m.apply(&ctx_target_domain("Example.COM")), "混合大小写仍须命中");
+        assert!(m.apply(&ctx_target_domain("EXAMPLE.COM")));
+        assert!(!m.apply(&ctx_target_domain("Example.ORG")), "大小写折叠不得放宽匹配面");
+    }
+
     #[test]
     fn test_domain_matcher_empty_domain_returns_false() {
         use xray_proto::xray::common::geodata::domain::Type as ProtoType;
@@ -1798,7 +1845,35 @@ mod tests {
         assert!(!m3.apply(&miss));
     }
 
+    /// GH #12：非 ASCII ctx key 走折叠路径时同样命中（与 Go ToLower 临时 map 同形）。
+    #[test]
+    fn test_attribute_matcher_non_ascii_key_folds() {
+        let mut attrs = HashMap::new();
+        attrs.insert("x-tag".into(), "v[0-9]+".into());
+        let m = AttributeMatcherCondition::new(attrs).unwrap();
+        // 含大写（触发折叠路径）但折叠后 == pattern key。
+        let mut ctx_attrs = HashMap::new();
+        ctx_attrs.insert("X-Tag".into(), "v42".into());
+        assert!(m.apply(&RoutingData::new().with_attributes(ctx_attrs)));
+        // 折叠路径下 value 不匹配 ⇒ 不命中。
+        let mut ctx_attrs2 = HashMap::new();
+        ctx_attrs2.insert("X-Tag".into(), "nope".into());
+        assert!(!m.apply(&RoutingData::new().with_attributes(ctx_attrs2)));
+    }
+
     // ── ProcessNameMatcher ──
+
+    /// o6mit：进程名 = `/proc/<pid>/exe` 的 basename（Go `FindProcess` 语义），
+    /// 不取可变的 comm 名。
+    #[test]
+    fn test_proc_name_from_exe_basename() {
+        assert_eq!(proc_parse::proc_name_from_exe("/usr/bin/nginx"), "nginx");
+        assert_eq!(proc_parse::proc_name_from_exe("/x"), "x");
+        assert_eq!(proc_parse::proc_name_from_exe("relative"), "relative");
+        assert_eq!(proc_parse::proc_name_from_exe(""), "");
+        // 空串时 Go 侧 nameSplit 取最后一段也为空；read_process_info 的
+        // comm 回退由 read_process_info 自己处理（Linux-only，不在本测试面）。
+    }
 
     #[test]
     fn test_process_name_matcher_config_parsing() {

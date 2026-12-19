@@ -117,6 +117,8 @@ impl Listener {
     pub fn on_receive(&self, payload: &[u8], src: SocketAddr) -> bool {
         let segments = self.reader.read(payload);
         if segments.is_empty() {
+            // Go listener.go:75-77：无效载荷丢弃打 Info，不静默（bd z5x9v）。
+            tracing::info!(%src, len = payload.len(), "discarding invalid payload");
             return false;
         }
 
