@@ -450,8 +450,7 @@ fn prepare_start_dispatched(
         )));
     }
     // per-tag UDP443 策略（bd g35）：mux JSON → dispatch_link 前置检查
-    dispatcher.udp443_policies =
-        std::sync::Arc::new(crate::outbound::parse_udp443_policies(&built.outbounds));
+    dispatcher.set_udp443_policies(crate::outbound::parse_udp443_policies(&built.outbounds));
     // FakeDNS 注入（对应 Go dispatcher.fdns，嗅探阶段反查 fake IP 域名）：
     // fakeDns app 存在时 engine() → dispatcher.set_fdns。
     if let Some(f) = instance.get_feature::<crate::register::FakeDnsFeature>() {
@@ -468,15 +467,17 @@ fn prepare_start_dispatched(
     }
     let dispatcher = Arc::new(dispatcher);
 
-    // bd mcpo：DNS 查询出站接路由——dispatcher init 完成后把 DNS dialer 注入
-    // xray-app-dns 共享槽。对应 Go nameserver.go:41-78 NewServer 收
-    // routing.Dispatcher：TCP/DoH/UDP-classic 查询经 dispatcher 完整路由出站
-    // （可被规则代理，防污染拓扑下经代理转发）；域名 NS 的 dest 原样传递，
-    // 由路由/outbound 侧解析。xray-app-dns 不能反向依赖 xray-core，
-    // 比照 fakedns 9vu4 共享槽模式传递。
-    xray_app_dns::dial::set_shared_dialer(Some(Arc::new(DispatcherDnsDialer {
-        dispatcher: Arc::clone(&dispatcher),
-    })));
+    // bd mcpo：DNS 查询出站接路由——dispatcher init 完成后把 DNS dialer 绑定到
+    // 本实例的 DnsService（GH #286/#198，不再写进程级共享槽）。对应 Go
+    // nameserver.go:41-78 NewServer 收 routing.Dispatcher：TCP/DoH/UDP-classic
+    // 查询经 dispatcher 完整路由出站（可被规则代理，防污染拓扑下经代理转发）；
+    // 域名 NS 的 dest 原样传递，由路由/outbound 侧解析。多实例并存各走各的
+    // dispatcher，关闭任一实例不影响其他实例的查询路由。
+    if let Some(dns) = instance.get_feature::<xray_app_dns::DnsService>() {
+        dns.set_query_dialer(Some(Arc::new(DispatcherDnsDialer {
+            dispatcher: Arc::clone(&dispatcher),
+        })));
+    }
 
     // GH #409：geodata 资产下载同样经 Instance Dispatcher（Go `tagged.Dialer`）。
     // 装配期注入一次；缺失时 GeodataFeature::start 与拨号点都 fail-visible。
@@ -621,6 +622,7 @@ fn prepare_start_dispatched(
             inbounds: Arc::clone(&inbound_runtime),
             ohm: Arc::clone(&ohm),
             system_dns_client: system_dns_client.clone(),
+            dispatcher: Some(Arc::clone(&dispatcher)),
         }));
         // bd lu37q：RoutingService / ObservatoryService 后端注入（此前全仓零生产
         // 调用点 → `api.services` 声明了也只暴露 UNIMPLEMENTED，而后端实现齐全）。
@@ -790,6 +792,8 @@ struct ApiHandlerService {
     ohm: Arc<SimpleOhm>,
     /// 所属实例的 system dialer DNS 客户端（GH #712，动态出站同走实例作用域）。
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    /// 所属实例 dispatcher：动态 Add/Remove 同步发布/清理 UDP/443 策略（GH #386）。
+    dispatcher: Option<Arc<xray_app_dispatcher::DefaultDispatcher>>,
 }
 
 /// commander `ObservatoryService` 后端桥（bd lu37q）：`ObservatoryFeature` 的观测
@@ -815,15 +819,25 @@ impl ApiHandlerService {
         &self,
         cfg: &xray_proto::xray::core::OutboundHandlerConfig,
     ) -> Result<(), ProxymanError> {
-        if self.ohm.get_handler(&cfg.tag).is_some() {
-            return Err(ProxymanError::ExistingTag(cfg.tag.clone()));
-        }
         let ob = crate::outbound::built_outbound_from_proto(cfg)
             .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
+        let policy =
+            crate::outbound::parse_udp443_policies(std::slice::from_ref(&ob)).remove(&cfg.tag);
         let handler =
             crate::outbound::build_single_outbound_with_dns(&ob, self.system_dns_client.as_ref())
                 .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
-        self.ohm.add(&cfg.tag, handler);
+        // 策略先于 handler 可见（读者绝不观察「有 handler 无策略」）；插入失败回滚。
+        let previous_policy =
+            self.dispatcher.as_ref().map(|d| d.replace_udp443_policy(&cfg.tag, policy));
+        if let Err(e) = self.ohm.add_if_absent(&cfg.tag, handler) {
+            if let (Some(d), Some(prev)) = (&self.dispatcher, previous_policy) {
+                d.replace_udp443_policy(&cfg.tag, prev);
+            }
+            if e.contains("existing tag found") {
+                return Err(ProxymanError::ExistingTag(cfg.tag.clone()));
+            }
+            return Err(ProxymanError::Other(format!("add outbound `{}`: {e}", cfg.tag)));
+        }
         Ok(())
     }
 }
@@ -979,7 +993,11 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
         if req.tag.is_empty() {
             return Err(ProxymanError::NoClue);
         }
-        self.ohm.remove(&req.tag);
+        if self.ohm.remove(&req.tag)
+            && let Some(d) = &self.dispatcher
+        {
+            d.replace_udp443_policy(&req.tag, None);
+        }
         Ok(RemoveOutboundResponse {})
     }
 
@@ -1603,6 +1621,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// GH #286/#198（端到端）：真实 `start_full` 给每个实例自己的 DnsService 绑定
+    /// 本实例 dispatcher 的查询 dialer，不写进程级槽；关 A 不影响 B。
+    #[tokio::test]
+    async fn start_full_scopes_dns_query_dialer_per_instance() {
+        let _restore = RestoreEffectiveKnobs::capture();
+        let make_built = |tag: &str| {
+            let mut b = BuiltConfig::default();
+            b.outbounds.push(freedom_outbound(tag));
+            b.apps.push(BuiltEntry {
+                kind: "dns".into(),
+                data: br#"{"servers":[{"address":"udp://127.0.0.1:9"}]}"#.to_vec(),
+            });
+            b
+        };
+        with_dialer_proxy_hook_lock_async(async {
+            xray_app_dns::dial::set_shared_dialer(None);
+            let (mut a, _ohm_a, handles_a) =
+                start_full(&make_built("dns-inst-a")).await.expect("start A");
+            let (mut b, _ohm_b, handles_b) =
+                start_full(&make_built("dns-inst-b")).await.expect("start B");
+            let dns_a = a.get_feature::<xray_app_dns::DnsService>().expect("A dns service");
+            let dns_b = b.get_feature::<xray_app_dns::DnsService>().expect("B dns service");
+            let da = dns_a.query_dialer().expect("A binds its own dialer");
+            let db = dns_b.query_dialer().expect("B binds its own dialer");
+            assert!(!Arc::ptr_eq(&da, &db), "each instance must own a distinct dialer");
+            assert!(
+                xray_app_dns::dial::shared_dialer().is_none(),
+                "start_full must not write the process-global DNS dialer slot"
+            );
+
+            Arc::get_mut(&mut a).expect("sole owner").close_async().await.expect("close A");
+            assert!(dns_b.query_dialer().is_some(), "closing A must not clear B's dialer");
+            assert!(
+                xray_app_dns::dial::shared_dialer().is_none(),
+                "closing A must not touch the process-global DNS dialer slot"
+            );
+            Arc::get_mut(&mut b).expect("sole owner").close_async().await.expect("close B");
+            for h in handles_a.into_iter().chain(handles_b) {
+                h.abort();
+            }
+        })
+        .await;
     }
 
     /// bd zt9bv（端到端）：真实启动失败（后起 inbound 端口被占 → 回滚路径）连续
@@ -7779,5 +7841,89 @@ mod tests {
         for h in handles {
             h.abort();
         }
+    }
+
+    /// GH #379/#385/#386：动态 AddOutbound 在空 default 槽成为 default、同步发布
+    /// UDP/443 策略；Remove 清 default 与策略；重复 tag 拒插且不改旧策略。
+    #[tokio::test]
+    async fn api_handler_service_dynamic_outbound_default_and_policy() {
+        use xray_proto::xray::{
+            app::proxyman::command::{AddOutboundRequest, RemoveOutboundRequest},
+            common::serial::TypedMessage,
+            core::OutboundHandlerConfig,
+        };
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+        let dispatcher = Arc::new(d);
+        let svc = ApiHandlerService {
+            inbounds: Arc::new(crate::inbound::InboundRuntime::new(
+                Arc::clone(&ohm),
+                Some(Arc::clone(&dispatcher)),
+                tokio_util::sync::CancellationToken::new(),
+                Arc::new(xray_frame::ArmScopeRegistry::new()),
+            )),
+            ohm: Arc::clone(&ohm),
+            system_dns_client: None,
+            dispatcher: Some(Arc::clone(&dispatcher)),
+        };
+        let cfg = |tag: &str| OutboundHandlerConfig {
+            tag: tag.to_string(),
+            sender_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.outbound".into(),
+                value: serde_json::to_vec(&serde_json::json!({
+                    "multiplexSettings": {
+                        "enabled": true,
+                        "xudpProxyUDP443": "reject"
+                    }
+                }))
+                .expect("sender settings json"),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.blackhole.Config".into(),
+                value: b"{}".to_vec(),
+            }),
+            expire: 0,
+            comment: String::new(),
+        };
+
+        use xray_app_proxyman::command::HandlerService as _;
+        svc.add_outbound(AddOutboundRequest { outbound: Some(cfg("dyn-a")) })
+            .await
+            .expect("first dynamic outbound inserts");
+        assert!(ohm.get_default_handler().is_some(), "空 default 槽 Add 后必须成 default");
+        assert_eq!(
+            ohm.get_default_handler().expect("default").tag(),
+            "dyn-a",
+            "新登记 handler 成为 default"
+        );
+        assert_eq!(
+            dispatcher.udp443_policy("dyn-a"),
+            Some(xray_app_dispatcher::default::Udp443Policy::Reject),
+            "动态 Add 必须发布该 tag 的 UDP/443 策略"
+        );
+
+        let err = svc
+            .add_outbound(AddOutboundRequest { outbound: Some(cfg("dyn-a")) })
+            .await
+            .expect_err("duplicate tag must fail");
+        assert!(matches!(&err, ProxymanError::ExistingTag(t) if t == "dyn-a"), "got {err:?}");
+        assert_eq!(
+            dispatcher.udp443_policy("dyn-a"),
+            Some(xray_app_dispatcher::default::Udp443Policy::Reject),
+            "重复 Add 失败不得清掉既有策略"
+        );
+
+        svc.remove_outbound(RemoveOutboundRequest { tag: "dyn-a".into() })
+            .await
+            .expect("remove existing outbound");
+        assert!(ohm.get_default_handler().is_none(), "Remove default 后 default 清空");
+        assert_eq!(dispatcher.udp443_policy("dyn-a"), None, "Remove 后策略必须清除");
+        // 未知非空 tag Remove 幂等成功（GH #385），空 tag 仍拒绝。
+        svc.remove_outbound(RemoveOutboundRequest { tag: "missing".into() })
+            .await
+            .expect("unknown non-empty remove is no-op");
+        assert!(svc.remove_outbound(RemoveOutboundRequest { tag: String::new() }).await.is_err());
     }
 }

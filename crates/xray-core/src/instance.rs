@@ -493,21 +493,16 @@ impl Instance {
         result
     }
 
-    /// 同步关闭前半段（持 state lock）：摘进程级全局槽 → 置非运行态 + 取消 token
-    /// → 级联取消 inbound arm → 逆序关 feature；返回 DNS 服务 scope 快照供调用方
-    /// 做异步/阻塞排空。`running == false` 时仍返回 scope 快照：前次 current_thread
-    /// 同步 close 显式报错后，`close_async` 可据此补排空。
+    /// 同步关闭前半段（持 state lock）：摘本实例自有全局槽 → 置非运行态 + 取消
+    /// token → 级联取消 inbound arm → 逆序关 feature；返回 DNS 服务 scope 快照供
+    /// 调用方做异步/阻塞排空。`running == false` 时仍返回 scope 快照：前次
+    /// current_thread 同步 close 显式报错后，`close_async` 可据此补排空。
     fn begin_close(&mut self) -> (bool, Result<()>, Vec<Arc<FxScope>>) {
         let _guard = self.state_lock.lock();
-        // bd krogs：先摘装配期写入的进程级全局 dialer 槽（DNS 共享 dialer 由
-        // `functions.rs` 注入、DialerProxy 钩子兼容槽由显式装槽方注入），再停任务——
-        // 槽存的是 `Arc`，摘掉的只是全局那份引用，在途持有者各持自己的 clone，不会
-        // 被抽走；不摘则已关闭实例的 dispatcher 与整张出站表被全局钉住，跨实例串扰
-        // 且任务不随实例关闭而止。幂等：重复 close 再摘一次无害。
-        // 注：实例的 DialerProxy 钩子已改挂本表槽（bd q1p5z，dispatch task-local
-        // 作用域消费），本摘除只清遗留兼容槽。
-        xray_app_dns::dial::set_shared_dialer(None);
-        xray_transport::system_dialer::clear_dialer_proxy_hook();
+        // GH #198/#286：本实例的 DNS 查询 dialer 归本实例 DnsService 所有（随
+        // 实例释放）、DialerProxy 钩子挂本实例出站表槽（bd q1p5z，dispatch
+        // task-local 消费）——二者均非进程级共享资源，关闭本实例不得摘别的活
+        // 实例的槽（旧实现清全局槽会把并发实例的查询打回直连/换表）。
         // bd rvvez：第三个装配期全局槽同上——fakeDns 引擎（`register.rs` 的
         // `fake_dns_factory` 写入 `set_shared_multi`）。不摘则 fake IP↔域名映射表
         // 被进程钉住，且热重启的新实例会继承旧实例的池状态（跨实例串扰）。
@@ -1565,7 +1560,8 @@ mod tests {
         assert!(inst.get_feature::<xray_features::dns::DefaultDnsFeature>().is_some());
     }
 
-    /// bd krogs：实例关闭必须摘掉装配期写入的两个进程级全局 dialer 槽。
+    /// GH #198/#286：关闭一个实例不得摘掉仍在世的进程级兼容槽（旧实现无条件
+    /// `set_shared_dialer(None)` / `clear_dialer_proxy_hook()`，会打断别的活实例）。
     mod global_dialer_slots {
         use std::{
             future::Future,
@@ -1625,12 +1621,9 @@ mod tests {
             calls
         }
 
-        /// 走一次 dialerProxy 拨号：只会命中全局钩子，或直接报「无 outbound manager」。
+        /// 走一次 dialerProxy 拨号：只命中外层可兼容槽，或直接报「无 outbound manager」。
         async fn probe_dialer_proxy() {
-            let sockopt = SocketOptions {
-                dialer_proxy: "krogs-closed-instance".into(),
-                ..Default::default()
-            };
+            let sockopt = SocketOptions { dialer_proxy: "live-slot".into(), ..Default::default() };
             let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
             let _ = dial_system(&dest, &sockopt).await;
         }
@@ -1638,7 +1631,7 @@ mod tests {
         fn instance_with_one_feature() -> Instance {
             let mut inst = Instance::new();
             inst.add_feature(Arc::new(CountingFeature {
-                name: "krogs",
+                name: "slot-owner",
                 start_count: Arc::new(AtomicUsize::new(0)),
                 close_count: Arc::new(AtomicUsize::new(0)),
                 start_fails: false,
@@ -1647,62 +1640,36 @@ mod tests {
             inst
         }
 
-        /// 断言「本实例装配的槽值已从全局摘除」。
-        ///
-        /// 用引用身份而非绝对空态：两槽是进程级全局，本测试二进制里
-        /// `functions.rs` 的 start_full 测试与 `outbound.rs` 的 register_outbounds
-        /// 测试会在并行线程改写它们——他测写入不改变本结论，绝对空态断言反而假红。
-        fn assert_dialer_slot_released(ours: &Arc<dyn QueryDialer>, who: &str) {
-            if let Some(installed) = xray_app_dns::dial::shared_dialer() {
-                assert!(
-                    !Arc::ptr_eq(&installed, ours),
-                    "{who} close 后其 DNS 共享 dialer 仍被全局槽钉住"
-                );
-            }
-        }
-
         #[tokio::test]
         #[allow(clippy::await_holding_lock)] // 测试槽锁刻意持有到用例末（bd 4esho，见锁文档）
-        async fn close_releases_process_global_dialer_slots() {
-            // 全程持锁（bd 4esho）：本用例直接装/摘 DialerProxy 钩子槽并读它，须与其它写槽
-            // 用例串行；锁内直接调 `close` / `set_dialer_proxy_hook`（锁不可重入）。
+        async fn closing_one_instance_keeps_other_live_slots() {
             let _guard = DIALER_PROXY_HOOK_TEST_LOCK.lock();
-            // 实例 A：模拟装配期写入两槽（生产写点 functions.rs set_shared_dialer /
-            // outbound.rs register_outbounds → set_dialer_proxy_hook）后关闭。
-            let a_dialer: Arc<dyn QueryDialer> = Arc::new(InertDialer);
-            xray_app_dns::dial::set_shared_dialer(Some(Arc::clone(&a_dialer)));
-            let a_hook_calls = install_counting_hook();
+            let live_dialer: Arc<dyn QueryDialer> = Arc::new(InertDialer);
+            xray_app_dns::dial::set_shared_dialer(Some(Arc::clone(&live_dialer)));
+            let hook_calls = install_counting_hook();
 
             let mut a = instance_with_one_feature();
             a.start().expect("instance A starts");
             a.close().expect("instance A closes");
             a.close().expect("close 幂等：重复关闭仍 Ok");
 
-            assert_dialer_slot_released(&a_dialer, "A");
+            assert!(
+                xray_app_dns::dial::shared_dialer()
+                    .is_some_and(|installed| Arc::ptr_eq(&installed, &live_dialer)),
+                "关闭 A 不得清掉仍在世的 DNS shared dialer（别的实例/兼容槽）"
+            );
             probe_dialer_proxy().await;
             assert_eq!(
-                a_hook_calls.load(Ordering::SeqCst),
-                0,
-                "A close 后其 DialerProxy 钩子仍可被拨号触达（全局槽未摘）"
+                hook_calls.load(Ordering::SeqCst),
+                1,
+                "关闭 A 不得清掉仍在世的 DialerProxy 钩子"
             );
 
-            // 实例 B：A 摘槽后新建实例装配自己的值，close 同样必须摘除——
-            // A 的残留既不遮蔽 B 的写入，也不被 B 继承。
-            let b_dialer: Arc<dyn QueryDialer> = Arc::new(InertDialer);
-            xray_app_dns::dial::set_shared_dialer(Some(Arc::clone(&b_dialer)));
-            let b_hook_calls = install_counting_hook();
-
-            let mut b = instance_with_one_feature();
-            b.start().expect("instance B starts");
-            b.close().expect("instance B closes");
-
-            assert_dialer_slot_released(&b_dialer, "B");
+            // 清槽作为对照：探针确实只命中该全局钩子，清后不再触达。
+            xray_app_dns::dial::set_shared_dialer(None);
+            xray_transport::system_dialer::clear_dialer_proxy_hook();
             probe_dialer_proxy().await;
-            assert_eq!(
-                b_hook_calls.load(Ordering::SeqCst),
-                0,
-                "B close 后其 DialerProxy 钩子仍可被拨号触达（全局槽未摘）"
-            );
+            assert_eq!(hook_calls.load(Ordering::SeqCst), 1, "清槽后拨号不得再触达钩子");
         }
     }
 
