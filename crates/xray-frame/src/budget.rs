@@ -38,6 +38,11 @@ pub mod plan;
 /// 桥的每连接方向闸之上再取一道全局许可，耗尽时等待（背压）而非拒绝。
 pub mod inflight;
 
+/// 共享队列字节账本（bd es91v）：MASQUE 队列与 IPStack RX 队列同源。
+pub mod queue;
+
+pub use queue::QueueByteBudget;
+
 /// 整机 256MB 分账后 xray 的保守预算（96MB；留 24MB 给抖动/page cache）。
 pub const XRAY_BUDGET_BYTES: usize = 96 * 1024 * 1024;
 

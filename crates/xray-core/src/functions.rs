@@ -450,8 +450,7 @@ fn prepare_start_dispatched(
         )));
     }
     // per-tag UDP443 策略（bd g35）：mux JSON → dispatch_link 前置检查
-    dispatcher.udp443_policies =
-        std::sync::Arc::new(crate::outbound::parse_udp443_policies(&built.outbounds));
+    dispatcher.set_udp443_policies(crate::outbound::parse_udp443_policies(&built.outbounds));
     // FakeDNS 注入（对应 Go dispatcher.fdns，嗅探阶段反查 fake IP 域名）：
     // fakeDns app 存在时 engine() → dispatcher.set_fdns。
     if let Some(f) = instance.get_feature::<crate::register::FakeDnsFeature>() {
@@ -630,6 +629,7 @@ fn prepare_start_dispatched(
             ohm: Arc::clone(&ohm),
             system_dns_client: system_dns_client.clone(),
             loopback_sink: Some(Arc::clone(&loopback_sink)),
+            dispatcher: Some(Arc::clone(&dispatcher)),
         }));
         // bd lu37q：RoutingService / ObservatoryService 后端注入（此前全仓零生产
         // 调用点 → `api.services` 声明了也只暴露 UNIMPLEMENTED，而后端实现齐全）。
@@ -801,6 +801,8 @@ struct ApiHandlerService {
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
     /// 所属实例 dispatcher 的 loopback 回注 sink（GH #534，动态 loopback 出站用）。
     loopback_sink: Option<Arc<dyn xray_proxy_loopback::LoopbackSink>>,
+    /// 所属实例 dispatcher：动态 Add/Remove 同步发布/清理 UDP/443 策略（GH #386）。
+    dispatcher: Option<Arc<xray_app_dispatcher::DefaultDispatcher>>,
 }
 
 /// commander `ObservatoryService` 后端桥（bd lu37q）：`ObservatoryFeature` 的观测
@@ -826,18 +828,28 @@ impl ApiHandlerService {
         &self,
         cfg: &xray_proto::xray::core::OutboundHandlerConfig,
     ) -> Result<(), ProxymanError> {
-        if self.ohm.get_handler(&cfg.tag).is_some() {
-            return Err(ProxymanError::ExistingTag(cfg.tag.clone()));
-        }
         let ob = crate::outbound::built_outbound_from_proto(cfg)
             .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
+        let policy =
+            crate::outbound::parse_udp443_policies(std::slice::from_ref(&ob)).remove(&cfg.tag);
         let handler = crate::outbound::build_single_outbound_with_dns(
             &ob,
             self.system_dns_client.as_ref(),
             self.loopback_sink.as_ref(),
         )
         .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
-        self.ohm.add(&cfg.tag, handler);
+        // 策略先于 handler 可见（读者绝不观察「有 handler 无策略」）；插入失败回滚。
+        let previous_policy =
+            self.dispatcher.as_ref().map(|d| d.replace_udp443_policy(&cfg.tag, policy));
+        if let Err(e) = self.ohm.add_if_absent(&cfg.tag, handler) {
+            if let (Some(d), Some(prev)) = (&self.dispatcher, previous_policy) {
+                d.replace_udp443_policy(&cfg.tag, prev);
+            }
+            if e.contains("existing tag found") {
+                return Err(ProxymanError::ExistingTag(cfg.tag.clone()));
+            }
+            return Err(ProxymanError::Other(format!("add outbound `{}`: {e}", cfg.tag)));
+        }
         Ok(())
     }
 }
@@ -993,7 +1005,11 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
         if req.tag.is_empty() {
             return Err(ProxymanError::NoClue);
         }
-        self.ohm.remove(&req.tag);
+        if self.ohm.remove(&req.tag)
+            && let Some(d) = &self.dispatcher
+        {
+            d.replace_udp443_policy(&req.tag, None);
+        }
         Ok(RemoveOutboundResponse {})
     }
 
@@ -7838,6 +7854,91 @@ mod tests {
         }
     }
 
+    /// GH #379/#385/#386：动态 AddOutbound 在空 default 槽成为 default、同步发布
+    /// UDP/443 策略；Remove 清 default 与策略；重复 tag 拒插且不改旧策略。
+    #[tokio::test]
+    async fn api_handler_service_dynamic_outbound_default_and_policy() {
+        use xray_proto::xray::{
+            app::proxyman::command::{AddOutboundRequest, RemoveOutboundRequest},
+            common::serial::TypedMessage,
+            core::OutboundHandlerConfig,
+        };
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+        let dispatcher = Arc::new(d);
+        let svc = ApiHandlerService {
+            inbounds: Arc::new(crate::inbound::InboundRuntime::new(
+                Arc::clone(&ohm),
+                Some(Arc::clone(&dispatcher)),
+                tokio_util::sync::CancellationToken::new(),
+                Arc::new(xray_frame::ArmScopeRegistry::new()),
+            )),
+            ohm: Arc::clone(&ohm),
+            system_dns_client: None,
+            loopback_sink: None,
+            dispatcher: Some(Arc::clone(&dispatcher)),
+        };
+        let cfg = |tag: &str| OutboundHandlerConfig {
+            tag: tag.to_string(),
+            sender_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.outbound".into(),
+                value: serde_json::to_vec(&serde_json::json!({
+                    "multiplexSettings": {
+                        "enabled": true,
+                        "xudpProxyUDP443": "reject"
+                    }
+                }))
+                .expect("sender settings json"),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.blackhole.Config".into(),
+                value: b"{}".to_vec(),
+            }),
+            expire: 0,
+            comment: String::new(),
+        };
+
+        use xray_app_proxyman::command::HandlerService as _;
+        svc.add_outbound(AddOutboundRequest { outbound: Some(cfg("dyn-a")) })
+            .await
+            .expect("first dynamic outbound inserts");
+        assert!(ohm.get_default_handler().is_some(), "空 default 槽 Add 后必须成 default");
+        assert_eq!(
+            ohm.get_default_handler().expect("default").tag(),
+            "dyn-a",
+            "新登记 handler 成为 default"
+        );
+        assert_eq!(
+            dispatcher.udp443_policy("dyn-a"),
+            Some(xray_app_dispatcher::default::Udp443Policy::Reject),
+            "动态 Add 必须发布该 tag 的 UDP/443 策略"
+        );
+
+        let err = svc
+            .add_outbound(AddOutboundRequest { outbound: Some(cfg("dyn-a")) })
+            .await
+            .expect_err("duplicate tag must fail");
+        assert!(matches!(&err, ProxymanError::ExistingTag(t) if t == "dyn-a"), "got {err:?}");
+        assert_eq!(
+            dispatcher.udp443_policy("dyn-a"),
+            Some(xray_app_dispatcher::default::Udp443Policy::Reject),
+            "重复 Add 失败不得清掉既有策略"
+        );
+
+        svc.remove_outbound(RemoveOutboundRequest { tag: "dyn-a".into() })
+            .await
+            .expect("remove existing outbound");
+        assert!(ohm.get_default_handler().is_none(), "Remove default 后 default 清空");
+        assert_eq!(dispatcher.udp443_policy("dyn-a"), None, "Remove 后策略必须清除");
+        // 未知非空 tag Remove 幂等成功（GH #385），空 tag 仍拒绝。
+        svc.remove_outbound(RemoveOutboundRequest { tag: "missing".into() })
+            .await
+            .expect("unknown non-empty remove is no-op");
+        assert!(svc.remove_outbound(RemoveOutboundRequest { tag: String::new() }).await.is_err());
+    }
+
     /// GH #534：proxyman HandlerService 动态 AddOutbound 的 loopback 同口径——
     /// 无 sink 显式拒绝，注入 sink 后可注册并可移除。
     #[tokio::test]
@@ -7875,6 +7976,7 @@ mod tests {
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
             loopback_sink: None,
+            dispatcher: None,
         };
         let err = svc.add_outbound(req("lb-no-sink")).await.expect_err("must reject");
         let msg = format!("{err:?}");
@@ -7891,6 +7993,7 @@ mod tests {
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
             loopback_sink: Some(sink),
+            dispatcher: None,
         };
         svc.add_outbound(req("lb-ok")).await.expect("sink-backed loopback registers");
         assert!(ohm.get_handler("lb-ok").is_some(), "handler registered");
