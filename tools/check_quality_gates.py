@@ -1620,11 +1620,18 @@ def gate_c(run_cargo: bool) -> tuple[bool, str]:
         except subprocess.TimeoutExpired:
             lines.append(f"FAIL (c): {' '.join(cmd)} 超时 1800s")
             return False, "\n".join(lines)
-        tail = "\n".join((proc.stdout + proc.stderr).strip().splitlines()[-12:])
         if proc.returncode != 0:
             lines.append(f"FAIL (c): {' '.join(cmd)} exit {proc.returncode}")
-            lines.append(tail)
+            # hfal8：失败时两路分别回显——libtest 的 FAILED/断言写在 stdout，
+            # 编译行在 stderr，拼接取尾会让失败断言被编译输出挤掉。
+            out = proc.stdout.strip().splitlines()
+            err = proc.stderr.strip().splitlines()
+            lines.append("--- stderr tail ---")
+            lines.extend(err[-12:] or ["(empty)"])
+            lines.append("--- stdout tail ---")
+            lines.extend(out[-40:] or ["(empty)"])
             return False, "\n".join(lines)
+        tail = "\n".join((proc.stdout + proc.stderr).strip().splitlines()[-12:])
         lines.append(f"  exit 0: {tail.splitlines()[-1] if tail.strip() else ''}")
     return True, "OK (c) 登记簿漂移门：交叉断言全绿\n" + "\n".join(lines)
 
