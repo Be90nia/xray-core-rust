@@ -805,6 +805,87 @@ mod periodic_lifecycle_tests {
         PortalConfig { tag: "portal-tag".into(), domain: "t.example.com".into() }
     }
 
+    /// 首帧即 EOF 的 carrier：worker 读即关闭，下一轮 monitor 重新建 worker，
+    /// 每次 tick 都产生一次 dispatch（用于观测周期节奏）。
+    struct EofCarrierDialDispatch(tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>);
+
+    #[async_trait::async_trait]
+    impl LinkDispatch for EofCarrierDialDispatch {
+        async fn dispatch(
+            &self,
+            _dest: &Destination,
+            _inbound_tag: Option<&str>,
+        ) -> Result<xray_transport::link::Link, ReverseError> {
+            let _ = self.0.send(tokio::time::Instant::now());
+            let (r, w) = pipe::new();
+            w.close().expect("close carrier pipe");
+            Ok(xray_transport::link::Link::new(Box::new(r), Box::new(w)))
+        }
+
+        async fn dispatch_link(
+            &self,
+            _dest: &Destination,
+            _link: xray_transport::link::Link,
+            _inbound_tag: Option<&str>,
+        ) -> Result<(), ReverseError> {
+            Ok(())
+        }
+    }
+
+    /// GH #53（bd a1phd）：Start 后无需推进时钟，首次 monitor_step 已执行
+    /// （Go `task.Periodic.Start` 同步首执行）；之后仍按 [`BRIDGE_MONITOR_INTERVAL`]
+    /// 周期执行，间隔未到不跑。
+    #[tokio::test(start_paused = true)]
+    async fn bridge_start_runs_first_monitor_without_advance_then_periodic() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = RuntimeBridge::new(
+            &BridgeConfig { tag: "bridge-tag".into(), domain: "t.example.com".into() },
+            Arc::new(EofCarrierDialDispatch(tx)),
+        )
+        .expect("bridge");
+        let started = tokio::time::Instant::now();
+
+        bridge.start().expect("start");
+        let mut first = None;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            if let Ok(t) = rx.try_recv() {
+                first = Some(t);
+                break;
+            }
+        }
+        assert_eq!(
+            first.expect("first monitor step runs on Start without time advance"),
+            started,
+            "first carrier dials immediately at start"
+        );
+        assert_eq!(tokio::time::Instant::now(), started, "clock did not advance");
+        assert_eq!(bridge.worker_count(), 1, "first worker created on Start");
+
+        // 半周期未到：不得提前进入下一轮。
+        tokio::time::advance(BRIDGE_MONITOR_INTERVAL / 2).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(rx.try_recv().is_err(), "no monitor step before interval elapses");
+
+        // 满一个周期：下一轮 tick 准时执行。
+        tokio::time::advance(BRIDGE_MONITOR_INTERVAL / 2).await;
+        let mut second = None;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            if let Ok(t) = rx.try_recv() {
+                second = Some(t);
+                break;
+            }
+        }
+        assert_eq!(
+            second.expect("second monitor step runs on the interval"),
+            started + BRIDGE_MONITOR_INTERVAL,
+            "subsequent tick cadence = BRIDGE_MONITOR_INTERVAL"
+        );
+    }
+
     /// 一条只用到关闭标志的 carrier worker（对端写端随函数结束丢弃，永不喂帧）。
     async fn portal_worker() -> (Arc<PortalWorker>, Arc<ClientWorker>) {
         let (c_read, _s_write) = pipe::new();
