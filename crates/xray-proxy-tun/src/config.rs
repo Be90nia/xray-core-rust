@@ -330,10 +330,16 @@ impl StackOptions {
             .collect()
     }
 
-    /// netstack 本地地址列表：gateway 全部 CIDR（v4+v6）；空则设备默认 v4。
+    /// netstack 本地地址列表：gateway 全部 CIDR（v4+v6）。
+    ///
+    /// GH #173：无任何 IPv4 gateway 时补设备默认 v4（10.0.0.1/24）——设备侧
+    /// `device_ipv4()` 恒有 v4 兜底（OS TUN 适配器必有该地址），改前 netstack
+    /// 只在 gateway **全空**时才含它，v6-only 配置下 OS 设备与 netstack 地址
+    /// 集合分叉：设备上的 IPv4 包在 netstack 无本地地址可落、无 v4 路由。
+    /// 配置了 v4 gateway 则不重复补。
     #[must_use]
     pub fn local_cidrs(&self) -> Vec<smoltcp::wire::IpCidr> {
-        let cidrs: Vec<_> = self
+        let mut cidrs: Vec<_> = self
             .gateway
             .iter()
             .filter_map(|g| parse_ip_cidr(g))
@@ -348,15 +354,14 @@ impl StackOptions {
                 ),
             })
             .collect();
-        if cidrs.is_empty() {
+        if !cidrs.iter().any(|c| matches!(c.address(), smoltcp::wire::IpAddress::Ipv4(_))) {
             let (v4, prefix) = self.device_ipv4();
-            vec![smoltcp::wire::IpCidr::new(
+            cidrs.push(smoltcp::wire::IpCidr::new(
                 smoltcp::wire::IpAddress::Ipv4(crate::netstack::to_smoltcp_v4(v4)),
                 prefix,
-            )]
-        } else {
-            cidrs
+            ));
         }
+        cidrs
     }
 }
 
@@ -410,6 +415,11 @@ impl StackOptions {
             user_level: p.user_level,
             auto_system_routing_table: p.auto_system_routing_table.clone(),
             auto_outbounds_interface,
+            // GH #172：schema fields 8–10 原样映射（改前静默丢弃，proto 调用方
+            // 无法启用 DNS 接管 / WFP 泄漏阻断，round trip 还会抹掉 desc）。
+            desc: p.desc.clone(),
+            auto_system_dns_to_gateway: p.auto_system_dns_to_gateway,
+            auto_system_wfp_block_leak: p.auto_system_wfp_block_leak.clone(),
             ..Self::default()
         })
     }
@@ -417,8 +427,8 @@ impl StackOptions {
     /// 转换为 prost `Config`（10 字段；`auto_outbounds_interface` None → `""`）。
     ///
     /// 已归一化的运行时值（name/mtu 默认、interface "auto"）按当前值写回。
-    /// desc/auto_system_dns_to_gateway/auto_system_wfp_block_leak（Go tag8-10）为
-    /// proto schema 对齐新增，JSON 配置面暂不消费，恒写默认值。
+    /// GH #172：desc/auto_system_dns_to_gateway/auto_system_wfp_block_leak
+    /// （Go tag8-10）原样写回——round trip 无损，默认值由调用方缺省即可。
     #[must_use]
     pub fn to_proto(&self) -> ProtoConfig {
         ProtoConfig {
@@ -429,9 +439,9 @@ impl StackOptions {
             user_level: self.user_level,
             auto_system_routing_table: self.auto_system_routing_table.clone(),
             auto_outbounds_interface: self.auto_outbounds_interface.clone().unwrap_or_default(),
-            desc: String::new(),
-            auto_system_dns_to_gateway: false,
-            auto_system_wfp_block_leak: Vec::new(),
+            desc: self.desc.clone(),
+            auto_system_dns_to_gateway: self.auto_system_dns_to_gateway,
+            auto_system_wfp_block_leak: self.auto_system_wfp_block_leak.clone(),
         }
     }
 }
@@ -881,6 +891,7 @@ mod tests {
         );
     }
 
+    /// GH #173 语义覆盖空 gateway（全空 → 唯一合成 v4）。
     #[test]
     fn local_cidrs_empty_falls_back_to_device_default() {
         let opts = StackOptions::parse_json(b"{}").unwrap();
@@ -980,9 +991,10 @@ mod tests {
             user_level: 1,
             auto_system_routing_table: vec!["60".into()],
             auto_outbounds_interface: "wlan0".into(),
-            desc: String::new(),
-            auto_system_dns_to_gateway: false,
-            auto_system_wfp_block_leak: Vec::new(),
+            // GH #172：fields 8–10 非默认值——round trip 必须无损
+            desc: "test-adapter".into(),
+            auto_system_dns_to_gateway: true,
+            auto_system_wfp_block_leak: vec!["tcp".into(), "udp".into()],
         }
     }
 
@@ -998,9 +1010,42 @@ mod tests {
         assert_eq!(opts.user_level, 1);
         assert_eq!(opts.auto_system_routing_table, vec!["60".to_string()]);
         assert_eq!(opts.auto_outbounds_interface.as_deref(), Some("wlan0"));
+        // GH #172：fields 8–10 原样映射（改前被静默丢弃）
+        assert_eq!(opts.desc, "test-adapter");
+        assert!(opts.auto_system_dns_to_gateway);
+        assert_eq!(opts.auto_system_wfp_block_leak, vec!["tcp".to_string(), "udp".to_string()]);
         // 双向 round-trip（proto 等价断言：StackOptions 含 dyn Tun 不可 derive）
         let back = StackOptions::from_proto(&opts.to_proto()).expect("roundtrip");
+        assert_eq!(back.desc, "test-adapter", "desc 不得被 round trip 抹掉");
+        assert!(back.auto_system_dns_to_gateway, "DNS 接管不得被 round trip 抹掉");
+        assert_eq!(
+            back.auto_system_wfp_block_leak,
+            vec!["tcp".to_string(), "udp".to_string()],
+            "WFP 泄漏规则不得被 round trip 抹掉"
+        );
         assert_eq!(opts.to_proto(), back.to_proto());
+    }
+
+    /// GH #173：v6-only gateway 配置下 netstack 必须补合成 v4（设备侧
+    /// `device_ipv4()` 恒有 v4 兜底，两侧地址集合不得分叉）。
+    #[test]
+    fn local_cidrs_v6_only_includes_synthetic_v4() {
+        let opts = StackOptions::parse_json(br#"{"gateway":["fd00::1/64"]}"#).unwrap();
+        let cidrs = opts.local_cidrs();
+        assert_eq!(cidrs.len(), 2, "v6 gateway + 合成 v4");
+        assert!(matches!(cidrs[0].address(), smoltcp::wire::IpAddress::Ipv6(_)), "配置的 v6 在前");
+        assert_eq!(
+            cidrs[1],
+            smoltcp::wire::IpCidr::new(
+                smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(10, 0, 0, 1)),
+                24
+            ),
+            "合成 v4 兜底"
+        );
+        // 已配置 v4 gateway 时不重复补
+        let v4_first =
+            StackOptions::parse_json(br#"{"gateway":["172.16.0.1/24","fd00::1/64"]}"#).unwrap();
+        assert_eq!(v4_first.local_cidrs().len(), 2, "已有 v4 不得重复补");
     }
 
     #[test]

@@ -52,11 +52,37 @@ impl Cmd {
     /// 真实执行（全模块唯一执行点）。执行前 info 记录完整命令行；spawn 失败
     /// 或非零退出 → error 记录并上抛（不吞）。
     ///
+    /// GH #188：netsh 对某些失败只把错误写进输出而 exit code 仍为 0（Go
+    /// `tun_windows.go runNetsh` 同款行为，superuser 1307684）——netsh 一律
+    /// 捕获合并输出，**非零退出或输出非空都算失败**（netsh 成功操作不打印
+    /// 任何内容）；其余程序（ip/route.exe/resolvectl）维持退出码语义。
+    ///
     /// # Errors
-    /// spawn 失败（程序不存在/权限不足）或退出码非 0。
+    /// spawn 失败（程序不存在/权限不足）、退出码非 0，或 netsh 输出非空。
     pub fn run(&self) -> std::io::Result<()> {
         crate::TUN_LOG
             .info(format!("tun sysroute exec program={} args={:?}", self.program, self.args));
+        if self.program.eq_ignore_ascii_case("netsh") {
+            let output = Command::new(&self.program).args(&self.args).output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let combined = stdout.trim_end().to_string() + stderr.trim_end();
+            if !output.status.success() || !combined.trim().is_empty() {
+                crate::TUN_LOG.error(format!(
+                    "tun sysroute command failed program={} args={:?} status={} output={combined:?}",
+                    self.program,
+                    self.args,
+                    output.status
+                ));
+                return Err(std::io::Error::other(format!(
+                    "command failed ({}/{output:?}): {} {}",
+                    output.status,
+                    self.program,
+                    self.args.join(" ")
+                )));
+            }
+            return Ok(());
+        }
         let status = Command::new(&self.program).args(&self.args).status()?;
         if !status.success() {
             crate::TUN_LOG.error(format!(

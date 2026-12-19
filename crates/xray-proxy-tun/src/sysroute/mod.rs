@@ -160,9 +160,11 @@ fn dns_wanted(platform: Platform, options: &StackOptions) -> bool {
         // Windows：`dns` 配置写 TUN 适配器（Go tun_windows.go:157 无条件 SetDNS，
         // 空列表等价清空→无事可做）；接管 flag 在 Windows 无运行时实现（Go 同）。
         Platform::Windows => !options.dns.is_empty(),
-        // 未接线平台：`plan_changes` 已先行拒绝，本分支不会被问到——保留只为平台分派
-        // 穷尽。`plan_dns` 自身对 `Platform::Other` 是 `Err`（见 [`UNWIRED_PLATFORM`]）。
-        Platform::Other => false,
+        // 未接线平台：`plan_changes` 对非 FD 平台已先行拒绝。GH #170：宿主注入 FD
+        // 平台（Android/iOS）不接 DNS 接管，但**显式请求必须可见地失败**而非静默
+        // 忽略——返回 true 让显式请求流入 fail-closed 门闸；未请求时 false（零变更
+        // 放行）。
+        Platform::Other => options.auto_system_dns_to_gateway,
     }
 }
 
@@ -170,10 +172,14 @@ fn dns_wanted(platform: Platform, options: &StackOptions) -> bool {
 /// 查 TUN 索引、挑物理出口；DNS 计划只看配置（[`plan_dns`]）。默认全关与 DNS-only 配置
 /// 下接口枚举失败不该拖垮启动（旧 `prepare` 首行无条件枚举）。
 ///
-/// 未接线平台恒 `true`：平台门闸与枚举失败都要 fail-loud，不因「没配路由」放过。
+/// 未接线平台：显式 DNS 接管请求才枚举（fail-loud 保留）；GH #170 后零系统
+/// 变更的 FD 平台（Android/iOS）无须接口列表，枚举失败不得拖垮本该零操作的启动。
 #[must_use]
 fn needs_interface_enumeration(platform: Platform, options: &StackOptions) -> bool {
-    platform == Platform::Other || !options.auto_system_routing_table.is_empty()
+    if platform == Platform::Other {
+        return options.auto_system_dns_to_gateway;
+    }
+    !options.auto_system_routing_table.is_empty()
 }
 
 /// 按需枚举（[`prepare`] 的唯一枚举口）：不需要接口列表时返回空列表，不触碰系统。
@@ -196,15 +202,24 @@ pub fn plan_changes(
     interfaces: &[Interface],
     options: &StackOptions,
 ) -> Result<Option<AppliedSystemChanges>> {
-    // 平台门闸先于「配没配」判断：平台系统层没接线时起 TUN 本身就没意义
-    // （无路由 → 流量永不经 TUN），必须显式拒启而不是静默返回无变更（bd bv98n）。
-    if platform == Platform::Other {
-        return Err(TunError::InvalidConfig(UNWIRED_PLATFORM.into()));
-    }
+    // GH #170：宿主注入 FD 平台（Android/iOS，device_stub 接管 fd，宿主 VpnService/
+    // NetworkExtension 已做路由）在**零系统变更**（无 autoSystemRoutingTable、无
+    // DNS 接管）时必须可启动——改前平台门闸先于「配没配」判断，默认配置也拒启，
+    // FD 路径端到端不可用。改后：FD 平台零变更先 `Ok(None)`；未接线非 FD 平台
+    // （macOS/FreeBSD）维持 bd bv98n 的先行拒启；已接线平台零变更保持原语义。
     let routes_wanted = !options.auto_system_routing_table.is_empty();
     let dns_wanted = dns_wanted(platform, options);
-    if !routes_wanted && !dns_wanted {
-        return Ok(None);
+    let zero_change = !routes_wanted && !dns_wanted;
+    if zero_change {
+        if cfg!(target_os = "android") || cfg!(target_os = "ios") {
+            return Ok(None);
+        }
+        if platform != Platform::Other {
+            return Ok(None);
+        }
+    }
+    if platform == Platform::Other {
+        return Err(TunError::InvalidConfig(UNWIRED_PLATFORM.into()));
     }
     let routes =
         if routes_wanted { Some(plan_routes(platform, interfaces, options)?) } else { None };
@@ -623,6 +638,12 @@ pub(crate) fn adapter_props_cmds(interface: &str, ipv6: bool) -> Vec<Cmd> {
                 format!("interface={interface}"),
                 "routerdiscovery=disabled".into(),
                 "dadtransmits=0".into(),
+                // GH #158：上游还显式清掉受管地址配置（DHCPv6）与其它有状态
+                // 配置两个 capability 位（Go tun_windows.go 设
+                // ManagedAddressConfigurationSupported=false +
+                // OtherStatefulConfigurationSupported=false），netsh 等价选项。
+                "managedaddress=disabled".into(),
+                "otherstateful=disabled".into(),
             ],
         ));
     }
@@ -661,7 +682,17 @@ pub(crate) fn apply_adapter_props(options: &StackOptions) {
     let ok = retry_with_backoff(
         ADAPTER_PROPS_ATTEMPTS,
         ADAPTER_PROPS_BACKOFF,
-        || cmds.iter().all(|cmd| cmd.run().is_ok()),
+        // GH #159：逐条执行不短路——`Iterator::all` 在 v4 失败时跳过 v6，
+        // 持续性 v4-only 故障会让 v6 router discovery 永远不被关。
+        || {
+            let mut all_ok = true;
+            for cmd in &cmds {
+                if cmd.run().is_err() {
+                    all_ok = false;
+                }
+            }
+            all_ok
+        },
         std::thread::sleep,
     );
     if !ok {
@@ -1453,7 +1484,32 @@ mod tests {
         assert!(!needs_interface_enumeration(Platform::Windows, &opts(&[], &["1.1.1.1"], false)));
         assert!(needs_interface_enumeration(Platform::Linux, &opts(&["0.0.0.0/0"], &[], false)));
         assert!(needs_interface_enumeration(Platform::Windows, &opts(&["10.0.0.0/8"], &[], false)));
-        assert!(needs_interface_enumeration(Platform::Other, &opts(&[], &[], false)));
+        // GH #170：未接线平台只在**显式请求 DNS 接管**时才需要接口列表（枚举为
+        // fail-loud 服务）；零变更的 FD 平台（Android/iOS）不再枚举。
+        assert!(!needs_interface_enumeration(Platform::Other, &opts(&[], &[], false)));
+        assert!(needs_interface_enumeration(Platform::Other, &opts(&[], &[], true)));
+    }
+
+    /// GH #170：显式请求了未实现系统变更的平台（Other）必须 fail-closed——
+    /// 零变更放行（FD 平台）不得变成「显式请求也被静默忽略」。
+    #[test]
+    fn plan_changes_other_rejects_explicit_requests() {
+        let routed = opts(&["0.0.0.0/0"], &[], false);
+        let err = plan_changes(Platform::Other, &tun_and_eth(), &routed).unwrap_err();
+        assert!(matches!(err, TunError::InvalidConfig(_)), "{err:?}");
+        let dns_takeover = opts(&[], &[], true);
+        let err2 = plan_changes(Platform::Other, &tun_and_eth(), &dns_takeover).unwrap_err();
+        assert!(matches!(err2, TunError::InvalidConfig(_)), "{err2:?}");
+    }
+
+    /// GH #170：宿主注入 FD 平台（Android/iOS）零系统变更可放行——FD 路径
+    /// 端到端可用。仅 FD 目标编译执行（Windows/Linux/macOS 上 cfg! 恒 false，
+    /// 该路径维持 bd bv98n 的先行拒启）。
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[test]
+    fn plan_changes_zero_config_ok_on_fd_platforms() {
+        let disabled = StackOptions::default();
+        assert!(plan_changes(Platform::Other, &tun_and_eth(), &disabled).unwrap().is_none());
     }
 
     /// 不需要接口时的枚举口必须零系统调用（真机枚举必非空，故空列表即「没枚举」），
@@ -1590,7 +1646,8 @@ mod tests {
         );
     }
 
-    /// 票 1qmer B-8：配了 IPv6 → 追加 v6 侧（routerdiscovery + dadtransmits）。
+    /// 票 1qmer B-8：配了 IPv6 → 追加 v6 侧（routerdiscovery + dadtransmits +
+    /// GH #158 的 managedaddress/otherstateful）。
     #[cfg(target_os = "windows")]
     #[test]
     fn adapter_props_commands_add_ipv6_when_configured() {
@@ -1600,7 +1657,7 @@ mod tests {
             vec![
                 "netsh interface ipv4 set interface interface=xray0 routerdiscovery=disabled",
                 "netsh interface ipv6 set interface interface=xray0 routerdiscovery=disabled \
-                 dadtransmits=0",
+                 dadtransmits=0 managedaddress=disabled otherstateful=disabled",
             ]
         );
     }
