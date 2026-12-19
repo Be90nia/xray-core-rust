@@ -360,6 +360,10 @@ pub struct MasqueServer {
     /// §3.5.6 ①类托管：server 任务账本（driver loop + 隧道泵 + 栈桥）。
     scope: ComponentScope,
     closed: std::sync::atomic::AtomicBool,
+    /// 所属 Instance 认证登记表的世代注销凭据（GH #730）：`close`/Drop 按世代
+    /// 撤销，绝不误删后来登记的新 server。
+    auth_binding:
+        std::sync::Mutex<Option<(Arc<hub::MasqueAuthRegistry>, hub::MasqueAuthRegistration)>>,
 }
 
 impl MasqueServer {
@@ -403,9 +407,29 @@ impl MasqueServer {
             dispatch,
             scope,
             closed: std::sync::atomic::AtomicBool::new(false),
+            auth_binding: std::sync::Mutex::new(None),
         });
         server.spawn_driver_loop();
         Ok(server)
+    }
+
+    /// 绑定所属 Instance 的认证登记表收据（GH #730；`serve` 装配成功后调用）。
+    pub fn bind_auth(
+        &self,
+        registry: Arc<hub::MasqueAuthRegistry>,
+        receipt: hub::MasqueAuthRegistration,
+    ) {
+        *self.auth_binding.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((registry, receipt));
+    }
+
+    /// 按世代撤销本 server 的认证登记（幂等；重复调用无效果）。
+    fn revoke_auth(&self) {
+        let binding =
+            self.auth_binding.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some((registry, receipt)) = binding {
+            registry.revoke(receipt);
+        }
     }
 
     /// 闸门（Basic 认证 + 地址分配；Go `Process` 前置段）。
@@ -461,6 +485,8 @@ impl MasqueServer {
     /// 关闭服务端（Go `Server.Close`）：关闸 + 关全部活跃隧道。
     pub fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        // GH #730：只撤销本 server 自己的世代登记（不误删后来登记的新 server）。
+        self.revoke_auth();
         self.scope.close_gate();
         let tunnels: Vec<Arc<TunnelHandle>> = self
             .tunnels
@@ -1144,12 +1170,27 @@ fn sweep_udp_sessions(sessions: &UdpSessions, now: i64) {
 // ===== TCP 栈内中继（wireguard WgTcpRelay 同构；smoltcp socket ↔ duplex） =====
 // 实现在 [`crate::relay::StackTcpRelay`]（server/client 共用单份，禁第二副本）。
 
+impl Drop for MasqueServer {
+    fn drop(&mut self) {
+        // 未经 close 直接 drop 也摘除自己的登记，不留陈旧闸。
+        self.revoke_auth();
+    }
+}
+
 // ===== 监听装配面（arm_builders 消费；finalmask B4.7 在 hub 侧终结） =====
 
 /// MASQUE 服务端监听装配（hub + gate + acceptor 一体；Go `internet.Listen`
 /// proxy worker 管线对应面）。
 ///
 /// `settings.security != "tls"` 时 hub 内部硬错（extra 条款 MASQUE-TLS-REQUIRED）。
+///
+/// `auth`（GH #730）：所属 Instance 的认证登记表——`Some` 时把本 server 的 users
+/// 闸登记进去（transport 形态同 Instance listener 委托认证；server close/Drop
+/// 按世代撤销）；`None` = 不登记（只服务自身直连 listener）。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "8 参 = 监听装配上下文直译（addr/tag/settings/dispatch/scope/tls/sockopt）+ 所属 Instance 认证登记表（GH #730）"
+)]
 pub async fn serve(
     addr: std::net::SocketAddr,
     tag: impl Into<String>,
@@ -1158,20 +1199,19 @@ pub async fn serve(
     scope: ComponentScope,
     stream_settings: StreamSettings,
     sockopt: SocketOptions,
+    auth: Option<Arc<hub::MasqueAuthRegistry>>,
 ) -> io::Result<(Box<dyn TransportListener>, Arc<MasqueServer>)> {
     let server = MasqueServer::new(tag, settings, dispatch, scope)?;
     let gate = server.gate();
-    // bd anygg G2：装配即注册进程级共享 users 闸（transport 注册表形态的认证委托
-    // 源，见 `xray_transport_masque::hub::register_shared_auth_gate`）。首个 masque
-    // 入站注册生效；后续入站忽略并保留自有直连 gate，行为不变。
-    if !hub::register_shared_auth_gate(Arc::clone(&gate)) {
-        LOG.info(
-            "masque: shared auth gate already registered by another masque inbound; \
-             transport-form listeners keep the first users table",
-        );
-    }
     let acceptor = server.acceptor();
-    let listener = match hub::listen_masque(addr, &stream_settings, &sockopt, gate, acceptor).await
+    let listener = match hub::listen_masque(
+        addr,
+        &stream_settings,
+        &sockopt,
+        Arc::clone(&gate),
+        acceptor,
+    )
+    .await
     {
         Ok(l) => l,
         Err(e) => {
@@ -1180,6 +1220,12 @@ pub async fn serve(
             return Err(e);
         },
     };
+    // 登记放在 bind 成功之后：bind 失败不留陈旧闸。登记带世代收据，server 的
+    // close/Drop 按收据撤销（旧 server 摘不掉新 server 的记录）。
+    if let Some(registry) = auth {
+        let receipt = registry.register(gate);
+        server.bind_auth(registry, receipt);
+    }
     Ok((listener, server))
 }
 

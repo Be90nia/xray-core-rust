@@ -236,6 +236,7 @@ pub(crate) async fn build_vless_inbound(
             settings,
             shutdown_token,
             on_conn,
+            api,
         )
         .await;
     } else if settings.security == "reality" {
@@ -323,6 +324,7 @@ pub(crate) async fn build_trojan_inbound(
             settings,
             shutdown_token,
             on_conn,
+            api,
         )
         .await;
     } else if settings.security == "reality" {
@@ -421,6 +423,7 @@ pub(crate) async fn build_vmess_inbound(
             settings,
             shutdown_token,
             on_conn,
+            api,
         )
         .await;
     } else {
@@ -631,6 +634,7 @@ pub(crate) async fn build_shadowsocks_inbound(
             settings,
             shutdown_token,
             on_conn,
+            api,
         )
         .await;
     }
@@ -850,6 +854,7 @@ pub(crate) async fn build_masque_inbound(
     ohm: Arc<SimpleOhm>,
     shutdown_token: CancellationToken,
     addr: &str,
+    api: Option<&InboundRuntime>,
     plugin_ctx: std::sync::Arc<xray_frame::PluginContext>,
 ) -> std::io::Result<Option<JoinHandle<()>>> {
     let raw: serde_json::Value = serde_json::from_slice(&ib.entry.data)
@@ -875,6 +880,10 @@ pub(crate) async fn build_masque_inbound(
     })?;
     let sockopt = settings.socket_options();
     let scope = xray_frame::scope::ComponentScope::new(format!("masque-inbound-{}", ib.tag));
+    // GH #730：users 闸登记进所属 Instance 的认证登记表（transport 形态 listener
+    // 注入同一张表）；`server.close()` 按世代撤销本条登记。api=None（测试装配）
+    // 不登记，不留进程级陈旧闸。
+    let masque_auth = api.map(|a| Arc::clone(a.masque_auth()));
     let (listener, server) = xray_proxy_masque::server::serve(
         bind_addr,
         ib.tag.clone(),
@@ -883,6 +892,7 @@ pub(crate) async fn build_masque_inbound(
         scope,
         settings,
         sockopt,
+        masque_auth,
     )
     .await?;
     tracing::info!(tag = %ib.tag, addr = %addr, "masque inbound listening (h2)");
@@ -1868,7 +1878,14 @@ pub(crate) fn naive_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
 }
 
 pub(crate) fn masque_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
-    Box::pin(build_masque_inbound(ctx.ib, ctx.ohm, ctx.shutdown_token, ctx.addr, ctx.plugin_ctx))
+    Box::pin(build_masque_inbound(
+        ctx.ib,
+        ctx.ohm,
+        ctx.shutdown_token,
+        ctx.addr,
+        ctx.api,
+        ctx.plugin_ctx,
+    ))
 }
 
 pub(crate) fn wireguard_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {

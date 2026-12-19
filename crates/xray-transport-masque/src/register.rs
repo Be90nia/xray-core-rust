@@ -10,13 +10,13 @@
 //!   `xray-proxy-masque` 不走本表**——它需要强类型 `ConnectIpSession`（Go 用 类型断言
 //!   `.(*masque.Conn)` 的地方，Rust 等价形态 = 直接调 `crate::dialer::dial`，语义等价）。
 //! - **listener**：hub 装配（`crate::hub::listen_masque`）+ 认证委托 + 协议桥 （bd anygg G2）。gate
-//!   = 进程级共享 users 闸（`hub::shared_auth_gate`，由 proxy 层 `xray_proxy_masque::server::serve`
-//!   注册）；本进程无 masque users 源 时按 Go `hub.go:53` ServeHTTP 语义放行（transport
-//!   层无认证，协议层自认证 ——VLESS UUID 与 ws/grpc 同列）。acceptor = `HandlerAcceptor`：隧道升级
-//!   （CONNECT-IP 会话）→ ADDRESS_REQUEST 回应（本仓 dialer `establish` 协商 契约；缺省段地址
-//!   inert）→ `PacketStreamConn` 裸流适配 → `ConnHandler` （协议 listener，如 VLESS inbound
-//!   worker）。生产装配入口 = arm_builders `inbound:masque`（gate/acceptor 由 proxy users
-//!   表一体提供，不经本注册表）。
+//!   = 所属 Instance 的 [`MasqueAuthRegistry`]（GH #730：经 `listen_with_auth` 装配注入；通用
+//!   注册表路径 `listen_tcp` 无注入 = 显式未认证策略，按 Go `hub.go:53` ServeHTTP 语义放行——
+//!   transport 层无认证，协议层自认证，VLESS UUID 与 ws/grpc 同列）。acceptor =
+//!   `HandlerAcceptor`：隧道升级 （CONNECT-IP 会话）→ ADDRESS_REQUEST 回应（本仓 dialer `establish`
+//!   协商 契约；缺省段地址 inert）→ `PacketStreamConn` 裸流适配 → `ConnHandler` （协议 listener，如
+//!   VLESS inbound worker）。生产装配入口 = arm_builders `inbound:masque`（gate/acceptor 由 proxy
+//!   users 表一体提供，不经本注册表）。
 
 use std::{io, sync::Arc};
 
@@ -33,7 +33,7 @@ use xray_transport::{
 
 use crate::{
     connect::ConnectIpSession,
-    hub::{GateGrant, TunnelGate},
+    hub::{MasqueAuthRegistry, TunnelGate},
 };
 
 /// transport 协议注册名（Go `TransportProtocol` 名单同款全小写；
@@ -65,31 +65,47 @@ pub fn register_dialer() -> io::Result<()> {
 
 /// 注册 MASQUE transport listener。幂等（重复注册忽略 `AlreadyExists`）。
 ///
-/// 认证委托（bd anygg G2）：gate = 进程级共享 users 闸（`hub::register_shared_auth_gate`
-/// 的注册面，proxy 层 `serve()` 装配时写入）；本进程无 masque users 源时按 Go
-/// `hub.go:53` ServeHTTP 语义放行——transport 层无认证，协议层自认证（VLESS UUID
-/// 与 ws/grpc 同列）。`handler` = 已注册的协议 listener（arm_builders
-/// `spawn_transport_listener_inbound` 经 `listen_tcp` 查表传入）。
+/// 通用注册表路径（`listen_tcp`）没有 Instance 上下文 ⇒ 走显式未认证策略
+/// （Go `hub.go:53` ServeHTTP 语义放行——transport 层无认证，协议层自认证；
+/// VLESS UUID 与 ws/grpc 同列）。生产装配在 `spawn_transport_listener_inbound`
+/// 识别 `masque` 时改走 [`listen_with_auth`]，注入所属 Instance 的
+/// [`MasqueAuthRegistry`]（GH #730）。
 pub fn register_listener() -> io::Result<()> {
     let listen_fn: TransportListenFn = Arc::new(
         move |addr: std::net::SocketAddr,
               settings: StreamSettings,
               sockopt: SocketOptions,
               handler: ConnHandler| {
-            Box::pin(async move {
-                let gate: TunnelGate = crate::hub::shared_auth_gate().unwrap_or_else(|| {
-                    // 无注册面 = 无凭据源：放行（Go transport 无认证语义；见函数文档）。
-                    Arc::new(|_| Ok(GateGrant { email: String::new(), level: 0, extra: None }))
-                });
-                let acceptor: Arc<dyn crate::hub::TunnelAcceptor> = Arc::new(HandlerAcceptor {
-                    handler: Arc::clone(&handler),
-                    scope: ComponentScope::new("masque-transport-tunnels"),
-                });
-                crate::hub::listen_masque(addr, &settings, &sockopt, gate, acceptor).await
-            })
+            Box::pin(listen_with_auth(addr, settings, sockopt, handler, None))
         },
     );
     ignore_already_exists(register_transport_listener(MASQUE_PROTOCOL, listen_fn))
+}
+
+/// 装配 MASQUE transport listener，注入所属 Instance 的认证登记表（GH #730）。
+///
+/// `auth = Some(registry)`：gate 逐请求解析该 Instance 当前活跃登记（[`registry_gate`]）
+/// ——listener 先于 proxy 入站绑定也不丢认证；`None` = 显式未认证策略
+/// （[`unauthenticated_gate`]），不会继承任何别的 Instance 的凭据。
+///
+/// [`registry_gate`]: crate::hub::registry_gate
+/// [`unauthenticated_gate`]: crate::hub::unauthenticated_gate
+pub async fn listen_with_auth(
+    addr: std::net::SocketAddr,
+    settings: StreamSettings,
+    sockopt: SocketOptions,
+    handler: ConnHandler,
+    auth: Option<Arc<MasqueAuthRegistry>>,
+) -> io::Result<Box<dyn xray_transport::listener_registry::TransportListener>> {
+    let gate: TunnelGate = match auth {
+        Some(registry) => crate::hub::registry_gate(registry),
+        None => crate::hub::unauthenticated_gate(),
+    };
+    let acceptor: Arc<dyn crate::hub::TunnelAcceptor> = Arc::new(HandlerAcceptor {
+        handler: Arc::clone(&handler),
+        scope: ComponentScope::new("masque-transport-tunnels"),
+    });
+    crate::hub::listen_masque(addr, &settings, &sockopt, gate, acceptor).await
 }
 
 /// transport 形态的隧道接受器：把升级后的隧道（CONNECT-IP 会话）适配成裸字节流

@@ -16,11 +16,12 @@
 //! 隧道建立后协议层拒绝（transport 放行 ≠ 免认证）；④proxy canary == 0（流量
 //! 未走 proxy 直挂）+ echo 接受计数 ≥ 1（观察手段看得见）。
 //!
-//! 共享闸注记：三个用例同进程内共享 `serve()` 注册槽（首个生效）——各用例凭据
-//! 恒同（常量），无行为差。
+//! 隔离注记（GH #730）：每个用例各建一份 `MasqueAuthRegistry`（= 一个 Instance
+//! 的认证登记表），`serve()` 与 `listen_with_auth()` 注入同一份；不再有进程级共享槽。
 #![allow(clippy::disallowed_methods)] // 测试基建 spawn（坑约束 #5）
 
 use std::{
+    future::Future,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
@@ -153,6 +154,8 @@ struct L2Env {
     proxy_listener: Box<dyn TransportListener>,
     proxy_server: Arc<MasqueServer>,
     vless_listener: Box<dyn TransportListener>,
+    /// 本用例所属 Instance 的认证登记表（GH #730；Drop 后不留陈旧闸）。
+    registry: Arc<xray_transport_masque::hub::MasqueAuthRegistry>,
     cert: CertGuard,
     echo_addr: SocketAddr,
     echo_accepts: Arc<AtomicUsize>,
@@ -160,11 +163,18 @@ struct L2Env {
     vless_port: u16,
 }
 
-impl Drop for L2Env {
-    fn drop(&mut self) {
+impl L2Env {
+    /// 关停本 Instance：proxy server（按世代撤销认证登记）+ 两个 listener。
+    fn close(&mut self) {
         self.proxy_server.close();
         let _ = self.proxy_listener.close();
         let _ = self.vless_listener.close();
+    }
+}
+
+impl Drop for L2Env {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -212,8 +222,12 @@ fn server_tls_stream(cert: &CertGuard) -> StreamSettings {
     }
 }
 
-/// 起 L2 环境（两个入站 + echo）。共享 users 闸由 proxy serve() 注册。
+/// 起 L2 环境（两个入站 + echo）。每个 env 自带一份实例级认证登记表（GH #730）。
 async fn setup_l2() -> L2Env {
+    setup_l2_with(MASQUE_USER, MASQUE_PASS).await
+}
+
+async fn setup_l2_with(user: &str, pass: &str) -> L2Env {
     // 1) echo 监听器（freedom 真拨号目标）。
     let (echo_addr, echo_accepts) = echo_listener().await;
 
@@ -221,7 +235,7 @@ async fn setup_l2() -> L2Env {
     let cert = make_cert("proxy-in");
     let proxy_addr = bind_free_port().await;
     let proxy_settings = parse_server_settings(&serde_json::json!({
-        "users": [{ "email": MASQUE_USER, "pass": MASQUE_PASS }],
+        "users": [{ "email": user, "pass": pass }],
         "address": ["198.18.0.1/15"],
     }))
     .expect("proxy server settings");
@@ -233,6 +247,9 @@ async fn setup_l2() -> L2Env {
             Arc::new(DialBridge::new("g2-freedom-out", make_freedom_dial_fn())),
         )),
     });
+    // GH #730：本用例 = 一个 Instance 的认证登记表（proxy 入站登记、transport listener 注入）。
+    let registry = Arc::new(xray_transport_masque::hub::MasqueAuthRegistry::new());
+    let registry_for_serve = Arc::clone(&registry);
     let (proxy_listener, proxy_server) = bind_retrying("serve masque proxy", proxy_addr, |addr| {
         serve(
             addr,
@@ -242,6 +259,7 @@ async fn setup_l2() -> L2Env {
             ComponentScope::new("g2-proxy-in"),
             server_tls_stream(&cert),
             SocketOptions::default(),
+            Some(Arc::clone(&registry_for_serve)),
         )
     })
     .await;
@@ -303,12 +321,14 @@ async fn setup_l2() -> L2Env {
     });
     // shortcut: 重试换端口后 `on_conn` 的兜底地址仍是首轮 probe（只在 transport 解包丢失地址时
     // 才读，本用例不依赖它），用例开始依赖兜底地址时改成监听成功后回填。
+    let registry_for_listen = Arc::clone(&registry);
     let vless_listener = bind_retrying("listen vless over masque transport", vless_bind, |addr| {
-        xray_transport::listener_registry::listen_tcp(
+        xray_transport_masque::register::listen_with_auth(
             addr,
             server_tls_stream(&cert),
             SocketOptions::default(),
             Arc::clone(&on_conn),
+            Some(Arc::clone(&registry_for_listen)),
         )
     })
     .await;
@@ -319,6 +339,7 @@ async fn setup_l2() -> L2Env {
         proxy_listener,
         proxy_server,
         vless_listener,
+        registry,
         cert,
         echo_addr,
         echo_accepts,
@@ -334,6 +355,16 @@ async fn vless_dial(
     uuid: &str,
     target: Destination,
 ) -> Result<Box<dyn Connection>, String> {
+    vless_dial_as(env, MASQUE_USER, pass, uuid, target).await
+}
+
+fn vless_dial_as<'a>(
+    env: &'a L2Env,
+    user: &'a str,
+    pass: &'a str,
+    uuid: &'a str,
+    target: Destination,
+) -> impl Future<Output = Result<Box<dyn Connection>, String>> + 'a {
     let client = VlessOutboundConfig::new(
         xray_common::uuid::UUID::parse(uuid).expect("client uuid"),
         Address::ipv4(Ipv4Addr::LOCALHOST),
@@ -347,10 +378,11 @@ async fn vless_dial(
             "alpn": ["h2"],
             "pinnedPeerCertSha256": env.cert.pin,
         })),
-        transport_json: Some(serde_json::json!({ "user": MASQUE_USER, "pass": pass })),
+        transport_json: Some(serde_json::json!({ "user": user, "pass": pass })),
         ..StreamSettings::tcp()
     }));
-    make_vless_dial_fn(Arc::new(client))(&target).await
+    let target = target.clone();
+    async move { make_vless_dial_fn(Arc::new(client))(&target).await }
 }
 
 fn local_target(port: u16) -> Destination {
@@ -442,4 +474,75 @@ async fn wrong_vless_uuid_rejected_by_protocol_layer() {
         0,
         "rejected traffic must not reach any dispatch"
     );
+}
+
+// ===== 用例 4：GH #730 实例隔离 / 关闭 / 重启无陈旧闸 =====
+
+/// 两个 Instance（不同 users 表）的 transport listener 只认自己的凭据；
+/// 关闭第一个后第二个照旧；重启第一个（新 Instance/登记表）不继承旧闸。
+#[tokio::test]
+async fn two_instances_isolate_masque_credentials_and_restart_has_no_stale_gate() {
+    let mut inst_a = setup_l2_with("alice@example.com", "pass-alice").await;
+    let inst_b = setup_l2_with("bob@example.com", "pass-bob").await;
+    let target_a = local_target(inst_a.echo_addr.port());
+    let target_b = local_target(inst_b.echo_addr.port());
+
+    // ① 各自只接受自己的 users 表；跨 Instance 凭据必拒（401）。
+    assert!(
+        vless_dial_as(&inst_a, "alice@example.com", "pass-alice", VLESS_UUID, target_a.clone())
+            .await
+            .is_ok(),
+        "instance A must accept its own credentials"
+    );
+    assert!(
+        vless_dial_as(&inst_a, "bob@example.com", "pass-bob", VLESS_UUID, target_a.clone())
+            .await
+            .is_err(),
+        "instance A must reject instance B credentials"
+    );
+    assert!(
+        vless_dial_as(&inst_b, "bob@example.com", "pass-bob", VLESS_UUID, target_b.clone())
+            .await
+            .is_ok(),
+        "instance B must accept its own credentials"
+    );
+    assert!(
+        vless_dial_as(&inst_b, "alice@example.com", "pass-alice", VLESS_UUID, target_b.clone())
+            .await
+            .is_err(),
+        "instance B must reject instance A credentials"
+    );
+
+    // ② 关闭 A：A 的登记表清空（server.close 按世代撤销）；B 仍按自己的 users 工作。
+    inst_a.close();
+    assert!(inst_a.registry.gate().is_none(), "closed instance must revoke its auth gate");
+    assert!(
+        vless_dial_as(&inst_b, "bob@example.com", "pass-bob", VLESS_UUID, target_b.clone())
+            .await
+            .is_ok(),
+        "instance B must keep working after instance A closes"
+    );
+    assert!(
+        vless_dial_as(&inst_b, "alice@example.com", "pass-alice", VLESS_UUID, target_b.clone())
+            .await
+            .is_err(),
+        "instance B must keep rejecting foreign credentials"
+    );
+
+    // ③ 重启 A（新 Instance = 新登记表 + 新 users）：旧 A 凭据不得再通过。
+    let mut inst_a2 = setup_l2_with("carol@example.com", "pass-carol").await;
+    let target_a2 = local_target(inst_a2.echo_addr.port());
+    assert!(
+        vless_dial_as(&inst_a2, "alice@example.com", "pass-alice", VLESS_UUID, target_a2.clone())
+            .await
+            .is_err(),
+        "restarted instance must not reuse a stale gate"
+    );
+    assert!(
+        vless_dial_as(&inst_a2, "carol@example.com", "pass-carol", VLESS_UUID, target_a2.clone())
+            .await
+            .is_ok(),
+        "restarted instance must enforce its new users table"
+    );
+    inst_a2.close();
 }
