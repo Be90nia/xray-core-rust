@@ -1975,6 +1975,7 @@ impl TunTcpRelay {
     ///   收口）挂到无关超时。EOF 只发 一次（`upstream_eof`），**不摘
     ///   socket**——本端仍可发响应（半关闭）。
     /// - socket 死透（RST/全关）⇒ [`SmoltcpRecv::Dead`]。
+    ///
     /// 同时保留 fc9sa 整窗排空与 waker 注册（一次把整窗交给链路）。
     async fn recv_from_smoltcp(&mut self, wake: &TunSocketWakes) -> SmoltcpRecv {
         let handle = self.handle;
@@ -3777,14 +3778,15 @@ mod tests {
             last_activity: xray_frame::compat::clock().now_instant(),
             _permit: permit,
             recv_buf: vec![0u8; RELAY_RECV_BUF],
+            upstream_eof: false,
         };
         let wake = TunSocketWakes::new();
 
         // 先排空一次（无数据）⇒ 注册 per-socket rx waker 并返回。
-        let closed = tokio::time::timeout(Duration::from_secs(5), relay.recv_from_smoltcp(&wake))
+        let state = tokio::time::timeout(Duration::from_secs(5), relay.recv_from_smoltcp(&wake))
             .await
             .expect("empty recv_from_smoltcp must not hang");
-        assert!(!closed, "active connection must not report closed");
+        assert!(matches!(state, SmoltcpRecv::Alive), "active connection must stay alive");
 
         // 40KiB 上行数据：切成 ≤MTU 的段按序注入（旧单读 8KiB 的 5 倍）
         let payload: Vec<u8> = (0..PAYLOAD_LEN).map(|i| (i % 251) as u8).collect();
@@ -3816,10 +3818,10 @@ mod tests {
             .await
             .expect("incoming data must wake the relay via rx_waker");
 
-        let closed = tokio::time::timeout(Duration::from_secs(5), relay.recv_from_smoltcp(&wake))
+        let state = tokio::time::timeout(Duration::from_secs(5), relay.recv_from_smoltcp(&wake))
             .await
             .expect("recv_from_smoltcp must not hang");
-        assert!(!closed, "active connection must not report closed");
+        assert!(matches!(state, SmoltcpRecv::Alive), "active connection must stay alive");
 
         let mut received = vec![0u8; PAYLOAD_LEN];
         tokio::time::timeout(Duration::from_secs(5), client_from_relay.read_exact(&mut received))
