@@ -962,7 +962,7 @@ fn size_parser_max_padding_hint(_p: &dyn SizeParser) -> u16 {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use xray_crypto::aead::{Aes128Gcm, ChaCha20Poly1305Aead};
 
     use super::*;
@@ -1425,7 +1425,7 @@ mod tests {
     /// 线程局部分配计数探针：`measure` 区间内只计当前线程的 alloc/realloc 调用，
     /// libtest 并发下其他测试线程不计数。TLS 析构期 with 会 panic，分配器内必须
     /// try_with（分配器内 panic = abort）。
-    mod alloc_probe {
+    pub(crate) mod alloc_probe {
         use std::{
             alloc::{GlobalAlloc, Layout, System},
             cell::Cell,

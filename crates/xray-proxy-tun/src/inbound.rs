@@ -144,9 +144,17 @@ fn wfp_block_error_message(blocked: &str) -> String {
 /// TUN 入站 Handler。
 ///
 /// 持有 TUN 设备 + smoltcp 网栈 + 驱动任务句柄。
+/// 进程级 TUN 实例租约（GH #136）：系统路由/DNS/出站绑定/WFP 是进程级
+/// 全局状态，多个 TUN Instance 无法互不干扰 ⇒ 第二个活跃实例在**任何系统
+/// 变更之前**被显式拒绝（fail-visible，不做静默覆盖）。
+static ACTIVE_TUN_INSTANCE: ParkMutex<Option<(u64, String)>> = ParkMutex::new(None);
+static NEXT_TUN_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct TunInboundHandler {
     tag: String,
     started: AtomicBool,
+    /// 本 handler 的实例身份（租约归属锚；clash 时不误释放他人租约）。
+    instance_id: u64,
     /// TUN 设备句柄——start() 后填充。
     device: ParkMutex<Option<Arc<TunDevice>>>,
     /// 托管口（§3.5.6 ①类）：driver loop 与其派生的全部任务（TCP 中继/dispatch、
@@ -159,6 +167,11 @@ pub struct TunInboundHandler {
     /// 破环）。账本寿命只由本字段决定；Drop 时 `FxScope` 为最后一份强引用 ⇒
     /// JoinSet drop ⇒ abort 全组（udf 语义，实现事实）。
     scope: ParkMutex<Option<xray_frame::scope::ComponentScope>>,
+    /// driver 代内任务子账本（GH #136）：TCP 中继/dispatch、UDP 会话/写回、sweeper
+    /// 住这本账；driver 自身在 driver 退出时 `drain` 它，`close()` 也级联排空
+    /// （ADR-0004 形态②子账本，父级显式级联）。owner = driver 任务 + 本字段各一份
+    /// 克隆，任务体一律只持 `downgrade()` 弱引用（无环）。
+    flow_scope: ParkMutex<Option<xray_frame::scope::ComponentScope>>,
     /// smoltcp 网栈句柄（与 driver task 共享）。
     netstack: Arc<AsyncMutex<TunNetStack>>,
     /// 配置参数（用于构造 TUN 设备和网栈）。
@@ -221,8 +234,10 @@ impl TunInboundHandler {
         Ok(Self {
             tag,
             started: AtomicBool::new(false),
+            instance_id: NEXT_TUN_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             device: ParkMutex::new(None),
             scope: ParkMutex::new(None),
+            flow_scope: ParkMutex::new(None),
             netstack,
             options,
             dispatch,
@@ -282,6 +297,30 @@ impl TunInboundHandler {
         let _ = device.close();
     }
 
+    /// 领取进程级 TUN 实例租约（GH #136）：已有其它活跃实例 ⇒ 在任何设备/系统
+    /// 变更之前拒绝（多实例无法隔离系统路由/DNS/出站绑定的进程级全局态）。
+    fn claim_instance_lease(&self) -> std::result::Result<(), InboundError> {
+        let mut owner = ACTIVE_TUN_INSTANCE.lock();
+        if let Some((id, tag)) = owner.as_ref() {
+            if *id != self.instance_id {
+                return Err(InboundError::ListenError(format!(
+                    "tun instance conflict: another TUN instance is active (tag={tag}); \
+                     process-global route/interface state cannot be isolated"
+                )));
+            }
+        }
+        *owner = Some((self.instance_id, self.tag.clone()));
+        Ok(())
+    }
+
+    /// 归还本实例租约（幂等；不误释放他人持有者）。
+    fn release_instance_lease(&self) {
+        let mut owner = ACTIVE_TUN_INSTANCE.lock();
+        if owner.as_ref().is_some_and(|(id, _)| *id == self.instance_id) {
+            *owner = None;
+        }
+    }
+
     /// 启动失败收口（GH #15）：回滚已装状态 **并**回置 `started` 闸。
     ///
     /// 只 `rollback_start` 不回置 ⇒ 同一 handler 重试恒 `AlreadyStarted`
@@ -293,6 +332,7 @@ impl TunInboundHandler {
             self.rollback_start(device);
         }
         self.started.store(false, Ordering::SeqCst);
+        self.release_instance_lease();
     }
 }
 
@@ -360,6 +400,11 @@ impl InboundHandler for TunInboundHandler {
     async fn start(&self) -> std::result::Result<(), InboundError> {
         if self.started.swap(true, Ordering::SeqCst) {
             return Err(InboundError::AlreadyStarted(self.tag.clone()));
+        }
+        // GH #136：多 Instance 冲突前置拒绝（早于设备创建与任何系统变更）。
+        if let Err(e) = self.claim_instance_lease() {
+            self.started.store(false, Ordering::SeqCst);
+            return Err(e);
         }
 
         // 取出 tun 配置（校验存在；设备参数从 options 读——对应 Go NewTun(options)）
@@ -601,19 +646,31 @@ impl InboundHandler for TunInboundHandler {
         // 排空档，stop 面 = close() 的 drain）。driver 与派生任务只持弱引用句柄
         // （B2 破环：任务体不得持账本 owner 强引用），owner 留本 handler 的字段。
         let scope = xray_frame::scope::ComponentScope::new(format!("tun:{}", self.tag));
-        let driver_scope = scope.downgrade();
+        // 子账本（GH #136）：driver 代内派生任务（relay/dispatch/UDP/sweeper）归它；
+        // driver 退出时自己 drain，handler close 也级联 drain（owner 两份克隆，无环）。
+        let flow_scope = xray_frame::scope::ComponentScope::new(format!("tun-flows:{}", self.tag));
+        let driver_flow_scope = flow_scope.clone();
         // 会话 policy 层级（Go `handler.go:171 ForLevel(config.UserLevel)`）：
         // TUN 会话按配置的 userLevel 取 per-level policy（buffer/connIdle）。
         let user_level = cfg.user_level;
         let idle_timeout = cfg.idle_timeout;
         if scope
             .spawn(async move {
-                tun_driver_loop(dev, netstack, dispatch, driver_scope, user_level, idle_timeout)
-                    .await;
+                tun_driver_loop(
+                    dev,
+                    netstack,
+                    dispatch,
+                    driver_flow_scope,
+                    user_level,
+                    idle_timeout,
+                )
+                .await;
             })
             .is_err()
         {
             // 拒发只发生在停机窗口（新建 scope 不可达）；仍按启动失败处理，禁静默。
+            let _ = flow_scope.drain(LIFECYCLE_DRAIN_TIMEOUT).await;
+            let _ = scope.drain(LIFECYCLE_DRAIN_TIMEOUT).await;
             self.fail_start(Some(&device));
             return Err(InboundError::ListenError("tun: managed scope closed".into()));
         }
@@ -623,12 +680,13 @@ impl InboundHandler for TunInboundHandler {
         // ——枚举接口与写卡是阻塞 IO，放回调线程会卡住系统通知队列。空闲期不花任何
         // 成本（只等通道），任务随 `close` 反注册（投递端释放 ⇒ recv None）自然结束。
         #[cfg(target_os = "windows")]
-        if let Some((mut events, guard, tun_index, mode)) = self
+        let watch_parts = self
             .outbound_watch
             .lock()
             .as_mut()
-            .and_then(sysroute::notify::OutboundWatch::task_parts)
-        {
+            .and_then(sysroute::notify::OutboundWatch::task_parts);
+        #[cfg(target_os = "windows")]
+        if let Some((mut events, guard, tun_index, mode)) = watch_parts {
             if scope
                 .spawn(async move {
                     while let Some(kind) = events.recv().await {
@@ -637,11 +695,14 @@ impl InboundHandler for TunInboundHandler {
                 })
                 .is_err()
             {
+                let _ = flow_scope.drain(LIFECYCLE_DRAIN_TIMEOUT).await;
+                let _ = scope.drain(LIFECYCLE_DRAIN_TIMEOUT).await;
                 self.fail_start(Some(&device));
                 return Err(InboundError::ListenError("tun: managed scope closed".into()));
             }
         }
 
+        *self.flow_scope.lock() = Some(flow_scope);
         *self.scope.lock() = Some(scope);
         crate::TUN_LOG.info(format!("tun inbound started tag={}", self.tag));
         Ok(())
@@ -659,12 +720,25 @@ impl InboundHandler for TunInboundHandler {
         if let Some(watch) = self.outbound_watch.lock().take() {
             watch.stop();
         }
-        // 托管口收口（drain 三段：关闸 → abort 在途 → 等净）：driver loop 与全部
-        // 派生任务一并停（含 TCP 中继/dispatch、UDP 会话/写回/sweeper）。任务全
-        // abortable ⇒ 立即归零；报告由托管口自行落日志，此处只吸收值。
+        // 托管口收口（drain 三段：关闸 → abort 在途 → 等净）：
+        // 1) 先排空 driver 代内子账本（TCP 中继/dispatch、UDP 会话/写回、sweeper）——
+        //    先关其闸停参与，再 abort+等净；
+        // 2) 再排空外层账本（driver + Windows watch 消费任务）；
+        // 3) 最后清 netstack 残留 TCP socket（被 abort 的 relay 没走到 finish()）。
+        let mut close_incomplete = 0usize;
+        let flow_scope = self.flow_scope.lock().take();
+        if let Some(flow_scope) = flow_scope {
+            let report = flow_scope.drain(LIFECYCLE_DRAIN_TIMEOUT).await;
+            close_incomplete += report.timed_out + report.still_running;
+        }
         let scope = self.scope.lock().take();
         if let Some(scope) = scope {
-            let _ = scope.drain(std::time::Duration::from_millis(100)).await;
+            let report = scope.drain(LIFECYCLE_DRAIN_TIMEOUT).await;
+            close_incomplete += report.timed_out + report.still_running;
+        }
+        // 在途未确认归零时不拆 socket（任务可能仍在用 handle）；退回 incomplete 上报。
+        if close_incomplete == 0 {
+            self.netstack.lock().await.abort_all_tcp();
         }
         // GH #185：先排空 DNS skip 刷新任务，再回滚 DNS / 清 skip 集合（锁外 await）。
         #[cfg(target_os = "windows")]
@@ -703,6 +777,16 @@ impl InboundHandler for TunInboundHandler {
             if let Err(e) = sysroute::flush_dns_cache() {
                 crate::TUN_LOG.debug(format!("[tun] unable to flush DNS cache: {e}"));
             }
+        }
+        self.release_instance_lease();
+        if close_incomplete > 0 {
+            crate::TUN_LOG.error(format!(
+                "[tun] close incomplete: {close_incomplete} task(s) unfinished at deadline tag={}",
+                self.tag
+            ));
+            return Err(InboundError::Closed(format!(
+                "tun close incomplete: {close_incomplete} task(s) unfinished at deadline"
+            )));
         }
         crate::TUN_LOG.info(format!("tun inbound closed tag={}", self.tag));
         Ok(())
@@ -763,6 +847,9 @@ const MAX_UDP_SESSIONS: usize = 512;
 ///
 /// 零/小接收窗对端有界等待，不永久占 socket；到点剩余字节丢弃并 WARN。
 const TCP_DRAIN_MS: u64 = 2_000;
+
+/// driver 退出 / close 时排空代内子账本（全 abortable 任务）的上限（GH #136）。
+const LIFECYCLE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// relay 失败后的**目的地址级**冷却表：键 = 目的 IP，值 = 冷却截止 wall-clock 纳秒。
 ///
@@ -976,17 +1063,21 @@ async fn tun_driver_loop(
     device: Arc<TunDevice>,
     netstack: Arc<AsyncMutex<TunNetStack>>,
     dispatch: Arc<dyn DispatchHandler>,
-    scope: xray_frame::scope::ScopeRef,
+    // GH #136：代内任务子账本 owner（driver 退出时 drain 它；子任务只持 downgrade 弱引用）。
+    flow_scope: xray_frame::scope::ComponentScope,
     // 会话 policy 层级（Go `handler.go:171 ForLevel(config.UserLevel)`）。
     user_level: u32,
     // 配置空闲阈值（GH #177）：UDP full-cone 会话淘汰 + TCP 中继空闲关闭。
     idle_timeout: Duration,
 ) {
+    let scope = flow_scope.downgrade();
     let mut timer = interval(POLL_INTERVAL);
     // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // 读侧批量缓冲（票 ukh8）：Linux 一次 syscall 出一批，其他平台单包。
     let mut rx = RxPackets::new(&device);
+    // GH #130：每 Instance/driver 代一份有界分片重组器（UDP dispatch 之前）。
+    let mut fragments = crate::fragments::FragmentReassembler::new();
     // fc9sa：TX 入队事件唤醒（smoltcp 发包即 drain_tx + 写回 TUN），不再只搭
     // 100ms POLL_INTERVAL 的车；定时器分支保留协议定时/清扫兜底。
     let tx_wake = netstack.lock().await.tx_wake();
@@ -1032,6 +1123,20 @@ async fn tun_driver_loop(
                                 INGRESS_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
+                            // GH #130：IP 分片先经有界重组器；完整数据报走同一分发，
+                            // 未完成/畸形/超预算丢弃（分片不直接进 UDP/TCP 解析）。
+                            let reassembled;
+                            let pkt: &[u8] =
+                                match fragments.push(pkt, xray_frame::compat::clock().now_instant())
+                                {
+                                    crate::fragments::FragmentIngress::NotFragmented => pkt,
+                                    crate::fragments::FragmentIngress::Pending
+                                    | crate::fragments::FragmentIngress::Dropped => continue,
+                                    crate::fragments::FragmentIngress::Complete(buf) => {
+                                        reassembled = buf;
+                                        &reassembled
+                                    },
+                                };
                             // 先尝试按 UDP 解析：能解出 4 元组就 bypass smoltcp，
                             // 避免 smoltcp 对未 bind 端口发 ICMP port unreachable。
                             // ponytail: 直接判字节，省一次 smoltcp poll 锁。
@@ -1106,6 +1211,8 @@ async fn tun_driver_loop(
             }
             // 每 100ms 触发：poll + drain_tx（票 fnlv：spawn 移出临界区）
             _ = timer.tick() => {
+                // GH #130：过期分片集按注入时钟清扫（每 100ms，至多 64 集）。
+                fragments.expire(xray_frame::compat::clock().now_instant());
                 let (accepted, tx_pkts) = {
                     let mut stack = netstack.lock().await;
                     stack.poll(smoltcp::time::Instant::now());
@@ -1133,6 +1240,40 @@ async fn tun_driver_loop(
                 }
             }
         }
+    }
+
+    // GH #136：driver 退出 = 组件代终止（不只是主循环 break）。先关子账本闸停派生，
+    // 再 abort+等净全部 TCP 中继/dispatch、UDP 会话/写回与 sweeper，最后清网栈残留
+    // TCP socket——relay 被 abort 走不到 finish()，不清会留 128KiB/连接的收发缓冲。
+    let fstats = fragments.stats();
+    if fstats.completed
+        + fstats.dropped_malformed
+        + fstats.dropped_overlap
+        + fstats.dropped_budget
+        + fstats.dropped_expired
+        > 0
+    {
+        crate::TUN_LOG.debug(format!(
+            "tun driver exit: fragments completed={} malformed={} overlap={} budget={} expired={}",
+            fstats.completed,
+            fstats.dropped_malformed,
+            fstats.dropped_overlap,
+            fstats.dropped_budget,
+            fstats.dropped_expired
+        ));
+    }
+    let report = flow_scope.drain(LIFECYCLE_DRAIN_TIMEOUT).await;
+    if report.drain_interrupted || report.timed_out > 0 || report.still_running > 0 {
+        // 任务未确认停止时不得拆其 socket（可能仍在用 handle），只诚实上报。
+        crate::TUN_LOG.error(format!(
+            "tun driver exit: child cleanup incomplete interrupted={} timed_out={} \
+             still_running={}; skipping socket reap",
+            report.drain_interrupted, report.timed_out, report.still_running
+        ));
+    } else {
+        netstack.lock().await.abort_all_tcp();
+        crate::TUN_LOG
+            .debug("tun driver main loop exited; child flows cancelled and sockets reaped");
     }
 }
 
@@ -1711,6 +1852,11 @@ fn drive_stack_batch(
     pkts: Vec<Vec<u8>>,
 ) -> (Vec<TcpAcceptEvent>, Vec<Vec<u8>>) {
     for pkt in pkts {
+        // GH #150：ICMP 错误（PMTU / unreachable）在进 smoltcp 前消费：
+        // 命中活跃流则更新 MSS 上限 / abort socket，未命中/畸形计数忽略。
+        if stack.apply_icmp_error(&pkt) {
+            continue;
+        }
         // TCP SYN → 惰性注册 listen socket（票 ipb5）。必须发生在
         // ingest 之前，poll 才能为该 SYN 生成 SYN-ACK。
         // 注册失败（port=0 等，几乎不可能）→ 丢弃该 SYN，连接建不起来，
@@ -1916,9 +2062,10 @@ impl TunTcpRelay {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         timer.tick().await; // 消掉首次立即触发
         let wake = TunSocketWakes::new();
+        // 下行缓冲循环外复用：每轮 `vec![0u8; 8192]` 在空转期是逐连接 200 次/s 分配。
+        let mut user_buf = vec![0u8; 8192];
 
         loop {
-            let mut user_buf = vec![0u8; 8192];
             tokio::select! {
                 // down: dispatcher 写 link.writer 的响应数据 → smoltcp socket send → TUN client
                 result = self.from_client.read(&mut user_buf) => {
@@ -1932,10 +2079,9 @@ impl TunTcpRelay {
                             return;
                         }
                         Ok(n) => {
-                            user_buf.truncate(n);
                             // 下行 payload 已被读取 → 空闲截止刷新（GH #177）。
                             self.last_activity = xray_frame::compat::clock().now_instant();
-                            if self.send_to_smoltcp(&user_buf, &wake).await {
+                            if self.send_to_smoltcp(&user_buf[..n], &wake).await {
                                 let _ = self.to_client.shutdown().await;
                                 self.finish().await;
                                 return;
@@ -1973,8 +2119,9 @@ impl TunTcpRelay {
     /// GH #138：优雅收尾——摘 socket 前先排空发送队列。
     ///
     /// `close()` 让 FIN 排在剩余数据之后；poll 驱动发送与对端 ACK，
-    /// 队列清空或 socket 死透即摘。零/小接收窗对端至多等
-    /// [`TCP_DRAIN_MS`]，到点剩余字节丢弃并 WARN（有界，不永久占 socket）。
+    /// socket 到终态（FIN 被确认 / Closed）或超时才摘——`send_queue()==0`
+    /// 只是「字节都进了线下」，不代表 FIN 已送达（GH #142 要求不在一拍后摘）。
+    /// 零/小接收窗对端至多等 [`TCP_DRAIN_MS`]，到点剩余字节丢弃并 WARN（有界）。
     async fn finish_graceful(&mut self) {
         let deadline =
             xray_frame::compat::clock().now_instant() + Duration::from_millis(TCP_DRAIN_MS);
@@ -1987,7 +2134,7 @@ impl TunTcpRelay {
                 (s.send_queue(), s.is_active())
             });
             stack.poll(smoltcp::time::Instant::now());
-            if queued == 0 || !active {
+            if !active {
                 break;
             }
             if xray_frame::compat::clock().now_instant() >= deadline {
@@ -2019,11 +2166,29 @@ impl TunTcpRelay {
         let mut stack = self.netstack.lock().await;
         loop {
             stack.poll(smoltcp::time::Instant::now());
+            // GH #150：ICMP PMTU 收缩后，smoltcp 0.13 无 per-socket MSS setter；
+            // 把进入发送缓冲的在途字节限制在单段 MSS 内 ⇒ 后续段 ≤ 收缩后 MSS。
+            // 未收缩流（None）= 既有全量写路径，热路径零变化。
+            let mss_cap = stack.tcp_flow_mss(self.handle);
             let (written, active) = stack.with_tcp_socket(self.handle, |s| {
                 // 先注册再试写（fc9sa）：缓冲仍满时，对端 ACK 腾出空间即唤醒等待。
                 s.register_send_waker(&wake.tx_waker);
-                let written =
-                    if s.may_send() { s.send_slice(&data[offset..]).unwrap_or(0) } else { 0 };
+                let written = if s.may_send() {
+                    match mss_cap {
+                        Some(mss) => {
+                            let room = mss.saturating_sub(s.send_queue());
+                            if room == 0 {
+                                0
+                            } else {
+                                let end = (offset + room).min(total);
+                                s.send_slice(&data[offset..end]).unwrap_or(0)
+                            }
+                        },
+                        None => s.send_slice(&data[offset..]).unwrap_or(0),
+                    }
+                } else {
+                    0
+                };
                 (written, s.is_active())
             });
             offset += written;
@@ -2243,6 +2408,70 @@ mod tests {
         assert_eq!(report.timed_out, 0, "abortable 任务排空不得超时");
         assert!(report.panicked.is_empty(), "正常排空不得有 panic 载荷");
         assert_eq!(owner.in_flight(), 0, "排空后在途归零");
+    }
+
+    /// GH #136（driver 退出代终止）：代内子账本 drain 关闸 + abort+等净全部派生任务；
+    /// 被 abort 的 relay 不走 finish()，故随后必须由 `abort_all_tcp` 清掉残留 socket，
+    /// 且准入许可随 relay future drop 归还。
+    #[tokio::test]
+    async fn generation_drain_cancels_flows_and_reaps_sockets() {
+        let netstack = admission_netstack();
+        let (accepted, _server_isn) = handshake_via_driver(&netstack, 40001).await;
+        assert_eq!(accepted.len(), 1);
+        let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
+        assert_eq!(active_established(&netstack).await, 1, "relay 存活期持许可");
+
+        let flow_scope = test_scope();
+        let sref = flow_scope.downgrade();
+        let (_writer, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, _reader) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = TunTcpRelay {
+            from_client: relay_from_client,
+            to_client: relay_to_client,
+            netstack: Arc::clone(&netstack),
+            handle,
+            idle: Duration::from_secs(1800),
+            last_activity: xray_frame::compat::clock().now_instant(),
+            upstream_eof: false,
+            _permit: permit,
+            recv_buf: vec![0u8; RELAY_RECV_BUF],
+        };
+        sref.spawn(relay.run()).expect("relay 入子账本");
+        sref.spawn(std::future::pending::<()>()).expect("dispatch 形态任务入子账本");
+        assert_eq!(flow_scope.in_flight(), 2, "relay + dispatch 在账");
+
+        // 驱动退出路径：drain 关闸 → abort 在途 → 等净。
+        let report = flow_scope.drain(LIFECYCLE_DRAIN_TIMEOUT).await;
+        assert_eq!(report.timed_out, 0, "abortable 任务排空不得超时");
+        assert_eq!(report.still_running, 0, "排空后无残留任务");
+        assert_eq!(flow_scope.in_flight(), 0, "在途归零");
+        assert!(sref.spawn(std::future::pending::<()>()).is_err(), "关闸后拒新 spawn");
+
+        // relay 被 abort 没走 finish()：abort_all_tcp 必须收掉 accepted socket。
+        assert_eq!(netstack.lock().await.socket_count(), 2, "ICMP + accepted socket");
+        netstack.lock().await.abort_all_tcp();
+        assert_eq!(netstack.lock().await.socket_count(), 1, "只剩 ICMP socket");
+        wait_permit_released(&netstack).await;
+    }
+
+    /// GH #136：`abort_all_tcp` 同时清 accepted 与未完成 listen 两类 TCP socket。
+    #[tokio::test]
+    async fn abort_all_tcp_clears_accepted_and_listen_sockets() {
+        let netstack = admission_netstack();
+        let (accepted, _) = handshake_via_driver(&netstack, 40002).await;
+        assert_eq!(accepted.len(), 1);
+        let _permit = accepted.into_iter().next().expect("one accept").permit;
+        {
+            let mut stack = netstack.lock().await;
+            // 另留一张未完成握手的惰性 listen socket。
+            let syn =
+                make_test_ipv4_tcp_packet([10, 0, 0, 2], 40003, [1, 1, 1, 1], 8443, 2000, 0, 0x02);
+            drive_stack_batch(&mut stack, vec![syn]);
+            assert_eq!(stack.socket_count(), 3, "ICMP + accepted + listen");
+            stack.abort_all_tcp();
+            assert_eq!(stack.socket_count(), 1, "只剩 ICMP socket");
+        }
     }
 
     #[tokio::test]
@@ -3820,6 +4049,298 @@ mod tests {
         assert_eq!(received, payload, "uplink payload must arrive byte-exact");
     }
 
+    /// GH #150 接线：`drive_stack_batch` 必须在 smoltcp ingest 之前消费 ICMP 错误，
+    /// 把 PMTU 收缩落到匹配的活跃流上。
+    #[tokio::test]
+    async fn drive_stack_batch_applies_icmp_pmtu_before_smoltcp() {
+        let netstack = admission_netstack();
+        let (accepted, server_isn) = handshake_via_driver(&netstack, 40000).await;
+        let handle = accepted[0].handle;
+        let _permit = accepted.into_iter().next().expect("one accept").permit;
+        let quoted = make_test_ipv4_tcp_packet(
+            [1, 1, 1, 1],
+            443,
+            [10, 0, 0, 2],
+            40000,
+            server_isn.wrapping_add(1),
+            1,
+            0x18,
+        );
+        let mut icmp = vec![3u8, 4, 0, 0, 0, 0, 0, 0];
+        icmp[6..8].copy_from_slice(&1200u16.to_be_bytes());
+        icmp.extend_from_slice(&quoted[..28]);
+        let mut pkt = vec![0u8; 20 + icmp.len()];
+        pkt[0] = 0x45;
+        let total = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&total.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 1; // ICMP
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[20..].copy_from_slice(&icmp);
+
+        let mut stack = netstack.lock().await;
+        let (accepted_after, _tx) = drive_stack_batch(&mut stack, vec![pkt]);
+        assert!(accepted_after.is_empty());
+        assert_eq!(stack.tcp_flow_mss(handle), Some(1200 - 40), "PMTU shrink applied");
+    }
+
+    /// GH #150 数据面：ICMP PMTU 收缩后，relay 写入 smoltcp 的响应段必须不超过
+    /// 收缩后的 MSS（smoltcp 0.13 无 per-socket MSS setter，故在发送侧限在途字节）。
+    #[tokio::test]
+    async fn relay_respects_icmp_pmtu_mss_cap() {
+        let netstack = admission_netstack();
+        // 自定义握手：SYN 带 MSS=1460 选项（否则 smoltcp 缺省 remote_mss=536，
+        // 收缩到 960 的 PMTU 上限没有可观测差异）。
+        let mut syn =
+            make_test_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 1, 1, 1], 443, 1000, 0, 0x02);
+        syn[2..4].copy_from_slice(&44u16.to_be_bytes());
+        syn[32] = 6 << 4; // data offset = 24（20 固定 + 4 选项）
+        syn.extend_from_slice(&[2, 4, 0x05, 0xb4]); // MSS = 1460
+        let (accepted, server_isn) = {
+            let mut stack = netstack.lock().await;
+            let (_, tx) = drive_stack_batch(&mut stack, vec![syn]);
+            let isn = tx
+                .iter()
+                .find(|p| p.len() >= 40 && p[9] == 6 && (p[33] & 0x12) == 0x12)
+                .map(|p| u32::from_be_bytes([p[24], p[25], p[26], p[27]]))
+                .expect("SYN-ACK");
+            let ack = make_test_ipv4_tcp_packet(
+                [10, 0, 0, 2],
+                40000,
+                [1, 1, 1, 1],
+                443,
+                1001,
+                isn.wrapping_add(1),
+                0x10,
+            );
+            let (accepted, _) = drive_stack_batch(&mut stack, vec![ack]);
+            (accepted, isn)
+        };
+        let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
+
+        // 先经 ICMP Fragmentation Needed（MTU 1000）把该流 MSS 收到 960。
+        let quoted = make_test_ipv4_tcp_packet(
+            [1, 1, 1, 1],
+            443,
+            [10, 0, 0, 2],
+            40000,
+            server_isn.wrapping_add(1),
+            1,
+            0x18,
+        );
+        let mut icmp = vec![3u8, 4, 0, 0, 0, 0, 0, 0];
+        icmp[6..8].copy_from_slice(&1000u16.to_be_bytes());
+        icmp.extend_from_slice(&quoted[..28]);
+        let mut err = vec![0u8; 20 + icmp.len()];
+        err[0] = 0x45;
+        let total = err.len() as u16;
+        err[2..4].copy_from_slice(&total.to_be_bytes());
+        err[8] = 64;
+        err[9] = 1;
+        err[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        err[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        err[20..].copy_from_slice(&icmp);
+        {
+            let mut stack = netstack.lock().await;
+            let (_, _tx) = drive_stack_batch(&mut stack, vec![err]);
+            assert_eq!(stack.tcp_flow_mss(handle), Some(960));
+        }
+
+        let (mut dispatcher_writer, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, _dispatcher_reader) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = TunTcpRelay {
+            from_client: relay_from_client,
+            to_client: relay_to_client,
+            netstack: Arc::clone(&netstack),
+            handle,
+            idle: Duration::from_secs(1800),
+            last_activity: xray_frame::compat::clock().now_instant(),
+            upstream_eof: false,
+            _permit: permit,
+            recv_buf: vec![0u8; RELAY_RECV_BUF],
+        };
+        let relay_task = xray_common::testing::spawn("relay-pmtu-cap", relay.run());
+
+        let payload: Vec<u8> = (0..2000).map(|i| (i % 251) as u8).collect();
+        dispatcher_writer.write_all(&payload).await.expect("write response");
+        let mut got = Vec::new();
+        let mut max_seg = 0usize;
+        let mut next_seq = server_isn.wrapping_add(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while got.len() < payload.len() {
+            if tokio::time::Instant::now() >= deadline {
+                let (state, queued) = {
+                    let mut stack = netstack.lock().await;
+                    stack.with_tcp_socket(handle, |s| (s.state(), s.send_queue()))
+                };
+                panic!(
+                    "payload must arrive under PMTU cap got={} max_seg={max_seg} \
+                     next_seq={next_seq} state={state:?} queued={queued} relay_finished={}",
+                    got.len(),
+                    relay_task.is_finished()
+                );
+            }
+            // 每轮发累计 ACK 并驱动 poll——返回的 TX 必须同轮收割（否则丢段）。
+            let ack = make_test_ipv4_tcp_packet(
+                [10, 0, 0, 2],
+                40000,
+                [1, 1, 1, 1],
+                443,
+                1001,
+                next_seq,
+                0x10,
+            );
+            let tx = {
+                let mut stack = netstack.lock().await;
+                let (_, tx) = drive_stack_batch(&mut stack, vec![ack]);
+                tx
+            };
+            for pkt in tx {
+                if pkt.len() <= 40 || pkt[9] != 6 || pkt[16..20] != [10, 0, 0, 2] {
+                    continue;
+                }
+                let off = usize::from(pkt[32] >> 4) * 4;
+                let body = &pkt[20 + off..];
+                if body.is_empty() {
+                    continue;
+                }
+                let seq = u32::from_be_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]);
+                if seq != next_seq {
+                    continue;
+                }
+                max_seg = max_seg.max(body.len());
+                got.extend_from_slice(body);
+                next_seq = next_seq.wrapping_add(body.len() as u32);
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(max_seg <= 960, "每段载荷必须 ≤ PMTU 推导 MSS，实测 max={max_seg}");
+        assert!(max_seg > 0, "至少发过一段数据");
+        assert_eq!(got, payload, "载荷逐字节一致");
+        relay_task.abort();
+    }
+
+    /// GH #142 验收：对端 FIN 只关上行（EOF 交给 dispatcher），反方向仍可发送响应；
+    /// GH #142 验收：对端 FIN 只关上行（EOF 交给 dispatcher），反方向仍可发送响应；
+    /// dispatcher EOF 后 close 排空到 socket 终态再摘除，不在一拍后丢数据。
+    #[tokio::test]
+    async fn relay_half_close_preserves_reverse_direction() {
+        let netstack = admission_netstack();
+        let (accepted, server_isn) = handshake_via_driver(&netstack, 40000).await;
+        let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
+
+        let (mut dispatcher_writer, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, mut dispatcher_reader) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = TunTcpRelay {
+            from_client: relay_from_client,
+            to_client: relay_to_client,
+            netstack: Arc::clone(&netstack),
+            handle,
+            idle: Duration::from_secs(1800),
+            last_activity: xray_frame::compat::clock().now_instant(),
+            upstream_eof: false,
+            _permit: permit,
+            recv_buf: vec![0u8; RELAY_RECV_BUF],
+        };
+        let relay_task = xray_common::testing::spawn("relay-half-close", relay.run());
+        tokio::task::yield_now().await;
+
+        // 对端 FIN（CloseWait）：EOF 必须传给 dispatcher……
+        {
+            // 对端 = 隧道客户端（10.0.0.2:40000），FIN 从对端发往本端（1.1.1.1:443）。
+            let fin = make_test_ipv4_tcp_packet(
+                [10, 0, 0, 2],
+                40000,
+                [1, 1, 1, 1],
+                443,
+                1001,
+                server_isn.wrapping_add(1),
+                0x11, // FIN|ACK
+            );
+            let mut stack = netstack.lock().await;
+            let (_, _tx) = drive_stack_batch(&mut stack, vec![fin]);
+            assert_eq!(
+                stack.with_tcp_socket(handle, |s| s.state()),
+                smoltcp::socket::tcp::State::CloseWait,
+                "peer FIN took effect"
+            );
+        }
+        let mut byte = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), dispatcher_reader.read(&mut byte))
+            .await
+            .expect("peer FIN must propagate EOF to dispatcher")
+            .expect("read EOF");
+        assert_eq!(n, 0, "对端 FIN 后 dispatcher 读端必须见 EOF");
+
+        // ……同时反方向（dispatcher → 客户端）仍活着：响应数据必须成包发往对端。
+        let response = b"half-close-response";
+        dispatcher_writer.write_all(response).await.expect("write response after peer FIN");
+        let mut sent = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while sent.len() < response.len() {
+            assert!(tokio::time::Instant::now() < deadline, "reverse-direction data must be sent");
+            let tx = {
+                let mut stack = netstack.lock().await;
+                let (_, tx) = drive_stack_batch(&mut stack, vec![]);
+                tx
+            };
+            for pkt in tx {
+                // 只取发往隧道客户端（10.0.0.2）的 TCP 数据段 payload。
+                if pkt.len() > 40 && pkt[9] == 6 && pkt[16..20] == [10, 0, 0, 2] {
+                    let data_offset = usize::from(pkt[32] >> 4) * 4;
+                    sent.extend_from_slice(&pkt[20 + data_offset..]);
+                }
+            }
+            if sent.len() < response.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(&sent[..response.len()], response, "反方向响应必须逐字节送达对端");
+
+        // dispatcher 关写端（EOF）→ 优雅 close：FIN 排队 + 等对端 ACK 后摘 socket。
+        drop(dispatcher_writer);
+        let fin_seq = server_isn.wrapping_add(1).wrapping_add(response.len() as u32);
+        let mut acked = false;
+        let mut removed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let (tx, sockets) = {
+                let mut stack = netstack.lock().await;
+                let (_, tx) = drive_stack_batch(&mut stack, vec![]);
+                (tx, stack.socket_count())
+            };
+            if sockets == 1 {
+                removed = true;
+                break;
+            }
+            let fin_sent = tx.iter().any(|p| {
+                p.len() == 40 && p[9] == 6 && p[16..20] == [10, 0, 0, 2] && (p[33] & 0x01) != 0
+            });
+            if fin_sent && !acked {
+                // 假对端 ACK 本端 FIN（FIN 占 1 序号），推进 LastAck → Closed。
+                let ack = make_test_ipv4_tcp_packet(
+                    [10, 0, 0, 2],
+                    40000,
+                    [1, 1, 1, 1],
+                    443,
+                    1002,
+                    fin_seq.wrapping_add(1),
+                    0x10, // ACK
+                );
+                let mut stack = netstack.lock().await;
+                let (_, _tx) = drive_stack_batch(&mut stack, vec![ack]);
+                acked = true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(removed, "dispatcher EOF 后 socket 必须被摘除（剩 ICMP socket）");
+        assert_eq!(netstack.lock().await.socket_count(), 1, "只剩 ICMP socket");
+        relay_task.abort();
+    }
+
     /// fc9sa：单次 `recv_from_smoltcp` 必须排空整个 smoltcp 接收窗（>8KiB），
     /// 不得每拍只搬 8KiB（旧实现单次 `recv_slice(&mut 8KiB)`）。
     #[tokio::test]
@@ -4426,6 +4947,56 @@ mod tests {
         assert!(clear < close, "leak_filter 必须在 device.close() 之前清掉");
     }
 
+    /// 测试面串行锁：实例租约是进程级 static，两个用例都要拿它。
+    static TUN_INSTANCE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// GH #136：多 Instance 冲突必须在任何系统/设备变更之前显式拒绝；失败方不得
+    /// 释放先到者的租约；租约释放后新实例可重新领取（start 失败同样归还）。
+    #[tokio::test]
+    async fn second_tun_instance_conflict_rejected_before_mutation() {
+        let _serial = TUN_INSTANCE_TEST_LOCK.lock().await;
+        struct ResetLease;
+        impl Drop for ResetLease {
+            fn drop(&mut self) {
+                *ACTIVE_TUN_INSTANCE.lock() = None;
+            }
+        }
+        let _reset = ResetLease;
+
+        let (d1, _) = make_dispatch();
+        let h1 = TunInboundHandler::new(
+            "first",
+            StackOptions { tun: Some(Box::new(DummyTun)), ..Default::default() },
+            d1,
+        )
+        .await
+        .expect("construct h1");
+        let (d2, _) = make_dispatch();
+        let h2 = TunInboundHandler::new(
+            "second",
+            StackOptions { tun: Some(Box::new(DummyTun)), mtu: 70000, ..Default::default() },
+            d2,
+        )
+        .await
+        .expect("construct h2");
+
+        h1.claim_instance_lease().expect("first instance lease");
+        let err = h2.start().await.expect_err("second instance must be rejected");
+        assert!(
+            matches!(&err, InboundError::ListenError(m) if m.contains("tun instance conflict")),
+            "冲突必须先于 mtu/设备检查: {err:?}"
+        );
+        assert!(!h2.started.load(Ordering::SeqCst), "拒绝后 started 回置");
+        // 失败方不得释放先到者租约。
+        assert!(ACTIVE_TUN_INSTANCE.lock().as_ref().is_some_and(|(id, _)| *id == h1.instance_id));
+
+        h1.release_instance_lease();
+        // 租约释放后 h2 过冲突门，在后续 mtu 校验失败——失败路径同样归还租约。
+        let err = h2.start().await.expect_err("mtu boundary rejects after conflict gate");
+        assert!(matches!(&err, InboundError::ListenError(m) if m.contains("mtu")), "{err:?}");
+        assert!(ACTIVE_TUN_INSTANCE.lock().is_none(), "启动失败必须归还实例租约");
+    }
+
     /// GH #15（bd hisl2）：`start` 任一失败出口都必须回置 `started` 闸。
     ///
     /// 旧实现置 `started=true` 后各失败点只 `rollback_start` 回滚已装状态，不回置
@@ -4433,6 +5004,7 @@ mod tests {
     /// mtu 超界：在建设备**之前**即拒，不需要管理员权限/真实适配器，任何平台可复现。
     #[tokio::test]
     async fn start_failure_resets_started_and_retry_passes_the_gate() {
+        let _serial = TUN_INSTANCE_TEST_LOCK.lock().await;
         let opts = StackOptions { tun: Some(Box::new(DummyTun)), mtu: 70000, ..Default::default() };
         let (dispatch, _) = make_dispatch();
         let h = TunInboundHandler::new("test", opts, dispatch).await.expect("construct");

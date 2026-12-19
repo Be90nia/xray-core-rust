@@ -90,6 +90,17 @@ static ICMP_TRUNCATED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// IP 分片 identification 生成器（IPv4 16 位取低半、IPv6 32 位全用）。
 static IP_FRAG_IDENT: AtomicU32 = AtomicU32::new(1);
 
+/// ICMP 错误传播计数器（GH #150；未知/过期流错误按计数忽略，不刷日志）。
+static ICMP_PMTU_APPLIED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ICMP_UNREACHABLE_APPLIED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ICMP_ERROR_IGNORED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// RFC 791/8200 最小 MTU 与 Go `tcpSmallest`（48）下限（GH #150）。
+const IPV4_SMALLEST_MTU: usize = 576;
+const IPV6_SMALLEST_MTU: usize = 1280;
+const TCP_SMALLEST_MSS: usize = 48;
+const TCP_HEADER_LEN: usize = 20;
+
 /// ICMP 收/发缓冲容量：按 MTU 定，留 64 字节给最坏 IP 头（60）+ ICMP 头（8）。
 ///
 /// 修复前固定 16 KiB（票 181）：MTU > 16 KiB 时满载荷 echo 被 `recv_slice` 判
@@ -124,6 +135,17 @@ pub struct TunNetStack {
     /// 容量受 `MAX_TCP_LISTENS` 约束、空闲条目由 [`Self::sweep_tcp_listens`] 回收
     /// （票 2e47r：修复前无上限也无老化，任意未认证 SYN 即可无界增长到 OOM）。
     tcp_listens: HashMap<IpEndpoint, TcpListen>,
+    /// 设备 MTU（GH #150 ICMP PMTU 上界与默认 MSS 推导）。
+    mtu: usize,
+    /// 活跃 TCP 流索引（GH #150）：(local, remote) → socket handle。
+    tcp_flows: HashMap<(IpEndpoint, IpEndpoint), SocketHandle>,
+    /// 反向索引（remove_socket / 清理用）：handle → (local, remote)。
+    tcp_flow_keys: HashMap<SocketHandle, (IpEndpoint, IpEndpoint)>,
+    /// 每流 PMTU 推导的 MSS 上限（GH #150；仅记录已收缩的流）。
+    tcp_mss_caps: HashMap<SocketHandle, usize>,
+    /// 已交付 accept（relay 持有）的 TCP socket（GH #136 清理面）：relay 被 abort
+    /// 时不经过 `finish()`，driver 退出/close 需按此集合清掉残留 socket。
+    accepted_tcp: std::collections::HashSet<SocketHandle>,
     /// 已建立 TCP 连接准入闸（票 #178）：直接用全仓已建立连接准入的统一件
     /// [`ConnectionGate`]（GH #224，quic/hysteria/tuic/websocket 等同款），permit
     /// 随 relay 生命周期 Drop 归还。
@@ -191,6 +213,11 @@ impl TunNetStack {
             icmp_handle: SocketHandle::default(),
             icmp_buf: vec![0; icmp_buf_size(mtu)],
             tcp_listens: HashMap::new(),
+            mtu,
+            tcp_flows: HashMap::new(),
+            tcp_flow_keys: HashMap::new(),
+            tcp_mss_caps: HashMap::new(),
+            accepted_tcp: std::collections::HashSet::new(),
             admission: ConnectionGate::new(established_limit),
         };
 
@@ -370,7 +397,119 @@ impl TunNetStack {
 
     /// 移除 socket。
     pub fn remove_socket(&mut self, handle: SocketHandle) {
+        self.accepted_tcp.remove(&handle);
+        if let Some(key) = self.tcp_flow_keys.remove(&handle) {
+            self.tcp_flows.remove(&key);
+        }
+        self.tcp_mss_caps.remove(&handle);
         self.sockets.remove(handle);
+    }
+
+    /// 清掉全部 TCP socket（已 accept 连接 + 未完成 listen；GH #136 driver 退出 /
+    /// close 收口）：abort 各连接并 poll 一次（尽力送出 RST），随后从 SocketSet
+    /// 摘除并清空 `tcp_listens`——relay 被 scope abort 时不经过 `finish()`，
+    /// 不清会留下收发缓冲（每连接 128KiB）直到下次 start 重建网栈。
+    pub fn abort_all_tcp(&mut self) {
+        self.tcp_flows.clear();
+        self.tcp_flow_keys.clear();
+        self.tcp_mss_caps.clear();
+        let mut handles: Vec<SocketHandle> = self.accepted_tcp.drain().collect();
+        handles.extend(self.tcp_listens.drain().map(|(_, e)| e.handle));
+        if handles.is_empty() {
+            return;
+        }
+        for &handle in &handles {
+            self.sockets.get_mut::<tcp::Socket<'static>>(handle).abort();
+        }
+        self.poll(Instant::now());
+        for handle in handles {
+            self.sockets.remove(handle);
+        }
+        // 发往设备已关闭/停机的 RST 不保留在队列里。
+        let _ = self.drain_tx();
+    }
+
+    /// 当前流被 ICMP PMTU 收缩后的 MSS 上限（GH #150；无收缩返回 `None`）。
+    ///
+    /// relay 据此把进入 smoltcp 发送缓冲的在途字节限制在单段内（smoltcp 0.13
+    /// 未暴露 per-socket MSS setter），保证后续段不超过 PMTU 推导的 MSS。
+    #[must_use]
+    pub fn tcp_flow_mss(&self, handle: SocketHandle) -> Option<usize> {
+        self.tcp_mss_caps.get(&handle).copied()
+    }
+
+    /// 处理一个入站 ICMP 错误包（GH #150）：IPv4 Fragmentation Needed /
+    /// Destination Unreachable、IPv6 Packet Too Big / Destination Unreachable。
+    ///
+    /// 返回 `true` = 该包是已识别的 ICMP 错误（无论是否命中流，调用方都不应再
+    /// 交 smoltcp）；`false` = 非错误 ICMP 或非 ICMP，沿用既有路径。
+    ///
+    /// 命中的活跃流：PMTU 收缩该流 MSS 上限（协议最小 MTU/48 MSS 夹逼，只降不升）；
+    /// Unreachable 直接 `abort` 该 socket（唤醒 relay 走收尾）。未命中/畸形引用/
+    /// 过期流计入 `ICMP_ERROR_IGNORED_TOTAL` 后忽略。
+    pub fn apply_icmp_error(&mut self, pkt: &[u8]) -> bool {
+        let Some((kind, local, remote)) = parse_icmp_flow_error(pkt) else {
+            return false;
+        };
+        let Some(&handle) = self.tcp_flows.get(&(local, remote)) else {
+            ICMP_ERROR_IGNORED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return true;
+        };
+        let state = self.sockets.get::<tcp::Socket<'static>>(handle).state();
+        if matches!(state, tcp::State::Closed | tcp::State::TimeWait) {
+            ICMP_ERROR_IGNORED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        match kind {
+            IcmpFlowErrorKind::Pmtu { mtu } => {
+                let Some(mss) = self.mss_cap_for(local.addr, mtu) else {
+                    ICMP_ERROR_IGNORED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                };
+                let default_mss = self.default_mss(local.addr);
+                let current = self.tcp_mss_caps.get(&handle).copied().unwrap_or(default_mss);
+                if mss < current {
+                    self.tcp_mss_caps.insert(handle, mss);
+                    ICMP_PMTU_APPLIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    crate::TUN_LOG.debug(format!(
+                        "icmp: pmtu shrink handle={handle:?} mss={mss} (default {default_mss})"
+                    ));
+                } else {
+                    ICMP_ERROR_IGNORED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            IcmpFlowErrorKind::Unreachable => {
+                self.sockets.get_mut::<tcp::Socket<'static>>(handle).abort();
+                self.poll(Instant::now());
+                ICMP_UNREACHABLE_APPLIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                crate::TUN_LOG
+                    .debug(format!("icmp: flow unreachable, socket aborted handle={handle:?}"));
+            },
+        }
+        true
+    }
+
+    fn default_mss(&self, addr: IpAddress) -> usize {
+        let ip_hdr: usize = match addr {
+            IpAddress::Ipv4(_) => 20,
+            IpAddress::Ipv6(_) => 40,
+        };
+        self.mtu.saturating_sub(ip_hdr + TCP_HEADER_LEN).max(TCP_SMALLEST_MSS)
+    }
+
+    fn mss_cap_for(&self, addr: IpAddress, advertised_mtu: usize) -> Option<usize> {
+        let ip_hdr: usize = match addr {
+            IpAddress::Ipv4(_) => 20,
+            IpAddress::Ipv6(_) => 40,
+        };
+        let smallest = match addr {
+            IpAddress::Ipv4(_) => IPV4_SMALLEST_MTU,
+            IpAddress::Ipv6(_) => IPV6_SMALLEST_MTU,
+        };
+        let pmtu = advertised_mtu.max(smallest);
+        let overhead = ip_hdr.checked_add(TCP_HEADER_LEN)?;
+        let mss = pmtu.saturating_sub(overhead);
+        (mss >= TCP_SMALLEST_MSS).then_some(mss)
     }
 
     /// 当前 SocketSet 内的 socket 条目数（诊断/测试观测口）。
@@ -549,6 +688,12 @@ impl TunNetStack {
             self.tcp_listens.retain(|_, e| e.handle != handle);
             match self.admission.try_admit() {
                 Some(permit) => {
+                    self.accepted_tcp.insert(handle);
+                    if let Some(local_ep) = local {
+                        let key = (local_ep, remote);
+                        self.tcp_flows.insert(key, handle);
+                        self.tcp_flow_keys.insert(handle, key);
+                    }
                     events.push(TcpAcceptEvent { handle, local, remote, permit });
                 },
                 None => {
@@ -938,6 +1083,165 @@ pub fn packet_ingress_reject_reason(pkt: &[u8]) -> Option<IngressReject> {
     ingress_addr_reject_reason(src, dst)
 }
 
+/// ICMP 错误类别（GH #150）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IcmpFlowErrorKind {
+    /// PMTU 反馈：携带通告 MTU（已按协议最小 MTU 夹逼）。
+    Pmtu { mtu: usize },
+    /// 目的不可达（无 MTU）。
+    Unreachable,
+}
+
+/// v4-mapped IPv6 归一为 IPv4（ICMP 引用包可能带映射地址）。
+fn normalize_mapped(addr: IpAddress) -> IpAddress {
+    match addr {
+        IpAddress::Ipv6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddress::Ipv4(v4),
+            None => IpAddress::Ipv6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+/// 解析被 ICMP 错误引用的原始 IP/TCP 包，返回 (本端 src endpoint, 对端 dst
+/// endpoint)；仅取端口与序列号所需的前 8 字节（RFC 792/4443 最小引用长度）。
+fn parse_quoted_tcp(q: &[u8]) -> Option<(IpEndpoint, IpEndpoint)> {
+    let version = q.first()? >> 4;
+    match version {
+        4 => {
+            if q.len() < 20 {
+                return None;
+            }
+            let ihl = usize::from(q[0] & 0x0f) * 4;
+            if ihl < 20 || q.len() < ihl + 8 || q[9] != 6 {
+                return None;
+            }
+            let local = IpEndpoint::new(
+                normalize_mapped(IpAddress::Ipv4(Ipv4Address::new(q[12], q[13], q[14], q[15]))),
+                u16::from_be_bytes([q[ihl], q[ihl + 1]]),
+            );
+            let remote = IpEndpoint::new(
+                normalize_mapped(IpAddress::Ipv4(Ipv4Address::new(q[16], q[17], q[18], q[19]))),
+                u16::from_be_bytes([q[ihl + 2], q[ihl + 3]]),
+            );
+            Some((local, remote))
+        },
+        6 => {
+            if q.len() < 40 {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([q[4], q[5]]));
+            let end = (40 + payload_len).min(q.len());
+            if end < 40 {
+                return None;
+            }
+            let src =
+                IpAddress::Ipv6(Ipv6Address::from(u128::from_be_bytes(q[8..24].try_into().ok()?)));
+            let dst =
+                IpAddress::Ipv6(Ipv6Address::from(u128::from_be_bytes(q[24..40].try_into().ok()?)));
+            let (proto, l4) = walk_ipv6_next_header(&q[..end], 40, IpProtocol::from(q[6]))?;
+            if proto != IpProtocol::Tcp || end < l4 + 8 {
+                return None;
+            }
+            let local =
+                IpEndpoint::new(normalize_mapped(src), u16::from_be_bytes([q[l4], q[l4 + 1]]));
+            let remote =
+                IpEndpoint::new(normalize_mapped(dst), u16::from_be_bytes([q[l4 + 2], q[l4 + 3]]));
+            Some((local, remote))
+        },
+        _ => None,
+    }
+}
+
+/// 解析入站 ICMP 错误 → (类别, 被引用流本地 endpoint, 远端 endpoint)。
+///
+/// 只接受 Go `handleICMP` 同款门槛：IPv4 type 3 code 4（Frag Needed）/ type 3
+/// （Dst Unreachable），IPv6 type 2 code 0（Packet Too Big）/ type 1（Dst
+/// Unreachable）。IPv6 校验伪首部校验和；畸形/截断/无关类型返回 None。
+fn parse_icmp_flow_error(pkt: &[u8]) -> Option<(IcmpFlowErrorKind, IpEndpoint, IpEndpoint)> {
+    let version = pkt.first()? >> 4;
+    match version {
+        4 => {
+            if pkt.len() < 20 || pkt[9] != 1 {
+                return None;
+            }
+            let ihl = usize::from(pkt[0] & 0x0f) * 4;
+            let total = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+            if ihl < 20 || total < ihl + 8 || total > pkt.len() {
+                return None;
+            }
+            let icmp = &pkt[ihl..total];
+            let (kind, quoted) = match (icmp[0], icmp[1]) {
+                (3, 4) => {
+                    let advertised = usize::from(u16::from_be_bytes([icmp[6], icmp[7]]));
+                    (IcmpFlowErrorKind::Pmtu { mtu: advertised.max(IPV4_SMALLEST_MTU) }, &icmp[8..])
+                },
+                (3, _) => (IcmpFlowErrorKind::Unreachable, &icmp[8..]),
+                _ => return None,
+            };
+            let (local, remote) = parse_quoted_tcp(quoted)?;
+            Some((kind, local, remote))
+        },
+        6 => {
+            if pkt.len() < 40 {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+            let end = 40 + payload_len;
+            if end > pkt.len() {
+                return None;
+            }
+            let (proto, l4) = walk_ipv6_next_header(&pkt[..end], 40, IpProtocol::from(pkt[6]))?;
+            if proto != IpProtocol::Icmpv6 || end < l4 + 8 {
+                return None;
+            }
+            let icmp = &pkt[l4..end];
+            if !icmpv6_checksum_valid(pkt, icmp) {
+                return None;
+            }
+            let (kind, quoted) = match icmp[0] {
+                2 if icmp[1] == 0 => {
+                    let advertised =
+                        u32::from_be_bytes([icmp[4], icmp[5], icmp[6], icmp[7]]) as usize;
+                    (IcmpFlowErrorKind::Pmtu { mtu: advertised.max(IPV6_SMALLEST_MTU) }, &icmp[8..])
+                },
+                1 => (IcmpFlowErrorKind::Unreachable, &icmp[8..]),
+                _ => return None,
+            };
+            let (local, remote) = parse_quoted_tcp(quoted)?;
+            Some((kind, local, remote))
+        },
+        _ => None,
+    }
+}
+
+/// ICMPv6 伪首部校验和验证（RFC 4443）：src/dst 取外层 IPv6 头字节 8..24 / 24..40，
+/// upper-layer length = ICMPv6 报文长度，next header = 58。校验和正确 ⇒ 折叠和 0。
+fn icmpv6_checksum_valid(pkt: &[u8], icmp: &[u8]) -> bool {
+    let mut sum: u32 = 0;
+    sum = sum_16(sum, &pkt[8..24]);
+    sum = sum_16(sum, &pkt[24..40]);
+    let len = icmp.len() as u32;
+    sum = sum_16(sum, &len.to_be_bytes());
+    sum = sum_16(sum, &[0, 0, 0, 58]);
+    sum = sum_16(sum, icmp);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16) == 0
+}
+
+fn sum_16(mut sum: u32, data: &[u8]) -> u32 {
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    }
+    if let Some(&b) = chunks.remainder().first() {
+        sum += u32::from(b) << 8;
+    }
+    sum
+}
+
 /// 从原始 IP 包解析 UDP 4 元组 + payload。
 ///
 /// 对应 Go `stackGVisor.Start` 的 UDP handler：从 IP+UDP 头读取 src/dst，
@@ -995,12 +1299,16 @@ pub fn parse_udp_packet(pkt: &[u8]) -> Option<(UdpPacketMeta, &[u8])> {
         6 => {
             let packet = Ipv6Packet::new_checked(pkt).ok()?;
             let repr = Ipv6Repr::parse(&packet).ok()?;
-            if repr.next_header != IpProtocol::Udp {
+            // GH #130：穿过 Hop-by-Hop/Routing/Destination Options/AH 扩展头再判
+            // UDP（改前只看基础头 next_header，带扩展头的 UDP 永远到不了 bypass）。
+            // Fragment(44) 仍返回 None——分片须先经 FragmentReassembler。
+            let (proto, payload_start) =
+                walk_ipv6_next_header(pkt, packet.header_len(), repr.next_header)?;
+            if proto != IpProtocol::Udp {
                 return None;
             }
-            let payload_start = packet.header_len();
-            let payload_end = payload_start + repr.payload_len;
-            if payload_end > pkt.len() {
+            let payload_end = packet.header_len() + repr.payload_len;
+            if payload_end > pkt.len() || payload_start > payload_end {
                 return None;
             }
             let udp_pkt = UdpPacket::new_checked(&pkt[payload_start..payload_end]).ok()?;
@@ -1083,60 +1391,53 @@ pub fn parse_tcp_syn_dst(pkt: &[u8]) -> Option<IpEndpoint> {
     }
 }
 
-/// GH #144：有界 IPv6 扩展头遍历，返回 (L4 协议, L4 头偏移)。
+/// GH #144/#130：有界 IPv6 扩展头遍历，返回 (L4 协议, L4 头偏移)。
 ///
-/// 只穿透 Hop-by-Hop(0) / Routing(43)（8×(1+HdrExtLen) 可变长）与
-/// Destination Options(60)；Fragment(44) 及其余（AH、未知头）返回 None——
-/// 本仓不做 IP 分片重组（GH #130 单独跟踪），分片一律维持改前丢弃行为。
+/// 穿透 Hop-by-Hop(0) / Routing(43) / Destination Options(60)（8×(1+HdrExtLen)）
+/// 与 AH(51)（(PayloadLen+2)×4）；Fragment(44) 不穿透（分片须先经
+/// [`crate::fragments::FragmentReassembler`]），未知头返回 None。
 /// 防环上限 8 个头，逐段做界检查，不 panic。
 fn walk_ipv6_next_header(pkt: &[u8], off: usize, proto: IpProtocol) -> Option<(IpProtocol, usize)> {
     const HOP_BY_HOP: u8 = 0;
     const TCP: u8 = 6;
+    const UDP: u8 = 17;
+    const ICMP: u8 = 1;
+    const ICMPV6: u8 = 58;
     const ROUTING: u8 = 43;
+    const AH: u8 = 51;
     const DEST_OPTS: u8 = 60;
-    let proto_byte = |p: IpProtocol| -> Option<u8> {
-        match p {
-            IpProtocol::Tcp => Some(TCP),
-            IpProtocol::Udp => Some(17),
-            IpProtocol::Icmpv6 => Some(58),
-            IpProtocol::Icmp => Some(1),
-            IpProtocol::HopByHop => Some(HOP_BY_HOP),
-            IpProtocol::Ipv6Route => Some(ROUTING),
-            IpProtocol::Ipv6Opts => Some(DEST_OPTS),
-            _ => None,
-        }
-    };
-    let mut nh = proto_byte(proto)?;
+    let mut nh = u8::from(proto);
     let mut off = off;
     for _ in 0..8 {
         match nh {
-            TCP | 17 | 58 | 1 => return Some((ip_protocol_from_byte(nh)?, off)),
+            TCP | UDP | ICMPV6 | ICMP => return Some((IpProtocol::from(nh), off)),
             HOP_BY_HOP | ROUTING | DEST_OPTS => {
                 // 扩展头首字节 = NextHeader，次字节 = HdrExtLen（单位 8 字节，不含首 8 字节）
                 if off + 2 > pkt.len() {
                     return None;
                 }
-                nh = pkt[off];
-                off += 8 * (1 + usize::from(pkt[off + 1]));
+                let next = pkt[off];
+                off = off.checked_add(8 * (1 + usize::from(pkt[off + 1])))?;
+                if off > pkt.len() {
+                    return None;
+                }
+                nh = next;
+            },
+            AH => {
+                if off + 2 > pkt.len() {
+                    return None;
+                }
+                let next = pkt[off];
+                off = off.checked_add((usize::from(pkt[off + 1]) + 2) * 4)?;
+                if off > pkt.len() {
+                    return None;
+                }
+                nh = next;
             },
             _ => return None,
         }
-        if off >= pkt.len() {
-            return None;
-        }
     }
     None
-}
-
-/// 扩展头 NextHeader 字节 → smoltcp 协议枚举（本路径关心的子集）。
-fn ip_protocol_from_byte(b: u8) -> Option<IpProtocol> {
-    match b {
-        1 => Some(IpProtocol::Icmp),
-        6 => Some(IpProtocol::Tcp),
-        17 => Some(IpProtocol::Udp),
-        58 => Some(IpProtocol::Icmpv6),
-        _ => None,
-    }
 }
 
 /// TCP 头（裸字节）→ SYN 判定 + dst endpoint。`dst_addr` 来自 IP 头。
@@ -2701,6 +3002,338 @@ mod tests {
         pseudo.extend_from_slice(&reply[40..]);
         assert_eq!(icmp_checksum(&pseudo), 0, "ICMPv6 伪首部校验和");
         assert_eq!(&reply[44..46], &0xbeefu16.to_be_bytes(), "identifier 原样回显");
+    }
+
+    // ===== GH #150：ICMP 错误传播（PMTU / unreachable）=====
+
+    /// 在栈上完成一条 IPv4 TCP 三次握手并 accept，返回 (handle, local, remote, server_isn)。
+    fn establish_v4_flow(
+        stack: &mut TunNetStack,
+        src_ip: [u8; 4],
+        src_port: u16,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        cli_isn: u32,
+    ) -> (SocketHandle, IpEndpoint, IpEndpoint, u32) {
+        let syn = make_ipv4_tcp_packet(src_ip, src_port, dst_ip, dst_port, cli_isn, 0, 0x02);
+        let dst = IpEndpoint::new(
+            IpAddress::Ipv4(Ipv4Address::new(dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3])),
+            dst_port,
+        );
+        stack.ensure_tcp_listen(dst).expect("listen");
+        stack.ingest_rx(syn);
+        stack.poll(Instant::now());
+        let srv_isn = stack
+            .drain_tx()
+            .iter()
+            .find_map(|p| {
+                let v4 = Ipv4Packet::new_checked(p).ok()?;
+                let tcp = smoltcp::wire::TcpPacket::new_checked(v4.payload()).ok()?;
+                (tcp.syn() && tcp.ack()).then(|| tcp.seq_number().0 as u32)
+            })
+            .expect("SYN-ACK seq");
+        let ack = make_ipv4_tcp_packet(
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            cli_isn + 1,
+            srv_isn + 1,
+            0x10,
+        );
+        stack.ingest_rx(ack);
+        stack.poll(Instant::now());
+        let events = stack.check_tcp_accepts();
+        assert_eq!(events.len(), 1, "flow accepted");
+        let event = events.into_iter().next().expect("event");
+        let local = event.local.expect("local endpoint");
+        let remote = event.remote;
+        let handle = event.handle;
+        // permit 只在 relay 生命周期持有；测试里直接丢弃（只关心状态，不再建新连接）。
+        (handle, local, remote, srv_isn)
+    }
+
+    /// 在栈上完成一条 IPv6 TCP 三次握手并 accept。
+    fn establish_v6_flow(
+        stack: &mut TunNetStack,
+        src: Ipv6Address,
+        src_port: u16,
+        dst: Ipv6Address,
+        dst_port: u16,
+        cli_isn: u32,
+    ) -> (SocketHandle, IpEndpoint, IpEndpoint, u32) {
+        let mut syn = make_ipv6_tcp_packet(src, src_port, dst, dst_port, 0x02);
+        syn[40 + 4..40 + 8].copy_from_slice(&cli_isn.to_be_bytes());
+        let dst_ep = IpEndpoint::new(IpAddress::Ipv6(dst), dst_port);
+        stack.ensure_tcp_listen(dst_ep).expect("listen v6");
+        stack.ingest_rx(syn);
+        stack.poll(Instant::now());
+        let srv_isn = stack
+            .drain_tx()
+            .iter()
+            .find_map(|p| {
+                let v6 = Ipv6Packet::new_checked(p).ok()?;
+                let tcp = smoltcp::wire::TcpPacket::new_checked(v6.payload()).ok()?;
+                (tcp.syn() && tcp.ack()).then(|| tcp.seq_number().0 as u32)
+            })
+            .expect("SYN-ACK seq v6");
+        let mut ack = make_ipv6_tcp_packet(src, src_port, dst, dst_port, 0x10);
+        ack[40 + 4..40 + 8].copy_from_slice(&(cli_isn + 1).to_be_bytes());
+        ack[40 + 8..40 + 12].copy_from_slice(&(srv_isn + 1).to_be_bytes());
+        stack.ingest_rx(ack);
+        stack.poll(Instant::now());
+        let events = stack.check_tcp_accepts();
+        assert_eq!(events.len(), 1, "v6 flow accepted");
+        let event = events.into_iter().next().expect("event");
+        let local = event.local.expect("local endpoint");
+        let remote = event.remote;
+        let handle = event.handle;
+        (handle, local, remote, srv_isn)
+    }
+
+    fn make_icmpv4_error(typ: u8, code: u8, mtu: Option<u16>, quoted: &[u8]) -> Vec<u8> {
+        let mut icmp = vec![typ, code, 0, 0, 0, 0, 0, 0];
+        if let Some(m) = mtu {
+            icmp[6..8].copy_from_slice(&m.to_be_bytes());
+        }
+        icmp.extend_from_slice(quoted);
+        let mut pkt = vec![0u8; 20 + icmp.len()];
+        pkt[0] = 0x45;
+        let total = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&total.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 1; // ICMP
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[20..].copy_from_slice(&icmp);
+        pkt
+    }
+
+    fn make_icmpv6_error(typ: u8, code: u8, mtu: Option<u32>, quoted: &[u8]) -> Vec<u8> {
+        let mut icmp = vec![typ, code, 0, 0, 0, 0, 0, 0];
+        if let Some(m) = mtu {
+            icmp[4..8].copy_from_slice(&m.to_be_bytes());
+        }
+        icmp.extend_from_slice(quoted);
+        let mut pkt = vec![0u8; 40 + icmp.len()];
+        pkt[0] = 0x60;
+        let plen = icmp.len() as u16;
+        pkt[4..6].copy_from_slice(&plen.to_be_bytes());
+        pkt[6] = 58; // ICMPv6
+        pkt[7] = 64;
+        let src = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let dst = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40..].copy_from_slice(&icmp);
+        let mut pseudo = Vec::with_capacity(40 + icmp.len());
+        pseudo.extend_from_slice(&src.octets());
+        pseudo.extend_from_slice(&dst.octets());
+        pseudo.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 58]);
+        pseudo.extend_from_slice(&pkt[40..]);
+        let ck = icmp_checksum(&pseudo);
+        pkt[42..44].copy_from_slice(&ck.to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn icmpv4_frag_needed_shrinks_only_matching_flow() {
+        let mut stack = make_stack();
+        let (h_a, _, _, isn_a) =
+            establish_v4_flow(&mut stack, [10, 0, 0, 2], 40000, [1, 1, 1, 1], 443, 1000);
+        let (h_b, _, _, _) =
+            establish_v4_flow(&mut stack, [10, 0, 0, 3], 40001, [2, 2, 2, 2], 80, 2000);
+        // 引用 flow A 的已发段（src = local 1.1.1.1:443 → dst 10.0.0.2:40000，seq=ISN+1）
+        let quoted =
+            make_ipv4_tcp_packet([1, 1, 1, 1], 443, [10, 0, 0, 2], 40000, isn_a + 1, 1, 0x18);
+        let err = make_icmpv4_error(3, 4, Some(1300), &quoted[..28]);
+        assert!(stack.apply_icmp_error(&err), "recognized ICMP error is consumed");
+        assert_eq!(stack.tcp_flow_mss(h_a), Some(1300 - 40), "A: mss = PMTU - 20 - 20");
+        assert_eq!(stack.tcp_flow_mss(h_b), None, "B untouched");
+
+        // 更小 MTU 继续收缩；更大 MTU 不回涨（只降不升）。
+        let err_small = make_icmpv4_error(3, 4, Some(1000), &quoted);
+        assert!(stack.apply_icmp_error(&err_small));
+        assert_eq!(stack.tcp_flow_mss(h_a), Some(1000 - 40));
+        let err_large = make_icmpv4_error(3, 4, Some(1400), &quoted);
+        assert!(stack.apply_icmp_error(&err_large));
+        assert_eq!(stack.tcp_flow_mss(h_a), Some(1000 - 40), "不回涨");
+
+        // 低于 IPv4 最小 MTU 576 ⇒ 夹逼到 576。
+        let err_tiny = make_icmpv4_error(3, 4, Some(100), &quoted);
+        assert!(stack.apply_icmp_error(&err_tiny));
+        assert_eq!(stack.tcp_flow_mss(h_a), Some(IPV4_SMALLEST_MTU - 40));
+    }
+
+    #[test]
+    fn icmpv4_unreachable_aborts_only_matching_flow_and_wakes() {
+        use std::task::Wake;
+
+        let mut stack = make_stack();
+        let (h_a, _, _, isn_a) =
+            establish_v4_flow(&mut stack, [10, 0, 0, 2], 40000, [1, 1, 1, 1], 443, 1000);
+        let (h_b, _, _, _) =
+            establish_v4_flow(&mut stack, [10, 0, 0, 3], 40001, [2, 2, 2, 2], 80, 2000);
+        struct CountWake(AtomicU32);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let wakes = Arc::new(CountWake(AtomicU32::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        stack.with_tcp_socket(h_a, |s| s.register_recv_waker(&waker));
+
+        let quoted =
+            make_ipv4_tcp_packet([1, 1, 1, 1], 443, [10, 0, 0, 2], 40000, isn_a + 1, 1, 0x18);
+        let err = make_icmpv4_error(3, 1, None, &quoted);
+        assert!(stack.apply_icmp_error(&err));
+        assert_eq!(stack.with_tcp_socket(h_a, |s| s.state()), tcp::State::Closed, "A aborted");
+        assert!(wakes.0.load(Ordering::SeqCst) > 0, "relay waker woken via state change");
+        assert_eq!(
+            stack.with_tcp_socket(h_b, |s| s.state()),
+            tcp::State::Established,
+            "B unaffected"
+        );
+    }
+
+    #[test]
+    fn icmpv6_packet_too_big_and_unreachable() {
+        let local6 = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let cidr = IpCidr::new(IpAddress::Ipv6(local6), 64);
+        let mut stack = TunNetStack::new(&[cidr], 1500);
+        let peer6 = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let (h, _, _, isn) = establish_v6_flow(&mut stack, peer6, 40000, local6, 443, 3000);
+        let mut quoted = make_ipv6_tcp_packet(local6, 443, peer6, 40000, 0x18);
+        quoted[40 + 4..40 + 8].copy_from_slice(&(isn + 1).to_be_bytes());
+        let pb = make_icmpv6_error(2, 0, Some(1400), &quoted[..48]);
+        assert!(stack.apply_icmp_error(&pb));
+        assert_eq!(stack.tcp_flow_mss(h), Some(1400 - 60), "v6 mss = PMTU - 40 - 20");
+        // 低于 IPv6 最小 MTU 1280 ⇒ 夹逼 1280。
+        let tiny = make_icmpv6_error(2, 0, Some(1000), &quoted[..48]);
+        assert!(stack.apply_icmp_error(&tiny));
+        assert_eq!(stack.tcp_flow_mss(h), Some(IPV6_SMALLEST_MTU - 60));
+        // unreachable 终止流。
+        let un = make_icmpv6_error(1, 4, None, &quoted[..48]);
+        assert!(stack.apply_icmp_error(&un));
+        assert_eq!(stack.with_tcp_socket(h, |s| s.state()), tcp::State::Closed);
+    }
+
+    #[test]
+    fn icmp_error_rejects_unmatched_malformed_and_bad_checksum() {
+        let mut stack = make_stack();
+        let (h, _, _, isn) =
+            establish_v4_flow(&mut stack, [10, 0, 0, 2], 40000, [1, 1, 1, 1], 443, 1000);
+        let quoted =
+            make_ipv4_tcp_packet([1, 1, 1, 1], 443, [10, 0, 0, 2], 40000, isn + 1, 1, 0x18);
+
+        // 未匹配 tuple：消费但不影响任何流。
+        let other = make_ipv4_tcp_packet([9, 9, 9, 9], 1, [10, 0, 0, 2], 1234, 77, 1, 0x18);
+        let unmatched = make_icmpv4_error(3, 4, Some(1000), &other);
+        assert!(stack.apply_icmp_error(&unmatched));
+        assert_eq!(stack.tcp_flow_mss(h), None);
+
+        // 截断引用（IP 头不足）：解析失败 → 不消费、不影响流。
+        let truncated = make_icmpv4_error(3, 4, Some(1000), &quoted[..12]);
+        assert!(!stack.apply_icmp_error(&truncated));
+        assert_eq!(stack.tcp_flow_mss(h), None);
+
+        // 无关 ICMP 类型（time exceeded）：不消费。
+        let expired = make_icmpv4_error(11, 0, None, &quoted);
+        assert!(!stack.apply_icmp_error(&expired));
+        assert_eq!(stack.with_tcp_socket(h, |s| s.state()), tcp::State::Established);
+
+        // ICMPv6 错误校验和：坏校验和必须拒。
+        let local6 = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let peer6 = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let mut q6 = make_ipv6_tcp_packet(local6, 443, peer6, 40000, 0x18);
+        q6[40 + 4..40 + 8].copy_from_slice(&11u32.to_be_bytes());
+        let mut bad = make_icmpv6_error(2, 0, Some(1300), &q6[..48]);
+        bad[42] ^= 0xFF;
+        assert!(!stack.apply_icmp_error(&bad), "bad ICMPv6 checksum rejected");
+        assert_eq!(stack.tcp_flow_mss(h), None);
+    }
+
+    #[test]
+    fn icmp_error_for_stale_flow_is_ignored_without_panic() {
+        let mut stack = make_stack();
+        let (h_old, _, _, isn_old) =
+            establish_v4_flow(&mut stack, [10, 0, 0, 2], 40000, [1, 1, 1, 1], 443, 1000);
+        let (h_new, _, _, _) =
+            establish_v4_flow(&mut stack, [10, 0, 0, 3], 40001, [2, 2, 2, 2], 80, 2000);
+        let quoted_old =
+            make_ipv4_tcp_packet([1, 1, 1, 1], 443, [10, 0, 0, 2], 40000, isn_old + 1, 1, 0x18);
+        // 旧流关闭/摘除后，迟到的 ICMP 错误不得命中新流也不得 panic。
+        stack.remove_socket(h_old);
+        let err = make_icmpv4_error(3, 4, Some(1200), &quoted_old);
+        assert!(stack.apply_icmp_error(&err));
+        assert_eq!(stack.tcp_flow_mss(h_new), None);
+        assert_eq!(stack.with_tcp_socket(h_new, |s| s.state()), tcp::State::Established);
+    }
+
+    // ===== GH #130：IPv6 扩展头 UDP 解析 =====
+
+    #[test]
+    fn parse_udp_packet_walks_ipv6_hopbyhop_and_ah() {
+        let src = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let dst = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        // Hop-by-Hop(8) + UDP
+        let mut pkt = vec![0u8; 40 + 8 + 8 + 5];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((8 + 8 + 5) as u16).to_be_bytes());
+        pkt[6] = 0; // Hop-by-Hop
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40] = 17; // next = UDP
+        pkt[41] = 0; // len 8
+        let udp = 48;
+        pkt[udp..udp + 2].copy_from_slice(&12345u16.to_be_bytes());
+        pkt[udp + 2..udp + 4].copy_from_slice(&53u16.to_be_bytes());
+        pkt[udp + 4..udp + 6].copy_from_slice(&((8 + 5) as u16).to_be_bytes());
+        pkt[udp + 8..].copy_from_slice(b"hello");
+        let (meta, payload) = parse_udp_packet(&pkt).expect("hop-by-hop UDP must parse");
+        assert_eq!(meta.dst.port, 53);
+        assert_eq!(payload, b"hello");
+
+        // AH(12 字节：NH=UDP, PayloadLen=1 ⇒ (1+2)*4=12) + UDP
+        let mut pkt = vec![0u8; 40 + 12 + 8 + 3];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((12 + 8 + 3) as u16).to_be_bytes());
+        pkt[6] = 51; // AH
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40] = 17; // next = UDP
+        pkt[41] = 1; // (1+2)*4 = 12
+        let udp = 52;
+        pkt[udp..udp + 2].copy_from_slice(&12345u16.to_be_bytes());
+        pkt[udp + 2..udp + 4].copy_from_slice(&5353u16.to_be_bytes());
+        pkt[udp + 4..udp + 6].copy_from_slice(&((8 + 3) as u16).to_be_bytes());
+        pkt[udp + 8..].copy_from_slice(b"dns");
+        let (meta, payload) = parse_udp_packet(&pkt).expect("AH UDP must parse");
+        assert_eq!(meta.dst.port, 5353);
+        assert_eq!(payload, b"dns");
+    }
+
+    #[test]
+    fn parse_udp_packet_ipv6_fragment_header_returns_none_until_reassembled() {
+        let src = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let dst = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let mut pkt = vec![0u8; 40 + 8 + 8 + 4];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((8 + 8 + 4) as u16).to_be_bytes());
+        pkt[6] = 44; // Fragment
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40] = 17; // next = UDP
+        pkt[48..50].copy_from_slice(&12345u16.to_be_bytes());
+        pkt[50..52].copy_from_slice(&53u16.to_be_bytes());
+        pkt[52..54].copy_from_slice(&12u16.to_be_bytes());
+        pkt[56..].copy_from_slice(b"abcd");
+        assert!(parse_udp_packet(&pkt).is_none(), "fragment 头独立包不得当 UDP 解析");
     }
 
     #[test]

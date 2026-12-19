@@ -161,6 +161,16 @@ impl Connection for WireguardConnection {
     }
 }
 
+/// [`TcpRelay::recv_from_smoltcp`] 的三态结果（GH #142 半关闭语义）。
+enum TcpRecv {
+    /// socket 正常（可能搬了数据）。
+    Alive,
+    /// 对端 FIN 已收（CloseWait）：EOF 已向用户发出，socket 保留以继续接收用户数据。
+    PeerFin,
+    /// socket 已死（RST/全关）或用户侧写失败——立即收尾。
+    Dead,
+}
+
 /// smoltcp TCP socket ↔ tokio duplex 中继 task。
 ///
 /// 用 `tokio::select!` 同时等待 duplex 可读 + 下行事件 + 定时器兜底，驱动 smoltcp socket IO。
@@ -177,6 +187,10 @@ struct TcpRelay {
 
 impl TcpRelay {
     /// 运行中继循环直到 socket 关闭或出错。
+    ///
+    /// GH #142 方向独立：对端 FIN 只关「对端→用户」方向（`to_client.shutdown()` 一次），
+    /// socket 留 CloseWait 继续把用户上行写入发往对端；用户关闭写半只发本端 FIN
+    /// （`close()`）并继续把对端响应搬给用户直到终态/排空超时；I/O 错立即 abort。
     async fn run(mut self) {
         let wake = SocketWakes::new();
         let poll_interval = Duration::from_millis(RELAY_POLL_MS);
@@ -191,18 +205,17 @@ impl TcpRelay {
         // down_buf 提到 64KiB 与 smoltcp 接收窗等大：单拍排空整个接收缓冲（bd jgan9）。
         let mut user_buf = vec![0u8; 8192];
         let mut down_buf = vec![0u8; 64 * 1024];
+        let mut upstream_eof = false;
 
         loop {
             // 先排空接收侧再等待（bd jgan9 阶段二）：排空的同时在栈锁内注册下行 waker，
             // 注册恒在等待之前——数据在锁释放后到达也会经 permit 唤醒。
-            let should_close = self.recv_from_smoltcp(&mut down_buf, &wake).await;
-            if should_close {
-                let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.to_client).await;
-                // 对端 FIN 后本端必须回 FIN（否则对端停在 FIN_WAIT_2 永不释放）；
-                // finish() = close 发 FIN → 排空至对端确认或超时 → 从 SocketSet 回收
-                // （bd be294 的关闭语义 + bd 2npn6 的回收，二者同一出口）。
-                self.finish().await;
-                return;
+            match self.recv_from_smoltcp(&mut down_buf, &wake, &mut upstream_eof).await {
+                TcpRecv::Dead => {
+                    self.abort_and_remove().await;
+                    return;
+                },
+                TcpRecv::Alive | TcpRecv::PeerFin => {},
             }
 
             tokio::select! {
@@ -210,26 +223,37 @@ impl TcpRelay {
                 result = tokio::io::AsyncReadExt::read(&mut self.from_client, &mut user_buf) => {
                     match result {
                         Ok(0) => {
-                            // 用户侧关闭写入：先给下游 EOF，再收尾（三出口同序，
-                            // bd 2npn6 评审 F5——下游不必等排空结束才见 EOF）
-                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.to_client).await;
-                            self.finish().await;
+                            // 用户侧关闭写半（半关闭）：只发本端 FIN，反方向继续把对端
+                            // 响应搬给用户直到对端 FIN/终态或排空超时（GH #142）。
+                            self.close_send_half_and_drain(&mut down_buf, &wake, &mut upstream_eof)
+                                .await;
                             return;
                         }
                         Ok(n) => {
-                            // 发送等待中的排空发现连接已关（下行写失败 / 对端 FIN，
-                            // bd be294）：与循环顶部同一关闭路径收尾，不留在半死状态。
-                            if self.send_to_smoltcp(&user_buf[..n], &mut down_buf, &wake).await {
+                            // 发送等待中的排空发现连接已死或用户侧写失败，
+                            // 立即 abort 收尾，不留在半死状态（bd be294）。
+                            if self
+                                .send_to_smoltcp(
+                                    &user_buf[..n],
+                                    &mut down_buf,
+                                    &wake,
+                                    &mut upstream_eof,
+                                )
+                                .await
+                            {
                                 let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.to_client)
                                     .await;
-                                // 同上：回 FIN 并排空回收（finish 内含 bd 2npn6 的 SocketSet 摘除）
-                                self.finish().await;
+                                self.abort_and_remove().await;
                                 return;
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            crate::WG_LOG.warn(format!(
+                                "wg tcp relay: uplink read failed, aborting error={e} handle={}",
+                                self.handle
+                            ));
                             let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.to_client).await;
-                            self.finish().await;
+                            self.abort_and_remove().await;
                             return;
                         }
                     }
@@ -252,14 +276,15 @@ impl TcpRelay {
     ///
     /// `scratch`：等待发送空间期间排空接收侧用的缓冲（调用方循环外复用，bd navyq）。
     ///
-    /// 返回 `true` = 排空期间发现连接已关（下行写失败 / 对端 FIN，bd be294），
-    /// 调用方按关闭路径收尾。
+    /// 返回 `true` = 排空期间发现连接已死或用户侧写失败（bd be294），
+    /// 调用方按 abort 路径收尾。
     #[must_use = "关闭信号必须交给调用方收尾，忽略即连接留在半死状态（bd be294）"]
     async fn send_to_smoltcp(
         &mut self,
         mut data: &[u8],
         scratch: &mut [u8],
         wake: &SocketWakes,
+        upstream_eof: &mut bool,
     ) -> bool {
         let mut stack = self.netstack.lock().await;
         while !data.is_empty() {
@@ -279,9 +304,13 @@ impl TcpRelay {
             if !data.is_empty() {
                 drop(stack);
                 // 等发送空间期间也必须收包：停收会让本端接收环堆满 ⇒ 向对端通告零窗口
-                // ⇒ 对端中继同样停在发送等待，双向卡死（bd navyq）。排空发现连接已关
-                // （RST / 对端 FIN / 下行写失败）即返回，由调用方立即收尾（bd be294）。
-                if self.recv_from_smoltcp(scratch, wake).await {
+                // ⇒ 对端中继同样停在发送等待，双向卡死（bd navyq）。排空发现连接已死
+                // 或用户侧写失败即返回（bd be294）；对端 FIN（CloseWait）只关下行，
+                // 上行仍可发送，继续等待空间。
+                if matches!(
+                    self.recv_from_smoltcp(scratch, wake, upstream_eof).await,
+                    TcpRecv::Dead
+                ) {
                     return true;
                 }
                 // ACK 腾出空间走事件分支；5ms 定时器兜底（Go 对齐节拍，常量不改）
@@ -296,26 +325,27 @@ impl TcpRelay {
         false
     }
 
-    /// 从 smoltcp TCP socket 接收数据，写入 duplex。
-    /// 返回 true 表示连接已关闭（socket 关 / 对端 FIN / 下行写失败）。
+    /// 从 smoltcp TCP socket 接收数据，写入 duplex（对端→用户方向）。
     ///
     /// 循环 `recv_slice` 直到排空（bd jgan9）：一次把整窗（≤64KiB）交给 duplex，
     /// 不再一拍 8KiB——旧形态下纯下载被 `8KiB / RELAY_POLL_MS` 钉死。每轮取数前
     /// `poll`：出队腾出的接收窗立即以窗口更新入 tx，driver 事件唤醒出线。
     ///
-    /// 关闭判据用 `may_recv()` 而非 `is_active()`（bd be294，同 masque relay 口径）：
-    /// 对端 FIN 后 socket 停在 CloseWait，`is_active()` 该态恒真 ⇒「对端已关」被挂死
-    /// 成永久等待；`may_recv()` 在 Established 下恒真（仍在传输、窗口暂空不误判），
-    /// 缓冲读尽 + CloseWait 才翻假——恰好是「读满再 EOF」的半关语义。
-    ///
-    /// 口径提示：对端 FIN ⇒ **整体关闭**，尚未搬入 smoltcp 的响应会丢（同 masque
-    /// 口径）；严格 TCP 半关（FIN 只关上行、下行继续）归 bd 5hqh7。
+    /// 三态（GH #142）：`Closed/TimeWait/RST` ⇒ Dead；对端 FIN（CloseWait，缓冲
+    /// 读尽）⇒ PeerFin，EOF 经 `to_client.shutdown()` 发一次给用户、socket 保留
+    /// 继续接收用户上行；写失败 ⇒ Dead（立即 abort）。
     ///
     /// `scratch` 由调用方循环外复用（bd m6pkl-N6）；本函数只写 `scratch[..n]`，
     /// 零分配把数据交给 `write_all`。
-    async fn recv_from_smoltcp(&mut self, scratch: &mut [u8], wake: &SocketWakes) -> bool {
+    async fn recv_from_smoltcp(
+        &mut self,
+        scratch: &mut [u8],
+        wake: &SocketWakes,
+        upstream_eof: &mut bool,
+    ) -> TcpRecv {
+        let mut peer_fin = false;
         loop {
-            let (recv_len, closed, remote) = {
+            let (recv_len, dead, is_peer_fin, remote) = {
                 let mut stack = self.netstack.lock().await;
                 stack.poll(smoltcp::time::Instant::now());
                 let r = stack.with_tcp_socket(self.handle, |s| {
@@ -324,7 +354,12 @@ impl TcpRelay {
                     // 唤醒下一次等待。
                     s.register_recv_waker(&wake.rx_waker);
                     let n = s.recv_slice(scratch).unwrap_or(0);
-                    (n, !s.may_recv(), s.remote_endpoint())
+                    (
+                        n,
+                        !s.is_active(),
+                        s.state() == smoltcp::socket::tcp::State::CloseWait,
+                        s.remote_endpoint(),
+                    )
                 });
                 stack.poll(smoltcp::time::Instant::now());
                 r
@@ -342,41 +377,62 @@ impl TcpRelay {
                     crate::WG_LOG.warn(format!(
                         "wg tcp relay: downlink write failed, closing connection error={e} remote={remote:?}"
                     ));
-                    return true;
+                    return TcpRecv::Dead;
                 }
             }
-            if recv_len == 0 || closed {
-                return closed;
+            if is_peer_fin {
+                peer_fin = true;
+            }
+            if dead {
+                return TcpRecv::Dead;
+            }
+            if recv_len == 0 {
+                break;
             }
         }
+        if peer_fin && !*upstream_eof {
+            *upstream_eof = true;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.to_client).await;
+            crate::WG_LOG
+                .debug(format!("wg tcp relay: peer FIN → EOF to user handle={:?}", self.handle));
+            return TcpRecv::PeerFin;
+        }
+        TcpRecv::Alive
     }
 
-    /// 关闭 smoltcp socket，排空未 ACK 数据后从 SocketSet 移除。
+    /// 用户关闭写半（半关闭）：发本端 FIN 后继续把对端响应搬给用户，直到 socket
+    /// 到终态（对端 FIN 确认 / Closed）或排空超时再摘除（GH #142 / 票 2npn6）。
     ///
-    /// 票 2npn6：旧收尾只 `close()` + `poll`，socket 留在 SocketSet 里——每条
-    /// 结束连接遗留 2×64KiB 收发缓冲直到 driver 释放。`close()` 只把残留数据 +
-    /// FIN 排进 tx 队列，立即 `remove_socket` 会丢弃未确认数据、迟到 ACK 撞上无主
-    /// socket 被回 RST（同 inbound.rs::finish，票 97ng）；关闭后继续 poll 直到对端
-    /// 确认（socket 非 active）或超时，再移除。
+    /// 不 shutdown `to_client`：对端仍可能发送响应字节；对端 FIN 到达时由
+    /// [`Self::recv_from_smoltcp`] 发 EOF。
     ///
-    /// 两条出口分开：正常排空（对端确认）静默；排空超时（对端不确认，残留数据
-    /// 将随摘除丢弃）**必须留痕 warn**——否则截断症状不可观测（bd 2npn6 评审 F1）。
-    async fn finish(&self) {
-        let mut stack = self.netstack.lock().await;
-        stack.with_tcp_socket(self.handle, |s| {
-            s.close();
-        });
+    /// 排空超时（对端不确认，残留数据随摘除丢弃）必须留痕 warn（bd 2npn6 评审 F1）。
+    async fn close_send_half_and_drain(
+        &mut self,
+        scratch: &mut [u8],
+        wake: &SocketWakes,
+        upstream_eof: &mut bool,
+    ) {
+        {
+            let mut stack = self.netstack.lock().await;
+            stack.with_tcp_socket(self.handle, |s| {
+                s.close();
+            });
+        }
         let deadline = xray_frame::compat::clock().now_instant() + FINISH_DRAIN_TIMEOUT;
         loop {
-            stack.poll(smoltcp::time::Instant::now());
-            if !stack.with_tcp_socket(self.handle, |s| s.is_active()) {
-                // 正常排空：对端已确认（FIN 被 ACK ⇒ 在途数据已 ACK）。
-                break;
+            // 继续交付对端响应；Dead = 终态（Closed/TimeWait/RST）或用户侧写失败。
+            match self.recv_from_smoltcp(scratch, wake, upstream_eof).await {
+                TcpRecv::Dead => break,
+                TcpRecv::Alive | TcpRecv::PeerFin => {},
             }
             if xray_frame::compat::clock().now_instant() >= deadline {
                 // 排空超时：对端未确认（死链路，或对端只 ACK 我方 FIN 而自己不 FIN
                 // ⇒ 停在 FinWait2）。此刻摘除 = 残留未 ACK 数据被丢弃 ⇒ 留痕。
-                let remote = stack.with_tcp_socket(self.handle, |s| s.remote_endpoint());
+                let remote = {
+                    let mut stack = self.netstack.lock().await;
+                    stack.with_tcp_socket(self.handle, |s| s.remote_endpoint())
+                };
                 crate::WG_LOG.warn(format!(
                     "wg tcp relay: close drain timeout, residual data may be dropped \
                      handle={} remote={remote:?} error=peer ack timeout",
@@ -385,10 +441,22 @@ impl TcpRelay {
                 break;
             }
             // 释放锁让位给 driver drain_tx（事件唤醒 + 100ms 定时器兜底把 tx 发上线路）
-            drop(stack);
-            tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)).await;
-            stack = self.netstack.lock().await;
+            tokio::select! {
+                _ = wake.tx.notified() => {},
+                _ = wake.rx.notified() => {},
+                _ = tokio::time::sleep(Duration::from_millis(RELAY_POLL_MS)) => {},
+            }
         }
+        let mut stack = self.netstack.lock().await;
+        stack.remove_socket(self.handle);
+    }
+
+    /// 异常收尾（I/O 错或 socket 已死）：立即 abort + shutdown 用户读端 + 摘除。
+    async fn abort_and_remove(&mut self) {
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.to_client).await;
+        let mut stack = self.netstack.lock().await;
+        stack.with_tcp_socket(self.handle, |s| s.abort());
+        stack.poll(smoltcp::time::Instant::now());
         stack.remove_socket(self.handle);
     }
 }
@@ -1543,11 +1611,12 @@ mod tests {
             handle,
         };
         let mut scratch = vec![0u8; 64 * 1024];
+        let mut upstream_eof = false;
 
         // 单次调用：旧形态只交付 8 KiB，余下永远到不了 duplex。
         let mut got = vec![0u8; total];
         tokio::time::timeout(Duration::from_secs(3), async {
-            relay.recv_from_smoltcp(&mut scratch, &SocketWakes::new()).await;
+            relay.recv_from_smoltcp(&mut scratch, &SocketWakes::new(), &mut upstream_eof).await;
             tokio::io::AsyncReadExt::read_exact(&mut down_rx, &mut got)
                 .await
                 .expect("read downlink");
@@ -1689,7 +1758,15 @@ mod tests {
         let mut scratch = vec![0u8; 64 * 1024];
         let sender = xray_common::testing::spawn("send-wait-resumes-on-ack", async move {
             // 用例只关心发送等待被唤醒，关闭信号非本用例断言面
-            let _ = relay.send_to_smoltcp(&[0x5Au8; 8192], &mut scratch, &SocketWakes::new()).await;
+            let mut upstream_eof = false;
+            let _ = relay
+                .send_to_smoltcp(
+                    &[0x5Au8; 8192],
+                    &mut scratch,
+                    &SocketWakes::new(),
+                    &mut upstream_eof,
+                )
+                .await;
         });
         // 让中继进入发送等待
         tokio::task::yield_now().await;
@@ -1775,7 +1852,8 @@ mod tests {
         use crate::netstack::test_packets::{TCP_ACK, make_tcp_packet};
 
         let (netstack, handle, local, client_seq) = established_tcp_socket().await;
-        let (_up_tx, up_rx) = tokio::io::duplex(DUPLEX_BUF);
+        // 半关闭（GH #142）：对端 FIN 只关下行；用户写端保留以验证反方向仍可发送。
+        let (up_tx, up_rx) = tokio::io::duplex(DUPLEX_BUF);
         let (down_tx, mut down_rx) = tokio::io::duplex(DUPLEX_BUF);
         let relay = xray_common::testing::spawn(
             "outbound-relay-peer-fin",
@@ -1808,15 +1886,27 @@ mod tests {
             );
         }
 
-        // 本方回 FIN 后等对端确认（bd 2npn6 排空）；对端 FIN 已注入 ⇒ 纯 ACK 即到 Closed
+        // 对端 FIN ⇒ 用户读端 EOF，但 socket 留在 CloseWait（反方向可写）。
+        let mut byte = [0u8; 1];
+        let n = tokio::time::timeout(
+            HANG_GUARD,
+            tokio::io::AsyncReadExt::read(&mut down_rx, &mut byte),
+        )
+        .await
+        .expect("对端 FIN 必须传播 EOF 到用户侧")
+        .expect("downlink duplex readable");
+        assert_eq!(n, 0, "对端 FIN 向上游传播 EOF");
+        assert_eq!(
+            netstack.lock().await.with_tcp_socket(handle, |s| s.state()),
+            tcp::State::CloseWait,
+            "半关闭：socket 保留以继续发送上行"
+        );
+
+        // 用户关闭写半 ⇒ 本端回 FIN；对端 ACK 后到 Closed 并摘除中继。
+        drop(up_tx);
         let mut peer = TestPeer::new(65535, false);
         peer.seq = 5002;
         await_relay_with_peer_ack(&netstack, &mut peer, relay, HANG_GUARD).await;
-        let mut byte = [0u8; 1];
-        let n = tokio::io::AsyncReadExt::read(&mut down_rx, &mut byte)
-            .await
-            .expect("downlink duplex readable");
-        assert_eq!(n, 0, "关闭路径向上游传播 EOF");
     }
 
     /// bd be294 ②变体：FIN 段自带 payload 时，该段数据必须**先**搬进 duplex

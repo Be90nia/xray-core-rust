@@ -21,7 +21,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use skeleton_infra::fx::Spawned;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use xray_app_dispatcher::{
@@ -523,10 +523,12 @@ pub struct VmessConn {
     resp_nonce: ChunkNonceGenerator,
     resp_size_parser: parking_lot::Mutex<Box<dyn SizeParser + Send>>,
     resp_padding: bool,
-    /// 未解帧的 wire 字节（`split_to` 切帧为 O(1)）。
+    /// 未解帧的 wire 字节（就地解帧，交付完 `advance` 整帧）。
     pending: BytesMut,
-    /// 已解出的明文待交付（chunk 大于调用方缓冲时保留余量）。
-    plain: Bytes,
+    /// 已就地解出的明文在 `pending` 内的区间（chunk 大于调用方缓冲时保留余量）。
+    plain: std::ops::Range<usize>,
+    /// 当前已解帧的整帧长度（`plain` 交付完后 `pending.advance(plain_frame_len)`）。
+    plain_frame_len: usize,
     /// 响应头已解完。
     hdr_done: bool,
     /// 已解出 size 字段、等帧体到齐时的 `(总长, padding)`。
@@ -581,7 +583,8 @@ impl VmessConn {
             resp_size_parser: parking_lot::Mutex::new(resp_size_parser),
             resp_padding,
             pending: BytesMut::new(),
-            plain: Bytes::new(),
+            plain: 0..0,
+            plain_frame_len: 0,
             hdr_done: false,
             chunk_hdr: None,
             down_done: false,
@@ -653,8 +656,20 @@ impl VmessConn {
     }
 
     /// 响应 body chunk 增量解码：整帧到齐才推进 nonce；不足返回 false。
+    ///
+    /// 就地解密：明文留在 `pending` 内（`plain` 区间），交付完才整帧 `advance`，
+    /// 不 `split_to`/`freeze`——避免每 chunk 一次 shared 提升 + 缓冲重分配。
     fn try_decode_chunk(&mut self) -> std::io::Result<bool> {
-        let Self { resp_cipher, resp_nonce, resp_size_parser, resp_padding, pending, .. } = self;
+        let Self {
+            resp_cipher,
+            resp_nonce,
+            resp_size_parser,
+            resp_padding,
+            pending,
+            plain,
+            plain_frame_len,
+            ..
+        } = self;
         let sp = resp_size_parser.get_mut();
         let sb = sp.size_bytes();
         let (total, padding) = match self.chunk_hdr {
@@ -678,15 +693,16 @@ impl VmessConn {
         if pending.len() < sb + total {
             return Ok(false);
         }
-        // 整帧切出（size 段 + 密文‖tag + padding），wire 缓冲 O(1) 前移
-        let mut blob = pending.split_to(sb + total);
+        // 整帧留在 `pending` 内就地解密（size 段 + 密文‖tag + padding）
+        let frame_len = sb + total;
         // 恶意/错乱 padding > total 时不得下溢（与 ChunkReader 同口径）
         let cipher_len = total.saturating_sub(padding);
         let nonce = resp_nonce.next_ref();
         let plaintext_len =
-            match resp_cipher.open_in_place(nonce, &[], &mut blob[sb..sb + cipher_len]) {
+            match resp_cipher.open_in_place(nonce, &[], &mut pending[sb..sb + cipher_len]) {
                 Ok(pt) => pt.len(),
                 Err(e) => {
+                    pending.advance(frame_len); // 与改前 split_to 一致：坏帧不再留在缓冲里
                     crate::VMESS_LOG.debug(format!("vmess down body chunk open failed error={e}"));
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -697,13 +713,12 @@ impl VmessConn {
         self.chunk_hdr = None;
         if plaintext_len == 0 {
             // 终止 chunk（seal([])）→ 响应 body 结束
+            pending.advance(frame_len);
             self.down_done = true;
             return Ok(true);
         }
-        blob.advance(sb);
-        let mut plain = blob.freeze();
-        plain.truncate(plaintext_len); // 丢弃尾部 padding
-        self.plain = plain;
+        *plain = sb..sb + plaintext_len;
+        *plain_frame_len = frame_len;
         Ok(true)
     }
 
@@ -752,10 +767,16 @@ impl AsyncRead for VmessConn {
         }
         loop {
             // ① 已解出的明文交付（chunk 大于调用方缓冲时保留余量）
-            if !me.plain.is_empty() {
-                let n = me.plain.len().min(buf.remaining());
-                buf.put_slice(&me.plain[..n]);
-                me.plain.advance(n);
+            if me.plain.start < me.plain.end {
+                let n = (me.plain.end - me.plain.start).min(buf.remaining());
+                let start = me.plain.start;
+                buf.put_slice(&me.pending[start..start + n]);
+                me.plain.start += n;
+                if me.plain.start == me.plain.end {
+                    me.pending.advance(me.plain_frame_len);
+                    me.plain = 0..0;
+                    me.plain_frame_len = 0;
+                }
                 return Poll::Ready(Ok(()));
             }
             if me.down_done {
@@ -2848,5 +2869,163 @@ mod tests {
         fn local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
             Ok(None)
         }
+    }
+
+    /// 读侧内存连接：吐预置 wire，每次最多 `max_step` 字节（0 = 不限）。
+    struct MemoryConn {
+        data: Vec<u8>,
+        pos: usize,
+        max_step: usize,
+    }
+
+    impl AsyncRead for MemoryConn {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let me = self.get_mut();
+            let avail = &me.data[me.pos..];
+            let want = if me.max_step == 0 { avail.len() } else { avail.len().min(me.max_step) };
+            let n = want.min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            me.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for MemoryConn {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Connection for MemoryConn {
+        fn remote_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+            Ok(None)
+        }
+
+        fn local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+            Ok(None)
+        }
+    }
+
+    /// 构造与 `VmessConn` 读半对偶的响应 wire（PlainSizeParser、无 padding）。
+    fn response_wire_chunks(payloads: &[&[u8]]) -> Vec<u8> {
+        let cipher = BodyCipher::Aes(Aes128Gcm::new(&[0x42u8; 16]).expect("cipher"));
+        let mut nonce = ChunkNonceGenerator::new(&[0xAAu8; 16], 12);
+        let mut sp = PlainSizeParser;
+        let mut wire = Vec::new();
+        let mut frame = Vec::new();
+        for p in payloads.iter().copied().chain(std::iter::once(&[][..])) {
+            encode_frame_into(&mut frame, p, &cipher, nonce.next_ref(), &mut sp, false)
+                .expect("encode chunk");
+            wire.extend_from_slice(&frame);
+        }
+        wire
+    }
+
+    fn response_conn(wire: Vec<u8>, max_step: usize) -> VmessConn {
+        let cipher = || BodyCipher::Aes(Aes128Gcm::new(&[0x42u8; 16]).expect("cipher"));
+        let mut conn = VmessConn::from_conn(
+            Box::new(MemoryConn { data: wire, pos: 0, max_step }),
+            ClientSession::new(),
+            cipher(),
+            [0x11u8; 16],
+            Box::new(PlainSizeParser),
+            false,
+            cipher(),
+            [0xAAu8; 16],
+            Box::new(PlainSizeParser),
+            false,
+            true,
+        );
+        conn.hdr_done = true; // 只测 body 读半（响应头另有用例覆盖）
+        conn
+    }
+
+    /// 判别器（bd nmluc）：TCP 读半稳态每 chunk 0 分配。
+    ///
+    /// 改前每帧 `pending.split_to` 首次提升 shared（1 alloc），且旧 `plain: Bytes`
+    /// 仍持引用时 `pending.reserve(16KiB)` 被迫重分配（每 chunk 再 1 alloc）。
+    /// 改后就地解密、交付完 `advance` 整帧、reserve 只补差额 → 首次 16KiB 缓冲后
+    /// 稳态整块读 / 分片交付 / 终止 EOF 全程 0 alloc。
+    #[test]
+    fn vmess_conn_read_half_alloc_budget() {
+        use tokio::io::AsyncReadExt;
+
+        use crate::encoding::body_chunk::tests::alloc_probe;
+
+        const PAYLOAD_LEN: usize = 1200;
+        const CHUNKS: usize = 48;
+        let payload = vec![7u8; PAYLOAD_LEN];
+        let payloads = vec![&payload[..]; CHUNKS];
+        let wire = response_wire_chunks(&payloads);
+        let mut conn = response_conn(wire, 0);
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+
+        let mut out = vec![0u8; PAYLOAD_LEN];
+        // 预热：前 20 chunk 跨过 16KiB 缓冲边界（初始分配/首次扩容落在计数窗外）。
+        rt.block_on(async {
+            for _ in 0..20 {
+                conn.read_exact(&mut out).await.expect("warm-up chunk");
+            }
+        });
+        assert!(out.iter().all(|&b| b == 7));
+
+        let mut partial = [0u8; 300];
+        let mut eof = [0u8; 1];
+        let (allocs, ()) = alloc_probe::measure(|| {
+            rt.block_on(async {
+                for _ in 0..20 {
+                    conn.read_exact(&mut out).await.expect("full chunk");
+                    assert!(out.iter().all(|&b| b == 7));
+                }
+                for _ in 0..(8 * 4) {
+                    conn.read_exact(&mut partial).await.expect("partial chunk");
+                    assert!(partial.iter().all(|&b| b == 7));
+                }
+                let n = conn.read(&mut eof).await.expect("terminal eof");
+                assert_eq!(n, 0, "terminal chunk must end with EOF");
+            });
+        });
+        assert_eq!(allocs, 0, "steady-state read half must not allocate per chunk; got {allocs}");
+    }
+
+    /// 读半分片到达（每次底层只给 7B）：跨多次 poll 的 pending 残留、就地解帧与
+    /// `advance` 必须保持字节顺序，终止 chunk 后干净 EOF。
+    #[test]
+    fn vmess_conn_read_half_handles_fragmented_wire() {
+        use tokio::io::AsyncReadExt;
+
+        let p1 = vec![1u8; 900];
+        let p2 = vec![2u8; 1500];
+        let p3 = vec![3u8; 40];
+        let wire = response_wire_chunks(&[&p1, &p2, &p3]);
+        let mut conn = response_conn(wire, 7);
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+
+        let got = rt.block_on(async {
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).await.expect("read to end");
+            got
+        });
+        let mut want = Vec::new();
+        want.extend_from_slice(&p1);
+        want.extend_from_slice(&p2);
+        want.extend_from_slice(&p3);
+        assert_eq!(got, want);
     }
 }

@@ -3,7 +3,7 @@
 //! 对应 Go 版本 `app/policy/manager.go`：按用户 level 查找运行时策略，
 //! 实现 `features/policy.Manager` trait。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use xray_features::policy::{Policy, PolicyManager};
 use xray_proto::xray::app::policy::Config;
@@ -16,6 +16,9 @@ use crate::convert::{SystemStats, policy_from_proto, system_stats_from_proto};
 pub struct Manager {
     /// 按 level 预解析的运行时策略（已经合并默认值）。
     levels: HashMap<u32, Policy>,
+    /// 显式配置了 `bufferSize` 的 level（proto `buffer.is_some()`）：主路中继
+    /// pipe 限界只在显式配置时启用（未设置保持原行为，bd b7acj）。
+    explicit_buffer_levels: HashSet<u32>,
     /// 系统级统计策略。
     system: SystemStats,
 }
@@ -28,11 +31,15 @@ impl Manager {
     /// 再缓存到 `levels` 表里。
     pub fn new(config: Config) -> Self {
         let mut levels = HashMap::with_capacity(config.level.len());
+        let mut explicit_buffer_levels = HashSet::new();
         for (lv, proto_policy) in &config.level {
+            if proto_policy.buffer.is_some() {
+                explicit_buffer_levels.insert(*lv);
+            }
             levels.insert(*lv, policy_from_proto(proto_policy));
         }
         let system = config.system.as_ref().map(system_stats_from_proto).unwrap_or_default();
-        Self { levels, system }
+        Self { levels, explicit_buffer_levels, system }
     }
 }
 
@@ -56,6 +63,14 @@ impl PolicyManager for Manager {
     /// 对应 Go `(*Instance).ForSystem()`。
     fn for_system(&self) -> SystemStats {
         self.system.clone()
+    }
+
+    /// 只在配置显式给出 `buffer`（`levels.<n>.bufferSize`）时返回该 level 的上限；
+    /// 未配置的 level 返回 `None`（不触发主路中继 pipe 限界）。
+    fn configured_buffer_size(&self, level: u32) -> Option<i32> {
+        self.explicit_buffer_levels
+            .contains(&level)
+            .then(|| self.policy_for_level(level).buffer.connection)
     }
 }
 
@@ -231,6 +246,46 @@ mod tests {
         assert_eq!(p.timeout.handshake, std::time::Duration::from_secs(60));
         assert_eq!(p.timeout.uplink_only, std::time::Duration::from_secs(1));
         assert_eq!(p.timeout.downlink_only, std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn configured_buffer_size_only_for_explicitly_configured_levels() {
+        let cfg = Config {
+            level: {
+                let mut m = HashMap::new();
+                // 显式 buffer（0 也合法：不分配缓冲）→ Some(0)
+                m.insert(
+                    2,
+                    ProtoPolicy {
+                        timeout: None,
+                        stats: None,
+                        buffer: Some(xray_proto::xray::app::policy::policy::Buffer {
+                            connection: 0,
+                        }),
+                    },
+                );
+                // 仅配超时、未配 buffer → None（即便值等同默认）
+                m.insert(3, proto_policy_with_handshake(5));
+                // 显式无限（-1）→ Some(-1)
+                m.insert(
+                    4,
+                    ProtoPolicy {
+                        timeout: None,
+                        stats: None,
+                        buffer: Some(xray_proto::xray::app::policy::policy::Buffer {
+                            connection: -1,
+                        }),
+                    },
+                );
+                m
+            },
+            system: None,
+        };
+        let m = Manager::new(cfg);
+        assert_eq!(m.configured_buffer_size(2), Some(0));
+        assert_eq!(m.configured_buffer_size(3), None);
+        assert_eq!(m.configured_buffer_size(4), Some(-1));
+        assert_eq!(m.configured_buffer_size(9), None, "未配置 level → None");
     }
 
     #[test]
