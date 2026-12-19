@@ -20,7 +20,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use skeleton_infra::fx::FxScope;
 use xray_features::{Feature, dns::DnsError as FeaturesDnsError};
 
@@ -92,6 +92,9 @@ pub struct DnsService {
     /// 两者必须同步生效（`set_matcher` 同一次写入），故同锁保护：此前是两把独立
     /// `Mutex`，每查询两次全局加锁且锁序隐式（O23）。
     matcher: Mutex<MatcherSlot>,
+    /// 本实例的 DNS 上游查询 dialer（GH #286/#198）：装配层在 dispatcher 就绪后
+    /// 注入，随本服务绑定到各 client 的查询作用域，多实例互不覆盖。
+    query_dialer: RwLock<Option<Arc<dyn crate::dial::QueryDialer>>>,
 }
 
 impl DnsService {
@@ -104,7 +107,25 @@ impl DnsService {
             cfg,
             fx: Arc::new(FxScope::new()),
             matcher: Mutex::new((domain_matcher, matcher_infos)),
+            query_dialer: RwLock::new(None),
         }
+    }
+
+    /// 绑定本实例的 DNS 上游查询 dialer（装配层 dispatcher 就绪后调用）。
+    ///
+    /// 随本服务各 client 的查询作用域生效（`Some/None` 均权威），多实例各走
+    /// 自己的 dispatcher；不触碰进程级兼容槽（GH #286/#198）。
+    pub fn set_query_dialer(&self, dialer: Option<Arc<dyn crate::dial::QueryDialer>>) {
+        *self.query_dialer.write() = dialer.clone();
+        for client in &self.cfg.clients {
+            client.bind_query_dialer(dialer.clone());
+        }
+    }
+
+    /// 本实例绑定的查询 dialer（测试/诊断观测面）。
+    #[must_use]
+    pub fn query_dialer(&self) -> Option<Arc<dyn crate::dial::QueryDialer>> {
+        self.query_dialer.read().clone()
     }
 
     /// 实例托管 scope 观察面（宿主/测试用）：`Instance::close` 路径会自动排空；
@@ -756,9 +777,11 @@ fn probe_routes() -> (bool, bool) {
 mod tests {
     use std::{future::Future, net::Ipv4Addr, pin::Pin, time::Duration};
 
+    use xray_common::net::destination::Destination;
+
     use super::*;
     use crate::{
-        config::QueryStrategy,
+        config::{IpOption, QueryStrategy},
         hosts::HostMapping,
         nameserver::{NameServerConfig, Server},
     };
@@ -896,6 +919,87 @@ mod tests {
 
     fn make_service(clients: Vec<Arc<Client>>, hosts: Vec<HostMapping>) -> DnsService {
         make_service_cfg(clients, hosts, false)
+    }
+
+    /// 记录拨号目标的假查询 dialer：全部立即失败（测试只关心命中归属）。
+    #[derive(Default)]
+    struct RecordingQueryDialer {
+        dests: parking_lot::Mutex<Vec<Destination>>,
+    }
+
+    impl crate::dial::QueryDialer for RecordingQueryDialer {
+        fn dial_tcp(
+            &self,
+            dest: &Destination,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<crate::dial::DnsStream>> + Send + '_>>
+        {
+            self.dests.lock().push(dest.clone());
+            Box::pin(async { Err(std::io::Error::other("recording dialer (tcp)")) })
+        }
+
+        fn dial_udp(
+            &self,
+            dest: &Destination,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = std::io::Result<Box<dyn crate::dial::UdpPacketSession>>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.dests.lock().push(dest.clone());
+            Box::pin(async { Err(std::io::Error::other("recording dialer (udp)")) })
+        }
+    }
+
+    fn service_with_udp_ns(parallel: bool) -> DnsService {
+        let (server, ns_cfg) = crate::nameserver::new_server_with_config(
+            "udp://127.0.0.1:9",
+            NameServerConfig { timeout_ms: 300, ..NameServerConfig::default() },
+        )
+        .expect("udp nameserver config");
+        let client = Arc::new(Client::new(ns_cfg, IpOption::all(), server).expect("client"));
+        make_service_cfg(vec![client], Vec::new(), parallel)
+    }
+
+    /// GH #286/#198：查询 dialer 归 DnsService 实例所有——两实例并发查询各走
+    /// 自己的 dialer；销毁 A 后 B 仍走自己的（若走进程级槽会退化成直连）。
+    /// 并行查询路径（JoinSet::spawn）同样不丢作用域。
+    #[tokio::test]
+    async fn dns_query_dialer_is_per_service_instance() {
+        let svc_a = service_with_udp_ns(true);
+        let svc_b = service_with_udp_ns(true);
+        let a = Arc::new(RecordingQueryDialer::default());
+        let b = Arc::new(RecordingQueryDialer::default());
+        svc_a.set_query_dialer(Some(Arc::clone(&a) as Arc<dyn crate::dial::QueryDialer>));
+        svc_b.set_query_dialer(Some(Arc::clone(&b) as Arc<dyn crate::dial::QueryDialer>));
+
+        let (_ra, _rb) = tokio::join!(
+            svc_a.lookup_ip("a.example", IpOption::all()),
+            svc_b.lookup_ip("b.example", IpOption::all()),
+        );
+        let a_calls = a.dests.lock().len();
+        let b_calls = b.dests.lock().len();
+        assert!(a_calls >= 1, "A 的查询必须经 A 自己的 dialer");
+        assert!(b_calls >= 1, "B 的查询必须经 B 自己的 dialer");
+        assert!(a.dests.lock().iter().all(|d| d.port().value() == 9));
+        assert!(b.dests.lock().iter().all(|d| d.port().value() == 9));
+
+        // 交错再查一次：增量仍各归各家。
+        let _ = svc_a.lookup_ip("a2.example", IpOption::all()).await;
+        let b_before = b.dests.lock().len();
+        let _ = svc_b.lookup_ip("b2.example", IpOption::all()).await;
+        assert!(b.dests.lock().len() > b_before, "B 仍走 B 的 dialer");
+
+        // 关闭/销毁 A（关停其 scope 并释放服务）后 B 的查询路由不受影响。
+        let _ = <DnsService as Feature>::close(&svc_a);
+        drop(svc_a);
+        let b_before = b.dests.lock().len();
+        let _ = svc_b.lookup_ip("b3.example", IpOption::all()).await;
+        assert!(
+            b.dests.lock().len() > b_before,
+            "A 销毁后 B 的查询仍必须经 B 自己的 dialer（不得被清槽打回直连）"
+        );
     }
 
     #[test]

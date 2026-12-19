@@ -1042,7 +1042,10 @@ pub struct DefaultDispatcher {
     ///
     /// 对应 Go `Handler.udp443`（`senderSettings.MultiplexSettings.XudpProxyUDP443`，
     /// 仅 mux enabled 时构建）。tag 无条目 = mux 未启用，不做 UDP443 检查。
-    pub udp443_policies: std::sync::Arc<HashMap<String, Udp443Policy>>,
+    ///
+    /// 动态 Add/Remove（GH #386）经 [`Self::replace_udp443_policy`] 与 handler
+    /// 登记原子发布；dispatch 每次 spawn 取一份 `Arc` 快照。
+    udp443_policies: parking_lot::RwLock<std::sync::Arc<HashMap<String, Udp443Policy>>>,
     /// Access 日志 sink（对应 Go dispatcher `log.Record(accessMessage)`，bd 4uu）。
     ///
     /// None = 不记 access log（等价 Go ctx 无 AccessMessage → 不 Record）。
@@ -1073,7 +1076,7 @@ impl Debug for DefaultDispatcher {
             .field("has_stats", &self.stats.is_some())
             .field("has_policy_manager", &self.policy_manager.is_some())
             .field("has_fdns", &self.fdns.is_some())
-            .field("udp443_policies", &self.udp443_policies)
+            .field("udp443_policies", &*self.udp443_policies.read())
             .finish()
     }
 }
@@ -1095,7 +1098,7 @@ impl DefaultDispatcher {
             stats: None,
             fdns: None,
             policy_manager: None,
-            udp443_policies: std::sync::Arc::new(HashMap::new()),
+            udp443_policies: parking_lot::RwLock::new(std::sync::Arc::new(HashMap::new())),
             access_sink: None,
             link_budget: crate::admission::DispatchLinkBudget::from_memory_plan(),
             scope: ComponentScope::new("dispatcher"),
@@ -1146,6 +1149,33 @@ impl DefaultDispatcher {
     /// 注入 FakeDNS 引擎（对应 Go `DefaultDispatcher.fdns`，嗅探阶段反查 fake IP 域名）。
     pub fn set_fdns(&mut self, fdns: Option<Arc<dyn crate::fakednssniffer::FakeDnsEngine>>) {
         self.fdns = fdns;
+    }
+
+    /// 整体发布 UDP/443 策略表（装配期）。
+    pub fn set_udp443_policies(&self, policies: HashMap<String, Udp443Policy>) {
+        *self.udp443_policies.write() = std::sync::Arc::new(policies);
+    }
+
+    /// 查询单个 tag 的当前 UDP/443 策略（诊断/测试读取面）。
+    #[must_use]
+    pub fn udp443_policy(&self, tag: &str) -> Option<Udp443Policy> {
+        self.udp443_policies.read().get(tag).copied()
+    }
+
+    /// 原子替换单个 tag 的 UDP/443 策略，返回旧值（动态 Add/Remove 用，GH #386）。
+    pub fn replace_udp443_policy(
+        &self,
+        tag: &str,
+        policy: Option<Udp443Policy>,
+    ) -> Option<Udp443Policy> {
+        let mut guard = self.udp443_policies.write();
+        let mut next = (**guard).clone();
+        let previous = match policy {
+            Some(p) => next.insert(tag.to_string(), p),
+            None => next.remove(tag),
+        };
+        *guard = std::sync::Arc::new(next);
+        previous
     }
 
     /// Start 钩子（空操作）。对应 Go `(*DefaultDispatcher).Start()`。
@@ -1405,7 +1435,7 @@ impl DefaultDispatcher {
         let router = self.router.clone();
         let fdns = self.fdns.clone();
         let stats = self.stats.clone();
-        let udp443_policies = self.udp443_policies.clone(); // Arc 浅拷贝（bd xag3①）
+        let udp443_policies = std::sync::Arc::clone(&self.udp443_policies.read());
         // bd q1p5z：本实例的 DialerProxy 钩子随 dispatch task 绑定（不再走进程级
         // 单槽——多 Instance 并存时那会解析到别的实例的出站表）。
         let dialer_proxy_hook = ohm.dialer_proxy_hook();
@@ -2263,6 +2293,31 @@ impl DispatchHandler for DialBridge {
     }
 }
 
+/// 把当前任务的实例拨号作用域（dialerProxy 钩子/链、system DNS 客户端）跨
+/// `spawn` 边界重种到子任务 future（GH #198/#555）。外层 `Some(None)` 保持
+/// 权威语义——子任务内不退回进程级兼容槽。
+fn propagate_dial_scope<F>(
+    fut: F,
+    hook: Option<Option<xray_transport::system_dialer::DialerProxyHook>>,
+    chain: Option<Vec<String>>,
+    dns: Option<Option<Arc<dyn xray_features::dns::DnsClient>>>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut fut: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(fut);
+    if let Some(chain) = chain {
+        fut = Box::pin(xray_transport::system_dialer::DIALER_PROXY_CHAIN.scope(chain, fut));
+    }
+    if let Some(hook) = hook {
+        fut = Box::pin(xray_transport::system_dialer::DIALER_PROXY.scope(hook, fut));
+    }
+    if let Some(dns) = dns {
+        fut = Box::pin(xray_transport::system_dialer::SYSTEM_DNS_CLIENT.scope(dns, fut));
+    }
+    fut
+}
+
 impl DialBridge {
     /// 代理链 dispatch：通过 chained handler 拨号。
     ///
@@ -2347,11 +2402,21 @@ impl DialBridge {
 
             // spawn chained handler dispatch
             let chained_tag = chained_handler.tag().to_string();
+            // task-local 不跨 spawn：把外层实例拨号作用域快照重新 seed 进被投递的
+            // chained handler 任务（GH #198/#555 嵌套 spawn 边界；Some(None) 权威）。
+            let hook_scope =
+                xray_transport::system_dialer::DIALER_PROXY.try_with(Clone::clone).ok();
+            let chain_scope =
+                xray_transport::system_dialer::DIALER_PROXY_CHAIN.try_with(Clone::clone).ok();
+            let dns_scope =
+                xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone).ok();
             let chained_fut = chained_handler.dispatch(&dest, chained_link);
-            let _ = scope.spawn(async move {
+            let chained_task = async move {
                 let _ = chained_fut.await;
                 tracing::trace!(tag = %chained_tag, "chained handler dispatch done");
-            });
+            };
+            let _ =
+                scope.spawn(propagate_dial_scope(chained_task, hook_scope, chain_scope, dns_scope));
             // 立即释放 scope 引用：否则本 future 持 Arc 到桥接结束，
             // bridge drop 时 chained task 不会被 abort。
             drop(scope);
@@ -2383,9 +2448,13 @@ fn new_handler_registry() -> HandlerRegistry {
 }
 
 /// 单表插入 = upsert（同 tag 覆盖，len 不变）；超限显式记错，不静默丢 handler。
-fn insert_handler(reg: &mut HandlerRegistry, tag: &str, handler: Arc<dyn DispatchHandler>) {
+/// 返回是否已登记（`false` = 表满被拒，调用方不得把它设成 default）。
+fn insert_handler(reg: &mut HandlerRegistry, tag: &str, handler: Arc<dyn DispatchHandler>) -> bool {
     if let Err(e) = reg.insert(tag.to_string(), handler) {
         tracing::error!(tag, %e, "outbound handler registry full: handler not registered");
+        false
+    } else {
+        true
     }
 }
 
@@ -2486,14 +2555,23 @@ impl SimpleOhm {
 
     /// Go `AddHandler` 的落表分支（调用方已持变更闸，outbound.go:103-128）：
     /// 空 tag 追加 untagged 列表，非空 tag upsert 进 tagged 表。
+    ///
+    /// GH #379：manager 原先无 default（空表启动/Remove 掉 default 后）时，新
+    /// 登记的 handler 成为 default（Go config 装配语义，动态 Add 同款）。
     fn register(&self, tag: &str, handler: Arc<dyn DispatchHandler>) {
         if tag.is_empty() {
-            if self.default.read().is_none() {
-                *self.default.write() = Some(Arc::clone(&handler));
-            }
+            self.set_default_if_absent(&handler);
             self.untagged.write().push(handler);
-        } else {
-            insert_handler(&mut self.tagged.write(), tag, handler);
+        } else if insert_handler(&mut self.tagged.write(), tag, Arc::clone(&handler)) {
+            self.set_default_if_absent(&handler);
+        }
+    }
+
+    /// default 空位才填（不覆盖已设置的 default）。
+    fn set_default_if_absent(&self, handler: &Arc<dyn DispatchHandler>) {
+        let mut default = self.default.write();
+        if default.is_none() {
+            *default = Some(Arc::clone(handler));
         }
     }
 
@@ -2525,8 +2603,10 @@ impl SimpleOhm {
             return Err(format!("existing tag found: {tag}"));
         }
         tagged
-            .insert(tag.to_string(), handler)
-            .map_err(|e| format!("outbound handler registry full: {e}"))
+            .insert(tag.to_string(), Arc::clone(&handler))
+            .map_err(|e| format!("outbound handler registry full: {e}"))?;
+        self.set_default_if_absent(&handler);
+        Ok(())
     }
 
     /// 移除 tag 对应的 handler。对应 Go `outbound.Manager.RemoveHandler`：
@@ -3324,6 +3404,101 @@ mod tests {
             matches!(read, Ok(Err(xray_buf::io::Error::Eof))),
             "下行关闭后必须读到 EOF，实际：{read:?}"
         );
+    }
+
+    /// GH #198/#555：proxy chain 把 chained handler 投递到新任务（task-local 不跨
+    /// spawn）——外层实例的 DIALER_PROXY 作用域必须重种进去，否则 chained 出站
+    /// 的 dialerProxy 拨号会丢实例钩子（退回全局兼容槽/报无 manager）。
+    #[tokio::test]
+    async fn chained_dispatch_inherits_dialer_proxy_scope_across_spawn() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        use xray_transport::{
+            connection::DuplexConnection,
+            link::Link,
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, DialerProxyChain},
+        };
+
+        #[derive(Debug)]
+        struct ScopeProbe {
+            outcome: Arc<parking_lot::Mutex<Option<String>>>,
+        }
+
+        impl DispatchHandler for ScopeProbe {
+            fn tag(&self) -> &str {
+                "scope-probe-chain"
+            }
+
+            fn dispatch(&self, dest: &Destination, _link: Link) -> PinFuture<()> {
+                let dest = dest.clone();
+                let outcome = Arc::clone(&self.outcome);
+                Box::pin(async move {
+                    let sockopt =
+                        SocketOptions { dialer_proxy: "hop".into(), ..SocketOptions::default() };
+                    let result =
+                        match xray_transport::system_dialer::dial_system(&dest, &sockopt).await {
+                            Ok(_) => "ok".to_string(),
+                            Err(e) => e.to_string(),
+                        };
+                    *outcome.lock() = Some(result);
+                })
+            }
+        }
+
+        let outcome = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let ohm = SimpleOhm::new();
+        ohm.add("scope-probe-chain", Arc::new(ScopeProbe { outcome: Arc::clone(&outcome) }));
+        let dial: DialFn = Arc::new(|_dest: &Destination| {
+            Box::pin(async { Err("unused: outer bridge chains".to_string()) })
+        });
+        let bridge = DialBridge::new("outer", dial);
+        bridge.set_proxy_chain("scope-probe-chain", Arc::new(ohm));
+
+        let hook_reached = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&hook_reached);
+        let hook: xray_transport::system_dialer::DialerProxyHook =
+            Arc::new(move |_tag: &str, _dest: &Destination, _chain: &DialerProxyChain| {
+                reached.store(true, Ordering::SeqCst);
+                Box::pin(async {
+                    let (client, _server) = tokio::io::duplex(64);
+                    Ok(Box::new(DuplexConnection::new(client))
+                        as Box<dyn xray_transport::connection::Connection>)
+                })
+            });
+
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1), Network::TCP);
+        let (client, server) = tokio::io::duplex(64);
+        drop(server);
+        let (reader, writer) = tokio::io::split(client);
+        let link = Link::new(xray_buf::io::new_reader(reader), xray_buf::io::new_writer(writer));
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            DIALER_PROXY.scope(Some(hook), bridge.dispatch(&dest, link)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while outcome.lock().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("chained handler must run");
+
+        assert_eq!(
+            outcome.lock().as_deref(),
+            Some("ok"),
+            "chained handler 的 dialerProxy 拨号必须命中外层实例钩子，不得丢作用域"
+        );
+        assert!(hook_reached.load(Ordering::SeqCst), "hook 必须被触达");
     }
 
     use xray_features::stats::Manager as _;
@@ -4174,7 +4349,7 @@ mod tests {
         let mut d = DefaultDispatcher::new();
         d.ohm = Some(std::sync::Arc::new(ohm));
         if let Some(p) = policy {
-            std::sync::Arc::make_mut(&mut d.udp443_policies).insert("udp-out".to_string(), p);
+            d.replace_udp443_policy("udp-out", Some(p));
         }
         (d, called)
     }
@@ -6342,6 +6517,59 @@ mod tests {
         ohm.add_if_absent("tagged", mk("tagged")).expect("空位应插入");
         assert!(ohm.add_if_absent("tagged", mk("tagged-dup")).is_err(), "非空 tag 重复仍须失败");
         assert_eq!(ohm.get_handler("tagged").expect("已登记").tag(), "tagged");
+    }
+
+    /// GH #379/#385：空 default 槽时 Add（含非空 tag）填 default；Remove 掉
+    /// default 后 Add 替换者成为新 default；Remove 非 default 不清 default。
+    #[test]
+    fn simple_ohm_add_fills_only_empty_default_and_remove_clears_matching() {
+        let mk = |tag: &'static str| {
+            Arc::new(SignalingHandler {
+                tag: tag.into(),
+                signal: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }) as Arc<dyn DispatchHandler>
+        };
+
+        let ohm = SimpleOhm::new();
+        assert!(ohm.get_default_handler().is_none(), "空表无 default");
+        ohm.add("first", mk("first"));
+        assert_eq!(
+            ohm.get_default_handler().expect("空 default 槽 Add 后填").tag(),
+            "first",
+            "首个 Add 必须成为 default（GH #379）"
+        );
+
+        // 已有 default 时再 Add 不得夺走 default。
+        ohm.add("second", mk("second"));
+        assert_eq!(ohm.get_default_handler().expect("default 仍在").tag(), "first");
+
+        // Remove 非 default 不清 default；Remove default 后清空，下一次 Add 补位。
+        assert!(ohm.remove("second"));
+        assert_eq!(
+            ohm.get_default_handler().expect("非 default remove 不动 default").tag(),
+            "first"
+        );
+        assert!(ohm.remove("first"));
+        assert!(ohm.get_default_handler().is_none(), "Remove default 后必须清空");
+        ohm.add_if_absent("replacement", mk("replacement")).expect("空位可插入");
+        assert_eq!(
+            ohm.get_default_handler().expect("替换者成为 default").tag(),
+            "replacement",
+            "Remove default + Add replacement ⇒ 替换者成为 default"
+        );
+    }
+
+    /// GH #386：动态策略替换原子发布新快照，旧值可回滚。
+    #[test]
+    fn replace_udp443_policy_publishes_and_returns_previous() {
+        let d = DefaultDispatcher::new();
+        assert_eq!(d.replace_udp443_policy("dyn", Some(Udp443Policy::Reject)), None);
+        assert_eq!(
+            d.replace_udp443_policy("dyn", Some(Udp443Policy::Skip)),
+            Some(Udp443Policy::Reject)
+        );
+        assert_eq!(d.replace_udp443_policy("dyn", None), Some(Udp443Policy::Skip));
+        assert_eq!(d.replace_udp443_policy("dyn", None), None);
     }
 
     /// `SimpleOhm::snapshot()` 靠 `BoundedRegistry::Clone` 复制注册表（不手写重建）：

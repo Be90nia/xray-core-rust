@@ -99,6 +99,11 @@ pub struct Client {
     /// per-client `queryStrategy=USE_SYS`（Go `Client.checkSystem`）——查询时
     /// 按系统路由可达性钳制族选项，而非 AND 静态 `ip_option`（bd rofg③）。
     pub check_system: bool,
+
+    /// 所属 `DnsService` 绑定的查询 dialer（GH #286/#198）。外层 `None` = 未绑定
+    /// （直连调用/测试，退回进程级兼容槽）；`Some(v)` = 权威值（`v=None` 表示
+    /// 所属实例未注入 → 直连兜底，不得回退进程级槽借到别的实例的 dispatcher）。
+    query_dialer: parking_lot::RwLock<Option<Option<Arc<dyn crate::dial::QueryDialer>>>>,
 }
 
 /// 单个 NameServer 的 proto 配置（手写等价 Go `NameServer` proto message）。
@@ -217,7 +222,13 @@ impl Client {
             // 此前静默 None 使 expectedIPs 过滤整体失效）。
             expected_ips: build_ip_matcher(&ns.expected_ip_rules)?,
             unexpected_ips: build_ip_matcher(&ns.unexpected_ip_rules)?,
+            query_dialer: parking_lot::RwLock::new(None),
         })
+    }
+
+    /// 绑定所属 `DnsService` 的查询 dialer（`None` 同样权威：不回退进程级槽）。
+    pub(crate) fn bind_query_dialer(&self, dialer: Option<Arc<dyn crate::dial::QueryDialer>>) {
+        *self.query_dialer.write() = Some(dialer);
     }
 
     /// 委托查询给内部 Server：per-query option 先与 client 静态策略取 AND
@@ -258,7 +269,7 @@ impl Client {
         // DNS 上游查询打标（xray_transport::dns_skip 设置点）：消费点（上游直连
         // 拨号）据此把 skip 拒拨限定在 Xray 自身查询，不影响用户流量（TUN 接管
         // 场景，Go dns_skip.go 语义）。
-        Box::pin(crate::dial::scope_client_tag(
+        let fut = Box::pin(crate::dial::scope_client_tag(
             client_tag,
             xray_transport::dns_skip::scope_dns_upstream_query(async move {
                 // GH #88：Go `Client.QueryIP` 用 `context.WithTimeout(ctx, c.timeoutMs)`
@@ -308,7 +319,11 @@ impl Client {
                 }
                 Ok((ips, ttl))
             }),
-        ))
+        ));
+        match self.query_dialer.read().clone() {
+            Some(dialer) => Box::pin(crate::dial::scope_query_dialer(dialer, fut)),
+            None => fut,
+        }
     }
 }
 

@@ -458,12 +458,24 @@ pub fn register_outbounds<T: OutboundTable>(
                 // 本链与实例钩子随 dispatch 任务继承（task-local 不跨 spawn）：
                 // 多跳链的下一跳仍在同一拨号链上，运行期环在里层显式报错。
                 let nested_hook = ohm.dialer_proxy_hook();
+                // 实例 DNS 作用域同样跨 spawn 边界继承（Some/None 权威）。
+                let dns_scope =
+                    xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone).ok();
                 let dispatch = xray_transport::system_dialer::DIALER_PROXY.scope(
                     nested_hook,
                     xray_transport::system_dialer::DIALER_PROXY_CHAIN.scope(
                         inherited,
                         async move {
-                            let _ = fut.await;
+                            match dns_scope {
+                                Some(client) => {
+                                    xray_transport::system_dialer::SYSTEM_DNS_CLIENT
+                                        .scope(client, fut)
+                                        .await;
+                                },
+                                None => {
+                                    let _ = fut.await;
+                                },
+                            }
                         },
                     ),
                 );
@@ -4569,7 +4581,9 @@ mod tests {
         assert!(err.to_string().contains("existing tag found: proxy"), "{err}");
         let after = table.get_handler("proxy").expect("seed handler kept");
         assert!(Arc::ptr_eq(&existing, &after), "已注册 handler 不得被覆盖");
-        assert!(table.get_default_handler().is_none(), "拒启不得设置默认出站");
+        // add_if_absent 成功登记即填空 default（GH #379/#385）；拒启不得覆盖它。
+        let default = table.get_default_handler().expect("seed handler 为默认出站");
+        assert!(Arc::ptr_eq(&existing, &default), "拒启不得覆盖已有默认出站");
     }
 
     #[test]
@@ -4930,6 +4944,95 @@ mod tests {
             1,
             "terminal handler must be reached exactly once"
         );
+    }
+
+    /// GH #198/#555：两实例各持自己的出站表与 dialerProxy 钩子——同一目标各走
+    /// 自己的 manager；释放 A 的表后 A 的钩子显式失败（不直连绕行），B 仍命中
+    /// 自己的表。
+    #[tokio::test]
+    async fn two_outbound_tables_resolve_dialer_proxy_through_own_manager() {
+        use std::time::Duration;
+
+        use xray_transport::{
+            sockopt::SocketOptions,
+            system_dialer::{DIALER_PROXY, dial_system},
+        };
+
+        #[derive(Debug)]
+        struct CountingLeaf {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl DispatchHandler for CountingLeaf {
+            fn tag(&self) -> &str {
+                "leaf"
+            }
+
+            fn dispatch(&self, _dest: &Destination, _link: Link) -> PinFuture<()> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {})
+            }
+        }
+
+        let mut cfg = BuiltConfig::default();
+        cfg.outbounds.push(make_outbound("freedom", "leaf", "{}"));
+        let a = Arc::new(SimpleOhm::new());
+        let b = Arc::new(SimpleOhm::new());
+        with_dialer_proxy_hook_lock(|| {
+            register_outbounds(&cfg, &a, None, None, None, None, None)?;
+            register_outbounds(&cfg, &b, None, None, None, None, None)
+        })
+        .unwrap();
+        let calls_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        a.add("leaf", Arc::new(CountingLeaf { calls: Arc::clone(&calls_a) }));
+        b.add("leaf", Arc::new(CountingLeaf { calls: Arc::clone(&calls_b) }));
+        let hook_a = a.dialer_proxy_hook().expect("A hook");
+        let hook_b = b.dialer_proxy_hook().expect("B hook");
+
+        let dest = Destination::tcp(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1));
+        let sockopt = SocketOptions { dialer_proxy: "leaf".into(), ..SocketOptions::default() };
+        let wait_for = |n: usize, counter: Arc<std::sync::atomic::AtomicUsize>| async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while counter.load(std::sync::atomic::Ordering::SeqCst) < n {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("leaf handler must be reached");
+        };
+
+        let (ra, rb) = tokio::join!(
+            DIALER_PROXY.scope(Some(hook_a.clone()), dial_system(&dest, &sockopt)),
+            DIALER_PROXY.scope(Some(hook_b.clone()), dial_system(&dest, &sockopt)),
+        );
+        assert!(ra.is_ok(), "A dialerProxy hop must resolve through A table: {:?}", ra.err());
+        assert!(rb.is_ok(), "B dialerProxy hop must resolve through B table: {:?}", rb.err());
+        wait_for(1, Arc::clone(&calls_a)).await;
+        wait_for(1, Arc::clone(&calls_b)).await;
+        assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 1, "A 命中 A 的表");
+        assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1, "B 命中 B 的表");
+
+        // 关闭/释放 A 的出站表：A 的钩子必须显式失败（绝不直连），B 仍可用。
+        drop(a);
+        let err = match DIALER_PROXY.scope(Some(hook_a), dial_system(&dest, &sockopt)).await {
+            Ok(_) => panic!("closed instance hook must fail visibly, never fall back to direct"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("no outbound handler"), "unexpected error: {err}");
+        assert_eq!(
+            calls_a.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "释放 A 后不得再命中 A 的表"
+        );
+
+        let conn_b = DIALER_PROXY
+            .scope(Some(hook_b), dial_system(&dest, &sockopt))
+            .await
+            .expect("B table must stay usable after A is released");
+        drop(conn_b);
+        wait_for(2, Arc::clone(&calls_b)).await;
+        assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 2, "B 仍命中 B 的表");
     }
 
     /// bd 7zc：sendThrough → 拨号源 IP bind（Go xray.go:287 → handler.go:303 →
