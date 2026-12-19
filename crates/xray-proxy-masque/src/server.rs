@@ -1204,22 +1204,17 @@ pub async fn serve(
     let server = MasqueServer::new(tag, settings, dispatch, scope)?;
     let gate = server.gate();
     let acceptor = server.acceptor();
-    let listener = match hub::listen_masque(
-        addr,
-        &stream_settings,
-        &sockopt,
-        Arc::clone(&gate),
-        acceptor,
-    )
-    .await
-    {
-        Ok(l) => l,
-        Err(e) => {
-            // bd xukwf：bind/TLS 硬错路径显式收掉 driver 任务，不留无限循环残留。
-            server.close();
-            return Err(e);
-        },
-    };
+    let listener =
+        match hub::listen_masque(addr, &stream_settings, &sockopt, Arc::clone(&gate), acceptor)
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                // bd xukwf：bind/TLS 硬错路径显式收掉 driver 任务，不留无限循环残留。
+                server.close();
+                return Err(e);
+            },
+        };
     // 登记放在 bind 成功之后：bind 失败不留陈旧闸。登记带世代收据，server 的
     // close/Drop 按收据撤销（旧 server 摘不掉新 server 的记录）。
     if let Some(registry) = auth {

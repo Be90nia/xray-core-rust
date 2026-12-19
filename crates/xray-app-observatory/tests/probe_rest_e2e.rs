@@ -261,7 +261,11 @@ async fn sequential_start_preserves_per_outbound_interval() {
 
     let started = SystemClock.now_instant();
     loop {
-        if calls.lock().unwrap().len() >= 2 {
+        let called = calls.lock().unwrap().len() >= 2;
+        let obs = observer.get_observation();
+        let published =
+            ["a", "b"].iter().all(|tag| obs.status.iter().any(|s| s.outbound_tag == *tag));
+        if called && published {
             break;
         }
         assert!(

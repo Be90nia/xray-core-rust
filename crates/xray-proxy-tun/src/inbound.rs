@@ -1988,11 +1988,7 @@ impl TunTcpRelay {
                     // 先注册再取数（fc9sa）：锁释放后到达的数据经 rx_waker → Notify permit 唤醒。
                     s.register_recv_waker(&wake.rx_waker);
                     let n = s.recv_slice(buf).unwrap_or(0);
-                    (
-                        n,
-                        !s.is_active(),
-                        s.state() == smoltcp::socket::tcp::State::CloseWait,
-                    )
+                    (n, !s.is_active(), s.state() == smoltcp::socket::tcp::State::CloseWait)
                 });
                 stack.poll(smoltcp::time::Instant::now());
                 r
