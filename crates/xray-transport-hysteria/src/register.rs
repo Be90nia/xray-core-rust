@@ -16,12 +16,12 @@ use xray_transport::{
 
 use crate::{
     PROTOCOL_NAME,
-    conn::{HysteriaConn, InterStreamConn, QuicConn, QuicStream},
+    conn::{HysteriaConn, InterStreamConn},
     dialer::{DialDestination, HysteriaClient},
     hub::{HysteriaListenerFactory, HysteriaQuicListener, MasqType},
     hysteria_transport::QuinnHysteriaTransport,
     proto_config::Config,
-    quinn_adapter::{ConnEnd, QuinnListenerFactory, QuinnQuicStream},
+    quinn_adapter::QuinnListenerFactory,
 };
 
 /// 注册 Hysteria transport dialer。
@@ -51,8 +51,8 @@ pub fn register_dialer() -> io::Result<()> {
 /// 监听流程：
 /// 1. 从 `streamSettings.security` 构建 TLS `ServerConfig`
 /// 2. 创建 `QuinnListenerFactory` → `factory.listen()` 得到 `HysteriaQuicListener`
-/// 3. spawn accept 循环：每条 QUIC conn → `accept_bi` 取 client-initiated bi-stream →
-///    `QuinnQuicStream` → `InterStreamConn`（server 模式）→ `HysteriaConn` → handler
+/// 3. factory.listen 内部 gated accept 泵完成 h3 auth 后，认证流经 `on_new_conn` 桥成
+///    `HysteriaConn` 投递 handler（bd nc6qe：唯一 accept 消费方）
 ///
 /// 幂等：重复注册的 `AlreadyExists` 被忽略。
 pub fn register_listener() -> io::Result<()> {
@@ -105,9 +105,16 @@ async fn listen_hysteria(
     // 对应 Go hub.go:210-254 listen 时 switch masqType）
     let masq = MasqType::from_config(&config)
         .map_err(|e| io::Error::other(format!("hysteria masq config: {e}")))?;
+    // bd nc6qe：认证后的 TCP stream 在此桥接到 dispatcher（认证/闸门/UDP 面全在
+    // factory.listen 的 gated accept 泵内）。此前这里是 no-op + 本文件另起一路
+    // 裸 ep.accept() 泵 = 双泵竞态：裸泵赢的连接绕过 h3 auth（认证旁路），
+    // gated 泵赢的连接流向 no-op（流死端）。
     // ponytail: 此链（transport registry）无 validator 注入点，静态 auth 由
     // factory.listen 内部用 config.auth 兜底（Go hub.go:63-64 config.Auth 对比）
-    let on_new_conn: Arc<dyn Fn(Arc<InterStreamConn>) + Send + Sync> = Arc::new(|_| {});
+    let on_new_conn: Arc<dyn Fn(Arc<InterStreamConn>) + Send + Sync> = {
+        let handler = Arc::clone(&handler);
+        Arc::new(move |inter| handler(Box::new(HysteriaConn::new(inter))))
+    };
     let listener = factory
         .listen(addr, config, quic_params, masq, None, on_new_conn, None)
         .await
@@ -115,164 +122,23 @@ async fn listen_hysteria(
 
     let local = listener.local_addr();
 
-    // 3. spawn accept loop。listener 句柄持 endpoint（Arc clone）+ 停机信号：
-    // close() 先唤醒本循环（泵退出），再触发 HysteriaQuicListener::close()（关闸拒新，
-    // 不杀已建立连接——GH #250；factory.listen 内层 accept 循环由停机信号退出，
-    // 待已建立连接结束且 endpoint 句柄归零后 driver 停、UDP socket 关、端口释放；
-    // 对齐 Go listener.Close() 语义）。
-    let quic_listener = listener.clone();
-    // §3.5.6 ①类托管：每 QUIC 连接的桥接任务归本 listener 的 scope（stop 面 =
-    // transport 族关闸档，ADR-0004 §2.2 Q1：关闸拒新、放行在途；无 drain 面）。
-    let scope = xray_frame::scope::ComponentScope::new(format!("hysteria-accept:{local}"));
-    // 连接任务与 accept 泵同账（bd 29sgj）⇒ 泵体只持弱引用句柄（B2 破环）。
-    let conn_scope = scope.downgrade();
-
-    // 停机信号：`close()` 唤醒 ⇒ 泵退出（`listener.close()` 关闸拒新；已建立连接存活）。
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let stop_loop = Arc::clone(&stop);
-    let accept_task = scope
-        .spawn(async move {
-        use xray_transport::accept_policy::{
-            AcceptErrorKind, backoff_if_not_connection, classify, repeat_hint,
-        };
-        loop {
-            let conn = match tokio::select! {
-                r = listener.accept() => r,
-                _ = stop_loop.notified() => break,
-            } {
-                Ok(c) => c,
-                // 错误永不退出（accept_policy 铁律）：退出唯一来源是 close() 的
-                // 停机信号——原 `Err(_) => break` 会因任何 accept 错误（含单连接
-                // 级）静默杀死整个 hysteria 监听，无退避、无日志。
-                Err(e) => {
-                    match classify(&e) {
-                        AcceptErrorKind::Resource => {
-                            crate::LOG.warn(format!("tag=hysteria local={local} error={e} hysteria inbound: 资源/瞬时类 accept 错误，退避 500ms 后继续"));
-                            backoff_if_not_connection(&e).await;
-                        },
-                        AcceptErrorKind::Connection => {
-                            crate::LOG.debug(format!("tag=hysteria error={e} hysteria inbound: 单连接级 accept 错误，继续监听"));
-                        },
-                        AcceptErrorKind::Unknown => {
-                            match repeat_hint(&e) {
-                                Some(n) => crate::LOG.debug(format!("tag=hysteria local={local} error={e} hysteria inbound: accept 错误（未知类别）连续第 {n} 次，退避 500ms 后继续")),
-                                None => crate::LOG.warn(format!("tag=hysteria local={local} error={e} hysteria inbound: accept 错误（未知类别），退避 500ms 后继续")),
-                            }
-                            backoff_if_not_connection(&e).await;
-                        },
-                    }
-                    continue;
-                },
-            };
-            let h = handler.clone();
-            // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与
-            // 计数归持有件（R3/S7 共享件）；拒发即连接随 conn 释放（对端 EOF）。
-            let _ = conn_scope.spawn(async move {
-                accept_hysteria_conn(conn, h).await;
-            });
-        }
-        })
-        // 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒ 干净
-        // 报错拒起（R3/F-2：禁 panic、禁半启动）。
-        .map_err(|err| io::Error::other(format!("hysteria {local}: accept loop spawn rejected: {err}")))?;
-    // 意外退出监控（同账）：循环只应经 close() 的停机信号退出；panic 会静默杀掉
-    // 监听——error! 兜底发声。
-    scope
-        .spawn(xray_transport::accept_policy::supervise_accept_loop(
-            "hysteria",
-            local.to_string(),
-            accept_task.join(),
-        ))
-        .map_err(|err| {
-            io::Error::other(format!("hysteria {local}: supervise spawn rejected: {err}"))
-        })?;
-
-    Ok(Box::new(HysteriaTransportListener { local, listener: quic_listener, stop, scope }))
-}
-
-/// 单条 QUIC conn 内的 accept_bi 循环：把 client-initiated bi-stream 桥到 handler。
-///
-/// server 端不主动 open_bi——等客户端开 stream 后 accept_bi 取回。
-async fn accept_hysteria_conn(conn: Arc<dyn QuicConn>, handler: ConnHandler) {
-    let quinn_conn = match conn.as_quinn_connection() {
-        Some(c) => c.clone(),
-        None => return,
-    };
-    let local = conn.local_addr();
-    let remote = conn.remote_addr();
-    accept_bi_loop(&quinn_conn, local, remote, &handler).await;
-}
-
-/// bi-stream 接收源：生产是 [`quinn::Connection`]，测试注入终态错误的假源。
-trait BiAcceptor {
-    async fn accept_bi(
-        &self,
-    ) -> Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError>;
-}
-
-impl BiAcceptor for quinn::Connection {
-    async fn accept_bi(
-        &self,
-    ) -> Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError> {
-        quinn::Connection::accept_bi(self).await
-    }
-}
-
-/// [`accept_hysteria_conn`] 的循环体（抽出以便注入终态错误的单测）。
-async fn accept_bi_loop<A: BiAcceptor>(
-    acceptor: &A,
-    local: SocketAddr,
-    remote: SocketAddr,
-    handler: &ConnHandler,
-) {
-    loop {
-        let (send, recv) = match acceptor.accept_bi().await {
-            Ok(s) => s,
-            Err(e) => {
-                // 连接结束：本连接桥随之结束。留痕按原因分类（口径同 datagram 泵）：
-                // 常规关闭（对端正常关闭 / 本端停机）只做 DEBUG 事实陈述，其余 WARN + 原因。
-                match crate::quinn_adapter::classify_quinn_close(&e) {
-                    ConnEnd::Routine { variant, why } => crate::LOG.debug(format!(
-                        "closed={variant} remote={remote} hysteria accept_bi loop ended（{why}）"
-                    )),
-                    ConnEnd::Abnormal => crate::LOG
-                        .warn(format!("error={e:?} {remote} hysteria accept_bi loop ended")),
-                }
-                break;
-            },
-        };
-        let stream: Arc<dyn QuicStream> = Arc::new(QuinnQuicStream::new(send, recv, local, remote));
-        let frame_type = match crate::conn::read_varint_stream(&*stream).await {
-            Ok(value) => value,
-            Err(_) => {
-                stream.cancel_read(0x101);
-                continue;
-            },
-        };
-        if frame_type != crate::config::FrameTypeTCPRequest {
-            stream.cancel_read(0x101);
-            continue;
-        }
-        let inter = Arc::new(InterStreamConn::new(stream, local, remote, false));
-        handler(Box::new(HysteriaConn::new(inter)));
-    }
+    // bd nc6qe：唯一 accept 消费方 = factory.listen 内的 gated accept 泵
+    // （quinn_adapter::spawn_gated_hysteria_accept：握手闸 + 已建连接闸 + h3 auth +
+    // CC 协商 + UDP 会话面）。本文件原另起一路裸 `listener.accept()` 泵与之竞争
+    // 同一 endpoint accept 队列 = 双泵竞态（裸泵赢 = 绕过 auth 的认证旁路；
+    // gated 泵赢 = 流进 no-op 死端），已随 handler 桥接进 on_new_conn 删除。
+    // 停机语义不变：`HysteriaQuicListener::close()` 的 `ep.close()` 强杀 QUIC 栈，
+    // gated 泵 accept None + closing 标志退出（bd gqpck），端口确定释放。
+    Ok(Box::new(HysteriaTransportListener { local, listener }))
 }
 
 /// Hysteria transport listener 句柄。
 ///
-/// 持 QUIC endpoint（`HysteriaQuicListener` Arc clone）+ accept 泵停机信号；
-/// `close()` 二者皆触发，确定性释放端口。
+/// 持 QUIC endpoint（`HysteriaQuicListener` Arc clone）；`close()` 关 QUIC 栈，
+/// 确定性释放端口（gated 泵随 accept None 退出，账本在 quinn_adapter 侧）。
 struct HysteriaTransportListener {
     local: SocketAddr,
     listener: Arc<dyn HysteriaQuicListener>,
-    /// accept 泵停机信号（`close()` 唤醒 ⇒ 泵退出）。泵住在本 listener 的账本里
-    /// ⇒ 不强持 `Spawned`（禁双份账本）。
-    stop: Arc<tokio::sync::Notify>,
-    /// §3.5.6 ①类托管：每 QUIC 连接桥接任务账本。stop 面 = transport 族关闸档
-    /// （ADR-0004 §2.2 Q1）：`close()` 只关闸拒新、放行在途（Go 26.10.17
-    /// `listener.Close()` 不杀已建立连接）；无 drain 面 ⇒ 不得声称 abort 在途
-    /// （accept 泵退出后的 Drop-abort 时点不确定，仅为实现事实，非契约保证）。
-    scope: xray_frame::scope::ComponentScope,
 }
 
 impl TransportListener for HysteriaTransportListener {
@@ -282,10 +148,6 @@ impl TransportListener for HysteriaTransportListener {
 
     fn close(&self) -> io::Result<()> {
         crate::LOG.info(format!("hysteria listener close addr={}", self.local));
-        self.stop.notify_one();
-        // 连接任务账本关闸（transport 族关闸档，ADR-0004 §2.2 Q1）：停机后拒新
-        // 连接任务；在途任务不由此口 abort（Drop-abort 时点不确定，仅为实现事实）。
-        self.scope.close_gate();
         // 停机动作本身（不是可托管任务，bd k5cr4）：`HysteriaQuicListener::close` 是 async
         // 只为直译 Go `Close()`，唯一生产实现 `QuinnQuicListener::close` 的 future body 全
         // 同步（`ep.close` + Ok）⇒ 首轮 poll 即完成，就地驱动。原 spawn 后立即丢句柄 ⇒ 进程
@@ -456,6 +318,8 @@ fn resolve_dest_to_socket_addr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // QuicConn 仅测试消费（stub listener 的 impl 签名面）。
+    use crate::conn::QuicConn;
 
     #[test]
     fn register_dialer_is_idempotent() {
@@ -650,72 +514,6 @@ mod tests {
         endpoint.close(0u32.into(), b"test done");
     }
 
-    /// ADR-0004 §2.6 A2（transport 族关闸档，hysteria TCP listener 站）：
-    /// `TransportListener::close()` 关闸后拒新连接任务，**且**在途连接任务不由此口
-    /// 中止——放行后照样跑完。
-    ///
-    /// 反证：若 `close()` 把在途任务一起中止（或闸没关），本测试的「拒发」或
-    /// 「放行后跑完」必红。
-    #[tokio::test]
-    async fn hysteria_listener_scope_a2_gate_closes_but_keeps_in_flight() {
-        use std::{
-            future::Future,
-            pin::Pin,
-            sync::atomic::{AtomicBool, Ordering},
-        };
-
-        /// 本测试不带 QUIC 数据面：close() 只需一个可关闭的 listener。
-        struct StubQuicListener;
-
-        impl HysteriaQuicListener for StubQuicListener {
-            fn accept(
-                &self,
-            ) -> Pin<Box<dyn Future<Output = io::Result<Arc<dyn QuicConn>>> + Send>> {
-                Box::pin(std::future::pending())
-            }
-
-            fn local_addr(&self) -> SocketAddr {
-                "127.0.0.1:0".parse().expect("addr")
-            }
-
-            fn close(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> {
-                Box::pin(async { Ok(()) })
-            }
-        }
-
-        // accept 泵停机信号：本测试不跑泵，只验 close() 的关闸面。
-        let listener = HysteriaTransportListener {
-            local: "127.0.0.1:0".parse().expect("addr"),
-            listener: Arc::new(StubQuicListener),
-            stop: Arc::new(tokio::sync::Notify::new()),
-            scope: xray_frame::scope::ComponentScope::new("hysteria-accept:a2-test"),
-        };
-
-        let release = Arc::new(tokio::sync::Notify::new());
-        let finished = Arc::new(AtomicBool::new(false));
-        let (task_release, task_finished) = (Arc::clone(&release), Arc::clone(&finished));
-        listener
-            .scope
-            .spawn(async move {
-                task_release.notified().await;
-                task_finished.store(true, Ordering::SeqCst);
-            })
-            .expect("新建 scope 必须受理连接任务");
-
-        TransportListener::close(&listener).expect("close");
-        assert!(listener.scope.spawn(async {}).is_err(), "关闸后必须拒新连接任务");
-        assert_eq!(listener.scope.in_flight(), 1, "在途连接任务关闸后仍在账本内");
-
-        release.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !finished.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("关闸不得中止在途任务：放行后必须跑完（超时 = 被 abort 或被饿死）");
-    }
-
     /// bd k5cr4：停机动作必须**就地跑完**——`close()` 返回时 QUIC endpoint close future
     /// 的 body 已执行（原实现 spawn 后立即丢句柄 ⇒ 进程先退时优雅 close 静默丢失）。
     #[tokio::test]
@@ -749,12 +547,9 @@ mod tests {
         }
 
         let closed = Arc::new(AtomicBool::new(false));
-        // accept 泵停机信号：本测试不跑泵，只验 close() 就地驱动 QUIC close。
         let listener = HysteriaTransportListener {
             local: "127.0.0.1:0".parse().expect("addr"),
             listener: Arc::new(FlagListener(Arc::clone(&closed))),
-            stop: Arc::new(tokio::sync::Notify::new()),
-            scope: xray_frame::scope::ComponentScope::new("hysteria-close-inline"),
         };
 
         TransportListener::close(&listener).expect("close");
@@ -762,90 +557,91 @@ mod tests {
         assert!(closed.load(Ordering::SeqCst), "close 返回时 QUIC close future 必须已执行完");
     }
 
-    /// 假 bi-stream 接收源：立即返给定的连接终态错误（`accept_bi` 退出路径）。
-    struct ClosedAcceptor {
-        err: quinn::ConnectionError,
-        calls: std::sync::atomic::AtomicUsize,
-    }
+    /// bd nc6qe 回归锚：`listen_hysteria` 单泵全链路——真实 h3 auth 客户端 dial +
+    /// 认证后开 TCP request stream，认证流必须经 `on_new_conn` 桥到 `ConnHandler`
+    /// （修前 server 侧回调是 no-op 死端、另有一路裸泵与 gated 泵竞态）。
+    #[tokio::test]
+    async fn listen_hysteria_authenticated_stream_reaches_handler() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    impl BiAcceptor for ClosedAcceptor {
-        async fn accept_bi(
-            &self,
-        ) -> Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(self.err.clone())
-        }
-    }
+        use crate::{
+            dialer::{DialDestination, HysteriaTransport, QuicConfig},
+            hysteria_transport::QuinnHysteriaTransport,
+        };
 
-    /// 跑一轮 accept_bi 循环直到退出（1s 预算），返回留痕行（含级别前缀）。
-    async fn accept_bi_exit_traces(err: quinn::ConnectionError) -> Vec<String> {
-        use std::sync::atomic::Ordering;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
 
-        let (_guard, logs) = crate::test_log::capture();
-        let acceptor = ClosedAcceptor { err, calls: std::sync::atomic::AtomicUsize::new(0) };
-        let handler: ConnHandler = Arc::new(|_| {});
-        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
-
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            accept_bi_loop(&acceptor, local, remote, &handler),
+        // 服务端显式自签证书（QUIC 握手必须有证书链——缺省配置即
+        // "no server certificate chain resolved"，见 xray-tls no_certificates_fail_handshake）。
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let settings = StreamSettings {
+            protocol: "hysteria".into(),
+            security: "tls".into(),
+            security_json: Some(serde_json::json!({
+                "cert": cert.cert.pem(),
+                "key": cert.key_pair.serialize_pem()
+            })),
+            transport_json: Some(serde_json::json!({"auth": "test-secret"})),
+            ..Default::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let handler: ConnHandler = Arc::new(move |c| {
+            let _ = tx.send(c);
+        });
+        let listener = listen_hysteria(
+            "127.0.0.1:0".parse().unwrap(),
+            settings,
+            xray_transport::sockopt::SocketOptions::default(),
+            handler,
         )
         .await
-        .expect("连接结束后循环必须退出（1s 未退 = 挂死）");
-        assert_eq!(acceptor.calls.load(Ordering::SeqCst), 1, "终态错误不得重试（原 break 语义）");
-        logs.lines()
-    }
+        .expect("listen_hysteria");
+        let addr = listener.local_addr().unwrap();
 
-    /// 留痕行里属于 accept_bi 循环退出的那一条（每连接恰一条）。
-    fn accept_bi_exit_trace(lines: &[String]) -> String {
-        let traces: Vec<&str> = lines
-            .iter()
-            .filter(|m| m.contains("accept_bi loop ended"))
-            .map(String::as_str)
-            .collect();
-        assert_eq!(traces.len(), 1, "每连接恰一条，实际: {lines:?}");
-        traces[0].to_string()
-    }
-
-    /// 异常结束（reset / 超时 / 传输层错误…）必须 WARN 留痕含 `error=` 并结束循环（与原
-    /// break 同语义）——修前 `Err(_) => break` 静默，运维只看到 handler 不再收到 stream。
-    #[tokio::test]
-    async fn accept_bi_loop_logs_error_and_exits() {
-        let lines = accept_bi_exit_traces(quinn::ConnectionError::Reset).await;
-        let trace = accept_bi_exit_trace(&lines);
-        assert!(
-            trace.starts_with("WARN")
-                && trace.contains("error=Reset")
-                && trace.contains("127.0.0.1:50000"),
-            "异常结束必须 WARN 留痕（含错误与 remote），实际: {trace:?}"
+        // client：allowInsecure 对默认自签证书；h3 auth 密码与服务端 config.auth 一致。
+        let client_tls = xray_tls::client_config::build_client_config(
+            "tls",
+            Some(&serde_json::json!({"allowInsecure": true, "alpn": ["h3"]})),
+            "127.0.0.1",
+        )
+        .unwrap()
+        .expect("client tls config");
+        let transport = Arc::new(
+            QuinnHysteriaTransport::new(
+                rustls::ClientConfig::clone(&client_tls),
+                "0.0.0.0:0".parse().unwrap(),
+            )
+            .expect("transport"),
         );
-    }
+        let dest = DialDestination { udp_addr: addr, host: "127.0.0.1".into() };
+        let qc = QuicConfig::default_for_hysteria();
+        let conn = transport
+            .dial_and_authenticate(&dest, &qc, "test-secret", 0)
+            .await
+            .expect("dial + auth");
 
-    /// 常规关闭不是失败：对端正常关闭（ApplicationClosed）/ 本端停机（LocallyClosed）只做
-    /// DEBUG 事实陈述，不得带 `error=`、不得 WARN——否则繁忙服务端每次断连一条 WARN、
-    /// 停机时每条在途连接再一条，把真失败淹掉。
-    #[tokio::test]
-    async fn accept_bi_loop_routine_close_is_debug_fact_not_warn() {
-        for (err, variant) in [
-            (
-                quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
-                    error_code: 0u32.into(),
-                    reason: bytes::Bytes::new(),
-                }),
-                "ApplicationClosed",
-            ),
-            (quinn::ConnectionError::LocallyClosed, "LocallyClosed"),
-        ] {
-            let lines = accept_bi_exit_traces(err).await;
-            let trace = accept_bi_exit_trace(&lines);
-            assert!(
-                trace.starts_with("DEBUG")
-                    && trace.contains(&format!("closed={variant}"))
-                    && trace.contains("127.0.0.1:50000"),
-                "常规关闭必须 DEBUG 陈述变体与 remote，实际: {trace:?}"
-            );
-            assert!(!trace.contains("error="), "常规关闭不是失败，不得带 error=：{trace:?}");
-        }
+        let stream = transport.open_stream(&conn).await.expect("open_stream");
+        // client=true：首写自动带 varint(FrameTypeTCPRequest) 前缀（生产 ClientInstance::tcp
+        // 同款）。
+        let isc =
+            Arc::new(InterStreamConn::new(stream, conn.local_addr(), conn.remote_addr(), true));
+        let payload = b"hello nc6qe!";
+        isc.write(payload).await.expect("client write");
+
+        let mut server_conn = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("gated 泵认证后的流必须桥到 handler")
+            .expect("channel open");
+        let mut buf = vec![0u8; payload.len()];
+        server_conn.read_exact(&mut buf).await.expect("server read");
+        assert_eq!(&buf, payload, "server received client payload");
+        server_conn.write_all(&buf).await.expect("server echo");
+        let mut got = vec![0u8; payload.len()];
+        isc.read(&mut got).await.expect("client read echo");
+        assert_eq!(&got, payload, "echo roundtrip through listen_hysteria single-pump path");
+        let _ = listener.close();
     }
 }

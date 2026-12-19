@@ -486,6 +486,11 @@ impl MasqueServer {
             timer.tick().await; // 消掉首个立即 tick
             loop {
                 timer.tick().await;
+                // bd xukwf：closed 后协作退出（本任务持强 Arc，闸关不杀在途；
+                // serve 装配 Err 路径靠 close() 的这一标志收掉泄漏）。
+                if server.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let now = nanos_now();
                 {
                     let mut stack = server.stack.lock().await;
@@ -1166,7 +1171,15 @@ pub async fn serve(
         );
     }
     let acceptor = server.acceptor();
-    let listener = hub::listen_masque(addr, &stream_settings, &sockopt, gate, acceptor).await?;
+    let listener = match hub::listen_masque(addr, &stream_settings, &sockopt, gate, acceptor).await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            // bd xukwf：bind/TLS 硬错路径显式收掉 driver 任务，不留无限循环残留。
+            server.close();
+            return Err(e);
+        },
+    };
     Ok((listener, server))
 }
 
@@ -1282,6 +1295,52 @@ mod tests {
         assert!(is_link_local_or_multicast(&IpAddr::V6("fe80::1".parse().unwrap())));
     }
 
+    /// bd xukwf：装配失败（TLS 硬错/bind 失败）路径必须收掉 driver 任务，
+    /// 不留无限循环残留（驱动循环持强 Arc，close 不收 = 活到 runtime 结束）。
+    #[tokio::test]
+    async fn serve_assembly_failure_reaps_driver_task() {
+        #[derive(Debug)]
+        struct NullDispatch;
+        impl DispatchHandler for NullDispatch {
+            fn tag(&self) -> &str {
+                "masque-serve-test"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                _link: xray_transport::link::Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                Box::pin(async {})
+            }
+        }
+        let settings = parse_server_settings(&serde_json::json!({
+            "users": [{"pass": "p"}],
+            "address": ["10.0.0.2/29"]
+        }))
+        .expect("settings");
+        let scope = ComponentScope::new("masque-serve-test");
+        let probe = scope.clone();
+        let result = serve(
+            "127.0.0.1:0".parse().expect("addr"),
+            "masque-serve-test",
+            settings,
+            Arc::new(NullDispatch),
+            scope,
+            StreamSettings::default(), // security ≠ "tls" ⇒ listen_masque 硬错
+            SocketOptions::default(),
+        )
+        .await;
+        assert!(result.is_err(), "non-tls settings must fail serve");
+        // driver loop 下一个 tick（≤ DRIVER_POLL_MS）观察 closed 后退出。
+        for _ in 0..50 {
+            if probe.in_flight() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(probe.in_flight(), 0, "driver task must be reaped after assembly failure");
+    }
     /// 单 v4 /29 池的测试服务端（租约单测用；dispatch 不被调用）。
     fn test_server() -> Arc<MasqueServer> {
         #[derive(Debug)]
