@@ -5893,11 +5893,16 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "rand 0.9.4",
+ "sysinfo",
  "tokio",
+ "xray-app-dispatcher",
  "xray-app-router",
  "xray-buf",
  "xray-common",
  "xray-crypto",
+ "xray-frame",
+ "xray-proxy-vmess",
+ "xray-transport",
 ]
 
 [[package]]
