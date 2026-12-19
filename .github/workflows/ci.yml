@@ -261,6 +261,22 @@ jobs:
       - name: Raise rmem_max for SO_RCVBUF tests
         run: sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
       - run: cargo test --workspace
+      # GitHub-hosted runner 磁盘约 70GB：debug 测试产物叠加 release 冷编会写满
+      # 盘（No space left on device）。debug 门已跑完，测试断言不变；删掉 debug
+      # 产物和镜像里未使用的大目录，给 release 测试留空间。
+      - name: Free runner disk space before release tests
+        run: |
+          set -euo pipefail
+          df -h /
+          rm -rf target/debug
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /usr/share/swift
+          df -h /
       # release 档测试构建**关 fat LTO / 放开 CGU**：实测（#917/#918 的 Test job 日志）
       # `cargo test --workspace --release` 在 2 路编译下，单是 xray-integration-tests
       # 的 fat-LTO 链接就 1h40m 未出结果，把 job 拖到 240min 超时——而该门要验的是
