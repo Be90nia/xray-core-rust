@@ -42,4 +42,8 @@ impl PolicyManager for PolicyFeature {
     fn for_system(&self) -> SystemStats {
         self.manager.for_system()
     }
+
+    fn configured_buffer_size(&self, level: u32) -> Option<i32> {
+        self.manager.configured_buffer_size(level)
+    }
 }

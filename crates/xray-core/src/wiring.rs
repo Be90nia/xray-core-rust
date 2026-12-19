@@ -729,6 +729,50 @@ impl InboundDispatchHandler {
         let reader = maybe_wrap_reader(self.inbound_counter("uplink"), link.reader);
         let writer = maybe_wrap_writer(self.inbound_counter("downlink"), link.writer);
         let link = Link::new(reader, writer);
+        // bd b7acj：主路认证用户 level 显式配置的 bufferSize → 有界中继 pipe
+        //（Go getLink），未认证 / 未设置 / 无限（负值）保持原样透传。
+        let (link, access) = match self.level_relay_limit(access.as_ref()) {
+            None => (link, access),
+            Some(limit) => {
+                let mut access = access;
+                if let Some(a) = access.as_mut() {
+                    // 泵已接管 socket 双半部：清掉 splice 元数据，防 raw fd 直通与泵
+                    // 抢同一 socket（同 plain HTTP 的处理）。
+                    a.conn = None;
+                    a.can_splice_copy = xray_common::platform::splice::CAN_SPLICE_COPY_NEVER;
+                }
+                // Go getLink 的 pipe 只有 size limit、无 idle 超时（主路 idle 由出站
+                // 自身 userLevel 策略管，与 Go freedom 一致）。
+                let pipe_opt = xray_buf::pipe::PipeOption {
+                    limit: i64::from(limit),
+                    idle_timeout: None,
+                    ..xray_buf::pipe::PipeOption::default()
+                };
+                let (up_r, up_w) = xray_buf::pipe::new_with_option(pipe_opt);
+                let (dn_r, dn_w) = xray_buf::pipe::new_with_option(pipe_opt);
+                let stops = RelayPumpStops::new();
+                let outbound = Link::new(
+                    Box::new(RelayPipeReader(up_r, Arc::clone(&stops.up))),
+                    Box::new(RelayPipeWriter(dn_w, Arc::clone(&stops.down))),
+                );
+                if let Err(err) = self.dispatcher.scope().spawn(relay_pump(
+                    link,
+                    up_w,
+                    dn_r,
+                    self.tag.clone(),
+                    stops,
+                )) {
+                    tracing::warn!(
+                        tag = %self.tag,
+                        limit,
+                        error = %err,
+                        "relay pipe pump spawn rejected"
+                    );
+                    return Box::pin(std::future::ready(()));
+                }
+                (outbound, access)
+            },
+        };
         // dispatch_link 内部 spawn（sniffing → routing → access log → outbound counter →
         // handler）， 此处仅同步返回。
         if let Err(e) = self.dispatcher.dispatch_link(dest, link, &self.sniff, access, None) {
@@ -736,6 +780,209 @@ impl InboundDispatchHandler {
         }
         Box::pin(std::future::ready(()))
     }
+
+    /// 主路中继 pipe 限界值（字节）：仅当 access 代表认证用户且其 level 显式配置了
+    /// `bufferSize`（>= 0）时返回 `Some(limit)`。
+    ///
+    /// 对应 Go：inbound 认证后 `ctx = policy.ContextWithBufferPolicy(sessionPolicy.Buffer)`
+    /// → `DefaultDispatcher.getLink` 的 `pipe.OptionsFromContext` 取 `PerConnection`。
+    /// 未认证（无认证协议不设 policy：socks/http/UDP dispatch 仅带 inbound_tag）或
+    /// 未配置（`None`）返回 `None`，主路行为不变。
+    fn level_relay_limit(&self, access: Option<&AccessContext>) -> Option<i32> {
+        let a = access?;
+        // AccessContext 无独立「已认证」位：认证协议填 email/level（VLESS 等可 email 为空
+        // 但 level 非 0），无认证协议两者皆空（socks/http/UDP）。
+        if a.email.is_empty() && a.level == 0 {
+            return None;
+        }
+        let limit = self
+            .dispatcher
+            .policy_manager
+            .as_ref()
+            .and_then(|pm| pm.configured_buffer_size(a.level))?;
+        // 显式负值 = 无限缓冲（Go WithoutSizeLimit）：保持无界透传，不插泵。
+        (limit >= 0).then_some(limit)
+    }
+}
+
+/// 泵停信号：出站端异常 drop 时唤醒仍挂在客户端读写上的泵腿（socket 读无
+/// 管道关闭通知——不唤醒会留下半开连接与泵任务）。
+struct RelayPumpStops {
+    up: Arc<tokio::sync::Notify>,
+    down: Arc<tokio::sync::Notify>,
+}
+
+impl RelayPumpStops {
+    fn new() -> Self {
+        Self {
+            up: Arc::new(tokio::sync::Notify::new()),
+            down: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+/// 出站端有界 pipe 读端：被 drop 且未正常关闭（`close`/`shutdown`）时中断 pipe，
+/// 唤醒泵写腿退出（pipe `Reader` drop 本身不传播关闭，不中断会留下每连接泵任务）。
+struct RelayPipeReader(xray_buf::pipe::Reader, Arc<tokio::sync::Notify>);
+
+impl Drop for RelayPipeReader {
+    fn drop(&mut self) {
+        if !self.0.is_closed() {
+            self.0.interrupt();
+            // 泵上行读腿可能挂在客户端 socket 读上：唤醒它退出并释放 socket 读半部。
+            self.1.notify_one();
+        }
+    }
+}
+
+impl xray_buf::io::Reader for RelayPipeReader {
+    fn read_multi_buffer(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<xray_buf::multi::MultiBuffer>> + Send + '_>>
+    {
+        Box::pin(self.0.read_multi_buffer())
+    }
+
+    fn poll_read_multi_buffer(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<xray_buf::io::Result<xray_buf::multi::MultiBuffer>> {
+        xray_buf::io::Reader::poll_read_multi_buffer(&mut self.0, cx)
+    }
+
+    fn interrupt(&self) {
+        self.0.interrupt();
+    }
+
+    fn is_pipe_reader(&self) -> bool {
+        true
+    }
+}
+
+/// 出站端有界 pipe 写端：被 drop 且未正常关闭时中断 pipe，唤醒泵读腿退出。
+struct RelayPipeWriter(xray_buf::pipe::Writer, Arc<tokio::sync::Notify>);
+
+impl Drop for RelayPipeWriter {
+    fn drop(&mut self) {
+        if !self.0.is_closed() {
+            self.0.interrupt();
+            // 泵下行写腿可能挂在客户端 socket 写上：唤醒它走收尾（3s 界）。
+            self.1.notify_one();
+        }
+    }
+}
+
+impl xray_buf::io::Writer for RelayPipeWriter {
+    fn write_multi_buffer(
+        &mut self,
+        mb: xray_buf::multi::MultiBuffer,
+    ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + '_>> {
+        Box::pin(self.0.write_multi_buffer(mb))
+    }
+
+    fn poll_write_multi_buffer(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        mb: &mut xray_buf::multi::MultiBuffer,
+    ) -> std::task::Poll<xray_buf::io::Result<()>> {
+        xray_buf::io::Writer::poll_write_multi_buffer(&mut self.0, cx, mb)
+    }
+
+    fn shutdown(&self) {
+        let _ = self.0.close();
+    }
+
+    fn shutdown_flush(&mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
+        let _ = self.0.close();
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+/// 主路中继限界泵：客户端 link ↔ 有界 pipe（Go getLink pipe 语义）。
+///
+/// 上行 `client.reader → up_w`、下行 `dn_r → client.writer`；单向 EOF 传半关闭，
+/// 读写错误只收敛本向。无 idle 超时（Go pipe 无），连接关闭靠两端显式 close /
+/// [`RelayPipeReader`]·[`RelayPipeWriter`] drop 中断唤醒。
+async fn relay_pump(
+    client_link: Link,
+    mut up_w: xray_buf::pipe::Writer,
+    mut dn_r: xray_buf::pipe::Reader,
+    tag: String,
+    stops: RelayPumpStops,
+) {
+    use xray_buf::io::{Reader as _, Writer as _};
+
+    let Link { mut reader, mut writer } = client_link;
+    let up = async {
+        let mut read_error = false;
+        loop {
+            let mb = tokio::select! {
+                () = stops.up.notified() => break,
+                mb = reader.read_multi_buffer() => mb,
+            };
+            match mb {
+                Ok(mb) if !mb.is_empty() => {
+                    if let Err(e) = up_w.write_multi_buffer(mb).await {
+                        tracing::warn!(tag = %tag, error = %e, "relay pipe uplink write failed");
+                        break;
+                    }
+                },
+                Ok(_) => break,
+                Err(e) => {
+                    // `Error::Eof` 是正常结束（socket / pipe 读端都以 Err(Eof) 报 EOF）：
+                    // 只关 pipe 写端让 outbound 读完缓冲后见 EOF；真错误才中断（丢弃缓冲）。
+                    let eof = matches!(e, xray_buf::io::Error::Eof);
+                    if !eof {
+                        tracing::warn!(tag = %tag, error = %e, "relay pipe uplink read failed");
+                    }
+                    read_error = !eof;
+                    break;
+                },
+            }
+        }
+        if read_error {
+            up_w.interrupt();
+        } else {
+            let _ = up_w.close();
+        }
+    };
+    let down = async {
+        let mut write_failed = false;
+        loop {
+            let mb = tokio::select! {
+                () = stops.down.notified() => break,
+                mb = dn_r.read_multi_buffer() => mb,
+            };
+            match mb {
+                Ok(mb) if !mb.is_empty() => {
+                    let wrote = tokio::select! {
+                        () = stops.down.notified() => break,
+                        wrote = writer.write_multi_buffer(mb) => wrote,
+                    };
+                    if let Err(e) = wrote {
+                        tracing::warn!(tag = %tag, error = %e, "relay pipe downlink write failed");
+                        write_failed = true;
+                        break;
+                    }
+                },
+                Ok(_) => break,
+                Err(e) => {
+                    if !matches!(e, xray_buf::io::Error::Eof) {
+                        tracing::warn!(tag = %tag, error = %e, "relay pipe downlink read failed");
+                    }
+                    break;
+                },
+            }
+        }
+        if write_failed {
+            dn_r.interrupt();
+        } else {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(3), writer.shutdown_flush())
+                    .await;
+        }
+    };
+    tokio::join!(up, down);
 }
 
 /// [`SimpleOhm`] → `OutboundHandlerSelector` 适配器。
@@ -3154,5 +3401,380 @@ mod tests {
             h.inbound_counter("downlink").is_some(),
             "inbound_downlink on: counter must register"
         );
+    }
+
+    // ---- bd b7acj：主路中继应用认证用户 level 的 bufferSize 限界 ----
+
+    /// 记录某一 level 的显式 bufferSize，其余 level 回落默认（未设置）。
+    struct LevelBufferPm {
+        level: u32,
+        limit: i32,
+    }
+    impl xray_features::policy::PolicyManager for LevelBufferPm {
+        fn policy_for_level(&self, level: u32) -> xray_features::policy::Policy {
+            let mut p = xray_features::policy::Policy::default();
+            if level == self.level {
+                p.buffer = xray_features::policy::BufferPolicy {
+                    connection: self.limit,
+                    write: p.buffer.write,
+                };
+            }
+            p
+        }
+
+        fn for_system(&self) -> xray_features::policy::SystemStats {
+            Default::default()
+        }
+    }
+
+    /// 有限 chunk 源 reader：每次 read 返回固定字节块并计数；耗尽后按开关阻塞（模拟
+    /// 在线客户端待机）或返回 EOF。
+    struct ChunkReader {
+        remaining: usize,
+        chunk: Vec<u8>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        block_when_done: bool,
+    }
+    impl xray_buf::io::Reader for ChunkReader {
+        fn read_multi_buffer(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<Output = xray_buf::io::Result<xray_buf::multi::MultiBuffer>> + Send + '_,
+            >,
+        > {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.remaining == 0 {
+                if self.block_when_done {
+                    return Box::pin(std::future::pending());
+                }
+                return Box::pin(std::future::ready(Err(xray_buf::io::Error::Eof)));
+            }
+            self.remaining -= 1;
+            let mut mb = xray_buf::multi::MultiBuffer::new();
+            mb.merge_bytes(&self.chunk);
+            Box::pin(std::future::ready(Ok(mb)))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProbeMode {
+        /// 持住 outbound link 不读（测有界 pipe 写端背压），等 finish 后 drop 收尾。
+        Hold,
+        /// 读空 outbound 上行后写下行 "down-payload" 并半关闭，记录上行字节。
+        ReadAll,
+    }
+
+    /// 主路 dispatcher 的观测 handler：记录 dispatch 收到的 access、link 持有/读写。
+    struct RelayProbe {
+        mode: ProbeMode,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        seen_access: Arc<parking_lot::Mutex<Option<AccessContext>>>,
+        got: Arc<parking_lot::Mutex<Vec<u8>>>,
+        finish: tokio::sync::watch::Receiver<bool>,
+        done: tokio::sync::watch::Sender<bool>,
+    }
+    impl std::fmt::Debug for RelayProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RelayProbe").finish()
+        }
+    }
+    impl DispatchHandler for RelayProbe {
+        fn tag(&self) -> &str {
+            "relay-probe"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            link: Link,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+            use xray_buf::io::{Reader as _, Writer as _};
+
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mode = self.mode;
+            let got = Arc::clone(&self.got);
+            let done = self.done.clone();
+            let mut finish = self.finish.clone();
+            Box::pin(async move {
+                match mode {
+                    ProbeMode::Hold => {
+                        let _ = finish.wait_for(|v| *v).await;
+                        drop(link);
+                    },
+                    ProbeMode::ReadAll => {
+                        let Link { mut reader, mut writer } = link;
+                        let mut collected = Vec::new();
+                        loop {
+                            match reader.read_multi_buffer().await {
+                                Ok(mb) if !mb.is_empty() => {
+                                    collected.extend_from_slice(&mb.to_vec())
+                                },
+                                Ok(_) | Err(_) => break,
+                            }
+                        }
+                        got.lock().extend_from_slice(&collected);
+                        let mut down = xray_buf::multi::MultiBuffer::new();
+                        down.merge_bytes(b"down-payload");
+                        writer.write_multi_buffer(down).await.expect("write downlink");
+                        writer.shutdown_flush().await.expect("shutdown downlink");
+                    },
+                }
+                done.send_replace(true);
+            })
+        }
+
+        fn dispatch_with_access(
+            &self,
+            dest: &Destination,
+            link: Link,
+            access: AccessContext,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+            *self.seen_access.lock() = Some(access);
+            self.dispatch(dest, link)
+        }
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    /// 建主路 InboundDispatchHandler + RelayProbe；返回 (handler, probe 观测面)。
+    #[allow(clippy::type_complexity)]
+    fn relay_test_rig(
+        mode: ProbeMode,
+        policy: Option<Arc<dyn xray_features::policy::PolicyManager>>,
+    ) -> (
+        InboundDispatchHandler,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<parking_lot::Mutex<Option<AccessContext>>>,
+        Arc<parking_lot::Mutex<Vec<u8>>>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        let (finish_tx, finish_rx) = tokio::sync::watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_access = Arc::new(parking_lot::Mutex::new(None));
+        let got = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let probe: Arc<dyn DispatchHandler> = Arc::new(RelayProbe {
+            mode,
+            calls: Arc::clone(&calls),
+            seen_access: Arc::clone(&seen_access),
+            got: Arc::clone(&got),
+            finish: finish_rx.clone(),
+            done: done_tx,
+        });
+        let ohm = SimpleOhm::new();
+        ohm.set_default(probe);
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+        if let Some(pm) = policy {
+            d.set_policy_manager(pm);
+        }
+        let handler =
+            InboundDispatchHandler::new(Arc::new(d), SniffingRequest::default(), "relay-in");
+        (handler, calls, seen_access, got, finish_tx, done_rx)
+    }
+
+    fn relay_test_dest() -> Destination {
+        Destination::new(Address::Domain("example.com".into()), Port::new(443), Network::TCP)
+    }
+
+    fn chunk_reader(
+        chunks: usize,
+        chunk_len: usize,
+        block_when_done: bool,
+    ) -> (Link, Arc<std::sync::atomic::AtomicUsize>, xray_buf::pipe::Reader) {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = ChunkReader {
+            remaining: chunks,
+            chunk: vec![b'u'; chunk_len],
+            reads: Arc::clone(&reads),
+            block_when_done,
+        };
+        // 下行写端用 pipe 模拟客户端 socket 写半部（测试持读端观测下行）。
+        let (dn_r, dn_w) = xray_buf::pipe::new();
+        let link = Link::new(Box::new(reader), Box::new(dn_w) as Box<dyn xray_buf::io::Writer>);
+        (link, reads, dn_r)
+    }
+
+    /// 主路认证用户 level 显式 bufferSize 生效：有界 pipe 限制在途缓冲（limit=64、
+    /// chunk=32 ⇒ 泵读 4 块后写端被背压堵住），且 splice 元数据被清（泵接管 socket）。
+    #[tokio::test]
+    async fn main_relay_applies_authenticated_level_buffer_limit() {
+        let (handler, calls, seen_access, _got, finish_tx, _done_rx) =
+            relay_test_rig(ProbeMode::Hold, Some(Arc::new(LevelBufferPm { level: 7, limit: 64 })));
+        let (link, reads, mut client_dn_r) = chunk_reader(100, 32, true);
+        let access = AccessContext {
+            // VLESS 等配置可 email 为空：level 非 0 即认证用户。
+            email: String::new(),
+            level: 7,
+            can_splice_copy: xray_common::platform::splice::CAN_SPLICE_COPY_YES,
+            ..Default::default()
+        };
+        handler.dispatch_with_access(&relay_test_dest(), link, access).await;
+
+        assert!(wait_until(|| calls.load(std::sync::atomic::Ordering::SeqCst) == 1).await);
+        assert!(
+            wait_until(|| reads.load(std::sync::atomic::Ordering::SeqCst) == 4).await,
+            "limit=64/chunk=32 应让泵读 4 块后阻塞，reads={}",
+            reads.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "有界 pipe 满后不得继续读客户端"
+        );
+        let seen = seen_access.lock().clone().expect("probe must see access");
+        assert_eq!(
+            seen.can_splice_copy,
+            xray_common::platform::splice::CAN_SPLICE_COPY_NEVER,
+            "插泵后必须清 splice 准入（防 raw fd 直通与泵抢 socket）"
+        );
+        assert!(seen.conn.is_none(), "插泵后必须清 raw conn 元数据");
+
+        // 结束 probe → 泵被两端 drop 中断并半关闭客户端下行（读端见 EOF，证明泵收尾）。
+        finish_tx.send_replace(true);
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            xray_buf::pipe::Reader::read_multi_buffer(&mut client_dn_r),
+        )
+        .await
+        .expect("pump must terminate and shutdown client downlink");
+        assert!(matches!(eof, Err(xray_buf::io::Error::Eof)), "got {eof:?}");
+    }
+
+    /// 未认证 / 未设置 / 显式无限（负值）不改变主路行为：不插泵（源不被读、splice
+    /// 元数据保持原样）。
+    #[tokio::test]
+    #[allow(clippy::type_complexity)]
+    async fn main_relay_unchanged_without_authenticated_level_buffer() {
+        // (名称, 显式配置的 (level, bufferSize), 主路 access)
+        let cases: [(&str, Option<(u32, i32)>, AccessContext); 4] = [
+            (
+                "unauthenticated (level 0 explicit buffer must not apply)",
+                Some((0, 64)),
+                AccessContext {
+                    can_splice_copy: xray_common::platform::splice::CAN_SPLICE_COPY_YES,
+                    ..Default::default()
+                },
+            ),
+            (
+                "authenticated, level buffer unset (falls back to default)",
+                Some((0, 64)),
+                AccessContext {
+                    email: "alice@example.com".into(),
+                    level: 1,
+                    can_splice_copy: xray_common::platform::splice::CAN_SPLICE_COPY_YES,
+                    ..Default::default()
+                },
+            ),
+            (
+                "authenticated, explicit unlimited (-1)",
+                Some((7, -1)),
+                AccessContext {
+                    email: "alice@example.com".into(),
+                    level: 7,
+                    can_splice_copy: xray_common::platform::splice::CAN_SPLICE_COPY_YES,
+                    ..Default::default()
+                },
+            ),
+            (
+                "authenticated, no policy manager",
+                None,
+                AccessContext {
+                    email: "alice@example.com".into(),
+                    level: 7,
+                    can_splice_copy: xray_common::platform::splice::CAN_SPLICE_COPY_YES,
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (name, explicit, access) in cases {
+            // 显式配置落在指定 level（仅该 level 的 configured_buffer_size 为 Some）。
+            let policy = explicit.map(|(level, limit)| {
+                Arc::new(LevelBufferPm { level, limit })
+                    as Arc<dyn xray_features::policy::PolicyManager>
+            });
+            let (handler, calls, seen_access, _got, finish_tx, _done_rx) =
+                relay_test_rig(ProbeMode::Hold, policy);
+            let (link, reads, _client_dn_r) = chunk_reader(100, 32, true);
+            let expected_splice = access.can_splice_copy;
+            handler.dispatch_with_access(&relay_test_dest(), link, access).await;
+
+            assert!(
+                wait_until(|| calls.load(std::sync::atomic::Ordering::SeqCst) == 1).await,
+                "{name}: handler must run"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{name}: no pump must be inserted (source must not be read)"
+            );
+            assert_eq!(
+                seen_access.lock().clone().expect("access").can_splice_copy,
+                expected_splice,
+                "{name}: splice metadata must be preserved"
+            );
+            finish_tx.send_replace(true);
+        }
+    }
+
+    /// 插泵后数据面双向无损且正常收尾：上行字节全部经 pipe 到达 outbound，下行
+    /// "down-payload" 原样回到客户端并在 outbound 半关闭后收到 EOF。
+    #[tokio::test]
+    async fn main_relay_level_pipe_round_trips_both_directions() {
+        let (handler, calls, _seen_access, got, _finish_tx, done_rx) = relay_test_rig(
+            ProbeMode::ReadAll,
+            Some(Arc::new(LevelBufferPm { level: 7, limit: 1024 })),
+        );
+        let (link, reads, mut client_dn_r) = chunk_reader(5, 4, false);
+        let access =
+            AccessContext { email: "alice@example.com".into(), level: 7, ..Default::default() };
+        handler.dispatch_with_access(&relay_test_dest(), link, access).await;
+
+        let mut done = done_rx.clone();
+        assert!(
+            wait_until(|| calls.load(std::sync::atomic::Ordering::SeqCst) == 1).await,
+            "handler must run"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), done.wait_for(|v| *v))
+            .await
+            .expect("probe must finish")
+            .expect("watch open");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 6, "5 chunks + EOF");
+        assert_eq!(got.lock().len(), 20, "all uplink bytes must reach outbound");
+        assert_eq!(got.lock().as_slice(), vec![b'u'; 20].as_slice());
+
+        let mut down = Vec::new();
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                xray_buf::pipe::Reader::read_multi_buffer(&mut client_dn_r),
+            )
+            .await
+            .expect("downlink must terminate")
+            {
+                Ok(mb) if !mb.is_empty() => down.extend_from_slice(&mb.to_vec()),
+                Ok(_) => break,
+                Err(e) => {
+                    assert!(
+                        matches!(e, xray_buf::io::Error::Eof),
+                        "unexpected downlink err: {e:?}"
+                    );
+                    break;
+                },
+            }
+        }
+        assert_eq!(down, b"down-payload");
     }
 }
