@@ -36,13 +36,17 @@ use std::{
 
 use parking_lot::Mutex;
 use skeleton::clock::{Clock, SystemClock};
+use skeleton_infra::fx::{CancelSource, CancelToken, cancel_pair};
 use xray_frame::scope::ComponentScope;
 
 use super::{HealthPingRtts, HealthPingSettings, RTT_FAILED};
 use crate::{
     config::{HealthPingMeasurement, ObservationResult, OutboundStatus},
     error::ObservatoryError,
-    observer::{HttpProbeExecutor, ProbeExecutor, ProbeNanosResult},
+    observer::{
+        HttpProbeExecutor, PROBE_DRAIN_TIMEOUT, ProbeDrain, ProbeDrainGuard, ProbeExecutor,
+        ProbeNanosResult,
+    },
 };
 
 /// 毫秒 → 纳秒换算因子：`ProbeResult.delay` 是毫秒（生产面
@@ -65,6 +69,12 @@ fn spread_delay(tag: &str, round: usize, interval_nanos: i64) -> Duration {
 struct SchedulerHandle {
     /// watch channel sender：stop_scheduler 写 true 通知主循环退出。
     shutdown: tokio::sync::watch::Sender<bool>,
+    /// 调度代际取消源：stop_scheduler 取消在途 probe I/O。
+    cancel: CancelSource,
+    /// 传入 probe/任务体的取消令牌。
+    token: CancelToken,
+    /// 调度器生命周期代号（旧代际提交被围栏拒绝）。
+    epoch: u64,
 }
 /// tag 选择回调（对应 Go `selector func() ([]string, error)`）。
 pub type TagSelector = Arc<dyn Fn() -> Vec<String> + Send + Sync + 'static>;
@@ -91,6 +101,13 @@ pub struct BurstObserver {
     round_cancel: tokio::sync::watch::Sender<u64>,
     /// scheduler 句柄。None 表示未启动。
     scheduler: Mutex<Option<SchedulerHandle>>,
+    /// 在途后台 probe 排空屏障（GH #329：stop/close 返回前等待归零）。
+    drain: Arc<ProbeDrain>,
+    /// 轮次代号与样本提交的门（`next_generation` / 提交 / cleanup 共用）：
+    /// 锁内校验「代际仍当前」后写样本，新轮/停机不会与提交交错。
+    round_gate: Mutex<()>,
+    /// 调度器生命周期代号发号器（每次 start 递增）。
+    next_scheduler_epoch: AtomicU64,
     /// 后台任务唯一托管口（bd t975 / 34nb2 ③）：component 域 `ComponentScope`
     /// （组合包装 udf `FxScope`，域上限走 `domain_limits().component`）。任务体
     /// 一律持 `Weak<BurstObserver>`（GH #441：强引用环让 Drop 兜底永不可达）。
@@ -142,6 +159,9 @@ impl BurstObserver {
             round_generation: AtomicU64::new(0),
             round_cancel: tokio::sync::watch::channel(0u64).0,
             scheduler: Mutex::new(None),
+            drain: ProbeDrain::new(),
+            round_gate: Mutex::new(()),
+            next_scheduler_epoch: AtomicU64::new(0),
             fx: ComponentScope::new("xray_app_observatory::burst"),
             clock,
             clock_anchor,
@@ -179,6 +199,9 @@ impl BurstObserver {
 
     /// 开始新一轮：代号 +1 并广播（Go `cancelPending.Swap` + 取消旧轮）。
     fn next_generation(&self) -> u64 {
+        // 与样本提交/cleanup 共用 `round_gate`：提交侧锁内校验「代号仍当前」
+        // 后写表，新轮/停机不可能与提交交错（GH #329 代际围栏）。
+        let _gate = self.round_gate.lock();
         let generation = self.round_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.round_cancel.send_replace(generation);
         generation
@@ -225,6 +248,92 @@ impl BurstObserver {
             }
         }
         Some(RTT_FAILED)
+    }
+
+    /// 可取消连通性判定（GH #329）：取消返回 `None`（不记样本，也不当作断网）。
+    fn rtt_sample_cancellable(
+        &self,
+        result: ProbeNanosResult,
+        cancel: &CancelToken,
+    ) -> Option<i64> {
+        if result.alive {
+            return (result.duration_nanos > 0).then_some(result.duration_nanos);
+        }
+        if let Some(probe) = self.connectivity.as_ref() {
+            let connectivity = probe.probe_with_cancel("", cancel)?;
+            if !connectivity.alive {
+                tracing::warn!(
+                    target: "xray_app_observatory",
+                    "burst healthping: network is down, skipping failed ping (connectivity check failed)"
+                );
+                return None;
+            }
+        }
+        Some(RTT_FAILED)
+    }
+
+    /// 在 scheduler 锁内校验调度器代际（与 stop 互斥）并登记在途 probe：
+    /// stop 返回后不会再有新 probe 被登记；close 的 drain 必然覆盖它。
+    fn enter_background_probe(
+        &self,
+        epoch: u64,
+        round_generation: Option<u64>,
+    ) -> Option<ProbeDrainGuard> {
+        let scheduler = self.scheduler.lock();
+        let handle = scheduler.as_ref()?;
+        if handle.epoch != epoch || handle.token.is_cancelled() {
+            return None;
+        }
+        if let Some(generation) = round_generation {
+            let _gate = self.round_gate.lock();
+            if !self.is_generation_current(generation) {
+                return None;
+            }
+        }
+        Some(self.drain.enter())
+    }
+
+    /// 带代际围栏的样本提交：scheduler 已停 / 生命周期代号或轮代号过期即丢弃。
+    fn commit_background_sample(
+        &self,
+        epoch: u64,
+        round_generation: Option<u64>,
+        tag: &str,
+        rtt: i64,
+    ) {
+        let scheduler = self.scheduler.lock();
+        let Some(handle) = scheduler.as_ref() else {
+            return;
+        };
+        if handle.epoch != epoch || handle.token.is_cancelled() {
+            return;
+        }
+        let _gate = self.round_gate.lock();
+        if let Some(generation) = round_generation
+            && !self.is_generation_current(generation)
+        {
+            return;
+        }
+        self.put_sample(tag, rtt);
+    }
+
+    /// 带代际围栏的轮末 cleanup：旧代际/停机后不再清表（close 返回后零副作用，
+    /// 新轮上不被旧 tag 集合清理）。
+    fn cleanup_background(&self, epoch: u64, round_generation: Option<u64>, tags: &[String]) {
+        let scheduler = self.scheduler.lock();
+        let Some(handle) = scheduler.as_ref() else {
+            return;
+        };
+        if handle.epoch != epoch || handle.token.is_cancelled() {
+            return;
+        }
+        let _gate = self.round_gate.lock();
+        if let Some(generation) = round_generation
+            && !self.is_generation_current(generation)
+        {
+            return;
+        }
+        self.cleanup(tags);
     }
 
     /// 获取归一化后的运行时设置（对应 Go `HealthPing.Settings`）。
@@ -285,6 +394,15 @@ impl BurstObserver {
         if g.is_some() {
             return; // Go healthping.go:92-94：已启动直接返回
         }
+        // GH #329：上一代在途 probe 未排空前不得开新调度器（重启不重叠旧轮）。
+        let previous_active = self.drain.active();
+        if previous_active > 0 {
+            tracing::error!(
+                target: "xray_app_observatory",
+                "burst healthping restart rejected: {previous_active} previous probe(s) still running"
+            );
+            return;
+        }
         // 构造期 validate 已保证不溢出；仍用 checked 乘法避免任何路径 wrap/panic。
         let tick_nanos = match self.settings.tick_interval_nanos() {
             Ok(n) => n,
@@ -295,53 +413,59 @@ impl BurstObserver {
         };
         let interval = Duration::from_nanos(tick_nanos as u64);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        g.replace(SchedulerHandle { shutdown: shutdown_tx });
+        let (cancel_src, cancel_tok) = cancel_pair();
+        let epoch = self.next_scheduler_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        g.replace(SchedulerHandle {
+            shutdown: shutdown_tx,
+            cancel: cancel_src,
+            token: cancel_tok.clone(),
+            epoch,
+        });
         drop(g);
 
         // GH #441：任务体一律持 Weak —— 强引用环（任务强持 observer ⇒ observer
-        // 持账本 ⇒ 账本持任务）会让 Drop 兜底永不可达。upgrade 逐段取强引用，
-        // 只覆盖一段有界工作；upgrade 失败 = owner 已释放 ⇒ 任务即退。
-        let weak = Arc::downgrade(&self);
+        // 持账本 ⇒ 账本持任务）会让 Drop 兜底永不可达。
         let scope_ref = self.fx.downgrade();
-        // 初始快测 = 托管后台任务（GH #311：不再在 start_scheduler 里同步跑，
-        // Feature::start 不被 N×timeout 拖住；GH #312：与首个计划轮并发，同 Go
-        // `go func() { ... Check ... }()`）。停机经 shutdown watch 立即退出。
+        // 初始快测 = 托管后台任务（GH #311）：逐 tag 探测；每 tag 在 scheduler
+        // 锁内校验代际并登记在途 probe，探测/连通性/提交都在 blocking 闭包内完成
+        // （guard 随闭包退出 drop ⇒ stop 同步等待归零）。
         let init_selector = selector.clone();
         let init_executor = Arc::clone(&executor);
         let init_shutdown = shutdown_rx.clone();
+        let init_token = cancel_tok.clone();
+        let init_weak = Arc::downgrade(&self);
         let spawned = scope_ref.spawn(async move {
             let mut shutdown = init_shutdown;
-            let tags = init_selector();
-            for tag in tags {
-                // 探测在 blocking 池执行（同步契约），await 期间不持 observer 强引用。
+            for tag in init_selector() {
+                if init_token.is_cancelled() {
+                    return;
+                }
+                let guard = match init_weak
+                    .upgrade()
+                    .and_then(|observer| observer.enter_background_probe(epoch, None))
+                {
+                    Some(guard) => guard,
+                    None => return,
+                };
                 let exec = Arc::clone(&init_executor);
                 let probe_tag = tag.clone();
-                let probe = tokio::task::spawn_blocking(move || exec.probe_nanos(&probe_tag));
-                let raw = tokio::select! {
+                let token = init_token.clone();
+                let weak = init_weak.clone();
+                let probe = tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    let raw = exec.probe_nanos_with_cancel(&probe_tag, &token)?;
+                    let observer = weak.upgrade()?;
+                    let rtt = observer.rtt_sample_cancellable(raw, &token)?;
+                    observer.commit_background_sample(epoch, None, &probe_tag, rtt);
+                    Some(())
+                });
+                tokio::select! {
                     biased;
                     _ = shutdown.changed() => return,
-                    res = probe => match res {
-                        Ok(raw) => raw,
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "xray_app_observatory",
-                                "burst healthping initial probe task failed: {err}"
-                            );
-                            continue;
-                        },
-                    },
-                };
-                // 记账瞬间才 upgrade；owner 已释放则样本随 owner 丢弃。
-                let Some(observer) = weak.upgrade() else { return };
-                let rtt = if observer.connectivity.is_some() {
-                    // 连通性探测是阻塞调用——回 blocking 池执行。
-                    let obs = Arc::clone(&observer);
-                    tokio::task::spawn_blocking(move || obs.rtt_sample(raw)).await.ok().flatten()
-                } else {
-                    observer.rtt_sample(raw)
-                };
-                if let Some(rtt) = rtt {
-                    observer.put_sample(&tag, rtt);
+                    _ = probe => {}
+                }
+                if init_token.is_cancelled() {
+                    return;
                 }
             }
         });
@@ -352,15 +476,19 @@ impl BurstObserver {
         // 主循环（Go healthping.go:109-134）：首个计划轮立即启动（tokio
         // interval 首 tick 立即就绪，Go 调度协程同样是先起 worker 再等 ticker，
         // GH #312），后续轮按整周期逐个跟随。
-        let loop_selector = selector.clone();
+        let loop_selector = selector;
         let loop_executor = Arc::clone(&executor);
         let mut loop_shutdown = shutdown_rx;
         let loop_scope = scope_ref.clone();
         let loop_weak = Arc::downgrade(&self);
+        let loop_token = cancel_tok;
         let spawned = scope_ref.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                if loop_token.is_cancelled() {
+                    break;
+                }
                 tokio::select! {
                     biased;
                     _ = loop_shutdown.changed() => break,
@@ -371,7 +499,7 @@ impl BurstObserver {
                         // GH #327：Go StartScheduler 每轮 doCheck 后无条件
                         // Cleanup(tags)——空集 = 清掉全部 stale 条目，不再跳过。
                         if tags.is_empty() {
-                            observer.cleanup(&tags);
+                            observer.cleanup_background(epoch, None, &tags);
                             drop(observer);
                             continue;
                         }
@@ -380,13 +508,16 @@ impl BurstObserver {
                         let rounds = observer.settings.sampling_count.max(1) as usize;
                         let interval_nanos = observer.settings.interval;
                         let round_executor = Arc::clone(&loop_executor);
+                        let token = loop_token.clone();
                         let spawned = loop_scope.spawn(BurstObserver::run_round(
                             Arc::downgrade(&observer),
                             tags,
                             round_executor,
+                            epoch,
                             generation,
                             rounds,
                             interval_nanos,
+                            token,
                         ));
                         if let Err(err) = spawned {
                             tracing::warn!(
@@ -409,17 +540,36 @@ impl BurstObserver {
     ///
     /// 未启动 → no-op。已启动 → 通知循环退出 + 清空 handle。
     pub fn stop_scheduler(&self) {
-        let mut g = self.scheduler.lock();
-        if let Some(h) = g.take() {
-            // 停机同时取消在途轮次（Go StopScheduler 的 cancelCtx）：等待中的
-            // 采样与轮任务立刻醒来退出，不留跨停机睡眠任务。
+        if let Err(err) = self.stop_scheduler_draining() {
+            tracing::warn!(
+                target: "xray_app_observatory",
+                "burst healthping stop incomplete: {err}"
+            );
+        }
+    }
+
+    /// 停止并同步排空在途 probe（GH #329）：返回前取消在途 I/O 并等待所有
+    /// blocking probe worker 退出；超时仍有残留返回 [`ObservatoryError::ProbesIncomplete`]
+    /// （不把未排空报成已停）。
+    pub(crate) fn stop_scheduler_draining(&self) -> Result<(), ObservatoryError> {
+        let handle = {
+            let mut g = self.scheduler.lock();
+            g.take()
+        };
+        if let Some(h) = handle {
+            // 先摘 scheduler 句柄（后续样本提交被围栏拒绝），再取消轮次与
+            // 在途 probe（Go StopScheduler 的 cancelCtx）：等待中的采样与轮任务
+            // 立刻醒来退出，不被阻塞 probe 拖住。
             self.next_generation();
+            h.cancel.cancel();
             let _ = h.shutdown.send(true);
         }
-        drop(g);
+        let drained = self.drain.wait_idle(PROBE_DRAIN_TIMEOUT);
+        let active = self.drain.active();
         // GH #579：调度任务退出后条目滞留生命周期集 → 每次 start/stop 循环留一条。
         // 这里收一次，滞留恒 ≤1（本轮退出的条目由下一次 stop 收）。
         self.fx.reap();
+        if drained { Ok(()) } else { Err(ObservatoryError::ProbesIncomplete { active }) }
     }
 
     /// 是否已启动 scheduler。
@@ -462,13 +612,19 @@ impl BurstObserver {
     ///
     /// GH #441：任务体只持 `Weak`——强引用仅在单段有界工作（记账/等轮结束的
     /// 临时 upgrade）内短暂存活，owner 任何时候被丢弃任务都即退。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "轮任务入口：既有调度参数与生命周期代际/取消令牌并列"
+    )]
     async fn run_round(
         observer: Weak<BurstObserver>,
         tags: Vec<String>,
         executor: Arc<dyn ProbeExecutor>,
+        epoch: u64,
         generation: u64,
         rounds: usize,
         interval_nanos: i64,
+        cancel: CancelToken,
     ) {
         // 轮取消广播接收端先在 owner 存活时取好（subscribe 需要 &self）；
         // 之后本 future 只持 Weak + 该接收端。
@@ -484,49 +640,48 @@ impl BurstObserver {
                 let exec = Arc::clone(&executor);
                 let tag = tag.clone();
                 let mut cancel_rx = cancel_base.clone();
+                let token = cancel.clone();
                 set.spawn(async move {
-                    if !is_generation(&cancel_rx, generation) {
+                    if !is_generation(&cancel_rx, generation) || token.is_cancelled() {
                         return;
                     }
                     tokio::select! {
                         biased;
                         _ = cancel_rx.changed() => return,
+                        _ = token.cancelled() => return,
                         _ = tokio::time::sleep(delay) => {}
                     }
-                    if !is_generation(&cancel_rx, generation) {
+                    if !is_generation(&cancel_rx, generation) || token.is_cancelled() {
                         return;
                     }
-                    let probe_tag = tag.clone();
-                    // 探测 + 连通性判定都在 blocking 池（同步契约；连通性探测
-                    // 内部建连是阻塞 IO，async worker 直调会在 block_on 上 panic）。
-                    let obs_for_probe = obs.clone();
-                    let probe = tokio::task::spawn_blocking(move || {
-                        let raw = exec.probe_nanos(&probe_tag);
-                        let rtt = obs_for_probe.upgrade().and_then(|o| o.rtt_sample(raw));
-                        (rtt, tag.clone())
-                    });
-                    let (rtt, tag) = tokio::select! {
-                        biased;
-                        _ = cancel_rx.changed() => return,
-                        res = probe => match res {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                tracing::warn!(
-                                    target: "xray_app_observatory",
-                                    "burst healthping probe task failed: {err}"
-                                );
-                                return;
-                            },
-                        },
+                    // 在 scheduler 锁内校验生命周期代号 + 轮代号并登记在途 probe。
+                    let guard = match obs
+                        .upgrade()
+                        .and_then(|owner| owner.enter_background_probe(epoch, Some(generation)))
+                    {
+                        Some(guard) => guard,
+                        None => return,
                     };
-                    if !is_generation(&cancel_rx, generation) {
-                        return;
-                    }
-                    // 记账瞬间 upgrade；owner 已释放则样本随之丢弃。
-                    if let Some(obs) = obs.upgrade() {
-                        if let Some(rtt) = rtt {
-                            obs.put_sample(&tag, rtt);
-                        }
+                    let probe_tag = tag.clone();
+                    let probe_token = token.clone();
+                    let probe_weak = obs.clone();
+                    // 探测 + 连通性判定 + 代际围栏提交都在 blocking 闭包：
+                    // guard 在提交完成后才 drop ⇒ stop 返回前样本写入必已结束。
+                    let probe = tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        let raw = exec.probe_nanos_with_cancel(&probe_tag, &probe_token)?;
+                        let owner = probe_weak.upgrade()?;
+                        let rtt = owner.rtt_sample_cancellable(raw, &probe_token)?;
+                        owner.commit_background_sample(epoch, Some(generation), &probe_tag, rtt);
+                        Some(())
+                    });
+                    // 取消/新轮到来即放弃等待（blocking 探测由取消令牌中断；
+                    // guard 在闭包退出时 drop；close 同步等待 drain 归零）。
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => {}
+                        _ = token.cancelled() => {}
+                        _ = probe => {}
                     }
                 });
             }
@@ -535,12 +690,13 @@ impl BurstObserver {
         // 等本轮全部采样完成，或被新轮/停机取代（代号广播）。
         let mut cancel_rx = cancel_base;
         loop {
-            if !is_generation(&cancel_rx, generation) {
+            if !is_generation(&cancel_rx, generation) || cancel.is_cancelled() {
                 break;
             }
             tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => break,
+                _ = cancel.cancelled() => break,
                 joined = set.join_next() => match joined {
                     Some(Ok(())) => {}
                     Some(Err(err)) => {
@@ -553,11 +709,12 @@ impl BurstObserver {
                 },
             }
         }
-        // 取消分支：放弃未完成采样（在途阻塞探测结果随 JoinHandle 丢弃）。
+        // 取消分支：放弃未完成采样（在途 blocking 探测由取消令牌中断，结果由
+        // 代际围栏拒绝；guard 在其退出时 drop）。
         set.abort_all();
-        // cleanup 瞬间 upgrade；owner 已释放则样本表已随之消失，无需清理。
+        // cleanup 仅在生命周期代际 + 轮代号仍当前时执行（stop/新轮后跳过）。
         if let Some(owner) = observer.upgrade() {
-            owner.cleanup(&tags);
+            owner.cleanup_background(epoch, Some(generation), &tags);
         }
     }
 
@@ -619,8 +776,13 @@ impl BurstObserver {
 impl Drop for BurstObserver {
     fn drop(&mut self) {
         // 通知 scheduler 退出，避免泄漏的 spawn 任务访问已 drop 的 self。
-        if let Some(h) = self.scheduler.lock().take() {
+        let handle = {
+            let mut g = self.scheduler.lock();
+            g.take()
+        };
+        if let Some(h) = handle {
             self.next_generation();
+            h.cancel.cancel();
             let _ = h.shutdown.send(true);
         }
     }
@@ -629,7 +791,10 @@ impl Drop for BurstObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::ProbeResult, observer::FixedProbeExecutor};
+    use crate::{
+        config::ProbeResult,
+        observer::{FixedProbeExecutor, GateProbe},
+    };
 
     fn observer_with_interval(sampling_count: i32, interval: i64) -> Arc<BurstObserver> {
         let settings =
@@ -1497,5 +1662,99 @@ mod tests {
         assert_eq!(tags, vec!["b".to_string()], "旧样本不得复活");
 
         obs.stop_scheduler();
+    }
+
+    // ===========================================================================
+    // GH #329：生命周期——stop 取消并排空在途 probe、旧代际结果不得入表、
+    // 重复 start/stop 不泄漏 probe 任务/线程。
+    // ===========================================================================
+
+    fn lifecycle_settings() -> HealthPingSettings {
+        HealthPingSettings { interval: 60_000_000_000, sampling_count: 1, ..Default::default() }
+    }
+
+    fn single_tag_selector() -> TagSelector {
+        Arc::new(|| vec!["a".to_string()])
+    }
+
+    /// stop_scheduler 返回前必须取消并排空在途 probe；取消的初始探测不得写样本。
+    #[tokio::test]
+    async fn stop_scheduler_cancels_and_drains_inflight_probe_before_return() {
+        let obs = Arc::new(BurstObserver::new(lifecycle_settings()).expect("valid settings"));
+        let probe = GateProbe::new();
+        let exec: Arc<dyn ProbeExecutor> = probe.clone();
+        obs.clone().start_scheduler(single_tag_selector(), exec);
+        yield_until(|| probe.started() >= 1).await;
+
+        obs.stop_scheduler();
+        let finished_at_return = probe.finished();
+        let cancelled_at_return = probe.cancelled();
+        probe.release(); // RED 清理：旧实现不取消时放行阻塞探测
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(cancelled_at_return >= 1, "stop must cancel the in-flight probe");
+        assert!(
+            finished_at_return >= 1,
+            "stop must await probe termination before returning (finished={finished_at_return})"
+        );
+        assert!(
+            obs.create_result().is_empty(),
+            "cancelled probe must not publish a sample after stop"
+        );
+        yield_until(|| obs.fx.in_flight() == 0).await;
+    }
+
+    /// 旧代际 probe 迟到返回也不得覆盖 restart 后的新代际样本。
+    #[tokio::test]
+    async fn old_generation_probe_result_does_not_overwrite_new_scheduler_generation() {
+        let obs = Arc::new(BurstObserver::new(lifecycle_settings()).expect("valid settings"));
+        let old_probe = GateProbe::returning_on_cancel(999_000_000);
+        let old_exec: Arc<dyn ProbeExecutor> = old_probe.clone();
+        obs.clone().start_scheduler(single_tag_selector(), old_exec);
+        yield_until(|| old_probe.started() >= 1).await;
+
+        obs.stop_scheduler();
+        old_probe.release();
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(obs.create_result().is_empty(), "old generation sample must not commit after stop");
+
+        let new_exec: Arc<dyn ProbeExecutor> =
+            Arc::new(FixedProbeExecutor::new().with_result("a", alive(20)));
+        obs.clone().start_scheduler(single_tag_selector(), new_exec);
+        yield_until(|| obs.create_result().iter().any(|s| s.outbound_tag == "a")).await;
+        let statuses = obs.create_result();
+        let a = statuses.iter().find(|s| s.outbound_tag == "a").expect("new generation sample");
+        assert!(a.alive);
+        assert_eq!(a.delay, 20, "stale 999ms result must not overwrite the new generation");
+        obs.stop_scheduler();
+        yield_until(|| obs.fx.in_flight() == 0).await;
+    }
+
+    /// 重复 start/stop：每次 stop 都排空在途 probe，不泄漏 probe 任务或线程。
+    #[tokio::test]
+    async fn repeated_start_stop_drains_inflight_probes_without_leaks() {
+        let obs = Arc::new(BurstObserver::new(lifecycle_settings()).expect("valid settings"));
+        for _ in 0..3 {
+            let probe = GateProbe::new();
+            let exec: Arc<dyn ProbeExecutor> = probe.clone();
+            obs.clone().start_scheduler(single_tag_selector(), exec);
+            yield_until(|| probe.started() >= 1).await;
+
+            obs.stop_scheduler();
+            probe.release();
+            assert_eq!(
+                probe.finished(),
+                probe.started(),
+                "every started probe must terminate before stop returns"
+            );
+            yield_until(|| obs.fx.in_flight() == 0).await;
+            obs.fx.reap();
+        }
+        assert_eq!(obs.fx.in_flight(), 0, "repeated start/stop must leave no probe tasks");
+        assert!(obs.create_result().is_empty());
     }
 }
