@@ -2,6 +2,11 @@
 //!
 //! 对应 Go `app/geodata/geodata.go` 的 `cron.Cron` + `tasker.AddFunc`。
 //! 手写最小 5-field cron parser（分 时 日 月 周），支持 `*` / `数字` / `*/n` / `,` 列表。
+//! 时区语义与 Go robfig/cron v3.0.1 对齐（GH #393）：缺省用 host 本地时区
+//! （Go `time.Local`），`TZ=`/`CRON_TZ=` 前缀按 `time.LoadLocation` 解析（见
+//! `timezone` 模块）；下一触发按配置时区的真实 DST 转移计算（spring gap
+//! 跳过不存在的小时、fall fold 重复小时各跑一次），`time.Date` 的 gap/fold
+//! 解析逐行对齐 Go。
 //! 执行面 = udf `std_ext::scheduler::Scheduler`（bd bf92）：`after` 延迟排程 +
 //! 单驱动线程（condvar park 零自旋）+ 回调 panic 隔离（`panic_count`）+ `close`
 //! 优雅关闸；cron 解析与「下一次触发」计算留仓（`parse_cron` /
@@ -13,7 +18,8 @@
 //! `*`(`?`) 且 step<=1 ⇒ 两者 AND；两侧都受限 ⇒ OR（`0 0 1 * 0` 每月 1 号 **或**
 //! 每周日）。
 //!
-//! ponytail: 不引入 `tokio-cron-scheduler` / `cron` crate。
+//! ponytail: 不引入 `tokio-cron-scheduler` / `cron` crate（时区表走已批准的
+//! `chrono-tz`，仅用于 IANA 命名时区与 DST 规则）。
 //! ponytail: cron 最小粒度 1 分钟（对齐 Go robfig/cron 5-field 默认）。
 
 use std::{
@@ -32,6 +38,7 @@ use std_ext::scheduler::{Closed, Scheduler as UdfScheduler, TaskHandle, WorkerHa
 use crate::{
     error::GeodataError,
     instance::{ScheduleHandle, Scheduler},
+    timezone::{Zone, load_location},
 };
 
 /// Cron 调度器实例。
@@ -48,6 +55,8 @@ pub struct CronScheduler {
     active: Arc<AtomicUsize>,
     /// 713x6：cron 挂钟时间源（计算下一触发槽）；生产 `SystemClock`。
     clock: Arc<dyn Clock>,
+    /// GH #393：无 `TZ=`/`CRON_TZ=` 时使用的本地时区（Go `time.Local`）。
+    local: Zone,
 }
 
 impl CronScheduler {
@@ -58,6 +67,7 @@ impl CronScheduler {
             worker: Arc::new(Mutex::new(None)),
             active: Arc::new(AtomicUsize::new(0)),
             clock: Arc::new(SystemClock),
+            local: Zone::Local,
         }
     }
 
@@ -69,22 +79,37 @@ impl CronScheduler {
             worker: Arc::new(Mutex::new(None)),
             active: Arc::new(AtomicUsize::new(0)),
             clock,
+            local: Zone::Local,
+        }
+    }
+
+    /// 测试缝：同时注入时钟与「本地时区」（替代进程级 `time.Local`）。
+    #[cfg(test)]
+    fn with_clock_and_local(clock: Arc<dyn Clock>, local: Zone) -> Self {
+        Self {
+            inner: Mutex::new(Arc::new(UdfScheduler::new(Arc::clone(&clock)))),
+            worker: Arc::new(Mutex::new(None)),
+            active: Arc::new(AtomicUsize::new(0)),
+            clock,
+            local,
         }
     }
 
     /// 解析 cron 表达式并返回距当前时间下一次触发的 Duration。
     ///
     /// 只认严格晚于当前时间的整分界（恰在分界瞬间返回下一分界）——对齐 Go
-    /// robfig/cron Next 语义。失败原因：字段数 !=5 / 字段超范围 / token 无效。
+    /// robfig/cron Next 语义；时区取 `TZ=`/`CRON_TZ=` 或调度器本地时区。
+    /// 失败原因：字段数 !=5 / 字段超范围 / token 无效 / 时区非法。
     pub fn next_fire_in(&self, expr: &str) -> Result<Duration, GeodataError> {
         let sched = parse_cron(expr)?;
-        // 713x6：挂钟取自注入时钟。
-        compute_next_fire_at(&sched, self.clock.now_system())
+        // 713x6：挂钟取自注入时钟；#393 本地时区随调度器注入。
+        compute_next_fire_at(&sched, self.clock.now_system(), &self.local)
     }
 
-    /// 校验 cron 表达式（只解析，不计算触发时间）。
+    /// 校验 cron 表达式（含 `TZ=`/`CRON_TZ=` 时区名；只解析，不计算触发时间）。
     ///
-    /// 对应 Go `cron.ParseStandard`（infra/conf/geodata.go:52 Build 期校验）。
+    /// 对应 Go `cron.ParseStandard`（infra/conf/geodata.go:52 Build 期校验）；
+    /// 非法时区名与 Go 一样在 Build 期拒绝。
     pub fn validate(expr: &str) -> Result<(), GeodataError> {
         parse_cron(expr).map(|_| ())
     }
@@ -110,6 +135,7 @@ impl CronScheduler {
             active: Arc::clone(&self.active),
             clock: Arc::clone(&self.clock),
             worker: Arc::clone(&self.worker),
+            local: self.local,
         });
         match task.arm() {
             Ok(()) => Ok(ScheduleHandle::new(move || task.cancel())),
@@ -198,6 +224,8 @@ struct CronTask {
     clock: Arc<dyn Clock>,
     /// 共享驱动线程句柄（活跃归零时由 cancel 侧 join）。
     worker: Arc<Mutex<Option<WorkerHandle>>>,
+    /// GH #393：本地时区（无 `TZ=`/`CRON_TZ=` 的调度用它）。
+    local: Zone,
 }
 
 impl CronTask {
@@ -207,7 +235,8 @@ impl CronTask {
             return Ok(());
         }
         // 713x6：下一触发槽计算取自注入时钟。
-        let Ok(delay) = compute_next_fire_at(&self.table, self.clock.now_system()) else {
+        let Ok(delay) = compute_next_fire_at(&self.table, self.clock.now_system(), &self.local)
+        else {
             // parse 已验证过，实际不可达；防御性终止链（对齐旧线程 `return`）。
             let _ = self.end();
             return Ok(());
@@ -309,139 +338,184 @@ impl TestScheduleHandle {
     }
 }
 
-/// 纯函数核：从给定 `now` 找下一个触发的整分界，返回距 `now` 的 Duration。
+/// 纯函数核：从给定 `now` 找下一个触发点，返回距 `now` 的 Duration。
 ///
-/// 搜索起点 = **严格晚于 `now` 的下一整分界**（`secs - secs % 60 + 60`，不读
-/// 真实挂钟，纯函数可测）——对齐 Go robfig/cron v3.0.1 `Next`：先
-/// `t.Add(1s - nanos)` 跳到严格未来的整秒，standard 5-field 秒字段恒 0，故
-/// 恰在分界瞬间也拿下一分界（`* * * * *` @12:00:00 返 60s，非 0）。这也根除
-/// 了旧实现「当前分界命中 → delay=0 → 同分界内连环补发自旋」（bd bf92 换 udf
-/// 执行面时修复：udf `after` 链继承旧计算会把自旋变成 condvar 连醒）。
-fn compute_next_fire_at(sched: &CronSchedule, now: SystemTime) -> Result<Duration, GeodataError> {
+/// 逐字段移植 Go robfig/cron v3.0.1 `SpecSchedule.Next`（GH #393）：活动
+/// 时区 = `TZ=`/`CRON_TZ=` 显式 zone，缺省用注入的本地 zone（Go `time.Local`
+/// 语义）；所有字段推进用绝对时间加法 + zone 内日历还原，`time.Date` 语义
+/// 复刻 Go（春季不存在的本地时间回退到 gap 前偏移、秋季重复时间取第一次出现），
+/// 因而 DST gap/fold 与 Go 逐向量一致；起点 `Add(1s - nanos)` 保持「严格未来」
+/// （恰在分界瞬间也拿下一分界，`* * * * *` @12:00:00 返 60s）。
+fn compute_next_fire_at(
+    sched: &CronSchedule,
+    now: SystemTime,
+    local: &Zone,
+) -> Result<Duration, GeodataError> {
     let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     // GH #394：@every = 固定间隔（Go ConstantDelaySchedule.Next：now + delay - nanosecond）。
     if let Some(delay) = sched.every {
         let subsec = Duration::from_nanos(u64::from(dur.subsec_nanos()));
         return Ok(delay - subsec);
     }
-    let secs = dur.as_secs();
-    let start = secs - secs % 60 + 60;
-    let days = (start / 86_400) as i64;
-    let mut minute = ((start / 60) % 60) as u32;
-    let mut hour = ((start / 3600) % 24) as u32;
-    let (mut year, mut month, mut day) = civil_from_days(days);
-    let year_limit = year + 5;
+    let zone = sched.zone.as_ref().unwrap_or(local);
+    let now_secs = i64::try_from(dur.as_secs())
+        .map_err(|_| GeodataError::InvalidCron("next fire out of range".into()))?;
+    // Go: t = t.Add(1s - nanosecond) -> 严格未来的整秒。
+    let mut t = now_secs + 1;
+    let mut added = false;
+    let year_limit = civil_at(zone, t).0 + 5;
 
-    // GH #411：robfig SpecSchedule.Next 的五年来界 + 按字段推进（而非逐分钟扫描）。
-    'search: loop {
-        if year > year_limit {
+    'wrap: loop {
+        if civil_at(zone, t).0 > year_limit {
             return Err(GeodataError::InvalidCron("no fire within 5 years".into()));
         }
-        // 月
-        while !sched.month.contains(month) {
-            month += 1;
-            day = 1;
-            hour = 0;
-            minute = 0;
-            if month > 12 {
-                month = 1;
-                year += 1;
-                if year > year_limit {
-                    return Err(GeodataError::InvalidCron("no fire within 5 years".into()));
-                }
+        // 月（对应 Go 的 AddDate(0,1,0)，DST 下按本地日历重解析）。
+        while !sched.month.contains(civil_at(zone, t).1) {
+            if !added {
+                added = true;
+                let (y, m, ..) = civil_at(zone, t);
+                t = date_in(zone, y, i64::from(m), 1, 0, 0, 0);
+            }
+            let (y, m, d, h, mi, s) = civil_at(zone, t);
+            t = date_in(
+                zone,
+                y,
+                i64::from(m) + 1,
+                i64::from(d),
+                i64::from(h),
+                i64::from(mi),
+                i64::from(s),
+            );
+            if civil_at(zone, t).1 == 1 {
+                continue 'wrap;
             }
         }
-        // 日
-        while !sched.day_matches(year, month, day) {
-            day += 1;
-            hour = 0;
-            minute = 0;
-            if day > days_in_month(year, month) {
-                day = 1;
-                month += 1;
-                if month > 12 {
-                    month = 1;
-                    year += 1;
+        // 日（含 Go 对「DST 吞掉午夜」的补偿）。
+        loop {
+            let (y, m, d, ..) = civil_at(zone, t);
+            if sched.day_matches(y, m, d) {
+                break;
+            }
+            if !added {
+                added = true;
+                let (y, m, d, ..) = civil_at(zone, t);
+                t = date_in(zone, y, i64::from(m), i64::from(d), 0, 0, 0);
+            }
+            let (y, m, d, h, mi, s) = civil_at(zone, t);
+            t = date_in(
+                zone,
+                y,
+                i64::from(m),
+                i64::from(d) + 1,
+                i64::from(h),
+                i64::from(mi),
+                i64::from(s),
+            );
+            let (_, _, _, h_now, _, _) = civil_at(zone, t);
+            if h_now != 0 {
+                if h_now > 12 {
+                    t += i64::from(24 - h_now) * 3600;
+                } else {
+                    t -= i64::from(h_now) * 3600;
                 }
-                // 月/年翻转后回到搜索顶：重查年上限与月份（防 Feb 30 无限循环）。
-                continue 'search;
+            }
+            if civil_at(zone, t).2 == 1 {
+                continue 'wrap;
             }
         }
-        // 时
-        while !sched.hour.contains(hour) {
-            hour += 1;
-            minute = 0;
-            if hour > 23 {
-                hour = 0;
-                day += 1;
-                if day > days_in_month(year, month) {
-                    day = 1;
-                    month += 1;
-                    if month > 12 {
-                        month = 1;
-                        year += 1;
-                    }
-                }
-                continue 'search;
+        // 时（绝对 +1h：DST 春跳跳过不存在的小时、秋回重复小时各跑一次）。
+        loop {
+            let (_, _, _, h, _, _) = civil_at(zone, t);
+            if sched.hour.contains(h) {
+                break;
+            }
+            if !added {
+                added = true;
+                let (y, m, d, h, ..) = civil_at(zone, t);
+                t = date_in(zone, y, i64::from(m), i64::from(d), i64::from(h), 0, 0);
+            }
+            t += 3600;
+            if civil_at(zone, t).3 == 0 {
+                continue 'wrap;
             }
         }
-        // 分
-        while !sched.minute.contains(minute) {
-            minute += 1;
-            if minute > 59 {
-                minute = 0;
-                hour += 1;
-                if hour > 23 {
-                    hour = 0;
-                    day += 1;
-                    if day > days_in_month(year, month) {
-                        day = 1;
-                        month += 1;
-                        if month > 12 {
-                            month = 1;
-                            year += 1;
-                        }
-                    }
-                }
-                continue 'search;
+        // 分（Go 的 Truncate(1m) = 清零秒，再绝对 +1m）。
+        loop {
+            let (_, _, _, _, mi, _) = civil_at(zone, t);
+            if sched.minute.contains(mi) {
+                break;
+            }
+            if !added {
+                added = true;
+                t -= t.rem_euclid(60);
+            }
+            t += 60;
+            if civil_at(zone, t).4 == 0 {
+                continue 'wrap;
             }
         }
-        let days = days_from_civil(year, month, day);
-        let candidate = days
-            .checked_mul(86_400)
-            .and_then(|s| s.checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60))
-            .and_then(|s| u64::try_from(s).ok())
-            .ok_or_else(|| GeodataError::InvalidCron("next fire out of range".into()))?;
-        let t = UNIX_EPOCH + Duration::from_secs(candidate);
-        return t
+        // 秒（standard 5-field 只有秒=0；Go 从 +1s 起推进到下一分界）。
+        loop {
+            let (_, _, _, _, _, s) = civil_at(zone, t);
+            if s == 0 {
+                break;
+            }
+            added = true;
+            t += 1;
+            if civil_at(zone, t).5 == 0 {
+                continue 'wrap;
+            }
+        }
+        let next = UNIX_EPOCH
+            + Duration::from_secs(
+                u64::try_from(t)
+                    .map_err(|_| GeodataError::InvalidCron("next fire out of range".into()))?,
+            );
+        return next
             .duration_since(now)
             .map_err(|_| GeodataError::InvalidCron("search start precedes now".into()));
     }
 }
 
+/// Zone-local civil fields at instant `unix`: `(year, month, day, hour, min, sec)`.
+fn civil_at(zone: &Zone, unix: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let local = unix + i64::from(zone.offset_at(unix));
+    let days = local.div_euclid(86_400);
+    let sod = local.rem_euclid(86_400) as u32;
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, sod / 3600, (sod / 60) % 60, sod % 60)
+}
+
+/// Go `time.Date` in `zone` (seconds since epoch), including its gap/fold
+/// resolution: look up the pseudo-UTC instant first, then re-check the corrected
+/// instant and adopt the corrected offset if the lookup crossed a transition.
+fn date_in(zone: &Zone, year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64) -> i64 {
+    let m0 = month - 1;
+    let year = year + m0.div_euclid(12);
+    let month = (m0.rem_euclid(12) + 1) as u32;
+    let mut unix = days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec;
+    let mut offset = zone.offset_at(unix);
+    if offset != 0 {
+        let utc = unix - i64::from(offset);
+        let corrected = zone.offset_at(utc);
+        if corrected != offset {
+            offset = corrected;
+        }
+        unix -= i64::from(offset);
+    }
+    unix
+}
+
 /// 公历 `(year, month, day)` → days since 1970-01-01（`civil_from_days` 的逆）。
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+/// `day` 可为越界值（线性外推，对齐 Go `dateToAbsDays` 的归一化）。
+fn days_from_civil(year: i64, month: u32, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
     let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
-}
-
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year(year) => 29,
-        2 => 28,
-        _ => 31,
-    }
 }
 
 /// days since 1970-01-01 → 公历 `(year, month, day)`。
@@ -475,11 +549,13 @@ struct CronSchedule {
     weekday_star: bool,
     /// `@every <duration>`：固定间隔（None = 日历调度）。
     every: Option<Duration>,
+    /// `TZ=`/`CRON_TZ=` 显式时区；None = Go `time.Local`（用调度器注入的本地时区）。
+    zone: Option<Zone>,
 }
 
 impl CronSchedule {
     fn day_matches(&self, year: i64, month: u32, day: u32) -> bool {
-        let weekday = (days_from_civil(year, month, day) + 4).rem_euclid(7) as u32;
+        let weekday = (days_from_civil(year, month, day.into()) + 4).rem_euclid(7) as u32;
         // GH #392：日/周与 Go robfig `dayMatches` 对齐——任一侧含 star ⇒ AND，
         // 两侧都受限 ⇒ OR（`0 0 1 * 0` = 每月 1 号 **或** 每周日）。
         if self.day_star || self.weekday_star {
@@ -535,13 +611,16 @@ impl Field {
 }
 
 fn parse_cron(expr: &str) -> Result<CronSchedule, GeodataError> {
-    let expr = expr.trim();
-    if expr.is_empty() {
+    if expr.trim().is_empty() {
         return Err(GeodataError::InvalidCron("empty expression".into()));
     }
+    // GH #393：Go robfig Parser.Parse 先摘 `TZ=`/`CRON_TZ=` 前缀（前缀必须
+    // 出现在 spec 开头且大小写精确），再解析描述符/5 字段。
+    let (zone, expr) = split_zone_prefix(expr)?;
+    let expr = expr.trim();
     // GH #394：robfig ParseStandard 描述符与 @every。
-    if expr.starts_with('@') {
-        let canonical = match expr {
+    let expr = if expr.starts_with('@') {
+        match expr {
             "@yearly" | "@annually" => "0 0 1 1 *",
             "@monthly" => "0 0 1 * *",
             "@weekly" => "0 0 * * 0",
@@ -567,13 +646,15 @@ fn parse_cron(expr: &str) -> Result<CronSchedule, GeodataError> {
                         day_star: true,
                         weekday_star: true,
                         every: Some(Duration::from_secs(secs)),
+                        zone,
                     });
                 }
                 return Err(GeodataError::InvalidCron(format!("unrecognized descriptor: {expr}")));
             },
-        };
-        return parse_cron(canonical);
-    }
+        }
+    } else {
+        expr
+    };
     let parts: Vec<&str> = expr.split_whitespace().collect();
     if parts.len() != 5 {
         return Err(GeodataError::InvalidCron(format!("expected 5 fields, got {}", parts.len())));
@@ -587,7 +668,37 @@ fn parse_cron(expr: &str) -> Result<CronSchedule, GeodataError> {
     let day_star = is_star_field(parts[2]);
     let weekday_star = is_star_field(parts[4]);
 
-    Ok(CronSchedule { minute, hour, day, month, weekday, day_star, weekday_star, every: None })
+    Ok(CronSchedule {
+        minute,
+        hour,
+        day,
+        month,
+        weekday,
+        day_star,
+        weekday_star,
+        every: None,
+        zone,
+    })
+}
+
+/// Go robfig Parser.Parse 的 timezone 前缀提取（`TZ=`/`CRON_TZ=`）。
+///
+/// Mirrors `parser.go:88-100`: only an exact case-sensitive prefix at offset 0
+/// is recognized; the name is everything between `=` and the first ASCII space;
+/// `time.LoadLocation` semantics (`""`/`UTC` -> UTC, `Local` -> local sentinel).
+fn split_zone_prefix(expr: &str) -> Result<(Option<Zone>, &str), GeodataError> {
+    if !(expr.starts_with("TZ=") || expr.starts_with("CRON_TZ=")) {
+        return Ok((None, expr));
+    }
+    let space = expr.find(' ').ok_or_else(|| {
+        GeodataError::InvalidCron(
+            "timezone prefix must be followed by a space and an expression".into(),
+        )
+    })?;
+    let eq = expr.find('=').unwrap_or(0);
+    let name = &expr[eq + 1..space];
+    let zone = load_location(name)?;
+    Ok((zone, &expr[space..]))
 }
 
 const MONTH_NAMES: [(&str, u32); 12] = [
@@ -883,7 +994,7 @@ mod tests {
         let clock = Arc::new(MockClock::new());
         // 2026-09-07T12:00:00Z（周一）。
         clock.advance(Duration::from_secs(20_703 * 86_400 + 12 * 3_600));
-        let sched = CronScheduler::with_clock(clock);
+        let sched = CronScheduler::with_clock_and_local(clock, Zone::Utc);
         let delay = sched.next_fire_in("0 4 1 * 0").expect("parse + next fire");
         // 2026-09-13T04:00:00Z（周日）= 5d16h。
         assert_eq!(delay, Duration::from_secs(5 * 86_400 + 16 * 3_600));
@@ -927,7 +1038,7 @@ mod tests {
         let s = parse_cron("* * * * *").unwrap();
         // 12:00:30 → 当前分界 12:00:00 已越过，不补发；下一槽 12:01:00 = 30s。
         // 旧实现此处返回 0（同分界内连环补发自旋）。
-        assert_eq!(compute_next_fire_at(&s, at(30)).unwrap(), Duration::from_secs(30));
+        assert_eq!(compute_next_fire_at(&s, at(30), &Zone::Utc).unwrap(), Duration::from_secs(30));
     }
 
     #[test]
@@ -935,18 +1046,24 @@ mod tests {
         let s = parse_cron("* * * * *").unwrap();
         // 恰在分界瞬间（12:00:00.000）→ robfig Next 先 Add(1s - nanos) 并要求
         // 秒=0，故拿下一分界 12:01:00 = 60s（不是 0）。
-        assert_eq!(compute_next_fire_at(&s, at(0)).unwrap(), Duration::from_secs(60));
+        assert_eq!(compute_next_fire_at(&s, at(0), &Zone::Utc).unwrap(), Duration::from_secs(60));
         // 半分内 12:00:00.500 → 同一分界，剩 59.5s。
         let half = at(0) + Duration::from_millis(500);
-        assert_eq!(compute_next_fire_at(&s, half).unwrap(), Duration::from_millis(59_500));
+        assert_eq!(
+            compute_next_fire_at(&s, half, &Zone::Utc).unwrap(),
+            Duration::from_millis(59_500)
+        );
         // 整分前 1ms → 下一分界 12:00:00，剩 1ms。
         let just_before = at(0) - Duration::from_millis(1);
-        assert_eq!(compute_next_fire_at(&s, just_before).unwrap(), Duration::from_millis(1));
+        assert_eq!(
+            compute_next_fire_at(&s, just_before, &Zone::Utc).unwrap(),
+            Duration::from_millis(1)
+        );
         // 公开入口（注入 MockClock）同向量：@12:00:00.000 → 60s，
         // @12:00:00.500 → 59.5s。
         let mock = Arc::new(MockClock::new());
         mock.advance(Duration::from_secs(20_707 * 86_400 + 12 * 3_600));
-        let sched = CronScheduler::with_clock(mock.clone());
+        let sched = CronScheduler::with_clock_and_local(mock.clone(), Zone::Utc);
         assert_eq!(sched.next_fire_in("* * * * *").unwrap(), Duration::from_secs(60));
         mock.advance(Duration::from_millis(500));
         assert_eq!(sched.next_fire_in("* * * * *").unwrap(), Duration::from_millis(59_500));
@@ -956,8 +1073,14 @@ mod tests {
     fn next_fire_specific_minute_skips_passed_slot() {
         let s = parse_cron("30 * * * *").unwrap();
         // 12:00:30 → 12:30:00 = 1770s；12:30:30 → 12:30 已越过 → 13:30:00 = 3570s。
-        assert_eq!(compute_next_fire_at(&s, at(30)).unwrap(), Duration::from_secs(1770));
-        assert_eq!(compute_next_fire_at(&s, at(30 * 60 + 30)).unwrap(), Duration::from_secs(3570));
+        assert_eq!(
+            compute_next_fire_at(&s, at(30), &Zone::Utc).unwrap(),
+            Duration::from_secs(1770)
+        );
+        assert_eq!(
+            compute_next_fire_at(&s, at(30 * 60 + 30), &Zone::Utc).unwrap(),
+            Duration::from_secs(3570)
+        );
     }
 
     #[test]
@@ -988,21 +1111,28 @@ mod tests {
             let b = parse_cron(expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
             let t = at(0);
             assert_eq!(
-                compute_next_fire_at(&a, t).unwrap(),
-                compute_next_fire_at(&b, t).unwrap(),
+                compute_next_fire_at(&a, t, &Zone::Utc).unwrap(),
+                compute_next_fire_at(&b, t, &Zone::Utc).unwrap(),
                 "{desc} must equal {expr}"
             );
         }
         // @every 24h：now 在整秒 → 恰好 24h；非整秒 → 减去亚秒部分。
         let s = parse_cron("@every 24h").unwrap();
-        assert_eq!(compute_next_fire_at(&s, at(0)).unwrap(), Duration::from_secs(86_400));
-        let s_half = compute_next_fire_at(&s, at(0) + Duration::from_millis(500)).unwrap();
+        assert_eq!(
+            compute_next_fire_at(&s, at(0), &Zone::Utc).unwrap(),
+            Duration::from_secs(86_400)
+        );
+        let s_half =
+            compute_next_fire_at(&s, at(0) + Duration::from_millis(500), &Zone::Utc).unwrap();
         assert_eq!(s_half, Duration::from_secs(86_400) - Duration::from_millis(500));
         // 复合 Go duration：1h30m
         let s2 = parse_cron("@every 1h30m").unwrap();
-        assert_eq!(compute_next_fire_at(&s2, at(0)).unwrap(), Duration::from_secs(5_400));
         assert_eq!(
-            compute_next_fire_at(&s2, at(0) + Duration::from_millis(500)).unwrap(),
+            compute_next_fire_at(&s2, at(0), &Zone::Utc).unwrap(),
+            Duration::from_secs(5_400)
+        );
+        assert_eq!(
+            compute_next_fire_at(&s2, at(0) + Duration::from_millis(500), &Zone::Utc).unwrap(),
             Duration::from_secs(5_400) - Duration::from_millis(500)
         );
         // 低于 Go 最小间隔 1 分钟 → 拒
@@ -1043,14 +1173,14 @@ mod tests {
         // 2028-03-01 00:00:00 UTC（刚过闰日）→ 下一个 2/29 是 2032-02-29。
         let start = UNIX_EPOCH + Duration::from_secs(1_835_481_600);
         let s = parse_cron("0 0 29 2 *").unwrap();
-        let delay = compute_next_fire_at(&s, start).unwrap();
+        let delay = compute_next_fire_at(&s, start, &Zone::Utc).unwrap();
         let next = start + delay;
         let secs = next.duration_since(UNIX_EPOCH).unwrap().as_secs();
         let (y, m, d) = civil_from_days((secs / 86_400) as i64);
         assert_eq!((y, m, d), (2032, 2, 29), "next Feb 29 after 2028-03-01");
         // 不可能日期：五年来界内无解 → Err（不是 panic/无限循环）。
         let bad = parse_cron("0 0 30 2 *").unwrap();
-        assert!(compute_next_fire_at(&bad, start).is_err());
+        assert!(compute_next_fire_at(&bad, start, &Zone::Utc).is_err());
     }
 
     /// GH #390：sleep 中 cancel 及时 join；阻塞回调中 cancel 等到回调释放
@@ -1089,6 +1219,7 @@ mod tests {
                 day_star: true,
                 weekday_star: true,
                 every: Some(delay),
+                zone: None,
             },
             cb: Arc::new(callback),
             state: Mutex::new(TaskExecState { cancelled: false, running: false, cb_thread: None }),
@@ -1098,6 +1229,7 @@ mod tests {
             active: Arc::clone(&sched.active),
             clock: Arc::clone(&sched.clock),
             worker: Arc::clone(&sched.worker),
+            local: sched.local,
         });
         task.arm().expect("arm");
         ScheduleHandle::new(move || task.cancel())
@@ -1185,6 +1317,170 @@ mod tests {
             instants.load(Ordering::SeqCst) > before,
             "rebuilt UdfScheduler must use injected clock (not SystemClock)"
         );
+        h2.cancel();
+    }
+
+    // ---- GH #393：Go 本地时区 / TZ= / CRON_TZ= / DST 语义（pinned Go 向量） ----
+
+    fn utc_instant(s: &str) -> SystemTime {
+        let dt = chrono::DateTime::parse_from_rfc3339(s).unwrap();
+        let secs = u64::try_from(dt.timestamp()).unwrap();
+        UNIX_EPOCH
+            + Duration::from_secs(secs)
+            + Duration::from_nanos(u64::from(dt.timestamp_subsec_nanos()))
+    }
+
+    fn tz(name: &str) -> Zone {
+        Zone::Tz(name.parse().unwrap())
+    }
+
+    /// 通过注入 MockClock + 本地时区走公开 `next_fire_in` 路径，对照 Go 向量
+    /// 的 UTC next 瞬间（向量由 robfig/cron v3.0.1 + Go 676eaf66 生成）。
+    fn assert_next_utc(expr: &str, now_utc: &str, expected_utc: &str, local: Zone) {
+        let now = utc_instant(now_utc);
+        let expected = utc_instant(expected_utc);
+        let clock = Arc::new(MockClock::new());
+        clock.advance(now.duration_since(UNIX_EPOCH).unwrap());
+        let sched = CronScheduler::with_clock_and_local(clock, local);
+        let delay = sched.next_fire_in(expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
+        assert_eq!(
+            now + delay,
+            expected,
+            "expr={expr:?} now={now_utc} expected next={expected_utc}"
+        );
+    }
+
+    #[test]
+    fn cron_tz_matches_go_spring_forward_vectors() {
+        // Go probe: CRON_TZ=America/New_York across 2024-03-10 spring gap.
+        for (expr, now, expected) in [
+            ("CRON_TZ=America/New_York 0 3 * * *", "2024-03-09T17:00:00Z", "2024-03-10T07:00:00Z"),
+            ("CRON_TZ=America/New_York 0 3 * * *", "2024-03-10T05:00:00Z", "2024-03-10T07:00:00Z"),
+            ("CRON_TZ=America/New_York 0 3 * * *", "2024-03-10T07:00:00Z", "2024-03-11T07:00:00Z"),
+            (
+                "CRON_TZ=America/New_York 0 3 * * *",
+                "2024-03-10T07:00:00.500Z",
+                "2024-03-11T07:00:00Z",
+            ),
+            // 02:00/02:30 do not exist on 2024-03-10 -> Go skips to 2024-03-11.
+            ("CRON_TZ=America/New_York 0 2 * * *", "2024-03-10T05:00:00Z", "2024-03-11T06:00:00Z"),
+            ("CRON_TZ=America/New_York 30 2 * * *", "2024-03-10T05:00:00Z", "2024-03-11T06:30:00Z"),
+            ("CRON_TZ=America/New_York 30 2 * * *", "2024-03-09T17:00:00Z", "2024-03-11T06:30:00Z"),
+            ("TZ=America/New_York 0 2 * * *", "2012-03-11T05:00:00Z", "2012-03-12T06:00:00Z"),
+            ("TZ=America/New_York 30 2 11 3 *", "2012-03-11T05:00:00Z", "2013-03-11T06:30:00Z"),
+            ("TZ=America/New_York 0 1 * * *", "2012-03-11T05:00:00Z", "2012-03-11T06:00:00Z"),
+            ("TZ=America/New_York 0 1 * * *", "2012-03-11T06:00:00Z", "2012-03-12T05:00:00Z"),
+        ] {
+            assert_next_utc(expr, now, expected, Zone::Utc);
+        }
+    }
+
+    #[test]
+    fn cron_tz_matches_go_fall_back_vectors() {
+        for (expr, now, expected) in [
+            ("CRON_TZ=America/New_York 0 1 * * *", "2024-11-03T04:00:00Z", "2024-11-03T05:00:00Z"),
+            // 01:00 occurs twice: 05:00Z (EDT) then 06:00Z (EST).
+            ("CRON_TZ=America/New_York 0 1 * * *", "2024-11-03T05:00:00Z", "2024-11-03T06:00:00Z"),
+            ("CRON_TZ=America/New_York 0 1 * * *", "2024-11-03T06:00:00Z", "2024-11-04T06:00:00Z"),
+            ("CRON_TZ=America/New_York 30 1 * * *", "2024-11-03T04:00:00Z", "2024-11-03T05:30:00Z"),
+            ("CRON_TZ=America/New_York 30 1 * * *", "2024-11-03T05:45:00Z", "2024-11-03T06:30:00Z"),
+            ("CRON_TZ=America/New_York 0 0 * * *", "2024-11-03T05:00:00Z", "2024-11-04T05:00:00Z"),
+            ("CRON_TZ=America/New_York 0 0 * * *", "2024-11-03T06:00:00Z", "2024-11-04T05:00:00Z"),
+            // robfig spec_test fall-fold vectors (6-field translated to 5-field).
+            ("TZ=America/New_York 30 1 4 11 *", "2012-11-04T05:45:00Z", "2012-11-04T06:30:00Z"),
+            ("TZ=America/New_York 0 1 * * *", "2012-11-04T04:00:00Z", "2012-11-04T05:00:00Z"),
+            ("TZ=America/New_York 0 1 * * *", "2012-11-04T05:00:00Z", "2012-11-04T06:00:00Z"),
+            ("TZ=America/New_York 0 1 * * *", "2012-11-04T06:00:00Z", "2012-11-05T06:00:00Z"),
+        ] {
+            assert_next_utc(expr, now, expected, Zone::Utc);
+        }
+    }
+
+    #[test]
+    fn cron_tz_prefix_formats_and_named_zones_match_go() {
+        for (expr, now, expected) in [
+            ("TZ=Asia/Tokyo 0 3 * * *", "2024-03-09T15:00:00Z", "2024-03-09T18:00:00Z"),
+            ("TZ=Asia/Tokyo 0 3 * * *", "2024-03-09T17:00:00Z", "2024-03-09T18:00:00Z"),
+            ("TZ=America/Los_Angeles 0 3 * * *", "2024-03-09T19:00:00Z", "2024-03-10T10:00:00Z"),
+            ("TZ=UTC 0 3 * * *", "2024-03-09T12:00:00Z", "2024-03-10T03:00:00Z"),
+            ("CRON_TZ=UTC 0 3 * * *", "2024-03-09T12:00:00Z", "2024-03-10T03:00:00Z"),
+            // Go LoadLocation("") == UTC.
+            ("CRON_TZ= 0 3 * * *", "2024-03-09T12:00:00Z", "2024-03-10T03:00:00Z"),
+            ("CRON_TZ=America/New_York @daily", "2024-03-09T17:00:00Z", "2024-03-10T05:00:00Z"),
+            ("TZ=America/Sao_Paulo 0 9 10 * *", "2018-10-17T09:00:00Z", "2018-11-10T11:00:00Z"),
+            ("TZ=America/Sao_Paulo 0 9 22 * *", "2018-02-14T10:00:00Z", "2018-02-22T12:00:00Z"),
+        ] {
+            assert_next_utc(expr, now, expected, Zone::Utc);
+        }
+    }
+
+    #[test]
+    fn local_default_timezone_vectors_match_go() {
+        // Go: time.Local = zone; cron.New() default; ParseStandard("0 3 * * *").
+        for (local_name, expr, now, expected) in [
+            ("America/New_York", "0 3 * * *", "2024-03-09T17:00:00Z", "2024-03-10T07:00:00Z"),
+            ("America/Los_Angeles", "0 3 * * *", "2024-03-09T20:00:00Z", "2024-03-10T10:00:00Z"),
+            ("Asia/Tokyo", "0 3 * * *", "2024-03-09T03:00:00Z", "2024-03-09T18:00:00Z"),
+            ("UTC", "0 3 * * *", "2024-03-09T12:00:00Z", "2024-03-10T03:00:00Z"),
+            ("America/New_York", "0 2 * * *", "2024-03-10T05:00:00Z", "2024-03-11T06:00:00Z"),
+            ("America/Los_Angeles", "0 1 * * *", "2024-11-03T08:00:00Z", "2024-11-03T09:00:00Z"),
+        ] {
+            let local = if local_name == "UTC" { Zone::Utc } else { tz(local_name) };
+            assert_next_utc(expr, now, expected, local);
+        }
+        // TZ=Local resolves to the scheduler's local zone (Go time.Local sentinel).
+        assert_next_utc(
+            "TZ=Local 0 3 * * *",
+            "2024-03-09T20:00:00Z",
+            "2024-03-10T10:00:00Z",
+            tz("America/Los_Angeles"),
+        );
+    }
+
+    #[test]
+    fn go_time_date_gap_and_fold_vectors() {
+        // Pinned from Go: time.Date(...) printed in probe harness.
+        let ny = tz("America/New_York");
+        assert_eq!(date_in(&ny, 2012, 3, 11, 2, 30, 0), 1_331_447_400);
+        assert_eq!(date_in(&ny, 2012, 3, 11, 2, 0, 0), 1_331_445_600);
+        assert_eq!(date_in(&ny, 2012, 11, 4, 1, 30, 0), 1_352_007_000);
+        assert_eq!(date_in(&ny, 2012, 11, 4, 1, 0, 0), 1_352_005_200);
+        let sp = tz("America/Sao_Paulo");
+        assert_eq!(date_in(&sp, 2018, 11, 4, 0, 0, 0), 1_541_296_800);
+        assert_eq!(date_in(&sp, 2018, 11, 4, 0, 30, 0), 1_541_298_600);
+    }
+
+    #[test]
+    fn tz_prefix_parse_errors_match_go() {
+        assert!(CronScheduler::validate("CRON_TZ=Not/AZone 0 3 * * *").is_err());
+        assert!(CronScheduler::validate("TZ=UTC0 0 3 * * *").is_err());
+        // Go prefix match is case-sensitive: lowercase becomes a 6th field.
+        assert!(CronScheduler::validate("tz=UTC 0 3 * * *").is_err());
+        assert!(CronScheduler::validate("cron_tz=UTC 0 3 * * *").is_err());
+        // Go panics on a prefix without a space; Rust fails visible instead.
+        assert!(CronScheduler::validate("CRON_TZ=UTC").is_err());
+        // Leading whitespace before prefix is not a prefix in Go either.
+        assert!(CronScheduler::validate(" CRON_TZ=UTC 0 3 * * *").is_err());
+        assert!(CronScheduler::validate("CRON_TZ=UTC 0 3 * * *").is_ok());
+        assert!(CronScheduler::validate("TZ=Local 0 3 * * *").is_ok());
+        assert!(CronScheduler::validate("CRON_TZ=America/New_York @every 2h").is_ok());
+    }
+
+    #[test]
+    fn restart_rebuilds_execution_face_and_preserves_cron_tz_dst_plan() {
+        let now = utc_instant("2024-03-09T17:00:00Z");
+        let clock = Arc::new(MockClock::new());
+        clock.advance(now.duration_since(UNIX_EPOCH).unwrap());
+        let sched = CronScheduler::with_clock_and_local(clock.clone(), Zone::Local);
+        let expr = "CRON_TZ=America/New_York 0 3 * * *";
+        let h1 = sched.schedule(expr, Box::new(|| {})).expect("first schedule");
+        h1.cancel(); // active=0 -> close execution face, join worker
+        // Restart across the DST transition: 2024-03-10T08:00Z = 04:00 EDT.
+        clock.advance(Duration::from_secs(15 * 3600));
+        let delay = sched.next_fire_in(expr).expect("next after restart");
+        // Next 03:00 local is 2024-03-11T07:00Z = 23h later.
+        assert_eq!(delay, Duration::from_secs(23 * 3600));
+        let h2 = sched.schedule(expr, Box::new(|| {})).expect("reschedule after close");
         h2.cancel();
     }
 }
