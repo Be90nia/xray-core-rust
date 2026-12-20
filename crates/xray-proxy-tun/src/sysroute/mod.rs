@@ -51,7 +51,7 @@ pub(crate) mod notify;
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 pub use executor::{
@@ -154,6 +154,8 @@ pub struct DnsPlan {
 pub struct AppliedSystemChanges {
     pub routes: Option<RoutePlan>,
     pub dns: Option<DnsPlan>,
+    /// 本次登记的 DNS skip lease 世代（GH #185）：close/refresh 只释放本世代。
+    pub dns_skip_generation: Option<u64>,
 }
 
 /// 该平台上 DNS 计划是否需要生成（Go 语义按平台分派）。
@@ -228,7 +230,7 @@ pub fn plan_changes(
     let routes =
         if routes_wanted { Some(plan_routes(platform, interfaces, options)?) } else { None };
     let dns = if dns_wanted { plan_dns(platform, options)? } else { None };
-    Ok(Some(AppliedSystemChanges { routes, dns }))
+    Ok(Some(AppliedSystemChanges { routes, dns, dns_skip_generation: None }))
 }
 
 /// A3：由 `autoSystemRoutingTable` 生成路由计划。
@@ -650,7 +652,7 @@ pub(crate) fn prepare(
             },
         }
     }
-    let Some(applied) = outcome.expect("SYROUTE_ENUM_ATTEMPTS >= 1")? else {
+    let Some(mut applied) = outcome.expect("SYROUTE_ENUM_ATTEMPTS >= 1")? else {
         return Ok(None);
     };
     // 防环路验证先于任何系统变更落盘（Go ConfigureSystemDNS：verify → resolvectl）。
@@ -659,8 +661,7 @@ pub(crate) fn prepare(
         verify_dns_plan(inbound_tag, plan, probe.as_deref())?;
     }
     // GH #185：候选 skip 先于系统 DNS 变更写入（消除「系统 DNS 已切、skip 未生效」
-    // 的启动窗口）；系统变更失败时恢复原集合。
-    let previous_skip = xray_transport::dns_skip::skipped_dns_servers();
+    // 的启动窗口）；lease 按 owner 聚合，失败只释放本 owner（其余 owner 保留）。
     #[cfg(target_os = "windows")]
     let skip_ctx = windows_dns_skip_context(&applied);
     #[cfg(not(target_os = "windows"))]
@@ -669,57 +670,46 @@ pub(crate) fn prepare(
         &applied,
         skip_ctx.as_ref().map(|(luid, states)| (*luid, states.as_slice())),
     );
-    // GH #713：OS 路由/DNS claim 在任何系统变更之前完成；重叠 claim 在这里拒启。
-    claim_prepared_owner(owner, &applied, candidates.is_some())?;
+    // GH #713：OS 路由 claim 在任何系统变更之前完成；重叠路由 claim 在这里拒启。
+    claim_prepared_owner(owner, &applied)?;
     let (routes, dns) = default_executors();
     apply_claimed_changes(
-        &applied,
+        &mut applied,
         owner,
-        candidates.is_some(),
         candidates.as_deref(),
-        previous_skip,
         routes.as_deref(),
         dns.as_deref(),
     )?;
     Ok(Some(applied))
 }
 
-/// GH #713：启动前登记本 owner 的 OS 路由/DNS claim（先于任何 skip/命令落盘）。
-fn claim_prepared_owner(owner: &str, applied: &AppliedSystemChanges, has_dns: bool) -> Result<()> {
-    claim_route_owner(owner, &route_prefixes(applied))?;
-    if has_dns && let Err(e) = claim_dns_skip_owner(owner) {
-        release_route_owner(owner);
-        return Err(e);
-    }
-    Ok(())
+/// GH #713：启动前登记本 owner 的 OS 路由 claim（先于任何 skip/命令落盘）。
+fn claim_prepared_owner(owner: &str, applied: &AppliedSystemChanges) -> Result<()> {
+    claim_route_owner(owner, &route_prefixes(applied))
 }
 
-/// GH #713：claim 之后真正落盘（skip 集 → 路由/DNS 命令）。失败且回滚干净时
-/// 精确释放本 owner 的 claim；脏状态保留 claim 等重试清理。
-#[allow(clippy::too_many_arguments)]
+/// GH #713：claim 之后真正落盘（skip lease → 路由/DNS 命令）。失败且回滚干净时
+/// 精确释放本 owner 的 lease/claim；脏状态保留等重试清理。
 fn apply_claimed_changes(
-    applied: &AppliedSystemChanges,
+    applied: &mut AppliedSystemChanges,
     owner: &str,
-    has_dns: bool,
     candidates: Option<&[IpAddr]>,
-    previous_skip: Vec<IpAddr>,
     routes: Option<&dyn RouteExecutor>,
     dns: Option<&dyn DnsExecutor>,
 ) -> Result<()> {
     if let Some(servers) = candidates {
-        skip_dns_servers(servers);
+        applied.dns_skip_generation = Some(register_dns_skip_lease(owner, servers));
     }
     let dirty_before = DIRTY_DNS.lock().len();
     if let Err(e) = apply_changes_exec_for_owner(applied, routes, dns, Some(owner)) {
         let dirty = DIRTY_DNS.lock().len() > dirty_before;
         if !dirty {
-            if has_dns {
-                skip_dns_servers(&previous_skip);
-                release_dns_skip_owner(owner);
+            if let Some(generation) = applied.dns_skip_generation.take() {
+                release_dns_skip_lease(owner, generation);
             }
             release_route_owner(owner);
         }
-        // 回滚失败（dirty）：保留候选 skip 与 owner，等 rollback_start/close 重试清理。
+        // 回滚失败（dirty）：保留候选 skip lease，等 rollback_start/close 重试清理。
         return Err(e.into());
     }
     Ok(())
@@ -1256,32 +1246,80 @@ fn windows_dns_skip_context(
     Some((luid, states))
 }
 
-/// 把本次接管的 DNS 服务器登记进进程级 skip 集合（Go `internet.SkipDNSServers`，
-/// tun_windows.go:222）：接管后这些服务器经系统路由指向 TUN，Xray 自身对它们的查询
-/// 会绕回 TUN 内，拨号点据此拒拨（`xray_transport::dns_skip::is_skipped_dns_query`）。
-///
-/// 无 DNS 计划（未接管 DNS）→ 零调用，进程级集合保持原样（Go `if len(dns) > 0`）。
-/// 整体替换语义，重复启动幂等（Go 每次 `SkipDNSServers` 覆盖上一轮）。
+/// 进程级 dirty DNS 计划（GH #187/#713）：部分应用后回滚也失败时留存（含 owner
+/// 与 lease 世代），启动回滚/关闭再试一次 `resolvectl revert`，成功前保留 skip 保护。
+static DIRTY_DNS: parking_lot::Mutex<Vec<(String, Option<u64>, DnsPlan)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// 一个 owner 的 DNS skip 租约（GH #185 G5/G0 redesign）：有效的进程级 skip 集合
+/// = 全部活动租约的并集；增删/刷新只改本 owner 世代，不会覆盖/清空其他 owner。
+struct DnsSkipLease {
+    owner: String,
+    generation: u64,
+    servers: Vec<IpAddr>,
+}
+
+static DNS_SKIP_LEASES: parking_lot::Mutex<Vec<DnsSkipLease>> = parking_lot::Mutex::new(Vec::new());
+static DNS_SKIP_NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// 登记/替换 owner 的 skip 租约，发布全部租约的并集；返回本代 generation。
+fn register_dns_skip_lease(owner: &str, servers: &[IpAddr]) -> u64 {
+    let generation = DNS_SKIP_NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let mut leases = DNS_SKIP_LEASES.lock();
+    leases.retain(|lease| lease.owner != owner);
+    leases.push(DnsSkipLease { owner: owner.to_string(), generation, servers: servers.to_vec() });
+    publish_dns_skip_union(&leases);
+    generation
+}
+
+/// 刷新本 owner 特定世代的服务器；stale 世代 no-op 返回 false。
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn update_dns_skip_lease(owner: &str, generation: u64, servers: &[IpAddr]) -> bool {
+    let mut leases = DNS_SKIP_LEASES.lock();
+    let Some(lease) =
+        leases.iter_mut().find(|lease| lease.owner == owner && lease.generation == generation)
+    else {
+        return false;
+    };
+    lease.servers = servers.to_vec();
+    publish_dns_skip_union(&leases);
+    true
+}
+
+/// 释放本 owner 特定世代；stale close 不得清掉替换后的新租约。
+fn release_dns_skip_lease(owner: &str, generation: u64) -> bool {
+    let mut leases = DNS_SKIP_LEASES.lock();
+    let before = leases.len();
+    leases.retain(|lease| !(lease.owner == owner && lease.generation == generation));
+    if leases.len() == before {
+        return false;
+    }
+    publish_dns_skip_union(&leases);
+    true
+}
+
+fn publish_dns_skip_union(leases: &[DnsSkipLease]) {
+    let mut union: Vec<IpAddr> = Vec::new();
+    for lease in leases {
+        for server in &lease.servers {
+            let server = netinfo::unmap_ip(*server);
+            if !union.contains(&server) {
+                union.push(server);
+            }
+        }
+    }
+    skip_dns_servers(&union);
+}
+
 #[cfg(test)]
-fn register_dns_skip(applied: &AppliedSystemChanges) {
+fn register_dns_skip(applied: &AppliedSystemChanges) -> Option<u64> {
     #[cfg(target_os = "windows")]
     let ctx = windows_dns_skip_context(applied);
     #[cfg(not(target_os = "windows"))]
     let ctx: Option<(u64, Vec<netinfo::AdapterDnsState>)> = None;
-    if let Some(servers) =
-        dns_skip_candidates(applied, ctx.as_ref().map(|(luid, s)| (*luid, s.as_slice())))
-    {
-        skip_dns_servers(&servers);
-    }
+    dns_skip_candidates(applied, ctx.as_ref().map(|(luid, s)| (*luid, s.as_slice())))
+        .map(|servers| register_dns_skip_lease("test-owner", &servers))
 }
-
-/// 进程级 dirty DNS 计划（GH #187/#713）：部分应用后回滚也失败时留存（含 owner
-/// 归属），启动回滚/关闭再试一次 `resolvectl revert`，成功前保留 skip 保护。
-static DIRTY_DNS: parking_lot::Mutex<Vec<(String, DnsPlan)>> = parking_lot::Mutex::new(Vec::new());
-
-/// 进程级 skip 集合 owner（GH #185/#713）：单进程只允许一个 TUN DNS 接管 owner；
-/// 第二个实例在启动期显式拒绝（比静默覆盖 skip 集合安全）。释放按 owner 精确匹配。
-static DNS_SKIP_OWNER: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 /// 一个 owner 的 OS 路由 claim。
 struct RouteClaim {
@@ -1350,45 +1388,20 @@ fn release_route_owner(owner: &str) {
     ROUTE_CLAIMS.lock().retain(|claim| claim.owner != owner);
 }
 
-fn claim_dns_skip_owner(owner: &str) -> Result<()> {
-    let mut active = DNS_SKIP_OWNER.lock();
-    if let Some(current) = active.as_ref() {
-        if current != owner {
-            return Err(TunError::InvalidConfig(format!(
-                "multiple TUN DNS takeover instances are not supported \
-                 (active owner={current}, requested={owner})"
-            )));
-        }
-    }
-    *active = Some(owner.to_string());
-    Ok(())
-}
-
-/// 按 owner 精确释放：不是当前 owner（stale close）则 no-op，返回是否释放成功。
-fn release_dns_skip_owner(owner: &str) -> bool {
-    let mut active = DNS_SKIP_OWNER.lock();
-    if active.as_deref() == Some(owner) {
-        *active = None;
-        true
-    } else {
-        false
-    }
-}
-
-fn record_dirty_dns(owner: &str, plan: &DnsPlan) {
+fn record_dirty_dns(owner: &str, generation: Option<u64>, plan: &DnsPlan) {
     let mut q = DIRTY_DNS.lock();
-    if !q.iter().any(|(o, p)| o == owner && p == plan) {
-        q.push((owner.to_string(), plan.clone()));
+    if !q.iter().any(|(o, g, p)| o == owner && *g == generation && p == plan) {
+        q.push((owner.to_string(), generation, plan.clone()));
     }
 }
 
-fn take_dirty_dns_owned() -> Vec<(String, DnsPlan)> {
+fn take_dirty_dns_owned() -> Vec<(String, Option<u64>, DnsPlan)> {
     std::mem::take(&mut *DIRTY_DNS.lock())
 }
 
 #[cfg(test)]
 fn take_dirty_dns() -> Vec<DnsPlan> {
-    take_dirty_dns_owned().into_iter().map(|(_, plan)| plan).collect()
+    take_dirty_dns_owned().into_iter().map(|(_, _, plan)| plan).collect()
 }
 
 /// 重试清理 dirty DNS 计划（GH #187；默认执行器）。成功项移除，失败项保留并上报。
@@ -1403,9 +1416,8 @@ fn retry_dirty_dns_with(dns: Option<&dyn DnsExecutor>) -> std::io::Result<()> {
         return Ok(());
     }
     let mut remaining = Vec::new();
-    let mut cleaned_owners: Vec<String> = Vec::new();
     let mut errors = Vec::new();
-    for (owner, plan) in pending {
+    for (owner, generation, plan) in pending {
         let result = match dns {
             Some(exec) => exec.rollback_exec(&plan),
             None => Err(std::io::Error::other(format!(
@@ -1415,28 +1427,28 @@ fn retry_dirty_dns_with(dns: Option<&dyn DnsExecutor>) -> std::io::Result<()> {
         };
         if let Err(e) = result {
             errors.push(format!("{}: {e}", plan.interface));
-            if !remaining.iter().any(|(o, p): &(String, DnsPlan)| o == &owner && p == &plan) {
-                remaining.push((owner, plan));
+            if !remaining.iter().any(|(o, g, p): &(String, Option<u64>, DnsPlan)| {
+                o == &owner && *g == generation && p == &plan
+            }) {
+                remaining.push((owner, generation, plan));
             }
-        } else if !cleaned_owners.contains(&owner) {
-            cleaned_owners.push(owner);
+        } else {
+            // 清理成功：确认系统 DNS 已不再指向 TUN，只释放本 owner 的该世代 lease/claim。
+            if let Some(generation) = generation {
+                release_dns_skip_lease(&owner, generation);
+            }
+            release_route_owner(&owner);
         }
     }
     if !remaining.is_empty() {
         let mut q = DIRTY_DNS.lock();
         for item in remaining {
-            if !q.iter().any(|(o, p)| o == &item.0 && p == &item.1) {
+            if !q.iter().any(|(o, g, p)| o == &item.0 && *g == item.1 && p == &item.2) {
                 q.push(item);
             }
         }
     }
     if errors.is_empty() {
-        // 清理成功：系统 DNS 已不再指向 TUN，释放保护与 owner（只释放本次清掉的）。
-        skip_dns_servers(&[]);
-        for owner in cleaned_owners {
-            release_dns_skip_owner(&owner);
-            release_route_owner(&owner);
-        }
         Ok(())
     } else {
         Err(std::io::Error::other(format!("DNS cleanup retry failed: {}", errors.join("; "))))
@@ -1503,7 +1515,7 @@ fn apply_changes_exec_for_owner(
         let (result, dirty) = dx.apply_exec_tracked(plan);
         if let Err(e) = result {
             if dirty {
-                record_dirty_dns(owner.unwrap_or(""), plan);
+                record_dirty_dns(owner.unwrap_or(""), applied.dns_skip_generation, plan);
             }
             return Err(rollback_routes_after_failure(&applied.routes, routes, e));
         }
@@ -1589,13 +1601,23 @@ pub fn revert_changes_exec(
 /// 地址归设备、不归计划，且没配路由/DNS 时本函数根本不会被调用。
 pub(crate) fn revert(applied: &AppliedSystemChanges, owner: &str) {
     let (routes, dns) = default_executors();
+    revert_with_executors(applied, owner, routes.as_deref(), dns.as_deref());
+}
+
+/// [`revert`] 的可注入执行器核（测试钉 owner/世代释放语义）。
+fn revert_with_executors(
+    applied: &AppliedSystemChanges,
+    owner: &str,
+    routes: Option<&dyn RouteExecutor>,
+    dns: Option<&dyn DnsExecutor>,
+) {
     let mut dns_ok = applied.dns.is_none();
     if let Some(plan) = &applied.dns {
-        match dns.as_deref() {
+        match dns {
             Some(dx) => match dx.rollback_exec(plan) {
                 Ok(()) => dns_ok = true,
                 Err(e) => {
-                    record_dirty_dns(owner, plan);
+                    record_dirty_dns(owner, applied.dns_skip_generation, plan);
                     crate::TUN_LOG.error(format!(
                         "tun system DNS revert FAILED; keeping DNS skip set until cleanup succeeds \
                          error={e}"
@@ -1613,7 +1635,7 @@ pub(crate) fn revert(applied: &AppliedSystemChanges, owner: &str) {
     }
     let mut route_ok = applied.routes.is_none();
     if let Some(plan) = &applied.routes {
-        match routes.as_deref() {
+        match routes {
             Some(rx) => match rx.rollback_exec(plan) {
                 Ok(()) => route_ok = true,
                 Err(e) => crate::TUN_LOG.error(format!(
@@ -1626,10 +1648,10 @@ pub(crate) fn revert(applied: &AppliedSystemChanges, owner: &str) {
             )),
         }
     }
-    // GH #185/#713：按 owner 精确释放——stale close 不得清掉另一 owner 的
-    // skip/claim；回滚失败时保留本 owner 的保护。
-    if dns_ok && applied.dns.is_some() && release_dns_skip_owner(owner) {
-        skip_dns_servers(&[]);
+    // GH #185/#713：按 owner+generation 精确释放——stale close 不得清掉另一
+    // owner/新世代的 lease（并集重算）；回滚失败时保留本 owner 的保护。
+    if dns_ok && let Some(generation) = applied.dns_skip_generation {
+        release_dns_skip_lease(owner, generation);
     }
     if route_ok {
         release_route_owner(owner);
@@ -2321,10 +2343,11 @@ mod tests {
     /// （`xray-transport/src/dns_skip.rs` TEST_LOCK 同款先例）。
     static DNS_SKIP_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-    /// 测试退出即清集合，防串扰同进程其他用例。
+    /// 测试退出即清集合/租约，防串扰同进程其他用例。
     struct SkipClear;
     impl Drop for SkipClear {
         fn drop(&mut self) {
+            DNS_SKIP_LEASES.lock().clear();
             skip_dns_servers(&[]);
         }
     }
@@ -2345,6 +2368,7 @@ mod tests {
                     servers: servers.iter().map(|s| s.parse().unwrap()).collect(),
                 },
             }),
+            dns_skip_generation: None,
         }
     }
 
@@ -2356,13 +2380,15 @@ mod tests {
         let _clear = SkipClear;
         assert!(!skip_hits("1.1.1.1"));
 
-        register_dns_skip(&windows_dns_applied(&["1.1.1.1", "::ffff:203.0.113.53"]));
+        let generation =
+            register_dns_skip(&windows_dns_applied(&["1.1.1.1", "::ffff:203.0.113.53"]))
+                .expect("DNS plan must register lease");
         assert!(skip_hits("1.1.1.1"));
         assert!(skip_hits("203.0.113.53"), "v4-mapped 声明命中纯 v4 目标");
         assert!(!skip_hits("8.8.8.8"));
 
-        // revert 的清除语义（Go Close tun_windows.go:360）。
-        skip_dns_servers(&[]);
+        // revert 只释放本 owner 世代（并集重算为空）。
+        assert!(release_dns_skip_lease("test-owner", generation));
         assert!(!skip_hits("1.1.1.1"));
     }
 
@@ -2372,14 +2398,18 @@ mod tests {
         let _g = DNS_SKIP_TEST_LOCK.lock();
         let _clear = SkipClear;
 
-        register_dns_skip(&windows_dns_applied(&["1.1.1.1"]));
+        let old = register_dns_skip(&windows_dns_applied(&["1.1.1.1"])).expect("lease");
         register_dns_skip(&windows_dns_applied(&["1.1.1.1"]));
         assert!(skip_hits("1.1.1.1"), "两次同配置启动仍命中");
 
-        // 换一组（模拟重启换了 dns 配置）：旧条目不得残留。
-        register_dns_skip(&windows_dns_applied(&["8.8.8.8"]));
+        // 换一组（模拟重启换了 dns 配置）：同一 owner 旧代被替换，旧条目不得残留；
+        // stale 世代释放不得清掉新代。
+        let new = register_dns_skip(&windows_dns_applied(&["8.8.8.8"])).expect("lease");
         assert!(skip_hits("8.8.8.8"));
         assert!(!skip_hits("1.1.1.1"), "上一轮的服务器必须已被替换掉");
+        assert!(!release_dns_skip_lease("test-owner", old), "stale generation no-op");
+        assert!(skip_hits("8.8.8.8"), "stale release must keep replacement lease");
+        assert!(release_dns_skip_lease("test-owner", new));
     }
 
     /// 未接管 DNS（无 DNS 计划）→ 零调用：既有集合原样保留（Go `if len(dns) > 0`）。
@@ -2389,7 +2419,7 @@ mod tests {
         let _clear = SkipClear;
 
         skip_dns_servers(&["203.0.113.53".parse().unwrap()]);
-        register_dns_skip(&AppliedSystemChanges {
+        let registered = register_dns_skip(&AppliedSystemChanges {
             routes: Some(RoutePlan {
                 platform: Platform::Windows,
                 interface_index: 7,
@@ -2398,7 +2428,9 @@ mod tests {
                 outbound_interface: None,
             }),
             dns: None,
+            dns_skip_generation: None,
         });
+        assert_eq!(registered, None, "无 DNS 计划不得登记/改动 skip");
         assert!(skip_hits("203.0.113.53"), "无 DNS 计划时不得清空/改动集合");
         assert!(!skip_hits("1.1.1.1"));
     }
@@ -2409,7 +2441,7 @@ mod tests {
         let _g = DNS_SKIP_TEST_LOCK.lock();
         let _clear = SkipClear;
 
-        register_dns_skip(&AppliedSystemChanges {
+        let generation = register_dns_skip(&AppliedSystemChanges {
             routes: None,
             dns: Some(DnsPlan {
                 platform: Platform::Linux,
@@ -2419,8 +2451,11 @@ mod tests {
                     dns: "192.168.100.2".parse().unwrap(),
                 },
             }),
-        });
+            dns_skip_generation: None,
+        })
+        .expect("lease");
         assert!(skip_hits("192.168.100.2"));
+        assert!(release_dns_skip_lease("test-owner", generation));
         assert!(!skip_hits("192.168.100.1"), "源地址不是解析器指向");
     }
 
@@ -2760,6 +2795,7 @@ mod tests {
                 outbound_interface: None,
             }),
             dns: Some(linux_takeover_plan()),
+            dns_skip_generation: None,
         }
     }
 
@@ -2834,6 +2870,7 @@ mod tests {
                 outbound_interface: None,
             }),
             dns: None,
+            dns_skip_generation: None,
         };
         let covered = dns_covered_prefixes(&options, Some(&applied));
         assert_eq!(covered.len(), 3, "{covered:?}");
@@ -2884,6 +2921,8 @@ mod tests {
 
     #[test]
     fn tun_only_dns_keeps_shared_servers_and_tun_owned_ones() {
+        let _g = DNS_SKIP_TEST_LOCK.lock();
+        let _clear = SkipClear;
         use netinfo::{AdapterDnsState, tun_only_dns};
         let tun = 100u64;
         let servers = vec![
@@ -2929,6 +2968,12 @@ mod tests {
         )
         .expect("candidates");
         assert_eq!(cfg, vec!["10.0.0.2".parse::<IpAddr>().unwrap()]);
+        // 共享 DNS 保留可经物理接口访问（不进 skip）；TUN-only 进 skip。
+        let filtered = tun_only_dns(tun, &servers, &adapters);
+        let _gen = register_dns_skip_lease("tun-shared", &filtered);
+        assert!(!skip_hits("192.168.1.1"), "shared DNS must not be skipped");
+        assert!(skip_hits("10.0.0.2"), "TUN-only DNS must be skipped");
+        assert!(skip_hits("172.16.0.2"), "down/gateway-less adapter DNS is TUN-only");
     }
 
     #[test]
@@ -3056,7 +3101,11 @@ mod tests {
                 dns: "10.0.0.2".parse().unwrap(),
             },
         };
-        let applied = AppliedSystemChanges { routes: None, dns: Some(plan.clone()) };
+        let applied = AppliedSystemChanges {
+            routes: None,
+            dns: Some(plan.clone()),
+            dns_skip_generation: None,
+        };
         let ex = FlakyRevertDns { rollbacks: std::sync::atomic::AtomicUsize::new(0) };
         let err = apply_changes_exec(&applied, None, Some(&ex))
             .expect_err("partial apply + failed rollback")
@@ -3066,10 +3115,10 @@ mod tests {
             "retain original apply error: {err}"
         );
         assert!(err.contains("rollback failed"), "retain first revert failure: {err}");
-        assert!(DIRTY_DNS.lock().iter().any(|(_, p)| p == &plan), "dirty plan must be recorded");
+        assert!(DIRTY_DNS.lock().iter().any(|(_, _, p)| p == &plan), "dirty plan must be recorded");
         retry_dirty_dns_with(Some(&ex)).expect("second revert succeeds");
         assert!(
-            !DIRTY_DNS.lock().iter().any(|(_, p)| p == &plan),
+            !DIRTY_DNS.lock().iter().any(|(_, _, p)| p == &plan),
             "dirty plan cleared after success"
         );
         assert_eq!(ex.rollbacks.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -3077,23 +3126,39 @@ mod tests {
         while !take_dirty_dns().is_empty() {}
     }
 
-    /// GH #185 多实例：skip 集合单 owner；第二 owner 启动期显式拒绝，释放后可再占用。
+    /// GH #185 G5/G0：多 owner lease 并集；释放/刷新只动本 owner 世代，stale 世代 no-op。
     #[test]
-    fn dns_skip_owner_rejects_second_active_instance() {
+    fn dns_skip_leases_union_owners_and_release_only_own_generation() {
         let _g = DNS_SKIP_TEST_LOCK.lock();
-        release_dns_skip_owner("tun-a");
-        claim_dns_skip_owner("tun-a").expect("first owner");
-        claim_dns_skip_owner("tun-a").expect("same owner idempotent");
-        let err = claim_dns_skip_owner("tun-b").expect_err("second owner rejected");
-        assert!(err.to_string().contains("multiple TUN DNS takeover"), "{err}");
-        // GH #713：stale owner 释放不得清掉当前 owner。
-        assert!(!release_dns_skip_owner("tun-b"), "stale owner release must be a no-op");
-        assert!(claim_dns_skip_owner("tun-b").is_err(), "A still owns DNS takeover");
-        assert!(release_dns_skip_owner("tun-a"));
-        claim_dns_skip_owner("tun-b").expect("owner released");
-        assert!(!release_dns_skip_owner("tun-a"), "stale A release cannot clear B");
-        assert!(claim_dns_skip_owner("tun-a").is_err(), "B still owns DNS takeover");
-        assert!(release_dns_skip_owner("tun-b"));
+        let _clear = SkipClear;
+        let a1 = register_dns_skip_lease("tun-a", &["10.0.0.2".parse().unwrap()]);
+        let b1 = register_dns_skip_lease(
+            "tun-b",
+            &["10.0.0.3".parse().unwrap(), "10.0.0.4".parse().unwrap()],
+        );
+        assert!(skip_hits("10.0.0.2") && skip_hits("10.0.0.3") && skip_hits("10.0.0.4"));
+
+        // 同 owner 新代替换旧代；其他 owner 不受影响。
+        let a2 = register_dns_skip_lease("tun-a", &["10.0.0.9".parse().unwrap()]);
+        assert!(!skip_hits("10.0.0.2"), "A 旧代被替换");
+        assert!(skip_hits("10.0.0.9") && skip_hits("10.0.0.3"));
+
+        // stale 世代刷新/释放均 no-op，不清掉替换后的新代。
+        assert!(!update_dns_skip_lease("tun-a", a1, &["10.0.0.8".parse().unwrap()]));
+        assert!(!skip_hits("10.0.0.8"));
+        assert!(!release_dns_skip_lease("tun-a", a1));
+        assert!(skip_hits("10.0.0.9"));
+
+        // 当前世代刷新只改本 owner。
+        assert!(update_dns_skip_lease("tun-a", a2, &["10.0.0.10".parse().unwrap()]));
+        assert!(!skip_hits("10.0.0.9") && skip_hits("10.0.0.10") && skip_hits("10.0.0.3"));
+
+        // 关闭 A 只清 A；B 仍保护。关闭 B 才清空。
+        assert!(release_dns_skip_lease("tun-a", a2));
+        assert!(!skip_hits("10.0.0.10"));
+        assert!(skip_hits("10.0.0.3") && skip_hits("10.0.0.4"), "B lease must survive A close");
+        assert!(release_dns_skip_lease("tun-b", b1));
+        assert!(!skip_hits("10.0.0.3") && !skip_hits("10.0.0.4"));
     }
 
     fn route_plan(entries: &[(&str, u8)]) -> RoutePlan {
@@ -3118,11 +3183,11 @@ mod tests {
     fn route_claim_conflict_fails_before_mutation_and_rollback_preserves_owner() {
         let _g = DNS_SKIP_TEST_LOCK.lock();
         ROUTE_CLAIMS.lock().clear();
-        release_dns_skip_owner("owner-a");
-        release_dns_skip_owner("owner-b");
-
-        let applied_a =
-            AppliedSystemChanges { routes: Some(route_plan(&[("10.0.0.0", 8)])), dns: None };
+        let mut applied_a = AppliedSystemChanges {
+            routes: Some(route_plan(&[("10.0.0.0", 8)])),
+            dns: None,
+            dns_skip_generation: None,
+        };
         struct CountingRoutes(std::sync::Arc<std::sync::atomic::AtomicUsize>);
         impl RouteExecutor for CountingRoutes {
             fn apply(&self, _plan: &RoutePlan) -> Vec<Cmd> {
@@ -3134,17 +3199,19 @@ mod tests {
                 Vec::new()
             }
         }
-        claim_prepared_owner("owner-a", &applied_a, false).expect("A route claim");
+        claim_prepared_owner("owner-a", &applied_a).expect("A route claim");
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rx = CountingRoutes(std::sync::Arc::clone(&calls));
-        apply_claimed_changes(&applied_a, "owner-a", false, None, Vec::new(), Some(&rx), None)
-            .expect("A applies");
+        apply_claimed_changes(&mut applied_a, "owner-a", None, Some(&rx), None).expect("A applies");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // B 与 A 重叠：在 claim 阶段拒绝（未触达任何执行器）。
-        let applied_b =
-            AppliedSystemChanges { routes: Some(route_plan(&[("10.1.0.0", 16)])), dns: None };
-        let err = claim_prepared_owner("owner-b", &applied_b, false)
+        let applied_b = AppliedSystemChanges {
+            routes: Some(route_plan(&[("10.1.0.0", 16)])),
+            dns: None,
+            dns_skip_generation: None,
+        };
+        let err = claim_prepared_owner("owner-b", &applied_b)
             .expect_err("overlapping route claim must be rejected");
         assert!(err.to_string().contains("conflicting TUN system route claim"), "{err}");
         assert_eq!(
@@ -3158,23 +3225,15 @@ mod tests {
         );
 
         // B 改互不重叠前缀 + DNS 失败 → 干净回滚后只释放 B 的 claim，A 仍受保护。
-        let applied_c = AppliedSystemChanges {
+        let mut applied_c = AppliedSystemChanges {
             routes: Some(route_plan(&[("192.168.0.0", 16)])),
             dns: Some(linux_takeover_plan()),
+            dns_skip_generation: None,
         };
-        claim_prepared_owner("owner-b", &applied_c, true).expect("disjoint B claim");
+        claim_prepared_owner("owner-b", &applied_c).expect("disjoint B claim");
         let ex = OkRoutesBadDns;
         assert!(
-            apply_claimed_changes(
-                &applied_c,
-                "owner-b",
-                true,
-                None,
-                Vec::new(),
-                Some(&ex),
-                Some(&ex),
-            )
-            .is_err(),
+            apply_claimed_changes(&mut applied_c, "owner-b", None, Some(&ex), Some(&ex)).is_err(),
             "DNS failure rolls back B"
         );
         assert!(
@@ -3196,6 +3255,74 @@ mod tests {
             claim_route_owner("owner-e", &[(IpAddr::V4(Ipv4Addr::new(10, 8, 0, 0)), 16)]).is_ok()
         );
         ROUTE_CLAIMS.lock().clear();
-        release_dns_skip_owner("owner-b");
+    }
+
+    /// GH #185：部分应用后回滚失败（dirty）保留本 owner lease；重试清理成功后只
+    /// 释放本 owner，其他 owner 的 skip 保护仍在。
+    #[test]
+    fn dirty_dns_retry_releases_only_own_lease() {
+        let _g = DNS_SKIP_TEST_LOCK.lock();
+        let _clear = SkipClear;
+        while !take_dirty_dns().is_empty() {}
+        let other = register_dns_skip_lease("owner-b", &["10.9.9.9".parse().unwrap()]);
+        let mut applied = windows_dns_applied(&["10.0.0.2"]);
+        claim_prepared_owner("owner-a", &applied).expect("claim");
+        let ex = FlakyRevertDns { rollbacks: std::sync::atomic::AtomicUsize::new(0) };
+        let err = apply_claimed_changes(
+            &mut applied,
+            "owner-a",
+            Some(&["10.0.0.2".parse().unwrap()]),
+            None,
+            Some(&ex),
+        )
+        .expect_err("partial apply + failed rollback");
+        assert!(err.to_string().contains("apply failed after partial write"), "{err}");
+        assert!(applied.dns_skip_generation.is_some(), "generation recorded");
+        assert!(
+            skip_hits("10.0.0.2") && skip_hits("10.9.9.9"),
+            "dirty keeps own lease; other intact"
+        );
+
+        retry_dirty_dns_with(Some(&ex)).expect("second revert succeeds");
+        assert!(!skip_hits("10.0.0.2"), "owner-a lease released after clean retry");
+        assert!(skip_hits("10.9.9.9"), "owner-b lease must survive owner-a cleanup");
+        assert!(release_dns_skip_lease("owner-b", other));
+        while !take_dirty_dns().is_empty() {}
+    }
+
+    /// GH #185：revert 成功只释放本 owner 的世代（其他 owner/stale 世代留存）；
+    /// DNS 回滚失败时保留保护（不把 fail-closed 变成放行）。
+    #[test]
+    fn revert_releases_only_own_owner_and_keeps_protection_on_failure() {
+        let _g = DNS_SKIP_TEST_LOCK.lock();
+        let _clear = SkipClear;
+        while !take_dirty_dns().is_empty() {}
+
+        let mut applied_a = windows_dns_applied(&["10.0.0.2"]);
+        let gen_a = register_dns_skip_lease("owner-a", &["10.0.0.2".parse().unwrap()]);
+        applied_a.dns_skip_generation = Some(gen_a);
+        let gen_b = register_dns_skip_lease("owner-b", &["10.9.9.9".parse().unwrap()]);
+
+        // DNS 回滚失败：保留本 owner 保护（dirty 留待重试），其他 owner 不扰动。
+        revert_with_executors(&applied_a, "owner-a", None, Some(&BothRollbacksBad));
+        assert!(skip_hits("10.0.0.2") && skip_hits("10.9.9.9"));
+        assert!(DIRTY_DNS.lock().iter().any(|(o, g, _)| o == "owner-a" && *g == Some(gen_a)));
+
+        // 同 owner 新世代替换；旧 applied 的成功 revert 不得清掉新世代。
+        let gen_a2 = register_dns_skip_lease("owner-a", &["10.0.0.3".parse().unwrap()]);
+        revert_with_executors(&applied_a, "owner-a", None, Some(&OkRoutesBadDns));
+        assert!(!skip_hits("10.0.0.2"));
+        assert!(skip_hits("10.0.0.3"), "stale close must not clear replacement generation");
+        assert!(skip_hits("10.9.9.9"));
+
+        // 当前世代成功 revert：只清 A，B 仍在保护。
+        let mut applied_a2 = applied_a;
+        applied_a2.dns_skip_generation = Some(gen_a2);
+        revert_with_executors(&applied_a2, "owner-a", None, Some(&OkRoutesBadDns));
+        assert!(!skip_hits("10.0.0.3"));
+        assert!(skip_hits("10.9.9.9"), "other owner must survive A revert");
+        assert!(release_dns_skip_lease("owner-b", gen_b));
+
+        while !take_dirty_dns().is_empty() {}
     }
 }

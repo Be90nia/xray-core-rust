@@ -140,12 +140,23 @@ impl Drop for PendingSlot {
 
 impl UdpChannel {
     /// 绑定长期 socket 并启动唯一收包循环。
-    async fn bind(is_ipv6: bool) -> Result<Self, DnsError> {
-        let local = if is_ipv6 { "[::]:0" } else { "0.0.0.0:0" };
+    async fn bind(is_ipv6: bool, dest: SocketAddr) -> Result<Self, DnsError> {
+        let local = SocketAddr::new(
+            if is_ipv6 {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            },
+            0,
+        );
+        // 走系统拨号 UDP 路径（Go DefaultSystemDialer UDP 分支）：controllers
+        // 绑物理接口；resolveOnOwn 激活时无显式作用域也能拿到实例策略。
         let sock = Arc::new(
-            xray_transport::udp::bind_udp_no_connreset(local)
-                .await
-                .map_err(|e| DnsError::WireFormat(format!("udp bind: {e}")))?,
+            xray_transport::system_dialer::with_resolve_on_own_policy(
+                xray_transport::system_dialer::dial_udp_packet_conn(local, dest),
+            )
+            .await
+            .map_err(|e| DnsError::WireFormat(format!("udp bind: {e}")))?,
         );
         let pending = Arc::new(Mutex::new(PendingMap::default()));
         let close = Arc::new(Notify::new());
@@ -327,7 +338,7 @@ impl UdpNameServer {
                 return Ok(Arc::clone(ch));
             }
         }
-        let ch = Arc::new(UdpChannel::bind(addr.is_ipv6()).await?);
+        let ch = Arc::new(UdpChannel::bind(addr.is_ipv6(), addr).await?);
         self.bind_count.fetch_add(1, Ordering::Relaxed);
         *slot = Some(Arc::clone(&ch));
         Ok(ch)
@@ -743,7 +754,7 @@ mod tests {
     /// waiter，也不摘掉 pending 条目（否则冒充包会顺手挤掉真应答）。
     #[tokio::test]
     async fn udp_channel_rejects_response_from_unexpected_source() {
-        let ch = UdpChannel::bind(false).await.unwrap();
+        let ch = UdpChannel::bind(false, "127.0.0.1:53".parse().unwrap()).await.unwrap();
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         // 通道 socket 绑在通配地址上：发包用 loopback + 该端口。
@@ -821,7 +832,7 @@ mod tests {
     /// 且死通道不再接受新登记。
     #[tokio::test]
     async fn dead_channel_fails_inflight_request_explicitly() {
-        let ch = UdpChannel::bind(false).await.unwrap();
+        let ch = UdpChannel::bind(false, "127.0.0.1:53".parse().unwrap()).await.unwrap();
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = upstream.local_addr().unwrap();
         let (_slot, rx) = ch.register(0x4321, peer).unwrap();

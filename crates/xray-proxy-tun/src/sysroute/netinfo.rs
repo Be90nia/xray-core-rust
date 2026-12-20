@@ -9,8 +9,6 @@
 use std::net::IpAddr;
 
 use xray_common::net::interface::Interface;
-#[cfg(target_os = "windows")]
-use xray_transport::dns_skip::skip_dns_servers;
 
 use super::Platform;
 
@@ -220,7 +218,7 @@ pub(crate) fn tun_only_dns(
         .collect()
 }
 
-fn unmap_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn unmap_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 => v4,
@@ -246,7 +244,7 @@ pub(crate) fn luid_from_interface_index(index: u32) -> Result<u64, String> {
 }
 
 /// TUN 运行期 DNS skip 刷新任务（GH #185）：每 5 秒按当前物理接口 DNS 重算
-/// `tunOnlyDNS` 并整体替换进程 skip 集合；停机停任务（托管 scope）。
+/// `tunOnlyDNS` 并更新本 owner 的 lease（并集重算，不碰其他 owner）；停机停任务。
 #[cfg(target_os = "windows")]
 pub(crate) struct DnsSkipRefresh {
     scope: xray_frame::scope::ComponentScope,
@@ -268,9 +266,10 @@ impl DnsSkipRefresh {
     }
 }
 
-/// 重算一次 TUN-only DNS 并整体替换 skip 集合（枚举失败沿用旧集合，不静默清空）。
+/// 重算一次 TUN-only DNS 并更新本 owner 世代（枚举失败沿用旧 lease，不静默清空；
+/// stale 世代 no-op）。
 #[cfg(target_os = "windows")]
-fn refresh_dns_skip_now(tun_luid: u64, servers: &[IpAddr]) {
+fn refresh_dns_skip_now(owner: &str, generation: u64, tun_luid: u64, servers: &[IpAddr]) {
     match windows_adapters() {
         Ok(adapters) => {
             let states: Vec<AdapterDnsState> = adapters
@@ -282,7 +281,11 @@ fn refresh_dns_skip_now(tun_luid: u64, servers: &[IpAddr]) {
                     dns: a.dns.clone(),
                 })
                 .collect();
-            skip_dns_servers(&tun_only_dns(tun_luid, servers, &states));
+            super::update_dns_skip_lease(
+                owner,
+                generation,
+                &tun_only_dns(tun_luid, servers, &states),
+            );
         },
         Err(e) => {
             crate::TUN_LOG.warn(format!(
@@ -295,6 +298,8 @@ fn refresh_dns_skip_now(tun_luid: u64, servers: &[IpAddr]) {
 /// 启动 Windows DNS skip 刷新任务并立即重算一次；`servers` 为空则无任务。
 #[cfg(target_os = "windows")]
 pub(crate) fn start_dns_skip_refresh(
+    owner: &str,
+    generation: u64,
     tag: &str,
     tun_index: u32,
     servers: &[IpAddr],
@@ -303,7 +308,8 @@ pub(crate) fn start_dns_skip_refresh(
         return Ok(None);
     }
     let tun_luid = luid_from_interface_index(tun_index)?;
-    refresh_dns_skip_now(tun_luid, servers);
+    refresh_dns_skip_now(owner, generation, tun_luid, servers);
+    let owner = owner.to_string();
     let servers = servers.to_vec();
     let scope = xray_frame::scope::ComponentScope::new(format!("tun-dns-skip:{tag}"));
     let weak = scope.downgrade();
@@ -319,7 +325,7 @@ pub(crate) fn start_dns_skip_refresh(
                 },
                 _ = interval.tick() => {
                     if *stop_rx.borrow() { break; }
-                    refresh_dns_skip_now(tun_luid, &servers);
+                    refresh_dns_skip_now(&owner, generation, tun_luid, &servers);
                 },
             }
         }
