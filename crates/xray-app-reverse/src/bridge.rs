@@ -287,6 +287,8 @@ impl BridgeWorkerPool {
 /// - `Start`/`Close`：启停 monitor 周期任务
 pub struct RuntimeBridge {
     dispatcher: std::sync::Arc<dyn LinkDispatch>,
+    /// 所属 Instance 的 XUDP 管理器（GH #710；None = worker 各自私有表）。
+    xudp_manager: Option<std::sync::Arc<xray_mux::session::XUDPManager>>,
     tag: String,
     domain: String,
     workers: std::sync::Arc<parking_lot::Mutex<BridgeWorkerPool>>,
@@ -307,6 +309,7 @@ impl RuntimeBridge {
         validate_bridge_config(config)?;
         Ok(Self {
             dispatcher,
+            xudp_manager: None,
             tag: config.tag.clone(),
             domain: config.domain.clone(),
             workers: std::sync::Arc::new(parking_lot::Mutex::new(BridgeWorkerPool::default())),
@@ -315,12 +318,23 @@ impl RuntimeBridge {
         })
     }
 
+    /// GH #710：注入所属 Instance 的 XUDP 管理器（本 bridge 建的每个 worker 共用）。
+    #[must_use]
+    pub fn with_xudp_manager(
+        mut self,
+        manager: Option<std::sync::Arc<xray_mux::session::XUDPManager>>,
+    ) -> Self {
+        self.xudp_manager = manager;
+        self
+    }
+
     /// monitor 一轮（Go `Bridge.monitor`，bridge.go:68-91）。
     async fn monitor_step(
         dispatcher: &std::sync::Arc<dyn LinkDispatch>,
         domain: &str,
         tag: &str,
         workers: &std::sync::Arc<parking_lot::Mutex<BridgeWorkerPool>>,
+        xudp_manager: Option<std::sync::Arc<xray_mux::session::XUDPManager>>,
     ) -> Result<(), ReverseError> {
         // cleanup（bridge.go:49-66）：非 active 移入保留集，不在此处销毁。
         // Go 对 Closed worker 调 Timer.SetTimeout(0)——terminate=worker.Close 已
@@ -336,7 +350,14 @@ impl RuntimeBridge {
         }
 
         if should_create_bridge_worker(num_worker as usize, num_connections) {
-            match BridgeWorker::new(domain, tag, std::sync::Arc::clone(dispatcher)).await {
+            match BridgeWorker::new_with_xudp_manager(
+                domain,
+                tag,
+                std::sync::Arc::clone(dispatcher),
+                xudp_manager,
+            )
+            .await
+            {
                 Ok(w) => workers.lock().active.push(w),
                 Err(e) => {
                     // Go bridge.go:83-86：LogWarning + return nil（不中断 monitor）
@@ -361,12 +382,22 @@ impl Bridge for RuntimeBridge {
         let domain = self.domain.clone();
         let tag = self.tag.clone();
         let workers = std::sync::Arc::clone(&self.workers);
+        let xudp_manager = self.xudp_manager.clone();
         // 闸关不可达：内部 scope 无 close 调用（停机走 stop_rx 协作退出）。
         self.fx
             .spawn_tracked(async move {
                 loop {
                     // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
-                    if Self::monitor_step(&dispatcher, &domain, &tag, &workers).await.is_err() {
+                    if Self::monitor_step(
+                        &dispatcher,
+                        &domain,
+                        &tag,
+                        &workers,
+                        xudp_manager.clone(),
+                    )
+                    .await
+                    .is_err()
+                    {
                         break;
                     }
                     tokio::select! {
@@ -705,9 +736,15 @@ mod drain_retention_tests {
         drop(worker);
 
         // 一轮 monitor：draining worker 必须进保留集，不被销毁。
-        RuntimeBridge::monitor_step(&dispatcher, "t.example.com", "bridge-tag", &bridge.workers)
-            .await
-            .expect("monitor step");
+        RuntimeBridge::monitor_step(
+            &dispatcher,
+            "t.example.com",
+            "bridge-tag",
+            &bridge.workers,
+            None,
+        )
+        .await
+        .expect("monitor step");
         {
             let pool = bridge.workers.lock();
             assert_eq!(pool.retained.len(), 1, "draining worker 移入保留集");
@@ -757,9 +794,15 @@ mod drain_retention_tests {
             )
             .await;
         }
-        RuntimeBridge::monitor_step(&dispatcher, "t.example.com", "bridge-tag", &bridge.workers)
-            .await
-            .expect("monitor step");
+        RuntimeBridge::monitor_step(
+            &dispatcher,
+            "t.example.com",
+            "bridge-tag",
+            &bridge.workers,
+            None,
+        )
+        .await
+        .expect("monitor step");
         assert!(weak.upgrade().is_none(), "closed+drained worker 最终回收");
     }
 }

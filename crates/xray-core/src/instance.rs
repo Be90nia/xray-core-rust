@@ -99,6 +99,12 @@ pub struct Instance {
     /// 数据源，取自 DnsService 或 essential `DefaultDnsFeature` fallback。
     /// 实例私有——构造/关闭互不影响，不经进程级全局槽。
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    /// 本实例的 system dialer 出站网卡策略（GH #713）：TUN 入站绑定租约与
+    /// outbound handler dispatch 作用域共用的唯一槽；实例私有，跨实例不可见。
+    outbound_iface_policy: xray_transport::system_dialer::OutboundInterfacePolicy,
+    /// 本实例的 XUDP 会话管理器（GH #710）：同实例所有 mux/reverse carrier
+    /// 共享一份（cone-NAT 复用），不同实例互不可见。关闭时封口并中断其条目。
+    xudp_manager: Arc<xray_mux::session::XUDPManager>,
 }
 
 impl Instance {
@@ -119,6 +125,12 @@ impl Instance {
             ))]
             dns_probe_token: None,
             system_dns_client: None,
+            outbound_iface_policy: xray_transport::system_dialer::OutboundInterfacePolicy::new(),
+            xudp_manager: {
+                let mut manager = xray_mux::session::XUDPManager::new();
+                manager.start_cleanup();
+                Arc::new(manager)
+            },
         }
     }
 
@@ -425,15 +437,31 @@ impl Instance {
         self.system_dns_client = Some(client);
     }
 
-    /// 本实例的显式拨号上下文（GH #712）：携带本实例的 system DNS 客户端。
+    /// 本实例的出站网卡绑定策略（GH #713）：TUN 入站向它发布本实例的绑定
+    /// 租约，outbound dispatch 作用域携带同一份句柄。
+    #[must_use]
+    pub fn outbound_iface_policy(&self) -> xray_transport::system_dialer::OutboundInterfacePolicy {
+        self.outbound_iface_policy.clone()
+    }
+
+    /// 本实例的 XUDP 会话管理器（GH #710）：同实例多 carrier 共享。
+    #[must_use]
+    pub fn xudp_manager(&self) -> Arc<xray_mux::session::XUDPManager> {
+        Arc::clone(&self.xudp_manager)
+    }
+
+    /// 本实例的显式拨号上下文（GH #712/#713）：携带本实例的 system DNS 客户端
+    /// 与出站网卡绑定策略。
     ///
     /// 显式 [`DialContext`](xray_transport::system_dialer::DialContext) 的
-    /// dialerProxy 钩子/链由调用方按操作给定（`DialContext::new`）；本入口只
-    /// 绑定实例级 DNS 解析器，供 system dial 经 `dial_system_with_context` 使用。
+    /// dialerProxy 钩子/链由调用方按操作给定（`DialContext::new`）；本入口绑定
+    /// 实例级 DNS 解析器与出站网卡策略，供 system dial 经
+    /// `dial_system_with_context` 使用。
     #[must_use]
     pub fn dial_context(&self) -> xray_transport::system_dialer::DialContext {
         xray_transport::system_dialer::DialContext::direct()
             .with_dns_client(self.system_dns_client.clone())
+            .with_outbound_iface_policy(Some(self.outbound_iface_policy.clone()))
     }
 
     /// 关闭实例：按注册**逆序**调用所有 feature 的 `close`，聚合所有错误。
@@ -455,10 +483,12 @@ impl Instance {
     /// 调用方改用 [`Self::close_async`]。
     pub fn close(&mut self) -> Result<()> {
         let (was_running, mut result, dns_scopes) = self.begin_close();
-        if !was_running && dns_scopes.iter().all(|scope| scope.in_flight() == 0) {
-            return Ok(());
-        }
         if let Err(err) = drain_dns_scopes_blocking(dns_scopes, DNS_DRAIN_TIMEOUT)
+            && result.is_ok()
+        {
+            result = Err(err);
+        }
+        if let Err(err) = drain_xudp_manager_blocking(Arc::clone(&self.xudp_manager))
             && result.is_ok()
         {
             result = Err(err);
@@ -492,6 +522,9 @@ impl Instance {
         {
             result = Err(err);
         }
+        // GH #710：XUDP 管理器收口（封口已在 begin_close 完成；这里中断条目 I/O
+        // 并 join 清理任务，保证关闭返回时 manager 计数/task 计数回基线）。
+        self.xudp_manager.close().await;
         if was_running {
             release_shared_transports();
         }
@@ -517,6 +550,9 @@ impl Instance {
             target_os = "windows"
         ))]
         release_dns_probe_slot(&mut self.dns_probe_token);
+        // GH #710：先封口本实例 XUDP 管理器（禁新 New 认领，摘出在位条目；
+        // 中断 I/O 与 join 清理任务在异步收口段完成）。
+        self.xudp_manager.seal();
         // GH #712：只释放本实例的 DNS 客户端强引用（其他实例/作用域各持
         // 自己的 Arc，不受影响；本实例的 Arc 不再被关闭后的对象保留）。
         self.system_dns_client = None;
@@ -640,6 +676,46 @@ async fn drain_dns_scopes(scopes: Vec<Arc<FxScope>>, budget: Duration) -> Result
     match first_err {
         Some(err) => Err(err),
         None => Ok(()),
+    }
+}
+
+/// 同步入口的 XUDP 管理器收口（GH #710）：multi-thread runtime 用
+/// `block_in_place` 驱动 `close()`；current_thread 内有待中断条目时报错指向
+/// `close_async`，仅剩清理任务时同步 abort 即可；无 runtime 时建临时 runtime。
+fn drain_xudp_manager_blocking(manager: Arc<xray_mux::session::XUDPManager>) -> Result<()> {
+    if manager.is_closed() && manager.in_flight() == 0 && !manager.has_pending() {
+        return Ok(());
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle)
+            if matches!(handle.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) =>
+        {
+            tokio::task::block_in_place(|| handle.block_on(manager.close()));
+            Ok(())
+        },
+        Ok(_) => {
+            if manager.has_pending() {
+                Err(FeatureError::CloseFailed {
+                    name: "mux xudp",
+                    message:
+                        "pending XUDP entries on current_thread runtime; use Instance::close_async"
+                            .to_string(),
+                })
+            } else {
+                manager.close_sync();
+                Ok(())
+            }
+        },
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(
+                |err| FeatureError::CloseFailed {
+                    name: "mux xudp",
+                    message: format!("cannot build drain runtime: {err}"),
+                },
+            )?;
+            rt.block_on(manager.close());
+            Ok(())
+        },
     }
 }
 
@@ -2352,5 +2428,232 @@ fn ensure_essential_features(inst: &mut Instance) {
     if inst.get_feature::<crate::register::AppStatsFeature>().is_none() {
         tracing::info!("no stats feature configured, injecting real stats manager");
         inst.add_feature(Arc::new(crate::register::AppStatsFeature::new())).ok();
+    }
+}
+
+/// GH #710/#713：Instance 级 XUDP 会话表与出站网卡策略隔离（真实双实例 harness）。
+#[cfg(test)]
+mod instance_isolation_tests {
+    use std::{
+        collections::HashMap,
+        net::Ipv4Addr,
+        sync::{
+            Arc, LazyLock, Once,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use parking_lot::Mutex;
+    use tokio::sync::Mutex as AsyncMutex;
+    use xray_buf::{
+        io::{Reader as IoReader, Writer as IoWriter},
+        pipe,
+        reader::BufferedReader,
+    };
+    use xray_common::net::{
+        address::Address, destination::Destination, network::Network, port::Port,
+    };
+    use xray_mux::{
+        client::Link as MuxLink,
+        frame::FrameMetadata,
+        session::XudpStatus,
+        worker::{DispatchError, Dispatcher, ServerWorker},
+    };
+    use xray_transport::{
+        sockopt::SocketOptions,
+        system_dialer::{
+            DialerController, TUN_OUTBOUND_IFACE, dial_system_with_context,
+            register_dialer_controller,
+        },
+    };
+
+    use super::Instance;
+
+    fn udp_dest() -> Destination {
+        Destination::new(Address::ipv4(Ipv4Addr::new(8, 8, 8, 8)), Port::new(53), Network::UDP)
+    }
+
+    type KeptIo = (Box<dyn IoReader>, Box<dyn IoWriter>);
+
+    /// 记录 dispatch 次数并持有链接两端（防 pump 立即 EOF）。
+    struct RecordingDispatcher {
+        dispatches: Arc<AtomicUsize>,
+        keepers: Arc<Mutex<Vec<KeptIo>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Dispatcher for RecordingDispatcher {
+        async fn dispatch(&self, _dest: Destination) -> Result<MuxLink, DispatchError> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            let (ret_r, ret_w) = pipe::new();
+            let (pay_r, pay_w) = pipe::new();
+            self.keepers.lock().push((Box::new(pay_r), Box::new(ret_w)));
+            Ok(MuxLink { reader: Box::new(ret_r), writer: Box::new(pay_w) })
+        }
+    }
+
+    async fn send_xudp_new(
+        worker: &ServerWorker,
+        gid: [u8; 8],
+        sid: u16,
+        payload: &[u8],
+    ) -> (pipe::Reader, Arc<AsyncMutex<Option<Box<dyn IoWriter>>>>) {
+        let mut meta = FrameMetadata::new_session(sid, udp_dest());
+        meta.set_global_id(gid);
+        let mut wire = meta.to_bytes().expect("meta encode");
+        wire.extend_from_slice(&xray_common::serial::write_uint16(payload.len() as u16));
+        wire.extend_from_slice(payload);
+        let mut reader = BufferedReader::new(xray_buf::io::new_reader(std::io::Cursor::new(wire)));
+        let (carrier_r, carrier_w) = pipe::new();
+        let lw: Arc<AsyncMutex<Option<Box<dyn IoWriter>>>> =
+            Arc::new(AsyncMutex::new(Some(Box::new(carrier_w))));
+        assert!(worker.process_frame(&mut reader, &lw).await.expect("XUDP New frame"));
+        (carrier_r, lw)
+    }
+
+    /// GH #710：两 Instance 同 GlobalID 独立上游；A 内两 carrier 复用 A 的 entry；
+    /// 关闭 A 只封口/清空 A 的 manager，B 仍可用且计数回基线。
+    #[tokio::test]
+    async fn xudp_registry_is_instance_scoped_and_close_isolated() {
+        let mut a = Instance::new();
+        let mut b = Instance::new();
+        let manager_a = a.xudp_manager();
+        let manager_b = b.xudp_manager();
+        assert!(!Arc::ptr_eq(&manager_a, &manager_b), "每 Instance 一份 XUDP 表");
+
+        let dispatches_a = Arc::new(AtomicUsize::new(0));
+        let dispatches_b = Arc::new(AtomicUsize::new(0));
+        let dispatcher_a = Arc::new(RecordingDispatcher {
+            dispatches: Arc::clone(&dispatches_a),
+            keepers: Arc::new(Mutex::new(Vec::new())),
+        });
+        let dispatcher_b = Arc::new(RecordingDispatcher {
+            dispatches: Arc::clone(&dispatches_b),
+            keepers: Arc::new(Mutex::new(Vec::new())),
+        });
+        let gid = [0x91u8; 8];
+        let worker_a1 =
+            ServerWorker::new(dispatcher_a.clone()).with_xudp_manager(Arc::clone(&manager_a));
+        let worker_a2 = ServerWorker::new(dispatcher_a).with_xudp_manager(Arc::clone(&manager_a));
+        let worker_b = ServerWorker::new(dispatcher_b).with_xudp_manager(Arc::clone(&manager_b));
+
+        // A carrier 1：New 建上游。
+        let (_ka1, _lwa1) = send_xudp_new(&worker_a1, gid, 1, b"a-first").await;
+        assert_eq!(dispatches_a.load(Ordering::SeqCst), 1);
+        // A carrier 2：同 GlobalID 命中 A 的 entry → rebind 复用上游，不再 dispatch。
+        let (_ka2, _lwa2) = send_xudp_new(&worker_a2, gid, 2, b"a-rebind").await;
+        assert_eq!(dispatches_a.load(Ordering::SeqCst), 1, "A 内多 carrier 复用 A 的 entry");
+        assert_eq!(manager_a.len().await, 1);
+        // B：同 GlobalID 独立上游（不与 A 串表）。
+        let (_kb, _lwb) = send_xudp_new(&worker_b, gid, 1, b"b-first").await;
+        assert_eq!(dispatches_b.load(Ordering::SeqCst), 1);
+        assert_eq!(manager_b.len().await, 1);
+        let entry_a = manager_a.get(&gid).await.expect("A entry");
+        let entry_b = manager_b.get(&gid).await.expect("B entry");
+        let a_session = entry_a.mux().and_then(|w| w.upgrade()).expect("A session");
+        let b_session = entry_b.mux().and_then(|w| w.upgrade()).expect("B session");
+        assert!(!Arc::ptr_eq(&a_session, &b_session), "A/B 会话/上游互相独立");
+
+        // 关闭 A：A 表封口清空、清理任务归零；B 条目仍 Active 且可继续接新会话。
+        a.close_async().await.expect("close A");
+        assert!(manager_a.is_closed());
+        assert_eq!(manager_a.len().await, 0, "关闭后 A 表为空");
+        assert_eq!(manager_a.in_flight(), 0, "A 清理任务 join 后计数回基线");
+        assert!(!manager_b.is_closed(), "B manager 未被 A 关闭影响");
+        assert_eq!(manager_b.get(&gid).await.expect("B entry alive").status, XudpStatus::Active);
+        let (_kb2, _lwb2) = send_xudp_new(&worker_b, [0x92u8; 8], 2, b"b-after").await;
+        assert_eq!(dispatches_b.load(Ordering::SeqCst), 2, "关闭 A 后 B 仍可建立新上游");
+        assert_eq!(manager_b.len().await, 2);
+
+        // 收尾：B 关闭也回基线。
+        b.close_async().await.expect("close B");
+        assert_eq!(manager_b.len().await, 0);
+        assert_eq!(manager_b.in_flight(), 0);
+    }
+
+    type SeenPorts = Arc<Mutex<HashMap<u16, Option<u32>>>>;
+    static PROBE_SEEN: LazyLock<SeenPorts> = LazyLock::new(|| Arc::new(Mutex::new(HashMap::new())));
+
+    /// 注册记录型 DialerController：记录每个目标端口在 system dial 时看到的
+    /// Instance 策略网卡索引（真实拨号路径，loopback 连接、不绑定 OS 网卡）。
+    fn probe_seen() -> SeenPorts {
+        static REGISTERED: Once = Once::new();
+        REGISTERED.call_once(|| {
+            let controller: DialerController = Arc::new(move |_socket, dest| {
+                let index = TUN_OUTBOUND_IFACE
+                    .try_with(|policy| {
+                        policy
+                            .as_ref()
+                            .and_then(
+                                xray_transport::system_dialer::OutboundInterfacePolicy::current,
+                            )
+                            .map(|binding| binding.index)
+                    })
+                    .ok()
+                    .flatten();
+                PROBE_SEEN.lock().insert(dest.port(), index);
+                Ok(())
+            });
+            let _ = register_dialer_controller(controller);
+        });
+        Arc::clone(&PROBE_SEEN)
+    }
+
+    /// GH #713：两 Instance 的 dial_context 携带各自网卡策略；真实 system dial
+    /// 各看到自己的索引；A 撤销租约/关闭不破坏 B 的绑定。
+    #[tokio::test]
+    async fn outbound_iface_policies_are_instance_scoped_and_close_isolated() {
+        let seen = probe_seen();
+        let mut a = Instance::new();
+        let mut b = Instance::new();
+        let policy_a = a.outbound_iface_policy();
+        let policy_b = b.outbound_iface_policy();
+        let lease_a = policy_a.bind(2, "eth0");
+        let lease_b = policy_b.bind(7, "wlan0");
+
+        let listen_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listen A");
+        let listen_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listen B");
+        let port_a = listen_a.local_addr().unwrap().port();
+        let port_b = listen_b.local_addr().unwrap().port();
+        let sock = SocketOptions::default();
+        let dest_a = Destination::tcp(Address::ipv4(Ipv4Addr::LOCALHOST), Port::new(port_a));
+        let dest_b = Destination::tcp(Address::ipv4(Ipv4Addr::LOCALHOST), Port::new(port_b));
+
+        let ctx_a = a.dial_context();
+        let ctx_b = b.dial_context();
+        let (ra, rb) = tokio::join!(
+            dial_system_with_context(&dest_a, &sock, &ctx_a),
+            dial_system_with_context(&dest_b, &sock, &ctx_b),
+        );
+        drop(ra.expect("dial A"));
+        drop(rb.expect("dial B"));
+        assert_eq!(seen.lock().get(&port_a).copied().flatten(), Some(2), "A 拨号看到索引 2");
+        assert_eq!(seen.lock().get(&port_b).copied().flatten(), Some(7), "B 拨号看到索引 7");
+
+        // A 撤销（TUN 关闭/回滚路径）：A 变无绑定，B 仍 7；A stale revoke 无副作用。
+        assert!(lease_a.revoke());
+        let ctx_a = a.dial_context();
+        let ctx_b = b.dial_context();
+        let (ra, rb) = tokio::join!(
+            dial_system_with_context(&dest_a, &sock, &ctx_a),
+            dial_system_with_context(&dest_b, &sock, &ctx_b),
+        );
+        drop(ra.expect("dial A after revoke"));
+        drop(rb.expect("dial B after A revoke"));
+        assert!(matches!(seen.lock().get(&port_a), Some(None)), "A 撤销后无绑定");
+        assert_eq!(seen.lock().get(&port_b).copied().flatten(), Some(7), "B 绑定不受 A 撤销影响");
+        assert!(!lease_a.revoke(), "stale A revoke no-op");
+        assert_eq!(policy_b.current().map(|b| b.index), Some(7));
+
+        // 关闭 A（Instance 级）不碰 B 的策略/租约。
+        a.close_async().await.expect("close A");
+        assert_eq!(policy_b.current().map(|b| b.index), Some(7));
+        let ctx_b = b.dial_context();
+        let rb = dial_system_with_context(&dest_b, &sock, &ctx_b).await;
+        drop(rb.expect("dial B after close A"));
+        assert_eq!(seen.lock().get(&port_b).copied().flatten(), Some(7));
+
+        assert!(lease_b.revoke());
+        b.close_async().await.expect("close B");
     }
 }

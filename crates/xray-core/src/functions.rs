@@ -46,7 +46,6 @@ use xray_transport::link::Link;
 use crate::{
     Instance,
     inbound::spawn_inbounds,
-    outbound::register_outbounds,
     register::{register_all_features, register_all_transports},
 };
 
@@ -500,12 +499,13 @@ fn prepare_start_dispatched(
     // GH #712：本实例 system dialer DNS 客户端随各 outbound handler 的 dispatch
     // 作用域注入（不写进程级全局槽）。
     let system_dns_client = instance.system_dns_client();
+    let outbound_iface_policy = instance.outbound_iface_policy();
     match external_outbounds {
         None => {
             // DNS service 同步注入出站（bd bqm）：targetStrategy 域名解析经此生效
             // （对应 Go 全局 internet.dnsClient 由 app/dns 初始化）。
             let arm_scopes = instance.arm_scopes();
-            register_outbounds(
+            crate::outbound::register_outbounds_with_iface(
                 built,
                 &ohm,
                 Some(Arc::clone(&loopback_sink)),
@@ -513,12 +513,16 @@ fn prepare_start_dispatched(
                 policy_manager,
                 Some(&arm_scopes),
                 system_dns_client.clone(),
+                Some(outbound_iface_policy.clone()),
             )?;
         },
         Some(handlers) => {
             for handler in handlers {
-                let handler =
-                    crate::outbound::scope_handler_system_dns(handler, system_dns_client.clone());
+                let handler = crate::outbound::scope_handler_dial(
+                    handler,
+                    system_dns_client.clone(),
+                    Some(outbound_iface_policy.clone()),
+                );
                 if ohm.get_default_handler().is_none() {
                     ohm.set_default(Arc::clone(&handler));
                 }
@@ -587,16 +591,24 @@ fn prepare_start_dispatched(
     // 对应 Go：logger 是首个启动的 App，addInboundHandlers 在 instance.Start() 之后。
     // bd jezb：inbound 运行时（gRPC HandlerService 的 inbound 域后端）——
     // 配置期启动与 gRPC AddInbound 共用同一实例，故先于 commander 注入构造。
-    let inbound_runtime = Arc::new(crate::inbound::InboundRuntime::new(
-        Arc::clone(&ohm),
-        Some(Arc::clone(&dispatcher)),
-        instance.shutdown_token().clone(),
-        instance.arm_scopes(),
-    ));
+    let inbound_runtime = Arc::new(
+        crate::inbound::InboundRuntime::new(
+            Arc::clone(&ohm),
+            Some(Arc::clone(&dispatcher)),
+            instance.shutdown_token().clone(),
+            instance.arm_scopes(),
+        )
+        // GH #710：本 Instance 的 XUDP 管理器注入 inbound runtime → 所有本实例
+        // 创建的 mux carrier（MuxCarrierHandler / inline socks+http）共享同一份。
+        .with_xudp_manager(instance.xudp_manager())
+        // GH #713：TUN 入站发布出站绑定租约到本实例的策略槽。
+        .with_outbound_iface_policy(instance.outbound_iface_policy()),
+    );
     if let Some(commander) = instance.get_feature::<xray_app_commander::Commander>() {
         commander.set_outbound_runtime(Arc::new(
             crate::outbound::ApiOutboundRuntime::new(Arc::clone(&ohm))
                 .with_system_dns_client(system_dns_client.clone())
+                .with_outbound_iface_policy(Some(outbound_iface_policy.clone()))
                 .with_loopback_sink(Arc::clone(&loopback_sink)),
         ));
         // GH #587：outbound 模式（api 无 listen）把 Commander handler 注册进生产

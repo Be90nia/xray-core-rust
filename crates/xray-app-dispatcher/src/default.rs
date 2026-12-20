@@ -2301,6 +2301,7 @@ fn propagate_dial_scope<F>(
     hook: Option<Option<xray_transport::system_dialer::DialerProxyHook>>,
     chain: Option<Vec<String>>,
     dns: Option<Option<Arc<dyn xray_features::dns::DnsClient>>>,
+    iface: Option<Option<xray_transport::system_dialer::OutboundInterfacePolicy>>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -2314,6 +2315,9 @@ where
     }
     if let Some(dns) = dns {
         fut = Box::pin(xray_transport::system_dialer::SYSTEM_DNS_CLIENT.scope(dns, fut));
+    }
+    if let Some(iface) = iface {
+        fut = Box::pin(xray_transport::system_dialer::TUN_OUTBOUND_IFACE.scope(iface, fut));
     }
     fut
 }
@@ -2410,13 +2414,20 @@ impl DialBridge {
                 xray_transport::system_dialer::DIALER_PROXY_CHAIN.try_with(Clone::clone).ok();
             let dns_scope =
                 xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone).ok();
+            let iface_scope =
+                xray_transport::system_dialer::TUN_OUTBOUND_IFACE.try_with(Clone::clone).ok();
             let chained_fut = chained_handler.dispatch(&dest, chained_link);
             let chained_task = async move {
                 let _ = chained_fut.await;
                 tracing::trace!(tag = %chained_tag, "chained handler dispatch done");
             };
-            let _ =
-                scope.spawn(propagate_dial_scope(chained_task, hook_scope, chain_scope, dns_scope));
+            let _ = scope.spawn(propagate_dial_scope(
+                chained_task,
+                hook_scope,
+                chain_scope,
+                dns_scope,
+                iface_scope,
+            ));
             // 立即释放 scope 引用：否则本 future 持 Arc 到桥接结束，
             // bridge drop 时 chained task 不会被 abort。
             drop(scope);

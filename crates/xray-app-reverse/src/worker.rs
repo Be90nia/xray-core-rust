@@ -378,6 +378,17 @@ impl BridgeWorker {
         tag: &str,
         dispatcher: Arc<dyn LinkDispatch>,
     ) -> Result<Arc<Self>, ReverseError> {
+        Self::new_with_xudp_manager(domain, tag, dispatcher, None).await
+    }
+
+    /// GH #710：注入所属 Instance 的 XUDP 管理器（同 Instance 多 carrier 复用，
+    /// 跨 Instance 隔离）；`None` = 本 worker 私有表（测试/独立装配）。
+    pub async fn new_with_xudp_manager(
+        domain: &str,
+        tag: &str,
+        dispatcher: Arc<dyn LinkDispatch>,
+        xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
+    ) -> Result<Arc<Self>, ReverseError> {
         let dest =
             Destination::new(Address::new_domain(domain.to_string()), Port::new(0), Network::TCP);
         let carrier = dispatcher.dispatch(&dest, Some(tag)).await?;
@@ -395,10 +406,13 @@ impl BridgeWorker {
         });
         *me.self_ref.write() = Some(Arc::downgrade(&me));
 
-        let server = std::sync::Arc::new(
+        let mut server =
             ServerWorker::new(std::sync::Arc::new(WeakBridgeDispatcher(Arc::downgrade(&me))))
-                .with_read_source_and_local(),
-        );
+                .with_read_source_and_local();
+        if let Some(manager) = xudp_manager {
+            server = server.with_xudp_manager(manager);
+        }
+        let server = std::sync::Arc::new(server);
         *me.worker.write() = Some(Arc::clone(&server));
 
         let timer_server = Arc::clone(&server);

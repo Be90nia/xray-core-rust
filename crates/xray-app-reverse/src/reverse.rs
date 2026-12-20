@@ -124,14 +124,17 @@ pub struct ReverseDeps {
     pub registrar: Arc<dyn OutboundRegistrar>,
 }
 
-/// Bridge 工厂：[`RuntimeBridge`]。
-pub struct RuntimeBridgeFactory(pub Arc<dyn LinkDispatch>);
+/// Bridge 工厂：[`RuntimeBridge`]（GH #710：所属 Instance 的 XUDP 管理器随工厂注入）。
+pub struct RuntimeBridgeFactory(
+    pub Arc<dyn LinkDispatch>,
+    pub Option<Arc<xray_mux::session::XUDPManager>>,
+);
 
 impl crate::bridge::BridgeFactory for RuntimeBridgeFactory {
     type Bridge = RuntimeBridge;
 
     fn create(&self, config: &crate::config::BridgeConfig) -> Result<RuntimeBridge, ReverseError> {
-        RuntimeBridge::new(config, Arc::clone(&self.0))
+        Ok(RuntimeBridge::new(config, Arc::clone(&self.0))?.with_xudp_manager(self.1.clone()))
     }
 }
 
@@ -153,6 +156,8 @@ impl crate::bridge::PortalFactory for RuntimePortalFactory {
 pub struct ReverseFeature {
     config: ReverseConfig,
     deps: parking_lot::RwLock<Option<ReverseDeps>>,
+    /// 所属 Instance 的 XUDP 管理器（GH #710；本 feature 的全部 bridge worker 共用）。
+    xudp_manager: parking_lot::Mutex<Option<Arc<xray_mux::session::XUDPManager>>>,
     /// `Some` 即已启动；start/close 全程持锁串行化（并发 start 不会双启，
     /// 失败不留假 started 标记，close 取走 inner 后允许重启）。
     inner: parking_lot::Mutex<Option<Reverse<RuntimeBridge, RuntimePortal>>>,
@@ -161,7 +166,17 @@ pub struct ReverseFeature {
 impl ReverseFeature {
     #[must_use]
     pub fn new(config: ReverseConfig) -> Self {
-        Self { config, deps: parking_lot::RwLock::new(None), inner: parking_lot::Mutex::new(None) }
+        Self {
+            config,
+            deps: parking_lot::RwLock::new(None),
+            xudp_manager: parking_lot::Mutex::new(None),
+            inner: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// 注入所属 Instance 的 XUDP 管理器（GH #710；start 前调用）。
+    pub fn set_xudp_manager(&self, manager: Option<Arc<xray_mux::session::XUDPManager>>) {
+        *self.xudp_manager.lock() = manager;
     }
 
     /// 注入运行时依赖（对应 Go `core.RequireFeatures`，factory 时刻不可得）。
@@ -203,9 +218,13 @@ impl Feature for ReverseFeature {
             return Ok(());
         }
         // 失败时 inner 仍为 None ⇒ 下次 start 可重试；锁贯穿 init+start 防双启。
+        let xudp_manager = self.xudp_manager.lock().clone();
         let mut reverse = Reverse::new(self.config.clone());
         reverse
-            .init(&RuntimeBridgeFactory(deps.dispatcher), &RuntimePortalFactory(deps.registrar))
+            .init(
+                &RuntimeBridgeFactory(deps.dispatcher, xudp_manager),
+                &RuntimePortalFactory(deps.registrar),
+            )
             .map_err(err)?;
         reverse.start().map_err(err)?;
         *inner = Some(reverse);
