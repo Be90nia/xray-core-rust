@@ -3197,10 +3197,13 @@ mod tests {
         assert_eq!(n, 0, "闸关连接必须 drop（对端读 EOF）");
         // 每连接任务归 conn 域：父 arm 已关 ⇒ ConnScope::child_of 立即关闭 ⇒
         // spawn_conn 拒发（typed Closed，已由 ConnScope 分流件留痕），连接 drop。
+        // 分账口径（bd 9ka5w 聚合锚）：`Closed` 拒发由 ConnScope::spawn 镜像回
+        // 父 arm ——短命子 scope 的计数随 drop 消失，arm 侧必须保住
+        // 「停机期间拒了 N 条连接」这条常驻观测；conn 本地分账照记（域语义）。
         assert_eq!(
             ctx.arm_scope().rejected_spawns(),
-            0,
-            "conn 域拒发不记入 arm 分账（连接任务已迁 ConnScope）"
+            1,
+            "闸关拒发必须镜像到 arm 聚合分账（conn 子 scope 短命，计数不随 drop 丢）"
         );
     }
 
@@ -3233,10 +3236,11 @@ mod tests {
             elapsed < std::time::Duration::from_millis(400),
             "闸关路径必须早于 idle deadline 收尾，took {elapsed:?}"
         );
+        // 分账口径同上（bd 9ka5w 聚合锚）：uplink 任务的 `Closed` 拒发镜像回 arm。
         assert_eq!(
             ctx.arm_scope().rejected_spawns(),
-            0,
-            "conn 域拒发不记入 arm 分账（uplink 任务已迁 ConnScope）"
+            1,
+            "闸关拒发必须镜像到 arm 聚合分账（conn 子 scope 短命，计数不随 drop 丢）"
         );
     }
 
