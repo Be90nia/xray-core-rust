@@ -25,8 +25,9 @@ use std::{
 };
 
 use parking_lot::{Mutex, RwLock};
-use skeleton_infra::fx::{FxScope, Spawned, TaskError};
+use skeleton_infra::fx::{Spawned, TaskError};
 use xray_features::{Feature, FeatureError};
+use xray_frame::scope::ComponentScope;
 
 use crate::{
     error::{CommanderError, log_error, log_warning},
@@ -273,7 +274,7 @@ pub struct Commander {
     grpc_task: Mutex<Option<Spawned<()>>>,
     /// B6（bd t975）：gRPC serve 任务唯一托管口（坑约束 5）。scope 随 Commander
     /// drop 兜底 abort；显式停机仍走 close() 的 handle.abort()（语义不变）。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
     /// 当前一代 gRPC serve task 的优雅停机信号（GH #491）：同步 close 只发信号
     /// 请求停止；终局等待由 [`Self::close_async`] / `Instance::close_async` 负责。
     serve_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
@@ -326,7 +327,7 @@ impl Commander {
             grpc_task: Mutex::new(None),
             serve_shutdown: Mutex::new(None),
             stopped_task: Mutex::new(None),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_app_commander::commander"),
             stats_service: RwLock::new(None),
             routing_service: RwLock::new(None),
             observatory_service: RwLock::new(None),
@@ -659,24 +660,19 @@ impl Commander {
                     let mut rx = shutdown_rx;
                     let _ = rx.wait_for(|stopped| *stopped).await;
                 };
-                let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
-                    &self.fx,
-                    &xray_frame::compat::log(),
-                    "commander grpc serve",
-                    async move {
-                        if let Err(e) = router
-                            .serve_with_incoming_shutdown(
-                                tonic::codegen::tokio_stream::wrappers::TcpListenerStream::new(
-                                    listener,
-                                ),
-                                shutdown,
-                            )
-                            .await
-                        {
-                            tracing::error!("commander gRPC server exited with error: {e}");
-                        }
-                    },
-                ) else {
+                let Ok(handle) = self.fx.spawn(async move {
+                    if let Err(e) = router
+                        .serve_with_incoming_shutdown(
+                            tonic::codegen::tokio_stream::wrappers::TcpListenerStream::new(
+                                listener,
+                            ),
+                            shutdown,
+                        )
+                        .await
+                    {
+                        tracing::error!("commander gRPC server exited with error: {e}");
+                    }
+                }) else {
                     return Err(CommanderError::GrpcServerFailed(
                         "gRPC serve task spawn rejected".to_string(),
                     ));
@@ -709,29 +705,24 @@ impl Commander {
                     let mut rx = shutdown_rx;
                     let _ = rx.wait_for(|stopped| *stopped).await;
                 };
-                let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
-                    &self.fx,
-                    &xray_frame::compat::log(),
-                    "commander grpc serve",
-                    async move {
-                        if let Err(e) = router
-                            .serve_with_incoming_shutdown(
-                                tonic::codegen::tokio_stream::wrappers::UnixListenerStream::new(
-                                    listener,
-                                ),
-                                shutdown,
-                            )
-                            .await
-                        {
-                            tracing::error!("commander gRPC server exited with error: {e}");
-                        }
-                        // serve 正常/异常终止都回收本次绑定的路径（幂等；close 已回收
-                        // 时为 no-op）。
-                        if let Some(socket) = owned_socket {
-                            socket.remove();
-                        }
-                    },
-                ) else {
+                let Ok(handle) = self.fx.spawn(async move {
+                    if let Err(e) = router
+                        .serve_with_incoming_shutdown(
+                            tonic::codegen::tokio_stream::wrappers::UnixListenerStream::new(
+                                listener,
+                            ),
+                            shutdown,
+                        )
+                        .await
+                    {
+                        tracing::error!("commander gRPC server exited with error: {e}");
+                    }
+                    // serve 正常/异常终止都回收本次绑定的路径（幂等；close 已回收
+                    // 时为 no-op）。
+                    if let Some(socket) = owned_socket {
+                        socket.remove();
+                    }
+                }) else {
                     return Err(CommanderError::GrpcServerFailed(
                         "gRPC serve task spawn rejected".to_string(),
                     ));
@@ -780,18 +771,11 @@ impl Commander {
                     let mut rx = shutdown_rx;
                     let _ = rx.wait_for(|stopped| *stopped).await;
                 };
-                let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
-                    &self.fx,
-                    &xray_frame::compat::log(),
-                    "commander grpc serve",
-                    async move {
-                        if let Err(e) =
-                            router.serve_with_incoming_shutdown(incoming, shutdown).await
-                        {
-                            tracing::error!("commander gRPC server exited with error: {e}");
-                        }
-                    },
-                ) else {
+                let Ok(handle) = self.fx.spawn(async move {
+                    if let Err(e) = router.serve_with_incoming_shutdown(incoming, shutdown).await {
+                        tracing::error!("commander gRPC server exited with error: {e}");
+                    }
+                }) else {
                     return Err(CommanderError::GrpcServerFailed(
                         "gRPC serve task spawn rejected".to_string(),
                     ));

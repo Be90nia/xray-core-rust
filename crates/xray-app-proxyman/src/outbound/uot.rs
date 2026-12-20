@@ -40,14 +40,14 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
 };
 
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::Spawned;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
 };
+use xray_frame::scope::ComponentScope;
 use xray_transport::connection::{Connection, DuplexConnection};
 
 use super::handler::UotVersion;
@@ -213,7 +213,7 @@ pub struct UotServerConn {
     // fx 仅经 drop glue 生效（JoinSet 兜底 abort），无显式读点——同 TcpWorker
     // 的 future-feature 字段先例。
     #[allow(dead_code)]
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
     /// Pump task 句柄。Drop 时自动 abort，保证 UDP socket 不被泄漏。
     _pump_input: Spawned<()>,
     _pump_output: Spawned<()>,
@@ -229,25 +229,15 @@ impl UotServerConn {
         let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
         let (server_r, server_w) = tokio::io::split(server_io);
 
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("xray_proxyman::uot-server");
         // pump_input: 从 server_r 读帧 → UDP send_to
         // 拒发（bd 4l6c6）：typed 消费 + 留痕计数，不 panic；失败即返回 Err（fx
         // 随作用域 drop 兜底 abort 已起泵）。
-        let Some(pump_input) = xray_frame::compat::spawn_tracked_graceful(
-            &fx,
-            &xray_frame::compat::log(),
-            "uot pump_input",
-            pump_input(server_r, udp_a, version),
-        ) else {
+        let Ok(pump_input) = fx.spawn(pump_input(server_r, udp_a, version)) else {
             return Err(io::Error::other("uot server pump_input spawn rejected"));
         };
         // pump_output: 从 UDP recv_from → 写帧到 server_w
-        let Some(pump_output) = xray_frame::compat::spawn_tracked_graceful(
-            &fx,
-            &xray_frame::compat::log(),
-            "uot pump_output",
-            pump_output(server_w, udp_b),
-        ) else {
+        let Ok(pump_output) = fx.spawn(pump_output(server_w, udp_b)) else {
             return Err(io::Error::other("uot server pump_output spawn rejected"));
         };
 

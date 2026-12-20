@@ -11,16 +11,18 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use async_trait::async_trait;
-use skeleton_infra::fx::FxScope;
 use tokio::sync::{Mutex, mpsc};
-use xray_frame::deadline::Budget;
+use xray_frame::{
+    deadline::Budget,
+    scope::{ComponentScope, ScopeRef},
+};
 
 use crate::finalmask::{
     UDP_SIZE, UdpIo,
@@ -85,20 +87,18 @@ struct Shared {
     /// scope 永不 drop、兜底 abort 永不可达、任务与 UDP socket 全泄漏（bd npw6b）。
     /// Weak 化后 conn drop ⇒ scope drop ⇒ 在飞任务 abort（udf `JoinSet` drop 语义，实现事实）⇒
     /// 任务释放 Arc<Shared>。 协作停机仍走 `cancel`。
-    fx: Weak<FxScope>,
+    fx: ScopeRef,
 }
 
 impl Shared {
     /// 托管 spawn 唯一口。scope 已随 conn 消失（upgrade 失败）时返回 `None`：
     /// 此时该 conn 的全部任务已被 abort，没有可以挂靠的生命周期。
     /// 每次 spawn 前先收割（bd 86i4h 阶段2）：punch 会话数增长不滞留条目。
-    fn spawn<F, T>(&self, fut: F) -> Option<skeleton_infra::fx::Spawned<T>>
+    fn spawn<F>(&self, fut: F) -> Option<skeleton_infra::fx::Spawned<()>>
     where
-        F: Future<Output = T> + Send + 'static,
-        T: Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
     {
-        let fx = self.fx.upgrade()?;
-        xray_frame::compat::spawn_reaping(&fx, &xray_frame::compat::log(), "realm task", fut).ok()
+        self.fx.spawn(fut).ok()
     }
 
     /// dispatcher 是否应退出。
@@ -115,7 +115,7 @@ pub struct RealmConnClient {
     cancel: Arc<AtomicBool>,
     /// 后台任务托管 scope 的**唯一强引用**（bd npw6b）：本 conn drop ⇒ scope drop
     /// ⇒ dispatcher/init/punch/portmap 任务 abort。任务侧只看得到 `Weak`。
-    _fx: Arc<FxScope>,
+    _fx: ComponentScope,
 }
 
 impl RealmConnClient {
@@ -130,14 +130,14 @@ impl RealmConnClient {
         let peer = Arc::new(tokio::sync::OnceCell::new());
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("xray_transport::finalmask::realm");
         let shared = Arc::new(Shared {
             raw: Arc::clone(&raw),
             stun_tx,
             punch_channels: Mutex::new(HashMap::new()),
             data_tx,
             cancel: Arc::clone(&cancel),
-            fx: Arc::downgrade(&fx),
+            fx: fx.downgrade(),
         });
 
         shared.spawn(dispatcher_loop(Arc::clone(&shared)));
@@ -199,7 +199,7 @@ pub struct RealmConnServer {
     data_rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     cancel: Arc<AtomicBool>,
     /// 后台任务托管 scope 的**唯一强引用**（bd npw6b，理由同 `RealmConnClient`）。
-    _fx: Arc<FxScope>,
+    _fx: ComponentScope,
 }
 
 impl RealmConnServer {
@@ -210,14 +210,14 @@ impl RealmConnServer {
         let (stun_tx, stun_rx) = mpsc::channel(CHANNEL_BUFFER);
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("xray_transport::finalmask::realm");
         let shared = Arc::new(Shared {
             raw: Arc::clone(&raw),
             stun_tx,
             punch_channels: Mutex::new(HashMap::new()),
             data_tx,
             cancel: Arc::clone(&cancel),
-            fx: Arc::downgrade(&fx),
+            fx: fx.downgrade(),
         });
 
         shared.spawn(dispatcher_loop(Arc::clone(&shared)));

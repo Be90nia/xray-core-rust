@@ -98,7 +98,6 @@ use std::{
 
 use parking_lot::{Mutex, RwLock};
 use prost::Message as _;
-use skeleton_infra::fx::FxScope;
 use xray_buf::{
     io::{Reader as IoReader, Writer as IoWriter},
     multi::MultiBuffer,
@@ -106,6 +105,7 @@ use xray_buf::{
     reader::BufferedReader,
 };
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
+use xray_frame::scope::ComponentScope;
 use xray_mux::{
     client::{ClientWorker, Link as MuxLink},
     worker::ServerWorker,
@@ -168,7 +168,7 @@ pub struct PortalWorker {
     /// 出错即停同语义）。
     // fx 仅经 drop glue 生效（JoinSet 兜底 abort），无显式读点。
     #[allow(dead_code)]
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl PortalWorker {
@@ -196,7 +196,7 @@ impl PortalWorker {
             return Err(ReverseError::DispatchControlFailed);
         }
 
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("xray_app_reverse::portal-worker");
         let timer_client = Arc::clone(&client);
         let timer = InactivityTimer::new(PORTAL_IDLE_TIMEOUT, move || {
             timer_client.close(); // Go terminate: client.Close()
@@ -209,24 +209,19 @@ impl PortalWorker {
             draining: AtomicBool::new(false),
             counter: AtomicU8::new(0),
             timer,
-            fx: Arc::clone(&fx),
+            fx: fx.clone(),
         });
 
         let hb_worker = Arc::clone(&worker);
-        let Some(_heartbeat) = xray_frame::compat::spawn_tracked_graceful(
-            &fx,
-            &xray_frame::compat::log(),
-            "reverse bridge heartbeat",
-            async move {
-                loop {
-                    if hb_worker.heartbeat().await.is_err() {
-                        break; // Go task.Periodic：Execute 出错即停
-                    }
-                    // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
-                    tokio::time::sleep(PORTAL_HEARTBEAT_INTERVAL).await;
+        let Ok(_heartbeat) = fx.spawn(async move {
+            loop {
+                if hb_worker.heartbeat().await.is_err() {
+                    break; // Go task.Periodic：Execute 出错即停
                 }
-            },
-        ) else {
+                // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
+                tokio::time::sleep(PORTAL_HEARTBEAT_INTERVAL).await;
+            }
+        }) else {
             return Err(ReverseError::CreateBridgeWorker("heartbeat spawn rejected".into()));
         };
 
@@ -337,7 +332,7 @@ pub struct BridgeWorker {
     frame_loop_done: Arc<AtomicBool>,
     /// B6（bd t975）：帧循环/internal conn/inbound dispatch 唯一托管口（坑约束
     /// 5）。scope 随 Self drop 兜底 abort；帧循环靠 process_frame EOF 自终止。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 /// mux [`ServerWorker`] 的 dispatcher 适配（Weak 拆环）。
@@ -397,7 +392,7 @@ impl BridgeWorker {
         let dest =
             Destination::new(Address::new_domain(domain.to_string()), Port::new(0), Network::TCP);
         let carrier = dispatcher.dispatch(&dest, Some(tag)).await?;
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("xray_app_reverse::bridge-worker");
 
         let me = Arc::new(Self {
             tag: tag.to_string(),
@@ -434,44 +429,39 @@ impl BridgeWorker {
         let frame_server = Arc::clone(&server);
         let frame_tag = me.tag.clone();
         let frame_loop_done = Arc::clone(&me.frame_loop_done);
-        let Some(_frame_loop) = xray_frame::compat::spawn_tracked_graceful(
-            &me.fx,
-            &xray_frame::compat::log(),
-            "reverse bridge frame loop",
-            async move {
-                // 旧实现 `while let Ok(true)` 把帧错误静默吞掉：载体死亡零日志，
-                // 现场只剩「连接莫名断」（bd 08wkx-c）。错误分支记死因后再收摊。
-                loop {
-                    match frame_server.process_frame(&mut reader, &link_writer).await {
-                        Ok(true) => {},
-                        Ok(false) => break, // 干净 EOF
-                        Err(e) => {
-                            tracing::warn!(
-                                target: "xray_app_reverse",
-                                tag = %frame_tag,
-                                error = %e,
-                                "bridge carrier frame loop terminated by error"
-                            );
-                            break;
-                        },
-                    }
+        let Ok(_frame_loop) = me.fx.spawn(async move {
+            // 旧实现 `while let Ok(true)` 把帧错误静默吞掉：载体死亡零日志，
+            // 现场只剩「连接莫名断」（bd 08wkx-c）。错误分支记死因后再收摊。
+            loop {
+                match frame_server.process_frame(&mut reader, &link_writer).await {
+                    Ok(true) => {},
+                    Ok(false) => break, // 干净 EOF
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "xray_app_reverse",
+                            tag = %frame_tag,
+                            error = %e,
+                            "bridge carrier frame loop terminated by error"
+                        );
+                        break;
+                    },
                 }
-                frame_server.close();
-                // GH #63：停机清理（SessionManager close + 释放 carrier 写端）只活在
-                // monitor 的 done 分支里——立即 abort 会把它砍在半途，会话与 carrier
-                // 写端随剩余持有者泄漏。close 已广播 done，等它跑完再收摊（Go
-                // monitor 独立收尾语义）。
-                if let Err(e) = monitor_h.join().await {
-                    tracing::warn!(
-                        target: "xray_app_reverse",
-                        tag = %frame_tag,
-                        error = ?e,
-                        "bridge worker monitor did not finish cleanly"
-                    );
-                }
-                frame_loop_done.store(true, Ordering::Release);
-            },
-        ) else {
+            }
+            frame_server.close();
+            // GH #63：停机清理（SessionManager close + 释放 carrier 写端）只活在
+            // monitor 的 done 分支里——立即 abort 会把它砍在半途，会话与 carrier
+            // 写端随剩余持有者泄漏。close 已广播 done，等它跑完再收摊（Go
+            // monitor 独立收尾语义）。
+            if let Err(e) = monitor_h.join().await {
+                tracing::warn!(
+                    target: "xray_app_reverse",
+                    tag = %frame_tag,
+                    error = ?e,
+                    "bridge worker monitor did not finish cleanly"
+                );
+            }
+            frame_loop_done.store(true, Ordering::Release);
+        }) else {
             return Err(ReverseError::CreateBridgeWorker("frame loop spawn rejected".into()));
         };
 
@@ -624,16 +614,13 @@ impl xray_mux::worker::Dispatcher for BridgeWorker {
         // up_w 随控制流任务存活（Go Link{Writer: uplinkWriter} 被 goroutine 持有），
         // 任务结束 drop → up_r EOF → mux session 收尾。
         // 每控制流 spawn 前先收割（bd 86i4h 阶段2）：条目不随会话数增长。
-        if xray_frame::compat::spawn_reaping_graceful(
-            &self.fx,
-            &xray_frame::compat::log(),
-            "reverse internal conn",
-            async move {
+        if self
+            .fx
+            .spawn(async move {
                 Self::handle_internal_conn(me, Box::new(dn_r)).await;
                 drop(up_w);
-            },
-        )
-        .is_none()
+            })
+            .is_err()
         {
             return Err(xray_mux::worker::DispatchError::ConnectionFailed(
                 "bridge internal conn spawn rejected".into(),

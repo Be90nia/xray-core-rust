@@ -30,7 +30,7 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use parking_lot::{Mutex, RwLock};
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::Spawned;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
@@ -39,7 +39,7 @@ use tokio::{
 };
 use xray_app_dispatcher::default::DialFn;
 use xray_common::net::{address::Address, destination::Destination};
-use xray_frame::PluginContext;
+use xray_frame::{PluginContext, scope::ComponentScope};
 use xray_transport::connection::Connection;
 use xray_xudp::packet::{PacketWriter, ParsedFrame, classify_frame};
 
@@ -378,7 +378,7 @@ pub struct WgDriver {
     queue_rx: AsyncMutex<Option<mpsc::Receiver<WgDatagram>>>,
     /// 组件内自持托管 scope（B6，bd t975）：`spawn` 主任务经此托管——
     /// 生命周期记账 + driver 释放兜底 abort；不接 close，闸关不可达。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl WgDriver {
@@ -432,7 +432,7 @@ impl WgDriver {
             num_workers: 0,
             queue_tx: queue,
             queue_rx: AsyncMutex::new(Some(rx)),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_proxy_wireguard::driver"),
         }
     }
 
@@ -625,7 +625,7 @@ impl WgDriver {
     /// drop 不 abort）或 [`Spawned::abort`]（与原 JoinHandle 语义一致）。
     ///
     /// 内部由 [`WgDriver::main_loop`] 编排：读 task + N 个 worker task + 定时器循环。
-    /// B6（bd t975）：主任务归 driver 自持 [`FxScope`] 托管（生命周期记账 +
+    /// B6（bd t975）：主任务归 driver 自持 [`ComponentScope`] 托管（生命周期记账 +
     /// driver 释放兜底 abort）；scope 不接 close，`Err` 仅防编程错误。
     pub async fn spawn(self: Arc<Self>) -> Result<Spawned<()>> {
         let driver = Arc::clone(&self);
@@ -634,8 +634,8 @@ impl WgDriver {
         };
         let handle = self
             .fx
-            .spawn_tracked(main_task)
-            .map_err(|e| WgError::Driver(format!("wg driver scope closed: {e}")))?;
+            .spawn(main_task)
+            .map_err(|e| WgError::Driver(format!("wg driver spawn rejected: {e}")))?;
         Ok(handle)
     }
 
@@ -676,11 +676,12 @@ impl WgDriver {
                 let mut shut = shut_rx.clone();
                 // driver 自持 FxScope（B6 t975）：主循环内部任务同 scope 记账，
                 // scope drop（driver 释放）兜底 abort。
-                self.fx
-                    .spawn_tracked(async move {
-                        direct_read_loop(sock, tx, &mut shut).await;
-                    })
-                    .expect("driver scope is never closed (self-owned)");
+                if let Err(e) = self.fx.spawn(async move {
+                    direct_read_loop(sock, tx, &mut shut).await;
+                }) {
+                    crate::WG_LOG.error(format!("wg driver direct read spawn rejected: {e}"));
+                    return;
+                }
             },
             WgTransport::Dialed(d) => d.set_shutdown(shut_rx.clone()),
         }
@@ -691,11 +692,12 @@ impl WgDriver {
             let rx = Arc::clone(&rx);
             let shut = shut_rx.clone();
             // driver 自持 FxScope（B6 t975）：worker 池同 scope 记账。
-            self.fx
-                .spawn_tracked(async move {
-                    driver.worker_loop(rx, shut).await;
-                })
-                .expect("driver scope is never closed (self-owned)");
+            if let Err(e) = self.fx.spawn(async move {
+                driver.worker_loop(rx, shut).await;
+            }) {
+                crate::WG_LOG.error(format!("wg driver worker spawn rejected: {e}"));
+                return;
+            }
         }
 
         let mut timer = interval(TIMER_INTERVAL);

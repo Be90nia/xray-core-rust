@@ -36,13 +36,15 @@ use std::{
 
 use hickory_proto::rr::RecordType;
 use parking_lot::Mutex;
-use skeleton_infra::fx::FxScope;
 use tokio::{
     net::UdpSocket,
     sync::{Notify, oneshot},
 };
 use xray_common::net::{destination::Destination, port::Port};
-use xray_frame::deadline::{Budget, BudgetDeadline};
+use xray_frame::{
+    deadline::{Budget, BudgetDeadline},
+    scope::ComponentScope,
+};
 
 use crate::{
     cache_controller::CacheController,
@@ -642,7 +644,7 @@ impl Server for Arc<UdpNameServer> {
         self.cache.serve_stale
     }
 
-    fn start_managed_tasks(&self, fx: &Arc<FxScope>) {
+    fn start_managed_tasks(&self, fx: &ComponentScope) {
         self.cache.start_managed(fx, crate::cache_controller::CLEANUP_INTERVAL);
     }
 

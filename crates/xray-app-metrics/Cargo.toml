@@ -16,6 +16,8 @@ xray-proto = { path = "../xray-proto" }
 # （commander 同款模式：xray-app-commander/src/server.rs:186-275），无循环依赖。
 xray-transport = { path = "../xray-transport" }
 xray-app-dispatcher = { path = "../xray-app-dispatcher" }
+# bd 34nb2 残余：TokioHttpServer 后台任务走 component 域 ComponentScope（xray-frame 派生层）。
+xray-frame = { path = "../xray-frame" }
 # B6（bd t975）：spawn 托管面走 udf skeleton_infra::fx::FxScope（坑约束 5）。
 # path 形态同 xray-app-dns（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
 udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }

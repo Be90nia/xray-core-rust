@@ -19,7 +19,6 @@ use std::{
 
 use parking_lot::RwLock;
 use skeleton::clock::{Clock, SystemClock};
-use skeleton_infra::fx::FxScope;
 use std_ext::cache::SyncTtlCache;
 use tokio::sync::broadcast;
 // 派生件 1（bd h4bl5）：serveStale 的窗口口径 + 同 fqdn 单飞刷新许可。
@@ -27,6 +26,7 @@ use tokio::sync::broadcast;
 // 广播），换掉的只是本仓原先自实现的「过期可服务窗口 + 后台刷新去重」。
 // UNBOUNDED_RETENTION（audit ARCH-04）：无上限宽限窗的条目物理保留下限同源。
 use xray_frame::cache::{RefreshGate, RefreshPermit, UNBOUNDED_RETENTION, stale_window};
+use xray_frame::scope::ComponentScope;
 
 use crate::{
     config::IpOption,
@@ -97,7 +97,7 @@ pub struct CacheController {
     /// 实例托管 scope（P1-11）：启动期经 `start_managed` 注单（配置期为空 =
     /// 零 spawn）；serveStale pull（`nameserver/cached.rs`）与 DoH h2 conn 驱动
     /// （`nameserver/doh.rs`）经 `fx_scope` 取用同一 scope。
-    fx: OnceLock<Arc<FxScope>>,
+    fx: OnceLock<ComponentScope>,
     /// serveStale 宽限窗（派生件 1 口径：`None` = 无上限；`Some(ZERO)` = 不服务
     /// 过期值）。构造时由 `serve_stale`/`serve_expired_ttl` 折算，此后不变。
     stale_window: Option<Duration>,
@@ -419,17 +419,17 @@ impl CacheController {
     /// 实例托管 scope（P1-11 注单后可见）：serveStale pull（`cached.rs::pull`）
     /// 与 DoH h2 conn 驱动（`doh.rs::query_once`）的 spawn 口。
     #[must_use]
-    pub(crate) fn fx_scope(&self) -> Option<&Arc<FxScope>> {
+    pub(crate) fn fx_scope(&self) -> Option<&ComponentScope> {
         self.fx.get()
     }
 
     /// 注单实例 scope（仅附着，不 spawn）。测试直连路径用；生产经
     /// [`Self::start_managed`]。首注单为准（重复 start 不换 scope，与读侧一致）。
-    pub(crate) fn attach_scope(&self, fx: &Arc<FxScope>) {
-        let _ = self.fx.set(Arc::clone(fx));
+    pub(crate) fn attach_scope(&self, fx: &ComponentScope) {
+        let _ = self.fx.set(fx.clone());
     }
 
-    /// 启动期注册：注单实例 [`FxScope`] + spawn 后台 cleanup 托管任务。
+    /// 启动期注册：注单实例 [`ComponentScope`] + spawn 后台 cleanup 托管任务。
     /// 对应 Go `cacheCleanup.Start()`。
     ///
     /// P1-11：**配置期不得调用**（配置期无 runtime 托管面 = 生命周期错位）——
@@ -444,7 +444,7 @@ impl CacheController {
     /// 任务归 scope 生命周期集托管：停机 `FxScope::shutdown` abort 兜底，
     /// `expect_body_idle` 在途归零可断言。清理时间取 [`Clock::now_instant`]
     /// （P1-12：与 TTL/stale 判定同一时钟源，单钟语义不变）。
-    pub fn start_managed(self: &Arc<Self>, fx: &Arc<FxScope>, interval: Duration) {
+    pub fn start_managed(self: &Arc<Self>, fx: &ComponentScope, interval: Duration) {
         self.attach_scope(fx);
         if tokio::runtime::Handle::try_current().is_err() {
             tracing::debug!(server = %self.name, "dns cleanup task skipped: no tokio runtime");
@@ -453,7 +453,7 @@ impl CacheController {
         // GH #709：任务只持 Weak<CacheController> 破「scope→task→controller→scope」
         // 强环——控制器 drop 后任务不再钉住它（及其 scope），任务随 scope 收口。
         let ctrl = Arc::downgrade(self);
-        let spawned = fx.spawn_tracked(async move {
+        let spawned = fx.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -475,8 +475,8 @@ impl CacheController {
                 }
             }
         });
-        if spawned.is_err() {
-            tracing::warn!(server = %self.name, "dns cleanup task not started: fx scope closed");
+        if let Err(err) = spawned {
+            tracing::warn!(server = %self.name, error = %err, "dns cleanup task not started");
         }
     }
 
@@ -788,7 +788,7 @@ mod tests {
         );
         c.upsert("live.com.", true, live);
 
-        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx = ComponentScope::new("dns-cache-test");
         c.start_managed(&fx, Duration::from_millis(20));
         assert_eq!(fx.in_flight(), 1, "start_managed must host the cleanup task");
         // MockClock 冻结时 expire==now 不判过期（严格 <）；推过过期点后，
@@ -803,8 +803,8 @@ mod tests {
         assert!(c.find_records("live.com.").is_some(), "live entry must survive");
 
         // P1-11：任务归 scope 生命周期集托管——排空后在途归零。
-        let _ = fx.shutdown().await; // 报告含 panic 载荷：测试收尾显式让渡
-        fx.expect_body_idle();
+        let _ = fx.drain(Duration::from_secs(5)).await;
+        assert_eq!(fx.in_flight(), 0, "drain must zero in-flight tasks");
     }
 
     /// P1-11 验收①：scope 已关（停机中）再 start_managed——spawn 拒新
@@ -812,17 +812,17 @@ mod tests {
     #[test]
     fn start_managed_after_close_is_rejected_without_panic() {
         let c = Arc::new(CacheController::new("test", false, false, 0, 0));
-        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
-        fx.close();
+        let fx = ComponentScope::new("dns-cache-test");
+        fx.close_gate();
         c.start_managed(&fx, CLEANUP_INTERVAL);
-        assert!(fx.is_closed());
+        assert!(fx.fx_scope().is_closed());
         assert_eq!(fx.in_flight(), 0, "closed scope must not gain new tasks");
         // 无 runtime 同步上下文：仅附着、不 spawn（旧 Handle::try_current None 语义）。
-        let fx_open = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx_open = ComponentScope::new("dns-cache-test");
         c.start_managed(&fx_open, CLEANUP_INTERVAL);
         assert_eq!(fx_open.in_flight(), 0, "sync context must not spawn");
         // 首注单为准：第二次 start_managed 不换 scope（仍指最早注单的 fx）。
-        assert_eq!(c.fx_scope().map(|s| Arc::ptr_eq(s, &fx)), Some(true));
+        assert_eq!(c.fx_scope().map(|s| std::ptr::eq(s.fx_scope(), fx.fx_scope())), Some(true));
     }
     /// ① MockClock 推过期秒 → 缓存立即过期（零真等）。
     ///
@@ -935,7 +935,7 @@ mod tests {
     async fn managed_cleanup_task_does_not_retain_controller() {
         let ctrl = Arc::new(CacheController::new("retain", false, false, 0, 0));
         let weak = Arc::downgrade(&ctrl);
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("dns-cache-test");
         ctrl.start_managed(&fx, Duration::from_secs(3600));
         assert_eq!(fx.in_flight(), 1, "cleanup task registered in service scope");
         drop(ctrl);

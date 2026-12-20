@@ -19,8 +19,8 @@ use std::{
 };
 
 use parking_lot::RwLock;
-use skeleton_infra::fx::FxScope;
 use tokio::sync::Notify;
+use xray_frame::scope::ComponentScope;
 
 struct Inner {
     updated: Notify,
@@ -40,7 +40,7 @@ pub struct InactivityTimer {
     /// JoinSet 兜底 abort（旧实现孤儿循环要跑满窗口才自灭）。
     // fx 仅经 drop glue 生效（JoinSet 兜底 abort），无显式读点。
     #[allow(dead_code)]
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl InactivityTimer {
@@ -55,32 +55,26 @@ impl InactivityTimer {
             on_timeout: Box::new(on_timeout),
         });
 
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("xray_app_reverse::inactivity-timer");
         let run_inner = Arc::clone(&inner);
-        // 拒发（bd 4l6c6）：计数 + 留痕后返回惰性 timer（不 panic、不悬挂）。
-        let _ = xray_frame::compat::spawn_tracked_graceful(
-            &fx,
-            &xray_frame::compat::log(),
-            "reverse inactivity timer",
-            async move {
-                // sliding window：deadline = 最近一次 update + 当前 timeout
-                loop {
-                    let timeout = *run_inner.timeout.read();
-                    tokio::select! {
-                        _ = tokio::time::sleep(timeout) => {
-                            finish(&run_inner);
+        let _ = fx.spawn(async move {
+            // sliding window：deadline = 最近一次 update + 当前 timeout
+            loop {
+                let timeout = *run_inner.timeout.read();
+                tokio::select! {
+                    _ = tokio::time::sleep(timeout) => {
+                        finish(&run_inner);
+                        break;
+                    }
+                    _ = run_inner.updated.notified() => {
+                        if run_inner.finished.load(Ordering::Acquire) {
                             break;
                         }
-                        _ = run_inner.updated.notified() => {
-                            if run_inner.finished.load(Ordering::Acquire) {
-                                break;
-                            }
-                        }
-                        _ = stop_rx.changed() => break,
                     }
+                    _ = stop_rx.changed() => break,
                 }
-            },
-        );
+            }
+        });
 
         Arc::new(Self { inner, fx })
     }

@@ -12,9 +12,9 @@
 
 use std::{any::TypeId, sync::Arc, time::Duration};
 
-use skeleton_infra::fx::FxScope;
 use tokio_util::sync::CancellationToken;
 use xray_features::{Feature, FeatureError, Result};
+use xray_frame::scope::ComponentScope;
 
 use crate::assembly_owner::InstanceAssemblyOwner;
 
@@ -591,7 +591,7 @@ impl Instance {
     /// token → 级联取消 inbound arm → 逆序关 feature；返回 DNS 服务 scope 快照供
     /// 调用方做异步/阻塞排空。`running == false` 时仍返回 scope 快照：前次
     /// current_thread 同步 close 显式报错后，`close_async` 可据此补排空。
-    fn begin_close(&mut self) -> (bool, Result<()>, Vec<Arc<FxScope>>) {
+    fn begin_close(&mut self) -> (bool, Result<()>, Vec<ComponentScope>) {
         let _guard = self.state_lock.lock();
         // GH #198/#286/#267：本实例 DNS 查询 dialer 归本实例 DnsService 所有、
         // DialerProxy 钩子挂本实例出站表槽，fakeDns 也已实例级绑定（旧进程级
@@ -649,13 +649,13 @@ impl Instance {
     }
 
     /// 已注册 `DnsService` 的服务级 scope 快照（含同类型多条目；各实例独立）。
-    fn dns_scopes(&self) -> Vec<Arc<FxScope>> {
+    fn dns_scopes(&self) -> Vec<ComponentScope> {
         self.assembly
             .features()
             .iter()
             .filter_map(|feat| {
                 let any: &dyn std::any::Any = feat.as_ref();
-                any.downcast_ref::<xray_app_dns::DnsService>().map(|svc| Arc::clone(svc.scope()))
+                any.downcast_ref::<xray_app_dns::DnsService>().map(|svc| svc.scope().clone())
             })
             .collect()
     }
@@ -705,11 +705,11 @@ fn release_shared_transports() {
 
 /// 排空每个 DNS 服务 scope（关闸 → abort 在途 → 等净），共享总预算 `budget`。
 /// 任意 scope 出现超时/panic/失败/未确认终止即显式 `CloseFailed`（首个错误）。
-async fn drain_dns_scopes(scopes: Vec<Arc<FxScope>>, budget: Duration) -> Result<()> {
+async fn drain_dns_scopes(scopes: Vec<ComponentScope>, budget: Duration) -> Result<()> {
     let start = xray_frame::deadline::Budget::tokio();
     let mut first_err: Option<FeatureError> = None;
     for (idx, scope) in scopes.into_iter().enumerate() {
-        let report = scope.shutdown_timeout(start.remaining(budget)).await;
+        let report = scope.drain(start.remaining(budget)).await;
         let clean = report.timed_out == 0
             && report.still_running == 0
             && report.failed == 0
@@ -788,7 +788,7 @@ fn drain_xudp_manager_blocking(manager: Arc<xray_mux::session::XUDPManager>) -> 
 /// `block_in_place` + `Handle::block_on` 驱动排空；无 runtime 时建临时
 /// current_thread runtime；current_thread runtime 内无法阻塞（唯一线程即调用方）
 /// ⇒ 显式报错指向 [`Instance::close_async`]。
-fn drain_dns_scopes_blocking(scopes: Vec<Arc<FxScope>>, budget: Duration) -> Result<()> {
+fn drain_dns_scopes_blocking(scopes: Vec<ComponentScope>, budget: Duration) -> Result<()> {
     if scopes.iter().all(|scope| scope.in_flight() == 0) {
         return Ok(());
     }
@@ -2336,7 +2336,7 @@ mod tests {
             // 模拟 DoH h2 连接驱动等常驻后台任务：挂在同一服务 scope。
             let _blocked = dns
                 .scope()
-                .spawn_tracked(async { std::future::pending::<()>().await })
+                .spawn(async { std::future::pending::<()>().await })
                 .expect("scope open admits background task");
             assert!(dns.scope().in_flight() >= 2);
 
@@ -2346,7 +2346,7 @@ mod tests {
                 0,
                 "close_async returns only after DNS tasks drained"
             );
-            assert!(dns.scope().is_closed(), "DNS scope gate closed on close");
+            assert!(dns.scope().fx_scope().is_closed(), "DNS scope gate closed on close");
 
             // 幂等：二次 close 不 panic、仍 Ok。
             inst.close_async().await.expect("second close_async is idempotent");
@@ -2392,14 +2392,17 @@ mod tests {
             for cycle in 0..3 {
                 let (mut a, dns_a) = instance_with_dns();
                 let (mut b, dns_b) = instance_with_dns();
-                assert!(!Arc::ptr_eq(dns_a.scope(), dns_b.scope()), "each instance owns its scope");
+                assert!(
+                    !std::ptr::eq(dns_a.scope().fx_scope(), dns_b.scope().fx_scope()),
+                    "each instance owns its scope"
+                );
                 assert!(dns_a.scope().in_flight() >= 1 && dns_b.scope().in_flight() >= 1);
 
                 a.close_async().await.expect("close A");
                 assert_eq!(dns_a.scope().in_flight(), 0, "cycle {cycle}: A drained");
-                assert!(dns_a.scope().is_closed());
+                assert!(dns_a.scope().fx_scope().is_closed());
                 assert!(dns_b.scope().in_flight() >= 1, "cycle {cycle}: closing A must not stop B");
-                assert!(!dns_b.scope().is_closed(), "cycle {cycle}: B gate stays open");
+                assert!(!dns_b.scope().fx_scope().is_closed(), "cycle {cycle}: B gate stays open");
 
                 b.close_async().await.expect("close B");
                 assert_eq!(dns_b.scope().in_flight(), 0, "cycle {cycle}: B drained");

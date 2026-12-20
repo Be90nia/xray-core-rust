@@ -31,7 +31,8 @@ use std::{
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use rand::{Rng, RngCore};
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::Spawned;
+use xray_frame::scope::ComponentScope;
 
 use super::{UDP_SIZE, UdpIo, Udpmask, salamander::SalamanderObfuscator};
 
@@ -289,7 +290,7 @@ pub struct GeckoConn {
     /// scope 随 conn drop 兜底 abort（双保险）。
     // fx 仅经 drop glue 生效（JoinSet 兜底 abort），无显式读点——同 uot/TcpWorker 先例。
     #[allow(dead_code)]
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl GeckoConn {
@@ -315,7 +316,7 @@ impl GeckoConn {
             ));
         }
         let state = Arc::new(Mutex::new(GeckoState::default()));
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("xray_transport::finalmask::gecko");
         let Some(gc_abort) = spawn_gc_task(state.clone(), &fx) else {
             return Err(io::Error::other("gecko gc task spawn rejected"));
         };
@@ -649,19 +650,20 @@ fn gc_expired(state: &mut GeckoState, now: Instant) {
 }
 
 /// 后台 GC task：周期性扫描过期 entry（对应 Go `gcLoop`）。
-fn spawn_gc_task(state: Arc<Mutex<GeckoState>>, scope: &FxScope) -> Option<Spawned<()>> {
-    // 拒发（bd 4l6c6）：typed 消费 + 留痕计数；由调用方按未起 GC 处理。
-    xray_frame::compat::spawn_tracked_graceful(scope, &crate::LOG, "gecko gc", async move {
-        let mut interval = tokio::time::interval(GECKO_GC_INTERVAL);
-        // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await; // 跳过立即触发的首次
-        loop {
-            interval.tick().await;
-            let mut s = state.lock();
-            gc_expired(&mut s, xray_frame::compat::clock().now_instant());
-        }
-    })
+fn spawn_gc_task(state: Arc<Mutex<GeckoState>>, scope: &ComponentScope) -> Option<Spawned<()>> {
+    scope
+        .spawn(async move {
+            let mut interval = tokio::time::interval(GECKO_GC_INTERVAL);
+            // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await; // 跳过立即触发的首次
+            loop {
+                interval.tick().await;
+                let mut s = state.lock();
+                gc_expired(&mut s, xray_frame::compat::clock().now_instant());
+            }
+        })
+        .ok()
 }
 
 #[cfg(test)]
@@ -955,8 +957,8 @@ mod tests {
     /// bd 4l6c6：自持 scope 已关闭时 GC task 拒发返回 None（计数 + 留痕），不 panic。
     #[tokio::test]
     async fn gc_task_spawn_on_closed_scope_returns_none_without_panic() {
-        let scope = FxScope::new();
-        scope.close();
+        let scope = ComponentScope::new("gecko-test");
+        scope.close_gate();
         let state = Arc::new(Mutex::new(GeckoState::default()));
         assert!(spawn_gc_task(state, &scope).is_none());
     }

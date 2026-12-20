@@ -19,10 +19,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::Spawned;
 use tokio::sync::{Mutex, RwLock, oneshot, watch};
 use tracing::{debug, warn};
 use xray_buf::{io::Writer as _, reader::BufferedReader, writer::BufferedWriter};
+use xray_frame::scope::ComponentScope;
 
 // ========== 传输类型 ==========
 
@@ -937,7 +938,7 @@ pub struct XUDPManager {
     closing: parking_lot::Mutex<Vec<XUDP>>,
     /// B6（bd t975）：清理/中断任务唯一托管口（坑约束 5）。scope 随 manager
     /// drop 兜底 abort（Drop 先显式 abort 清理任务）。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl XUDPManager {
@@ -950,7 +951,7 @@ impl XUDPManager {
             cleanup_handle: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             closing: parking_lot::Mutex::new(Vec::new()),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_mux::xudp-manager"),
         }
     }
 
@@ -988,10 +989,10 @@ impl XUDPManager {
             return;
         }
         let entries = Arc::clone(&self.entries);
-        let fx = Arc::clone(&self.fx);
+        let fx = self.fx.downgrade();
         // 无 runtime 时 typed NoRuntime，等首次进入 runtime 的 claim/register 再起；
         // runtime 内拒发（闸关/容量）按 bd 4l6c6 优雅返回：不 panic、不登记清理句柄。
-        let handle = match self.fx.try_spawn_tracked(async move {
+        let handle = match self.fx.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1026,15 +1027,11 @@ impl XUDPManager {
                     // 每条目 spawn 前先收割（bd 86i4h 阶段2）：条目不随条目数增长。
                     // 拒发（bd 4l6c6）：计数 + 留痕；未起任务时内联中断（不泄漏）。
                     let xudp_interrupt = xudp.clone();
-                    if xray_frame::compat::spawn_reaping_graceful(
-                        &fx,
-                        &xray_frame::compat::log(),
-                        "mux xudp interrupt",
-                        async move {
+                    if fx
+                        .spawn(async move {
                             xudp_interrupt.interrupt().await;
-                        },
-                    )
-                    .is_none()
+                        })
+                        .is_err()
                     {
                         xudp.interrupt().await;
                     }
@@ -1264,6 +1261,7 @@ impl Default for XUDPManager {
 
 impl Drop for XUDPManager {
     fn drop(&mut self) {
+        self.fx.close_gate();
         if let Some(handle) = self.cleanup_handle.lock().take() {
             handle.abort();
         }
@@ -1304,7 +1302,7 @@ mod tests {
     #[tokio::test]
     async fn start_cleanup_on_closed_scope_does_not_panic() {
         let mut manager = XUDPManager::new();
-        manager.fx.close();
+        manager.fx.close_gate();
         manager.start_cleanup();
         assert!(manager.cleanup_handle.lock().is_none(), "拒发不得登记清理句柄");
     }
