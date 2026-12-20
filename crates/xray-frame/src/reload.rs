@@ -5,9 +5,31 @@
 //! （回滚路径的错误 `error!` 留痕含 stage 路径），错误归类为本件
 //! [`ReloadError`]（禁吞错、禁静默半更新）。TLS 热重载不属本件（P3 另批）。
 //!
-//! 编排纪律（对齐原型 `downloader::reload_with_update`）：
-//! stage（temp 暂存）→ swap（预览+发布）→ apply（deadline 限时）→ commit；
+//! 编排纪律（文件面）：
+//! stage（temp 暂存）→ swap（文件发布）→ commit（账本标记+清备份）；
 //! 任一步失败 → clean/rollback + error! 留痕。
+//!
+//! # 运行时事务契约（GH #8 / 06jcz）
+//!
+//! 本件只提供**单组件级**运行时候选与文件事务编排，**不是** whole-Instance 协调器
+//! （跨 DNS/Router/Inbound/Outbound 的协调归 #147，当前不存在）。两种范围显式分离：
+//!
+//! - [`FileReloadListener`]：仅替换配置文件；不触碰也不声称重载运行时。
+//! - [`ConfigReloadListener`]：prepare（deadline 限时、构建不可见候选）→ 文件 swap → 单次原子
+//!   publish（[`CommitToken::publish_generation`]）→ 文件 commit → post-commit retire。prepare
+//!   返回带有 rollback/cleanup 所有权的 [`PreparedApply`]。
+//!
+//! 失败语义：
+//! - prepare 失败/超时/close：候选无效，文件未发布（或已 clean），旧运行时保持可用；
+//! - 文件 swap 失败：abort 候选，旧运行时保持可用；
+//! - publish 失败：abort 候选（执行其 rollback/cleanup）并回滚文件事务，旧运行时保持可用；
+//! - publish 成功后：新代权威；旧代经 [`RetiredApply`] 在文件 commit 后单独 retire。
+//! - deadline 只包 prepare 异步阶段；超时即取消（drop）prepare future 并**失效**
+//!   [`CommitToken`]——回调若 spawn 了 detached 任务，其迟到的 publish 会被 token 拒绝
+//!   （[`ReloadError::CandidateInvalidated`]），绝不能把旧文件+新运行时混合态报成功。
+//! - 请求与本 listener 能力不匹配的范围（如 file-only listener 被要求 runtime apply， 或
+//!   transactional listener 被要求跳过 runtime 的 partial apply）显式返回
+//!   [`ReloadError::UnsupportedPartialApply`]，不假装成功。
 //!
 //! # 崩溃一致性契约（GH #7 / j35a2）
 //!
@@ -28,8 +50,9 @@
 //!   写盘前完成；任何构建备份失败都不触碰 target。
 //! - [`recover`] 同时清扫本件前缀 `.xray-frame.` 的残留 temp/backup（启动恢复；
 //!   同目录单写者约束，禁多进程并发操作同一事务目录）。
-//! - **运行时激活与文件持久化分离**：本件只负责文件系统 stage/swap/rollback 边界，不协调 live
-//!   Instance 热重载（运行时协调器另票 #147）。
+//! - **运行时激活与文件持久化分离**：文件事务只负责文件系统 stage/swap/rollback 边界；
+//!   单组件运行时发布走显式 [`PreparedApply`]/[`CommitToken`] 契约，不协调 whole-Instance
+//!   热重载（运行时协调器另票 #147）。
 //! - 跨不同文件系统的多 target 不声称单次原子性；每文件仍原子 rename 且有
 //!   账本可恢复（完整旧/新集合由恢复决定），但恢复依赖事务目录可达。
 //!
@@ -41,13 +64,17 @@ use std::{
     future::Future,
     io::{self, Write as _},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use skeleton::clock::{Clock as _, SystemClock};
 
-use crate::logging::LogFacade;
+use crate::{hot_slot::HotSlot, logging::LogFacade};
 
 /// 事务账本文件名（位于事务目录；[`recover`] 的唯一发现入口）。
 const TX_JOURNAL_FILE: &str = ".xray-frame.reload-journal";
@@ -71,10 +98,16 @@ pub enum ReloadError {
     RenameFailed { from: String, to: String, reason: String },
     /// 文件删除失败（backup 清理 / 回滚移除共用此归类）。
     RemoveFailed { path: String, reason: String },
-    /// swap 后 apply（reload 回调）失败。
+    /// prepare/apply 回调失败（候选未发布，旧运行时保持）。
     ApplyFailed { target: String, reason: String },
-    /// apply 超出 deadline（走 [`crate::deadline`] 件限时）。
+    /// 运行时单次 publish 失败（候选将 abort，旧运行时保持）。
+    PublishFailed { target: String, reason: String },
+    /// prepare 超出 deadline（走 [`crate::deadline`] 件限时）；候选 token 已失效。
     ApplyTimeout { target: String, timeout_ms: u64 },
+    /// 候选 token 已被 timeout/close/abort 失效，迟到发布被拒绝。
+    CandidateInvalidated { target: String },
+    /// 请求的 apply 范围不受当前 listener 支持（file-only vs runtime 的 partial apply）。
+    UnsupportedPartialApply { target: String, reason: String },
     /// 主失败之外回滚也失败——两个错误都要上报，禁吞回滚错误。
     RollbackFailed { primary: Box<ReloadError>, rollback: Box<ReloadError> },
     /// 多个 swap 回滚失败聚合（对齐原型 `combine_errs`：首个 + 总数）。
@@ -101,8 +134,17 @@ impl fmt::Display for ReloadError {
             ReloadError::ApplyFailed { target, reason } => {
                 write!(f, "apply reload for {target}: {reason}")
             },
+            ReloadError::PublishFailed { target, reason } => {
+                write!(f, "publish reload generation for {target}: {reason}")
+            },
             ReloadError::ApplyTimeout { target, timeout_ms } => {
                 write!(f, "apply reload for {target}: deadline exceeded ({timeout_ms}ms)")
+            },
+            ReloadError::CandidateInvalidated { target } => {
+                write!(f, "reload candidate for {target} was invalidated before publication")
+            },
+            ReloadError::UnsupportedPartialApply { target, reason } => {
+                write!(f, "unsupported reload apply for {target}: {reason}")
             },
             ReloadError::RollbackFailed { primary, rollback } => {
                 write!(f, "{primary}; rollback: {rollback}")
@@ -984,25 +1026,264 @@ fn stage_change(change: &ConfigChange) -> Result<Stage, ReloadError> {
     Ok(Stage { target: change.target.clone(), temp })
 }
 
-/// 配置热更监听器：订阅源变更 → stage → swap → apply（deadline 限时）→
-/// commit 的编排（对齐原型 reload_with_update；L5 fail-visible——任一步失败
-/// 即 rollback + error! 留痕并终止循环，禁半更新吞错续跑）。
-pub struct ConfigReloadListener<S, A> {
+/// 一次热更请求的显式范围（file-only vs runtime apply）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadScope {
+    /// 仅替换配置文件；不触碰也不声称重载 live runtime。
+    FileOnly,
+    /// 替换配置文件并发布单次事务性运行时候选（非 whole-Instance 协调，#147）。
+    Runtime,
+}
+
+/// 一次 reload 尝试的提交/失效令牌。
+///
+/// 发布与失效在同一把锁上串行：`publish_generation` 与 `invalidate` 二者恰有一个胜出。
+/// timeout/close 调 `invalidate` 后，任何 detached 任务持有的 token clone 再尝试
+/// `publish_generation` 都返回 [`ReloadError::CandidateInvalidated`]，slot 不被触碰。
+#[derive(Debug, Clone)]
+pub struct CommitToken {
+    inner: Arc<CommitTokenInner>,
+}
+
+#[derive(Debug)]
+struct CommitTokenInner {
+    state: Mutex<TokenState>,
+    target: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenState {
+    Pending,
+    Committed,
+    Invalidated,
+}
+
+impl CommitToken {
+    /// 新建一个 pending token；`target` 只用于错误定位。
+    pub fn new(target: impl Into<String>) -> Self {
+        Self {
+            inner: Arc::new(CommitTokenInner {
+                state: Mutex::new(TokenState::Pending),
+                target: target.into(),
+            }),
+        }
+    }
+
+    pub fn target(&self) -> &str {
+        &self.inner.target
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, TokenState> {
+        self.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// token 仍 pending（既未提交也未失效）。
+    pub fn is_valid(&self) -> bool {
+        *self.lock_state() == TokenState::Pending
+    }
+
+    /// 使候选失效；返回 true 表示已失效（或此前已失效），false 表示提交已先胜出。
+    #[must_use]
+    pub fn invalidate(&self) -> bool {
+        let mut state = self.lock_state();
+        match *state {
+            TokenState::Pending => {
+                *state = TokenState::Invalidated;
+                true
+            },
+            TokenState::Invalidated => true,
+            TokenState::Committed => false,
+        }
+    }
+
+    /// 单次原子发布：token 仍 pending 时把 `next` 整体换入组件本地 [`HotSlot`]，返回旧代
+    /// （post-commit retire 所有权）；token 已失效/已提交则返回
+    /// [`ReloadError::CandidateInvalidated`] 且 slot 不变。
+    pub fn publish_generation<T>(
+        &self,
+        slot: &HotSlot<T>,
+        next: Arc<T>,
+    ) -> Result<Arc<T>, ReloadError> {
+        let mut state = self.lock_state();
+        if *state != TokenState::Pending {
+            return Err(ReloadError::CandidateInvalidated { target: self.inner.target.clone() });
+        }
+        // 先取旧 Arc 保住引用，避免在 token 锁内运行旧代 Drop。
+        let previous = slot.current();
+        slot.replace(next);
+        *state = TokenState::Committed;
+        Ok(previous)
+    }
+}
+
+/// 已发布后旧代的 retire 所有权：文件事务 commit 后单独执行。
+pub struct RetiredApply {
+    retire: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl RetiredApply {
+    /// 无旧代需要清理（或旧代随 Arc 释放自然回收）。
+    pub fn noop() -> Self {
+        Self { retire: None }
+    }
+
+    pub fn new(retire: impl FnOnce() + Send + 'static) -> Self {
+        Self { retire: Some(Box::new(retire)) }
+    }
+
+    /// 执行 post-commit retire；新代已权威，旧代清理不回滚新代。
+    pub fn retire(mut self) {
+        if let Some(retire) = self.retire.take() {
+            retire();
+        }
+    }
+}
+
+impl Drop for RetiredApply {
+    fn drop(&mut self) {
+        if let Some(retire) = self.retire.take() {
+            retire();
+        }
+    }
+}
+
+/// prepare 产出的未发布运行时候选。
+///
+/// 契约：
+/// - `publish` 是唯一发布点；实现必须先在 prepare 完成全部可失败校验，publish 只做
+///   单次原子切换（[`CommitToken::publish_generation`] 或等价 token 闸门）。
+/// - `publish` 返回 `Err` 时旧运行时必须保持有效；框架随后调用 [`Self::abort`] 让 候选执行自己的
+///   rollback/cleanup 所有权，并回滚文件事务。
+/// - 失败/超时/close 时框架调用 `abort`（并 drop）；实现须让 `abort`/`Drop` 幂等清理，
+///   不触碰已发布的 live 状态。
+pub trait PreparedApply: Send {
+    /// 唯一原子发布点。
+    fn publish(&mut self) -> Result<RetiredApply, ReloadError>;
+    /// 丢弃候选并执行候选持有的 rollback/cleanup；已发布后为 no-op。
+    fn abort(&mut self);
+}
+
+/// 单组件 [`HotSlot`] 的标准候选实现（prepare 建 `next`，publish 原子换指针）。
+pub struct PreparedGeneration<T> {
+    slot: Arc<HotSlot<T>>,
+    next: Option<Arc<T>>,
+    token: CommitToken,
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+    retire: Option<Box<dyn FnOnce(Arc<T>) + Send>>,
+    published: bool,
+}
+
+impl<T> PreparedGeneration<T> {
+    /// 以“已校验的新代快照 + 发布令牌”构造候选；构造本身不触碰 slot。
+    pub fn new(slot: Arc<HotSlot<T>>, next: Arc<T>, token: CommitToken) -> Self {
+        Self { slot, next: Some(next), token, cleanup: None, retire: None, published: false }
+    }
+
+    /// 附加候选侧 rollback/cleanup 所有权：abort/未发布失败时执行，成功发布不执行。
+    #[must_use]
+    pub fn with_cleanup(mut self, cleanup: impl FnOnce() + Send + 'static) -> Self {
+        self.cleanup = Some(Box::new(cleanup));
+        self
+    }
+
+    /// 附加旧代 post-commit retire 回调；成功发布后随 [`RetiredApply`] 执行。
+    #[must_use]
+    pub fn with_retire(mut self, retire: impl FnOnce(Arc<T>) + Send + 'static) -> Self {
+        self.retire = Some(Box::new(retire));
+        self
+    }
+}
+
+impl<T: Send + Sync + 'static> PreparedApply for PreparedGeneration<T> {
+    fn publish(&mut self) -> Result<RetiredApply, ReloadError> {
+        if self.published {
+            return Err(ReloadError::PublishFailed {
+                target: self.token.target().to_owned(),
+                reason: "candidate already published".into(),
+            });
+        }
+        let Some(next) = self.next.take() else {
+            return Err(ReloadError::PublishFailed {
+                target: self.token.target().to_owned(),
+                reason: "candidate already aborted".into(),
+            });
+        };
+        let previous = self.token.publish_generation(&self.slot, next)?;
+        self.published = true;
+        // 成功发布后候选侧 cleanup 所有权作废（不执行），旧代 retire 转交 RetiredApply。
+        self.cleanup = None;
+        let retire = self.retire.take();
+        Ok(match retire {
+            Some(retire) => RetiredApply::new(move || retire(previous)),
+            None => RetiredApply::new(move || drop(previous)),
+        })
+    }
+
+    fn abort(&mut self) {
+        if self.published {
+            return;
+        }
+        self.next = None;
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+
+impl<T> Drop for PreparedGeneration<T> {
+    fn drop(&mut self) {
+        if !self.published
+            && let Some(cleanup) = self.cleanup.take()
+        {
+            cleanup();
+        }
+    }
+}
+
+/// 共享 close 句柄：立即失效在飞候选 token 并让 listener 在下一步前停止。
+#[derive(Clone)]
+pub struct ReloadCloseHandle {
+    closed: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<CommitToken>>>,
+}
+
+impl ReloadCloseHandle {
+    fn new() -> Self {
+        Self { closed: Arc::new(AtomicBool::new(false)), active: Arc::new(Mutex::new(None)) }
+    }
+
+    /// 关闭 listener 并失效当前候选 token；迟到 detached publisher 被 token 拒绝。
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let token = self.lock_active().clone();
+        if let Some(token) = token {
+            let _ = token.invalidate();
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn lock_active(&self) -> MutexGuard<'_, Option<CommitToken>> {
+        self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// 显式 **file-only** 热更监听器：只做文件事务（recover → stage → swap → commit），
+/// 不触碰也不声称重载 live runtime。要求 runtime apply 的调用显式返回
+/// [`ReloadError::UnsupportedPartialApply`]（见 [`Self::apply_change_for`]）。
+pub struct FileReloadListener<S> {
     source: S,
-    apply: A,
-    deadline: Duration,
     log: LogFacade,
 }
 
-impl<S, A, Fut> ConfigReloadListener<S, A>
+impl<S> FileReloadListener<S>
 where
     S: ConfigSource,
-    A: Fn(&[PathBuf]) -> Fut,
-    Fut: Future<Output = Result<(), ReloadError>>,
 {
-    /// 构造：订阅源 + swap 后的重载回调 + apply 时限 + 域日志门面。
-    pub fn new(source: S, apply: A, deadline: Duration, log: LogFacade) -> Self {
-        Self { source, apply, deadline, log }
+    pub fn new(source: S, log: LogFacade) -> Self {
+        Self { source, log }
     }
 
     /// 订阅循环：源关闭（None）→ `Ok(())`；任一轮失败 → `Err`（fail-visible）。
@@ -1013,8 +1294,23 @@ where
         Ok(())
     }
 
-    /// 单轮编排：恢复残留 → stage → swap → apply（deadline）→ commit。
+    /// file-only 单轮：恢复残留 → stage → swap → commit。
     pub async fn apply_change(&self, change: &ConfigChange) -> Result<(), ReloadError> {
+        self.apply_change_for(change, ReloadScope::FileOnly).await
+    }
+
+    /// 显式范围入口；请求 [`ReloadScope::Runtime`] 时拒绝而非只换文件假装成功。
+    pub async fn apply_change_for(
+        &self,
+        change: &ConfigChange,
+        scope: ReloadScope,
+    ) -> Result<(), ReloadError> {
+        if scope == ReloadScope::Runtime {
+            return Err(ReloadError::UnsupportedPartialApply {
+                target: change.target.display().to_string(),
+                reason: "file-only listener cannot coordinate live runtime apply; use ConfigReloadListener with a transactional prepare callback (whole-Instance coordinator is #147)".into(),
+            });
+        }
         let dir = parent_or_dot(&change.target).to_path_buf();
         if let Err(e) = recover(&dir, &self.log) {
             self.log.error(format!(
@@ -1045,23 +1341,176 @@ where
                 return Err(e);
             },
         };
-        let targets = [change.target.clone()];
+        tx.commit()
+    }
+}
+
+/// 事务性配置热更监听器：stage → prepare（deadline 限时）→ 文件 swap →
+/// 单次原子运行时候选 publish → 文件 commit → post-commit retire。
+///
+/// 不是 whole-Instance 协调器（#147）：仅协调一个 prepare 回调返回的运行时候选与
+/// 本次文件事务。prepare 必须构建不可见候选且不得修改 live 状态；失败/超时/close
+/// 失效 [`CommitToken`] 并 abort 候选。
+pub struct ConfigReloadListener<S, A> {
+    source: S,
+    prepare: A,
+    deadline: Duration,
+    log: LogFacade,
+    close: ReloadCloseHandle,
+}
+
+impl<S, A, Fut> ConfigReloadListener<S, A>
+where
+    S: ConfigSource,
+    A: Fn(&[Stage], CommitToken) -> Fut,
+    Fut: Future<Output = Result<Box<dyn PreparedApply>, ReloadError>>,
+{
+    /// 构造：订阅源 + prepare 回调 + prepare 时限 + 域日志门面。
+    ///
+    /// `prepare` 收到尚未发布的 staged 文件（`Stage.temp` 是新内容，`target` 仍是旧内容）
+    /// 与本次 [`CommitToken`]；必须返回未发布的候选或错误，不得修改 live 状态。
+    pub fn new(source: S, prepare: A, deadline: Duration, log: LogFacade) -> Self {
+        Self { source, prepare, deadline, log, close: ReloadCloseHandle::new() }
+    }
+
+    /// 取得共享 close 句柄：`close()` 失效在飞候选 token 并阻止后续轮次。
+    pub fn close_handle(&self) -> ReloadCloseHandle {
+        self.close.clone()
+    }
+
+    /// 订阅循环：源关闭（None）或 close → `Ok(())`；任一轮失败 → `Err`（fail-visible）。
+    pub async fn run(mut self) -> Result<(), ReloadError> {
+        while !self.close.is_closed() {
+            let Some(change) = self.source.next_change().await else {
+                break;
+            };
+            if self.close.is_closed() {
+                break;
+            }
+            self.apply_change(&change).await?;
+        }
+        Ok(())
+    }
+
+    /// 显式范围入口；[`ReloadScope::FileOnly`] 会跳过运行时发布（partial apply），拒绝。
+    pub async fn apply_change_for(
+        &self,
+        change: &ConfigChange,
+        scope: ReloadScope,
+    ) -> Result<(), ReloadError> {
+        match scope {
+            ReloadScope::Runtime => self.apply_change(change).await,
+            ReloadScope::FileOnly => Err(ReloadError::UnsupportedPartialApply {
+                target: change.target.display().to_string(),
+                reason: "transactional listener cannot silently skip runtime publication (partial apply); use FileReloadListener for explicit file-only reloads".into(),
+            }),
+        }
+    }
+
+    /// 单轮编排：recover → stage → prepare（deadline）→ swap → publish → commit → retire。
+    pub async fn apply_change(&self, change: &ConfigChange) -> Result<(), ReloadError> {
         let target = change.target.display().to_string();
-        match crate::deadline::timeout((self.apply)(&targets), self.deadline).await {
-            Ok(Ok(())) => tx.commit(),
-            Ok(Err(apply_err)) => Err(self.fail_rolled_back(tx, &target, apply_err)),
-            Err(_) => {
-                let timeout_ms = u64::try_from(self.deadline.as_millis()).unwrap_or(u64::MAX);
-                Err(self.fail_rolled_back(
-                    tx,
-                    &target,
-                    ReloadError::ApplyTimeout { target: target.clone(), timeout_ms },
-                ))
+        if self.close.is_closed() {
+            return Err(ReloadError::CandidateInvalidated { target });
+        }
+        let token = CommitToken::new(target.clone());
+        *self.close.lock_active() = Some(token.clone());
+        let outcome = self.apply_change_tracked(change, &token).await;
+        let mut active = self.close.lock_active();
+        if active.as_ref().is_some_and(|current| Arc::ptr_eq(&current.inner, &token.inner)) {
+            *active = None;
+        }
+        outcome
+    }
+
+    async fn apply_change_tracked(
+        &self,
+        change: &ConfigChange,
+        token: &CommitToken,
+    ) -> Result<(), ReloadError> {
+        let target = change.target.display().to_string();
+        let dir = parent_or_dot(&change.target).to_path_buf();
+        if let Err(e) = recover(&dir, &self.log) {
+            self.log.error(format!("config reload recovery failed for target {target}: {e}"));
+            return Err(e);
+        }
+        let stage = match stage_change(change) {
+            Ok(s) => s,
+            Err(e) => {
+                self.log.error(format!("config reload stage failed for target {target}: {e}"));
+                return Err(e);
+            },
+        };
+        let stages = [stage];
+        let mut prepared =
+            match crate::deadline::timeout((self.prepare)(&stages, token.clone()), self.deadline)
+                .await
+            {
+                Ok(Ok(prepared)) => prepared,
+                Ok(Err(err)) => {
+                    let _ = token.invalidate();
+                    clean(&stages, &self.log);
+                    self.log
+                        .error(format!("config reload prepare failed for target {target}: {err}"));
+                    return Err(err);
+                },
+                Err(_) => {
+                    let _ = token.invalidate();
+                    clean(&stages, &self.log);
+                    let timeout_ms = u64::try_from(self.deadline.as_millis()).unwrap_or(u64::MAX);
+                    let err = ReloadError::ApplyTimeout { target: target.clone(), timeout_ms };
+                    self.log.error(format!(
+                        "config reload failed for target {target}: {err}; candidate invalidated"
+                    ));
+                    return Err(err);
+                },
+            };
+        if !token.is_valid() {
+            prepared.abort();
+            clean(&stages, &self.log);
+            let err = ReloadError::CandidateInvalidated { target };
+            self.log.error(format!(
+                "config reload aborted for target {}: {err}",
+                change.target.display()
+            ));
+            return Err(err);
+        }
+        let tx = match swap_all(&stages, &self.log) {
+            Ok(tx) => tx,
+            Err(err) => {
+                let _ = token.invalidate();
+                prepared.abort();
+                clean(&stages, &self.log);
+                self.log.error(format!("config reload swap failed for target {target}: {err}"));
+                return Err(err);
+            },
+        };
+        let retired = match prepared.publish() {
+            Ok(retired) => retired,
+            Err(err) => {
+                let _ = token.invalidate();
+                prepared.abort();
+                return Err(self.fail_rolled_back(tx, &target, err));
+            },
+        };
+        drop(prepared);
+        match tx.commit() {
+            Ok(()) => {
+                retired.retire();
+                Ok(())
+            },
+            Err(err) => {
+                // 运行时已发布 ⇒ 新代权威；文件 target 已是新内容，仅账本/清理失败。
+                self.log.error(format!(
+                    "config reload commit failed for target {target} after runtime publication: {err}"
+                ));
+                retired.retire();
+                Err(err)
             },
         }
     }
 
-    /// apply 失败/超时的统一出口：error! 留痕 → 回滚 → 错误折叠上报。
+    /// publish 失败/超时的统一出口：error! 留痕 → 文件事务回滚 → 错误折叠上报。
     fn fail_rolled_back(&self, tx: ReloadTx, target: &str, err: ReloadError) -> ReloadError {
         self.log.error(format!("config reload failed for target {target}, rolling back: {err}"));
         match tx.rollback(&self.log) {
