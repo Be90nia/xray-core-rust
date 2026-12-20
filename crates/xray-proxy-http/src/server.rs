@@ -3299,13 +3299,23 @@ mod tests {
         (server, port)
     }
 
-    /// 制造一个当前无监听的端口（bind 后立刻 drop；端口被第三方复用的竞态
-    /// 概率可忽略，仅本地测试用）。
+    /// 制造一个当前无监听的端口：bind 后立刻 drop，再用 connect 探针确认连接被拒；
+    /// 探针意外连通（端口被兄弟用例抢到监听）则换新探针重试，最多 5 轮。
     async fn dead_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        addr.port()
+        for _ in 0..5 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            let probe = tokio::time::timeout(
+                Duration::from_millis(500),
+                TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await;
+            if !matches!(probe, Ok(Ok(_))) {
+                return port;
+            }
+        }
+        panic!("dead_port: 5 轮探针端口均被意外连通");
     }
 
     /// 回显 TCP 服务：读到什么回什么，EOF 关闭。
@@ -3348,12 +3358,14 @@ mod tests {
         String::from_utf8(buf).unwrap()
     }
 
+    /// 等待对端关闭连接并返回读到的字节数（期望 0 = 真实 EOF）。
+    /// 超时或读错误直接 panic——不得当成合法 EOF（否则假绿）。
     async fn read_eof(client: &mut TcpStream) -> usize {
         let mut byte = [0u8; 1];
         tokio::time::timeout(Duration::from_secs(5), client.read(&mut byte))
             .await
-            .unwrap_or(Ok(0))
-            .unwrap_or(0)
+            .expect("timed out waiting for EOF: connection still open")
+            .expect("read error while waiting for EOF")
     }
 
     #[tokio::test]

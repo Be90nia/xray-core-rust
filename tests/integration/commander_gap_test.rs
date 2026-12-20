@@ -230,18 +230,19 @@ async fn connect(addr: &str) -> Channel {
     panic!("failed to connect commander gRPC at {addr}: {last:?}");
 }
 
-/// proxy_settings TypedMessage（value = settings JSON，与 CLI `api add-inbound` 同约定）。
+/// proxy_settings TypedMessage（value = settings JSON，与 CLI `api add-inbound` 同约定；
+/// GH #396 起 Rust CLI JSON 方言使用显式 `xray.rust.json.` 前缀）。
 fn proxy_settings(kind: &str, settings: serde_json::Value) -> TypedMessage {
     TypedMessage {
-        r#type: format!("xray.proxy.{kind}.Config"),
+        r#type: format!("xray.rust.json.xray.proxy.{kind}.Config"),
         value: serde_json::to_vec(&settings).unwrap(),
     }
 }
 
-/// receiver_settings TypedMessage（listen/port JSON）。
+/// receiver_settings TypedMessage（listen/port JSON；Rust CLI JSON 方言显式前缀）。
 fn receiver_settings(port: u16) -> TypedMessage {
     TypedMessage {
-        r#type: "xray.app.proxyman.ReceiverConfig".into(),
+        r#type: "xray.rust.json.xray.app.proxyman.ReceiverConfig".into(),
         value: serde_json::to_vec(&serde_json::json!({"listen":"127.0.0.1","port":port})).unwrap(),
     }
 }

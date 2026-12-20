@@ -422,9 +422,10 @@ fn execute_convert_pb(args: &ConvertPbArgs) -> Result<(), CliError> {
 /// api/metrics/stats/routing/dns/policy/reverse/observatory/burstObservatory/
 /// geodata 按存在性追加。
 ///
-/// # ponytail: TypedMessage.value 载荷沿用本仓 gRPC 栈方言（JSON 字节，与 api
-/// add-inbound 路径一致）；Go 为 proto.Marshal(settings proto)——需 per-app
-/// conf Build() 移植（xray-conf serial Non-goals），出现 .pb 消费方时再补。
+/// # ponytail: inbound/outbound 的 TypedMessage.type 带 `xray.rust.json.` 前缀
+/// 且 value 是 JSON 字节（与 api add-inbound 路径一致，服务端显式分派该方言）；
+/// Go 为 proto.Marshal(settings proto)——需 per-app conf Build() 移植
+/// （xray-conf serial Non-goals），出现 .pb 消费方时再补。
 fn json_config_to_proto_config(config: &serde_json::Value) -> ProtoConfig {
     fn tm(url: &str, v: Option<&serde_json::Value>) -> Option<TypedMessage> {
         v.map(|v| TypedMessage {

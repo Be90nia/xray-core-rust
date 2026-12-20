@@ -11,10 +11,16 @@
 //!   `openConnection`：`tlsConfig.ServerName = s.destination.Address.String()`，`quic.DialAddr`
 //!   自行解析）。
 //!
+//! ## 连接复用（GH #13）
+//!
+//! - 同一 nameserver 缓存一条 QUIC 连接（`CachedDoqConnection`），各查询/A+AAAA
+//!   并发各开独立双向流；连接失效时经 `connect_gate` 串行重建一次（防踩踏）。
+//! - 建连/开流/读写都受入口绝对 `deadline` 约束，重试不延长调用方预算。
+//! - 连接级失败丢弃并重试一次；停机 `close()` 关闭连接且拒新查询。
+//!
 //! ## 跳过范围
 //!
 //! - 走 Xray routing/dispatcher 出口（直接用 quinn；Go DoQ 无 dispatcher 接线）
-//! - 长连接/endpoint 复用（每次查询都新 endpoint+connection；ponytail：可后续加池化）
 
 use std::{
     future::Future,
@@ -22,7 +28,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -49,9 +55,6 @@ use crate::{
     },
 };
 
-/// DoQ 单次响应最大字节数。
-const DOQ_RECV_MAX: usize = 65535;
-
 /// DoQ ALPN 协议标识（RFC 9250）。
 const DOQ_ALPN: &[u8] = b"doq";
 
@@ -71,6 +74,32 @@ enum DoqAttemptError {
 fn close_cached_connection(c: CachedDoqConnection) {
     c.conn.close(0u32.into(), b"doq connection closed");
     c.endpoint.close(0u32.into(), b"doq connection closed");
+}
+
+/// 建连尝试的端点 RAII 守卫：失败/超时/future 被取消时显式 close，
+/// 避免 quinn endpoint driver 与未完成握手悬挂到空闲超时。
+struct CloseEndpointOnDrop<'a> {
+    endpoint: &'a Endpoint,
+    armed: bool,
+}
+
+impl Drop for CloseEndpointOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            self.endpoint.close(0u32.into(), b"doq connect attempt aborted");
+        }
+    }
+}
+
+/// 读错误是否属于连接级失败（可丢弃连接并重试一次）而非协议/流终局错误。
+fn read_error_is_connection_level(conn: &quinn::Connection, err: &quinn::ReadExactError) -> bool {
+    conn.close_reason().is_some()
+        || matches!(err, quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(_)))
+}
+
+/// 停机后的统一拒绝错误（Go 无停机态；本仓 `Server::close` 为终局闸）。
+fn closed_error() -> DnsError {
+    DnsError::WireFormat("doq nameserver closed".to_string())
 }
 
 /// DoQ DNS nameserver。
@@ -95,6 +124,8 @@ pub struct DoqNameServer {
     connect_gate: tokio::sync::Mutex<()>,
     /// 连接代号（丢弃/关闭时按代号校验，防误清新连接）。
     next_generation: AtomicU64,
+    /// 停机闸：`close_connection` 置位后拒绝新建/复用连接（防关闭竞态漏网重建）。
+    closed: AtomicBool,
 }
 
 impl DoqNameServer {
@@ -123,6 +154,7 @@ impl DoqNameServer {
             connection: Arc::new(parking_lot::Mutex::new(None)),
             connect_gate: tokio::sync::Mutex::new(()),
             next_generation: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -220,6 +252,7 @@ impl DoqNameServer {
                 continue;
             }
             let endpoint = self.make_client_endpoint(target)?;
+            let mut guard = CloseEndpointOnDrop { endpoint: &endpoint, armed: false };
             // QUIC connect：SNI/证书校验用配置的原始 hostname（`server_name`），
             // 解析出的 IP 只作 socket 目标（Go `openConnection` 同语义）。
             let connect_fut = endpoint
@@ -227,6 +260,8 @@ impl DoqNameServer {
                 .map_err(|e| DnsError::WireFormat(format!("doq connect initiate: {e}")))?;
             match deadline.timeout(connect_fut).await {
                 Ok(Ok(conn)) => {
+                    guard.armed = true;
+                    drop(guard);
                     connected = Some((endpoint, conn));
                     break;
                 },
@@ -255,6 +290,9 @@ impl DoqNameServer {
         &self,
         deadline: &BudgetDeadline,
     ) -> Result<(quinn::Connection, u64), DnsError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(closed_error());
+        }
         {
             let guard = self.connection.lock();
             if let Some(c) = guard.as_ref() {
@@ -268,6 +306,9 @@ impl DoqNameServer {
             .timeout(self.connect_gate.lock())
             .await
             .map_err(|_| DnsError::WireFormat("doq connect gate timeout".to_string()))?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(closed_error());
+        }
         {
             let mut guard = self.connection.lock();
             if let Some(c) = guard.as_ref() {
@@ -281,8 +322,18 @@ impl DoqNameServer {
         }
         let (endpoint, conn) = self.connect_new(deadline).await?;
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        *self.connection.lock() =
-            Some(CachedDoqConnection { endpoint, conn: conn.clone(), generation });
+        let entry = CachedDoqConnection { endpoint, conn: conn.clone(), generation };
+        {
+            let mut guard = self.connection.lock();
+            // 关闭与本建连并发：close_connection 先置 closed 再取槽，这里持锁复核，
+            // 命中即关掉刚建的连接（不留关闭后仍存活的缓存连接）。
+            if self.closed.load(Ordering::SeqCst) {
+                drop(guard);
+                close_cached_connection(entry);
+                return Err(closed_error());
+            }
+            *guard = Some(entry);
+        }
         Ok((conn, generation))
     }
 
@@ -296,8 +347,9 @@ impl DoqNameServer {
         }
     }
 
-    /// 关闭当前连接/端点（停机路径；幂等）。
+    /// 关闭当前连接/端点（停机路径；幂等、终局——之后再查询直接拒绝）。
     pub fn close_connection(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         let taken = self.connection.lock().take();
         if let Some(c) = taken {
             close_cached_connection(c);
@@ -360,10 +412,16 @@ impl DoqNameServer {
                 DoqAttemptError::Fatal(DnsError::WireFormat("doq read len timeout".to_string()))
             })?
             .map_err(|e| {
-                DoqAttemptError::Fatal(DnsError::WireFormat(format!("doq read len: {e:?}")))
+                let msg = format!("doq read len: {e:?}");
+                if read_error_is_connection_level(conn, &e) {
+                    DoqAttemptError::Connection(DnsError::WireFormat(msg))
+                } else {
+                    DoqAttemptError::Fatal(DnsError::WireFormat(msg))
+                }
             })?;
         let resp_len = usize::from(u16::from_be_bytes(len_buf));
-        if resp_len == 0 || resp_len > DOQ_RECV_MAX {
+        // 帧长由 2B 地址空间天然封顶 65535；0 长度非法（RFC 9250 响应必须是 DNS 消息）。
+        if resp_len == 0 {
             return Err(DoqAttemptError::Fatal(DnsError::WireFormat(format!(
                 "invalid doq response length: {resp_len}"
             ))));
@@ -379,7 +437,7 @@ impl DoqNameServer {
             })?
             .map_err(|e| {
                 let err = DnsError::WireFormat(format!("doq read payload: {e}"));
-                if conn.close_reason().is_some() {
+                if read_error_is_connection_level(conn, &e) {
                     DoqAttemptError::Connection(err)
                 } else {
                     DoqAttemptError::Fatal(err)
@@ -1126,5 +1184,50 @@ mod tests {
         assert!(msg.contains("doq resolve"), "错误须点名解析阶段: {msg}");
         assert!(msg.contains("no-such-host.invalid"), "错误须点名 host: {msg}");
         assert!(msg.contains("name not found"), "错误须带底层原因: {msg}");
+    }
+
+    /// GH #13：停机关闭缓存连接/端点（endpoint driver 排空）且后续查询拒连。
+    #[tokio::test]
+    async fn doq_close_connection_drains_endpoint_and_rejects_new_queries() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, tls_config, conns, _streams, _h) = spawn_counting_doq_server(
+            Ipv4Addr::new(10, 0, 0, 10),
+            "2001:db8::10".parse().unwrap(),
+            false,
+        )
+        .await;
+        let ns = Arc::new(DoqNameServer::new(
+            udp_dest(addr),
+            "localhost".to_string(),
+            tls_config,
+            Arc::new(CacheController::new("test", true, false, 0, 0)),
+            Vec::new(),
+            Duration::from_secs(5),
+            Arc::new(crate::dial::SystemHostResolver),
+        ));
+        let dl = || Budget::tokio().deadline(Duration::from_secs(5));
+        let rec = ns.query_once("close.example.", RecordType::A, dl()).await.unwrap();
+        assert_eq!(rec.ips, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10))]);
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+        let (conn, endpoint) = {
+            let guard = ns.connection.lock();
+            let c = guard.as_ref().expect("query must cache connection");
+            (c.conn.clone(), c.endpoint.clone())
+        };
+        ns.close_connection();
+        assert!(ns.connection.lock().is_none(), "close must release cached connection");
+        tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle())
+            .await
+            .expect("endpoint connections/driver must drain after close");
+        assert!(conn.close_reason().is_some(), "close must close the cached connection");
+
+        let err = ns.query_once("after-close.example.", RecordType::A, dl()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("doq nameserver closed"),
+            "post-shutdown query must fail closed, got: {err}"
+        );
+        assert_eq!(conns.load(Ordering::SeqCst), 1, "closed nameserver must not reconnect");
     }
 }

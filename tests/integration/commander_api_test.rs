@@ -37,11 +37,11 @@ fn add_outbound_request(tag: &str, protocol: &str, settings: &str) -> AddOutboun
         outbound: Some(OutboundHandlerConfig {
             tag: tag.to_string(),
             sender_settings: Some(TypedMessage {
-                r#type: "xray.app.proxyman.outbound".to_string(),
+                r#type: "xray.rust.json.xray.app.proxyman.outbound".to_string(),
                 value: b"{}".to_vec(),
             }),
             proxy_settings: Some(TypedMessage {
-                r#type: format!("xray.proxy.{protocol}.Config"),
+                r#type: format!("xray.rust.json.xray.proxy.{protocol}.Config"),
                 value: settings.as_bytes().to_vec(),
             }),
             expire: 0,
