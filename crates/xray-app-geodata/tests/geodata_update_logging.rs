@@ -9,9 +9,10 @@ use std::{
 
 use xray_app_geodata::{
     GeodataAsset, GeodataConfig, GeodataError, GeodataFeature, GeodataReloader, ScheduleHandle,
-    Scheduler, downloader::AssetDownloader,
+    Scheduler, downloader::AssetDownloader, swap::Stage,
 };
 use xray_features::Feature;
+use xray_frame::reload::{CommitToken, PreparedApply, ReloadError, RetiredApply};
 
 #[derive(Clone, Default)]
 struct Collector(Arc<Mutex<Vec<(tracing::Level, String)>>>);
@@ -97,10 +98,28 @@ impl AssetDownloader for FailingDownloader {
     }
 }
 
+struct NoopApply;
+
+impl PreparedApply for NoopApply {
+    fn publish(&mut self) -> Result<RetiredApply, ReloadError> {
+        Ok(RetiredApply::noop())
+    }
+
+    fn abort(&mut self) {}
+}
+
 struct FailingReloader;
 
 impl GeodataReloader for FailingReloader {
     fn reload(&self) -> Result<(), GeodataError> {
+        Err(GeodataError::ReloadFailed("reload boom".into()))
+    }
+
+    fn prepare_reload(
+        &self,
+        _staged: &[Stage],
+        _token: CommitToken,
+    ) -> Result<Box<dyn PreparedApply>, GeodataError> {
         Err(GeodataError::ReloadFailed("reload boom".into()))
     }
 }
@@ -110,6 +129,14 @@ struct OkReloader;
 impl GeodataReloader for OkReloader {
     fn reload(&self) -> Result<(), GeodataError> {
         Ok(())
+    }
+
+    fn prepare_reload(
+        &self,
+        _staged: &[Stage],
+        _token: CommitToken,
+    ) -> Result<Box<dyn PreparedApply>, GeodataError> {
+        Ok(Box::new(NoopApply))
     }
 }
 

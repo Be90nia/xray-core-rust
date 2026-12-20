@@ -1114,6 +1114,26 @@ impl CommitToken {
         *state = TokenState::Committed;
         Ok(previous)
     }
+
+    /// 复合组件单次事务提交：token 仍 pending 时执行 `apply`，成功才把 token 置为
+    /// `Committed`；`apply` 返回 `Err` 时 token 保持 pending（调用方随后
+    /// [`Self::invalidate`]），且与 `invalidate` 在同一把锁上串行——失效/关闭不会与
+    /// 发布交错。
+    ///
+    /// 用于一次发布需要切换多个内部槽（单 [`HotSlot`] 表达不了的组件）：`apply`
+    /// 必须只在 `Ok` 路径做不可失败的原子切换；返回 `Err` 必须保持旧运行时有效。
+    pub fn commit<T>(
+        &self,
+        apply: impl FnOnce() -> Result<T, ReloadError>,
+    ) -> Result<T, ReloadError> {
+        let mut state = self.lock_state();
+        if *state != TokenState::Pending {
+            return Err(ReloadError::CandidateInvalidated { target: self.inner.target.clone() });
+        }
+        let value = apply()?;
+        *state = TokenState::Committed;
+        Ok(value)
+    }
 }
 
 /// 已发布后旧代的 retire 所有权：文件事务 commit 后单独执行。
@@ -1519,6 +1539,38 @@ where
                 ReloadError::RollbackFailed { primary: Box::new(err), rollback: Box::new(rb) }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    #[test]
+    fn reload_token_commit_failure_keeps_pending_and_serializes_invalidate() {
+        let token = CommitToken::new("geodata-assets");
+        let err = token
+            .commit::<()>(|| {
+                Err(ReloadError::PublishFailed {
+                    target: "geodata-assets".into(),
+                    reason: "boom".into(),
+                })
+            })
+            .expect_err("apply Err must propagate");
+        assert!(matches!(err, ReloadError::PublishFailed { .. }));
+        assert!(token.is_valid(), "failed commit must leave token pending");
+        assert!(token.invalidate());
+        let err = token.commit(|| Ok::<u8, ReloadError>(7)).expect_err("invalidated");
+        assert!(matches!(err, ReloadError::CandidateInvalidated { .. }));
+    }
+
+    #[test]
+    fn reload_token_commit_success_is_single_shot() {
+        let token = CommitToken::new("t");
+        assert_eq!(token.commit(|| Ok::<u8, ReloadError>(7)).expect("commit ok"), 7);
+        assert!(!token.invalidate(), "committed token cannot be invalidated");
+        let err = token.commit(|| Ok::<u8, ReloadError>(8)).expect_err("second commit rejected");
+        assert!(matches!(err, ReloadError::CandidateInvalidated { .. }));
     }
 }
 
