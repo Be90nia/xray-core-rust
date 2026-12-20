@@ -328,6 +328,30 @@ pub fn register_outbounds<T: OutboundTable>(
     // GH #712：实例级 system dialer DNS 客户端（dispatch 作用域注入）。
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
 ) -> std::result::Result<(), BuildError> {
+    register_outbounds_with_iface(
+        built,
+        ohm,
+        loopback_sink,
+        dns,
+        policy_manager,
+        arm_scopes,
+        system_dns_client,
+        None,
+    )
+}
+
+/// [`register_outbounds`] + 所属 Instance 的出站网卡策略（GH #713）。
+#[allow(clippy::too_many_arguments)]
+pub fn register_outbounds_with_iface<T: OutboundTable>(
+    built: &BuiltConfig,
+    ohm: &T,
+    loopback_sink: Option<Arc<dyn LoopbackSink>>,
+    dns: Option<Arc<xray_app_dns::DnsService>>,
+    policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
+    arm_scopes: Option<&Arc<xray_frame::ArmScopeRegistry>>,
+    system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    outbound_iface_policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
+) -> std::result::Result<(), BuildError> {
     let table = ohm;
     let ohm: &SimpleOhm = table.as_ohm();
     // Go outbound.go:113-117：同布局重复非空 tag ⇒ `existing tag found: <tag>`
@@ -350,7 +374,7 @@ pub fn register_outbounds<T: OutboundTable>(
     let inbound_default_rules = inbound_default_rules(built);
     #[allow(unused_variables)] // 存量清零批次
     for (i, ob) in built.outbounds.iter().enumerate() {
-        match try_build_handler(
+        match try_build_handler_scoped(
             ob,
             loopback_sink.clone(),
             &mut mux_bridges,
@@ -358,6 +382,7 @@ pub fn register_outbounds<T: OutboundTable>(
             &inbound_default_rules,
             policy_manager,
             system_dns_client.as_ref(),
+            outbound_iface_policy.as_ref(),
         ) {
             Ok((handler, bridge_ref, proxy_chain_tag)) => {
                 // 权威落表：add_if_absent（查重 + 插入同一临界区，同 gRPC
@@ -461,20 +486,33 @@ pub fn register_outbounds<T: OutboundTable>(
                 // 实例 DNS 作用域同样跨 spawn 边界继承（Some/None 权威）。
                 let dns_scope =
                     xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone).ok();
+                // GH #713：实例出站网卡作用域同样跨 spawn 边界继承。
+                let iface_scope =
+                    xray_transport::system_dialer::TUN_OUTBOUND_IFACE.try_with(Clone::clone).ok();
                 let dispatch = xray_transport::system_dialer::DIALER_PROXY.scope(
                     nested_hook,
                     xray_transport::system_dialer::DIALER_PROXY_CHAIN.scope(
                         inherited,
                         async move {
-                            match dns_scope {
-                                Some(client) => {
-                                    xray_transport::system_dialer::SYSTEM_DNS_CLIENT
-                                        .scope(client, fut)
+                            let inner = async move {
+                                match dns_scope {
+                                    Some(client) => {
+                                        xray_transport::system_dialer::SYSTEM_DNS_CLIENT
+                                            .scope(client, fut)
+                                            .await;
+                                    },
+                                    None => {
+                                        let _ = fut.await;
+                                    },
+                                }
+                            };
+                            match iface_scope {
+                                Some(policy) => {
+                                    xray_transport::system_dialer::TUN_OUTBOUND_IFACE
+                                        .scope(policy, inner)
                                         .await;
                                 },
-                                None => {
-                                    let _ = fut.await;
-                                },
+                                None => inner.await,
                             }
                         },
                     ),
@@ -649,6 +687,15 @@ pub(crate) fn build_single_outbound_with_dns(
     system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
     loopback_sink: Option<&Arc<dyn LoopbackSink>>,
 ) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
+    build_single_outbound_scoped(ob, system_dns_client, loopback_sink, None)
+}
+
+fn build_single_outbound_scoped(
+    ob: &BuiltOutbound,
+    system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+    loopback_sink: Option<&Arc<dyn LoopbackSink>>,
+    outbound_iface_policy: Option<&xray_transport::system_dialer::OutboundInterfacePolicy>,
+) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
     if ob.entry.kind == "loopback" && loopback_sink.is_none() {
         return Err(BuildError::Unsupported(
             "loopback outbound requires the instance dispatcher loopback sink; \
@@ -657,7 +704,7 @@ pub(crate) fn build_single_outbound_with_dns(
         ));
     }
     let mut mux_bridges = Vec::new();
-    let (handler, _, _) = try_build_handler(
+    let (handler, _, _) = try_build_handler_scoped(
         ob,
         loopback_sink.cloned(),
         &mut mux_bridges,
@@ -665,6 +712,7 @@ pub(crate) fn build_single_outbound_with_dns(
         &std::collections::HashMap::new(),
         None, // sm80③：API 单构建路径无 policy manager，SessionDefault 兜底
         system_dns_client,
+        outbound_iface_policy,
     )?;
     Ok(handler)
 }
@@ -692,6 +740,8 @@ pub struct ApiOutboundRuntime {
     ohm: Arc<SimpleOhm>,
     /// 所属实例的 system dialer DNS 客户端（GH #712，动态出站同走实例作用域）。
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    /// 所属实例的出站网卡策略（GH #713）。
+    outbound_iface_policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
     /// 所属实例 dispatcher 的 loopback 回注 sink（GH #534，动态 loopback 出站用）。
     loopback_sink: Option<Arc<dyn LoopbackSink>>,
 }
@@ -699,7 +749,17 @@ pub struct ApiOutboundRuntime {
 impl ApiOutboundRuntime {
     #[must_use]
     pub fn new(ohm: Arc<SimpleOhm>) -> Self {
-        Self { ohm, system_dns_client: None, loopback_sink: None }
+        Self { ohm, system_dns_client: None, outbound_iface_policy: None, loopback_sink: None }
+    }
+
+    /// 绑定所属实例的出站网卡策略（GH #713）。
+    #[must_use]
+    pub fn with_outbound_iface_policy(
+        mut self,
+        policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
+    ) -> Self {
+        self.outbound_iface_policy = policy;
+        self
     }
 
     /// 绑定所属实例的 system dialer DNS 客户端（GH #712）。
@@ -731,10 +791,11 @@ impl xray_app_commander::OutboundRuntime for ApiOutboundRuntime {
         if self.ohm.get_handler(&cfg.tag).is_some() {
             return Err(format!("existing tag found: {}", cfg.tag));
         }
-        let handler = build_single_outbound_with_dns(
+        let handler = build_single_outbound_scoped(
             &ob,
             self.system_dns_client.as_ref(),
             self.loopback_sink.as_ref(),
+            self.outbound_iface_policy.as_ref(),
         )
         .map_err(|e| e.to_string())?;
         // bd 9c8k6 ③：**权威**判定在 `add_if_absent` 内（查重 + 插入同一临界区）。
@@ -759,29 +820,24 @@ impl xray_app_commander::OutboundRuntime for ApiOutboundRuntime {
     }
 }
 
-/// 从 `BuiltOutbound.mux_json` 解析 per-tag UDP443（QUIC over XUDP）策略。
+/// 从 `BuiltOutbound.mux_json` 解析该出站自身的 UDP/443（QUIC over XUDP）策略。
 ///
 /// 对应 Go `NewHandler` 中 `senderSettings.MultiplexSettings` → `Handler.udp443`
 /// 的构建链（`app/proxyman/outbound/handler.go:122-168`）：仅 mux enabled 的
-/// 出站生成条目，供 `DefaultDispatcher::dispatch_link` 在 UDP/443 分发前检查。
-pub(crate) fn parse_udp443_policies(
-    outbounds: &[BuiltOutbound],
-) -> std::collections::HashMap<String, xray_app_dispatcher::default::Udp443Policy> {
-    let mut map = std::collections::HashMap::new();
-    for ob in outbounds {
-        let Some(mux_json) = ob.mux_json.as_ref() else { continue };
-        let Ok(cfg) = serde_json::from_value::<xray_conf::MuxConfig>(mux_json.clone()) else {
+/// 出站有 Some。策略归属 handler 本体（GH #386：初始装配与动态 Add 同一构造
+/// 路径；dispatch 按取到的 handler 裁决，无跨注册表错配）。
+pub(crate) fn outbound_udp443_policy(
+    ob: &BuiltOutbound,
+) -> Option<xray_app_dispatcher::default::Udp443Policy> {
+    let mux_json = ob.mux_json.as_ref()?;
+    let cfg = match serde_json::from_value::<xray_conf::MuxConfig>(mux_json.clone()) {
+        Ok(cfg) => cfg,
+        Err(_) => {
             tracing::warn!(tag = %ob.tag, "invalid mux config, ignoring udp443 policy");
-            continue;
-        };
-        if let Some(policy) = xray_app_dispatcher::default::Udp443Policy::from_mux(
-            cfg.enabled,
-            &cfg.xudp_proxy_udp_443,
-        ) {
-            map.insert(ob.tag.clone(), policy);
-        }
-    }
-    map
+            return None;
+        },
+    };
+    xray_app_dispatcher::default::Udp443Policy::from_mux(cfg.enabled, &cfg.xudp_proxy_udp_443)
 }
 /// 本实例 system DNS 作用域的 outbound handler 包装（GH #712）。
 ///
@@ -792,9 +848,27 @@ pub(crate) fn parse_udp443_policies(
 struct SystemDnsScopeHandler {
     inner: Arc<dyn DispatchHandler>,
     dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    outbound_iface_policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
 }
 
 impl SystemDnsScopeHandler {
+    fn effective_iface_policy(
+        &self,
+    ) -> Option<xray_transport::system_dialer::OutboundInterfacePolicy> {
+        match xray_transport::system_dialer::TUN_OUTBOUND_IFACE.try_with(Clone::clone) {
+            Ok(scoped) => scoped,
+            Err(_) => self.outbound_iface_policy.clone(),
+        }
+    }
+
+    fn scope_dial(&self, fut: PinFuture<()>) -> PinFuture<()> {
+        let client = self.effective_client();
+        let policy = self.effective_iface_policy();
+        Box::pin(xray_transport::system_dialer::TUN_OUTBOUND_IFACE.scope(policy, async move {
+            xray_transport::system_dialer::SYSTEM_DNS_CLIENT.scope(client, fut).await
+        }))
+    }
+
     fn effective_client(&self) -> Option<Arc<dyn xray_features::dns::DnsClient>> {
         match xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone) {
             Ok(scoped) => scoped,
@@ -808,6 +882,7 @@ impl std::fmt::Debug for SystemDnsScopeHandler {
         f.debug_struct("SystemDnsScopeHandler")
             .field("inner", &self.inner)
             .field("has_dns_client", &self.dns_client.is_some())
+            .field("has_outbound_iface_policy", &self.outbound_iface_policy.is_some())
             .finish()
     }
 }
@@ -819,12 +894,8 @@ impl DispatchHandler for SystemDnsScopeHandler {
 
     fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
         let inner = Arc::clone(&self.inner);
-        let client = self.effective_client();
         let dest = dest.clone();
-        Box::pin(
-            xray_transport::system_dialer::SYSTEM_DNS_CLIENT
-                .scope(client, async move { inner.dispatch(&dest, link).await }),
-        )
+        self.scope_dial(Box::pin(async move { inner.dispatch(&dest, link).await }))
     }
 
     fn dispatch_with_access(
@@ -834,22 +905,29 @@ impl DispatchHandler for SystemDnsScopeHandler {
         access: xray_app_dispatcher::AccessContext,
     ) -> PinFuture<()> {
         let inner = Arc::clone(&self.inner);
-        let client = self.effective_client();
         let dest = dest.clone();
-        Box::pin(
-            xray_transport::system_dialer::SYSTEM_DNS_CLIENT.scope(client, async move {
-                inner.dispatch_with_access(&dest, link, access).await
-            }),
-        )
+        self.scope_dial(Box::pin(
+            async move { inner.dispatch_with_access(&dest, link, access).await },
+        ))
     }
 }
 
-/// 给 outbound handler 包上本实例 system DNS 作用域（GH #712）。
+/// 给 outbound handler 包上本实例 system DNS + 出站网卡作用域（GH #712/#713）。
+pub(crate) fn scope_handler_dial(
+    handler: Arc<dyn DispatchHandler>,
+    dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    outbound_iface_policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
+) -> Arc<dyn DispatchHandler> {
+    Arc::new(SystemDnsScopeHandler { inner: handler, dns_client, outbound_iface_policy })
+}
+
+/// 给 outbound handler 包上本实例 system DNS 作用域（GH #712；无网卡策略）。
+#[cfg(test)]
 pub(crate) fn scope_handler_system_dns(
     handler: Arc<dyn DispatchHandler>,
     dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
 ) -> Arc<dyn DispatchHandler> {
-    Arc::new(SystemDnsScopeHandler { inner: handler, dns_client })
+    scope_handler_dial(handler, dns_client, None)
 }
 
 /// 出站级 mux.enabled 包装（w1l8，Go `senderSettings.MultiplexSettings`，
@@ -859,6 +937,7 @@ pub(crate) fn scope_handler_system_dns(
 /// worker carrier 经该出站协议拨向 v1.mux.cool:9527，多连接复用同一 carrier。
 /// protocol=="mux" 出站本身已是 MuxBridge，不叠包。UDP443 策略仍由 dispatcher
 /// 按 tag 检查、UDP GlobalID 走 [`MuxBridge::dispatch_with_access`]，均不受影响。
+#[cfg(test)]
 #[allow(clippy::type_complexity)] // 返回三组件装配形态
 fn try_build_handler(
     ob: &BuiltOutbound,
@@ -868,6 +947,33 @@ fn try_build_handler(
     inbound_default_rules: &std::collections::HashMap<String, xray_proxy_freedom::DefaultRuleType>,
     policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
     system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+) -> std::result::Result<
+    (Arc<dyn DispatchHandler>, Option<Arc<DialBridge>>, Option<String>),
+    BuildError,
+> {
+    try_build_handler_scoped(
+        ob,
+        loopback_sink,
+        mux_bridges,
+        dns,
+        inbound_default_rules,
+        policy_manager,
+        system_dns_client,
+        None,
+    )
+}
+
+#[allow(clippy::type_complexity)] // 返回三组件装配形态
+#[allow(clippy::too_many_arguments)]
+fn try_build_handler_scoped(
+    ob: &BuiltOutbound,
+    loopback_sink: Option<Arc<dyn LoopbackSink>>,
+    mux_bridges: &mut Vec<(Arc<MuxBridge>, Option<String>)>,
+    dns: Option<&Arc<xray_app_dns::DnsService>>,
+    inbound_default_rules: &std::collections::HashMap<String, xray_proxy_freedom::DefaultRuleType>,
+    policy_manager: Option<&dyn xray_features::policy::PolicyManager>,
+    system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
+    outbound_iface_policy: Option<&xray_transport::system_dialer::OutboundInterfacePolicy>,
 ) -> std::result::Result<
     (Arc<dyn DispatchHandler>, Option<Arc<DialBridge>>, Option<String>),
     BuildError,
@@ -884,10 +990,12 @@ fn try_build_handler(
     // GH #712：协议 handler 先入实例 DNS 作用域再交给 MuxBridge 当底层——
     // mux worker 在独立 spawned 任务里拨 carrier 时仍持本实例解析器。
     let handler: Arc<dyn DispatchHandler> =
-        scope_handler_system_dns(handler, system_dns_client.cloned());
+        scope_handler_dial(handler, system_dns_client.cloned(), outbound_iface_policy.cloned());
     if ob.entry.kind != "mux" {
         if let Some(concurrency) = outbound_mux_concurrency(ob) {
+            let policy = outbound_udp443_policy(ob);
             let (mut mux_bridge, _slot) = MuxBridge::new(ob.tag.clone(), concurrency);
+            mux_bridge = mux_bridge.with_udp443_policy(policy);
             if outbound_mux_udp443_skip(ob) {
                 mux_bridge = mux_bridge.with_udp443_skip();
             }
@@ -959,14 +1067,7 @@ fn outbound_xudp_mode(ob: &BuiltOutbound) -> XudpMode {
 /// Dispatch :226-228 `case "skip": goto out`）：仅 `xudpProxyUDP443: "skip"`
 /// 时 UDP/443 绕过 mux 直发底层出站。Reject 由 dispatcher 按 tag 处理。
 fn outbound_mux_udp443_skip(ob: &BuiltOutbound) -> bool {
-    let Some(v) = ob.mux_json.as_ref() else {
-        return false;
-    };
-    let Ok(cfg) = serde_json::from_value::<xray_conf::MuxConfig>(v.clone()) else {
-        return false;
-    };
-    xray_app_dispatcher::default::Udp443Policy::from_mux(cfg.enabled, &cfg.xudp_proxy_udp_443)
-        == Some(xray_app_dispatcher::default::Udp443Policy::Skip)
+    outbound_udp443_policy(ob) == Some(xray_app_dispatcher::default::Udp443Policy::Skip)
 }
 
 /// 按协议构建单个 outbound 的 DispatchHandler（DialBridge）。
@@ -1055,6 +1156,8 @@ pub struct MuxBridge {
     slot: UnderlyingSlot,
     /// UDP/443 skip 旁路（Go handler.go:226-228 `case "skip": goto out`）。
     udp443_skip: bool,
+    /// 本出站自持的 UDP/443 策略（GH #386；Go `Handler.udp443`）。
+    udp443_policy: Option<xray_app_dispatcher::default::Udp443Policy>,
     /// xudpConcurrency < 0：UDP 全量直发底层出站（Go `ClientManager{Enabled:false}`）。
     udp_direct: bool,
     /// xudpConcurrency > 0：UDP 独立 worker 管理器（Go `h.xudp` 独立
@@ -1088,6 +1191,7 @@ impl MuxBridge {
                 picker,
                 slot: Arc::clone(&slot),
                 udp443_skip: false,
+                udp443_policy: None,
                 udp_direct: false,
                 xudp_picker: None,
             },
@@ -1111,6 +1215,16 @@ impl MuxBridge {
     #[must_use]
     pub fn with_udp443_skip(mut self) -> Self {
         self.udp443_skip = true;
+        self
+    }
+
+    /// 绑定本出站的 UDP/443 策略（GH #386；Go `NewHandler` 的 `h.udp443`）。
+    #[must_use]
+    pub fn with_udp443_policy(
+        mut self,
+        policy: Option<xray_app_dispatcher::default::Udp443Policy>,
+    ) -> Self {
+        self.udp443_policy = policy;
         self
     }
 
@@ -1187,6 +1301,10 @@ impl std::fmt::Debug for MuxBridge {
 impl DispatchHandler for MuxBridge {
     fn tag(&self) -> &str {
         &self.tag
+    }
+
+    fn udp443_policy(&self) -> Option<xray_app_dispatcher::default::Udp443Policy> {
+        self.udp443_policy
     }
 
     fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
@@ -3737,7 +3855,7 @@ async fn pump_tuic_udp(
             .await
             .map_err(|e| format!("tuic udp connect: {e}"))?;
             let client = Arc::new(client);
-            client.start_heartbeat(params.options.heartbeat);
+            let _ = client.start_heartbeat(params.options.heartbeat);
             Ok::<Arc<xray_proxy_tuic::TuicClient>, String>(client)
         })
         .await?;
@@ -4782,32 +4900,48 @@ mod tests {
     }
 
     #[test]
-    fn parse_udp443_policies_from_mux_json() {
+    fn outbound_udp443_policy_from_mux_json() {
         use serde_json::json;
         use xray_app_dispatcher::default::Udp443Policy;
 
-        let outbounds = vec![
-            // mux enabled 无字段 → 空串规范化为 Reject（Go MuxConfig.Build）
-            mux_outbound("m1", json!({"enabled": true})),
-            // 显式 skip
-            mux_outbound("m2", json!({"enabled": true, "xudpProxyUDP443": "skip"})),
-            // allow
-            mux_outbound("m3", json!({"enabled": true, "xudpProxyUDP443": "allow"})),
-            // mux disabled → 无策略（Go NewHandler enabled 门控）
-            mux_outbound("m4", json!({"enabled": false, "xudpProxyUDP443": "reject"})),
-            // 无 mux 配置
-            make_outbound("freedom", "m5", "{}"),
-            // 非法值 → 无策略（降级告警）
-            mux_outbound("m6", json!({"enabled": true, "xudpProxyUDP443": "bogus"})),
-        ];
-
-        let map = parse_udp443_policies(&outbounds);
-        assert_eq!(map.get("m1"), Some(&Udp443Policy::Reject));
-        assert_eq!(map.get("m2"), Some(&Udp443Policy::Skip));
-        assert_eq!(map.get("m3"), Some(&Udp443Policy::Allow));
-        assert!(!map.contains_key("m4"));
-        assert!(!map.contains_key("m5"));
-        assert!(!map.contains_key("m6"));
+        // mux enabled 无字段 → 空串规范化为 Reject（Go MuxConfig.Build）
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound("m1", json!({"enabled": true}))),
+            Some(Udp443Policy::Reject)
+        );
+        // 显式 skip / allow
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m2",
+                json!({"enabled": true, "xudpProxyUDP443": "skip"})
+            )),
+            Some(Udp443Policy::Skip)
+        );
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m3",
+                json!({"enabled": true, "xudpProxyUDP443": "allow"})
+            )),
+            Some(Udp443Policy::Allow)
+        );
+        // mux disabled → 无策略（Go NewHandler enabled 门控）
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m4",
+                json!({"enabled": false, "xudpProxyUDP443": "reject"})
+            )),
+            None
+        );
+        // 无 mux 配置
+        assert_eq!(outbound_udp443_policy(&make_outbound("freedom", "m5", "{}")), None);
+        // 非法值 → 无策略（降级告警）
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m6",
+                json!({"enabled": true, "xudpProxyUDP443": "bogus"})
+            )),
+            None
+        );
     }
 
     #[test]

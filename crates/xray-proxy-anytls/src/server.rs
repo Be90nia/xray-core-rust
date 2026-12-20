@@ -174,8 +174,11 @@ impl AnytlsMockServer {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let fx = Arc::new(FxScope::new());
         let gate = HandshakeGate::new(handshake_limit);
-        let join = fx
-            .spawn_tracked(serve_loop(
+        let Some(join) = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &SERVER_LOG,
+            "anytls serve loop",
+            serve_loop(
                 listener,
                 tls_acceptor,
                 dispatch,
@@ -183,8 +186,12 @@ impl AnytlsMockServer {
                 stop_rx,
                 Arc::clone(&fx),
                 HandshakeAdmission { timeout: handshake_timeout, gate: Arc::clone(&gate) },
-            ))
-            .expect("internal FxScope is never closed");
+            ),
+        ) else {
+            return Err(crate::error::AnytlsError::Protocol(
+                "anytls serve loop spawn rejected".into(),
+            ));
+        };
         Ok(Self { local_addr, join, stop_tx, fx, gate, handshake_limit })
     }
 
@@ -253,7 +260,8 @@ async fn serve_loop(
                 let fx_conn = Arc::clone(&fx);
                 let handshake_timeout = admission.timeout;
                 // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-                xray_frame::compat::spawn_reaping(
+                // 拒发（bd 4l6c6）：计数 + 留痕；连接与许可随 future 丢弃回收。
+                if xray_frame::compat::spawn_reaping_graceful(
                     &fx,
                     &SERVER_LOG,
                     "anytls conn",
@@ -267,7 +275,10 @@ async fn serve_loop(
                         permit,
                     ),
                 )
-                .expect("internal FxScope is never closed");
+                .is_none()
+                {
+                    continue;
+                }
             }
         }
     }
@@ -314,12 +325,21 @@ async fn handle_conn(
     };
     let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
     // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-    xray_frame::compat::spawn_reaping(&fx, &SERVER_LOG, "anytls conn kill", async move {
-        if kill_rx.await.is_ok() {
-            let _ = kill_sock.shutdown(std::net::Shutdown::Both);
-        }
-    })
-    .expect("internal FxScope is never closed");
+    // 拒发（bd 4l6c6）：计数 + 留痕；kill 任务未起则直接收尾本连接。
+    if xray_frame::compat::spawn_reaping_graceful(
+        &fx,
+        &SERVER_LOG,
+        "anytls conn kill",
+        async move {
+            if kill_rx.await.is_ok() {
+                let _ = kill_sock.shutdown(std::net::Shutdown::Both);
+            }
+        },
+    )
+    .is_none()
+    {
+        return;
+    }
     // 握手/首包绝对 deadline：对端 accept 后不发数据（或 TLS 后不发认证帧）时，
     // 到期关闭连接，防止静默连接永久占住任务与 fd（bd v57c）。
     // 握手 deadline 预算（bd 23vrp）：Budget 统一入口——绝对时刻（tokio Instant）
@@ -396,13 +416,13 @@ async fn handle_conn(
         let kill_tx = kill_tx_cell.lock().take();
         let fx = Arc::clone(&fx_session);
         // 每 session spawn 前先收割（bd 86i4h 阶段2）。
-        xray_frame::compat::spawn_reaping(
+        // 拒发（bd 4l6c6）：计数 + 留痕；session 随 future 丢弃回收，不 panic。
+        let _ = xray_frame::compat::spawn_reaping_graceful(
             &fx,
             &SERVER_LOG,
             "anytls session",
             handle_session(session, dispatch, kill_tx, handshake_deadline_for_session.clone()),
-        )
-        .expect("internal FxScope is never closed");
+        );
     });
     let session = Arc::new(
         match handshake_deadline
@@ -435,10 +455,15 @@ async fn handle_conn(
     // spawn run 循环——主循环结束后 session 自然清理
     let session_run = session.clone();
     // 每连接 spawn 前先收割（bd 86i4h 阶段2）。
-    xray_frame::compat::spawn_reaping(&fx, &SERVER_LOG, "anytls conn run", async move {
-        let _ = session_run.run().await;
-    })
-    .expect("internal FxScope is never closed");
+    // 拒发（bd 4l6c6）：计数 + 留痕；run 未起则本连接直接收尾（session 随 drop 清理）。
+    let _ = xray_frame::compat::spawn_reaping_graceful(
+        &fx,
+        &SERVER_LOG,
+        "anytls conn run",
+        async move {
+            let _ = session_run.run().await;
+        },
+    );
 }
 
 /// 碎片化累积 SOCKS5 目标地址再解码（GH #598）。

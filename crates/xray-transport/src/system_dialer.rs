@@ -611,6 +611,152 @@ tokio::task_local! {
     pub static DIAL_SRC: Option<IpAddr>;
 }
 
+/// 出站网卡绑定（GH #713）：`(index, name)`，名字用于日志。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundInterfaceBinding {
+    /// OS 接口索引（Windows IP_UNICAST_IF / Linux SO_BINDTODEVICE 用）。
+    pub index: u32,
+    /// 接口名（日志与诊断）。
+    pub name: String,
+}
+
+#[derive(Debug)]
+struct OutboundInterfaceState {
+    binding: Option<LeasedOutboundInterface>,
+    next_owner: u64,
+    next_generation: u64,
+}
+
+#[derive(Debug, Clone)]
+struct LeasedOutboundInterface {
+    owner: u64,
+    generation: u64,
+    binding: OutboundInterfaceBinding,
+}
+
+/// 实例级出站网卡策略（GH #713）。
+///
+/// 取代进程级 `OUTBOUND_IFACE` 全局槽：每个 Instance 持一份，TUN 入站经
+/// [`OutboundInterfaceLease`] 在本实例槽内发布/更新/撤销绑定；outbound handler
+/// dispatch 以 task-local [`TUN_OUTBOUND_IFACE`] 作用域携带本实例策略。租约带
+/// owner+generation：旧代/旧实例的 close/rollback 只能撤销自己的绑定，清不掉
+/// 新绑定或另一实例的绑定。
+#[derive(Debug, Clone)]
+pub struct OutboundInterfacePolicy {
+    state: Arc<RwLock<OutboundInterfaceState>>,
+}
+
+impl Default for OutboundInterfacePolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OutboundInterfacePolicy {
+    /// 新建空策略（未绑定）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(RwLock::new(OutboundInterfaceState {
+                binding: None,
+                next_owner: 0,
+                next_generation: 0,
+            })),
+        }
+    }
+
+    /// 当前生效绑定（未绑定 = None）。
+    #[must_use]
+    pub fn current(&self) -> Option<OutboundInterfaceBinding> {
+        self.state.read().binding.as_ref().map(|b| b.binding.clone())
+    }
+
+    /// 发布一次绑定并返回归属租约（覆盖本策略旧绑定；旧租约随之失效）。
+    #[must_use]
+    pub fn bind(&self, index: u32, name: impl Into<String>) -> OutboundInterfaceLease {
+        let mut state = self.state.write();
+        state.next_owner += 1;
+        state.next_generation += 1;
+        let lease = LeasedOutboundInterface {
+            owner: state.next_owner,
+            generation: state.next_generation,
+            binding: OutboundInterfaceBinding { index, name: name.into() },
+        };
+        state.binding = Some(lease.clone());
+        OutboundInterfaceLease {
+            policy: self.clone(),
+            owner: lease.owner,
+            generation: lease.generation,
+        }
+    }
+}
+
+/// 一次 TUN 启动/运行期对 [`OutboundInterfacePolicy`] 的租约（GH #713）。
+///
+/// revoke/rebind 只在 owner+generation 仍匹配时生效——stale close/rollback 是
+/// no-op，不会清掉同实例新一代或另一实例的绑定。
+#[derive(Debug, Clone)]
+pub struct OutboundInterfaceLease {
+    policy: OutboundInterfacePolicy,
+    owner: u64,
+    generation: u64,
+}
+
+impl OutboundInterfaceLease {
+    /// 本租约当前是否仍生效（返回其绑定）。
+    #[must_use]
+    pub fn current(&self) -> Option<OutboundInterfaceBinding> {
+        let state = self.policy.state.read();
+        state
+            .binding
+            .as_ref()
+            .filter(|b| b.owner == self.owner && b.generation == self.generation)
+            .map(|b| b.binding.clone())
+    }
+
+    /// 运行期改绑（仅本租约仍生效时）；返回是否更新成功。
+    pub fn rebind(&self, index: u32, name: impl Into<String>) -> bool {
+        let mut state = self.policy.state.write();
+        if state
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.owner == self.owner && b.generation == self.generation)
+        {
+            state.binding = Some(LeasedOutboundInterface {
+                owner: self.owner,
+                generation: self.generation,
+                binding: OutboundInterfaceBinding { index, name: name.into() },
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 撤销绑定（仅本租约仍生效时）；返回是否撤销成功。stale 调用 no-op。
+    pub fn revoke(&self) -> bool {
+        let mut state = self.policy.state.write();
+        if state
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.owner == self.owner && b.generation == self.generation)
+        {
+            state.binding = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+tokio::task_local! {
+    /// 当前 dispatch 所属 Instance 的出站网卡策略（GH #713）。
+    ///
+    /// 作用域内 Some/None 均为权威：None = 本实例未启用出站绑定（不回退任何
+    /// 进程级槽——全局槽已删除）；不在任何实例作用域内时同样无绑定。
+    pub static TUN_OUTBOUND_IFACE: Option<OutboundInterfacePolicy>;
+}
+
 tokio::task_local! {
     /// 本次 dispatch 所属 Instance 的 [`DialerProxyHook`]（bd q1p5z）。
     ///
@@ -725,13 +871,15 @@ pub struct DialContext {
     chain: DialerProxyChain,
     /// 拥有本操作的实例 DNS 客户端；`None` 表示未注入（显式上下文不回退环境槽）。
     dns_client: Option<Arc<dyn DnsClient>>,
+    /// 拥有本操作的实例出站网卡策略（GH #713）。
+    outbound_iface_policy: Option<OutboundInterfacePolicy>,
 }
 
 impl DialContext {
     /// 顶层操作的上下文：`hook` = 拥有本操作的实例钩子（`None` = 未装）。
     #[must_use]
     pub fn new(hook: Option<DialerProxyHook>) -> Self {
-        Self { hook, chain: DialerProxyChain::new(), dns_client: None }
+        Self { hook, chain: DialerProxyChain::new(), dns_client: None, outbound_iface_policy: None }
     }
 
     /// 无钩子的直连上下文：dialerProxy 拨号失败，不读进程级兼容槽。
@@ -765,6 +913,19 @@ impl DialContext {
         self
     }
 
+    /// 拥有本操作的实例出站网卡策略（GH #713）。
+    #[must_use]
+    pub fn outbound_iface_policy(&self) -> Option<&OutboundInterfacePolicy> {
+        self.outbound_iface_policy.as_ref()
+    }
+
+    /// 显式绑定拥有本操作的实例出站网卡策略（GH #713）。
+    #[must_use]
+    pub fn with_outbound_iface_policy(mut self, policy: Option<OutboundInterfacePolicy>) -> Self {
+        self.outbound_iface_policy = policy;
+        self
+    }
+
     /// 显式续链（上层已校验并追加过上跳 tag 时用）。
     #[must_use]
     pub fn with_chain(mut self, chain: DialerProxyChain) -> Self {
@@ -787,7 +948,8 @@ impl DialContext {
             Ok(scoped) => scoped,
             Err(_) => DNS_CLIENT.read().clone(),
         };
-        Self { hook, chain, dns_client }
+        let outbound_iface_policy = TUN_OUTBOUND_IFACE.try_with(Clone::clone).ok().flatten();
+        Self { hook, chain, dns_client, outbound_iface_policy }
     }
 }
 
@@ -1183,6 +1345,7 @@ pub async fn dial_system_with_context(
     } else {
         None
     };
+    let iface_policy = ctx.outbound_iface_policy().cloned();
 
     // 1. checkAddressPortStrategy（bd 5y8，Go dialer.go:246-249）：SRV/TXT 覆盖
     //    目标地址/端口；查询失败仅 warn 不中断（Go：err != nil 时保留原目标）。
@@ -1221,15 +1384,19 @@ pub async fn dial_system_with_context(
                     && he.is_some_and(|c| c.try_delay_ms > 0 && c.max_concurrent_try > 0);
                 if he_eligible && ips.len() >= 2 {
                     // Happy Eyeballs（bd 0ko，Go dialer.go:262-266）。
-                    return crate::happy_eyeballs::tcp_race_dial(
-                        dialer,
-                        src,
-                        &ips,
-                        dest.port(),
-                        sockopt,
-                        he.unwrap_or(&HappyEyeballsConfig::default()),
-                    )
-                    .await;
+                    return TUN_OUTBOUND_IFACE
+                        .scope(
+                            iface_policy.clone(),
+                            crate::happy_eyeballs::tcp_race_dial(
+                                dialer,
+                                src,
+                                &ips,
+                                dest.port(),
+                                sockopt,
+                                he.unwrap_or(&HappyEyeballsConfig::default()),
+                            ),
+                        )
+                        .await;
                 }
                 // Go dialer.go:262-264：随机取一 IP 改写目标（dice.Roll）。
                 let ip = ips[rand::random_range(0..ips.len())];
@@ -1256,10 +1423,12 @@ pub async fn dial_system_with_context(
         };
         // 环/深度在分配 duplex 与投递 handler 任务之前拦截（错误带完整路径）。
         let chain = ctx.chain().enter_hop(&sockopt.dialer_proxy)?;
-        return hook(&sockopt.dialer_proxy, &dest, &chain).await;
+        return TUN_OUTBOUND_IFACE
+            .scope(iface_policy.clone(), hook(&sockopt.dialer_proxy, &dest, &chain))
+            .await;
     }
 
-    dialer.dial(src, &dest, sockopt).await
+    TUN_OUTBOUND_IFACE.scope(iface_policy, dialer.dial(src, &dest, sockopt)).await
 }
 
 // ===== dial + 重试共享一份墙钟预算（bd n8abk）=====

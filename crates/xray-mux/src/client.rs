@@ -329,9 +329,12 @@ impl IncrementalWorkerPicker {
     /// task 随即退出——清理任务生命周期不超过 picker 自身，无孤儿 task。
     fn spawn_cleanup_task(&self) {
         let workers = Arc::downgrade(&self.workers);
-        // 闸关不可达：内部 scope 无 close 调用（task 持 Weak，picker drop 后自退出）。
-        self.fx
-            .spawn_tracked(async move {
+        // 拒发（bd 4l6c6）：计数 + 留痕；未起任务则复位标记供后续重试。
+        if xray_frame::compat::spawn_tracked_graceful(
+            &self.fx,
+            &xray_frame::compat::log(),
+            "mux picker cleanup",
+            async move {
                 loop {
                     tokio::time::sleep(PICKER_CLEANUP_INTERVAL).await;
                     let Some(workers) = workers.upgrade() else {
@@ -346,8 +349,12 @@ impl IncrementalWorkerPicker {
                         debug!("periodic cleanup removed {removed} closed workers");
                     }
                 }
-            })
-            .expect("internal FxScope is never closed");
+            },
+        )
+        .is_none()
+        {
+            self.cleanup_started.store(false, Ordering::Relaxed);
+        }
     }
 
     /// 获取 Worker 数量。
@@ -411,17 +418,31 @@ impl ClientWorker {
         // 数据面泵：走显式脱管口（bd hj3jf）——任务自持 `Arc<ClientWorker>`，
         // 托管进同一 scope 只会让每 carrier 的条目滞留（上游无 drain），且寿命
         // 本就等于 carrier 连接（读循环 EOF 自终）。
-        worker
-            .fx
-            .spawn_detached(async move { w.fetch_output(BufferedReader::new(link.reader)).await })
-            .expect("internal FxScope is never closed");
+        // 拒发（bd 4l6c6）：计数 + 留痕；未起读循环的 worker 直接关闭（不悬挂）。
+        if xray_frame::compat::spawn_detached_graceful(
+            &worker.fx,
+            &xray_frame::compat::log(),
+            "mux fetch_output",
+            async move { w.fetch_output(BufferedReader::new(link.reader)).await },
+        )
+        .is_none()
+        {
+            worker.close();
+            return worker;
+        }
 
         let w = Arc::clone(&worker);
-        // 闸关不可达：内部 scope 无 close 调用（停机走 worker.close 协作面）。
-        worker
-            .fx
-            .spawn_tracked(async move { w.monitor().await })
-            .expect("internal FxScope is never closed");
+        // 拒发（bd 4l6c6）：计数 + 留痕；监视未起则关闭 worker（无空闲回收悬挂）。
+        if xray_frame::compat::spawn_tracked_graceful(
+            &worker.fx,
+            &xray_frame::compat::log(),
+            "mux worker monitor",
+            async move { w.monitor().await },
+        )
+        .is_none()
+        {
+            worker.close();
+        }
 
         worker
     }
@@ -650,12 +671,20 @@ impl ClientWorker {
         let target = dest.clone();
         // 显式脱管（bd hj3jf）：上行泵每会话一条，寿命由 session 输入 EOF 决定；
         // 托管记账会让条目随会话数在 worker scope 内滞留（上游无 drain）。
-        // 闸关不可达：内部 scope 无 close 调用（停机走 worker.close 协作面）。
-        self.fx
-            .spawn_detached(async move {
+        // 拒发（bd 4l6c6）：计数 + 留痕；上行泵未起则关闭已装会话（不悬挂）。
+        if xray_frame::compat::spawn_detached_graceful(
+            &self.fx,
+            &xray_frame::compat::log(),
+            "mux fetch_input",
+            async move {
                 Self::fetch_input(s, target, writer_slot, lanes, global_id, inbound).await
-            })
-            .expect("internal FxScope is never closed");
+            },
+        )
+        .is_none()
+        {
+            session.close().await;
+            return false;
+        }
 
         if !pipe_backed {
             wait_done(session.done_receiver()).await;
@@ -1093,9 +1122,11 @@ impl ClientWorkerFactory for DialingWorkerFactory {
         );
         let dest = ClientWorker::mux_destination();
         let w = Arc::clone(&worker);
-        // 闸关不可达：内部 scope 无 close 调用（任务随 carrier 断开/worker 关闭自终止）。
         // 每 carrier spawn 前先收割（bd 86i4h 阶段2）：条目不随累计 carrier 数增长。
-        xray_frame::compat::spawn_reaping(
+        // 拒发（bd 4l6c6）：计数 + 留痕；carrier 任务未起则关闭 worker 并断管道。
+        let uplink_writer_task = uplink_writer.clone();
+        let downlink_writer_task = downlink_writer.clone();
+        if xray_frame::compat::spawn_reaping_graceful(
             &self.fx,
             &xray_frame::compat::log(),
             "mux carrier",
@@ -1108,11 +1139,17 @@ impl ClientWorkerFactory for DialingWorkerFactory {
                     _ = wait_done(done.clone()) => {}
                 }
                 w.close();
-                uplink_writer.interrupt();
-                downlink_writer.interrupt();
+                uplink_writer_task.interrupt();
+                downlink_writer_task.interrupt();
             },
         )
-        .expect("internal FxScope is never closed");
+        .is_none()
+        {
+            worker.close();
+            uplink_writer.interrupt();
+            downlink_writer.interrupt();
+            return worker;
+        }
 
         worker
     }

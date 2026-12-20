@@ -73,13 +73,15 @@ impl DnsInbound {
         let mut done = timer.done_signal();
         let run_timer = Arc::clone(&timer);
         // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-        let ticker = xray_frame::compat::spawn_reaping(
+        // 拒发（bd 4l6c6）：计数 + 留痕；timer 未起则直接收尾本连接（不悬挂）。
+        let Some(ticker) = xray_frame::compat::spawn_reaping_graceful(
             &self.fx,
             &xray_frame::compat::log(),
             "dns tcp conn timer",
             async move { run_timer.run().await },
-        )
-        .expect("internal FxScope is never closed");
+        ) else {
+            return Ok(());
+        };
         let result = async {
             loop {
                 let query = tokio::select! {

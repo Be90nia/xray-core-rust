@@ -911,8 +911,11 @@ async fn listen_inner(
     // TcpHubListener 形态）——协作停机走 close watch，句柄 drop 时 JoinSet 兜底
     // abort；socket 只归循环所有 ⇒ 循环终止即端口释放。
     let fx = Arc::new(FxScope::new());
-    let loop_task = fx
-        .spawn_tracked(async move {
+    let Some(loop_task) = xray_frame::compat::spawn_tracked_graceful(
+        &fx,
+        &crate::LOG,
+        "grpc accept loop",
+        async move {
             loop {
                 let accept_fut = accept_grpc_conn(&source, &tcpmask);
                 tokio::pin!(accept_fut);
@@ -947,10 +950,20 @@ async fn listen_inner(
                     .await;
                 });
             }
-        })
-        .expect("internal FxScope is never closed");
-    fx.spawn_tracked(supervise_accept_loop("grpc", local.to_string(), loop_task.join()))
-        .expect("internal FxScope is never closed");
+        },
+    ) else {
+        return Err(io::Error::other("grpc accept loop spawn rejected"));
+    };
+    if xray_frame::compat::spawn_tracked_graceful(
+        &fx,
+        &crate::LOG,
+        "grpc supervise",
+        supervise_accept_loop("grpc", local.to_string(), loop_task.join()),
+    )
+    .is_none()
+    {
+        return Err(io::Error::other("grpc supervise spawn rejected"));
+    }
     Ok(GrpcListener { local, close: close_tx, fx })
 }
 
@@ -1132,8 +1145,11 @@ pub async fn listen_unix(
     let mut accept_close = close_rx.clone();
     // GH #700 / 坑约束 5：与 TCP 分支同一托管形态（协作停机走 close watch）。
     let fx = Arc::new(FxScope::new());
-    let loop_task = fx
-        .spawn_tracked(async move {
+    let Some(loop_task) = xray_frame::compat::spawn_tracked_graceful(
+        &fx,
+        &crate::LOG,
+        "grpc accept loop",
+        async move {
             loop {
                 let accept_fut = accept_grpc_conn(&source, &tcpmask);
                 tokio::pin!(accept_fut);
@@ -1168,10 +1184,20 @@ pub async fn listen_unix(
                     .await;
                 });
             }
-        })
-        .expect("internal FxScope is never closed");
-    fx.spawn_tracked(supervise_accept_loop("grpc", local.to_string(), loop_task.join()))
-        .expect("internal FxScope is never closed");
+        },
+    ) else {
+        return Err(io::Error::other("grpc unix accept loop spawn rejected"));
+    };
+    if xray_frame::compat::spawn_tracked_graceful(
+        &fx,
+        &crate::LOG,
+        "grpc supervise",
+        supervise_accept_loop("grpc", local.to_string(), loop_task.join()),
+    )
+    .is_none()
+    {
+        return Err(io::Error::other("grpc unix supervise spawn rejected"));
+    }
     Ok(Box::new(GrpcListener { local, close: close_tx, fx }))
 }
 

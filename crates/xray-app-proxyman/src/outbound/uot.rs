@@ -229,16 +229,27 @@ impl UotServerConn {
         let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
         let (server_r, server_w) = tokio::io::split(server_io);
 
-        // 闸关不可达：内部 scope 无 close 调用（drop 兜底 abort）。
         let fx = Arc::new(FxScope::new());
         // pump_input: 从 server_r 读帧 → UDP send_to
-        let pump_input = fx
-            .spawn_tracked(pump_input(server_r, udp_a, version))
-            .expect("internal FxScope is never closed");
+        // 拒发（bd 4l6c6）：typed 消费 + 留痕计数，不 panic；失败即返回 Err（fx
+        // 随作用域 drop 兜底 abort 已起泵）。
+        let Some(pump_input) = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &xray_frame::compat::log(),
+            "uot pump_input",
+            pump_input(server_r, udp_a, version),
+        ) else {
+            return Err(io::Error::other("uot server pump_input spawn rejected"));
+        };
         // pump_output: 从 UDP recv_from → 写帧到 server_w
-        let pump_output = fx
-            .spawn_tracked(pump_output(server_w, udp_b))
-            .expect("internal FxScope is never closed");
+        let Some(pump_output) = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &xray_frame::compat::log(),
+            "uot pump_output",
+            pump_output(server_w, udp_b),
+        ) else {
+            return Err(io::Error::other("uot server pump_output spawn rejected"));
+        };
 
         let conn: Box<dyn Connection> = Box::new(DuplexConnection::new(client_io));
         Ok((conn, Self { fx, _pump_input: pump_input, _pump_output: pump_output }))

@@ -29,6 +29,12 @@ xray-frame = { path = "../xray-frame" }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 tracing = { workspace = true }
+# GH #393: Go robfig/cron local-timezone + CRON_TZ/TZ + DST semantics.
+# chrono 0.4 already in Cargo.lock via xray-tls; chrono-tz embeds the IANA
+# tzdb so named zones behave identically on Windows/Linux/macOS (approved
+# dependency in bd hlzxw).
+chrono = "0.4"
+chrono-tz = "0.10"
 
 # pn8e: HTTPS downloader（GitHub raw 等常规 https 源自动更新）。
 # 默认开：rustls + webpki-roots 走 std TCP 同步握手。ponytail: 后续可加 custom

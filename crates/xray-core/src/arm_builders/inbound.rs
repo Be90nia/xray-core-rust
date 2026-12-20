@@ -40,10 +40,11 @@ use crate::{
         parse_socks_server_config, parse_ss_inbound_config, parse_tuic_inbound_config,
         parse_wireguard_inbound_config, register_hysteria_user_manager, register_ss_user_manager,
         register_trojan_user_manager, register_vless_user_manager, register_vmess_user_manager,
-        register_wg_user_manager, serve_dns, serve_dokodemo, serve_dokodemo_udp_on, serve_http,
-        serve_mixed, serve_mixed_conn, serve_reality_trojan, serve_reality_vless, serve_ss,
-        serve_unix_listener, spawn_inbound_serve, spawn_transport_listener_inbound,
-        ss_legacy_pipeline, ss_mode_conn_pipeline, ss_udp_listen_allowed, transport_conn_addrs,
+        register_wg_user_manager, serve_dns, serve_dokodemo, serve_dokodemo_udp_on,
+        serve_http_with_xudp, serve_mixed_conn_with_xudp, serve_mixed_with_xudp,
+        serve_reality_trojan, serve_reality_vless, serve_ss, serve_unix_listener,
+        spawn_inbound_serve, spawn_transport_listener_inbound, ss_legacy_pipeline,
+        ss_mode_conn_pipeline, ss_udp_listen_allowed, transport_conn_addrs,
     },
     outbound::dns_idle_timeout_for,
 };
@@ -56,6 +57,7 @@ use crate::{
 // （原 spawn_one_inbound 前置注释随构造逻辑一并迁移；各构造函数内
 // `settings.socket_options()` 与拆分前预计算值逐字段一致。）
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_socks_inbound(
     ib: &BuiltInbound,
     ohm: Arc<SimpleOhm>,
@@ -64,6 +66,7 @@ pub(crate) async fn build_socks_inbound(
     addr: &str,
     settings: &xray_transport::dialer::StreamSettings,
     plugin_ctx: std::sync::Arc<xray_frame::PluginContext>,
+    xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
 ) -> std::io::Result<Option<JoinHandle<()>>> {
     let inbound_sockopts = settings.socket_options();
     let listener = InboundTcpListener::bind(addr, inbound_sockopts.clone())
@@ -89,7 +92,7 @@ pub(crate) async fn build_socks_inbound(
     Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, {
         let plugin_ctx = Arc::clone(&plugin_ctx);
         async move {
-            serve_mixed(
+            serve_mixed_with_xudp(
                 listener,
                 ohm,
                 config,
@@ -97,12 +100,14 @@ pub(crate) async fn build_socks_inbound(
                 Some(handshake_timeout),
                 udp_idle,
                 plugin_ctx,
+                xudp_manager,
             )
             .await
         }
     })?))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_mixed_inbound(
     ib: &BuiltInbound,
     ohm: Arc<SimpleOhm>,
@@ -111,6 +116,7 @@ pub(crate) async fn build_mixed_inbound(
     addr: &str,
     settings: &xray_transport::dialer::StreamSettings,
     plugin_ctx: std::sync::Arc<xray_frame::PluginContext>,
+    xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
 ) -> std::io::Result<Option<JoinHandle<()>>> {
     let inbound_sockopts = settings.socket_options();
     // V2RayN / Go xray mixed 协议 = socks + http 复合 listener。
@@ -133,7 +139,7 @@ pub(crate) async fn build_mixed_inbound(
     Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, {
         let plugin_ctx = Arc::clone(&plugin_ctx);
         async move {
-            serve_mixed(
+            serve_mixed_with_xudp(
                 listener,
                 ohm,
                 socks_cfg,
@@ -141,6 +147,7 @@ pub(crate) async fn build_mixed_inbound(
                 Some(handshake_timeout),
                 udp_idle,
                 plugin_ctx,
+                xudp_manager,
             )
             .await
         }
@@ -453,6 +460,7 @@ pub(crate) async fn build_vmess_inbound(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_http_inbound(
     ib: &BuiltInbound,
     ohm: Arc<SimpleOhm>,
@@ -461,6 +469,7 @@ pub(crate) async fn build_http_inbound(
     addr: &str,
     settings: &xray_transport::dialer::StreamSettings,
     plugin_ctx: std::sync::Arc<xray_frame::PluginContext>,
+    xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
 ) -> std::io::Result<Option<JoinHandle<()>>> {
     let inbound_sockopts = settings.socket_options();
     let config = parse_http_config(&ib.entry.data)?;
@@ -477,7 +486,15 @@ pub(crate) async fn build_http_inbound(
     Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, {
         let plugin_ctx = Arc::clone(&plugin_ctx);
         async move {
-            serve_http(listener, ohm, Arc::new(config), Some(handshake_timeout), plugin_ctx).await
+            serve_http_with_xudp(
+                listener,
+                ohm,
+                Arc::new(config),
+                Some(handshake_timeout),
+                plugin_ctx,
+                xudp_manager,
+            )
+            .await
         }
     })?))
 }
@@ -1277,7 +1294,8 @@ fn uds_fallback_addr() -> std::net::SocketAddr {
 /// socks over UDS：与 TCP 走同一份 mixed 复合栈（bd q2crg：socks 端口的 HTTP
 /// fallback 与传输层无关，Go `proxy/socks/server.go:38-43` 无条件挂 httpServer）。
 pub(crate) fn unix_socks_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<UnixServe> {
-    let UnixInboundCtx { ib, policy, listen, listener, handler, plugin_ctx, .. } = ctx;
+    let UnixInboundCtx { ib, policy, listen, listener, handler, plugin_ctx, xudp_manager, .. } =
+        ctx;
     let (config, http_cfg) = parse_socks_http_configs(&ib.entry.data)?;
     let config = Arc::new(config);
     let http_cfg = Arc::new(http_cfg);
@@ -1299,10 +1317,11 @@ pub(crate) fn unix_socks_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<UnixS
             let http_cfg = Arc::clone(&http_cfg);
             // scope 生命周期锚：连接任务存活期间 arm scope 不 drop
             let task_ctx = Arc::clone(&plugin_ctx);
+            let conn_xudp = xudp_manager.clone();
             plugin_ctx
                 .spawn(async move {
                     let peer = conn.remote_addr().ok().flatten().unwrap_or(uds_fallback_addr());
-                    serve_mixed_conn(
+                    serve_mixed_conn_with_xudp(
                         PeekAhead::new(conn),
                         peer,
                         config,
@@ -1311,6 +1330,7 @@ pub(crate) fn unix_socks_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<UnixS
                         udp_idle,
                         handler,
                         task_ctx,
+                        conn_xudp,
                     )
                     .await;
                 })
@@ -1713,6 +1733,11 @@ pub(crate) fn tun_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         let handler = xray_proxy_tun::TunInboundHandler::new(&ctx.ib.tag, options, dispatch)
             .await
             .map_err(|e| std::io::Error::other(format!("tun inbound: {e}")))?;
+        // GH #713：TUN 出站绑定发布到所属 Instance 的策略槽（两 Instance 独立拨号）。
+        let handler = match ctx.api {
+            Some(api) => handler.with_outbound_iface_policy(api.outbound_iface_policy()),
+            None => handler,
+        };
         tracing::info!(tag = %ctx.ib.tag, "tun inbound listening");
         // 停机令牌：serve future 在此取消前持有 handler（设备/驱动存活）。
         // 取 clone（`ctx` 带 'a 寿命，进不了 'static 的 spawn future）。
@@ -1768,6 +1793,7 @@ pub(crate) fn socks_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.addr,
         ctx.settings,
         ctx.plugin_ctx,
+        ctx.api.map(crate::inbound::InboundRuntime::xudp_manager),
     ))
 }
 
@@ -1780,6 +1806,7 @@ pub(crate) fn mixed_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.addr,
         ctx.settings,
         ctx.plugin_ctx,
+        ctx.api.map(crate::inbound::InboundRuntime::xudp_manager),
     ))
 }
 
@@ -1828,6 +1855,7 @@ pub(crate) fn http_entry<'a>(ctx: InboundCtx<'a>) -> InboundBuildFut<'a> {
         ctx.addr,
         ctx.settings,
         ctx.plugin_ctx,
+        ctx.api.map(crate::inbound::InboundRuntime::xudp_manager),
     ))
 }
 
@@ -1991,6 +2019,7 @@ mod socks_http_fallback_tests {
                 &format!("127.0.0.1:{probe_port}"),
                 &xray_transport::dialer::StreamSettings::default(),
                 Arc::new(xray_frame::PluginContext::for_plugin("socks-http-fallback")),
+                None,
             )
             .await
             {

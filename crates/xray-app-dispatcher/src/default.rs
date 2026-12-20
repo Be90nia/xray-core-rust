@@ -391,6 +391,24 @@ pub trait DispatchHandler: Send + Sync + Debug {
         let _ = access;
         self.dispatch(dest, link)
     }
+
+    /// 本出站 handler 自持的 UDP/443（QUIC over XUDP）策略（GH #386）。
+    ///
+    /// 策略与 handler 同属一个对象 ⇒ 动态 Add/Remove/重加同 tag 时 dispatch 取到
+    /// 的 handler 自带其策略，不存在跨注册表短暂错配；默认 None = mux 未启用
+    /// （Go `NewHandler` 的 `MultiplexSettings.Enabled` 门控）。
+    fn udp443_policy(&self) -> Option<Udp443Policy> {
+        None
+    }
+
+    /// 所属 Instance 的 UDP 会话准入 owner（GH #597）。
+    ///
+    /// 生产 inbound handler 链（`InboundDispatchHandler` → `MuxCarrierHandler`）
+    /// 把它传给 [`crate::udp_session::UdpDispatchSession`]；None = 无实例预算
+    /// （独立装配/测试路径回落旧进程级行为）。
+    fn udp_session_owner(&self) -> Option<Arc<crate::udp_session::UdpSessionOwner>> {
+        None
+    }
 }
 
 /// 入站连接的 access 上下文（对应 Go ctx 中的 `log.AccessMessage` + `session.Inbound`，
@@ -1038,14 +1056,9 @@ pub struct DefaultDispatcher {
     pub stats: Option<Arc<dyn xray_features::stats::Manager>>,
     /// FakeDnsEngine 引用
     pub fdns: Option<Arc<dyn crate::fakednssniffer::FakeDnsEngine>>,
-    /// per-outbound-tag 的 UDP443（QUIC over XUDP）策略（bd g35）。
-    ///
-    /// 对应 Go `Handler.udp443`（`senderSettings.MultiplexSettings.XudpProxyUDP443`，
-    /// 仅 mux enabled 时构建）。tag 无条目 = mux 未启用，不做 UDP443 检查。
-    ///
-    /// 动态 Add/Remove（GH #386）经 [`Self::replace_udp443_policy`] 与 handler
-    /// 登记原子发布；dispatch 每次 spawn 取一份 `Arc` 快照。
-    udp443_policies: parking_lot::RwLock<std::sync::Arc<HashMap<String, Udp443Policy>>>,
+    /// 所属 Instance 的 UDP 会话准入 owner（GH #597）：随 dispatch handler 链
+    /// 下传 UdpDispatchSession（每会话两级准入：实例 cap + 进程聚合 cap）。
+    udp_session_owner: Option<Arc<crate::udp_session::UdpSessionOwner>>,
     /// Access 日志 sink（对应 Go dispatcher `log.Record(accessMessage)`，bd 4uu）。
     ///
     /// None = 不记 access log（等价 Go ctx 无 AccessMessage → 不 Record）。
@@ -1076,7 +1089,7 @@ impl Debug for DefaultDispatcher {
             .field("has_stats", &self.stats.is_some())
             .field("has_policy_manager", &self.policy_manager.is_some())
             .field("has_fdns", &self.fdns.is_some())
-            .field("udp443_policies", &*self.udp443_policies.read())
+            .field("has_udp_session_owner", &self.udp_session_owner.is_some())
             .finish()
     }
 }
@@ -1098,7 +1111,7 @@ impl DefaultDispatcher {
             stats: None,
             fdns: None,
             policy_manager: None,
-            udp443_policies: parking_lot::RwLock::new(std::sync::Arc::new(HashMap::new())),
+            udp_session_owner: None,
             access_sink: None,
             link_budget: crate::admission::DispatchLinkBudget::from_memory_plan(),
             scope: ComponentScope::new("dispatcher"),
@@ -1151,31 +1164,18 @@ impl DefaultDispatcher {
         self.fdns = fdns;
     }
 
-    /// 整体发布 UDP/443 策略表（装配期）。
-    pub fn set_udp443_policies(&self, policies: HashMap<String, Udp443Policy>) {
-        *self.udp443_policies.write() = std::sync::Arc::new(policies);
+    /// 绑定所属 Instance 的 UDP 会话准入 owner（GH #597；None = 无实例预算）。
+    pub fn set_udp_session_owner(
+        &mut self,
+        owner: Option<Arc<crate::udp_session::UdpSessionOwner>>,
+    ) {
+        self.udp_session_owner = owner;
     }
 
-    /// 查询单个 tag 的当前 UDP/443 策略（诊断/测试读取面）。
+    /// 所属 Instance 的 UDP 会话准入 owner（dispatch handler 链转发用）。
     #[must_use]
-    pub fn udp443_policy(&self, tag: &str) -> Option<Udp443Policy> {
-        self.udp443_policies.read().get(tag).copied()
-    }
-
-    /// 原子替换单个 tag 的 UDP/443 策略，返回旧值（动态 Add/Remove 用，GH #386）。
-    pub fn replace_udp443_policy(
-        &self,
-        tag: &str,
-        policy: Option<Udp443Policy>,
-    ) -> Option<Udp443Policy> {
-        let mut guard = self.udp443_policies.write();
-        let mut next = (**guard).clone();
-        let previous = match policy {
-            Some(p) => next.insert(tag.to_string(), p),
-            None => next.remove(tag),
-        };
-        *guard = std::sync::Arc::new(next);
-        previous
+    pub fn udp_session_owner(&self) -> Option<Arc<crate::udp_session::UdpSessionOwner>> {
+        self.udp_session_owner.clone()
     }
 
     /// Start 钩子（空操作）。对应 Go `(*DefaultDispatcher).Start()`。
@@ -1435,7 +1435,6 @@ impl DefaultDispatcher {
         let router = self.router.clone();
         let fdns = self.fdns.clone();
         let stats = self.stats.clone();
-        let udp443_policies = std::sync::Arc::clone(&self.udp443_policies.read());
         // bd q1p5z：本实例的 DialerProxy 钩子随 dispatch task 绑定（不再走进程级
         // 单槽——多 Instance 并存时那会解析到别的实例的出站表）。
         let dialer_proxy_hook = ohm.dialer_proxy_hook();
@@ -1705,10 +1704,11 @@ impl DefaultDispatcher {
                 None
             };
 
-            // ---- UDP443 policy（bd g35，Go handler.go:220-228） ----
-            // 仅 mux 启用的出站有条目（Go h.udp443 只在 MultiplexSettings.Enabled 时设置）。
+            // ---- UDP443 policy（bd g35，Go handler.go:220-228；GH #386 归属 handler） ----
+            // 策略与 handler 同对象：handler 取到哪一代，就按哪一代的策略裁决；
+            // 仅 mux 启用的出站有 Some（Go h.udp443 只在 MultiplexSettings.Enabled 时设置）。
             if final_dest.network() == Network::UDP && final_dest.port().value() == 443 {
-                if let Some(Udp443Policy::Reject) = udp443_policies.get(handler.tag()) {
+                if let Some(Udp443Policy::Reject) = handler.udp443_policy() {
                     // Go: test(errors.New("XUDP rejected UDP/443 traffic").AtInfo()) →
                     // Interrupt 双向
                     tracing::info!(tag = %out_tag, "XUDP rejected UDP/443 traffic");
@@ -2301,6 +2301,7 @@ fn propagate_dial_scope<F>(
     hook: Option<Option<xray_transport::system_dialer::DialerProxyHook>>,
     chain: Option<Vec<String>>,
     dns: Option<Option<Arc<dyn xray_features::dns::DnsClient>>>,
+    iface: Option<Option<xray_transport::system_dialer::OutboundInterfacePolicy>>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -2314,6 +2315,9 @@ where
     }
     if let Some(dns) = dns {
         fut = Box::pin(xray_transport::system_dialer::SYSTEM_DNS_CLIENT.scope(dns, fut));
+    }
+    if let Some(iface) = iface {
+        fut = Box::pin(xray_transport::system_dialer::TUN_OUTBOUND_IFACE.scope(iface, fut));
     }
     fut
 }
@@ -2410,13 +2414,20 @@ impl DialBridge {
                 xray_transport::system_dialer::DIALER_PROXY_CHAIN.try_with(Clone::clone).ok();
             let dns_scope =
                 xray_transport::system_dialer::SYSTEM_DNS_CLIENT.try_with(Clone::clone).ok();
+            let iface_scope =
+                xray_transport::system_dialer::TUN_OUTBOUND_IFACE.try_with(Clone::clone).ok();
             let chained_fut = chained_handler.dispatch(&dest, chained_link);
             let chained_task = async move {
                 let _ = chained_fut.await;
                 tracing::trace!(tag = %chained_tag, "chained handler dispatch done");
             };
-            let _ =
-                scope.spawn(propagate_dial_scope(chained_task, hook_scope, chain_scope, dns_scope));
+            let _ = scope.spawn(propagate_dial_scope(
+                chained_task,
+                hook_scope,
+                chain_scope,
+                dns_scope,
+                iface_scope,
+            ));
             // 立即释放 scope 引用：否则本 future 持 Arc 到桥接结束，
             // bridge drop 时 chained task 不会被 abort。
             drop(scope);
@@ -4312,10 +4323,15 @@ mod tests {
     #[derive(Debug)]
     struct CountingEchoHandler {
         called: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        policy: Option<Udp443Policy>,
     }
     impl DispatchHandler for CountingEchoHandler {
         fn tag(&self) -> &str {
             "udp-out"
+        }
+
+        fn udp443_policy(&self) -> Option<Udp443Policy> {
+            self.policy
         }
 
         fn dispatch(
@@ -4345,12 +4361,10 @@ mod tests {
         let ohm = SimpleOhm::new();
         ohm.set_default(std::sync::Arc::new(CountingEchoHandler {
             called: std::sync::Arc::clone(&called),
+            policy,
         }));
         let mut d = DefaultDispatcher::new();
         d.ohm = Some(std::sync::Arc::new(ohm));
-        if let Some(p) = policy {
-            d.replace_udp443_policy("udp-out", Some(p));
-        }
         (d, called)
     }
 
@@ -6559,17 +6573,89 @@ mod tests {
         );
     }
 
-    /// GH #386：动态策略替换原子发布新快照，旧值可回滚。
-    #[test]
-    fn replace_udp443_policy_publishes_and_returns_previous() {
-        let d = DefaultDispatcher::new();
-        assert_eq!(d.replace_udp443_policy("dyn", Some(Udp443Policy::Reject)), None);
-        assert_eq!(
-            d.replace_udp443_policy("dyn", Some(Udp443Policy::Skip)),
-            Some(Udp443Policy::Reject)
+    /// GH #386：UDP/443 策略随 handler 走——同 tag 替换 handler（Remove/Re-Add
+    /// 或 upsert）后 dispatch 按新一代 handler 自带策略裁决，无 stale 策略。
+    #[tokio::test]
+    async fn udp443_policy_follows_handler_replacement() {
+        use xray_buf::{
+            io::{Reader as _, Writer as _},
+            multi::MultiBuffer,
+        };
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let ohm = std::sync::Arc::new(SimpleOhm::new());
+        ohm.add(
+            "udp-out",
+            std::sync::Arc::new(CountingEchoHandler {
+                called: std::sync::Arc::clone(&called),
+                policy: Some(Udp443Policy::Reject),
+            }),
         );
-        assert_eq!(d.replace_udp443_policy("dyn", None), Some(Udp443Policy::Skip));
-        assert_eq!(d.replace_udp443_policy("dyn", None), None);
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(std::sync::Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+
+        // 新 handler 自带 Reject → 立即拒绝，且不触达 handler。
+        let mut inbound = d
+            .dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
+            .expect("dispatch returns inbound Link");
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            inbound.reader.read_multi_buffer(),
+        )
+        .await
+        .expect("timeout waiting EOF after reject");
+        match eof {
+            Err(_) => {},
+            Ok(mb) => assert!(mb.is_empty(), "reject must not deliver downlink data"),
+        }
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 同 tag Remove 后以 Allow 重加：dispatch 立即按新策略放行，不残留旧 Reject。
+        assert!(ohm.remove("udp-out"), "remove old generation");
+        ohm.add(
+            "udp-out",
+            std::sync::Arc::new(CountingEchoHandler {
+                called: std::sync::Arc::clone(&called),
+                policy: Some(Udp443Policy::Allow),
+            }),
+        );
+        let inbound = d
+            .dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
+            .expect("dispatch returns inbound Link");
+        let mut w = inbound.writer;
+        let mut r = inbound.reader;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"quic-allow");
+        w.write_multi_buffer(mb).await.expect("write uplink");
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), r.read_multi_buffer())
+            .await
+            .expect("timeout waiting echo")
+            .expect("read ok");
+        assert_eq!(resp.to_vec(), b"quic-allow");
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Remove 后再以不同策略（无 mux = None）重新 Add：策略随新 handler，不含旧值。
+        assert!(ohm.remove("udp-out"));
+        ohm.add(
+            "udp-out",
+            std::sync::Arc::new(CountingEchoHandler {
+                called: std::sync::Arc::clone(&called),
+                policy: None,
+            }),
+        );
+        let inbound = d
+            .dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
+            .expect("dispatch returns inbound Link");
+        let mut w = inbound.writer;
+        let mut r = inbound.reader;
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(b"quic-plain");
+        w.write_multi_buffer(mb).await.expect("write uplink");
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), r.read_multi_buffer())
+            .await
+            .expect("timeout waiting echo")
+            .expect("read ok");
+        assert_eq!(resp.to_vec(), b"quic-plain");
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// `SimpleOhm::snapshot()` 靠 `BoundedRegistry::Clone` 复制注册表（不手写重建）：

@@ -545,6 +545,9 @@ pub struct MuxCarrierHandler {
     /// §3.5.6 ①类托管：mux carrier spawn ctx（scope 装配期登记进宿主
     /// `ArmScopeRegistry`，Instance::close 逆序关停）。
     plugin_ctx: Arc<xray_frame::PluginContext>,
+    /// 所属 Instance 的 XUDP 会话管理器（GH #710）：本 inbound 全部 carrier 注入
+    /// 同一份，同实例跨 carrier 复用 cone-NAT。
+    xudp_manager: Arc<xray_mux::session::XUDPManager>,
 }
 
 impl MuxCarrierHandler {
@@ -553,8 +556,15 @@ impl MuxCarrierHandler {
     pub fn new(
         inner: Arc<dyn DispatchHandler>,
         plugin_ctx: Arc<xray_frame::PluginContext>,
+        xudp_manager: Arc<xray_mux::session::XUDPManager>,
     ) -> Self {
-        Self { inner, plugin_ctx }
+        Self { inner, plugin_ctx, xudp_manager }
+    }
+
+    /// 本 inbound 注入的 XUDP 管理器（观测/测试面）。
+    #[must_use]
+    pub fn xudp_manager(&self) -> &Arc<xray_mux::session::XUDPManager> {
+        &self.xudp_manager
     }
 
     fn intercept(
@@ -572,6 +582,7 @@ impl MuxCarrierHandler {
                 link,
                 Arc::clone(&self.inner),
                 access.as_ref().and_then(|a| a.allowed_network),
+                Some(Arc::clone(&self.xudp_manager)),
             ));
             return Box::pin(std::future::ready(()));
         }
@@ -596,6 +607,10 @@ impl std::fmt::Debug for MuxCarrierHandler {
 impl DispatchHandler for MuxCarrierHandler {
     fn tag(&self) -> &str {
         self.inner.tag()
+    }
+
+    fn udp_session_owner(&self) -> Option<Arc<xray_app_dispatcher::udp_session::UdpSessionOwner>> {
+        self.inner.udp_session_owner()
     }
 
     fn dispatch(
@@ -680,6 +695,10 @@ impl std::fmt::Debug for InboundDispatchHandler {
 impl DispatchHandler for InboundDispatchHandler {
     fn tag(&self) -> &str {
         &self.tag
+    }
+
+    fn udp_session_owner(&self) -> Option<Arc<xray_app_dispatcher::udp_session::UdpSessionOwner>> {
+        self.dispatcher.udp_session_owner()
     }
 
     fn dispatch(

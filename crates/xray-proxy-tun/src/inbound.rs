@@ -144,17 +144,21 @@ fn wfp_block_error_message(blocked: &str) -> String {
 /// TUN 入站 Handler。
 ///
 /// 持有 TUN 设备 + smoltcp 网栈 + 驱动任务句柄。
-/// 进程级 TUN 实例租约（GH #136）：系统路由/DNS/出站绑定/WFP 是进程级
-/// 全局状态，多个 TUN Instance 无法互不干扰 ⇒ 第二个活跃实例在**任何系统
-/// 变更之前**被显式拒绝（fail-visible，不做静默覆盖）。
-static ACTIVE_TUN_INSTANCE: ParkMutex<Option<(u64, String)>> = ParkMutex::new(None);
+/// GH #713：出站接口绑定收束到所属 Instance 的策略槽（每 handler 持
+/// [`OutboundInterfacePolicy`] + 自己的 [`OutboundInterfaceLease`]）；OS 路由/DNS
+/// 冲突由 `sysroute` 的 owner 化 claim 在变更前拒启，不再用进程级单 TUN 闸
+/// （两 Instance 可并存，冲突 claim 失败方回滚不碰前一 owner）。
 static NEXT_TUN_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct TunInboundHandler {
     tag: String,
     started: AtomicBool,
-    /// 本 handler 的实例身份（租约归属锚；clash 时不误释放他人租约）。
+    /// 本 handler 的实例身份（系统资源 claim/绑定租约归属锚）。
     instance_id: u64,
+    /// 所属 Instance 的出站网卡策略（GH #713）；独立构造时为本 handler 私有。
+    outbound_iface_policy: xray_transport::system_dialer::OutboundInterfacePolicy,
+    /// 本 handler 当前的出站绑定租约（start 发布 / rollback+close 按租约撤销）。
+    outbound_iface_lease: ParkMutex<Option<xray_transport::system_dialer::OutboundInterfaceLease>>,
     /// TUN 设备句柄——start() 后填充。
     device: ParkMutex<Option<Arc<TunDevice>>>,
     /// 托管口（§3.5.6 ①类）：driver loop 与其派生的全部任务（TCP 中继/dispatch、
@@ -198,6 +202,22 @@ pub struct TunInboundHandler {
 }
 
 impl TunInboundHandler {
+    /// GH #713：绑定所属 Instance 的出站网卡策略（装配根传入实例槽；不调用 =
+    /// 本 handler 私有槽，测试/独立构造等价）。
+    #[must_use]
+    pub fn with_outbound_iface_policy(
+        mut self,
+        policy: xray_transport::system_dialer::OutboundInterfacePolicy,
+    ) -> Self {
+        self.outbound_iface_policy = policy;
+        self
+    }
+
+    /// 系统资源 claim 归属键（tag + 进程内唯一 id；同名 tag 不同 Instance 不混淆）。
+    fn system_owner(&self) -> String {
+        format!("{}#{}", self.tag, self.instance_id)
+    }
+
     /// 从 StackOptions 构造入站 Handler。
     ///
     /// 不在此创建设备——构造仅做参数校验。`start()` 时启动。
@@ -235,6 +255,8 @@ impl TunInboundHandler {
             tag,
             started: AtomicBool::new(false),
             instance_id: NEXT_TUN_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            outbound_iface_policy: xray_transport::system_dialer::OutboundInterfacePolicy::new(),
+            outbound_iface_lease: ParkMutex::new(None),
             device: ParkMutex::new(None),
             scope: ParkMutex::new(None),
             flow_scope: ParkMutex::new(None),
@@ -268,7 +290,7 @@ impl TunInboundHandler {
             refresh.stop();
         }
         if let Some(applied) = self.applied_sysroute.lock().take() {
-            sysroute::revert(&applied);
+            sysroute::revert(&applied, &self.system_owner());
         }
         // GH #187：部分应用后 DNS 清理失败时，启动回滚再试一次。
         if let Err(e) = sysroute::retry_dirty_dns() {
@@ -277,7 +299,9 @@ impl TunInboundHandler {
         // 适配器地址归设备：设备关闭前清（Go Close 的 FlushIPAddresses 两族）。
         #[cfg(target_os = "windows")]
         sysroute::flush_adapter_addresses(&self.options);
-        sysroute::set_outbound_iface(None);
+        if let Some(lease) = self.outbound_iface_lease.lock().take() {
+            lease.revoke();
+        }
         // weak host send 也回滚：启动失败即关 TUN，不能把网卡设置留在关着的状态。
         // 反注册在前（会话 drop 顺序：订阅 → 守卫），否则回调还会重选/重写绑定。
         #[cfg(target_os = "windows")]
@@ -297,30 +321,6 @@ impl TunInboundHandler {
         let _ = device.close();
     }
 
-    /// 领取进程级 TUN 实例租约（GH #136）：已有其它活跃实例 ⇒ 在任何设备/系统
-    /// 变更之前拒绝（多实例无法隔离系统路由/DNS/出站绑定的进程级全局态）。
-    fn claim_instance_lease(&self) -> std::result::Result<(), InboundError> {
-        let mut owner = ACTIVE_TUN_INSTANCE.lock();
-        if let Some((id, tag)) = owner.as_ref() {
-            if *id != self.instance_id {
-                return Err(InboundError::ListenError(format!(
-                    "tun instance conflict: another TUN instance is active (tag={tag}); \
-                     process-global route/interface state cannot be isolated"
-                )));
-            }
-        }
-        *owner = Some((self.instance_id, self.tag.clone()));
-        Ok(())
-    }
-
-    /// 归还本实例租约（幂等；不误释放他人持有者）。
-    fn release_instance_lease(&self) {
-        let mut owner = ACTIVE_TUN_INSTANCE.lock();
-        if owner.as_ref().is_some_and(|(id, _)| *id == self.instance_id) {
-            *owner = None;
-        }
-    }
-
     /// 启动失败收口（GH #15）：回滚已装状态 **并**回置 `started` 闸。
     ///
     /// 只 `rollback_start` 不回置 ⇒ 同一 handler 重试恒 `AlreadyStarted`
@@ -332,7 +332,6 @@ impl TunInboundHandler {
             self.rollback_start(device);
         }
         self.started.store(false, Ordering::SeqCst);
-        self.release_instance_lease();
     }
 }
 
@@ -342,16 +341,19 @@ fn outbound_iface_mode(cfg: &StackOptions) -> Option<&str> {
     cfg.auto_outbounds_interface.as_deref().filter(|mode| !mode.is_empty())
 }
 
-/// 解析 `autoOutboundsInterface` 并登记出站绑定状态（Go handler.go:130-146：
-/// `updater.Update()` + `RegisterDialerController`）。配置缺省或显式空串 = 清除
-/// 状态并跳过（换配置重启不残留上一轮绑定；多 TUN 实例与 Go 同为全局单份，
-/// 后启动覆盖）。
+/// 解析 `autoOutboundsInterface` 并发布本 handler 的绑定租约到所属 Instance 策略槽
+/// （Go handler.go:130-146：`updater.Update()` + `RegisterDialerController`）。
+/// 配置缺省或显式空串 = 撤销本 handler 自己的租约（stale 租约 no-op，不碰他人）。
 fn configure_outbound_iface(
+    policy: &xray_transport::system_dialer::OutboundInterfacePolicy,
+    lease_slot: &ParkMutex<Option<xray_transport::system_dialer::OutboundInterfaceLease>>,
     device: &Arc<TunDevice>,
     cfg: &StackOptions,
 ) -> std::result::Result<(), String> {
     let Some(mode) = outbound_iface_mode(cfg) else {
-        sysroute::set_outbound_iface(None);
+        if let Some(lease) = lease_slot.lock().take() {
+            lease.revoke();
+        }
         return Ok(());
     };
     let tun_index = device.index().map_err(|e| format!("tun device index lookup failed: {e}"))?;
@@ -360,6 +362,11 @@ fn configure_outbound_iface(
     // 与运行期通知同一口（重选 + 写绑定）：启动/换卡只差调用时机，不差实现。
     let (name, index) = sysroute::reselect_outbound_interface(tun_index, mode)
         .map_err(|e| format!("outbound interface resolution failed: {e}"))?;
+    let mut slot = lease_slot.lock();
+    match slot.as_ref() {
+        Some(lease) if lease.rebind(index, name.clone()) => {},
+        _ => *slot = Some(policy.bind(index, name.clone())),
+    }
     sysroute::ensure_outbound_controller_registered();
     crate::TUN_LOG.info(format!("[tun] outbound interface: {name} (index {index})"));
     Ok(())
@@ -376,6 +383,7 @@ fn start_outbound_watch(
     cfg: &StackOptions,
     ipv4: bool,
     ipv6: bool,
+    lease: xray_transport::system_dialer::OutboundInterfaceLease,
 ) -> std::result::Result<sysroute::notify::OutboundWatch, String> {
     let mode = outbound_iface_mode(cfg)
         .ok_or_else(|| "autoOutboundsInterface missing".to_string())?
@@ -387,6 +395,7 @@ fn start_outbound_watch(
         tun_index,
         mode,
         sysroute::guard::OutboundGuard::new(ipv4, ipv6),
+        lease,
     )
 }
 
@@ -400,11 +409,6 @@ impl InboundHandler for TunInboundHandler {
     async fn start(&self) -> std::result::Result<(), InboundError> {
         if self.started.swap(true, Ordering::SeqCst) {
             return Err(InboundError::AlreadyStarted(self.tag.clone()));
-        }
-        // GH #136：多 Instance 冲突前置拒绝（早于设备创建与任何系统变更）。
-        if let Err(e) = self.claim_instance_lease() {
-            self.started.store(false, Ordering::SeqCst);
-            return Err(e);
         }
 
         // 取出 tun 配置（校验存在；设备参数从 options 读——对应 Go NewTun(options)）
@@ -507,7 +511,12 @@ impl InboundHandler for TunInboundHandler {
         // 网卡，freedom 拨号不再命中 TUN 路由自绕。选不出出口 = 数据面必自绕，
         // 宁可无 TUN（对齐本函数既有的接管失败语义）。
         // 顺序对齐 Go：先准备出口绑定 controller，再切系统路由/DNS（缩小启动窗口）。
-        if let Err(e) = configure_outbound_iface(&device, cfg) {
+        if let Err(e) = configure_outbound_iface(
+            &self.outbound_iface_policy,
+            &self.outbound_iface_lease,
+            &device,
+            cfg,
+        ) {
             self.fail_start(Some(&device));
             return Err(InboundError::ListenError(e));
         }
@@ -515,7 +524,7 @@ impl InboundHandler for TunInboundHandler {
         // A3/A4：系统路由表 + 系统 DNS 接管——默认关闭（配置显式开启才动作）。
         // 接管前跑防环路验证（dns_verify），接管失败宁可无 TUN（对齐 Go
         // handler.go:196-205：失败即关设备拒启动）。
-        match sysroute::prepare(cfg, &self.tag) {
+        match sysroute::prepare(cfg, &self.tag, &self.system_owner()) {
             Ok(applied) => *self.applied_sysroute.lock() = applied,
             Err(e) => {
                 self.fail_start(Some(&device));
@@ -628,7 +637,13 @@ impl InboundHandler for TunInboundHandler {
             // 出口网卡才有意义（`autoOutboundsInterface` 缺省 = 不绑卡）。守卫关不掉
             // 只告警；回调注册失败则拒启动（Go Start 同样返回错误）。
             if outbound_iface_mode(cfg).is_some() {
-                match start_outbound_watch(&device, cfg, route4, route6) {
+                let Some(lease) = self.outbound_iface_lease.lock().clone() else {
+                    self.fail_start(Some(&device));
+                    return Err(InboundError::ListenError(
+                        "tun outbound interface binding missing".into(),
+                    ));
+                };
+                match start_outbound_watch(&device, cfg, route4, route6, lease) {
                     Ok(watch) => *self.outbound_watch.lock() = Some(watch),
                     Err(e) => {
                         self.fail_start(Some(&device));
@@ -686,11 +701,11 @@ impl InboundHandler for TunInboundHandler {
             .as_mut()
             .and_then(sysroute::notify::OutboundWatch::task_parts);
         #[cfg(target_os = "windows")]
-        if let Some((mut events, guard, tun_index, mode)) = watch_parts {
+        if let Some((mut events, guard, tun_index, mode, lease)) = watch_parts {
             if scope
                 .spawn(async move {
                     while let Some(kind) = events.recv().await {
-                        sysroute::notify::apply(kind, tun_index, &mode, &guard);
+                        sysroute::notify::apply(kind, tun_index, &mode, &guard, &lease);
                     }
                 })
                 .is_err()
@@ -749,7 +764,7 @@ impl InboundHandler for TunInboundHandler {
         }
         // 回滚 A3/A4 系统变更（对齐 Go Close：unsetSystemDNS → unsetSystemRoutes → 设备下线）。
         if let Some(applied) = self.applied_sysroute.lock().take() {
-            sysroute::revert(&applied);
+            sysroute::revert(&applied, &self.system_owner());
         }
         // GH #187：关闭路径再试一次失败过的 DNS 清理。
         if let Err(e) = sysroute::retry_dirty_dns() {
@@ -759,9 +774,11 @@ impl InboundHandler for TunInboundHandler {
         // 地址不清就会跨配置叠加。必须在设备关闭之前（适配器还活着才能删）。
         #[cfg(target_os = "windows")]
         sysroute::flush_adapter_addresses(&self.options);
-        // 出站绑定状态清零：controller 变 no-op，后续拨号回归系统路由表
-        // （Go Close 不清，语义差异记录于报告；Rust 全局残留会错绑新流量）。
-        sysroute::set_outbound_iface(None);
+        // 撤销本 handler 自己的出站绑定租约（GH #713）：只清本租约世代的绑定，
+        // 不碰同实例新一代或另一 Instance 的绑定。
+        if let Some(lease) = self.outbound_iface_lease.lock().take() {
+            lease.revoke();
+        }
         // WFP 泄漏过滤器：drop 即关 engine → 动态会话的过滤器随之删除
         // （Go `closeWFPEngine(t.wfp)`，tun_windows.go:350-352）。顺序对齐 Go：
         // flush 路由 → 关 WFP engine → 设备下线。
@@ -778,7 +795,6 @@ impl InboundHandler for TunInboundHandler {
                 crate::TUN_LOG.debug(format!("[tun] unable to flush DNS cache: {e}"));
             }
         }
-        self.release_instance_lease();
         if close_incomplete > 0 {
             crate::TUN_LOG.error(format!(
                 "[tun] close incomplete: {close_incomplete} task(s) unfinished at deadline tag={}",
@@ -4947,54 +4963,70 @@ mod tests {
         assert!(clear < close, "leak_filter 必须在 device.close() 之前清掉");
     }
 
-    /// 测试面串行锁：实例租约是进程级 static，两个用例都要拿它。
+    /// 测试面串行锁（mtu 网关用例互斥）。
     static TUN_INSTANCE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// GH #136：多 Instance 冲突必须在任何系统/设备变更之前显式拒绝；失败方不得
-    /// 释放先到者的租约；租约释放后新实例可重新领取（start 失败同样归还）。
+    /// GH #713：两 Instance 各持出站网卡策略时，同一拨号任务作用域看到各自网卡；
+    /// A 撤销/回滚/换代只影响 A 的租约，B 的绑定完好；loopback 目标跳过绑定。
     #[tokio::test]
-    async fn second_tun_instance_conflict_rejected_before_mutation() {
-        let _serial = TUN_INSTANCE_TEST_LOCK.lock().await;
-        struct ResetLease;
-        impl Drop for ResetLease {
-            fn drop(&mut self) {
-                *ACTIVE_TUN_INSTANCE.lock() = None;
-            }
-        }
-        let _reset = ResetLease;
+    async fn instance_outbound_iface_policies_are_independent_and_owner_scoped() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-        let (d1, _) = make_dispatch();
-        let h1 = TunInboundHandler::new(
-            "first",
-            StackOptions { tun: Some(Box::new(DummyTun)), ..Default::default() },
-            d1,
-        )
-        .await
-        .expect("construct h1");
-        let (d2, _) = make_dispatch();
-        let h2 = TunInboundHandler::new(
-            "second",
-            StackOptions { tun: Some(Box::new(DummyTun)), mtu: 70000, ..Default::default() },
-            d2,
-        )
-        .await
-        .expect("construct h2");
-
-        h1.claim_instance_lease().expect("first instance lease");
-        let err = h2.start().await.expect_err("second instance must be rejected");
-        assert!(
-            matches!(&err, InboundError::ListenError(m) if m.contains("tun instance conflict")),
-            "冲突必须先于 mtu/设备检查: {err:?}"
+        let policy_a = xray_transport::system_dialer::OutboundInterfacePolicy::new();
+        let policy_b = xray_transport::system_dialer::OutboundInterfacePolicy::new();
+        let lease_a = policy_a.bind(2, "eth0");
+        let lease_b = policy_b.bind(7, "wlan0");
+        let _ = &lease_b;
+        let dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80);
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80);
+        let (ia, ib) = tokio::join!(
+            xray_transport::system_dialer::TUN_OUTBOUND_IFACE
+                .scope(Some(policy_a.clone()), async move {
+                    crate::sysroute::task_outbound_iface_index(&dest)
+                },),
+            xray_transport::system_dialer::TUN_OUTBOUND_IFACE
+                .scope(Some(policy_b.clone()), async move {
+                    crate::sysroute::task_outbound_iface_index(&dest)
+                },),
         );
-        assert!(!h2.started.load(Ordering::SeqCst), "拒绝后 started 回置");
-        // 失败方不得释放先到者租约。
-        assert!(ACTIVE_TUN_INSTANCE.lock().as_ref().is_some_and(|(id, _)| *id == h1.instance_id));
+        assert_eq!(ia, Some(2), "Instance A 拨号选自己的网卡索引");
+        assert_eq!(ib, Some(7), "Instance B 拨号选自己的网卡索引");
+        assert_eq!(
+            xray_transport::system_dialer::TUN_OUTBOUND_IFACE
+                .scope(Some(policy_a.clone()), async move {
+                    crate::sysroute::task_outbound_iface_index(&loopback)
+                },)
+                .await,
+            None,
+            "loopback 目标跳过网卡绑定（Go handler.go:145-147）"
+        );
 
-        h1.release_instance_lease();
-        // 租约释放后 h2 过冲突门，在后续 mtu 校验失败——失败路径同样归还租约。
-        let err = h2.start().await.expect_err("mtu boundary rejects after conflict gate");
-        assert!(matches!(&err, InboundError::ListenError(m) if m.contains("mtu")), "{err:?}");
-        assert!(ACTIVE_TUN_INSTANCE.lock().is_none(), "启动失败必须归还实例租约");
+        // 关闭/回滚 A 只撤销 A 的租约；B 仍绑 7。
+        assert!(lease_a.revoke());
+        assert_eq!(policy_a.current(), None);
+        assert_eq!(policy_b.current().map(|b| b.index), Some(7));
+        assert!(!lease_a.revoke(), "stale A revoke no-op");
+        assert_eq!(policy_b.current().map(|b| b.index), Some(7));
+
+        // 同策略换代后，旧租约（stale close）不能改绑/撤销新绑定。
+        let lease_a_new = policy_a.bind(3, "eth3");
+        assert!(!lease_a.rebind(9, "eth9"));
+        assert!(!lease_a.revoke());
+        assert_eq!(policy_a.current().map(|b| b.index), Some(3));
+        let (ia, ib) = tokio::join!(
+            xray_transport::system_dialer::TUN_OUTBOUND_IFACE
+                .scope(Some(policy_a.clone()), async move {
+                    crate::sysroute::task_outbound_iface_index(&dest)
+                },),
+            xray_transport::system_dialer::TUN_OUTBOUND_IFACE
+                .scope(Some(policy_b.clone()), async move {
+                    crate::sysroute::task_outbound_iface_index(&dest)
+                },),
+        );
+        assert_eq!((ia, ib), (Some(3), Some(7)));
+        assert!(lease_a_new.revoke());
+        assert_eq!(policy_a.current(), None);
+        assert_eq!(policy_b.current().map(|b| b.index), Some(7), "A 换代/撤销不碰 B");
     }
 
     /// GH #15（bd hisl2）：`start` 任一失败出口都必须回置 `started` 闸。

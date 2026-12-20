@@ -102,14 +102,17 @@ impl UdpDispatcher {
 
         // 启动清理 task。
         let entries_clone = Arc::clone(&entries);
-        // 闸关不可达：内部 scope 无 close 调用（停机走 close/超时清理循环自终止）。
-        let handle = fx
-            .spawn_tracked(async move {
+        // 拒发（bd 4l6c6）：计数 + 留痕；清理未起则 cleanup_handle 为 None（不 panic）。
+        let handle = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &crate::LOG,
+            "udp dispatcher cleanup",
+            async move {
                 Self::cleanup_loop(entries_clone).await;
-            })
-            .expect("internal FxScope is never closed");
+            },
+        );
 
-        Self { entries, cleanup_handle: Some(handle), fx }
+        Self { entries, cleanup_handle: handle, fx }
     }
 
     /// 注册或刷新一个 NAT 会话。

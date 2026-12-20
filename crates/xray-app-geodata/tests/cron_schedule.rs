@@ -136,3 +136,21 @@ fn cron_real_timer_thread_does_not_panic_on_cancel() {
     handle.cancel();
     std::thread::sleep(Duration::from_millis(50));
 }
+
+#[test]
+fn cron_tz_prefix_public_validate_schedule_and_next_fire() {
+    assert!(CronScheduler::validate("CRON_TZ=America/New_York 0 3 * * *").is_ok());
+    assert!(CronScheduler::validate("TZ=Asia/Tokyo @daily").is_ok());
+    assert!(CronScheduler::validate("CRON_TZ=Not/AZone 0 3 * * *").is_err());
+    let sched = CronScheduler::new();
+    let handle = sched
+        .schedule("CRON_TZ=America/New_York 0 3 * * *", Box::new(|| {}))
+        .expect("schedule with CRON_TZ");
+    handle.cancel();
+    let delay =
+        sched.next_fire_in("CRON_TZ=America/New_York 0 3 * * *").expect("next fire with CRON_TZ");
+    assert!(
+        delay > Duration::ZERO && delay <= Duration::from_secs(26 * 3600),
+        "daily 03:00 NY next delay out of range: {delay:?}"
+    );
+}

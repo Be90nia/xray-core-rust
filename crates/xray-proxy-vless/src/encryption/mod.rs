@@ -890,17 +890,11 @@ impl ServerInstance {
         if nfs_skeys_bytes.is_empty() {
             return Err(VlessError::Other("empty nfs_skeys_bytes".into()));
         }
-        self.xor_mode = xor_mode;
-        self.seconds_from = seconds_from;
-        self.seconds_to = seconds_to;
         let (padding_lens, padding_gaps) = common::parse_padding(padding)?;
-        self.padding_lens = padding_lens;
-        self.padding_gaps = padding_gaps;
 
-        let l = nfs_skeys_bytes.len();
-        self.nfs_skeys.reserve(l);
-        self.nfs_pkeys_bytes.reserve(l);
-        self.hash32s.reserve(l);
+        let mut nfs_skeys = Vec::with_capacity(nfs_skeys_bytes.len());
+        let mut nfs_pkeys_bytes = Vec::with_capacity(nfs_skeys_bytes.len());
+        let mut hash32s = Vec::with_capacity(nfs_skeys_bytes.len());
         let mut relays: i64 = 0;
 
         for sk_bytes in &nfs_skeys_bytes {
@@ -911,9 +905,9 @@ impl ServerInstance {
                     .map_err(|_| VlessError::Other("x25519 priv key not 32 bytes".into()))?;
                 let secret = x25519_dalek::StaticSecret::from(priv_bytes);
                 let pub_bytes = x25519_dalek::PublicKey::from(&secret).to_bytes();
-                self.hash32s.push(*blake3::hash(&pub_bytes).as_bytes());
-                self.nfs_pkeys_bytes.push(pub_bytes.to_vec());
-                self.nfs_skeys.push(NfsSKey::X25519(secret));
+                hash32s.push(*blake3::hash(&pub_bytes).as_bytes());
+                nfs_pkeys_bytes.push(pub_bytes.to_vec());
+                nfs_skeys.push(NfsSKey::X25519(secret));
                 relays += 32 + 32;
             } else {
                 // ML-KEM-768 seed（64B）→ from_seed
@@ -923,23 +917,24 @@ impl ServerInstance {
                 let dk = ml_kem::DecapsulationKey768::from_seed(ml_kem::Seed::from(seed));
                 let ek = dk.encapsulation_key();
                 let ek_bytes = ek.to_bytes();
-                self.hash32s.push(*blake3::hash(&ek_bytes[..]).as_bytes());
-                self.nfs_pkeys_bytes.push(ek_bytes.to_vec());
-                self.nfs_skeys.push(NfsSKey::MlKem(dk));
+                hash32s.push(*blake3::hash(&ek_bytes[..]).as_bytes());
+                nfs_pkeys_bytes.push(ek_bytes.to_vec());
+                nfs_skeys.push(NfsSKey::MlKem(dk));
                 relays += 1088 + 32;
             }
         }
         relays -= 32; // 末尾无下段 hash
-        self.relays_length = relays.max(0) as usize;
+
         // 0-RTT 会话管理（Go server.go:78-106）：seconds 配置启用时每 60s 清一次
         // 过期 ticket；`closed` 置位后任务退出（Go Closed bool）。
-        if self.seconds_from > 0 || self.seconds_to > 0 {
+        // 拒发（闸关停机 / 容量触顶）typed 上抛：清理任务缺位 = 会话管理
+        // 失效（ticket 累积），禁 panic。先于状态落盘：失败时实例保持未初始化
+        // （bd 4l6c6：不携带部分初始化态）。
+        if seconds_from > 0 || seconds_to > 0 {
             let store = std::sync::Arc::clone(&self.sessions);
             // 713x6：清理任务的分钟读数经 ctx.clock() 注入（生产 SystemClock
             // 直通语义零变化；测试可 MockClock 冻结时间线）。
             let clock = std::sync::Arc::clone(ctx.clock());
-            // 拒发（闸关停机 / 容量触顶）typed 上抛：清理任务缺位 = 会话管理
-            // 失效（ticket 累积），禁 panic。
             ctx.spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
                 // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
@@ -958,6 +953,16 @@ impl ServerInstance {
                 VlessError::Other(format!("vless 0-rtt cleanup spawn rejected: {err}"))
             })?;
         }
+
+        self.xor_mode = xor_mode;
+        self.seconds_from = seconds_from;
+        self.seconds_to = seconds_to;
+        self.padding_lens = padding_lens;
+        self.padding_gaps = padding_gaps;
+        self.nfs_skeys = nfs_skeys;
+        self.nfs_pkeys_bytes = nfs_pkeys_bytes;
+        self.hash32s = hash32s;
+        self.relays_length = relays.max(0) as usize;
         Ok(())
     }
 
@@ -1400,6 +1405,25 @@ mod tests {
         std::sync::Arc::new(xray_frame::PluginContext::for_plugin("vless"))
     }
     use super::*;
+
+    /// bd 4l6c6 附带观察：init 清理任务 spawn 被拒时不 panic 且实例保持未初始化态。
+    #[tokio::test]
+    async fn server_init_spawn_rejected_leaves_instance_uninitialized() {
+        let mut server = ServerInstance::new();
+        let closed = test_ctx();
+        closed.arm_scope().cancel();
+        let err = server
+            .init(vec![vec![0xABu8; 32]], 0, 600, 600, "", closed)
+            .expect_err("closed scope must reject cleanup task spawn");
+        assert!(
+            matches!(&err, VlessError::Other(m) if m.contains("cleanup spawn rejected")),
+            "unexpected err: {err:?}"
+        );
+        // 失败后不得残留部分初始化态：换正常 ctx 可成功 init。
+        server
+            .init(vec![vec![0xABu8; 32]], 0, 0, 0, "", test_ctx())
+            .expect("failed init must not leave partial state");
+    }
 
     // === write_padding_fragments（Go client.go:149-153 / server.go:304-306）===
 

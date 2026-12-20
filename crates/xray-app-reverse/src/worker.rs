@@ -213,17 +213,22 @@ impl PortalWorker {
         });
 
         let hb_worker = Arc::clone(&worker);
-        // 闸关不可达：内部 scope 无 close 调用（心跳 Execute 出错即停）。
-        fx.spawn_tracked(async move {
-            loop {
-                if hb_worker.heartbeat().await.is_err() {
-                    break; // Go task.Periodic：Execute 出错即停
+        let Some(_heartbeat) = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &xray_frame::compat::log(),
+            "reverse bridge heartbeat",
+            async move {
+                loop {
+                    if hb_worker.heartbeat().await.is_err() {
+                        break; // Go task.Periodic：Execute 出错即停
+                    }
+                    // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
+                    tokio::time::sleep(PORTAL_HEARTBEAT_INTERVAL).await;
                 }
-                // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
-                tokio::time::sleep(PORTAL_HEARTBEAT_INTERVAL).await;
-            }
-        })
-        .expect("internal FxScope is never closed");
+            },
+        ) else {
+            return Err(ReverseError::CreateBridgeWorker("heartbeat spawn rejected".into()));
+        };
 
         Ok(worker)
     }
@@ -378,6 +383,17 @@ impl BridgeWorker {
         tag: &str,
         dispatcher: Arc<dyn LinkDispatch>,
     ) -> Result<Arc<Self>, ReverseError> {
+        Self::new_with_xudp_manager(domain, tag, dispatcher, None).await
+    }
+
+    /// GH #710：注入所属 Instance 的 XUDP 管理器（同 Instance 多 carrier 复用，
+    /// 跨 Instance 隔离）；`None` = 本 worker 私有表（测试/独立装配）。
+    pub async fn new_with_xudp_manager(
+        domain: &str,
+        tag: &str,
+        dispatcher: Arc<dyn LinkDispatch>,
+        xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
+    ) -> Result<Arc<Self>, ReverseError> {
         let dest =
             Destination::new(Address::new_domain(domain.to_string()), Port::new(0), Network::TCP);
         let carrier = dispatcher.dispatch(&dest, Some(tag)).await?;
@@ -395,10 +411,13 @@ impl BridgeWorker {
         });
         *me.self_ref.write() = Some(Arc::downgrade(&me));
 
-        let server = std::sync::Arc::new(
+        let mut server =
             ServerWorker::new(std::sync::Arc::new(WeakBridgeDispatcher(Arc::downgrade(&me))))
-                .with_read_source_and_local(),
-        );
+                .with_read_source_and_local();
+        if let Some(manager) = xudp_manager {
+            server = server.with_xudp_manager(manager);
+        }
+        let server = std::sync::Arc::new(server);
         *me.worker.write() = Some(Arc::clone(&server));
 
         let timer_server = Arc::clone(&server);
@@ -415,9 +434,11 @@ impl BridgeWorker {
         let frame_server = Arc::clone(&server);
         let frame_tag = me.tag.clone();
         let frame_loop_done = Arc::clone(&me.frame_loop_done);
-        // 闸关不可达：内部 scope 无 close 调用（循环随 carrier EOF 自终止）。
-        me.fx
-            .spawn_tracked(async move {
+        let Some(_frame_loop) = xray_frame::compat::spawn_tracked_graceful(
+            &me.fx,
+            &xray_frame::compat::log(),
+            "reverse bridge frame loop",
+            async move {
                 // 旧实现 `while let Ok(true)` 把帧错误静默吞掉：载体死亡零日志，
                 // 现场只剩「连接莫名断」（bd 08wkx-c）。错误分支记死因后再收摊。
                 loop {
@@ -449,8 +470,10 @@ impl BridgeWorker {
                     );
                 }
                 frame_loop_done.store(true, Ordering::Release);
-            })
-            .expect("internal FxScope is never closed");
+            },
+        ) else {
+            return Err(ReverseError::CreateBridgeWorker("frame loop spawn rejected".into()));
+        };
 
         Ok(me)
     }
@@ -600,9 +623,8 @@ impl xray_mux::worker::Dispatcher for BridgeWorker {
         let (dn_r, dn_w) = pipe::new_with_option(control_pipe_option());
         // up_w 随控制流任务存活（Go Link{Writer: uplinkWriter} 被 goroutine 持有），
         // 任务结束 drop → up_r EOF → mux session 收尾。
-        // 闸关不可达：内部 scope 无 close 调用（任务随控制流 EOF 自终止）。
         // 每控制流 spawn 前先收割（bd 86i4h 阶段2）：条目不随会话数增长。
-        xray_frame::compat::spawn_reaping(
+        if xray_frame::compat::spawn_reaping_graceful(
             &self.fx,
             &xray_frame::compat::log(),
             "reverse internal conn",
@@ -611,7 +633,12 @@ impl xray_mux::worker::Dispatcher for BridgeWorker {
                 drop(up_w);
             },
         )
-        .expect("internal FxScope is never closed");
+        .is_none()
+        {
+            return Err(xray_mux::worker::DispatchError::ConnectionFailed(
+                "bridge internal conn spawn rejected".into(),
+            ));
+        }
         Ok(MuxLink { reader: Box::new(up_r), writer: Box::new(dn_w) })
     }
 

@@ -121,18 +121,29 @@ pub(crate) fn action_for(
 /// 执行一条通知：重选出口网卡 → 按 [`action_for`] 决定改绑/保留/清理 → 重跑守卫。
 ///
 /// 阻塞（枚举 + 写卡）——只能在托管任务里跑，禁止在回调线程调用。
-pub(crate) fn apply(kind: ChangeKind, tun_index: u32, mode: &str, guard: &OutboundGuard) {
+/// GH #713：绑定读写都经本 TUN 的 [`OutboundInterfaceLease`]，stale 租约的
+/// 改绑/撤销是 no-op（不会碰其他 Instance 或新一代绑定）。
+pub(crate) fn apply(
+    kind: ChangeKind,
+    tun_index: u32,
+    mode: &str,
+    guard: &OutboundGuard,
+    lease: &xray_transport::system_dialer::OutboundInterfaceLease,
+) {
     // 停机窗（`close` 已 restore 守卫）里在途/排队的通知一律丢弃：此时写绑定只会给
     // 停机后的进程留一个指向已失效网卡的错绑（`close` 在 drain 之后才清绑定）。
     if guard.is_stopped() {
         return;
     }
-    let current = crate::sysroute::outbound_iface();
+    let current = lease.current().map(|b| (b.index, b.name));
     let outcome =
         crate::sysroute::reselect_outbound_interface_detailed(tun_index, mode, current.as_ref());
     let was = current.as_ref().map_or("-", |(_, name)| name.as_str());
     match action_for(&current, outcome) {
         NotifyAction::Rebind { name, index } => {
+            if !lease.rebind(index, name.clone()) {
+                return;
+            }
             crate::TUN_LOG.info(format!(
                 "[tun] {} change: outbound interface {was} -> {name} ({index})",
                 kind.label()
@@ -140,6 +151,9 @@ pub(crate) fn apply(kind: ChangeKind, tun_index: u32, mode: &str, guard: &Outbou
             guard.check(Some((index, name.as_str())));
         },
         NotifyAction::Recheck { name, index } => {
+            if !lease.rebind(index, name.clone()) {
+                return;
+            }
             // 卡没换，但它的地址族/转发状态可能刚变——Go 同样无条件重跑。
             guard.check(Some((index, name.as_str())));
         },
@@ -155,7 +169,7 @@ pub(crate) fn apply(kind: ChangeKind, tun_index: u32, mode: &str, guard: &Outbou
                  clearing stale binding and restoring weak host send",
                 kind.label()
             ));
-            crate::sysroute::set_outbound_iface(None);
+            lease.revoke();
             guard.check(None);
         },
     }
@@ -176,6 +190,8 @@ pub(crate) struct OutboundWatch {
     mode: String,
     /// 通知接收端——交给托管任务后置 None（只能取一次）。
     events: Option<ChangeReceiver>,
+    /// 本 TUN 的出站绑定租约（GH #713）。
+    lease: xray_transport::system_dialer::OutboundInterfaceLease,
 }
 
 impl OutboundWatch {
@@ -187,20 +203,33 @@ impl OutboundWatch {
         tun_index: u32,
         mode: String,
         guard: OutboundGuard,
+        lease: xray_transport::system_dialer::OutboundInterfaceLease,
     ) -> Result<Self, String> {
         let guard = Arc::new(guard);
-        let bound = crate::sysroute::outbound_iface();
-        guard.check(bound.as_ref().map(|(index, name)| (*index, name.as_str())));
+        let bound = lease.current();
+        guard.check(bound.as_ref().map(|b| (b.index, b.name.as_str())));
         let (watcher, events) = ChangeWatcher::register(false)?;
-        Ok(Self { watcher, guard, tun_index, mode, events: Some(events) })
+        Ok(Self { watcher, guard, tun_index, mode, events: Some(events), lease })
     }
 
     /// 拆出托管任务侧参数（接收端只能取一次；再取 = None）。
     pub(crate) fn task_parts(
         &mut self,
-    ) -> Option<(ChangeReceiver, Arc<OutboundGuard>, u32, String)> {
+    ) -> Option<(
+        ChangeReceiver,
+        Arc<OutboundGuard>,
+        u32,
+        String,
+        xray_transport::system_dialer::OutboundInterfaceLease,
+    )> {
         let events = self.events.take()?;
-        Some((events, Arc::clone(&self.guard), self.tun_index, self.mode.clone()))
+        Some((
+            events,
+            Arc::clone(&self.guard),
+            self.tun_index,
+            self.mode.clone(),
+            self.lease.clone(),
+        ))
     }
 
     /// 停机：先反注册（不再投递）再恢复守卫（Go `Close`：`Unregister` → `guard.restore`）。
@@ -503,13 +532,14 @@ mod tests {
     /// 非空且写进了绑定状态。无可用物理网卡的环境（沙箱）跳过，与 guard 测试同口径。
     #[test]
     fn reselect_updates_binding_on_this_machine() {
-        let previous = crate::sysroute::outbound_iface();
+        let policy = xray_transport::system_dialer::OutboundInterfacePolicy::new();
+        let lease = policy.bind(1, "initial");
         let Ok((name, index)) = crate::sysroute::reselect_outbound_interface(0, "auto") else {
             return;
         };
         assert!(!name.is_empty(), "resolved interface name must not be empty");
-        assert_eq!(crate::sysroute::outbound_iface(), Some((index, name)));
-        crate::sysroute::set_outbound_iface(previous);
+        assert!(lease.rebind(index, name.clone()));
+        assert_eq!(policy.current().map(|b| (b.index, b.name)), Some((index, name)));
     }
 
     /// 真机证据（无需管理员、不改任何网络状态），两段：

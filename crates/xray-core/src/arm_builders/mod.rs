@@ -86,6 +86,8 @@ pub(crate) struct UnixInboundCtx<'a> {
     /// L2 能力句柄（与 TCP 臂同源，见 [`InboundCtx::plugin_ctx`]）；serve future
     /// 与 [`crate::inbound::spawn_inbound_serve`] 各持一份克隆。
     pub(crate) plugin_ctx: Arc<PluginContext>,
+    /// 所属 Instance 的 XUDP 管理器（GH #710；UDS socks inline mux 用）。
+    pub(crate) xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
 }
 
 /// UDS accept 循环 future（与 `crate::inbound::serve_unix_listener` 同形）。

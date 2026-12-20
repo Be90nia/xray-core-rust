@@ -659,9 +659,11 @@ impl Commander {
                     let mut rx = shutdown_rx;
                     let _ = rx.wait_for(|stopped| *stopped).await;
                 };
-                let handle = self
-                    .fx
-                    .spawn_tracked(async move {
+                let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
+                    &self.fx,
+                    &xray_frame::compat::log(),
+                    "commander grpc serve",
+                    async move {
                         if let Err(e) = router
                             .serve_with_incoming_shutdown(
                                 tonic::codegen::tokio_stream::wrappers::TcpListenerStream::new(
@@ -673,8 +675,12 @@ impl Commander {
                         {
                             tracing::error!("commander gRPC server exited with error: {e}");
                         }
-                    })
-                    .expect("internal FxScope is never closed");
+                    },
+                ) else {
+                    return Err(CommanderError::GrpcServerFailed(
+                        "gRPC serve task spawn rejected".to_string(),
+                    ));
+                };
                 *self.serve_shutdown.lock() = Some(shutdown_tx);
                 *self.grpc_task.lock() = Some(handle);
                 Ok(())
@@ -703,9 +709,11 @@ impl Commander {
                     let mut rx = shutdown_rx;
                     let _ = rx.wait_for(|stopped| *stopped).await;
                 };
-                let handle = self
-                    .fx
-                    .spawn_tracked(async move {
+                let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
+                    &self.fx,
+                    &xray_frame::compat::log(),
+                    "commander grpc serve",
+                    async move {
                         if let Err(e) = router
                             .serve_with_incoming_shutdown(
                                 tonic::codegen::tokio_stream::wrappers::UnixListenerStream::new(
@@ -722,8 +730,12 @@ impl Commander {
                         if let Some(socket) = owned_socket {
                             socket.remove();
                         }
-                    })
-                    .expect("internal FxScope is never closed");
+                    },
+                ) else {
+                    return Err(CommanderError::GrpcServerFailed(
+                        "gRPC serve task spawn rejected".to_string(),
+                    ));
+                };
                 *self.serve_shutdown.lock() = Some(shutdown_tx);
                 *self.grpc_task.lock() = Some(handle);
                 Ok(())
@@ -768,16 +780,22 @@ impl Commander {
                     let mut rx = shutdown_rx;
                     let _ = rx.wait_for(|stopped| *stopped).await;
                 };
-                let handle = self
-                    .fx
-                    .spawn_tracked(async move {
+                let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
+                    &self.fx,
+                    &xray_frame::compat::log(),
+                    "commander grpc serve",
+                    async move {
                         if let Err(e) =
                             router.serve_with_incoming_shutdown(incoming, shutdown).await
                         {
                             tracing::error!("commander gRPC server exited with error: {e}");
                         }
-                    })
-                    .expect("internal FxScope is never closed");
+                    },
+                ) else {
+                    return Err(CommanderError::GrpcServerFailed(
+                        "gRPC serve task spawn rejected".to_string(),
+                    ));
+                };
                 *self.outbound_listener.write() = Some(listener);
                 *self.serve_shutdown.lock() = Some(shutdown_tx);
                 *self.grpc_task.lock() = Some(handle);

@@ -283,20 +283,29 @@ fn spawn_preconn_workers(
     for _ in 0..count {
         let config = Arc::clone(&config);
         let pool = Arc::clone(&pool);
-        fx.spawn_tracked(async move {
-            loop {
-                match dial_server_conn(&config).await {
-                    Ok(conn) => {
-                        if pool.push(conn).await.is_err() {
-                            break; // handler 已释放，收摊
-                        }
-                    },
-                    Err(e) => PRECONN_LOG.debug(format!("vless pre-connect failed error={e}")),
+        // 拒发（bd 4l6c6）：计数 + 留痕；同一 scope 失败即停止余下 worker。
+        if xray_frame::compat::spawn_tracked_graceful(
+            fx,
+            &PRECONN_LOG,
+            "vless preconn worker",
+            async move {
+                loop {
+                    match dial_server_conn(&config).await {
+                        Ok(conn) => {
+                            if pool.push(conn).await.is_err() {
+                                break; // handler 已释放，收摊
+                            }
+                        },
+                        Err(e) => PRECONN_LOG.debug(format!("vless pre-connect failed error={e}")),
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        })
-        .expect("internal FxScope is never closed");
+            },
+        )
+        .is_none()
+        {
+            break;
+        }
     }
 }
 
@@ -408,8 +417,8 @@ pub fn make_dial_fn_with_handshake_timeout(
             .then(|| Arc::new(PreConns::new(Duration::from_secs(120))));
         let preconn_once = Arc::new(std::sync::Once::new());
         // B6（bd t975）：preconn worker 托管 scope——闭包自持（与 dial fn 同生命
-        // 周期，handler 释放即随闭包丢弃并 abort 在途拨号收摊）；scope 不接 close，
-        // 闸关不可达（spawn 点 expect 只防编程错误）。
+        // 周期，handler 释放即随闭包丢弃并 abort 在途拨号收摊）；拒发（bd 4l6c6）
+        // 走 typed 消费 + 留痕计数，不 panic。
         let preconn_fx = Arc::new(FxScope::new());
         Arc::new(move |dest: &Destination| {
             let config = Arc::clone(&config);

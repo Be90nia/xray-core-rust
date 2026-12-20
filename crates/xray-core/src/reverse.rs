@@ -138,6 +138,8 @@ pub(crate) fn install_vless_reverse(
         Arc::new(DefaultDispatcherAdapter(Arc::clone(dispatcher))),
         Arc::new(SimpleOhmRegistrar(Arc::clone(ohm))),
     );
+    // GH #710：反向 bridge carrier 注入所属 Instance 的 XUDP 管理器。
+    feature.set_xudp_manager(Some(instance.xudp_manager()));
     instance.add_feature(feature).map_err(|e| {
         CoreFunctionError::InstanceInit(format!("reverse feature registration: {e}"))
     })?;
