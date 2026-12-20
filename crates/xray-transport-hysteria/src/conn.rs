@@ -60,13 +60,13 @@ pub fn encode_varint(v: u64) -> Vec<u8> {
 /// boundary to peek/consume the Hysteria frame type before dispatching payload.
 pub(crate) async fn read_varint_stream(stream: &dyn QuicStream) -> io::Result<u64> {
     let mut first = [0u8; 1];
-    stream.read(&mut first).await?;
+    read_exact_stream(stream, &mut first).await?;
     let len = 1usize << (first[0] >> 6);
     if len == 1 {
         return Ok(u64::from(first[0]));
     }
     let mut rest = vec![0u8; len - 1];
-    stream.read(&mut rest).await?;
+    read_exact_stream(stream, &mut rest).await?;
     let mut value = u64::from(first[0] & 0x3f);
     for byte in rest {
         value = (value << 8) | u64::from(byte);
@@ -201,6 +201,9 @@ fn tcp_request_first_payload(buf: &[u8]) -> Vec<u8> {
 /// 异步方法用 `Pin<Box<dyn Future>>` 表达（避免引入 async_trait crate）。
 pub trait QuicStream: Send + Sync + std::fmt::Debug {
     /// 读数据到 buf，返回字节数。
+    ///
+    /// 干净流结束（FIN）返回 `Ok(0)`（EOF），不得映射成错误；Reset/连接失败
+    /// 才是 `Err`。调用方的 mid-frame 读用 `read_exact_stream` 显式识别 0。
     fn read<'a>(
         &'a self,
         buf: &'a mut [u8],
@@ -277,6 +280,22 @@ pub trait QuicConn: Send + Sync {
     }
 }
 
+/// 客户端 TCPResponse 帧的延迟消费状态（bd pcvxs / GH #236）。
+///
+/// Go client 用 requestDone/responseDone 并发流水线：TCPRequest 与首包数据不等
+/// 响应帧即可发出（TTFB 1×RTT）。Rust 旧实现在 `HysteriaClient::tcp` 同步等响应，
+/// 把应用首包推迟一个 RTT；改为首个读消费响应帧，写腿立即流水线，拒绝错误在
+/// 首个读 fail-visible。
+#[derive(Debug)]
+enum TcpResponseGate {
+    /// 无需消费（服务端，或未启用的直连形态）。
+    Done,
+    /// 等待首个读消费并校验 TCPResponse 帧。
+    Pending,
+    /// 响应解析失败：后续读持续返回同一错误（fail-closed）。
+    Failed { kind: io::ErrorKind, msg: String },
+}
+
 /// QUIC stream 包装的 TCP-style 连接（对应 Go `interConn`）。
 ///
 /// client 模式下首包需在数据前加 `FrameTypeTCPRequest` 前缀（QUIC varint 编码）。
@@ -289,6 +308,8 @@ pub struct InterStreamConn {
     client_first: Mutex<bool>,
     /// 帧解析后回灌的预读字节（帧与首笔负载常被合并到同一次 read）。
     read_ahead: Mutex<Vec<u8>>,
+    /// 客户端 TCPResponse 帧延迟消费状态（[`TcpResponseGate`]）。
+    tcp_response: TokioMutex<TcpResponseGate>,
 }
 
 impl InterStreamConn {
@@ -305,11 +326,48 @@ impl InterStreamConn {
             remote,
             client_first: Mutex::new(client),
             read_ahead: Mutex::new(Vec::new()),
+            tcp_response: TokioMutex::new(TcpResponseGate::Done),
         }
     }
 
-    /// 读（对应 Go `Read`）：先排空帧解析回灌的预读字节，再走 QUIC stream。
+    /// 客户端：将 TCPResponse 帧消费延迟到首个读（由 `HysteriaClient::tcp` 调用）。
+    ///
+    /// 对应 Go `task.Run(ctx, requestDone, responseDone)` 流水线——TCPRequest 写出
+    /// 后不等对端响应即可发送应用首包；响应帧由首个 [`Self::read`] 消费校验。
+    pub(crate) async fn defer_tcp_response(&self) {
+        *self.tcp_response.lock().await = TcpResponseGate::Pending;
+    }
+
+    /// 首个读先消费延迟的 TCPResponse 帧（bd pcvxs）。
+    ///
+    /// 解析失败后保持同一错误（fail-closed：后续读不得跳过校验直接读负载）。
+    async fn ensure_tcp_response(&self) -> std::io::Result<()> {
+        let mut state = self.tcp_response.lock().await;
+        if matches!(&*state, TcpResponseGate::Done) {
+            return Ok(());
+        }
+        if let TcpResponseGate::Failed { kind, msg } = &*state {
+            return Err(io::Error::new(*kind, msg.clone()));
+        }
+        // Pending：持锁跨 await 保证只消费一次。
+        match crate::conn::read_tcp_response_stream(&*self.stream).await {
+            Ok(()) => {
+                *state = TcpResponseGate::Done;
+                Ok(())
+            },
+            Err(e) => {
+                let kind = e.kind();
+                let msg = e.to_string();
+                *state = TcpResponseGate::Failed { kind, msg: msg.clone() };
+                Err(io::Error::new(kind, msg))
+            },
+        }
+    }
+
+    /// 读（对应 Go `Read`）：先消费延迟的 TCPResponse 帧（如有），再排空帧解析
+    /// 回灌的预读字节，最后走 QUIC stream。
     pub async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.ensure_tcp_response().await?;
         let n = self.take_read_ahead(buf);
         if n > 0 {
             return Ok(n);
@@ -1993,6 +2051,20 @@ mod tests {
         let stream = FeedStream { data: std::sync::Mutex::new(frame), local, remote: local };
         let err = read_tcp_response_stream(&stream).await.unwrap_err();
         assert!(err.to_string().contains("pad_len 4097 > 4096"), "got {err}");
+    }
+
+    /// bd 2jxr8：干净 EOF 上的 varint 帧类型读必须报 UnexpectedEof（不得把空读
+    /// 当成 varint 0 继续解析）。
+    #[tokio::test]
+    async fn read_varint_stream_eof_is_unexpected_eof() {
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let empty = FeedStream { data: std::sync::Mutex::new(Vec::new()), local, remote: local };
+        let err = read_varint_stream(&empty).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        // 多字节 varint 首字节到达后 EOF：同样必须报错，不得补 0 拼出错误值。
+        let trunc = FeedStream { data: std::sync::Mutex::new(vec![0x44]), local, remote: local };
+        let err = read_varint_stream(&trunc).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     /// T17：`poll_read` 复用常驻 scratch（原每次 `vec![0u8; remaining]`），

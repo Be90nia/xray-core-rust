@@ -364,10 +364,11 @@ impl HysteriaClient {
             Arc::new(InterStreamConn::new(stream, conn.local_addr(), conn.remote_addr(), true));
         let addr = format!("{}:{}", addr, port.value());
         isc.write(&write_tcp_request_body(&addr)).await.map_err(HysteriaError::Io)?;
-        // 读取服务端 TCPResponse 帧（status + msg + padding）。官方 apernet/hysteria v2
-        // 服务端写入此帧，客户端必须消费后再透传流量；否则响应帧泄漏到代理字节流，
-        // 首个 TLS 握手失败 (SEC_E_INVALID_TOKEN / HTTP/0.9 when not allowed)。
-        crate::conn::read_tcp_response_stream(&*isc.stream).await.map_err(HysteriaError::Io)?;
+        // 服务端 TCPResponse 帧（status + msg + padding）延迟到首个读消费（bd pcvxs）：
+        // 对齐 Go client requestDone/responseDone 流水线——TCPRequest 写出后不等
+        // 响应即可发应用首包（TTFB 1×RTT）；不消费会让响应帧泄漏进代理字节流，
+        // 首个 TLS 握手失败。拒绝错误在首个读 fail-visible（不吞、不降级）。
+        isc.defer_tcp_response().await;
         Ok(isc)
     }
 
@@ -986,5 +987,228 @@ mod tests {
         client.udp().await.expect("second udp");
         tokio::task::yield_now().await;
         assert_eq!(recvs.load(Ordering::SeqCst), 1, "重复 udp() 不得重复启动泵（start 幂等）");
+    }
+
+    /// bd pcvxs：可编排的 QuicStream 替身——写记录、读从下行队列弹出，空时挂起。
+    #[derive(Debug)]
+    struct ScriptedQuicStream {
+        down: parking_lot::Mutex<std::collections::VecDeque<u8>>,
+        up: parking_lot::Mutex<Vec<Vec<u8>>>,
+        notify: tokio::sync::Notify,
+        local: SocketAddr,
+        remote: SocketAddr,
+    }
+
+    impl ScriptedQuicStream {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                down: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+                up: parking_lot::Mutex::new(Vec::new()),
+                notify: tokio::sync::Notify::new(),
+                local: "127.0.0.1:1234".parse().unwrap(),
+                remote: "127.0.0.1:443".parse().unwrap(),
+            })
+        }
+
+        fn push_down(&self, bytes: &[u8]) {
+            self.down.lock().extend(bytes.iter().copied());
+            self.notify.notify_waiters();
+        }
+
+        fn writes(&self) -> Vec<Vec<u8>> {
+            self.up.lock().clone()
+        }
+    }
+
+    impl QuicStream for ScriptedQuicStream {
+        fn read<'a>(
+            &'a self,
+            buf: &'a mut [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<usize>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                loop {
+                    {
+                        let mut down = self.down.lock();
+                        if !down.is_empty() {
+                            let n = buf.len().min(down.len());
+                            for (slot, b) in buf[..n].iter_mut().zip(down.drain(..n)) {
+                                *slot = b;
+                            }
+                            return Ok(n);
+                        }
+                    }
+                    self.notify.notified().await;
+                }
+            })
+        }
+
+        fn write<'a>(
+            &'a self,
+            buf: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<usize>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.up.lock().push(buf.to_vec());
+                Ok(buf.len())
+            })
+        }
+
+        fn poll_write(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.up.lock().push(buf.to_vec());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn cancel_read(&self, _code: u64) {}
+
+        fn close(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn local_addr(&self) -> SocketAddr {
+            self.local
+        }
+
+        fn remote_addr(&self) -> SocketAddr {
+            self.remote
+        }
+    }
+
+    /// 无数据面行为的 QuicConn 替身（只承载 open_stream）。
+    struct IdleQuicConn;
+
+    impl QuicConn for IdleQuicConn {
+        fn send_datagram(
+            &self,
+            _: bytes::Bytes,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn receive_datagram(
+            &self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<bytes::Bytes>> + Send>,
+        > {
+            Box::pin(std::future::pending())
+        }
+
+        fn close_with_error(&self, _: u64, _: &str) {}
+
+        fn local_addr(&self) -> SocketAddr {
+            "127.0.0.1:1".parse().unwrap()
+        }
+
+        fn remote_addr(&self) -> SocketAddr {
+            "127.0.0.1:2".parse().unwrap()
+        }
+    }
+
+    /// 每次 dial 都给同一脚本流。
+    struct StreamTransport(Arc<ScriptedQuicStream>);
+
+    impl HysteriaTransport for StreamTransport {
+        fn dial_and_authenticate(
+            &self,
+            _: &DialDestination,
+            _: &QuicConfig,
+            _: &str,
+            _: u64,
+        ) -> QuicConnFuture {
+            Box::pin(async { Ok(Arc::new(IdleQuicConn) as Arc<dyn QuicConn>) })
+        }
+
+        fn open_stream(&self, _: &Arc<dyn QuicConn>) -> QuicStreamFuture {
+            let stream = Arc::clone(&self.0) as Arc<dyn QuicStream>;
+            Box::pin(async move { Ok(stream) })
+        }
+    }
+
+    fn client_with_stream(stream: Arc<ScriptedQuicStream>) -> Arc<HysteriaClient> {
+        Arc::new(HysteriaClient::new(
+            dest_for("hy.example", "127.0.0.1:443"),
+            Arc::new(crate::proto_config::default_config()),
+            Arc::new(QuicParams::default()),
+            Arc::new(StreamTransport(stream)),
+        ))
+    }
+
+    /// bd pcvxs：`tcp()` 写完 TCPRequest 即返回，不等 TCPResponse——应用首包在
+    /// 响应帧到达前就能发出（Go requestDone/responseDone 流水线），首个读再消费
+    /// 响应帧并返回其后的负载。
+    #[tokio::test]
+    async fn tcp_pipelines_first_write_before_tcp_response() {
+        use tokio::io::AsyncReadExt;
+
+        let stream = ScriptedQuicStream::new();
+        let client = client_with_stream(Arc::clone(&stream));
+        let isc = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.tcp(&Address::new_domain("example.com"), Port::new(80)),
+        )
+        .await
+        .expect("tcp() 不得等待 TCPResponse（阻塞即回归 2×RTT）")
+        .expect("tcp()");
+        // 首包 = FrameTypeTCPRequest(0x401) + 地址体；此时没有任何 TCPResponse。
+        assert_eq!(stream.writes().len(), 1, "TCPRequest 已写出");
+        assert_eq!(stream.writes()[0][..2], [0x44, 0x01], "首包带 TCPRequest frame type");
+
+        // 应用首包立即流水线发出（不依赖响应帧）。
+        isc.write(b"first-app-bytes").await.expect("first write");
+        let writes = stream.writes();
+        assert_eq!(writes.len(), 2, "应用首包必须先于 TCPResponse 写出");
+        assert_eq!(writes[1], b"first-app-bytes");
+
+        // 响应帧 + 负载到达后，首个读消费响应并返回负载。
+        let mut response = vec![0u8, 0, 0];
+        response.extend_from_slice(b"reply");
+        stream.push_down(&response);
+
+        let mut conn = crate::conn::HysteriaConn::new(Arc::clone(&isc));
+        let mut got = [0u8; 5];
+        tokio::time::timeout(std::time::Duration::from_secs(2), conn.read_exact(&mut got))
+            .await
+            .expect("read timeout")
+            .expect("read reply");
+        assert_eq!(&got, b"reply", "TCPResponse 帧被消费，负载原样返回");
+    }
+
+    /// bd pcvxs：服务端拒绝（status!=0）仍必须在首个读 fail-visible，且后续读
+    /// 保持同一错误（不跳过响应校验直接读负载）。
+    #[tokio::test]
+    async fn tcp_response_rejection_surfaces_on_read_and_stays_failed() {
+        use tokio::io::AsyncReadExt;
+
+        let stream = ScriptedQuicStream::new();
+        // 拒绝帧：status=1 + msg "blocked" + pad_len=0；随后跟一段负载字节，证明
+        // 失败后不会把它当正常数据吐出。
+        let mut response = vec![1u8, 7];
+        response.extend_from_slice(b"blocked");
+        response.push(0);
+        response.extend_from_slice(b"LEAKED");
+        stream.push_down(&response);
+
+        let client = client_with_stream(Arc::clone(&stream));
+        // tcp() 本身已返回（写请求不阻塞）；旧实现此处已 Err，新实现延迟到读。
+        let isc = client
+            .tcp(&Address::new_domain("example.com"), Port::new(80))
+            .await
+            .expect("tcp() returns without awaiting response");
+        let mut conn = crate::conn::HysteriaConn::new(isc);
+        let mut buf = [0u8; 16];
+        let err = conn.read(&mut buf).await.expect_err("rejection must surface on read");
+        assert!(err.to_string().contains("blocked"), "错误须带服务端 msg: {err}");
+        let err2 = conn.read(&mut buf).await.expect_err("failure must stay fail-closed");
+        assert!(err2.to_string().contains("blocked"), "后续读保持同一错误: {err2}");
+        // 不得越过响应帧读到后面的负载。
+        assert!(buf.iter().all(|&b| b == 0), "拒绝后不得泄漏负载字节");
     }
 }

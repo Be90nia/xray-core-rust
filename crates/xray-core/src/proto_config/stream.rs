@@ -48,8 +48,16 @@ pub(crate) fn stream_config_to_json(cfg: &StreamConfig) -> Result<Value, TypedMe
             })
         })
     {
-        let (key, settings) = transport_config_to_json(canonical, tc)?;
-        obj.insert(key.into(), settings);
+        if canonical == TransportProtocol::Reality {
+            // REALITY 在 Rust 侧无 transport settings（配置走 security_settings）；
+            // 出现 transport settings 无法映射 ⇒ 显式拒绝而非静默丢。
+            if let Some(settings) = &tc.settings {
+                return Err(unsupported_type("transport_settings", &settings.r#type));
+            }
+        } else {
+            let (key, settings) = transport_config_to_json(canonical, tc)?;
+            obj.insert(key.into(), settings);
+        }
     }
     // 安全层段。
     if let Some((security, settings)) = security_to_json(cfg)? {
@@ -62,17 +70,16 @@ pub(crate) fn stream_config_to_json(cfg: &StreamConfig) -> Result<Value, TypedMe
     if let Some(sockopt) = &cfg.socket_settings {
         obj.insert("sockopt".into(), socket_config_to_json(sockopt)?);
     }
-    if let Some(quic_params) = &cfg.quic_params {
+    let masks = super::finalmask::finalmask_masks_to_json(&cfg.tcpmasks, &cfg.udpmasks)?;
+    if cfg.quic_params.is_some() || masks.is_some() {
         let mut fm = Map::new();
-        fm.insert("quicParams".into(), quic_params_to_json(quic_params)?);
+        if let Some(quic_params) = &cfg.quic_params {
+            fm.insert("quicParams".into(), quic_params_to_json(quic_params)?);
+        }
+        if let Some(Value::Object(masks)) = masks {
+            fm.extend(masks);
+        }
         obj.insert("finalmask".into(), Value::Object(fm));
-    }
-    if !cfg.tcpmasks.is_empty() || !cfg.udpmasks.is_empty() {
-        return Err(invalid(
-            "stream_settings",
-            "finalmask tcpmasks/udpmasks proto→JSON conversion is not implemented yet \
-             (GH #396 follow-up); cannot silently drop configured masks",
-        ));
     }
     Ok(Value::Object(obj))
 }
@@ -81,6 +88,20 @@ fn transport_config_to_json(
     protocol: TransportProtocol,
     tc: &TransportConfig,
 ) -> Result<(&'static str, Value), TypedMessageError> {
+    // Rust 自带的 quic / domainsocket 网络名在现存 proto 中无 settings 消息：
+    // 仅接受缺省 settings（产出空 JSON 对象，走 transport 缺省配置）；带消息即
+    // 无类型可解 ⇒ 显式拒绝，不按字节猜。
+    match protocol {
+        TransportProtocol::Quic | TransportProtocol::DomainSocket => {
+            if let Some(settings) = &tc.settings {
+                return Err(unsupported_type("transport_settings", &settings.r#type));
+            }
+            let key =
+                if protocol == TransportProtocol::Quic { "quicSettings" } else { "dsSettings" };
+            return Ok((key, json!({})));
+        },
+        _ => {},
+    }
     let settings = tc
         .settings
         .as_ref()

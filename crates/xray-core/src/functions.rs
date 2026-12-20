@@ -8110,4 +8110,117 @@ mod tests {
             .expect("RemoveOutbound");
         assert!(ohm.get_handler("go-out").is_none(), "outbound handler removed");
     }
+
+    /// GH #396 / bd inv04 剩余类型：Go protobuf 的 shadowsocks 入站/出站可经
+    /// HandlerService 真实注册（其余新增类型在 proto_config 测试覆盖 config 构建）。
+    #[tokio::test]
+    async fn api_handler_service_adds_go_protobuf_shadowsocks_inbound_and_outbound() {
+        use prost::Message as _;
+        use xray_app_proxyman::command::HandlerService as _;
+        use xray_proto::xray::{
+            app::proxyman::{
+                ReceiverConfig,
+                command::{
+                    AddInboundRequest, AddOutboundRequest, RemoveInboundRequest,
+                    RemoveOutboundRequest,
+                },
+            },
+            common::{
+                net::{IpOrDomain, PortList, PortRange, ip_or_domain::Address},
+                protocol::{ServerEndpoint, User},
+                serial::TypedMessage,
+            },
+            core::{InboundHandlerConfig, OutboundHandlerConfig},
+            proxy::shadowsocks,
+        };
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+        let dispatcher = Arc::new(d);
+        let svc = ApiHandlerService {
+            inbounds: Arc::new(crate::inbound::InboundRuntime::new(
+                Arc::clone(&ohm),
+                Some(Arc::clone(&dispatcher)),
+                tokio_util::sync::CancellationToken::new(),
+                Arc::new(xray_frame::ArmScopeRegistry::new()),
+            )),
+            ohm: Arc::clone(&ohm),
+            system_dns_client: None,
+            loopback_sink: None,
+            dispatcher: Some(Arc::clone(&dispatcher)),
+        };
+
+        let account = TypedMessage {
+            r#type: "xray.proxy.shadowsocks.Account".into(),
+            value: shadowsocks::Account {
+                password: "secret".into(),
+                cipher_type: shadowsocks::CipherType::Aes128Gcm as i32,
+                iv_check: false,
+            }
+            .encode_to_vec(),
+        };
+        let port = xray_common::testing::pick_free_ports(1).await[0];
+        let inbound_cfg = InboundHandlerConfig {
+            tag: "ss-in".into(),
+            receiver_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.ReceiverConfig".into(),
+                value: ReceiverConfig {
+                    port_list: Some(PortList {
+                        range: vec![PortRange { from: u32::from(port), to: u32::from(port) }],
+                    }),
+                    listen: Some(IpOrDomain { address: Some(Address::Domain("127.0.0.1".into())) }),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.shadowsocks.ServerConfig".into(),
+                value: shadowsocks::ServerConfig {
+                    users: vec![User {
+                        level: 0,
+                        email: "u@example.com".into(),
+                        account: Some(account.clone()),
+                    }],
+                    network: vec![],
+                }
+                .encode_to_vec(),
+            }),
+        };
+        svc.add_inbound(AddInboundRequest { inbound: Some(inbound_cfg) })
+            .await
+            .expect("AddInbound shadowsocks");
+        assert!(svc.inbounds.contains("ss-in"), "shadowsocks inbound registered");
+        svc.remove_inbound(RemoveInboundRequest { tag: "ss-in".into() })
+            .await
+            .expect("RemoveInbound shadowsocks");
+
+        let outbound_cfg = OutboundHandlerConfig {
+            tag: "ss-out".into(),
+            sender_settings: None,
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.shadowsocks.ClientConfig".into(),
+                value: shadowsocks::ClientConfig {
+                    server: Some(ServerEndpoint {
+                        address: Some(IpOrDomain {
+                            address: Some(Address::Domain("ss.example.com".into())),
+                        }),
+                        port: 8388,
+                        user: Some(User { level: 0, email: String::new(), account: Some(account) }),
+                    }),
+                }
+                .encode_to_vec(),
+            }),
+            expire: 0,
+            comment: String::new(),
+        };
+        svc.add_outbound(AddOutboundRequest { outbound: Some(outbound_cfg) })
+            .await
+            .expect("AddOutbound shadowsocks");
+        assert!(ohm.get_handler("ss-out").is_some(), "shadowsocks outbound registered");
+        svc.remove_outbound(RemoveOutboundRequest { tag: "ss-out".into() })
+            .await
+            .expect("RemoveOutbound shadowsocks");
+        assert!(ohm.get_handler("ss-out").is_none(), "shadowsocks outbound removed");
+    }
 }

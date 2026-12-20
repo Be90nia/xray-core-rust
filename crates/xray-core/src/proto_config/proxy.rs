@@ -11,11 +11,16 @@ use xray_proto::xray::{
         protocol::{SecurityType, ServerEndpoint, User as ProtoUser},
         serial::TypedMessage,
     },
-    proxy::{blackhole, dokodemo, freedom, http, loopback, socks, trojan, vless, vmess},
+    proxy::{
+        blackhole, dns, dokodemo, freedom, http, hysteria, loopback, masque, shadowsocks,
+        shadowsocks_2022, socks, trojan, tun, vless, vmess, wireguard,
+    },
     transport::internet::DomainStrategy,
 };
 
-use super::{TypedMessageError, decode_typed, geodata, invalid, unsupported_type};
+use super::{
+    TypedMessageError, decode_typed, geodata, invalid, proxy_ext, proxy_ss, unsupported_type,
+};
 
 // ---- 入站 proxy config 类型名 ----
 const VLESS_INBOUND: &str = "xray.proxy.vless.inbound.Config";
@@ -34,10 +39,24 @@ const HTTP_ACCOUNT: &str = "xray.proxy.http.Account";
 const BLACKHOLE_CONFIG: &str = "xray.proxy.blackhole.Config";
 const DOKODEMO_CONFIG: &str = "xray.proxy.dokodemo.Config";
 const LOOPBACK_CONFIG: &str = "xray.proxy.loopback.Config";
+const SHADOWSOCKS_SERVER: &str = "xray.proxy.shadowsocks.ServerConfig";
+const SHADOWSOCKS_2022_SERVER: &str = "xray.proxy.shadowsocks_2022.ServerConfig";
+const SHADOWSOCKS_2022_MULTI_USER_SERVER: &str =
+    "xray.proxy.shadowsocks_2022.MultiUserServerConfig";
+const SHADOWSOCKS_2022_RELAY_SERVER: &str = "xray.proxy.shadowsocks_2022.RelayServerConfig";
+const HYSTERIA_SERVER: &str = "xray.proxy.hysteria.ServerConfig";
+const WIREGUARD_DEVICE: &str = "xray.proxy.wireguard.DeviceConfig";
+const TUN_CONFIG: &str = "xray.proxy.tun.Config";
+const MASQUE_SERVER: &str = "xray.proxy.masque.ServerConfig";
 // ---- 出站 proxy config 类型名 ----
 const VLESS_OUTBOUND: &str = "xray.proxy.vless.outbound.Config";
 const VMESS_OUTBOUND: &str = "xray.proxy.vmess.outbound.Config";
 const FREEDOM_CONFIG: &str = "xray.proxy.freedom.Config";
+const SHADOWSOCKS_CLIENT: &str = "xray.proxy.shadowsocks.ClientConfig";
+const SHADOWSOCKS_2022_CLIENT: &str = "xray.proxy.shadowsocks_2022.ClientConfig";
+const HYSTERIA_CLIENT: &str = "xray.proxy.hysteria.ClientConfig";
+const DNS_CONFIG: &str = "xray.proxy.dns.Config";
+const MASQUE_CLIENT: &str = "xray.proxy.masque.ClientConfig";
 
 /// 入站 `proxy_settings` TypedMessage → (`kind`, settings JSON)。
 pub(crate) fn decode_inbound_proxy_settings(
@@ -76,6 +95,56 @@ pub(crate) fn decode_inbound_proxy_settings(
         LOOPBACK_CONFIG => {
             let cfg = decode_typed::<loopback::Config>(tm, LOOPBACK_CONFIG, "proxy_settings")?;
             Ok(("loopback".into(), loopback_to_json(&cfg)?))
+        },
+        SHADOWSOCKS_SERVER => {
+            let cfg = decode_typed::<shadowsocks::ServerConfig>(
+                tm,
+                SHADOWSOCKS_SERVER,
+                "proxy_settings",
+            )?;
+            Ok(("shadowsocks".into(), proxy_ss::shadowsocks_server_to_json(&cfg)?))
+        },
+        SHADOWSOCKS_2022_SERVER => {
+            let cfg = decode_typed::<shadowsocks_2022::ServerConfig>(
+                tm,
+                SHADOWSOCKS_2022_SERVER,
+                "proxy_settings",
+            )?;
+            Ok(("shadowsocks".into(), proxy_ss::shadowsocks_2022_server_to_json(&cfg)?))
+        },
+        SHADOWSOCKS_2022_MULTI_USER_SERVER => {
+            let cfg = decode_typed::<shadowsocks_2022::MultiUserServerConfig>(
+                tm,
+                SHADOWSOCKS_2022_MULTI_USER_SERVER,
+                "proxy_settings",
+            )?;
+            Ok(("shadowsocks".into(), proxy_ss::shadowsocks_2022_multi_server_to_json(&cfg)?))
+        },
+        SHADOWSOCKS_2022_RELAY_SERVER => {
+            let cfg = decode_typed::<shadowsocks_2022::RelayServerConfig>(
+                tm,
+                SHADOWSOCKS_2022_RELAY_SERVER,
+                "proxy_settings",
+            )?;
+            Ok(("shadowsocks".into(), proxy_ss::shadowsocks_2022_relay_server_to_json(&cfg)?))
+        },
+        HYSTERIA_SERVER => {
+            let cfg =
+                decode_typed::<hysteria::ServerConfig>(tm, HYSTERIA_SERVER, "proxy_settings")?;
+            Ok(("hysteria".into(), proxy_ss::hysteria_server_to_json(&cfg)?))
+        },
+        WIREGUARD_DEVICE => {
+            let cfg =
+                decode_typed::<wireguard::DeviceConfig>(tm, WIREGUARD_DEVICE, "proxy_settings")?;
+            Ok(("wireguard".into(), proxy_ext::wireguard_device_to_json(&cfg, true)?))
+        },
+        TUN_CONFIG => {
+            let cfg = decode_typed::<tun::Config>(tm, TUN_CONFIG, "proxy_settings")?;
+            Ok(("tun".into(), proxy_ext::tun_config_to_json(&cfg)?))
+        },
+        MASQUE_SERVER => {
+            let cfg = decode_typed::<masque::ServerConfig>(tm, MASQUE_SERVER, "proxy_settings")?;
+            Ok(("masque".into(), proxy_ext::masque_server_to_json(&cfg)?))
         },
         other if is_outbound_proxy_type(other) => Err(invalid(
             "proxy_settings",
@@ -125,6 +194,40 @@ pub(crate) fn decode_outbound_proxy_settings(
             let cfg = decode_typed::<loopback::Config>(tm, LOOPBACK_CONFIG, "proxy_settings")?;
             Ok(("loopback".into(), loopback_to_json(&cfg)?))
         },
+        SHADOWSOCKS_CLIENT => {
+            let cfg = decode_typed::<shadowsocks::ClientConfig>(
+                tm,
+                SHADOWSOCKS_CLIENT,
+                "proxy_settings",
+            )?;
+            Ok(("shadowsocks".into(), proxy_ss::shadowsocks_client_to_json(&cfg)?))
+        },
+        SHADOWSOCKS_2022_CLIENT => {
+            let cfg = decode_typed::<shadowsocks_2022::ClientConfig>(
+                tm,
+                SHADOWSOCKS_2022_CLIENT,
+                "proxy_settings",
+            )?;
+            Ok(("shadowsocks".into(), proxy_ss::shadowsocks_2022_client_to_json(&cfg)?))
+        },
+        HYSTERIA_CLIENT => {
+            let cfg =
+                decode_typed::<hysteria::ClientConfig>(tm, HYSTERIA_CLIENT, "proxy_settings")?;
+            Ok(("hysteria".into(), proxy_ss::hysteria_client_to_json(&cfg)?))
+        },
+        DNS_CONFIG => {
+            let cfg = decode_typed::<dns::Config>(tm, DNS_CONFIG, "proxy_settings")?;
+            Ok(("dns".into(), proxy_ext::dns_config_to_json(&cfg)?))
+        },
+        WIREGUARD_DEVICE => {
+            let cfg =
+                decode_typed::<wireguard::DeviceConfig>(tm, WIREGUARD_DEVICE, "proxy_settings")?;
+            Ok(("wireguard".into(), proxy_ext::wireguard_device_to_json(&cfg, false)?))
+        },
+        MASQUE_CLIENT => {
+            let cfg = decode_typed::<masque::ClientConfig>(tm, MASQUE_CLIENT, "proxy_settings")?;
+            Ok(("masque".into(), proxy_ext::masque_client_to_json(&cfg)?))
+        },
         other if is_inbound_proxy_type(other) => Err(invalid(
             "proxy_settings",
             format!("type `{other}` is an inbound proxy config, not valid for outbound"),
@@ -142,6 +245,11 @@ fn is_outbound_proxy_type(type_url: &str) -> bool {
             | TROJAN_CLIENT
             | SOCKS_CLIENT
             | HTTP_CLIENT
+            | SHADOWSOCKS_CLIENT
+            | SHADOWSOCKS_2022_CLIENT
+            | HYSTERIA_CLIENT
+            | DNS_CONFIG
+            | MASQUE_CLIENT
     )
 }
 
@@ -154,10 +262,17 @@ fn is_inbound_proxy_type(type_url: &str) -> bool {
             | SOCKS_SERVER
             | HTTP_SERVER
             | DOKODEMO_CONFIG
+            | SHADOWSOCKS_SERVER
+            | SHADOWSOCKS_2022_SERVER
+            | SHADOWSOCKS_2022_MULTI_USER_SERVER
+            | SHADOWSOCKS_2022_RELAY_SERVER
+            | HYSTERIA_SERVER
+            | TUN_CONFIG
+            | MASQUE_SERVER
     )
 }
 
-fn decode_account<T: prost::Message + Default>(
+pub(super) fn decode_account<T: prost::Message + Default>(
     user: &ProtoUser,
     expected_type: &str,
     field: &'static str,
@@ -185,7 +300,7 @@ fn account_map_to_users(map: &std::collections::HashMap<String, String>) -> Valu
     )
 }
 
-fn endpoint_address(
+pub(super) fn endpoint_address(
     endpoint: &ServerEndpoint,
     field: &'static str,
 ) -> Result<String, TypedMessageError> {
@@ -196,7 +311,10 @@ fn endpoint_address(
     super::ip_or_domain_to_string(address, field)
 }
 
-fn endpoint_port(endpoint: &ServerEndpoint, field: &'static str) -> Result<u16, TypedMessageError> {
+pub(super) fn endpoint_port(
+    endpoint: &ServerEndpoint,
+    field: &'static str,
+) -> Result<u16, TypedMessageError> {
     u16::try_from(endpoint.port)
         .map_err(|_| invalid(field, format!("server port {} out of u16 range", endpoint.port)))
 }

@@ -92,28 +92,35 @@ pub async fn start_quic_echo_server() -> Result<(SocketAddr, Arc<dyn HysteriaQui
 }
 
 async fn echo_one(stream: Arc<InterStreamConn>) {
-    // 1. 聚齐并消费 TCPRequest 地址帧
+    // 1. 聚齐并消费 TCPRequest 地址帧；客户端会把首包 payload 与请求帧一起流水线 写出（bd
+    //    pcvxs），解析后 cursor 之后的字节属于 echo 数据，不得丢弃。
     let mut request = Vec::new();
     let mut tmp = [0u8; 4096];
-    loop {
+    let leftover = loop {
         match stream.read(&mut tmp).await {
             Ok(0) | Err(_) => return,
             Ok(n) => {
                 request.extend_from_slice(&tmp[..n]);
                 let mut cursor = std::io::Cursor::new(&request);
                 match read_tcp_request(&mut cursor) {
-                    Ok(_addr) => break,
+                    Ok(_addr) => {
+                        let pos = cursor.position() as usize;
+                        break request.get(pos..).unwrap_or(&[]).to_vec();
+                    },
                     Err(xray_proxy_hysteria::HysteriaProxyError::ProtocolParse(_)) => continue,
                     Err(_) => return,
                 }
             },
         }
-    }
+    };
     let mut resp = Vec::new();
     if write_tcp_response(&mut resp, true, "").is_err() {
         return;
     }
     if stream.write(&resp).await.is_err() {
+        return;
+    }
+    if !leftover.is_empty() && stream.write(&leftover).await.is_err() {
         return;
     }
     // 2. 裸数据 echo 循环

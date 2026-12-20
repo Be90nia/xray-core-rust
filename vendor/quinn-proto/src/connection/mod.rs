@@ -603,7 +603,14 @@ impl Connection {
 
                 // Congestion control and pacing checks
                 // Tail loss probes must not be blocked by congestion, or a deadlock could arise
-                if ack_eliciting && self.spaces[space_id].loss_probes == 0 {
+                // quinn-proto local patch (bd aghxe / GH #236): CONNECTION_CLOSE must bypass
+                // congestion/pacing gates. Closing while cwnd is saturated would otherwise
+                // block the close packet forever: Closed-state packet processing ignores ACKs
+                // (only Close frames are handled), so in-flight never decreases and the peer
+                // never learns about the close before Timer::Close drains us. RFC 9000 §12.5:
+                // close packets are not congestion controlled.
+                // Red-line touch: vendor/quinn-proto (quinn-proto close-pacing patch).
+                if ack_eliciting && self.spaces[space_id].loss_probes == 0 && !close {
                     // Assume the current packet will get padded to fill the segment
                     let untracked_bytes = if let Some(builder) = &builder_storage {
                         buf_capacity - builder.partial_encode.start
@@ -4199,6 +4206,36 @@ mod tests {
             );
             assert!(frames.next().is_none());
         }
+    }
+
+    #[cfg(feature = "rustls-ring")]
+    #[test]
+    fn close_bypasses_saturated_congestion_window() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let config = crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let mut endpoint =
+            crate::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let now = Instant::now();
+        let (_, mut conn) = endpoint
+            .connect(now, config, "[::1]:4433".parse().unwrap(), "localhost")
+            .unwrap();
+        // Ack-eliciting close (PING pending) with the congestion window saturated.
+        // The cc/pacing gate must not block CONNECTION_CLOSE: Closed-state packet
+        // processing ignores ACKs, so a blocked close packet would never leave and
+        // the peer would hang until idle timeout.
+        conn.spaces[SpaceId::Initial].ping_pending = true;
+        let window = conn.path.congestion.window();
+        assert!(window > 0 && window <= u32::MAX as u64);
+        conn.path.in_flight.bytes = window;
+        conn.close(now, 0u32.into(), Bytes::new());
+        let mut buf = Vec::new();
+        assert!(
+            conn.poll_transmit(now, 1, &mut buf).is_some(),
+            "CONNECTION_CLOSE must bypass congestion/pacing gates"
+        );
+        assert!(!conn.close, "close frame must have been encoded and cleared");
     }
 
     #[test]

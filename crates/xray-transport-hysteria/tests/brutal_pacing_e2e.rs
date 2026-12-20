@@ -11,9 +11,12 @@
 //! `BrutalSender::congestion_window()` = `bps × smoothed_rtt / ack_rate`（1×BDP，下限 MTU）。
 //! 持续速率期望 `window / srtt = bps / ack_rate`。Pacer 补充率 = 1.25×window/srtt，桶容量
 //! `clamp(window×2ms/srtt, 10×MTU, 256×MTU)`（单测
-//! `pacer_capacity_bounds_and_ideal_refill_ceiling` 钉住理想 1.6ms 桶周期下补充上限
-//! ≥1.25×bps）；宿主计时器粒度把实际唤醒拉到 ~2.3ms 时，容量/唤醒间隔可把实测速率压到
-//! ~0.83-0.98× 目标（仍在容差内）。修复前系数 2.0 ⇒ 实发 ≈1.7-2.0× 目标（越容差上界）。
+//! `pacer_capacity_bounds_and_ideal_refill_ceiling` 钉住桶容量界与理想 1.6ms 桶周期补充上限
+//! ≥1.25×bps）。quinn delay() 经 vendor 补丁（bd aghxe）等到**下一个数据报预算**而非补满
+//! 整个桶：宿主定时器 1ms 粒度 + 唤醒延迟不再把速率钉在 capacity/唤醒周期（原 ~0.62-0.85×
+//! 目标，RTT60 场景被 1ms 定时器 tic 与 MTU 放大）；持续速率由 1×BDP cwnd 闸兜底，
+//! 回归由 `quinn-proto` 单测 `pacing::tests::coarse_timer_wake_preserves_target_rate` 钉住。
+//! 修复前系数 2.0 ⇒ 实发 ≈1.7-2.0× 目标（越容差上界）。
 //!
 //! Windows 11 会把后台进程的 `timeBeginPeriod(1)` 静默忽略（返回成功、tokio 睡眠 15.6ms）；
 //! 夹具的 `TimerGuard` 先 `SetProcessInformation(ProcessPowerThrottling, ControlMask=
