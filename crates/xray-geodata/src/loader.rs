@@ -3,9 +3,21 @@
 //! 对应 Go 版本 `common/geodata/geodat_loader`，提供 GeoIP/GeoSite
 //! dat 文件的流式查找和加载功能。
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::{
+    collections::HashMap,
+    io::{self, Read, Seek, SeekFrom},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use crate::pb::{Domain, GeoIp, GeoSite};
+
+/// 发布前候选构建用的资产覆盖表：key = 目标资产路径（`datadir.join(filename)`），
+/// value = 仍在暂存中的 temp 路径（尚未 swap 到 target）。
+///
+/// 只有 prepare 阶段读取覆盖；发布后的工厂/加载器不携带覆盖（避免指向已 rename
+/// 走的暂存件）。
+pub type AssetOverrides = Arc<HashMap<PathBuf, PathBuf>>;
 
 // ── 错误类型 ────────────────────────────────────────────────────
 
@@ -257,12 +269,19 @@ fn encode_varint(value: u64, buf: &mut Vec<u8>) {
 /// 从指定目录加载 GeoIP/GeoSite dat 文件。
 pub struct GeoDataLoader {
     datadir: std::path::PathBuf,
+    overrides: AssetOverrides,
 }
 
 impl GeoDataLoader {
     /// 创建新的加载器，指定 dat 文件目录。
     pub fn new(datadir: std::path::PathBuf) -> Self {
-        Self { datadir }
+        Self { datadir, overrides: Arc::new(HashMap::new()) }
+    }
+
+    /// 发布前候选构建：读取 staged 暂存件（`overrides` 命中时优先于 target/平台回退）。
+    #[must_use]
+    pub fn with_overrides(datadir: std::path::PathBuf, overrides: AssetOverrides) -> Self {
+        Self { datadir, overrides }
     }
 
     /// 本加载器使用的 geodata 资产目录（注册表登记 matcher 时须带上同一目录，
@@ -276,7 +295,15 @@ impl GeoDataLoader {
     ///
     /// 对应 Go 版本 `checkFile`。
     fn asset_path(&self, filename: &str) -> std::path::PathBuf {
-        xray_common::platform::resolve_geodata_file(&self.datadir, filename)
+        let direct = self.datadir.join(filename);
+        if let Some(staged) = self.overrides.get(&direct) {
+            return staged.clone();
+        }
+        let resolved = xray_common::platform::resolve_geodata_file(&self.datadir, filename);
+        if let Some(staged) = self.overrides.get(&resolved) {
+            return staged.clone();
+        }
+        resolved
     }
 
     pub fn check_file(&self, filename: &str, code: &str) -> Result<(), LoaderError> {

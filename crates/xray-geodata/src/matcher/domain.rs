@@ -47,7 +47,7 @@ use super::{
     matcher_groups::{MPHMatcherGroup, SimpleMatcherGroup},
 };
 use crate::{
-    loader::{GeoDataLoader, LoaderError},
+    loader::{AssetOverrides, GeoDataLoader, LoaderError},
     rule_parser::DEFAULT_GEOSITE_DAT,
     weak_cache::WeakCacheMap,
 };
@@ -563,9 +563,13 @@ impl DynamicDomainMatcher {
     }
 
     /// 热替换内部快照（Go `DynamicDomainMatcher.Reload`）。
-    fn replace(&self, fresh: Box<dyn DomainMatcher>) {
+    ///
+    /// 返回被替换的旧快照（调用方持有到 post-commit retire）。
+    fn replace(&self, fresh: Box<dyn DomainMatcher>) -> Arc<DomainMatcherState> {
         let _guard = self.sync.lock();
+        let previous = self.state.current();
         self.state.replace(Arc::new(DomainMatcherState { matcher: fresh }));
+        previous
     }
 }
 
@@ -633,6 +637,29 @@ pub struct DomainRegistry {
     sync: Mutex<()>,
 }
 
+/// 发布前域名注册表候选：所有 matcher 的新快照已构建、但**尚未**触碰 live 状态。
+///
+/// 由 [`DomainRegistry::prepare_reload_with_overrides`] 产出；发布走
+/// [`DomainRegistry::publish_reload`]（纯指针替换，不可失败）。
+pub struct PreparedDomainReload {
+    updates: Vec<(Arc<DynamicDomainMatcher>, Box<dyn DomainMatcher>)>,
+    factory: Arc<MphDomainMatcherFactory>,
+}
+
+/// 发布后的旧代持有票：drop 即 retire（调用方在文件 commit 之后丢弃）。
+pub struct DomainReloadReceipt {
+    #[allow(
+        dead_code,
+        reason = "保留旧世代工厂/快照，直到 post-commit retire 才释放（retire 不提前）"
+    )]
+    old_factory: Arc<MphDomainMatcherFactory>,
+    #[allow(
+        dead_code,
+        reason = "保留旧世代 matcher 快照，直到 post-commit retire 才释放（retire 不提前）"
+    )]
+    old_states: Vec<Arc<DomainMatcherState>>,
+}
+
 impl DomainRegistry {
     /// 默认资产目录 = [`xray_common::platform::get_asset_dir`]。
     #[must_use]
@@ -674,7 +701,8 @@ impl DomainRegistry {
     ) -> Result<Arc<DynamicDomainMatcher>, BuildDomainMatcherError> {
         let _guard = self.sync.lock();
         let factory = self.factory.current();
-        let initial = build_with_factory(&factory, rules, datadir)?;
+        let loader = GeoDataLoader::new(datadir.to_path_buf());
+        let initial = build_with_factory(&factory, rules, &loader)?;
 
         let matcher =
             Arc::new(DynamicDomainMatcher::new(rules.to_vec(), initial, datadir.to_path_buf()));
@@ -689,21 +717,56 @@ impl DomainRegistry {
     /// （Go 同：错误在切换循环之前返回）。
     pub fn reload(&self) -> Result<(), BuildDomainMatcherError> {
         let _guard = self.sync.lock();
+        let overrides: AssetOverrides = Arc::new(std::collections::HashMap::new());
+        let prepared = self.build_prepared(&overrides)?;
+        let _old = self.apply_prepared_locked(prepared);
+        Ok(())
+    }
+
+    /// 发布前候选构建（事务契约）：用 staged 覆盖表重建全部已登记 matcher 的新快照，
+    /// **不触碰** live 快照与世代工厂；任一重建失败 ⇒ 返回 `Err` 且 live 状态原封不动。
+    pub fn prepare_reload_with_overrides(
+        &self,
+        overrides: &AssetOverrides,
+    ) -> Result<PreparedDomainReload, BuildDomainMatcherError> {
+        let _guard = self.sync.lock();
+        self.build_prepared(overrides)
+    }
+
+    /// 发布已构建候选：纯指针替换不可失败；返回旧代持有票，调用方在文件事务
+    /// commit 之后丢弃（drop = retire）。
+    pub fn publish_reload(&self, prepared: PreparedDomainReload) -> DomainReloadReceipt {
+        let _guard = self.sync.lock();
+        self.apply_prepared_locked(prepared)
+    }
+
+    fn build_prepared(
+        &self,
+        overrides: &AssetOverrides,
+    ) -> Result<PreparedDomainReload, BuildDomainMatcherError> {
         let registered = self.matchers.upgrade_all();
 
         let factory = MphDomainMatcherFactory::new();
         let mut reloaded = Vec::with_capacity(registered.len());
         for matcher in &registered {
+            let loader =
+                GeoDataLoader::with_overrides(matcher.datadir.clone(), Arc::clone(overrides));
             reloaded.push((
                 Arc::clone(matcher),
-                build_with_factory(&factory, &matcher.rules, &matcher.datadir)?,
+                build_with_factory(&factory, &matcher.rules, &loader)?,
             ));
         }
-        for (matcher, fresh) in reloaded {
-            matcher.replace(fresh);
+        Ok(PreparedDomainReload { updates: reloaded, factory: Arc::new(factory) })
+    }
+
+    fn apply_prepared_locked(&self, prepared: PreparedDomainReload) -> DomainReloadReceipt {
+        let mut old_states = Vec::with_capacity(prepared.updates.len());
+        for (matcher, fresh) in prepared.updates {
+            old_states.push(matcher.replace(fresh));
         }
-        self.factory.replace(Arc::new(factory));
-        Ok(())
+        let old_factory = self.factory.current();
+        self.factory.replace(prepared.factory);
+        DomainReloadReceipt { old_factory, old_states }
     }
 
     /// 本注册表的默认资产目录（消费方解析 `geosite:` 时须与构造 matcher 的目录一致）。
@@ -748,14 +811,13 @@ impl std::fmt::Debug for DomainRegistry {
 fn build_with_factory(
     factory: &MphDomainMatcherFactory,
     rules: &[crate::pb::DomainRule],
-    datadir: &Path,
+    loader: &GeoDataLoader,
 ) -> Result<Box<dyn DomainMatcher>, BuildDomainMatcherError> {
     use crate::pb::domain_rule::Value as PbValue;
 
     if rules.is_empty() {
         return Err(BuildDomainMatcherError::EmptyRules);
     }
-    let loader = GeoDataLoader::new(datadir.to_path_buf());
     let mut expanded: Vec<DomainRule> = Vec::with_capacity(rules.len());
     for (i, rule) in rules.iter().enumerate() {
         let rule_id = i as u32;
