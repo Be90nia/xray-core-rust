@@ -5,10 +5,11 @@
 //!
 //! quinn 桥（quinn_bridge）无独立 pacing-rate 钩子：`congestion_window()` 即 quinn 的
 //! **pacing 预算**——窗口 = 1×bps×rtt/ack_rate ⇒ 持续线上速率期望 window/rtt =
-//! bps/ack_rate（GH #236；实际受 quinn Pacer 桶容量/宿主计时器唤醒粒度影响，e2e 实测
-//! 0.83-0.98× 目标，在文档化容差 [0.70, 1.40] 内）。Go 字面 cwnd 是 2×bps×rtt：那是给
-//! 「cwnd 只兜底、速率由 quic-go 真 pacer 单独管」的 quic-go 准备的；quinn 下没有第二道
-//! 闸，照搬 2× 会让实发 ≈1.7-1.9×目标（e2e RED 实测）。
+//! bps/ack_rate（GH #236）。quinn Pacer 的 delay() 经 vendor 补丁（bd aghxe）改为等到
+//! 「下一个数据报预算」而非补满整个 2ms 桶：宿主定时器 1ms 粒度 + 唤醒延迟不再把速率
+//! 钉在 capacity/唤醒周期（原 ~0.62-0.85× 目标）；持续速率由 1×BDP cwnd 闸兜底。
+//! Go 字面 cwnd 是 2×bps×rtt：那是给「cwnd 只兜底、速率由 quic-go 真 pacer 单独管」的
+//! quic-go 准备的；quinn 下没有第二道闸，照搬 2× 会让实发 ≈1.7-1.9×目标（e2e RED 实测）。
 
 use std::sync::Arc;
 

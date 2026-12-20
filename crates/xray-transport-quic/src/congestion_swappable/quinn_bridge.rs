@@ -14,15 +14,16 @@
 //!
 //! - quinn `Controller` trait 无 pacing-rate 钩子（仅 window/on_sent/on_ack/…，
 //!   `vendor/quinn-proto/src/congestion.rs`），但 quinn **内建 Pacer**（vendored
-//!   `quinn-proto/src/connection/pacing.rs`，token bucket）的 token 补充率与突发容量 全部由
+//!   `quinn-proto/src/connection/pacing.rs`，token bucket）的 token 补充率与突发容量全部由
 //!   `window()` + smoothed RTT 推导：补充 1.25×window/RTT，桶容量 clamp(window×2ms/RTT, 10,
-//!   256)×MTU， 经 `Timer::Pacing` 驱动发送节律（`connection/mod.rs` poll_transmit）；持续速率期望
-//!   window/srtt （实际唤醒间隔 ~2.3ms 时容量/间隔可把实测压至 ~0.83-0.98× 目标，仍在 e2e
-//!   容差内）。因此 Brutal 的 `congestion_window()` 在本桥就是 quinn 的 **pacing
-//!   预算**：1×bps×rtt/ack_rate ⇒ 线上速率期望 bps/ack_rate，与 Go quic-go 真 pacer 的 effective
-//!   rate 一致（GH #236）。Go 字面 cwnd 是 2×bps×rtt——那是给 「cwnd 只兜底、速率由真 pacer
-//!   单独管」的 quic-go 准备的；原样照搬时 quinn 里 速率没有第二道闸，实发
-//!   ≈1.7-1.9×目标（本票修复前的缺口，e2e 容差上界可判红）。
+//!   256)×MTU，经 `Timer::Pacing` 驱动发送节律（`connection/mod.rs` poll_transmit）。其中 delay()
+//!   经本地 vendor 补丁（bd aghxe，红线触碰记录在 pacing.rs）改为**等到下一个
+//!   数据报的预算**而非补满整个桶：宿主定时器 1ms 粒度 + 唤醒延迟不再把持续速率钉在
+//!   capacity/唤醒周期（原 ~0.62-0.85× 目标）。因此 Brutal 的 `congestion_window()` 在本桥 就是
+//!   quinn 的 **pacing 预算**：1×bps×rtt/ack_rate ⇒ 线上速率期望 bps/ack_rate，由 1×BDP cwnd
+//!   闸兜底，与 Go quic-go 真 pacer 的 effective rate 一致（GH #236）。Go 字面 cwnd 是
+//!   2×bps×rtt——那是给「cwnd 只兜底、速率由真 pacer 单独管」的 quic-go 准备的； 原样照搬时 quinn
+//!   里速率没有第二道闸，实发 ≈1.7-1.9×目标（本票修复前的缺口，e2e 容差 上界可判红）。
 //! - quinn 的 `on_ack`/`on_congestion_event` 是聚合事件（批量 acked bytes），而 Go 的
 //!   `OnCongestionEventEx` 携带逐包列表：BrutalSender 的 ack/loss 计数按「批」计，
 //!   样本积累（MIN_SAMPLE_COUNT=50）略慢，方向正确。
@@ -686,8 +687,9 @@ mod tests {
     /// token 桶容量 = clamp(window×2ms/srtt, 10×mtu, 256×mtu)。对矩阵各档断言：
     /// ① 容量 ∈ [10, 256] 包（突发上限 256 / 下限 10 包生效）；
     /// ② 理想 1.6ms 桶周期下补充上限 capacity/1.6ms ≥ 1.25×bps。
-    /// 真实 Windows 唤醒间隔 ~2.3ms 时容量/间隔成为实际上限（e2e 实测 0.83-0.98× 目标，
-    /// 在容差内）；本单测钉住桶容量与理想上限。
+    /// bd aghxe：`delay()` 已改为等到下一个数据报预算（而非补满桶），到点唤醒的
+    /// 粒度/延迟不再把速率钉在 capacity/周期上；本单测钉住桶容量与理想上限，
+    /// 调度回归由 vendored `pacing::tests::coarse_timer_wake_preserves_target_rate` 钉住。
     #[test]
     fn pacer_capacity_bounds_and_ideal_refill_ceiling() {
         // vendored `optimal_capacity` 的测试内复制（常量与
