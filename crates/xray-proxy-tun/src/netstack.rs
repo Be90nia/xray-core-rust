@@ -58,10 +58,10 @@ static TCP_LISTEN_REJECTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// 单栈已建立（Established）TCP 连接上限（票 #178）。
 ///
-/// [`MAX_TCP_LISTENS`] 只约束**未握手**的监听槽位：连接一旦 Established 就被
-/// [`TunNetStack::check_tcp_accepts`] 移出 `tcp_listens` 交给 relay，socket 却留在
+/// `MAX_TCP_LISTENS` 只约束**未握手**的监听槽位：连接一旦 Established 就被
+/// `TunNetStack::check_tcp_accepts` 移出 `tcp_listens` 交给 relay，socket 却留在
 /// `SocketSet` 直到 relay 结束——旧实现在此无上限，客户端建连快于关连即可无界
-/// 增长。每只已建立 socket 固定 2×[`SOCKET_BUF_SIZE`]（128 KiB），外加两条
+/// 增长。每只已建立 socket 固定 2×`SOCKET_BUF_SIZE`（128 KiB），外加两条
 /// 64 KiB duplex（`inbound::DUPLEX_BUF`）⇒ 512 × ~256 KiB ≈ 128 MiB 上界。
 ///
 /// 与 wireguard netstack 的 `MAX_ESTABLISHED_TCP` 同值（#247），但**独立记账**
@@ -69,7 +69,14 @@ static TCP_LISTEN_REJECTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 ///
 /// # ponytail: 512 为保守缺省（与 `MAX_TCP_LISTENS` 同档）；出现单栈高并发长连接
 /// 场景再按实测上调。上限是构造期定死的闸容量，不做运行时调参。
-const MAX_ESTABLISHED_TCP: usize = 512;
+pub const MAX_ESTABLISHED_TCP: usize = 512;
+
+/// 单条已建立连接的最坏字节占用（票 #178）：socket 收发各 `SOCKET_BUF_SIZE`
+/// （64 KiB）+ relay 双向 duplex 各 `inbound::DUPLEX_BUF`（64 KiB）= 256 KiB。
+/// 账本单一事实源：`xray-core::memory_budget` 硬账直引
+/// `MAX_ESTABLISHED_TCP × ESTABLISHED_CONN_BOOKED_BYTES`（每 TUN inbound 一份）。
+pub const ESTABLISHED_CONN_BOOKED_BYTES: usize =
+    2 * SOCKET_BUF_SIZE + 2 * crate::inbound::DUPLEX_BUF;
 
 /// UDP socket metadata 槽位数。
 const UDP_META_SLOTS: usize = 32;

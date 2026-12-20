@@ -51,7 +51,7 @@ use tokio_btls::SslStream as TokioSslStream;
 use xray_transport::connection::Connection;
 
 use crate::{
-    btls_client::{BtlsConn, connector_for_fingerprint},
+    btls_client::{BtlsConn, configure_connection_ssl, connector_for_fingerprint},
     fingerprint::Fingerprint,
 };
 
@@ -373,12 +373,9 @@ where
 
     let mut ssl = cfg.into_ssl(server_name).map_err(|e| io::Error::other(e.to_string()))?;
 
-    // per-connection 指纹参数（与 BtlsConn::connect 一致）
-    ssl.set_client_key_shares(fp_config.key_shares).map_err(|e| io::Error::other(e.to_string()))?;
-    if !fp_config.alps.is_empty() {
-        ssl.add_application_settings(fp_config.alps)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-    }
+    // per-connection 指纹参数（与 BtlsConn::connect 同一单点：key shares / ALPS
+    // 码点（Chrome133 新 0x44cd vs 旧 0x4469）/ ECH GREASE）。
+    configure_connection_ssl(&mut ssl, &fp_config, None, None)?;
 
     // REALITY transcript 注入：注册 per-SSL hooks，BoringSSL 在
     // ssl_add_message_cbb（transcript 计入前）回调改写 ClientHello。

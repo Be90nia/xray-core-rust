@@ -35,7 +35,6 @@ use hickory_proto::{
     rr::{RData, Record, RecordType, rdata},
 };
 use quinn::{Endpoint, ServerConfig as QuinnServerConfig, crypto::rustls::QuicServerConfig};
-use skeleton_infra::fx::FxScope;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
@@ -53,6 +52,7 @@ use xray_app_dns::{
     },
 };
 use xray_common::net::{address::Address, destination::Destination, port::Port};
+use xray_frame::scope::ComponentScope;
 
 /// mock 上游的固定应答延迟（模拟真实 RTT）。
 const MOCK_RTT: Duration = Duration::from_millis(200);
@@ -431,7 +431,7 @@ async fn doh_dual_stack_is_concurrent_without_extra_connection() {
         true,
     ));
     // 生产由 `DnsService::start()` 注单托管 scope；测试走同一注单面。
-    ns.start_managed_tasks(&Arc::new(FxScope::new()));
+    ns.start_managed_tasks(&ComponentScope::new("dns-dualstack-test"));
 
     // mock 侧失败优先：detached 任务里的 panic 无人观测（bd h36x2），故 mock 只
     // 上报失败原因，由本主体断言 ⇒ 失败必红。

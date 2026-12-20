@@ -140,12 +140,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use parking_lot::Mutex;
+    use xray_frame::reload::{CommitToken, PreparedApply};
 
     use super::*;
     use crate::{
         downloader::{AssetDownloader, GeodataReloader},
         error::GeodataError,
         instance::{ScheduleHandle, Scheduler},
+        swap::Stage,
     };
 
     /// 捕获最近注册的 cron 回调（仅保留最后一次），允许测试触发。
@@ -197,6 +199,15 @@ mod tests {
         fn reload(&self) -> std::result::Result<(), GeodataError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        fn prepare_reload(
+            &self,
+            _staged: &[Stage],
+            _token: CommitToken,
+        ) -> std::result::Result<Box<dyn PreparedApply>, GeodataError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(crate::downloader::NoopPreparedApply))
         }
     }
 

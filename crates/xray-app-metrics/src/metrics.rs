@@ -11,19 +11,14 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    future::Future,
     net::ToSocketAddrs,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 use parking_lot::Mutex;
 use skeleton::clock::{Clock, SystemClock};
-use skeleton_infra::fx::{
-    AdmissionError, CancelSource, CancelToken, FxScope, Spawned, cancel_pair,
-};
+use skeleton_infra::fx::{CancelSource, CancelToken, Spawned, cancel_pair};
+use xray_frame::scope::ComponentScope;
 
 use crate::{
     config::MetricsConfig,
@@ -31,69 +26,6 @@ use crate::{
     error::{MetricsError, at_error, at_warning},
     outbound::{Outbound, OutboundListener},
 };
-
-/// bd 4l6c6：自持裸 `FxScope` 后台 spawn 拒发计数（closed / capacity / no_runtime）。
-static SPAWN_REJECTED_CLOSED: AtomicU64 = AtomicU64::new(0);
-static SPAWN_REJECTED_CAPACITY: AtomicU64 = AtomicU64::new(0);
-static SPAWN_REJECTED_NO_RUNTIME: AtomicU64 = AtomicU64::new(0);
-
-/// 后台 spawn 拒发累计：`(closed, capacity, no_runtime)`（观测面，bd 4l6c6）。
-#[must_use]
-pub fn spawn_rejection_counts() -> (u64, u64, u64) {
-    (
-        SPAWN_REJECTED_CLOSED.load(Ordering::Relaxed),
-        SPAWN_REJECTED_CAPACITY.load(Ordering::Relaxed),
-        SPAWN_REJECTED_NO_RUNTIME.load(Ordering::Relaxed),
-    )
-}
-
-fn record_spawn_rejected(label: &str, err: AdmissionError) {
-    match err {
-        AdmissionError::Closed => {
-            let n = SPAWN_REJECTED_CLOSED.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::debug!(
-                target: "xray_app_metrics",
-                label,
-                "background spawn rejected (gate closed; expected shutdown) (rejected {n})"
-            );
-        },
-        AdmissionError::PendingFull | AdmissionError::TrackedFull => {
-            let n = SPAWN_REJECTED_CAPACITY.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::warn!(
-                target: "xray_app_metrics",
-                label,
-                error = %err,
-                "background spawn admission rejected (capacity) (rejected_capacity {n})"
-            );
-        },
-        AdmissionError::NoRuntime => {
-            let n = SPAWN_REJECTED_NO_RUNTIME.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::error!(
-                target: "xray_app_metrics",
-                label,
-                error = %err,
-                "background spawn rejected (no runtime context) (rejected_no_runtime {n})"
-            );
-        },
-    }
-}
-
-fn spawn_background<T>(
-    fx: &FxScope,
-    label: &str,
-    fut: impl Future<Output = T> + Send + 'static,
-) -> Result<Spawned<T>, AdmissionError>
-where
-    T: Send + 'static,
-{
-    match fx.try_spawn_tracked(fut) {
-        Ok(spawned) => Ok(spawned),
-        Err(err) => {
-            record_spawn_rejected(label, err);
-            Err(err)
-        },
-    }
-}
 
 /// 流量上下行计数。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -581,6 +513,9 @@ fn escape_label(s: &str) -> String {
 
 /// 取消后等待任务自退的宽限；超时即 abort 残留（票 #388）。
 const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// 终局句柄簿记的回收轮询窗（join_next 分支的等价面；50ms 粒度足够——
+/// metrics 连接是低频抓取面，不是吞吐路径）。
+const CONN_REAP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// 单请求绝对截止：覆盖请求头读、快照采集与响应写（票 #388）。
 const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -620,7 +555,7 @@ struct TokioHttpServerInner {
     shutdown: Mutex<(CancelSource, CancelToken)>,
     /// B6（bd t975）：后台任务唯一托管口（坑约束 5）。本 crate 不在此处 close——
     /// 停机走 `shutdown()`/`close_now()`，scope 随 server drop 兜底 abort。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
     join_handles: Mutex<Vec<Spawned<()>>>,
     /// GH #382：服务运行时长（锚点 = 本 server 构造时刻，非首次抓取）。
     /// `MetricsFeature::new` → `TokioHttpServer` 构造链即服务构造时刻；仅重启
@@ -642,7 +577,7 @@ impl TokioHttpServer {
         Self {
             inner: Arc::new(TokioHttpServerInner {
                 shutdown: Mutex::new(cancel_pair()),
-                fx: Arc::new(FxScope::new()),
+                fx: ComponentScope::new("xray_app_metrics::http-server"),
                 join_handles: Mutex::new(Vec::new()),
                 uptime: ServiceUptime::new(clock),
             }),
@@ -665,7 +600,7 @@ impl TokioHttpServer {
     }
 
     /// 优雅关闭（票 #376/#388）：粘性取消唤醒所有 loop/连接任务，按 `DRAIN_GRACE` 宽限
-    /// 等待 accept-loop 退出（其退出即代表连接 JoinSet 已排空或已 abort）；超时则 abort
+    /// 等待 accept-loop 退出（其退出即代表连接任务句柄簿记已排空或已 abort）；超时则 abort
     /// 残留并计入报告，不再静默丢弃。
     pub async fn shutdown(&self) -> ShutdownReport {
         self.cancel_shutdown();
@@ -756,30 +691,41 @@ impl MetricsHttpServer for TokioHttpServer {
         let listener = tokio::net::TcpListener::from_std(std_listener)
             .map_err(|e| MetricsError::ListenInvalid(format!("from_std: {e}")))?;
         let shutdown = self.spawn_token();
-        let fx = Arc::clone(&self.inner.fx);
         let uptime = self.inner.uptime.clone();
-        let handle = spawn_background(&fx, "metrics http listen", async move {
-            // 每连接 task 由本 task 内的 JoinSet 持有：完成即收割（join_next 分支），
-            // 不再 push 到共享 Vec——否则句柄簿记随抓取次数线性增长（票 fu4y）。
-            let mut conn_tasks = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => break,
-                    Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                    accept = listener.accept() => {
-                        let Ok((stream, _)) = accept else { continue; };
-                        let stats = stats.clone();
-                        let obs = obs.clone();
-                        let shutdown = shutdown.clone();
-                        let uptime = uptime.clone();
-                        conn_tasks.spawn(serve_one(stream, stats, obs, shutdown, uptime));
+        // 单账本（ADR-0004 §2.7）：每连接 task 直接归本 ComponentScope，句柄只在
+        // accept task 内做簿记（终局即 retain 回收，不随抓取次数线性增长——票 fu4y）。
+        let fx = self.inner.fx.clone();
+        let handle = self
+            .inner
+            .fx
+            .spawn(async move {
+                let mut conn_tasks: Vec<Spawned<()>> = Vec::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        // 终局句柄回收（join_next 分支的等价面：非空即保活轮询）。
+                        _ = tokio::time::sleep(CONN_REAP_POLL), if !conn_tasks.is_empty() => {
+                            conn_tasks.retain(|h| !h.is_finished());
+                        }
+                        accept = listener.accept() => {
+                            let Ok((stream, _)) = accept else { continue; };
+                            let stats = stats.clone();
+                            let obs = obs.clone();
+                            let shutdown = shutdown.clone();
+                            let uptime = uptime.clone();
+                            // scope 已关（停机竞态）= 拒发即丢弃该连接（fail-visible 面
+                            // 在 scope 分流件）。
+                            if let Ok(h) = fx.spawn(serve_one(stream, stats, obs, shutdown, uptime)) {
+                                conn_tasks.push(h);
+                                conn_tasks.retain(|h| !h.is_finished());
+                            }
+                        }
                     }
                 }
-            }
-            drain_conn_tasks(&mut conn_tasks).await;
-        })
-        .map_err(|e| MetricsError::Other(Box::new(e)))?;
+                drain_conn_tasks(&mut conn_tasks).await;
+            })
+            .map_err(|e| MetricsError::Other(Box::new(e)))?;
         // 仅 accept-loop 自身的 handle 入共享簿记（shutdown 时等待其退出）
         self.inner.join_handles.lock().push(handle);
         Ok(())
@@ -798,65 +744,87 @@ impl MetricsHttpServer for TokioHttpServer {
     ) -> Result<(), MetricsError> {
         let shutdown = self.spawn_token();
         let listener = outbound.listener_clone();
-        let fx = Arc::clone(&self.inner.fx);
         let uptime = self.inner.uptime.clone();
-        let handle = spawn_background(&fx, "metrics outbound serve", async move {
-            // 每连接 task 由本 task 内的 JoinSet 持有：完成即收割（票 fu4y）
-            let mut conn_tasks = tokio::task::JoinSet::new();
-            // 单个常驻阻塞 accept 循环，连接经有界 channel 交回 async 侧：阻塞 accept
-            // 不逐轮重建——丢弃 JoinHandle 不会取消 blocking work，逐轮重建会遗留
-            // 脱离线程（票 #376）。
-            let (conn_tx, mut conn_rx) = tokio::sync::mpsc::channel(1024);
-            let accept_thread = tokio::task::spawn_blocking({
-                let l = listener.clone();
-                move || {
-                    // listener 已关 ⇒ accept 返回 Err 结束；async 侧已退出 ⇒
-                    // blocking_send 返回 Err 结束。
-                    while let Ok(conn) = l.accept() {
-                        if conn_tx.blocking_send(conn).is_err() {
-                            break;
+        // 单账本（ADR-0004 §2.7）：同上，per-conn task 归本 ComponentScope。
+        let fx = self.inner.fx.clone();
+        let handle = self
+            .inner
+            .fx
+            .spawn(async move {
+                let mut conn_tasks: Vec<Spawned<()>> = Vec::new();
+                // 单个常驻阻塞 accept 循环，连接经有界 channel 交回 async 侧：阻塞 accept
+                // 不逐轮重建——丢弃 JoinHandle 不会取消 blocking work，逐轮重建会遗留
+                // 脱离线程（票 #376）。
+                let (conn_tx, mut conn_rx) = tokio::sync::mpsc::channel(1024);
+                let accept_thread = tokio::task::spawn_blocking({
+                    let l = listener.clone();
+                    move || {
+                        // listener 已关 ⇒ accept 返回 Err 结束；async 侧已退出 ⇒
+                        // blocking_send 返回 Err 结束。
+                        while let Ok(conn) = l.accept() {
+                            if conn_tx.blocking_send(conn).is_err() {
+                                break;
+                            }
                         }
                     }
-                }
-            });
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => break,
-                    Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                    Some(conn) = conn_rx.recv() => {
-                        let stats = stats.clone();
-                        let obs = obs.clone();
-                        let shutdown = shutdown.clone();
-                        let uptime = uptime.clone();
-                        conn_tasks.spawn(serve_boxed_conn(conn, stats, obs, shutdown, uptime));
+                });
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        // 终局句柄回收（join_next 分支的等价面：非空即保活轮询）。
+                        _ = tokio::time::sleep(CONN_REAP_POLL), if !conn_tasks.is_empty() => {
+                            conn_tasks.retain(|h| !h.is_finished());
+                        }
+                        Some(conn) = conn_rx.recv() => {
+                            let stats = stats.clone();
+                            let obs = obs.clone();
+                            let shutdown = shutdown.clone();
+                            let uptime = uptime.clone();
+                            if let Ok(h) =
+                                fx.spawn(serve_boxed_conn(conn, stats, obs, shutdown, uptime))
+                            {
+                                conn_tasks.push(h);
+                                conn_tasks.retain(|h| !h.is_finished());
+                            }
+                        }
+                        // 阻塞 accept 线程已退出（listener 关）且无残留连接：停。
+                        else => break,
                     }
-                    // 阻塞 accept 线程已退出（listener 关）且无残留连接：停。
-                    else => break,
                 }
-            }
-            // 关闭：close listener 唤醒阻塞 accept，drop 接收端让 blocking_send 返回
-            // Err，再 join 该 blocking 线程（丢弃 JoinHandle 不会取消它，票 #376）。
-            listener.close();
-            drop(conn_rx);
-            let _ = accept_thread.await;
-            drain_conn_tasks(&mut conn_tasks).await;
-        })
-        .map_err(|e| MetricsError::Other(Box::new(e)))?;
+                // 关闭：close listener 唤醒阻塞 accept，drop 接收端让 blocking_send 返回
+                // Err，再 join 该 blocking 线程（丢弃 JoinHandle 不会取消它，票 #376）。
+                listener.close();
+                drop(conn_rx);
+                let _ = accept_thread.await;
+                drain_conn_tasks(&mut conn_tasks).await;
+            })
+            .map_err(|e| MetricsError::Other(Box::new(e)))?;
         self.inner.join_handles.lock().push(handle);
         Ok(())
     }
 }
 
-/// 取消后按宽限排空连接 JoinSet：先让 serve_one 经取消自退，超时则 abort 残留
-/// （票 #388：drain 不再无上界）。
-async fn drain_conn_tasks(conn_tasks: &mut tokio::task::JoinSet<()>) {
-    if tokio::time::timeout(DRAIN_GRACE, async { while conn_tasks.join_next().await.is_some() {} })
-        .await
-        .is_err()
+/// 取消后按宽限排空连接任务：先让 serve_one 经取消自退（join 等终局），超时则
+/// 逐个请求 abort 再收尸（票 #388：drain 不再无上界）。Spawned drop 不 abort
+/// （udf 语义）⇒ 残留必须显式 abort。
+async fn drain_conn_tasks(conn_tasks: &mut Vec<Spawned<()>>) {
+    if tokio::time::timeout(DRAIN_GRACE, async {
+        for h in conn_tasks.iter() {
+            while !h.is_finished() {
+                tokio::time::sleep(CONN_REAP_POLL).await;
+            }
+        }
+    })
+    .await
+    .is_err()
     {
-        conn_tasks.abort_all();
-        while conn_tasks.join_next().await.is_some() {}
+        for h in conn_tasks.iter() {
+            h.abort();
+        }
+    }
+    for h in conn_tasks.drain(..) {
+        let _ = h.join().await;
     }
 }
 
@@ -1520,7 +1488,7 @@ mod tests {
         assert!(!out.contains("xray_observation_"));
     }
 
-    /// 票 fu4y：Prometheus 抓取句柄不随连接数累积——每连接 task 由 JoinSet
+    /// 票 fu4y：Prometheus 抓取句柄不随连接数累积——每连接 task 句柄只在
     /// 完成即收割，join_handles 只保留 accept-loop 自身（恒 ≤1）。
     #[tokio::test]
     async fn repeated_scrapes_do_not_accumulate_handles() {

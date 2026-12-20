@@ -21,8 +21,8 @@ use std::{
 };
 
 use parking_lot::{Mutex, RwLock};
-use skeleton_infra::fx::FxScope;
 use xray_features::{Feature, dns::DnsError as FeaturesDnsError};
+use xray_frame::scope::ComponentScope;
 
 use crate::{
     config::{IpOption, QueryStrategy, to_net_ip},
@@ -81,9 +81,10 @@ pub struct DnsService {
     cfg: DnsServiceConfig,
     /// 实例托管 scope（P1-11）：构造即建（零 spawn）；`Feature::start` 经
     /// `Server::start_managed_tasks` 逐 NS 注单并 spawn cleanup 托管任务。
-    /// 停机闸 = `Feature::close`（拒新）；`Instance::close` / `close_async` 负责
-    /// 排空在途（GH #709），不再依赖调用方记着手动 `scope().shutdown()`。
-    fx: Arc<FxScope>,
+    /// component 域 `ComponentScope`（bd 34nb2 残余）：停机闸 = `Feature::close`
+    /// （`close_gate`）；`Instance::close` / `close_async` 负责 `drain` 排空在途
+    /// （GH #709），不再依赖调用方记着手动 `scope().drain()`。
+    fx: ComponentScope,
     /// 域名匹配器 + 伴生索引 `(matcher, matcher_infos)`。
     ///
     /// ponytail: 当前 `StaticHosts` 内部已持有 matcher，此处保留独立 matcher
@@ -105,7 +106,7 @@ impl DnsService {
         let matcher_infos = std::mem::take(&mut cfg.matcher_infos);
         Self {
             cfg,
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_app_dns::service"),
             matcher: Mutex::new((domain_matcher, matcher_infos)),
             query_dialer: RwLock::new(None),
         }
@@ -129,10 +130,10 @@ impl DnsService {
     }
 
     /// 实例托管 scope 观察面（宿主/测试用）：`Instance::close` 路径会自动排空；
-    /// 测试收尾仍可显式 `scope().shutdown().await` 后断言 `expect_body_idle()`。
+    /// 测试收尾仍可显式 `scope().drain(timeout).await` 后断言 `in_flight() == 0`。
     /// close 语义留在 `Feature::close`。形态对齐 xray-frame 装配根 `Framework::scope()`。
     #[must_use]
-    pub fn scope(&self) -> &Arc<FxScope> {
+    pub fn scope(&self) -> &ComponentScope {
         &self.fx
     }
 
@@ -397,7 +398,7 @@ impl Feature for DnsService {
         for client in &self.cfg.clients {
             client.server.close();
         }
-        self.fx.close();
+        self.fx.close_gate();
         Ok(())
     }
 }
@@ -524,7 +525,7 @@ async fn parallel_query(
     clients: &[Arc<Client>],
     domain: &str,
     option: IpOption,
-    fx: &FxScope,
+    fx: &ComponentScope,
 ) -> Result<(Vec<IpAddr>, u32), DnsError> {
     use tokio::sync::{mpsc, watch};
 
@@ -564,28 +565,23 @@ async fn parallel_query(
         // Go dns.go:489-512 asyncQueryAll：每 client 一条独立查询；cache-enabled
         // 客户端用 `WithoutCancel + timeoutMs*2` 作为预算（胜出后继续暖缓存），
         // 无 cache 客户端跟随调用方取消。任务入实例托管 scope（禁裸 untracked spawn）。
-        let spawned = xray_frame::compat::spawn_reaping(
-            fx,
-            &xray_frame::compat::log(),
-            "dns parallel query",
-            async move {
-                let result = if cache_enabled {
-                    match tokio::time::timeout(c.timeout.saturating_mul(2), c.query_ip(&d, option))
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(DnsError::Features(xray_features::dns::DnsError::Timeout)),
-                    }
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = cancel_rx.wait_for(|cancel| *cancel) => return,
-                        r = c.query_ip(&d, option) => r,
-                    }
-                };
-                let _ = tx_task.send((i, result)).await;
-            },
-        );
+        let spawned = fx.spawn(async move {
+            let result = if cache_enabled {
+                match tokio::time::timeout(c.timeout.saturating_mul(2), c.query_ip(&d, option))
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(DnsError::Features(xray_features::dns::DnsError::Timeout)),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|cancel| *cancel) => return,
+                    r = c.query_ip(&d, option) => r,
+                }
+            };
+            let _ = tx_task.send((i, result)).await;
+        });
         if spawned.is_err() {
             // 实例 scope 已关（停机中）：拒绝新查询，按失败完成该下标，
             // 由组推进/错误聚合走既有 fail-visible 路径（不挂起等待）。
@@ -1482,7 +1478,7 @@ mod tests {
             assert_eq!(group_of[j], 0);
         }
         // 跑并行查询：应返回最快者（b，10ms）。
-        let fx = FxScope::new();
+        let fx = ComponentScope::new("dns-parallel-test");
         let (ips, _ttl) = parallel_query(&clients, "x.com", IpOption::all(), &fx).await.unwrap();
         assert_eq!(ips, vec![ip_b], "组内 race 应返回最快完成的 client (b)");
     }
@@ -1512,7 +1508,7 @@ mod tests {
         assert_eq!(groups[2].end, 4);
         assert_eq!(group_of, vec![0, 0, 1, 1, 2]);
         // 跑并行查询：group0+1 全失败 → 推进到 group2 → 返回成功 IP。
-        let fx = FxScope::new();
+        let fx = ComponentScope::new("dns-parallel-test");
         let (ips, _ttl) = parallel_query(&clients, "x.com", IpOption::all(), &fx).await.unwrap();
         assert_eq!(ips, vec![success_ip], "组间串行：前组全败 → 后组成功");
     }
@@ -1537,7 +1533,7 @@ mod tests {
         );
         // 同 policy_id（默认 0）→ 同组。
         let no_fake = IpOption { ipv4_enable: true, ipv6_enable: true, fake_enable: false };
-        let fx = FxScope::new();
+        let fx = ComponentScope::new("dns-parallel-test");
         let (ips, _ttl) = parallel_query(&[fake_client, real], "x.com", no_fake, &fx)
             .await
             .expect("FakeDNS 同步写 err 后，组内真 server 的成功应可消费");
@@ -1576,7 +1572,7 @@ mod tests {
             false,
             vec![IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4))],
         );
-        let fx = FxScope::new();
+        let fx = ComponentScope::new("dns-parallel-test");
         let (ips, _ttl) = parallel_query(&[panic_client, real], "x.com", IpOption::all(), &fx)
             .await
             .expect("panic 任务视为失败完成后，组内成功应返回");
@@ -2160,11 +2156,11 @@ mod tests {
         );
 
         // ② 停机排空：abort + join 至在途归零。
-        let _ = svc.scope().shutdown().await; // 测试收尾：让渡 panic 报告
-        svc.scope().expect_body_idle();
+        let _ = svc.scope().drain(std::time::Duration::from_secs(5)).await;
+        assert_eq!(svc.scope().in_flight(), 0, "drain must zero in-flight tasks");
 
         // ① scope 已关：再 start 拒新，留痕不 panic、不新增。
-        assert!(svc.scope().is_closed());
+        assert!(svc.scope().fx_scope().is_closed());
         svc.start().unwrap();
         assert_eq!(svc.scope().in_flight(), 0, "closed scope must not gain new tasks");
     }

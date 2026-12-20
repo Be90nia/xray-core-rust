@@ -63,16 +63,16 @@ const POLL_RX_BUDGET: usize = 64;
 /// 与字节界同时生效：任一触顶即丢弃新包并计数（drop-newest，生产者路径持栈锁、
 /// 无法 await）。1024 包 × 典型 1500B ≈ 1.5 MiB，覆盖一个 50ms 驱动节拍内的
 /// MASQUE/WireGuard 突发而无需回压到隧道加密层。
-const MAX_RX_QUEUE_PACKETS: usize = 1024;
+pub const MAX_RX_QUEUE_PACKETS: usize = 1024;
 
 /// 单栈 RX 队列聚合字节上限（票 #248）：单包可到内层 MTU（≤65535）⇒ 只按包数
 /// 封顶会让一条栈滞留 ~64 MiB。4 MiB 是每栈的硬字节界。
-const MAX_RX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// 进程级 RX 队列聚合字节上限（票 #248）：MASQUE 每隧道一栈、WireGuard 每实例
 /// 一栈，单栈 4 MiB 相乘无上界。32 MiB 给全部栈一个进程级总账（与
 /// [`crate::budget::XRAY_BUDGET_BYTES`] 的量级一致）。
-const MAX_RX_QUEUE_BYTES_GLOBAL: usize = 32 * 1024 * 1024;
+pub const MAX_RX_QUEUE_BYTES_GLOBAL: usize = 32 * 1024 * 1024;
 
 /// 进程级 RX 队列字节账本（票 #248）：跨全部 [`PacketStack`] 共享一份上限。
 ///

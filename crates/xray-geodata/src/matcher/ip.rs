@@ -16,7 +16,7 @@ use parking_lot::{Condvar, Mutex};
 use xray_frame::HotSlot;
 
 use crate::{
-    loader::{GeoDataLoader, LoaderError},
+    loader::{AssetOverrides, GeoDataLoader, LoaderError},
     pb::{self, Cidr, GeoIpRule, IpRule},
     weak_cache::WeakCacheMap,
 };
@@ -700,8 +700,13 @@ impl IPSetFactory {
     /// 以 geodata 资产目录构造（对应 Go `newIPSetFactory` + 全局 `loadIP`）。
     #[must_use]
     pub fn new(datadir: PathBuf) -> Self {
+        Self::with_loader(GeoDataLoader::new(datadir))
+    }
+
+    /// 指定加载器构造（发布前候选构建用带 staged 覆盖的加载器）。
+    fn with_loader(loader: GeoDataLoader) -> Self {
         Self {
-            loader: GeoDataLoader::new(datadir),
+            loader,
             cache: WeakCacheMap::new(),
             flights: BuildFlights::new(),
             #[cfg(test)]
@@ -1461,6 +1466,48 @@ mod tests {
         assert_eq!(polarity_hits(m.as_ref()), POLARITY_DERIVED, "reload 后 toggle 一次必须回正");
     }
 
+    /// 事务式 prepare/publish：候选从 staged 暂存件构建，prepare 不触碰 live；
+    /// 发布后新资产生效；失败 prepare 不改变旧代。
+    #[test]
+    fn prepared_reload_reads_staged_override_without_touching_live() {
+        use prost::Message;
+
+        let dir = tmp_dir("prepared_override");
+        write_geoip_dat(&dir, &[("PRV", vec![Cidr::new(vec![10, 1, 0, 0], 16)])]);
+        let reg = IpRegistry::with_datadir(dir.clone());
+        let rules = vec![geoip_rule("", "PRV", false)];
+        let matcher = reg.build_ip_matcher(&rules).unwrap();
+        let old_ip: IpAddr = "10.1.2.3".parse().unwrap();
+        let new_ip: IpAddr = "192.168.1.1".parse().unwrap();
+        assert!(matcher.match_ip(old_ip));
+
+        let staged = dir.join(".geoip.staged.tmp");
+        let mut geo = crate::pb::GeoIp::new("PRV");
+        geo.cidr = vec![Cidr::new(vec![192, 168, 0, 0], 16)];
+        let list = crate::pb::GeoIpList::new().with_entry(geo);
+        std::fs::write(&staged, list.encode_to_vec()).unwrap();
+
+        let overrides: AssetOverrides =
+            Arc::new(HashMap::from([(dir.join(crate::rule_parser::DEFAULT_GEOIP_DAT), staged)]));
+        let prepared = reg.prepare_reload_with_overrides(&overrides).unwrap();
+        assert!(matcher.match_ip(old_ip), "prepare 不得触碰 live 快照");
+        assert!(!matcher.match_ip(new_ip));
+
+        let receipt = reg.publish_reload(prepared);
+        assert!(matcher.match_ip(new_ip), "发布后新资产生效");
+        assert!(!matcher.match_ip(old_ip));
+        drop(receipt);
+
+        let bad = dir.join(".geoip.bad.tmp");
+        std::fs::write(&bad, b"garbage").unwrap();
+        let bad_overrides: AssetOverrides =
+            Arc::new(HashMap::from([(dir.join(crate::rule_parser::DEFAULT_GEOIP_DAT), bad)]));
+        assert!(reg.prepare_reload_with_overrides(&bad_overrides).is_err());
+        assert!(matcher.match_ip(new_ip), "失败 prepare 不得改动旧代");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ── build_optimized_ip_matcher 测试 ──────────────────────
 
     #[test]
@@ -2139,6 +2186,29 @@ pub struct IpRegistry {
     sync: Mutex<()>,
 }
 
+/// 发布前 IP 注册表候选：所有 matcher 的新快照已构建、但**尚未**触碰 live 状态。
+///
+/// 由 [`IpRegistry::prepare_reload_with_overrides`] 产出；发布走
+/// [`IpRegistry::publish_reload`]（纯指针替换，不可失败）。
+pub struct PreparedIpReload {
+    updates: Vec<(Arc<DynamicIPMatcher>, Box<dyn IPMatcher>)>,
+    factory: Arc<IPSetFactory>,
+}
+
+/// 发布后的旧代持有票：drop 即 retire（调用方在文件 commit 之后丢弃）。
+pub struct IpReloadReceipt {
+    #[allow(
+        dead_code,
+        reason = "保留旧世代工厂/快照，直到 post-commit retire 才释放（retire 不提前）"
+    )]
+    old_factory: Arc<IPSetFactory>,
+    #[allow(
+        dead_code,
+        reason = "保留旧世代 matcher 快照，直到 post-commit retire 才释放（retire 不提前）"
+    )]
+    old_states: Vec<Arc<MatcherState>>,
+}
+
 impl IpRegistry {
     #[must_use]
     pub fn new() -> Self {
@@ -2199,6 +2269,33 @@ impl IpRegistry {
     /// （Go 同：错误在切换循环之前返回）。
     pub fn reload(&self) -> Result<(), BuildIPMatcherError> {
         let _guard = self.sync.lock();
+        let overrides: AssetOverrides = Arc::new(HashMap::new());
+        let prepared = self.build_prepared(&overrides)?;
+        let _old = self.apply_prepared_locked(prepared);
+        Ok(())
+    }
+
+    /// 发布前候选构建（事务契约）：用 staged 覆盖表重建全部已登记 matcher 的新快照，
+    /// **不触碰** live 快照与世代工厂；任一重建失败 ⇒ 返回 `Err` 且 live 状态原封不动。
+    pub fn prepare_reload_with_overrides(
+        &self,
+        overrides: &AssetOverrides,
+    ) -> Result<PreparedIpReload, BuildIPMatcherError> {
+        let _guard = self.sync.lock();
+        self.build_prepared(overrides)
+    }
+
+    /// 发布已构建候选：[`PreparedIpReload`] 内的指针替换不可失败；返回旧代持有票，
+    /// 调用方在文件事务 commit 之后丢弃（drop = retire）。
+    pub fn publish_reload(&self, prepared: PreparedIpReload) -> IpReloadReceipt {
+        let _guard = self.sync.lock();
+        self.apply_prepared_locked(prepared)
+    }
+
+    fn build_prepared(
+        &self,
+        overrides: &AssetOverrides,
+    ) -> Result<PreparedIpReload, BuildIPMatcherError> {
         let registered = self.matchers.upgrade_all();
 
         // 目录分桶：`build_ip_matcher_in` 可登记自定义目录的 matcher，各自用本目录的
@@ -2208,18 +2305,28 @@ impl IpRegistry {
         for matcher in &registered {
             let factory = factories
                 .entry(matcher.datadir.clone())
-                .or_insert_with(|| Arc::new(IPSetFactory::new(matcher.datadir.clone())))
+                .or_insert_with(|| {
+                    Arc::new(IPSetFactory::with_loader(GeoDataLoader::with_overrides(
+                        matcher.datadir.clone(),
+                        Arc::clone(overrides),
+                    )))
+                })
                 .clone();
             reloaded.push((Arc::clone(matcher), build_with_factory(&factory, &matcher.rules)?));
         }
-        for (matcher, fresh) in reloaded {
-            matcher.replace(fresh);
+        // 发布后的世代工厂不带覆盖：target 已是新内容，暂存 temp 随后会被 rename/清理。
+        let factory = Arc::new(IPSetFactory::new(self.datadir.clone()));
+        Ok(PreparedIpReload { updates: reloaded, factory })
+    }
+
+    fn apply_prepared_locked(&self, prepared: PreparedIpReload) -> IpReloadReceipt {
+        let mut old_states = Vec::with_capacity(prepared.updates.len());
+        for (matcher, fresh) in prepared.updates {
+            old_states.push(matcher.replace(fresh));
         }
-        let factory = factories
-            .remove(&self.datadir)
-            .unwrap_or_else(|| Arc::new(IPSetFactory::new(self.datadir.clone())));
-        self.factory.replace(factory);
-        Ok(())
+        let old_factory = self.factory.current();
+        self.factory.replace(prepared.factory);
+        IpReloadReceipt { old_factory, old_states }
     }
 
     /// 本注册表的 geodata 资产目录（消费方解析 `geoip:` 规则时须与构造 matcher 的目录一致）。
@@ -2280,7 +2387,9 @@ impl DynamicIPMatcher {
     }
 
     /// 热替换内部快照，保留调用方的 reverse 语义（Go `DynamicIPMatcher.Reload`）。
-    fn replace(&self, mut fresh: Box<dyn IPMatcher>) {
+    ///
+    /// 返回被替换的旧快照（调用方持有到 post-commit retire）。
+    fn replace(&self, mut fresh: Box<dyn IPMatcher>) -> Arc<MatcherState> {
         let _guard = self.sync.lock();
         let reverse = self.reverse.load(Ordering::Acquire);
         if self.reverse_set.load(Ordering::Acquire) {
@@ -2288,7 +2397,9 @@ impl DynamicIPMatcher {
         } else if reverse {
             fresh.toggle_reverse();
         }
+        let previous = self.state.current();
         self.state.replace(Arc::new(MatcherState { matcher: fresh }));
+        previous
     }
 
     /// 设置 reverse 标志并记录已显式设置过（Go `SetReverse`：逐 sub **赋值**）。

@@ -24,7 +24,8 @@
 //!      （[`QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES`] × **预算余量装得下的满窗条数**）、 TUIC dgram
 //!      信箱（ `xray_proxy_tuic::udp::DGRAM_INBOX_BYTE_CAP` × tuic 出站数）、WireGuard driver
 //!      readQueue（[`READ_QUEUE_BYTES_CAP`] × wireguard 端点数）与 hysteria 连接窗 + UDP 会话
-//!      队列预算（GH #230，见第 6 条）。这些都**装不下 只 WARN 不拒启**（用户裁决
+//!      队列预算（GH #230，见第 6 条）、ipstack RX 队列三界（票 #248）与 TUN 已建立连接上限 （票
+//!      #178）。这些都**装不下 只 WARN 不拒启**（用户裁决
 //!      2026-11-07「预算不足不得拒启」），但账面必须可见、 可对账——旧状 frag 只在 caps
 //!      栏（等于不判），QUIC 窗全仓零登记。
 //! 3. 上限面（不判、只打印）：QUIC 缺省 socket（Linux `rmem_max` 钳制 ⇒ 按 16MiB
@@ -109,6 +110,40 @@ pub use xray_frame::budget::{
     set_effective_handshake_inflight, startup_fixed_floor_bytes, startup_fixed_floor_bytes_for,
     startup_fixed_floor_bytes_for_with_inflight, startup_fixed_floor_items_for_with_inflight,
 };
+// 票 #248：ipstack RX 队列三界（单一事实源 = xray-frame ipstack
+// 实现；本模块只转出/引用，禁复制值）。
+pub use xray_frame::ipstack::{
+    MAX_RX_QUEUE_BYTES, MAX_RX_QUEUE_BYTES_GLOBAL, MAX_RX_QUEUE_PACKETS,
+};
+// 票 #178：TUN 已建立连接上限与单连接最坏字节占用（单一事实源 = xray-proxy-tun netstack
+// 实现）。xray-proxy-tun 是 target-gated 依赖（linux/android/freebsd/windows，见
+// Cargo.toml）——非 TUN 平台（macOS 等）取 0 值占位：tun inbound 在这些平台不可装配
+// ⇒ 计数恒 0，账面恒 0，行为不变（bd fy8i0 教训：Windows 绿不算数，非 Windows 编译
+// 必须成立）。
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+use xray_proxy_tun::netstack::{
+    ESTABLISHED_CONN_BOOKED_BYTES as TUN_ESTABLISHED_CONN_BOOKED_BYTES,
+    MAX_ESTABLISHED_TCP as TUN_MAX_ESTABLISHED_TCP,
+};
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "windows"
+)))]
+const TUN_MAX_ESTABLISHED_TCP: usize = 0;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "windows"
+)))]
+const TUN_ESTABLISHED_CONN_BOOKED_BYTES: usize = 0;
 // GH #242：WireGuard driver readQueue 字节上界（单一事实源 = wireguard driver 实现）。
 use xray_proxy_wireguard::driver::READ_QUEUE_BYTES_CAP;
 
@@ -362,6 +397,10 @@ pub fn budget_report_with(
     // 纯 transport 形态都带 `network:"masque"` ⇒ 统一按 streamSettings 计数；每条
     // 连接一条 CONNECT-IP 隧道（R15 shortcut），隧道 h2 send_buf 上界入硬账。
     let mut masque_endpoints = 0usize;
+    // masque inbound/outbound 各自计数（票 #248 RX 队列栈数：inbound 一入站一栈，
+    // outbound 每拨号会话一栈）。
+    let mut masque_inbounds = 0usize;
+    let mut masque_outbounds = 0usize;
     // TLS 终结端点数（bd p5m5m）：每 TLS 连接一份记录层缓冲，属**每连接派生面**
     // （装配期零连接）⇒ 只进 caps 栏，条数按预算余量反解。
     let mut tls_endpoints = 0usize;
@@ -520,6 +559,11 @@ pub fn budget_report_with(
             },
             Some(xray_common::net::transport::TransportProtocol::Masque) => {
                 masque_endpoints += 1;
+                if inbound {
+                    masque_inbounds += 1;
+                } else {
+                    masque_outbounds += 1;
+                }
             },
             _ => {},
         }
@@ -586,6 +630,28 @@ pub fn budget_report_with(
     let max_conns =
         xray_frame::budget::plan::set_effective_max_conns(plan.max_conns.min(conns_fit));
 
+    // ipstack RX 队列三界（票 #248 / bd m7lea）：常量单一事实源 = xray-frame ipstack
+    // （`MAX_RX_QUEUE_PACKETS` 包数 / `MAX_RX_QUEUE_BYTES` 单栈 / `MAX_RX_QUEUE_BYTES_GLOBAL`
+    // 进程级总账，禁复制值）。栈数：WireGuard 每 inbound/outbound 一栈；MASQUE inbound
+    // 每入站一栈（server 共享），outbound 每拨号会话一栈（上界 = 运行期连接数上限）。
+    // 进程级总账对全部栈共享 ⇒ 账面取 min(栈数 × 单栈上界, 进程总账)（瞬时上界，
+    // 进硬账可对账，超预算只 WARN 不拒启）。
+    let ipstack_stacks = wireguard_drivers
+        .saturating_add(masque_inbounds)
+        .saturating_add(masque_outbounds.saturating_mul(max_conns));
+    let rx_queue_booked = if ipstack_stacks == 0 {
+        0
+    } else {
+        ipstack_stacks.saturating_mul(MAX_RX_QUEUE_BYTES).min(MAX_RX_QUEUE_BYTES_GLOBAL)
+    };
+    // TUN 已建立连接上限（票 #178 / bd m7lea）：每 TUN inbound 一栈，established 上限
+    // × 单连接最坏字节（socket 收发 + relay 双向 duplex）——单一事实源 =
+    // xray-proxy-tun netstack。属瞬时上界（连接由远端建连推高），进硬账，只 WARN。
+    let tun_inbounds = built.inbounds.iter().filter(|i| i.entry.kind == "tun").count();
+    let tun_established_booked = tun_inbounds
+        .saturating_mul(TUN_MAX_ESTABLISHED_TCP)
+        .saturating_mul(TUN_ESTABLISHED_CONN_BOOKED_BYTES);
+
     // ── 3b) 瞬时上界入硬账（bd 2026-11-08 D-03 / security P2-2）──
     // 三项都**由远端/负载推高、装配期不可判定**，但真的会吃掉预算：
     // - xdns frag：每 xdns server 满表 41.2MiB（`frag_n` 由对端片数控制， security P2-2：旧状只进
@@ -629,7 +695,9 @@ pub fn budget_report_with(
             + frag_booked
             + quic_windows_booked
             + tuic_inbox_booked
-            + wireguard_queue_booked,
+            + wireguard_queue_booked
+            + rx_queue_booked
+            + tun_established_booked,
     ) / QUIC_CONN_RECEIVE_WINDOW_BOOKED_BYTES;
     let xdrive_h3_conns =
         if xdrive_h3_endpoints > 0 { max_conns.min(xdrive_h3_fit.max(1)) } else { 0 };
@@ -648,7 +716,9 @@ pub fn budget_report_with(
             + quic_windows_booked
             + tuic_inbox_booked
             + xdrive_windows_booked
-            + wireguard_queue_booked,
+            + wireguard_queue_booked
+            + rx_queue_booked
+            + tun_established_booked,
     ) / H2_MAX_SEND_BUF_PER_CONN_BYTES;
     let masque_tunnels = if masque_endpoints > 0 { max_conns.min(masque_fit.max(1)) } else { 0 };
     let masque_send_buf_booked = masque_tunnels * H2_MAX_SEND_BUF_PER_CONN_BYTES;
@@ -670,7 +740,9 @@ pub fn budget_report_with(
             + tuic_inbox_booked
             + xdrive_windows_booked
             + masque_send_buf_booked
-            + wireguard_queue_booked,
+            + wireguard_queue_booked
+            + rx_queue_booked
+            + tun_established_booked,
     ) / hysteria_per_conn.max(1);
     let hysteria_conns =
         if hysteria_endpoints > 0 { max_conns.min(hysteria_fit.max(1)) } else { 0 };
@@ -695,7 +767,9 @@ pub fn budget_report_with(
             + xdrive_windows_booked
             + masque_send_buf_booked
             + hysteria_conn_booked
-            + wireguard_queue_booked,
+            + wireguard_queue_booked
+            + rx_queue_booked
+            + tun_established_booked,
     ) / UDP_SESSION_RESIDENT_BYTES;
     // GH #597：本实例派生上限随预算报告返回（`BudgetReport.udp_sessions`），由启动期
     // 登记为实例预留；**不再**写进程级 last-writer 全局槽（第二个 Instance 的配置
@@ -708,6 +782,8 @@ pub fn budget_report_with(
         + xdrive_windows_booked
         + masque_send_buf_booked
         + wireguard_queue_booked
+        + rx_queue_booked
+        + tun_established_booked
         + hysteria_conn_booked;
     let steady_booked = fixed + explicit_udp_booked + conns * per_conn_pipe + udp_resident_booked;
     let projected = steady_booked + transient_booked;
@@ -841,6 +917,19 @@ pub fn budget_report_with(
                 "WireGuard readQueue 字节账：{wireguard_drivers} 个 driver × \
                  {READ_QUEUE_BYTES_CAP}B 字节上限（GH #242），超额突发由队列背压\
                  顶住（不丢包），但最坏滞留不受本档预算约束"
+            ));
+        }
+        if rx_queue_booked > 0 {
+            parts.push(format!(
+                "ipstack RX 队列：{ipstack_stacks} 栈 × 单栈 {MAX_RX_QUEUE_PACKETS} 包 / \
+                 {MAX_RX_QUEUE_BYTES}B 双硬界，进程级总账 {MAX_RX_QUEUE_BYTES_GLOBAL}B\
+                 （票 #248）；超限由入队丢弃并计数"
+            ));
+        }
+        if tun_established_booked > 0 {
+            parts.push(format!(
+                "TUN 已建立连接：{tun_inbounds} 个入站 × 上限 {TUN_MAX_ESTABLISHED_TCP} 条 × \
+                 {TUN_ESTABLISHED_CONN_BOOKED_BYTES}B/条（票 #178）；超限由准入闸拒连"
             ));
         }
         if hysteria_conns > 0 {
@@ -1178,6 +1267,20 @@ pub fn budget_report_with(
                  {READ_QUEUE_BYTES_CAP}B readQueue byte budget"
             ),
             wireguard_queue_booked,
+        ),
+        (
+            format!(
+                "{ipstack_stacks} ipstack RX queues x {MAX_RX_QUEUE_BYTES}B (cap \
+                 {MAX_RX_QUEUE_PACKETS} pkts/stack, global {MAX_RX_QUEUE_BYTES_GLOBAL}B)"
+            ),
+            rx_queue_booked,
+        ),
+        (
+            format!(
+                "{tun_inbounds} tun inbound established TCP x {TUN_MAX_ESTABLISHED_TCP} x \
+                 {TUN_ESTABLISHED_CONN_BOOKED_BYTES}B"
+            ),
+            tun_established_booked,
         ),
         (
             format!(
@@ -3774,6 +3877,10 @@ mod tests {
     /// UDP dispatch 会话三处的余量反解都必须先扣除它（与 hysteria 同口径）。
     #[test]
     fn wireguard_read_queue_is_deducted_from_xdrive_masque_and_udp_margins() {
+        // 用 large 档（512MiB 预算）：masque 端点的 RX 队列账面（票 #248，32MiB 级）
+        // 已能把 96MiB 档余量压到最小值，那里区分不出 wireguard 的扣除效应；
+        // 大档下余量有空间，wireguard 占用仍能压缩 xdrive/masque/udp 余量乘数。
+        let large_plan = xray_frame::budget::plan::MemoryPlan::from_available(16 * 1024 * MIB);
         let report_for = |wg_drivers: usize| {
             let mut built = xray_conf::BuiltConfig::default();
             built.inbounds.push(xdrive_inbound("xd-in", true));
@@ -3781,7 +3888,7 @@ mod tests {
             for i in 0..wg_drivers {
                 built.outbounds.push(wireguard_outbound(&format!("wg-out-{i}")));
             }
-            isolated_budget_report(&built, plan_96mb()).expect("report")
+            isolated_budget_report(&built, large_plan).expect("report")
         };
         let row =
             |report: &BudgetReport, needle: &str| -> usize { ledger_row(&report.hard, needle).1 };
@@ -3807,7 +3914,17 @@ mod tests {
                 .iter()
                 .find(|(n, _)| n.contains("wireguard drivers x"))
                 .map_or(0, |(_, b)| *b);
-            let base = fixed + explicit + conns_pipe + frag + quic + tuic + wg;
+            let rx = report
+                .hard
+                .iter()
+                .find(|(n, _)| n.contains("ipstack RX queues"))
+                .map_or(0, |(_, b)| *b);
+            let tun = report
+                .hard
+                .iter()
+                .find(|(n, _)| n.contains("tun inbound established TCP"))
+                .map_or(0, |(_, b)| *b);
+            let base = fixed + explicit + conns_pipe + frag + quic + tuic + wg + rx + tun;
             let xdrive = report
                 .hard
                 .iter()
@@ -3946,5 +4063,95 @@ mod tests {
                 report.caps
             );
         }
+    }
+
+    /// bd m7lea：RX 队列三界（票 #248）入硬账——登记值必须与实现常量守恒
+    /// （改任一实现常数即红），账面按配置派生。TUN 段独立成 target-gated 测试
+    /// （xray-proxy-tun 是 target-gated 依赖，macOS 无此 crate）。
+    #[test]
+    fn rx_queue_ledger_matches_impl() {
+        // 守恒：memory_budget 转出/引用的就是实现常数（禁副本漂移），值锚定。
+        assert_eq!(MAX_RX_QUEUE_PACKETS, xray_frame::ipstack::MAX_RX_QUEUE_PACKETS);
+        assert_eq!(MAX_RX_QUEUE_BYTES, xray_frame::ipstack::MAX_RX_QUEUE_BYTES);
+        assert_eq!(MAX_RX_QUEUE_BYTES_GLOBAL, xray_frame::ipstack::MAX_RX_QUEUE_BYTES_GLOBAL);
+        assert_eq!(MAX_RX_QUEUE_PACKETS, 1024, "RX 包数上界口径锚");
+        assert_eq!(MAX_RX_QUEUE_BYTES, 4 * 1024 * 1024, "单栈 RX 字节上界口径锚");
+        assert_eq!(MAX_RX_QUEUE_BYTES_GLOBAL, 32 * 1024 * 1024, "进程级 RX 总账口径锚");
+
+        let empty = isolated_budget_report(&xray_conf::BuiltConfig::default(), plan_96mb())
+            .expect("report");
+        assert_eq!(ledger_row(&empty.hard, "0 ipstack RX queues").1, 0);
+        assert_eq!(ledger_row(&empty.hard, "0 tun inbound established TCP").1, 0);
+
+        // WireGuard 每 endpoint 一栈：2 栈 × 4MiB = 8MiB（未触 32MiB 总账）。
+        let mut built = xray_conf::BuiltConfig::default();
+        built.outbounds.push(wireguard_outbound("wg-out-0"));
+        built.outbounds.push(wireguard_outbound("wg-out-1"));
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+        assert_eq!(ledger_row(&report.hard, "2 ipstack RX queues").1, 2 * MAX_RX_QUEUE_BYTES);
+        assert_eq!(
+            report.hard.iter().map(|(_, b)| b).sum::<usize>(),
+            report.projected,
+            "硬账逐项之和必须等于合计（RX 队列在账内）"
+        );
+        assert!(report.is_ok(), "{:?}", report.violations);
+
+        // 9 栈 × 4MiB > 32MiB 进程级总账 ⇒ 封顶在 MAX_RX_QUEUE_BYTES_GLOBAL。
+        let mut built = xray_conf::BuiltConfig::default();
+        for i in 0..9 {
+            built.outbounds.push(wireguard_outbound(&format!("wg-out-{i}")));
+        }
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+        assert_eq!(ledger_row(&report.hard, "9 ipstack RX queues").1, MAX_RX_QUEUE_BYTES_GLOBAL);
+        assert!(report.is_ok(), "{:?}", report.violations);
+    }
+
+    /// bd m7lea：TUN established 上限（票 #178）入硬账守恒 + 账面派生。TUN 平台
+    /// 专属（xray-proxy-tun target-gated；非 TUN 平台常量占位 0，行为=不记账）。
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "windows"
+    ))]
+    #[test]
+    fn tun_established_ledger_matches_impl() {
+        use xray_proxy_tun::netstack as tun;
+
+        assert_eq!(TUN_MAX_ESTABLISHED_TCP, tun::MAX_ESTABLISHED_TCP);
+        assert_eq!(TUN_MAX_ESTABLISHED_TCP, 512, "#178 TUN established 上限口径锚");
+        assert_eq!(TUN_ESTABLISHED_CONN_BOOKED_BYTES, tun::ESTABLISHED_CONN_BOOKED_BYTES);
+        assert_eq!(
+            TUN_ESTABLISHED_CONN_BOOKED_BYTES,
+            256 * 1024,
+            "单连接 2×64KiB socket + 2×64KiB duplex 口径锚"
+        );
+
+        // TUN inbound：#178 established 上限 × 单连接最坏字节入硬账，只 WARN 不拒启。
+        let mut built = xray_conf::BuiltConfig::default();
+        built.inbounds.push(BuiltInbound {
+            entry: BuiltEntry { kind: "tun".into(), data: b"{}".to_vec() },
+            tag: "tun-in".into(),
+            ports: Vec::new(),
+            listen: None,
+            stream_settings_json: None,
+            sniffing_json: None,
+        });
+        let report = isolated_budget_report(&built, plan_96mb()).expect("report");
+        assert_eq!(
+            ledger_row(&report.hard, "1 tun inbound established TCP").1,
+            TUN_MAX_ESTABLISHED_TCP * TUN_ESTABLISHED_CONN_BOOKED_BYTES
+        );
+        assert_eq!(report.hard.iter().map(|(_, b)| b).sum::<usize>(), report.projected);
+        assert!(
+            report.is_ok(),
+            "TUN established 账面超预算只 WARN 不拒启：{:?}",
+            report.violations
+        );
+        assert!(
+            report.degraded.as_deref().is_some_and(|d| d.contains("TUN 已建立连接")),
+            "必须 emit TUN 账面告警：{:?}",
+            report.degraded
+        );
     }
 }

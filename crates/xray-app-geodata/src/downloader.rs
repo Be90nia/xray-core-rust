@@ -26,6 +26,14 @@ use skeleton_infra::fx::{CancelSource, CancelToken};
 use tokio::runtime::{Handle, Runtime};
 use url::Url;
 use xray_common::platform::filesystem::validate_local_name;
+use xray_frame::reload::{CommitToken, PreparedApply, ReloadError, RetiredApply};
+use xray_geodata::{
+    loader::AssetOverrides,
+    matcher::{
+        domain::{DOMAIN_REG, PreparedDomainReload},
+        ip::{IP_REG, PreparedIpReload},
+    },
+};
 use xray_tls::{ConnInterface, btls_client::BtlsConn, fingerprint::Fingerprint};
 use xray_transport::connection::Connection;
 
@@ -225,37 +233,91 @@ pub fn reload_with_update_parallel(
     apply_staged_assets(reloader, staged)
 }
 
+/// 全局 geodata 更新事务串行化（单飞）：并发更新不得交错 prepare/publish，旧候选
+/// 也不能覆盖较新提交的世代（GH #739 stale-update 约束）。
+static RELOAD_TX_LOCK: std::sync::LazyLock<parking_lot::Mutex<()>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(()));
+
+/// 事务式更新编排：prepare（不可见候选）→ 文件 swap → 单次 publish → 文件 commit →
+/// post-commit retire（契约同 [`xray_frame::reload::ConfigReloadListener`]）。
+///
+/// 与旧 `swap_all -> reload -> commit/rollback` 的时序差异：旧流程先把 live runtime
+/// 改一半（如 IP 成功、域名失败）再回滚文件，会留下旧文件/新运行时混合态；新流程
+/// 先在 staged temp 上构建全部候选用 runtime 状态，失败零副作用，发布失败则候选
+/// abort + 文件事务回滚，旧代完整保持。
 fn apply_staged_assets<R: GeodataReloader + ?Sized>(
     reloader: &R,
     staged: Vec<Stage>,
 ) -> Result<(), GeodataError> {
-    // 无论后续 swap 成功与否，staged.temp 都已被 rename，不再是 temp。
-    // 仅在 swap 失败时清理 staged.temp 残留。
-    let tx = match swap_all(&staged) {
-        Ok(tx) => tx,
-        Err(e) => {
-            crate::error::at_error(&e);
+    let _serial = RELOAD_TX_LOCK.lock();
+    let target = staged
+        .first()
+        .map_or_else(|| "geodata assets".to_owned(), |s| s.target.display().to_string());
+    let token = CommitToken::new(target);
+
+    // 1) prepare：从 staged temp 构建不可见候选；失败时文件/runtime 都未动。
+    let mut prepared = match reloader.prepare_reload(&staged, token.clone()) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            crate::error::at_error(&err);
             clean(&staged);
-            return Err(e);
+            return Err(err);
         },
     };
 
-    match reloader.reload() {
-        Ok(()) => tx.commit().map_err(|e| {
-            let mapped = crate::swap::map_err(e);
+    // 2) 文件事务 swap（账本 Prepared，尚未 commit）：失败则失效候选并清理 temp。
+    let tx = match swap_all(&staged) {
+        Ok(tx) => tx,
+        Err(err) => {
+            let _ = token.invalidate();
+            prepared.abort();
+            crate::error::at_error(&err);
+            clean(&staged);
+            return Err(err);
+        },
+    };
+
+    // 3) 单次发布：失败 → 候选失效 + abort（旧运行时保持）+ 文件事务回滚。
+    let retired = match prepared.publish() {
+        Ok(retired) => retired,
+        Err(err) => {
+            let _ = token.invalidate();
+            prepared.abort();
+            let mapped = crate::swap::map_err(err);
             crate::error::at_error(&mapped);
-            mapped
-        }),
-        Err(reload_err) => {
-            crate::error::at_error(&reload_err);
-            // 回滚走 frame 唯一实现（每次回滚失败由 ReloadTx::rollback 内 error! 留痕）。
-            let rollback_err = tx.rollback(crate::swap::log());
-            match rollback_err {
-                Ok(()) => Err(reload_err),
-                Err(rb) => Err(GeodataError::Other(format!("{reload_err}; rollback: {rb}").into())),
-            }
+            return match tx.rollback(crate::swap::log()) {
+                Ok(()) => Err(mapped),
+                Err(rb) => Err(GeodataError::Other(format!("{mapped}; rollback: {rb}").into())),
+            };
+        },
+    };
+    drop(prepared);
+
+    // 4) 文件事务 commit；成功后旧代方才 retire（不提前释放）。
+    match tx.commit() {
+        Ok(()) => {
+            retired.retire();
+            Ok(())
+        },
+        Err(err) => {
+            let mapped = crate::swap::map_err(err);
+            crate::error::at_error(&mapped);
+            // 运行时已发布 ⇒ 新代权威（与 ConfigReloadListener 同语义）；文件已是新内容，
+            // 仅账本/清理失败。旧代仍走 post-commit retire。
+            retired.retire();
+            Err(mapped)
         },
     }
+}
+
+/// No-op 候选：`GeodataReloader::prepare_reload` 的默认/测试实现用。
+pub(crate) struct NoopPreparedApply;
+impl PreparedApply for NoopPreparedApply {
+    fn publish(&mut self) -> Result<RetiredApply, ReloadError> {
+        Ok(RetiredApply::noop())
+    }
+
+    fn abort(&mut self) {}
 }
 
 /// GeodataReloader trait：reload 重新加载已注册的 GeoIP/GeoSite 数据。
@@ -263,6 +325,21 @@ fn apply_staged_assets<R: GeodataReloader + ?Sized>(
 /// 对应 Go `reload()`：调用 `commongeodata.IPReg.Reload()` + `DomainReg.Reload()`。
 pub trait GeodataReloader: Send + Sync {
     fn reload(&self) -> Result<(), GeodataError>;
+
+    /// 事务契约：从 staged 资产（`Stage.temp` 是新内容，`target` 仍是旧内容）构建
+    /// **不可见**运行时候选；不得修改 live 状态。`token` 是唯一发布闸门。
+    ///
+    /// 默认实现显式拒绝：不支持事务候选的 reloader 不得静默退回非事务
+    /// `swap_all -> reload` 模式（防旧文件/新运行时混合态）。
+    fn prepare_reload(
+        &self,
+        _staged: &[Stage],
+        _token: CommitToken,
+    ) -> Result<Box<dyn PreparedApply>, GeodataError> {
+        Err(GeodataError::ReloadFailed(
+            "reloader does not support transactional staged apply".into(),
+        ))
+    }
 }
 
 /// Noop reloader：测试用。
@@ -270,6 +347,14 @@ pub struct NoopReloader;
 impl GeodataReloader for NoopReloader {
     fn reload(&self) -> Result<(), GeodataError> {
         Ok(())
+    }
+
+    fn prepare_reload(
+        &self,
+        _staged: &[Stage],
+        _token: CommitToken,
+    ) -> Result<Box<dyn PreparedApply>, GeodataError> {
+        Ok(Box::new(NoopPreparedApply))
     }
 }
 
@@ -1058,38 +1143,112 @@ pub fn reload_listener_count() -> usize {
 /// 未登记的派生状态仍靠 `RELOAD_LISTENERS`（bd 2bmns G-2）。
 pub struct ReloadBothRegistries;
 
+/// 事务式运行时候选：IP/域名两份预构建世代 + 监听方，发布点由 `CommitToken` 闸门
+/// 单次提交。prepare 阶段全部可失败构建已完成；publish 先在闸门内跑监听方（唯一
+/// 可失败步骤，失败时两个注册表都尚未切换），再做不可失败的指针替换。
+struct PreparedRegistryApply {
+    token: CommitToken,
+    ip: Option<PreparedIpReload>,
+    domain: Option<PreparedDomainReload>,
+    published: bool,
+}
+
+impl PreparedApply for PreparedRegistryApply {
+    fn publish(&mut self) -> Result<RetiredApply, ReloadError> {
+        let target = self.token.target().to_owned();
+        let (Some(ip), Some(domain)) = (self.ip.take(), self.domain.take()) else {
+            return Err(ReloadError::PublishFailed {
+                target,
+                reason: "candidate already published or aborted".into(),
+            });
+        };
+        let result = self.token.commit(move || {
+            // 监听方先跑（可失败）：失败时 IP/DOMAIN 注册表尚未切换，旧代完整保持。
+            let listeners: Vec<(u64, ReloadListener)> = RELOAD_LISTENERS.lock().clone();
+            for (idx, (_, listener)) in listeners.iter().enumerate() {
+                if let Err(e) = listener() {
+                    tracing::warn!(
+                        target: "xray_app_geodata",
+                        listener = idx,
+                        "geodata reload listener failed: {e}"
+                    );
+                    return Err(ReloadError::PublishFailed {
+                        target: format!("{target} listener#{idx}"),
+                        reason: e.to_string(),
+                    });
+                }
+            }
+            // 不可失败切换；旧快照进 receipt，等文件事务 commit 后才 retire。
+            let ip_receipt = IP_REG.publish_reload(ip);
+            let domain_receipt = DOMAIN_REG.publish_reload(domain);
+            Ok((ip_receipt, domain_receipt))
+        });
+        match result {
+            Ok((ip_receipt, domain_receipt)) => {
+                self.published = true;
+                Ok(RetiredApply::new(move || {
+                    drop(ip_receipt);
+                    drop(domain_receipt);
+                }))
+            },
+            Err(err) => Err(err),
+        }
+    }
+
+    fn abort(&mut self) {
+        if self.published {
+            return;
+        }
+        self.ip = None;
+        self.domain = None;
+    }
+}
+
 impl GeodataReloader for ReloadBothRegistries {
     fn reload(&self) -> Result<(), GeodataError> {
-        use xray_geodata::matcher::{domain::DOMAIN_REG, ip::IP_REG};
+        let _serial = RELOAD_TX_LOCK.lock();
+        let token = CommitToken::new("geodata reload");
+        let mut prepared = self.prepare_reload(&[], token.clone())?;
+        match prepared.publish() {
+            Ok(retired) => {
+                retired.retire();
+                Ok(())
+            },
+            Err(err) => {
+                let _ = token.invalidate();
+                prepared.abort();
+                Err(GeodataError::ReloadFailed(err.to_string()))
+            },
+        }
+    }
 
-        // IP 侧：真 reload——每个已登记 matcher 用**自己的 rules** 从新资产重建
-        //（bd hdgz9：旧 `reload_with(&[])` 是假成功标记，且 Go 无「同一份新规则
-        // 覆盖所有 matcher」语义）。任一条失败 ⇒ 整次热更失败（不半切）。
-        if let Err(e) = IP_REG.reload() {
+    fn prepare_reload(
+        &self,
+        staged: &[Stage],
+        token: CommitToken,
+    ) -> Result<Box<dyn PreparedApply>, GeodataError> {
+        // staged temp 覆盖表：候选构建读新内容，target 仍是旧内容（未 swap）。
+        let overrides: AssetOverrides =
+            Arc::new(staged.iter().map(|s| (s.target.clone(), s.temp.clone())).collect());
+
+        // IP 侧：每个已登记 matcher 用**自己的 rules** 从新资产重建（bd hdgz9）。
+        // 任一条失败 ⇒ 候选构建失败，live 状态零改动（不半切）。
+        let ip = IP_REG.prepare_reload_with_overrides(&overrides).map_err(|e| {
             tracing::warn!(target: "xray_app_geodata", "IP_REG.reload failed: {e}");
-            return Err(GeodataError::ReloadFailed(format!("IP_REG: {e}")));
-        }
-        // 域名侧：真 reload——每个已登记 matcher 用**自己的 pb 规则 + 资产目录**
-        // 重建（bd ochlx：旧 `reload_with(Vec::new())` 是假成功标记，Go 无「同一份
-        // 新规则覆盖所有 matcher」语义）。任一条失败 ⇒ 整次热更失败（不半切）。
-        if let Err(e) = DOMAIN_REG.reload() {
+            GeodataError::ReloadFailed(format!("IP_REG: {e}"))
+        })?;
+        // 域名侧：每个已登记 matcher 用**自己的 pb 规则 + 资产目录**重建（bd ochlx）。
+        let domain = DOMAIN_REG.prepare_reload_with_overrides(&overrides).map_err(|e| {
             tracing::warn!(target: "xray_app_geodata", "DOMAIN_REG.reload failed: {e}");
-            return Err(GeodataError::ReloadFailed(format!("DOMAIN_REG: {e}")));
-        }
-        // bd 2bmns G-2：真正的派生消费方（路由规则）由监听方自行从新 `.dat` 重新
-        // 派生。任一失败 → 整次热更失败。
-        let listeners: Vec<(u64, ReloadListener)> = RELOAD_LISTENERS.lock().clone();
-        for (idx, (_, listener)) in listeners.iter().enumerate() {
-            if let Err(e) = listener() {
-                tracing::warn!(
-                    target: "xray_app_geodata",
-                    listener = idx,
-                    "geodata reload listener failed: {e}"
-                );
-                return Err(GeodataError::ReloadFailed(format!("listener#{idx}: {e}")));
-            }
-        }
-        Ok(())
+            GeodataError::ReloadFailed(format!("DOMAIN_REG: {e}"))
+        })?;
+
+        Ok(Box::new(PreparedRegistryApply {
+            token,
+            ip: Some(ip),
+            domain: Some(domain),
+            published: false,
+        }))
     }
 }
 
@@ -1102,6 +1261,7 @@ mod tests {
     use std::io::Write;
 
     use parking_lot::Mutex;
+    use xray_geodata::matcher::domain::DomainMatcher;
 
     use super::*;
 
@@ -1261,6 +1421,14 @@ mod tests {
         fn reload(&self) -> Result<(), GeodataError> {
             Err(GeodataError::ReloadFailed("stub".into()))
         }
+
+        fn prepare_reload(
+            &self,
+            _staged: &[Stage],
+            _token: CommitToken,
+        ) -> Result<Box<dyn PreparedApply>, GeodataError> {
+            Err(GeodataError::ReloadFailed("stub".into()))
+        }
     }
 
     #[test]
@@ -1281,6 +1449,289 @@ mod tests {
     #[test]
     fn noop_reloader_returns_ok() {
         assert!(NoopReloader.reload().is_ok());
+    }
+
+    // ── 事务契约（bd yfiid）：prepare/publish/commit/retire 时序 ──
+
+    #[derive(Default)]
+    struct TxRuntime {
+        ip: Mutex<&'static str>,
+        domain: Mutex<&'static str>,
+        aborts: std::sync::atomic::AtomicUsize,
+        retired: std::sync::atomic::AtomicBool,
+        clean_at_retire: std::sync::atomic::AtomicBool,
+    }
+
+    impl TxRuntime {
+        fn state(&self) -> (&'static str, &'static str) {
+            (*self.ip.lock(), *self.domain.lock())
+        }
+    }
+
+    struct MidFailCandidate {
+        rt: Arc<TxRuntime>,
+        token: CommitToken,
+        old_ip: &'static str,
+        old_domain: &'static str,
+        aborted: bool,
+    }
+
+    impl PreparedApply for MidFailCandidate {
+        fn publish(&mut self) -> Result<RetiredApply, ReloadError> {
+            // 发布中段失败：先改了一个子组件（IP），再返回失败。
+            *self.rt.ip.lock() = "new-ip";
+            Err(ReloadError::PublishFailed {
+                target: self.token.target().to_owned(),
+                reason: "injected mid-publish".into(),
+            })
+        }
+
+        fn abort(&mut self) {
+            if self.aborted {
+                return;
+            }
+            self.aborted = true;
+            *self.rt.ip.lock() = self.old_ip;
+            *self.rt.domain.lock() = self.old_domain;
+            self.rt.aborts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct MidFailReloader {
+        rt: Arc<TxRuntime>,
+    }
+
+    impl GeodataReloader for MidFailReloader {
+        fn reload(&self) -> Result<(), GeodataError> {
+            Err(GeodataError::ReloadFailed("unexpected non-transactional reload".into()))
+        }
+
+        fn prepare_reload(
+            &self,
+            _staged: &[Stage],
+            token: CommitToken,
+        ) -> Result<Box<dyn PreparedApply>, GeodataError> {
+            let (old_ip, old_domain) = self.rt.state();
+            Ok(Box::new(MidFailCandidate {
+                rt: Arc::clone(&self.rt),
+                token,
+                old_ip,
+                old_domain,
+                aborted: false,
+            }))
+        }
+    }
+
+    /// 发布中段失败：候选 abort 恢复旧运行时、文件事务回滚旧文件、无混合态/无残留。
+    #[test]
+    fn staged_apply_mid_publish_failure_rolls_back_runtime_and_file() {
+        let dir = unique_dir("tx_mid_fail");
+        let target = dir.join("a.dat");
+        std::fs::write(&target, "original").unwrap();
+
+        let rt = Arc::new(TxRuntime::default());
+        *rt.ip.lock() = "old-ip";
+        *rt.domain.lock() = "old-domain";
+        let reloader = MidFailReloader { rt: Arc::clone(&rt) };
+        let dl = StubDownloader::new(dir.clone());
+        let assets = vec![GeodataAsset { url: "u1".into(), file: "a.dat".into() }];
+
+        let err = reload_with_update(&dl, &reloader, &assets).unwrap_err();
+        assert!(err.to_string().contains("injected mid-publish"), "err: {err}");
+        assert_eq!(rt.state(), ("old-ip", "old-domain"), "旧代完整保持，无新旧混合态");
+        assert_eq!(rt.aborts.load(std::sync::atomic::Ordering::SeqCst), 1, "候选 abort 恰一次");
+        assert!(!rt.retired.load(std::sync::atomic::Ordering::SeqCst), "失败不得 retire");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original", "文件回滚旧代");
+        assert_eq!(dir_names(&dir), vec!["a.dat"], "无 temp/backup/journal 残留");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct OkCandidate {
+        rt: Arc<TxRuntime>,
+        dir: PathBuf,
+    }
+
+    impl PreparedApply for OkCandidate {
+        fn publish(&mut self) -> Result<RetiredApply, ReloadError> {
+            *self.rt.ip.lock() = "new-ip";
+            *self.rt.domain.lock() = "new-domain";
+            let rt = Arc::clone(&self.rt);
+            let dir = self.dir.clone();
+            Ok(RetiredApply::new(move || {
+                // retire 必须在文件事务 commit 之后：此时账本/backup 已清理。
+                let artifacts = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".xray-frame."))
+                    .count();
+                rt.clean_at_retire.store(artifacts == 0, std::sync::atomic::Ordering::SeqCst);
+                rt.retired.store(true, std::sync::atomic::Ordering::SeqCst);
+            }))
+        }
+
+        fn abort(&mut self) {
+            self.rt.aborts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct OkReloader {
+        rt: Arc<TxRuntime>,
+        dir: PathBuf,
+    }
+
+    impl GeodataReloader for OkReloader {
+        fn reload(&self) -> Result<(), GeodataError> {
+            Err(GeodataError::ReloadFailed("unexpected non-transactional reload".into()))
+        }
+
+        fn prepare_reload(
+            &self,
+            _staged: &[Stage],
+            _token: CommitToken,
+        ) -> Result<Box<dyn PreparedApply>, GeodataError> {
+            Ok(Box::new(OkCandidate { rt: Arc::clone(&self.rt), dir: self.dir.clone() }))
+        }
+    }
+
+    /// 正常路径：新代发布生效、无 abort、旧代 retire 发生在 commit 之后。
+    #[test]
+    fn staged_apply_success_retires_after_file_commit() {
+        let dir = unique_dir("tx_ok");
+        let target = dir.join("a.dat");
+        std::fs::write(&target, "original").unwrap();
+
+        let rt = Arc::new(TxRuntime::default());
+        *rt.ip.lock() = "old-ip";
+        *rt.domain.lock() = "old-domain";
+        let reloader = OkReloader { rt: Arc::clone(&rt), dir: dir.clone() };
+        let dl = StubDownloader::new(dir.clone());
+        let assets = vec![GeodataAsset { url: "u1".into(), file: "a.dat".into() }];
+
+        reload_with_update(&dl, &reloader, &assets).unwrap();
+        assert_eq!(rt.state(), ("new-ip", "new-domain"), "发布后新代生效");
+        assert_eq!(rt.aborts.load(std::sync::atomic::Ordering::SeqCst), 0, "成功不 abort");
+        assert!(rt.retired.load(std::sync::atomic::Ordering::SeqCst), "旧代已 retire");
+        assert!(
+            rt.clean_at_retire.load(std::sync::atomic::Ordering::SeqCst),
+            "retire 必须晚于文件 commit（此时账本/backup 已清理）"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"\x12\x01\x00data");
+        assert_eq!(dir_names(&dir), vec!["a.dat"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── 生产 ReloadBothRegistries 事务测试（全局注册表，串行隔离）──
+
+    static PROD_TX_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn geosite_dat(domains: &[&str]) -> Vec<u8> {
+        use prost::Message;
+        use xray_geodata::pb::{Domain, GeoSite, GeoSiteList};
+        let hot = GeoSite {
+            code: "HOT".into(),
+            domain: domains
+                .iter()
+                .map(|d| Domain { r#type: 3, value: (*d).into(), attribute: vec![] })
+                .collect(),
+        };
+        GeoSiteList { entry: vec![hot] }.encode_to_vec()
+    }
+
+    fn hot_domain_rule() -> xray_geodata::pb::DomainRule {
+        use xray_geodata::pb::{DomainRule, GeoSiteRule, domain_rule::Value};
+        DomainRule {
+            value: Some(Value::Geosite(GeoSiteRule {
+                file: "geosite.dat".into(),
+                code: "HOT".into(),
+                attrs: String::new(),
+            })),
+        }
+    }
+
+    fn staged_geosite(dir: &Path, bytes: &[u8]) -> Stage {
+        let target = dir.join("geosite.dat");
+        let (file, temp) = crate::swap::temp_file(&target, ".tmp").unwrap();
+        drop(file);
+        std::fs::write(&temp, bytes).unwrap();
+        Stage { target, temp }
+    }
+
+    /// 正常路径：staged temp 构建候选 → 发布 → 新资产在既有 matcher 上生效。
+    #[test]
+    fn production_staged_reload_publishes_new_assets() {
+        let _guard = PROD_TX_TEST_LOCK.lock();
+        let dir = unique_dir("prod_ok");
+        std::fs::write(dir.join("geosite.dat"), geosite_dat(&["old.example"])).unwrap();
+        let matcher = DOMAIN_REG.build_domain_matcher_in(&[hot_domain_rule()], &dir).unwrap();
+        assert!(matcher.match_any("old.example"));
+        assert!(!matcher.match_any("new.example"));
+
+        let stage = staged_geosite(&dir, &geosite_dat(&["old.example", "new.example"]));
+        apply_staged_assets(&ReloadBothRegistries, vec![stage]).unwrap();
+
+        assert!(matcher.match_any("new.example"), "发布后新资产生效");
+        assert!(matcher.match_any("old.example"), "旧域名仍命中");
+        assert_eq!(
+            std::fs::read(dir.join("geosite.dat")).unwrap(),
+            geosite_dat(&["old.example", "new.example"])
+        );
+        assert_eq!(dir_names(&dir), vec!["geosite.dat"], "commit 后无事务残留");
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 发布中段失败（注册监听方失败）：旧代继续服务、文件回滚、无混合态。
+    #[test]
+    fn production_staged_reload_listener_failure_keeps_old_generation() {
+        let _guard = PROD_TX_TEST_LOCK.lock();
+        let dir = unique_dir("prod_listener_fail");
+        let old_bytes = geosite_dat(&["old.example"]);
+        std::fs::write(dir.join("geosite.dat"), &old_bytes).unwrap();
+        let matcher = DOMAIN_REG.build_domain_matcher_in(&[hot_domain_rule()], &dir).unwrap();
+        assert!(matcher.match_any("old.example"));
+
+        let stage = staged_geosite(&dir, &geosite_dat(&["old.example", "new.example"]));
+        let listener_guard = register_reload_listener(Arc::new(|| {
+            Err(GeodataError::ReloadFailed("injected listener failure".into()))
+        }));
+        let err = apply_staged_assets(&ReloadBothRegistries, vec![stage]).unwrap_err();
+        drop(listener_guard);
+
+        assert!(err.to_string().contains("injected listener failure"), "err: {err}");
+        assert!(matcher.match_any("old.example"), "旧域名仍命中");
+        assert!(!matcher.match_any("new.example"), "失败后不得留下新旧混合态");
+        assert_eq!(std::fs::read(dir.join("geosite.dat")).unwrap(), old_bytes, "文件回滚旧代");
+        assert_eq!(dir_names(&dir), vec!["geosite.dat"], "回滚后无事务残留");
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// prepare 阶段失败（staged 资产损坏）在 swap 前拒绝：文件与旧代都原封不动。
+    #[test]
+    fn production_staged_reload_invalid_asset_fails_before_swap() {
+        let _guard = PROD_TX_TEST_LOCK.lock();
+        let dir = unique_dir("prod_bad_asset");
+        let old_bytes = geosite_dat(&["old.example"]);
+        std::fs::write(dir.join("geosite.dat"), &old_bytes).unwrap();
+        let matcher = DOMAIN_REG.build_domain_matcher_in(&[hot_domain_rule()], &dir).unwrap();
+
+        let stage = staged_geosite(&dir, &[0xff, 0xff, 0xff, 0xff]);
+        let err = apply_staged_assets(&ReloadBothRegistries, vec![stage]).unwrap_err();
+        assert!(matches!(err, GeodataError::ReloadFailed(_)), "err: {err}");
+        assert!(matcher.match_any("old.example"));
+        assert_eq!(std::fs::read(dir.join("geosite.dat")).unwrap(), old_bytes, "未 swap 文件");
+        assert_eq!(dir_names(&dir), vec!["geosite.dat"], "失败 prepare 清理 temp");
+        drop(matcher);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn parsed(url: &str) -> ParsedUrl {

@@ -24,10 +24,7 @@ use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 use xray_app_dispatcher::{DispatchHandler, UdpDispatchSession};
 use xray_common::net::{address::Address as XAddress, destination::Destination, port::Port};
-use xray_frame::{
-    LogFacade,
-    scope::{ComponentScope, ScopeRef},
-};
+use xray_frame::{LogFacade, scope::ComponentScope};
 
 use crate::{
     error::{Result, TuicError},
@@ -73,7 +70,7 @@ pub struct TuicMockServer {
     accepted: Arc<std::sync::atomic::AtomicUsize>,
     /// 收到的 `Authenticate` 帧计数（**含二次认证**——协议误用须可观测，GH #24）。
     auth_count: Arc<std::sync::atomic::AtomicUsize>,
-    /// 组件自有账本（component 域，bd 34nb2）：accept/per-conn/per-flow/UDP 会话
+    /// 组件内自持托管 scope（B6，bd t975）：accept/per-conn/per-flow/UDP 会话
     /// 任务统一经此 spawn；scope 随 server 释放兜底 abort，不接 close。
     fx: ComponentScope,
     /// UDP assoc 会话准入预算（bd y7z1v）：跨本 server 全部连接共享一本账。
@@ -140,7 +137,7 @@ impl TuicMockServer {
                 cert_der: tls.cert_der.clone(),
                 accepted: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 auth_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                fx: ComponentScope::new("tuic-mock"),
+                fx: ComponentScope::new("xray_proxy_tuic::mock-server"),
                 assoc_budget: Arc::new(UdpAssocBudget::for_component()),
             },
             tls.cert_der,
@@ -184,8 +181,9 @@ impl TuicMockServer {
         let identities = self.identities.clone();
         let accepted = Arc::clone(&self.accepted);
         let auth_count = Arc::clone(&self.auth_count);
-        // per-conn 任务归 component 域（ScopeRef 弱句柄，不持 owner 强引用）。
-        let conns = self.fx.downgrade();
+        // B6（bd t975）：per-conn 任务经组件自持 scope 托管（接收者与被捕获
+        // 绑定分离，规避 E0505；scope 随 server 释放兜底 abort）。
+        let fx = self.fx.clone();
         let budget = Arc::clone(&self.assoc_budget);
         loop {
             let incoming = self.endpoint.accept().await;
@@ -195,12 +193,12 @@ impl TuicMockServer {
             accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let ids = identities.clone();
             let auth_count = Arc::clone(&auth_count);
-            let conns_task = conns.clone();
+            let fx_task = fx.clone();
             let budget = Arc::clone(&budget);
-            if conns
+            if fx
                 .spawn(async move {
                     if let Err(e) =
-                        handle_connection(incoming, &ids, &auth_count, &conns_task, &budget).await
+                        handle_connection(incoming, &ids, &auth_count, &fx_task, &budget).await
                     {
                         SERVER_LOG.warn(format!("tuic mock server connection error: {e:?}"));
                     }
@@ -218,7 +216,7 @@ async fn handle_connection(
     incoming: quinn::Incoming,
     identities: &[(Uuid, String)],
     auth_count: &std::sync::atomic::AtomicUsize,
-    conns: &ScopeRef,
+    fx: &ComponentScope,
     assoc_budget: &Arc<UdpAssocBudget>,
 ) -> Result<()> {
     let conn = incoming.await?;
@@ -255,7 +253,7 @@ async fn handle_connection(
     // accept_bi + accept_uni + read_datagram 三路循环（bd 8hb + 7ry/1ur）：
     // Heartbeat/Dissociate 走 uni stream；UDP 包可走 bi-stream（quic 模式）
     // 或 QUIC DATAGRAM（native 模式，spec：datagram 承载完整 Packet 命令帧）。
-    let mut udp_table = UdpAssocTable::new(None, conns.clone(), Arc::clone(assoc_budget));
+    let mut udp_table = UdpAssocTable::new(None, fx.clone(), Arc::clone(assoc_budget));
     loop {
         tokio::select! {
             bi = conn.accept_bi() => {
@@ -264,7 +262,7 @@ async fn handle_connection(
                     Err(quinn::ConnectionError::ApplicationClosed(_)) => break,
                     Err(e) => return Err(e.into()),
                 };
-                handle_bi_frame(send_bi, recv_bi, conns).await;
+                handle_bi_frame(send_bi, recv_bi, fx).await;
             }
             uni = conn.accept_uni() => {
                 let uni = match uni {
@@ -312,7 +310,11 @@ fn handle_datagram(dg: &bytes::Bytes, conn: &quinn::Connection, table: &mut UdpA
 /// 处理一条 bi stream：读 Connect 帧并 spawn relay。
 ///
 /// spec：bi stream 只承载 Connect（Packet 走 uni/datagram，票 d1zr）。
-async fn handle_bi_frame(send_bi: quinn::SendStream, recv_bi: quinn::RecvStream, conns: &ScopeRef) {
+async fn handle_bi_frame(
+    send_bi: quinn::SendStream,
+    recv_bi: quinn::RecvStream,
+    fx: &ComponentScope,
+) {
     // bd irtg9：同 [`handle_incoming_uni`]——本函数在 connection 级 select! 的 arm body
     // 内联 await，Connect 帧读必须有硬超时，否则半开 bi 流冻结整连接。
     let frame = match tokio::time::timeout(FRAME_READ_TIMEOUT, read_frame_from_recv(recv_bi, 256))
@@ -332,8 +334,9 @@ async fn handle_bi_frame(send_bi: quinn::SendStream, recv_bi: quinn::RecvStream,
                 SERVER_LOG.warn(format!("tuic server: addr not ip literal: {addr:?}"));
                 return;
             };
-            // per-flow relay 任务归 component 域（ScopeRef 弱句柄）。
-            let _ = conns.spawn(async move {
+            // B6（bd t975）：per-flow relay 任务经组件自持 scope 托管。
+            // 每 relay spawn 前先收割（bd 86i4h 阶段2）：条目不随流数增长。
+            let _ = fx.spawn(async move {
                 if let Err(e) = relay_to_tcp(target, send_bi, recv_bi, initial_bytes).await {
                     SERVER_LOG.debug(format!("tuic relay {target}: {e:?}"));
                 }
@@ -718,8 +721,8 @@ pub(crate) struct UdpAssocTable {
     sessions: HashMap<u16, tokio::sync::mpsc::Sender<UdpAssocItem>>,
     /// per-assoc 分片重组器 + 最近活动时刻（bd 2x5 分片实装；bd 039nq 加上界 + TTL）。
     frags: HashMap<u16, (crate::protocol::FragmentAssembler, std::time::Instant)>,
-    /// 组件账本弱句柄（bd 34nb2）：per-assoc 会话任务经 component 域 spawn。
-    fx: ScopeRef,
+    /// 组件自持托管 scope（B6，bd t975）：per-assoc 会话任务经此 spawn。
+    fx: ComponentScope,
     /// 会话准入预算（bd y7z1v）：单连接上限 + 跨连接聚合在途数。
     budget: Arc<UdpAssocBudget>,
     /// 建派发会话失败计数（bd 8yx63）：跨**本连接**全部 assoc 任务共享——建链
@@ -731,7 +734,7 @@ pub(crate) struct UdpAssocTable {
 impl UdpAssocTable {
     pub(crate) fn new(
         dispatcher: Option<Arc<dyn DispatchHandler>>,
-        fx: ScopeRef,
+        fx: ComponentScope,
         budget: Arc<UdpAssocBudget>,
     ) -> Self {
         Self {
@@ -857,7 +860,7 @@ impl UdpAssocTable {
             // 每 assoc spawn 前先收割（bd 86i4h 阶段2）：条目不随 assoc 数增长。
             // bd y7z1v：聚合许可随任务存续（future 终局即 Drop 归还）。
             let task = udp_assoc_task(assoc_id, dispatcher, rx, failures);
-            // 拒发（限频留痕 + 计数）：许可/任务随 future 丢弃回收，不入表。
+            // 拒发（bd 4l6c6）：计数 + 留痕；许可/任务随 future 丢弃回收，不入表。
             if self
                 .fx
                 .spawn(async move {
@@ -1271,12 +1274,6 @@ mod udp_assoc_tests {
         inbound.start().await.expect("inbound start");
         let server_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), inbound.port());
         let cert_der = inbound.cert_der().expect("cert after start");
-        // ComponentScope 的 owner 归 handler：测试 helper 需保活 handler 直到测试结束
-        // （生产路径由 serve future 的 Arc<TuicInboundHandler> 保活）。
-        let _keep = xray_common::testing::spawn("tuic-inbound-keepalive", async move {
-            let _inbound = inbound;
-            std::future::pending::<()>().await;
-        });
         tokio::time::timeout(
             Duration::from_secs(10),
             TuicClient::connect(
@@ -1680,8 +1677,8 @@ mod udp_assoc_budget_tests {
     use super::{UdpAssocBudget, UdpAssocReject, UdpAssocTable};
 
     fn table(budget: &Arc<UdpAssocBudget>) -> (UdpAssocTable, ComponentScope) {
-        let scope = ComponentScope::new("tuic-udp-test");
-        (UdpAssocTable::new(None, scope.downgrade(), Arc::clone(budget)), scope)
+        let fx = ComponentScope::new("tuic-udp-assoc-test");
+        (UdpAssocTable::new(None, fx.clone(), Arc::clone(budget)), fx)
     }
 
     /// 准入一个 assoc（等价 `route_packet` 的成功分支，含发布进表）。
@@ -1704,9 +1701,9 @@ mod udp_assoc_budget_tests {
     #[tokio::test]
     async fn closed_scope_spawn_rejection_is_typed_and_does_not_panic() {
         let budget = Arc::new(UdpAssocBudget::new(4, 16));
-        let scope = ComponentScope::new("tuic-udp-test");
-        scope.close_gate();
-        let mut t = UdpAssocTable::new(None, scope.downgrade(), budget);
+        let fx = ComponentScope::new("tuic-udp-assoc-test");
+        fx.close_gate();
+        let mut t = UdpAssocTable::new(None, fx, budget);
         assert_eq!(admit(&mut t, 1), Err(UdpAssocReject::SpawnRejected));
         assert!(t.sessions.is_empty(), "拒发不得发布会话");
     }
@@ -1781,15 +1778,15 @@ mod udp_assoc_budget_tests {
     #[tokio::test]
     async fn dropped_table_releases_permits_and_tasks() {
         let budget = Arc::new(UdpAssocBudget::new(8, 16));
-        let scope = ComponentScope::new("tuic-udp-test");
+        let fx = ComponentScope::new("tuic-udp-assoc-test");
         {
-            let mut t = UdpAssocTable::new(None, scope.downgrade(), Arc::clone(&budget));
+            let mut t = UdpAssocTable::new(None, fx.clone(), Arc::clone(&budget));
             for id in 0..4u16 {
                 admit(&mut t, id).expect("under cap");
             }
             assert_eq!(budget.live(), 4);
-            assert!(scope.in_flight() >= 4, "每个会话必须有一条托管任务");
+            assert!(fx.in_flight() >= 4, "每个会话必须有一条托管任务");
         }
-        wait_until(|| budget.live() == 0 && scope.in_flight() == 0).await;
+        wait_until(|| budget.live() == 0 && fx.in_flight() == 0).await;
     }
 }

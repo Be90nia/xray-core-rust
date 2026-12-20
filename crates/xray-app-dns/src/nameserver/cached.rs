@@ -514,28 +514,22 @@ pub fn pull<S: CachedNameserver + 'static>(
     let server_name = cache.name.clone();
     let spawned = fx.map(|fx| {
         let task_fqdn = fqdn.clone();
-        // 每次刷新 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计刷新数增长。
-        xray_frame::compat::spawn_reaping(
-            &fx,
-            &xray_frame::compat::log(),
-            "dns serveStale refresh",
-            async move {
-                // 许可生命周期 = 本次刷新任务：任务结束（超时/完成）即释放。
-                let _permit = permit;
-                let _ =
-                    tokio::time::timeout(PULL_TIMEOUT, fetch(server.as_ref(), &task_fqdn, option))
-                        .await;
-            },
-        )
+        fx.spawn(async move {
+            // 许可生命周期 = 本次刷新任务：任务结束（超时/完成）即释放。
+            let _permit = permit;
+            let _ = tokio::time::timeout(PULL_TIMEOUT, fetch(server.as_ref(), &task_fqdn, option))
+                .await;
+        })
     });
     match spawned {
         Some(Ok(_)) => {},
-        Some(Err(_)) => {
+        Some(Err(err)) => {
             tracing::warn!(
                 target: "xray.dns",
                 server = %server_name,
                 fqdn = %fqdn,
-                "dns serveStale pull dropped: fx scope closed"
+                error = %err,
+                "dns serveStale pull dropped: fx scope rejected"
             );
         },
         None => {
@@ -575,6 +569,8 @@ mod tests {
         reason = "713x6：测试计时不得改语义（契约）——测试取时/等待窗口保持原语义，时钟禁令只约束生产路径"
     )]
     use std::{net::Ipv4Addr, time::Duration};
+
+    use xray_frame::scope::ComponentScope;
 
     use super::*;
     use crate::dnscommon::ip_record;
@@ -753,7 +749,7 @@ mod tests {
         // serve_stale = true。
         let cache = Arc::new(CacheController::new("test", false, true, 0, 0));
         // P1-11：pull 经实例 scope 托管 spawn——测试注单等价实例 start。
-        cache.attach_scope(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        cache.attach_scope(&ComponentScope::new("dns-cached-test"));
         // 预置已过期记录（expire = now - 30s）。
         let expired = ip_record(
             1,
@@ -1007,9 +1003,9 @@ mod tests {
         assert!(cache.fx_scope().is_none(), "unattached scope must stay unattached");
 
         // 已关闭：拒新，in_flight 不增。
-        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx = ComponentScope::new("dns-cached-test");
         cache.attach_scope(&fx);
-        fx.close();
+        fx.close_gate();
         let server = Arc::new(HangServer {
             cache: cache.clone(),
             hang: std::sync::atomic::AtomicBool::new(true),
@@ -1024,7 +1020,7 @@ mod tests {
 
         // 开放 scope：pull 任务入集；排空后在途归零。
         let cache2 = Arc::new(CacheController::new("probe2", false, true, 30, 0));
-        let fx_open = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx_open = ComponentScope::new("dns-cached-test");
         cache2.attach_scope(&fx_open);
         // 许可先取（cache2 随后被移进 server）。
         let permit = cache2.begin_stale_refresh("stale.com.");
@@ -1032,8 +1028,8 @@ mod tests {
             Arc::new(HangServer { cache: cache2, hang: std::sync::atomic::AtomicBool::new(true) });
         pull(server2, "stale.com.".to_string(), v4_only_option(), permit);
         assert_eq!(fx_open.in_flight(), 1, "open scope must host the pull task");
-        let _ = fx_open.shutdown().await; // 测试收尾：让渡 panic 报告
-        fx_open.expect_body_idle();
+        let _ = fx_open.drain(Duration::from_secs(5)).await;
+        assert_eq!(fx_open.in_flight(), 0, "drain must zero in-flight tasks");
     }
 
     /// 可控挂起的 Server：`hang=true` 时 send_query 循环等待，false 时返回成功。
@@ -1168,7 +1164,7 @@ mod tests {
 
         let cache = Arc::new(CacheController::new("test", false, true, 0, 0));
         // P1-11：pull 经实例 scope 托管 spawn——测试注单等价实例 start。
-        cache.attach_scope(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        cache.attach_scope(&ComponentScope::new("dns-cached-test"));
         let expired = ip_record(
             1,
             vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))],

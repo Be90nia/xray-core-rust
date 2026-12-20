@@ -18,8 +18,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use skeleton_infra::fx::FxScope;
 use tokio::sync::{Mutex, mpsc};
+use xray_frame::scope::ComponentScope;
 
 use super::{
     Config, UdpIo,
@@ -111,7 +111,7 @@ pub(crate) struct XdnsConnServer {
     // fx 仅经 drop glue 生效（JoinSet 兜底 abort），生产无显式读点——同 uot/TcpWorker
     // 先例；单测读 `in_flight()` 验「进集」与否。
     #[allow(dead_code)]
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl XdnsConnServer {
@@ -158,7 +158,7 @@ impl XdnsConnServer {
             state: Arc::clone(&state),
             closed: Arc::clone(&closed),
             read_rx: Mutex::new(read_rx),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_transport::finalmask::xdns-server"),
         };
 
         // 三个数据面泵走**记账托管**（bd ej1nn）：`spawn_detached` 的返回句柄
@@ -166,45 +166,17 @@ impl XdnsConnServer {
         // drop 后 recv 泵继续阻塞在 recv_from 上、持有 `Arc<dyn UdpIo>` ⇒ fd 不
         // 释放且该 socket 继续收包应答。进 JoinSet 后 `FxScope` drop ⇒ JoinSet
         // drop ⇒ abort 全组（udf 语义，实现事实），「scope 随 conn drop 兜底 abort」才成立。
-        if xray_frame::compat::spawn_tracked_graceful(
-            &this.fx,
-            &crate::LOG,
-            "xdns server recv",
-            recv_loop(state.clone(), closed.clone()),
-        )
-        .is_none()
-        {
+        if this.fx.spawn(recv_loop(state.clone(), closed.clone())).is_err() {
             return Err(io::Error::other("xdns server recv spawn rejected"));
         }
-        if xray_frame::compat::spawn_tracked_graceful(
-            &this.fx,
-            &crate::LOG,
-            "xdns server send",
-            send_loop(state.clone(), rec_rx, closed.clone()),
-        )
-        .is_none()
-        {
+        if this.fx.spawn(send_loop(state.clone(), rec_rx, closed.clone())).is_err() {
             return Err(io::Error::other("xdns server send spawn rejected"));
         }
-        if xray_frame::compat::spawn_tracked_graceful(
-            &this.fx,
-            &crate::LOG,
-            "xdns server dr",
-            dr_loop(state.clone(), dr_rx, closed.clone()),
-        )
-        .is_none()
-        {
+        if this.fx.spawn(dr_loop(state.clone(), dr_rx, closed.clone())).is_err() {
             return Err(io::Error::other("xdns server dr spawn rejected"));
         }
         // maintain_loop 同属托管集（长寿单条）。
-        if xray_frame::compat::spawn_tracked_graceful(
-            &this.fx,
-            &crate::LOG,
-            "xdns server maintain",
-            maintain_loop(frag, send_mgr, closed),
-        )
-        .is_none()
-        {
+        if this.fx.spawn(maintain_loop(frag, send_mgr, closed)).is_err() {
             return Err(io::Error::other("xdns server maintain spawn rejected"));
         }
 

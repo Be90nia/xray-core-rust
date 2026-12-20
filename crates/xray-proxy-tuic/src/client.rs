@@ -33,9 +33,9 @@ use std::{
 };
 
 use bytes::{BufMut, BytesMut};
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::Spawned;
 use uuid::Uuid;
-use xray_frame::LogFacade;
+use xray_frame::{LogFacade, scope::ComponentScope};
 
 use crate::{
     error::{Result, TuicError},
@@ -189,7 +189,7 @@ pub struct TuicClient {
     dgram_inbox: crate::udp::DgramInbox,
     /// 组件内自持托管 scope（B6，bd t975）：心跳等后台任务经此 spawn——
     /// 生命周期记账 + client 释放兜底 abort；不接 close，闸关不可达。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 /// TUIC TCP relay 流（双向，分两半）。
@@ -310,7 +310,7 @@ impl TuicClient {
             password: password.to_string(),
             router,
             dgram_inbox: crate::udp::DgramInbox::default(),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_proxy_tuic::client"),
         })
     }
 
@@ -423,11 +423,8 @@ impl TuicClient {
     /// runtime，bd 4l6c6）已计数+留痕并回 `None`（心跳不启动、不 panic）。
     pub fn start_heartbeat(self: &Arc<Self>, period: std::time::Duration) -> Option<Spawned<()>> {
         let client = Arc::clone(self);
-        xray_frame::compat::spawn_tracked_graceful(
-            &self.fx,
-            &CLIENT_LOG,
-            "tuic heartbeat",
-            async move {
+        self.fx
+            .spawn(async move {
                 loop {
                     tokio::time::sleep(period).await;
                     if let Err(e) = client.heartbeat().await {
@@ -435,8 +432,8 @@ impl TuicClient {
                         break;
                     }
                 }
-            },
-        )
+            })
+            .ok()
     }
 
     /// 关闭共享池连接并从池中摘除（GH #25 共享关闭语义）。

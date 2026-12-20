@@ -23,14 +23,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use skeleton_infra::fx::FxScope;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use xray_app_dispatcher::{default::DialFn, udp_session::XudpWireConn};
 use xray_common::{
     net::{address::Address, destination::Destination, network::Network, port::Port},
     uuid::UUID,
 };
-use xray_frame::{LogFacade, deadline::Budget};
+use xray_frame::{LogFacade, deadline::Budget, scope::ComponentScope};
 use xray_transport::{
     connection::Connection,
     dialer::{StreamSettings, dial},
@@ -271,11 +270,11 @@ impl PreConns {
 /// testpre 预拨号 worker（对应 Go `initpre.Do` 起的 `testpre` 个 goroutine）：
 /// 循环拨服务器 → 入池（池满阻塞等消费腾位，空闲零新拨号）→ sleep 200ms
 /// （Go TODO: customize & randomize）。拨号失败记日志重试（Go LogWarning +
-/// continue）。任务归调用方传入的 [`FxScope`] 托管（B6，bd t975：scope 由
+/// continue）。任务归调用方传入的 [`ComponentScope`] 托管（B6，bd t975：scope 由
 /// dial 闭包自持、与 handler 同生命周期；闭包释放即 abort 在途拨号收摊，
 /// 语义对齐原 push-Err 自退出；scope 不接 close，闸关不可达）。
 fn spawn_preconn_workers(
-    fx: &Arc<FxScope>,
+    fx: &ComponentScope,
     config: Arc<VlessOutboundConfig>,
     pool: Arc<PreConns>,
     count: u32,
@@ -283,12 +282,8 @@ fn spawn_preconn_workers(
     for _ in 0..count {
         let config = Arc::clone(&config);
         let pool = Arc::clone(&pool);
-        // 拒发（bd 4l6c6）：计数 + 留痕；同一 scope 失败即停止余下 worker。
-        if xray_frame::compat::spawn_tracked_graceful(
-            fx,
-            &PRECONN_LOG,
-            "vless preconn worker",
-            async move {
+        if fx
+            .spawn(async move {
                 loop {
                     match dial_server_conn(&config).await {
                         Ok(conn) => {
@@ -300,9 +295,8 @@ fn spawn_preconn_workers(
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-            },
-        )
-        .is_none()
+            })
+            .is_err()
         {
             break;
         }
@@ -419,13 +413,13 @@ pub fn make_dial_fn_with_handshake_timeout(
         // B6（bd t975）：preconn worker 托管 scope——闭包自持（与 dial fn 同生命
         // 周期，handler 释放即随闭包丢弃并 abort 在途拨号收摊）；拒发（bd 4l6c6）
         // 走 typed 消费 + 留痕计数，不 panic。
-        let preconn_fx = Arc::new(FxScope::new());
+        let preconn_fx = ComponentScope::new("xray_proxy_vless::preconn");
         Arc::new(move |dest: &Destination| {
             let config = Arc::clone(&config);
             let enc_client = enc_client.clone();
             let pre_conns = pre_conns.clone();
             let preconn_once = Arc::clone(&preconn_once);
-            let preconn_fx = Arc::clone(&preconn_fx);
+            let preconn_fx = preconn_fx.clone();
             let target_addr = dest.address().clone();
             let target_port = dest.port();
             // 命令决策先于拨号：反向域名未装配 reverse / 非法端口在此报错，不开 socket。
@@ -436,7 +430,7 @@ pub fn make_dial_fn_with_handshake_timeout(
                     let pool = Arc::clone(pool);
                     let cfg = Arc::clone(&config);
                     let count = cfg.testpre;
-                    let fx_workers = Arc::clone(&preconn_fx);
+                    let fx_workers = preconn_fx.clone();
                     preconn_once
                         .call_once(move || spawn_preconn_workers(&fx_workers, cfg, pool, count));
                 }

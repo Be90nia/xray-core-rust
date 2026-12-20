@@ -47,10 +47,12 @@ use http::{
     header::{ACCEPT, CONTENT_TYPE, LOCATION},
 };
 use parking_lot::Mutex;
-use skeleton_infra::fx::FxScope;
 use tokio_rustls::rustls::ClientConfig;
 use xray_common::net::{address::Address, destination::Destination, port::Port};
-use xray_frame::deadline::{Budget, BudgetDeadline, BudgetTimer};
+use xray_frame::{
+    deadline::{Budget, BudgetDeadline, BudgetTimer},
+    scope::ComponentScope,
+};
 use xray_tls::utls::client as tls_client;
 
 use crate::{
@@ -522,7 +524,7 @@ impl DohNameServer {
     /// 取一条可用会话的发送端（热会话优先；冷启动/失效后经建连门串行建档）。
     async fn ensure_session(
         &self,
-        fx: &FxScope,
+        fx: &ComponentScope,
         deadline: &BudgetDeadline,
     ) -> Result<SendRequest<Bytes>, DnsError> {
         if let Some(send) = self.session_sender() {
@@ -553,8 +555,8 @@ impl DohNameServer {
     ///
     /// 扫描粒度 = `DOH_IDLE_TIMEOUT`（到期后 ≤1 个周期关闭），精确关闭另有
     /// 复用前懒判（[`Self::session_sender`]）兜底。
-    fn start_session_watchdog(&self, fx: &FxScope) {
-        if fx.is_closed() {
+    fn start_session_watchdog(&self, fx: &ComponentScope) {
+        if fx.fx_scope().is_closed() {
             return;
         }
         let slot = Arc::clone(&self.session);
@@ -570,15 +572,8 @@ impl DohNameServer {
                 tick.reset(DOH_IDLE_TIMEOUT);
             }
         };
-        if xray_frame::compat::spawn_reaping(
-            fx,
-            &xray_frame::compat::log(),
-            "dns doh session idle",
-            watchdog,
-        )
-        .is_err()
-        {
-            tracing::debug!(target: "xray.dns.doh", server = %self.name,
+        if let Err(err) = fx.spawn(watchdog) {
+            tracing::debug!(target: "xray.dns.doh", server = %self.name, error = %err,
                 "doh: 停机中，空闲看门狗不启动");
         }
     }
@@ -586,7 +581,7 @@ impl DohNameServer {
     /// 建立一条新 h2 会话（dial → TLS → h2 → ready），全部等待点共用查询 deadline。
     async fn open_session(
         &self,
-        fx: &FxScope,
+        fx: &ComponentScope,
         deadline: &BudgetDeadline,
     ) -> Result<DohSession, DnsError> {
         self.open_session_for(&self.dest, &self.server_name, self.plain_h2c, fx, deadline).await
@@ -598,7 +593,7 @@ impl DohNameServer {
         dest: &Destination,
         server_name: &str,
         plain_h2c: bool,
-        fx: &FxScope,
+        fx: &ComponentScope,
         deadline: &BudgetDeadline,
     ) -> Result<DohSession, DnsError> {
         // 名额先占：满额则本次查询照常进行，但会话不落槽（用完即关）。
@@ -666,13 +661,9 @@ impl DohNameServer {
         // 后才被 close 的竞态窗）拒新：连接驱动随之丢弃，本次查询按错误收场，
         // 不裸 spawn、不 panic。
         // 每次查询 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计查询数增长。
-        let _spawned = xray_frame::compat::spawn_reaping(
-            fx,
-            &xray_frame::compat::log(),
-            "dns doh h2 conn",
-            h2_conn,
-        )
-        .map_err(|err| DnsError::WireFormat(format!("doh: fx scope admission rejected: {err}")))?;
+        let _spawned = fx
+            .spawn(h2_conn)
+            .map_err(|e| DnsError::WireFormat(format!("doh: fx scope rejected: {e}")))?;
 
         // 等待 h2 连接 ready（ready 消费 self 后返回 ready 态的 SendRequest）。
         let h2 = deadline
@@ -834,7 +825,7 @@ impl DohNameServer {
                 "doh: fx scope not attached (dns instance not started)".to_string(),
             )
         })?;
-        if fx.is_closed() {
+        if fx.fx_scope().is_closed() {
             return Err(DnsError::WireFormat("doh: fx scope closed (shutting down)".to_string()));
         }
 
@@ -1002,7 +993,7 @@ impl Server for Arc<DohNameServer> {
         self.cache.serve_stale
     }
 
-    fn start_managed_tasks(&self, fx: &Arc<FxScope>) {
+    fn start_managed_tasks(&self, fx: &ComponentScope) {
         self.cache.start_managed(fx, crate::cache_controller::CLEANUP_INTERVAL);
         self.start_session_watchdog(fx);
     }
@@ -1358,7 +1349,7 @@ mod tests {
         };
         let srv = DohNameServer::from_config_h2c(&ns).unwrap();
         // P1-11：查询前启动期注册（生产等价 = 实例 start）。
-        srv.start_managed_tasks(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        srv.start_managed_tasks(&ComponentScope::new("doh-test"));
         let (ips, _) = srv
             .query_ip(
                 "h2c.com.",
@@ -1386,7 +1377,7 @@ mod tests {
         };
         let srv = DohNameServer::from_config_h2c(&ns).unwrap();
         // P1-11：查询前启动期注册（生产等价 = 实例 start）。
-        srv.start_managed_tasks(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        srv.start_managed_tasks(&ComponentScope::new("doh-test"));
         let err = srv
             .query_ip(
                 "dead.com.",
@@ -1405,9 +1396,9 @@ mod tests {
     #[tokio::test]
     async fn doh_query_after_scope_close_fails_fast() {
         let cache = Arc::new(CacheController::new("test", true, false, 0, 0));
-        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx = ComponentScope::new("doh-test");
         cache.attach_scope(&fx);
-        fx.close();
+        fx.close_gate();
 
         ensure_crypto_provider();
         let tls_config = Arc::new(
@@ -1441,7 +1432,7 @@ mod tests {
             {
                 // P1-11：查询前注单托管 scope（生产等价 = 实例 start）。
                 let cache = Arc::new(CacheController::new("test", true, false, 0, 0));
-                cache.attach_scope(&Arc::new(skeleton_infra::fx::FxScope::new()));
+                cache.attach_scope(&ComponentScope::new("doh-test"));
                 cache
             },
             Vec::new(),
@@ -1466,7 +1457,7 @@ mod tests {
             {
                 // P1-11：查询前注单托管 scope（生产等价 = 实例 start）。
                 let cache = Arc::new(CacheController::new("test", true, false, 0, 0));
-                cache.attach_scope(&Arc::new(skeleton_infra::fx::FxScope::new()));
+                cache.attach_scope(&ComponentScope::new("doh-test"));
                 cache
             },
             Vec::new(),
@@ -1537,7 +1528,7 @@ mod tests {
             {
                 // P1-11：查询前注单托管 scope（生产等价 = 实例 start）。
                 let cache = Arc::new(CacheController::new("test", true, false, 0, 0));
-                cache.attach_scope(&Arc::new(skeleton_infra::fx::FxScope::new()));
+                cache.attach_scope(&ComponentScope::new("doh-test"));
                 cache
             },
             Vec::new(),
@@ -1657,7 +1648,7 @@ mod tests {
         };
         let srv = DohNameServer::from_config(&ns, "localhost".to_string(), tls_config).unwrap();
         // P1-11：查询前启动期注册（生产等价 = 实例 start）。
-        srv.start_managed_tasks(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        srv.start_managed_tasks(&ComponentScope::new("doh-test"));
 
         let (advanced, result) = run_paused_query(srv, "hang.com.").await;
         let err = result.unwrap_err();
@@ -1687,7 +1678,7 @@ mod tests {
         };
         let srv = DohNameServer::from_config(&ns, "localhost".to_string(), tls_config).unwrap();
         // P1-11：查询前启动期注册（生产等价 = 实例 start）。
-        srv.start_managed_tasks(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        srv.start_managed_tasks(&ComponentScope::new("doh-test"));
 
         let (advanced, result) = run_paused_query(srv, "hang.com.").await;
         let err = result.unwrap_err();
@@ -1712,7 +1703,7 @@ mod tests {
         };
         let srv = DohNameServer::from_config(&ns, "localhost".to_string(), tls_config).unwrap();
         // P1-11：查询前启动期注册（生产等价 = 实例 start）。
-        srv.start_managed_tasks(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        srv.start_managed_tasks(&ComponentScope::new("doh-test"));
 
         let (advanced, result) = run_paused_query(srv, "hang.com.").await;
         assert!(result.is_err());
@@ -1763,7 +1754,7 @@ mod tests {
         )
         .await;
         let ns = counting_ns(addr, tls_config);
-        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx = ComponentScope::new("doh-test");
         ns.cache.attach_scope(&fx);
 
         for i in 0..3 {
@@ -1774,7 +1765,7 @@ mod tests {
             assert_eq!(rec.ips, vec![IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9))]);
         }
         assert_eq!(accepts.load(Ordering::SeqCst), 1, "3 次查询必须复用同一条连接");
-        let _ = fx.shutdown().await;
+        let _ = fx.drain(Duration::from_secs(5)).await;
     }
 
     /// GH #266：同一 h2 会话连续多轮多帧响应（每条拆 8 个 DATA 帧、>9KiB），
@@ -1790,7 +1781,7 @@ mod tests {
         let (addr, tls_config, accepts) =
             spawn_counting_doh_server("flow.com.", ips, 60, false, 8, None).await;
         let ns = counting_ns(addr, tls_config);
-        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx = ComponentScope::new("doh-test");
         ns.cache.attach_scope(&fx);
 
         for i in 0..12 {
@@ -1801,7 +1792,7 @@ mod tests {
             assert_eq!(rec.ips.len(), 600, "多帧响应必须完整拼接");
         }
         assert_eq!(accepts.load(Ordering::SeqCst), 1, "12 轮必须复用同一条 h2 连接");
-        let _ = fx.shutdown().await;
+        let _ = fx.drain(Duration::from_secs(5)).await;
     }
 
     /// GH #266 守护：响应体上限（65535）仍生效——多帧响应累计越界即报错。
@@ -1817,12 +1808,12 @@ mod tests {
         )
         .await;
         let ns = counting_ns(addr, tls_config);
-        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx = ComponentScope::new("doh-test");
         ns.cache.attach_scope(&fx);
 
         let err = ns.query_once("big.com.", RecordType::A).await.expect_err("超限必须报错");
         assert!(err.to_string().contains("too large"), "实得 {err}");
-        let _ = fx.shutdown().await;
+        let _ = fx.drain(Duration::from_secs(5)).await;
     }
 
     /// bd yzhb4：热会话被对端关闭后，下一次查询自动重建（不把错误抛给调用方）。
@@ -1838,7 +1829,7 @@ mod tests {
         )
         .await;
         let ns = counting_ns(addr, tls_config);
-        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx = ComponentScope::new("doh-test");
         ns.cache.attach_scope(&fx);
 
         for i in 0..2 {
@@ -1849,7 +1840,7 @@ mod tests {
             assert_eq!(rec.ips, vec![IpAddr::V4(Ipv4Addr::new(10, 8, 8, 8))]);
         }
         assert_eq!(accepts.load(Ordering::SeqCst), 2, "对端关连接后必须重建一条新连接");
-        let _ = fx.shutdown().await;
+        let _ = fx.drain(Duration::from_secs(5)).await;
     }
 
     /// bd yzhb4：空闲 `DOH_IDLE_TIMEOUT` 后看门狗关闭热会话（不常驻）。
@@ -1865,7 +1856,7 @@ mod tests {
         )
         .await;
         let ns = counting_ns(addr, tls_config);
-        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx = ComponentScope::new("doh-test");
         ns.cache.attach_scope(&fx);
         ns.start_managed_tasks(&fx); // 生产等价：DNS 实例 start（看门狗由此启动）
 
@@ -1881,7 +1872,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(ns.session.current.lock().is_none(), "空闲到期后热会话必须关闭");
-        let _ = fx.shutdown().await;
+        let _ = fx.drain(Duration::from_secs(5)).await;
     }
 
     // ---- GH #283：HTTP 重定向（Go http.Client 语义） ----
@@ -2005,11 +1996,11 @@ mod tests {
         )
         .await;
         let ns = counting_ns(addr, tls_config);
-        let fx = Arc::new(skeleton_infra::fx::FxScope::new());
+        let fx = ComponentScope::new("doh-test");
         ns.cache.attach_scope(&fx);
         let result = ns.query_once("redirect.com.", RecordType::A).await.map(|r| r.ips);
         let seen = seen.lock().clone();
-        let _ = fx.shutdown().await;
+        let _ = fx.drain(Duration::from_secs(5)).await;
         (result, seen)
     }
 
@@ -2153,7 +2144,7 @@ mod tests {
             ..NameServerConfig::default()
         };
         let srv = DohNameServer::from_config_h2c(&ns).unwrap();
-        srv.start_managed_tasks(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        srv.start_managed_tasks(&ComponentScope::new("doh-test"));
         let (ips, _) = srv
             .query_ip(
                 "pad.test.",
@@ -2198,7 +2189,7 @@ mod tests {
             ..NameServerConfig::default()
         };
         let srv = DohNameServer::from_config_h2c(&ns).unwrap();
-        srv.start_managed_tasks(&Arc::new(skeleton_infra::fx::FxScope::new()));
+        srv.start_managed_tasks(&ComponentScope::new("doh-test"));
         let (ips, _) = srv
             .query_ip(
                 "pad.test.",
