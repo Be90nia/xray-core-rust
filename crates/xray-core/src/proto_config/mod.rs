@@ -29,11 +29,16 @@ use xray_proto::xray::{
     transport::internet::DomainStrategy,
 };
 
+mod finalmask;
 mod geodata;
 mod legacy_json;
 mod proxy;
+mod proxy_ext;
+mod proxy_ss;
 mod stream;
 mod stream_security;
+#[cfg(test)]
+mod tests_ext;
 
 /// inbound `receiver_settings` 的 Go 类型名（`xray.app.proxyman.ReceiverConfig`）。
 pub(crate) const RECEIVER_CONFIG_TYPE_URL: &str = "xray.app.proxyman.ReceiverConfig";
@@ -120,14 +125,17 @@ pub(crate) fn built_inbound_from_proto(
         .proxy_settings
         .as_ref()
         .ok_or_else(|| invalid("proxy_settings", "TypedMessage is required"))?;
-    let (kind, settings_json) = if is_json_convenience(&proxy_tm.r#type) {
+    let (kind, mut settings_json) = if is_json_convenience(&proxy_tm.r#type) {
         legacy_json::decode_inbound_proxy_json(proxy_tm)?
     } else {
         proxy::decode_inbound_proxy_settings(proxy_tm)?
     };
+    let receiver = decode_receiver_settings(cfg.receiver_settings.as_ref())?;
+    if kind == "wireguard" {
+        apply_wireguard_inbound_port(&mut settings_json, &receiver.ports)?;
+    }
     let data = serde_json::to_vec(&settings_json)
         .map_err(|e| invalid("proxy_settings", format!("encode settings JSON: {e}")))?;
-    let receiver = decode_receiver_settings(cfg.receiver_settings.as_ref())?;
     Ok(BuiltInbound {
         entry: BuiltEntry { kind, data },
         tag: cfg.tag.clone(),
@@ -163,6 +171,32 @@ pub(crate) fn built_outbound_from_proto(
         mux_json: sender.mux_json,
         target_strategy: sender.target_strategy,
     })
+}
+
+/// Go wireguard 入站监听端口由 receiver_settings 的 PortList 决定（Go
+/// `session.Inbound.Source.Port`），而 Rust 内部协议解析读 settings JSON 的 `port`
+/// （缺省 51820）。proto 的 `DeviceConfig` 本身不含端口 ⇒ 从 ReceiverConfig 注入。
+fn apply_wireguard_inbound_port(
+    settings: &mut Value,
+    ports: &[u16],
+) -> Result<(), TypedMessageError> {
+    if ports.is_empty() {
+        return Ok(());
+    }
+    if ports.len() != 1 {
+        return Err(invalid(
+            "receiver_settings",
+            format!("wireguard inbound requires exactly one listen port, got {}", ports.len()),
+        ));
+    }
+    let Some(obj) = settings.as_object_mut() else {
+        return Ok(());
+    };
+    if obj.contains_key("port") {
+        return Ok(());
+    }
+    obj.insert("port".into(), Value::from(ports[0]));
+    Ok(())
 }
 
 fn decode_receiver_settings(
