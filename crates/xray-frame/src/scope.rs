@@ -613,6 +613,15 @@ impl ConnScope {
         );
         if let Err(err) = &spawned {
             self.counts.record(&scope_log(), &self.label, err);
+            // 父侧镜像（bd 9ka5w 观测锚跨域迁移不丢）：conn 子 scope 短命，计数
+            // 随 drop 消失 ⇒ 闸关（父 arm 关闸引发的 `Closed`）拒发必须在父
+            // `rejected_spawns()` 聚合面留一份——否则「停机期间拒了 N 条连接」
+            // 这条运维观测在 per-conn scope 化后归零（arm_builders 契约测试
+            // `closed_arm_scope_rejects_connection_logs_debug_and_counts` 钉的就是
+            // 这个分账）。容量/NoRuntime 分账仍归 conn 域本地（域语义）。
+            if let (AdmissionError::Closed, Some(parent)) = (err, self.parent.as_ref()) {
+                parent.counts.rejected.fetch_add(1, Ordering::Relaxed);
+            }
         }
         spawned
     }
