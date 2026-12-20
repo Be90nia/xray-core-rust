@@ -32,6 +32,7 @@
 
 use std::{
     fmt::Display,
+    future::Future,
     io,
     sync::{
         Arc,
@@ -58,21 +59,56 @@ use tokio::{
 /// 超出 64 才 **fail-fast 丢弃**（不排队）。
 pub const MAX_INFLIGHT_HANDSHAKES: usize = 64;
 
+tokio::task_local! {
+    /// 单 listener 的显式闸上限 `(handshake_limit, established_limit)`（GH #597）。
+    /// 由 Instance 在 `accept` 循环外包 `with_listener_limits`；不随 `tokio::spawn`
+    /// 子任务传播，也不回写进程全局旋钮，多 Instance 并行互不覆盖。
+    static LISTENER_GATE_LIMITS: (usize, usize);
+}
+
+/// 在给定 listener 闸上限作用域内执行 future（GH #597 identity-bearing 路径）。
+///
+/// 归一化口径与旧 setter 一致：握手上限夹 `[1, HANDSHAKE_INFLIGHT_MAX]`，已建立
+/// 连接上限夹 `≥1`。
+pub async fn with_listener_limits<F: Future>(
+    handshake_limit: usize,
+    established_limit: usize,
+    fut: F,
+) -> F::Output {
+    let limits = (
+        handshake_limit.clamp(1, xray_frame::budget::HANDSHAKE_INFLIGHT_MAX),
+        established_limit.max(1),
+    );
+    LISTENER_GATE_LIMITS.scope(limits, fut).await
+}
+
+/// 当前任务作用域内的 listener 闸上限（`None` = 未设置，读取进程全局旋钮）。
+/// 供 inbound 装配层把同一组身份化上限继续 scope 到 spawn 后的 serve future。
+#[must_use]
+pub fn current_listener_limits() -> Option<(usize, usize)> {
+    LISTENER_GATE_LIMITS.try_with(|limits| *limits).ok()
+}
+
 /// 当前生效的每监听在飞握手上限（装配期由预算门写入，见
-/// [`xray_frame::budget::effective_handshake_inflight`]）。
+/// [`xray_frame::budget::effective_handshake_inflight`]）；优先读取所属 listener
+/// 的任务作用域显式值，缺失时回落到进程级写入口径（GH #597）。
 ///
 /// 闸容量必须以本值为准（而非 [`MAX_INFLIGHT_HANDSHAKES`]）：内存账按同一个数
 /// 入账，两边对齐才既能启动（小机器多监听）又不超卖（真机 176 实证，bd sfqlu）。
 #[must_use]
 pub fn effective_inflight_limit() -> usize {
-    xray_frame::budget::effective_handshake_inflight()
+    LISTENER_GATE_LIMITS
+        .try_with(|(handshake, _)| *handshake)
+        .unwrap_or_else(|_| xray_frame::budget::effective_handshake_inflight())
 }
 
-/// 当前生效的每监听**已建立连接**上限（装配期由预算门写入，见
-/// [`xray_frame::budget::effective_established_conns`]）。
+/// 当前生效的每监听**已建立连接**上限：优先读取所属 listener 的任务作用域
+/// 显式值，缺失时回落到进程级预算门写入口径。
 #[must_use]
 pub fn effective_established_limit() -> usize {
-    xray_frame::budget::effective_established_conns()
+    LISTENER_GATE_LIMITS
+        .try_with(|(_, established)| *established)
+        .unwrap_or_else(|_| xray_frame::budget::effective_established_conns())
 }
 
 /// 每监听的**已建立连接**准入闸（与 [`HandshakeGate`] 分离，bd ct2v4 / GH #224）。
@@ -112,6 +148,12 @@ impl ConnectionGate {
     #[must_use]
     pub fn active(&self) -> usize {
         self.limit - self.semaphore.available_permits()
+    }
+
+    /// 本闸构造时的上限（诊断/测试观察面）。
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     /// 因饱和被拒绝的累计连接数。
@@ -177,6 +219,12 @@ impl HandshakeGate {
         self.limit.saturating_sub(self.semaphore.available_permits())
     }
 
+    /// 本闸构造时的上限（诊断/测试观察面）。
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// 因饱和被拒绝的累计握手连接数。
     #[must_use]
     pub fn rejected(&self) -> u64 {
@@ -191,7 +239,7 @@ impl HandshakeGate {
         if n % LOG_EVERY == 1 {
             crate::LOG.warn(format!(
                 "tag={tag} error=handshake concurrency limit reached handshake_gate: 并发握手达上限 {}，已 fail-fast 丢弃 {n} 条连接（不进队列）",
-                effective_inflight_limit()
+                self.limit
             ));
         }
     }

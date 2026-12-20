@@ -182,6 +182,14 @@ pub struct BudgetReport {
     pub violations: Vec<String>,
     /// 本 Instance 配置预算派生的 UDP dispatch 会话上限（GH #597）。
     pub udp_sessions: usize,
+    /// 本 Instance 的 listener 总数（每端口一个 listener）。
+    pub listener_count: usize,
+    /// 每 listener 在飞握手闸上限（显式传给 listener，不依赖可被覆盖的全局旋钮）。
+    pub handshake_limit_per_listener: usize,
+    /// 每 listener 已建立连接闸上限。
+    pub established_limit_per_listener: usize,
+    /// 进程级 in-flight 字节预算容量（协调器硬上限）。
+    pub inflight_budget_bytes: usize,
 }
 
 impl BudgetReport {
@@ -191,6 +199,18 @@ impl BudgetReport {
     #[must_use]
     pub fn udp_base_committed_bytes(&self) -> usize {
         self.projected.saturating_sub(self.udp_sessions * UDP_SESSION_RESIDENT_BYTES)
+    }
+
+    /// 转为进程 MemoryCoordinator 的身份化预留描述（GH #597）。
+    #[must_use]
+    pub fn memory_limits(&self) -> xray_frame::budget::coordinator::InstanceMemoryLimits {
+        xray_frame::budget::coordinator::InstanceMemoryLimits {
+            conn_soft_limit: self.max_conns,
+            listener_count: self.listener_count,
+            handshake_limit_per_listener: self.handshake_limit_per_listener,
+            established_limit_per_listener: self.established_limit_per_listener,
+            committed_bytes: self.projected,
+        }
     }
 
     /// 过门。
@@ -1201,6 +1221,10 @@ pub fn budget_report_with(
         degraded,
         violations,
         udp_sessions,
+        listener_count: listeners,
+        handshake_limit_per_listener: hs_per_listener.max(1),
+        established_limit_per_listener: established_per_listener,
+        inflight_budget_bytes: plan.inflight_budget_bytes(),
     })
 }
 
@@ -1303,26 +1327,46 @@ fn log_startup_budget_report(plan: &xray_frame::budget::plan::MemoryPlan, report
 /// 随 handler 链下传 `UdpDispatchSession` 做两级准入（实例 cap + 进程聚合 cap）。
 pub fn check_startup_budget_reserved(
     built: &xray_conf::BuiltConfig,
-) -> Result<xray_app_dispatcher::udp_session::UdpSessionReservation, String> {
+) -> Result<
+    (
+        xray_app_dispatcher::udp_session::UdpSessionReservation,
+        xray_frame::budget::coordinator::InstanceMemoryReservation,
+    ),
+    String,
+> {
     check_startup_budget_reserved_with(built, *xray_frame::budget::plan::MemoryPlan::cached())
 }
 
 fn check_startup_budget_reserved_with(
     built: &xray_conf::BuiltConfig,
     plan: xray_frame::budget::plan::MemoryPlan,
-) -> Result<xray_app_dispatcher::udp_session::UdpSessionReservation, String> {
+) -> Result<
+    (
+        xray_app_dispatcher::udp_session::UdpSessionReservation,
+        xray_frame::budget::coordinator::InstanceMemoryReservation,
+    ),
+    String,
+> {
     let report = budget_report_with(built, plan)?;
     if !report.is_ok() {
         return Err(format!("memory budget exceeded: {}", report.violations.join("; ")));
     }
+    // GH #597：进程级 in-flight 预算硬上限先于登记落定；低于当前在途时拒启，
+    // 而不是允许后启动实例把聚合预算抬高/静默覆盖。
+    xray_frame::budget::inflight::global()
+        .set_hard_cap(report.inflight_budget_bytes)
+        .map_err(|e| format!("memory budget gate: {e}"))?;
     log_startup_budget_report(&plan, &report);
-    Ok(xray_app_dispatcher::udp_session::reserve_udp_sessions(
+    let memory_reservation =
+        xray_frame::budget::coordinator::reserve_instance_memory(report.memory_limits());
+    let udp_reservation = xray_app_dispatcher::udp_session::reserve_udp_sessions(
         report.udp_sessions,
         report.udp_base_committed_bytes(),
         report.budget,
         UDP_SESSION_RESIDENT_BYTES,
         MAX_UDP_SESSIONS,
-    ))
+    );
+    Ok((udp_reservation, memory_reservation))
 }
 
 /// 同 lib 测试二进制内的其它写方（`functions.rs` 的 `start_full` 入口）复用同一把

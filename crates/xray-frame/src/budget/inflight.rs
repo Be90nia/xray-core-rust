@@ -63,6 +63,8 @@ pub struct InflightBudget {
     /// 是否允许按实况可用内存自调容量。只有进程单例开（[`global`]）——测试造的
     /// 独立实例容量由用例钉死，不得被本机实况改写。
     autotune: bool,
+    /// 进程预算硬上限（0 = 未设定）；重采样不得越过（GH #597）。
+    hard_cap: AtomicUsize,
     notify: Notify,
 }
 
@@ -114,6 +116,7 @@ impl InflightBudget {
             backpressure_waits: AtomicU64::new(0),
             resamples: AtomicU64::new(0),
             autotune,
+            hard_cap: AtomicUsize::new(0),
             notify: Notify::new(),
         })
     }
@@ -122,6 +125,34 @@ impl InflightBudget {
     #[must_use]
     pub fn total(&self) -> usize {
         self.total.load(Ordering::Acquire)
+    }
+
+    /// 当前硬上限（`None` = 未设定）。
+    #[must_use]
+    pub fn hard_cap(&self) -> Option<usize> {
+        match self.hard_cap.load(Ordering::Acquire) {
+            0 => None,
+            cap => Some(cap),
+        }
+    }
+
+    /// 设定进程级硬上限（GH #597）：收紧当前容量并约束后续重采样不得越过；
+    /// 若当前在途已高于 cap 则 fail-visible 返回 `Err`（不让上限虚化）。
+    pub fn set_hard_cap(&self, cap: usize) -> Result<(), String> {
+        let cap = cap.max(1);
+        let used = self.used.load(Ordering::Acquire);
+        if used > cap {
+            return Err(format!(
+                "process in-flight budget hard cap {cap}B is below current in-flight {used}B"
+            ));
+        }
+        self.hard_cap.store(cap, Ordering::Release);
+        let old = self.total.load(Ordering::Acquire);
+        if old > cap {
+            self.total.store(cap, Ordering::Release);
+            self.notify.notify_waiters();
+        }
+        Ok(())
     }
 
     /// 当前在途（字节）。
@@ -234,7 +265,10 @@ impl InflightBudget {
         // 反过来压低自己的上限（否则越堵越紧，吞吐自噬；预算是软上界，物理装不下
         // 时本来就靠背压兜）。
         let live = available.saturating_add(self.used() as u64);
-        let target = crate::budget::plan::inflight_budget_for_live(live).max(1);
+        let mut target = crate::budget::plan::inflight_budget_for_live(live).max(1);
+        if let Some(cap) = self.hard_cap() {
+            target = target.min(cap);
+        }
         let old = self.total();
         if !materially_differs(old, target) {
             return None;
@@ -339,6 +373,26 @@ mod tests {
     use super::*;
 
     const MIB: usize = 1024 * 1024;
+
+    /// GH #597：硬上限收紧当前容量、约束重采样、且在途高于 cap 时 fail-visible。
+    #[tokio::test]
+    async fn hard_cap_tightens_bounds_resample_and_rejects_below_in_flight() {
+        let budget = InflightBudget::with_autotune(4 * MIB, true);
+        budget.set_hard_cap(2 * MIB).expect("cap below current total allowed");
+        assert_eq!(budget.hard_cap(), Some(2 * MIB));
+        assert_eq!(budget.total(), 2 * MIB, "tightening cap lowers current total");
+        let _ = budget.apply_available(8 * 1024 * MIB as u64);
+        assert_eq!(budget.total(), 2 * MIB, "resample must never exceed hard cap");
+
+        // Escape path allows a single block over total; then cap below in-flight must refuse.
+        let held = budget.acquire(3 * MIB).await;
+        assert_eq!(budget.used(), 3 * MIB);
+        let err = budget.set_hard_cap(2 * MIB).expect_err("cap below in-flight must fail");
+        assert!(err.contains("below current in-flight"), "{err}");
+        assert_eq!(budget.hard_cap(), Some(2 * MIB), "failed set must not change cap");
+        drop(held);
+        budget.set_hard_cap(2 * MIB).expect("cap allowed once in-flight drained");
+    }
 
     /// 装满后必须**等**（不是拒绝、不是自旋放行）；归还后立即放行。
     #[tokio::test]
