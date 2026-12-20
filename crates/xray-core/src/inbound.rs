@@ -3961,6 +3961,65 @@ struct InboundSlot {
     users: Option<Arc<dyn ApiUserManager>>,
 }
 
+/// staged 启动候选（GH #355 redesign）：bind + serving task admission + arm registration
+/// 全部成功前不进入 active 表（`contains` / `list` / `user_manager` 均不可见）。
+struct InboundCandidateSlot {
+    generation: u64,
+    proxy_type_url: String,
+    cancel: CancellationToken,
+    stop: Arc<InboundStopSignal>,
+    users: Option<Arc<dyn ApiUserManager>>,
+    /// `spawn_one_inbound` 返回 Ok（listener / serve 壳 / arm 登记均已准入）。
+    admitted: bool,
+}
+
+/// 已被 RemoveInbound 摘除、等待本代 listener/arm 排空的旧代（#369 drain receipt）。
+struct RetiredInboundGeneration {
+    generation: u64,
+    stop: Arc<InboundStopSignal>,
+}
+
+/// Inbound 管理状态（GH #355 两阶段）：active 表 + staged candidates + 旧代 retired。
+struct InboundRegistryState {
+    active: BoundedRegistry<String, InboundSlot>,
+    candidates: HashMap<String, InboundCandidateSlot>,
+    retired: HashMap<String, Vec<RetiredInboundGeneration>>,
+}
+
+impl InboundRegistryState {
+    fn new() -> Self {
+        Self {
+            active: BoundedRegistry::new(INBOUND_REGISTRY_CAP, Eviction::Reject),
+            candidates: HashMap::new(),
+            retired: HashMap::new(),
+        }
+    }
+
+    fn get(&self, tag: &str) -> Option<&InboundSlot> {
+        self.active.get(tag)
+    }
+
+    /// 同 tag 尚未排空的旧代 drain 信号（清掉已排空的陈旧条目）。
+    fn retired_waits(&mut self, tag: &str) -> Vec<Arc<InboundStopSignal>> {
+        let Some(list) = self.retired.get_mut(tag) else { return Vec::new() };
+        list.retain(|r| !r.stop.is_drained());
+        let waits: Vec<_> = list.iter().map(|r| Arc::clone(&r.stop)).collect();
+        if list.is_empty() {
+            self.retired.remove(tag);
+        }
+        waits
+    }
+
+    fn cleanup_retired(&mut self, tag: &str, generation: u64) {
+        if let Some(list) = self.retired.get_mut(tag) {
+            list.retain(|r| r.generation != generation && !r.stop.is_drained());
+            if list.is_empty() {
+                self.retired.remove(tag);
+            }
+        }
+    }
+}
+
 /// 单入站停止完成信号（GH #369）。
 ///
 /// 每个逻辑入站的 serve 监视壳（[`spawn_inbound_serve`] 外层任务）进入时
@@ -4075,9 +4134,9 @@ const INBOUND_REGISTRY_CAP: usize = 1024;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartPhase {
-    /// slot 已发布、尚未构建/绑定 listener。
+    /// staged candidate 已登记（尚未对外发布 active）、尚未构建/绑定 listener。
     AfterSlotInsert,
-    /// `spawn_one_inbound` 已返回、尚未做取消/提交判定。
+    /// `spawn_one_inbound` 已返回、尚未执行 retired drain 等待/active 提交判定。
     AfterSpawnBeforeCommit,
 }
 
@@ -4111,9 +4170,12 @@ pub struct InboundRuntime {
     xudp_manager: Arc<xray_mux::session::XUDPManager>,
     /// 本 Instance 的出站网卡策略（GH #713）：TUN 入站发布绑定租约的槽。
     outbound_iface_policy: xray_transport::system_dialer::OutboundInterfacePolicy,
-    /// 已启动入站（tag → slot；xiuvr-3a：udf `BoundedRegistry` 承载——BTreeMap
-    /// 确定序 = tag 升序，ListInbounds 顺序稳定；上界 fail-closed 不静默淘汰）。
-    slots: parking_lot::RwLock<BoundedRegistry<String, InboundSlot>>,
+    /// 本 Instance 每 listener 的闸上限 `(handshake, established)`（GH #597）：
+    /// 启动时 scope 进 spawn_one_inbound/serve future，不依赖可被覆盖的全局旋钮。
+    listener_limits: Option<(usize, usize)>,
+    /// 已发布入站 + staged 候选 + 旧代 retired（GH #355 两阶段；active 表由
+    /// udf `BoundedRegistry` 承载——BTreeMap 确定序 = tag 升序，ListInbounds 顺序稳定）。
+    slots: parking_lot::RwLock<InboundRegistryState>,
     /// 入站启动代际分配器（单调递增，同 tag 换代亦换号）。
     next_generation: AtomicU64,
     /// 测试相位闸（GH #355）：确定性并发用例在 slot 发布后/提交前插入屏障。
@@ -4143,10 +4205,8 @@ impl InboundRuntime {
                 Arc::new(manager)
             },
             outbound_iface_policy: xray_transport::system_dialer::OutboundInterfacePolicy::new(),
-            slots: parking_lot::RwLock::new(BoundedRegistry::new(
-                INBOUND_REGISTRY_CAP,
-                Eviction::Reject,
-            )),
+            listener_limits: None,
+            slots: parking_lot::RwLock::new(InboundRegistryState::new()),
             next_generation: AtomicU64::new(0),
             #[cfg(test)]
             start_hook: parking_lot::Mutex::new(None),
@@ -4201,61 +4261,65 @@ impl InboundRuntime {
         self
     }
 
-    /// 启动一个 inbound 并登记（配置期与 gRPC AddInbound 共用同一路径）。
+    /// 注入本 Instance 的每 listener 闸上限（GH #597）：配置期与 gRPC 动态
+    /// AddInbound 起的 listener 都继承这组上限，不再读取会被其它 Instance 覆盖的
+    /// 进程级旋钮。
+    #[must_use]
+    pub fn with_listener_limits(
+        mut self,
+        handshake_limit: usize,
+        established_limit: usize,
+    ) -> Self {
+        self.listener_limits = Some((handshake_limit, established_limit));
+        self
+    }
+
+    /// 启动一个 inbound：两阶段（GH #355）——`bind + serving task admission + arm
+    /// registration` 全部成功前只登记为 **staged candidate**（不进入 active 表 ⇒
+    /// `contains`/`list`/`user_manager` 不对外可见），提交时再发布 active generation。
     ///
-    /// **一个逻辑入站 = 一个 slot**：`ib.ports` 的每个端口起一个 listener 任务
-    /// （Go `AlwaysOnInboundHandler` 每端口一个 worker、共享 tag），返回值是该
-    /// 入站的全部 listener 任务句柄。任一端口 bind 失败 → 已绑端口全部回滚
-    /// （取消 + 收净，端口释放）→ Err。
-    ///
-    /// 去重与登记在**同一把写锁内**完成（bd ym0z8）：并发同 tag 的调用只有一个
-    /// 能插入（udf `BoundedRegistry::insert` 对重复键是静默覆盖，故此处先 `get`
-    /// 复查再插，锁内原子），输家直接返回 `AlreadyExists`，不会把赢家的 slot
-    /// 摘掉造成孤儿监听。spawn 期间被 `RemoveInbound` 取消 → 回滚 slot 并返回 Err
-    /// （不再"API 说成功、实际已死"）。
+    /// 同 tag 已有 active/candidate → `AlreadyExists`（锁内原子）；旧代已被
+    /// RemoveInbound 摘除但仍在 drain 时，新候选可先 staged，提交前等待旧代
+    /// retired stop 排空（bind-conflicting 资源释放）后才可发布。
     ///
     /// # Errors
     ///
-    /// - 同 tag 已登记 → [`std::io::ErrorKind::AlreadyExists`]（`existing tag found`）
+    /// - 同 tag 已登记/正在启动 → [`std::io::ErrorKind::AlreadyExists`]
     /// - listener 绑定/协议配置失败 → 原错误上抛
-    /// - 启动期间被取消 → [`std::io::ErrorKind::Interrupted`]
+    /// - 启动期间被取消/摘除 → [`std::io::ErrorKind::Interrupted`]
     pub async fn start_inbound(&self, ib: &BuiltInbound) -> std::io::Result<Vec<JoinHandle<()>>> {
         let cancel = self.shutdown.child_token();
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let stop = InboundStopSignal::new();
         // 无论从哪个分支返回（含 pre-spawn 失败）都要封口：并发 RemoveInbound
-        // 可能已摘走本代 slot 并在等停止信号（GH #369）。
+        // 可能已摘走本代候选并在等停止信号（GH #369）。
         let _seal = StartStopSeal(Arc::clone(&stop));
         let type_url = format!("xray.proxy.{}.Config", ib.entry.kind);
-        // GH #367 Go parity：Go `ihm.AddHandler` 只对**非空** tag 查重登记
-        // （`inbound.go:45-46` tag=="" 直接 append 列表）⇒ 无 tag 入站可多个并存；
-        // 无 tag 的 slot 不入表（下方三处摘除对 "" 是 map no-op，天然无害）。
+        // GH #367 Go parity：空 tag 不查重、不入表（多个无 tag 入站并存）。
         if !ib.tag.is_empty() {
-            let mut slots = self.slots.write();
-            if slots.get(ib.tag.as_str()).is_some() {
+            let mut state = self.slots.write();
+            if state.active.get(ib.tag.as_str()).is_some()
+                || state.candidates.contains_key(ib.tag.as_str())
+            {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     format!("existing tag found: {}", ib.tag),
                 ));
             }
-            // 满表 fail-closed：insert Err 显式上抛（上界 INBOUND_REGISTRY_CAP，配置
-            // 面工程上不可达），不静默淘汰（xiuvr-3a D3）。
-            slots
-                .insert(
-                    ib.tag.clone(),
-                    InboundSlot {
-                        generation,
-                        proxy_type_url: type_url,
-                        cancel: cancel.clone(),
-                        stop: Arc::clone(&stop),
-                        users: None,
-                    },
-                )
-                .map_err(|e| std::io::Error::other(format!("inbound registry full: {e}")))?;
+            state.candidates.insert(
+                ib.tag.clone(),
+                InboundCandidateSlot {
+                    generation,
+                    proxy_type_url: type_url,
+                    cancel: cancel.clone(),
+                    stop: Arc::clone(&stop),
+                    users: None,
+                    admitted: false,
+                },
+            );
         }
         #[cfg(test)]
         self.run_start_hook(StartPhase::AfterSlotInsert, &ib.tag, generation).await;
-        // sniffing 配置非法在这里拒启（bd vdl95）：pre-spawn 失败须回滚刚插的 slot。
         let per_ohm = match per_inbound_ohm(
             &self.ohm,
             self.dispatcher.as_ref(),
@@ -4266,82 +4330,257 @@ impl InboundRuntime {
         ) {
             Ok(o) => o,
             Err(e) => {
-                self.remove_slot_if_generation(&ib.tag, generation);
+                self.remove_candidate_if_generation(&ib.tag, generation);
                 return Err(e);
             },
         };
+        let listener_limits = self.listener_limits;
+        let spawn_fut =
+            spawn_one_inbound(ib, per_ohm, self.policy.clone(), cancel.clone(), Some(self));
         let started = INBOUND_START_GENERATION
             .scope(
                 generation,
-                INBOUND_STOP_SIGNAL.scope(
-                    Arc::clone(&stop),
-                    spawn_one_inbound(ib, per_ohm, self.policy.clone(), cancel.clone(), Some(self)),
-                ),
+                INBOUND_STOP_SIGNAL.scope(Arc::clone(&stop), async move {
+                    match listener_limits {
+                        Some((handshake, established)) => {
+                            xray_transport::handshake_gate::with_listener_limits(
+                                handshake,
+                                established,
+                                spawn_fut,
+                            )
+                            .await
+                        },
+                        None => spawn_fut.await,
+                    }
+                }),
             )
             .await;
+        if started.is_ok() {
+            // bind + serving admission + arm registration 均成功：本代不再 spawn
+            // serve 壳，提前封口 ⇒ Remove 可在提交等待期间观察 drain receipt。
+            stop.seal();
+            if !ib.tag.is_empty() {
+                let mut state = self.slots.write();
+                if let Some(candidate) = state.candidates.get_mut(ib.tag.as_str())
+                    && candidate.generation == generation
+                {
+                    candidate.admitted = true;
+                }
+            }
+        }
         #[cfg(test)]
         self.run_start_hook(StartPhase::AfterSpawnBeforeCommit, &ib.tag, generation).await;
         match started {
-            Ok(handles) => {
-                // 启动期间被 RemoveInbound 取消：listener 已随 token 收起，报 Err。
-                if cancel.is_cancelled() {
-                    self.remove_slot_if_generation(&ib.tag, generation);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        format!("inbound {} cancelled during start", ib.tag),
-                    ));
-                }
-                Ok(handles)
-            },
             Err(e) => {
-                // 仅摘本代 slot：旧代迟到失败不得删掉同 tag 新代替换者（GH #355）。
-                self.remove_slot_if_generation(&ib.tag, generation);
+                // 仅摘本代候选：旧代迟到失败不得删掉同 tag 新代替换者（GH #355）。
+                self.remove_candidate_if_generation(&ib.tag, generation);
                 Err(e)
+            },
+            Ok(handles) => {
+                self.commit_candidate(&ib.tag, generation, &cancel, &stop, handles).await
             },
         }
     }
 
-    /// 代际校验摘 slot：仅当表内同 tag 仍是本代时才摘除（GH #355）。
-    fn remove_slot_if_generation(&self, tag: &str, generation: u64) -> bool {
-        let mut slots = self.slots.write();
-        if slots.get(tag).is_some_and(|slot| slot.generation == generation) {
-            // udf `remove<Q: Borrow<Q>>`：String 键以 `&str` 借用摘除，零分配。
-            slots.remove(tag);
+    /// 提交 staged 候选：等待所有旧代 retired drain receipt 后发布 active generation；
+    /// 等待/发布均按 `(tag, generation)` 校验，迟到候选不能发布、不能触碰新代。
+    async fn commit_candidate(
+        &self,
+        tag: &str,
+        generation: u64,
+        cancel: &CancellationToken,
+        stop: &Arc<InboundStopSignal>,
+        handles: Vec<JoinHandle<()>>,
+    ) -> std::io::Result<Vec<JoinHandle<()>>> {
+        let cancelled = || {
+            std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                format!("inbound {tag} cancelled during start"),
+            )
+        };
+        enum Publish {
+            Done,
+            Retry,
+            Cancelled,
+            Full(String),
+        }
+        if tag.is_empty() {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            return Ok(handles);
+        }
+        loop {
+            if cancel.is_cancelled() {
+                self.remove_candidate_if_generation(tag, generation);
+                return Err(cancelled());
+            }
+            let waits = {
+                let mut state = self.slots.write();
+                if !state.candidates.get(tag).is_some_and(|c| c.generation == generation) {
+                    cancel.cancel();
+                    return Err(cancelled());
+                }
+                state.retired_waits(tag)
+            };
+            if waits.is_empty() {
+                let outcome =
+                    {
+                        let mut state = self.slots.write();
+                        let still_mine =
+                            state.candidates.get(tag).is_some_and(|c| c.generation == generation);
+                        if !still_mine || cancel.is_cancelled() {
+                            if still_mine {
+                                state.candidates.remove(tag);
+                            }
+                            Publish::Cancelled
+                        } else if state.retired.get(tag).is_some_and(|list| {
+                            list.iter().any(|retired| !retired.stop.is_drained())
+                        }) {
+                            Publish::Retry
+                        } else {
+                            let slot = {
+                                let candidate = state.candidates.get(tag).expect("checked above");
+                                InboundSlot {
+                                    generation,
+                                    proxy_type_url: candidate.proxy_type_url.clone(),
+                                    cancel: candidate.cancel.clone(),
+                                    stop: Arc::clone(&candidate.stop),
+                                    users: candidate.users.clone(),
+                                }
+                            };
+                            match state.active.insert(tag.to_string(), slot) {
+                                Ok(()) => {
+                                    state.candidates.remove(tag);
+                                    state.retired.remove(tag);
+                                    Publish::Done
+                                },
+                                Err(e) => {
+                                    state.candidates.remove(tag);
+                                    Publish::Full(e.to_string())
+                                },
+                            }
+                        }
+                    };
+                match outcome {
+                    Publish::Done => return Ok(handles),
+                    Publish::Retry => continue,
+                    Publish::Cancelled => {
+                        cancel.cancel();
+                        return Err(cancelled());
+                    },
+                    Publish::Full(e) => {
+                        cancel.cancel();
+                        stop.wait_drained().await;
+                        return Err(std::io::Error::other(format!("inbound registry full: {e}")));
+                    },
+                }
+            }
+            let drain = async {
+                for old in &waits {
+                    old.wait_drained().await;
+                }
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    self.remove_candidate_if_generation(tag, generation);
+                    return Err(cancelled());
+                },
+                _ = drain => {},
+            }
+        }
+    }
+
+    /// 仅摘除本代 staged 候选（GH #355）。
+    fn remove_candidate_if_generation(&self, tag: &str, generation: u64) -> bool {
+        if tag.is_empty() {
+            return false;
+        }
+        let mut state = self.slots.write();
+        if state.candidates.get(tag).is_some_and(|c| c.generation == generation) {
+            state.candidates.remove(tag);
             true
         } else {
             false
         }
     }
 
-    /// tag 是否已登记（对应 Go `ihm.GetHandler` 的存在性检查）。
+    /// 代际校验摘除 active 或 candidate：仅 `(tag, generation)` 匹配才摘（GH #355）。
+    #[cfg(test)]
+    fn remove_slot_if_generation(&self, tag: &str, generation: u64) -> bool {
+        if tag.is_empty() {
+            return false;
+        }
+        let mut state = self.slots.write();
+        if state.active.get(tag).is_some_and(|slot| slot.generation == generation) {
+            state.active.remove(tag);
+            return true;
+        }
+        if state.candidates.get(tag).is_some_and(|c| c.generation == generation) {
+            state.candidates.remove(tag);
+            return true;
+        }
+        false
+    }
+
+    /// tag 是否已发布为 active（对应 Go `ihm.GetHandler` 的存在性检查；staged candidate
+    /// 不对外可见）。
     #[must_use]
     pub fn contains(&self, tag: &str) -> bool {
         self.slots.read().get(tag).is_some()
     }
 
-    /// 停止并注销一个入站。对应 Go `ihm.RemoveHandler`（同步 `handler.Close()`）。
+    /// 停止并注销一个入站（active 或 staged candidate）。对应 Go `ihm.RemoveHandler`。
     ///
-    /// GH #369：返回前必须观测到本代 serve 监视壳全部结束 = listener 已 drop
-    /// （同地址端口可立即重绑）+ arm scope 已按停机策略排空；排空超时单独报错，
-    /// 不伪装成成功。摘 slot 后立刻释放注册表写锁，等待在锁外进行。
+    /// GH #369/#355：摘除本代（active 或 candidate）后取消本代 token，等本代 serve
+    /// 壳全部结束 + arm 排空（drain receipt）。已 admitted 的代进入 retired 表，直到
+    /// 本代排空后才摘除；同 tag 新候选提交前必须等 retired 排空。旧代迟到 close/回滚
+    /// 只摘自己的 generation，不会触碰同 tag 新代。
     ///
     /// # Errors
     ///
-    /// - tag 不存在 → [`ProxymanError::HandlerNotFound`]
+    /// - tag 不存在（无 active 无 candidate）→ [`ProxymanError::HandlerNotFound`]
     /// - 排空超时（剩余任务已 abort 兜底）→ [`ProxymanError::Other`]
     pub async fn remove_inbound(&self, tag: &str) -> Result<(), ProxymanError> {
-        // udf `remove<Q: Borrow<Q>>`：String 键以 `&str` 借用摘除，零分配
-        // （改前每次摘除 1 次 `to_string()` 堆分配）。写锁只覆盖摘除这一步，
-        // 等待不在锁内（GH #369）。
-        let slot = { self.slots.write().remove(tag) };
-        let Some(s) = slot else {
-            return Err(ProxymanError::HandlerNotFound(tag.to_string()));
+        let (stop, cancel, retired_generation) = {
+            let mut state = self.slots.write();
+            if let Some(slot) = state.active.remove(tag) {
+                let generation = slot.generation;
+                let stop = Arc::clone(&slot.stop);
+                state
+                    .retired
+                    .entry(tag.to_string())
+                    .or_default()
+                    .push(RetiredInboundGeneration { generation, stop: Arc::clone(&stop) });
+                (slot.stop, slot.cancel, Some(generation))
+            } else if let Some(candidate) = state.candidates.remove(tag) {
+                let generation = candidate.generation;
+                let stop = Arc::clone(&candidate.stop);
+                let cancel = candidate.cancel.clone();
+                let retired_generation = if candidate.admitted {
+                    state
+                        .retired
+                        .entry(tag.to_string())
+                        .or_default()
+                        .push(RetiredInboundGeneration { generation, stop: Arc::clone(&stop) });
+                    Some(generation)
+                } else {
+                    None
+                };
+                (stop, cancel, retired_generation)
+            } else {
+                return Err(ProxymanError::HandlerNotFound(tag.to_string()));
+            }
         };
-        s.cancel.cancel();
-        // 旧代晚到的 serve 壳只完成本 slot 的 stop 信号（Arc 所有权随 slot 摘除
-        // 带走），摸不到同 tag 新代 slot ⇒ 不会关掉替换者（GH #355 + #369）。
-        s.stop.wait_drained().await;
-        if s.stop.timed_out.load(Ordering::Acquire) {
+        cancel.cancel();
+        // 旧代晚到的 serve 壳只完成本代 stop 信号（Arc 随条目所有权带走），摸不到
+        // 同 tag 新代 active/candidate ⇒ 不会关掉替换者（GH #355 + #369）。
+        stop.wait_drained().await;
+        if let Some(generation) = retired_generation {
+            let mut state = self.slots.write();
+            state.cleanup_retired(tag, generation);
+        }
+        if stop.timed_out.load(Ordering::Acquire) {
             return Err(ProxymanError::Other(format!(
                 "inbound `{tag}` removed but arm drain timed out (residual tasks aborted)"
             )));
@@ -4354,6 +4593,7 @@ impl InboundRuntime {
     pub fn list(&self) -> Vec<(String, String)> {
         self.slots
             .read()
+            .active
             .iter()
             .map(|(tag, slot)| (tag.clone(), slot.proxy_type_url.clone()))
             .collect()
@@ -4366,8 +4606,8 @@ impl InboundRuntime {
     /// tag 不存在 → [`ProxymanError::HandlerNotFound`]；协议不支持用户管理 →
     /// [`ProxymanError::NotUserManager`]（Go 类型断言失败的等价语义）。
     pub fn user_manager(&self, tag: &str) -> Result<Arc<dyn ApiUserManager>, ProxymanError> {
-        let slots = self.slots.read();
-        let slot = slots.get(tag);
+        let state = self.slots.read();
+        let slot = state.get(tag);
         let slot = slot.ok_or_else(|| ProxymanError::HandlerNotFound(tag.to_string()))?;
         slot.users.clone().ok_or(ProxymanError::NotUserManager)
     }
@@ -4379,30 +4619,40 @@ impl InboundRuntime {
     /// 重新插回去（复活已删 tag + 泄漏孤儿 slot）。
     fn register_user_manager(&self, tag: &str, users: Arc<dyn ApiUserManager>) {
         let expected = INBOUND_START_GENERATION.try_with(|g| *g).ok();
-        let mut slots = self.slots.write();
-        match slots.get_mut(tag) {
-            // 只接受本代启动上下文内的登记：旧代或脱离启动任务的迟到登记一律拒绝
-            // （GH #355：不得把旧协议的用户管理器挂到同 tag 新代 slot 上）。
-            Some(slot) => match expected {
-                Some(generation) if slot.generation == generation => slot.users = Some(users),
-                Some(generation) => {
-                    tracing::debug!(
-                        tag = %tag,
-                        expected = generation,
-                        slot = slot.generation,
-                        "stale user manager registration rejected"
-                    );
-                },
-                None => {
-                    tracing::debug!(
-                        tag = %tag,
-                        "user manager registration rejected: no startup generation"
-                    );
-                },
-            },
-            // tag 已被 RemoveInbound 摘除：丢弃登记，不复活。
-            None => tracing::debug!(tag = %tag, "user manager registration skipped: tag removed"),
+        let mut state = self.slots.write();
+        let Some(generation) = expected else {
+            tracing::debug!(tag = %tag, "user manager registration rejected: no startup generation");
+            return;
+        };
+        // 启动期间登记到 staged candidate（提交时发布到 active），已发布则登记 active。
+        if let Some(slot) = state.active.get_mut(tag) {
+            if slot.generation == generation {
+                slot.users = Some(users);
+            } else {
+                tracing::debug!(
+                    tag = %tag,
+                    expected = generation,
+                    slot = slot.generation,
+                    "stale user manager registration rejected"
+                );
+            }
+            return;
         }
+        if let Some(candidate) = state.candidates.get_mut(tag) {
+            if candidate.generation == generation {
+                candidate.users = Some(users);
+            } else {
+                tracing::debug!(
+                    tag = %tag,
+                    expected = generation,
+                    candidate = candidate.generation,
+                    "stale user manager registration rejected"
+                );
+            }
+            return;
+        }
+        // tag 已被 RemoveInbound 摘除：丢弃登记，不复活。
+        tracing::debug!(tag = %tag, "user manager registration skipped: tag removed");
     }
 }
 
@@ -4517,6 +4767,20 @@ pub(crate) fn spawn_inbound_serve(
     });
     // 停机监视令牌（先于 inner 克隆：shutdown_token 本体随 inner future move）。
     let watch_token = shutdown_token.clone();
+    // GH #597：把 spawn_one_inbound 当时的作用域 listener 上限延续到 serve future
+    // 被 spawn 后所在的任务（task-local 附着在 future 本体上，随 poll 生效）。
+    let fut: std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'static>> =
+        if let Some((handshake, established)) =
+            xray_transport::handshake_gate::current_listener_limits()
+        {
+            Box::pin(xray_transport::handshake_gate::with_listener_limits(
+                handshake,
+                established,
+                fut,
+            ))
+        } else {
+            Box::pin(fut)
+        };
     // 内层：serve + shutdown select —— 托管 arm scope。
     // 返回 serve 的 `io::Result`（而非就地记日志），让外层壳统一判定「死亡 vs
     // 停机」并落死亡台账（bd lh4az E1）；停机臂恒 `Ok(())` = 不计失败。
@@ -18008,7 +18272,7 @@ mod user_manager_resurrection {
 
     async fn wait_until_slot_absent(rt: &InboundRuntime, tag: &str) {
         for _ in 0..1000 {
-            if !rt.contains(tag) {
+            if !rt.contains(tag) && !rt.slots.read().candidates.contains_key(tag) {
                 return;
             }
             tokio::task::yield_now().await;
@@ -18211,6 +18475,97 @@ mod user_manager_resurrection {
         drop(conn);
         rt.remove_inbound(tag).await.expect("cleanup B");
         assert_eq!(rt.arm_scopes().registered(), 0);
+    }
+
+    /// GH #355 redesign：bind + serving admission + arm registration 成功前，
+    /// candidate 不得对外发布（contains / list / user_manager 均不可见）。
+    #[tokio::test]
+    async fn staged_candidate_is_not_published_until_commit() {
+        let rt = Arc::new(runtime());
+        let tag = "t-staged-invisible";
+        let (mut gate_rx, gate) = install_phase_gate(&rt, tag, StartPhase::AfterSpawnBeforeCommit);
+        let a = {
+            let rt = Arc::clone(&rt);
+            let ib = inbound(tag);
+            tokio::spawn(async move { rt.start_inbound(&ib).await })
+        };
+        let (_, gen_a) = gate_rx.recv().await.expect("A reached pre-commit gate");
+        assert!(!rt.contains(tag), "staged candidate must not be exposed as active");
+        assert!(rt.list().is_empty(), "ListInbounds must not see staged candidate");
+        assert!(
+            matches!(rt.user_manager(tag), Err(ProxymanError::HandlerNotFound(_))),
+            "UserManager lookup must not see staged candidate"
+        );
+        {
+            let state = rt.slots.read();
+            let candidate = state.candidates.get(tag).expect("candidate staged");
+            assert_eq!(candidate.generation, gen_a);
+            assert!(candidate.admitted, "spawn success marks candidate admitted");
+        }
+        gate.add_permits(1);
+        let handles = a.await.expect("join A").expect("A commits after gate");
+        assert_eq!(handles.len(), 1, "one listener handle committed");
+        assert!(rt.contains(tag), "active generation published only at commit");
+        {
+            let state = rt.slots.read();
+            assert_eq!(state.get(tag).expect("active slot").generation, gen_a);
+            assert!(!state.candidates.contains_key(tag), "candidate entry consumed at commit");
+        }
+        rt.remove_inbound(tag).await.expect("cleanup");
+    }
+
+    /// GH #355 redesign：同 tag 新 candidate 可 staged，但必须等旧代 retired drain
+    /// receipt；旧代释放前不能发布 active，释放后提交且旧代不能摘除新代。
+    #[tokio::test]
+    async fn staged_candidate_waits_for_retired_generation_drain_receipt() {
+        let rt = Arc::new(runtime());
+        let tag = "t-staged-retired";
+        let retired_stop = InboundStopSignal::new();
+        rt.slots
+            .write()
+            .retired
+            .entry(tag.to_string())
+            .or_default()
+            .push(RetiredInboundGeneration { generation: 0, stop: Arc::clone(&retired_stop) });
+        let (mut gate_rx, gate) = install_phase_gate(&rt, tag, StartPhase::AfterSpawnBeforeCommit);
+        let b = {
+            let rt = Arc::clone(&rt);
+            let ib = inbound(tag);
+            tokio::spawn(async move { rt.start_inbound(&ib).await })
+        };
+        let (_, gen_b) = gate_rx.recv().await.expect("B reached pre-commit gate");
+        assert!(gen_b > 0, "new generation must be newer than retired generation");
+        gate.add_permits(1);
+        // B enters commit and must wait on the retired generation's drain receipt.
+        for _ in 0..1000 {
+            if !b.is_finished() && rt.slots.read().candidates.contains_key(tag) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!b.is_finished(), "B must wait for retired generation drain");
+        assert!(!rt.contains(tag), "B cannot become active before old resources released");
+        assert!(rt.slots.read().candidates.contains_key(tag), "B remains staged");
+        // Old generation finishes draining exactly once => B commits.
+        retired_stop.seal();
+        let handles = tokio::time::timeout(std::time::Duration::from_secs(5), b)
+            .await
+            .expect("B commit after retired drain")
+            .expect("join B")
+            .expect("B commits");
+        assert_eq!(handles.len(), 1);
+        {
+            let state = rt.slots.read();
+            assert_eq!(state.get(tag).expect("B active").generation, gen_b);
+            assert!(!state.candidates.contains_key(tag));
+            assert!(!state.retired.contains_key(tag), "drained retired entry cleaned");
+        }
+        // Stale old-generation rollback/close must not remove B (generation mismatch).
+        assert!(!rt.remove_slot_if_generation(tag, 0), "old generation cannot remove B");
+        assert!(!rt.remove_candidate_if_generation(tag, 0));
+        assert!(rt.contains(tag));
+        rt.remove_inbound(tag).await.expect("cleanup B");
     }
 }
 

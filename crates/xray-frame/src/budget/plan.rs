@@ -473,6 +473,11 @@ impl MemoryPlan {
     /// **2026-11-15 起是软上限**：桥只拿它做「超档 WARN + 计数」的门槛，不拒连。
     #[must_use]
     pub fn effective_max_conns(&self) -> usize {
+        // GH #597: 多 Instance 活跃预留时，进程统一软阈值由 MemoryCoordinator 聚合
+        // 派生（后启动实例不能覆盖前一个的阈值），优先于单写方静态降档值。
+        if let Some(aggregate) = super::coordinator::aggregate_conn_soft_limit() {
+            return aggregate;
+        }
         match EFFECTIVE_MAX_CONNS.load(std::sync::atomic::Ordering::Relaxed) {
             0 => self.max_conns,
             n => n,

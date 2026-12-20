@@ -674,7 +674,7 @@ pub(crate) fn wrap_bridge(
 pub fn build_single_outbound(
     ob: &BuiltOutbound,
 ) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
-    build_single_outbound_with_dns(ob, None, None)
+    build_single_outbound_with_dns(ob, None, None, None)
 }
 
 /// [`build_single_outbound`] 的实例 DNS 客户端 + loopback sink 版本（GH #712 / #534）。
@@ -686,8 +686,9 @@ pub(crate) fn build_single_outbound_with_dns(
     ob: &BuiltOutbound,
     system_dns_client: Option<&Arc<dyn xray_features::dns::DnsClient>>,
     loopback_sink: Option<&Arc<dyn LoopbackSink>>,
+    outbound_iface_policy: Option<&xray_transport::system_dialer::OutboundInterfacePolicy>,
 ) -> std::result::Result<Arc<dyn DispatchHandler>, BuildError> {
-    build_single_outbound_scoped(ob, system_dns_client, loopback_sink, None)
+    build_single_outbound_scoped(ob, system_dns_client, loopback_sink, outbound_iface_policy)
 }
 
 fn build_single_outbound_scoped(

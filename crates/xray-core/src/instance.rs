@@ -101,6 +101,9 @@ pub struct Instance {
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
     /// UDP 会话准入预留（GH #597）：本实例 cap + 进程聚合两级准入；close/Drop 释放。
     udp_session_reservation: Option<xray_app_dispatcher::udp_session::UdpSessionReservation>,
+    /// 进程 MemoryCoordinator 身份化预留（GH #597）：连接软阈值/listener 闸/握手预算
+    /// 归本代；close/Drop 释放，陈旧 close 不释放新代。
+    memory_reservation: Option<xray_frame::budget::coordinator::InstanceMemoryReservation>,
     /// 本实例的 system dialer 出站网卡策略（GH #713）：TUN 入站绑定租约与
     /// outbound handler dispatch 作用域共用的唯一槽；实例私有，跨实例不可见。
     outbound_iface_policy: xray_transport::system_dialer::OutboundInterfacePolicy,
@@ -128,6 +131,7 @@ impl Instance {
             dns_probe_token: None,
             system_dns_client: None,
             udp_session_reservation: None,
+            memory_reservation: None,
             outbound_iface_policy: xray_transport::system_dialer::OutboundInterfacePolicy::new(),
             xudp_manager: {
                 let mut manager = xray_mux::session::XUDPManager::new();
@@ -438,6 +442,29 @@ impl Instance {
         self.udp_session_reservation = Some(reservation);
     }
 
+    /// 注入本实例的 MemoryCoordinator 预留（GH #597；生产/集成装配期调用）。
+    #[cfg(not(test))]
+    pub(crate) fn set_memory_reservation(
+        &mut self,
+        reservation: xray_frame::budget::coordinator::InstanceMemoryReservation,
+    ) {
+        self.memory_reservation = Some(reservation);
+    }
+
+    /// 本实例的 MemoryCoordinator 预留描述（连接软阈值/listener 闸上限/承诺字节）。
+    #[must_use]
+    pub fn memory_limits(&self) -> Option<xray_frame::budget::coordinator::InstanceMemoryLimits> {
+        self.memory_reservation.as_ref().map(|r| r.limits())
+    }
+
+    /// 本实例的 MemoryCoordinator 快照（本代 limits + 进程聚合）。
+    #[must_use]
+    pub fn memory_reservation_snapshot(
+        &self,
+    ) -> Option<xray_frame::budget::coordinator::InstanceMemorySnapshot> {
+        self.memory_reservation.as_ref().map(|r| r.snapshot())
+    }
+
     /// 本实例 UDP 会话准入 owner（GH #597；随 Dispatcher → inbound handler 链下传）。
     #[must_use]
     pub fn udp_session_owner(
@@ -588,6 +615,10 @@ impl Instance {
         // GH #597：关闭本实例 UDP 会话预留（无在途即时摘除；有在途则拒新会话，
         // 最后一条会话归还时摘除本代记录，不触碰同 tag/其他代预留）。
         if let Some(reservation) = self.udp_session_reservation.as_mut() {
+            reservation.close();
+        }
+        // GH #597：释放本实例 MemoryCoordinator 预留（幂等；不触碰其它实例/新代）。
+        if let Some(reservation) = self.memory_reservation.as_mut() {
             reservation.close();
         }
 
