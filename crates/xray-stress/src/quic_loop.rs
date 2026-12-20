@@ -92,8 +92,8 @@ pub async fn start_quic_echo_server() -> Result<(SocketAddr, Arc<dyn HysteriaQui
 }
 
 async fn echo_one(stream: Arc<InterStreamConn>) {
-    // 1. 聚齐并消费 TCPRequest 地址帧；客户端会把首包 payload 与请求帧一起流水线
-    //    写出（bd pcvxs），解析后 cursor 之后的字节属于 echo 数据，不得丢弃。
+    // 1. 聚齐并消费 TCPRequest 地址帧；客户端会把首包 payload 与请求帧一起流水线 写出（bd
+    //    pcvxs），解析后 cursor 之后的字节属于 echo 数据，不得丢弃。
     let mut request = Vec::new();
     let mut tmp = [0u8; 4096];
     let leftover = loop {
