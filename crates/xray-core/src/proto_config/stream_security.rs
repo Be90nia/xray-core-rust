@@ -53,7 +53,7 @@ pub(super) fn security_to_json(
     Ok(Some((security, settings)))
 }
 
-fn tls_config_to_json(
+pub(super) fn tls_config_to_json(
     cfg: &xray_proto::xray::transport::internet::tls::Config,
 ) -> Result<Value, TypedMessageError> {
     use xray_proto::xray::transport::internet::tls::certificate::Usage;
@@ -115,8 +115,12 @@ fn tls_config_to_json(
             Value::Array(cfg.next_protocol.iter().cloned().map(Value::String).collect()),
         );
     }
-    obj.insert("enableSessionResumption".into(), Value::Bool(cfg.enable_session_resumption));
-    obj.insert("disableSystemRoot".into(), Value::Bool(cfg.disable_system_root));
+    if cfg.enable_session_resumption {
+        obj.insert("enableSessionResumption".into(), Value::Bool(true));
+    }
+    if cfg.disable_system_root {
+        obj.insert("disableSystemRoot".into(), Value::Bool(true));
+    }
     if !cfg.min_version.is_empty() {
         obj.insert("minVersion".into(), Value::String(cfg.min_version.clone()));
     }
@@ -129,7 +133,9 @@ fn tls_config_to_json(
     if !cfg.fingerprint.is_empty() {
         obj.insert("fingerprint".into(), Value::String(cfg.fingerprint.clone()));
     }
-    obj.insert("rejectUnknownSni".into(), Value::Bool(cfg.reject_unknown_sni));
+    if cfg.reject_unknown_sni {
+        obj.insert("rejectUnknownSni".into(), Value::Bool(true));
+    }
     if !cfg.master_key_log.is_empty() {
         obj.insert("masterKeyLog".into(), Value::String(cfg.master_key_log.clone()));
     }
@@ -161,7 +167,9 @@ fn tls_config_to_json(
         let pins: Vec<String> = cfg.pinned_peer_cert_sha256.iter().map(hex::encode).collect();
         obj.insert("pinnedPeerCertSha256".into(), Value::String(pins.join(",")));
     }
-    obj.insert("useSystemCA".into(), Value::Bool(cfg.use_system_ca));
+    if cfg.use_system_ca {
+        obj.insert("useSystemCA".into(), Value::Bool(true));
+    }
     Ok(Value::Object(obj))
 }
 
