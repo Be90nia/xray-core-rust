@@ -164,9 +164,9 @@ pub async fn serve_vless(
         let plugin_ctx = Arc::clone(&plugin_ctx);
         // spawn 面与任务体各持一份，避免 borrow-then-move 冲突。
         let task_ctx = Arc::clone(&plugin_ctx);
-        // §3.5.6 ①类：连接任务归本 inbound 的 arm scope，停机随 scope 取消；
-        // 闸关即拒（连接随 drop 关闭），留可诊断日志（禁静默丢）。
-        let _ = plugin_ctx.spawn(async move {
+        // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）：不占 arm
+        // 并发许可；拒发 typed 由 ConnScope 分流件留痕，连接随闭包 drop。
+        let _ = plugin_ctx.spawn_conn(async move {
             let result = if let Some(acc) = tls {
                 // vision splice：TLS accept 消费 socket 前 dup 裸 TCP 克隆，
                 // END/DIRECT 帧后读写直通（Go UnwrapRawConn 等价路径）。
@@ -880,7 +880,7 @@ where
     // 与计数归 ArmScope::spawn（xray-frame R3 共享件）；Err 即 future 连同
     // up_tx 一起析构 ⇒ up_rx EOF，会话收尾与 spawn 拒发路径一致。
     let uplink = plugin_ctx
-        .spawn(async move {
+        .spawn_conn(async move {
             // while let：Ok 继续、Err（EOF/IO）即退出（clippy while_let_loop 同构改写）
             while let Ok(pkt) = read_length_packet(&mut reader).await {
                 if up_tx.send(pkt).await.is_err() {
@@ -3195,7 +3195,16 @@ mod tests {
             .expect("闸关连接必须立即被拒（读不得超时）")
             .expect("read");
         assert_eq!(n, 0, "闸关连接必须 drop（对端读 EOF）");
-        assert_eq!(ctx.arm_scope().rejected_spawns(), 1, "闸关拒发必须计数（ArmScope 分账）");
+        // 每连接任务归 conn 域：父 arm 已关 ⇒ ConnScope::child_of 立即关闭 ⇒
+        // spawn_conn 拒发（typed Closed，已由 ConnScope 分流件留痕），连接 drop。
+        // 分账口径（bd 9ka5w 聚合锚）：`Closed` 拒发由 ConnScope::spawn 镜像回
+        // 父 arm ——短命子 scope 的计数随 drop 消失，arm 侧必须保住
+        // 「停机期间拒了 N 条连接」这条常驻观测；conn 本地分账照记（域语义）。
+        assert_eq!(
+            ctx.arm_scope().rejected_spawns(),
+            1,
+            "闸关拒发必须镜像到 arm 聚合分账（conn 子 scope 短命，计数不随 drop 丢）"
+        );
     }
 
     /// udp relay 闸关拒发（bd 9tots）：uplink 不拆（future 连同 up_tx 一起析构
@@ -3227,7 +3236,12 @@ mod tests {
             elapsed < std::time::Duration::from_millis(400),
             "闸关路径必须早于 idle deadline 收尾，took {elapsed:?}"
         );
-        assert_eq!(ctx.arm_scope().rejected_spawns(), 1, "闸关拒发必须计数（ArmScope 分账）");
+        // 分账口径同上（bd 9ka5w 聚合锚）：uplink 任务的 `Closed` 拒发镜像回 arm。
+        assert_eq!(
+            ctx.arm_scope().rejected_spawns(),
+            1,
+            "闸关拒发必须镜像到 arm 聚合分账（conn 子 scope 短命，计数不随 drop 丢）"
+        );
     }
 
     /// R-1 回归（audit 2026-11-15）：半开连接（TCP 建连后不发 ClientHello）在

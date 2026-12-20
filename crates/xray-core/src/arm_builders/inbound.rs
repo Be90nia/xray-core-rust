@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use skeleton_infra::fx::FxScope;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use xray_app_dispatcher::{OutboundHandlerManager, default::SimpleOhm};
@@ -526,10 +525,10 @@ pub(crate) async fn build_dokodemo_inbound(
             "dokodemo followRedirect requires Linux (SO_ORIGINAL_DST / UDP TPROXY); connections without original destination will be rejected"
         );
     }
-    // B6（bd 39hko 切片1）：listener serve 任务唯一托管口（坑约束 5）。scope 归
-    // 底部 serve future 持有：两个 listener task 终局（或 token cancel 时本 future
-    // 被 drop → scope drop abort）即收；协作退出仍走任务内 token select（bd jezb）。
-    let fx = Arc::new(FxScope::new());
+    // listener serve 任务归 component 域（bd 34nb2）：scope 归底部 serve future
+    // 持有，两个 listener task 终局（或 token cancel 时本 future 被 drop → scope
+    // drop abort）即收；协作退出仍走任务内 token select（bd jezb）。
+    let fx = xray_frame::scope::ComponentScope::new(format!("dokodemo-{}", ib.tag));
     let mut handles = Vec::new();
     if settings.allow_tcp {
         let listener = InboundTcpListener::bind(addr, inbound_sockopts.clone())
@@ -551,7 +550,7 @@ pub(crate) async fn build_dokodemo_inbound(
         let stop = shutdown_token.clone();
         let tcp_ctx = Arc::clone(&plugin_ctx);
         let serve = fx
-            .spawn_tracked(async move {
+            .spawn(async move {
                 tokio::select! {
                     r = serve_dokodemo(listener, ohm_tcp, opts, tcp_ctx) => {
                         if let Err(e) = r {
@@ -590,7 +589,7 @@ pub(crate) async fn build_dokodemo_inbound(
         )
         .await?;
         let serve = fx
-            .spawn_tracked(async move {
+            .spawn(async move {
                 tokio::select! {
                     r = serve_dokodemo_udp_on(hub, dispatch, dest_udp, user_level, udp_ctx) => {
                         if let Err(e) = r {
@@ -1113,13 +1112,12 @@ pub(crate) fn vless_transport_on_conn(
         let fallbacks = fallbacks.clone();
         let options = options.clone();
         let (peer, local) = transport_conn_addrs(conn.as_ref(), fallback_addr);
-        // §3.5.6 ①类：连接任务归本 inbound 的 arm scope，停机随 scope 取消。
-        // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
-        // 归 ArmScope::spawn（xray-frame R3 共享件）；句柄即弃 = 拒发即丢本
-        // 连接（conn 随闭包 drop ⇒ 对端读 EOF）。
+        // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）：不占 arm
+        // 并发许可，停机随父 scope 级联取消；拒发 typed 由 ConnScope 分流件留痕，
+        // 句柄即弃 = 拒发即丢本连接（conn 随闭包 drop ⇒ 对端读 EOF）。
         // spawn 面与任务体各持一份（闭包是 Fn，不可把捕获值移出）。
         let task_ctx = Arc::clone(&plugin_ctx);
-        let _ = plugin_ctx.spawn(async move {
+        let _ = plugin_ctx.spawn_conn(async move {
             // TLS 已在 transport hub 内终结，name/alpn 不可得
             if let Err(e) = xray_proxy_vless::handle_connection_with_fallback(
                 conn,
@@ -1172,11 +1170,9 @@ pub(crate) fn trojan_transport_on_conn(
         let fb_policy = fallbacks.clone();
         let policy = udp_policy.clone();
         let (peer, local) = transport_conn_addrs(conn.as_ref(), fallback_addr);
-        // §3.5.6 ①类：连接任务归本 inbound 的 arm scope，停机随 scope 取消。
-        // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
-        // 归 ArmScope::spawn（xray-frame R3 共享件）；句柄即弃 = 拒发即丢本
-        // 连接（conn 随闭包 drop ⇒ 对端读 EOF）。
-        let _ = plugin_ctx.spawn(async move {
+        // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）：不占 arm
+        // 并发许可，停机随父 scope 级联取消；拒发 typed 由 ConnScope 分流件留痕。
+        let _ = plugin_ctx.spawn_conn(async move {
             xray_proxy_trojan::serve_trojan_conn(
                 conn,
                 validator,
@@ -1211,14 +1207,15 @@ pub(crate) fn vmess_transport_on_conn(
         .get_default_handler()
         .ok_or_else(|| std::io::Error::other("no default outbound handler registered"))?;
     let history = Arc::new(xray_proxy_vmess::SessionHistory::new());
-    // bd txtpo：反重放历史的 30s 周期清理（Go task.Periodic）。清理任务与本臂同一
-    // ctx scope——监听器结束即随 scope 收口，任务不会活得比 inbound 久。
-    let history_ctx = Arc::clone(plugin_ctx);
-    history.start_cleanup(&history_ctx);
+    // 长驻清理循环归 component 域（bd 34nb2）；scope 随 on_conn 闭包存活。
+    let cleanup_scope =
+        Arc::new(xray_frame::scope::ComponentScope::new(format!("vmess-transport-{}", ib.tag)));
+    history.start_cleanup(&cleanup_scope);
     tracing::info!(tag = %ib.tag, addr = %ident, network = %settings.protocol, security = %settings.security, "vmess transport inbound listening");
     let hs_timeout = handshake_timeout_for(policy, 0);
     let plugin_ctx = Arc::clone(plugin_ctx);
     Ok(Arc::new(move |conn| {
+        let _cleanup_keep = &cleanup_scope;
         let handler = Arc::clone(&handler);
         let validator = Arc::clone(&validator);
         let history = Arc::clone(&history);
@@ -1227,11 +1224,8 @@ pub(crate) fn vmess_transport_on_conn(
         // TLS 配置。`is_raw_tcp()` 只对未包装的裸 TCP 为 true；ws/grpc/xhttp 等
         // transport 包装层、TLS、header-auth、finalmask 均不转发该信号。
         let is_drain = conn.is_raw_tcp();
-        // §3.5.6 ①类：连接任务归本 inbound 的 arm scope，停机随 scope 取消。
-        // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
-        // 归 ArmScope::spawn（xray-frame R3 共享件）；句柄即弃 = 拒发即丢本
-        // 连接（conn 随闭包 drop ⇒ 对端读 EOF）。
-        let _ = plugin_ctx.spawn(async move {
+        // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）。
+        let _ = plugin_ctx.spawn_conn(async move {
             if let Err(e) = xray_proxy_vmess::handle_vmess_connection(
                 conn, &handler, &validator, &history, is_drain, hs_timeout,
             )
@@ -1266,11 +1260,9 @@ pub(crate) fn ss_transport_on_conn(
     Ok(Arc::new(move |conn| {
         let mode = mode.clone();
         let handler = Arc::clone(&handler);
-        // §3.5.6 ①类：连接任务归本 inbound 的 arm scope，停机随 scope 取消。
-        // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
-        // 归 ArmScope::spawn（xray-frame R3 共享件）；句柄即弃 = 拒发即丢本
-        // 连接（conn 随闭包 drop ⇒ 对端读 EOF）。
-        let _ = plugin_ctx.spawn(async move {
+        // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）：不占 arm
+        // 并发许可，停机随父 scope 级联取消；拒发 typed 由 ConnScope 分流件留痕。
+        let _ = plugin_ctx.spawn_conn(async move {
             ss_mode_conn_pipeline(mode, handler, conn, hs_timeout).await;
         });
     }))
@@ -1319,7 +1311,7 @@ pub(crate) fn unix_socks_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<UnixS
             let task_ctx = Arc::clone(&plugin_ctx);
             let conn_xudp = xudp_manager.clone();
             plugin_ctx
-                .spawn(async move {
+                .spawn_conn(async move {
                     let peer = conn.remote_addr().ok().flatten().unwrap_or(uds_fallback_addr());
                     serve_mixed_conn_with_xudp(
                         PeekAhead::new(conn),
@@ -1361,7 +1353,7 @@ pub(crate) fn unix_vless_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<UnixS
             // scope 生命周期锚：连接任务存活期间 arm scope 不 drop
             let task_ctx = Arc::clone(&plugin_ctx);
             plugin_ctx
-                .spawn(async move {
+                .spawn_conn(async move {
                     let (peer, local) = transport_conn_addrs(conn.as_ref(), uds_fallback_addr());
                     if let Err(e) = xray_proxy_vless::handle_connection_with_fallback(
                         conn,
@@ -1395,8 +1387,10 @@ pub(crate) fn unix_vmess_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<UnixS
     let UnixInboundCtx { ib, policy, settings, listener, handler, plugin_ctx, .. } = ctx;
     let validator = build_vmess_validator(&ib.entry.data)?;
     let history = Arc::new(xray_proxy_vmess::SessionHistory::new());
-    // bd txtpo：反重放历史的 30s 周期清理（Go task.Periodic），随本 inbound 停机取消。
-    history.start_cleanup(&plugin_ctx);
+    // 长驻清理循环归 component 域（bd 34nb2）；scope 随 UDS 连接闭包存活。
+    let cleanup_scope =
+        Arc::new(xray_frame::scope::ComponentScope::new(format!("vmess-uds-{}", ib.tag)));
+    history.start_cleanup(&cleanup_scope);
     // security 已 gate 为 none → 与裸 TCP 分支同为 drain 语义。
     let is_drain = !settings.is_tls();
     tracing::info!(tag = %ib.tag, "vmess (uds) inbound listening");
@@ -1404,13 +1398,14 @@ pub(crate) fn unix_vmess_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<UnixS
     Ok(Box::pin(serve_unix_listener(listener, {
         let handler = Arc::clone(&handler);
         Arc::new(move |conn| {
+            let _cleanup_keep = &cleanup_scope;
             let handler = Arc::clone(&handler);
             let validator = Arc::clone(&validator);
             let history = Arc::clone(&history);
             // scope 生命周期锚：连接任务存活期间 arm scope 不 drop
             let task_ctx = Arc::clone(&plugin_ctx);
             plugin_ctx
-                .spawn(async move {
+                .spawn_conn(async move {
                     let _ctx = task_ctx;
                     let (peer, _local) = transport_conn_addrs(conn.as_ref(), uds_fallback_addr());
                     if let Err(e) = xray_proxy_vmess::handle_vmess_connection(
@@ -1455,7 +1450,7 @@ pub(crate) fn unix_trojan_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<Unix
             // scope 生命周期锚：连接任务存活期间 arm scope 不 drop
             let task_ctx = Arc::clone(&plugin_ctx);
             plugin_ctx
-                .spawn(async move {
+                .spawn_conn(async move {
                     let _ctx = task_ctx;
                     let (peer, local) = transport_conn_addrs(conn.as_ref(), uds_fallback_addr());
                     xray_proxy_trojan::serve_trojan_conn(
@@ -1532,7 +1527,7 @@ pub(crate) fn unix_dokodemo_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result<Un
             let access_base = access_base.clone();
             let task_ctx = Arc::clone(&plugin_ctx);
             plugin_ctx
-                .spawn(async move {
+                .spawn_conn(async move {
                     let _ctx = task_ctx;
                     // Go `UnixConnWrapper.RemoteAddr` = 0.0.0.0:0（UDS 无 TCP 源地址）。
                     let peer = conn.remote_addr().ok().flatten().unwrap_or_else(uds_fallback_addr);
@@ -1581,7 +1576,7 @@ pub(crate) fn unix_shadowsocks_serve(ctx: UnixInboundCtx<'_>) -> std::io::Result
             // scope 生命周期锚：连接任务存活期间 arm scope 不 drop
             let task_ctx = Arc::clone(&plugin_ctx);
             plugin_ctx
-                .spawn(async move {
+                .spawn_conn(async move {
                     let _ctx = Arc::clone(&task_ctx);
                     ss_legacy_pipeline(inbound, handler, conn, hs_timeout).await;
                 })

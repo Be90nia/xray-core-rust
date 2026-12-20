@@ -163,6 +163,11 @@ GUARD_ACROSS_AWAIT_REGISTRY: dict[str, str] = {
     "crates/xray-transport-xdrive/src/template.rs#_gate": (
         "accepted：模板后端 oauth2 token 单飞闸（同上，double-check 后持锁跨 token 请求）"
     ),
+    "crates/xray-transport/src/browser_dialer.rs#_lifecycle": (
+        "accepted：lifecycle 单飞门——start/reload/close 串行化（同 blackhole efnk4 口径）："
+        "持锁跨 bind / close_and_join / stop_listener 就是「代际切换事务不并发」本体；"
+        "不持锁则并发 reload/close 在 join 排空期间互相插队，破坏「返回时旧代已排空」承诺"
+    ),
 }
 
 

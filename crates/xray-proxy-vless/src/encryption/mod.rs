@@ -841,6 +841,8 @@ pub struct ServerInstance {
     /// 握手 QPS 成为瓶颈时，按 `ticket[0..2]` 前 2 字节分片成 N 个
     /// `Mutex<SessionStore>`（`parking_lot` 无公平性需求，N=4 起步）。
     sessions: std::sync::Arc<parking_lot::Mutex<SessionStore>>,
+    /// 0-RTT 清理循环的 component 域账本（长驻后台任务，bd 34nb2）。
+    cleanup_scope: xray_frame::scope::ComponentScope,
 }
 
 impl Default for ServerInstance {
@@ -856,6 +858,7 @@ impl Default for ServerInstance {
             padding_lens: Vec::new(),
             padding_gaps: Vec::new(),
             sessions: std::sync::Arc::new(parking_lot::Mutex::new(SessionStore::default())),
+            cleanup_scope: xray_frame::scope::ComponentScope::new("vless-0rtt-cleanup"),
         }
     }
 }
@@ -935,23 +938,24 @@ impl ServerInstance {
             // 713x6：清理任务的分钟读数经 ctx.clock() 注入（生产 SystemClock
             // 直通语义零变化；测试可 MockClock 冻结时间线）。
             let clock = std::sync::Arc::clone(ctx.clock());
-            ctx.spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                interval.tick().await; // 首次 tick 立即返回，跳过
-                loop {
-                    interval.tick().await;
-                    let mut s = store.lock();
-                    if s.closed {
-                        return;
+            self.cleanup_scope
+                .spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    interval.tick().await; // 首次 tick 立即返回，跳过
+                    loop {
+                        interval.tick().await;
+                        let mut s = store.lock();
+                        if s.closed {
+                            return;
+                        }
+                        s.cleanup_expired(unix_minute_of(clock.now_system()));
                     }
-                    s.cleanup_expired(unix_minute_of(clock.now_system()));
-                }
-            })
-            .map_err(|err| {
-                VlessError::Other(format!("vless 0-rtt cleanup spawn rejected: {err}"))
-            })?;
+                })
+                .map_err(|err| {
+                    VlessError::Other(format!("vless 0-rtt cleanup spawn rejected: {err}"))
+                })?;
         }
 
         self.xor_mode = xor_mode;
@@ -1410,11 +1414,11 @@ mod tests {
     #[tokio::test]
     async fn server_init_spawn_rejected_leaves_instance_uninitialized() {
         let mut server = ServerInstance::new();
-        let closed = test_ctx();
-        closed.arm_scope().cancel();
+        // 清理循环归 component 域（bd 34nb2）：关闸其账本以触发 spawn 拒发。
+        server.cleanup_scope.close_gate();
         let err = server
-            .init(vec![vec![0xABu8; 32]], 0, 600, 600, "", closed)
-            .expect_err("closed scope must reject cleanup task spawn");
+            .init(vec![vec![0xABu8; 32]], 0, 600, 600, "", test_ctx())
+            .expect_err("closed component scope must reject cleanup task spawn");
         assert!(
             matches!(&err, VlessError::Other(m) if m.contains("cleanup spawn rejected")),
             "unexpected err: {err:?}"

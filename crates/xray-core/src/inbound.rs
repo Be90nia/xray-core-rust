@@ -774,7 +774,7 @@ pub(crate) async fn serve_mixed_with_xudp(
         let task_ctx = Arc::clone(&plugin_ctx);
         let xudp_manager = xudp_manager.clone();
         plugin_ctx
-            .spawn(async move {
+            .spawn_conn(async move {
                 serve_mixed_conn_with_xudp(
                     stream,
                     peer,
@@ -985,7 +985,7 @@ pub async fn serve_http_with_xudp(
         let task_ctx = Arc::clone(&plugin_ctx);
         let xudp_manager = xudp_manager.clone();
         plugin_ctx
-            .spawn(async move {
+            .spawn_conn(async move {
                 let ctx = task_ctx;
                 // 缓冲读器归连接（Go `bufio.NewReaderSize(readerOnly{conn}, buf.Size)`）：
                 // 请求头块读多出来的字节属于请求体 / 下一请求 / CONNECT 隧道，必须随
@@ -1954,10 +1954,10 @@ pub async fn serve_dokodemo(
         // TCP 两条分支 TLS/裸流共用本上下文）。
         let access =
             xray_app_dispatcher::AccessContext { from: peer.to_string(), ..access.clone() };
-        // scope 生命周期锚（裸 spawn detach 语义等价）
+        // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）。
         let task_ctx = Arc::clone(&plugin_ctx);
         plugin_ctx
-            .spawn(async move {
+            .spawn_conn(async move {
                 let _ctx = task_ctx;
                 let conn_local =
                     stream.plain().and_then(|c| c.local_addr().ok()).or(listener_local);
@@ -2075,7 +2075,7 @@ pub async fn serve_dokodemo_udp_on(
         let relay_hub = Arc::clone(&hub);
         let ctx_pin = Arc::clone(&plugin_ctx);
         plugin_ctx
-            .spawn(async move {
+            .spawn_conn(async move {
                 // scope 生命周期锚：peer 会话任务存活期间 arm scope 不 drop
                 let _ctx = ctx_pin;
                 dokodemo_peer_relay(
@@ -2525,10 +2525,10 @@ pub async fn serve_ss(
         };
         let handler = Arc::clone(&handler);
         let mode = inbound.clone();
-        // scope 生命周期锚（裸 spawn detach 语义等价）
+        // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）。
         let task_ctx = Arc::clone(&plugin_ctx);
         plugin_ctx
-            .spawn(async move {
+            .spawn_conn(async move {
                 let _ctx = Arc::clone(&task_ctx);
                 ss_mode_conn_pipeline(mode, handler, stream, handshake_timeout).await;
             })
@@ -2773,7 +2773,7 @@ pub async fn serve_ss_udp(
             // server.go handleUDPPayload；后续同源地址异用户不换 identity——GH #524）。
             let (email, level) = (header.user.email.clone(), header.user.level);
             plugin_ctx
-                .spawn(async move {
+                .spawn_conn(async move {
                     // scope 生命周期锚：client 会话任务存活期间 arm scope 不 drop
                     let _ctx = ctx_pin;
                     ss_udp_client_relay(
@@ -3005,7 +3005,7 @@ pub async fn serve_ss2022_udp(
                 None => single_identity.clone(),
             };
             plugin_ctx
-                .spawn(async move {
+                .spawn_conn(async move {
                     // scope 生命周期锚：session relay 存活期间 arm scope 不 drop
                     let _ctx = ctx_pin;
                     ss2022_udp_client_relay(
@@ -3077,7 +3077,7 @@ pub async fn serve_ss2022_relay_udp(
             let ctx_pin = Arc::clone(&plugin_ctx);
             let relay_failures = Arc::clone(&establish_failures);
             plugin_ctx
-                .spawn(async move {
+                .spawn_conn(async move {
                     // scope 生命周期锚：session relay 存活期间 arm scope 不 drop
                     let _ctx = ctx_pin;
                     ss2022_udp_client_relay(

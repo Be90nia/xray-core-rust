@@ -86,14 +86,13 @@ impl SessionHistory {
 
     /// 装配期调用：起 30s 周期清理任务（Go `SessionHistory` 的 `task.Periodic`）。
     ///
-    /// 任务落装配点 `ctx.spawn`（坑约束 5：随 inbound 停机取消）。持 `Weak`：
-    /// history 释放后循环自然退出，不需要额外停机信令。拒发分流（预期停机
-    /// DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数归 `ArmScope::spawn`
-    /// （xray-frame R3 共享件）；拒发 = 清理循环未起（反重放历史不过期，
-    /// 内存缓增长）——容量 WARN 是唯一留痕，装配点本站不重复落日志。
-    pub fn start_cleanup(self: &Arc<Self>, ctx: &xray_frame::PluginContext) {
+    /// 长驻清理循环归 component 域（bd 34nb2），经 `ComponentScope::spawn` 托管
+    /// （随组件 scope 关停取消）。持 `Weak`：history 释放后循环自然退出。拒发
+    /// 由 component 域分流件留痕；拒发 = 清理循环未起（反重放历史不过期，内存
+    /// 缓增长）。
+    pub fn start_cleanup(self: &Arc<Self>, scope: &xray_frame::scope::ComponentScope) {
         let weak = Arc::downgrade(self);
-        let _ = ctx.spawn(async move {
+        let _ = scope.spawn(async move {
             let mut ticker = tokio::time::interval(CLEANUP_INTERVAL);
             // Go time.Ticker 丢 tick 不补发
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -909,10 +908,10 @@ mod tests {
 
     /// 装配点接线存在性：`start_cleanup` 在装配根 scope 上起周期任务（不 panic）。
     #[tokio::test]
-    async fn session_history_start_cleanup_spawns_on_plugin_ctx() {
-        let ctx = xray_frame::PluginContext::for_plugin("vmess-session-history");
+    async fn session_history_start_cleanup_spawns_on_component_scope() {
+        let scope = xray_frame::scope::ComponentScope::new("vmess-session-history");
         let h = Arc::new(SessionHistory::with_ttl(Duration::from_millis(1)));
-        h.start_cleanup(&ctx);
+        h.start_cleanup(&scope);
     }
     use xray_common::uuid::UUID;
 

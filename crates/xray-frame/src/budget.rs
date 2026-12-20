@@ -44,7 +44,7 @@ pub mod queue;
 /// 进程级 MemoryCoordinator：每 Instance 身份化预留账本（GH #597）。
 pub mod coordinator;
 
-pub use queue::QueueByteBudget;
+pub use queue::{QueueByteBudget, QueueByteLease};
 
 /// 整机 256MB 分账后 xray 的保守预算（96MB；留 24MB 给抖动/page cache）。
 pub const XRAY_BUDGET_BYTES: usize = 96 * 1024 * 1024;

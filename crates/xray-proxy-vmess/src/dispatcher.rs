@@ -929,7 +929,7 @@ struct VmessUdpConn {
     wpos: usize,
     /// 终止 chunk 已构帧（重入 `poll_shutdown` 不再重复取 nonce / 不再排空在途帧）。
     term_queued: bool,
-    _down_task: Spawned<()>,
+    _down_task: Spawned<Option<()>>,
 }
 
 impl VmessUdpConn {
@@ -958,7 +958,7 @@ impl VmessUdpConn {
         );
         // 拒发（闸关停机 / 容量触顶）typed 上抛：下行泵缺位 = 连接不可用，禁 panic。
         let down_task = ctx
-            .spawn(async move {
+            .spawn_conn(async move {
                 let mut sr = stream_r;
                 // 响应头惰性解码（Go SetFlushNext：首块下行才 flush，dial 阶段同步
                 // 等待会造成双向死锁——与 VmessConn 同语义）。
@@ -1158,6 +1158,14 @@ impl AsyncWrite for VmessUdpConn {
         std::task::ready!(this.poll_out(cx))?;
         std::task::ready!(Pin::new(&mut this.inner_w).poll_flush(cx))?;
         Pin::new(&mut this.inner_w).poll_shutdown(cx)
+    }
+}
+
+impl Drop for VmessUdpConn {
+    /// 连接丢弃 ⇒ 下行泵停止（conn 域任务自持 scope 锚，不再借 arm scope
+    /// drop 连带 abort；显式 abort 让泵持有的读半与 duplex 及时释放）。
+    fn drop(&mut self) {
+        self._down_task.abort();
     }
 }
 

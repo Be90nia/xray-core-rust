@@ -214,6 +214,28 @@ impl PluginContext {
         self.fx.spawn(fut)
     }
 
+    /// 每连接托管 spawn：新建 `ConnScope::child_of(本 ctx 的 arm)` 并把任务放进
+    /// conn 域（三轴上限取进程级 `conn` 项）。任务体内持 scope 存活锚，局部句柄
+    /// drop 后任务不被提前关闭；scope 在任务终局/取消后释放。
+    ///
+    /// 拒发口径同 [`crate::scope::ConnScope::spawn`]：typed [`AdmissionError`]，
+    /// 容量触顶禁折成闸关。
+    #[inline(always)]
+    pub fn spawn_conn<T>(
+        &self,
+        fut: impl Future<Output = T> + Send + 'static,
+    ) -> Result<Spawned<Option<T>>, AdmissionError>
+    where
+        T: Send + 'static,
+    {
+        let scope = Arc::new(self.conn_scope());
+        let anchor = Arc::clone(&scope);
+        scope.spawn(async move {
+            let _anchor = anchor;
+            fut.await
+        })
+    }
+
     /// 取消令牌观察面（Clone = 同一取消态；任务内携带判停）。
     ///
     /// **arm 自有令牌**（#747）：`ArmScope::cancel()` / `shutdown_timeout()` 后

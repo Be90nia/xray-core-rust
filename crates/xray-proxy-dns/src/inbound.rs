@@ -12,10 +12,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use skeleton_infra::fx::FxScope;
 use tokio::io::AsyncWriteExt;
 use xray_common::signal::ActivityTimer;
 use xray_features::inbound::{InboundError, InboundHandler};
+use xray_frame::scope::ComponentScope;
 
 use crate::{
     error::Result,
@@ -34,16 +34,15 @@ pub struct DnsInbound {
     tag: String,
     handler: Handler,
     outbound: DnsOutbound,
-    /// 组件内自持托管 scope（B6，app 家族同款；不接 close，闸关不可达）。
-    /// per-conn inactivity ticker 经此托管（坑约束 5）；连接结束 abort，
-    /// scope 随 handler drop 兜底 abort 残余。
-    fx: Arc<FxScope>,
+    /// 组件自有账本（component 域，bd 34nb2）。per-conn inactivity ticker 经此
+    /// 托管；连接结束 abort，scope 随 handler drop 兜底 abort 残余。
+    fx: ComponentScope,
 }
 
 impl DnsInbound {
     /// 创建 DNS inbound。
     pub fn new(tag: impl Into<String>, handler: Handler, outbound: DnsOutbound) -> Self {
-        Self { tag: tag.into(), handler, outbound, fx: Arc::new(FxScope::new()) }
+        Self { tag: tag.into(), handler, outbound, fx: ComponentScope::new("dns-inbound") }
     }
 
     /// 处理 UDP DNS 包：返回响应字节（`None` 表示 Drop，不响应）。
@@ -72,14 +71,9 @@ impl DnsInbound {
         let timer = Arc::new(ActivityTimer::new(self.handler.timeout));
         let mut done = timer.done_signal();
         let run_timer = Arc::clone(&timer);
-        // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-        // 拒发（bd 4l6c6）：计数 + 留痕；timer 未起则直接收尾本连接（不悬挂）。
-        let Some(ticker) = xray_frame::compat::spawn_reaping_graceful(
-            &self.fx,
-            &xray_frame::compat::log(),
-            "dns tcp conn timer",
-            async move { run_timer.run().await },
-        ) else {
+        // 每连接 timer 归 component 域；拒发（typed）已由 ComponentScope 分流件
+        // 留痕，timer 未起则直接收尾本连接（不悬挂）。
+        let Ok(ticker) = self.fx.spawn(async move { run_timer.run().await }) else {
             return Ok(());
         };
         let result = async {
