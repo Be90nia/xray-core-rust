@@ -3,18 +3,19 @@
 //! 使用 [`btls`]（BoringSSL Rust 绑定）构造真实浏览器 ClientHello 指纹，
 //! 替代标准 rustls 的默认指纹（易被 DPI 识别）。
 //!
-//! - Chrome 131（无 ApplicationSettingsNew，有 ECH）
-//! - Chrome 120（类似 Chrome 131，有 ECH）
-//! - Chrome 133（含 ALPS / delegated_credentials / record_size_limit）
-//! - Firefox 120（双 key share: X25519 + P-256）
-//! - Firefox 148
-//! - Safari 26.3 (macOS)
+//! - Chrome 133（新 ALPS 码点 0x44cd + ECH GREASE；无 RSL/DC，扩展序全洗）
+//! - Chrome 131 / 120（旧 ALPS 码点 0x4469 + ECH GREASE；120 无 MLKEM768 且含 padding）
+//! - Firefox 148 / 120（仅 ECH GREASE，无 generic GREASE；120 多 session_ticket/PSK modes）
+//! - Safari 26.3 (macOS)（generic GREASE；无 ALPS/ECH GREASE）
 //! - iOS 13（Safari-like，单 key share）
 //! - iOS 14 / 18.4（Safari-like，双 key share）
-//! - Edge 106（Chrome 106 时代 cipher/sigalgs）
-//! - Edge 133（复用 Chrome 133 配置）
-//! - 360 11.0（Chrome-like，无 ALPS/ECH/delegated_credentials）
-//! - QQ 11.1（Chrome-like，有 ALPS，无 ECH/delegated_credentials）
+//! - Edge 106（旧 ALPS + generic GREASE + padding；曲线无 MLKEM768）
+//! - 360 11.0（generic GREASE + padding；无 ALPS/ECH；FakeChannelID 仅阵列占位）
+//! - QQ 11.1（旧 ALPS + generic GREASE + padding；无 ECH）
+//!
+//! 残余（pinned btls @ ab7f522c 无对应 API，见 reports/2026-12-20-tls-permutation.md）：
+//! Firefox 的 fake DC/RSL 与 360 的 FakeChannelID 只登记在扩展阵列、无法 advertise-only
+//! 发射；证书压缩未注册算法；ECH GREASE 只有开关无 uTLS 载荷分布回调。
 //!
 //! 清单外指纹返回 `InvalidData` 硬错（不再静默回退标准 rustls）：配置了
 //! 指纹说明用户在意 ClientHello 伪装，静默降级等于伪装失效。
@@ -102,11 +103,14 @@ fn install_keylog(builder: &mut SslContextBuilder, keylog: Option<&KeylogSink>) 
     builder.set_keylog_callback(move |_ssl, line| sink(line));
 }
 
-/// Go uTLS 各 profile 均声明 `status_request` (0x0005) + SCT (0x0012)；BoringSSL
-/// 默认不发这两枚扩展，装配期统一打开（GH #748）。
-fn enable_status_and_sct(builder: &mut SslContextBuilder) {
+/// Go uTLS profile 的 `status_request` (0x0005) / SCT (0x0012) 开关（GH #748）。
+/// BoringSSL 默认不发这两枚扩展；除 Firefox 120（Go `HelloFirefox_120` 无
+/// `SCTExtension`）外，其余 profile 两枚都开。
+fn enable_status_and_sct(builder: &mut SslContextBuilder, sct: bool) {
     builder.enable_ocsp_stapling();
-    builder.enable_signed_cert_timestamps();
+    if sct {
+        builder.enable_signed_cert_timestamps();
+    }
 }
 
 /// TLS wire extension 类型（单一真源，GH #748 / bd bhq31）。
@@ -134,6 +138,7 @@ mod ext {
     pub(super) const PSK_KEY_EXCHANGE_MODES: E = E::PSK_KEY_EXCHANGE_MODES;
     pub(super) const KEY_SHARE: E = E::KEY_SHARE;
     pub(super) const RENEGOTIATION_INFO: E = E::RENEGOTIATE;
+    #[cfg(test)]
     pub(super) const APPLICATION_SETTINGS: E = E::APPLICATION_SETTINGS;
     pub(super) const APPLICATION_SETTINGS_OLD: E = E::APPLICATION_SETTINGS_OLD;
     pub(super) const ENCRYPTED_CLIENT_HELLO: E = E::ENCRYPTED_CLIENT_HELLO;
@@ -216,10 +221,16 @@ const CHROME_133_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519_MLKEM768, KeyShare
 /// Chrome 133 ALPS 协议 token（`h2`，原始 ALPN token 而非 length-prefixed 列表）。
 const CHROME_133_ALPS: &[u8] = b"h2";
 
-/// 指纹段公共前缀（Go uTLS Chrome 120/131/133 共有扩展顺序，除 ALPS 码点与
-/// Chrome 120 的 padding 外一致）。Go 侧 `ShuffleChromeTLSExtensions` 会打乱
-/// 非 invariant 项；pinned BTLS 的静态前缀表达不了该分布（gh #748 缺口）。
-fn chrome_ext_perm(alps: btls::ssl::ExtensionType, padding: bool) -> Vec<btls::ssl::ExtensionType> {
+/// Chrome 120/131/133 的扩展规格（Go uTLS ClientHelloSpec 的未洗牌顺序，除
+/// BoringSSL 自动注入的两枚 GREASE 槽外一致；Chrome 120 额外有 padding）。
+///
+/// 排序策略：Go `ShuffleChromeTLSExtensions` 洗全部非 GREASE/padding/PSK 项，
+/// 故 connector **不**调用 `set_extension_permutation`——空 extension_order 让
+/// BTLS 走 `ssl_setup_extension_permutation` 的均匀 Fisher-Yates（GREASE 由
+/// BoringSSL 固定加在首/尾，padding/PSK 在洗牌循环外固定位置）。本数组只作
+/// profile 规格/测试真源（gh #748）。
+#[cfg(test)]
+fn chrome_ext_spec(alps: btls::ssl::ExtensionType, padding: bool) -> Vec<btls::ssl::ExtensionType> {
     let mut v = vec![
         ext::SNI,
         ext::EXTENDED_MASTER_SECRET,
@@ -244,9 +255,10 @@ fn chrome_ext_perm(alps: btls::ssl::ExtensionType, padding: bool) -> Vec<btls::s
     v
 }
 
-/// Chrome 133 extension permutation 顺序（Go uTLS HelloChrome_133）。
-fn chrome_133_ext_perm() -> Vec<btls::ssl::ExtensionType> {
-    chrome_ext_perm(ext::APPLICATION_SETTINGS, false)
+/// Chrome 133 扩展规格（Go uTLS HelloChrome_133，新 ALPS 码点）。
+#[cfg(test)]
+fn chrome_133_ext_spec() -> Vec<btls::ssl::ExtensionType> {
+    chrome_ext_spec(ext::APPLICATION_SETTINGS, false)
 }
 
 /// 构建带 Chrome 133 指纹的 SslConnector。
@@ -283,17 +295,16 @@ fn chrome_133_connector_alpn(
         builder.set_alpn_protos(alpn).map_err(|e| io::Error::other(e.to_string()))?;
     }
     builder.set_grease_enabled(true);
+    // Go ShuffleChromeTLSExtensions 全洗非 invariant 扩展：空 extension_order ⇒
+    // BTLS 均匀 Fisher-Yates；配置静态前缀反而会把它钉死（gh #748）。
     builder.set_permute_extensions(true);
-    builder
-        .set_extension_permutation(&chrome_133_ext_perm())
-        .map_err(|e| io::Error::other(e.to_string()))?;
     // Go HelloChrome_133 不含 record_size_limit / delegated_credentials（gh #748）：
     // 不再启用真实 enforcement API，避免给 ClientHello 加不存在的扩展。
     // PQ key share (X25519MLKEM768) 通过 set_curves_list 中的组顺序自动生成。
     // Chrome 133+ 将 PQ 组排在首位以启用 post-quantum TLS.
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
-    enable_status_and_sct(&mut builder);
+    enable_status_and_sct(&mut builder, true);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -311,7 +322,7 @@ const CHROME_131_CIPHER_LIST: &str = CHROME_133_CIPHER_LIST;
 /// Chrome 131 signature algorithms（与 Chrome 133 相同）。
 const CHROME_131_SIGALGS: &str = CHROME_133_SIGALGS;
 
-/// Chrome 131 supported groups（与 Chrome 133 相同，无 PQ）。
+/// Chrome 131 supported groups（与 Chrome 133 相同，含 X25519MLKEM768）。
 const CHROME_131_CURVES: &str = CHROME_133_CURVES;
 
 /// Chrome 131 ALPN（与 Chrome 133 相同）。
@@ -323,9 +334,10 @@ const CHROME_131_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519_MLKEM768, KeyShare
 /// Chrome 131 ALPS 数据（h2，与 Chrome 133 相同）。
 const CHROME_131_ALPS: &[u8] = CHROME_133_ALPS;
 
-/// Chrome 131 extension permutation 顺序（Go uTLS HelloChrome_131）：旧 ALPS 码点。
-fn chrome_131_ext_perm() -> Vec<btls::ssl::ExtensionType> {
-    chrome_ext_perm(ext::APPLICATION_SETTINGS_OLD, false)
+/// Chrome 131 扩展规格（Go uTLS HelloChrome_131，旧 ALPS 码点）。
+#[cfg(test)]
+fn chrome_131_ext_spec() -> Vec<btls::ssl::ExtensionType> {
+    chrome_ext_spec(ext::APPLICATION_SETTINGS_OLD, false)
 }
 
 /// 构建带 Chrome 131 指纹的 SslConnector。
@@ -343,14 +355,11 @@ fn chrome_131_connector(
     builder.set_curves_list(CHROME_131_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_alpn_protos(CHROME_131_ALPN).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_grease_enabled(true);
-    builder.set_permute_extensions(true);
-    builder
-        .set_extension_permutation(&chrome_131_ext_perm())
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    builder.set_permute_extensions(true); // 全洗策略同 Chrome 133（空前缀）
     // Chrome 131 无 record_size_limit / delegated_credentials
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
-    enable_status_and_sct(&mut builder);
+    enable_status_and_sct(&mut builder, true);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -378,9 +387,10 @@ const CHROME_120_KEY_SHARES: &[KeyShare] = &[KeyShare::X25519];
 /// Chrome 120 ALPS 协议 token（h2，旧码点）。
 const CHROME_120_ALPS: &[u8] = CHROME_133_ALPS;
 
-/// Chrome 120 extension permutation 顺序（Go uTLS HelloChrome_120）：旧 ALPS + padding。
-fn chrome_120_ext_perm() -> Vec<btls::ssl::ExtensionType> {
-    chrome_ext_perm(ext::APPLICATION_SETTINGS_OLD, true)
+/// Chrome 120 扩展规格（Go uTLS HelloChrome_120，旧 ALPS + padding）。
+#[cfg(test)]
+fn chrome_120_ext_spec() -> Vec<btls::ssl::ExtensionType> {
+    chrome_ext_spec(ext::APPLICATION_SETTINGS_OLD, true)
 }
 
 /// 构建带 Chrome 120 指纹的 SslConnector（独立 profile：无 MLKEM768）。
@@ -397,12 +407,9 @@ fn chrome_120_connector(
     builder.set_curves_list(CHROME_120_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_alpn_protos(CHROME_120_ALPN).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_grease_enabled(true);
-    builder.set_permute_extensions(true);
-    builder
-        .set_extension_permutation(&chrome_120_ext_perm())
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    builder.set_permute_extensions(true); // 全洗策略同 Chrome 133（空前缀）
 
-    enable_status_and_sct(&mut builder);
+    enable_status_and_sct(&mut builder, true);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -458,9 +465,10 @@ const FIREFOX_148_SIGALGS: &str = concat!(
 );
 
 /// Firefox 148 supported groups：X25519MLKEM768 优先（Firefox 132+ 默认 PQ），
-/// 后接 X25519, P-256, P-384, P-521。key shares 必须是该列表的同序子集
-/// （BoringSSL `SSL_set1_client_key_shares` 校验），故 MLKEM768 须列首位。
-const FIREFOX_148_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384:P-521";
+/// 后接 X25519, P-256, P-384, P-521, FFDHE2048/3072（Go HelloFirefox_148 尾部
+/// 0x0100/0x0101；只进 supported_groups 不进 key_share）。key shares 须是同序
+/// 子集（BoringSSL `SSL_set1_client_key_shares` 校验），故 MLKEM768 列首位。
+const FIREFOX_148_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384:P-521:ffdhe2048:ffdhe3072";
 
 /// Firefox 148 ALPN。
 const FIREFOX_148_ALPN: &[u8] = b"\x02h2\x08http/1.1";
@@ -527,7 +535,7 @@ fn firefox_148_connector(
     // Firefox 不使用 record_size_limit / delegated_credentials
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
-    enable_status_and_sct(&mut builder);
+    enable_status_and_sct(&mut builder, true);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -545,9 +553,9 @@ const FIREFOX_120_CIPHER_LIST: &str = FIREFOX_148_CIPHER_LIST;
 /// Firefox 120 signature algorithms（与 Firefox 148 相同）。
 const FIREFOX_120_SIGALGS: &str = FIREFOX_148_SIGALGS;
 
-/// Firefox 120 supported groups（无 PQ——ML-KEM 是 Firefox 132 引入，120 不带）。
-/// 独立于 `FIREFOX_148_CURVES`（148 已加 MLKEM768）。
-const FIREFOX_120_CURVES: &str = "X25519:P-256:P-384:P-521";
+/// Firefox 120 supported groups（无 PQ——ML-KEM 是 Firefox 132 引入，120 不带；
+/// 尾部 FFDHE2048/3072 同 Go HelloFirefox_120 的 0x0100/0x0101）。
+const FIREFOX_120_CURVES: &str = "X25519:P-256:P-384:P-521:ffdhe2048:ffdhe3072";
 
 /// Firefox 120 ALPN（与 Firefox 148 相同）。
 const FIREFOX_120_ALPN: &[u8] = FIREFOX_148_ALPN;
@@ -606,7 +614,8 @@ fn firefox_120_connector(
     // Firefox 不使用 record_size_limit / delegated_credentials
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
-    enable_status_and_sct(&mut builder);
+    // Go HelloFirefox_120 无 SCTExtension：只开 status_request，不开 SCT。
+    enable_status_and_sct(&mut builder, false);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -719,7 +728,7 @@ fn safari_26_3_connector(
     // Safari 不使用 record_size_limit / delegated_credentials
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
-    enable_status_and_sct(&mut builder);
+    enable_status_and_sct(&mut builder, true);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -770,8 +779,10 @@ const EDGE_106_CIPHER_LIST: &str = CHROME_133_CIPHER_LIST;
 /// Edge 106 signature algorithms（Chrome 106 时代，与 Chrome 133 相同）。
 const EDGE_106_SIGALGS: &str = CHROME_133_SIGALGS;
 
-/// Edge 106 supported groups（与 Chrome 133 相同，无 PQ）。
-const EDGE_106_CURVES: &str = CHROME_133_CURVES;
+/// Edge 106 supported groups（Go HelloEdge_106：X25519, P-256, P-384；无
+/// X25519MLKEM768——MLKEM768 是 Chrome 131/133 与 Safari 26.3 的组）。
+/// GREASE group 由 `set_grease_enabled(true)` 自动注入。
+const EDGE_106_CURVES: &str = "X25519:P-256:P-384";
 
 /// Edge 106 ALPN（与 Chrome 133 相同）。
 const EDGE_106_ALPN: &[u8] = CHROME_133_ALPN;
@@ -827,7 +838,7 @@ fn edge_106_connector(
     // Edge 106 无 record_size_limit / delegated_credentials / ECH
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
-    enable_status_and_sct(&mut builder);
+    enable_status_and_sct(&mut builder, true);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -906,7 +917,7 @@ fn qihoo_360_11_0_connector(
     // 360 无 record_size_limit / delegated_credentials / ECH / ALPS
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
-    enable_status_and_sct(&mut builder);
+    enable_status_and_sct(&mut builder, true);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -1006,7 +1017,7 @@ fn qq_11_1_connector(
     // QQ 无 record_size_limit / delegated_credentials / ECH
 
     // 禁用内置 root 验证（xray 自行管理证书验证）
-    enable_status_and_sct(&mut builder);
+    enable_status_and_sct(&mut builder, true);
     builder.set_verify(btls::ssl::SslVerifyMode::NONE);
     install_session_cache_hook(&mut builder, session_key);
     install_keylog(&mut builder, keylog);
@@ -1393,8 +1404,9 @@ fn alpn_wire_contains(wire: &[u8], token: &[u8]) -> bool {
 }
 
 /// 逐连接指纹参数（GH #748）：key shares、ALPN 覆盖、ALPS（token + 码点）、
-/// 真实 ECH / ECH GREASE。`connect_with_alpn` 与 wire 捕获测试共用此单点。
-fn configure_connection_ssl(
+/// 真实 ECH / ECH GREASE。`connect_with_alpn`、REALITY 路径与 wire 捕获测试
+/// 共用此单点（REALITY 传 `None, None`）。
+pub(crate) fn configure_connection_ssl(
     ssl: &mut btls::ssl::Ssl,
     fp_config: &FingerprintConfig,
     alpn_wire: Option<&[u8]>,
@@ -2667,110 +2679,160 @@ mod tests {
         }
     }
 
-    /// GH #748：每个 profile 的扩展阵列只用已注册 ID、无重复，且 profile 集差异
-    /// 与 Go uTLS 源一致（Firefox/Safari 不再共用 Chrome/Firefox 阵列）。
+    /// GH #748：每个 profile 的扩展规格与 pinned Go uTLS
+    /// （a13c59ffe98b）ClientHelloSpec 逐项一致（ID + 顺序）。GREASE 槽由
+    /// BoringSSL 自动注入，不列入规格向量；Chrome 的 wire 顺序是洗牌（见
+    /// `chrome_ext_spec`），此向量是未洗牌规格序。
     #[test]
-    fn profile_extension_permutations_match_go_spec() {
+    fn profile_extension_specs_match_go_spec() {
         use btls::ssl::ExtensionType as E;
 
-        let profiles: &[(&str, Vec<E>)] = &[
-            ("chrome133", chrome_133_ext_perm()),
-            ("chrome131", chrome_131_ext_perm()),
-            ("chrome120", chrome_120_ext_perm()),
-            ("firefox148", firefox_148_ext_perm()),
-            ("firefox120", firefox_120_ext_perm()),
-            ("safari26_3", safari_26_3_ext_perm()),
-            ("edge106", edge_106_ext_perm()),
-            ("360_11_0", qihoo_360_11_0_ext_perm()),
-            ("qq11_1", qq_11_1_ext_perm()),
+        let chrome133 = vec![
+            ext::SNI,
+            ext::EXTENDED_MASTER_SECRET,
+            ext::RENEGOTIATION_INFO,
+            ext::SUPPORTED_GROUPS,
+            ext::EC_POINT_FORMATS,
+            ext::SESSION_TICKET,
+            ext::ALPN,
+            ext::STATUS_REQUEST,
+            ext::SIGNATURE_ALGORITHMS,
+            ext::CERTIFICATE_TIMESTAMP,
+            ext::KEY_SHARE,
+            ext::PSK_KEY_EXCHANGE_MODES,
+            ext::SUPPORTED_VERSIONS,
+            ext::CERT_COMPRESSION,
+            ext::APPLICATION_SETTINGS,
+            ext::ENCRYPTED_CLIENT_HELLO,
         ];
-        let registered = [
-            E::SERVER_NAME,
-            E::STATUS_REQUEST,
-            E::SUPPORTED_GROUPS,
-            E::EC_POINT_FORMATS,
-            E::SIGNATURE_ALGORITHMS,
-            E::APPLICATION_LAYER_PROTOCOL_NEGOTIATION,
-            E::CERTIFICATE_TIMESTAMP,
-            E::PADDING,
-            E::EXTENDED_MASTER_SECRET,
-            E::CERT_COMPRESSION,
-            E::RECORD_SIZE_LIMIT,
-            E::DELEGATED_CREDENTIAL,
-            E::SESSION_TICKET,
-            E::SUPPORTED_VERSIONS,
-            E::PSK_KEY_EXCHANGE_MODES,
-            E::KEY_SHARE,
-            E::RENEGOTIATE,
-            E::APPLICATION_SETTINGS,
-            E::APPLICATION_SETTINGS_OLD,
-            E::ENCRYPTED_CLIENT_HELLO,
-            E::CHANNEL_ID,
+        let chrome131 = vec![
+            ext::SNI,
+            ext::EXTENDED_MASTER_SECRET,
+            ext::RENEGOTIATION_INFO,
+            ext::SUPPORTED_GROUPS,
+            ext::EC_POINT_FORMATS,
+            ext::SESSION_TICKET,
+            ext::ALPN,
+            ext::STATUS_REQUEST,
+            ext::SIGNATURE_ALGORITHMS,
+            ext::CERTIFICATE_TIMESTAMP,
+            ext::KEY_SHARE,
+            ext::PSK_KEY_EXCHANGE_MODES,
+            ext::SUPPORTED_VERSIONS,
+            ext::CERT_COMPRESSION,
+            ext::APPLICATION_SETTINGS_OLD,
+            ext::ENCRYPTED_CLIENT_HELLO,
         ];
-        // 旧阵列的错 ID（gh #748 审计表）不得再出现在任何 profile。
+        let mut chrome120 = chrome131.clone();
+        chrome120.push(ext::PADDING);
+        let firefox148 = vec![
+            ext::SNI,
+            ext::EXTENDED_MASTER_SECRET,
+            ext::RENEGOTIATION_INFO,
+            ext::SUPPORTED_GROUPS,
+            ext::EC_POINT_FORMATS,
+            ext::ALPN,
+            ext::STATUS_REQUEST,
+            ext::DELEGATED_CREDENTIAL,
+            ext::CERTIFICATE_TIMESTAMP,
+            ext::KEY_SHARE,
+            ext::SUPPORTED_VERSIONS,
+            ext::SIGNATURE_ALGORITHMS,
+            ext::RECORD_SIZE_LIMIT,
+            ext::CERT_COMPRESSION,
+            ext::ENCRYPTED_CLIENT_HELLO,
+        ];
+        let firefox120 = vec![
+            ext::SNI,
+            ext::EXTENDED_MASTER_SECRET,
+            ext::RENEGOTIATION_INFO,
+            ext::SUPPORTED_GROUPS,
+            ext::EC_POINT_FORMATS,
+            ext::SESSION_TICKET,
+            ext::ALPN,
+            ext::STATUS_REQUEST,
+            ext::DELEGATED_CREDENTIAL,
+            ext::KEY_SHARE,
+            ext::SUPPORTED_VERSIONS,
+            ext::SIGNATURE_ALGORITHMS,
+            ext::PSK_KEY_EXCHANGE_MODES,
+            ext::RECORD_SIZE_LIMIT,
+            ext::ENCRYPTED_CLIENT_HELLO,
+        ];
+        let safari = vec![
+            ext::SNI,
+            ext::EXTENDED_MASTER_SECRET,
+            ext::RENEGOTIATION_INFO,
+            ext::SUPPORTED_GROUPS,
+            ext::EC_POINT_FORMATS,
+            ext::ALPN,
+            ext::STATUS_REQUEST,
+            ext::SIGNATURE_ALGORITHMS,
+            ext::CERTIFICATE_TIMESTAMP,
+            ext::KEY_SHARE,
+            ext::PSK_KEY_EXCHANGE_MODES,
+            ext::SUPPORTED_VERSIONS,
+            ext::CERT_COMPRESSION,
+        ];
+        let edge106 = vec![
+            ext::SNI,
+            ext::EXTENDED_MASTER_SECRET,
+            ext::RENEGOTIATION_INFO,
+            ext::SUPPORTED_GROUPS,
+            ext::EC_POINT_FORMATS,
+            ext::SESSION_TICKET,
+            ext::ALPN,
+            ext::STATUS_REQUEST,
+            ext::SIGNATURE_ALGORITHMS,
+            ext::CERTIFICATE_TIMESTAMP,
+            ext::KEY_SHARE,
+            ext::PSK_KEY_EXCHANGE_MODES,
+            ext::SUPPORTED_VERSIONS,
+            ext::CERT_COMPRESSION,
+            ext::APPLICATION_SETTINGS_OLD,
+            ext::PADDING,
+        ];
+        let qihoo360 = vec![
+            ext::SNI,
+            ext::EXTENDED_MASTER_SECRET,
+            ext::RENEGOTIATION_INFO,
+            ext::SUPPORTED_GROUPS,
+            ext::EC_POINT_FORMATS,
+            ext::SESSION_TICKET,
+            ext::ALPN,
+            ext::STATUS_REQUEST,
+            ext::SIGNATURE_ALGORITHMS,
+            ext::CERTIFICATE_TIMESTAMP,
+            ext::CHANNEL_ID,
+            ext::KEY_SHARE,
+            ext::PSK_KEY_EXCHANGE_MODES,
+            ext::SUPPORTED_VERSIONS,
+            ext::CERT_COMPRESSION,
+            ext::PADDING,
+        ];
+        let qq = edge106.clone();
+
+        let profiles: &[(&str, Vec<E>, Vec<E>)] = &[
+            ("chrome133", chrome_133_ext_spec(), chrome133),
+            ("chrome131", chrome_131_ext_spec(), chrome131),
+            ("chrome120", chrome_120_ext_spec(), chrome120),
+            ("firefox148", firefox_148_ext_perm(), firefox148),
+            ("firefox120", firefox_120_ext_perm(), firefox120),
+            ("safari26_3", safari_26_3_ext_perm(), safari),
+            ("edge106", edge_106_ext_perm(), edge106),
+            ("360_11_0", qihoo_360_11_0_ext_perm(), qihoo360),
+            ("qq11_1", qq_11_1_ext_perm(), qq),
+        ];
         let bogus =
             [E::from(0x0038), E::from(0x0039), E::from(0x003a), E::from(0x0044), E::from(0x001d)];
-        for (name, ids) in profiles {
+        for (name, got, want) in profiles {
+            assert_eq!(got, want, "{name}: extension spec must match pinned Go uTLS order");
             let mut seen = std::collections::HashSet::new();
-            for id in ids {
-                assert!(registered.contains(id), "{name}: unregistered extension id in array");
+            for id in got {
                 assert!(seen.insert(*id), "{name}: duplicate extension id in array");
                 assert!(!bogus.contains(id), "{name}: legacy bogus id in array: {id:?}");
             }
         }
-
-        // Chrome 133：新 ALPS 码点；无 RSL / DC（Go HelloChrome_133 不含）。
-        let c133 = chrome_133_ext_perm();
-        assert!(c133.contains(&ext::APPLICATION_SETTINGS));
-        assert!(!c133.contains(&ext::APPLICATION_SETTINGS_OLD));
-        assert!(!c133.contains(&ext::RECORD_SIZE_LIMIT));
-        assert!(!c133.contains(&ext::DELEGATED_CREDENTIAL));
-        assert!(!c133.contains(&ext::PADDING));
-
-        // Chrome 131/120：旧 ALPS；120 独有 padding。
-        let c131 = chrome_131_ext_perm();
-        assert!(c131.contains(&ext::APPLICATION_SETTINGS_OLD));
-        assert!(!c131.contains(&ext::PADDING));
-        let c120 = chrome_120_ext_perm();
-        assert!(c120.contains(&ext::APPLICATION_SETTINGS_OLD));
-        assert!(c120.contains(&ext::PADDING));
-
-        // Firefox 148：多 DC/RSL/ECH，无 session_ticket / padding。
-        let ff148 = firefox_148_ext_perm();
-        assert!(ff148.contains(&ext::DELEGATED_CREDENTIAL));
-        assert!(ff148.contains(&ext::RECORD_SIZE_LIMIT));
-        assert!(ff148.contains(&ext::ENCRYPTED_CLIENT_HELLO));
-        assert!(!ff148.contains(&ext::SESSION_TICKET));
-        assert!(!ff148.contains(&ext::PADDING));
-        assert!(ff148.contains(&ext::CERT_COMPRESSION));
-
-        // Firefox 120 是独立 list：session_ticket + PSK modes，无 cert_compression。
-        let ff120 = firefox_120_ext_perm();
-        assert!(ff120.contains(&ext::SESSION_TICKET));
-        assert!(ff120.contains(&ext::PSK_KEY_EXCHANGE_MODES));
-        assert!(!ff120.contains(&ext::CERT_COMPRESSION));
-        assert_ne!(ff120, ff148, "Firefox 120 must not alias Firefox 148");
-
-        // Safari 不得复用 Firefox 阵列：无 DC/RSL/session_ticket/ECH，无 ALPS。
-        let safari = safari_26_3_ext_perm();
-        assert_ne!(safari, ff148, "Safari must not alias Firefox 148");
-        assert!(!safari.contains(&ext::DELEGATED_CREDENTIAL));
-        assert!(!safari.contains(&ext::RECORD_SIZE_LIMIT));
-        assert!(!safari.contains(&ext::SESSION_TICKET));
-        assert!(!safari.contains(&ext::ENCRYPTED_CLIENT_HELLO));
-        assert!(!safari.contains(&ext::APPLICATION_SETTINGS_OLD));
-
-        // Edge/QQ：旧 ALPS + padding，无 ECH；360：FakeChannelID + padding，无 ALPS/ECH。
-        for ids in [edge_106_ext_perm(), qq_11_1_ext_perm()] {
-            assert!(ids.contains(&ext::APPLICATION_SETTINGS_OLD));
-            assert!(ids.contains(&ext::PADDING));
-            assert!(!ids.contains(&ext::ENCRYPTED_CLIENT_HELLO));
-        }
-        let q360 = qihoo_360_11_0_ext_perm();
-        assert!(q360.contains(&ext::CHANNEL_ID));
-        assert!(q360.contains(&ext::PADDING));
-        assert!(!q360.contains(&ext::APPLICATION_SETTINGS_OLD));
-        assert!(!q360.contains(&ext::ENCRYPTED_CLIENT_HELLO));
     }
 
     /// ALPN length-prefixed 列表解析：h2 存在性判定。
@@ -2782,7 +2844,22 @@ mod tests {
         assert!(!alpn_wire_contains(b"\x05h2", b"h2"), "truncated token must not match");
     }
 
-    fn parse_client_hello_extensions(record: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    struct CapturedClientHello {
+        cipher_suites: Vec<u16>,
+        extensions: Vec<(u16, Vec<u8>)>,
+    }
+
+    impl CapturedClientHello {
+        fn ids(&self) -> Vec<u16> {
+            self.extensions.iter().map(|(id, _)| *id).collect()
+        }
+
+        fn ext(&self, id: u16) -> Option<&[u8]> {
+            self.extensions.iter().find(|(i, _)| *i == id).map(|(_, p)| p.as_slice())
+        }
+    }
+
+    fn parse_client_hello(record: &[u8]) -> CapturedClientHello {
         assert_eq!(record[0], 0x16, "TLS handshake record");
         let rec_len = u16::from_be_bytes([record[3], record[4]]) as usize;
         let body = &record[5..5 + rec_len];
@@ -2793,38 +2870,59 @@ mod tests {
         let sid_len = ch[p] as usize;
         p += 1 + sid_len;
         let cs_len = u16::from_be_bytes([ch[p], ch[p + 1]]) as usize;
-        p += 2 + cs_len;
+        p += 2;
+        let cipher_suites =
+            ch[p..p + cs_len].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        p += cs_len;
         let comp_len = ch[p] as usize;
         p += 1 + comp_len;
         let ext_len = u16::from_be_bytes([ch[p], ch[p + 1]]) as usize;
         p += 2;
         let mut exts = &ch[p..p + ext_len];
-        let mut out = Vec::new();
+        let mut extensions = Vec::new();
         while exts.len() >= 4 {
             let id = u16::from_be_bytes([exts[0], exts[1]]);
             let len = u16::from_be_bytes([exts[2], exts[3]]) as usize;
-            out.push((id, exts[4..4 + len].to_vec()));
+            extensions.push((id, exts[4..4 + len].to_vec()));
             exts = &exts[4 + len..];
         }
         assert!(exts.is_empty(), "extension block must parse cleanly");
-        out
+        CapturedClientHello { cipher_suites, extensions }
     }
 
     fn is_grease_id(id: u16) -> bool {
         (id & 0x0f0f) == 0x0a0a && (id >> 8) == (id & 0xff)
     }
 
-    /// 抓一条真实 ClientHello 首记录的扩展 (id, payload) 序列（服务端读完即关，
-    /// 握手必败属预期；捕获的 ClientHello 是完整 TLS record）。
+    fn parse_u16_prefixed(payload: &[u8]) -> Vec<u16> {
+        let len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        payload[2..2 + len].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
+    }
+
+    fn parse_supported_versions(payload: &[u8]) -> Vec<u16> {
+        let len = payload[0] as usize;
+        payload[1..1 + len].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
+    }
+
+    fn parse_key_share_groups(payload: &[u8]) -> Vec<u16> {
+        let total = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let mut rest = &payload[2..2 + total];
+        let mut out = Vec::new();
+        while rest.len() >= 4 {
+            out.push(u16::from_be_bytes([rest[0], rest[1]]));
+            let klen = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+            rest = &rest[4 + klen..];
+        }
+        out
+    }
+
+    /// 抓一条真实 ClientHello 首记录（服务端读完即关，握手必败属预期；捕获的
+    /// ClientHello 是完整 TLS record）。
     #[allow(
         clippy::disallowed_methods,
         reason = "测试：loopback 抓包 reader 任务，只读一条 ClientHello 记录并随测试函数结束"
     )]
-    async fn capture_client_hello(
-        fp: Fingerprint,
-        tag: &str,
-        alpn_wire: Option<&[u8]>,
-    ) -> Vec<(u16, Vec<u8>)> {
+    async fn capture_with_ssl(ssl: btls::ssl::Ssl) -> Vec<u8> {
         use tokio::io::AsyncReadExt as _;
 
         let lsn = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -2838,26 +2936,42 @@ mod tests {
             sock.read_exact(&mut record[5..]).await.expect("read record body");
             record
         });
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let stream = xray_transport::connection::TcpConnection::new(tcp);
+        let mut pinned = Box::pin(TokioSslStream::new(ssl, stream).expect("tls stream"));
+        let _ = pinned.as_mut().connect().await;
+        reader.await.expect("capture task")
+    }
+
+    async fn capture_client_hello(
+        fp: Fingerprint,
+        tag: &str,
+        alpn_wire: Option<&[u8]>,
+    ) -> CapturedClientHello {
         let fp_config = connector_for_fingerprint(&fp, None, Some(tag)).expect("connector");
         let mut cfg = fp_config.connector.configure().expect("configure");
         cfg.set_verify_hostname(false);
         let mut ssl = cfg.into_ssl("wire-capture.test").expect("ssl");
         configure_connection_ssl(&mut ssl, &fp_config, alpn_wire, None).expect("per-conn ssl");
-        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        let stream = xray_transport::connection::TcpConnection::new(tcp);
-        let mut pinned = Box::pin(TokioSslStream::new(ssl, stream).expect("tls stream"));
-        let _ = pinned.as_mut().connect().await;
-        let record = reader.await.expect("capture task");
-        parse_client_hello_extensions(&record)
+        parse_client_hello(&capture_with_ssl(ssl).await)
     }
 
-    /// GH #748 主证据：真实 btls ClientHello 字节里扩展 ID 与 profile 阵列一致
-    /// （无旧错 ID；ALPS token = `h2` 且码点按 profile；ALPS 跟随 ALPN 覆盖）。
+    /// 去掉尾部的 BoringSSL F5 自动 padding（仅 Firefox120 可能触发，残余项）。
+    fn strip_trailing_padding(mut ids: Vec<u16>) -> Vec<u16> {
+        while ids.last() == Some(&0x0015) {
+            ids.pop();
+        }
+        ids
+    }
+
+    /// GH #748 主证据：显式序 profile 的 wire 扩展序与 Go uTLS 规格一致（仅
+    /// pinned btls 无法发射的 fake DC/RSL/FakeChannelID/证书压缩缺席）；Chrome
+    /// 洗牌序只断言集合、无旧错 ID、ALPS 新码点与 ECH GREASE。
     #[tokio::test]
     async fn client_hello_wire_extension_ids_match_profiles() {
         // Firefox 148：显式序，无 generic GREASE / session_ticket / padding，含 ECH GREASE。
         let ff = capture_client_hello(Fingerprint::HelloFirefox148, "wire-ff148", None).await;
-        let ff_ids: Vec<u16> = ff.iter().map(|(id, _)| *id).collect();
+        let ff_ids = ff.ids();
         assert_eq!(
             ff_ids,
             vec![
@@ -2871,38 +2985,319 @@ mod tests {
             "Firefox148 must not emit generic GREASE"
         );
 
-        // Chrome 133：旧错 ID 不得出现；ALPS 新码点 0x44cd payload = h2；ECH GREASE 在。
+        // Firefox 120：独立显式序（session_ticket + PSK modes；无 SCT；无 generic GREASE）。
+        let ff120 = capture_client_hello(Fingerprint::HelloFirefox120, "wire-ff120", None).await;
+        let ff120_ids = strip_trailing_padding(ff120.ids());
+        assert_eq!(
+            ff120_ids,
+            vec![
+                0x0000, 0x0017, 0xff01, 0x000a, 0x000b, 0x0023, 0x0010, 0x0005, 0x0033, 0x002b,
+                0x000d, 0x002d, 0xfe0d,
+            ],
+            "Firefox120 emitted extension order (no SCT, no fake DC/RSL, no generic GREASE)"
+        );
+
+        // Safari 26.3：generic GREASE 首尾 + 独立显式序（无 ALPS/RSL/DC/session_ticket/ECH）。
+        let safari = capture_client_hello(Fingerprint::HelloSafari26_3, "wire-safari", None).await;
+        let safari_ids = safari.ids();
+        assert!(is_grease_id(safari_ids[0]), "Safari first ext is empty GREASE");
+        assert!(is_grease_id(*safari_ids.last().unwrap()), "Safari last ext is non-empty GREASE");
+        assert_eq!(
+            &safari_ids[1..safari_ids.len() - 1],
+            &[
+                0x0000, 0x0017, 0xff01, 0x000a, 0x000b, 0x0010, 0x0005, 0x000d, 0x0012, 0x0033,
+                0x002d, 0x002b,
+            ],
+            "Safari emitted explicit order"
+        );
+        assert!(!safari_ids.contains(&0xfe0d), "Safari must not emit ECH GREASE");
+
+        // Edge 106 / QQ 11.1：旧 ALPS 0x4469 + generic GREASE + padding，无 ECH。
+        for (fp, tag) in
+            [(Fingerprint::HelloEdge106, "wire-edge"), (Fingerprint::HelloQq_11_1, "wire-qq")]
+        {
+            let ch = capture_client_hello(fp, tag, None).await;
+            let ids = ch.ids();
+            assert!(is_grease_id(ids[0]), "{fp:?} first ext is empty GREASE");
+            assert!(ids.contains(&0x4469), "{fp:?} must emit old ALPS 0x4469: {ids:?}");
+            assert!(!ids.contains(&0x44cd), "{fp:?} must not emit new ALPS codepoint");
+            assert!(!ids.contains(&0xfe0d), "{fp:?} must not emit ECH GREASE");
+            let core: Vec<u16> =
+                ids.iter().copied().filter(|id| !is_grease_id(*id) && *id != 0x0015).collect();
+            assert_eq!(
+                core,
+                vec![
+                    0x0000, 0x0017, 0xff01, 0x000a, 0x000b, 0x0023, 0x0010, 0x0005, 0x000d, 0x0012,
+                    0x0033, 0x002d, 0x002b, 0x4469,
+                ],
+                "{fp:?} emitted explicit order"
+            );
+        }
+
+        // 360 11.0：generic GREASE + padding，无 ALPS/ECH；FakeChannelID 仅阵列占位。
+        let q360 = capture_client_hello(Fingerprint::Hello360_11_0, "wire-360", None).await;
+        let q360_ids = q360.ids();
+        assert!(is_grease_id(q360_ids[0]), "360 first ext is empty GREASE");
+        assert!(
+            !q360_ids.contains(&0x7550),
+            "FakeChannelID is advertise-only residual (not emitted)"
+        );
+        assert!(!q360_ids.contains(&0x4469) && !q360_ids.contains(&0x44cd));
+        assert!(!q360_ids.contains(&0xfe0d));
+        let core: Vec<u16> =
+            q360_ids.iter().copied().filter(|id| !is_grease_id(*id) && *id != 0x0015).collect();
+        assert_eq!(
+            core,
+            vec![
+                0x0000, 0x0017, 0xff01, 0x000a, 0x000b, 0x0023, 0x0010, 0x0005, 0x000d, 0x0012,
+                0x0033, 0x002d, 0x002b,
+            ],
+            "360 emitted explicit order"
+        );
+
+        // Chrome 133：洗牌序，断言集合/无旧错 ID/ALPS 新码点 payload = raw h2/ECH GREASE。
         let c133 = capture_client_hello(Fingerprint::HelloChrome133, "wire-c133", None).await;
-        let c133_ids: Vec<u16> = c133.iter().map(|(id, _)| *id).collect();
+        let c133_ids = c133.ids();
         for bogus in [0x0038u16, 0x0039, 0x003a, 0x0044, 0x001c, 0x0022] {
             assert!(
                 !c133_ids.contains(&bogus),
                 "Chrome133 emitted legacy/bogus id 0x{bogus:04x}: {c133_ids:?}"
             );
         }
-        let alps = c133.iter().find(|(id, _)| *id == 0x44cd).expect("Chrome133 new ALPS 0x44cd");
-        assert_eq!(
-            alps.1,
-            vec![0x00, 0x03, 0x02, b'h', b'2'],
-            "ALPS protocol token must be raw \"h2\""
-        );
+        let alps = c133.ext(0x44cd).expect("Chrome133 new ALPS 0x44cd");
+        assert_eq!(alps, &[0x00, 0x03, 0x02, b'h', b'2'], "ALPS protocol token must be raw \"h2\"");
         assert!(c133_ids.contains(&0xfe0d), "Chrome133 must emit ECH GREASE 0xfe0d");
+        assert_eq!(c133_ids.iter().filter(|id| **id == 0x44cd).count(), 1, "ALPS exactly once");
+    }
 
-        // ALPN 覆盖为 http/1.1-only：ALPS 不再宣告（h2 不在最终 ALPN）。
-        let c133_h1 = capture_client_hello(
+    /// GH #748：ALPS 码点与 ALPN 派生矩阵——Chrome133 新码点 0x44cd；Chrome131/
+    /// 120/Edge/QQ 旧码点 0x4469；Firefox/Safari/360 无 ALPS；最终 ALPN 无 h2
+    /// 则删 ALPS，含 h2 则保留。
+    #[tokio::test]
+    async fn alps_codepoint_and_alpn_derivation() {
+        const ALPS_H2_PAYLOAD: &[u8] = &[0x00, 0x03, 0x02, b'h', b'2'];
+
+        let new_alps = [(Fingerprint::HelloChrome133, "wire-alps-c133")];
+        let old_alps = [
+            (Fingerprint::HelloChrome131, "wire-alps-c131"),
+            (Fingerprint::HelloChrome120, "wire-alps-c120"),
+            (Fingerprint::HelloEdge106, "wire-alps-edge"),
+            (Fingerprint::HelloQq_11_1, "wire-alps-qq"),
+        ];
+        let no_alps = [
+            (Fingerprint::HelloFirefox148, "wire-alps-ff148"),
+            (Fingerprint::HelloFirefox120, "wire-alps-ff120"),
+            (Fingerprint::HelloSafari26_3, "wire-alps-safari"),
+            (Fingerprint::Hello360_11_0, "wire-alps-360"),
+        ];
+
+        for (fp, tag) in new_alps {
+            let ch = capture_client_hello(fp, tag, None).await;
+            assert_eq!(ch.ext(0x44cd), Some(ALPS_H2_PAYLOAD), "{fp:?} new ALPS payload");
+            assert!(ch.ext(0x4469).is_none(), "{fp:?} must not use old ALPS codepoint");
+        }
+        for (fp, tag) in old_alps {
+            let ch = capture_client_hello(fp, tag, None).await;
+            assert_eq!(ch.ext(0x4469), Some(ALPS_H2_PAYLOAD), "{fp:?} old ALPS payload");
+            assert!(ch.ext(0x44cd).is_none(), "{fp:?} must not use new ALPS codepoint");
+        }
+        for (fp, tag) in no_alps {
+            let ch = capture_client_hello(fp, tag, None).await;
+            assert!(
+                ch.ext(0x4469).is_none() && ch.ext(0x44cd).is_none(),
+                "{fp:?} must have no ALPS"
+            );
+        }
+
+        // ALPN 覆盖派生：h2-only / h2+http1.1 保留 ALPS；http1.1-only 删除。
+        let h2_only =
+            capture_client_hello(Fingerprint::HelloChrome133, "wire-alpn-h2", Some(b"\x02h2"))
+                .await;
+        assert_eq!(h2_only.ext(0x44cd), Some(ALPS_H2_PAYLOAD), "h2-only keeps ALPS");
+        let h2_and_h1 = capture_client_hello(
             Fingerprint::HelloChrome133,
-            "wire-c133-h1",
+            "wire-alpn-h2h1",
+            Some(b"\x02h2\x08http/1.1"),
+        )
+        .await;
+        assert_eq!(h2_and_h1.ext(0x44cd), Some(ALPS_H2_PAYLOAD), "h2+http/1.1 keeps ALPS");
+        let h1_only = capture_client_hello(
+            Fingerprint::HelloChrome133,
+            "wire-alpn-h1",
             Some(b"\x08http/1.1"),
         )
         .await;
-        let h1_ids: Vec<u16> = c133_h1.iter().map(|(id, _)| *id).collect();
-        assert!(!h1_ids.contains(&0x44cd), "ALPS must be dropped when ALPN has no h2");
+        assert!(h1_only.ext(0x44cd).is_none(), "http/1.1-only drops ALPS");
+        let c131_h1 = capture_client_hello(
+            Fingerprint::HelloChrome131,
+            "wire-alpn-h1-c131",
+            Some(b"\x08http/1.1"),
+        )
+        .await;
+        assert!(c131_h1.ext(0x4469).is_none(), "old-codepoint profile drops ALPS without h2");
+    }
 
-        // Safari：无 ALPS / ECH GREASE；Safari 阵列不再复用 Firefox。
-        let safari = capture_client_hello(Fingerprint::HelloSafari26_3, "wire-safari", None).await;
-        let safari_ids: Vec<u16> = safari.iter().map(|(id, _)| *id).collect();
-        assert!(!safari_ids.contains(&0x44cd) && !safari_ids.contains(&0x4469));
-        assert!(!safari_ids.contains(&0xfe0d), "Safari must not emit ECH GREASE");
-        assert!(safari_ids.iter().any(|id| is_grease_id(*id)), "Safari emits generic GREASE ext");
+    /// GH #748：GREASE 开关矩阵——generic GREASE 影响 cipher/group/key_share/
+    /// supported_versions/两枚 GREASE 扩展；ECH GREASE 是独立开关（0xfe0d）。
+    #[tokio::test]
+    async fn grease_switch_matrix() {
+        let cases = [
+            (Fingerprint::HelloChrome133, "wire-grease-c133", true, true),
+            (Fingerprint::HelloChrome131, "wire-grease-c131", true, true),
+            (Fingerprint::HelloChrome120, "wire-grease-c120", true, true),
+            (Fingerprint::HelloFirefox148, "wire-grease-ff148", false, true),
+            (Fingerprint::HelloFirefox120, "wire-grease-ff120", false, true),
+            (Fingerprint::HelloSafari26_3, "wire-grease-safari", true, false),
+            (Fingerprint::HelloEdge106, "wire-grease-edge", true, false),
+            (Fingerprint::Hello360_11_0, "wire-grease-360", true, false),
+            (Fingerprint::HelloQq_11_1, "wire-grease-qq", true, false),
+        ];
+        for (fp, tag, generic, ech_grease) in cases {
+            let ch = capture_client_hello(fp, tag, None).await;
+            let ids = ch.ids();
+
+            let has_grease_cipher = ch.cipher_suites.iter().any(|id| is_grease_id(*id));
+            let grease_ext_count = ids.iter().filter(|id| is_grease_id(**id)).count();
+            let groups = parse_u16_prefixed(ch.ext(0x000a).expect("supported_groups"));
+            let has_grease_group = groups.iter().any(|id| is_grease_id(*id));
+            let versions = parse_supported_versions(ch.ext(0x002b).expect("supported_versions"));
+            let has_grease_version = versions.iter().any(|id| is_grease_id(*id));
+            let key_shares = parse_key_share_groups(ch.ext(0x0033).expect("key_share"));
+            let has_grease_key_share = key_shares.iter().any(|id| is_grease_id(*id));
+
+            assert_eq!(has_grease_cipher, generic, "{fp:?} GREASE cipher suite");
+            assert_eq!(has_grease_group, generic, "{fp:?} GREASE supported_group");
+            assert_eq!(has_grease_version, generic, "{fp:?} GREASE supported_version");
+            assert_eq!(has_grease_key_share, generic, "{fp:?} GREASE key_share");
+            assert_eq!(grease_ext_count, if generic { 2 } else { 0 }, "{fp:?} GREASE ext slots");
+            assert_eq!(ids.contains(&0xfe0d), ech_grease, "{fp:?} ECH GREASE 0xfe0d");
+        }
+    }
+
+    /// GH #748：supported_groups 逐 profile 向量（含 Firefox FFDHE2048/3072、
+    /// Edge106 去 MLKEM768、Chrome120 无 PQ）。
+    #[tokio::test]
+    async fn profile_supported_groups_match_go_spec() {
+        let cases: &[(Fingerprint, &str, &[u16])] = &[
+            (Fingerprint::HelloChrome133, "wire-groups-c133", &[0x11ec, 0x001d, 0x0017, 0x0018]),
+            (Fingerprint::HelloChrome131, "wire-groups-c131", &[0x11ec, 0x001d, 0x0017, 0x0018]),
+            (Fingerprint::HelloChrome120, "wire-groups-c120", &[0x001d, 0x0017, 0x0018]),
+            (
+                Fingerprint::HelloFirefox148,
+                "wire-groups-ff148",
+                &[0x11ec, 0x001d, 0x0017, 0x0018, 0x0019, 0x0100, 0x0101],
+            ),
+            (
+                Fingerprint::HelloFirefox120,
+                "wire-groups-ff120",
+                &[0x001d, 0x0017, 0x0018, 0x0019, 0x0100, 0x0101],
+            ),
+            (
+                Fingerprint::HelloSafari26_3,
+                "wire-groups-safari",
+                &[0x11ec, 0x001d, 0x0017, 0x0018, 0x0019],
+            ),
+            (Fingerprint::HelloEdge106, "wire-groups-edge", &[0x001d, 0x0017, 0x0018]),
+            (Fingerprint::Hello360_11_0, "wire-groups-360", &[0x001d, 0x0017, 0x0018]),
+            (Fingerprint::HelloQq_11_1, "wire-groups-qq", &[0x001d, 0x0017, 0x0018]),
+        ];
+        for &(fp, tag, expected) in cases {
+            let ch = capture_client_hello(fp, tag, None).await;
+            let groups: Vec<u16> = parse_u16_prefixed(ch.ext(0x000a).expect("supported_groups"))
+                .into_iter()
+                .filter(|id| !is_grease_id(*id))
+                .collect();
+            assert_eq!(groups.as_slice(), expected, "{fp:?} supported_groups");
+        }
+    }
+
+    /// GH #748：set_preserve_tls13_cipher_list(true) 必须在 set_cipher_list 之前
+    /// 生效——用与 BoringSSL 硬件默认序（AES 硬件 128/256/ChaCha；无硬件 ChaCha/
+    /// 128/256）都不同的 [AES256, ChaCha, AES128] 验证，并断言各 profile 保持其
+    /// cipher 字符串的 TLS1.3 前缀序。
+    #[tokio::test]
+    async fn tls13_cipher_order_preserved() {
+        let mut builder = SslConnector::builder(SslMethod::tls()).expect("builder");
+        builder.set_preserve_tls13_cipher_list(true);
+        builder
+            .set_cipher_list(
+                "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:\
+                 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            )
+            .unwrap();
+        builder.set_verify(btls::ssl::SslVerifyMode::NONE);
+        let connector = builder.build();
+        let mut cfg = connector.configure().unwrap();
+        cfg.set_verify_hostname(false);
+        let ssl = cfg.into_ssl("cipher-order.test").unwrap();
+        let ch = parse_client_hello(&capture_with_ssl(ssl).await);
+        let tls13: Vec<u16> =
+            ch.cipher_suites.iter().copied().filter(|id| (0x1301..=0x1303).contains(id)).collect();
+        assert_eq!(
+            tls13,
+            vec![0x1302, 0x1303, 0x1301],
+            "preserve_tls13_cipher_list must keep configured [AES256, ChaCha, AES128] order"
+        );
+
+        let profiles = [
+            (Fingerprint::HelloChrome133, "wire-cipher-c133"),
+            (Fingerprint::HelloChrome131, "wire-cipher-c131"),
+            (Fingerprint::HelloChrome120, "wire-cipher-c120"),
+            (Fingerprint::HelloFirefox148, "wire-cipher-ff148"),
+            (Fingerprint::HelloFirefox120, "wire-cipher-ff120"),
+            (Fingerprint::HelloSafari26_3, "wire-cipher-safari"),
+            (Fingerprint::HelloEdge106, "wire-cipher-edge"),
+            (Fingerprint::Hello360_11_0, "wire-cipher-360"),
+            (Fingerprint::HelloQq_11_1, "wire-cipher-qq"),
+        ];
+        for (fp, tag) in profiles {
+            let ch = capture_client_hello(fp, tag, None).await;
+            let tls13: Vec<u16> = ch
+                .cipher_suites
+                .iter()
+                .copied()
+                .filter(|id| (0x1301..=0x1303).contains(id))
+                .collect();
+            assert_eq!(
+                tls13,
+                vec![0x1301, 0x1302, 0x1303],
+                "{fp:?} must keep cipher-string TLS1.3 prefix order (AES128, AES256, ChaCha)"
+            );
+        }
+    }
+
+    /// GH #748：Chrome 族全洗策略——Chrome133 多次抓包：GREASE 首尾固定、扩展
+    /// 无重复且集合恒定、非 GREASE 扩展顺序必须变化（证明不是静态前缀钉死）。
+    #[tokio::test]
+    async fn chrome_extension_order_is_shuffled_not_pinned() {
+        let required = [
+            0x0000u16, 0x0017, 0xff01, 0x000a, 0x000b, 0x0023, 0x0010, 0x0005, 0x000d, 0x0012,
+            0x0033, 0x002d, 0x002b, 0x44cd, 0xfe0d,
+        ];
+        let mut observed = std::collections::HashSet::new();
+        for _ in 0..12 {
+            let ch =
+                capture_client_hello(Fingerprint::HelloChrome133, "wire-shuffle-c133", None).await;
+            let ids = ch.ids();
+            assert!(is_grease_id(ids[0]), "Chrome133 first ext must be empty GREASE");
+            assert!(
+                is_grease_id(*ids.last().unwrap()),
+                "Chrome133 last ext must be non-empty GREASE"
+            );
+            let mut seen = std::collections::HashSet::new();
+            for id in &ids {
+                assert!(seen.insert(*id), "Chrome133 duplicate extension 0x{id:04x}: {ids:?}");
+            }
+            for id in required {
+                assert!(ids.contains(&id), "Chrome133 missing extension 0x{id:04x}: {ids:?}");
+            }
+            let non_grease: Vec<u16> =
+                ids.iter().copied().filter(|id| !is_grease_id(*id)).collect();
+            observed.insert(non_grease);
+        }
+        assert!(
+            observed.len() > 1,
+            "Chrome133 extension order must be shuffled, observed {observed:?}"
+        );
     }
 }
