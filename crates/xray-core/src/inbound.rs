@@ -504,14 +504,20 @@ pub(crate) async fn handle_mux_inbound_link(
     link: Link,
     handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
     allowed_network: Option<Network>,
+    xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
 ) {
     use xray_buf::reader::BufferedReader;
     use xray_mux::worker::{DispatchHandlerAdapter, ServerWorker};
     let adapter = Arc::new(DispatchHandlerAdapter::new(handler));
-    let worker = match allowed_network {
+    let mut worker = match allowed_network {
         Some(net) => ServerWorker::new(adapter).with_allowed_network(net),
         None => ServerWorker::new(adapter),
     };
+    // GH #710：生产 carrier 注入所属 Instance 的 XUDP 表（同 Instance 跨 carrier
+    // 复用 cone-NAT，跨 Instance 隔离）；未注入（测试直调）= worker 私有表。
+    if let Some(manager) = xudp_manager {
+        worker = worker.with_xudp_manager(manager);
+    }
 
     // 包装 link reader/writer 为 BufferedReader/BufferedWriter
     let mut reader = BufferedReader::new(link.reader);
@@ -713,6 +719,7 @@ async fn http_graceful_close<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) 
 /// 单 listener 每连接 peek 1 字节嗅探:0x05 → SOCKS5;ASCII 字母开头 → HTTP。
 /// 对应 Go `proxy/mixed/mixed.go` 同一 listener 上 mux socks 与 http 两个 handler。
 /// 握手限时由 [`handshake_timeout_for`] 提供（policy 或 Go SessionDefault 60s 兜底）。
+#[cfg(test)]
 pub(crate) async fn serve_mixed(
     listener: InboundTcpListener,
     ohm: Arc<SimpleOhm>,
@@ -721,6 +728,30 @@ pub(crate) async fn serve_mixed(
     handshake_timeout: Option<std::time::Duration>,
     udp_idle: std::time::Duration,
     plugin_ctx: Arc<PluginContext>,
+) -> std::io::Result<()> {
+    serve_mixed_with_xudp(
+        listener,
+        ohm,
+        socks_cfg,
+        http_cfg,
+        handshake_timeout,
+        udp_idle,
+        plugin_ctx,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_mixed_with_xudp(
+    listener: InboundTcpListener,
+    ohm: Arc<SimpleOhm>,
+    socks_cfg: Arc<ServerConfig>,
+    http_cfg: Arc<HttpServerConfig>,
+    handshake_timeout: Option<std::time::Duration>,
+    udp_idle: std::time::Duration,
+    plugin_ctx: Arc<PluginContext>,
+    xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
 ) -> std::io::Result<()> {
     let handler = ohm
         .get_default_handler()
@@ -741,9 +772,10 @@ pub(crate) async fn serve_mixed(
         let http_cfg = Arc::clone(&http_cfg);
         // scope 生命周期锚（裸 spawn detach 语义等价）；克隆体供 UDP 分支嵌套 spawn
         let task_ctx = Arc::clone(&plugin_ctx);
+        let xudp_manager = xudp_manager.clone();
         plugin_ctx
             .spawn(async move {
-                serve_mixed_conn(
+                serve_mixed_conn_with_xudp(
                     stream,
                     peer,
                     socks_cfg,
@@ -752,6 +784,7 @@ pub(crate) async fn serve_mixed(
                     udp_idle,
                     handler,
                     task_ctx,
+                    xudp_manager,
                 )
                 .await
             })
@@ -766,8 +799,8 @@ pub(crate) async fn serve_mixed(
 /// 复合栈。依据：Go `proxy/socks/server.go:38-43` 的 httpServer 与传输层无关
 /// （`proxyman/inbound/worker.go` 一律把 `net.Conn` 交给它），故 UDS 上的 socks
 /// 端口同样服务 HTTP 代理。
-#[allow(clippy::too_many_arguments)] // 8 参 = TCP/UDS 双路径直译签名，打包聚合体属内部 API 变更
-pub(crate) async fn serve_mixed_conn<S>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_mixed_conn_with_xudp<S>(
     mut stream: PeekAhead<S>,
     peer: std::net::SocketAddr,
     socks_cfg: Arc<ServerConfig>,
@@ -776,6 +809,7 @@ pub(crate) async fn serve_mixed_conn<S>(
     udp_idle: std::time::Duration,
     handler: Arc<dyn xray_app_dispatcher::DispatchHandler>,
     ctx: Arc<PluginContext>,
+    xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static + InboundConnMeta,
 {
@@ -817,7 +851,7 @@ pub(crate) async fn serve_mixed_conn<S>(
                 let link = Link::new(reader, writer);
                 if is_mux_destination(&dest) {
                     // W4 面 6：carrier 归 arm scope（与 inbound 同寿命）。
-                    ctx.spawn(handle_mux_inbound_link(link, handler, None))
+                    ctx.spawn(handle_mux_inbound_link(link, handler, None, xudp_manager.clone()))
                         .at_shutdown("mixed mux carrier");
                 } else {
                     let _ = handler.dispatch_with_access(&dest, link, access).await;
@@ -893,7 +927,7 @@ pub(crate) async fn serve_mixed_conn<S>(
             let link = Link::new(reader, writer);
             if is_mux_destination(&dest) {
                 // W4 面 6：carrier 归 arm scope（与 inbound 同寿命）。
-                ctx.spawn(handle_mux_inbound_link(link, handler, None))
+                ctx.spawn(handle_mux_inbound_link(link, handler, None, xudp_manager.clone()))
                     .at_shutdown("socks mux carrier");
             } else {
                 let _ = handler.dispatch_with_access(&dest, link, access).await;
@@ -920,6 +954,18 @@ pub async fn serve_http(
     handshake_timeout: Option<std::time::Duration>,
     plugin_ctx: Arc<PluginContext>,
 ) -> std::io::Result<()> {
+    serve_http_with_xudp(listener, ohm, config, handshake_timeout, plugin_ctx, None).await
+}
+
+/// GH #710：带所属 Instance XUDP 管理器的 HTTP 入站入口（inline mux.cool 路径）。
+pub async fn serve_http_with_xudp(
+    listener: InboundTcpListener,
+    ohm: Arc<SimpleOhm>,
+    config: Arc<HttpServerConfig>,
+    handshake_timeout: Option<std::time::Duration>,
+    plugin_ctx: Arc<PluginContext>,
+    xudp_manager: Option<Arc<xray_mux::session::XUDPManager>>,
+) -> std::io::Result<()> {
     let handler = ohm
         .get_default_handler()
         .ok_or_else(|| std::io::Error::other("no default outbound handler registered"))?;
@@ -937,6 +983,7 @@ pub async fn serve_http(
         let config = Arc::clone(&config);
         // scope 生命周期锚（裸 spawn detach 语义等价）
         let task_ctx = Arc::clone(&plugin_ctx);
+        let xudp_manager = xudp_manager.clone();
         plugin_ctx
             .spawn(async move {
                 let ctx = task_ctx;
@@ -1000,8 +1047,13 @@ pub async fn serve_http(
                             "http: mux.cool destination detected, spawning mux inbound handler"
                         );
                         // W4 面 6：carrier 归 arm scope（与 inbound 同寿命）。
-                        ctx.spawn(handle_mux_inbound_link(link, handler, None))
-                            .at_shutdown("http mux carrier");
+                        ctx.spawn(handle_mux_inbound_link(
+                            link,
+                            handler,
+                            None,
+                            xudp_manager.clone(),
+                        ))
+                        .at_shutdown("http mux carrier");
                         return;
                     }
                     let _ = handler.dispatch_with_access(&dest, link, access).await;
@@ -3520,6 +3572,7 @@ fn per_inbound_ohm(
     ib: &BuiltInbound,
     arm_scopes: &Arc<xray_frame::ArmScopeRegistry>,
     generation: u64,
+    xudp_manager: Arc<xray_mux::session::XUDPManager>,
 ) -> std::io::Result<Arc<SimpleOhm>> {
     let Some(d) = dispatcher else {
         return Ok(Arc::clone(ohm));
@@ -3541,7 +3594,11 @@ fn per_inbound_ohm(
         generation,
         Arc::clone(mux_ctx.arm_scope()),
     );
-    snap.set_default(Arc::new(crate::wiring::MuxCarrierHandler::new(inbound_handler, mux_ctx)));
+    snap.set_default(Arc::new(crate::wiring::MuxCarrierHandler::new(
+        inbound_handler,
+        mux_ctx,
+        xudp_manager,
+    )));
     Ok(snap)
 }
 
@@ -4049,6 +4106,11 @@ pub struct InboundRuntime {
     /// 本 Instance 的 MASQUE 认证闸登记表（GH #730）：masque proxy 入站登记 users
     /// 闸，同 Instance 的 transport 形态 listener 逐请求解析；跨 Instance 互不可见。
     masque_auth: Arc<xray_transport_masque::hub::MasqueAuthRegistry>,
+    /// 本 Instance 的 XUDP 会话管理器（GH #710）：本实例的全部 mux/reverse
+    /// carrier 注入同一份（cone-NAT 复用）；跨 Instance 互不可见。
+    xudp_manager: Arc<xray_mux::session::XUDPManager>,
+    /// 本 Instance 的出站网卡策略（GH #713）：TUN 入站发布绑定租约的槽。
+    outbound_iface_policy: xray_transport::system_dialer::OutboundInterfacePolicy,
     /// 已启动入站（tag → slot；xiuvr-3a：udf `BoundedRegistry` 承载——BTreeMap
     /// 确定序 = tag 升序，ListInbounds 顺序稳定；上界 fail-closed 不静默淘汰）。
     slots: parking_lot::RwLock<BoundedRegistry<String, InboundSlot>>,
@@ -4075,6 +4137,12 @@ impl InboundRuntime {
             shutdown,
             arm_scopes,
             masque_auth: Arc::new(xray_transport_masque::hub::MasqueAuthRegistry::new()),
+            xudp_manager: {
+                let mut manager = xray_mux::session::XUDPManager::new();
+                manager.start_cleanup();
+                Arc::new(manager)
+            },
+            outbound_iface_policy: xray_transport::system_dialer::OutboundInterfacePolicy::new(),
             slots: parking_lot::RwLock::new(BoundedRegistry::new(
                 INBOUND_REGISTRY_CAP,
                 Eviction::Reject,
@@ -4102,6 +4170,35 @@ impl InboundRuntime {
     /// transport 形态 listener 注入同一张表。
     pub fn masque_auth(&self) -> &Arc<xray_transport_masque::hub::MasqueAuthRegistry> {
         &self.masque_auth
+    }
+
+    /// 本 Instance 的 XUDP 会话管理器（GH #710）。
+    #[must_use]
+    pub fn xudp_manager(&self) -> Arc<xray_mux::session::XUDPManager> {
+        Arc::clone(&self.xudp_manager)
+    }
+
+    /// 注入所属 Instance 的 XUDP 管理器（生产装配链用；未注入 = 本 runtime 私有）。
+    #[must_use]
+    pub fn with_xudp_manager(mut self, manager: Arc<xray_mux::session::XUDPManager>) -> Self {
+        self.xudp_manager = manager;
+        self
+    }
+
+    /// 本 Instance 的出站网卡策略（GH #713）。
+    #[must_use]
+    pub fn outbound_iface_policy(&self) -> xray_transport::system_dialer::OutboundInterfacePolicy {
+        self.outbound_iface_policy.clone()
+    }
+
+    /// 注入所属 Instance 的出站网卡策略（生产装配链用；未注入 = 本 runtime 私有）。
+    #[must_use]
+    pub fn with_outbound_iface_policy(
+        mut self,
+        policy: xray_transport::system_dialer::OutboundInterfacePolicy,
+    ) -> Self {
+        self.outbound_iface_policy = policy;
+        self
     }
 
     /// 启动一个 inbound 并登记（配置期与 gRPC AddInbound 共用同一路径）。
@@ -4165,6 +4262,7 @@ impl InboundRuntime {
             ib,
             &self.arm_scopes,
             generation,
+            Arc::clone(&self.xudp_manager),
         ) {
             Ok(o) => o,
             Err(e) => {
@@ -6034,6 +6132,7 @@ async fn spawn_unix_inbound(
         listener: Box::new(listener),
         handler,
         plugin_ctx: Arc::clone(&plugin_ctx),
+        xudp_manager: api.map(crate::inbound::InboundRuntime::xudp_manager),
     })?;
 
     Ok(Some(spawn_inbound_serve(&plugin_ctx, ib.tag.clone(), shutdown_token, serve)?))

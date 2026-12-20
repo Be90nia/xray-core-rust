@@ -200,6 +200,12 @@ impl ServerWorker {
         self
     }
 
+    /// 本 worker 使用的 XUDP 管理器（生产装配按 Instance 注入的同一份）。
+    #[must_use]
+    pub fn xudp_manager(&self) -> &Arc<XUDPManager> {
+        &self.xudp_manager
+    }
+
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
@@ -409,6 +415,10 @@ impl ServerWorker {
             .cloned()
             .ok_or_else(|| ServerError::InvalidFrame("XUDP session without target".to_string()))?;
         let xmgr = &self.xudp_manager;
+        // GH #710：owner 关闭后封口新认领（Instance close 序列第一步）。
+        if xmgr.is_closed() {
+            return Err(ServerError::SessionAddFailed(meta.session_id()));
+        }
         // GH #56：查表 + `Initializing` 迁移在注册表单写锁内原子完成（对齐 Go
         // `common/mux/server.go:203-218` 持 `XUDPManager` 全局锁）。认领不到 =
         // 其他 carrier 正在初始化同一 GlobalID——与 Go 冲突分支逐字同源：**有意
@@ -1673,6 +1683,106 @@ mod tests {
             assert!(Arc::ptr_eq(&mux_b, &session_b), "B 条目必须绑 B 的会话");
             assert_eq!(a.active_connections().await, 1);
             assert_eq!(b.active_connections().await, 1);
+        }
+
+        /// GH #710：同一 owner 注入同一 XUDPManager 时，两条 carrier 的同名
+        /// GlobalID 仍复用同一上游（cone-NAT rebind），且只 dispatch 一次。
+        #[tokio::test]
+        async fn same_instance_carriers_share_xudp_entry_and_reuse_upstream() {
+            let gid = [0x7au8; 8];
+            let manager = Arc::new(XUDPManager::new());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let dispatcher = Arc::new(CaptureDispatcher {
+                tx,
+                keepers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            });
+            let a = Arc::new(
+                ServerWorker::new(dispatcher.clone()).with_xudp_manager(Arc::clone(&manager)),
+            );
+            let b = Arc::new(ServerWorker::new(dispatcher).with_xudp_manager(Arc::clone(&manager)));
+            assert!(Arc::ptr_eq(a.xudp_manager(), b.xudp_manager()), "同 Instance 共用一份表");
+
+            let mut meta_a = FrameMetadata::new_session(7, udp_dest());
+            meta_a.set_global_id(gid);
+            let mut reader_a = BufferedReader::new(xray_buf::io::new_reader(std::io::Cursor::new(
+                new_frame_with_data(meta_a, b"first"),
+            )));
+            let (_lw_r, lw_w) = pipe::new();
+            let lw: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+            assert!(a.process_frame(&mut reader_a, &lw).await.expect("A new"));
+            let (_dest, mut pay) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("A dispatch captured")
+                    .expect("channel open");
+            assert_eq!(xudp_payloads(&read_payload(&mut pay).await), vec![b"first".to_vec()]);
+
+            let mut meta_b = FrameMetadata::new_session(8, udp_dest());
+            meta_b.set_global_id(gid);
+            let mut reader_b = BufferedReader::new(xray_buf::io::new_reader(std::io::Cursor::new(
+                new_frame_with_data(meta_b, b"rebind"),
+            )));
+            let (_lw2_r, lw2_w) = pipe::new();
+            let lw2: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw2_w))));
+            assert!(b.process_frame(&mut reader_b, &lw2).await.expect("B rebind"));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                    .await
+                    .is_err(),
+                "hit 重绑复用旧上游，不得再次 dispatch"
+            );
+            assert_eq!(xudp_payloads(&read_payload(&mut pay).await), vec![b"rebind".to_vec()]);
+            assert_eq!(manager.len().await, 1, "同 Instance 两条 carrier 共用一条表项");
+            let entry = manager.get(&gid).await.expect("shared entry");
+            assert_eq!(entry.status, XudpStatus::Active);
+            let bound =
+                entry.mux().and_then(|w| w.upgrade()).expect("entry binds replacement session");
+            assert!(Arc::ptr_eq(&bound, &b.session_manager().get(8).await.expect("B session 8")));
+            assert!(a.session_manager().get(7).await.is_none(), "旧会话已 detach");
+        }
+
+        /// GH #710：关闭 manager 后拒绝新认领、条目清空、清理任务归零；另一
+        /// manager 的同名条目保持 Active。
+        #[tokio::test]
+        async fn closing_one_manager_does_not_touch_another() {
+            let gid = [0x7bu8; 8];
+            let a = Arc::new(XUDPManager::new());
+            let b = Arc::new(XUDPManager::new());
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let dispatcher = Arc::new(CaptureDispatcher {
+                tx,
+                keepers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            });
+            let wa = ServerWorker::new(dispatcher.clone()).with_xudp_manager(Arc::clone(&a));
+            let wb = ServerWorker::new(dispatcher).with_xudp_manager(Arc::clone(&b));
+            let (_lw_r, lw_w) = pipe::new();
+            let lw: Arc<AsyncMutex<Option<Box<dyn Writer>>>> =
+                Arc::new(AsyncMutex::new(Some(Box::new(lw_w))));
+            let mut meta = FrameMetadata::new_session(1, udp_dest());
+            meta.set_global_id(gid);
+            wa.handle_xudp_new(&meta, Buffer::from_vec(b"pa".to_vec()), &lw, gid)
+                .await
+                .expect("A new");
+            let mut meta = FrameMetadata::new_session(2, udp_dest());
+            meta.set_global_id(gid);
+            wb.handle_xudp_new(&meta, Buffer::from_vec(b"pb".to_vec()), &lw, gid)
+                .await
+                .expect("B new");
+            assert_eq!(a.len().await, 1);
+            assert_eq!(b.len().await, 1);
+
+            a.close().await;
+            assert!(a.is_closed());
+            assert_eq!(a.len().await, 0, "关闭方条目清空");
+            assert_eq!(a.in_flight(), 0, "清理任务 join 后账本归零");
+            assert_eq!(wa.active_connections().await, 0, "关闭方会话计数回基线");
+            assert!(a.claim(&gid).await.is_none(), "关闭后拒绝新认领");
+            assert_eq!(b.len().await, 1, "B 的表项不得被 A 关闭摘除");
+            assert_eq!(b.get(&gid).await.expect("B entry").status, XudpStatus::Active);
+            assert_eq!(wb.active_connections().await, 1, "B 会话仍活跃");
+            assert!(!b.is_closed());
         }
 
         /// 普通路径：New + UDP（无 global_id）→ handle_normal_new Packet 会话，

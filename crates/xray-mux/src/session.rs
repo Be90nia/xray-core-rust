@@ -929,94 +929,174 @@ pub struct XUDPManager {
     entries: Arc<parking_lot::RwLock<HashMap<[u8; 8], XUDP>>>,
     /// 领取代际号发号器（GH #56：每次 claim 递增；提交/过期按代际校验）。
     next_generation: AtomicU64,
-    /// 清理任务句柄。
-    cleanup_handle: Option<Spawned<()>>,
+    /// 清理任务句柄（close 取走后 join；Drop 兜底 abort）。
+    cleanup_handle: parking_lot::Mutex<Option<Spawned<()>>>,
+    /// close 已封口（禁新 claim/register；幂等）。
+    closed: AtomicBool,
+    /// 封口时摘出的条目，交给 `close()` 统一中断 I/O（GH #710 close 序列）。
+    closing: parking_lot::Mutex<Vec<XUDP>>,
     /// B6（bd t975）：清理/中断任务唯一托管口（坑约束 5）。scope 随 manager
     /// drop 兜底 abort（Drop 先显式 abort 清理任务）。
     fx: Arc<FxScope>,
 }
 
 impl XUDPManager {
-    /// 创建新的 XUDP 管理器。
+    /// 创建新的 XUDP 管理器（清理任务在首次进入 runtime 后惰性启动）。
     #[must_use]
     pub fn new() -> Self {
         Self {
             entries: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             next_generation: AtomicU64::new(0),
-            cleanup_handle: None,
+            cleanup_handle: parking_lot::Mutex::new(None),
+            closed: AtomicBool::new(false),
+            closing: parking_lot::Mutex::new(Vec::new()),
             fx: Arc::new(FxScope::new()),
         }
     }
 
-    /// 启动清理任务。
+    /// 是否已封口（GH #710：close 后拒绝新 XUDP 认领）。
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// 清理任务是否在跑（测试/观测面）。
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.fx.in_flight()
+    }
+
+    /// 是否还有待中断的已封口条目（同步 close 判定用）。
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        !self.closing.lock().is_empty()
+    }
+
+    /// 启动清理任务（幂等；无 runtime 时延后到首次 claim/register 再起）。
     ///
     /// 每 60 秒清理一次过期的 XUDP 条目。
     pub fn start_cleanup(&mut self) {
+        self.ensure_cleanup_started();
+    }
+
+    fn ensure_cleanup_started(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let mut guard = self.cleanup_handle.lock();
+        if guard.is_some() {
+            return;
+        }
         let entries = Arc::clone(&self.entries);
         let fx = Arc::clone(&self.fx);
-        // 拒发（bd 4l6c6）：计数 + 留痕；清理任务未起（cleanup_handle 保持 None）。
-        let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
-            &self.fx,
-            &xray_frame::compat::log(),
-            "mux xudp cleanup",
-            async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(60));
-                // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    interval.tick().await;
-                    #[allow(
-                        clippy::disallowed_methods,
-                        reason = "XUDP 清理循环墙钟取时；Clock 端口注入待 bd 39hko"
-                    )]
-                    let now = Instant::now();
-                    // 写锁仅在清理窗口内持锁；xudp.interrupt() 在 spawn 中独立运行，
-                    // 不再在持锁状态下跨 .await，避免 multi_thread runtime 下的锁迁移。
-                    let expired: Vec<(XUDP, [u8; 8])> = {
-                        let mut guard = entries.write();
-                        let mut out = Vec::new();
-                        let ids: Vec<[u8; 8]> = guard
-                            .iter()
-                            .filter(|(_, x)| x.status == XudpStatus::Expiring && now >= x.expire)
-                            .map(|(id, _)| {
-                                debug!("XUDP del: {:?}", id);
-                                *id
-                            })
-                            .collect();
-                        for id in ids {
-                            if let Some(x) = guard.remove(&id) {
-                                out.push((x, id));
-                            }
-                        }
-                        out
-                    };
-                    for (xudp, _id) in expired {
-                        // 每条目 spawn 前先收割（bd 86i4h 阶段2）：条目不随条目数增长。
-                        // 拒发（bd 4l6c6）：计数 + 留痕；未起任务时内联中断（不泄漏）。
-                        let xudp_interrupt = xudp.clone();
-                        if xray_frame::compat::spawn_reaping_graceful(
-                            &fx,
-                            &xray_frame::compat::log(),
-                            "mux xudp interrupt",
-                            async move {
-                                xudp_interrupt.interrupt().await;
-                            },
-                        )
-                        .is_none()
-                        {
-                            xudp.interrupt().await;
+        // 无 runtime 时 typed NoRuntime，等首次进入 runtime 的 claim/register 再起；
+        // runtime 内拒发（闸关/容量）按 bd 4l6c6 优雅返回：不 panic、不登记清理句柄。
+        let handle = match self.fx.try_spawn_tracked(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "XUDP 清理循环墙钟取时；Clock 端口注入待 bd 39hko"
+                )]
+                let now = Instant::now();
+                // 写锁仅在清理窗口内持锁；xudp.interrupt() 在 spawn 中独立运行，
+                // 不再在持锁状态下跨 .await，避免 multi_thread runtime 下的锁迁移。
+                let expired: Vec<(XUDP, [u8; 8])> = {
+                    let mut guard = entries.write();
+                    let mut out = Vec::new();
+                    let ids: Vec<[u8; 8]> = guard
+                        .iter()
+                        .filter(|(_, x)| x.status == XudpStatus::Expiring && now >= x.expire)
+                        .map(|(id, _)| {
+                            debug!("XUDP del: {:?}", id);
+                            *id
+                        })
+                        .collect();
+                    for id in ids {
+                        if let Some(x) = guard.remove(&id) {
+                            out.push((x, id));
                         }
                     }
+                    out
+                };
+                for (xudp, _id) in expired {
+                    // 每条目 spawn 前先收割（bd 86i4h 阶段2）：条目不随条目数增长。
+                    // 拒发（bd 4l6c6）：计数 + 留痕；未起任务时内联中断（不泄漏）。
+                    let xudp_interrupt = xudp.clone();
+                    if xray_frame::compat::spawn_reaping_graceful(
+                        &fx,
+                        &xray_frame::compat::log(),
+                        "mux xudp interrupt",
+                        async move {
+                            xudp_interrupt.interrupt().await;
+                        },
+                    )
+                    .is_none()
+                    {
+                        xudp.interrupt().await;
+                    }
                 }
+            }
+        }) {
+            Ok(handle) => handle,
+            Err(skeleton_infra::fx::AdmissionError::NoRuntime) => return,
+            Err(err) => {
+                tracing::debug!(?err, "mux xudp cleanup spawn rejected");
+                return;
             },
-        ) else {
-            return;
         };
-        self.cleanup_handle = Some(handle);
+        *guard = Some(handle);
+    }
+
+    /// 封口：禁新认领，把在位条目摘出交给 [`Self::close`] 中断（幂等）。
+    pub fn seal(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let drained: Vec<XUDP> = {
+            let mut guard = self.entries.write();
+            guard.drain().map(|(_, x)| x).collect()
+        };
+        if !drained.is_empty() {
+            self.closing.lock().extend(drained);
+        }
+    }
+
+    /// 关闭管理器（GH #710）：停新认领 → 摘出并中断全部条目 I/O → 中止/join 清理任务。
+    pub async fn close(&self) {
+        self.seal();
+        let closing: Vec<XUDP> = std::mem::take(&mut *self.closing.lock());
+        for xudp in closing {
+            // 先 signal session done：输出泵持 input 锁阻塞在读上的路径需要它退出，
+            // 否则后续 interrupt 抢 input 锁会与泵互等。
+            if let Some(session) = xudp.mux().and_then(|w| w.upgrade()) {
+                session.close().await;
+            }
+            xudp.interrupt().await;
+        }
+        // 清理任务可能已在 seal 里 abort；join 等其真正终局（已取走则跳过）。
+        let handle = self.cleanup_handle.lock().take();
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.join().await;
+        }
+    }
+
+    /// 同步收口（无 pending 条目时用）：封口并中止清理任务（不等 join）。
+    pub fn close_sync(&self) {
+        self.seal();
+        if let Some(handle) = self.cleanup_handle.lock().take() {
+            handle.abort();
+        }
     }
 
     /// 注册 XUDP 条目。
     pub async fn register(&self, xudp: XUDP) {
+        if self.is_closed() {
+            return;
+        }
+        self.ensure_cleanup_started();
         // 同步锁，无 .await 持锁点；方法签名仍 async 以兼容调用方。
         self.entries.write().insert(xudp.global_id, xudp);
     }
@@ -1034,6 +1114,10 @@ impl XUDPManager {
     /// 返回的 [`XudpClaim`] 是唯一认领者：成功路径 [`XudpClaim::commit`] 发布
     /// 最终条目；未提交即 drop 会回滚本次认领（GH #60）。
     pub async fn claim(&self, global_id: &[u8; 8]) -> Option<XudpClaim> {
+        if self.is_closed() {
+            return None;
+        }
+        self.ensure_cleanup_started();
         // 方法签名仍 async（与其余表操作一致）；实现无 .await 持锁点。
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let mut guard = self.entries.write();
@@ -1180,7 +1264,7 @@ impl Default for XUDPManager {
 
 impl Drop for XUDPManager {
     fn drop(&mut self) {
-        if let Some(handle) = self.cleanup_handle.take() {
+        if let Some(handle) = self.cleanup_handle.lock().take() {
             handle.abort();
         }
     }
@@ -1222,7 +1306,7 @@ mod tests {
         let mut manager = XUDPManager::new();
         manager.fx.close();
         manager.start_cleanup();
-        assert!(manager.cleanup_handle.is_none(), "拒发不得登记清理句柄");
+        assert!(manager.cleanup_handle.lock().is_none(), "拒发不得登记清理句柄");
     }
 
     // ========== Session 基础测试 ==========
