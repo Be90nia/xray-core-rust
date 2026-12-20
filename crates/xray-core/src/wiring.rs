@@ -598,6 +598,10 @@ impl DispatchHandler for MuxCarrierHandler {
         self.inner.tag()
     }
 
+    fn udp_session_owner(&self) -> Option<Arc<xray_app_dispatcher::udp_session::UdpSessionOwner>> {
+        self.inner.udp_session_owner()
+    }
+
     fn dispatch(
         &self,
         dest: &Destination,
@@ -680,6 +684,10 @@ impl std::fmt::Debug for InboundDispatchHandler {
 impl DispatchHandler for InboundDispatchHandler {
     fn tag(&self) -> &str {
         &self.tag
+    }
+
+    fn udp_session_owner(&self) -> Option<Arc<xray_app_dispatcher::udp_session::UdpSessionOwner>> {
+        self.dispatcher.udp_session_owner()
     }
 
     fn dispatch(

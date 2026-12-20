@@ -27,11 +27,12 @@
 //! [`UdpDispatchSession::with_idle_timeout`] 传 `None`。
 
 use std::{
+    collections::BTreeMap,
     future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -84,13 +85,310 @@ pub const UDP_SESSION_RESIDENT_BYTES: usize = RECV_BUF;
 /// **不**拿它反解会话条数（那样 512MB 档只装得下 ~180 条 = 功能回退）。
 pub const UDP_SESSION_WORST_CASE_BYTES: usize = RECV_BUF + 2 * DUPLEX_BUF;
 
-/// 运行期生效的会话上限：预算门写入值优先，未经预算门（单测/直跑）= [`MAX_UDP_SESSIONS`]。
+/// 无实例 owner 时回落的历史进程级会话上限（单测/独立装配路径）。
+///
+/// 生产路径由每 Instance 的 [`UdpSessionOwner`] 两级准入（实例 cap + 进程聚合
+/// cap）接管，不再写/读该全局槽（GH #597）。
 fn session_cap() -> usize {
     xray_frame::budget::plan::effective_max_udp_sessions().unwrap_or(MAX_UDP_SESSIONS)
 }
 
-/// 当前存活会话数（`Inner::drop` 归还）。
+/// 无实例 owner 时的历史进程级存活会话数（仅 legacy 回落路径使用）。
 static LIVE_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 单个 Instance 对进程协调器的 UDP 会话预留（GH #597）。
+///
+/// 两级准入：每次会话建立同时占用本实例会话额度与进程聚合额度；归还只释放
+/// 本代 generation 的记录，陈旧 close 无法释放新代预留。
+#[derive(Debug)]
+pub struct UdpSessionOwner {
+    generation: u64,
+    instance_cap: usize,
+}
+
+/// Instance 侧的预留句柄：`close` 显式关闭本代预留（幂等）；句柄 drop 本身只在
+/// **最后一份 owner Arc 一起消失**时经 [`UdpSessionOwner`] 的 Drop 释放——生产
+/// 装配里 Dispatcher/handler 链持有 owner，所以丢弃 Instance 句柄不等于停服。
+#[derive(Debug)]
+pub struct UdpSessionReservation {
+    owner: Arc<UdpSessionOwner>,
+}
+
+impl UdpSessionReservation {
+    /// 所属实例 owner（交给 Dispatcher 随 handler 链下传）。
+    #[must_use]
+    pub fn owner(&self) -> Arc<UdpSessionOwner> {
+        Arc::clone(&self.owner)
+    }
+
+    /// 当前准入快照（实例 cap/在途 + 进程聚合 cap/在途 + 活跃预留数）。
+    #[must_use]
+    pub fn snapshot(&self) -> UdpSessionAdmissionSnapshot {
+        self.owner.snapshot()
+    }
+
+    /// 关闭本代预留（幂等；在途会话排空后由最后一条 lease 摘除）。
+    pub fn close(&mut self) {
+        self.owner.close();
+    }
+}
+
+/// 准入观测快照（测试/诊断读取面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpSessionAdmissionSnapshot {
+    /// 本实例预留代际。
+    pub generation: u64,
+    /// 本实例会话上限（由本 Instance 配置预算派生）。
+    pub instance_cap: usize,
+    /// 本实例当前在途会话数。
+    pub instance_live: usize,
+    /// 进程聚合会话上限（由全部活跃预留的预算与承诺字节派生）。
+    pub process_cap: usize,
+    /// 进程当前在途会话总数。
+    pub process_live: usize,
+    /// 进程协调器当前活跃预留数。
+    pub reservations: usize,
+}
+
+impl UdpSessionOwner {
+    /// 本预留代际。
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 本实例会话上限。
+    #[must_use]
+    pub fn instance_cap(&self) -> usize {
+        self.instance_cap
+    }
+
+    /// 当前实例/进程准入快照。
+    #[must_use]
+    pub fn snapshot(&self) -> UdpSessionAdmissionSnapshot {
+        let state = PROCESS_UDP_SESSIONS.state.lock();
+        let instance_live = state.reservations.get(&self.generation).map_or(0, |r| r.live);
+        UdpSessionAdmissionSnapshot {
+            generation: self.generation,
+            instance_cap: self.instance_cap,
+            instance_live,
+            process_cap: state.aggregate_cap,
+            process_live: state.aggregate_live,
+            reservations: state.reservations.len(),
+        }
+    }
+
+    /// 两级原子准入：实例额度与进程聚合额度同锁内占用（任一超限整笔回滚）。
+    fn try_acquire(self: &Arc<Self>) -> Result<UdpSessionLease, io::Error> {
+        let mut state = PROCESS_UDP_SESSIONS.state.lock();
+        let aggregate_cap = state.aggregate_cap;
+        let aggregate_live = state.aggregate_live;
+        {
+            let Some(reservation) = state.reservations.get_mut(&self.generation) else {
+                return Err(io::Error::other("udp dispatch sessions owner released"));
+            };
+            if reservation.closing {
+                return Err(io::Error::other("udp dispatch sessions owner closed"));
+            }
+            if reservation.live >= reservation.instance_cap {
+                return Err(io::Error::other(format!(
+                    "udp dispatch sessions exceeded instance cap {}",
+                    reservation.instance_cap
+                )));
+            }
+            if aggregate_live >= aggregate_cap {
+                return Err(io::Error::other(format!(
+                    "udp dispatch sessions exceeded process cap {aggregate_cap}"
+                )));
+            }
+            reservation.live += 1;
+        }
+        state.aggregate_live = aggregate_live + 1;
+        drop(state);
+        Ok(UdpSessionLease::Owned(Arc::clone(self)))
+    }
+
+    /// 归还一条本代会话占用；本代已 close 且 live==0 ⇒ 摘除预留并重算聚合 cap。
+    fn release_lease(&self) {
+        let mut state = PROCESS_UDP_SESSIONS.state.lock();
+        state.aggregate_live = state.aggregate_live.saturating_sub(1);
+        let generation = self.generation;
+        let mut remove = false;
+        if let Some(reservation) = state.reservations.get_mut(&generation) {
+            reservation.live = reservation.live.saturating_sub(1);
+            remove = reservation.closing && reservation.live == 0;
+        }
+        if remove {
+            state.reservations.remove(&generation);
+            state.recompute_aggregate_cap();
+        }
+    }
+
+    /// 标记本代预留关闭（幂等）：拒绝新会话；在途归零时摘除记录。
+    fn close(&self) {
+        let mut state = PROCESS_UDP_SESSIONS.state.lock();
+        let generation = self.generation;
+        let remove = match state.reservations.get_mut(&generation) {
+            Some(reservation) if !reservation.closing => {
+                reservation.closing = true;
+                reservation.live == 0
+            },
+            Some(_) => false,
+            None => return,
+        };
+        if remove {
+            state.reservations.remove(&generation);
+            state.recompute_aggregate_cap();
+        }
+    }
+}
+
+impl Drop for UdpSessionOwner {
+    fn drop(&mut self) {
+        // 最后一份 owner Arc 消失（Dispatcher/inbound handler/预留句柄全无）⇒
+        // 释放本代预留（在途 lease 必已归还——lease 自身持有 owner Arc）。
+        self.close();
+    }
+}
+
+/// 会话占用凭据：归还本代实例/进程计数（legacy 回落路径仍走 `LIVE_SESSIONS`）。
+enum UdpSessionLease {
+    Legacy,
+    Owned(Arc<UdpSessionOwner>),
+}
+
+impl Drop for UdpSessionLease {
+    fn drop(&mut self) {
+        match self {
+            Self::Legacy => {
+                LIVE_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            },
+            Self::Owned(owner) => owner.release_lease(),
+        }
+    }
+}
+
+/// 一条活跃预留（进程协调器账本）。
+struct SessionReservation {
+    instance_cap: usize,
+    base_committed_bytes: usize,
+    budget_bytes: usize,
+    session_bytes: usize,
+    hard_max_sessions: usize,
+    live: usize,
+    closing: bool,
+}
+
+struct ProcessUdpState {
+    next_generation: u64,
+    reservations: BTreeMap<u64, SessionReservation>,
+    aggregate_cap: usize,
+    aggregate_live: usize,
+}
+
+impl ProcessUdpState {
+    /// 进程聚合 cap = （共享进程预算 − Σ 各实例非 UDP 承诺字节）÷ 每会话常驻字节，
+    /// 夹到 [0, min(hard_max)]；预算/承诺按预留集合计算 ⇒ 结果与启动顺序无关。
+    fn recompute_aggregate_cap(&mut self) {
+        if self.reservations.is_empty() {
+            self.aggregate_cap = MAX_UDP_SESSIONS;
+            return;
+        }
+        let budget = self.reservations.values().map(|r| r.budget_bytes).min().unwrap_or(0);
+        let base_sum = self
+            .reservations
+            .values()
+            .map(|r| r.base_committed_bytes)
+            .fold(0usize, usize::saturating_add);
+        let session_bytes = self
+            .reservations
+            .values()
+            .map(|r| r.session_bytes)
+            .min()
+            .filter(|v| *v > 0)
+            .unwrap_or(UDP_SESSION_RESIDENT_BYTES);
+        let hard_max = self
+            .reservations
+            .values()
+            .map(|r| r.hard_max_sessions)
+            .min()
+            .unwrap_or(MAX_UDP_SESSIONS);
+        self.aggregate_cap = (budget.saturating_sub(base_sum) / session_bytes).min(hard_max);
+    }
+}
+
+struct ProcessUdpSessions {
+    state: parking_lot::Mutex<ProcessUdpState>,
+}
+
+impl ProcessUdpSessions {
+    fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(ProcessUdpState {
+                next_generation: 1,
+                reservations: BTreeMap::new(),
+                aggregate_cap: MAX_UDP_SESSIONS,
+                aggregate_live: 0,
+            }),
+        }
+    }
+
+    fn reserve(
+        &self,
+        instance_cap: usize,
+        base_committed_bytes: usize,
+        budget_bytes: usize,
+        session_bytes: usize,
+        hard_max_sessions: usize,
+    ) -> u64 {
+        let mut state = self.state.lock();
+        let generation = state.next_generation;
+        state.next_generation = state.next_generation.wrapping_add(1);
+        state.reservations.insert(
+            generation,
+            SessionReservation {
+                instance_cap: instance_cap.max(1),
+                base_committed_bytes,
+                budget_bytes,
+                session_bytes,
+                hard_max_sessions: hard_max_sessions.max(1),
+                live: 0,
+                closing: false,
+            },
+        );
+        state.recompute_aggregate_cap();
+        generation
+    }
+}
+
+static PROCESS_UDP_SESSIONS: LazyLock<ProcessUdpSessions> = LazyLock::new(ProcessUdpSessions::new);
+
+/// 为一个 Instance 登记 UDP 会话预留（GH #597；生产由预算门在启动期调用）。
+///
+/// - `instance_cap`：本 Instance 配置派生的会话上限；
+/// - `base_committed_bytes`：本 Instance 除 UDP 常驻读缓冲外已承诺的常驻字节
+///   （`BudgetReport::projected − udp_sessions × UDP_SESSION_RESIDENT_BYTES`）；
+/// - `budget_bytes`：进程档位总预算；
+/// - `session_bytes`：单会话常驻缓冲（[`UDP_SESSION_RESIDENT_BYTES`]）；
+/// - `hard_max_sessions`：实现硬顶（[`MAX_UDP_SESSIONS`]）。
+#[must_use]
+pub fn reserve_udp_sessions(
+    instance_cap: usize,
+    base_committed_bytes: usize,
+    budget_bytes: usize,
+    session_bytes: usize,
+    hard_max_sessions: usize,
+) -> UdpSessionReservation {
+    let instance_cap = instance_cap.max(1);
+    let generation = PROCESS_UDP_SESSIONS.reserve(
+        instance_cap,
+        base_committed_bytes,
+        budget_bytes,
+        session_bytes,
+        hard_max_sessions,
+    );
+    UdpSessionReservation { owner: Arc::new(UdpSessionOwner { generation, instance_cap }) }
+}
 
 /// 会话级空闲期限 = Go `signal.CancelAfterInactivity(..., time.Minute)`。
 pub const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -179,6 +477,8 @@ struct Inner {
     global_id: [u8; 8],
     /// 是否已发送 New 帧。
     new_sent: bool,
+    /// 会话占用凭据（Drop 归还实例/进程两级计数或 legacy 计数）。
+    _lease: UdpSessionLease,
 }
 
 impl Inner {
@@ -198,12 +498,6 @@ impl Inner {
     }
 }
 
-impl Drop for Inner {
-    fn drop(&mut self) {
-        LIVE_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// UDP dispatch 会话：inbound 包流 ↔ dispatcher XUDP 帧 Link 桥。
 ///
 /// 用法（inbound UDP relay 循环）：
@@ -211,6 +505,8 @@ impl Drop for Inner {
 /// 2. `recv_packet()` 收取 outbound 响应数据报（来源, payload），写回客户端
 pub struct UdpDispatchSession {
     dispatcher: Arc<dyn DispatchHandler>,
+    /// 所属 Instance 的 UDP 会话准入 owner（GH #597；None = 无实例预算回落 legacy）。
+    session_owner: Option<Arc<UdpSessionOwner>>,
     inner: Option<Inner>,
     /// §3.5.6 ①类托管：dispatch link 任务归本会话自持 scope（无双份账本）。
     ///
@@ -237,8 +533,10 @@ impl UdpDispatchSession {
     /// 创建会话。`dispatcher` 为生产路由 handler 或任意支持 UDP 目标的
     /// [`DispatchHandler`]（outbound 侧须按 XUDP 帧约定消费 link，如 freedom）。
     pub fn new(dispatcher: Arc<dyn DispatchHandler>) -> Self {
+        let session_owner = dispatcher.udp_session_owner();
         Self {
             dispatcher,
+            session_owner,
             inner: None,
             access: parking_lot::Mutex::new(None),
             scope: xray_frame::scope::ComponentScope::new("udp-dispatch"),
@@ -449,12 +747,18 @@ impl UdpDispatchSession {
     /// 约束：超限返回 `io::Error`（fail-visible，不静默丢弃数据报）。
     fn establish(&mut self, dest: Destination) -> io::Result<()> {
         use std::sync::atomic::Ordering;
-        let cap = session_cap();
-        let live = LIVE_SESSIONS.fetch_add(1, Ordering::Relaxed) + 1;
-        if live > cap {
-            LIVE_SESSIONS.fetch_sub(1, Ordering::Relaxed);
-            return Err(io::Error::other(format!("udp dispatch sessions exceeded {cap}")));
-        }
+        let lease = match &self.session_owner {
+            Some(owner) => owner.try_acquire()?,
+            None => {
+                let cap = session_cap();
+                let live = LIVE_SESSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+                if live > cap {
+                    LIVE_SESSIONS.fetch_sub(1, Ordering::Relaxed);
+                    return Err(io::Error::other(format!("udp dispatch sessions exceeded {cap}")));
+                }
+                UdpSessionLease::Legacy
+            },
+        };
         let (req_local, req_link) = tokio::io::duplex(DUPLEX_BUF);
         let (resp_link, resp_local) = tokio::io::duplex(DUPLEX_BUF);
         let link = Link::new(new_reader(req_link), new_writer(resp_link));
@@ -476,7 +780,7 @@ impl UdpDispatchSession {
             })
             .is_err()
         {
-            LIVE_SESSIONS.fetch_sub(1, Ordering::Relaxed);
+            // lease 随 Err 返回 drop ⇒ 归还实例/进程或 legacy 计数。
             return Err(io::Error::other("udp dispatch scope closed"));
         }
         self.inner = Some(Inner {
@@ -489,6 +793,7 @@ impl UdpDispatchSession {
             frame: Vec::with_capacity(666),
             global_id: rand::random(),
             new_sent: false,
+            _lease: lease,
         });
         // GH #328：首个空闲期限自 link 建立起算（Go getInboundRay 同点）。
         self.idle.arm();
