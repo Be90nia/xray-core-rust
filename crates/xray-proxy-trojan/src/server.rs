@@ -168,8 +168,11 @@ impl InboundHandler for TrojanServer {
         let fx = Arc::clone(&self.fx);
         // 预制克隆源：避免 async move 块自捕获 fx 与 spawn 接收者借用冲突（E0505）。
         let fx_conns = Arc::clone(&fx);
-        let handle = fx
-            .spawn_tracked(async move {
+        let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &SERVER_LOG,
+            "trojan accept loop",
+            async move {
                 loop {
                     match listener_clone.accept().await {
                         Ok((stream, peer)) => {
@@ -178,7 +181,8 @@ impl InboundHandler for TrojanServer {
                             let fallbacks = fallbacks.clone();
                             let fx = Arc::clone(&fx_conns);
                             // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-                            xray_frame::compat::spawn_reaping(
+                            // 拒发（bd 4l6c6）：计数 + 留痕；连接随 future 丢弃回收。
+                            if xray_frame::compat::spawn_reaping_graceful(
                                 &fx,
                                 &SERVER_LOG,
                                 "trojan conn",
@@ -227,8 +231,12 @@ impl InboundHandler for TrojanServer {
                                     }
                                 },
                             }
-                            })
-                            .expect("internal FxScope is never closed");
+                            }
+                            )
+                            .is_none()
+                            {
+                                continue;
+                            }
                         },
                         Err(e) => {
                             SERVER_LOG.warn(format!("accept failed tag={tag} error={e}"));
@@ -236,8 +244,10 @@ impl InboundHandler for TrojanServer {
                         },
                     }
                 }
-            })
-            .expect("internal FxScope is never closed");
+            },
+        ) else {
+            return Err(InboundError::ListenError("trojan accept loop spawn rejected".to_string()));
+        };
 
         *self.slot.lock().await = Some((listener, handle));
         Ok(())

@@ -227,7 +227,7 @@ async fn heartbeat_then_bi_relay_still_works() {
     );
 
     // 周期心跳任务（eim）：短周期多发几帧（覆盖 auth 之后的首帧 uni）。
-    let hb = client.start_heartbeat(Duration::from_millis(50));
+    let hb = client.start_heartbeat(Duration::from_millis(50)).expect("heartbeat spawn");
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // 心跳进行中 bi relay 仍然工作（8hb：服务端持续读 uni 不阻塞 bi）。

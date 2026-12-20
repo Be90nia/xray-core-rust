@@ -419,13 +419,15 @@ impl TuicClient {
     ///
     /// 任务每 `period` 发送一次 Heartbeat（uni stream），连接关闭后自动退出。
     /// 官方 tuic client 默认 3s（`heartbeat` 配置项），此处由调用方传入。
-    /// 返回 [`Spawned`] 句柄供需要取消时 abort（B6，bd t975：任务归 client
-    /// 自持 [`FxScope`] 托管——生命周期记账 + client 释放兜底 abort；drop
-    /// 句柄不 abort，与原 JoinHandle 语义一致）。
-    pub fn start_heartbeat(self: &Arc<Self>, period: std::time::Duration) -> Spawned<()> {
+    /// 返回 `Some(Spawned)` 句柄供需要取消时 abort；拒发（scope 关闸 / 无
+    /// runtime，bd 4l6c6）已计数+留痕并回 `None`（心跳不启动、不 panic）。
+    pub fn start_heartbeat(self: &Arc<Self>, period: std::time::Duration) -> Option<Spawned<()>> {
         let client = Arc::clone(self);
-        self.fx
-            .spawn_tracked(async move {
+        xray_frame::compat::spawn_tracked_graceful(
+            &self.fx,
+            &CLIENT_LOG,
+            "tuic heartbeat",
+            async move {
                 loop {
                     tokio::time::sleep(period).await;
                     if let Err(e) = client.heartbeat().await {
@@ -433,8 +435,8 @@ impl TuicClient {
                         break;
                     }
                 }
-            })
-            .expect("internal FxScope is never closed")
+            },
+        )
     }
 
     /// 关闭共享池连接并从池中摘除（GH #25 共享关闭语义）。

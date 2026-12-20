@@ -114,7 +114,7 @@ pub fn dest_to_tuic_address(dest: &Destination) -> Result<Address, String> {
 /// 不会 panic；任何错误以 `Err(String)` 返回。
 /// `ctx` 已无消费方（委托路径不再 spawn 任务），保留形参只因装配面签名不变。
 pub fn make_dial_fn(client: Arc<TuicClient>, _ctx: Arc<PluginContext>) -> DialFn {
-    client.start_heartbeat(HEARTBEAT_INTERVAL);
+    let _ = client.start_heartbeat(HEARTBEAT_INTERVAL);
     Arc::new(move |dest: &Destination| {
         let client = Arc::clone(&client);
         let addr = match dest_to_tuic_address(dest) {
@@ -191,7 +191,7 @@ pub fn make_dial_fn_lazy(
                     .await
                     .map_err(|e| format!("tuic connect: {e}"))?;
                     let c = Arc::new(c);
-                    c.start_heartbeat(heartbeat);
+                    let _ = c.start_heartbeat(heartbeat);
                     Ok::<Arc<TuicClient>, String>(c)
                 })
                 .await

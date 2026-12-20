@@ -197,14 +197,23 @@ impl TuicMockServer {
             let fx_task = Arc::clone(&fx);
             let budget = Arc::clone(&budget);
             // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-            xray_frame::compat::spawn_reaping(&fx, &SERVER_LOG, "tuic mock conn", async move {
-                if let Err(e) =
-                    handle_connection(incoming, &ids, &auth_count, &fx_task, &budget).await
-                {
-                    SERVER_LOG.warn(format!("tuic mock server connection error: {e:?}"));
-                }
-            })
-            .expect("internal FxScope is never closed");
+            // 拒发（bd 4l6c6）：计数 + 留痕；连接随 future 丢弃回收。
+            if xray_frame::compat::spawn_reaping_graceful(
+                &fx,
+                &SERVER_LOG,
+                "tuic mock conn",
+                async move {
+                    if let Err(e) =
+                        handle_connection(incoming, &ids, &auth_count, &fx_task, &budget).await
+                    {
+                        SERVER_LOG.warn(format!("tuic mock server connection error: {e:?}"));
+                    }
+                },
+            )
+            .is_none()
+            {
+                continue;
+            }
         }
         Ok(())
     }
@@ -335,7 +344,8 @@ async fn handle_bi_frame(
             // B6（bd t975）：per-flow relay 任务经组件自持 scope 托管。
             // 每 relay spawn 前先收割（bd 86i4h 阶段2）：条目不随流数增长。
             let fx_relay = Arc::clone(fx);
-            xray_frame::compat::spawn_reaping(
+            // 拒发（bd 4l6c6）：计数 + 留痕；流随 future 丢弃回收。
+            let _ = xray_frame::compat::spawn_reaping_graceful(
                 &fx_relay,
                 &SERVER_LOG,
                 "tuic mock relay",
@@ -344,8 +354,7 @@ async fn handle_bi_frame(
                         SERVER_LOG.debug(format!("tuic relay {target}: {e:?}"));
                     }
                 },
-            )
-            .expect("internal FxScope is never closed");
+            );
         },
         Ok((_, _, _)) => {},
         Err(e) => {
@@ -626,6 +635,8 @@ pub(crate) enum UdpAssocReject {
         /// 触顶值。
         limit: usize,
     },
+    /// 会话任务 spawn 被拒（scope 关闸 / 无 runtime；已按 bd 4l6c6 计数+留痕）。
+    SpawnRejected,
 }
 
 /// assoc 会话准入预算（bd y7z1v）：单连接上限由表检查，**聚合在途数跨本组件
@@ -863,7 +874,8 @@ impl UdpAssocTable {
             // 每 assoc spawn 前先收割（bd 86i4h 阶段2）：条目不随 assoc 数增长。
             // bd y7z1v：聚合许可随任务存续（future 终局即 Drop 归还）。
             let task = udp_assoc_task(assoc_id, dispatcher, rx, failures);
-            xray_frame::compat::spawn_reaping(
+            // 拒发（bd 4l6c6）：计数 + 留痕；许可/任务随 future 丢弃回收，不入表。
+            if xray_frame::compat::spawn_reaping_graceful(
                 &self.fx,
                 &SERVER_LOG,
                 "tuic udp assoc",
@@ -872,7 +884,10 @@ impl UdpAssocTable {
                     task.await;
                 },
             )
-            .expect("internal FxScope is never closed");
+            .is_none()
+            {
+                return Err(UdpAssocReject::SpawnRejected);
+            }
             self.sessions.insert(assoc_id, tx);
         }
         Ok(self.sessions.get_mut(&assoc_id).expect("admitted above"))
@@ -1697,6 +1712,17 @@ mod udp_assoc_budget_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("condition not met within 2s");
+    }
+
+    /// bd 4l6c6：自持 scope 已关闭时 assoc 任务拒发回 typed 拒绝，不 panic、不入表。
+    #[tokio::test]
+    async fn closed_scope_spawn_rejection_is_typed_and_does_not_panic() {
+        let budget = Arc::new(UdpAssocBudget::new(4, 16));
+        let fx = Arc::new(FxScope::new());
+        fx.close();
+        let mut t = UdpAssocTable::new(None, fx, budget);
+        assert_eq!(admit(&mut t, 1), Err(UdpAssocReject::SpawnRejected));
+        assert!(t.sessions.is_empty(), "拒发不得发布会话");
     }
 
     /// 单连接上限：第 N+1 个 assoc 回 typed 拒绝，活跃会话不被驱逐、不占聚合许可。

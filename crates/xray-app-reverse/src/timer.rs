@@ -57,26 +57,30 @@ impl InactivityTimer {
 
         let fx = Arc::new(FxScope::new());
         let run_inner = Arc::clone(&inner);
-        // 闸关不可达：内部 scope 无 close 调用（停机走 stop_rx 协作退出）。
-        fx.spawn_tracked(async move {
-            // sliding window：deadline = 最近一次 update + 当前 timeout
-            loop {
-                let timeout = *run_inner.timeout.read();
-                tokio::select! {
-                    _ = tokio::time::sleep(timeout) => {
-                        finish(&run_inner);
-                        break;
-                    }
-                    _ = run_inner.updated.notified() => {
-                        if run_inner.finished.load(Ordering::Acquire) {
+        // 拒发（bd 4l6c6）：计数 + 留痕后返回惰性 timer（不 panic、不悬挂）。
+        let _ = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &xray_frame::compat::log(),
+            "reverse inactivity timer",
+            async move {
+                // sliding window：deadline = 最近一次 update + 当前 timeout
+                loop {
+                    let timeout = *run_inner.timeout.read();
+                    tokio::select! {
+                        _ = tokio::time::sleep(timeout) => {
+                            finish(&run_inner);
                             break;
                         }
+                        _ = run_inner.updated.notified() => {
+                            if run_inner.finished.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                        _ = stop_rx.changed() => break,
                     }
-                    _ = stop_rx.changed() => break,
                 }
-            }
-        })
-        .expect("internal FxScope is never closed");
+            },
+        );
 
         Arc::new(Self { inner, fx })
     }

@@ -314,7 +314,8 @@ impl InboundHandler for HysteriaInboundHandler {
                     let fx = Arc::clone(&fx_closures);
                     // 每 stream spawn 前先收割（bd 86i4h 阶段2）：
                     // 条目不随累计 stream 数增长。
-                    xray_frame::compat::spawn_reaping(
+                    // 拒发（bd 4l6c6）：计数 + 留痕；stream 随 future 丢弃回收。
+                    let _ = xray_frame::compat::spawn_reaping_graceful(
                         &fx,
                         &INBOUND_LOG,
                         "hysteria tcp stream",
@@ -324,8 +325,7 @@ impl InboundHandler for HysteriaInboundHandler {
                                     .warn(format!("hysteria inbound tcp stream error error={e}"));
                             }
                         },
-                    )
-                    .expect("internal FxScope is never closed");
+                    );
                 }
             });
 
@@ -340,7 +340,8 @@ impl InboundHandler for HysteriaInboundHandler {
                     let fx = Arc::clone(&fx_closures);
                     // 每 session spawn 前先收割（bd 86i4h 阶段2）：
                     // 条目不随累计 session 数增长。
-                    xray_frame::compat::spawn_reaping(
+                    // 拒发（bd 4l6c6）：计数 + 留痕；session 随 future 丢弃回收。
+                    let _ = xray_frame::compat::spawn_reaping_graceful(
                         &fx,
                         &INBOUND_LOG,
                         "hysteria udp session",
@@ -350,8 +351,7 @@ impl InboundHandler for HysteriaInboundHandler {
                                     .warn(format!("hysteria inbound udp session error error={e}"));
                             }
                         },
-                    )
-                    .expect("internal FxScope is never closed");
+                    );
                 }) as Arc<dyn Fn(Arc<InterConn>) + Send + Sync>
             });
 
@@ -385,12 +385,21 @@ impl InboundHandler for HysteriaInboundHandler {
         let tag = self.tag.clone();
         let fx = Arc::clone(&self.fx);
         // 组件自持 FxScope 记账（B6）：accept 任务，close() 仍显式 abort 语义。
-        let accept_task = fx
-            .spawn_tracked(async move {
+        // 拒发（bd 4l6c6）：计数 + 留痕；关闭监听端点并返回错误（不 panic）。
+        let Some(accept_task) = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &INBOUND_LOG,
+            "hysteria listener",
+            async move {
                 listener_clone.start(quic_clone).await;
                 INBOUND_LOG.info(format!("hysteria inbound listener started tag={tag}"));
-            })
-            .expect("internal FxScope is never closed");
+            },
+        ) else {
+            let _ = quic_listener.close().await;
+            return Err(InboundError::ListenError(
+                "hysteria listener task spawn rejected".to_string(),
+            ));
+        };
 
         *slot = Some(InboundSlot { _listener: listener, quic_listener, _accept_task: accept_task });
         Ok(())

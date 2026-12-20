@@ -186,9 +186,9 @@ impl PortalOutbound {
             )));
         };
 
-        // 闸关不可达：内部 scope 无 close 调用（任务随 dispatch 会话结束自终止）。
         // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-        xray_frame::compat::spawn_reaping(
+        let session_for_cleanup = Arc::clone(&session);
+        let spawned = xray_frame::compat::spawn_reaping_graceful(
             &self.fx,
             &xray_frame::compat::log(),
             "reverse portal conn",
@@ -203,8 +203,13 @@ impl PortalOutbound {
                     );
                 }
             },
-        )
-        .expect("internal FxScope is never closed");
+        );
+        if spawned.is_none() {
+            session_for_cleanup.close().await;
+            return Err(ReverseError::PortalDispatchFailed(
+                "portal connection spawn rejected".into(),
+            ));
+        }
         Ok(())
     }
 }

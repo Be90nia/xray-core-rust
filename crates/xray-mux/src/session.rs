@@ -954,10 +954,12 @@ impl XUDPManager {
     pub fn start_cleanup(&mut self) {
         let entries = Arc::clone(&self.entries);
         let fx = Arc::clone(&self.fx);
-        // 闸关不可达：内部 scope 无 close 调用（Drop 显式 abort 清理任务）。
-        let handle = self
-            .fx
-            .spawn_tracked(async move {
+        // 拒发（bd 4l6c6）：计数 + 留痕；清理任务未起（cleanup_handle 保持 None）。
+        let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
+            &self.fx,
+            &xray_frame::compat::log(),
+            "mux xudp cleanup",
+            async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(60));
                 // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -989,21 +991,27 @@ impl XUDPManager {
                         out
                     };
                     for (xudp, _id) in expired {
-                        // 闸关不可达：同上（中断子任务随 scope 收口）。
                         // 每条目 spawn 前先收割（bd 86i4h 阶段2）：条目不随条目数增长。
-                        xray_frame::compat::spawn_reaping(
+                        // 拒发（bd 4l6c6）：计数 + 留痕；未起任务时内联中断（不泄漏）。
+                        let xudp_interrupt = xudp.clone();
+                        if xray_frame::compat::spawn_reaping_graceful(
                             &fx,
                             &xray_frame::compat::log(),
                             "mux xudp interrupt",
                             async move {
-                                xudp.interrupt().await;
+                                xudp_interrupt.interrupt().await;
                             },
                         )
-                        .expect("internal FxScope is never closed");
+                        .is_none()
+                        {
+                            xudp.interrupt().await;
+                        }
                     }
                 }
-            })
-            .expect("internal FxScope is never closed");
+            },
+        ) else {
+            return;
+        };
         self.cleanup_handle = Some(handle);
     }
 
@@ -1205,6 +1213,16 @@ mod tests {
     fn test_transfer_type_to_byte() {
         assert_eq!(TransferType::Stream.to_byte(), 0);
         assert_eq!(TransferType::Packet.to_byte(), 1);
+    }
+
+    /// bd 4l6c6：自持 scope 已关闭时 start_cleanup 拒发不 panic（计数 + 留痕），
+    /// 不登记清理句柄。
+    #[tokio::test]
+    async fn start_cleanup_on_closed_scope_does_not_panic() {
+        let mut manager = XUDPManager::new();
+        manager.fx.close();
+        manager.start_cleanup();
+        assert!(manager.cleanup_handle.is_none(), "拒发不得登记清理句柄");
     }
 
     // ========== Session 基础测试 ==========

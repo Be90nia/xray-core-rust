@@ -131,8 +131,11 @@ impl InboundHandler for SocksServer {
         // 预制克隆源：async move 块捕获 fx_conns，避免块自捕获 fx 与 spawn 接收者
         // 借用冲突（E0505）。
         let fx_conns = Arc::clone(&fx);
-        let handle = fx
-            .spawn_tracked(async move {
+        let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &self.log,
+            "socks accept loop",
+            async move {
                 loop {
                     match listener_clone.accept().await {
                         Ok((mut stream, peer)) => {
@@ -141,22 +144,31 @@ impl InboundHandler for SocksServer {
                             let fx = Arc::clone(&fx_conns);
                             let log_conn = log.clone();
                             // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-                            xray_frame::compat::spawn_reaping(&fx, &log, "socks conn", async move {
-                                match socks_handshake(&mut stream, &config, Some(bound)).await {
-                                    Ok(addr) => {
-                                        log_conn.info(format!(
-                                            "SOCKS5 handshake succeeded tag={tag} peer={peer} dest={addr:?}"
-                                        ));
-                                        // 切片3: dispatch to outbound handler
-                                    },
-                                    Err(e) => {
-                                        log_conn.warn(format!(
-                                            "handshake failed tag={tag} peer={peer} error={e}"
-                                        ));
-                                    },
-                                }
-                            })
-                            .expect("internal FxScope is never closed");
+                            // 拒发（bd 4l6c6）：计数 + 留痕；连接随 future 丢弃回收。
+                            if xray_frame::compat::spawn_reaping_graceful(
+                                &fx,
+                                &log,
+                                "socks conn",
+                                async move {
+                                    match socks_handshake(&mut stream, &config, Some(bound)).await {
+                                        Ok(addr) => {
+                                            log_conn.info(format!(
+                                                "SOCKS5 handshake succeeded tag={tag} peer={peer} dest={addr:?}"
+                                            ));
+                                            // 切片3: dispatch to outbound handler
+                                        },
+                                        Err(e) => {
+                                            log_conn.warn(format!(
+                                                "handshake failed tag={tag} peer={peer} error={e}"
+                                            ));
+                                        },
+                                    }
+                                },
+                            )
+                            .is_none()
+                            {
+                                continue;
+                            }
                         },
                         Err(e) => {
                             log.warn(format!("accept failed tag={tag} error={e}"));
@@ -164,8 +176,10 @@ impl InboundHandler for SocksServer {
                         },
                     }
                 }
-            })
-            .expect("internal FxScope is never closed");
+            },
+        ) else {
+            return Err(InboundError::ListenError("socks accept loop spawn rejected".to_string()));
+        };
 
         *self.slot.lock().await = Some((listener, handle));
         Ok(())
