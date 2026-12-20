@@ -18,11 +18,11 @@ use xray_proxy_loopback::LoopbackSink;
 use crate::outbound::{
     BuildError, DnsDispatchBridge, MuxBridge, SocksUdpDispatch, SystemDnsDialer, TuicUdpDispatch,
     TuicUdpParams, build_dns_outbound_config, build_hysteria_tls_config, build_tuic_rustls_config,
-    dns_idle_timeout_for, parse_anytls_config, parse_blackhole_response, parse_dokodemo_config,
-    parse_freedom_config, parse_hysteria_config, parse_loopback_config, parse_mux_config,
-    parse_naive_config, parse_socks_outbound_config, parse_stream_settings, parse_trojan_config,
-    parse_tuic_config, parse_vless_config, parse_wireguard_config, wrap_bridge,
-    wrap_dial_with_send_through, wrap_dial_with_target_strategy,
+    dns_idle_timeout_for, outbound_udp443_policy, parse_anytls_config, parse_blackhole_response,
+    parse_dokodemo_config, parse_freedom_config, parse_hysteria_config, parse_loopback_config,
+    parse_mux_config, parse_naive_config, parse_socks_outbound_config, parse_stream_settings,
+    parse_trojan_config, parse_tuic_config, parse_vless_config, parse_wireguard_config,
+    wrap_bridge, wrap_dial_with_send_through, wrap_dial_with_target_strategy,
 };
 
 /// freedom 出站构造（T4.2 phase 1 自 inbound.rs/outbound.rs 臂内原样搬迁；
@@ -270,7 +270,12 @@ pub(crate) fn build_mux_outbound(
     BuildError,
 > {
     let (concurrency, via_tag) = parse_mux_config(&ob.entry.data)?;
-    let (bridge, _slot) = MuxBridge::new(ob.tag.clone(), concurrency);
+    let policy = outbound_udp443_policy(ob);
+    let (mut bridge, _slot) = MuxBridge::new(ob.tag.clone(), concurrency);
+    bridge = bridge.with_udp443_policy(policy);
+    if matches!(policy, Some(xray_app_dispatcher::default::Udp443Policy::Skip)) {
+        bridge = bridge.with_udp443_skip();
+    }
     let bridge = Arc::new(bridge);
     mux_bridges.push((Arc::clone(&bridge), via_tag));
     let handler = bridge as Arc<dyn DispatchHandler>;

@@ -99,6 +99,8 @@ pub struct Instance {
     /// 数据源，取自 DnsService 或 essential `DefaultDnsFeature` fallback。
     /// 实例私有——构造/关闭互不影响，不经进程级全局槽。
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    /// UDP 会话准入预留（GH #597）：本实例 cap + 进程聚合两级准入；close/Drop 释放。
+    udp_session_reservation: Option<xray_app_dispatcher::udp_session::UdpSessionReservation>,
 }
 
 impl Instance {
@@ -119,6 +121,7 @@ impl Instance {
             ))]
             dns_probe_token: None,
             system_dns_client: None,
+            udp_session_reservation: None,
         }
     }
 
@@ -413,6 +416,32 @@ impl Instance {
         Arc::clone(&self.arm_scopes)
     }
 
+    /// 注入本实例的 UDP 会话准入预留（GH #597；`prepare_start_dispatched` 生产/集成
+    /// 装配期调用；`cfg(test)` lib 单测不登记预留，见 functions.rs 注释）。
+    #[cfg(not(test))]
+    pub(crate) fn set_udp_session_reservation(
+        &mut self,
+        reservation: xray_app_dispatcher::udp_session::UdpSessionReservation,
+    ) {
+        self.udp_session_reservation = Some(reservation);
+    }
+
+    /// 本实例 UDP 会话准入 owner（GH #597；随 Dispatcher → inbound handler 链下传）。
+    #[must_use]
+    pub fn udp_session_owner(
+        &self,
+    ) -> Option<Arc<xray_app_dispatcher::udp_session::UdpSessionOwner>> {
+        self.udp_session_reservation.as_ref().map(|r| r.owner())
+    }
+
+    /// 本实例 UDP 会话准入快照（诊断/测试读取面）。
+    #[must_use]
+    pub fn udp_session_admission_snapshot(
+        &self,
+    ) -> Option<xray_app_dispatcher::udp_session::UdpSessionAdmissionSnapshot> {
+        self.udp_session_reservation.as_ref().map(|r| r.snapshot())
+    }
+
     /// 本实例的 system dialer DNS 客户端（GH #712，`LookupForIP` 数据源）。
     #[must_use]
     pub fn system_dns_client(&self) -> Option<Arc<dyn xray_features::dns::DnsClient>> {
@@ -520,6 +549,11 @@ impl Instance {
         // GH #712：只释放本实例的 DNS 客户端强引用（其他实例/作用域各持
         // 自己的 Arc，不受影响；本实例的 Arc 不再被关闭后的对象保留）。
         self.system_dns_client = None;
+        // GH #597：关闭本实例 UDP 会话预留（无在途即时摘除；有在途则拒新会话，
+        // 最后一条会话归还时摘除本代记录，不触碰同 tag/其他代预留）。
+        if let Some(reservation) = self.udp_session_reservation.as_mut() {
+            reservation.close();
+        }
 
         if self.state != LifecycleState::Running {
             self.state = LifecycleState::Closed;

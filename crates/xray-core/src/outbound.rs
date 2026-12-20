@@ -759,29 +759,24 @@ impl xray_app_commander::OutboundRuntime for ApiOutboundRuntime {
     }
 }
 
-/// 从 `BuiltOutbound.mux_json` 解析 per-tag UDP443（QUIC over XUDP）策略。
+/// 从 `BuiltOutbound.mux_json` 解析该出站自身的 UDP/443（QUIC over XUDP）策略。
 ///
 /// 对应 Go `NewHandler` 中 `senderSettings.MultiplexSettings` → `Handler.udp443`
 /// 的构建链（`app/proxyman/outbound/handler.go:122-168`）：仅 mux enabled 的
-/// 出站生成条目，供 `DefaultDispatcher::dispatch_link` 在 UDP/443 分发前检查。
-pub(crate) fn parse_udp443_policies(
-    outbounds: &[BuiltOutbound],
-) -> std::collections::HashMap<String, xray_app_dispatcher::default::Udp443Policy> {
-    let mut map = std::collections::HashMap::new();
-    for ob in outbounds {
-        let Some(mux_json) = ob.mux_json.as_ref() else { continue };
-        let Ok(cfg) = serde_json::from_value::<xray_conf::MuxConfig>(mux_json.clone()) else {
+/// 出站有 Some。策略归属 handler 本体（GH #386：初始装配与动态 Add 同一构造
+/// 路径；dispatch 按取到的 handler 裁决，无跨注册表错配）。
+pub(crate) fn outbound_udp443_policy(
+    ob: &BuiltOutbound,
+) -> Option<xray_app_dispatcher::default::Udp443Policy> {
+    let mux_json = ob.mux_json.as_ref()?;
+    let cfg = match serde_json::from_value::<xray_conf::MuxConfig>(mux_json.clone()) {
+        Ok(cfg) => cfg,
+        Err(_) => {
             tracing::warn!(tag = %ob.tag, "invalid mux config, ignoring udp443 policy");
-            continue;
-        };
-        if let Some(policy) = xray_app_dispatcher::default::Udp443Policy::from_mux(
-            cfg.enabled,
-            &cfg.xudp_proxy_udp_443,
-        ) {
-            map.insert(ob.tag.clone(), policy);
-        }
-    }
-    map
+            return None;
+        },
+    };
+    xray_app_dispatcher::default::Udp443Policy::from_mux(cfg.enabled, &cfg.xudp_proxy_udp_443)
 }
 /// 本实例 system DNS 作用域的 outbound handler 包装（GH #712）。
 ///
@@ -887,7 +882,9 @@ fn try_build_handler(
         scope_handler_system_dns(handler, system_dns_client.cloned());
     if ob.entry.kind != "mux" {
         if let Some(concurrency) = outbound_mux_concurrency(ob) {
+            let policy = outbound_udp443_policy(ob);
             let (mut mux_bridge, _slot) = MuxBridge::new(ob.tag.clone(), concurrency);
+            mux_bridge = mux_bridge.with_udp443_policy(policy);
             if outbound_mux_udp443_skip(ob) {
                 mux_bridge = mux_bridge.with_udp443_skip();
             }
@@ -959,14 +956,7 @@ fn outbound_xudp_mode(ob: &BuiltOutbound) -> XudpMode {
 /// Dispatch :226-228 `case "skip": goto out`）：仅 `xudpProxyUDP443: "skip"`
 /// 时 UDP/443 绕过 mux 直发底层出站。Reject 由 dispatcher 按 tag 处理。
 fn outbound_mux_udp443_skip(ob: &BuiltOutbound) -> bool {
-    let Some(v) = ob.mux_json.as_ref() else {
-        return false;
-    };
-    let Ok(cfg) = serde_json::from_value::<xray_conf::MuxConfig>(v.clone()) else {
-        return false;
-    };
-    xray_app_dispatcher::default::Udp443Policy::from_mux(cfg.enabled, &cfg.xudp_proxy_udp_443)
-        == Some(xray_app_dispatcher::default::Udp443Policy::Skip)
+    outbound_udp443_policy(ob) == Some(xray_app_dispatcher::default::Udp443Policy::Skip)
 }
 
 /// 按协议构建单个 outbound 的 DispatchHandler（DialBridge）。
@@ -1055,6 +1045,8 @@ pub struct MuxBridge {
     slot: UnderlyingSlot,
     /// UDP/443 skip 旁路（Go handler.go:226-228 `case "skip": goto out`）。
     udp443_skip: bool,
+    /// 本出站自持的 UDP/443 策略（GH #386；Go `Handler.udp443`）。
+    udp443_policy: Option<xray_app_dispatcher::default::Udp443Policy>,
     /// xudpConcurrency < 0：UDP 全量直发底层出站（Go `ClientManager{Enabled:false}`）。
     udp_direct: bool,
     /// xudpConcurrency > 0：UDP 独立 worker 管理器（Go `h.xudp` 独立
@@ -1088,6 +1080,7 @@ impl MuxBridge {
                 picker,
                 slot: Arc::clone(&slot),
                 udp443_skip: false,
+                udp443_policy: None,
                 udp_direct: false,
                 xudp_picker: None,
             },
@@ -1111,6 +1104,16 @@ impl MuxBridge {
     #[must_use]
     pub fn with_udp443_skip(mut self) -> Self {
         self.udp443_skip = true;
+        self
+    }
+
+    /// 绑定本出站的 UDP/443 策略（GH #386；Go `NewHandler` 的 `h.udp443`）。
+    #[must_use]
+    pub fn with_udp443_policy(
+        mut self,
+        policy: Option<xray_app_dispatcher::default::Udp443Policy>,
+    ) -> Self {
+        self.udp443_policy = policy;
         self
     }
 
@@ -1187,6 +1190,10 @@ impl std::fmt::Debug for MuxBridge {
 impl DispatchHandler for MuxBridge {
     fn tag(&self) -> &str {
         &self.tag
+    }
+
+    fn udp443_policy(&self) -> Option<xray_app_dispatcher::default::Udp443Policy> {
+        self.udp443_policy
     }
 
     fn dispatch(&self, dest: &Destination, link: Link) -> PinFuture<()> {
@@ -4782,32 +4789,48 @@ mod tests {
     }
 
     #[test]
-    fn parse_udp443_policies_from_mux_json() {
+    fn outbound_udp443_policy_from_mux_json() {
         use serde_json::json;
         use xray_app_dispatcher::default::Udp443Policy;
 
-        let outbounds = vec![
-            // mux enabled 无字段 → 空串规范化为 Reject（Go MuxConfig.Build）
-            mux_outbound("m1", json!({"enabled": true})),
-            // 显式 skip
-            mux_outbound("m2", json!({"enabled": true, "xudpProxyUDP443": "skip"})),
-            // allow
-            mux_outbound("m3", json!({"enabled": true, "xudpProxyUDP443": "allow"})),
-            // mux disabled → 无策略（Go NewHandler enabled 门控）
-            mux_outbound("m4", json!({"enabled": false, "xudpProxyUDP443": "reject"})),
-            // 无 mux 配置
-            make_outbound("freedom", "m5", "{}"),
-            // 非法值 → 无策略（降级告警）
-            mux_outbound("m6", json!({"enabled": true, "xudpProxyUDP443": "bogus"})),
-        ];
-
-        let map = parse_udp443_policies(&outbounds);
-        assert_eq!(map.get("m1"), Some(&Udp443Policy::Reject));
-        assert_eq!(map.get("m2"), Some(&Udp443Policy::Skip));
-        assert_eq!(map.get("m3"), Some(&Udp443Policy::Allow));
-        assert!(!map.contains_key("m4"));
-        assert!(!map.contains_key("m5"));
-        assert!(!map.contains_key("m6"));
+        // mux enabled 无字段 → 空串规范化为 Reject（Go MuxConfig.Build）
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound("m1", json!({"enabled": true}))),
+            Some(Udp443Policy::Reject)
+        );
+        // 显式 skip / allow
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m2",
+                json!({"enabled": true, "xudpProxyUDP443": "skip"})
+            )),
+            Some(Udp443Policy::Skip)
+        );
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m3",
+                json!({"enabled": true, "xudpProxyUDP443": "allow"})
+            )),
+            Some(Udp443Policy::Allow)
+        );
+        // mux disabled → 无策略（Go NewHandler enabled 门控）
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m4",
+                json!({"enabled": false, "xudpProxyUDP443": "reject"})
+            )),
+            None
+        );
+        // 无 mux 配置
+        assert_eq!(outbound_udp443_policy(&make_outbound("freedom", "m5", "{}")), None);
+        // 非法值 → 无策略（降级告警）
+        assert_eq!(
+            outbound_udp443_policy(&mux_outbound(
+                "m6",
+                json!({"enabled": true, "xudpProxyUDP443": "bogus"})
+            )),
+            None
+        );
     }
 
     #[test]

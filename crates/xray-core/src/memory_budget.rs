@@ -46,11 +46,12 @@
 //!    `session_wal_buffer_bytes`，旧缺省常量只作设置缺失回退）。装配期零会话 ⇒
 //!    仍不进硬账；但**派生的每会话最坏上界超实例预算即拒启**（配置级理论最坏，
 //!    不属「预算不足不得拒启」的瞬时面；运行时 `dial`/`serve` 同闸 fail-visible）。
-//! 4. **UDP dispatch 会话面（bd rmbby）**：每会话**常驻** `UDP_SESSION_RESIDENT_BYTES` （8KiB
-//!    池化读缓冲，建会话即占）进硬账——条数按**余量口径**反解 （余额 ÷ 常驻字节，上界 =
-//!    `MAX_UDP_SESSIONS`）并写进执行点 （`plan::set_effective_max_udp_sessions`，dispatcher
-//!    `establish` 读同一份值， 超限 fail-visible 拒建）；**瞬态** `2 × 256KiB` duplex 上限（lazy
-//!    背压兜底） 进 caps 栏。旧状该面零登记且上限跨档恒定（4096 条 ⇒ 最坏 ~2GiB）。
+//! 4. **UDP dispatch 会话面（bd rmbby / GH #597）**：每会话**常驻** `UDP_SESSION_RESIDENT_BYTES`
+//!    （8KiB 池化读缓冲，建会话即占）进硬账——条数按**余量口径**反解 （余额 ÷ 常驻字节，上界 =
+//!    `MAX_UDP_SESSIONS`）随报告返回（`BudgetReport.udp_sessions`），由启动期登记为 本 Instance
+//!    预留；dispatcher `establish` 两级准入（实例 cap + 进程聚合 cap，由
+//!    各活跃预留的预算与承诺字节派生）超限 fail-visible 拒建；**瞬态** `2 × 256KiB` duplex
+//!    上限（lazy 背压兜底） 进 caps 栏。旧状该面零登记且上限跨档恒定（4096 条 ⇒ 最坏 ~2GiB）。
 //!    **禁**拿瞬态上界反解条数（512MB 档只剩 ~180 条 = 并发回退，D-01 同款教训）。
 //! 5. **xhttp packet-up 每会话面（GH #214）**：`scMaxEachPostBytes` 上界 × `2` 上传 pipe +
 //!    `MAX_INFLIGHT_POSTS + 1` 块 payload（单一算式 =
@@ -179,9 +180,19 @@ pub struct BudgetReport {
     pub degraded: Option<String>,
     /// 违例（空 = 过门）。
     pub violations: Vec<String>,
+    /// 本 Instance 配置预算派生的 UDP dispatch 会话上限（GH #597）。
+    pub udp_sessions: usize,
 }
 
 impl BudgetReport {
+    /// 本 Instance 除 UDP 会话常驻读缓冲外已承诺的常驻字节（GH #597）：
+    /// 进程协调器按 Σ 各实例承诺字节反解聚合 UDP cap，避免后启动实例覆盖/抬高
+    /// 既有实例已承诺内存对应的硬限。
+    #[must_use]
+    pub fn udp_base_committed_bytes(&self) -> usize {
+        self.projected.saturating_sub(self.udp_sessions * UDP_SESSION_RESIDENT_BYTES)
+    }
+
     /// 过门。
     #[must_use]
     pub fn is_ok(&self) -> bool {
@@ -648,10 +659,10 @@ pub fn budget_report_with(
     // 跨档恒定 ⇒ 512MB 档最坏 `4096 × (8KiB + 2×256KiB) ≈ 2GiB` 静默吃穿。
     // 两面分开记（口径见两条常量 doc）：
     // - **常驻** 8KiB/条（池化读缓冲，建会话即占）= 稳态面 ⇒ 按**余量口径**反解本档
-    //   装得下的条数（余量 ÷ 常驻字节，上界 = 实现常量），该条数**写进执行点**
-    //   （`set_effective_max_udp_sessions`，dispatcher `establish` 读同一份值，超限 fail-visible
-    //   拒建）。**禁**按「最坏上界」反解条数：2GiB > 任何档预算 ⇒ 512MB 档只装得下 ~180 条会话 =
-    //   并发回退（bd 2026-11-08 D-01 同款教训）。
+    //   装得下的条数（余量 ÷ 常驻字节，上界 = 实现常量），该条数随报告返回并登记为 本 Instance
+    //   预留（GH #597：dispatcher `establish` 两级准入 = 实例 cap + 进程聚合 cap，超限 fail-visible
+    //   拒建；不再写进程级 last-writer 全局槽）。**禁**按「最坏 上界」反解条数：2GiB > 任何档预算 ⇒
+    //   512MB 档只装得下 ~180 条会话 = 并发回退（bd 2026-11-08 D-01 同款教训）。
     // - **瞬态** 2×256KiB duplex（lazy 背压兜底）⇒ caps 栏诚实上界（同
     //   `BRIDGE_BACKPRESSURE_BOUND_PER_CONN_BYTES` 口径），不单独 WARN（恒真 = 噪音）。
     let udp_fit = budget.saturating_sub(
@@ -666,9 +677,10 @@ pub fn budget_report_with(
             + hysteria_conn_booked
             + wireguard_queue_booked,
     ) / UDP_SESSION_RESIDENT_BYTES;
-    let udp_sessions = xray_frame::budget::plan::tighten_effective_max_udp_sessions(
-        udp_fit.clamp(1, MAX_UDP_SESSIONS),
-    );
+    // GH #597：本实例派生上限随预算报告返回（`BudgetReport.udp_sessions`），由启动期
+    // 登记为实例预留；**不再**写进程级 last-writer 全局槽（第二个 Instance 的配置
+    // 不得覆盖第一个 Instance 的硬限）。
+    let udp_sessions = udp_fit.clamp(1, MAX_UDP_SESSIONS);
     let udp_resident_booked = udp_sessions * UDP_SESSION_RESIDENT_BYTES;
     let transient_booked = frag_booked
         + quic_windows_booked
@@ -1188,6 +1200,7 @@ pub fn budget_report_with(
         caps,
         degraded,
         violations,
+        udp_sessions,
     })
 }
 
@@ -1258,11 +1271,16 @@ fn check_startup_budget_with(
     if !report.is_ok() {
         return Err(format!("memory budget exceeded: {}", report.violations.join("; ")));
     }
+    log_startup_budget_report(&plan, &report);
+    Ok(())
+}
+
+fn log_startup_budget_report(plan: &xray_frame::budget::plan::MemoryPlan, report: &BudgetReport) {
     let log = xray_frame::logging::LogFacade::new("memory_budget", Vec::new());
     log.info(report.summary());
     // 缺省 xmux 连接池上限的**派生链**（bd m2mmm §6 验收 4：字段写对了但没接线
     // ⇒ 运维在真机日志里看不到「池按几条连接封顶」的来源）。
-    log.info(conn_budget_log_line(&plan));
+    log.info(conn_budget_log_line(plan));
     // 96MB = 原设计点（整机 256MB 上的保守分账）；低于它说明本机更小，必须显式告知。
     if report.budget < XRAY_BUDGET_BYTES {
         log.warn(format!(
@@ -1277,7 +1295,34 @@ fn check_startup_budget_with(
     if let Some(degraded) = &report.degraded {
         log.warn(degraded);
     }
-    Ok(())
+}
+
+/// 生产启动预算门 + 本 Instance 的 UDP 会话预留登记（GH #597）。
+///
+/// 返回身份化预留守卫：`Instance` 持有（close/Drop 释放），`Dispatcher` 持 owner
+/// 随 handler 链下传 `UdpDispatchSession` 做两级准入（实例 cap + 进程聚合 cap）。
+pub fn check_startup_budget_reserved(
+    built: &xray_conf::BuiltConfig,
+) -> Result<xray_app_dispatcher::udp_session::UdpSessionReservation, String> {
+    check_startup_budget_reserved_with(built, *xray_frame::budget::plan::MemoryPlan::cached())
+}
+
+fn check_startup_budget_reserved_with(
+    built: &xray_conf::BuiltConfig,
+    plan: xray_frame::budget::plan::MemoryPlan,
+) -> Result<xray_app_dispatcher::udp_session::UdpSessionReservation, String> {
+    let report = budget_report_with(built, plan)?;
+    if !report.is_ok() {
+        return Err(format!("memory budget exceeded: {}", report.violations.join("; ")));
+    }
+    log_startup_budget_report(&plan, &report);
+    Ok(xray_app_dispatcher::udp_session::reserve_udp_sessions(
+        report.udp_sessions,
+        report.udp_base_committed_bytes(),
+        report.budget,
+        UDP_SESSION_RESIDENT_BYTES,
+        MAX_UDP_SESSIONS,
+    ))
 }
 
 /// 同 lib 测试二进制内的其它写方（`functions.rs` 的 `start_full` 入口）复用同一把

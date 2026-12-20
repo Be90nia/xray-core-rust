@@ -324,8 +324,20 @@ fn prepare_start_dispatched(
     register_all_transports();
     // bd azcoe：装配期内存预算门（256MB 小鸡口径）——两路共用本函数，违例
     // fail-visible 拒启（对齐 vaye2/o91s4 启动期硬错纪律），先于一切装配分配。
+    // GH #597：同时登记本 Instance 的 UDP 会话预留（Instance close/owner 释放）。
+    // `cfg(test)` 的 lib 单元测试二进制在同一进程里并行起数百个 Instance（且常丢弃
+    // Instance 句柄仅保留 listener task）；进程聚合预算按真实进程承诺字节计，单测若也
+    // 登记会让无关用例互相打满 ⇒ lib 单测只过预算门，生产路径与集成测试（normal lib）
+    // 走 `check_startup_budget_reserved`（见
+    // crates/xray-core/tests/udp_session_budget_instances.rs）。
+    #[cfg(not(test))]
+    let udp_reservation = crate::memory_budget::check_startup_budget_reserved(built)
+        .map_err(CoreFunctionError::InstanceInit)?;
+    #[cfg(test)]
     crate::memory_budget::check_startup_budget(built).map_err(CoreFunctionError::InstanceInit)?;
     let mut instance = Instance::new_from_built(built)?;
+    #[cfg(not(test))]
+    instance.set_udp_session_reservation(udp_reservation);
 
     let ohm = Arc::new(SimpleOhm::new());
 
@@ -398,6 +410,7 @@ fn prepare_start_dispatched(
 
     // DefaultDispatcher 装配（对应 Go dispatcher.Init(ohm, router, pm, sm)）
     let mut dispatcher = DefaultDispatcher::new();
+    dispatcher.set_udp_session_owner(instance.udp_session_owner());
     dispatcher.init(
         &xray_app_dispatcher::Config::default(),
         Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>,
@@ -449,8 +462,8 @@ fn prepare_start_dispatched(
             Arc::clone(&ohm),
         )));
     }
-    // per-tag UDP443 策略（bd g35）：mux JSON → dispatch_link 前置检查
-    dispatcher.set_udp443_policies(crate::outbound::parse_udp443_policies(&built.outbounds));
+    // per-tag UDP443 策略由各出站 handler 自持（GH #386，Go `Handler.udp443`）：
+    // 初始装配与动态 Add 走同一构建路径，dispatcher 直接问取到的 handler。
     // FakeDNS 注入（对应 Go dispatcher.fdns，嗅探阶段反查 fake IP 域名）：
     // fakeDns app 存在时 engine() → dispatcher.set_fdns。
     if let Some(f) = instance.get_feature::<crate::register::FakeDnsFeature>() {
@@ -624,7 +637,6 @@ fn prepare_start_dispatched(
             ohm: Arc::clone(&ohm),
             system_dns_client: system_dns_client.clone(),
             loopback_sink: Some(Arc::clone(&loopback_sink)),
-            dispatcher: Some(Arc::clone(&dispatcher)),
         }));
         // bd lu37q：RoutingService / ObservatoryService 后端注入（此前全仓零生产
         // 调用点 → `api.services` 声明了也只暴露 UNIMPLEMENTED，而后端实现齐全）。
@@ -793,8 +805,6 @@ struct ApiHandlerService {
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
     /// 所属实例 dispatcher 的 loopback 回注 sink（GH #534，动态 loopback 出站用）。
     loopback_sink: Option<Arc<dyn xray_proxy_loopback::LoopbackSink>>,
-    /// 所属实例 dispatcher：动态 Add/Remove 同步发布/清理 UDP/443 策略（GH #386）。
-    dispatcher: Option<Arc<xray_app_dispatcher::DefaultDispatcher>>,
 }
 
 /// commander `ObservatoryService` 后端桥（bd lu37q）：`ObservatoryFeature` 的观测
@@ -822,21 +832,14 @@ impl ApiHandlerService {
     ) -> Result<(), ProxymanError> {
         let ob = crate::outbound::built_outbound_from_proto(cfg)
             .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
-        let policy =
-            crate::outbound::parse_udp443_policies(std::slice::from_ref(&ob)).remove(&cfg.tag);
         let handler = crate::outbound::build_single_outbound_with_dns(
             &ob,
             self.system_dns_client.as_ref(),
             self.loopback_sink.as_ref(),
         )
         .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
-        // 策略先于 handler 可见（读者绝不观察「有 handler 无策略」）；插入失败回滚。
-        let previous_policy =
-            self.dispatcher.as_ref().map(|d| d.replace_udp443_policy(&cfg.tag, policy));
+        // 策略随 handler 一体（GH #386：handler 自带 udp443_policy），单次原子插入即可。
         if let Err(e) = self.ohm.add_if_absent(&cfg.tag, handler) {
-            if let (Some(d), Some(prev)) = (&self.dispatcher, previous_policy) {
-                d.replace_udp443_policy(&cfg.tag, prev);
-            }
             if e.contains("existing tag found") {
                 return Err(ProxymanError::ExistingTag(cfg.tag.clone()));
             }
@@ -998,11 +1001,8 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
         if req.tag.is_empty() {
             return Err(ProxymanError::NoClue);
         }
-        if self.ohm.remove(&req.tag)
-            && let Some(d) = &self.dispatcher
-        {
-            d.replace_udp443_policy(&req.tag, None);
-        }
+        // 策略随 handler 载于同一对象（GH #386）：移除 handler 即无残留策略。
+        self.ohm.remove(&req.tag);
         Ok(RemoveOutboundResponse {})
     }
 
@@ -1196,6 +1196,10 @@ impl std::fmt::Debug for DispatcherLinkHandler {
 impl xray_app_dispatcher::DispatchHandler for DispatcherLinkHandler {
     fn tag(&self) -> &str {
         "dns"
+    }
+
+    fn udp_session_owner(&self) -> Option<Arc<xray_app_dispatcher::udp_session::UdpSessionOwner>> {
+        self.dispatcher.udp_session_owner()
     }
 
     fn dispatch(
@@ -7872,7 +7876,6 @@ mod tests {
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
             loopback_sink: None,
-            dispatcher: Some(Arc::clone(&dispatcher)),
         };
         use prost::Message as _;
         let cfg = |tag: &str| OutboundHandlerConfig {
@@ -7908,9 +7911,9 @@ mod tests {
             "新登记 handler 成为 default"
         );
         assert_eq!(
-            dispatcher.udp443_policy("dyn-a"),
+            ohm.get_handler("dyn-a").expect("dyn-a handler").udp443_policy(),
             Some(xray_app_dispatcher::default::Udp443Policy::Reject),
-            "动态 Add 必须发布该 tag 的 UDP/443 策略"
+            "动态 Add 构建的 handler 必须自持该 tag 的 UDP/443 策略"
         );
 
         let err = svc
@@ -7919,16 +7922,16 @@ mod tests {
             .expect_err("duplicate tag must fail");
         assert!(matches!(&err, ProxymanError::ExistingTag(t) if t == "dyn-a"), "got {err:?}");
         assert_eq!(
-            dispatcher.udp443_policy("dyn-a"),
+            ohm.get_handler("dyn-a").expect("dyn-a handler").udp443_policy(),
             Some(xray_app_dispatcher::default::Udp443Policy::Reject),
-            "重复 Add 失败不得清掉既有策略"
+            "重复 Add 失败不得清掉既有 handler/策略"
         );
 
         svc.remove_outbound(RemoveOutboundRequest { tag: "dyn-a".into() })
             .await
             .expect("remove existing outbound");
         assert!(ohm.get_default_handler().is_none(), "Remove default 后 default 清空");
-        assert_eq!(dispatcher.udp443_policy("dyn-a"), None, "Remove 后策略必须清除");
+        assert!(ohm.get_handler("dyn-a").is_none(), "Remove 后 handler 与策略一并消失");
         // 未知非空 tag Remove 幂等成功（GH #385），空 tag 仍拒绝。
         svc.remove_outbound(RemoveOutboundRequest { tag: "missing".into() })
             .await
@@ -7977,7 +7980,6 @@ mod tests {
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
             loopback_sink: None,
-            dispatcher: None,
         };
         let err = svc.add_outbound(req("lb-no-sink")).await.expect_err("must reject");
         let msg = format!("{err:?}");
@@ -7994,7 +7996,6 @@ mod tests {
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
             loopback_sink: Some(sink),
-            dispatcher: None,
         };
         svc.add_outbound(req("lb-ok")).await.expect("sink-backed loopback registers");
         assert!(ohm.get_handler("lb-ok").is_some(), "handler registered");
@@ -8039,7 +8040,6 @@ mod tests {
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
             loopback_sink: None,
-            dispatcher: Some(Arc::clone(&dispatcher)),
         };
 
         let port = xray_common::testing::pick_free_ports(1).await[0];
@@ -8101,9 +8101,9 @@ mod tests {
             .expect("AddOutbound with Go protobuf TypedMessages");
         assert!(ohm.get_handler("go-out").is_some(), "outbound handler registered");
         assert_eq!(
-            dispatcher.udp443_policy("go-out"),
+            ohm.get_handler("go-out").expect("go-out handler").udp443_policy(),
             Some(xray_app_dispatcher::default::Udp443Policy::Reject),
-            "mux protobuf settings must publish UDP/443 policy"
+            "mux protobuf settings must attach UDP/443 policy to the handler"
         );
         svc.remove_outbound(RemoveOutboundRequest { tag: "go-out".into() })
             .await
@@ -8148,7 +8148,6 @@ mod tests {
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
             loopback_sink: None,
-            dispatcher: Some(Arc::clone(&dispatcher)),
         };
 
         let account = TypedMessage {
@@ -8222,5 +8221,131 @@ mod tests {
             .await
             .expect("RemoveOutbound shadowsocks");
         assert!(ohm.get_handler("ss-out").is_none(), "shadowsocks outbound removed");
+    }
+
+    /// GH #386 端到端：动态 AddOutbound（ApiOutboundRuntime 生产路径）后真实
+    /// `DefaultDispatcher::dispatch` UDP/443 —— mux 默认 Reject 立即拒且不触达
+    /// 出站 handler；重复 Add 失败不改策略；Remove 后以 skip 重加同 tag 无旧 Reject
+    /// 残留且实际路由到 outbound。
+    #[tokio::test]
+    async fn dynamic_outbound_udp443_policy_is_enforced_and_replaced_on_readd() {
+        use prost::Message as _;
+        use xray_app_commander::OutboundRuntime as _;
+        use xray_buf::io::Reader as _;
+        use xray_proto::xray::{
+            app::proxyman::{MultiplexingConfig, SenderConfig},
+            common::serial::TypedMessage,
+            core::OutboundHandlerConfig,
+            proxy::loopback::Config as LoopbackConfig,
+        };
+
+        #[derive(Debug)]
+        struct CountingLoopbackSink {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl xray_proxy_loopback::LoopbackSink for CountingLoopbackSink {
+            fn dispatch_loopback(
+                &self,
+                _destination: xray_common::net::destination::Destination,
+                _sniffing: xray_app_dispatcher::default::SniffingRequest,
+                _link: xray_transport::link::Link,
+                _access: xray_app_dispatcher::AccessContext,
+            ) -> xray_proxy_loopback::LoopbackFuture<Result<(), xray_proxy_loopback::LoopbackError>>
+            {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+        let dispatcher = Arc::new(d);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink: Arc<dyn xray_proxy_loopback::LoopbackSink> =
+            Arc::new(CountingLoopbackSink { calls: Arc::clone(&calls) });
+        let runtime = crate::outbound::ApiOutboundRuntime::new(Arc::clone(&ohm))
+            .with_loopback_sink(Arc::clone(&sink));
+
+        let cfg = |tag: &str, policy: &str| OutboundHandlerConfig {
+            tag: tag.to_string(),
+            sender_settings: Some(TypedMessage {
+                r#type: "xray.app.proxyman.SenderConfig".into(),
+                value: SenderConfig {
+                    multiplex_settings: Some(MultiplexingConfig {
+                        enabled: true,
+                        xudp_proxy_udp443: policy.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            }),
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.loopback.Config".into(),
+                value: LoopbackConfig { inbound_tag: "target-in".into(), sniffing: None }
+                    .encode_to_vec(),
+            }),
+            expire: 0,
+            comment: String::new(),
+        };
+        let dest = xray_common::net::destination::Destination::new(
+            xray_common::net::address::Address::from_ipv4_bytes([127, 0, 0, 1]),
+            xray_common::net::port::Port::new(443),
+            xray_common::net::network::Network::UDP,
+        );
+        let sniff = xray_app_dispatcher::default::SniffingRequest::default();
+
+        // 1) 动态加 mux 出站（默认 Reject）→ 实际 dispatch UDP/443 被拒： 下行立即 EOF、sink
+        //    从未被调用。
+        runtime.add_outbound(&cfg("dyn-policy", "reject")).expect("dynamic add");
+        assert_eq!(
+            ohm.get_handler("dyn-policy").expect("handler").udp443_policy(),
+            Some(xray_app_dispatcher::default::Udp443Policy::Reject)
+        );
+        let mut inbound = dispatcher.dispatch(&dest, &sniff, None, None).expect("dispatch link");
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            inbound.reader.read_multi_buffer(),
+        )
+        .await
+        .expect("reader must resolve after reject");
+        assert!(eof.is_err(), "reject must close downlink, got {eof:?}");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "reject must not reach loopback outbound"
+        );
+
+        // 2) 重复 Add 失败不改变既有 handler/策略。
+        let err =
+            runtime.add_outbound(&cfg("dyn-policy", "skip")).expect_err("duplicate tag must fail");
+        assert!(err.contains("existing tag found"), "{err}");
+        assert_eq!(
+            ohm.get_handler("dyn-policy").expect("handler").udp443_policy(),
+            Some(xray_app_dispatcher::default::Udp443Policy::Reject)
+        );
+
+        // 3) Remove 后以 skip 重加同 tag：无旧 Reject 残留，UDP/443 实际路由到 outbound。
+        runtime.remove_outbound("dyn-policy").expect("remove");
+        assert!(ohm.get_handler("dyn-policy").is_none());
+        runtime.add_outbound(&cfg("dyn-policy", "skip")).expect("re-add with skip");
+        assert_eq!(
+            ohm.get_handler("dyn-policy").expect("handler").udp443_policy(),
+            Some(xray_app_dispatcher::default::Udp443Policy::Skip)
+        );
+        let _inbound = dispatcher.dispatch(&dest, &sniff, None, None).expect("dispatch link");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while calls.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "skip policy must reach the underlying loopback outbound"
+        );
+        runtime.remove_outbound("dyn-policy").expect("cleanup remove");
     }
 }
