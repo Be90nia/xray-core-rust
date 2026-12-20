@@ -103,15 +103,6 @@ GUARD_ACROSS_AWAIT_REGISTRY: dict[str, str] = {
     "crates/xray-proxy-wireguard/src/driver.rs#res": (
         "accepted：连接写锁 + 有界写超时（DIALED_WRITE_TIMEOUT），死锁不成立"
     ),
-    "crates/xray-transport-grpc/src/encoding.rs#data": (
-        "accepted：HunkStream 读写要 &mut，Mutex 即独占读写本体（recv_hunk）"
-    ),
-    "crates/xray-transport-grpc/src/encoding.rs#stream": (
-        "accepted：同上（send_hunk 要 &mut）"
-    ),
-    "crates/xray-transport-grpc/src/encoding.rs#raw": (
-        "accepted：同上（MultiHunk recv_hunk 要 &mut）"
-    ),
     "crates/xray-transport-hysteria/src/conn.rs#data": (
         "accepted：Mutex<Receiver> 是 Receiver 非 Sync 的容器，持锁即「独占读」语义"
         "（去掉则多读者语义不成立）"

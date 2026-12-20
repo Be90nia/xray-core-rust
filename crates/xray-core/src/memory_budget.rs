@@ -116,11 +116,34 @@ pub use xray_frame::ipstack::{
     MAX_RX_QUEUE_BYTES, MAX_RX_QUEUE_BYTES_GLOBAL, MAX_RX_QUEUE_PACKETS,
 };
 // 票 #178：TUN 已建立连接上限与单连接最坏字节占用（单一事实源 = xray-proxy-tun netstack
-// 实现）。
+// 实现）。xray-proxy-tun 是 target-gated 依赖（linux/android/freebsd/windows，见
+// Cargo.toml）——非 TUN 平台（macOS 等）取 0 值占位：tun inbound 在这些平台不可装配
+// ⇒ 计数恒 0，账面恒 0，行为不变（bd fy8i0 教训：Windows 绿不算数，非 Windows 编译
+// 必须成立）。
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
 use xray_proxy_tun::netstack::{
     ESTABLISHED_CONN_BOOKED_BYTES as TUN_ESTABLISHED_CONN_BOOKED_BYTES,
     MAX_ESTABLISHED_TCP as TUN_MAX_ESTABLISHED_TCP,
 };
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "windows"
+)))]
+const TUN_MAX_ESTABLISHED_TCP: usize = 0;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "windows"
+)))]
+const TUN_ESTABLISHED_CONN_BOOKED_BYTES: usize = 0;
 // GH #242：WireGuard driver readQueue 字节上界（单一事实源 = wireguard driver 实现）。
 use xray_proxy_wireguard::driver::READ_QUEUE_BYTES_CAP;
 
@@ -4042,12 +4065,11 @@ mod tests {
         }
     }
 
-    /// bd m7lea：RX 队列三界（票 #248）与 TUN 已建立连接上限（票 #178）入硬账——
-    /// 登记值必须与实现常量守恒（改任一实现常数即红），账面按配置派生。
+    /// bd m7lea：RX 队列三界（票 #248）入硬账——登记值必须与实现常量守恒
+    /// （改任一实现常数即红），账面按配置派生。TUN 段独立成 target-gated 测试
+    /// （xray-proxy-tun 是 target-gated 依赖，macOS 无此 crate）。
     #[test]
-    fn rx_queue_and_tun_established_ledger_matches_impl() {
-        use xray_proxy_tun::netstack as tun;
-
+    fn rx_queue_ledger_matches_impl() {
         // 守恒：memory_budget 转出/引用的就是实现常数（禁副本漂移），值锚定。
         assert_eq!(MAX_RX_QUEUE_PACKETS, xray_frame::ipstack::MAX_RX_QUEUE_PACKETS);
         assert_eq!(MAX_RX_QUEUE_BYTES, xray_frame::ipstack::MAX_RX_QUEUE_BYTES);
@@ -4055,14 +4077,6 @@ mod tests {
         assert_eq!(MAX_RX_QUEUE_PACKETS, 1024, "RX 包数上界口径锚");
         assert_eq!(MAX_RX_QUEUE_BYTES, 4 * 1024 * 1024, "单栈 RX 字节上界口径锚");
         assert_eq!(MAX_RX_QUEUE_BYTES_GLOBAL, 32 * 1024 * 1024, "进程级 RX 总账口径锚");
-        assert_eq!(TUN_MAX_ESTABLISHED_TCP, tun::MAX_ESTABLISHED_TCP);
-        assert_eq!(TUN_MAX_ESTABLISHED_TCP, 512, "#178 TUN established 上限口径锚");
-        assert_eq!(TUN_ESTABLISHED_CONN_BOOKED_BYTES, tun::ESTABLISHED_CONN_BOOKED_BYTES);
-        assert_eq!(
-            TUN_ESTABLISHED_CONN_BOOKED_BYTES,
-            256 * 1024,
-            "单连接 2×64KiB socket + 2×64KiB duplex 口径锚"
-        );
 
         let empty = isolated_budget_report(&xray_conf::BuiltConfig::default(), plan_96mb())
             .expect("report");
@@ -4090,6 +4104,28 @@ mod tests {
         let report = isolated_budget_report(&built, plan_96mb()).expect("report");
         assert_eq!(ledger_row(&report.hard, "9 ipstack RX queues").1, MAX_RX_QUEUE_BYTES_GLOBAL);
         assert!(report.is_ok(), "{:?}", report.violations);
+    }
+
+    /// bd m7lea：TUN established 上限（票 #178）入硬账守恒 + 账面派生。TUN 平台
+    /// 专属（xray-proxy-tun target-gated；非 TUN 平台常量占位 0，行为=不记账）。
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "windows"
+    ))]
+    #[test]
+    fn tun_established_ledger_matches_impl() {
+        use xray_proxy_tun::netstack as tun;
+
+        assert_eq!(TUN_MAX_ESTABLISHED_TCP, tun::MAX_ESTABLISHED_TCP);
+        assert_eq!(TUN_MAX_ESTABLISHED_TCP, 512, "#178 TUN established 上限口径锚");
+        assert_eq!(TUN_ESTABLISHED_CONN_BOOKED_BYTES, tun::ESTABLISHED_CONN_BOOKED_BYTES);
+        assert_eq!(
+            TUN_ESTABLISHED_CONN_BOOKED_BYTES,
+            256 * 1024,
+            "单连接 2×64KiB socket + 2×64KiB duplex 口径锚"
+        );
 
         // TUN inbound：#178 established 上限 × 单连接最坏字节入硬账，只 WARN 不拒启。
         let mut built = xray_conf::BuiltConfig::default();
