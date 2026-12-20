@@ -15,7 +15,7 @@
 //! 管理面白拿，分配路径零改动）；P1-4 deadline（超时唯一入口即件 + 握手/
 //! 空闲限时配置面）；P1-5 observe（观测字段模板 conn_id/stage/peer/dest
 //! 四元组 + Stage 枚举 + 统一落点 emit 挂 P0-7 LogFacade）；P1-6 reload
-//! （配置热更回滚语义件 Stage/ReloadTx/swap_all/ConfigReloadListener）。
+//! （配置热更文件事务 Stage/ReloadTx/swap_all + 显式 file-only/runtime listener）。
 
 // 生产时钟站点逐点 allow + 理由登记（台账见 reports/audit-2026-10-31/dod-fix-D3-D8-docs.md）；
 // 单元测试编译单元统一豁免（惯例同 xray-buf/xray-proxy-* lib.rs）；集成测试（tests/）
@@ -71,7 +71,7 @@ pub mod observe;
 pub mod plugin;
 pub mod pool;
 pub mod registry;
-// P1-6 配置热更回滚语义件（Stage/ReloadTx/swap_all + ConfigReloadListener）。
+// P1-6 配置热更回滚语义件（Stage/ReloadTx/swap_all + FileReloadListener/ConfigReloadListener）。
 // 本件 Stage 与 observe::Stage 同名不同型：观测枚举挂根，本件的走 reload:: 路径。
 pub mod reload;
 // 红线受控入口（面 5 · 能力收敛方案 §2 面 5）：红线站点穷举登记 +
@@ -118,8 +118,9 @@ pub use redline::{RedlineSite, SITES};
 pub use registry::PluginRegistry;
 // reload::Stage 不挂根（与 observe::Stage 撞名），走 xray_frame::reload::Stage。
 pub use reload::{
-    ConfigChange, ConfigReloadListener, ConfigSource, ReloadError, ReloadTx, Swap, clean, swap_all,
-    swap_one,
+    CommitToken, ConfigChange, ConfigReloadListener, ConfigSource, FileReloadListener,
+    PreparedApply, PreparedGeneration, ReloadCloseHandle, ReloadError, ReloadScope, ReloadTx,
+    RetiredApply, Swap, clean, swap_all, swap_one,
 };
 pub use scope::{
     ArmScope, ArmScopeRegistration, ArmScopeRegistry, ComponentScope, ConnScope, ScopeLimits,

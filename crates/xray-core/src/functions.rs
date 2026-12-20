@@ -330,13 +330,17 @@ fn prepare_start_dispatched(
     // 走 `check_startup_budget_reserved`（见
     // crates/xray-core/tests/udp_session_budget_instances.rs）。
     #[cfg(not(test))]
-    let udp_reservation = crate::memory_budget::check_startup_budget_reserved(built)
-        .map_err(CoreFunctionError::InstanceInit)?;
+    let (udp_reservation, memory_reservation) =
+        crate::memory_budget::check_startup_budget_reserved(built)
+            .map_err(CoreFunctionError::InstanceInit)?;
     #[cfg(test)]
     crate::memory_budget::check_startup_budget(built).map_err(CoreFunctionError::InstanceInit)?;
     let mut instance = Instance::new_from_built(built)?;
     #[cfg(not(test))]
-    instance.set_udp_session_reservation(udp_reservation);
+    {
+        instance.set_udp_session_reservation(udp_reservation);
+        instance.set_memory_reservation(memory_reservation);
+    }
 
     let ohm = Arc::new(SimpleOhm::new());
 
@@ -604,8 +608,8 @@ fn prepare_start_dispatched(
     // 对应 Go：logger 是首个启动的 App，addInboundHandlers 在 instance.Start() 之后。
     // bd jezb：inbound 运行时（gRPC HandlerService 的 inbound 域后端）——
     // 配置期启动与 gRPC AddInbound 共用同一实例，故先于 commander 注入构造。
-    let inbound_runtime = Arc::new(
-        crate::inbound::InboundRuntime::new(
+    let inbound_runtime = Arc::new({
+        let runtime = crate::inbound::InboundRuntime::new(
             Arc::clone(&ohm),
             Some(Arc::clone(&dispatcher)),
             instance.shutdown_token().clone(),
@@ -615,8 +619,17 @@ fn prepare_start_dispatched(
         // 创建的 mux carrier（MuxCarrierHandler / inline socks+http）共享同一份。
         .with_xudp_manager(instance.xudp_manager())
         // GH #713：TUN 入站发布出站绑定租约到本实例的策略槽。
-        .with_outbound_iface_policy(instance.outbound_iface_policy()),
-    );
+        .with_outbound_iface_policy(instance.outbound_iface_policy());
+        // GH #597：本 Instance 预算派生的 listener 闸上限经 task-local 注入
+        // listener/serve future，多 Instance 并行互不覆盖。
+        match instance.memory_limits() {
+            Some(limits) => runtime.with_listener_limits(
+                limits.handshake_limit_per_listener,
+                limits.established_limit_per_listener,
+            ),
+            None => runtime,
+        }
+    });
     if let Some(commander) = instance.get_feature::<xray_app_commander::Commander>() {
         commander.set_outbound_runtime(Arc::new(
             crate::outbound::ApiOutboundRuntime::new(Arc::clone(&ohm))
@@ -649,6 +662,7 @@ fn prepare_start_dispatched(
             ohm: Arc::clone(&ohm),
             system_dns_client: system_dns_client.clone(),
             loopback_sink: Some(Arc::clone(&loopback_sink)),
+            outbound_iface_policy: Some(outbound_iface_policy.clone()),
         }));
         // bd lu37q：RoutingService / ObservatoryService 后端注入（此前全仓零生产
         // 调用点 → `api.services` 声明了也只暴露 UNIMPLEMENTED，而后端实现齐全）。
@@ -815,6 +829,8 @@ struct ApiHandlerService {
     ohm: Arc<SimpleOhm>,
     /// 所属实例的 system dialer DNS 客户端（GH #712，动态出站同走实例作用域）。
     system_dns_client: Option<Arc<dyn xray_features::dns::DnsClient>>,
+    /// 所属实例的出站网卡策略（GH #713 / 1h6mo：动态出站同走实例作用域）。
+    outbound_iface_policy: Option<xray_transport::system_dialer::OutboundInterfacePolicy>,
     /// 所属实例 dispatcher 的 loopback 回注 sink（GH #534，动态 loopback 出站用）。
     loopback_sink: Option<Arc<dyn xray_proxy_loopback::LoopbackSink>>,
 }
@@ -848,6 +864,7 @@ impl ApiHandlerService {
             &ob,
             self.system_dns_client.as_ref(),
             self.loopback_sink.as_ref(),
+            self.outbound_iface_policy.as_ref(),
         )
         .map_err(|e| ProxymanError::Other(format!("add outbound `{}`: {e:?}", cfg.tag)))?;
         // 策略随 handler 一体（GH #386：handler 自带 udp443_policy），单次原子插入即可。
@@ -7887,6 +7904,7 @@ mod tests {
             )),
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
+            outbound_iface_policy: None,
             loopback_sink: None,
         };
         use prost::Message as _;
@@ -7991,6 +8009,7 @@ mod tests {
             inbounds: Arc::clone(&inbounds),
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
+            outbound_iface_policy: None,
             loopback_sink: None,
         };
         let err = svc.add_outbound(req("lb-no-sink")).await.expect_err("must reject");
@@ -8007,6 +8026,7 @@ mod tests {
             inbounds,
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
+            outbound_iface_policy: None,
             loopback_sink: Some(sink),
         };
         svc.add_outbound(req("lb-ok")).await.expect("sink-backed loopback registers");
@@ -8051,6 +8071,7 @@ mod tests {
             )),
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
+            outbound_iface_policy: None,
             loopback_sink: None,
         };
 
@@ -8159,6 +8180,7 @@ mod tests {
             )),
             ohm: Arc::clone(&ohm),
             system_dns_client: None,
+            outbound_iface_policy: None,
             loopback_sink: None,
         };
 
@@ -8359,5 +8381,127 @@ mod tests {
             "skip policy must reach the underlying loopback outbound"
         );
         runtime.remove_outbound("dyn-policy").expect("cleanup remove");
+    }
+
+    /// 1h6mo（GH #713 残余）：gRPC `ApiHandlerService::register_outbound` 动态加了
+    /// 出站也必须继承所属 Instance 的 `outbound_iface_policy`，且与另一 Instance
+    /// 隔离（revoke A 不动 B）。
+    #[tokio::test]
+    async fn api_dynamic_outbound_inherits_instance_iface_policy_isolated() {
+        use prost::Message as _;
+        use xray_app_proxyman::command::HandlerService as _;
+        use xray_buf::io::{new_reader, new_writer};
+        use xray_proto::xray::{
+            app::proxyman::command::AddOutboundRequest, common::serial::TypedMessage,
+            core::OutboundHandlerConfig, proxy::loopback::Config as LoopbackConfig,
+        };
+        use xray_transport::system_dialer::{OutboundInterfacePolicy, TUN_OUTBOUND_IFACE};
+
+        #[derive(Debug)]
+        struct PolicyRecordingSink {
+            seen: Arc<parking_lot::Mutex<Vec<Option<u32>>>>,
+        }
+        impl xray_proxy_loopback::LoopbackSink for PolicyRecordingSink {
+            fn dispatch_loopback(
+                &self,
+                _destination: xray_common::net::destination::Destination,
+                _sniffing: xray_app_dispatcher::default::SniffingRequest,
+                _link: xray_transport::link::Link,
+                _access: xray_app_dispatcher::AccessContext,
+            ) -> xray_proxy_loopback::LoopbackFuture<Result<(), xray_proxy_loopback::LoopbackError>>
+            {
+                let seen = TUN_OUTBOUND_IFACE
+                    .try_with(|policy| {
+                        policy.as_ref().and_then(OutboundInterfacePolicy::current).map(|b| b.index)
+                    })
+                    .ok()
+                    .flatten();
+                self.seen.lock().push(seen);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let make_service = |index: u32| {
+            let ohm = Arc::new(SimpleOhm::new());
+            let inbounds = Arc::new(crate::inbound::InboundRuntime::new(
+                Arc::clone(&ohm),
+                None,
+                tokio_util::sync::CancellationToken::new(),
+                Arc::new(xray_frame::ArmScopeRegistry::new()),
+            ));
+            let policy = OutboundInterfacePolicy::new();
+            let lease = policy.bind(index, format!("if{index}"));
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let sink: Arc<dyn xray_proxy_loopback::LoopbackSink> =
+                Arc::new(PolicyRecordingSink { seen: Arc::clone(&seen) });
+            let svc = ApiHandlerService {
+                inbounds,
+                ohm: Arc::clone(&ohm),
+                system_dns_client: None,
+                outbound_iface_policy: Some(policy.clone()),
+                loopback_sink: Some(sink),
+            };
+            (svc, ohm, policy, lease, seen)
+        };
+
+        let req = |tag: &str| AddOutboundRequest {
+            outbound: Some(OutboundHandlerConfig {
+                tag: tag.to_string(),
+                sender_settings: None,
+                proxy_settings: Some(TypedMessage {
+                    r#type: "xray.proxy.loopback.Config".into(),
+                    value: LoopbackConfig { inbound_tag: "target-in".into(), sniffing: None }
+                        .encode_to_vec(),
+                }),
+                expire: 0,
+                comment: String::new(),
+            }),
+        };
+        let (svc_a, ohm_a, _policy_a, lease_a, seen_a) = make_service(11);
+        let (svc_b, ohm_b, _policy_b, _lease_b, seen_b) = make_service(22);
+        svc_a.add_outbound(req("dyn-a")).await.expect("add dynamic A");
+        svc_b.add_outbound(req("dyn-b")).await.expect("add dynamic B");
+        let handler_a = ohm_a.get_handler("dyn-a").expect("handler A");
+        let handler_b = ohm_b.get_handler("dyn-b").expect("handler B");
+
+        let dest = xray_common::net::destination::Destination::tcp(
+            xray_common::net::address::Address::ipv4(std::net::Ipv4Addr::LOCALHOST),
+            xray_common::net::port::Port::new(80),
+        );
+        let dispatch_once = |handler: Arc<dyn xray_app_dispatcher::DispatchHandler>| {
+            let dest = dest.clone();
+            async move {
+                let (a, b) = tokio::io::duplex(1024);
+                let _keep_a = a;
+                let (br, bw) = tokio::io::split(b);
+                let link = xray_transport::link::Link::new(new_reader(br), new_writer(bw));
+                handler
+                    .dispatch_with_access(
+                        &dest,
+                        link,
+                        xray_app_dispatcher::AccessContext::default(),
+                    )
+                    .await;
+            }
+        };
+        dispatch_once(Arc::clone(&handler_a)).await;
+        dispatch_once(Arc::clone(&handler_b)).await;
+        assert_eq!(
+            seen_a.lock().as_slice(),
+            &[Some(11)],
+            "dynamic A outbound must inherit Instance A iface policy"
+        );
+        assert_eq!(
+            seen_b.lock().as_slice(),
+            &[Some(22)],
+            "dynamic B outbound must inherit Instance B iface policy"
+        );
+
+        // Revoke A: A loses binding, B stays isolated with 22.
+        assert!(lease_a.revoke());
+        dispatch_once(handler_a).await;
+        dispatch_once(handler_b).await;
+        assert_eq!(seen_a.lock().as_slice(), &[Some(11), None], "A revoked");
+        assert_eq!(seen_b.lock().as_slice(), &[Some(22), Some(22)], "B unaffected by A revoke");
     }
 }

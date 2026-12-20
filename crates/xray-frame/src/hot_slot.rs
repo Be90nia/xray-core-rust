@@ -51,8 +51,10 @@
 //!
 //! # 与 `xray_frame::reload` 的分工
 //!
-//! `reload` 负责**文件面**编排（stage → swap → apply(deadline) → rollback）；本件只负责「内存里
-//! 换快照」——`reload` 的 apply 回调里调 [`HotSlot::replace`]，两者不重叠。
+//! `reload` 负责**文件面**与单组件运行时事务编排（prepare → swap → token 闸门 publish →
+//! commit → retire）；本件只负责「内存里换快照」——[`crate::reload::PreparedGeneration`] 经
+//! [`crate::reload::CommitToken::publish_generation`] 在发布点调 [`HotSlot::replace`]，
+//! 两者不重叠。
 
 use std::sync::Arc;
 

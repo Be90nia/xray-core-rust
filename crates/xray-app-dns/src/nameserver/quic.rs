@@ -199,14 +199,28 @@ impl DoqNameServer {
         Ok(QuinnClientConfig::new(Arc::new(quic)))
     }
 
-    /// 创建 quinn client endpoint，bind 地址匹配 `target` 的 IP 族。
-    fn make_client_endpoint(&self, target: SocketAddr) -> Result<Endpoint, DnsError> {
-        let bind_addr: SocketAddr =
-            if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }
-                .parse()
-                .map_err(|e| DnsError::WireFormat(format!("parse bind addr: {e}")))?;
-
-        let mut endpoint = Endpoint::client(bind_addr)
+    /// 创建 quinn client endpoint，socket 经系统拨号 UDP 路径创建（controllers 绑
+    /// 物理接口；resolveOnOwn 激活时无显式作用域也套用实例策略）。
+    async fn make_client_endpoint(&self, target: SocketAddr) -> Result<Endpoint, DnsError> {
+        let bind_addr = SocketAddr::new(
+            if target.is_ipv4() {
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            },
+            0,
+        );
+        let tokio_sock = xray_transport::system_dialer::with_resolve_on_own_policy(
+            xray_transport::system_dialer::dial_udp_packet_conn(bind_addr, target),
+        )
+        .await
+        .map_err(|e| DnsError::WireFormat(format!("doq udp bind: {e}")))?;
+        let std_sock = tokio_sock
+            .into_std()
+            .map_err(|e| DnsError::WireFormat(format!("doq udp socket: {e}")))?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| DnsError::WireFormat("doq: no tokio runtime".to_string()))?;
+        let mut endpoint = Endpoint::new(quinn::EndpointConfig::default(), None, std_sock, runtime)
             .map_err(|e| DnsError::WireFormat(format!("quinn endpoint: {e}")))?;
         endpoint.set_default_client_config(self.make_quinn_client_config()?);
         Ok(endpoint)
@@ -251,7 +265,7 @@ impl DoqNameServer {
                 skipped += 1;
                 continue;
             }
-            let endpoint = self.make_client_endpoint(target)?;
+            let endpoint = self.make_client_endpoint(target).await?;
             let mut guard = CloseEndpointOnDrop { endpoint: &endpoint, armed: false };
             // QUIC connect：SNI/证书校验用配置的原始 hostname（`server_name`），
             // 解析出的 IP 只作 socket 目标（Go `openConnection` 同语义）。

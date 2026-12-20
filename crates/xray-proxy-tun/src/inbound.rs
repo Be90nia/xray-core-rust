@@ -141,6 +141,13 @@ fn wfp_block_error_message(blocked: &str) -> String {
     )
 }
 
+/// Go `tun_windows.go:323-326`：WFP 阻断集合把系统 DNS 留在 TUN 内
+/// （`block.systemDNS()`）且出站接口绑定在场（`updater != nil`）→ resolveOnOwn。
+#[cfg(any(target_os = "windows", test))]
+fn resolve_on_own_wanted(block: &[crate::wfp::Leak], outbound_binding_active: bool) -> bool {
+    block.iter().any(crate::wfp::Leak::blocks_dns) && outbound_binding_active
+}
+
 /// TUN 入站 Handler。
 ///
 /// 持有 TUN 设备 + smoltcp 网栈 + 驱动任务句柄。
@@ -199,6 +206,10 @@ pub struct TunInboundHandler {
     /// Windows TUN-only DNS skip 刷新任务（GH #185）：随 TUN 启停，托管 scope。
     #[cfg(target_os = "windows")]
     dns_skip_refresh: ParkMutex<Option<sysroute::DnsSkipRefresh>>,
+    /// Windows resolveOnOwn 租约（GH #190）：WFP 阻断系统 DNS 且绑定物理出口时
+    /// 激活，关停按 owner+generation 撤销。
+    #[cfg(target_os = "windows")]
+    resolve_on_own: ParkMutex<Option<xray_transport::system_dialer::ResolveOnOwnLease>>,
 }
 
 impl TunInboundHandler {
@@ -270,6 +281,8 @@ impl TunInboundHandler {
             outbound_watch: ParkMutex::new(None),
             #[cfg(target_os = "windows")]
             dns_skip_refresh: ParkMutex::new(None),
+            #[cfg(target_os = "windows")]
+            resolve_on_own: ParkMutex::new(None),
         })
     }
 
@@ -316,6 +329,10 @@ impl TunInboundHandler {
         if self.leak_filter.lock().take().is_some() {
             crate::TUN_LOG
                 .info(format!("[tun] WFP leak filters removed on start rollback tag={}", self.tag));
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(lease) = self.resolve_on_own.lock().take() {
+            lease.revoke();
         }
         *self.device.lock() = None;
         let _ = device.close();
@@ -542,9 +559,8 @@ impl InboundHandler for TunInboundHandler {
             if has_gateway {
                 sysroute::disable_dns_registration(tun_if_index, cfg);
             }
-            let dns_servers: Vec<std::net::IpAddr> = self
-                .applied_sysroute
-                .lock()
+            let applied = self.applied_sysroute.lock();
+            let dns_servers: Vec<std::net::IpAddr> = applied
                 .as_ref()
                 .and_then(|a| a.dns.as_ref())
                 .and_then(|plan| match &plan.target {
@@ -552,11 +568,21 @@ impl InboundHandler for TunInboundHandler {
                     _ => None,
                 })
                 .unwrap_or_default();
-            match sysroute::start_dns_skip_refresh(&self.tag, tun_if_index, &dns_servers) {
-                Ok(refresh) => *self.dns_skip_refresh.lock() = refresh,
-                Err(e) => crate::TUN_LOG.warn(format!(
-                    "[tun] unable to start TUN-only DNS skip refresh (initial set remains): {e}"
-                )),
+            let dns_skip_generation = applied.as_ref().and_then(|a| a.dns_skip_generation);
+            drop(applied);
+            if let Some(generation) = dns_skip_generation {
+                match sysroute::start_dns_skip_refresh(
+                    &self.system_owner(),
+                    generation,
+                    &self.tag,
+                    tun_if_index,
+                    &dns_servers,
+                ) {
+                    Ok(refresh) => *self.dns_skip_refresh.lock() = refresh,
+                    Err(e) => crate::TUN_LOG.warn(format!(
+                        "[tun] unable to start TUN-only DNS skip refresh (initial set remains): {e}"
+                    )),
+                }
             }
         }
 
@@ -614,6 +640,22 @@ impl InboundHandler for TunInboundHandler {
                         // 阻断范围内的 DNS 服务器——逐条告警（Go tun_windows.go:326-330）。
                         let applied = self.applied_sysroute.lock();
                         sysroute::warn_dns_outside_tun(cfg, applied.as_ref(), &block);
+                        drop(applied);
+                        // Go tun_windows.go:323-326：WFP 把系统 DNS 留在 TUN 内且
+                        // updater 在场 → resolveOnOwn（Xray 自身解析绑物理出口）。
+                        if resolve_on_own_wanted(&block, self.outbound_iface_lease.lock().is_some())
+                        {
+                            let lease = xray_transport::system_dialer::enable_resolve_on_own(
+                                self.system_owner(),
+                                self.outbound_iface_policy.clone(),
+                            );
+                            crate::TUN_LOG.info(format!(
+                                "[tun] own system resolver active (resolveOnOwn generation={}) tag={}",
+                                lease.generation(),
+                                self.tag
+                            ));
+                            *self.resolve_on_own.lock() = Some(lease);
+                        }
                     },
                     Err(e) => {
                         self.fail_start(Some(&device));
@@ -784,6 +826,10 @@ impl InboundHandler for TunInboundHandler {
         // flush 路由 → 关 WFP engine → 设备下线。
         #[cfg(target_os = "windows")]
         drop(self.leak_filter.lock().take());
+        #[cfg(target_os = "windows")]
+        if let Some(lease) = self.resolve_on_own.lock().take() {
+            lease.revoke();
+        }
         if let Some(dev) = self.device.lock().take() {
             let _ = dev.close();
         }
@@ -4666,6 +4712,17 @@ mod tests {
             wfp_block_error_message("[::/0]:misconfigtun"),
             "unable to block [::/0]:misconfigtun outside the TUN (remove autoSystemWfpBlockLeak to run without)"
         );
+    }
+
+    /// resolveOnOwn 触发条件与 Go 一致：WFP 阻断系统 DNS 且有物理出口绑定。
+    #[test]
+    fn resolve_on_own_trigger_requires_system_dns_block_and_binding() {
+        let expanded = crate::wfp::expand(&["dns".into()]).expect("valid leak spec");
+        let block = crate::wfp::new_leak_filters(&expanded, true, true);
+        assert!(resolve_on_own_wanted(&block, true), "dns block + binding enables resolveOnOwn");
+        assert!(!resolve_on_own_wanted(&block, false), "no outbound updater -> no resolveOnOwn");
+        let no_dns = crate::wfp::new_leak_filters(&["icmp".into()], true, true);
+        assert!(!resolve_on_own_wanted(&no_dns, true), "non-DNS block must not enable it");
     }
 
     /// route4/route6 判定：路由计划里存在该 IP 版本的任一路由 → 该版本有路由。

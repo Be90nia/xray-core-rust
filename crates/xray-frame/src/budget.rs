@@ -41,6 +41,9 @@ pub mod inflight;
 /// 共享队列字节账本（bd es91v）：MASQUE 队列与 IPStack RX 队列同源。
 pub mod queue;
 
+/// 进程级 MemoryCoordinator：每 Instance 身份化预留账本（GH #597）。
+pub mod coordinator;
+
 pub use queue::QueueByteBudget;
 
 /// 整机 256MB 分账后 xray 的保守预算（96MB；留 24MB 给抖动/page cache）。
