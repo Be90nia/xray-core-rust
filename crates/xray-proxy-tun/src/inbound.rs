@@ -104,7 +104,7 @@ const RECV_ERROR_LIMIT: u32 = 20;
 const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// duplex 缓冲大小。
-const DUPLEX_BUF: usize = 64 * 1024;
+pub(crate) const DUPLEX_BUF: usize = 64 * 1024;
 
 /// 中继轮询间隔（ms）。
 const RELAY_POLL_MS: u64 = 5;
