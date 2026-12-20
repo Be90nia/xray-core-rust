@@ -113,9 +113,9 @@ pub type SharedPortal = Arc<dyn Portal>;
 
 use std::time::Duration;
 
-use skeleton_infra::fx::FxScope;
 use tokio::sync::watch;
 use xray_common::net::destination::Destination;
+use xray_frame::scope::ComponentScope;
 
 use crate::worker::{BridgeWorker, PortalWorker};
 
@@ -297,7 +297,7 @@ pub struct RuntimeBridge {
     stop_tx: parking_lot::Mutex<Option<watch::Sender<bool>>>,
     /// B6（bd t975）：monitor 循环唯一托管口（坑约束 5）。scope 随 Self drop
     /// 兜底 abort；协作停机仍走 stop_rx（与 Go monitorTask.Close 语义一致）。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl RuntimeBridge {
@@ -314,7 +314,7 @@ impl RuntimeBridge {
             domain: config.domain.clone(),
             workers: std::sync::Arc::new(parking_lot::Mutex::new(BridgeWorkerPool::default())),
             stop_tx: parking_lot::Mutex::new(None),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_app_reverse::bridge"),
         })
     }
 
@@ -383,33 +383,22 @@ impl Bridge for RuntimeBridge {
         let tag = self.tag.clone();
         let workers = std::sync::Arc::clone(&self.workers);
         let xudp_manager = self.xudp_manager.clone();
-        let spawned = xray_frame::compat::spawn_tracked_graceful(
-            &self.fx,
-            &xray_frame::compat::log(),
-            "reverse bridge monitor",
-            async move {
-                loop {
-                    // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
-                    if Self::monitor_step(
-                        &dispatcher,
-                        &domain,
-                        &tag,
-                        &workers,
-                        xudp_manager.clone(),
-                    )
+        let spawned = self.fx.spawn(async move {
+            loop {
+                // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
+                if Self::monitor_step(&dispatcher, &domain, &tag, &workers, xudp_manager.clone())
                     .await
                     .is_err()
-                    {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(BRIDGE_MONITOR_INTERVAL) => {}
-                        _ = wait_stop(&mut stop_rx) => break,
-                    }
+                {
+                    break;
                 }
-            },
-        );
-        if spawned.is_none() {
+                tokio::select! {
+                    _ = tokio::time::sleep(BRIDGE_MONITOR_INTERVAL) => {}
+                    _ = wait_stop(&mut stop_rx) => break,
+                }
+            }
+        });
+        if spawned.is_err() {
             *self.stop_tx.lock() = None;
             return Err(ReverseError::MonitorFailed("bridge monitor spawn rejected".into()));
         }
@@ -458,7 +447,7 @@ pub struct RuntimePortal {
     stop_tx: parking_lot::Mutex<Option<watch::Sender<bool>>>,
     /// B6（bd t975）：picker cleanup 循环唯一托管口（坑约束 5）。scope 随 Self
     /// drop 兜底 abort；协作停机仍走 stop_rx。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl RuntimePortal {
@@ -474,7 +463,7 @@ impl RuntimePortal {
             domain: config.domain.clone(),
             picker: std::sync::Arc::new(StaticMuxPicker::new()),
             stop_tx: parking_lot::Mutex::new(None),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_app_reverse::bridge"),
         })
     }
 
@@ -504,22 +493,17 @@ impl Portal for RuntimePortal {
         *guard = Some(stop_tx);
         drop(guard);
         let picker = std::sync::Arc::clone(&self.picker);
-        let spawned = xray_frame::compat::spawn_tracked_graceful(
-            &self.fx,
-            &xray_frame::compat::log(),
-            "reverse portal cleanup",
-            async move {
-                loop {
-                    // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
-                    picker.cleanup();
-                    tokio::select! {
-                        _ = tokio::time::sleep(PICKER_CLEANUP_INTERVAL) => {}
-                        _ = wait_stop(&mut stop_rx) => break,
-                    }
+        let spawned = self.fx.spawn(async move {
+            loop {
+                // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
+                picker.cleanup();
+                tokio::select! {
+                    _ = tokio::time::sleep(PICKER_CLEANUP_INTERVAL) => {}
+                    _ = wait_stop(&mut stop_rx) => break,
                 }
-            },
-        );
-        if spawned.is_none() {
+            }
+        });
+        if spawned.is_err() {
             *self.stop_tx.lock() = None;
             let _ = self.registrar.remove_handler(&self.tag);
             return Err(ReverseError::MonitorFailed("portal cleanup spawn rejected".into()));
@@ -1030,8 +1014,8 @@ mod periodic_lifecycle_tests {
         assert_eq!(registrar.count(), 1, "handler re-registered on restart");
         assert_eq!(portal.fx.counts().active, 1, "restart must not start a second cleanup loop");
 
-        let scope = Arc::downgrade(&portal.fx);
+        let scope = portal.fx.downgrade();
         drop(portal);
-        assert!(scope.upgrade().is_none(), "cleanup loop lifetime = portal object");
+        assert!(scope.spawn(async {}).is_err(), "cleanup loop lifetime = portal object");
     }
 }

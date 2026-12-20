@@ -25,8 +25,8 @@ use std::{
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use rand::{Rng, RngCore};
-use skeleton_infra::fx::FxScope;
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
+use xray_frame::scope::ComponentScope;
 
 use super::{UDP_SIZE, UdpIo, Udpmask};
 
@@ -117,7 +117,7 @@ pub struct UdpHopConn {
     /// hop 周期任务唯一托管口（坑约束 5）。scope 归 conn 独占、无 close 调用；
     /// Drop 随 conn 释放 abort（与原「存储 JoinHandle + Drop abort」等价收口）。
     #[allow(dead_code)]
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl UdpHopConn {
@@ -137,27 +137,19 @@ impl UdpHopConn {
             remote_ports: cfg.remote_ports.clone(),
         });
         // 仅在确有跳变维度时起周期任务；remoteOnce-only 时 Go 的 ticker 空转，此处直接省略。
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("xray_transport::finalmask::udphop");
         if shared.local || shared.remote {
             let s = Arc::clone(&shared);
-            // 拒发（bd 4l6c6）：计数 + 留痕；hop 未起时连接退化为静态目标（不 panic）。
-            let _ = xray_frame::compat::spawn_tracked_graceful(
-                &fx,
-                &crate::LOG,
-                "udphop hop loop",
-                async move {
-                    loop {
-                        // Go RandBetween(from>to 时交换)；校验保证 >=5，.max(0) 防 i64 负值转 u64。
-                        let (lo, hi) = (
-                            s.interval_min.min(s.interval_max),
-                            s.interval_max.max(s.interval_min),
-                        );
-                        let secs = rand::rng().random_range(lo..=hi).max(0);
-                        tokio::time::sleep(Duration::from_secs(secs as u64)).await;
-                        hop_once_shared(&s).await;
-                    }
-                },
-            );
+            let _ = fx.spawn(async move {
+                loop {
+                    // Go RandBetween(from>to 时交换)；校验保证 >=5，.max(0) 防 i64 负值转 u64。
+                    let (lo, hi) =
+                        (s.interval_min.min(s.interval_max), s.interval_max.max(s.interval_min));
+                    let secs = rand::rng().random_range(lo..=hi).max(0);
+                    tokio::time::sleep(Duration::from_secs(secs as u64)).await;
+                    hop_once_shared(&s).await;
+                }
+            });
         }
         Self { shared, rx: tokio::sync::Mutex::new(rx), fx }
     }

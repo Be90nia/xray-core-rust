@@ -18,11 +18,13 @@
 use std::{future::Future, io, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 
 use hickory_proto::rr::RecordType;
-use skeleton_infra::fx::FxScope;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::rustls::ClientConfig;
 use xray_common::net::{destination::Destination, port::Port};
-use xray_frame::deadline::{Budget, BudgetDeadline};
+use xray_frame::{
+    deadline::{Budget, BudgetDeadline},
+    scope::ComponentScope,
+};
 use xray_tls::utls::client as tls_client;
 
 use crate::{
@@ -367,7 +369,7 @@ impl Server for Arc<DotNameServer> {
         self.cache.serve_stale
     }
 
-    fn start_managed_tasks(&self, fx: &Arc<FxScope>) {
+    fn start_managed_tasks(&self, fx: &ComponentScope) {
         self.cache.start_managed(fx, crate::cache_controller::CLEANUP_INTERVAL);
     }
 

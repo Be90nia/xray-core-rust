@@ -32,7 +32,6 @@ use std::{
     time::Duration,
 };
 
-use skeleton_infra::fx::FxScope;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
@@ -79,7 +78,7 @@ pub struct YamuxBridge {
     /// Self drop 兜底 abort；协作收尾仍走 open_tx 关闭（驱动见 None 自退）。
     // fx 仅经 drop glue 生效（JoinSet 兜底 abort），无显式读点。
     #[allow(dead_code)]
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl YamuxBridge {
@@ -95,15 +94,10 @@ impl YamuxBridge {
         let conn =
             yamux::Connection::new(tcp.compat(), yamux::Config::default(), yamux::Mode::Client);
         let (open_tx, open_rx) = mpsc::channel(64);
-        let fx = Arc::new(FxScope::new());
-        let Some(_driver) = xray_frame::compat::spawn_tracked_graceful(
-            &fx,
-            &xray_frame::compat::log(),
-            "reverse yamux driver",
-            drive_bridge(conn, open_rx),
-        ) else {
+        let fx = ComponentScope::new("xray_app_reverse::yamux-bridge");
+        if fx.spawn(drive_bridge(conn, open_rx)).is_err() {
             return Err(io::Error::other("yamux bridge driver spawn rejected"));
-        };
+        }
         Ok(Self { open_tx, fx })
     }
 
@@ -281,7 +275,7 @@ where
     // 随在途数，无双份账本）。子流**不在**本 scope：每 carrier 另立一本账
     // （见 `drive_portal`），否则单条 carrier 结束只 drop 克隆、其子流泄漏到
     // 进程级 scope（GH #718）。
-    let fx = Arc::new(FxScope::new());
+    let fx = ComponentScope::new("xray_app_reverse::portal-accept");
     let carriers: Arc<std::sync::Mutex<Vec<Arc<ComponentScope>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut backoff = PortalAcceptBackoff::new();
@@ -319,30 +313,22 @@ where
         let carrier_list = Arc::clone(&carriers);
         // 内部 scope 无 close 调用：闸关不可达，拒发走 spawn_reaping 的 panic
         // 上报口径；任务寿命 = bridge TCP 连接，随 loop 结束显式关停。
-        let _ = xray_frame::compat::spawn_reaping(
-            &fx,
-            &xray_frame::compat::log(),
-            "portal bridge session",
-            async move {
-                tracing::debug!(peer = %peer, "portal bridge connected");
-                let conn = yamux::Connection::new(
-                    tcp.compat(),
-                    yamux::Config::default(),
-                    yamux::Mode::Server,
-                );
-                // 每 carrier 一本账（ADR-0004 §2.2 Q5 单账本）：owner 恒为本会话
-                // 任务，子流决定不了它的寿命；登记进 carriers 供 portal 级停机
-                // 显式排空（不只靠 Drop，GH #718）。
-                let scope = Arc::new(ComponentScope::new(format!("reverse portal {peer}")));
-                carrier_list.lock().unwrap().push(Arc::clone(&scope));
-                drive_portal(conn, cb, scope.as_ref(), Some(&carrier_list)).await;
-                tracing::debug!(peer = %peer, "portal bridge session done");
-            },
-        );
+        let _ = fx.spawn(async move {
+            tracing::debug!(peer = %peer, "portal bridge connected");
+            let conn =
+                yamux::Connection::new(tcp.compat(), yamux::Config::default(), yamux::Mode::Server);
+            // 每 carrier 一本账（ADR-0004 §2.2 Q5 单账本）：owner 恒为本会话
+            // 任务，子流决定不了它的寿命；登记进 carriers 供 portal 级停机
+            // 显式排空（不只靠 Drop，GH #718）。
+            let scope = Arc::new(ComponentScope::new(format!("reverse portal {peer}")));
+            carrier_list.lock().unwrap().push(Arc::clone(&scope));
+            drive_portal(conn, cb, scope.as_ref(), Some(&carrier_list)).await;
+            tracing::debug!(peer = %peer, "portal bridge session done");
+        });
     }
     // portal 级停机：先关闸+等 bridge session（超时 abort 兜底），再显式排空
     // 每条 carrier 的子流账本（不再把「子流取消」只压在 Drop 上）。
-    let report = fx.shutdown_timeout(CARRIER_DRAIN_TIMEOUT).await;
+    let report = fx.drain(CARRIER_DRAIN_TIMEOUT).await;
     if report.timed_out > 0 {
         tracing::warn!(
             unfinished = report.timed_out,

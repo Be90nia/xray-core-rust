@@ -17,7 +17,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use skeleton_infra::fx::FxScope;
 use tokio::{
     sync::{Mutex, watch},
     time::Duration,
@@ -32,6 +31,7 @@ use xray_buf::{
     writer::BufferedWriter,
 };
 use xray_common::net::{destination::Destination, network::Network};
+use xray_frame::scope::ComponentScope;
 
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, SessionStatus},
@@ -239,7 +239,7 @@ pub struct IncrementalWorkerPicker {
     cleanup_started: AtomicBool,
     /// B6（bd t975）：清理 task 唯一托管口（坑约束 5）。scope 随 picker drop
     /// 兜底 abort；task 本身持 `Weak`，正常路径先于 scope 退出。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl IncrementalWorkerPicker {
@@ -249,7 +249,7 @@ impl IncrementalWorkerPicker {
             factory,
             workers: Arc::new(Mutex::new(Vec::new())),
             cleanup_started: AtomicBool::new(false),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_mux::picker"),
         }
     }
 
@@ -330,11 +330,9 @@ impl IncrementalWorkerPicker {
     fn spawn_cleanup_task(&self) {
         let workers = Arc::downgrade(&self.workers);
         // 拒发（bd 4l6c6）：计数 + 留痕；未起任务则复位标记供后续重试。
-        if xray_frame::compat::spawn_tracked_graceful(
-            &self.fx,
-            &xray_frame::compat::log(),
-            "mux picker cleanup",
-            async move {
+        if self
+            .fx
+            .spawn(async move {
                 loop {
                     tokio::time::sleep(PICKER_CLEANUP_INTERVAL).await;
                     let Some(workers) = workers.upgrade() else {
@@ -349,9 +347,8 @@ impl IncrementalWorkerPicker {
                         debug!("periodic cleanup removed {removed} closed workers");
                     }
                 }
-            },
-        )
-        .is_none()
+            })
+            .is_err()
         {
             self.cleanup_started.store(false, Ordering::Relaxed);
         }
@@ -393,7 +390,7 @@ pub struct ClientWorker {
     lanes: Arc<LaneGate>,
     /// B6（bd t975）：monitor 管理任务唯一托管口（坑约束 5）。scope 随 worker
     /// drop 兜底 abort；读循环（fetch_output/fetch_input）为数据面泵热路径豁免。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl ClientWorker {
@@ -411,7 +408,7 @@ impl ClientWorker {
             strategy,
             link_writer: Arc::new(Mutex::new(Some(link.writer))),
             lanes: Arc::new(LaneGate::default()),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_mux::client-worker"),
         });
 
         let w = Arc::clone(&worker);
@@ -420,7 +417,7 @@ impl ClientWorker {
         // 本就等于 carrier 连接（读循环 EOF 自终）。
         // 拒发（bd 4l6c6）：计数 + 留痕；未起读循环的 worker 直接关闭（不悬挂）。
         if xray_frame::compat::spawn_detached_graceful(
-            &worker.fx,
+            worker.fx.fx_scope(),
             &xray_frame::compat::log(),
             "mux fetch_output",
             async move { w.fetch_output(BufferedReader::new(link.reader)).await },
@@ -433,14 +430,7 @@ impl ClientWorker {
 
         let w = Arc::clone(&worker);
         // 拒发（bd 4l6c6）：计数 + 留痕；监视未起则关闭 worker（无空闲回收悬挂）。
-        if xray_frame::compat::spawn_tracked_graceful(
-            &worker.fx,
-            &xray_frame::compat::log(),
-            "mux worker monitor",
-            async move { w.monitor().await },
-        )
-        .is_none()
-        {
+        if worker.fx.spawn(async move { w.monitor().await }).is_err() {
             worker.close();
         }
 
@@ -673,7 +663,7 @@ impl ClientWorker {
         // 托管记账会让条目随会话数在 worker scope 内滞留（上游无 drain）。
         // 拒发（bd 4l6c6）：计数 + 留痕；上行泵未起则关闭已装会话（不悬挂）。
         if xray_frame::compat::spawn_detached_graceful(
-            &self.fx,
+            self.fx.fx_scope(),
             &xray_frame::compat::log(),
             "mux fetch_input",
             async move {
@@ -1071,7 +1061,7 @@ pub struct DialingWorkerFactory {
     /// 底层 outbound（carrier 建立者）
     underlying: UnderlyingSlot,
     /// B6（bd t975）：carrier 结束监视任务唯一托管口（坑约束 5）。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl DialingWorkerFactory {
@@ -1083,14 +1073,14 @@ impl DialingWorkerFactory {
         Self {
             strategy,
             underlying: Arc::new(parking_lot::RwLock::new(Some(underlying))),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("xray_mux::dialing-factory"),
         }
     }
 
     /// 以共享槽创建（延迟注入底层 handler，注册流程 Phase 2 用）。
     #[must_use]
     pub fn with_slot(underlying: UnderlyingSlot, strategy: ClientStrategy) -> Self {
-        Self { strategy, underlying, fx: Arc::new(FxScope::new()) }
+        Self { strategy, underlying, fx: ComponentScope::new("xray_mux::dialing-factory") }
     }
 }
 
@@ -1126,11 +1116,9 @@ impl ClientWorkerFactory for DialingWorkerFactory {
         // 拒发（bd 4l6c6）：计数 + 留痕；carrier 任务未起则关闭 worker 并断管道。
         let uplink_writer_task = uplink_writer.clone();
         let downlink_writer_task = downlink_writer.clone();
-        if xray_frame::compat::spawn_reaping_graceful(
-            &self.fx,
-            &xray_frame::compat::log(),
-            "mux carrier",
-            async move {
+        if self
+            .fx
+            .spawn(async move {
                 let done = w.done_rx();
                 tokio::select! {
                     // carrier 结束（underlying.dispatch 返回）→ Go client.go:164 c.Close()
@@ -1141,9 +1129,8 @@ impl ClientWorkerFactory for DialingWorkerFactory {
                 w.close();
                 uplink_writer_task.interrupt();
                 downlink_writer_task.interrupt();
-            },
-        )
-        .is_none()
+            })
+            .is_err()
         {
             worker.close();
             uplink_writer.interrupt();

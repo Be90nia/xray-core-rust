@@ -23,8 +23,8 @@ use std::{
 
 use async_trait::async_trait;
 use rand::RngCore;
-use skeleton_infra::fx::FxScope;
 use tokio::sync::{Mutex, mpsc};
+use xray_frame::scope::ComponentScope;
 
 use super::{
     Config, ResolverKind, UdpIo,
@@ -81,7 +81,7 @@ pub(crate) struct XdnsConnClient {
     // fx 仅经 drop glue 生效（JoinSet 兜底 abort），生产无显式读点——同
     // server.rs / uot/TcpWorker 先例。
     #[allow(dead_code)]
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl XdnsConnClient {
@@ -168,7 +168,7 @@ impl XdnsConnClient {
         let (read_tx, read_rx) = mpsc::channel::<Packet>(1);
 
         let closed = Arc::new(AtomicBool::new(false));
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("xray_transport::finalmask::xdns-client");
 
         let this = Self { closed: closed.clone(), write_tx, read_rx: Mutex::new(read_rx), fx };
 
@@ -179,39 +179,30 @@ impl XdnsConnClient {
         // doh.rs 内部 spawn（本层拿不到句柄），随 `state` drop ⇒ `DohResolver.tx`
         // drop ⇒ worker `rx.recv()` 返 None 级联退出（探针 `after_drop == base`
         // 实测覆盖该闭环）。
-        if xray_frame::compat::spawn_tracked_graceful(
-            &this.fx,
-            &crate::LOG,
-            "xdns client recv",
-            recv_loop(
+        if this
+            .fx
+            .spawn(recv_loop(
                 state.clone(),
                 inner.clone(),
                 closed.clone(),
                 read_tx.clone(),
                 poll_tx.clone(),
-            ),
-        )
-        .is_none()
+            ))
+            .is_err()
         {
             return Err(io::Error::other("xdns client recv spawn rejected"));
         }
-        if xray_frame::compat::spawn_tracked_graceful(
-            &this.fx,
-            &crate::LOG,
-            "xdns client doh recv",
-            doh_recv_loop(state.clone(), doh_rx, read_tx, poll_tx, closed.clone()),
-        )
-        .is_none()
+        if this
+            .fx
+            .spawn(doh_recv_loop(state.clone(), doh_rx, read_tx, poll_tx, closed.clone()))
+            .is_err()
         {
             return Err(io::Error::other("xdns client doh recv spawn rejected"));
         }
-        if xray_frame::compat::spawn_tracked_graceful(
-            &this.fx,
-            &crate::LOG,
-            "xdns client send",
-            send_loop(state.clone(), inner, closed.clone(), write_rx, poll_rx),
-        )
-        .is_none()
+        if this
+            .fx
+            .spawn(send_loop(state.clone(), inner, closed.clone(), write_rx, poll_rx))
+            .is_err()
         {
             return Err(io::Error::other("xdns client send spawn rejected"));
         }

@@ -24,9 +24,9 @@ use std::{
 use bytes::Bytes;
 use h2::{client, server};
 use http::Request;
-use skeleton_infra::fx::FxScope;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use xray_common::net::destination::Destination;
+use xray_frame::scope::ComponentScope;
 #[cfg(unix)]
 use xray_transport::sockopt::SocketOptions;
 use xray_transport::{
@@ -910,58 +910,46 @@ async fn listen_inner(
     // GH #700 / 坑约束 5：accept 循环 + 意外退出监控归 FxScope 托管（照
     // TcpHubListener 形态）——协作停机走 close watch，句柄 drop 时 JoinSet 兜底
     // abort；socket 只归循环所有 ⇒ 循环终止即端口释放。
-    let fx = Arc::new(FxScope::new());
-    let Some(loop_task) = xray_frame::compat::spawn_tracked_graceful(
-        &fx,
-        &crate::LOG,
-        "grpc accept loop",
-        async move {
-            loop {
-                let accept_fut = accept_grpc_conn(&source, &tcpmask);
-                tokio::pin!(accept_fut);
-                let accepted = tokio::select! {
-                    result = &mut accept_fut => result,
-                    // lfrg③：close 即时唤醒（无新连接时也必须生效）。
-                    _ = wait_closed(&mut accept_close) => break,
-                };
-                let Some((stream, peer)) = accepted else {
-                    continue;
-                };
-                let h = handler.clone();
-                let tls = tls_cfg.clone();
-                let ep = expected_path.clone();
-                let mm = multi_mode;
-                let tr = trusted_for_task.clone();
-                let mut conn_close = close_rx.clone();
-                tokio::spawn(async move {
-                    serve_grpc_conn(
-                        stream,
-                        h,
-                        tls,
-                        ep,
-                        mm,
-                        peer,
-                        tr,
-                        ka_time,
-                        ka_timeout,
-                        keepalive_enabled,
-                        &mut conn_close,
-                    )
-                    .await;
-                });
-            }
-        },
-    ) else {
+    let fx = ComponentScope::new("xray_transport_grpc::listener");
+    let Ok(loop_task) = fx.spawn(async move {
+        loop {
+            let accept_fut = accept_grpc_conn(&source, &tcpmask);
+            tokio::pin!(accept_fut);
+            let accepted = tokio::select! {
+                result = &mut accept_fut => result,
+                // lfrg③：close 即时唤醒（无新连接时也必须生效）。
+                _ = wait_closed(&mut accept_close) => break,
+            };
+            let Some((stream, peer)) = accepted else {
+                continue;
+            };
+            let h = handler.clone();
+            let tls = tls_cfg.clone();
+            let ep = expected_path.clone();
+            let mm = multi_mode;
+            let tr = trusted_for_task.clone();
+            let mut conn_close = close_rx.clone();
+            tokio::spawn(async move {
+                serve_grpc_conn(
+                    stream,
+                    h,
+                    tls,
+                    ep,
+                    mm,
+                    peer,
+                    tr,
+                    ka_time,
+                    ka_timeout,
+                    keepalive_enabled,
+                    &mut conn_close,
+                )
+                .await;
+            });
+        }
+    }) else {
         return Err(io::Error::other("grpc accept loop spawn rejected"));
     };
-    if xray_frame::compat::spawn_tracked_graceful(
-        &fx,
-        &crate::LOG,
-        "grpc supervise",
-        supervise_accept_loop("grpc", local.to_string(), loop_task.join()),
-    )
-    .is_none()
-    {
+    if fx.spawn(supervise_accept_loop("grpc", local.to_string(), loop_task.join())).is_err() {
         return Err(io::Error::other("grpc supervise spawn rejected"));
     }
     Ok(GrpcListener { local, close: close_tx, fx })
@@ -1144,58 +1132,46 @@ pub async fn listen_unix(
     let (close_tx, close_rx) = tokio::sync::watch::channel(false);
     let mut accept_close = close_rx.clone();
     // GH #700 / 坑约束 5：与 TCP 分支同一托管形态（协作停机走 close watch）。
-    let fx = Arc::new(FxScope::new());
-    let Some(loop_task) = xray_frame::compat::spawn_tracked_graceful(
-        &fx,
-        &crate::LOG,
-        "grpc accept loop",
-        async move {
-            loop {
-                let accept_fut = accept_grpc_conn(&source, &tcpmask);
-                tokio::pin!(accept_fut);
-                let accepted = tokio::select! {
-                    result = &mut accept_fut => result,
-                    // lfrg③：close 即时唤醒（同 TCP 分支注释）。
-                    _ = wait_closed(&mut accept_close) => break,
-                };
-                let Some((stream, peer)) = accepted else {
-                    continue;
-                };
-                let h = handler.clone();
-                let tls = tls_cfg.clone();
-                let ep = expected_path.clone();
-                let mm = multi_mode;
-                let tr = trusted_for_task.clone();
-                let mut conn_close = close_rx.clone();
-                tokio::spawn(async move {
-                    serve_grpc_conn(
-                        stream,
-                        h,
-                        tls,
-                        ep,
-                        mm,
-                        peer,
-                        tr,
-                        ka_time,
-                        ka_timeout,
-                        keepalive_enabled,
-                        &mut conn_close,
-                    )
-                    .await;
-                });
-            }
-        },
-    ) else {
+    let fx = ComponentScope::new("xray_transport_grpc::listener");
+    let Ok(loop_task) = fx.spawn(async move {
+        loop {
+            let accept_fut = accept_grpc_conn(&source, &tcpmask);
+            tokio::pin!(accept_fut);
+            let accepted = tokio::select! {
+                result = &mut accept_fut => result,
+                // lfrg③：close 即时唤醒（同 TCP 分支注释）。
+                _ = wait_closed(&mut accept_close) => break,
+            };
+            let Some((stream, peer)) = accepted else {
+                continue;
+            };
+            let h = handler.clone();
+            let tls = tls_cfg.clone();
+            let ep = expected_path.clone();
+            let mm = multi_mode;
+            let tr = trusted_for_task.clone();
+            let mut conn_close = close_rx.clone();
+            tokio::spawn(async move {
+                serve_grpc_conn(
+                    stream,
+                    h,
+                    tls,
+                    ep,
+                    mm,
+                    peer,
+                    tr,
+                    ka_time,
+                    ka_timeout,
+                    keepalive_enabled,
+                    &mut conn_close,
+                )
+                .await;
+            });
+        }
+    }) else {
         return Err(io::Error::other("grpc unix accept loop spawn rejected"));
     };
-    if xray_frame::compat::spawn_tracked_graceful(
-        &fx,
-        &crate::LOG,
-        "grpc supervise",
-        supervise_accept_loop("grpc", local.to_string(), loop_task.join()),
-    )
-    .is_none()
-    {
+    if fx.spawn(supervise_accept_loop("grpc", local.to_string(), loop_task.join())).is_err() {
         return Err(io::Error::other("grpc unix supervise spawn rejected"));
     }
     Ok(Box::new(GrpcListener { local, close: close_tx, fx }))
@@ -1633,7 +1609,7 @@ struct GrpcListener {
     /// `close` watch；句柄 drop 时 FxScope 的 JoinSet 兜底 abort。生产侧只持不读
     /// （存活锚），`in_flight` 读回面仅回归测试使用。
     #[cfg_attr(not(test), allow(dead_code))]
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl xray_transport::listener_registry::TransportListener for GrpcListener {
@@ -2223,7 +2199,7 @@ mod tests {
         // 与同文件其它 close 轮询断言同取 5s（CI 满载下的调度余量）。
         const LIMIT: Duration = Duration::from_secs(5);
 
-        async fn wait_idle(fx: &FxScope, what: &str) {
+        async fn wait_idle(fx: &ComponentScope, what: &str) {
             let deadline = tokio::time::Instant::now() + LIMIT;
             while fx.in_flight() != 0 {
                 assert!(tokio::time::Instant::now() < deadline, "{what} survived close");

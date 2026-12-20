@@ -10,8 +10,8 @@
 
 use std::{future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 
-use skeleton_infra::fx::FxScope;
 use xray_common::net::address::Address;
+use xray_frame::scope::ComponentScope;
 use xray_tls::utls;
 
 use crate::{
@@ -48,7 +48,7 @@ pub trait Server: Send + Sync {
     /// 启动期注册托管后台任务（P1-11）：唯一合法 spawn 时机 = 实例 start；
     /// 配置期零 spawn。默认无后台任务；缓存型 nameserver 覆写（cleanup →
     /// `CacheController::start_managed` → 实例 `FxScope` 托管）。
-    fn start_managed_tasks(&self, _fx: &Arc<FxScope>) {}
+    fn start_managed_tasks(&self, _fx: &ComponentScope) {}
 
     /// GH #267：FakeDNS 引擎槽（仅 fakedns nameserver 返回 Some）。装配层据此
     /// 发现「本 DNS 服务需要实例级 FakeDNSEngine」并做依赖校验 + 绑定。

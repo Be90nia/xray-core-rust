@@ -535,7 +535,7 @@ async fn b4_doh_ns_blackhole_upper_bound_is_one_timeout() {
     ));
     // DoH 的 `query_once` 要求 cache 已附着 fx scope（生产由 `DnsService::start()`
     // → `Server::start_managed_tasks` 注单）。探针走同一注单面。
-    let fx = std::sync::Arc::new(skeleton_infra::fx::FxScope::new());
+    let fx = xray_frame::scope::ComponentScope::new("dns-probe-test");
     ns.start_managed_tasks(&fx);
     let client = client_for(Box::new(ns) as Box<dyn Server>, PROBE_TIMEOUT_MS);
 
@@ -560,7 +560,7 @@ async fn b4_doh_ns_blackhole_upper_bound_is_one_timeout() {
         elapsed < Duration::from_millis(PROBE_TIMEOUT_MS * 2),
         "DoH 黑洞查询应 <2×timeout（单查询共享 deadline），实测 {elapsed:?}"
     );
-    let _ = fx.shutdown().await;
+    let _ = fx.drain(Duration::from_secs(5)).await;
 }
 
 /// B-4b：DoH **会话复用**（bd yzhb4）——同一 NS 连续 N 次查询只建 1 条连接。
@@ -578,7 +578,7 @@ async fn b4b_doh_ns_reuses_session_across_queries() {
         spawn_counting_h2c_doh_server("reuse.test.", vec![Ipv4Addr::new(10, 1, 2, 3)], 60, false)
             .await;
     let ns = h2c_doh_ns(addr, "probe-doh-reuse");
-    let fx = std::sync::Arc::new(skeleton_infra::fx::FxScope::new());
+    let fx = xray_frame::scope::ComponentScope::new("dns-probe-test");
     ns.start_managed_tasks(&fx);
     let client = client_for(Box::new(ns) as Box<dyn Server>, DEFAULT_QUERY_TIMEOUT_MS);
 
@@ -602,7 +602,7 @@ async fn b4b_doh_ns_reuses_session_across_queries() {
     );
     assert_eq!(ok, N, "N 次查询必须全部成功（ok={ok}/{N}）");
     assert!(accepts <= 2, "3 次查询 accept 应 ≤2（复用生效），实测 {accepts}");
-    let _ = fx.shutdown().await;
+    let _ = fx.drain(Duration::from_secs(5)).await;
 }
 
 /// B-4c：会话失效可重建——对端关连接后，下一次查询自动新建连接并成功（bd yzhb4）。
@@ -615,7 +615,7 @@ async fn b4c_doh_session_rebuilds_after_peer_close() {
         spawn_counting_h2c_doh_server("rebuild.test.", vec![Ipv4Addr::new(10, 4, 5, 6)], 60, true)
             .await;
     let ns = h2c_doh_ns(addr, "probe-doh-rebuild");
-    let fx = std::sync::Arc::new(skeleton_infra::fx::FxScope::new());
+    let fx = xray_frame::scope::ComponentScope::new("dns-probe-test");
     ns.start_managed_tasks(&fx);
     let client = client_for(Box::new(ns) as Box<dyn Server>, DEFAULT_QUERY_TIMEOUT_MS);
 
@@ -635,7 +635,7 @@ async fn b4c_doh_session_rebuilds_after_peer_close() {
     assert!(r1.is_ok(), "首次查询必须成功: {:?}", r1.err());
     assert!(r2.is_ok(), "会话失效后查询必须成功（自动重建）: {:?}", r2.err());
     assert_eq!(accepts, 2, "第 2 次查询必须新建一条连接（rebuild）");
-    let _ = fx.shutdown().await;
+    let _ = fx.drain(Duration::from_secs(5)).await;
 }
 
 /// B-5：DoQ NS 黑洞上界（QUIC 握手共享整条查询 deadline）。

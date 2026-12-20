@@ -10,9 +10,9 @@
 
 use std::sync::Arc;
 
-use skeleton_infra::fx::FxScope;
 use xray_app_dispatcher::{DispatchHandler, default::SimpleOhm};
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
+use xray_frame::scope::ComponentScope;
 use xray_mux::{
     client::{ClientWorker, Link as MuxLink},
     session::ClientStrategy,
@@ -118,7 +118,7 @@ pub struct PortalOutbound {
     domain: String,
     /// B6（bd t975）：client dispatch 后台任务唯一托管口（坑约束 5）。scope 随
     /// Self drop 兜底 abort（RuntimePortal::close 摘除注册即回收）。
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
 }
 
 impl PortalOutbound {
@@ -128,7 +128,7 @@ impl PortalOutbound {
         picker: Arc<StaticMuxPicker<Arc<PortalWorker>>>,
         domain: String,
     ) -> Self {
-        Self { tag, picker, domain, fx: Arc::new(FxScope::new()) }
+        Self { tag, picker, domain, fx: ComponentScope::new("xray_app_reverse::portal") }
     }
 
     /// 对应 Go `Portal.HandleConnection`（portal.go:67-101）。
@@ -188,23 +188,17 @@ impl PortalOutbound {
 
         // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
         let session_for_cleanup = Arc::clone(&session);
-        let spawned = xray_frame::compat::spawn_reaping_graceful(
-            &self.fx,
-            &xray_frame::compat::log(),
-            "reverse portal conn",
-            async move {
-                if !worker.client().dispatch_on_session(session, &d, mux_link, None, inbound).await
-                {
-                    // 会话已分配但 link 装不进去（carrier 在占位与安装之间死亡）：
-                    // 本连接只能丢弃，但必须可观测（旧实现丢弃 bool 静默丢连接）。
-                    tracing::warn!(
-                        target: "xray_app_reverse",
-                        "reverse portal: mux session install failed, connection dropped"
-                    );
-                }
-            },
-        );
-        if spawned.is_none() {
+        let spawned = self.fx.spawn(async move {
+            if !worker.client().dispatch_on_session(session, &d, mux_link, None, inbound).await {
+                // 会话已分配但 link 装不进去（carrier 在占位与安装之间死亡）：
+                // 本连接只能丢弃，但必须可观测（旧实现丢弃 bool 静默丢连接）。
+                tracing::warn!(
+                    target: "xray_app_reverse",
+                    "reverse portal: mux session install failed, connection dropped"
+                );
+            }
+        });
+        if spawned.is_err() {
             session_for_cleanup.close().await;
             return Err(ReverseError::PortalDispatchFailed(
                 "portal connection spawn rejected".into(),
@@ -269,7 +263,7 @@ impl DispatchHandler for PortalOutbound {
         let tag = self.tag.clone();
         let picker = Arc::clone(&self.picker);
         let domain = self.domain.clone();
-        let fx = Arc::clone(&self.fx);
+        let fx = self.fx.clone();
         let dest = dest.clone();
         Box::pin(async move {
             let outbound = PortalOutbound { tag, picker, domain, fx };
