@@ -67,23 +67,36 @@ impl TcpHubListener {
         let inner = DefaultListener::bind(addr, sockopt.clone()).await?;
         let local = inner.local_addr()?;
         let close_notify = Arc::new(Notify::new());
-        // B6（bd 39hko 切片1）：任务托管收口（坑约束 5）；闸关不可达，expect 只防
-        // 编程错误（realm/conn.rs 同形）。
+        // B6（bd 39hko 切片1）：任务托管收口（坑约束 5）；拒发（bd 4l6c6）
+        // 计数 + 留痕后返回 Err（fx drop 兜底 abort 已起任务、释放监听）。
         let fx = Arc::new(FxScope::new());
-        let loop_task = fx
-            .spawn_tracked(keep_accepting(
+        let Some(loop_task) = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &crate::LOG,
+            "tcp hub accept",
+            keep_accepting(
                 inner,
                 local,
                 add_conn,
                 auth,
                 tcpmask_manager,
                 Arc::clone(&close_notify),
-            ))
-            .expect("internal FxScope is never closed");
+            ),
+        ) else {
+            return Err(io::Error::other("tcp hub accept loop spawn rejected"));
+        };
         // 意外退出监控：循环只应经 close_notify 分支退出；panic 会静默杀掉
         // 监听（端口不再 listen 而进程存活），error! 兜底发声。
-        fx.spawn_tracked(supervise_accept_loop("tcp", local.to_string(), loop_task.join()))
-            .expect("internal FxScope is never closed");
+        if xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &crate::LOG,
+            "tcp hub supervise",
+            supervise_accept_loop("tcp", local.to_string(), loop_task.join()),
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("tcp hub supervise spawn rejected"));
+        }
         Ok(Self { local, close_notify, fx })
     }
 }
@@ -267,17 +280,25 @@ impl TcpUnixHubListener {
         let inner = crate::system_listener::UnixListener::bind(path, sockopt.clone()).await?;
         let close_notify = Arc::new(Notify::new());
         let fx = Arc::new(FxScope::new());
-        let loop_task = fx
-            .spawn_tracked(keep_accepting_unix(
-                inner,
-                path.to_string(),
-                add_conn,
-                Arc::clone(&close_notify),
-            ))
-            .expect("internal FxScope is never closed");
+        let Some(loop_task) = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &crate::LOG,
+            "tcp-unix hub accept",
+            keep_accepting_unix(inner, path.to_string(), add_conn, Arc::clone(&close_notify)),
+        ) else {
+            return Err(io::Error::other("tcp-unix hub accept loop spawn rejected"));
+        };
         // 意外退出监控（同 tcp 循环）：panic 静默杀监听——error! 兜底发声。
-        fx.spawn_tracked(supervise_accept_loop("tcp-unix", path.to_string(), loop_task.join()))
-            .expect("internal FxScope is never closed");
+        if xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &crate::LOG,
+            "tcp-unix hub supervise",
+            supervise_accept_loop("tcp-unix", path.to_string(), loop_task.join()),
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("tcp-unix hub supervise spawn rejected"));
+        }
         Ok(Self { close_notify, fx })
     }
 }

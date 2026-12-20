@@ -141,7 +141,7 @@ impl UdpRelay {
             *s.last_refresh.lock() = xray_frame::compat::clock().now_instant();
             return Ok(Arc::clone(&s.sock));
         }
-        let (reader, timer) = spawn_session(
+        let Some((reader, timer)) = spawn_session(
             Arc::clone(&sock),
             dest,
             resp_tx,
@@ -149,7 +149,9 @@ impl UdpRelay {
             self.idle_timeout,
             Arc::clone(&last_refresh),
             &self.fx,
-        );
+        ) else {
+            return Err(std::io::Error::other("udp relay session timer spawn rejected"));
+        };
         sessions.insert(dest, Session { sock: Arc::clone(&sock), reader, timer, last_refresh });
         Ok(sock)
     }
@@ -201,7 +203,7 @@ fn spawn_session(
     idle_timeout: Duration,
     last_refresh: Arc<parking_lot::Mutex<Instant>>,
     scope: &FxScope,
-) -> (JoinHandle<()>, Spawned<()>) {
+) -> Option<(JoinHandle<()>, Spawned<()>)> {
     let last_refresh_for_reader = Arc::clone(&last_refresh);
     let sock_for_timer = Arc::clone(&sock);
 
@@ -231,11 +233,11 @@ fn spawn_session(
     // 继续睡；真超时后统一回收：升级 weak → 锁 map → 若 entry 仍是本 sock 则移除
     // + `abort reader`（reader 任务内本地 sock Arc 立即 drop，关闭 socket）。
     // `Arc::ptr_eq` 防 close→新建同名 dest 后被旧 timer 误删（移除前 ptr 比对）。
-    // 闸关不可达：scope 归 UdpRelay 独占，无 close 调用（停机走 close/timer 自回收）。
     // 每会话 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计会话数增长。
-    let timer = xray_frame::compat::spawn_reaping(
+    // 拒发（bd 4l6c6）：计数 + 留痕；timer 未起即 abort reader 并回 None（不泄漏）。
+    let Some(timer) = xray_frame::compat::spawn_reaping_graceful(
         scope,
-        &xray_frame::compat::log(),
+        &crate::LOG,
         "udp relay session timer",
         async move {
             loop {
@@ -261,10 +263,12 @@ fn spawn_session(
                 }
             }
         },
-    )
-    .expect("internal FxScope is never closed");
+    ) else {
+        reader.abort();
+        return None;
+    };
 
-    (reader, timer)
+    Some((reader, timer))
 }
 
 #[cfg(test)]

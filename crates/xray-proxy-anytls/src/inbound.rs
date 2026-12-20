@@ -143,17 +143,25 @@ impl InboundHandler for AnytlsInboundHandler {
         let tag = self.tag.clone();
 
         // spawn 一个 keep-alive 任务，持有 server 句柄直到 close 被调用
-        let accept_task = self
-            .fx
-            .spawn_tracked(async move {
+        let Some(accept_task) = xray_frame::compat::spawn_tracked_graceful(
+            &self.fx,
+            &INBOUND_LOG,
+            "anytls inbound keepalive",
+            async move {
                 // 该任务仅保持存活，实际 serve 逻辑在 MockServer 内部
                 // close 时通过 stop_tx 触发退出
                 INBOUND_LOG
                     .info(format!("anytls inbound listener started tag={tag} addr={local_addr}"));
                 // 永远等待，直到 task 被 abort
                 std::future::pending::<()>().await;
-            })
-            .expect("internal FxScope is never closed");
+            },
+        ) else {
+            self.local_port.store(0, Ordering::SeqCst);
+            let _ = server.stop().await;
+            return Err(InboundError::ListenError(
+                "anytls keepalive task spawn rejected".to_string(),
+            ));
+        };
 
         *slot = Some(InboundSlot { server, _accept_task: accept_task });
         Ok(())

@@ -316,7 +316,9 @@ impl GeckoConn {
         }
         let state = Arc::new(Mutex::new(GeckoState::default()));
         let fx = Arc::new(FxScope::new());
-        let gc_abort = spawn_gc_task(state.clone(), &fx);
+        let Some(gc_abort) = spawn_gc_task(state.clone(), &fx) else {
+            return Err(io::Error::other("gecko gc task spawn rejected"));
+        };
         Ok(Self {
             inner: raw,
             obfs,
@@ -647,21 +649,19 @@ fn gc_expired(state: &mut GeckoState, now: Instant) {
 }
 
 /// 后台 GC task：周期性扫描过期 entry（对应 Go `gcLoop`）。
-fn spawn_gc_task(state: Arc<Mutex<GeckoState>>, scope: &FxScope) -> Spawned<()> {
-    // 闸关不可达：scope 归 GeckoConn 独占，无 close 调用（abort 走 gc_abort）。
-    scope
-        .spawn_tracked(async move {
-            let mut interval = tokio::time::interval(GECKO_GC_INTERVAL);
-            // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await; // 跳过立即触发的首次
-            loop {
-                interval.tick().await;
-                let mut s = state.lock();
-                gc_expired(&mut s, xray_frame::compat::clock().now_instant());
-            }
-        })
-        .expect("internal FxScope is never closed")
+fn spawn_gc_task(state: Arc<Mutex<GeckoState>>, scope: &FxScope) -> Option<Spawned<()>> {
+    // 拒发（bd 4l6c6）：typed 消费 + 留痕计数；由调用方按未起 GC 处理。
+    xray_frame::compat::spawn_tracked_graceful(scope, &crate::LOG, "gecko gc", async move {
+        let mut interval = tokio::time::interval(GECKO_GC_INTERVAL);
+        // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await; // 跳过立即触发的首次
+        loop {
+            interval.tick().await;
+            let mut s = state.lock();
+            gc_expired(&mut s, xray_frame::compat::clock().now_instant());
+        }
+    })
 }
 
 #[cfg(test)]
@@ -950,6 +950,15 @@ mod tests {
         fn local_addr(&self) -> io::Result<SocketAddr> {
             Err(io::Error::other("mock"))
         }
+    }
+
+    /// bd 4l6c6：自持 scope 已关闭时 GC task 拒发返回 None（计数 + 留痕），不 panic。
+    #[tokio::test]
+    async fn gc_task_spawn_on_closed_scope_returns_none_without_panic() {
+        let scope = FxScope::new();
+        scope.close();
+        let state = Arc::new(Mutex::new(GeckoState::default()));
+        assert!(spawn_gc_task(state, &scope).is_none());
     }
 
     #[tokio::test]

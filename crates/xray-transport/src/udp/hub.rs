@@ -148,8 +148,8 @@ impl UdpHub {
         let (tx, rx) = mpsc::channel::<UdpPacket>(builder.capacity);
         let close_notify = Arc::new(Notify::new());
 
-        // B6（bd 39hko 切片1）：任务托管收口（坑约束 5）；闸关不可达，expect 只防
-        // 编程错误（realm/conn.rs 同形）。
+        // B6（bd 39hko 切片1）：任务托管收口（坑约束 5）；拒发（bd 4l6c6）
+        // 计数 + 留痕后返回 Err（hub/fx drop 兜底释放 socket）。
         let fx = Arc::new(FxScope::new());
         let hub = Self {
             socket: Arc::clone(&socket),
@@ -162,17 +162,25 @@ impl UdpHub {
 
         // Spawn recv 循环。
         let recv_orig_dest = hub.recv_orig_dest;
-        fx.spawn_tracked(async move {
-            match io {
-                Some(io) => {
-                    start_recv_loop_masked(&io, tx, close_notify).await;
-                },
-                None => {
-                    start_recv_loop(&socket, tx, close_notify, recv_orig_dest).await;
-                },
-            }
-        })
-        .expect("internal FxScope is never closed");
+        if xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &crate::LOG,
+            "udp hub recv loop",
+            async move {
+                match io {
+                    Some(io) => {
+                        start_recv_loop_masked(&io, tx, close_notify).await;
+                    },
+                    None => {
+                        start_recv_loop(&socket, tx, close_notify, recv_orig_dest).await;
+                    },
+                }
+            },
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("udp hub recv loop spawn rejected"));
+        }
 
         Ok(hub)
     }

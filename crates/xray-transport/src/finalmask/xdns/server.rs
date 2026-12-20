@@ -166,20 +166,47 @@ impl XdnsConnServer {
         // drop 后 recv 泵继续阻塞在 recv_from 上、持有 `Arc<dyn UdpIo>` ⇒ fd 不
         // 释放且该 socket 继续收包应答。进 JoinSet 后 `FxScope` drop ⇒ JoinSet
         // drop ⇒ abort 全组（udf 语义，实现事实），「scope 随 conn drop 兜底 abort」才成立。
-        this.fx
-            .spawn_tracked(recv_loop(state.clone(), closed.clone()))
-            .expect("internal FxScope is never closed");
-        this.fx
-            .spawn_tracked(send_loop(state.clone(), rec_rx, closed.clone()))
-            .expect("internal FxScope is never closed");
-        this.fx
-            .spawn_tracked(dr_loop(state.clone(), dr_rx, closed.clone()))
-            .expect("internal FxScope is never closed");
+        if xray_frame::compat::spawn_tracked_graceful(
+            &this.fx,
+            &crate::LOG,
+            "xdns server recv",
+            recv_loop(state.clone(), closed.clone()),
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("xdns server recv spawn rejected"));
+        }
+        if xray_frame::compat::spawn_tracked_graceful(
+            &this.fx,
+            &crate::LOG,
+            "xdns server send",
+            send_loop(state.clone(), rec_rx, closed.clone()),
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("xdns server send spawn rejected"));
+        }
+        if xray_frame::compat::spawn_tracked_graceful(
+            &this.fx,
+            &crate::LOG,
+            "xdns server dr",
+            dr_loop(state.clone(), dr_rx, closed.clone()),
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("xdns server dr spawn rejected"));
+        }
         // maintain_loop 同属托管集（长寿单条）。
-        // 闸关不可达：内部 scope 无 close 调用（分片维护管理任务随 scope 收口）。
-        this.fx
-            .spawn_tracked(maintain_loop(frag, send_mgr, closed))
-            .expect("internal FxScope is never closed");
+        if xray_frame::compat::spawn_tracked_graceful(
+            &this.fx,
+            &crate::LOG,
+            "xdns server maintain",
+            maintain_loop(frag, send_mgr, closed),
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("xdns server maintain spawn rejected"));
+        }
 
         Ok(this)
     }

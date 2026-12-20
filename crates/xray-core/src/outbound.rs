@@ -3737,7 +3737,7 @@ async fn pump_tuic_udp(
             .await
             .map_err(|e| format!("tuic udp connect: {e}"))?;
             let client = Arc::new(client);
-            client.start_heartbeat(params.options.heartbeat);
+            let _ = client.start_heartbeat(params.options.heartbeat);
             Ok::<Arc<xray_proxy_tuic::TuicClient>, String>(client)
         })
         .await?;

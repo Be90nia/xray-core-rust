@@ -414,45 +414,55 @@ impl TuicInboundHandler {
                 let accepted_task = Arc::clone(&accepted);
                 let cg = Arc::clone(&conn_gate);
                 // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-                xray_frame::compat::spawn_reaping(&fx, &INBOUND_LOG, "tuic conn", async move {
-                    // rd8yj①：QUIC 握手应用层窗——quinn idle 超时（缺省 300s）只管
-                    // 空闲期，攻击者持续发包可无限续命，故对 `incoming.await` 显式
-                    // 罩窗；取值与 QUIC transport 同源（Go QUIC 族 8s 口径）。
-                    let conn = match tokio::time::timeout(
-                        xray_transport_quic::transport::QUIC_HANDSHAKE_TIMEOUT,
-                        incoming,
-                    )
-                    .await
-                    {
-                        Ok(Ok(c)) => c,
-                        // 握手失败/超窗：Incoming drop 即静默丢弃，许可随 task 结束归还。
-                        Ok(Err(_)) | Err(_) => return,
-                    };
-                    drop(permit); // 握手完成即让位
-                    let Some(conn_permit) = cg.try_admit() else {
-                        // 满即 fail-fast 关新连接（不排队）；被拒连接不进
-                        // `handle_connection`，故不计入 `accepted_connections`。
-                        cg.record_reject("tuic");
-                        conn.close(0u32.into(), b"established connection limit reached");
-                        return;
-                    };
-                    if let Err(e) = handle_connection(
-                        conn,
-                        uuid,
-                        &pwd,
-                        dispatch,
-                        &fx_task,
-                        &budget_task,
-                        &accepted_task,
-                    )
-                    .await
-                    {
-                        INBOUND_LOG
-                            .debug(format!("tuic inbound connection error tag={t} error={e:?}"));
-                    }
-                    drop(conn_permit); // 连接任务退出 ⇒ 恰好归还 1 个已建立许可
-                })
-                .expect("internal FxScope is never closed");
+                // 拒发（bd 4l6c6）：计数 + 留痕；连接与许可随 future 丢弃回收。
+                if xray_frame::compat::spawn_reaping_graceful(
+                    &fx,
+                    &INBOUND_LOG,
+                    "tuic conn",
+                    async move {
+                        // rd8yj①：QUIC 握手应用层窗——quinn idle 超时（缺省 300s）只管
+                        // 空闲期，攻击者持续发包可无限续命，故对 `incoming.await` 显式
+                        // 罩窗；取值与 QUIC transport 同源（Go QUIC 族 8s 口径）。
+                        let conn = match tokio::time::timeout(
+                            xray_transport_quic::transport::QUIC_HANDSHAKE_TIMEOUT,
+                            incoming,
+                        )
+                        .await
+                        {
+                            Ok(Ok(c)) => c,
+                            // 握手失败/超窗：Incoming drop 即静默丢弃，许可随 task 结束归还。
+                            Ok(Err(_)) | Err(_) => return,
+                        };
+                        drop(permit); // 握手完成即让位
+                        let Some(conn_permit) = cg.try_admit() else {
+                            // 满即 fail-fast 关新连接（不排队）；被拒连接不进
+                            // `handle_connection`，故不计入 `accepted_connections`。
+                            cg.record_reject("tuic");
+                            conn.close(0u32.into(), b"established connection limit reached");
+                            return;
+                        };
+                        if let Err(e) = handle_connection(
+                            conn,
+                            uuid,
+                            &pwd,
+                            dispatch,
+                            &fx_task,
+                            &budget_task,
+                            &accepted_task,
+                        )
+                        .await
+                        {
+                            INBOUND_LOG.debug(format!(
+                                "tuic inbound connection error tag={t} error={e:?}"
+                            ));
+                        }
+                        drop(conn_permit); // 连接任务退出 ⇒ 恰好归还 1 个已建立许可
+                    },
+                )
+                .is_none()
+                {
+                    continue;
+                }
             }
         };
         // 结局经 oneshot 供装配路径区分停机/死亡。
@@ -476,8 +486,14 @@ impl TuicInboundHandler {
             // 失败属预期（接收端已随调用方丢弃）。
             let _ = exit_tx.send(exit);
         };
-        let accept_task =
-            self.fx.spawn_tracked(main_task).expect("internal FxScope is never closed");
+        let Some(accept_task) = xray_frame::compat::spawn_tracked_graceful(
+            &self.fx,
+            &INBOUND_LOG,
+            "tuic accept loop",
+            main_task,
+        ) else {
+            return Err(InboundError::ListenError("tuic accept task spawn rejected".to_string()));
+        };
 
         // 端口先于 slot 落地：`main_task_started()`（= slot 已发布）为真时 `port()`
         // 必须已有效——外部等 main_task_started 后再取 port() 连接，反序会让对方
@@ -671,15 +687,15 @@ async fn handle_bi_frame(
                     // B6（bd t975）：per-flow dispatch 任务经组件 scope 托管。
                     // 每 flow spawn 前先收割（bd 86i4h 阶段2）：条目不随流数增长。
                     let fx_flow = Arc::clone(fx);
-                    xray_frame::compat::spawn_reaping(
+                    // 拒发（bd 4l6c6）：计数 + 留痕；流随 future 丢弃回收。
+                    let _ = xray_frame::compat::spawn_reaping_graceful(
                         &fx_flow,
                         &INBOUND_LOG,
                         "tuic flow",
                         async move {
                             let _ = handler.dispatch(&dest, link).await;
                         },
-                    )
-                    .expect("internal FxScope is never closed");
+                    );
                 } else {
                     INBOUND_LOG.warn(format!("tuic inbound: unsupported addr: {addr:?}"));
                 }
@@ -691,7 +707,8 @@ async fn handle_bi_frame(
                 };
                 let fx_relay = Arc::clone(fx);
                 // 每 relay spawn 前先收割（bd 86i4h 阶段2）：条目不随流数增长。
-                xray_frame::compat::spawn_reaping(
+                // 拒发（bd 4l6c6）：计数 + 留痕；流随 future 丢弃回收。
+                let _ = xray_frame::compat::spawn_reaping_graceful(
                     &fx_relay,
                     &INBOUND_LOG,
                     "tuic relay",
@@ -701,8 +718,7 @@ async fn handle_bi_frame(
                             INBOUND_LOG.debug(format!("tuic relay {target}: {e:?}"));
                         }
                     },
-                )
-                .expect("internal FxScope is never closed");
+                );
             }
         },
         Ok((_, _, _)) => {},

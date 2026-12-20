@@ -95,9 +95,15 @@ impl YamuxBridge {
         let conn =
             yamux::Connection::new(tcp.compat(), yamux::Config::default(), yamux::Mode::Client);
         let (open_tx, open_rx) = mpsc::channel(64);
-        // 闸关不可达：内部 scope 无 close 调用（驱动随 open_tx 关闭自退）。
         let fx = Arc::new(FxScope::new());
-        fx.spawn_tracked(drive_bridge(conn, open_rx)).expect("internal FxScope is never closed");
+        let Some(_driver) = xray_frame::compat::spawn_tracked_graceful(
+            &fx,
+            &xray_frame::compat::log(),
+            "reverse yamux driver",
+            drive_bridge(conn, open_rx),
+        ) else {
+            return Err(io::Error::other("yamux bridge driver spawn rejected"));
+        };
         Ok(Self { open_tx, fx })
     }
 

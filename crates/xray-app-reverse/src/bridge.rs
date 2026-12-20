@@ -361,9 +361,11 @@ impl Bridge for RuntimeBridge {
         let domain = self.domain.clone();
         let tag = self.tag.clone();
         let workers = std::sync::Arc::clone(&self.workers);
-        // 闸关不可达：内部 scope 无 close 调用（停机走 stop_rx 协作退出）。
-        self.fx
-            .spawn_tracked(async move {
+        let spawned = xray_frame::compat::spawn_tracked_graceful(
+            &self.fx,
+            &xray_frame::compat::log(),
+            "reverse bridge monitor",
+            async move {
                 loop {
                     // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
                     if Self::monitor_step(&dispatcher, &domain, &tag, &workers).await.is_err() {
@@ -374,8 +376,12 @@ impl Bridge for RuntimeBridge {
                         _ = wait_stop(&mut stop_rx) => break,
                     }
                 }
-            })
-            .expect("internal FxScope is never closed");
+            },
+        );
+        if spawned.is_none() {
+            *self.stop_tx.lock() = None;
+            return Err(ReverseError::MonitorFailed("bridge monitor spawn rejected".into()));
+        }
         Ok(())
     }
 
@@ -467,9 +473,11 @@ impl Portal for RuntimePortal {
         *guard = Some(stop_tx);
         drop(guard);
         let picker = std::sync::Arc::clone(&self.picker);
-        // 闸关不可达：内部 scope 无 close 调用（停机走 stop_rx 协作退出）。
-        self.fx
-            .spawn_tracked(async move {
+        let spawned = xray_frame::compat::spawn_tracked_graceful(
+            &self.fx,
+            &xray_frame::compat::log(),
+            "reverse portal cleanup",
+            async move {
                 loop {
                     // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
                     picker.cleanup();
@@ -478,8 +486,13 @@ impl Portal for RuntimePortal {
                         _ = wait_stop(&mut stop_rx) => break,
                     }
                 }
-            })
-            .expect("internal FxScope is never closed");
+            },
+        );
+        if spawned.is_none() {
+            *self.stop_tx.lock() = None;
+            let _ = self.registrar.remove_handler(&self.tag);
+            return Err(ReverseError::MonitorFailed("portal cleanup spawn rejected".into()));
+        }
         Ok(())
     }
 

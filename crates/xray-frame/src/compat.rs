@@ -24,7 +24,7 @@ use std::{
     future::Future,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -325,6 +325,120 @@ where
     scope.spawn_tracked(fut)
 }
 
+/// 自持裸 `FxScope` 拒发计数快照（bd 4l6c6）：按 [`AdmissionError`] 分账，
+/// 口径与 [`crate::scope`] 的 `RejectCounts` 相同，只是裸 scope 没有句柄账本，
+/// 计数放在进程级共享表里供观测。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawSpawnRejectCounts {
+    /// 闸关拒发（`Closed`，预期停机）。
+    pub closed: u64,
+    /// 容量触顶拒发（`PendingFull` / `TrackedFull`）。
+    pub capacity: u64,
+    /// 无 runtime 上下文的拒发（`NoRuntime`，环境错误）。
+    pub no_runtime: u64,
+}
+
+static RAW_SPAWN_REJECTED: [AtomicU64; 3] =
+    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// 读自持裸 `FxScope` 拒发累计（观测面：站点已按 variant 分账、未静默）。
+#[must_use]
+pub fn raw_spawn_reject_counts() -> RawSpawnRejectCounts {
+    RawSpawnRejectCounts {
+        closed: RAW_SPAWN_REJECTED[0].load(Ordering::Relaxed),
+        capacity: RAW_SPAWN_REJECTED[1].load(Ordering::Relaxed),
+        no_runtime: RAW_SPAWN_REJECTED[2].load(Ordering::Relaxed),
+    }
+}
+
+/// 裸 scope 拒发留痕 + 计数（文案/级别对齐 `RejectCounts::record`：`Closed`
+/// = 预期停机 DEBUG，容量 = WARN，`NoRuntime` = 环境错误 ERROR）。
+fn record_raw_spawn_rejected(log: &LogFacade, label: &str, err: AdmissionError) {
+    match err {
+        AdmissionError::Closed => {
+            let n = RAW_SPAWN_REJECTED[0].fetch_add(1, Ordering::Relaxed) + 1;
+            log.debug(format!(
+                "{label}: spawn rejected (gate closed; expected shutdown) (rejected {n})"
+            ));
+        },
+        AdmissionError::PendingFull | AdmissionError::TrackedFull => {
+            let n = RAW_SPAWN_REJECTED[1].fetch_add(1, Ordering::Relaxed) + 1;
+            log.warn(format!(
+                "{label}: spawn admission rejected (capacity): {err} (rejected_capacity {n})"
+            ));
+        },
+        AdmissionError::NoRuntime => {
+            let n = RAW_SPAWN_REJECTED[2].fetch_add(1, Ordering::Relaxed) + 1;
+            log.error(format!(
+                "{label}: spawn rejected (no runtime context): {err} (rejected_no_runtime {n})"
+            ));
+        },
+    }
+}
+
+/// 自持裸 `FxScope` 的托管 spawn（bd 4l6c6）：`try_spawn_tracked` 的 typed
+/// 消费口——拒发（闸关 / 容量 / 无 runtime）计数 + 留痕后回 `None`，不 panic。
+/// 站点在 `None` 时按「该后台工作未启动」优雅收尾（正常路径逐字等价）。
+#[inline(always)]
+pub fn spawn_tracked_graceful<T>(
+    scope: &FxScope,
+    log: &LogFacade,
+    label: &str,
+    fut: impl Future<Output = T> + Send + 'static,
+) -> Option<Spawned<T>>
+where
+    T: Send + 'static,
+{
+    match scope.try_spawn_tracked(fut) {
+        Ok(spawned) => Some(spawned),
+        Err(err) => {
+            record_raw_spawn_rejected(log, label, err);
+            None
+        },
+    }
+}
+
+/// [`spawn_reaping`] 的 graceful 版（bd 4l6c6）：走有界准入口 + typed 拒发消费，
+/// 收割语义与 `spawn_reaping` 一致；拒发回 `None`（已 DEBUG/计数，不 panic）。
+#[inline(always)]
+pub fn spawn_reaping_graceful<T>(
+    scope: &FxScope,
+    log: &LogFacade,
+    label: &str,
+    fut: impl Future<Output = T> + Send + 'static,
+) -> Option<Spawned<T>>
+where
+    T: Send + 'static,
+{
+    match spawn_reaping_bounded(scope, log, label, None, fut) {
+        Ok(spawned) => Some(spawned),
+        Err(err) => {
+            record_raw_spawn_rejected(log, label, err);
+            None
+        },
+    }
+}
+
+/// `FxScope::spawn_detached` 的 typed 消费口（bd 4l6c6）：拒发计数 + 留痕后
+/// 回 `None`，不 panic。
+pub fn spawn_detached_graceful<T>(
+    scope: &FxScope,
+    log: &LogFacade,
+    label: &str,
+    fut: impl Future<Output = T> + Send + 'static,
+) -> Option<tokio::task::JoinHandle<T>>
+where
+    T: Send + 'static,
+{
+    match scope.spawn_detached(fut) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            record_raw_spawn_rejected(log, label, err);
+            None
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +702,75 @@ mod tests {
         let lines = captured.lock().unwrap_or_else(PoisonError::into_inner).join("\n");
         assert!(lines.contains("arm-boom"), "ArmScope 收割必须上报 panic: {lines:?}");
         assert!(lines.contains("conn-boom"), "ConnScope 收割必须上报 panic: {lines:?}");
+    }
+
+    /// bd 4l6c6：自持裸 scope 闸关后三种 graceful spawn 口都回 `None`（不 panic）、
+    /// 计入 `closed` 分账并落 DEBUG 留痕。
+    #[test]
+    fn raw_scope_graceful_spawn_closed_counts_and_logs() {
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            let _guard = tracing::subscriber::set_default(Capture(sink));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                let scope = FxScope::new();
+                let log = LogFacade::new("raw-graceful-test", Vec::new());
+                scope.close();
+                let before = raw_spawn_reject_counts();
+                assert!(spawn_tracked_graceful(&scope, &log, "raw-tracked", async {}).is_none());
+                assert!(spawn_reaping_graceful(&scope, &log, "raw-reaping", async {}).is_none());
+                assert!(spawn_detached_graceful(&scope, &log, "raw-detached", async {}).is_none());
+                let after = raw_spawn_reject_counts();
+                assert_eq!(after.closed - before.closed, 3, "三口径拒发均计入 closed 分账");
+            });
+        })
+        .join()
+        .expect("测试线程");
+
+        let lines = captured.lock().unwrap_or_else(PoisonError::into_inner).join("\n");
+        assert!(lines.contains("gate closed; expected shutdown"), "闸关须留 DEBUG 痕: {lines:?}");
+        assert!(lines.contains("raw-tracked"), "日志须带站点标签: {lines:?}");
+    }
+
+    /// bd 4l6c6：容量触顶与无 runtime 上下文分别计数并留痕（同样不 panic）。
+    #[test]
+    fn raw_scope_graceful_spawn_capacity_and_no_runtime() {
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            let _guard = tracing::subscriber::set_default(Capture(sink));
+            let log = LogFacade::new("raw-graceful-test", Vec::new());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                let scope = FxScope::new().with_max_tracked(1);
+                let _hold = scope
+                    .try_spawn_tracked(std::future::pending::<()>())
+                    .expect("first spawn takes the tracked slot");
+                let before = raw_spawn_reject_counts();
+                assert!(spawn_tracked_graceful(&scope, &log, "raw-capacity", async {}).is_none());
+                let after = raw_spawn_reject_counts();
+                assert_eq!(after.capacity - before.capacity, 1, "容量拒发独立分账");
+            });
+            drop(rt);
+            let scope = FxScope::new();
+            let before = raw_spawn_reject_counts();
+            assert!(spawn_tracked_graceful(&scope, &log, "raw-no-runtime", async {}).is_none());
+            let after = raw_spawn_reject_counts();
+            assert_eq!(after.no_runtime - before.no_runtime, 1, "NoRuntime 独立分账");
+        })
+        .join()
+        .expect("测试线程");
+
+        let lines = captured.lock().unwrap_or_else(PoisonError::into_inner).join("\n");
+        assert!(lines.contains("capacity"), "容量拒发须留痕: {lines:?}");
+        assert!(lines.contains("no runtime context"), "NoRuntime 须留痕: {lines:?}");
     }
 
     /// 事件捕获订阅器：只把日志文本收进 `Vec`（线程局部安装，不抢全局槽）。

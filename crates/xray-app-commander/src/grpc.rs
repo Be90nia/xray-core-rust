@@ -597,9 +597,9 @@ impl ProtoRoutingService for RoutingServiceImpl {
             tokio::sync::mpsc::channel::<std::result::Result<prouter::RoutingContext, Status>>(16);
         // 发布契约：channel 消息为 Arc<xray_proto RoutingContext>（Go 端为
         // routing.Route；本仓路由发布方尚未接线，此处固定消息类型）。
-        // 闸关不可达：内部 scope 无 close 调用（泵随订阅流结束自终止）。
         // 每订阅 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计订阅数增长。
-        xray_frame::compat::spawn_reaping(
+        // 拒发（bd 4l6c6）：计数 + 留痕后回 None——回错误状态，不 panic。
+        let Some(_spawned) = xray_frame::compat::spawn_reaping_graceful(
             &self.fx,
             &xray_frame::compat::log(),
             "commander routing stats",
@@ -617,8 +617,9 @@ impl ProtoRoutingService for RoutingServiceImpl {
                     }
                 }
             },
-        )
-        .expect("internal FxScope is never closed");
+        ) else {
+            return Err(Status::unavailable("routing stats subscription unavailable"));
+        };
         Ok(Response::new(tonic::codegen::tokio_stream::wrappers::ReceiverStream::new(rx)))
     }
 

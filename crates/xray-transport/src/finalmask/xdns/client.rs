@@ -179,21 +179,42 @@ impl XdnsConnClient {
         // doh.rs 内部 spawn（本层拿不到句柄），随 `state` drop ⇒ `DohResolver.tx`
         // drop ⇒ worker `rx.recv()` 返 None 级联退出（探针 `after_drop == base`
         // 实测覆盖该闭环）。
-        this.fx
-            .spawn_tracked(recv_loop(
+        if xray_frame::compat::spawn_tracked_graceful(
+            &this.fx,
+            &crate::LOG,
+            "xdns client recv",
+            recv_loop(
                 state.clone(),
                 inner.clone(),
                 closed.clone(),
                 read_tx.clone(),
                 poll_tx.clone(),
-            ))
-            .expect("internal FxScope is never closed");
-        this.fx
-            .spawn_tracked(doh_recv_loop(state.clone(), doh_rx, read_tx, poll_tx, closed.clone()))
-            .expect("internal FxScope is never closed");
-        this.fx
-            .spawn_tracked(send_loop(state.clone(), inner, closed.clone(), write_rx, poll_rx))
-            .expect("internal FxScope is never closed");
+            ),
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("xdns client recv spawn rejected"));
+        }
+        if xray_frame::compat::spawn_tracked_graceful(
+            &this.fx,
+            &crate::LOG,
+            "xdns client doh recv",
+            doh_recv_loop(state.clone(), doh_rx, read_tx, poll_tx, closed.clone()),
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("xdns client doh recv spawn rejected"));
+        }
+        if xray_frame::compat::spawn_tracked_graceful(
+            &this.fx,
+            &crate::LOG,
+            "xdns client send",
+            send_loop(state.clone(), inner, closed.clone(), write_rx, poll_rx),
+        )
+        .is_none()
+        {
+            return Err(io::Error::other("xdns client send spawn rejected"));
+        }
 
         Ok(this)
     }
