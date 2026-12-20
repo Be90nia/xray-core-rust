@@ -260,6 +260,25 @@ jobs:
       # 212992 会静默钳制 setsockopt；生产主机同样需要此调优）
       - name: Raise rmem_max for SO_RCVBUF tests
         run: sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
+      # 2026-12-20 三跑实证（PR #1067）：batch9 新增 4 个集成测试二进制后，
+      # debug `cargo test --workspace` 在 GitHub-hosted runner（~70GB 盘）上
+      # ENOSPC——runner worker 连自身诊断日志都写不出（3/3 同一
+      # IOException: No space left on device @ _diag/Worker_*.log）。
+      # 原清理步在 debug 门**之后**才跑，救不到 debug 构建。把镜像大目录
+      # 清理前移到 debug 测试之前（用户 2026-12-20 授权改 CI 清理步骤）；
+      # 测试断言与测试内容零改动。
+      - name: Free runner disk space before debug tests
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /usr/share/swift
+          df -h /
       - run: cargo test --workspace
       # GitHub-hosted runner 磁盘约 70GB：debug 测试产物叠加 release 冷编会写满
       # 盘（No space left on device）。debug 门已跑完，测试断言不变；删掉 debug
