@@ -26,7 +26,11 @@ use tokio::sync::mpsc;
 use xray_app_dispatcher::{AccessContext, DispatchHandler, UdpDispatchSession};
 use xray_buf::io::{new_reader, new_writer};
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
-use xray_frame::{budget::QueueByteBudget, ipstack::PacketStack, scope::ComponentScope};
+use xray_frame::{
+    budget::{QueueByteBudget, QueueByteLease},
+    ipstack::PacketStack,
+    scope::ComponentScope,
+};
 use xray_transport::{
     dialer::StreamSettings,
     finalmask::{self, TcpmaskManager},
@@ -216,11 +220,18 @@ impl Validator {
 
 // ===== 隧道句柄与服务器 =====
 
+/// 在队隧道包 + 字节租约：出队消费、channel 关闭、写泵取消任一形态 Drop 即归还。
+#[derive(Debug)]
+struct TunnelPacket {
+    payload: Vec<u8>,
+    _lease: QueueByteLease,
+}
+
 /// 单隧道的转发队列 + 字节账本（票 #252）；字节账本 = 公共
 /// `xray_frame::budget::QueueByteBudget`（bd es91v 起与 IPStack 同源）。
 #[derive(Debug)]
 struct TunnelQueue {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<TunnelPacket>,
     /// 本隧道在队字节（per-tunnel 账本；写泵只共享这一份 Arc，**不**持有 sender，
     /// 否则表内句柄全 drop 后 channel 仍开、写泵永不退出）。
     queued: Arc<AtomicUsize>,
@@ -231,29 +242,23 @@ struct TunnelQueue {
 
 impl TunnelQueue {
     fn new(
-        tx: mpsc::Sender<Vec<u8>>,
+        tx: mpsc::Sender<TunnelPacket>,
         per_tunnel_cap: usize,
         budget: Arc<QueueByteBudget>,
     ) -> Arc<Self> {
         Arc::new(Self { tx, queued: Arc::new(AtomicUsize::new(0)), per_tunnel_cap, budget })
     }
 
-    /// 写泵持有的账本句柄（出队侧归还用；不含 sender）。
-    fn ledger(&self) -> (Arc<AtomicUsize>, Arc<QueueByteBudget>) {
-        (Arc::clone(&self.queued), Arc::clone(&self.budget))
-    }
-
     /// 非阻塞投递（Go `serverTunnel.send`：满/关 = false）；字节账本同步预扣。
     fn send(&self, pkt: Vec<u8>) -> bool {
-        let len = pkt.len();
-        if !self.budget.reserve(&self.queued, self.per_tunnel_cap, len) {
+        let Some(lease) = self.budget.reserve_lease(&self.queued, self.per_tunnel_cap, pkt.len())
+        else {
             return false;
-        }
-        match self.tx.try_send(pkt) {
+        };
+        match self.tx.try_send(TunnelPacket { payload: pkt, _lease: lease }) {
             Ok(()) => true,
             Err(_) => {
-                // channel 满/关闭：包不占内存，归还预扣并记一次丢弃。
-                self.budget.release(&self.queued, len);
+                // channel 满/关闭：包随 Err 载荷 Drop，租约自动归还；记一次丢弃。
                 self.budget.record_drop();
                 false
             },
@@ -734,13 +739,12 @@ async fn process_tunnel(server: Arc<MasqueServer>, conn: ServerConn) {
             },
         };
         let stack = Arc::clone(&server.stack);
-        let (pump_queued, pump_budget) = queue.ledger();
         let _ = server.scope.spawn(async move {
             let mut writer = pump_writer;
-            while let Some(pkt) = queue_rx.recv().await {
+            while let Some(TunnelPacket { payload, _lease: lease }) = queue_rx.recv().await {
                 // 票 #252：出队即归还字节（发送失败也不占队列账本）。
-                pump_budget.release(&pump_queued, pkt.len());
-                match writer.send_packet(&pkt).await {
+                drop(lease);
+                match writer.send_packet(&payload).await {
                     Ok(Some(icmp)) => {
                         let mut s = stack.lock().await;
                         s.ingest_rx(icmp);
@@ -750,10 +754,7 @@ async fn process_tunnel(server: Arc<MasqueServer>, conn: ServerConn) {
                     Err(_) => break,
                 }
             }
-            // 写泵早退时把 channel 里残留的包也从聚合账本放掉（包已随 recv 端 drop）。
-            while let Ok(pkt) = queue_rx.try_recv() {
-                pump_budget.release(&pump_queued, pkt.len());
-            }
+            // 写泵早退/取消：queue_rx Drop 时 channel 残留包头随之 Drop，租约归还。
         });
     }
 
@@ -956,22 +957,7 @@ fn nanos_now() -> i64 {
 #[derive(Debug)]
 enum UdpCmd {
     /// 一条待发送数据报；`_lease` 持有它在队期间的字节账（Drop 即归还）。
-    Send { dest: Destination, payload: Vec<u8>, _lease: UdpByteLease },
-}
-
-/// 在队数据报的字节租约（票 #244）：出队消费、队列关闭、会话关停、task 取消
-/// 任一形态都经 Drop **恰好一次**归还——不依赖 owner task 的退出路径。
-#[derive(Debug)]
-struct UdpByteLease {
-    budget: Arc<QueueByteBudget>,
-    queued: Arc<AtomicUsize>,
-    len: usize,
-}
-
-impl Drop for UdpByteLease {
-    fn drop(&mut self) {
-        self.budget.release(&self.queued, self.len);
-    }
+    Send { dest: Destination, payload: Vec<u8>, _lease: QueueByteLease },
 }
 
 #[derive(Debug)]
@@ -997,7 +983,7 @@ enum UdpDropReason {
 
 /// 单条数据报入队（票 #244）：先预扣 per-源 + 聚合字节，再非阻塞投递。
 ///
-/// 失败时字节账本不滞留（租约随命令 Drop）；预算拒发在 `reserve` 内记丢弃，
+/// 失败时字节账本不滞留（租约随命令 Drop）；预算拒发在 `reserve_lease` 内记丢弃，
 /// channel 满/关的选择归调用方记。
 fn try_enqueue_datagram(
     budget: &Arc<QueueByteBudget>,
@@ -1006,11 +992,9 @@ fn try_enqueue_datagram(
     dest: Destination,
     payload: Vec<u8>,
 ) -> Result<(), UdpDropReason> {
-    let len = payload.len();
-    if !budget.reserve(&entry.queued, per_session_cap, len) {
+    let Some(lease) = budget.reserve_lease(&entry.queued, per_session_cap, payload.len()) else {
         return Err(UdpDropReason::Budget);
-    }
-    let lease = UdpByteLease { budget: Arc::clone(budget), queued: Arc::clone(&entry.queued), len };
+    };
     match entry.cmd_tx.try_send(UdpCmd::Send { dest, payload, _lease: lease }) {
         Ok(()) => Ok(()),
         Err(mpsc::error::TrySendError::Full(_)) => Err(UdpDropReason::QueueFull),
@@ -1496,8 +1480,10 @@ mod tests {
         assert_eq!(budget.dropped(), 2);
 
         // 出队归还：聚合预算立即回填，其他隧道可继续入队。
-        let pkt = rx1.try_recv().expect("首包可出队");
-        budget.release(&q1.queued, pkt.len());
+        {
+            let pkt = rx1.try_recv().expect("首包可出队");
+            assert_eq!(pkt.payload.len(), 40);
+        }
         assert_eq!(budget.used(), 60);
         assert!(q2.send(vec![0; 20]), "归还后聚合 80 应放行");
         assert_eq!(q1.queued.load(Ordering::Relaxed), 20, "单隧道账本亦归还");
@@ -1516,21 +1502,100 @@ mod tests {
         assert_eq!(budget.dropped(), 1);
     }
 
-    /// 票 #252：写泵侧的账本句柄不得持有 sender——表内句柄全 drop 后 channel 必须
-    /// 关闭，否则写泵任务永不退出（曾把 `Arc<TunnelQueue>`（含 tx）传给写泵）。
+    /// 票 #252：写泵侧不得持有 sender——表内句柄全 drop 后 channel 必须关闭，
+    /// 否则写泵任务永不退出（曾把 `Arc<TunnelQueue>`（含 tx）传给写泵）。
     #[tokio::test]
     async fn tunnel_queue_ledger_handle_does_not_keep_channel_open() {
         let budget = Arc::new(QueueByteBudget::new(1024));
         let (tx, mut rx) = mpsc::channel(4);
         let q = TunnelQueue::new(tx, 1024, Arc::clone(&budget));
-        let (queued, ledger) = q.ledger();
         assert!(q.send(vec![0; 10]));
         drop(q);
 
         let pkt = rx.recv().await.expect("关闭前残留包仍可取出");
-        ledger.release(&queued, pkt.len());
+        assert_eq!(pkt.payload.len(), 10);
+        drop(pkt);
         assert!(rx.recv().await.is_none(), "表内句柄全 drop 后写泵必须能退出");
         assert_eq!(budget.used(), 0, "残留字节必须归还");
+    }
+
+    /// 票 #252 / es91v：receiver drop（写泵取消/channel 关闭）时在队隧道包租约
+    /// 必须随 Drop 归还，账本回到基线；之后投递走 channel 关闭分支且不滞留字节。
+    #[tokio::test]
+    async fn tunnel_queue_receiver_drop_releases_all_reserved_bytes() {
+        let budget = Arc::new(QueueByteBudget::new(1024));
+        let (tx, rx) = mpsc::channel(4);
+        let q = TunnelQueue::new(tx, 1024, Arc::clone(&budget));
+        assert!(q.send(vec![0; 12]));
+        assert!(q.send(vec![0; 8]));
+        assert_eq!(budget.used(), 20);
+        drop(rx);
+        assert_eq!(budget.used(), 0, "receiver drop 必须回收在队字节");
+        assert_eq!(q.queued.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.high_water(), 20);
+
+        assert!(!q.send(vec![0; 1]), "channel 已关闭必须拒发");
+        assert_eq!(budget.used(), 0, "拒绝包不得占账本");
+        assert_eq!(budget.dropped(), 1);
+    }
+
+    /// 构造 IPv4+UDP 测试包（RX 不校验 checksum；src 1.2.3.4:50000 → dst 10.0.0.2:53）。
+    fn udp_ipv4_packet(payload: &[u8]) -> Vec<u8> {
+        let mut pkt = vec![0u8; 28 + payload.len()];
+        let total_len = pkt.len() as u16;
+        let udp_len = (8 + payload.len()) as u16;
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[1, 2, 3, 4]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&53u16.to_be_bytes());
+        pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[28..].copy_from_slice(payload);
+        pkt
+    }
+
+    /// es91v 真实路径 harness：MASQUE 隧道队列（mpsc 泵侧）与 IPStack RX 队列
+    /// 注入同一 `Arc<QueueByteBudget>`——两侧入队聚合到同一 `used()` 读数，
+    /// 出队（租约 Drop）/栈销毁各自归还，最终归零且峰值保真。
+    #[tokio::test]
+    async fn masque_tunnel_and_ipstack_share_aggregate_queue_ledger() {
+        use xray_frame::ipstack::RxIngestOutcome;
+
+        let budget = Arc::new(QueueByteBudget::new(4096));
+        let (tx, mut rx) = mpsc::channel(4);
+        let queue = TunnelQueue::new(tx, 1024, Arc::clone(&budget));
+        assert!(queue.send(vec![0; 300]));
+
+        let cidr = smoltcp::wire::IpCidr::new(
+            smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(10, 0, 0, 2)),
+            32,
+        );
+        let mut stack = PacketStack::with_rx_budget(&[cidr], 1420, Arc::clone(&budget));
+        let pkt = udp_ipv4_packet(&[0xAB; 64]);
+        let pkt_len = pkt.len();
+        assert_eq!(stack.ingest_rx(pkt), RxIngestOutcome::Queued);
+        assert_eq!(stack.rx_queue_stats().queued_bytes, pkt_len);
+        assert_eq!(
+            stack.rx_queue_stats().global_queued_bytes,
+            budget.used(),
+            "ipstack 观测读数即公共账本聚合值"
+        );
+        assert_eq!(budget.used(), 300 + pkt_len, "两侧入队必须聚合到同一账本");
+
+        // MASQUE 泵侧出队：接收即租约随包 Drop，释放 300 字节。
+        {
+            let pkt = rx.try_recv().expect("隧道队列有包");
+            assert_eq!(pkt.payload.len(), 300);
+        }
+        assert_eq!(budget.used(), pkt_len);
+
+        // 栈销毁/关闭：残留 RX 包由 VirtualDevice::drop 归还 → 账本归零。
+        drop(stack);
+        assert_eq!(budget.used(), 0, "两侧释放后公共账本必须归零");
+        assert_eq!(budget.high_water(), 300 + pkt_len, "聚合峰值保真");
     }
 
     /// 源 UDP 会话条目夹具（channel 上界 = `UDP_QUEUE_CAP`；receiver 即 owner task 面）。
@@ -1662,5 +1727,45 @@ mod tests {
 
         server.close();
         assert_eq!(server.udp_session_stats().sessions, 0, "close() 必须摘除源会话表");
+    }
+
+    /// 票 #244 / es91v：close() 摘隧道表与源会话表后，receiver/task 退出使在队包
+    /// 租约全部归还，两本账本（隧道/UDP）都回到基线。
+    #[tokio::test]
+    async fn server_close_reclaims_queue_ledgers_when_sessions_drop() {
+        let server = test_server();
+        let (tx, rx) = mpsc::channel(4);
+        let queue = TunnelQueue::new(tx, 1024, Arc::clone(&server.queue_budget));
+        assert!(queue.send(vec![0; 30]));
+        server.tunnels.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(
+            server.local[0],
+            Arc::new(TunnelHandle { queue, user_email: "u@t".into(), user_level: 0 }),
+        );
+
+        let (entry, udp_rx) = udp_entry();
+        let src = smoltcp::wire::IpEndpoint {
+            addr: smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(192, 168, 1, 9)),
+            port: 40000,
+        };
+        assert!(
+            try_enqueue_datagram(&server.udp_budget, &entry, 1024, udp_dest(), vec![0; 40]).is_ok()
+        );
+        server
+            .udp_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(src, entry);
+        assert_eq!(server.tunnel_queue_stats().queued_bytes, 30);
+        assert_eq!(server.udp_session_stats().queued_bytes, 40);
+
+        server.close();
+        assert!(
+            server.tunnels.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+        );
+        assert_eq!(server.udp_session_stats().sessions, 0);
+        drop(rx);
+        drop(udp_rx);
+        assert_eq!(server.tunnel_queue_stats().queued_bytes, 0, "隧道账本归零");
+        assert_eq!(server.udp_session_stats().queued_bytes, 0, "UDP 账本归零");
     }
 }
