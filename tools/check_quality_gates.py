@@ -252,6 +252,10 @@ FAILURE_TRACE_DEBUG_REGISTRY: dict[str, str] = {
     "crates/xray-transport/src/system_listener.rs": (
         "go-debug：MPTCP / listener controller / SO_PEERCRED 能力不可用 → 回退（能力探测）"
     ),
+    "crates/xray-transport/src/browser_dialer.rs": (
+        "go-debug：单连接级 websocket upgrade 失败与 stale 池条目退役重试（按连接刷屏，"
+        "不可提级；stale 退役重试有 MAX_STALE_RETRIES 上界，最终失败上抛 NoConnection）"
+    ),
     "crates/xray-transport/src/tcp/hub.rs": (
         "go-debug：单连接级 accept 错误 → 继续监听（按连接刷屏，不可提级）"
     ),

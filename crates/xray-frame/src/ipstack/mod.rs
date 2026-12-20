@@ -353,9 +353,13 @@ impl PacketStack {
         self
     }
 
-    /// 构造网栈并注入 RX 字节账本（测试面：进程级上限可确定性断言）。
+    /// 构造网栈并注入 RX 字节账本（测试隔离 / 按共享账本聚合）。
     #[must_use]
-    fn with_rx_budget(local_addrs: &[IpCidr], mtu: usize, rx_budget: Arc<RxQueueBudget>) -> Self {
+    pub fn with_rx_budget(
+        local_addrs: &[IpCidr],
+        mtu: usize,
+        rx_budget: Arc<crate::budget::QueueByteBudget>,
+    ) -> Self {
         let mut device = VirtualDevice::with_rx_budget(mtu, rx_budget);
         // IP medium：无 ethernet header，直接 IP 包
         let config = IfaceConfig::new(HardwareAddress::Ip);

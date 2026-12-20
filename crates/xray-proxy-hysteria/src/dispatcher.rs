@@ -59,7 +59,7 @@ const RECV_BUF_SIZE: usize = 65535;
 /// `_pump` 字段保证桥接 task 生命周期与连接一致——drop 时自动 abort。
 pub struct HysteriaUdpConnection {
     inner: DuplexStream,
-    _pump: Spawned<()>,
+    _pump: Spawned<Option<()>>,
 }
 
 impl AsyncRead for HysteriaUdpConnection {
@@ -109,9 +109,10 @@ impl HysteriaUdpConnection {
     ) -> std::io::Result<Self> {
         let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_SIZE);
         // 拒发（闸关停机 / 容量触顶）typed 上抛：桥接泵缺位 = 连接不可用，禁 panic。
-        let pump = ctx.spawn(pump_hysteria_udp(conn, server_io, default_dest)).map_err(|err| {
-            std::io::Error::other(format!("hysteria udp bridge pump spawn rejected: {err}"))
-        })?;
+        let pump =
+            ctx.spawn_conn(pump_hysteria_udp(conn, server_io, default_dest)).map_err(|err| {
+                std::io::Error::other(format!("hysteria udp bridge pump spawn rejected: {err}"))
+            })?;
         Ok(Self { inner: client_io, _pump: pump })
     }
 }

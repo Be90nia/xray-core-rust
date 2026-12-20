@@ -204,7 +204,7 @@ impl DialedUdp {
         let read_conn = Arc::clone(&cw);
         // 拒发（闸关停机 / 容量触顶）typed 上抛：读 task 缺位 = 连接只写不读
         // （槽里留死连接），拔槽后禁 panic。
-        if let Err(err) = self.ctx.spawn(async move {
+        if let Err(err) = self.ctx.spawn_conn(async move {
             d.read_loop(read, read_conn).await;
         }) {
             self.drop_conn(&cw);

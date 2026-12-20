@@ -68,6 +68,8 @@ pub(crate) use hot_log;
 
 pub mod accept_policy;
 pub mod bridge;
+#[cfg(feature = "browser-dialer")]
+pub mod browser_dialer;
 pub mod cnc;
 pub mod connection;
 pub mod dialer;

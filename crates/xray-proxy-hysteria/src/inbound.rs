@@ -29,7 +29,7 @@ use xray_features::{
     inbound::{InboundError, InboundHandler},
     policy::DEFAULT_HANDSHAKE_TIMEOUT,
 };
-use xray_frame::LogFacade;
+use xray_frame::{LogFacade, scope::ComponentScope};
 use xray_transport_hysteria::{
     config::PEER_MAX_DATAGRAM_PAYLOAD,
     conn::{InterConn, InterStreamConn},
@@ -114,9 +114,9 @@ pub struct HysteriaInboundHandler {
     udp_dispatcher: Option<Arc<dyn xray_app_dispatcher::DispatchHandler>>,
     /// listener + accept 任务句柄，close 时 abort。
     slot: Mutex<Option<InboundSlot>>,
-    /// 组件自持托管 scope（B6，anytls/wireguard 入站同款）：TCP/UDP 会话任务与
-    /// accept 任务经此记账（坑约束 5），scope 随 handler drop 兜底 abort。
-    fx: Arc<skeleton_infra::fx::FxScope>,
+    /// 组件自有账本（component 域，bd 34nb2）：TCP/UDP 会话任务与 accept 任务
+    /// 经此记账，scope 随 handler drop 兜底 abort。
+    fx: ComponentScope,
 }
 
 struct InboundSlot {
@@ -154,7 +154,7 @@ impl HysteriaInboundHandler {
             dispatcher: None,
             udp_dispatcher: None,
             slot: Mutex::new(None),
-            fx: Arc::new(skeleton_infra::fx::FxScope::new()),
+            fx: ComponentScope::new("hysteria-inbound"),
         })
     }
 
@@ -218,7 +218,7 @@ impl HysteriaInboundHandler {
             dispatcher,
             udp_dispatcher: None,
             slot: Mutex::new(None),
-            fx: Arc::new(skeleton_infra::fx::FxScope::new()),
+            fx: ComponentScope::new("hysteria-inbound"),
         })
     }
 
@@ -300,7 +300,7 @@ impl InboundHandler for HysteriaInboundHandler {
         // on_new_conn 回调：每个新 QUIC stream 触发
         // 若有 dispatcher 则 spawn 异步任务处理 TCP 请求帧，否则仅 log
         let dispatcher = self.dispatcher.clone();
-        let fx_closures = Arc::clone(&self.fx);
+        let conns_closures = self.fx.downgrade();
         let on_new_conn: Arc<dyn Fn(Arc<InterStreamConn>) + Send + Sync> =
             Arc::new(move |stream: Arc<InterStreamConn>| {
                 let remote = stream.remote_addr();
@@ -311,47 +311,31 @@ impl InboundHandler for HysteriaInboundHandler {
                 if let Some(ref disp) = dispatcher {
                     let disp = Arc::clone(disp);
                     let stream_clone = Arc::clone(&stream);
-                    let fx = Arc::clone(&fx_closures);
-                    // 每 stream spawn 前先收割（bd 86i4h 阶段2）：
-                    // 条目不随累计 stream 数增长。
-                    // 拒发（bd 4l6c6）：计数 + 留痕；stream 随 future 丢弃回收。
-                    let _ = xray_frame::compat::spawn_reaping_graceful(
-                        &fx,
-                        &INBOUND_LOG,
-                        "hysteria tcp stream",
-                        async move {
-                            if let Err(e) = handle_tcp_stream(stream_clone, disp).await {
-                                INBOUND_LOG
-                                    .warn(format!("hysteria inbound tcp stream error error={e}"));
-                            }
-                        },
-                    );
+                    // 每 stream 任务归 component 域（ScopeRef 弱句柄）。
+                    let _ = conns_closures.spawn(async move {
+                        if let Err(e) = handle_tcp_stream(stream_clone, disp).await {
+                            INBOUND_LOG
+                                .warn(format!("hysteria inbound tcp stream error error={e}"));
+                        }
+                    });
                 }
             });
 
         // on_new_udp_session 回调：auth 后每个新 UDP session（首包 4B session id）触发。
         // 对应 Go server.go UDP 分支——每个 session 当一条虚拟连接 dispatch。
         let udp_dispatcher = self.udp_dispatcher.clone();
-        let fx_closures = Arc::clone(&self.fx);
+        let conns_udp = self.fx.downgrade();
         let on_new_udp_session: Option<Arc<dyn Fn(Arc<InterConn>) + Send + Sync>> = udp_dispatcher
             .map(|disp| {
                 Arc::new(move |sess: Arc<InterConn>| {
                     let disp = Arc::clone(&disp);
-                    let fx = Arc::clone(&fx_closures);
-                    // 每 session spawn 前先收割（bd 86i4h 阶段2）：
-                    // 条目不随累计 session 数增长。
-                    // 拒发（bd 4l6c6）：计数 + 留痕；session 随 future 丢弃回收。
-                    let _ = xray_frame::compat::spawn_reaping_graceful(
-                        &fx,
-                        &INBOUND_LOG,
-                        "hysteria udp session",
-                        async move {
-                            if let Err(e) = handle_udp_session(sess, disp).await {
-                                INBOUND_LOG
-                                    .warn(format!("hysteria inbound udp session error error={e}"));
-                            }
-                        },
-                    );
+                    // 每 session 任务归 component 域（ScopeRef 弱句柄）。
+                    let _ = conns_udp.spawn(async move {
+                        if let Err(e) = handle_udp_session(sess, disp).await {
+                            INBOUND_LOG
+                                .warn(format!("hysteria inbound udp session error error={e}"));
+                        }
+                    });
                 }) as Arc<dyn Fn(Arc<InterConn>) + Send + Sync>
             });
 
@@ -383,18 +367,11 @@ impl InboundHandler for HysteriaInboundHandler {
         let listener_clone = Arc::clone(&listener);
         let quic_clone = Arc::clone(&quic_listener);
         let tag = self.tag.clone();
-        let fx = Arc::clone(&self.fx);
-        // 组件自持 FxScope 记账（B6）：accept 任务，close() 仍显式 abort 语义。
-        // 拒发（bd 4l6c6）：计数 + 留痕；关闭监听端点并返回错误（不 panic）。
-        let Some(accept_task) = xray_frame::compat::spawn_tracked_graceful(
-            &fx,
-            &INBOUND_LOG,
-            "hysteria listener",
-            async move {
-                listener_clone.start(quic_clone).await;
-                INBOUND_LOG.info(format!("hysteria inbound listener started tag={tag}"));
-            },
-        ) else {
+        // accept 任务归 component 域；拒发则由 ComponentScope 分流件留痕，关闭监听端点。
+        let Ok(accept_task) = self.fx.spawn(async move {
+            listener_clone.start(quic_clone).await;
+            INBOUND_LOG.info(format!("hysteria inbound listener started tag={tag}"));
+        }) else {
             let _ = quic_listener.close().await;
             return Err(InboundError::ListenError(
                 "hysteria listener task spawn rejected".to_string(),

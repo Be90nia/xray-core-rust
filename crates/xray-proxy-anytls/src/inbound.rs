@@ -23,11 +23,11 @@ use std::{
 };
 
 use async_trait::async_trait;
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::Spawned;
 use tokio::sync::Mutex;
 use xray_app_dispatcher::DispatchHandler;
 use xray_features::inbound::{InboundError, InboundHandler};
-use xray_frame::LogFacade;
+use xray_frame::{LogFacade, scope::ComponentScope};
 use xray_tls::inbound_acceptor::InboundTlsAcceptor;
 
 use crate::server::AnytlsMockServer;
@@ -54,9 +54,8 @@ pub struct AnytlsInboundHandler {
     local_port: AtomicU16,
     /// server 句柄 + accept 任务，close 时 stop。
     slot: Mutex<Option<InboundSlot>>,
-    /// 组件内自持托管 scope（B6，app 家族同款；不接 close，闸关不可达）。
-    /// keep-alive 任务经此托管（坑约束 5）；close abort，scope 随 handler drop 兜底。
-    fx: Arc<FxScope>,
+    /// 组件自有账本（component 域，bd 34nb2）；keep-alive 任务经此托管。
+    fx: ComponentScope,
 }
 
 struct InboundSlot {
@@ -81,7 +80,7 @@ impl AnytlsInboundHandler {
             password: None,
             local_port: AtomicU16::new(0),
             slot: Mutex::new(None),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("anytls-inbound"),
         }
     }
 
@@ -143,19 +142,14 @@ impl InboundHandler for AnytlsInboundHandler {
         let tag = self.tag.clone();
 
         // spawn 一个 keep-alive 任务，持有 server 句柄直到 close 被调用
-        let Some(accept_task) = xray_frame::compat::spawn_tracked_graceful(
-            &self.fx,
-            &INBOUND_LOG,
-            "anytls inbound keepalive",
-            async move {
-                // 该任务仅保持存活，实际 serve 逻辑在 MockServer 内部
-                // close 时通过 stop_tx 触发退出
-                INBOUND_LOG
-                    .info(format!("anytls inbound listener started tag={tag} addr={local_addr}"));
-                // 永远等待，直到 task 被 abort
-                std::future::pending::<()>().await;
-            },
-        ) else {
+        let Ok(accept_task) = self.fx.spawn(async move {
+            // 该任务仅保持存活，实际 serve 逻辑在 MockServer 内部
+            // close 时通过 stop_tx 触发退出
+            INBOUND_LOG
+                .info(format!("anytls inbound listener started tag={tag} addr={local_addr}"));
+            // 永远等待，直到 task 被 abort
+            std::future::pending::<()>().await;
+        }) else {
             self.local_port.store(0, Ordering::SeqCst);
             let _ = server.stop().await;
             return Err(InboundError::ListenError(

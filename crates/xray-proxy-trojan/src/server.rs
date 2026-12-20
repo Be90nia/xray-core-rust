@@ -19,7 +19,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::Spawned;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpListener,
@@ -103,10 +103,11 @@ pub struct TrojanServer {
     /// Fallback 决策树（可选）。
     fallbacks: Option<Arc<FallbackPolicy>>,
     /// 监听器 + accept loop 任务句柄。close 时 abort 任务取消 accept().
-    /// 任务经 FxScope 托管（坑约束 5）；scope 随 handler drop 兜底 abort 在途任务。
+    /// 任务经 ComponentScope 托管（component 域，bd 34nb2）；scope 随 handler
+    /// drop 兜底 abort 在途任务。
     slot: Mutex<Option<(Arc<TcpListener>, Spawned<()>)>>,
-    /// 组件内自持托管 scope（B6，app 家族同款；不接 close，闸关不可达）。
-    fx: Arc<FxScope>,
+    /// 组件自有账本（component 域三轴上限）。
+    fx: xray_frame::scope::ComponentScope,
 }
 
 impl TrojanServer {
@@ -118,7 +119,7 @@ impl TrojanServer {
             validator,
             fallbacks: None,
             slot: Mutex::new(None),
-            fx: Arc::new(FxScope::new()),
+            fx: xray_frame::scope::ComponentScope::new("trojan"),
         }
     }
 
@@ -165,28 +166,17 @@ impl InboundHandler for TrojanServer {
         // sm80④：独立 Handler 路径无装配层注入，SessionDefault 60s 兜底。
         let handshake_timeout = xray_features::policy::DEFAULT_HANDSHAKE_TIMEOUT;
         let listener_clone = Arc::clone(&listener);
-        let fx = Arc::clone(&self.fx);
-        // 预制克隆源：避免 async move 块自捕获 fx 与 spawn 接收者借用冲突（E0505）。
-        let fx_conns = Arc::clone(&fx);
-        let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
-            &fx,
-            &SERVER_LOG,
-            "trojan accept loop",
-            async move {
-                loop {
-                    match listener_clone.accept().await {
-                        Ok((stream, peer)) => {
-                            let tag = tag.clone();
-                            let validator = validator.clone();
-                            let fallbacks = fallbacks.clone();
-                            let fx = Arc::clone(&fx_conns);
-                            // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-                            // 拒发（bd 4l6c6）：计数 + 留痕；连接随 future 丢弃回收。
-                            if xray_frame::compat::spawn_reaping_graceful(
-                                &fx,
-                                &SERVER_LOG,
-                                "trojan conn",
-                                async move {
+        let conns = self.fx.downgrade();
+        let Ok(handle) = self.fx.spawn(async move {
+            loop {
+                match listener_clone.accept().await {
+                    Ok((stream, peer)) => {
+                        let tag = tag.clone();
+                        let validator = validator.clone();
+                        let fallbacks = fallbacks.clone();
+                        // 每连接任务归 component 域（ScopeRef 弱句柄）。
+                        if conns
+                            .spawn(async move {
                                 let mut recorder = RecordingStream {
                                     inner: stream,
                                     buf: Vec::with_capacity(256),
@@ -231,12 +221,11 @@ impl InboundHandler for TrojanServer {
                                     }
                                 },
                             }
-                            }
-                            )
-                            .is_none()
-                            {
-                                continue;
-                            }
+                            })
+                            .is_err()
+                        {
+                            continue;
+                        }
                         },
                         Err(e) => {
                             SERVER_LOG.warn(format!("accept failed tag={tag} error={e}"));
@@ -244,8 +233,7 @@ impl InboundHandler for TrojanServer {
                         },
                     }
                 }
-            },
-        ) else {
+        }) else {
             return Err(InboundError::ListenError("trojan accept loop spawn rejected".to_string()));
         };
 
@@ -511,12 +499,9 @@ pub async fn serve_trojan(
         let header = header.clone();
         // GH #582：policy 每连接克隆（两条分支各自消费）。
         let policy = policy.clone();
-        // 停机竞态（A1，audit 2026-11-15）：arm scope 闸已关 = 预期拒发；
-        // 旧 `.expect` 会在「accept 已出连接 + 闸刚关」窗口炸掉整个 accept 循环。
-        // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
-        // 归 ArmScope::spawn（xray-frame R3 共享件）；句柄即弃 = 拒发即丢本
-        // 连接（conn 随闭包 drop ⇒ 对端读 EOF）。
-        let _ = ctx.spawn(async move {
+        // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）：不占 arm
+        // 并发许可；拒发 typed 由 ConnScope 分流件留痕，连接随闭包 drop。
+        let _ = ctx.spawn_conn(async move {
             if let Some(acc) = tls {
                 match accept_stream_with_timeout(acc.accept(stream), TLS_HANDSHAKE_TIMEOUT).await {
                     Ok(tls_stream) => {
