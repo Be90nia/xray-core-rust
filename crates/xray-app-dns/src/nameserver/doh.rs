@@ -47,7 +47,7 @@ use http::{
     header::{ACCEPT, CONTENT_TYPE, LOCATION},
 };
 use parking_lot::Mutex;
-use skeleton_infra::fx::{FxScope, ScopeClosed};
+use skeleton_infra::fx::FxScope;
 use tokio_rustls::rustls::ClientConfig;
 use xray_common::net::{address::Address, destination::Destination, port::Port};
 use xray_frame::deadline::{Budget, BudgetDeadline, BudgetTimer};
@@ -672,7 +672,7 @@ impl DohNameServer {
             "dns doh h2 conn",
             h2_conn,
         )
-        .map_err(|_: ScopeClosed| DnsError::WireFormat("doh: fx scope closed".to_string()))?;
+        .map_err(|err| DnsError::WireFormat(format!("doh: fx scope admission rejected: {err}")))?;
 
         // 等待 h2 连接 ready（ready 消费 self 后返回 ready 态的 SendRequest）。
         let h2 = deadline

@@ -511,6 +511,8 @@ pub struct ConnScope {
     limits: ScopeLimits,
     /// 拒发聚合计数与分流状态（R3/S7 共享件；本 scope 自有账）。
     counts: Arc<RejectCounts>,
+    /// 收割节流计数（新 scope 自 1 起：首 spawn 的集合恒空，跳过无谓 try_reap 锁）。
+    tick: AtomicUsize,
     /// 日志域标识（继承父 label ⇒ 容量 WARN 可定位协议族；独立 scope = `conn scope`）。
     label: Arc<str>,
 }
@@ -527,6 +529,7 @@ impl ConnScope {
             slot: usize::MAX,
             limits: ScopeLimits::unbounded(),
             counts: Arc::new(RejectCounts::default()),
+            tick: AtomicUsize::new(1),
             label: "conn scope".into(),
         }
     }
@@ -562,6 +565,7 @@ impl ConnScope {
             slot: usize::MAX,
             limits,
             counts: Arc::new(RejectCounts::default()),
+            tick: AtomicUsize::new(1),
             label: Arc::clone(&parent.label),
         };
         // 父已关（登记前关闭窗口）：同步取消 + 关闸——观察零延迟、与父关闭时刻的
@@ -604,7 +608,7 @@ impl ConnScope {
             &self.fx,
             &scope_log(),
             &self.label,
-            None,
+            Some(&self.tick),
             async move { token.run_until_cancelled(fut).await },
         );
         if let Err(err) = &spawned {

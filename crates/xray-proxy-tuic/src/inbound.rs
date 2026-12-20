@@ -16,11 +16,14 @@ use std::{
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::Spawned;
 use tokio::sync::Notify;
 use uuid::Uuid;
 use xray_features::inbound::{InboundError, InboundHandler};
-use xray_frame::LogFacade;
+use xray_frame::{
+    LogFacade,
+    scope::{ComponentScope, ScopeRef},
+};
 use xray_transport::handshake_gate::{ConnectionGate, HandshakeGate};
 
 use crate::{
@@ -111,11 +114,9 @@ pub struct TuicInboundHandler {
     /// `Arc`（自引用）⇒ **组件释放不会兜底 abort**：停机只能靠主任务自听令牌关端点
     /// （`serve_until_exit`）或显式 `close()`。
     slot: Mutex<Option<InboundSlot>>,
-    /// 组件内自持托管 scope（B6，app 家族同款；accept/per-conn/per-flow 任务
-    /// 统一经此 spawn，生命周期记账）。任务 future 捕获本 scope 的 `Arc` ⇒ handler
-    /// drop 不会让 scope drop、在途任务也不会被 abort，收口靠端点关闭（停机臂 /
-    /// `close()`）。
-    fx: Arc<FxScope>,
+    /// 组件自有账本（component 域，bd 34nb2；accept/per-conn/per-flow 任务统一
+    /// 经此 spawn）。任务体经 `ScopeRef` 弱句柄再 spawn（不持 owner 强引用）。
+    fx: ComponentScope,
     /// UDP assoc 会话准入预算（bd y7z1v）：本 inbound 全部 QUIC 连接共享一本账
     /// （单连接上限 + 聚合在途上限）。
     assoc_budget: Arc<UdpAssocBudget>,
@@ -176,7 +177,7 @@ impl TuicInboundHandler {
             config,
             dispatch: None,
             slot: Mutex::new(None),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("tuic-inbound"),
             assoc_budget: Arc::new(UdpAssocBudget::for_component()),
             injected_exit: Arc::new(Notify::new()),
             cert_der: parking_lot::Mutex::new(None),
@@ -376,9 +377,8 @@ impl TuicInboundHandler {
         // B6（bd t975）：accept/per-conn 任务经组件自持 scope 托管（生命周期记账；
         // scope 不接 close，闸关不可达）。任务 future 捕获 scope 的 `Arc`（自引用）
         // ⇒ 组件释放不兜底 abort，停机收口在主任务停机臂的关端点。
-        // 接收者与被捕获绑定分离（外层接收者 = self.fx，内层接收者 = 外层捕获的
-        // fx 本体，future 各捕获独立 clone），规避 E0505。
-        let fx = Arc::clone(&self.fx);
+        // 弱引用句柄：任务体内再 spawn 只用 ScopeRef（破 owner 自引用环）。
+        let conns = self.fx.downgrade();
         let budget = Arc::clone(&self.assoc_budget);
         let injected_exit = Arc::clone(&self.injected_exit);
         let accepted = Arc::clone(&self.accepted);
@@ -409,17 +409,13 @@ impl TuicInboundHandler {
                 let pwd = password.clone();
                 let t = tag.clone();
                 let dispatch = dispatch.clone();
-                let fx_task = Arc::clone(&fx);
+                let conns_task = conns.clone();
                 let budget_task = Arc::clone(&budget);
                 let accepted_task = Arc::clone(&accepted);
                 let cg = Arc::clone(&conn_gate);
-                // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-                // 拒发（bd 4l6c6）：计数 + 留痕；连接与许可随 future 丢弃回收。
-                if xray_frame::compat::spawn_reaping_graceful(
-                    &fx,
-                    &INBOUND_LOG,
-                    "tuic conn",
-                    async move {
+                // 每连接任务归 component 域（ScopeRef 弱句柄）。
+                if conns
+                    .spawn(async move {
                         // rd8yj①：QUIC 握手应用层窗——quinn idle 超时（缺省 300s）只管
                         // 空闲期，攻击者持续发包可无限续命，故对 `incoming.await` 显式
                         // 罩窗；取值与 QUIC transport 同源（Go QUIC 族 8s 口径）。
@@ -446,7 +442,7 @@ impl TuicInboundHandler {
                             uuid,
                             &pwd,
                             dispatch,
-                            &fx_task,
+                            &conns_task,
                             &budget_task,
                             &accepted_task,
                         )
@@ -457,9 +453,8 @@ impl TuicInboundHandler {
                             ));
                         }
                         drop(conn_permit); // 连接任务退出 ⇒ 恰好归还 1 个已建立许可
-                    },
-                )
-                .is_none()
+                    })
+                    .is_err()
                 {
                     continue;
                 }
@@ -486,12 +481,7 @@ impl TuicInboundHandler {
             // 失败属预期（接收端已随调用方丢弃）。
             let _ = exit_tx.send(exit);
         };
-        let Some(accept_task) = xray_frame::compat::spawn_tracked_graceful(
-            &self.fx,
-            &INBOUND_LOG,
-            "tuic accept loop",
-            main_task,
-        ) else {
+        let Ok(accept_task) = self.fx.spawn(main_task) else {
             return Err(InboundError::ListenError("tuic accept task spawn rejected".to_string()));
         };
 
@@ -545,7 +535,7 @@ async fn handle_connection(
     expected_uuid: Uuid,
     password: &str,
     dispatch: Option<Arc<dyn xray_app_dispatcher::DispatchHandler>>,
-    fx: &Arc<FxScope>,
+    conns: &ScopeRef,
     assoc_budget: &Arc<UdpAssocBudget>,
     accepted: &AtomicUsize,
 ) -> Result<()> {
@@ -594,7 +584,7 @@ async fn handle_connection(
     // 或 QUIC DATAGRAM（native 模式，spec：datagram 承载完整 Packet 命令帧）。
     // UDP 会话表注入 dispatch（with_dispatch 生产路径；None 回退 mock 直连）。
     let mut udp_table =
-        UdpAssocTable::new(dispatch.clone(), Arc::clone(fx), Arc::clone(assoc_budget));
+        UdpAssocTable::new(dispatch.clone(), conns.clone(), Arc::clone(assoc_budget));
     loop {
         tokio::select! {
             bi = conn.accept_bi() => {
@@ -603,7 +593,7 @@ async fn handle_connection(
                     Err(quinn::ConnectionError::ApplicationClosed(_)) => break,
                     Err(e) => return Err(e.into()),
                 };
-                handle_bi_frame(send_bi, recv_bi, dispatch.clone(), fx).await;
+                handle_bi_frame(send_bi, recv_bi, dispatch.clone(), conns).await;
             }
             uni = conn.accept_uni() => {
                 let uni = match uni {
@@ -655,7 +645,7 @@ async fn handle_bi_frame(
     send_bi: quinn::SendStream,
     recv_bi: quinn::RecvStream,
     dispatch: Option<Arc<dyn xray_app_dispatcher::DispatchHandler>>,
-    fx: &Arc<FxScope>,
+    conns: &ScopeRef,
 ) {
     // bd irtg9：arm body 内联 await，Connect 帧读必须有硬超时（否则半开 bi 流冻结
     // 整条 QUIC 连接的全部中继与 datagram）。
@@ -684,18 +674,10 @@ async fn handle_bi_frame(
                         xray_buf::io::new_reader(InitialedReader::new(initial_bytes, recv_bi)),
                         xray_buf::io::new_writer(send_bi),
                     );
-                    // B6（bd t975）：per-flow dispatch 任务经组件 scope 托管。
-                    // 每 flow spawn 前先收割（bd 86i4h 阶段2）：条目不随流数增长。
-                    let fx_flow = Arc::clone(fx);
-                    // 拒发（bd 4l6c6）：计数 + 留痕；流随 future 丢弃回收。
-                    let _ = xray_frame::compat::spawn_reaping_graceful(
-                        &fx_flow,
-                        &INBOUND_LOG,
-                        "tuic flow",
-                        async move {
-                            let _ = handler.dispatch(&dest, link).await;
-                        },
-                    );
+                    // per-flow dispatch 任务归 component 域（ScopeRef 弱句柄）。
+                    let _ = conns.spawn(async move {
+                        let _ = handler.dispatch(&dest, link).await;
+                    });
                 } else {
                     INBOUND_LOG.warn(format!("tuic inbound: unsupported addr: {addr:?}"));
                 }
@@ -705,20 +687,11 @@ async fn handle_bi_frame(
                     INBOUND_LOG.warn(format!("tuic inbound: addr not ip literal: {addr:?}"));
                     return;
                 };
-                let fx_relay = Arc::clone(fx);
-                // 每 relay spawn 前先收割（bd 86i4h 阶段2）：条目不随流数增长。
-                // 拒发（bd 4l6c6）：计数 + 留痕；流随 future 丢弃回收。
-                let _ = xray_frame::compat::spawn_reaping_graceful(
-                    &fx_relay,
-                    &INBOUND_LOG,
-                    "tuic relay",
-                    async move {
-                        if let Err(e) = relay_to_tcp(target, send_bi, recv_bi, initial_bytes).await
-                        {
-                            INBOUND_LOG.debug(format!("tuic relay {target}: {e:?}"));
-                        }
-                    },
-                );
+                let _ = conns.spawn(async move {
+                    if let Err(e) = relay_to_tcp(target, send_bi, recv_bi, initial_bytes).await {
+                        INBOUND_LOG.debug(format!("tuic relay {target}: {e:?}"));
+                    }
+                });
             }
         },
         Ok((_, _, _)) => {},

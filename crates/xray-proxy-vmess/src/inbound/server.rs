@@ -197,8 +197,9 @@ pub async fn serve_vmess(
         .get_default_handler()
         .ok_or_else(|| std::io::Error::other("no default outbound handler registered"))?;
     let history = Arc::new(SessionHistory::new());
-    // bd txtpo：反重放历史的 30s 周期清理（Go task.Periodic），随本 inbound 停机取消。
-    history.start_cleanup(&ctx);
+    // 长驻清理循环归 component 域（bd 34nb2）；scope 随本 serve future 存活。
+    let cleanup_scope = xray_frame::scope::ComponentScope::new("vmess-session-cleanup");
+    history.start_cleanup(&cleanup_scope);
 
     crate::VMESS_LOG.info(format!("vmess inbound listening addr={}", listener.local_addr()?));
 
@@ -220,12 +221,9 @@ pub async fn serve_vmess(
         let history = Arc::clone(&history);
         let tls = tls.clone();
         let header = header.clone();
-        // 停机竞态（A1，audit 2026-11-15）：arm scope 闸已关 = 预期拒发；
-        // 旧 `.expect` 会在「accept 已出连接 + 闸刚关」窗口炸掉整个 accept 循环。
-        // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）与计数
-        // 归 ArmScope::spawn（xray-frame R3 共享件）；句柄即弃 = 拒发即丢本
-        // 连接（conn 随闭包 drop ⇒ 对端读 EOF）。
-        let _ = ctx.spawn(async move {
+        // 每连接任务归 conn 域（ConnScope::child_of(arm)，bd 34nb2）：不占 arm
+        // 并发许可；拒发 typed 由 ConnScope 分流件留痕，连接随闭包 drop。
+        let _ = ctx.spawn_conn(async move {
             let result = if let Some(acc) = tls {
                 match accept_stream_with_timeout(acc.accept(stream), TLS_HANDSHAKE_TIMEOUT).await {
                     Ok(tls_stream) => {

@@ -909,7 +909,7 @@ where
     let conn = WireguardConnection::new(client_from_relay, client_to_relay);
     let relay = make(relay_from_client, relay_to_client);
     // 拒发（闸关停机 / 容量触顶）typed 上抛：中继缺位 = 连接无数据面，禁 panic。
-    ctx.spawn(async move {
+    ctx.spawn_conn(async move {
         relay.run().await;
     })
     .map_err(|err| format!("wireguard relay spawn rejected: {err}"))?;

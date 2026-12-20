@@ -24,22 +24,21 @@ pub use crate::scope::ScopeLimits;
 
 /// 按域的三轴上限（**按域配置上限的落点**：域 = 生产消费面）。
 ///
-/// 域语义（**生产事实口径**，R1/R2/R4 更正）：
-/// - `arm`：入站臂任务——每连接任务（vless/vmess/trojan/ss/dokodemo 经
-///   `PluginContext::spawn`）与臂上**长驻任务**（serve 壳、vmess 清理循环、 mux
-///   carrier、监控壳）**同账**。已知约束（R2，分账归 bd 34nb2）： `arm.max_concurrency` 的有效并发
-///   = N −（臂上长驻任务数），值过小会 **饿死连接**（长驻任务独占许可 ⇒
-///   连接任务永排队）——启动入口对此落 WARN。
-/// - `conn`：**当前零生产消费方（预留）**（R1 如实降级）：生产每连接任务实际 落 arm
-///   域（协议入站）与 component 域（transport listener accept 泵）； `ConnScope` 只有机制级测试消费
-///   ⇒ `conn.*` 上限对真实连接零作用 （机制级已验、生产路径未验；接线归 bd 34nb2）。
+/// 域语义（**生产事实口径**，bd 34nb2 接线后）：
+/// - `arm`：入站臂任务——serve 壳与臂上长驻任务（mux carrier、监控壳、serve 任务）。 每连接任务已迁
+///   conn 域（`PluginContext::spawn_conn`）⇒ 臂上长驻任务占许可不再 饿死连接；`arm.max_concurrency`
+///   过小仍会饿死臂本身的后台任务（如 mux carrier）。
+/// - `conn`：每连接任务（`PluginContext::spawn_conn` → `ConnScope::child_of(arm)`）：
+///   vless/vmess/trojan/ss/dokodemo 及 socks/http 入站连接的 per-connection 任务、 UDP per-session
+///   任务。`conn.max_concurrency=1` 不占监视任务许可（级联取消事件驱动）。
 /// - `component`：组件自有账本——transport listener（accept 泵 + 每连接握手/
-///   会话任务）、dispatcher、xdrive 会话任务等。
+///   会话任务）、dispatcher、Observatory/Burst、socks/http/tuic/metrics 自持 handler、 vmess
+///   清理循环等长驻后台任务。
 ///
-/// **覆盖面（R4）**：经 `compat::spawn_reaping` / 裸 `FxScope::spawn_tracked`
-/// （无界旧口）的站点不受本表任何域约束（迁移归 bd 34nb2）；自持裸
-/// `FxScope::new()` 的后台件（Observatory / Stats / 部分 handler）同样不在
-/// 三域内。
+/// **覆盖面**：经 `compat::spawn` / `compat::spawn_reaping` / `compat::spawn_reaping_graceful`
+/// 的口均走 udf 有界准入口（typed `AdmissionError`），作用范围取决于所持 scope：
+/// 三域句柄（`ArmScope`/`ConnScope`/`ComponentScope`）按本表限额；自持裸
+/// `FxScope::new()` 的余留站点仍不受三域约束（逐站点清单见 bd 34nb2 交付报告）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DomainLimits {
     /// arm 域上限。

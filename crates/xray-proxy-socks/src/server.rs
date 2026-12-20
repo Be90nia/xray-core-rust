@@ -12,14 +12,14 @@ use std::{
 };
 
 use async_trait::async_trait;
-use skeleton_infra::fx::{FxScope, Spawned};
+use skeleton_infra::fx::Spawned;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::Mutex,
 };
 use xray_features::inbound::{InboundError, InboundHandler};
-use xray_frame::LogFacade;
+use xray_frame::{LogFacade, scope::ComponentScope};
 
 use crate::{
     config::{AuthType, ServerConfig},
@@ -65,10 +65,11 @@ pub struct SocksServer {
     tag: String,
     config: ServerConfig,
     /// 监听器 + accept loop 任务句柄。close 时 abort 任务取消阻塞中的 accept().
-    /// 任务经 FxScope 托管（坑约束 5）；scope 随 handler drop 兜底 abort 在途任务。
+    /// 任务经 ComponentScope 托管（component 域，bd 34nb2）；scope 随 handler
+    /// drop 兜底 abort 在途任务。
     slot: Mutex<Option<(Arc<TcpListener>, Spawned<()>)>>,
-    /// 组件内自持托管 scope（B6，app 家族同款；不接 close，闸关不可达）。
-    fx: Arc<FxScope>,
+    /// 组件自有账本（component 域三轴上限）。
+    fx: ComponentScope,
     /// 域规范日志门面（nn8os 2b 打回处置：self.fx 的 B6 自持面同构——构造签名
     /// 零变化 = 零触碰 arm_builders 他人面；target 钉死 `xray_frame::socks` +
     /// mask_secrets 过 L3）。
@@ -82,7 +83,7 @@ impl SocksServer {
             tag: tag.into(),
             config,
             slot: Mutex::new(None),
-            fx: Arc::new(FxScope::new()),
+            fx: ComponentScope::new("socks"),
             log: LogFacade::new("socks", vec![]),
         }
     }
@@ -124,60 +125,47 @@ impl InboundHandler for SocksServer {
         let tag = self.tag.clone();
         let config = self.config.clone();
         let listener_clone = Arc::clone(&listener);
-        let fx = Arc::clone(&self.fx);
         // 任务内日志只持克隆门面（spawn 的 future 不得借用 self）；循环体内
         // 逐连接再克隆——外层 move 捕获的绑定会被首轮内层 spawn 消耗（E0382）。
         let log = self.log.clone();
-        // 预制克隆源：async move 块捕获 fx_conns，避免块自捕获 fx 与 spawn 接收者
-        // 借用冲突（E0505）。
-        let fx_conns = Arc::clone(&fx);
-        let Some(handle) = xray_frame::compat::spawn_tracked_graceful(
-            &fx,
-            &self.log,
-            "socks accept loop",
-            async move {
-                loop {
-                    match listener_clone.accept().await {
-                        Ok((mut stream, peer)) => {
-                            let tag = tag.clone();
-                            let config = config.clone();
-                            let fx = Arc::clone(&fx_conns);
-                            let log_conn = log.clone();
-                            // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-                            // 拒发（bd 4l6c6）：计数 + 留痕；连接随 future 丢弃回收。
-                            if xray_frame::compat::spawn_reaping_graceful(
-                                &fx,
-                                &log,
-                                "socks conn",
-                                async move {
-                                    match socks_handshake(&mut stream, &config, Some(bound)).await {
-                                        Ok(addr) => {
-                                            log_conn.info(format!(
-                                                "SOCKS5 handshake succeeded tag={tag} peer={peer} dest={addr:?}"
-                                            ));
-                                            // 切片3: dispatch to outbound handler
-                                        },
-                                        Err(e) => {
-                                            log_conn.warn(format!(
-                                                "handshake failed tag={tag} peer={peer} error={e}"
-                                            ));
-                                        },
-                                    }
-                                },
-                            )
-                            .is_none()
-                            {
-                                continue;
-                            }
-                        },
-                        Err(e) => {
-                            log.warn(format!("accept failed tag={tag} error={e}"));
-                            break;
-                        },
-                    }
+        // 弱引用句柄：任务体内再 spawn 只用 ScopeRef（不持 owner 强引用，破环）。
+        let conns = self.fx.downgrade();
+        let Ok(handle) = self.fx.spawn(async move {
+            loop {
+                match listener_clone.accept().await {
+                    Ok((mut stream, peer)) => {
+                        let tag = tag.clone();
+                        let config = config.clone();
+                        let log_conn = log.clone();
+                        // 每连接任务归 component 域（ScopeRef 弱句柄）。
+                        if conns
+                            .spawn(async move {
+                                match socks_handshake(&mut stream, &config, Some(bound)).await {
+                                    Ok(addr) => {
+                                        log_conn.info(format!(
+                                            "SOCKS5 handshake succeeded tag={tag} peer={peer} dest={addr:?}"
+                                        ));
+                                        // 切片3: dispatch to outbound handler
+                                    },
+                                    Err(e) => {
+                                        log_conn.warn(format!(
+                                            "handshake failed tag={tag} peer={peer} error={e}"
+                                        ));
+                                    },
+                                }
+                            })
+                            .is_err()
+                        {
+                            continue;
+                        }
+                    },
+                    Err(e) => {
+                        log.warn(format!("accept failed tag={tag} error={e}"));
+                        break;
+                    },
                 }
-            },
-        ) else {
+            }
+        }) else {
             return Err(InboundError::ListenError("socks accept loop spawn rejected".to_string()));
         };
 
@@ -818,7 +806,7 @@ mod tests {
             server.fx.in_flight()
         );
 
-        let leftover = server.fx.try_reap();
+        let leftover = server.fx.fx_scope().try_reap();
         assert!(leftover.is_empty(), "连接任务不得留 panic/cancelled 载荷：{leftover:?}");
 
         server.close().await.unwrap();

@@ -285,10 +285,11 @@ pub async fn relay(
     let global_id: [u8; GLOBAL_ID_LEN] = rand::random();
 
     // 拒发（闸关停机 / 容量触顶）typed 上抛：响应泵缺位 = 会话不可用，禁 panic。
-    let resp_task =
-        ctx.spawn(pump_response(Arc::clone(&relay), global_id, frag_dropped, writer)).map_err(
-            |err| io::Error::other(format!("socks udp response pump spawn rejected: {err}")),
-        )?;
+    let resp_task = ctx
+        .spawn_conn(pump_response(Arc::clone(&relay), global_id, frag_dropped, writer))
+        .map_err(|err| {
+            io::Error::other(format!("socks udp response pump spawn rejected: {err}"))
+        })?;
 
     // 请求泵与 ctrl 监视并发：任一方向结束即终结会话
     let req = pump_request(&relay, default_dest.clone(), &mut reader);
