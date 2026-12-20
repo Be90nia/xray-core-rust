@@ -20,10 +20,21 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use async_trait::async_trait;
+use hickory_resolver::{
+    Resolver,
+    config::ResolverConfig,
+    net::runtime::{
+        RuntimeProvider, TokioHandle, TokioRuntimeProvider, TokioTime, iocompat::AsyncIoTokioAsStd,
+    },
+};
 use parking_lot::{Mutex, RwLock};
 use socket2::{SockRef, Socket as Socket2};
 use tokio::{net::TcpStream, time::Instant};
@@ -156,6 +167,46 @@ impl DefaultSystemDialer {
     }
 }
 
+impl DefaultSystemDialer {
+    async fn dial_inner(
+        &self,
+        src: Option<SocketAddr>,
+        destination: &Destination,
+        sockopt: &SocketOptions,
+    ) -> io::Result<Box<dyn Connection>> {
+        // 整次拨号预算在解析**之前**起算（Go `net.Dialer.Timeout` 含名字解析）：
+        // 解析吃掉的墙钟直接压缩后续拨号窗口，解析卡住时报拨号超时而非无限期挂住。
+        let deadline = dial_deadline();
+        // 域名解析：Domain → IP（resolveOnOwn 激活时走 Xray 自身解析器）。
+        let addrs = match destination_to_socket_addr(destination) {
+            // IP 字面量不解析：预算只作用于拨号，路径与改动前一致。
+            Ok(addr) => vec![addr],
+            Err(_) => {
+                let port = destination.port().value();
+                let host = match destination.address() {
+                    xray_common::net::address::Address::Domain(d) => d.as_str(),
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("unsupported address type for dial: {other:?}"),
+                        ));
+                    },
+                };
+                let socket_addrs =
+                    resolve_within(resolve_system_host(host, port), deadline).await?;
+                if socket_addrs.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("DNS resolve failed: {host}"),
+                    ));
+                }
+                socket_addrs
+            },
+        };
+        dial_first_reachable_within(src, &addrs, sockopt, deadline).await
+    }
+}
+
 impl SystemDialer for DefaultSystemDialer {
     fn dial<'a>(
         &'a self,
@@ -163,40 +214,18 @@ impl SystemDialer for DefaultSystemDialer {
         destination: &'a Destination,
         sockopt: &'a SocketOptions,
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Connection>>> + Send + 'a>> {
-        Box::pin(async move {
-            // 整次拨号预算在解析**之前**起算（Go `net.Dialer.Timeout` 含名字解析）：
-            // 解析吃掉的墙钟直接压缩后续拨号窗口，解析卡住时报拨号超时而非无限期挂住。
-            let deadline = dial_deadline();
-            // 域名解析：Domain → IP（tokio lookup_host，使用系统 DNS）。
-            let addrs = match destination_to_socket_addr(destination) {
-                // IP 字面量不解析：预算只作用于拨号，路径与改动前一致。
-                Ok(addr) => vec![addr],
-                Err(_) => {
-                    // Domain 地址：tokio DNS 解析
-                    let port = destination.port().value();
-                    let host = match destination.address() {
-                        xray_common::net::address::Address::Domain(d) => d.as_str(),
-                        other => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("unsupported address type for dial: {other:?}"),
-                            ));
-                        },
-                    };
-                    let socket_addrs =
-                        resolve_within(tokio::net::lookup_host((host, port)), deadline).await?;
-                    if socket_addrs.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("DNS resolve failed: {host}"),
-                        ));
-                    }
-                    socket_addrs
-                },
-            };
-            dial_first_reachable_within(src, &addrs, sockopt, deadline).await
-        })
+        Box::pin(with_resolve_on_own_policy(self.dial_inner(src, destination, sockopt)))
     }
+}
+
+/// 系统解析器入口：resolveOnOwn 激活时改走 Xray 自己的 DNS 解析器（物理接口
+/// controller + TUN-only skip），否则保持 tokio `lookup_host`（Go 默认 resolver）。
+async fn resolve_system_host(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if resolve_on_own_active() {
+        let ips = resolve_system_own(host).await?;
+        return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
+    }
+    tokio::net::lookup_host((host, port)).await.map(|addrs| addrs.collect())
 }
 
 /// 拨号预算截止点：`DEFAULT_DIAL_TIMEOUT` 从现在起算。拨号入口在**解析之前**取
@@ -535,6 +564,16 @@ pub async fn dial_tcp_dns_server(
     if crate::dns_skip::is_skipped_dns_server(server_addr) {
         return Err(io::Error::other(format!("skipped DNS server {server_addr}")));
     }
+    dial_tcp_controlled(server_addr, bind_addr, timeout).await
+}
+
+/// 套用 DialerController（物理接口/出口绑定）的 TCP 拨号；skip 判定由调用方按
+/// 自身 DNS 边界（如 `is_skipped_dns_query`）决定。
+pub async fn dial_tcp_controlled(
+    server_addr: SocketAddr,
+    bind_addr: Option<SocketAddr>,
+    timeout: std::time::Duration,
+) -> io::Result<TcpStream> {
     let src = bind_addr.map(|b| match_family_bind(b, server_addr));
     DefaultSystemDialer::dial_tcp_raw(src, server_addr, timeout, 0, false).await
 }
@@ -549,6 +588,170 @@ fn match_family_bind(bind: SocketAddr, target: SocketAddr) -> SocketAddr {
     } else {
         SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, bind.port()))
     }
+}
+/// resolveOnOwn（Go `proxy/tun/tun_windows.go::resolveOnOwn`）：TUN 启用 WFP
+/// system-DNS 防泄漏且绑定物理出口时，Xray 自身的系统解析（localhost nameserver、
+/// 域名 nameserver bootstrap、system dialer 域名解析）必须走 Xray 自己的 socket，
+/// 经 DialerController 绑物理接口并拒绝 TUN-only DNS。租约带 owner+generation：
+/// stale revoke 不得清掉新租约；当前生效策略 = 最近一个活动租约。
+#[derive(Debug, Clone)]
+struct ResolveOnOwnEntry {
+    owner: String,
+    generation: u64,
+    policy: OutboundInterfacePolicy,
+}
+
+/// 一次 resolveOnOwn 激活的归属租约。
+#[derive(Debug, Clone)]
+pub struct ResolveOnOwnLease {
+    owner: String,
+    generation: u64,
+}
+
+static RESOLVE_ON_OWN: RwLock<Vec<ResolveOnOwnEntry>> = RwLock::new(Vec::new());
+static RESOLVE_ON_OWN_NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// 激活 resolveOnOwn（同一 owner 新代替换旧代）；返回 owner 化租约。
+#[must_use]
+pub fn enable_resolve_on_own(
+    owner: impl Into<String>,
+    policy: OutboundInterfacePolicy,
+) -> ResolveOnOwnLease {
+    let owner = owner.into();
+    let generation = RESOLVE_ON_OWN_NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+    let mut entries = RESOLVE_ON_OWN.write();
+    entries.retain(|entry| entry.owner != owner);
+    entries.push(ResolveOnOwnEntry { owner: owner.clone(), generation, policy });
+    ResolveOnOwnLease { owner, generation }
+}
+
+impl ResolveOnOwnLease {
+    /// 本租约的世代号（日志/诊断）。
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 只撤销本owner 世代；stale 租约 no-op 返回 false。
+    pub fn revoke(&self) -> bool {
+        let mut entries = RESOLVE_ON_OWN.write();
+        let before = entries.len();
+        entries.retain(|e| !(e.owner == self.owner && e.generation == self.generation));
+        entries.len() != before
+    }
+}
+
+/// 当前生效的 resolveOnOwn 策略（最近激活的租约）；无租约 = 未启用。
+#[must_use]
+pub fn current_resolve_on_own_policy() -> Option<OutboundInterfacePolicy> {
+    RESOLVE_ON_OWN.read().last().map(|entry| entry.policy.clone())
+}
+
+/// resolveOnOwn 是否激活。
+#[must_use]
+pub fn resolve_on_own_active() -> bool {
+    !RESOLVE_ON_OWN.read().is_empty()
+}
+
+/// 在当前任务没有显式 TUN 出站绑定作用域时，套用 resolveOnOwn 的实例策略
+/// （作用域内 Some/None 权威：已有作用域不覆盖）。
+pub async fn with_resolve_on_own_policy<F: Future>(fut: F) -> F::Output {
+    if TUN_OUTBOUND_IFACE.try_with(|_| ()).is_ok() {
+        return fut.await;
+    }
+    match current_resolve_on_own_policy() {
+        Some(policy) => TUN_OUTBOUND_IFACE.scope(Some(policy), fut).await,
+        None => fut.await,
+    }
+}
+
+/// Xray 自己的系统 DNS resolver provider：读写系统 DNS 配置，但 TCP/UDP socket
+/// 走 [`dial_tcp_dns_server`]/[`dial_udp_packet_conn`]（controllers 绑物理接口），
+/// 且拒绝 TUN-only skip 集合中的服务器。对应 Go resolveOnOwn 的自定义 Dial。
+#[derive(Clone, Default)]
+pub struct OwnDnsRuntimeProvider {
+    inner: TokioRuntimeProvider,
+}
+
+impl RuntimeProvider for OwnDnsRuntimeProvider {
+    type Handle = TokioHandle;
+    type Tcp = AsyncIoTokioAsStd<tokio::net::TcpStream>;
+    type Timer = TokioTime;
+    type Udp = tokio::net::UdpSocket;
+
+    fn create_handle(&self) -> Self::Handle {
+        self.inner.create_handle()
+    }
+
+    fn connect_tcp(
+        &self,
+        server_addr: SocketAddr,
+        bind_addr: Option<SocketAddr>,
+        wait_for: Option<Duration>,
+    ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Tcp, io::Error>>>> {
+        Box::pin(async move {
+            let stream = with_resolve_on_own_policy(dial_tcp_dns_server(
+                server_addr,
+                bind_addr,
+                wait_for.unwrap_or(Duration::from_secs(5)),
+            ))
+            .await?;
+            Ok(AsyncIoTokioAsStd(stream))
+        })
+    }
+
+    fn bind_udp(
+        &self,
+        local_addr: SocketAddr,
+        server_addr: SocketAddr,
+    ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Udp, io::Error>>>> {
+        Box::pin(async move {
+            if crate::dns_skip::is_skipped_dns_server(server_addr) {
+                return Err(io::Error::other(format!("skipped DNS server {server_addr}")));
+            }
+            let local = match_family_bind(local_addr, server_addr);
+            with_resolve_on_own_policy(dial_udp_packet_conn(local, server_addr)).await
+        })
+    }
+}
+
+/// 用系统 DNS 配置 + [`OwnDnsRuntimeProvider`] 解析主机（resolveOnOwn 路径）。
+///
+/// # Errors
+/// 系统配置读取/构建失败或查询失败。
+pub async fn resolve_system_own(host: &str) -> io::Result<Vec<IpAddr>> {
+    resolve_system_own_with(host, None).await
+}
+
+async fn resolve_system_own_with(
+    host: &str,
+    config: Option<ResolverConfig>,
+) -> io::Result<Vec<IpAddr>> {
+    let provider = OwnDnsRuntimeProvider::default();
+    let builder = match config {
+        Some(config) => Resolver::builder_with_config(config, provider),
+        None => Resolver::builder(provider)
+            .map_err(|e| io::Error::other(format!("read system DNS config: {e}")))?,
+    };
+    let resolver = builder.build().map_err(|e| io::Error::other(format!("build resolver: {e}")))?;
+    let lookup = with_resolve_on_own_policy(resolver.lookup_ip(host))
+        .await
+        .map_err(|e| io::Error::other(format!("resolve {host}: {e}")))?;
+    let mut ips: Vec<IpAddr> = lookup.iter().collect();
+    ips.sort_by_key(|ip| !matches!(ip, IpAddr::V4(_)));
+    if ips.is_empty() {
+        return Err(io::Error::other(format!("resolve {host}: no address")));
+    }
+    Ok(ips)
+}
+
+/// 测试注入显式 resolver 配置（不读宿主系统 DNS 配置）。
+#[cfg(test)]
+pub(crate) async fn resolve_system_own_with_config(
+    config: ResolverConfig,
+    host: &str,
+) -> io::Result<Vec<IpAddr>> {
+    resolve_system_own_with(host, Some(config)).await
 }
 
 /// sendThrough 源地址规格。对应 Go `proxyman.SenderConfig` 的 `Via`/`ViaCidr`
@@ -2874,5 +3077,141 @@ mod tests {
             "non-Force should not surface LookupForIP error, got: {err}"
         );
         set_dns_client(None);
+    }
+
+    // ===== GH #190：resolveOnOwn 租约与物理出口解析路径 =====
+
+    static RESOLVE_ON_OWN_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    struct ResolveOnOwnClear;
+    impl Drop for ResolveOnOwnClear {
+        fn drop(&mut self) {
+            RESOLVE_ON_OWN.write().clear();
+        }
+    }
+
+    #[test]
+    fn resolve_on_own_leases_are_owner_generation_scoped() {
+        let _g = RESOLVE_ON_OWN_TEST_LOCK.lock();
+        let _clear = ResolveOnOwnClear;
+        let p_a = OutboundInterfacePolicy::new();
+        let _bind_a = p_a.bind(3, "eth0");
+        let lease_a = enable_resolve_on_own("tun-a", p_a);
+        assert!(resolve_on_own_active());
+        assert_eq!(current_resolve_on_own_policy().unwrap().current().unwrap().index, 3);
+
+        let p_b = OutboundInterfacePolicy::new();
+        let _bind_b = p_b.bind(7, "wlan0");
+        let lease_b = enable_resolve_on_own("tun-b", p_b);
+        assert_eq!(current_resolve_on_own_policy().unwrap().current().unwrap().index, 7);
+
+        // 同 owner 新代替换旧代；旧租约 revoke 不得清掉新代。
+        let p_b2 = OutboundInterfacePolicy::new();
+        let _bind_b2 = p_b2.bind(9, "wlan1");
+        let lease_b2 = enable_resolve_on_own("tun-b", p_b2);
+        assert!(!lease_b.revoke(), "stale generation revoke must be a no-op");
+        assert_eq!(current_resolve_on_own_policy().unwrap().current().unwrap().index, 9);
+
+        // 移除 B 后回到 A；移除 A 后关闭。
+        assert!(lease_b2.revoke());
+        assert_eq!(current_resolve_on_own_policy().unwrap().current().unwrap().index, 3);
+        assert!(lease_a.revoke());
+        assert!(!resolve_on_own_active());
+    }
+
+    #[tokio::test]
+    async fn own_dns_provider_refuses_skipped_server() {
+        let _g = crate::dns_skip::TEST_LOCK.lock();
+        let skipped: SocketAddr = "203.0.113.53:53".parse().unwrap();
+        crate::dns_skip::skip_dns_servers(&[skipped.ip()]);
+        let provider = OwnDnsRuntimeProvider::default();
+        let err = provider
+            .bind_udp("127.0.0.1:0".parse().unwrap(), skipped)
+            .await
+            .expect_err("skipped DNS server must be refused before socket query");
+        assert!(err.to_string().contains("skipped DNS server"), "{err}");
+        let err = provider
+            .connect_tcp(skipped, None, Some(Duration::from_millis(200)))
+            .await
+            .map(|_| ())
+            .expect_err("skipped TCP DNS server must be refused");
+        assert!(err.to_string().contains("skipped DNS server"), "{err}");
+        crate::dns_skip::skip_dns_servers(&[]);
+    }
+
+    #[tokio::test]
+    async fn resolve_system_own_uses_physical_policy_on_controller() {
+        use hickory_resolver::{
+            config::{ConnectionConfig, NameServerConfig, ResolverConfig},
+            proto::{
+                op::{Message, MessageType},
+                rr::{RData, Record, RecordType},
+            },
+        };
+
+        let _g = RESOLVE_ON_OWN_TEST_LOCK.lock();
+        let _clear = ResolveOnOwnClear;
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        #[allow(clippy::disallowed_methods, reason = "测试：mock DNS 应答任务")]
+        let mock_task = tokio::spawn(async move {
+            loop {
+                let mut buf = [0u8; 1024];
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else { break };
+                let mut resp = Message::from_vec(&buf[..n]).unwrap();
+                resp.metadata.message_type = MessageType::Response;
+                resp.metadata.authoritative = true;
+                resp.metadata.recursion_available = true;
+                resp.metadata.recursion_desired = true;
+                if let Some(q) = resp.queries.first().cloned()
+                    && q.query_type() == RecordType::A
+                {
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::A(hickory_resolver::proto::rr::rdata::A(Ipv4Addr::new(10, 9, 9, 9))),
+                    ));
+                }
+                let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let obs = Arc::clone(&observed);
+        let mock_port = addr.port();
+        register_dialer_controller(Arc::new(move |_socket: &Socket2, dest: &SocketAddr| {
+            if dest.port() == mock_port {
+                let index = TUN_OUTBOUND_IFACE
+                    .try_with(|policy| policy.as_ref().and_then(OutboundInterfacePolicy::current))
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.index);
+                obs.lock().push(index);
+            }
+            Ok(())
+        }))
+        .unwrap();
+
+        let policy = OutboundInterfacePolicy::new();
+        let _bound = policy.bind(7, "eth0");
+        let lease = enable_resolve_on_own("resolve-own-test", policy);
+
+        let mut conn = ConnectionConfig::udp();
+        conn.port = mock_port;
+        let ns = NameServerConfig::new(addr.ip(), true, vec![conn]);
+        let config = ResolverConfig::from_parts(None, vec![], vec![ns]);
+        let ips = resolve_system_own_with_config(config, "example.test.")
+            .await
+            .expect("own resolver must resolve via mock DNS");
+        assert!(ips.contains(&IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9))), "{ips:?}");
+        let seen = observed.lock().clone();
+        assert!(
+            seen.contains(&Some(7)),
+            "DNS socket controller must see TUN policy index 7, saw {seen:?}"
+        );
+
+        assert!(lease.revoke());
+        mock_task.abort();
     }
 }

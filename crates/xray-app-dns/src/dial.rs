@@ -185,6 +185,19 @@ impl HostResolver for SystemHostResolver {
         // → DoH 必挂。改用系统 getaddrinfo（OS 解析栈，python/curl/nslookup
         // 同路径三方验证可用），双栈结果 v4 优先。
         Box::pin(async move {
+            // resolveOnOwn（GH #190）：WFP system-DNS 防泄漏 + TUN 接管时，系统
+            // getaddrinfo 会被 WFP/系统解析器送回 TUN；改走 Xray 自己的解析器
+            // （controller 绑物理出口 + TUN-only skip）。
+            if xray_transport::system_dialer::resolve_on_own_active() {
+                return tokio::time::timeout(
+                    SYSTEM_RESOLVE_TIMEOUT,
+                    xray_transport::system_dialer::resolve_system_own(&host),
+                )
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, format!("resolve {host} timeout"))
+                })?;
+            }
             resolve_system(&SYSTEM_RESOLVER, &host, MAX_CONCURRENT_SYSTEM_RESOLVES).await
         })
     }
@@ -484,7 +497,13 @@ pub(crate) async fn connect_stream(
             last_err = Some(io::Error::other(format!("skipped DNS server {sock_addr}")));
             continue;
         }
-        match tokio::time::timeout(query_timeout, tokio::net::TcpStream::connect(sock_addr)).await {
+        // 物理出口控制：走 dial_tcp_dns_server（controllers + skip），而非裸
+        // TcpStream::connect——resolveOnOwn / autoOutboundsInterface 下 DNS 上游
+        // 直连同样必须绑物理接口，不能绕回 TUN。
+        let dial = xray_transport::system_dialer::with_resolve_on_own_policy(
+            xray_transport::system_dialer::dial_tcp_controlled(*sock_addr, None, query_timeout),
+        );
+        match tokio::time::timeout(query_timeout, dial).await {
             Ok(Ok(tcp)) => {
                 return Ok(Box::new(xray_transport::connection::TcpConnection::new(tcp)));
             },

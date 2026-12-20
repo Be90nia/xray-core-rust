@@ -3,90 +3,19 @@
 //! 用 `hickory_resolver::TokioResolver` 读取系统 DNS 配置
 //! （`/etc/resolv.conf` 或 Windows 注册表），实现 `Server` trait。
 
-use std::{
-    future::Future,
-    io,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
-    pin::Pin,
-    time::Duration,
-};
+use std::{future::Future, net::IpAddr, pin::Pin};
 
-use hickory_resolver::{
-    Resolver,
-    net::runtime::{
-        RuntimeProvider, TokioHandle, TokioRuntimeProvider, TokioTime, iocompat::AsyncIoTokioAsStd,
-    },
-};
+use hickory_resolver::Resolver;
 use skeleton::clock::{Clock as _, SystemClock};
 /// 默认 TTL（Go `dns.DefaultTTL` = 300，features/dns/client.go:37）。
 pub use xray_features::dns::DEFAULT_TTL;
+// LocalNameServer 运行时提供者（GH #90）：对应 Go `localdns/client.go` 的
+// 自定义 `net.Resolver.Dial`——TCP/UDP 拨号过 Xray `DialerController`
+// （`internet.Controllers`）、resolveOnOwn 物理出口策略，并拒绝 skip 集合里的
+// DNS 服务器。
+use xray_transport::system_dialer::OwnDnsRuntimeProvider as LocalDnsRuntimeProvider;
 
 use crate::{config::IpOption, error::DnsError, nameserver::Server};
-
-/// LocalNameServer 专用运行时提供者（GH #90）：对应 Go `localdns/client.go` 的
-/// 自定义 `net.Resolver.Dial`——TCP/UDP 拨号过 Xray `DialerController`
-/// （`internet.Controllers`）并拒绝 skip 集合里的 DNS 服务器。
-#[derive(Clone, Default)]
-struct LocalDnsRuntimeProvider {
-    /// 持有 TokioRuntimeProvider 自身：其 `TokioHandle` 内含 JoinSet，必须与
-    /// resolver 同寿命（每次 create_handle 新建会随临时句柄 drop 取消后台任务）。
-    inner: TokioRuntimeProvider,
-}
-
-impl RuntimeProvider for LocalDnsRuntimeProvider {
-    type Handle = TokioHandle;
-    type Tcp = AsyncIoTokioAsStd<tokio::net::TcpStream>;
-    type Timer = TokioTime;
-    type Udp = tokio::net::UdpSocket;
-
-    fn create_handle(&self) -> Self::Handle {
-        self.inner.create_handle()
-    }
-
-    fn connect_tcp(
-        &self,
-        server_addr: SocketAddr,
-        bind_addr: Option<SocketAddr>,
-        wait_for: Option<Duration>,
-    ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Tcp, io::Error>>>> {
-        Box::pin(async move {
-            let stream = xray_transport::system_dialer::dial_tcp_dns_server(
-                server_addr,
-                bind_addr,
-                wait_for.unwrap_or(Duration::from_secs(5)),
-            )
-            .await?;
-            Ok(AsyncIoTokioAsStd(stream))
-        })
-    }
-
-    fn bind_udp(
-        &self,
-        local_addr: SocketAddr,
-        server_addr: SocketAddr,
-    ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Udp, io::Error>>>> {
-        Box::pin(async move {
-            // Go localdns client.go:99-103：skip 集合中的 DNS 服务器拒拨。
-            if xray_transport::dns_skip::is_skipped_dns_server(server_addr) {
-                return Err(io::Error::other(format!("skipped DNS server {server_addr}")));
-            }
-            let local = match_family_bind(local_addr, server_addr);
-            xray_transport::system_dialer::dial_udp_packet_conn(local, server_addr).await
-        })
-    }
-}
-
-/// 源地址族与 DNS 服务器族不一致时归一（Go 按服务器地址族选 udp4/udp6）。
-fn match_family_bind(bind: SocketAddr, target: SocketAddr) -> SocketAddr {
-    if bind.is_ipv4() == target.is_ipv4() {
-        return bind;
-    }
-    if target.is_ipv4() {
-        SocketAddr::from(([0, 0, 0, 0], bind.port()))
-    } else {
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, bind.port()))
-    }
-}
 
 /// 本地系统 DNS nameserver。对应 Go `LocalNameServer`。
 ///
@@ -178,12 +107,18 @@ pub fn new_local_name_server() -> Result<Box<dyn Server>, DnsError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    #![allow(clippy::await_holding_lock)]
+
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+    use hickory_resolver::net::runtime::RuntimeProvider;
 
     use super::*;
+    use crate::dial::DIALER_SLOT_LOCK;
 
     #[test]
     fn factory_returns_local_name_server() {
+        let _slot = DIALER_SLOT_LOCK.lock();
         let server = new_local_name_server();
         // CI 环境可能无系统 DNS 配置，仅验证类型正确。
         if let Ok(s) = server {
@@ -194,6 +129,7 @@ mod tests {
 
     #[test]
     fn local_name_server_name_and_cache_flag() {
+        let _slot = DIALER_SLOT_LOCK.lock();
         if let Ok(s) = LocalNameServer::new() {
             assert_eq!(s.name(), "localhost");
             assert!(s.is_disable_cache());
@@ -202,6 +138,7 @@ mod tests {
 
     #[tokio::test]
     async fn query_ip_resolves_localhost() {
+        let _slot = DIALER_SLOT_LOCK.lock();
         if let Ok(s) = LocalNameServer::new() {
             // localhost 应在所有系统可解析。
             let result = s.query_ip("localhost.", IpOption::all()).await;
@@ -223,6 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn query_ip_filters_by_ip_option() {
+        let _slot = DIALER_SLOT_LOCK.lock();
         if let Ok(s) = LocalNameServer::new() {
             let v4_only = IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable: false };
             if let Ok((ips, _)) = s.query_ip("localhost.", v4_only).await {
@@ -291,6 +229,7 @@ mod tests {
     /// 且真实 DNS 查询经该路径拿到记录。
     #[tokio::test]
     async fn local_resolver_query_passes_through_dialer_controller() {
+        let _slot = DIALER_SLOT_LOCK.lock();
         register_recording_controller();
         let (dns_addr, _srv) = spawn_mock_udp_dns(std::net::Ipv4Addr::new(10, 9, 9, 9)).await;
         let mut conn = hickory_resolver::config::ConnectionConfig::udp();
@@ -317,6 +256,7 @@ mod tests {
     /// GH #90：skip 集合中的 DNS 服务器，UDP/TCP 拨号都必须拒绝。
     #[tokio::test]
     async fn local_runtime_provider_refuses_skipped_dns_server() {
+        let _slot = DIALER_SLOT_LOCK.lock();
         let skipped: SocketAddr = "203.0.113.53:53".parse().unwrap();
         xray_transport::dns_skip::skip_dns_servers(&[skipped.ip()]);
         let provider = LocalDnsRuntimeProvider::default();
@@ -338,6 +278,7 @@ mod tests {
     /// v6 源地址仍可连，控制器看到 v4 目标）。
     #[tokio::test]
     async fn local_tcp_dial_normalizes_bind_family_to_server_family() {
+        let _slot = DIALER_SLOT_LOCK.lock();
         register_recording_controller();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -352,5 +293,66 @@ mod tests {
         drop(stream);
         accept.await.unwrap();
         assert!(seen_dests().lock().contains(&addr), "controller must see v4 DNS target {addr}");
+    }
+
+    /// GH #190：resolveOnOwn 激活且任务无显式 TUN 作用域时，LocalNameServer 的
+    /// 实际 DNS socket 拨号仍套用所属实例的出站网卡策略（controllers 看到物理索引）。
+    #[tokio::test]
+    async fn local_resolver_dial_applies_resolve_on_own_policy() {
+        let _slot = DIALER_SLOT_LOCK.lock();
+        use xray_transport::system_dialer::{
+            OutboundInterfacePolicy, TUN_OUTBOUND_IFACE, enable_resolve_on_own,
+        };
+
+        struct LeaseClear(xray_transport::system_dialer::ResolveOnOwnLease);
+        impl Drop for LeaseClear {
+            fn drop(&mut self) {
+                self.0.revoke();
+            }
+        }
+
+        let (dns_addr, _srv) = spawn_mock_udp_dns(std::net::Ipv4Addr::new(10, 9, 9, 9)).await;
+        let observed = Arc::new(parking_lot::Mutex::new(Vec::<Option<u32>>::new()));
+        let obs = Arc::clone(&observed);
+        let port = dns_addr.port();
+        xray_transport::system_dialer::register_dialer_controller(Arc::new(
+            move |_socket, dest: &SocketAddr| {
+                if dest.port() == port {
+                    let index = TUN_OUTBOUND_IFACE
+                        .try_with(|policy| {
+                            policy.as_ref().and_then(OutboundInterfacePolicy::current)
+                        })
+                        .ok()
+                        .flatten()
+                        .map(|binding| binding.index);
+                    obs.lock().push(index);
+                }
+                Ok(())
+            },
+        ))
+        .expect("register policy controller");
+
+        let policy = OutboundInterfacePolicy::new();
+        let _bound = policy.bind(5, "eth0");
+        let _lease = LeaseClear(enable_resolve_on_own("local-resolver-test", policy));
+
+        let mut conn = hickory_resolver::config::ConnectionConfig::udp();
+        conn.port = port;
+        let ns = hickory_resolver::config::NameServerConfig::new(dns_addr.ip(), true, vec![conn]);
+        let config = hickory_resolver::config::ResolverConfig::from_parts(None, vec![], vec![ns]);
+        let server = LocalNameServer::with_config(config).expect("resolver with policy provider");
+        let (ips, _) = server
+            .query_ip(
+                "example.test.",
+                IpOption { ipv4_enable: true, ipv6_enable: false, fake_enable: false },
+            )
+            .await
+            .expect("mock DNS must answer");
+        assert_eq!(ips, vec![IpAddr::V4(std::net::Ipv4Addr::new(10, 9, 9, 9))]);
+        let seen = observed.lock().clone();
+        assert!(
+            seen.contains(&Some(5)),
+            "LocalNameServer dial must see resolveOnOwn policy index 5, saw {seen:?}"
+        );
     }
 }

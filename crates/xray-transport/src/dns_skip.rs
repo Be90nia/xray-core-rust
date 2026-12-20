@@ -86,6 +86,10 @@ pub fn is_skipped_dns_query(addr: SocketAddr) -> bool {
     is_dns_upstream_query() && is_skipped_dns_server(addr)
 }
 
+/// 进程级 skip 集合测试串行锁（system_dialer 的 resolveOnOwn 测试也消费）。
+#[cfg(test)]
+pub(crate) static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -100,8 +104,6 @@ mod tests {
 
     /// 进程级 skip 集合是全局态：涉集合的测试必须持锁串行（DIALER_SLOT_LOCK
     /// 同款先例），否则 cargo test 并行线程互踩（全量跑实测竞态挂）。
-    static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
     fn addr(ip: IpAddr, port: u16) -> SocketAddr {
         SocketAddr::new(ip, port)
     }
