@@ -511,8 +511,6 @@ pub struct ConnScope {
     limits: ScopeLimits,
     /// 拒发聚合计数与分流状态（R3/S7 共享件；本 scope 自有账）。
     counts: Arc<RejectCounts>,
-    /// 收割节流计数（新 scope 自 1 起：首 spawn 的集合恒空，跳过无谓 try_reap 锁）。
-    tick: AtomicUsize,
     /// 日志域标识（继承父 label ⇒ 容量 WARN 可定位协议族；独立 scope = `conn scope`）。
     label: Arc<str>,
 }
@@ -529,7 +527,6 @@ impl ConnScope {
             slot: usize::MAX,
             limits: ScopeLimits::unbounded(),
             counts: Arc::new(RejectCounts::default()),
-            tick: AtomicUsize::new(1),
             label: "conn scope".into(),
         }
     }
@@ -565,7 +562,6 @@ impl ConnScope {
             slot: usize::MAX,
             limits,
             counts: Arc::new(RejectCounts::default()),
-            tick: AtomicUsize::new(1),
             label: Arc::clone(&parent.label),
         };
         // 父已关（登记前关闭窗口）：同步取消 + 关闸——观察零延迟、与父关闭时刻的
@@ -608,7 +604,12 @@ impl ConnScope {
             &self.fx,
             &scope_log(),
             &self.label,
-            Some(&self.tick),
+            // 逐次收割（tick=None）：conn scope 短命、任务个位数，永远凑不满
+            // REAP_EVERY 摊薄窗 ⇒ tick 节流会让 panic 载荷滞留到 scope drop
+            // 被 JoinSet 一起丢弃 = **静默吞 panic**（compat
+            // `scope_spawn_reaps_and_reports_panic` 钉死该契约）。摊薄只属
+            // 长寿命 scope（Arm/Component）；每连接多一次本 scope 锁可接受。
+            None,
             async move { token.run_until_cancelled(fut).await },
         );
         if let Err(err) = &spawned {
