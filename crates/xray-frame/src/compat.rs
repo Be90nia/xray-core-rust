@@ -3,7 +3,7 @@
 //!
 //! 派生三段式（ADR-1 宪法条款）：
 //! - **udf 基件**（零 Xray 语义）：`skeleton::clock::{Clock, SystemClock}`（墙钟
-//!   面）、`skeleton_infra::fx::{FxScope, Spawned, ScopeClosed}`（任务托管面）、
+//!   面）、`skeleton_infra::fx::{FxScope, Spawned, AdmissionError}`（任务托管面）、
 //!   `skeleton_infra::logx`（日志分发面，经本仓 [`crate::logging::LogFacade`] 薄壳 消费）。
 //! - **派生方式**：**组合包装**（三件组合成一份进程级能力快照）+ 新类型 [`CompatCaps`]。不复制 udf
 //!   任何机制，只组合。
@@ -29,7 +29,7 @@ use std::{
 };
 
 use skeleton::clock::{Clock, SystemClock};
-use skeleton_infra::fx::{AdmissionError, FxScope, ScopeClosed, Spawned, TaskError};
+use skeleton_infra::fx::{AdmissionError, FxScope, Spawned, TaskError};
 
 use crate::logging::LogFacade;
 
@@ -199,17 +199,18 @@ static SPAWN_REAP_TICK: AtomicUsize = AtomicUsize::new(0);
 /// [`REAP_EVERY`] 次 spawn 摊一次收割，已完成条目出集不再随累计任务数滞留
 /// （上界 = [`REAP_EVERY`] - 1 + 在途数），条目内 panic 载荷经 `caps` 日志面上报。
 /// 任务生命周期与拒发语义不变：句柄 abort 面 / 归属 scope drop=abort 同前（udf `JoinSet`
-/// 语义，实现事实），scope 关闭仍回 `Err(ScopeClosed)`（新增仅一条拒发 warn，口径同
-/// [`crate::scope::ComponentScope`]）。
+/// 语义，实现事实）；拒发回 typed [`AdmissionError`]（#744 有界口，容量触顶不再折成闸关）。
 #[inline(always)]
-pub fn spawn<T>(fut: impl Future<Output = T> + Send + 'static) -> Result<Spawned<T>, ScopeClosed>
+pub fn spawn<T>(fut: impl Future<Output = T> + Send + 'static) -> Result<Spawned<T>, AdmissionError>
 where
     T: Send + 'static,
 {
     let caps = caps();
     let spawned =
         spawn_reaping_ticked(caps.fx(), caps.log(), "compat::spawn", Some(&SPAWN_REAP_TICK), fut);
-    warn_rejected(caps.log(), "compat::spawn", &spawned);
+    if let Err(err) = &spawned {
+        record_raw_spawn_rejected(caps.log(), "compat::spawn", *err);
+    }
     spawned
 }
 
@@ -241,7 +242,7 @@ pub const REAP_EVERY: usize = 32;
 
 /// 托管 spawn 的收割版（bd 86i4h 阶段1）：**先收割已完成条目、再入集新任务**
 /// ——条目数跟随在途任务数而非累计任务数（长跑服务端「每连接一个任务」形态的
-/// 内存只涨不降即由此消失）。拒发（`ScopeClosed`）与 panic 上报口径同
+/// 内存只涨不降即由此消失）。拒发（typed [`AdmissionError`]）与 panic 上报口径同
 /// [`crate::scope::ComponentScope::spawn`]，调用方无需各自处理。
 ///
 /// 逐次收割（无节流）；长生命周期 scope 用 [`spawn_reaping_ticked`] 摊薄。
@@ -256,24 +257,15 @@ pub fn spawn_reaping<T>(
     log: &LogFacade,
     label: &str,
     fut: impl Future<Output = T> + Send + 'static,
-) -> Result<Spawned<T>, ScopeClosed>
+) -> Result<Spawned<T>, AdmissionError>
 where
     T: Send + 'static,
 {
-    let spawned = spawn_reaping_ticked(scope, log, label, None, fut);
-    warn_rejected(log, label, &spawned);
-    spawned
-}
-
-/// 拒发告警（bd i43c3）：**只给"本 scope 无计数面"的调用方**——[`crate::scope`] 的
-/// 两个句柄（`ComponentScope` / `ScopeRef`）按 bd 9ka5w 自有聚合计数，闸关拒发是
-/// 预期停机事件（统一 DEBUG、禁刷 WARN）；WARN 留在那儿会从竞态窗口"复活"，把
-/// 正常停机刷成噪音。
-#[inline(always)]
-fn warn_rejected<T>(log: &LogFacade, label: &str, spawned: &Result<Spawned<T>, ScopeClosed>) {
-    if spawned.is_err() {
-        log.warn(format!("{label}: spawn rejected (scope closed)"));
+    let spawned = spawn_reaping_bounded(scope, log, label, None, fut);
+    if let Err(err) = &spawned {
+        record_raw_spawn_rejected(log, label, *err);
     }
+    spawned
 }
 
 /// 托管 spawn 的**有界**收割版（#744）：同 [`spawn_reaping_ticked`] 的收割节流，
@@ -282,7 +274,7 @@ fn warn_rejected<T>(log: &LogFacade, label: &str, spawned: &Result<Spawned<T>, S
 /// （`Closed` 只表示准入闸已关）。
 ///
 /// 无界档（`FxScope::new()` 默认）语义与旧口 `spawn_tracked` 等价：容量上界
-/// 未设 ⇒ 恒成功 ⇒ 唯一差异是错误面（`Closed` 取代 `ScopeClosed`）与
+/// 未设 ⇒ 恒成功 ⇒ 唯一差异是错误面（typed [`AdmissionError`]）与
 /// `NoRuntime`（非 runtime 上下文 typed 取代 panic）。
 #[inline(always)]
 pub fn spawn_reaping_bounded<T>(
@@ -306,8 +298,7 @@ where
 /// 收割语义与 JoinSet 归属（条目有界，panic 上报延迟 ≤ `REAP_EVERY` 次 spawn）。
 ///
 /// **本件不落拒发日志**（bd i43c3）：拒发告警归调用方——需要 WARN 的走
-/// [`spawn_reaping`]/[`spawn`]（内部 `warn_rejected`），自有计数面的走
-/// [`crate::scope`]（计数 + DEBUG，禁 WARN）。
+/// [`spawn_reaping`]/[`spawn`]，自有计数面的走 [`crate::scope`]（计数 + DEBUG，禁 WARN）。
 #[inline(always)]
 pub fn spawn_reaping_ticked<T>(
     scope: &FxScope,
@@ -315,14 +306,11 @@ pub fn spawn_reaping_ticked<T>(
     label: &str,
     tick: Option<&AtomicUsize>,
     fut: impl Future<Output = T> + Send + 'static,
-) -> Result<Spawned<T>, ScopeClosed>
+) -> Result<Spawned<T>, AdmissionError>
 where
     T: Send + 'static,
 {
-    if tick.is_none_or(|t| t.fetch_add(1, Ordering::Relaxed) % REAP_EVERY == 0) {
-        reap_into(scope, log, label);
-    }
-    scope.spawn_tracked(fut)
+    spawn_reaping_bounded(scope, log, label, tick, fut)
 }
 
 /// 自持裸 `FxScope` 拒发计数快照（bd 4l6c6）：按 [`AdmissionError`] 分账，

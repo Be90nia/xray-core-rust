@@ -23,7 +23,7 @@ use anytls::{
     runtime::DefaultPaddingFactory,
 };
 use sha2::{Digest, Sha256};
-use skeleton_infra::fx::{FxScope, ShutdownReport, Spawned};
+use skeleton_infra::fx::{ShutdownReport, Spawned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -34,7 +34,10 @@ use xray_common::{
     net::{address::Address as XAddress, destination::Destination, network::Network, port::Port},
     padding::validate_padding_len,
 };
-use xray_frame::LogFacade;
+use xray_frame::{
+    LogFacade,
+    scope::{ComponentScope, ScopeRef},
+};
 // 入站 TLS acceptor 后端二选一（rustls / btls，bd ozgh9）：握手与后续读都走
 // `InboundTlsStream` 的统一访问器，本文件不再直接摸 rustls 类型。
 use xray_tls::inbound_acceptor::{InboundTlsAcceptor, InboundTlsStream};
@@ -93,11 +96,9 @@ pub struct AnytlsMockServer {
     pub local_addr: SocketAddr,
     join: Spawned<()>,
     stop_tx: tokio::sync::oneshot::Sender<()>,
-    /// 组件内自持托管 scope（B6，坑约束 5）：serve_loop/每连接/每会话任务记账，
+    /// 组件自有账本（component 域，bd 34nb2）：serve_loop/每连接/每会话任务记账，
     /// scope 随 MockServer drop 兜底 abort 在途任务（数据面 pump 同账本）。
-    #[allow(dead_code)]
-    // 仅经 drop glue 生效（JoinSet 随 drop abort），无直接读取——app 家族 B6 先例
-    fx: Arc<FxScope>,
+    fx: ComponentScope,
     /// 未认证 TLS 握手并发闸（GH #245）：每监听一份，满即 fail-fast 丢弃。
     gate: Arc<HandshakeGate>,
     /// 本监听握手闸容量（= 预算门每监听派生值，观测/账本断言用）。
@@ -172,22 +173,17 @@ impl AnytlsMockServer {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-        let fx = Arc::new(FxScope::new());
+        let fx = ComponentScope::new("anytls");
         let gate = HandshakeGate::new(handshake_limit);
-        let Some(join) = xray_frame::compat::spawn_tracked_graceful(
-            &fx,
-            &SERVER_LOG,
-            "anytls serve loop",
-            serve_loop(
-                listener,
-                tls_acceptor,
-                dispatch,
-                expected_password_sha256,
-                stop_rx,
-                Arc::clone(&fx),
-                HandshakeAdmission { timeout: handshake_timeout, gate: Arc::clone(&gate) },
-            ),
-        ) else {
+        let Ok(join) = fx.spawn(serve_loop(
+            listener,
+            tls_acceptor,
+            dispatch,
+            expected_password_sha256,
+            stop_rx,
+            fx.downgrade(),
+            HandshakeAdmission { timeout: handshake_timeout, gate: Arc::clone(&gate) },
+        )) else {
             return Err(crate::error::AnytlsError::Protocol(
                 "anytls serve loop spawn rejected".into(),
             ));
@@ -204,7 +200,7 @@ impl AnytlsMockServer {
     pub async fn stop(self) -> ShutdownReport {
         let _ = self.stop_tx.send(());
         let _ = self.join.join().await;
-        self.fx.shutdown_timeout(CLOSE_DRAIN_TIMEOUT).await
+        self.fx.drain(CLOSE_DRAIN_TIMEOUT).await
     }
 
     /// 当前在飞握手连接数（TLS 握手 + 认证 + session 建立；GH #245 观测面）。
@@ -238,7 +234,7 @@ async fn serve_loop(
     dispatch: Option<Arc<dyn DispatchHandler>>,
     expected_password_sha256: Option<[u8; 32]>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
-    fx: Arc<FxScope>,
+    conns: ScopeRef,
     admission: HandshakeAdmission,
 ) {
     loop {
@@ -256,26 +252,20 @@ async fn serve_loop(
                 };
                 let tls_acceptor = tls_acceptor.clone();
                 let dispatch = dispatch.clone();
-                // 预制克隆传入 handle_conn：避免参数 move 与 spawn 接收者借用冲突（E0505）
-                let fx_conn = Arc::clone(&fx);
+                let conns_conn = conns.clone();
                 let handshake_timeout = admission.timeout;
-                // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-                // 拒发（bd 4l6c6）：计数 + 留痕；连接与许可随 future 丢弃回收。
-                if xray_frame::compat::spawn_reaping_graceful(
-                    &fx,
-                    &SERVER_LOG,
-                    "anytls conn",
-                    handle_conn(
+                // 每连接任务归 component 域（ScopeRef 弱句柄）。
+                if conns
+                    .spawn(handle_conn(
                         tcp,
                         tls_acceptor,
                         dispatch,
                         expected_password_sha256,
-                        fx_conn,
+                        conns_conn,
                         handshake_timeout,
                         permit,
-                    ),
-                )
-                .is_none()
+                    ))
+                    .is_err()
                 {
                     continue;
                 }
@@ -289,7 +279,7 @@ async fn handle_conn(
     tls_acceptor: Arc<InboundTlsAcceptor>,
     dispatch: Option<Arc<dyn DispatchHandler>>,
     expected_password_sha256: Option<[u8; 32]>,
-    fx: Arc<FxScope>,
+    conns: ScopeRef,
     handshake_timeout: std::time::Duration,
     // 握手闸许可：随本任务终局（成功/失败/取消/abort）自动归还，无需手工 release。
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -324,19 +314,14 @@ async fn handle_conn(
         },
     };
     let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
-    // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
-    // 拒发（bd 4l6c6）：计数 + 留痕；kill 任务未起则直接收尾本连接。
-    if xray_frame::compat::spawn_reaping_graceful(
-        &fx,
-        &SERVER_LOG,
-        "anytls conn kill",
-        async move {
+    // kill 任务归 component 域；拒发则直接收尾本连接。
+    if conns
+        .spawn(async move {
             if kill_rx.await.is_ok() {
                 let _ = kill_sock.shutdown(std::net::Shutdown::Both);
             }
-        },
-    )
-    .is_none()
+        })
+        .is_err()
     {
         return;
     }
@@ -406,23 +391,21 @@ async fn handle_conn(
     // Fn 闭包不能 move out kill_tx：用 take 单次取出（回调单次触发由
     // anytls 单流模式的 handler_started 保护保证）。
     let kill_tx_cell = parking_lot::Mutex::new(Some(kill_tx));
-    // 闭包用独立克隆：fx 本体留给下方 session_run spawn（E0382）
-    let fx_session = Arc::clone(&fx);
+    // 闭包用独立克隆：conns 本体留给下方 session_run spawn
+    let conns_session = conns.clone();
     // 预算 deadline 非 Copy（Instant 时代靠 Copy 随 move 闭包复制）：Fn 闭包每次
     // 调用要给 handle_session 一份独立 BudgetDeadline → 捕获私有克隆、调用内再克隆。
     let handshake_deadline_for_session = handshake_deadline.clone();
     let on_new_session: Box<dyn Fn(Arc<Session>) + Send + Sync> = Box::new(move |session| {
         let dispatch = dispatch.clone();
         let kill_tx = kill_tx_cell.lock().take();
-        let fx = Arc::clone(&fx_session);
-        // 每 session spawn 前先收割（bd 86i4h 阶段2）。
-        // 拒发（bd 4l6c6）：计数 + 留痕；session 随 future 丢弃回收，不 panic。
-        let _ = xray_frame::compat::spawn_reaping_graceful(
-            &fx,
-            &SERVER_LOG,
-            "anytls session",
-            handle_session(session, dispatch, kill_tx, handshake_deadline_for_session.clone()),
-        );
+        // 每 session 任务归 component 域。
+        let _ = conns_session.spawn(handle_session(
+            session,
+            dispatch,
+            kill_tx,
+            handshake_deadline_for_session.clone(),
+        ));
     });
     let session = Arc::new(
         match handshake_deadline
@@ -454,16 +437,10 @@ async fn handle_conn(
     }
     // spawn run 循环——主循环结束后 session 自然清理
     let session_run = session.clone();
-    // 每连接 spawn 前先收割（bd 86i4h 阶段2）。
-    // 拒发（bd 4l6c6）：计数 + 留痕；run 未起则本连接直接收尾（session 随 drop 清理）。
-    let _ = xray_frame::compat::spawn_reaping_graceful(
-        &fx,
-        &SERVER_LOG,
-        "anytls conn run",
-        async move {
-            let _ = session_run.run().await;
-        },
-    );
+    // run 循环任务归 component 域；run 未起则本连接直接收尾（session 随 drop 清理）。
+    let _ = conns.spawn(async move {
+        let _ = session_run.run().await;
+    });
 }
 
 /// 碎片化累积 SOCKS5 目标地址再解码（GH #598）。

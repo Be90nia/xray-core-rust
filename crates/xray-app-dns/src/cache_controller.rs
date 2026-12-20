@@ -453,7 +453,7 @@ impl CacheController {
         // GH #709：任务只持 Weak<CacheController> 破「scope→task→controller→scope」
         // 强环——控制器 drop 后任务不再钉住它（及其 scope），任务随 scope 收口。
         let ctrl = Arc::downgrade(self);
-        let spawned = fx.spawn_tracked(async move {
+        let spawned = fx.try_spawn_tracked(async move {
             let mut ticker = tokio::time::interval(interval);
             // Go time.Ticker 丢 tick 不补发（Burst 是 tokio 默认）
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
