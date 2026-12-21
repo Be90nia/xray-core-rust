@@ -44,6 +44,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_Foundation",
 ] }
+[target.'cfg(target_os = "macos")'.dependencies]
+# GH #301：Darwin 进程反查——sysctl(kern.proc.all) 枚举 + kinfo_proc 布局
+# （Go find_process_darwin.go）；proc_pidinfo/proc_pidfdinfo/proc_pidpath 走 extern 声明。
+libc = "0.2"
 [dev-dependencies]
 # GH #21/#3enes：RwLock 快照 vs ArcSwap 发布原语的基准对比（仅 bench 消费）。
 arc-swap = "1"
