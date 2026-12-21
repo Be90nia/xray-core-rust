@@ -271,13 +271,13 @@ pub fn unregister_reality_hooks(ssl_key: usize) {
 /// 失败、verify 失败、成功返回每条路径都经过 guard drop，注册/注销必然
 /// 对称；drop 仅当表中条目仍是自己注册的实例（[`Arc::ptr_eq`]）才删除，
 /// SSL 释放后地址复用时旧 guard 不会误删新连接的条目。
-struct RealityHooksGuard {
+pub(crate) struct RealityHooksGuard {
     ssl_key: usize,
     hooks: Arc<dyn RealityHooks>,
 }
 
 impl RealityHooksGuard {
-    fn register(ssl_key: usize, hooks: &Arc<dyn RealityHooks>) -> Self {
+    pub(crate) fn register(ssl_key: usize, hooks: &Arc<dyn RealityHooks>) -> Self {
         register_reality_hooks(ssl_key, Arc::clone(hooks));
         Self { ssl_key, hooks: Arc::clone(hooks) }
     }

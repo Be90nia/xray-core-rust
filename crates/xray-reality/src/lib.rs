@@ -34,14 +34,16 @@
 //! - [`register`]：transport dialer 注册（tcp/splithttp 的 `security=reality` 生产接线）
 //! - [`error`] / [`util`]
 //!
-//! ## 已知缺口
-//! - mldsa65 后量子证书签名的**服务端生产接线**：签名原语已实现
-//!   （[`mitm::generate_reality_ed25519_cert_mldsa65`]，契约测试覆盖），客户端 btls ServerHello
-//!   捕获 + 验签链路已落地（cm97）；但签名输入含 **ServerHello 原文**，而 rustls
-//!   `ResolvesServerCert::resolve()` 与 btls（`SSL_CTX` 装配期给 cert）都在 ServerHello
-//!   生成**之前**定证书 ⇒ 等价实现须改 TLS 库本体（vendor 红线）。故 `mldsa65Seed` 配置
-//!   显式拒启并给出出路（[`config::MLDSA65_SEED_UNSUPPORTED`]）。tvky 已落地： X25519MLKEM768
-//!   hybrid KX（服务端 key_share 解析）+ mldsa65 公钥派生。
+//! ## 能力矩阵（bd b62b5 / GH #508）
+//! - mldsa65 **服务端签发**：`serverAcceptor = "btls"` 已接线——btls acceptor 换变体模板 +
+//!   握手内签名（`server::MldsaServerHooks`：BoringSSL REALITY patch 在 ServerHello 出站捕获 +
+//!   Certificate 消息原位写签名，Go xtls/reality handshake_server_tls13.go 同窗口）；rustls
+//!   acceptor 拿不到 ServerHello ⇒ `mldsa65Seed` + rustls 组合配置期拒启
+//!   （[`config::MLDSA65_SEED_UNSUPPORTED`]，fail-visible 不静默降级）。 签名原语与 Go 交叉向量见
+//!   [`crypto::sign_mldsa65_signature`]；变体模板 见
+//!   [`mitm::generate_reality_ed25519_cert_mldsa65_hmac`]。
+//! - mldsa65 **客户端验签**（`mldsa65Verify`）：btls 主路径已落地（cm97， ServerHello 捕获 +
+//!   扩展验签），缺扩展/篡改 fail-closed。
 //! - http2 spider 爬行（fallback 探测路径；`spider_x` 已解析保留，爬行未实现）
 //! - btls 全指纹 e2e 矩阵 `#[ignore]`（566y 分类：MLKEM-capable 子集已摘 active； transcript
 //!   mismatch 已不复现；非 MLKEM 模板语义：2ktp ① 已回贴 Go tls.go:233-235 门禁—— X25519-only 模板

@@ -37,10 +37,14 @@
 //!   `find_process_others.go` 一致——不支持进程反查）
 //! - `command/`：gRPC RoutingService 已实装 7 个 RPC（`xray-core::functions` 注入 commander）
 //!
+//! **Lua 路由脚本**（bd cp9gh，`script.rs`）：`config.script` 非空时 `PickRoute`
+//! 整体短路到 Lua（Go `app/router/{script,lua}.go`）；状态级引擎基建与 DNS 脚本
+//! 共享（`xray_app_dns::script::engine`，不复制第二份引擎）。对应 Go 源：
+//! `app/router/{router,condition,config,balancing,balancing_override,
+//! strategy_leastload,strategy_leastping,strategy_random,weight,webhook,script,lua}.go`
+//!
 //! **等接入**：`xray_features::routing::Router` trait 尚未实现（dispatcher 侧用本 crate
 //! 的 `Router` + `RoutingRouter` 适配面，见 `xray-core/src/wiring.rs`）。
-//! 对应 Go 源：`app/router/{router,condition,config,balancing,balancing_override,
-//! strategy_leastload,strategy_leastping,strategy_random,weight,webhook}.go`
 
 pub mod balancing;
 pub mod command;
@@ -50,6 +54,7 @@ pub mod context;
 pub mod error;
 pub mod router;
 pub mod rule;
+pub mod script;
 pub mod strategy_leastload;
 pub mod strategy_leastping;
 pub mod strategy_random;

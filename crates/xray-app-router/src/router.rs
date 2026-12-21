@@ -154,6 +154,14 @@ impl RouterSnapshot {
 /// 路由器。对应 Go `router.Router`。
 pub struct Router {
     domain_strategy: DomainStrategy,
+    /// Lua 路由脚本引擎（bd cp9gh，Go `r.script`；`config.script` 非空时构建）。
+    /// 非空时 `pick_route`/`pick_route_resolved` **整体短路**到脚本（Go `PickRoute`
+    /// 开头同位），规则与 domainStrategy 均不参与。
+    script: Option<Arc<crate::script::RouterScriptEngine>>,
+    /// 自身弱引用（脚本模块闭包 upgrade 后读 live balancers/dns；避免
+    /// Router→engine→state→闭包→Router 强引用环）。`init`/`empty` 在 `Arc`
+    /// 建立后写入。
+    self_weak: std::sync::OnceLock<std::sync::Weak<Router>>,
     /// 当前代快照（GH #112）：单一锁、单指针发布。读者 `read().clone()`（一次
     /// Arc 计数）即离开临界区，持代遍历——pick 热路径锁持有时间 O(1)。
     snapshot: RwLock<Arc<RouterSnapshot>>,
@@ -215,7 +223,14 @@ impl Router {
             rules.push(Arc::new(r));
         }
 
-        Ok(Arc::new(Self {
+        let script = if config.script.is_empty() {
+            None
+        } else {
+            // Go Init：`newScriptEngine(config.Script)`（读文件 + 语法编译检查），
+            // 失败即 `failed to prepare routing script` 拒启。
+            Some(Arc::new(crate::script::RouterScriptEngine::prepare(&config.script)?))
+        };
+        let router = Arc::new(Self {
             domain_strategy: DomainStrategy::from_proto_i32(config.domain_strategy),
             snapshot: RwLock::new(Arc::new(RouterSnapshot { rules, balancers })),
             ohm,
@@ -223,7 +238,18 @@ impl Router {
             geo_loader,
             dns: RwLock::new(None),
             build_pool: Some(build_pool),
-        }))
+            script,
+            self_weak: std::sync::OnceLock::new(),
+        });
+        // Go Start：`script.start(r)`（建池 + 顶层执行 + HandleRoute 校验），失败
+        // 即 `failed to initialize routing script` 拒启。Rust Router 无独立 Start
+        // 钩子，合并进 init（同为启动期失败）。
+        if let Some(engine) = &router.script {
+            let _ = router.self_weak.set(Arc::downgrade(&router));
+            let owner = router.self_weak.get().cloned().expect("self_weak just set");
+            engine.start(owner)?;
+        }
+        Ok(router)
     }
 
     /// 创建空 Router（仅测试用）。
@@ -232,7 +258,7 @@ impl Router {
         ohm: Arc<dyn OutboundHandlerSelector>,
         observer: Option<Arc<dyn ObservationProvider>>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let router = Arc::new(Self {
             domain_strategy: DomainStrategy::default(),
             snapshot: RwLock::new(Arc::new(RouterSnapshot::empty())),
             ohm,
@@ -240,7 +266,11 @@ impl Router {
             geo_loader: None,
             dns: RwLock::new(None),
             build_pool: None,
-        })
+            script: None,
+            self_weak: std::sync::OnceLock::new(),
+        });
+        let _ = router.self_weak.set(Arc::downgrade(&router));
+        router
     }
 
     /// 注入观测器（对应 Go `extension.Observatory`）。
@@ -271,6 +301,11 @@ impl Router {
         self.domain_strategy
     }
 
+    /// 当前 DNS client（脚本面 Lua `xray.dns.Query` 背书用；crate 内只读）。
+    pub(crate) fn dns_client(&self) -> Option<Arc<dyn xray_features::dns::DnsClient>> {
+        self.dns.read().clone()
+    }
+
     /// 返回 ohm 引用（构建 BalancingRule 时使用）。
     #[must_use]
     pub fn ohm(&self) -> &Arc<dyn OutboundHandlerSelector> {
@@ -279,9 +314,23 @@ impl Router {
 
     /// 路由匹配。返回第一条命中规则的 tag。
     ///
-    /// 对应 Go `Router.PickRoute`：规则命中后 `GetTag()` 的失败（balancer 无可用
-    /// 节点且未配 fallbackTag 等）**上抛**，不当作「不命中」继续试下一条。
+    /// 对应 Go `Router.PickRoute`：**配置了路由脚本时整体短路到脚本**（Go
+    /// `if r.script != nil { return r.script.pickRoute(ctx) }`），规则与
+    /// domainStrategy 均不参与、不触发 DNS 解析。同步入口在专用线程 +
+    /// 独立 current-thread runtime 上执行（Go `Pool.WithState` 本就阻塞；
+    /// 生产异步路径走 [`Router::pick_route_resolved`] 的 spawn_blocking 版本）。
+    /// 其余情况：规则命中后 `GetTag()` 的失败（balancer 无可用节点且未配
+    /// fallbackTag 等）**上抛**，不当作「不命中」继续试下一条。
     pub fn pick_route(&self, ctx: &dyn RoutingContext) -> Result<Route, RouterError> {
+        if let Some(engine) = &self.script {
+            let owner = self
+                .self_weak
+                .get()
+                .cloned()
+                .ok_or_else(|| RouterError::Other("router script owner unavailable".into()))?;
+            let snapshot = crate::script::RouteSnapshot::from_ctx(ctx);
+            return crate::script::pick_route_blocking(engine, snapshot, owner);
+        }
         // GH #112：读 = 一次 Arc 计数（锁内 O(1)），随后持**不可变代**遍历——
         // 规则与 balancer 同代，无混合态。
         let snap = Arc::clone(&*self.snapshot.read());
@@ -336,6 +385,17 @@ impl Router {
         &self,
         ctx: &dyn RoutingContext,
     ) -> Result<Route, RouterError> {
+        // 路由脚本优先于 domainStrategy 分支（Go `PickRoute` 开头短路同位；
+        // Go script_test 断言脚本选路不触发 DNS——此处不进任何解析分支）。
+        if let Some(engine) = &self.script {
+            let owner = self
+                .self_weak
+                .get()
+                .cloned()
+                .ok_or_else(|| RouterError::Other("router script owner unavailable".into()))?;
+            let snapshot = crate::script::RouteSnapshot::from_ctx(ctx);
+            return Arc::clone(engine).pick_route(snapshot, owner).await;
+        }
         let can_resolve = !ctx.get_skip_dns_resolve()
             && self.domain_strategy != DomainStrategy::AsIs
             && !ctx.get_target_domain().is_empty()
@@ -535,6 +595,11 @@ impl Router {
     /// 对应 Go `Router.Close` → `closeWebhooks(*r.rules.Load())`。规则仍可匹配，
     /// 但已关闭的 notifier 拒绝新的 `fire`（Go closed channel 同款）。
     pub fn close(&self) {
+        // 路由脚本引擎先关（Go Router.Close → script.close()）：置取消 + 关闸，
+        // 在途 pick 由调用方 await 到期。
+        if let Some(script) = &self.script {
+            script.close();
+        }
         let webhooks: Vec<Arc<WebhookNotifier>> = {
             let snap = self.snapshot.read();
             snap.rules.iter().filter_map(|r| r.webhook.clone()).collect()
@@ -635,7 +700,9 @@ impl xray_features::routing::Router for Router {
         if let Some(user) = &session.inbound.user {
             data.user = user.email().to_string();
         }
-        match self.pick_route(&data) {
+        // pick_route_resolved 而非 pick_route：domainStrategy 解析分支与路由脚本
+        // 短路（Go PickRoute 同位）在此入口也生效；AsIs 缺省退化为同一规则循环。
+        match self.pick_route_resolved(&data).await {
             Ok(route) => Ok(xray_features::routing::Route {
                 outbound_group_tags: route.outbound_group_tags,
                 outbound_tag: route.outbound_tag,

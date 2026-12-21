@@ -40,10 +40,12 @@ runs:
         git -C "$bssl" remote add origin https://github.com/google/boringssl.git
         git -C "$bssl" fetch -q --depth 1 origin "$bssl_rev"
         git -C "$bssl" checkout -q FETCH_HEAD
-        git -C "$bssl" apply -v --whitespace=fix "$patches_dir/boring-pq.patch"
-        git -C "$bssl" apply -v --whitespace=fix "$patches_dir/boringssl.patch"
-        git -C "$bssl" apply -v --whitespace=fix "$patches_dir/boringssl-loongarch.patch"
-        git -C "$bssl" apply -v --whitespace=fix "$patches_dir/boringssl-windows.patch"
+        # d88da9f 起单块 boringssl.patch 拆为有序栈（build/main.rs
+        # ensure_patches_applied 非 fips 口径）；栈清单以
+        # tools/setup_boringssl_reality.py 的 BTLS_BASE_PATCHES 为单一来源。
+        for p in $(python3 -c "import sys; sys.path.insert(0, 'tools'); from setup_boringssl_reality import BTLS_BASE_PATCHES; print(' '.join(BTLS_BASE_PATCHES))"); do
+          git -C "$bssl" apply -v --whitespace=fix "$patches_dir/$p"
+        done
         # REALITY 补丁集（btls-sys 0.5.6 不含 SSL_set_reality_rewrite_cb /
         # SSL_get_x25519_key_share_private，xray-tls btls_reality.rs FFI 需要；
         # 复用 tools/setup_boringssl_reality.py 的锚点式补丁逻辑）

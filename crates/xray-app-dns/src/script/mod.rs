@@ -34,26 +34,26 @@
 //!
 //! ## 沙箱（对齐 Go `common/lua/program.go::newSandboxedState` 的核心面）
 //!
-//! 不加载 io/debug；`dofile`/`loadfile`/`load`/`loadstring`/`getfenv`/`setfenv`/
-//! `getmetatable`/`setmetatable`/`rawget`/`rawset`/`collectgarbage`/`module`/
-//! `newproxy`/`print` 置 nil；`string.dump` 与 `math.randomseed` 置 nil；`os`
-//! 仅保留 `clock`/`date`/`difftime`/`time`；`package` 全局隐藏且 loaders 仅允许
-//! 显式预加载的 `xray.*` 模块。
+//! 沙箱/钩子/状态池/ userdata 机制住在 [`engine`]（DNS/Router 共享基建，
+//! bd cp9gh 拆分）；本模块只保留 DNS 特有面（`xray.dns.Servers` 桥、
+//! `HandleDNSQuery` 编排、TTL/结果校验）。
+
+pub mod engine;
 
 use std::{
     net::IpAddr,
-    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
 };
 
-use mlua::{
-    AnyUserData, Function, HookTriggers, Lua, LuaOptions, MetaMethod, MultiValue, StdLib, Table,
-    UserData, UserDataMethods, Value, Variadic, VmState,
+use engine::{
+    LuaIpList, LuaState, QueryCancelGuard, ScriptError, StateIo, StatePool, arg_bool, lua_number,
+    wait_cancelled,
 };
+pub use engine::{SCRIPT_EXECUTION_TIMEOUT, SCRIPT_INIT_TIMEOUT};
+use mlua::{Function, Lua, MultiValue, Table, Value, Variadic};
 use parking_lot::Mutex;
 use skeleton::clock::{Clock, SystemClock};
 use tokio::runtime::Handle;
@@ -61,28 +61,8 @@ use xray_features::dns::DnsError as FeaturesDnsError;
 
 use crate::{config::IpOption, error::DnsError, nameserver::Client};
 
-/// 单次查询执行期限。对应 Go `scriptExecutionTimeout`（6s）。
-pub const SCRIPT_EXECUTION_TIMEOUT: Duration = Duration::from_secs(6);
-
-/// 状态初始化期限。对应 Go `scriptExecutionTimeout * 20`（120s）。
-pub const SCRIPT_INIT_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// 池内空闲状态上限。对应 Go `common/lua.maxIdleStates`。
-const MAX_IDLE_STATES: usize = 16;
-
-/// Lua 钩子每 N 条指令检查一次取消标志（无限循环可被及时打断）。
-const HOOK_INSTRUCTION_STEP: u32 = 1000;
-
 fn script_error(message: impl Into<String>) -> DnsError {
     DnsError::Features(FeaturesDnsError::Other(message.into()))
-}
-
-/// 已准备（读取+语法校验）的脚本源码快照。对应 Go `xlua.Program`：
-/// 编译后不再依赖原文件（删除脚本文件后 start/query 仍可用）。
-struct PreparedScript {
-    source: Arc<[u8]>,
-    /// 展示名（解析后的脚本路径），用于诊断与 chunk 名。
-    name: Arc<str>,
 }
 
 /// 一个 Client 的脚本桥接元数据。对应 Go `app/dns/lua.go::luaDNSServer`
@@ -99,110 +79,25 @@ impl Clone for ScriptServer {
     }
 }
 
-/// 每个 Lua 状态共享给 Rust 回调的当次调用上下文。
-#[derive(Clone)]
-struct StateIo {
-    /// 当前当次调用的取消标志槽（初始化 / 每次查询覆盖）。
-    cancel_slot: Arc<Mutex<Arc<AtomicBool>>>,
-    /// 当次查询截止时刻（`server:Query` 据此限制等待上游的预算）。
-    deadline: Arc<Mutex<Instant>>,
-    /// 当次查询的 Tokio 句柄（回调内 `block_on` 上游查询；无当次调用时为 None）。
-    handle_slot: Arc<Mutex<Option<Handle>>>,
-    /// 运行时级取消（close 置位）。
-    runtime_cancel: Arc<AtomicBool>,
-}
-
-struct LuaState {
-    lua: Lua,
-    io: StateIo,
-}
-
 /// 实例所属 DNS Lua 脚本运行时。对应 Go `scriptEngine` + `common/lua.Pool`。
 ///
 /// 无进程全局可变状态：源码快照、空闲状态池、取消标志全部挂在实例字段上。
 pub struct ScriptRuntime {
-    prepared: Result<Arc<PreparedScript>, String>,
+    pool: StatePool,
     /// 在 `start` 时写入的客户端桥接表（用于新建状态时复用）。
     servers: Mutex<Vec<ScriptServer>>,
     started: AtomicBool,
-    closed: AtomicBool,
-    cancel: Arc<AtomicBool>,
-    idle: Mutex<Vec<LuaState>>,
-}
-
-struct QueryCancelGuard(Arc<AtomicBool>);
-
-impl Drop for QueryCancelGuard {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-/// 解析脚本路径并按 Go `xlua.Compile` 语义准备源码快照。
-///
-/// - `base64:` / `base64+gzip:` 前缀：Go 当前实现返回 `currently unavailable`。
-/// - 扩展名必须 `.lua`（不区分大小写）。
-/// - 相对路径搜索 `XRAY_LOCATION_CONFDIR` → `XRAY_LOCATION_CONFIG` → 当前目录 → 可执行文件目录。
-fn load_script_source(script: &str) -> Result<(Vec<u8>, String), String> {
-    if script.starts_with("base64:") || script.starts_with("base64+gzip:") {
-        return Err("currently unavailable".to_string());
-    }
-    let path = Path::new(script);
-    let ext_ok =
-        path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lua"));
-    if !ext_ok {
-        return Err("Lua file extension must be .lua".to_string());
-    }
-    let resolved =
-        if path.is_absolute() { path.to_path_buf() } else { resolve_relative_lua(path)? };
-    let source = std::fs::read(&resolved)
-        .map_err(|e| format!("read Lua script {}: {e}", resolved.display()))?;
-    Ok((source, resolved.display().to_string()))
-}
-
-fn resolve_relative_lua(path: &Path) -> Result<PathBuf, String> {
-    let confdir = xray_common::platform::get_confdir_path();
-    let config_dir = xray_common::platform::env::EnvFlag::new("xray.location.config")
-        .get_value_os()
-        .map(PathBuf::from);
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
-    let candidates = [confdir, config_dir, Some(PathBuf::from(".")), exe_dir];
-    let mut last_err: Option<String> = None;
-    for dir in candidates.into_iter().flatten() {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(path);
-        match std::fs::metadata(&candidate) {
-            Ok(_) => {
-                return std::path::absolute(&candidate)
-                    .map_err(|e| format!("resolve Lua script {}: {e}", candidate.display()));
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            Err(e) => last_err = Some(format!("stat Lua script {}: {e}", candidate.display())),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| format!("Lua script not found: {}", path.display())))
 }
 
 /// 校验脚本可解析且语法合法（`prepare` 阶段）。对应 Go `newScriptEngine`。
 ///
 /// 供 `DnsAppConfig::build` 在构建期 fail-early；返回诊断带脚本路径。
 pub fn validate_script(script: &str) -> Result<(), DnsError> {
-    prepare_script(script).map(|_| ())
+    engine::validate(script, "DNS").map_err(script_error)
 }
 
-fn prepare_script(script: &str) -> Result<PreparedScript, DnsError> {
-    let (source, name) = load_script_source(script)
-        .map_err(|e| script_error(format!("failed to prepare DNS script: {e}")))?;
-    // 语法编译检查（不执行顶层）。Go Compile 只编译不运行；顶层在 start 执行。
-    let lua = Lua::new();
-    let chunk_name = format!("@{name}");
-    lua.load(source.as_slice())
-        .set_name(chunk_name)
-        .into_function()
-        .map_err(|e| script_error(format!("failed to prepare DNS script {name}: {e}")))?;
-    Ok(PreparedScript { source: Arc::from(source), name: Arc::from(name.as_str()) })
+fn prepare_script(script: &str) -> Result<Arc<engine::PreparedScript>, DnsError> {
+    engine::prepare(script, "DNS").map_err(script_error)
 }
 
 impl ScriptRuntime {
@@ -210,28 +105,23 @@ impl ScriptRuntime {
     /// 同时 `validate_script` 在配置构建期已给出同一诊断。
     #[must_use]
     pub fn new(script: &str) -> Self {
-        let prepared = prepare_script(script).map(Arc::new).map_err(|e| e.to_string());
         Self {
-            prepared,
+            pool: StatePool::new(prepare_script(script).map_err(|e| e.to_string())),
             servers: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            cancel: Arc::new(AtomicBool::new(false)),
-            idle: Mutex::new(Vec::new()),
         }
     }
 
     /// 启动：保存客户端桥接表并创建首个状态（执行顶层 + 校验
     /// `HandleDNSQuery`）。对应 Go `scriptEngine.start` / `NewPool`。
     pub fn start(&self, clients: &[Arc<Client>]) -> Result<(), DnsError> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.pool.is_closed() {
             return Err(script_error("failed to initialize DNS script: runtime is closed"));
         }
         if self.started.load(Ordering::Acquire) {
             return Ok(());
         }
-        let prepared =
-            self.prepared.as_ref().map(Arc::clone).map_err(|e| script_error(e.clone()))?;
+        let prepared = self.pool.prepared().map_err(script_error)?;
         let servers: Vec<ScriptServer> = clients
             .iter()
             .map(|client| ScriptServer {
@@ -242,64 +132,32 @@ impl ScriptRuntime {
             .collect();
         *self.servers.lock() = servers.clone();
 
-        // 同步初始化：在独立线程执行顶层，避免在 Tokio 运行线程内直接
-        // `Handle::block_on`（顶层若调用 server:Query 会触发嵌套 block_on panic）。
-        let init_cancel = Arc::new(AtomicBool::new(false));
+        // 同步初始化（独立线程执行顶层，避免 Tokio 线程内嵌套 block_on）。
         let handle = Handle::try_current().ok();
-        let runtime_cancel = Arc::clone(&self.cancel);
-        let thread_cancel = Arc::clone(&init_cancel);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let join = std::thread::Builder::new()
-            .name("xray-dns-lua-init".to_string())
-            .spawn(move || {
-                let result = create_state(prepared, servers, runtime_cancel, thread_cancel, handle);
-                let _ = tx.send(result);
-            })
-            .map_err(|e| script_error(format!("failed to initialize DNS script: {e}")))?;
-
-        let result = match rx.recv_timeout(SCRIPT_INIT_TIMEOUT) {
-            Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                init_cancel.store(true, Ordering::Release);
-                // 给钩子/回调一个短暂的退出窗口后放弃等待（线程自行收尾）。
-                let _ = rx.recv_timeout(Duration::from_secs(1));
-                let _ = join;
-                return Err(script_error(format!(
-                    "failed to initialize DNS script: initialization timed out after {}s",
-                    SCRIPT_INIT_TIMEOUT.as_secs()
-                )));
+        let runtime_cancel = self.pool.cancel_flag();
+        let state = engine::bootstrap_state_on_thread(
+            move |init_cancel| {
+                create_state(prepared, servers, runtime_cancel, init_cancel, handle)
+                    .map_err(|e| e.to_string())
             },
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = join;
-                return Err(script_error(
-                    "failed to initialize DNS script: script initializer panicked",
-                ));
-            },
-        };
-        let _ = join;
-        match result {
-            Ok(state) => {
-                self.started.store(true, Ordering::Release);
-                self.idle.lock().push(state);
-                Ok(())
-            },
-            Err(err) => Err(err),
-        }
+            "DNS",
+        )
+        .map_err(script_error)?;
+        self.started.store(true, Ordering::Release);
+        self.pool.push_idle(state);
+        Ok(())
     }
 
     /// 停机：关闸 + 取消（钩子/回调据此中断）+ 释放空闲状态。在途查询由
     /// 所属组件 `ComponentScope` 排空，不在此同步等待（避免阻塞 Tokio 线程）。
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.cancel.store(true, Ordering::Release);
-        let states: Vec<LuaState> = std::mem::take(&mut *self.idle.lock());
-        drop(states);
+        self.pool.close();
     }
 
     /// 当前是否已关闭（诊断/测试用）。
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.pool.is_closed()
     }
 
     /// 执行一次脚本查询。生命周期要求：`start` 成功后才可用；`close` 后拒绝。
@@ -308,14 +166,14 @@ impl ScriptRuntime {
         domain: &str,
         option: IpOption,
     ) -> Result<(Vec<IpAddr>, u32), DnsError> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.pool.is_closed() {
             return Err(script_error("DNS script runtime is closed"));
         }
         if !self.started.load(Ordering::Acquire) {
             return Err(script_error("DNS script runtime is not started"));
         }
         let state = self.acquire_state().await?;
-        if self.closed.load(Ordering::Acquire) {
+        if self.pool.is_closed() {
             drop(state);
             return Err(script_error("DNS script runtime is closed"));
         }
@@ -339,12 +197,9 @@ impl ScriptRuntime {
         match tokio::time::timeout(SCRIPT_EXECUTION_TIMEOUT, fut).await {
             Ok(Ok((state, outcome, lua_ok))) => {
                 // Go Pool.WithState：Lua 调用本身失败的状态不可复用（丢弃）；
-                // Lua 调用成功但结果校验失败的状态可复用。
-                if lua_ok && !self.closed.load(Ordering::Acquire) {
-                    let mut idle = self.idle.lock();
-                    if idle.len() < MAX_IDLE_STATES {
-                        idle.push(state);
-                    }
+                // Lua 调用成功但结果校验失败的状态可复用。closed 由 push_idle 复查。
+                if lua_ok {
+                    self.pool.push_idle(state);
                 }
                 outcome.map_err(|e| self.wrap_query_error(domain, &e))
             },
@@ -376,16 +231,15 @@ impl ScriptRuntime {
     }
 
     async fn acquire_state(&self) -> Result<LuaState, DnsError> {
-        if let Some(state) = self.idle.lock().pop() {
+        if let Some(state) = self.pool.pop_idle() {
             return Ok(state);
         }
-        let prepared =
-            self.prepared.as_ref().map(Arc::clone).map_err(|e| script_error(e.clone()))?;
+        let prepared = self.pool.prepared().map_err(script_error)?;
         let servers = self.servers.lock().clone();
         let handle = Handle::try_current().map_err(|e| {
             script_error(format!("DNS script state creation requires a Tokio runtime: {e}"))
         })?;
-        let runtime_cancel = Arc::clone(&self.cancel);
+        let runtime_cancel = self.pool.cancel_flag();
         let init_cancel = Arc::new(AtomicBool::new(false));
         let _guard = QueryCancelGuard(Arc::clone(&init_cancel));
         let fut = tokio::task::spawn_blocking(move || {
@@ -411,159 +265,32 @@ impl Drop for ScriptRuntime {
     }
 }
 
-/// 构造全新沙箱 Lua 状态、注册模块/钩子、执行顶层并校验 `HandleDNSQuery`。
+/// 构造全新 DNS 脚本状态（沙箱/钩子/顶层/入口点校验在 engine，模块注册在此）。
 fn create_state(
-    prepared: Arc<PreparedScript>,
+    prepared: Arc<engine::PreparedScript>,
     servers: Vec<ScriptServer>,
     runtime_cancel: Arc<AtomicBool>,
     init_cancel: Arc<AtomicBool>,
     handle: Option<Handle>,
 ) -> Result<LuaState, DnsError> {
-    let lua = Lua::new_with(
-        StdLib::PACKAGE | StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS,
-        LuaOptions::default(),
-    )
-    .map_err(|e| script_error(format!("failed to initialize DNS script: {e}")))?;
-    let io = StateIo {
-        cancel_slot: Arc::new(Mutex::new(init_cancel)),
-        deadline: Arc::new(Mutex::new(SystemClock.now_instant() + SCRIPT_INIT_TIMEOUT)),
-        handle_slot: Arc::new(Mutex::new(handle)),
+    engine::create_state(
+        &prepared,
         runtime_cancel,
-    };
-    if let Err(e) = install_sandbox(&lua) {
-        return Err(script_error(format!(
-            "failed to initialize DNS script {}: {e}",
-            prepared.name
-        )));
-    }
-    if let Err(e) = install_hook(&lua, &io) {
-        return Err(script_error(format!(
-            "failed to initialize DNS script {}: {e}",
-            prepared.name
-        )));
-    }
-    if let Err(e) = install_modules(&lua, &servers, &io) {
-        return Err(script_error(format!(
-            "failed to initialize DNS script {}: {e}",
-            prepared.name
-        )));
-    }
-
-    // 执行脚本顶层。Go NewState 在 error 时关闭状态。
-    let chunk_name = format!("@{}", prepared.name);
-    let body =
-        lua.load(prepared.source.as_ref()).set_name(chunk_name).into_function().map_err(|e| {
-            script_error(format!("failed to initialize DNS script {}: {e}", prepared.name))
-        })?;
-    if let Err(e) = body.call::<()>(()) {
-        return Err(script_error(format!(
-            "failed to initialize DNS script {}: {e}",
-            prepared.name
-        )));
-    }
-    // Go validate：顶层执行后必须存在函数型全局 HandleDNSQuery。
-    match lua.globals().get::<Value>("HandleDNSQuery") {
-        Ok(Value::Function(_)) => {},
-        Ok(other) => {
-            return Err(script_error(format!(
-                "failed to initialize DNS script {}: DNS script must define HandleDNSQuery(...) (got {})",
-                prepared.name,
-                other.type_name()
-            )));
-        },
-        Err(e) => {
-            return Err(script_error(format!(
-                "failed to initialize DNS script {}: {e}",
-                prepared.name
-            )));
-        },
-    }
-    Ok(LuaState { lua, io })
-}
-
-fn install_hook(lua: &Lua, io: &StateIo) -> mlua::Result<()> {
-    let cancel_slot = Arc::clone(&io.cancel_slot);
-    let runtime_cancel = Arc::clone(&io.runtime_cancel);
-    lua.set_hook(
-        HookTriggers::new().every_nth_instruction(HOOK_INSTRUCTION_STEP),
-        move |_lua, _debug| {
-            let query_cancelled = cancel_slot.lock().load(Ordering::Acquire);
-            if runtime_cancel.load(Ordering::Acquire) || query_cancelled {
-                return Err(mlua::Error::RuntimeError(
-                    "DNS script execution was cancelled".to_string(),
-                ));
-            }
-            Ok(VmState::Continue)
-        },
+        init_cancel,
+        handle,
+        "HandleDNSQuery",
+        "DNS",
+        move |lua, io| install_modules(lua, &servers, io),
     )
-}
-
-fn install_sandbox(lua: &Lua) -> mlua::Result<()> {
-    let globals = lua.globals();
-    for name in [
-        "dofile",
-        "loadfile",
-        "load",
-        "loadstring",
-        "getfenv",
-        "setfenv",
-        "getmetatable",
-        "setmetatable",
-        "rawget",
-        "rawset",
-        "collectgarbage",
-        "module",
-        "newproxy",
-        "print",
-        "_printregs",
-        "loadlib",
-    ] {
-        globals.set(name, Value::Nil)?;
-    }
-    if let Ok(string_lib) = globals.get::<Table>("string") {
-        string_lib.set("dump", Value::Nil)?;
-    }
-    if let Ok(math_lib) = globals.get::<Table>("math") {
-        math_lib.set("randomseed", Value::Nil)?;
-    }
-    if let Ok(os_lib) = globals.get::<Table>("os") {
-        for name in ["execute", "exit", "getenv", "remove", "rename", "setlocale", "tmpname"] {
-            os_lib.set(name, Value::Nil)?;
-        }
-    }
-    // package：保留 registry 中的 package 表供 require 使用，但全局隐藏，
-    // loaders 仅保留预加载模块加载器（禁文件系统/C 模块注入）。
-    let package: Table = globals.get("package")?;
-    let preload: Table = package.get("preload")?;
-    let loader = lua.create_function(move |lua, name: Variadic<Value>| {
-        let module_name = match name.first() {
-            Some(Value::String(s)) => s.to_str()?.to_string(),
-            _ => return Err(mlua::Error::RuntimeError("require expects a module name".into())),
-        };
-        let found: Value = preload.raw_get(module_name.as_str())?;
-        if matches!(found, Value::Nil) {
-            Ok(Value::String(lua.create_string(format!("\n\tno preloaded module: {module_name}"))?))
-        } else {
-            Ok(found)
-        }
-    })?;
-    let loaders = lua.create_table()?;
-    loaders.raw_set(1, loader)?;
-    package.set("loaders", loaders)?;
-    for name in ["loadlib", "seeall", "path", "cpath", "config"] {
-        package.set(name, Value::Nil)?;
-    }
-    // Go：`L.SetGlobal(LoadLibName, LNil)` 隐藏全局 package（require 用 env 表）。
-    globals.set("package", Value::Nil)?;
-    Ok(())
+    .map_err(script_error)
 }
 
 fn install_modules(lua: &Lua, servers: &[ScriptServer], io: &StateIo) -> mlua::Result<()> {
     let dns = create_dns_module(lua, servers, io)?;
     lua.register_module("xray.dns", dns)?;
-    let geodata = create_geodata_module(lua)?;
+    let geodata = engine::create_geodata_module(lua)?;
     lua.register_module("xray.geodata", geodata)?;
-    let log = create_log_module(lua)?;
+    let log = engine::create_log_module(lua, "xray.dns.lua")?;
     lua.register_module("xray.log", log)?;
     Ok(())
 }
@@ -586,13 +313,6 @@ fn create_dns_module(lua: &Lua, servers: &[ScriptServer], io: &StateIo) -> mlua:
     }
     module.set("Servers", server_list)?;
     Ok(module)
-}
-
-fn arg_bool(args: &[Value], idx: usize, what: &str) -> mlua::Result<bool> {
-    match args.get(idx) {
-        Some(Value::Boolean(v)) => Ok(*v),
-        _ => Err(mlua::Error::RuntimeError(format!("{what} requires a boolean"))),
-    }
 }
 
 fn server_query(
@@ -632,7 +352,7 @@ fn server_query(
 
     // Go lua.go：FakeDNS 客户端在 fake=false 时直接 ErrEmptyResponse，不询问上游。
     if !fake && server_name.eq_ignore_ascii_case("FakeDNS") {
-        let err = lua.create_userdata(LuaScriptError(DnsError::EmptyResponse))?;
+        let err = lua.create_userdata(ScriptError(DnsError::EmptyResponse))?;
         return Ok(MultiValue::from_vec(vec![
             Value::Nil,
             Value::Number(0.0),
@@ -671,18 +391,9 @@ fn server_query(
             ]))
         },
         Err(err) => {
-            let ud = lua.create_userdata(LuaScriptError(err))?;
+            let ud = lua.create_userdata(ScriptError(err))?;
             Ok(MultiValue::from_vec(vec![Value::Nil, Value::Number(0.0), Value::UserData(ud)]))
         },
-    }
-}
-
-async fn wait_cancelled(runtime_cancel: Arc<AtomicBool>, query_cancel: Arc<AtomicBool>) {
-    loop {
-        if runtime_cancel.load(Ordering::Acquire) || query_cancel.load(Ordering::Acquire) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -758,13 +469,6 @@ fn read_lua_query_result(
     }
 }
 
-fn lua_number(value: &Value) -> Option<f64> {
-    if let Some(i) = value.as_integer() {
-        return Some(i as f64);
-    }
-    value.as_number()
-}
-
 fn read_ttl(value: &Value) -> Option<u32> {
     let n = lua_number(value)?;
     if !n.is_finite() || n < 0.0 || n > f64::from(u32::MAX) || n.trunc() != n {
@@ -774,214 +478,19 @@ fn read_ttl(value: &Value) -> Option<u32> {
     Some(n as u32)
 }
 
-/// Lua 可见的上游错误 userdata（Go `PushError` 的原生 error userdata）。
-struct LuaScriptError(DnsError);
-
-impl UserData for LuaScriptError {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.0.to_string()));
-    }
-}
-
-/// Lua 可见的单个 IP userdata（Go luar `net.IP`）。
-struct LuaIp(IpAddr);
-
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-        other => other,
-    }
-}
-
-impl UserData for LuaIp {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("String", |_, this, ()| Ok(canonical_ip(this.0).to_string()));
-        methods.add_method("Equal", |_, this, other: AnyUserData| {
-            let other = other.borrow::<LuaIp>()?;
-            Ok(canonical_ip(this.0) == canonical_ip(other.0))
-        });
-    }
-}
-
-/// Lua 可见的 IP 列表 userdata（只读切片；`#ips` / `ips[i]`）。
-struct LuaIpList(Vec<IpAddr>);
-
-impl UserData for LuaIpList {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::Len, |_, this, ()| Ok(this.0.len()));
-        methods.add_meta_method(MetaMethod::Index, |lua, this, key: Value| {
-            match lua_number(&key) {
-                Some(n) if n.is_finite() && n.trunc() == n && n >= 1.0 => {
-                    let idx = n as usize;
-                    if idx <= this.0.len() {
-                        let ip = lua.create_userdata(LuaIp(this.0[idx - 1]))?;
-                        Ok(Value::UserData(ip))
-                    } else {
-                        Err(mlua::Error::RuntimeError(format!(
-                            "IP list index {idx} out of range (len {})",
-                            this.0.len()
-                        )))
-                    }
-                },
-                _ => Ok(Value::Nil),
-            }
-        });
-    }
-}
-
-fn create_geodata_module(lua: &Lua) -> mlua::Result<Table> {
-    let module = lua.create_table()?;
-    let build_ip = lua.create_function(|lua, args: Variadic<Value>| {
-        let rules = lua_rules(args)?;
-        let datadir = xray_common::platform::get_asset_dir();
-        let parsed = xray_geodata::rule_parser::parse_ip_rules(&rules, &datadir)
-            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-        let matcher = xray_geodata::matcher::ip::IP_REG
-            .build_ip_matcher_in(&parsed, &datadir)
-            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-        lua.create_userdata(LuaIpMatcher(matcher))
-    })?;
-    module.set("BuildIPMatcher", build_ip)?;
-
-    let build_domain = lua.create_function(|lua, args: Variadic<Value>| {
-        let rules = lua_rules(args)?;
-        let datadir = xray_common::platform::get_asset_dir();
-        let parsed = xray_geodata::rule_parser::parse_domain_rules(
-            &rules,
-            xray_geodata::pb::domain::Type::Domain,
-            &datadir,
-        )
-        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-        let matcher = xray_geodata::matcher::domain::DOMAIN_REG
-            .build_domain_matcher_in(&parsed, &datadir)
-            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-        lua.create_userdata(LuaDomainMatcher(matcher))
-    })?;
-    module.set("BuildDomainMatcher", build_domain)?;
-    Ok(module)
-}
-
-fn lua_rules(args: Variadic<Value>) -> mlua::Result<Vec<String>> {
-    let mut rules = Vec::with_capacity(args.len());
-    for value in args.into_iter() {
-        match value {
-            Value::String(s) => rules.push(s.to_str()?.to_string()),
-            _ => {
-                return Err(mlua::Error::RuntimeError("geodata rules must be strings".into()));
-            },
-        }
-    }
-    Ok(rules)
-}
-
-struct LuaIpMatcher(Arc<xray_geodata::matcher::ip::DynamicIPMatcher>);
-
-impl UserData for LuaIpMatcher {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        use xray_geodata::matcher::ip::IPMatcher as _;
-        methods.add_method("Match", |_, this, ip: AnyUserData| {
-            let ip = ip.borrow::<LuaIp>()?;
-            Ok(this.0.match_ip(ip.0))
-        });
-        methods.add_method("AnyMatch", |_, this, ips: AnyUserData| {
-            let ips = ips.borrow::<LuaIpList>()?;
-            Ok(this.0.any_match(&ips.0))
-        });
-        methods.add_method("Matches", |_, this, ips: AnyUserData| {
-            let ips = ips.borrow::<LuaIpList>()?;
-            Ok(this.0.matches(&ips.0))
-        });
-        methods.add_method("FilterIPs", |lua, this, ips: AnyUserData| {
-            let ips = ips.borrow::<LuaIpList>()?;
-            let (matched, unmatched): (Vec<IpAddr>, Vec<IpAddr>) =
-                ips.0.iter().copied().partition(|ip| this.0.match_ip(*ip));
-            let matched = lua.create_userdata(LuaIpList(matched))?;
-            let unmatched = lua.create_userdata(LuaIpList(unmatched))?;
-            Ok((matched, unmatched))
-        });
-        methods.add_method("SetReverse", |_, this, reverse: bool| {
-            this.0.set_reverse(reverse).map_err(|e| mlua::Error::RuntimeError(e.to_string()))
-        });
-        methods.add_method("ToggleReverse", |_, this, ()| {
-            this.0.toggle_reverse().map_err(|e| mlua::Error::RuntimeError(e.to_string()))
-        });
-    }
-}
-
-/// Lua 可见的 uint32 列表 userdata（Go `BuildDomainMatcher:Match` 的匹配 ID 切片）。
-struct LuaU32List(Vec<u32>);
-
-impl UserData for LuaU32List {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::Len, |_, this, ()| Ok(this.0.len()));
-        methods.add_meta_method(MetaMethod::Index, |_, this, key: Value| match lua_number(&key) {
-            Some(n) if n.is_finite() && n.trunc() == n && n >= 1.0 => {
-                let idx = n as usize;
-                if idx <= this.0.len() {
-                    Ok(Value::Integer(i64::from(this.0[idx - 1])))
-                } else {
-                    Err(mlua::Error::RuntimeError(format!(
-                        "match list index {idx} out of range (len {})",
-                        this.0.len()
-                    )))
-                }
-            },
-            _ => Ok(Value::Nil),
-        });
-    }
-}
-
-struct LuaDomainMatcher(Arc<xray_geodata::matcher::domain::DynamicDomainMatcher>);
-
-impl UserData for LuaDomainMatcher {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        use xray_geodata::matcher::domain::DomainMatcher as _;
-        methods.add_method("Match", |lua, this, domain: String| {
-            let matches = this.0.match_domain(&domain);
-            lua.create_userdata(LuaU32List(matches))
-        });
-        methods.add_method("MatchAny", |_, this, domain: String| Ok(this.0.match_any(&domain)));
-    }
-}
-
-fn create_log_module(lua: &Lua) -> mlua::Result<Table> {
-    let module = lua.create_table()?;
-    for (name, level) in [
-        ("Debug", tracing::Level::DEBUG),
-        ("Info", tracing::Level::INFO),
-        ("Warning", tracing::Level::WARN),
-        ("Error", tracing::Level::ERROR),
-    ] {
-        let func = lua.create_function(move |_lua, args: Variadic<Value>| {
-            let mut content = String::new();
-            for value in args.into_iter() {
-                content
-                    .push_str(&value.to_string().unwrap_or_else(|_| "<unprintable>".to_string()));
-            }
-            match level {
-                tracing::Level::DEBUG => tracing::debug!(target: "xray.dns.lua", "{content}"),
-                tracing::Level::INFO => tracing::info!(target: "xray.dns.lua", "{content}"),
-                tracing::Level::WARN => tracing::warn!(target: "xray.dns.lua", "{content}"),
-                tracing::Level::ERROR => tracing::error!(target: "xray.dns.lua", "{content}"),
-                _ => tracing::info!(target: "xray.dns.lua", "{content}"),
-            }
-            Ok(())
-        })?;
-        module.set(name, func)?;
-    }
-    Ok(module)
-}
+/// Lua 可见的上游错误 userdata（Go `PushError` 的原生 error userdata；泛型
+/// `ScriptError<DnsError>` 特化）。
+type LuaScriptError = ScriptError<DnsError>;
 
 #[cfg(test)]
 mod tests {
     use std::{
         future::Future,
         net::{Ipv4Addr, Ipv6Addr},
+        path::{Path, PathBuf},
         pin::Pin,
         sync::atomic::AtomicUsize,
+        time::Duration,
     };
 
     use xray_features::Feature;

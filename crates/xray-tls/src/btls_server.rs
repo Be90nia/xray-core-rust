@@ -16,6 +16,7 @@
 use std::{
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -25,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_btls::SslStream as TokioSslStream;
 use xray_common::alloc_site;
 
-use crate::ech::convert_to_ech_keys;
+use crate::{btls_reality::RealityHooks, ech::convert_to_ech_keys};
 
 /// btls 服务端流：握手完成后的 TLS 连接（`tokio_btls::SslStream` 的
 /// `Pin<Box<..>>` newtype，集成方式与 [`crate::btls_client::BtlsConn`] 一致）。
@@ -34,6 +35,10 @@ use crate::ech::convert_to_ech_keys;
 /// （[`crate::btls_reality::send_post_handshake_record`]）取 SSL 句柄。
 pub struct BtlsServerStream<S> {
     stream: Pin<Box<TokioSslStream<S>>>,
+    /// d88da9f 写缓冲义务（同 `btls_client::BtlsConn::flush_owed`）：poll_write
+    /// 成功后 flush 曾 Pending——transport 背压下 sealed 记录滞留 write_buf，
+    /// 隧道型调用方此后只 poll_read ⇒ 由本连接后续 poll 补驱动排空。
+    flush_owed: bool,
 }
 
 impl<S> BtlsServerStream<S> {
@@ -62,6 +67,46 @@ impl<S: Unpin> BtlsServerStream<S> {
     }
 }
 
+impl<S: AsyncRead + AsyncWrite> BtlsServerStream<S> {
+    /// 写后排空 d88da9f 的 write_buf（机制与客户端
+    /// [`crate::btls_client::BtlsConn::poll_write_flush_drain`] 同形：transport
+    /// 背压时 sealed 记录滞留，隧道调用方只 poll_read ⇒ 记义务、后续 poll 补驱动）。
+    fn poll_write_flush_drain(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let n = match write {
+            Poll::Ready(Ok(n)) => n,
+            other => return other,
+        };
+        match self.stream.as_mut().poll_flush(cx) {
+            Poll::Ready(res) => {
+                self.flush_owed = false;
+                Poll::Ready(res.map(|()| n))
+            },
+            Poll::Pending => {
+                self.flush_owed = true;
+                Poll::Ready(Ok(n))
+            },
+        }
+    }
+
+    /// 补驱动滞留排空（`flush_owed` 置位时）；Pending 时 waker 已注册。
+    fn poll_drive_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.flush_owed {
+            return Poll::Ready(Ok(()));
+        }
+        match self.stream.as_mut().poll_flush(cx) {
+            Poll::Ready(res) => {
+                self.flush_owed = false;
+                Poll::Ready(res)
+            },
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite> AsyncRead for BtlsServerStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -70,6 +115,11 @@ impl<S: AsyncRead + AsyncWrite> AsyncRead for BtlsServerStream<S> {
     ) -> Poll<io::Result<()>> {
         // 站点归因（票 4y9ns）：btls 读路径（服务端下行同面）。
         let _site = alloc_site::enter(alloc_site::TLS_READ);
+        // 写缓冲排空义务：机会式补驱动（Pending 不拦读——机制同客户端
+        // BtlsConn::poll_read，防交叉死锁）。
+        if let Poll::Ready(res) = self.poll_drive_flush(cx) {
+            res?;
+        }
         self.stream.as_mut().poll_read(cx, buf)
     }
 }
@@ -82,14 +132,17 @@ impl<S: AsyncRead + AsyncWrite> AsyncWrite for BtlsServerStream<S> {
     ) -> Poll<io::Result<usize>> {
         // 站点归因（z02z8）：btls 服务端逐写 record 封装分配。
         let _site = alloc_site::enter(alloc_site::TLS_WRITE);
-        self.stream.as_mut().poll_write(cx, buf)
+        let write = self.stream.as_mut().poll_write(cx, buf);
+        self.poll_write_flush_drain(cx, write)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream.as_mut().poll_flush(cx)
+        let res = std::task::ready!(self.poll_drive_flush(cx));
+        Poll::Ready(res)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_drive_flush(cx))?;
         self.stream.as_mut().poll_shutdown(cx)
     }
 }
@@ -412,7 +465,54 @@ where
         .accept()
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
-    Ok(BtlsServerStream { stream: pinned })
+    Ok(BtlsServerStream { stream: pinned, flush_owed: false })
+}
+
+/// REALITY 服务端带 hooks 握手（bd b62b5：`mldsa65Seed` 路径）。
+///
+/// 与 [`accept`] 同一装配（per-connection ctx + 证书/私钥 DER），另注册
+/// per-SSL [`RealityHooks`]：BoringSSL REALITY patch 在 ServerHello 出站
+/// （`ssl_reality_server_hello_out_maybe`）与外发 Certificate 消息
+/// （`ssl_reality_rewrite_maybe` 的服务端 Certificate 放行）回调 hooks——
+/// hook 实现侧在 ServerHello 字节可用后把 ML-DSA-65 签名原位写入证书
+/// （Go xtls/reality handshake_server_tls13.go 同窗口）。
+///
+/// guard 对称注册/注销（与客户端 [`crate::btls_reality::connect_reality`]
+/// 同款生命周期：握手失败、成功返回全部覆盖，且注销先于 SSL 释放）。
+/// `hooks = None` 等价 [`accept`]（不注册，行为零变化）。
+///
+/// # Errors
+/// - 同 [`accept_with_ctx`]；hooks 回调 Err = 握手失败（BoringSSL 侧按 ssl_hs_error 中止）
+#[cfg(not(target_os = "ios"))]
+pub async fn accept_with_hooks<S>(
+    stream: S,
+    cert_der: &[u8],
+    key_der: &[u8],
+    hooks: Option<Arc<dyn RealityHooks>>,
+) -> io::Result<BtlsServerStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use crate::btls_reality::RealityHooksGuard;
+
+    let ctx = build_server_ssl_context(cert_der, key_der).map_err(io::Error::other)?;
+    let ssl = btls::ssl::Ssl::new(&ctx).map_err(|e| io::Error::other(e.to_string()))?;
+    // SAFETY: ssl 为刚构造的合法 SSL；语义同 accept_with_ctx。
+    unsafe { btls_sys::SSL_set_accept_state(ssl.as_ptr()) };
+    // per-SSL hooks 注册：键 = SSL 裸指针（TokioSslStream 持有同一 SSL）。
+    let hooks_guard = hooks.map(|h| RealityHooksGuard::register(ssl.as_ptr() as usize, &h));
+    let tls_stream = match TokioSslStream::new(ssl, stream) {
+        Ok(t) => t,
+        Err(e) => {
+            drop(hooks_guard); // SSL 随提前返回释放，先注销
+            return Err(io::Error::other(e.to_string()));
+        },
+    };
+    let mut pinned = Box::pin(tls_stream);
+    let accept_result = pinned.as_mut().accept().await;
+    drop(hooks_guard); // 握手完成/失败均先注销再返回（SSL 释放前）
+    accept_result.map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+    Ok(BtlsServerStream { stream: pinned, flush_owed: false })
 }
 
 #[cfg(test)]

@@ -22,10 +22,11 @@ git init -q "$bssl"
 git -C "$bssl" remote add origin https://github.com/google/boringssl.git
 git -C "$bssl" fetch -q --depth 1 origin "$bssl_rev"
 git -C "$bssl" checkout -q FETCH_HEAD
-git -C "$bssl" apply -v --whitespace=fix "$patches_dir/boring-pq.patch"
-git -C "$bssl" apply -v --whitespace=fix "$patches_dir/boringssl.patch"
-git -C "$bssl" apply -v --whitespace=fix "$patches_dir/boringssl-loongarch.patch"
-git -C "$bssl" apply -v --whitespace=fix "$patches_dir/boringssl-windows.patch"
+# d88da9f 起单块 boringssl.patch 拆为有序栈；清单以 tools/setup_boringssl_reality.py 的
+# BTLS_BASE_PATCHES 为单一来源（与 CI setup-boringssl action 同口径）。
+for p in $(python3 -c "import sys; sys.path.insert(0, 'tools'); from setup_boringssl_reality import BTLS_BASE_PATCHES; print(' '.join(BTLS_BASE_PATCHES))"); do
+  git -C "$bssl" apply -v --whitespace=fix "$patches_dir/$p"
+done
 
 # 3. REALITY 补丁集 + 后握手原语注入（与 CI 同源脚本）
 python3 -c "import sys, pathlib; sys.path.insert(0, 'tools'); from setup_boringssl_reality import apply_reality_patches; apply_reality_patches(pathlib.Path('$bssl'))"
