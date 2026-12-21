@@ -12,7 +12,7 @@ use std::{any::Any, collections::VecDeque, sync::Arc};
 use async_trait::async_trait;
 use parking_lot::{Condvar, Mutex};
 use xray_common::{net::destination::Destination, session::Session};
-use xray_features::outbound::{OutboundError, OutboundHandler};
+use xray_features::outbound::{OutboundDialer, OutboundError};
 
 use crate::error::{MetricsError, at_warning};
 
@@ -196,7 +196,7 @@ impl Outbound {
 }
 
 #[async_trait]
-impl OutboundHandler for Outbound {
+impl OutboundDialer for Outbound {
     fn tag(&self) -> &str {
         &self.tag
     }

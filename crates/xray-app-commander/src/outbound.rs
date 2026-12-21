@@ -13,8 +13,8 @@
 //!   `tokio::sync::mpsc::Receiver` + block_on）
 //! - **Conn 类型留 type parameter stub**：避免引入 transport::Link，用 `Box<dyn AsyncRead +
 //!   AsyncWrite + Send + Unpin>` 作为最简抽象；trait 不依赖具体 crate
-//! - **OutboundHandler 统一为 xray-features 版本**：不再本地定义，直接 re-export
-//!   `xray_features::outbound::OutboundHandler`，保持与全项目一致。
+//! - **OutboundDialer 统一为 xray-features 版本**：不再本地定义，直接 re-export
+//!   `xray_features::outbound::OutboundDialer`（目标拨号窄契约），保持与全项目一致。
 
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -36,7 +36,7 @@ pub type CommanderConn = Box<dyn CommanderIo>;
 
 /// Outbound listener 接口。对应 Go `OutboundListener struct`（实现 net.Listener）。
 ///
-/// 接受来自 OutboundHandler dispatch 投递的连接。Commander 的 gRPC server
+/// 接受来自 OutboundHandlerImpl dispatch 投递的连接。Commander 的 gRPC server
 /// 在 outbound 模式下从此 listener accept 连接而非 TCP 监听。
 ///
 /// **当前为 trait stub**：实际实现需要 transport::Link 全链路支持。
@@ -58,11 +58,11 @@ pub trait OutboundListener: Send + Sync {
 }
 /// Outbound handler 注册 trait。对应 Go `outbound.Manager.AddHandler`。
 ///
-/// Commander 在 outbound 模式下需要把 OutboundHandler 注册到 outbound
+/// Commander 在 outbound 模式下需要把 OutboundDialer 注册到 outbound
 /// manager，由 dispatcher 路由 API 流量到 commander。当前阶段 outbound
 /// manager 由 P4-4 proxyman 实现，但跨 crate 调用依赖待定。
 ///
-/// 使用 xray-features 的 OutboundHandler trait。
+/// 使用 xray-features 的 OutboundDialer trait。
 /// 动态 handler 管理 trait（内部使用，不暴露给 gRPC 层）。
 ///
 /// 提供运行时增删 outbound handler 的能力，由 `OutboundHandlerRegistry` 实现。
@@ -70,7 +70,7 @@ pub trait HandlerManager: Send + Sync {
     /// 添加 handler。若 tag 已存在则返回错误。
     fn add_handler(
         &self,
-        handler: Arc<dyn xray_features::outbound::OutboundHandler>,
+        handler: Arc<dyn xray_features::outbound::OutboundDialer>,
     ) -> Result<(), CommanderError>;
 
     /// 移除 handler。若 tag 不存在则返回错误。
@@ -82,16 +82,16 @@ pub trait HandlerManager: Send + Sync {
 
 /// Outbound handler 注册 trait。对应 Go `outbound.Manager.AddHandler`。
 ///
-/// Commander 在 outbound 模式下需要把 OutboundHandler 注册到 outbound
+/// Commander 在 outbound 模式下需要把 OutboundDialer 注册到 outbound
 /// manager，由 dispatcher 路由 API 流量到 commander。当前阶段 outbound
 /// manager 由 P4-4 proxyman 实现，但跨 crate 调用依赖待定。
 ///
-/// 使用 xray-features 的 OutboundHandler trait。
+/// 使用 xray-features 的 OutboundDialer trait。
 pub trait OutboundRegistrar: Send + Sync {
     /// 注册 handler。
     fn add_handler(
         &self,
-        handler: Arc<dyn xray_features::outbound::OutboundHandler>,
+        handler: Arc<dyn xray_features::outbound::OutboundDialer>,
     ) -> Result<(), CommanderError>;
 
     /// 移除 handler。
@@ -101,7 +101,7 @@ pub trait OutboundRegistrar: Send + Sync {
 /// 默认 handler 占位（无 listener，仅记录状态）。
 ///
 /// 实际场景由上层注入实现。此 struct 用于测试编排流程。
-/// 实现 xray-features::outbound::OutboundHandler trait。
+/// 实现 xray-features::outbound::OutboundDialer trait。
 pub struct StubOutboundHandler {
     tag: String,
     closed: AtomicBool,
@@ -121,7 +121,7 @@ use xray_common::{net::destination::Destination, session::Session};
 use xray_features::outbound::OutboundError;
 
 #[async_trait::async_trait]
-impl xray_features::outbound::OutboundHandler for StubOutboundHandler {
+impl xray_features::outbound::OutboundDialer for StubOutboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }
@@ -171,7 +171,7 @@ impl StubOutboundHandler {
 
 #[cfg(test)]
 mod tests {
-    use xray_features::outbound::OutboundHandler as _;
+    use xray_features::outbound::OutboundDialer as _;
 
     use super::*;
 
@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn outbound_handler_trait_object_safe() {
-        let h: Arc<dyn xray_features::outbound::OutboundHandler> =
+        let h: Arc<dyn xray_features::outbound::OutboundDialer> =
             Arc::new(StubOutboundHandler::new("api"));
         assert_eq!(h.tag(), "api");
         // xray-features trait 无 start/close，测试只验证 trait 方法可用
@@ -231,7 +231,7 @@ mod tests {
     // --- OutboundRegistrar mock ---
 
     struct MockRegistrar {
-        handlers: parking_lot::Mutex<Vec<Arc<dyn xray_features::outbound::OutboundHandler>>>,
+        handlers: parking_lot::Mutex<Vec<Arc<dyn xray_features::outbound::OutboundDialer>>>,
     }
     impl MockRegistrar {
         fn new() -> Self {
@@ -245,7 +245,7 @@ mod tests {
     impl HandlerManager for MockRegistrar {
         fn add_handler(
             &self,
-            handler: Arc<dyn xray_features::outbound::OutboundHandler>,
+            handler: Arc<dyn xray_features::outbound::OutboundDialer>,
         ) -> Result<(), CommanderError> {
             self.handlers.lock().push(handler);
             Ok(())
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn mock_registrar_add_remove() {
         let reg = MockRegistrar::new();
-        let h: Arc<dyn xray_features::outbound::OutboundHandler> =
+        let h: Arc<dyn xray_features::outbound::OutboundDialer> =
             Arc::new(StubOutboundHandler::new("api"));
         reg.add_handler(h).unwrap();
         assert_eq!(reg.count(), 1);

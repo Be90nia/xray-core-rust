@@ -2,7 +2,7 @@
 //!
 //! ## 切片2（当前）
 //!
-//! 实现 [`TrojanServer`] impl `InboundHandler` + [`trojan_server_handshake`] 端到端验证。
+//! 实现 [`TrojanServer`] impl `InboundListener` + [`trojan_server_handshake`] 端到端验证。
 //! Trojan 协议无握手响应——客户端发完 header 后直接发 payload，服务端验证 hash 后
 //! 直接开始转发（切片2 仅验证 header 解析 + 用户校验，不转发）。
 //!
@@ -30,7 +30,7 @@ use xray_buf::io::{new_reader_with_capacity, new_writer};
 use xray_common::net::{
     address::Address, destination::Destination, network::Network as CommonNetwork, port::Port,
 };
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::{LogFacade, deadline::Budget};
 use xray_transport::{
     link::Link,
@@ -144,7 +144,7 @@ impl TrojanServer {
 }
 
 #[async_trait::async_trait]
-impl InboundHandler for TrojanServer {
+impl InboundListener for TrojanServer {
     fn tag(&self) -> &str {
         &self.tag
     }

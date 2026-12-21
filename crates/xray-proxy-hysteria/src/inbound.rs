@@ -1,11 +1,11 @@
 //! Hysteria 入站处理器，对应 Go `proxy/hysteria/server.go`。
 //!
 //! 包装 [`HysteriaListener`]（QUIC accept 循环编排）+ [`HysteriaListenerFactory`]，
-//! 实现 [`InboundHandler`] trait。
+//! 实现 [`InboundListener`] trait。
 //!
 //! ## 流程
 //!
-//! 1. `InboundHandler::start` 被调用
+//! 1. `InboundListener::start` 被调用
 //! 2. `HysteriaListenerFactory::listen` 创建 QUIC listener（bind + TLS + auth validator）
 //! 3. `HysteriaListener::start(quic_listener)` 注入 listener
 //! 4. 每个新 QUIC conn 经 HTTP/3 auth 后，`on_new_conn` 回调投递 `InterStreamConn`
@@ -26,7 +26,7 @@ use std::{
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 use xray_features::{
-    inbound::{InboundError, InboundHandler},
+    inbound::{InboundError, InboundListener},
     policy::DEFAULT_HANDSHAKE_TIMEOUT,
 };
 use xray_frame::{LogFacade, scope::ComponentScope};
@@ -93,7 +93,7 @@ impl AuthValidator for StaticAuthValidator {
 
 /// Hysteria 入站 Handler。
 ///
-/// 持有配置 + `HysteriaListenerFactory`，实现 [`InboundHandler`]。
+/// 持有配置 + `HysteriaListenerFactory`，实现 [`InboundListener`]。
 /// `start` 时通过 factory 创建 QUIC listener 并注入 `HysteriaListener`。
 ///
 /// 支持两种构造模式：
@@ -269,7 +269,7 @@ impl HysteriaInboundHandler {
 }
 
 #[async_trait]
-impl InboundHandler for HysteriaInboundHandler {
+impl InboundListener for HysteriaInboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

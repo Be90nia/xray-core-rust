@@ -1,6 +1,6 @@
 //! SOCKS 服务端切片2——SOCKS5 handshake 端到端验证。
 //!
-//! 实现 [`SocksServer`]（[`InboundHandler`] trait）+ [`socks5_server_handshake`]
+//! 实现 [`SocksServer`]（[`InboundListener`] trait）+ [`socks5_server_handshake`]
 //! 函数。切片2 聚焦 handshake 流程（version/auth negotiation + 请求帧解析），
 //! 不实现 dispatch to outbound（留切片3，依赖 dispatcher + outbound manager）。
 //!
@@ -18,7 +18,7 @@ use tokio::{
     net::TcpListener,
     sync::Mutex,
 };
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::{LogFacade, scope::ComponentScope};
 
 use crate::{
@@ -101,7 +101,7 @@ impl SocksServer {
 }
 
 #[async_trait]
-impl InboundHandler for SocksServer {
+impl InboundListener for SocksServer {
     fn tag(&self) -> &str {
         &self.tag
     }

@@ -1,10 +1,10 @@
 //! AnyTLS 出站处理器。
 //!
-//! 包装 [`AnytlsClient`]，实现 [`OutboundHandler`] trait。
+//! 包装 [`AnytlsClient`]，实现 [`OutboundDialer`] trait。
 //!
 //! ## 流程
 //!
-//! 1. `OutboundHandler::dial(destination)` 被调度器调用
+//! 1. `OutboundDialer::dial(destination)` 被调度器调用
 //! 2. 把 [`Destination`] 转 [`SocksAddr`]
 //! 3. 调 `AnytlsClient::dial` 建立 TLS 连接 + 写 SOCKS5 目标
 //! 4. 返回 `Ok(())`（与 hysteria 一致，连接对象由 dispatcher 通过 DialBridge 获取）
@@ -16,7 +16,7 @@ use xray_common::{
     net::{destination::Destination, network::Network},
     session::Session,
 };
-use xray_features::outbound::{OutboundError, OutboundHandler};
+use xray_features::outbound::{OutboundDialer, OutboundError};
 use xray_frame::LogFacade;
 
 use crate::{
@@ -33,7 +33,7 @@ static OUTBOUND_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("anyt
 
 /// AnyTLS 出站 Handler。
 ///
-/// 持有配置 + `AnytlsClient`（内部复用 TLS 会话池），实现 [`OutboundHandler`]。
+/// 持有配置 + `AnytlsClient`（内部复用 TLS 会话池），实现 [`OutboundDialer`]。
 pub struct AnytlsOutboundHandler {
     tag: String,
     config: ClientConfig,
@@ -63,7 +63,7 @@ impl AnytlsOutboundHandler {
 }
 
 #[async_trait]
-impl OutboundHandler for AnytlsOutboundHandler {
+impl OutboundDialer for AnytlsOutboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

@@ -4,7 +4,7 @@
 //!
 //! ## 切片边界（P6-5 切片2）
 //!
-//! 实现 [`DokodemoServer`] + `impl InboundHandler`（start/accept/close lifecycle）。
+//! 实现 [`DokodemoServer`] + `impl InboundListener`（start/accept/close lifecycle）。
 //! Accept 后直接用 [`Config::predefined_address`] + `rewrite_port` 构造目标 dest
 //! （dokodemo 协议无握手，连接建立即转发）。
 //!
@@ -16,7 +16,7 @@ use std::{net::SocketAddr, sync::Arc};
 use async_trait::async_trait;
 use tokio::{net::TcpListener, sync::Mutex};
 use xray_common::net::{address::Address, destination::Destination, port::Port};
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::PluginContext;
 
 use crate::config::{Config, Network, PredefinedAddress};
@@ -52,7 +52,7 @@ fn predefined_to_address(addr: PredefinedAddress) -> Address {
 }
 
 impl DokodemoServer {
-    /// 构造服务端实例。不立即监听——监听在 [`InboundHandler::start`] 时触发。
+    /// 构造服务端实例。不立即监听——监听在 [`InboundListener::start`] 时触发。
     #[must_use]
     pub fn new(ctx: Arc<PluginContext>, tag: impl Into<String>, config: Config) -> Self {
         Self { tag: tag.into(), config, listener: Arc::new(Mutex::new(None)), ctx }
@@ -141,7 +141,7 @@ impl DokodemoServer {
 }
 
 #[async_trait]
-impl InboundHandler for DokodemoServer {
+impl InboundListener for DokodemoServer {
     fn tag(&self) -> &str {
         &self.tag
     }
@@ -151,7 +151,7 @@ impl InboundHandler for DokodemoServer {
         if guard.is_some() {
             return Err(InboundError::AlreadyStarted(self.tag.clone()));
         }
-        // 固定绑定 127.0.0.1:0（端口由 OS 分配）：`InboundHandler::start` 契约不带
+        // 固定绑定 127.0.0.1:0（端口由 OS 分配）：`InboundListener::start` 契约不带
         // 监听地址（`inbound_handler(ctx, tag)` 只传 tag），dokodemo 配置面也不含
         // listen（settings 里的 `port` 是 rewrite **目标**端口）。生产装配走
         // `arm_builders` 的 `needs_listen_addr` 分支，由 core 按配置 `listen`/`port`

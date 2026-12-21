@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::json;
 use xray_app_dispatcher::default::SimpleOhm;
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
-use xray_features::{inbound::InboundHandler, outbound::OutboundHandler};
+use xray_features::{inbound::InboundListener, outbound::OutboundDialer};
 use xray_frame::{
     ClauseId, Plugin, PluginDep, PluginError,
     assembly::{Framework, FrameworkOptions},
@@ -216,7 +216,7 @@ fn handlers_before_build_fail_visible() {
 }
 
 /// 出/入站 handler 由插件产出（tag 注入 + finalRules 预构建硬错语义沿用；
-/// 转发行为属既有 OutboundHandler/InboundHandler 实测——handler.rs/inbound.rs 零 diff）。
+/// 转发行为属既有 OutboundDialer/InboundListener 实测——handler.rs/inbound.rs 零 diff）。
 #[tokio::test]
 async fn handlers_produced_by_plugin() {
     let plugin = Arc::new(FreedomPlugin::default());

@@ -19,13 +19,17 @@ pub mod uot;
 
 pub use handler::{OutboundHandlerEntry, UotVersion, parse_random_ip};
 pub use proxy_outbound::{OutboundDialer, ProxyOutbound};
+use xray_proto::xray::app::proxyman::SenderConfig;
 
 use crate::{error::ProxymanError, inbound::PinFuture};
 
-/// 出站 handler trait（对应 Go `features/outbound.Handler`）
+/// 出站 handler trait（Go 兼容 facade，对应 Go `features/outbound.Handler`）
 ///
-/// 与 `xray_features::outbound::OutboundHandler` 区别：本 trait 暴露
-/// `sender_settings` proto 引用 + `proxy_type_url` 字符串，保持 Go 完整语义。
+/// 这是可依赖 `xray-transport::Link` 的 Go 兼容适配契约：暴露 typed settings
+/// 快照 + 双向 Link `dispatch`（返回完成回执 future）。与
+/// `xray_features::outbound::OutboundDialer`（仅目标拨号的 Rust 窄契约）区分；
+/// 生产 Link 分发注册表/owner 是 `xray_app_dispatcher::DispatchHandler` /
+/// `OutboundHandlerManager`。
 pub trait OutboundHandler: Send + Sync {
     /// 返回 handler tag
     fn tag(&self) -> &str;
@@ -36,17 +40,21 @@ pub trait OutboundHandler: Send + Sync {
     /// 关闭 handler
     fn close(&self) -> PinFuture<Result<(), ProxymanError>>;
 
-    /// SenderSettings 配置（对应 Go `SenderSettings() *serial.TypedMessage`，
-    /// Rust 端返回 type_url 字符串标识 SenderConfig 是否存在）
+    /// SenderSettings 存在标记（gRPC 配置面用，返回 SenderConfig 的 type URL）。
     fn sender_type_url(&self) -> Option<&str>;
+
+    /// SenderSettings typed 快照（对应 Go `SenderSettings() *serial.TypedMessage`；
+    /// Rust 端返回构造期保存的 typed [`SenderConfig`] 不可变引用）。
+    fn sender_settings(&self) -> Option<&SenderConfig>;
 
     /// ProxySettings 类型 URL
     fn proxy_type_url(&self) -> &str;
 
     /// 分发出站流量（对应 Go `Handler.Dispatch(ctx, link)`）。
     ///
-    /// 将 `link` 中的出站数据通过此 handler 的代理处理器发送。
-    /// 如果未配置代理处理器，返回 [`ProxymanError::Other`]。
+    /// 将 `link` 中的出站数据通过此 handler 的代理处理器发送，返回完成回执
+    /// future（future 完成 = 双向转发收尾）。如果未配置代理处理器，返回
+    /// [`ProxymanError::Other`]。
     fn dispatch(
         &self,
         session: xray_common::session::Session,

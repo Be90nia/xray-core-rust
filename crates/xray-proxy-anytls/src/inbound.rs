@@ -1,10 +1,10 @@
 //! AnyTLS 入站处理器。
 //!
-//! 包装 [`AnytlsMockServer`]，实现 [`InboundHandler`] trait。
+//! 包装 [`AnytlsMockServer`]，实现 [`InboundListener`] trait。
 //!
 //! ## 流程
 //!
-//! 1. `InboundHandler::start` 被调用
+//! 1. `InboundListener::start` 被调用
 //! 2. 启动 TCP listener + TLS acceptor（[`xray_tls::inbound_acceptor::InboundTlsAcceptor`]： rustls
 //!    / btls 后端由装配期选路，`echServerKeys` 走 btls——bd ozgh9）
 //! 3. 每个新 TLS conn 经 anytls server session 处理：读 SOCKS5 target → `dispatch = Some` 走
@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use skeleton_infra::fx::Spawned;
 use tokio::sync::Mutex;
 use xray_app_dispatcher::DispatchHandler;
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::{LogFacade, scope::ComponentScope};
 use xray_tls::inbound_acceptor::InboundTlsAcceptor;
 
@@ -106,7 +106,7 @@ impl AnytlsInboundHandler {
 }
 
 #[async_trait]
-impl InboundHandler for AnytlsInboundHandler {
+impl InboundListener for AnytlsInboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

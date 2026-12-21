@@ -22,7 +22,7 @@ use std::{
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use xray_common::{net::destination::Destination, session::Session};
-use xray_features::outbound::{OutboundError, OutboundHandler as XrayOutboundHandler};
+use xray_features::outbound::{OutboundDialer as XrayOutboundDialer, OutboundError};
 
 use crate::{
     error::CommanderError,
@@ -219,7 +219,7 @@ impl xray_app_dispatcher::DispatchHandler for OutboundHandlerImpl {
 /// add/remove/list outbound 现走 [`crate::grpc::OutboundRuntime`] 或
 /// proxyman 领域 service）。
 #[async_trait::async_trait]
-impl XrayOutboundHandler for OutboundHandlerImpl {
+impl XrayOutboundDialer for OutboundHandlerImpl {
     fn tag(&self) -> &str {
         &self.tag
     }
@@ -289,7 +289,7 @@ impl std::fmt::Debug for OutboundHandlerImpl {
 ///
 /// 去重：相同 tag 拒绝重复 add，与 Go `outbound.Manager.AddHandler` 行为一致。
 pub struct OutboundHandlerRegistry {
-    handlers: Mutex<Vec<Arc<dyn XrayOutboundHandler>>>,
+    handlers: Mutex<Vec<Arc<dyn XrayOutboundDialer>>>,
 }
 
 impl OutboundHandlerRegistry {
@@ -309,7 +309,7 @@ impl OutboundHandlerRegistry {
     }
 
     /// 按 tag 查找 handler。
-    pub fn get(&self, tag: &str) -> Option<Arc<dyn XrayOutboundHandler>> {
+    pub fn get(&self, tag: &str) -> Option<Arc<dyn XrayOutboundDialer>> {
         self.handlers.lock().iter().find(|h| h.tag() == tag).cloned()
     }
 }
@@ -321,7 +321,7 @@ impl Default for OutboundHandlerRegistry {
 }
 
 impl crate::outbound::HandlerManager for OutboundHandlerRegistry {
-    fn add_handler(&self, handler: Arc<dyn XrayOutboundHandler>) -> Result<(), CommanderError> {
+    fn add_handler(&self, handler: Arc<dyn XrayOutboundDialer>) -> Result<(), CommanderError> {
         let tag = handler.tag().to_string();
         let mut handlers = self.handlers.lock();
         if handlers.iter().any(|h| h.tag() == tag) {
@@ -490,7 +490,7 @@ mod tests {
     fn handler_trait_object_safe() {
         let l = Arc::new(OutboundListenerImpl::new());
         let h = OutboundHandlerImpl::new("api", l);
-        let h_arc: Arc<dyn XrayOutboundHandler> = Arc::new(h);
+        let h_arc: Arc<dyn XrayOutboundDialer> = Arc::new(h);
         assert_eq!(h_arc.tag(), "api");
         // start/closed 是 OutboundHandlerImpl 本地方法，通过具体类型直接测试
         // （见 handler_start_marks_open / handler_close_marks_closed_and_closes_listener 等）
@@ -523,7 +523,7 @@ mod tests {
     #[test]
     fn registry_add_increments() {
         let r = OutboundHandlerRegistry::new();
-        let h: Arc<dyn XrayOutboundHandler> = Arc::new(StubOutboundHandler::new("a"));
+        let h: Arc<dyn XrayOutboundDialer> = Arc::new(StubOutboundHandler::new("a"));
         r.add_handler(h).unwrap();
         assert_eq!(r.count(), 1);
         assert_eq!(r.list_tags(), vec!["a".to_string()]);
@@ -605,11 +605,11 @@ mod tests {
     fn end_to_end_handler_close_propagates_to_listener() {
         let l = Arc::new(OutboundListenerImpl::new());
         let h = OutboundHandlerImpl::new("api", l.clone());
-        let h_arc: Arc<dyn XrayOutboundHandler> = Arc::new(h);
+        let h_arc: Arc<dyn XrayOutboundDialer> = Arc::new(h);
         let r = OutboundHandlerRegistry::new();
 
         // 先通过具体类型 start，再注册到 registry
-        // （Arc<dyn XrayOutboundHandler> 无法直接调用 start/close）
+        // （Arc<dyn XrayOutboundDialer> 无法直接调用 start/close）
         let _h_ref = Arc::clone(&h_arc);
         // 由于 trait object 无法 downcast，这里用独立 Arc 持有具体类型
         let h_concrete = Arc::new(OutboundHandlerImpl::new("api", l.clone()));

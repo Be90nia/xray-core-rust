@@ -1565,7 +1565,7 @@ pub async fn dial_system_with_context(
     }
 
     // ponytail: clone Arc 后 drop guard，避免 RwLockReadGuard 跨 await 点
-    // （否则 future 不是 Send，无法用于 async_trait 的 OutboundHandler::dial）。
+    // （否则 future 不是 Send，无法用于 async_trait 的 OutboundDialer::dial）。
     let dialer = {
         let guard = effective().read();
         Arc::clone(&*guard)

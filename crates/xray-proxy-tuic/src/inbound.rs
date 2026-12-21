@@ -19,7 +19,7 @@ use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use skeleton_infra::fx::Spawned;
 use tokio::sync::Notify;
 use uuid::Uuid;
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::{LogFacade, scope::ComponentScope};
 use xray_transport::handshake_gate::{ConnectionGate, HandshakeGate};
 
@@ -98,7 +98,7 @@ type MainExit = Option<&'static str>;
 
 /// TUIC 入站 Handler。
 ///
-/// 持有配置 + quinn Endpoint，实现 [`InboundHandler`]。
+/// 持有配置 + quinn Endpoint，实现 [`InboundListener`]。
 /// `start` 时创建 quinn server 并 spawn accept loop。
 pub struct TuicInboundHandler {
     tag: String,
@@ -501,7 +501,7 @@ impl TuicInboundHandler {
 }
 
 #[async_trait]
-impl InboundHandler for TuicInboundHandler {
+impl InboundListener for TuicInboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

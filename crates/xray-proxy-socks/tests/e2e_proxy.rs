@@ -9,7 +9,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
-use xray_features::inbound::InboundHandler;
+use xray_features::inbound::InboundListener;
 use xray_proxy_socks::{
     config::{AuthType, ServerConfig},
     protocol::Host,

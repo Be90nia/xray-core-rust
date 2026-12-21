@@ -21,7 +21,7 @@
 //! 和 [`xray_features`]（代理 trait）：
 //!
 //! ```text
-//! xray-features::OutboundHandler
+//! xray-features::OutboundDialer
 //!     ↓ (本 crate 实现)
 //! xray-transport-hysteria::HysteriaClient (编排)
 //!     ↓
@@ -34,7 +34,7 @@
 //!
 //! - **切片1（本提交）**：crate 骨架 + 错误类型 + 配置层（HysteriaConfig from proto）
 //! - **切片2（待办）**：QuinnHysteriaTransport 实现（依赖 5lb 切片1b 的 auth 调研）
-//! - **切片3（待办）**：HysteriaOutbound impl xray_features::OutboundHandler（桥接层）
+//! - **切片3（待办）**：HysteriaOutbound impl xray_features::OutboundDialer（桥接层）
 
 pub mod config;
 pub mod dispatcher;

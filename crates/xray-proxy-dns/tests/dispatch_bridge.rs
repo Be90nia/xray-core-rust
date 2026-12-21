@@ -148,7 +148,7 @@ async fn dns_tcp_port53_flow_selected_and_round_trips() {
         net::{TcpListener, TcpStream},
     };
     use xray_common::net::{address::Address, destination::Destination, port::Port};
-    use xray_features::outbound::OutboundHandler as _;
+    use xray_features::outbound::OutboundDialer as _;
     use xray_proxy_dns::{decode_tcp_dns_message, encode_tcp_dns_message};
 
     // mock UDP DNS 上游：A 查询 → 1.2.3.4（拓扑同 UDP 侧）
@@ -216,7 +216,7 @@ async fn dns_tcp_port53_flow_selected_and_round_trips() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dns_udp_port53_flow_selected_and_round_trips() {
     use xray_common::net::{address::Address, destination::Destination, port::Port};
-    use xray_features::outbound::OutboundHandler as _;
+    use xray_features::outbound::OutboundDialer as _;
 
     let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
     let server_port = sock.local_addr().expect("addr").port();

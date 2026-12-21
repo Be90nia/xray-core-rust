@@ -72,7 +72,7 @@ use tokio::{
 use xray_app_dispatcher::{DispatchHandler, UdpDispatchSession};
 use xray_buf::io::{new_reader, new_writer};
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_transport::link::Link;
 
 use crate::{
@@ -417,7 +417,7 @@ fn start_outbound_watch(
 }
 
 #[async_trait]
-impl InboundHandler for TunInboundHandler {
+impl InboundListener for TunInboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

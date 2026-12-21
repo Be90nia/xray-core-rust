@@ -29,7 +29,7 @@ use subtle::ConstantTimeEq;
 use tokio_rustls::TlsAcceptor;
 use xray_app_dispatcher::default::DispatchHandler;
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_transport::link::Link;
 
 use crate::{PaddingReader, PaddingWriter, padding::random_padding_header};
@@ -151,7 +151,7 @@ struct InboundSlot {
     scope: Arc<xray_frame::scope::ComponentScope>,
 }
 
-/// naive 入站 Handler，实现 [`InboundHandler`]。
+/// naive 入站 Handler，实现 [`InboundListener`]。
 ///
 /// `start` 时 bind TcpListener 并 spawn accept 循环（TLS + h2 服务）；
 /// drop 时经 Drop impl 取消 accept 任务关闭端口（xray-core 接线层以保活模式持有）。
@@ -210,7 +210,7 @@ impl Drop for NaiveInboundHandler {
 }
 
 #[async_trait::async_trait]
-impl InboundHandler for NaiveInboundHandler {
+impl InboundListener for NaiveInboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

@@ -48,7 +48,7 @@ pub struct Config {
     /// 对应 Go `Config.Tag`。
     pub tag: String,
     /// 监听地址（`Some("127.0.0.1:8080")` / `Some("/path/to/unix.sock")`）。
-    /// `None` 表示走 outbound 模式（通过 OutboundHandler 接收连接）。
+    /// `None` 表示走 outbound 模式（通过 OutboundHandlerImpl 接收连接）。
     /// 对应 Go `Config.Listen`。
     ///
     /// **TCP 形态只许 loopback**（bd tbva2）：此面是 Rust 特有扩展（Go 只有 inband

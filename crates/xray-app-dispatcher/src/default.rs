@@ -366,14 +366,19 @@ pub trait RoutingRouter: Send + Sync + Debug {
 
 /// 出站 handler trait（对应 Go `outbound.Handler.Dispatch(ctx, link)`）
 ///
-/// 与 `xray_features::outbound::OutboundHandler` 区别：本 trait 接受
-/// [`xray_transport::link::Link`]， 保持 Go `Dispatch(ctx, link)` 语义。
+/// 本 trait 是生产 Go 兼容 Link 分发的明确 owner：接收双向
+/// [`xray_transport::link::Link`] 并返回完成回执 future（future 完成 = 本次
+/// Link 分发结束）。与 `xray_features::outbound::OutboundDialer`（仅按目标拨号
+/// 的 Rust 窄契约）区分；Go 兼容的 typed settings facade 见
+/// `xray_app_proxyman::outbound::OutboundHandler`。
 pub trait DispatchHandler: Send + Sync + Debug {
     /// 返回 handler tag。
     fn tag(&self) -> &str;
 
     /// 将 link 分发到出站，拨号到 dest 后双向桥接。
     /// 对应 Go `Handler.Dispatch(ctx, link)`——dest 从 ctx/session 获取。
+    ///
+    /// 返回的 [`PinFuture`] 是完成回执：它完成表示本次 Link 双向转发已收尾。
     fn dispatch(
         &self,
         dest: &xray_common::net::destination::Destination,

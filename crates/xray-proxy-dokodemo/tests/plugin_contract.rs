@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use xray_features::inbound::InboundHandler;
+use xray_features::inbound::InboundListener;
 use xray_frame::{
     ClauseId, Plugin, PluginError,
     assembly::{Framework, FrameworkOptions},
@@ -135,7 +135,7 @@ async fn missing_section_fails_fast_at_build() {
 }
 
 /// 入站 handler 由插件产出（tag 注入 + 配置从段注入；start/close 生命周期与
-/// accept 行为属既有 InboundHandler 实测，本文件零改动）。
+/// accept 行为属既有 InboundListener 实测，本文件零改动）。
 #[tokio::test]
 async fn inbound_handler_produced_by_plugin() {
     let plugin = Arc::new(DokodemoPlugin::default());
