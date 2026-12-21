@@ -324,7 +324,8 @@ impl crate::outbound::HandlerManager for OutboundHandlerRegistry {
     fn add_handler(&self, handler: Arc<dyn XrayOutboundDialer>) -> Result<(), CommanderError> {
         let tag = handler.tag().to_string();
         let mut handlers = self.handlers.lock();
-        if handlers.iter().any(|h| h.tag() == tag) {
+        // Go `AddHandler`：空 tag 追加 untagged 列表（多次合法，GH #381），非空 tag 唯一。
+        if !tag.is_empty() && handlers.iter().any(|h| h.tag() == tag) {
             return Err(CommanderError::OutboundRegisterFailed(tag));
         }
         handlers.push(handler);
@@ -536,6 +537,15 @@ mod tests {
         let err = r.add_handler(Arc::new(StubOutboundHandler::new("a"))).unwrap_err();
         assert!(matches!(err, CommanderError::OutboundRegisterFailed(_)));
         assert_eq!(r.count(), 1);
+    }
+
+    #[test]
+    fn registry_add_repeated_empty_tag_allowed() {
+        let r = OutboundHandlerRegistry::new();
+        r.add_handler(Arc::new(StubOutboundHandler::new(""))).unwrap();
+        r.add_handler(Arc::new(StubOutboundHandler::new(""))).unwrap();
+        assert_eq!(r.count(), 2, "Go AddHandler: empty tag appends untagged list");
+        assert_eq!(r.list_tags(), vec![String::new(), String::new()]);
     }
 
     #[test]

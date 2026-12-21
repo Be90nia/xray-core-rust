@@ -164,9 +164,8 @@ impl HandlerService for HandlerServiceImpl {
             .outbound
             .ok_or_else(|| Status::invalid_argument("AddOutboundRequest.outbound is required"))?;
         let tag = cfg.tag.to_string();
-        if tag.is_empty() {
-            return Err(Status::invalid_argument("outbound.tag is required"));
-        }
+        // 空 tag 合法（Go `outbound.Manager.AddHandler` 追加 untaggedHandlers，GH #381）；
+        // 只有 RemoveOutbound 的空 tag 才报错。
         match self.runtime.as_ref() {
             // 优先级 2：proto config → try_build_handler → SimpleOhm（bd bg7）。
             // dup tag → AlreadyExists（ApiOutboundRuntime 报 "existing tag found"）；
