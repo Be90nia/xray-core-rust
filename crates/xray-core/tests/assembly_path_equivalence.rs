@@ -73,7 +73,8 @@ enum Class {
     /// ② 失败语义差：坏段/缺段 → 生产路启动前拒启；框架路 warn+skip 继续跑
     /// （未迁移族条目不达 bridge——bd gjqm7 修正，非「仅时机/文案差」）。
     FailureSemantics,
-    /// ③ 框架路额外门：同 protocol 只转首个 / guard 面拒绝 / 代理链 late-bind。
+    /// ③ 框架路额外门：guard 面拒绝 / 代理链 late-bind（同 protocol 多条目自
+    /// `PluginRegistry` 实例键落地起逐条目各建实例，不再只转首个）。
     FrameworkGate,
     /// ④ 入站同源：入站表由生产 `spawn_inbounds` 独占，天然等价。
     InboundSameOrigin,
@@ -457,9 +458,9 @@ fn crate_ib(kind: &str, tag: &str) -> BuiltInbound {
 /// - **per-entry 族**（转换缝逐条目独立，如 `trojan`/`socks`/… core 单出站 构建族）：同 protocol
 ///   **两个 outbound** ⇒ **两个都达桥**（各转各的 handler ⇒
 ///   各走各的上游）——不再有「只转首个」差异。
-/// - **共享状态族**（转换缝读族级共享插件的已 build 状态，如 `vless`/`vmess` dial_fn 族）：同
-///   protocol 两个 outbound ⇒ **第二个被拒**，且 **reason 点名** （「shared plugin
-///   state」）——语义错必须 fail-visible，不得静默串状态。
+/// - **共享状态族**（转换缝读插件已 build 状态，如 `vless`/`vmess` dial_fn 族）：同 protocol 两个
+///   outbound ⇒ 每条目一插件实例（`PluginRegistry` 按 `(插件名, ConfigTarget)` 成例，bd c3q5l）⇒
+///   **两条都达桥**、零失败（各读各段、互不串状态）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_protocol_multiple_outbounds_are_isolated_per_family() {
     // ── per-entry 族（trojan = core 单出站构建族）：两个条目都达桥。 ──
@@ -496,33 +497,32 @@ async fn same_protocol_multiple_outbounds_are_isolated_per_family() {
         p.failed
     );
 
-    // ── 共享状态族（vless = dial_fn 族，读族级共享插件已 build 状态）：第二个
-    //    被拒且 reason 点名（fail-visible，不得静默串状态）。 ──
+    // ── 共享状态族（vless = dial_fn 族，转换缝读插件已 build 状态）：每条目一
+    //    插件实例（bd c3q5l）⇒ 两个条目都达桥、各读各段、互不串状态。 ──
     let mut cfg2 = BuiltConfig::default();
     cfg2.outbounds.push(ob("vless", "vless-a"));
     cfg2.outbounds.push(ob("vless", "vless-b"));
+    let mut section_b = vless_out_section();
+    section_b["vnext"][0]["port"] = serde_json::json!(8443);
     let root2 = serde_json::json!({
         "outbounds": [
             section("vless", vless_out_section()),
-            section("vless", vless_out_section()),
+            section("vless", section_b),
         ]
     });
     let p2 = project_assembly(&cfg2, root2).await;
-    assert!(
-        p2.bridge_tags.contains(&"vless-a".to_string()),
-        "③ 共享状态族：首个条目仍须达桥：{:?}",
-        p2.bridge_tags
-    );
-    assert!(
-        !p2.bridge_tags.contains(&"vless-b".to_string()),
-        "③ 共享状态族：第二个条目不得达桥（串状态 = 语义错）：{:?}",
-        p2.bridge_tags
-    );
-    assert!(
-        p2.failed.iter().any(|(t, r)| t == "vless-b" && r.contains("shared plugin state")),
-        "③ 共享状态族：第二个条目的拒因必须**点名**共享状态（fail-visible）：{:?}",
-        p2.failed
-    );
+    for tag in ["vless-a", "vless-b"] {
+        assert!(
+            p2.bridge_tags.contains(&tag.to_string()),
+            "③ 共享状态族：同 protocol 两条目各自一实例，`{tag}` 必须达桥：{:?}",
+            p2.bridge_tags
+        );
+        assert!(
+            p2.failed.iter().all(|(t, _)| t != tag),
+            "③ 共享状态族：`{tag}` 不得被拒（逐条目隔离）：{:?}",
+            p2.failed
+        );
+    }
 }
 
 /// 恒绿防线：多造一条差异必须被判未知（证明台账不是照抄现状的自证）。
