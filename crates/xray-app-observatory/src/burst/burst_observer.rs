@@ -53,6 +53,13 @@ use crate::{
 /// `observer.rs` 用 `as_millis()`），而样本表按纳秒建模（Go `time.Duration`）。
 const NANOS_PER_MILLI: i64 = 1_000_000;
 
+/// 轮内并发探测准入上界（GH #310「bounded async admission」）：`tags ×
+/// sampling_count` 个采样任务全部注册定时器，但同一轮同时在途的 probe 不超过
+/// 此数——到点任务先取许可再登记/探测，超出的按序等待。与 plain 档
+/// `observer::MAX_CONCURRENT_PROBES` 同值（32）；Go goroutine 无此约束，
+/// OS 阻塞线程有。
+const MAX_CONCURRENT_BURST_PROBES: usize = 32;
+
 /// 采样延迟：均匀随机落到 `[0, interval_nanos)`（对应 Go `doCheck` 的
 /// `dice.RollInt63n(duration)`）；无新增随机依赖，用 std `RandomState` 哈希派生。
 fn spread_delay(tag: &str, round: usize, interval_nanos: i64) -> Duration {
@@ -632,6 +639,7 @@ impl BurstObserver {
             Some(owner) => owner.round_cancel.subscribe(),
             None => return,
         };
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BURST_PROBES));
         let mut set = tokio::task::JoinSet::new();
         for tag in &tags {
             for round in 0..rounds {
@@ -641,6 +649,7 @@ impl BurstObserver {
                 let tag = tag.clone();
                 let mut cancel_rx = cancel_base.clone();
                 let token = cancel.clone();
+                let permits = Arc::clone(&permits);
                 set.spawn(async move {
                     if !is_generation(&cancel_rx, generation) || token.is_cancelled() {
                         return;
@@ -654,6 +663,19 @@ impl BurstObserver {
                     if !is_generation(&cancel_rx, generation) || token.is_cancelled() {
                         return;
                     }
+                    // GH #310：并发准入——到点先取许可（permit 跨探测持有），
+                    // 超出 [`MAX_CONCURRENT_BURST_PROBES`] 的按序等待；等待期间
+                    // 取消/新轮即刻弃权（许可不阻塞停机）。
+                    let _permit = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => return,
+                        _ = token.cancelled() => return,
+                        acquired = permits.acquire_owned() => match acquired {
+                            Ok(permit) => permit,
+                            // 从不 close，不可达
+                            Err(_) => return,
+                        },
+                    };
                     // 在 scheduler 锁内校验生命周期代号 + 轮代号并登记在途 probe。
                     let guard = match obs
                         .upgrade()
@@ -1519,6 +1541,100 @@ mod tests {
 
         obs.stop_scheduler();
         yield_until(|| obs.fx.in_flight() == 0).await;
+    }
+
+    /// GH #310 残余面：轮内并发探测受准入上界约束。40 个 tag × 1 采样全部到点
+    /// （探测在闸门前自等），同时挂在探测里的必然恰好 32 个
+    /// [`MAX_CONCURRENT_BURST_PROBES`]；放行后其余 8 个补位完成——准入只限
+    /// 并发，不丢样本、不阻塞轮末落表。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn round_probe_concurrency_is_bounded() {
+        struct GatedProbe {
+            gate: std::sync::atomic::AtomicUsize, // 0=关闭（探测自等），1=放行
+            inflight: std::sync::atomic::AtomicUsize,
+            max: std::sync::atomic::AtomicUsize,
+            done: std::sync::atomic::AtomicUsize,
+        }
+        impl GatedProbe {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    gate: std::sync::atomic::AtomicUsize::new(0),
+                    inflight: std::sync::atomic::AtomicUsize::new(0),
+                    max: std::sync::atomic::AtomicUsize::new(0),
+                    done: std::sync::atomic::AtomicUsize::new(0),
+                })
+            }
+        }
+        impl ProbeExecutor for GatedProbe {
+            fn probe(&self, _tag: &str) -> ProbeResult {
+                let n = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max.fetch_max(n, Ordering::SeqCst);
+                while self.gate.load(Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.inflight.fetch_sub(1, Ordering::SeqCst);
+                self.done.fetch_add(1, Ordering::SeqCst);
+                alive(5)
+            }
+        }
+
+        let obs = Arc::new(
+            BurstObserver::new(HealthPingSettings {
+                interval: 5_000_000, // 5ms 铺开窗（validate 只要求 >0；钳 10s 的是 from_config）
+                sampling_count: 1,
+                ..HealthPingSettings::default()
+            })
+            .expect("valid settings"),
+        );
+        // 直插 scheduler 句柄（不 start_scheduler，避免 ticker 打扰确定性）；
+        // epoch=7 供 enter_background_probe / commit_background_sample 围栏校验。
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let (handle_cancel, _handle_token) = cancel_pair();
+        obs.scheduler.lock().replace(SchedulerHandle {
+            shutdown: shutdown_tx,
+            cancel: handle_cancel,
+            token: cancel_pair().1,
+            epoch: 7,
+        });
+        let tags: Vec<String> = (0..40).map(|i| format!("out-{i}")).collect();
+        let probe = GatedProbe::new();
+        let generation = obs.next_generation();
+        let (_round_cancel, round_cancel_token) = cancel_pair();
+        let round = xray_common::testing::spawn(
+            "test: burst round admission probe",
+            BurstObserver::run_round(
+                Arc::downgrade(&obs),
+                tags.clone(),
+                probe.clone() as Arc<dyn ProbeExecutor>,
+                7,
+                generation,
+                1,
+                5_000_000,
+                round_cancel_token,
+            ),
+        );
+
+        // 闸门关闭：只有拿到许可的 32 个能进探测，第 33 个起按序等许可。
+        yield_until(|| probe.inflight.load(Ordering::SeqCst) >= MAX_CONCURRENT_BURST_PROBES).await;
+        assert_eq!(
+            probe.max.load(Ordering::SeqCst),
+            MAX_CONCURRENT_BURST_PROBES,
+            "闸门关闭时在途并发必须恰好 = 准入上界"
+        );
+
+        // 放行：第一波退场、第二波 8 个补位，全部 40 条完成。
+        probe.gate.store(1, Ordering::SeqCst);
+        yield_until(|| probe.done.load(Ordering::SeqCst) == tags.len()).await;
+        round.await.expect("round task must not panic");
+        assert!(
+            probe.max.load(Ordering::SeqCst) <= MAX_CONCURRENT_BURST_PROBES,
+            "全程并发不得突破准入上界, max={}",
+            probe.max.load(Ordering::SeqCst)
+        );
+        for tag in &tags {
+            assert_eq!(obs.latest_rtt(tag), Some(5_000_000), "{tag} 样本必须落表");
+        }
+        obs.cleanup(&tags);
     }
 
     #[test]
