@@ -114,8 +114,18 @@ void SSL_set_reality_rewrite_cb(int (*cb)(SSL *ssl, uint8_t *msg, size_t msg_len
 
 namespace bssl {
 bool ssl_reality_rewrite_maybe(SSLImpl *ssl, Array<uint8_t> *msg) {
-  if (g_reality_rewrite_cb == nullptr || (*msg).empty() ||
-      (*msg)[0] != SSL3_MT_CLIENT_HELLO) {
+  if (g_reality_rewrite_cb == nullptr || (*msg).empty()) {
+    return true;
+  }
+  // bd b62b5 (server mldsa65): server-outgoing Certificate messages also
+  // reach the callback so the mldsa65 variant cert can be signed in place
+  // after its ServerHello capture; client behavior is unchanged (the extra
+  // type is gated on ssl->server).
+  uint8_t msg_type = (*msg)[0];
+  bool reality_relevant =
+      msg_type == SSL3_MT_CLIENT_HELLO ||
+      (msg_type == SSL3_MT_CERTIFICATE && ssl->server);
+  if (!reality_relevant) {
     return true;
   }
   return g_reality_rewrite_cb(ssl, (*msg).data(), (*msg).size()) != 0;
@@ -136,6 +146,18 @@ bool ssl_reality_server_hello_maybe(SSLImpl *ssl, const SSLMessage &msg) {
     return true;
   }
   return g_reality_server_hello_cb(ssl, CBS_data(&msg.raw), CBS_len(&msg.raw)) != 0;
+}
+
+// bd b62b5 (server mldsa65): outbound ServerHello capture. Runs right before
+// add_message in tls13_server.cc do_send_server_hello (after the ECH
+// confirmation signal is filled in), so the hook sees exactly the wire bytes
+// the mldsa65 variant signature must cover.
+bool ssl_reality_server_hello_out_maybe(SSL *ssl, const uint8_t *msg,
+                                        size_t msg_len) {
+  if (g_reality_server_hello_cb == nullptr || msg_len == 0) {
+    return true;
+  }
+  return g_reality_server_hello_cb(ssl, msg, msg_len) != 0;
 }
 }  // namespace bssl
 """
@@ -173,6 +195,23 @@ CLIENT_HELLO_NEW = """      !ssl->method->finish_message(ssl, cbb.get(), &msg)) 
   }
 
   return ssl->method->add_message(ssl, std::move(msg));
+"""
+
+# tls13_server.cc：ServerHello 出站捕获挂点（add_message 前；bd b62b5）。
+# 锚点含 server_hello 变量名，全文件唯一（HRR 走 hello_retry_request，
+# do_send_server_hello 是 TLS 1.3 SH 的唯一出口，HRR 后第二飞同函数）。
+TLS13_SERVER_SH_OUT_OLD = """  if (!ssl->method->add_message(ssl, std::move(server_hello))) {
+    return ssl_hs_error;
+  }
+"""
+
+TLS13_SERVER_SH_OUT_NEW = """  if (!ssl_reality_server_hello_out_maybe(ssl, server_hello.data(),
+                                          server_hello.size())) {
+    return ssl_hs_error;
+  }
+  if (!ssl->method->add_message(ssl, std::move(server_hello))) {
+    return ssl_hs_error;
+  }
 """
 
 # tls13_client.cc：删 session_id 回显（服务端 v26.3.27+ 拒绝明文 sid 回显）
@@ -292,11 +331,15 @@ VERIFY_SYMBOLS = {
         "SSL_get_x25519_key_share_private",
         "SSL_set_reality_rewrite_cb",
         "SSL_set_reality_server_hello_cb",
+        "ssl_reality_server_hello_out_maybe",
     ),
-    "ssl/internal.h": ("ssl_reality_rewrite_maybe", "ssl_reality_server_hello_maybe"),
+    "ssl/internal.h":
+        ("ssl_reality_rewrite_maybe", "ssl_reality_server_hello_maybe",
+         "ssl_reality_server_hello_out_maybe"),
     "ssl/handshake.cc": ("ssl_reality_rewrite_maybe",),
     "ssl/handshake_client.cc": ("ssl_reality_rewrite_maybe",),
     "ssl/tls13_client.cc": ("ssl_reality_server_hello_maybe",),
+    "ssl/tls13_server.cc": ("ssl_reality_server_hello_out_maybe",),
 }
 
 
@@ -310,7 +353,7 @@ def verify_reality_patches(dest: Path) -> None:
                     f"reality patch self-check failed: {rel} contains 0 occurrence of "
                     f"{sym!r} — anchor drift or partial apply; refusing to report success"
                 )
-    print("reality patch self-check ok: REALITY symbols present in all 6 target files")
+    print(f"reality patch self-check ok: REALITY symbols present in all {len(VERIFY_SYMBOLS)} target files")
 
 
 def apply_reality_patches(dest: Path) -> None:
@@ -388,6 +431,17 @@ def apply_reality_patches(dest: Path) -> None:
             what="ssl/internal.h",
         )
         changed = True
+    if "ssl_reality_server_hello_out_maybe" not in text:
+        anchor = "bool ssl_reality_server_hello_maybe(SSL *ssl, const SSLMessage &msg);\n"
+        text = insert_after(
+            text, anchor,
+            "\n// REALITY (cert PQC): 服务端外发 ServerHello 捕获（tls13_server.cc\n"
+            "// add_message 前，bd b62b5）。\n"
+            "bool ssl_reality_server_hello_out_maybe(SSL *ssl, const uint8_t *msg,\n"
+            "                                        size_t msg_len);\n",
+            what="ssl/internal.h",
+        )
+        changed = True
     if changed:
         internal_h.write_text(text, encoding="utf-8", newline="\n")
         print("applied reality patch: internal.h")
@@ -436,6 +490,17 @@ def apply_reality_patches(dest: Path) -> None:
         print("applied reality patch: tls13_client.cc (server hello hook)")
     else:
         print("reality patch already present: tls13_client.cc (server hello hook, skip)")
+
+    # ---- 9. tls13_server.cc ServerHello 出站捕获挂点（add_message 前，bd b62b5）----
+    server_cc = dest / "ssl" / "tls13_server.cc"
+    text = _read_target(server_cc)
+    if "ssl_reality_server_hello_out_maybe" not in text:
+        text = replace_exact(
+            text, TLS13_SERVER_SH_OUT_OLD, TLS13_SERVER_SH_OUT_NEW, "tls13_server.cc SH out hook")
+        server_cc.write_text(text, encoding="utf-8", newline="\n")
+        print("applied reality patch: tls13_server.cc (outbound server hello hook)")
+    else:
+        print("reality patch already present: tls13_server.cc (outbound server hello hook, skip)")
 
     verify_reality_patches(dest)
 

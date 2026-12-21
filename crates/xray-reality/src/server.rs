@@ -12,13 +12,97 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use btls::ssl::SslRef;
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use xray_tls::btls_reality::{RealityHooks, RealitySslPtr};
 
 use crate::{
     error::RealityError,
-    mitm::{build_server_config, generate_reality_ed25519_cert},
+    mitm::{
+        build_server_config, generate_reality_ed25519_cert,
+        generate_reality_ed25519_cert_mldsa65_hmac,
+    },
 };
+
+/// 外发 Certificate 消息里叶子 DER 的起始偏移：
+/// `type(1) + len(3) + cert_request_context len(1，服务端恒 0) + cert_list len(3) + leaf len(3)`。
+const CERTIFICATE_MSG_LEAF_START: usize = 11;
+
+/// 服务端 ML-DSA-65 证书签发握手钩子（bd b62b5，Go xtls/reality
+/// handshake_server_tls13.go pickCertificate 块 mldsa65 分支的 Rust 编排）。
+///
+/// BoringSSL REALITY patch 在两个窗口回调：
+/// 1. [`RealityHooks::on_server_hello`]——`do_send_server_hello` 出站 ServerHello 入队前（ECH
+///    确认信号已填充），拿线上原始字节；
+/// 2. [`RealityHooks::rewrite_client_hello_msg`]——外发 Certificate 消息 序列化后、计入
+///    transcript/flight 前（`ssl_add_message_cbb`，C 侧过滤 `ssl->server` + type 11），此时 1
+///    已就绪，把 `ML-DSA-65(HMAC-SHA512(auth_key, pub ‖ CH.Raw ‖ SH.Raw))` 原位写进 叶子证书的 OID
+///    0.0 扩展占位区。改写发生在 transcript 计入前 ⇒ CertificateVerify（对 transcript
+///    签名）与线上字节一致——Go fork （`copy(cert[126:], sig)` 后才编码 Certificate）同窗口同语义。
+struct MldsaServerHooks {
+    auth_key: [u8; 32],
+    /// 本连接 ClientHello handshake message（accept 前置验证已重组）。
+    client_hello_raw: Vec<u8>,
+    mldsa65_seed: [u8; 32],
+    /// 模板 Ed25519 公钥（HMAC 消息首段，Go `ed25519Priv[32:]`）。
+    template_pub: [u8; 32],
+    /// 叶子 DER 内签名落点（OID 0.0 扩展 value 区偏移，accept 期定位）。
+    sig_off: usize,
+    server_hello_raw: Mutex<Option<Vec<u8>>>,
+}
+
+impl RealityHooks for MldsaServerHooks {
+    /// 服务端不使用 BIO 层改写（transcript 一致性要求走 message 窗口）。
+    fn rewrite_client_hello(&self, _ssl: &SslRef, _record: &mut [u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other(
+            "REALITY: server hooks only sign Certificate messages (transcript window)",
+        ))
+    }
+
+    fn rewrite_client_hello_msg(
+        &self,
+        _ssl_ptr: RealitySslPtr,
+        msg: &mut [u8],
+    ) -> std::io::Result<()> {
+        // 非 Certificate（EncryptedExtensions 等）直接放行；C 侧已过滤
+        // ssl->server，这里再守消息形态。
+        if msg.len() < CERTIFICATE_MSG_LEAF_START || msg[0] != 11 || msg[4] != 0 {
+            return Ok(());
+        }
+        let Some(sh) = self.server_hello_raw.lock().clone() else {
+            return Err(std::io::Error::other(
+                "REALITY: ServerHello not captured before Certificate message (hook ordering bug)",
+            ));
+        };
+        let msg_digest = crate::crypto::hmac_reality_message(
+            &self.auth_key,
+            &self.template_pub,
+            &self.client_hello_raw,
+            &sh,
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let sig = crate::crypto::sign_mldsa65_signature(&self.mldsa65_seed, &msg_digest)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let start = CERTIFICATE_MSG_LEAF_START + self.sig_off;
+        let end = start + sig.len();
+        if end > msg.len() {
+            return Err(std::io::Error::other(format!(
+                "REALITY: Certificate message too short for mldsa65 signature splice \
+                 (need {end}, have {})",
+                msg.len()
+            )));
+        }
+        msg[start..end].copy_from_slice(&sig);
+        Ok(())
+    }
+
+    fn on_server_hello(&self, msg: &[u8]) -> std::io::Result<()> {
+        *self.server_hello_raw.lock() = Some(msg.to_vec());
+        Ok(())
+    }
+}
 
 /// bd tce2：REALITY 握手成功后的 TLS 流（rustls 默认 / btls opt-in）。
 ///
@@ -707,10 +791,24 @@ where
 /// 被空记录重试路径吞掉（utls conn.go:766-768），对应用层不可见——与 Go
 /// tls.go:417-426 逐字节同构。rustls 路径维持不发（Go 也仅 btls 形态等价）。
 ///
+/// # bd b62b5：`mldsa65_seed` 参数
+///
+/// `Some(seed)`（32 字节服务端 `mldsa65Seed`，Go `Mldsa65Key` 派生源）=
+/// ML-DSA-65 变体证书路径：accept 装配变体模板
+/// （[`crate::mitm::generate_reality_ed25519_cert_mldsa65_hmac`]，HMAC 尾 +
+/// 3309B OID 0.0 占位扩展），握手内经 `MldsaServerHooks` 在 ServerHello
+/// 出站捕获后把签名原位写进外发 Certificate 消息（Go
+/// handshake_server_tls13.go 同窗口，改写先于 transcript 计入）。
+/// `None` = 标准 REALITY 路径，行为与改动前一致（不注册钩子）。rustls
+/// acceptor 拿不到 ServerHello，`mldsa65Seed` + 非 btls 组合在配置解析层
+/// 拒启，不会走到这里。
+///
 /// # Errors
 ///
 /// - ClientHello 读取/重组 IO 错误 → [`RealityError::TlsHandshake`]
 /// - 证书生成失败 → [`RealityError::CertGenerate`]
+/// - mldsa65 签名钩子失败（ServerHello 未捕获 / 落点越界）→
+///   [`RealityError::TlsHandshake`]（握手中止，fail-visible）
 /// - btls 握手失败 → [`RealityError::TlsHandshake`]
 ///
 /// 验证失败不返回 Err，返回 [`RealityServerOutcome::Invalid`]（同 [`server_tls`]）。
@@ -725,6 +823,10 @@ pub async fn server_tls_btls<C>(
     max_client_ver: &[u8],
     server_names: &[String],
     probe: Option<&ProbeContext>,
+    // `mldsa65Seed`（bd b62b5）：`Some` = ML-DSA-65 变体（Go `Mldsa65Key`）。
+    // 由 `MldsaServerHooks` 在握手内签名（ServerHello 捕获窗口）；配置层
+    // 保证非 btls acceptor 不会走到这里（rustls + seed 配置期拒启）。
+    mldsa65_seed: Option<&[u8]>,
 ) -> std::result::Result<RealityServerOutcome<C>, RealityError>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -747,10 +849,34 @@ where
         },
     };
 
-    let (cert_der, key_der) = generate_reality_ed25519_cert(&verified.auth_key)?;
+    // bd b62b5：`mldsa65Seed` 路径换 mldsa65 变体模板（Go `signedCertMldsa65`
+    // 等价：HMAC 尾已写、3309B OID 0.0 扩展签名占位全零），并在 SSL 上注册
+    // 握手钩子——ServerHello 出站捕获 + Certificate 消息原位签名。无 seed
+    // 路径行为与改动前逐字节一致（不注册钩子）。
+    let (cert_der, key_der, hooks) = match mldsa65_seed {
+        Some(seed) => {
+            let seed: [u8; 32] = seed
+                .try_into()
+                .map_err(|_| RealityError::InvalidMldsa65SeedLen { actual: seed.len() })?;
+            let info = generate_reality_ed25519_cert_mldsa65_hmac(&verified.auth_key)?;
+            let hooks = Arc::new(MldsaServerHooks {
+                auth_key: verified.auth_key,
+                client_hello_raw: handshake,
+                mldsa65_seed: seed,
+                template_pub: info.public_key_raw,
+                sig_off: info.ext_value_off,
+                server_hello_raw: Mutex::new(None),
+            });
+            (info.cert_der, info.key_der, Some(hooks as Arc<dyn RealityHooks>))
+        },
+        None => {
+            let (cert_der, key_der) = generate_reality_ed25519_cert(&verified.auth_key)?;
+            (cert_der, key_der, None)
+        },
+    };
     let prefixed = PrefixedReader::new(record, conn);
     let mut tls = within_handshake_window(
-        xray_tls::btls_server::accept(prefixed, &cert_der, &key_der),
+        xray_tls::btls_server::accept_with_hooks(prefixed, &cert_der, &key_der, hooks),
         "btls accept",
     )
     .await?;
@@ -1177,6 +1303,7 @@ mod tests {
     async fn fragmented_client_hello_loopback(
         split_at: usize,
         use_btls: bool,
+        mldsa65_seed: Option<[u8; 32]>,
     ) -> (
         Result<
             Result<
@@ -1204,13 +1331,20 @@ mod tests {
         let server_secret = StaticSecret::from(server_priv_array);
         let server_pub = PublicKey::from(&server_secret);
 
-        let proto = ProtoConfig {
+        let mut proto = ProtoConfig {
             fingerprint: "chrome".into(),
             public_key: server_pub.as_bytes().to_vec(),
             server_name: "example.com".into(),
             short_id: short_id.to_vec(),
             ..Default::default()
         };
+        // bd b62b5：服务端配 mldsa65Seed 时客户端配对应 mldsa65Verify
+        // （1952B 公钥；对齐 Go 客户端配置面）。
+        let mldsa65_verify =
+            mldsa65_seed.map(|seed| crate::crypto::derive_mldsa65_pubkey(&seed).unwrap());
+        if let Some(verify) = &mldsa65_verify {
+            proto.mldsa65_verify = verify.clone();
+        }
         let reality_config = RealityConfig::from_proto(&proto).unwrap();
         let state = UConnState::new(reality_config).unwrap();
 
@@ -1247,6 +1381,7 @@ mod tests {
                     &[],
                     &names,
                     None,
+                    mldsa65_seed.as_ref().map(|s| &s[..]),
                 )
                 .await
             } else {
@@ -1267,7 +1402,7 @@ mod tests {
     async fn server_tls_handshake_succeeds_with_fragmented_client_hello() {
         for split_at in [1usize, 40] {
             let (client_result, server_result) =
-                fragmented_client_hello_loopback(split_at, false).await;
+                fragmented_client_hello_loopback(split_at, false, None).await;
             match server_result {
                 Ok(RealityServerOutcome::Verified { .. }) => {},
                 Ok(_) => panic!("split {split_at}: server returned Invalid"),
@@ -1281,10 +1416,115 @@ mod tests {
         }
     }
 
+    /// bd b62b5 端到端：btls 服务端 `mldsa65Seed` 路径 ↔ btls REALITY 客户端
+    /// `mldsa65Verify` 验签。覆盖真实 BoringSSL 窗口——ServerHello 出站捕获
+    /// （`ssl_reality_server_hello_out_maybe`）+ Certificate 消息原位签名
+    /// （`ssl_reality_rewrite_maybe` 服务端 Certificate 放行）+ 客户端扩展
+    /// 验签（cm97）。签名/验签任一侧失配都会让本测试红。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_tls_btls_mldsa65_loopback_signs_and_client_verifies() {
+        let (client_result, server_result) =
+            fragmented_client_hello_loopback(40, true, Some([0x07u8; 32])).await;
+        match server_result {
+            Ok(RealityServerOutcome::Verified { tls, .. }) => {
+                assert!(matches!(tls, RealityTlsStream::Btls(_)));
+            },
+            Ok(_) => panic!("server returned Invalid (mldsa65 signing hook must not fail)"),
+            Err(e) => panic!("server error: {e:?}"),
+        }
+        match client_result {
+            Ok(Ok(_)) => {},
+            Ok(Err(e)) => {
+                panic!("client u_client failed (mldsa65 verify rejected the server): {e:?}")
+            },
+            Err(_) => panic!("client handshake timeout"),
+        }
+    }
+
+    /// 合成外发 Certificate 消息（leaf + 空 extensions；BoringSSL 编码形态）。
+    fn build_certificate_message(leaf_der: &[u8]) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(CERTIFICATE_MSG_LEAF_START + leaf_der.len() + 2);
+        msg.push(11); // handshake type = Certificate
+        let body_len = 1 + 3 + 3 + leaf_der.len() + 2;
+        msg.extend_from_slice(&(body_len as u32).to_be_bytes()[1..]);
+        msg.push(0); // certificate_request_context length（服务端恒 0）
+        let list_len = 3 + leaf_der.len() + 2;
+        msg.extend_from_slice(&(list_len as u32).to_be_bytes()[1..]);
+        msg.extend_from_slice(&(leaf_der.len() as u32).to_be_bytes()[1..]);
+        msg.extend_from_slice(leaf_der);
+        msg.extend_from_slice(&[0, 0]); // extensions length = 0
+        msg
+    }
+
+    /// bd b62b5 钩子契约：ServerHello 捕获后 Certificate 消息原位写入的
+    /// 签名 == 离线契约函数（`generate_reality_ed25519_cert_mldsa65`）产出；
+    /// 非 Certificate 消息透传；ServerHello 未捕获时 Err（fail-visible）。
+    #[test]
+    fn mldsa_server_hooks_sign_certificate_message_in_place() {
+        let auth_key = [0x42u8; 32];
+        let seed = [0x07u8; 32];
+        let ch = vec![0x11u8; 256];
+        let sh = vec![0x22u8; 90];
+
+        let info = crate::mitm::generate_reality_ed25519_cert_mldsa65_hmac(&auth_key).unwrap();
+        let hooks = MldsaServerHooks {
+            auth_key,
+            client_hello_raw: ch.clone(),
+            mldsa65_seed: seed,
+            template_pub: info.public_key_raw,
+            sig_off: info.ext_value_off,
+            server_hello_raw: Mutex::new(None),
+        };
+
+        // ServerHello 未捕获 → Err（握手中止，不得静默发出未签名证书）
+        let mut msg = build_certificate_message(&info.cert_der);
+        assert!(
+            hooks.rewrite_client_hello_msg(std::ptr::null_mut(), &mut msg).is_err(),
+            "missing ServerHello capture must fail the hook"
+        );
+
+        hooks.on_server_hello(&sh).unwrap();
+        let mut msg = build_certificate_message(&info.cert_der);
+        hooks.rewrite_client_hello_msg(std::ptr::null_mut(), &mut msg).unwrap();
+
+        // 原位签名结果 == 离线全链契约函数（同一 (auth_key, pub, CH, SH, seed)）
+        let (expected_cert, _) =
+            crate::mitm::generate_reality_ed25519_cert_mldsa65(&auth_key, &ch, &sh, &seed).unwrap();
+        let leaf_end = CERTIFICATE_MSG_LEAF_START + expected_cert.len();
+        assert_eq!(&msg[CERTIFICATE_MSG_LEAF_START..leaf_end], &expected_cert[..]);
+
+        // 客户端视角重验（cm97 验签函数）：扩展签名必须通过
+        let (off, len) = crate::util::find_oid_0_0_extension(&expected_cert).unwrap();
+        let ext_sig = &expected_cert[off..off + len];
+        let digest =
+            crate::crypto::hmac_reality_message(&auth_key, &info.public_key_raw, &ch, &sh).unwrap();
+        let pubkey = crate::crypto::derive_mldsa65_pubkey(&seed).unwrap();
+        assert!(crate::crypto::verify_mldsa65_signature(&pubkey, &digest, ext_sig).unwrap());
+
+        // 非 Certificate 消息（EncryptedExtensions 形态）透传不改动
+        let mut ee = vec![8u8, 0, 0, 1, 0];
+        hooks.rewrite_client_hello_msg(std::ptr::null_mut(), &mut ee).unwrap();
+        assert_eq!(ee, vec![8u8, 0, 0, 1, 0]);
+
+        // 篡改 ServerHello（模拟对端上下文失配）→ 重算签名不同 → 客户端验签必败
+        let hooks2 = MldsaServerHooks {
+            auth_key,
+            client_hello_raw: ch,
+            mldsa65_seed: seed,
+            template_pub: info.public_key_raw,
+            sig_off: info.ext_value_off,
+            server_hello_raw: Mutex::new(None),
+        };
+        hooks2.on_server_hello(&[0x23u8; 90]).unwrap();
+        let mut msg2 = build_certificate_message(&info.cert_der);
+        hooks2.rewrite_client_hello_msg(std::ptr::null_mut(), &mut msg2).unwrap();
+        assert_ne!(&msg[CERTIFICATE_MSG_LEAF_START..leaf_end], &msg2[11..leaf_end]);
+    }
+
     /// btls 路径走同一共享重组：分片 ClientHello 仍完成 REALITY 验证 + full 握手。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_tls_btls_handshake_succeeds_with_fragmented_client_hello() {
-        let (client_result, server_result) = fragmented_client_hello_loopback(40, true).await;
+        let (client_result, server_result) = fragmented_client_hello_loopback(40, true, None).await;
         match server_result {
             Ok(RealityServerOutcome::Verified { tls, .. }) => {
                 assert!(matches!(tls, RealityTlsStream::Btls(_)));
@@ -3129,6 +3369,7 @@ mod tests {
                 &[],
                 &["example.com".to_string()],
                 probe_ctx.as_ref(),
+                None,
             )
             .await
         });
@@ -3310,7 +3551,8 @@ mod tests {
 
         #[allow(clippy::disallowed_methods, reason = "测试：server_tls 任务")]
         let server_task = tokio::spawn(async move {
-            server_tls_btls(server, &server_priv, &[short_id], 43200, &[], &[], &[], None).await
+            server_tls_btls(server, &server_priv, &[short_id], 43200, &[], &[], &[], None, None)
+                .await
         });
         client.write_all(&record).await.unwrap();
 
