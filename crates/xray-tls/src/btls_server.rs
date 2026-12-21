@@ -34,6 +34,10 @@ use crate::ech::convert_to_ech_keys;
 /// （[`crate::btls_reality::send_post_handshake_record`]）取 SSL 句柄。
 pub struct BtlsServerStream<S> {
     stream: Pin<Box<TokioSslStream<S>>>,
+    /// d88da9f 写缓冲义务（同 `btls_client::BtlsConn::flush_owed`）：poll_write
+    /// 成功后 flush 曾 Pending——transport 背压下 sealed 记录滞留 write_buf，
+    /// 隧道型调用方此后只 poll_read ⇒ 由本连接后续 poll 补驱动排空。
+    flush_owed: bool,
 }
 
 impl<S> BtlsServerStream<S> {
@@ -62,6 +66,46 @@ impl<S: Unpin> BtlsServerStream<S> {
     }
 }
 
+impl<S: AsyncRead + AsyncWrite> BtlsServerStream<S> {
+    /// 写后排空 d88da9f 的 write_buf（机制与客户端
+    /// [`crate::btls_client::BtlsConn::poll_write_flush_drain`] 同形：transport
+    /// 背压时 sealed 记录滞留，隧道调用方只 poll_read ⇒ 记义务、后续 poll 补驱动）。
+    fn poll_write_flush_drain(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let n = match write {
+            Poll::Ready(Ok(n)) => n,
+            other => return other,
+        };
+        match self.stream.as_mut().poll_flush(cx) {
+            Poll::Ready(res) => {
+                self.flush_owed = false;
+                Poll::Ready(res.map(|()| n))
+            },
+            Poll::Pending => {
+                self.flush_owed = true;
+                Poll::Ready(Ok(n))
+            },
+        }
+    }
+
+    /// 补驱动滞留排空（`flush_owed` 置位时）；Pending 时 waker 已注册。
+    fn poll_drive_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.flush_owed {
+            return Poll::Ready(Ok(()));
+        }
+        match self.stream.as_mut().poll_flush(cx) {
+            Poll::Ready(res) => {
+                self.flush_owed = false;
+                Poll::Ready(res)
+            },
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite> AsyncRead for BtlsServerStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -70,6 +114,11 @@ impl<S: AsyncRead + AsyncWrite> AsyncRead for BtlsServerStream<S> {
     ) -> Poll<io::Result<()>> {
         // 站点归因（票 4y9ns）：btls 读路径（服务端下行同面）。
         let _site = alloc_site::enter(alloc_site::TLS_READ);
+        // 写缓冲排空义务：机会式补驱动（Pending 不拦读——机制同客户端
+        // BtlsConn::poll_read，防交叉死锁）。
+        if let Poll::Ready(res) = self.poll_drive_flush(cx) {
+            res?;
+        }
         self.stream.as_mut().poll_read(cx, buf)
     }
 }
@@ -82,14 +131,17 @@ impl<S: AsyncRead + AsyncWrite> AsyncWrite for BtlsServerStream<S> {
     ) -> Poll<io::Result<usize>> {
         // 站点归因（z02z8）：btls 服务端逐写 record 封装分配。
         let _site = alloc_site::enter(alloc_site::TLS_WRITE);
-        self.stream.as_mut().poll_write(cx, buf)
+        let write = self.stream.as_mut().poll_write(cx, buf);
+        self.poll_write_flush_drain(cx, write)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream.as_mut().poll_flush(cx)
+        let res = std::task::ready!(self.poll_drive_flush(cx));
+        Poll::Ready(res)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_drive_flush(cx))?;
         self.stream.as_mut().poll_shutdown(cx)
     }
 }
@@ -412,7 +464,7 @@ where
         .accept()
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
-    Ok(BtlsServerStream { stream: pinned })
+    Ok(BtlsServerStream { stream: pinned, flush_owed: false })
 }
 
 #[cfg(test)]

@@ -7,7 +7,9 @@ btls-sys 走 BORING_BSSL_SOURCE_PATH + BORING_BSSL_ASSUME_PATCHED=1 构建时
 1. 定位 cargo git checkout 里的 btls-sys（deps/boringssl + patches/）
 2. rm -rf target/boringssl-patched && 复制 vendor boringssl
 3. git init + 按 btls-sys build/main.rs 相同顺序应用 patch：
-   boring-pq → boringssl → loongarch → windows（btls ab7f522 补丁集）
+   boring-pq → 0001..0014 → rand-double-free → loongarch
+   （btls d88da9f 补丁集；非 fips 缺省 feature 面，与 build/main.rs
+   ensure_patches_applied 逐字对齐）
 4. 应用 REALITY patch 集（HANDOFF_FINAL_PUSH.md §6.1，7 步）：
    - SSL_get_x25519_key_share_private（ssl.h + ssl_lib.cc）
    - SSL_set_reality_rewrite_cb 全局回调（ssl.h + ssl_lib.cc）
@@ -29,11 +31,26 @@ import sys
 from pathlib import Path
 
 # 与 btls-sys build/main.rs ensure_patches_applied 非 fips 顺序一致
+#（d88da9f 起单块 boringssl.patch 拆为有序栈 0001-0014，windows 修补并入
+#  0010-build-compat，新增 rand-double-free 修复——上游 #242 重排后口径）
 BTLS_BASE_PATCHES = [
     "boring-pq.patch",
-    "boringssl.patch",
+    "0001-boringssl-ffdhe.patch",
+    "0002-boringssl-legacy-ciphers.patch",
+    "0003-boringssl-tls-options.patch",
+    "0004-boringssl-extension-order.patch",
+    "0005-record-size-limit.patch",
+    "0006-delegated-credentials.patch",
+    "0007-boringssl-f5-padding.patch",
+    "0008-boringssl-sigalgs.patch",
+    "0009-boringssl-zstd-cert-compression.patch",
+    "0010-boringssl-build-compat.patch",
+    "0011-boringssl-seal-app-data.patch",
+    "0012-boringssl-cheap-error-reset.patch",
+    "0013-ech-grease-payload-policy.patch",
+    "0014-boringssl-open-app-data.patch",
+    "boringssl-rand-double-free.patch",
     "boringssl-loongarch.patch",
-    "boringssl-windows.patch",
 ]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -49,10 +66,16 @@ OPENSSL_EXPORT int SSL_get_x25519_key_share_private(const SSL *ssl,
 
 REALITY_SSL_LIB_IMPL = """
 int SSL_get_x25519_key_share_private(const SSL *ssl, uint8_t out_priv[32]) {
-  if (ssl == nullptr || ssl->s3 == nullptr || ssl->s3->hs == nullptr) {
+  if (ssl == nullptr) {
     return 0;
   }
-  const SSL_HANDSHAKE *hs = ssl->s3->hs.get();
+  // 0.20260929.0 起 s3/hs 在派生类 SSLImpl 上（ssl_st 只剩公开面），
+  // 经 FromOpaque 下溯（模式同 delegated_credentials_test.cc:620）。
+  const auto *ssl_impl = FromOpaque(ssl);
+  if (ssl_impl->s3 == nullptr || ssl_impl->s3->hs == nullptr) {
+    return 0;
+  }
+  const SSL_HANDSHAKE *hs = ssl_impl->s3->hs.get();
   for (const auto &share : hs->key_shares) {
     if (share->GroupID() == SSL_GROUP_X25519) {
       // |SerializePrivateKey| is logically const (raw 32-byte scalar for
@@ -90,7 +113,7 @@ void SSL_set_reality_rewrite_cb(int (*cb)(SSL *ssl, uint8_t *msg, size_t msg_len
 }
 
 namespace bssl {
-bool ssl_reality_rewrite_maybe(SSL *ssl, Array<uint8_t> *msg) {
+bool ssl_reality_rewrite_maybe(SSLImpl *ssl, Array<uint8_t> *msg) {
   if (g_reality_rewrite_cb == nullptr || (*msg).empty() ||
       (*msg)[0] != SSL3_MT_CLIENT_HELLO) {
     return true;
@@ -108,7 +131,7 @@ void SSL_set_reality_server_hello_cb(
 }
 
 namespace bssl {
-bool ssl_reality_server_hello_maybe(SSL *ssl, const SSLMessage &msg) {
+bool ssl_reality_server_hello_maybe(SSLImpl *ssl, const SSLMessage &msg) {
   if (g_reality_server_hello_cb == nullptr || CBS_len(&msg.raw) == 0) {
     return true;
   }
@@ -118,25 +141,27 @@ bool ssl_reality_server_hello_maybe(SSL *ssl, const SSLMessage &msg) {
 """
 
 # handshake.cc / handshake_client.cc：finish_message 后、add_message 前注入
-HANDSHAKE_CBB_OLD = """bool ssl_add_message_cbb(SSL *ssl, CBB *cbb) {
+#（0.20260929.0 起 internal 结构改名为 SSLImpl : public ssl_st，内部签名随之）
+HANDSHAKE_CBB_OLD = """bool ssl_add_message_cbb(SSLImpl *ssl, CBB *cbb) {
   Array<uint8_t> msg;
   if (!ssl->method->finish_message(ssl, cbb, &msg) ||
       !ssl->method->add_message(ssl, std::move(msg))) {
 """
 
-HANDSHAKE_CBB_NEW = """bool ssl_add_message_cbb(SSL *ssl, CBB *cbb) {
+HANDSHAKE_CBB_NEW = """bool ssl_add_message_cbb(SSLImpl *ssl, CBB *cbb) {
   Array<uint8_t> msg;
   if (!ssl->method->finish_message(ssl, cbb, &msg) ||
       !ssl_reality_rewrite_maybe(ssl, &msg) ||
       !ssl->method->add_message(ssl, std::move(msg))) {
 """
 
+#（ECH 时代 ssl_add_client_hello 尾部不再有 PSK binder 注释，finish_message 后
+#  直接 return add_message；锚点 198-202 行实测唯一）
 CLIENT_HELLO_OLD = """      !ssl->method->finish_message(ssl, cbb.get(), &msg)) {
     return false;
   }
 
-  // Now that the length prefixes have been computed, fill in the placeholder
-  // PSK binder.
+  return ssl->method->add_message(ssl, std::move(msg));
 """
 
 CLIENT_HELLO_NEW = """      !ssl->method->finish_message(ssl, cbb.get(), &msg)) {
@@ -147,8 +172,7 @@ CLIENT_HELLO_NEW = """      !ssl->method->finish_message(ssl, cbb.get(), &msg)) 
     return false;
   }
 
-  // Now that the length prefixes have been computed, fill in the placeholder
-  // PSK binder.
+  return ssl->method->add_message(ssl, std::move(msg));
 """
 
 # tls13_client.cc：删 session_id 回显（服务端 v26.3.27+ 拒绝明文 sid 回显）
@@ -348,19 +372,19 @@ def apply_reality_patches(dest: Path) -> None:
     text = _read_target(internal_h)
     changed = False
     if "ssl_reality_rewrite_maybe" not in text:
-        anchor = "bool ssl_add_message_cbb(SSL *ssl, CBB *cbb);\n"
+        anchor = "bool ssl_add_message_cbb(SSLImpl *ssl, CBB *cbb);\n"
         text = insert_after(
             text, anchor,
-            "\nbool ssl_reality_rewrite_maybe(SSL *ssl, Array<uint8_t> *msg);\n",
+            "\nbool ssl_reality_rewrite_maybe(SSLImpl *ssl, Array<uint8_t> *msg);\n",
             what="ssl/internal.h",
         )
         changed = True
     if "ssl_reality_server_hello_maybe" not in text:
-        anchor = "bool ssl_reality_rewrite_maybe(SSL *ssl, Array<uint8_t> *msg);\n"
+        anchor = "bool ssl_reality_rewrite_maybe(SSLImpl *ssl, Array<uint8_t> *msg);\n"
         text = insert_after(
             text, anchor,
             "\n// REALITY (cert PQC): ServerHello 捕获（tls13_client.cc key schedule 前）。\n"
-            "bool ssl_reality_server_hello_maybe(SSL *ssl, const SSLMessage &msg);\n",
+            "bool ssl_reality_server_hello_maybe(SSLImpl *ssl, const SSLMessage &msg);\n",
             what="ssl/internal.h",
         )
         changed = True

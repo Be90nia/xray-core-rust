@@ -65,6 +65,9 @@ POST_HANDSHAKE_CC = r"""// bd mygg: injected by tools/inject_btls_post_handshake
 
 #include "../ssl/internal.h"
 
+using namespace bssl;  // FromOpaque/tls_max_send_fragment（0.20260929.0 起
+                       // 内部面在派生类 SSLImpl 上，ssl_st 只剩公开面）
+
 
 int SSL_send_post_handshake_record(SSL *ssl, const uint8_t *payload,
                                    size_t payload_len) {
@@ -84,9 +87,10 @@ int SSL_send_post_handshake_record(SSL *ssl, const uint8_t *payload,
   // Single-record semantics: SSL_write fragments payloads above
   // max_send_fragment into multiple records, which would break the exact
   // record-length mirroring REALITY relies on.
-  // REBASE: ssl_st::max_send_fragment is an internal field; rename/move on
-  // boringssl upgrades must be mirrored here.
-  if (payload_len > static_cast<size_t>(ssl->max_send_fragment)) {
+  // REBASE: max_send_fragment 自 0.20260929.0 起在 SSLImpl（经 FromOpaque
+  // 下溯）；上限取 tls_max_send_fragment（= SSL_write 实际分片上限，含
+  // record size limit 折减）。
+  if (payload_len > tls_max_send_fragment(FromOpaque(ssl))) {
     OPENSSL_PUT_ERROR(SSL, SSL_R_DATA_LENGTH_TOO_LONG);
     return 0;
   }
@@ -143,8 +147,9 @@ int SSL_seal_raw_tls13_record(SSL *ssl, const uint8_t *inner,
     return 0;
   }
 
-  SSLAEADContext *aead = ssl->s3->aead_write_ctx.get();
-  if (aead->is_null_cipher() || ssl_protocol_version(ssl) < TLS1_3_VERSION) {
+  SSLImpl *ssl_impl = FromOpaque(ssl);
+  SSLAEADContext *aead = ssl_impl->s3->aead_write_ctx.get();
+  if (aead->is_null_cipher() || ssl_protocol_version(ssl_impl) < TLS1_3_VERSION) {
     OPENSSL_PUT_ERROR(SSL, SSL_R_WRONG_SSL_VERSION);
     return 0;
   }
@@ -170,7 +175,7 @@ int SSL_seal_raw_tls13_record(SSL *ssl, const uint8_t *inner,
   assert(!buffers_alias(inner, inner_len, out, wire_len));
 
   // Same overflow guard as do_seal_record: never wrap write_sequence.
-  if (ssl->s3->write_sequence + 1 == 0) {
+  if (ssl_impl->s3->write_sequence + 1 == 0) {
     OPENSSL_PUT_ERROR(SSL, ERR_R_OVERFLOW);
     return 0;
   }
@@ -178,10 +183,10 @@ int SSL_seal_raw_tls13_record(SSL *ssl, const uint8_t *inner,
   // Record version (tls_record_version is static in tls_record.cc; inline the
   // same mapping): TLS 1.3 freezes the record version at TLS 1.2, versionless
   // connections use TLS 1.0, previous versions use the version itself.
-  uint16_t record_version = ssl_protocol_version(ssl) >= TLS1_3_VERSION
+  uint16_t record_version = ssl_protocol_version(ssl_impl) >= TLS1_3_VERSION
                                 ? TLS1_2_VERSION
-                                : (ssl->s3->version == 0 ? TLS1_VERSION
-                                                         : ssl->s3->version);
+                                : (ssl_impl->s3->version == 0 ? TLS1_VERSION
+                                                              : ssl_impl->s3->version);
   out[0] = SSL3_RT_APPLICATION_DATA;
   out[1] = record_version >> 8;
   out[2] = record_version & 0xff;
@@ -194,11 +199,11 @@ int SSL_seal_raw_tls13_record(SSL *ssl, const uint8_t *inner,
   size_t sealed_len = 0;
   if (!aead->Seal(out + SSL3_RT_HEADER_LENGTH, &sealed_len,
                   out_cap - SSL3_RT_HEADER_LENGTH, out[0], record_version,
-                  ssl->s3->write_sequence, Span(out, SSL3_RT_HEADER_LENGTH),
+                  ssl_impl->s3->write_sequence, Span(out, SSL3_RT_HEADER_LENGTH),
                   inner, inner_len)) {
     return 0;
   }
-  ssl->s3->write_sequence++;
+  ssl_impl->s3->write_sequence++;
   *out_len = SSL3_RT_HEADER_LENGTH + sealed_len;
   return 1;
 }
