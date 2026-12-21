@@ -1,27 +1,38 @@
-//! Inbound handler trait for accepting incoming connections.
+//! Inbound listener lifecycle contract (Rust-specific).
 //!
-//! Corresponds to Go's `features/inbound` package.
+//! This is NOT Go's `features/inbound.Handler`: it owns only listener runtime
+//! lifecycle (bind/start/close) and the bound endpoint. It exposes no
+//! ReceiverSettings/ProxySettings accessors and does not consume a
+//! `transport.Link`. The Go-compatible handler facade lives in
+//! `xray-app-proxyman::inbound::InboundHandler` (typed settings), while
+//! production Link dispatch is owned by `xray-app-dispatcher::DispatchHandler`.
 
 use async_trait::async_trait;
 
 /// Feature type identifier for Inbound.
 pub const FEATURE_INBOUND: &str = "inbound";
 
-/// Inbound handler trait for accepting incoming connections.
+/// Inbound listener trait for accepting incoming connections.
 ///
-/// Corresponds to Go's `features/inbound.Handler`.
+/// Rust-specific listener runtime contract, NOT Go `features/inbound.Handler`.
+/// Responsibilities:
+/// - [`start`](Self::start): bind the inbound endpoint and begin accepting;
+/// - [`close`](Self::close): stop listeners and release the bound endpoint;
+/// - [`port`](Self::port): return the bound port (0 when not applicable/not started).
+///
+/// Receiver/Proxy settings and Link dispatch belong to the proxy/manager layer.
 #[async_trait]
-pub trait InboundHandler: Send + Sync {
-    /// Get the handler tag (unique identifier).
+pub trait InboundListener: Send + Sync {
+    /// Get the listener tag (unique identifier).
     fn tag(&self) -> &str;
 
-    /// Start the inbound handler, listening for connections.
+    /// Bind/start the listener, accepting incoming connections.
     async fn start(&self) -> Result<(), InboundError>;
 
-    /// Close the inbound handler, stopping all listeners.
+    /// Close the listener, stopping all listeners and releasing the bound endpoint.
     async fn close(&self) -> Result<(), InboundError>;
 
-    /// Get the listening port (0 if not applicable or not started).
+    /// Get the bound listening port (0 if not applicable or not started).
     fn port(&self) -> u16;
 }
 
@@ -88,21 +99,21 @@ mod tests {
         let _: &dyn std::error::Error = &err;
     }
 
-    /// Mock inbound handler for testing the trait is object-safe.
-    struct MockInboundHandler {
+    /// Compile-time fixture proving the listener lifecycle contract and object safety.
+    struct MockInboundListener {
         tag: String,
         port: u16,
         started: std::sync::atomic::AtomicBool,
     }
 
-    impl MockInboundHandler {
+    impl MockInboundListener {
         fn new(tag: &str, port: u16) -> Self {
             Self { tag: tag.to_string(), port, started: std::sync::atomic::AtomicBool::new(false) }
         }
     }
 
     #[async_trait]
-    impl InboundHandler for MockInboundHandler {
+    impl InboundListener for MockInboundListener {
         fn tag(&self) -> &str {
             &self.tag
         }
@@ -124,16 +135,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inbound_listener_fixture_is_object_safe() {
+        let listener: std::sync::Arc<dyn InboundListener> =
+            std::sync::Arc::new(MockInboundListener::new("http", 8080));
+        assert_eq!(listener.tag(), "http");
+        assert_eq!(listener.port(), 8080);
+    }
+
     #[tokio::test]
     async fn test_mock_inbound_start_close() {
-        let handler = MockInboundHandler::new("http", 8080);
-        assert_eq!(handler.tag(), "http");
-        assert_eq!(handler.port(), 8080);
+        let listener = MockInboundListener::new("http", 8080);
+        assert_eq!(listener.tag(), "http");
+        assert_eq!(listener.port(), 8080);
 
-        assert!(handler.start().await.is_ok());
-        assert!(handler.start().await.is_err());
+        assert!(listener.start().await.is_ok());
+        assert!(listener.start().await.is_err());
 
-        assert!(handler.close().await.is_ok());
-        assert!(handler.start().await.is_ok());
+        assert!(listener.close().await.is_ok());
+        assert!(listener.start().await.is_ok());
     }
 }

@@ -1,11 +1,11 @@
 //! Hysteria 出站处理器，对应 Go `proxy/hysteria/outbound.go`。
 //!
 //! 包装 [`ClientManager`]（QUIC 连接缓存）+ [`HysteriaTransport`]（dial + auth），
-//! 实现 [`OutboundHandler`] trait。
+//! 实现 [`OutboundDialer`] trait。
 //!
 //! ## 流程
 //!
-//! 1. `OutboundHandler::dial(destination)` 被调度器调用
+//! 1. `OutboundDialer::dial(destination)` 被调度器调用
 //! 2. 从 [`HysteriaConfig::server_addr`] 解析 DialDestination（hysteria server 地址）
 //! 3. `ClientManager::get_or_create` 取或建 `HysteriaClient`（含 QUIC + HTTP/3 auth）
 //! 4. 按 `destination.network()` 调 `client.tcp()` 或 `client.udp()` 建立中继通道
@@ -23,7 +23,7 @@ use xray_common::{
     net::{destination::Destination, network::Network},
     session::Session,
 };
-use xray_features::outbound::{OutboundError, OutboundHandler};
+use xray_features::outbound::{OutboundDialer, OutboundError};
 use xray_frame::LogFacade;
 use xray_transport_hysteria::{
     dialer::{ClientManager, DialDestination, HysteriaTransport},
@@ -40,7 +40,7 @@ static OUTBOUND_LOG: LazyLock<LogFacade> = LazyLock::new(|| LogFacade::new("hyst
 
 /// Hysteria 出站 Handler。
 ///
-/// 持有配置 + `ClientManager`（内部缓存 QUIC 连接），实现 [`OutboundHandler`]。
+/// 持有配置 + `ClientManager`（内部缓存 QUIC 连接），实现 [`OutboundDialer`]。
 pub struct HysteriaOutboundHandler {
     tag: String,
     config: HysteriaConfig,
@@ -92,7 +92,7 @@ impl HysteriaOutboundHandler {
 }
 
 #[async_trait]
-impl OutboundHandler for HysteriaOutboundHandler {
+impl OutboundDialer for HysteriaOutboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

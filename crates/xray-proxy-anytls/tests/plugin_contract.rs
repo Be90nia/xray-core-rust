@@ -18,7 +18,7 @@ use std::{
 use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::json;
-use xray_features::inbound::InboundHandler;
+use xray_features::inbound::InboundListener;
 use xray_frame::{
     ClauseId, Plugin, PluginDep, PluginError,
     assembly::{Framework, FrameworkOptions},
@@ -180,9 +180,9 @@ async fn inbound_handler_produced_by_plugin() {
     let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
     let inbound =
         with_pw.inbound_handler("anytls-in", addr, make_tls_acceptor()).expect("inbound handler");
-    assert_eq!(InboundHandler::tag(&inbound), "anytls-in");
+    assert_eq!(InboundListener::tag(&inbound), "anytls-in");
     assert_eq!(inbound.bind_addr(), addr);
-    assert_eq!(InboundHandler::port(&inbound), 0, "未 start 前端口为配置值");
+    assert_eq!(InboundListener::port(&inbound), 0, "未 start 前端口为配置值");
 
     framework.shutdown().await;
 

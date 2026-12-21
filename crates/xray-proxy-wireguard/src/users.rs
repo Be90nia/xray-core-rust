@@ -241,7 +241,7 @@ impl ProxyUserManager for WgUserRegistry {
 /// `do_close`。
 impl ProxyInboundHandler for crate::inbound::WireguardInboundHandler {
     fn tag(&self) -> &str {
-        <Self as xray_features::inbound::InboundHandler>::tag(self)
+        <Self as xray_features::inbound::InboundListener>::tag(self)
     }
 
     fn start(&self) -> PinFuture<std::result::Result<(), ProxymanError>> {

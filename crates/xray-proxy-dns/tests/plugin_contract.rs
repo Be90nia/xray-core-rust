@@ -8,7 +8,7 @@
 use std::{sync::Arc, time::Duration};
 
 use serde_json::json;
-use xray_features::inbound::InboundHandler;
+use xray_features::inbound::InboundListener;
 use xray_frame::{
     ClauseId, Plugin, PluginDep, PluginError,
     assembly::{Framework, FrameworkOptions},
@@ -206,7 +206,7 @@ async fn handlers_produced_by_plugin() {
     let inbound = plugin
         .inbound_handler("dns-in", Duration::from_secs(5), outbound)
         .expect("inbound handler");
-    assert_eq!(InboundHandler::tag(&inbound), "dns-in");
+    assert_eq!(InboundListener::tag(&inbound), "dns-in");
 
     framework.shutdown().await;
 }

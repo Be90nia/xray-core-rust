@@ -10,7 +10,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use xray_common::net::{address::Address, port::Port};
-use xray_features::inbound::InboundHandler as _;
+use xray_features::inbound::InboundListener as _;
 use xray_proxy_hysteria::{
     HysteriaConfig, HysteriaInboundHandler, HysteriaUser, MultiUserValidator,
 };

@@ -13,9 +13,9 @@ use tokio_util::sync::CancellationToken;
 use xray_app_dispatcher::{OutboundHandlerManager, default::SimpleOhm};
 use xray_common::net::network::Network;
 use xray_conf::BuiltInbound;
-// InboundHandler trait：anytls/naive/tuic/wireguard/hysteria/blackhole/freedom
+// InboundListener trait：anytls/naive/tuic/wireguard/hysteria/blackhole/freedom
 // 构造函数尾部的 `.start()` 方法来源（与拆分前 spawn_one_inbound 同一 trait 面）。
-use xray_features::inbound::InboundHandler as _;
+use xray_features::inbound::InboundListener as _;
 use xray_proxy_blackhole::BlackholeInboundHandler;
 use xray_proxy_dns::DnsInbound;
 use xray_proxy_freedom::FreedomInboundHandler;
@@ -695,7 +695,7 @@ pub(crate) async fn build_shadowsocks_inbound(
     })?))
 }
 
-// hysteria inbound：HysteriaInboundHandler impl InboundHandler（rxw：接 dispatcher）
+// hysteria inbound：HysteriaInboundHandler impl InboundListener（rxw：接 dispatcher）
 pub(crate) async fn build_hysteria_inbound(
     ib: &BuiltInbound,
     ohm: Arc<SimpleOhm>,
@@ -754,7 +754,7 @@ pub(crate) async fn build_hysteria_inbound(
     })?))
 }
 
-// anytls inbound：AnytlsInboundHandler impl InboundHandler
+// anytls inbound：AnytlsInboundHandler impl InboundListener
 pub(crate) async fn build_anytls_inbound(
     ib: &BuiltInbound,
     ohm: Arc<SimpleOhm>,
@@ -927,7 +927,7 @@ pub(crate) async fn build_masque_inbound(
     )?))
 }
 
-// wireguard inbound：WireguardInboundHandler impl InboundHandler
+// wireguard inbound：WireguardInboundHandler impl InboundListener
 pub(crate) async fn build_wireguard_inbound(
     ib: &BuiltInbound,
     ohm: Arc<SimpleOhm>,

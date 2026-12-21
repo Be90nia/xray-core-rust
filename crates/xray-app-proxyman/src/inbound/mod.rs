@@ -34,11 +34,12 @@ use crate::{
 /// Boxed future 别名（手写风格，不依赖 `async_trait`）
 pub type PinFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
-/// 入站 handler trait（对应 Go `features/inbound.Handler`）
+/// 入站 handler trait（Go 兼容 facade，对应 Go `features/inbound.Handler`）
 ///
-/// 与 `xray_features::inbound::InboundHandler` 区别：本 trait 接受 proto
-/// [`ReceiverConfig`] 引用、提供 `proxy_type_url` 暴露 TypedMessage 类型名，
-/// 保持 Go 完整语义。
+/// 这是可依赖 `xray-transport` 的 Go 兼容适配契约。与
+/// `xray_features::inbound::InboundListener`（仅监听生命周期）区别：本 trait 接受
+/// proto [`ReceiverConfig`] typed 快照引用、提供 `proxy_type_url` 暴露 TypedMessage
+/// 类型名，保持 Go 完整语义。
 pub trait InboundHandler: Send + Sync {
     /// 返回 handler tag
     fn tag(&self) -> &str;

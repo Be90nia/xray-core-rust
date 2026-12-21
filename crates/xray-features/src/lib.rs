@@ -6,7 +6,20 @@
 //! # xray-features
 //!
 //! Feature trait 定义 + 各功能域 trait 抽象（dns / routing / inbound /
-//! outbound / policy / stats / extension），对应 Go `features/` 包。
+//! outbound / policy / stats / extension）。
+//!
+//! ## 与 Go `features/` 的边界
+//!
+//! - [`Feature`] + [`registry`] 对应 Go `features.Feature` 的注册/生命周期模型。
+//! - [`inbound::InboundListener`] 与 [`outbound::OutboundDialer`] 是 Rust 特有的
+//!   窄契约（监听生命周期 / 目标地址拨号），**不等价于** Go `features/inbound.Handler` 与
+//!   `features/outbound.Handler`（后者携带 typed Receiver/Sender/Proxy settings 并通过
+//!   `transport.Link` 双向分发）。
+//! - Go 兼容的 handler facade 位于可依赖 `xray-transport::Link` 的上层 crate：
+//!   `xray-app-proxyman::inbound::InboundHandler` /
+//!   `xray-app-proxyman::outbound::OutboundHandler`（typed settings + Link dispatch）； 生产 Link
+//!   分发的明确 owner 是 `xray-app-dispatcher::DispatchHandler` / `OutboundHandlerManager`。本
+//!   crate 不反向依赖 `xray-transport`（保持依赖图无环）。
 //!
 //! 所有 trait 都是 `Send + Sync`，约定 Xray 多线程运行时安全共享。
 

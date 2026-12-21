@@ -1,7 +1,7 @@
 //! Freedom 入站处理器：accept 连接后直接 dial 目标并双向转发。
 //!
 //! Go 中 Freedom 不注册 inbound（通常用 dokodemo 代替），
-//! 但 Rust 侧为满足 InboundHandler 注册要求，提供此实现。
+//! 但 Rust 侧为满足 InboundListener 注册要求，提供此实现。
 //!
 //! ## 行为
 //!
@@ -23,7 +23,7 @@ use tokio::{
 };
 use xray_app_dispatcher::{OutboundHandlerManager, default::SimpleOhm};
 use xray_common::net::destination::Destination;
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::scope::ComponentScope;
 
 /// close 的排空期限（drain 三段中 abort 在途后的等净上限）。
@@ -42,7 +42,7 @@ pub struct FreedomInboundHandler {
     /// 缓存的监听端口（start 成功后填；close 排空后归零）。
     cached_port: AtomicU16,
     /// 本组件的任务账本（accept 环 + 每连接任务同账，ADR-0004 组件自有
-    /// 账本；`Some` = 已启动）。stop 面 = [`InboundHandler::close`] 的 drain。
+    /// 账本；`Some` = 已启动）。stop 面 = [`InboundListener::close`] 的 drain。
     scope: Mutex<Option<ComponentScope>>,
     /// start/close 串行闸（1 permit，持有跨 await）：并发 start 不会开第二份
     /// listener/账本；slot 锁只在短临界区持有（不跨 await）。
@@ -70,7 +70,7 @@ impl FreedomInboundHandler {
 }
 
 #[async_trait]
-impl InboundHandler for FreedomInboundHandler {
+impl InboundListener for FreedomInboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

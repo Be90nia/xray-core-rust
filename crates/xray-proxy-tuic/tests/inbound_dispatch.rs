@@ -22,7 +22,7 @@ use xray_app_dispatcher::{
     OutboundHandlerManager as _,
     default::{DialBridge, SimpleOhm},
 };
-use xray_features::inbound::InboundHandler as _;
+use xray_features::inbound::InboundListener as _;
 use xray_proxy_tuic::{
     client::TuicClient, inbound::TuicInboundConfig, pool::QuinnConnectionPool, protocol::Address,
 };

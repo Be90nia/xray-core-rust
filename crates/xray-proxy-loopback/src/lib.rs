@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use thiserror::Error;
 use xray_app_dispatcher::default::{DispatchHandler, SniffingRequest};
 use xray_common::net::destination::Destination;
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::LogFacade;
 use xray_proto::xray::proxy::loopback::Config;
 
@@ -298,21 +298,21 @@ impl DispatchHandler for LoopbackHandler {
     }
 }
 
-// ========== OutboundHandler 实现已移除（GH #435 ③）==========
+// ========== OutboundDialer 实现已移除（GH #435 ③）==========
 //
-// 旧 `impl OutboundHandler for LoopbackHandler` 在 `dial` 内自造空 Link（两条
+// 旧 `impl OutboundDialer for LoopbackHandler` 在 `dial` 内自造空 Link（两条
 // 新 pipe）再回环——可以报告成功却零载荷，是误导性的不安全备用 API。生产装配
 // 唯一把 Loopback 注册为 `DispatchHandler`（arm_builders::build_loopback_outbound，
 // 原始 link 随 dispatch 进入回环），Go 侧也只有 `Process(ctx, link, _)` 一条
 // 携带 link 的路径，故按票面直接移除而非重新设计签名。
 
-// ========== InboundHandler 实现（占位）==========
+// ========== InboundListener 实现（占位）==========
 
 /// Loopback 是 outbound-only 协议（Go 版没有 inbound），
-/// 但 InboundHandler trait 仍需实现以满足注册要求。
+/// 但 InboundListener trait 仍需实现以满足注册要求。
 /// start/close 为 no-op，port 返回 0。
 #[async_trait]
-impl InboundHandler for LoopbackHandler {
+impl InboundListener for LoopbackHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

@@ -1,6 +1,11 @@
-//! Outbound handler trait for proxying connections outbound.
+//! Outbound dialer contract (destination-oriented, Rust-specific).
 //!
-//! Corresponds to Go's `features/outbound` package.
+//! This is NOT Go's `features/outbound.Handler`: it only establishes/resolves a
+//! destination dial and does not consume a bidirectional `transport.Link` or
+//! expose SenderSettings/ProxySettings. The Go-compatible handler facade lives
+//! in `xray-app-proxyman::outbound::OutboundHandler` (typed settings + Link
+//! dispatch), and production Link dispatch is owned by
+//! `xray-app-dispatcher::DispatchHandler`.
 
 use async_trait::async_trait;
 use xray_common::{net::destination::Destination, session::Session};
@@ -8,19 +13,22 @@ use xray_common::{net::destination::Destination, session::Session};
 /// Feature type identifier for Outbound.
 pub const FEATURE_OUTBOUND: &str = "outbound";
 
-/// Outbound handler trait for proxying connections outbound.
+/// Outbound dialer trait for proxying connections to a destination.
 ///
-/// Corresponds to Go's `features/outbound.Handler`.
+/// Rust-specific dial contract, NOT Go `features/outbound.Handler`
+/// (`Dispatch(ctx, *transport.Link)`). It decides whether this dialer handles a
+/// destination and performs the destination-oriented dial; Link forwarding and
+/// settings inspection live in the proxy/manager layer.
 #[async_trait]
-pub trait OutboundHandler: Send + Sync {
-    /// Get the handler tag (unique identifier).
+pub trait OutboundDialer: Send + Sync {
+    /// Get the dialer tag (unique identifier).
     fn tag(&self) -> &str;
 
-    /// Proxy a connection to the given destination.
+    /// Dial/proxy a connection to the given destination.
     async fn dial(&self, destination: &Destination, session: &Session)
     -> Result<(), OutboundError>;
 
-    /// Check if this handler can handle the given destination.
+    /// Check if this dialer can handle the given destination.
     fn can_handle(&self, destination: &Destination) -> bool;
 }
 
@@ -84,19 +92,19 @@ mod tests {
         let _: &dyn std::error::Error = &err;
     }
 
-    /// Mock outbound handler for testing the trait is object-safe.
-    struct MockOutboundHandler {
+    /// Compile-time fixture proving the outbound dial contract and object safety.
+    struct MockOutboundDialer {
         tag: String,
     }
 
-    impl MockOutboundHandler {
+    impl MockOutboundDialer {
         fn new(tag: &str) -> Self {
             Self { tag: tag.to_string() }
         }
     }
 
     #[async_trait]
-    impl OutboundHandler for MockOutboundHandler {
+    impl OutboundDialer for MockOutboundDialer {
         fn tag(&self) -> &str {
             &self.tag
         }
@@ -114,10 +122,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn outbound_dialer_fixture_is_object_safe() {
+        let dialer: std::sync::Arc<dyn OutboundDialer> =
+            std::sync::Arc::new(MockOutboundDialer::new("direct"));
+        assert_eq!(dialer.tag(), "direct");
+    }
+
     #[tokio::test]
     async fn test_mock_outbound_dial() {
-        let handler = MockOutboundHandler::new("direct");
-        assert_eq!(handler.tag(), "direct");
+        let dialer = MockOutboundDialer::new("direct");
+        assert_eq!(dialer.tag(), "direct");
 
         let dest = Destination::new(
             Address::Domain("example.com".to_string()),
@@ -125,17 +140,17 @@ mod tests {
             Network::TCP,
         );
         let session = Session::new();
-        assert!(handler.dial(&dest, &session).await.is_ok());
+        assert!(dialer.dial(&dest, &session).await.is_ok());
     }
 
     #[test]
     fn test_mock_outbound_can_handle() {
-        let handler = MockOutboundHandler::new("proxy");
+        let dialer = MockOutboundDialer::new("proxy");
         let dest = Destination::new(
             Address::Domain("example.com".to_string()),
             Port::new(443),
             Network::TCP,
         );
-        assert!(handler.can_handle(&dest));
+        assert!(dialer.can_handle(&dest));
     }
 }

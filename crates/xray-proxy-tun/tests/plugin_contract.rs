@@ -10,7 +10,7 @@ use std::{sync::Arc, time::Duration};
 use serde_json::json;
 use xray_app_dispatcher::{DispatchHandler, default::PinFuture};
 use xray_common::net::destination::Destination;
-use xray_features::inbound::InboundHandler;
+use xray_features::inbound::InboundListener;
 use xray_frame::{
     ClauseId, Plugin, PluginDep, PluginError,
     assembly::{Framework, FrameworkOptions},
@@ -175,7 +175,7 @@ async fn inbound_handler_produced_by_plugin() {
 
     let handler =
         plugin.inbound_handler("tun-in", Arc::new(NoopDispatch)).await.expect("handler 构建接缝");
-    assert_eq!(InboundHandler::tag(&handler), "tun-in");
+    assert_eq!(InboundListener::tag(&handler), "tun-in");
 
     framework.shutdown().await;
 }

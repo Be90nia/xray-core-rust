@@ -286,7 +286,7 @@ async fn http_plain_proxy_get_forwarded_e2e() {
 
 use std::{net::SocketAddr, time::Duration};
 
-use xray_features::inbound::InboundHandler;
+use xray_features::inbound::InboundListener;
 use xray_proxy_http::server::HttpServer;
 
 /// 起真实 HttpServer（走 handle_connection → handshake → plain 转发的 serve 路径）。

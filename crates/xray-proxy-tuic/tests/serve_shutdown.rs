@@ -21,7 +21,7 @@ use std::{
 
 use tokio::sync::Notify;
 use uuid::Uuid;
-use xray_features::inbound::InboundHandler as _;
+use xray_features::inbound::InboundListener as _;
 use xray_proxy_tuic::{TuicInboundConfig, TuicInboundHandler};
 
 /// 停机后已建连接必须在此窗内被关。窗取 3s，小于服务端认证读窗（4s）：端点没关的

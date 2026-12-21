@@ -34,7 +34,7 @@ use tokio::{
     sync::{Mutex, watch},
 };
 use xray_common::net::{address::Address, destination::Destination, port::Port};
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::{LogFacade, scope::ComponentScope};
 
 use crate::{
@@ -543,7 +543,7 @@ impl HttpServer {
 }
 
 #[async_trait]
-impl InboundHandler for HttpServer {
+impl InboundListener for HttpServer {
     fn tag(&self) -> &str {
         &self.tag
     }
