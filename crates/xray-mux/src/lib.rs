@@ -23,3 +23,4 @@ pub mod worker;
 pub mod writer;
 
 mod lanes;
+mod scheduler;
