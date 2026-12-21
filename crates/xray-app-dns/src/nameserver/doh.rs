@@ -288,6 +288,9 @@ static LIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 struct SessionLease;
 
 impl SessionLease {
+    // fetch_update 在 1.99 改名 try_update；本仓 pin nightly-2026-05-28 无 try_update，
+    // 待工具链 pin ≥1.99 后迁 try_update 并移除本豁免（bd vxts8）。
+    #[allow(deprecated)]
     fn try_acquire() -> Option<Self> {
         LIVE_SESSIONS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {

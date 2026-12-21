@@ -744,6 +744,9 @@ impl UdpQueueBudget {
 
     /// 释放 `bytes`（饱和减：记账不变量破坏时不得回绕成超大占用）。
     fn release(&self, bytes: usize) {
+        // fetch_update 在 1.99 改名 try_update；本仓 pin nightly-2026-05-28 无 try_update，
+        // 待工具链 pin ≥1.99 后迁 try_update 并移除本豁免（bd vxts8）。
+        #[allow(deprecated)]
         let _ = self
             .queued
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |q| Some(q.saturating_sub(bytes)));
@@ -992,6 +995,9 @@ impl InterConn {
 
     /// 释放本 session 的 `bytes` 记账并从连接级预算退还（每个字节恰好一次）。
     fn release_queued(&self, bytes: usize) {
+        // fetch_update 在 1.99 改名 try_update；本仓 pin nightly-2026-05-28 无 try_update，
+        // 待工具链 pin ≥1.99 后迁 try_update 并移除本豁免（bd vxts8）。
+        #[allow(deprecated)]
         let _ = self
             .queued_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |q| Some(q.saturating_sub(bytes)));
