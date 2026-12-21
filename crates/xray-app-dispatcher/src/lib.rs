@@ -55,8 +55,8 @@ pub use fakednssniffer::{
     DnsThenOthersSniffResult, FakeDnsEngine, FakeDnsSniffResult, FakeDnsSnifferFactory,
 };
 pub use sniffer::{
-    CompositeSniffResult, ProtocolSniffer, SniffError, SniffResult, Sniffer,
-    SnifferIsProtoSubsetOf, SnifferResultComposite,
+    CompositeSniffResult, ProtocolSniffer, SniffError, SniffMetadataSource, SniffOutcome,
+    SniffResult, Sniffer, SnifferIsProtoSubsetOf, SnifferResultComposite,
 };
 pub use stats::{SizeStatReader, SizeStatWriter, maybe_wrap_reader, maybe_wrap_writer};
 pub use udp_session::UdpDispatchSession;
