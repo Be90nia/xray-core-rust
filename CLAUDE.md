@@ -59,6 +59,9 @@ cargo doc --workspace --no-deps
 | **`ARCHITECTURE.md`（在 `docs/`）** | **治理宪法**——MVVM 五层 + 八条原则 + 五阶段映射（必读）|
 | **`docs/refs/`** | 治理输入（v1/v2/v3 裁决 + alloc-audit 报告）——**红线** |
 | **`docs/benchmarks/baseline.md`** | 性能 baseline（loopback 154-167 MB/s + alloc/MB 2.15/2.22）|
+| **`docs/parity/parity-matrix.md`** | **协议 × Rust 实现状态矩阵**（16 代理协议族 + 12 传输 + 安全栈，逐行 CI/interop 证据；bd 9q08b / GH #2 交付物 1/2）|
+| **`docs/parity/optimization-ledger.md`** | **性能优化台账**（窗钉族四案 / 池化波 / btls 汇编 / xhttp CDN；四档分类：保留/需补证/需修正/建议移除；GH #2 交付物 3）|
+| **`docs/parity/completion-report.md`** | **Go v26.11.9 对拍完成度总报告**（batch1-17 合入清单 / 31 票审计收口账 / GH 关闭清单 / 残余 8 票；GH #2 交付物 5）|
 | **`docs/audit-*-2026-10-12.md`** | 立项级审计 6 份（架构/性能/安全/规范 + 综合 + 立项级）——**历史基线**，当前态以 `reports/audit-2026-11-06/` 为准 |
 | **`reports/audit-2026-11-06/`** | **2026-11-06 审计轮产物索引**——⚠️ 12-08 磁盘事故后不在树上（未入 git，历史引用）；现状以 bd 票面 + `reports/2026-12-*` 批次报告为准 |
 | **`bd list --status open`** | 当前活跃票面（label=audit/framework/standards 等）|
