@@ -3505,7 +3505,7 @@ mod tests {
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let server = listener.accept().ok();
         let local = client.local_addr().unwrap();
-        let remote = server.as_ref().map(|s| s.local_addr().unwrap());
+        let remote = server.as_ref().map(|s| s.0.local_addr().unwrap());
         let mut info = None;
         for _ in 0..20 {
             info = find_process(
