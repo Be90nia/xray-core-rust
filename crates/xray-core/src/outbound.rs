@@ -817,7 +817,8 @@ impl xray_app_commander::OutboundRuntime for ApiOutboundRuntime {
     }
 
     fn list_outbound_tags(&self) -> Vec<String> {
-        self.ohm.list_tags()
+        // Go `ListHandlers` 口径：untagged + tagged 全列（GH #381）。
+        self.ohm.list_handler_tags()
     }
 }
 
@@ -6516,11 +6517,13 @@ mod tests {
         assert_eq!(super::outbound_mux_concurrency(&ob(Some(json!({"enabled": false})))), None);
         // 无 mux_json → None
         assert_eq!(super::outbound_mux_concurrency(&ob(None)), None);
+        // GH #389 边界表：-1 / 0 / 1 / 128 / 129。
         // concurrency<0 → None（Go ClientManager{Enabled: false} 直通）
         assert_eq!(conc(-1), None);
         // 缺省 0 → 8（Go 为 128：本仓刻意偏差，bd 1sl22）
         assert_eq!(super::outbound_mux_concurrency(&ob(Some(json!({"enabled": true})))), Some(8));
         // 低值透传（Go 钳成 128）
+        assert_eq!(conc(1), Some(1));
         assert_eq!(conc(4), Some(4));
         // 128 / >128 与 Go 相同
         assert_eq!(conc(128), Some(128));
@@ -6528,10 +6531,11 @@ mod tests {
     }
 
     /// `max_connection` 恒 Go 硬编码 1024（handler.go:140 mux / :161 xudp，GH #391）：
-    /// 累计 1024 条会话才滚动退役 carrier，128 会提前 8 倍轮换。
+    /// 累计 1024 条会话才滚动退役 carrier，128 会提前 8 倍轮换。边界表 1024/1025
+    /// 均按同一硬编码策略；mux 与独立 XUDP 管理器共用 `mux_client_strategy`。
     #[test]
     fn mux_client_strategy_hardcodes_go_max_connection() {
-        for n in [4, 128, 129, 1024] {
+        for n in [1, 4, 128, 129, 1024, 1025] {
             let s = super::mux_client_strategy(n);
             assert_eq!(s.max_concurrency, n, "max_concurrency 必须跟随入参");
             assert_eq!(s.max_connection, 1024, "Go 硬编码 1024，不得退回 128");
@@ -11212,6 +11216,11 @@ mod api_outbound_atomic_add {
             ohm.get_handler("dyn-tag").is_some(),
             "赢家注册的 handler 必须仍在表内（不得被静默覆盖掉）"
         );
+        assert_eq!(
+            ohm.get_default_handler().expect("first inserted handler becomes default").tag(),
+            "dyn-tag",
+            "GH #379: default must be the same registration that won the concurrent add"
+        );
     }
 
     /// 串行重复添加同 tag：第二次明确失败（不覆盖首个 handler）。
@@ -11239,6 +11248,31 @@ mod api_outbound_atomic_add {
 
         let err = runtime.remove_outbound("").expect_err("空 tag 必须报错");
         assert!(err.contains("not enough information"), "Go ErrNoClue 文案，实得: {err}");
+    }
+
+    /// GH #381/#379/#385：动态 AddOutbound 接受多个空 tag（untagged 有序列表），
+    /// 首条成 default、列表面同时列出 untagged 与 tagged；空 tag remove 失败。
+    #[tokio::test]
+    async fn dynamic_untagged_outbounds_coexist_listed_and_first_is_default() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let runtime = ApiOutboundRuntime::new(Arc::clone(&ohm));
+        runtime.add_outbound(&freedom_outbound("")).expect("first untagged outbound");
+        runtime.add_outbound(&freedom_outbound("")).expect("second untagged outbound");
+        runtime.add_outbound(&freedom_outbound("tagged")).expect("tagged outbound");
+        assert_eq!(
+            runtime.list_outbound_tags(),
+            vec![String::new(), String::new(), "tagged".to_string()],
+            "ListOutbounds must include untagged templates plus tagged entries"
+        );
+        let first = ohm.get_default_handler().expect("first untagged handler is default");
+        assert_eq!(first.tag(), "", "first untagged handler becomes default");
+        runtime.remove_outbound("").expect_err("empty tag remove must fail (ErrNoClue)");
+        runtime.remove_outbound("tagged").expect("remove tagged");
+        assert_eq!(
+            ohm.list_handler_tags(),
+            vec![String::new(), String::new()],
+            "removing tagged outbound must not remove untagged entries"
+        );
     }
 
     // ===== GH #277：DNS outbound 无 dns app 时用 DefaultDnsFeature =====
