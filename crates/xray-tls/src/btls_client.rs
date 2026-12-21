@@ -167,6 +167,16 @@ pub(crate) struct FingerprintConfig {
 // Chrome 133 指纹配置
 // ============================================================
 
+/// 各指纹共用的 TLS 1.3 套件偏好顺序（全部 profile 同序：0x1301→0x1302→0x1303，
+/// 与各自 CIPHER_LIST 常量的 TLS13 前缀一致）。btls d88da9f 起 set_cipher_list
+/// 不再影响 TLS 1.3（上游改显式 set_tls13_ciphers），旧 set_preserve_tls13_cipher_list
+/// 补丁 API 已删——逐 builder 显式给序即等价迁移（wire 测试 tls13_cipher_order_preserved）。
+const BROWSER_TLS13_CIPHERS: &[btls::ssl::Tls13Cipher] = &[
+    btls::ssl::Tls13Cipher::AES_128_GCM_SHA256,
+    btls::ssl::Tls13Cipher::AES_256_GCM_SHA384,
+    btls::ssl::Tls13Cipher::CHACHA20_POLY1305_SHA256,
+];
+
 /// Chrome 133 cipher suites（TLS 1.3 + TLS 1.2）。
 const CHROME_133_CIPHER_LIST: &str = concat!(
     "TLS_AES_128_GCM_SHA256:",
@@ -286,8 +296,10 @@ fn chrome_133_connector_alpn(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
-    // 保留 Go 侧 TLS 1.3 cipher 偏好顺序（须在 set_cipher_list 之前调用）。
-    builder.set_preserve_tls13_cipher_list(true);
+    // TLS 1.3 套件显式给序（d88da9f：set_cipher_list 只管 ≤TLS1.2）。
+    builder
+        .set_tls13_ciphers(BROWSER_TLS13_CIPHERS)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_cipher_list(CHROME_133_CIPHER_LIST).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(CHROME_133_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(CHROME_133_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
@@ -349,7 +361,9 @@ fn chrome_131_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
-    builder.set_preserve_tls13_cipher_list(true);
+    builder
+        .set_tls13_ciphers(BROWSER_TLS13_CIPHERS)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_cipher_list(CHROME_131_CIPHER_LIST).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(CHROME_131_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(CHROME_131_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
@@ -401,7 +415,9 @@ fn chrome_120_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
-    builder.set_preserve_tls13_cipher_list(true);
+    builder
+        .set_tls13_ciphers(BROWSER_TLS13_CIPHERS)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_cipher_list(CHROME_120_CIPHER_LIST).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(CHROME_120_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(CHROME_120_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
@@ -514,7 +530,9 @@ fn firefox_148_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
-    builder.set_preserve_tls13_cipher_list(true);
+    builder
+        .set_tls13_ciphers(BROWSER_TLS13_CIPHERS)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     builder
         .set_cipher_list(FIREFOX_148_CIPHER_LIST)
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -598,7 +616,9 @@ fn firefox_120_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
-    builder.set_preserve_tls13_cipher_list(true);
+    builder
+        .set_tls13_ciphers(BROWSER_TLS13_CIPHERS)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     builder
         .set_cipher_list(FIREFOX_120_CIPHER_LIST)
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -711,7 +731,9 @@ fn safari_26_3_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
-    builder.set_preserve_tls13_cipher_list(true);
+    builder
+        .set_tls13_ciphers(BROWSER_TLS13_CIPHERS)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     builder
         .set_cipher_list(SAFARI_26_3_CIPHER_LIST)
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -825,7 +847,9 @@ fn edge_106_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
-    builder.set_preserve_tls13_cipher_list(true);
+    builder
+        .set_tls13_ciphers(BROWSER_TLS13_CIPHERS)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_cipher_list(EDGE_106_CIPHER_LIST).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(EDGE_106_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(EDGE_106_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
@@ -900,7 +924,9 @@ fn qihoo_360_11_0_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
-    builder.set_preserve_tls13_cipher_list(true);
+    builder
+        .set_tls13_ciphers(BROWSER_TLS13_CIPHERS)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     builder
         .set_cipher_list(QIHOO_360_11_0_CIPHER_LIST)
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -1004,7 +1030,9 @@ fn qq_11_1_connector(
     let mut builder =
         SslConnector::builder(SslMethod::tls()).map_err(|e| io::Error::other(e.to_string()))?;
 
-    builder.set_preserve_tls13_cipher_list(true);
+    builder
+        .set_tls13_ciphers(BROWSER_TLS13_CIPHERS)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_cipher_list(QQ_11_1_CIPHER_LIST).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_sigalgs_list(QQ_11_1_SIGALGS).map_err(|e| io::Error::other(e.to_string()))?;
     builder.set_curves_list(QQ_11_1_CURVES).map_err(|e| io::Error::other(e.to_string()))?;
@@ -1426,7 +1454,9 @@ pub(crate) fn configure_connection_ssl(
         None => !fp_config.alps.is_empty(),
     };
     if !fp_config.alps.is_empty() && h2_offered {
-        ssl.add_application_settings(fp_config.alps)
+        // d88da9f：settings 提升为显式 Option——None = 仅宣告协议不带 settings
+        //（与旧单参签名 wire 等价：ALPS 扩展宣告 h2、settings 空）。
+        ssl.add_application_settings(fp_config.alps, None)
             .map_err(|e| io::Error::other(e.to_string()))?;
         ssl.set_alps_use_new_codepoint(fp_config.alps_new_codepoint);
     }
@@ -1600,6 +1630,10 @@ impl<S: Connection + Unpin> BtlsConn<S> {
 /// 包装 `tokio_btls::SslStream<S>`，实现 xray-tls 的 ConnInterface。
 pub struct BtlsConn<S> {
     stream: Pin<Box<TokioSslStream<S>>>,
+    /// d88da9f 写缓冲义务：poll_write 成功后 poll_flush 曾 Pending（transport
+    /// 背压，sealed 记录滞留 write_buf，但 waker 已注册到本任务）——隧道型
+    /// 调用方此后只 poll_read，无人重试写 ⇒ 必须由本连接在后续 poll 中补驱动。
+    flush_owed: bool,
     /// 用户期望的指纹。
     pub fingerprint: Fingerprint,
     /// 握手时指定的 server_name。
@@ -1807,6 +1841,7 @@ impl<S: Connection + Unpin> BtlsConn<S> {
             early,
             offered_early_data,
             verifier,
+            flush_owed: false,
         })
     }
 
@@ -1823,6 +1858,50 @@ impl<S: Connection + Unpin> BtlsConn<S> {
             early: EarlyData::Off,
             offered_early_data: false,
             verifier: None,
+            flush_owed: false,
+        }
+    }
+
+    /// 写后排空 d88da9f 的 write_buf：transport 中途背压时 sealed 记录滞留
+    /// write_buf，而隧道型调用方（dispatcher 桥）此后只 poll_read——滞留记录
+    /// 再也不会被 retry ⇒ 丢唤醒挂死（stress_tests::duplex_btls_512k_bulk_stress
+    /// 在新 pin 上的回归；旧 pin 每次 SSL_write 直写 transport 无此面）。
+    /// 因此每次成功写都驱动一次 poll_flush；Pending 时字节已消费、不能回
+    /// Pending（调用方重投整 buf 会重 seal 成双份），改为记下 `flush_owed`
+    /// 义务，由 [`Self::poll_drive_flush`] 在后续 poll 中继续驱动。
+    fn poll_write_flush_drain(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let n = match write {
+            Poll::Ready(Ok(n)) => n,
+            other => return other,
+        };
+        match self.stream.as_mut().poll_flush(cx) {
+            Poll::Ready(res) => {
+                self.flush_owed = false;
+                Poll::Ready(res.map(|()| n))
+            },
+            Poll::Pending => {
+                self.flush_owed = true;
+                Poll::Ready(Ok(n))
+            },
+        }
+    }
+
+    /// 补驱动滞留的 write_buf 排空（`flush_owed` 置位时）。Pending 时 waker
+    /// 已注册到 transport 写就绪，就绪后任务重 poll 时从这里继续。
+    fn poll_drive_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.flush_owed {
+            return Poll::Ready(Ok(()));
+        }
+        match self.stream.as_mut().poll_flush(cx) {
+            Poll::Ready(res) => {
+                self.flush_owed = false;
+                Poll::Ready(res)
+            },
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -1882,6 +1961,13 @@ impl<S: Connection + Unpin> AsyncRead for BtlsConn<S> {
         // 站点归因（票 4y9ns）：btls 读路径（record 解密 + 明文交付）。
         let _site = alloc_site::enter(alloc_site::TLS_READ);
         let this = &mut *self;
+        // 写缓冲排空义务：机会式补驱动（opportunistic）。flush Pending 时
+        // **不得**提前返回 Pending——那会把读叶子的注册也吃掉（滞留尾巴等
+        // 写就绪、对端等读 ⇒ 交叉死锁）；读叶子本轮必须照常 poll，让已就绪
+        // 的对端数据继续流动，义务留待下一轮（或写路径）再驱动。
+        if let Poll::Ready(res) = this.poll_drive_flush(cx) {
+            res?;
+        }
         loop {
             // Replay 义务优先：先补握手 + 重发被拒字节，再谈读。
             if matches!(this.early, EarlyData::Replay { .. }) {
@@ -1926,7 +2012,8 @@ impl<S: Connection + Unpin> AsyncWrite for BtlsConn<S> {
                 std::task::ready!(this.poll_drive_replay(cx))?;
             }
             let EarlyData::Offering { .. } = this.early else {
-                return this.stream.as_mut().poll_write(cx, buf);
+                let write = this.stream.as_mut().poll_write(cx, buf);
+                return this.poll_write_flush_drain(cx, write);
             };
             // 0-RTT 写窗中的写 = early data；缓存字节备拒收重发。
             match this.stream.as_mut().poll_write(cx, buf) {
@@ -1939,7 +2026,7 @@ impl<S: Connection + Unpin> AsyncWrite for BtlsConn<S> {
                     if !this.in_early_data() {
                         this.finish_offer();
                     }
-                    return Poll::Ready(Ok(n));
+                    return this.poll_write_flush_drain(cx, Poll::Ready(Ok(n)));
                 },
                 Poll::Ready(Err(e)) => {
                     if this.early_data_rejected() {
@@ -1958,7 +2045,8 @@ impl<S: Connection + Unpin> AsyncWrite for BtlsConn<S> {
         if matches!(self.early, EarlyData::Replay { .. }) {
             std::task::ready!(self.poll_drive_replay(cx))?;
         }
-        self.stream.as_mut().poll_flush(cx)
+        let res = std::task::ready!(self.poll_drive_flush(cx));
+        Poll::Ready(res)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1966,6 +2054,7 @@ impl<S: Connection + Unpin> AsyncWrite for BtlsConn<S> {
         if matches!(self.early, EarlyData::Replay { .. }) {
             std::task::ready!(self.poll_drive_replay(cx))?;
         }
+        std::task::ready!(self.poll_drive_flush(cx))?;
         self.stream.as_mut().poll_shutdown(cx)
     }
 }
@@ -3211,14 +3300,20 @@ mod tests {
         }
     }
 
-    /// GH #748：set_preserve_tls13_cipher_list(true) 必须在 set_cipher_list 之前
-    /// 生效——用与 BoringSSL 硬件默认序（AES 硬件 128/256/ChaCha；无硬件 ChaCha/
-    /// 128/256）都不同的 [AES256, ChaCha, AES128] 验证，并断言各 profile 保持其
-    /// cipher 字符串的 TLS1.3 前缀序。
+    /// GH #748：set_tls13_ciphers 的偏好序直达 ClientHello——用与 BoringSSL
+    /// 硬件默认序（AES 硬件 128/256/ChaCha；无硬件 ChaCha/128/256）都不同的
+    /// [AES256, ChaCha, AES128] 验证，并断言各 profile 保持 BROWSER_TLS13_CIPHERS
+    /// 的 [AES128, AES256, ChaCha] 序。
     #[tokio::test]
     async fn tls13_cipher_order_preserved() {
         let mut builder = SslConnector::builder(SslMethod::tls()).expect("builder");
-        builder.set_preserve_tls13_cipher_list(true);
+        builder
+            .set_tls13_ciphers(&[
+                btls::ssl::Tls13Cipher::AES_256_GCM_SHA384,
+                btls::ssl::Tls13Cipher::CHACHA20_POLY1305_SHA256,
+                btls::ssl::Tls13Cipher::AES_128_GCM_SHA256,
+            ])
+            .unwrap();
         builder
             .set_cipher_list(
                 "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:\
@@ -3236,7 +3331,7 @@ mod tests {
         assert_eq!(
             tls13,
             vec![0x1302, 0x1303, 0x1301],
-            "preserve_tls13_cipher_list must keep configured [AES256, ChaCha, AES128] order"
+            "set_tls13_ciphers must keep configured [AES256, ChaCha, AES128] order"
         );
 
         let profiles = [
