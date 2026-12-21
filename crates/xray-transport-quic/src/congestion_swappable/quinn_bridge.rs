@@ -12,18 +12,18 @@
 //!
 //! ## 与 Go 的差异
 //!
-//! - quinn `Controller` trait 无 pacing-rate 钩子（仅 window/on_sent/on_ack/…，
-//!   `vendor/quinn-proto/src/congestion.rs`），但 quinn **内建 Pacer**（vendored
-//!   `quinn-proto/src/connection/pacing.rs`，token bucket）的 token 补充率与突发容量全部由
-//!   `window()` + smoothed RTT 推导：补充 1.25×window/RTT，桶容量 clamp(window×2ms/RTT, 10,
-//!   256)×MTU，经 `Timer::Pacing` 驱动发送节律（`connection/mod.rs` poll_transmit）。其中 delay()
-//!   经本地 vendor 补丁（bd aghxe，红线触碰记录在 pacing.rs）改为**等到下一个
-//!   数据报的预算**而非补满整个桶：宿主定时器 1ms 粒度 + 唤醒延迟不再把持续速率钉在
-//!   capacity/唤醒周期（原 ~0.62-0.85× 目标）。因此 Brutal 的 `congestion_window()` 在本桥 就是
-//!   quinn 的 **pacing 预算**：1×bps×rtt/ack_rate ⇒ 线上速率期望 bps/ack_rate，由 1×BDP cwnd
-//!   闸兜底，与 Go quic-go 真 pacer 的 effective rate 一致（GH #236）。Go 字面 cwnd 是
-//!   2×bps×rtt——那是给「cwnd 只兜底、速率由真 pacer 单独管」的 quic-go 准备的； 原样照搬时 quinn
-//!   里速率没有第二道闸，实发 ≈1.7-1.9×目标（本票修复前的缺口，e2e 容差 上界可判红）。
+//! - 速率强制路径（bd aghxe / GH #236）：quinn **内建 Pacer**（vendored
+//!   `quinn-proto/src/connection/pacing.rs`，token bucket）的 token 补充率与突发容量由 vendor 钩子
+//!   `Controller::pacing_window()`（红线触碰记录在钩子处）供出的独立预算推导： 补充
+//!   1.25×预算/srtt，桶容量 clamp(预算×2ms/srtt, 10, 256)×MTU，经 `Timer::Pacing`
+//!   驱动发送节律（`connection/mod.rs` poll_transmit）；delay() 的本地 vendor 补丁等到
+//!   **下一个数据报的预算**而非补满整个桶，宿主定时器 1ms 粒度不把速率钉在 capacity/周期。 Brutal
+//!   在本桥供出 预算 = 0.8×1×BDP ⇒ 补充率 = 1.25×0.8×bps×srtt/ack_rate/srtt = bps/ack_rate，与 Go
+//!   quic-go 真 pacer 的 effective rate 同值，且与 srtt 估计无关 （srtt
+//!   在比值中相消）。`window()`（cwnd）回归 Go 字面 2×bps×rtt/ack_rate，只兜 ACK
+//!   时钟抖动的在途余量——PR #1029 曾把 cwnd 压到 1×BDP 兼任速率闸，实测欠速 0.83-0.88×（RTT60
+//!   0.62-0.83×）。CUBIC/BBR 的 `pacing_window()` 返回 None，走 `unwrap_or(window())`
+//!   与钩子引入前逐字节一致。
 //! - quinn 的 `on_ack`/`on_congestion_event` 是聚合事件（批量 acked bytes），而 Go 的
 //!   `OnCongestionEventEx` 携带逐包列表：BrutalSender 的 ack/loss 计数按「批」计，
 //!   样本积累（MIN_SAMPLE_COUNT=50）略慢，方向正确。
@@ -244,6 +244,14 @@ impl HysteriaCCSlot {
             Some(cc) => cc.congestion_window().max(0) as u64,
             None => st.fallback.window(),
         }
+    }
+
+    /// 当前 quinn Pacer 预算（active 且供出独立预算才有——非 Brutal 返回 None；
+    /// 测试/e2e 观察用，bd aghxe）。
+    #[must_use]
+    pub fn current_pacing_window(&self) -> Option<u64> {
+        let st = self.state.lock();
+        st.active.as_ref()?.pacing_budget().map(|b| b.max(0) as u64)
     }
 
     /// 是否已装载 active 算法（auth 协商/预载后为 true；跨 crate 消费方探针）。
@@ -473,6 +481,15 @@ impl Controller for QuinnCCAdapter {
         }
     }
 
+    /// bd aghxe / GH #236：Brutal 把 quinn Pacer 切到独立速率预算
+    /// （0.8×1×BDP ⇒ 补充率恰为 bps/ack_rate，Go pacer 同值），cwnd（`window()`）
+    /// 回归 Go 字面 2× 只兜在途余量。非 Brutal（CUBIC/BBR/占位）返回 None，
+    /// quinn 侧 unwrap_or(window()) 与钩子引入前逐字节一致。
+    fn pacing_window(&self) -> Option<u64> {
+        let st = self.slot.state.lock();
+        st.active.as_ref()?.pacing_budget().map(|b| b.max(0) as u64)
+    }
+
     fn window(&self) -> u64 {
         let st = self.slot.state.lock();
         match &st.active {
@@ -619,23 +636,24 @@ mod tests {
         apply_brutal(&adapter.slot, 1_000_000, false);
         assert_eq!(adapter.window(), 10_240 + 1200);
 
-        // RTT 喂样后窗口 = 1×bps×rtt（pacing 预算；100ms RTT，ack_rate=1 → 100_000）。
-        // quinn Pacer + cwnd 闸都按它工作：持续线上速率 = window/rtt = 1 MB/s（GH #236）。
+        // RTT 喂样后 cwnd = Go 字面 2×bps×rtt（100ms → 200_000）；速率闸在 pacing_window
+        // （0.8×1×BDP ⇒ quinn 补充率恰 bps，bd aghxe），cwnd 只兜在途余量（GH #236）。
         adapter
             .slot
             .rtt
             .update(std::time::Duration::from_millis(100), std::time::Duration::from_millis(100));
-        assert_eq!(adapter.window(), 100_000 + 1200);
+        assert_eq!(adapter.window(), 200_000 + 1200);
+        assert_eq!(adapter.pacing_window(), Some(80_000));
     }
 
-    /// GH #236 契约：Brutal 窗口是 quinn 的 **pacing 预算**——quinn Pacer 的 token
-    /// 补充率（1.25×window/rtt）与持续发送闸（`in_flight + next ≥ window`）都从
-    /// `window()` 推导，持续线上速率 = window/srtt。断言 window/srtt = bps
-    /// （ack_rate=1，多个 RTT/带宽组合），并钉住丢泡补偿腿（ack_rate 钳 0.8 ⇒
-    /// 预算 1.25×bps：线上提速 25% 交付补损，Go 同语义）。修复前窗口 = 2×bps×rtt，
-    /// rate/bps ≈ 2 ⇒ 本测试红。
+    /// GH #236 契约（bd aghxe 重写）：Brutal 的速率闸 = quinn Pacer 补充率
+    /// 1.25×`pacing_window()`/srtt，必须恰等于 bps（ack_rate=1，多个 RTT/带宽组合；
+    /// srtt 在比值中相消 ⇒ 补充率与 RTT 估计无关，Go pacer 同语义）；
+    /// `window()`（cwnd）= Go 字面 2×bps×rtt 只兜在途余量。丢泡补偿腿：
+    /// ack_rate 钳 0.8 ⇒ 补充率 1.25×bps（线上提速 25% 交付补损，Go 同语义）。
+    /// 修复前 `window()` 兼任速率闸且 cwnd=1×BDP，实发 0.83-0.88×目标 ⇒ 本测试红。
     #[test]
-    fn brutal_window_is_pacing_budget_for_quinn_pacer() {
+    fn brutal_pacing_window_is_pacing_budget_for_quinn_pacer() {
         use quinn_proto::congestion::Controller as _;
 
         let cases = [(1_000_000u64, 100u32), (10_000_000, 1), (13_107_200, 169)];
@@ -646,17 +664,24 @@ mod tests {
                 std::time::Duration::from_millis(u64::from(rtt_ms)),
                 std::time::Duration::from_millis(u64::from(rtt_ms)),
             );
-            let window = adapter.window() - u64::from(adapter.slot.state.lock().mtu);
-            let rate = window as f64 / (rtt_ms as f64 / 1000.0);
-            let ratio = rate / bps as f64;
+            // Pacer 补充率 = 1.25×pacing_window/srtt 必须 = bps。
+            let budget = adapter.pacing_window().expect("Brutal 必须供出独立 pacing 预算");
+            let refill = budget as f64 * 1.25 / (rtt_ms as f64 / 1000.0);
+            let ratio = refill / bps as f64;
             assert!(
                 (ratio - 1.0).abs() < 0.02,
-                "pacing 预算必须 = bps（GH #236）：bps={bps} rtt={rtt_ms}ms rate={rate:.0} ratio={ratio}"
+                "Pacer 补充率必须 = bps（GH #236）：bps={bps} rtt={rtt_ms}ms refill={refill:.0} ratio={ratio}"
             );
+            // cwnd = Go 字面 2×bps×rtt（+mtu 语义桥），≥ 预算的 2.4 倍 ⇒ 在途余量充足。
+            let mtu = u64::from(adapter.slot.state.lock().mtu);
+            let window = adapter.window() - mtu;
+            assert_eq!(window, (2.0 * bps as f64 * rtt_ms as f64 / 1000.0) as u64);
+            assert!(window as f64 >= budget as f64 * 2.4);
         }
 
         // 丢泡补偿腿：50 ack / 50 loss → ack_rate 钳 MIN_ACK_RATE=0.8 ⇒
-        // 预算 = bps×rtt/0.8 = 100_000/0.8 = 125_000 = 1.25×(bps×rtt)（+mtu 语义桥）。
+        // cwnd = 2×bps×rtt/0.8 = 250_000（+mtu 语义桥）；pacing 预算 = 0.8×bps×rtt/0.8
+        // = bps×rtt ⇒ Pacer 补充率 = 1.25×bps（线上提速 25% 交付补损，Go 同语义）。
         // 变更经由 slot 状态锁，adapter 本体无需 mut。
         let adapter = QuinnCCAdapter { slot: Arc::new(HysteriaCCSlot::new()) };
         apply_brutal(&adapter.slot, 1_000_000, false);
@@ -680,13 +705,38 @@ mod tests {
                 cc.on_congestion_event_ex(0, 1_000_000_000, &acked, &lost);
             }
         }
-        assert_eq!(adapter.window(), 125_000 + 1200, "丢泡补偿后预算 = 1.25×(bps×rtt)");
+        assert_eq!(adapter.window(), 250_000 + 1200, "丢泡补偿后 cwnd = 2×bps×rtt/0.8");
+        assert_eq!(
+            adapter.pacing_window(),
+            Some(100_000),
+            "丢泡补偿后 Pacer 预算 = 0.8×bps×rtt/0.8 = bps×rtt"
+        );
+    }
+
+    /// GH #236 非目标面（验收「非 Brutal 行为不变」）：CUBIC（factory build 缺省）
+    /// 与 BBR（bd hfb94 fallback 装配）的 `pacing_window()` 必须返回 None——quinn
+    /// 侧 `unwrap_or(window())` 与钩子引入前逐字节一致，pacer 数学不被改写。
+    #[test]
+    fn non_brutal_assembly_returns_none_pacing_window() {
+        // active = quinn 内建 CUBIC（factory build 缺省装配）。
+        let mut t = quinn::TransportConfig::default();
+        let slot = install_swappable_cc(&mut t);
+        let adapter = build_factory(&slot);
+        assert_eq!(adapter.window(), 12_000, "quinn CUBIC 初始窗口");
+        assert!(adapter.pacing_window().is_none(), "CUBIC 无独立 pacing 预算");
+        assert!(slot.current_pacing_window().is_none());
+
+        // fallback = quinn 内建 BBR（bd hfb94 装配；active 为 None）。
+        apply_bbr(&slot, Profile::Standard);
+        assert_eq!(adapter.window(), 240_000, "quinn BBR 初始窗口");
+        assert!(adapter.pacing_window().is_none(), "BBR 无独立 pacing 预算");
     }
 
     /// GH #236 突发容量契约：quinn 内建 Pacer（vendored `connection/pacing.rs`）的
-    /// token 桶容量 = clamp(window×2ms/srtt, 10×mtu, 256×mtu)。对矩阵各档断言：
+    /// token 桶容量 = clamp(pacing 预算×2ms/srtt, 10×mtu, 256×mtu)。对矩阵各档断言：
     /// ① 容量 ∈ [10, 256] 包（突发上限 256 / 下限 10 包生效）；
-    /// ② 理想 1.6ms 桶周期下补充上限 capacity/1.6ms ≥ 1.25×bps。
+    /// ② 理想 1.6ms 桶周期下补充上限 capacity/1.6ms ≥ bps（Pacer 不掐慢目标速率；
+    ///    无钳时恰好 = 1.25×预算/srtt = bps）。
     /// bd aghxe：`delay()` 已改为等到下一个数据报预算（而非补满桶），到点唤醒的
     /// 粒度/延迟不再把速率钉在 capacity/周期上；本单测钉住桶容量与理想上限，
     /// 调度回归由 vendored `pacing::tests::coarse_timer_wake_preserves_target_rate` 钉住。
@@ -714,29 +764,30 @@ mod tests {
             (mbps(100), 70),
         ];
         for (bps, rtt_ms) in cases {
-            // 桥接窗口（pacing 预算，ack_rate=1）= 1×bps×srtt。
-            let win = bps * rtt_ms / 1000;
+            // Pacing 预算（bd aghxe，ack_rate=1）= 0.8×1×bps×srtt。
+            let budget = bps * rtt_ms / 1000 * 4 / 5;
             let srtt = std::time::Duration::from_millis(rtt_ms);
-            let cap = optimal_capacity(srtt, win, MTU);
+            let cap = optimal_capacity(srtt, budget, MTU);
             let cap_pkts = cap / MTU;
             assert!(
                 (MIN_BURST_SIZE..=MAX_BURST_SIZE).contains(&cap_pkts),
                 "突发容量超界：bps={bps} rtt={rtt_ms}ms cap={cap_pkts} 包"
             );
-            // 补充上限（容量每 1.6ms 补满一次）必须 ≥ 1.25×bps，否则 Pacer 会掐慢目标速率。
+            // 补充上限（容量每 1.6ms 补满一次）必须 ≥ bps，否则 Pacer 会掐慢目标速率
+            // （无钳时理想恒等式 = 1.25×预算/srtt = bps）。
             let ceiling_bps = cap as f64 / 0.0016;
             assert!(
-                ceiling_bps >= 1.25 * bps as f64,
-                "理想 1.6ms 桶周期下 Pacer 补充上限 ({ceiling_bps:.0} B/s) < 1.25×bps ({bps})"
+                ceiling_bps >= bps as f64,
+                "理想 1.6ms 桶周期下 Pacer 补充上限 ({ceiling_bps:.0} B/s) < bps ({bps})"
             );
         }
     }
 
     /// s8ti 契约：亚毫秒 RTT 钳窗口语义——回环/床测必须 MB/s 级带宽。
     ///
-    /// Brutal 窗口（= quinn pacing 预算，GH #236）= 1×bps×rtt：10 MB/s × 1ms
-    /// 回环 RTT → 10_000 B ≫ 1 MTU（1200B），数据面正常；若带宽过小（KB/s 级）×亚毫秒
-    /// RTT，窗口数学值低于 1 MTU 被钳底——钳底后不再停滞（见下条
+    /// Brutal cwnd（Go 字面 2×，bd aghxe：速率闸在 pacing_window）= 2×bps×rtt：
+    /// 10 MB/s × 1ms 回环 RTT → 20_000 B ≫ 1 MTU（1200B），数据面正常；若带宽过小
+    /// （KB/s 级）×亚毫秒 RTT，窗口数学值低于 1 MTU 被钳底——钳底后不再停滞（见下条
     /// `brutal_window_at_floor_still_admits_one_datagram` 的语义桥），只是速率
     /// 退化为「一个数据报 / RTT」。TUIC 经共享槽接入 Brutal 时仍按此量级配带宽。
     #[test]
@@ -746,8 +797,8 @@ mod tests {
         apply_brutal(&slot, 10_000_000, false); // 10 MB/s
         assert!(slot.has_active());
         slot.rtt.update(std::time::Duration::from_millis(1), std::time::Duration::from_millis(1));
-        // 数学：1 × 10_000_000 B/s × 0.001 s = 10_000 字节 ≫ 1 MTU。
-        assert_eq!(slot.current_window(), 10_000);
+        // 数学：2 × 10_000_000 B/s × 0.001 s = 20_000 字节 ≫ 1 MTU。
+        assert_eq!(slot.current_window(), 20_000);
     }
 
     /// bd gqpck 契约：**窗口下限也必须允许在途一个数据报**。
@@ -804,15 +855,16 @@ mod tests {
         assert!(slot.state.lock().active.is_none());
 
         // 行为断言（Box<dyn CongestionControl> 不可 downcast）：
-        // - Brutal 无 RTT → 窗口 floor 10240；喂 RTT 后 = 1×bps×rtt（可反推 bps）。
+        // - Brutal 无 RTT → 窗口 floor 10240；喂 RTT 后 = Go 字面 2×bps×rtt（bd aghxe， 可反推
+        //   bps）。
         // - BBR 初始 → quinn BbrConfig 缺省 200×1200 = 240000。
         const RTT10S: std::time::Duration = std::time::Duration::from_secs(10);
 
-        // ""+双边非 0 → Brutal(min(500,800)=500)：10s RTT → 1×500×10 = 5000。
+        // ""+双边非 0 → Brutal(min(500,800)=500)：10s RTT → 2×500×10 = 10000。
         let slot = HysteriaCCSlot::new();
         apply_negotiated(&slot, "", "standard", 500, 800, false).unwrap();
         slot.rtt.update(RTT10S, RTT10S);
-        assert_eq!(slot.current_window(), 5_000, "min(up=500, down=800) = 500");
+        assert_eq!(slot.current_window(), 10_000, "min(up=500, down=800) = 500");
 
         // up=0 → BBR（quinn 内建；build 后初始窗口 = BbrConfig 缺省 200×1200B）。
         let slot = Arc::new(HysteriaCCSlot::new());
@@ -821,11 +873,11 @@ mod tests {
         build_factory(&slot);
         assert_eq!(slot.current_window(), 240_000, "quinn BBR 缺省初始窗口");
 
-        // force-brutal：直接 up=1234，不看 down：10s RTT → 1×1234×10 = 12340。
+        // force-brutal：直接 up=1234，不看 down：10s RTT → 2×1234×10 = 24680。
         let slot = HysteriaCCSlot::new();
         apply_negotiated(&slot, "force-brutal", "", 1234, 0, false).unwrap();
         slot.rtt.update(RTT10S, RTT10S);
-        assert_eq!(slot.current_window(), 12_340);
+        assert_eq!(slot.current_window(), 24_680);
 
         // 未知值 → Err（Go panic 的安全化）。
         assert!(apply_negotiated(&HysteriaCCSlot::new(), "vegas", "", 1, 1, false).is_err());
@@ -880,9 +932,9 @@ mod tests {
         // clone_box 共享 slot：切换对 clone 生效（path migration 语义）。
         let cloned = adapter.clone_box();
         apply_brutal(&slot, 2_000_000, false);
-        // 2MB/s 无 RTT → 仍是 10240 floor；喂 RTT 后 = 1×2MB/s×50ms（pacing 预算）。
+        // 2MB/s 无 RTT → 仍是 10240 floor；喂 RTT 后 = Go 字面 2×2MB/s×50ms（bd aghxe）。
         slot.rtt.update(std::time::Duration::from_millis(50), std::time::Duration::from_millis(50));
-        assert_eq!(cloned.window(), 100_000 + 1400);
+        assert_eq!(cloned.window(), 200_000 + 1400);
     }
 
     #[test]
