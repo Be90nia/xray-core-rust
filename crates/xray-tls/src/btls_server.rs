@@ -16,6 +16,7 @@
 use std::{
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -25,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_btls::SslStream as TokioSslStream;
 use xray_common::alloc_site;
 
-use crate::ech::convert_to_ech_keys;
+use crate::{btls_reality::RealityHooks, ech::convert_to_ech_keys};
 
 /// btls 服务端流：握手完成后的 TLS 连接（`tokio_btls::SslStream` 的
 /// `Pin<Box<..>>` newtype，集成方式与 [`crate::btls_client::BtlsConn`] 一致）。
@@ -412,6 +413,53 @@ where
         .accept()
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+    Ok(BtlsServerStream { stream: pinned })
+}
+
+/// REALITY 服务端带 hooks 握手（bd b62b5：`mldsa65Seed` 路径）。
+///
+/// 与 [`accept`] 同一装配（per-connection ctx + 证书/私钥 DER），另注册
+/// per-SSL [`RealityHooks`]：BoringSSL REALITY patch 在 ServerHello 出站
+/// （`ssl_reality_server_hello_out_maybe`）与外发 Certificate 消息
+/// （`ssl_reality_rewrite_maybe` 的服务端 Certificate 放行）回调 hooks——
+/// hook 实现侧在 ServerHello 字节可用后把 ML-DSA-65 签名原位写入证书
+/// （Go xtls/reality handshake_server_tls13.go 同窗口）。
+///
+/// guard 对称注册/注销（与客户端 [`crate::btls_reality::connect_reality`]
+/// 同款生命周期：握手失败、成功返回全部覆盖，且注销先于 SSL 释放）。
+/// `hooks = None` 等价 [`accept`]（不注册，行为零变化）。
+///
+/// # Errors
+/// - 同 [`accept_with_ctx`]；hooks 回调 Err = 握手失败（BoringSSL 侧按 ssl_hs_error 中止）
+#[cfg(not(target_os = "ios"))]
+pub async fn accept_with_hooks<S>(
+    stream: S,
+    cert_der: &[u8],
+    key_der: &[u8],
+    hooks: Option<Arc<dyn RealityHooks>>,
+) -> io::Result<BtlsServerStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use crate::btls_reality::RealityHooksGuard;
+
+    let ctx = build_server_ssl_context(cert_der, key_der).map_err(io::Error::other)?;
+    let ssl = btls::ssl::Ssl::new(&ctx).map_err(|e| io::Error::other(e.to_string()))?;
+    // SAFETY: ssl 为刚构造的合法 SSL；语义同 accept_with_ctx。
+    unsafe { btls_sys::SSL_set_accept_state(ssl.as_ptr()) };
+    // per-SSL hooks 注册：键 = SSL 裸指针（TokioSslStream 持有同一 SSL）。
+    let hooks_guard = hooks.map(|h| RealityHooksGuard::register(ssl.as_ptr() as usize, &h));
+    let tls_stream = match TokioSslStream::new(ssl, stream) {
+        Ok(t) => t,
+        Err(e) => {
+            drop(hooks_guard); // SSL 随提前返回释放，先注销
+            return Err(io::Error::other(e.to_string()));
+        },
+    };
+    let mut pinned = Box::pin(tls_stream);
+    let accept_result = pinned.as_mut().accept().await;
+    drop(hooks_guard); // 握手完成/失败均先注销再返回（SSL 释放前）
+    accept_result.map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
     Ok(BtlsServerStream { stream: pinned })
 }
 

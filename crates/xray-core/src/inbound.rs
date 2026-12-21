@@ -4949,6 +4949,9 @@ pub(crate) struct RealityInboundConfig {
     max_useless_records: xray_reality::MaxUselessRecordsSetting,
     /// bd tce2：TLS acceptor 选择（缺省 Rustls 保持现行为）。
     server_acceptor: xray_reality::ServerAcceptorSetting,
+    /// bd b62b5：服务端 `mldsa65Seed`（Go `Mldsa65Key` 派生源，32B）。
+    /// 仅 `serverAcceptor="btls"` 可非空（rustls 组合配置期拒启）。
+    mldsa65_seed: Option<Vec<u8>>,
 }
 
 // Debug 脱敏（bd 99kd）：server_private_key 是 REALITY 服务端长期密钥，
@@ -4966,6 +4969,8 @@ impl std::fmt::Debug for RealityInboundConfig {
             .field("max_client_ver", &self.max_client_ver)
             .field("max_useless_records", &self.max_useless_records)
             .field("server_acceptor", &self.server_acceptor)
+            // bd 99kd 同族：mldsa65_seed 是服务端长期密钥，Debug 脱敏。
+            .field("mldsa65_seed", &self.mldsa65_seed.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -5107,13 +5112,34 @@ pub(crate) fn parse_reality_config(
             },
         },
     };
-    // mldsa65Seed：服务端生产接线不可行（签名输入含 ServerHello，证书在 SH 之前定）
-    // ⇒ 配置在场显式报错并给出出路，不静默忽略（运营者会误以为 PQC 已生效）。
-    if let Some(seed) = json.get("mldsa65Seed").and_then(|x| x.as_str()) {
-        if !seed.is_empty() {
-            return Err(std::io::Error::other(xray_reality::config::MLDSA65_SEED_UNSUPPORTED));
-        }
-    }
+    // bd tce2：serverAcceptor 先解析（mldsa65Seed 能力矩阵依赖它，bd b62b5）。
+    let server_acceptor =
+        xray_reality::ServerAcceptorSetting::from_json(json.get("serverAcceptor"))
+            .map_err(std::io::Error::other)?;
+    // bd b62b5：`mldsa65Seed` 能力矩阵——btls acceptor = 服务端握手内签发
+    // （xray_reality::server::MldsaServerHooks），rustls = 配置期拒启（cert 在
+    // SH 之前定，签名输入不可得；静默省略扩展会让配 mldsa65Verify 的客户端
+    // fail-closed 拒连）。Go 同款校验（transport_security.go:154-161）：seed
+    // 串与 privateKey 串同值硬错 + base64 RawURL 解码 + 32B。
+    let mldsa65_seed = match json.get("mldsa65Seed").and_then(|x| x.as_str()) {
+        None | Some("") => None,
+        Some(seed_str) => {
+            if server_acceptor != xray_reality::ServerAcceptorSetting::Btls {
+                return Err(std::io::Error::other(xray_reality::config::MLDSA65_SEED_UNSUPPORTED));
+            }
+            if seed_str == key_str {
+                return Err(std::io::Error::other(format!(
+                    "reality: \"mldsa65Seed\" and \"privateKey\" can not be the same value: {seed_str}"
+                )));
+            }
+            let seed = base64_url_decode(seed_str)
+                .filter(|s| s.len() == xray_reality::MLDSA65_SEED_LEN)
+                .ok_or_else(|| {
+                    std::io::Error::other(format!("reality: invalid \"mldsa65Seed\": {seed_str}"))
+                })?;
+            Some(seed)
+        },
+    };
     // maxTimeDiff：Go 默认 0（禁用），单位毫秒 → 转换为秒传给 verify。
     // 缺省注入 43200（原 Rust 行为）会让 Go 兼容配置（无字段）的客户端被强制±12h 窗。
     let max_diff_ms = json.get("maxTimeDiff").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -5205,8 +5231,9 @@ pub(crate) fn parse_reality_config(
         )
         .map_err(std::io::Error::other)?,
         // bd tce2：realitySettings.serverAcceptor（"rustls" 默认 / "btls" opt-in）。
-        server_acceptor: xray_reality::ServerAcceptorSetting::from_json(json.get("serverAcceptor"))
-            .map_err(std::io::Error::other)?,
+        server_acceptor,
+        // bd b62b5：mldsa65Seed（仅 serverAcceptor="btls" 可非空，见上方解析）。
+        mldsa65_seed,
     })
 }
 
@@ -5301,6 +5328,7 @@ pub(crate) async fn serve_reality_vless(
         // bd tce2：serverAcceptor="btls" 走 BoringSSL 握手（含 26zn 后握手记录
         // 模仿消费）；默认 rustls 路径行为不变。
         let use_btls = matches!(cfg.server_acceptor, xray_reality::ServerAcceptorSetting::Btls);
+        let mldsa65_seed = cfg.mldsa65_seed.clone();
         // W4 面 6 步 2 / 面 5：vision 装配任务走受控逃逸口（台账
         // RedlineSite::VisionSpliceSpawn）；spawn 语义逐字等价，红线本体
         //（splice 装配三件套）零改动（坑约束 ⑫）。
@@ -5330,6 +5358,7 @@ pub(crate) async fn serve_reality_vless(
                         &max_ver,
                         &names,
                         probe_ctx.as_ref(),
+                        mldsa65_seed.as_deref(),
                     )
                     .await
                 }
@@ -5495,6 +5524,7 @@ pub(crate) async fn serve_reality_trojan(
         let max_ver = cfg.max_client_ver.clone();
         let probe_ctx = probe_ctx.clone();
         let use_btls = matches!(cfg.server_acceptor, xray_reality::ServerAcceptorSetting::Btls);
+        let mldsa65_seed = cfg.mldsa65_seed.clone();
         // W4 面 6 步 2 / 面 5：vision 装配任务走受控逃逸口（台账
         // RedlineSite::VisionSpliceSpawn）；spawn 语义逐字等价，红线本体零改动。
         redline::spawn_unchecked(RedlineSite::VisionSpliceSpawn, async move {
@@ -5510,6 +5540,7 @@ pub(crate) async fn serve_reality_trojan(
                         &max_ver,
                         &names,
                         probe_ctx.as_ref(),
+                        mldsa65_seed.as_deref(),
                     )
                     .await
                 }
@@ -10634,8 +10665,9 @@ mod tests {
         assert!(parse_reality_config(&settings).is_err());
     }
 
-    /// mldsa65Seed：仍拒启（签名输入含 ServerHello，本仓 TLS acceptor 拿不到），
-    /// 但文案必须给出出路（bd mxxzi：清掉该键即可启动 + 客户端 mldsa65Verify 连带）。
+    /// bd b62b5 能力矩阵：默认 rustls acceptor + mldsa65Seed → 拒启（签名输入
+    /// 含 ServerHello，rustls cert 在 SH 之前定），文案点名 serverAcceptor=btls
+    /// 出路 + mldsa65Verify 连带（bd mxxzi 语义保留）。
     #[test]
     fn parse_reality_config_rejects_mldsa65_seed() {
         use base64::Engine as _;
@@ -10655,9 +10687,85 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("mldsa65Seed"), "must name the key, got: {msg}");
         assert!(
+            msg.contains("serverAcceptor") && msg.contains("btls"),
+            "must point at the btls acceptor, got: {msg}"
+        );
+        assert!(
             msg.contains("remove mldsa65Seed") && msg.contains("mldsa65Verify"),
             "must give a way out (drop the key / drop client-side mldsa65Verify), got: {msg}"
         );
+    }
+
+    /// bd b62b5：btls acceptor + mldsa65Seed = 服务端 ML-DSA-65 签发路径，
+    /// 解析按 Go transport_security.go:154-161（base64 RawURL + 32B）。
+    #[test]
+    fn parse_reality_config_accepts_mldsa65_seed_with_btls() {
+        use base64::Engine as _;
+        let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let seed_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xabu8; 32]);
+        let json = serde_json::json!({
+            "privateKey": key_b64,
+            "serverNames": ["a.com"],
+            "shortIds": ["01"],
+            "serverAcceptor": "btls",
+            "mldsa65Seed": seed_b64,
+        });
+        let settings = xray_transport::dialer::StreamSettings {
+            security: "reality".to_string(),
+            security_json: Some(json),
+            ..xray_transport::dialer::StreamSettings::tcp()
+        };
+        let cfg = parse_reality_config(&settings).unwrap();
+        assert_eq!(cfg.mldsa65_seed, Some(vec![0xabu8; 32]));
+    }
+
+    /// Go transport_security.go:155-157：mldsa65Seed 与 privateKey 同值硬错。
+    #[test]
+    fn parse_reality_config_rejects_mldsa65_seed_same_as_private_key() {
+        use base64::Engine as _;
+        let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let json = serde_json::json!({
+            "privateKey": key_b64,
+            "serverNames": ["a.com"],
+            "shortIds": ["01"],
+            "serverAcceptor": "btls",
+            "mldsa65Seed": key_b64,
+        });
+        let settings = xray_transport::dialer::StreamSettings {
+            security: "reality".to_string(),
+            security_json: Some(json),
+            ..xray_transport::dialer::StreamSettings::tcp()
+        };
+        let err = parse_reality_config(&settings).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("can not be the same value"),
+            "Go same-value guard must fire, got: {msg}"
+        );
+    }
+
+    /// Go transport_security.go:158-161：mldsa65Seed 必须 base64 RawURL 解码为
+    /// 恰 32B；非 32B（如 24B）拒启。
+    #[test]
+    fn parse_reality_config_rejects_mldsa65_seed_bad_length() {
+        use base64::Engine as _;
+        let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let bad_seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xabu8; 24]);
+        let json = serde_json::json!({
+            "privateKey": key_b64,
+            "serverNames": ["a.com"],
+            "shortIds": ["01"],
+            "serverAcceptor": "btls",
+            "mldsa65Seed": bad_seed,
+        });
+        let settings = xray_transport::dialer::StreamSettings {
+            security: "reality".to_string(),
+            security_json: Some(json),
+            ..xray_transport::dialer::StreamSettings::tcp()
+        };
+        let err = parse_reality_config(&settings).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid \"mldsa65Seed\""), "length guard must fire, got: {msg}");
     }
 
     /// bd mxxzi：limitFallback* 由「拒启」改为「接受 + WARN 一次」——Go 只把值拷进
@@ -11055,6 +11163,7 @@ mod tests {
             max_client_ver: Vec::new(),
             max_useless_records: xray_reality::MaxUselessRecordsSetting::Disabled,
             server_acceptor: xray_reality::ServerAcceptorSetting::Rustls,
+            mldsa65_seed: None,
         };
         let rl = InboundTcpListener::bind(
             "127.0.0.1:0",
@@ -11198,6 +11307,7 @@ mod tests {
             max_client_ver: Vec::new(),
             max_useless_records: xray_reality::MaxUselessRecordsSetting::Disabled,
             server_acceptor: xray_reality::ServerAcceptorSetting::Rustls,
+            mldsa65_seed: None,
         };
         let header_json = serde_json::json!({"header": {"type": "http"}});
         let server_auth =
@@ -11336,6 +11446,7 @@ mod tests {
             max_client_ver: Vec::new(),
             max_useless_records: xray_reality::MaxUselessRecordsSetting::Disabled,
             server_acceptor: xray_reality::ServerAcceptorSetting::Rustls,
+            mldsa65_seed: None,
         };
         let rl = InboundTcpListener::bind(
             "127.0.0.1:0",
@@ -11607,6 +11718,7 @@ mod tests {
             max_client_ver: Vec::new(),
             max_useless_records: xray_reality::MaxUselessRecordsSetting::Disabled,
             server_acceptor: xray_reality::ServerAcceptorSetting::Rustls,
+            mldsa65_seed: None,
         };
         let rl = InboundTcpListener::bind(
             "127.0.0.1:0",
@@ -17269,6 +17381,7 @@ mod tests {
             max_client_ver: Vec::new(),
             max_useless_records: xray_reality::MaxUselessRecordsSetting::Disabled,
             server_acceptor: xray_reality::ServerAcceptorSetting::Rustls,
+            mldsa65_seed: None,
         };
         let s = format!("{cfg:?}");
         assert!(!s.contains("171"), "private key bytes leaked: {s}");

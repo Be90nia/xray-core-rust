@@ -21,20 +21,22 @@ pub const X25519_KEY_LEN: usize = 32;
 /// ML-DSA-65 种子长度（Go `mldsa65.NewKeyFromSeed(*[32]byte)`）。
 pub const MLDSA65_SEED_LEN: usize = 32;
 
-/// 服务端 `mldsa65Seed` 的拒启文案（两处解析点共用：xray-core reality 入站 +
-/// splithttp reality 入站）。
+/// 服务端 `mldsa65Seed` + **rustls** acceptor 的拒启文案（两处解析点共用：
+/// xray-core reality 入站 + splithttp reality 入站；bd b62b5 能力矩阵）。
 ///
-/// 为何不能实现（bd mxxzi 复核，Go `crypto/tls` fork 专属 hack）：Go 在握手状态机内用
-/// mldsa65 变体证书并写 `ML-DSA-65(HMAC(auth, pub‖ClientHello.Raw‖ServerHello.Raw))` 到
-/// 证书保留扩展；签名输入含 ServerHello，而 rustls（`ResolvesServerCert::resolve`）与
-/// btls（`SSL_CTX` 装配期给 cert）都在 ServerHello 生成**之前**定证书 ⇒ 等价实现需改
-/// TLS 库本体（vendor 红线）。签名原语与本仓客户端验签链路均已落地，缺的只是这个时机。
-pub const MLDSA65_SEED_UNSUPPORTED: &str = "reality: mldsa65Seed is not supported by this build \
-     (ML-DSA-65 signing must cover the ServerHello bytes and land in the certificate, which \
-     neither the rustls nor the btls acceptor can do — both fix the certificate before \
-     ServerHello exists); remove mldsa65Seed to start — if your clients also set \
-     mldsa65Verify, drop it there too or they will reject this server; alternatively run the \
-     REALITY server on Go Xray";
+/// 能力矩阵（Go xtls/reality 在握手状态机内签名，G3 意见书要求按后端能力
+/// fail-visible）：
+/// - `serverAcceptor = "btls"`：**支持**——REALITY hooks 在 ServerHello 出站 捕获 + Certificate
+///   消息原位签名（`server::MldsaServerHooks`），Go 同窗口；
+/// - rustls（默认）：**拒启**——`ResolvesServerCert::resolve()` 在 ServerHello
+///   之前定证书，签名输入（含 SH 字节）不可得；接受配置却静默省略扩展会让 配了 `mldsa65Verify`
+///   的客户端全量拒连（fail-open 反面），故配置期显式拒。
+pub const MLDSA65_SEED_UNSUPPORTED: &str = "reality: mldsa65Seed requires serverAcceptor \"btls\" \
+     (ML-DSA-65 signing must cover the ServerHello bytes and land in the certificate — the \
+     default rustls acceptor fixes the certificate before ServerHello exists, while the btls \
+     acceptor signs it in-handshake via the REALITY hooks); set \"serverAcceptor\": \"btls\", \
+     or remove mldsa65Seed to start — if your clients also set mldsa65Verify, drop it there \
+     too or they will reject this server; alternatively run the REALITY server on Go Xray";
 
 /// REALITY ShortId（固定 8 字节）。
 ///
