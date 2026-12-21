@@ -14,6 +14,7 @@ use xray_common::{bitmask::Bitmask, net::destination::Destination};
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, MuxError, OPTION_DATA, OPTION_ERROR, SessionStatus},
     lanes::{Lane, LaneGate},
+    scheduler::{EnqueueReceipt, SubmitError},
     session::TransferType,
 };
 
@@ -146,7 +147,7 @@ impl MuxWriter {
         let written = frame.write_from(&self.meta_scratch);
         assert_eq!(written, self.meta_scratch.len(), "mux meta exceeds buffer writable capacity");
         let mb = MultiBuffer::from_buffer(frame);
-        match self.writer.write_frame(lane, mb).await {
+        match self.writer.write_frame(self.id, lane, mb).await {
             Ok(()) => {
                 self.followup = true;
                 Ok(())
@@ -178,6 +179,7 @@ impl MuxWriter {
         let lane = lane_for(meta.session_status(), true)?;
         let result = write_meta_with_frame(
             self.writer.as_mut(),
+            self.id,
             lane,
             meta,
             data,
@@ -249,7 +251,7 @@ impl MuxWriter {
         assert_eq!(written, self.meta_scratch.len(), "mux meta exceeds buffer writable capacity");
         let mb = MultiBuffer::from_buffer(frame);
         self.writer
-            .write_frame(lane, mb)
+            .write_frame(self.id, lane, mb)
             .await
             .map_err(|e| MuxError::Io(format!("close write: {:?}", e)))
     }
@@ -285,6 +287,7 @@ impl MuxWriter {
 /// 解析出 `meta_len too large` → 整条 carrier 静默死亡，bd txhn）。
 async fn write_meta_with_frame(
     writer: &mut dyn FrameSink,
+    session: u16,
     lane: Lane,
     meta: FrameMetadata,
     data: MultiBuffer,
@@ -315,7 +318,7 @@ async fn write_meta_with_frame(
     for buf in data.into_buffers() {
         mb.push(buf);
     }
-    writer.write_frame(lane, mb).await.map_err(|e| MuxError::Io(format!("write: {:?}", e)))
+    writer.write_frame(session, lane, mb).await.map_err(|e| MuxError::Io(format!("write: {:?}", e)))
 }
 
 // ========== 帧落盘端与车道分类 ==========
@@ -327,6 +330,7 @@ async fn write_meta_with_frame(
 pub(crate) trait FrameSink: Send {
     fn write_frame<'a>(
         &'a mut self,
+        session: u16,
         lane: Lane,
         mb: MultiBuffer,
     ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>>;
@@ -335,6 +339,7 @@ pub(crate) trait FrameSink: Send {
 impl<T: Writer> FrameSink for T {
     fn write_frame<'a>(
         &'a mut self,
+        _session: u16,
         _lane: Lane,
         mb: MultiBuffer,
     ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
@@ -377,12 +382,11 @@ impl Writer for MuxWriter {
 
 /// 共享写端适配器：多个 [`MuxWriter`] 经由它共写同一底层 writer。
 ///
-/// mux carrier 写端被 worker 的全部 session 复用（Go 中多个 `*Writer`
-/// 直接共享同一 `buf.Writer` 指针；Rust 的 `Box<dyn Writer>` 独占所有权，
-/// 经此适配器 + `Arc<tokio::sync::Mutex<..>>` 串行化共写）。
-///
-/// 车道闸门（GH #140）在抢写端之前仲裁车道：控制帧只等当前在写的那一帧，
-/// 不排在排队中的数据帧之后。
+/// mux carrier 写端被 worker 的全部 session 复用。所有帧提交给
+/// [`LaneGate`] 背后的**唯一 carrier writer 任务**（GH #140）：有界控制/数据
+/// 队列、每会话 FIFO 保序、控制优先 + burst 公平、字节预算背压、部分写
+/// 毒化与带外中止都在调度器内完成。底层 writer 槽只在 writer 任务启动时
+/// 取走一次（`take()`），此后独占持有到 Carrier 终止。
 pub(crate) struct SharedWriter {
     inner: Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
     gate: Arc<LaneGate>,
@@ -395,21 +399,35 @@ impl SharedWriter {
     ) -> Self {
         Self { inner, gate }
     }
+
+    /// 仅入队（返回入队接纳回执，不等待写完成）。测试用/指标面。
+    pub(crate) async fn enqueue_frame(
+        &mut self,
+        session: u16,
+        lane: Lane,
+        mb: MultiBuffer,
+    ) -> Result<EnqueueReceipt, SubmitError> {
+        self.gate.enqueue(&self.inner, session, lane, mb).await
+    }
 }
 
 impl FrameSink for SharedWriter {
     fn write_frame<'a>(
         &'a mut self,
+        session: u16,
         lane: Lane,
         mb: MultiBuffer,
     ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let _ticket = self.gate.acquire(lane).await;
-            let mut guard = self.inner.lock().await;
-            match guard.as_mut() {
-                Some(w) => w.write_multi_buffer(mb).await,
-                None => Err(buf_io::Error::WriteError("mux carrier writer closed".to_string())),
-            }
+            let receipt = self
+                .enqueue_frame(session, lane, mb)
+                .await
+                .map_err(|e| buf_io::Error::WriteError(e.to_string()))?;
+            receipt
+                .await_write()
+                .await
+                .map(|_written| ())
+                .map_err(|e| buf_io::Error::WriteError(e.to_string()))
         })
     }
 }
@@ -883,7 +901,7 @@ mod tests {
                 w.write(mb).await
             }));
         }
-        wait_until("三个数据帧在闸门排队", || gate.queued() == 3).await;
+        wait_until("三个数据帧在调度队列排队", || gate.pending_frames() == 3).await;
 
         let control = {
             let (shared, gate) = (Arc::clone(&shared), Arc::clone(&gate));
@@ -897,7 +915,7 @@ mod tests {
                 w.close().await
             })
         };
-        wait_until("控制帧在闸门排队", || gate.queued() == 4).await;
+        wait_until("控制帧在调度队列排队", || gate.pending_frames() == 4).await;
 
         permits.add_permits(2);
         wait_until("两帧落盘", || log.lock().unwrap().len() == 2).await;

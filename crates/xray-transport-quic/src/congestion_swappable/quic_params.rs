@@ -29,6 +29,10 @@ pub enum CcSemantics {
     SplitHttpH3,
     /// xdrive h3 语义（Go `client.go`）：None/空串/reno 保持底层缺省；仅 bbr 可装。
     XdriveH3,
+    /// masque H3 语义（Go `masque/hub.go:88-95` + `dialer.go:123-132`）：
+    /// None 兜底 BBR；`""`/`"bbr"`/`"brutal"` 均走 BBR；`force-brutal` 走 Brutal；
+    /// `reno` 保留底层缺省；其余值硬错。
+    MasqueH3,
 }
 
 /// 按 [`CcSemantics`] 把 `quicParams` 翻译并应用到 CC 槽位（全仓唯一翻译实现）。
@@ -44,7 +48,7 @@ pub fn apply_quic_params_cc(
     let Some(qp) = quic_params else {
         // splithttp：quicParams 为 nil 时兜底 BbrProfile=standard，congestion 空串
         // 走 UseBBR 分支——H3 无配置也默认 BBR（PR #5711）。xdrive：缺省保持底层 CUBIC。
-        if matches!(semantics, CcSemantics::SplitHttpH3) {
+        if matches!(semantics, CcSemantics::SplitHttpH3 | CcSemantics::MasqueH3) {
             apply_bbr(slot, Profile::Standard);
         }
         return Ok(());
@@ -71,13 +75,17 @@ pub fn apply_quic_params_cc(
             up
         },
         CcSemantics::XdriveH3 => 0,
+        CcSemantics::MasqueH3 => parse_bandwidth_bps(&qp.brutal_up)
+            .map_err(|e| CongestionError::InvalidParams(format!("quicParams brutalUp: {e}")))?,
     };
     match (semantics, qp.congestion.to_ascii_lowercase().as_str()) {
         // 两语义同臂：reno 不应用（Go 空 case 体，保留 quinn 默认 CUBIC）。
         (_, "reno") => {},
         // splithttp `""`/`"bbr"` 与 xdrive `"bbr"`：装 BBR（fallback 通道，非 hysteria
         // active）；未知 profile 硬错（Go conf "unknown bbr profile"）。
-        (CcSemantics::SplitHttpH3, "" | "bbr") | (CcSemantics::XdriveH3, "bbr") => {
+        (CcSemantics::SplitHttpH3 | CcSemantics::MasqueH3, "" | "bbr")
+        | (CcSemantics::MasqueH3, "brutal")
+        | (CcSemantics::XdriveH3, "bbr") => {
             let profile = Profile::parse(&qp.bbr_profile)
                 .map_err(|e| CongestionError::InvalidParams(format!("quicParams: {e}")))?;
             apply_bbr(slot, profile);
@@ -85,7 +93,7 @@ pub fn apply_quic_params_cc(
         // xdrive 空串：不应用（Go client.go 空 case 体）。
         (CcSemantics::XdriveH3, "") => {},
         // 仅 splithttp：Brutal 固定带宽通道。
-        (CcSemantics::SplitHttpH3, "force-brutal") => {
+        (CcSemantics::SplitHttpH3 | CcSemantics::MasqueH3, "force-brutal") => {
             if brutal_up_bps == 0 {
                 return Err(CongestionError::InvalidParams("force-brutal requires up".into()));
             }
@@ -96,6 +104,11 @@ pub fn apply_quic_params_cc(
                 "unknown congestion control: {other}, valid values: reno, bbr, brutal, force-brutal"
             )));
         },
+        (CcSemantics::MasqueH3, other) => {
+            return Err(CongestionError::InvalidParams(format!(
+                "unknown congestion control: {other}"
+            )));
+        },
         (CcSemantics::XdriveH3, other) => {
             return Err(CongestionError::InvalidParams(format!(
                 "unsupported congestion control over h3: {other}"
@@ -103,4 +116,59 @@ pub fn apply_quic_params_cc(
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qp(congestion: &str, brutal_up: &str) -> QuicParamsConfig {
+        QuicParamsConfig {
+            congestion: congestion.to_string(),
+            brutal_up: brutal_up.to_string(),
+            bbr_profile: "standard".to_string(),
+            ..QuicParamsConfig::default()
+        }
+    }
+
+    #[test]
+    fn masque_h3_none_defaults_to_bbr() {
+        let slot = HysteriaCCSlot::new();
+        apply_quic_params_cc(&slot, None, CcSemantics::MasqueH3).expect("none accepted");
+        assert!(slot.is_bbr(), "MasqueH3 None must fall back to BBR standard");
+    }
+
+    #[test]
+    fn masque_h3_bbr_branches_and_force_brutal() {
+        for congestion in ["", "bbr", "brutal"] {
+            let slot = HysteriaCCSlot::new();
+            apply_quic_params_cc(&slot, Some(&qp(congestion, "")), CcSemantics::MasqueH3)
+                .unwrap_or_else(|e| panic!("congestion {congestion:?} must apply: {e}"));
+            assert!(slot.is_bbr(), "congestion {congestion:?} must select BBR");
+        }
+
+        let slot = HysteriaCCSlot::new();
+        let err = apply_quic_params_cc(&slot, Some(&qp("force-brutal", "")), CcSemantics::MasqueH3)
+            .expect_err("force-brutal without brutalUp must fail");
+        assert!(err.to_string().contains("force-brutal requires up"), "{err}");
+
+        let slot = HysteriaCCSlot::new();
+        apply_quic_params_cc(&slot, Some(&qp("force-brutal", "100 mbps")), CcSemantics::MasqueH3)
+            .expect("force-brutal with up must apply");
+        assert!(slot.has_active(), "force-brutal must install Brutal");
+        assert!(slot.current_pacing_window().is_some(), "Brutal exposes pacing budget");
+    }
+
+    #[test]
+    fn masque_h3_reno_keeps_default_and_unknown_rejected() {
+        let slot = HysteriaCCSlot::new();
+        apply_quic_params_cc(&slot, Some(&qp("reno", "")), CcSemantics::MasqueH3)
+            .expect("reno accepted");
+        assert!(!slot.has_active() && !slot.is_bbr(), "reno keeps underlying default");
+
+        let slot = HysteriaCCSlot::new();
+        let err = apply_quic_params_cc(&slot, Some(&qp("cubic", "")), CcSemantics::MasqueH3)
+            .expect_err("unknown congestion must hard fail");
+        assert!(err.to_string().contains("unknown congestion control: cubic"), "{err}");
+    }
 }

@@ -212,16 +212,40 @@ impl PortalWorker {
             fx: fx.clone(),
         });
 
-        let hb_worker = Arc::clone(&worker);
+        // 心跳任务只持 Weak<PortalWorker>（ADR-0004 §2.2 Q4 破自引用环）：
+        // 任务住在 worker 自己的账本里，强持 owner 会让 worker 永不 drop。
+        let hb_worker = Arc::downgrade(&worker);
+        let mut done_rx = worker.client.done_rx();
         let Ok(_heartbeat) = fx.spawn(async move {
             loop {
-                if hb_worker.heartbeat().await.is_err() {
-                    break; // Go task.Periodic：Execute 出错即停
+                let Some(w) = hb_worker.upgrade() else { break };
+                let result = w.heartbeat().await;
+                drop(w);
+                match result {
+                    Ok(()) => {},
+                    // DRAIN 后 writer/reader 已按 Go 语义收口：停止心跳但保留
+                    // carrier 与既有会话（draining worker 仍由 picker 强持有，
+                    // 但不再可被选中）。
+                    Err(ReverseError::AlreadyDisposed) => break,
+                    // 心跳写失败/控制会话意外终止 = 终态：关闭 carrier 让 worker
+                    // 失活并由 picker cleanup 回收（不得只停循环留可选中 worker）。
+                    Err(_) => {
+                        if let Some(w) = hb_worker.upgrade() {
+                            w.close();
+                        }
+                        break;
+                    },
                 }
                 // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
-                tokio::time::sleep(PORTAL_HEARTBEAT_INTERVAL).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(PORTAL_HEARTBEAT_INTERVAL) => {}
+                    _ = wait_client_closed(&mut done_rx) => break,
+                }
             }
         }) else {
+            // 回滚：控制会话已装入 ClientWorker，任务未起必须关闭整个 client
+            // （Go NewPortalWorker 失败不泄漏控制会话）且不入 picker。
+            worker.close();
             return Err(ReverseError::CreateBridgeWorker("heartbeat spawn rejected".into()));
         };
 
@@ -238,6 +262,72 @@ impl PortalWorker {
 
     pub fn is_closed(&self) -> bool {
         self.client.is_closed()
+    }
+
+    /// 新工作准入谓词（GH #143）：仅 Active（未 draining/closing/closed）为真。
+    #[must_use]
+    pub fn accepts_new_work(&self) -> bool {
+        !self.is_draining() && !self.client.is_closed()
+    }
+
+    /// 生命周期终态收据（GH #143）：carrier 关闭、session 管理器收口且心跳任务
+    /// 已退出（账本在途归零）才算 Closed。
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        self.client.is_closed()
+            && self.client.session_manager().is_closed()
+            && self.fx.in_flight() == 0
+    }
+
+    /// 关闭 PortalWorker：关准入（draining）+ 关 client；幂等。
+    ///
+    /// 同步 stop 请求（ADR-0004 §2.2 Q1）；终态收据见 [`Self::is_terminal`] /
+    /// [`Self::shutdown`]。
+    pub fn close(&self) {
+        self.draining.store(true, Ordering::Release);
+        self.client.close();
+    }
+
+    /// 有界等待 worker 进入终态；超时为 incomplete close（返回 Err，不伪装成功）。
+    pub async fn shutdown(&self, timeout: Duration) -> Result<(), ReverseError> {
+        self.close();
+        let reached = tokio::time::timeout(timeout, async {
+            while !self.is_terminal() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        if reached.is_err() {
+            return Err(ReverseError::MonitorFailed(
+                "portal worker did not reach terminal state before deadline".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 权威准入事务（GH #143 §5/#139）：draining/closing/closed 一律拒绝；
+    /// 预留与状态复查原子收口，失败归还（关闭）刚预留的空会话。
+    pub async fn admit_session(
+        &self,
+    ) -> Result<Arc<xray_mux::session::Session>, xray_mux::client::DispatchRejectReason> {
+        use xray_mux::client::DispatchRejectReason::{Closed, Draining};
+        if self.is_draining() {
+            return Err(if self.client.is_closed() { Closed } else { Draining });
+        }
+        let session = self.client.admit_session().await?;
+        if self.is_draining() {
+            // DRAIN/close 在预留窗口内胜出：回收刚预留的空会话，按预提交拒绝上报。
+            session.close().await;
+            return Err(if self.client.is_closed() { Closed } else { Draining });
+        }
+        Ok(session)
+    }
+
+    /// 测试用：只置 draining（不关 client），复现「stale 候选在 DRAIN 后仍被
+    /// 拿在手里」的权威准入拒绝路径。
+    #[cfg(test)]
+    pub(crate) fn mark_draining_for_test(&self) {
+        self.draining.store(true, Ordering::Release);
     }
 
     /// 心跳一次（对应 Go `PortalWorker.heartbeat`，portal.go:268-300）。
@@ -297,6 +387,14 @@ impl crate::picker::PickerWorker for PortalWorker {
         PortalWorker::is_draining(self)
     }
 
+    fn accepts_new_work(&self) -> bool {
+        PortalWorker::accepts_new_work(self)
+    }
+
+    fn is_terminal(&self) -> bool {
+        PortalWorker::is_terminal(self)
+    }
+
     /// 活跃连接数（Go `ClientManager.ActiveConnections()` = `SessionManager.Size()`）。
     ///
     /// bd j1mv0：旧实现拿 `session_count()`（**累计**分配数）冒充活跃数——累计值
@@ -330,6 +428,9 @@ pub struct BridgeWorker {
     /// 广播，循环可能还在 `join(monitor_h)`——此刻 drop 会 abort 收尾（GH #63）。
     /// bridge 保留集据此决定何时可回收。
     frame_loop_done: Arc<AtomicBool>,
+    /// Closing 闸（GH #143）：显式 close 后拒新工作；与 ControlState::Drain
+    /// （对端协商）区分，但都使 `accepts_new_work()` 为假。
+    closing: AtomicBool,
     /// B6（bd t975）：帧循环/internal conn/inbound dispatch 唯一托管口（坑约束
     /// 5）。scope 随 Self drop 兜底 abort；帧循环靠 process_frame EOF 自终止。
     fx: ComponentScope,
@@ -402,6 +503,7 @@ impl BridgeWorker {
             timer: RwLock::new(None),
             self_ref: RwLock::new(None),
             frame_loop_done: Arc::new(AtomicBool::new(false)),
+            closing: AtomicBool::new(false),
             fx,
         });
         *me.self_ref.write() = Some(Arc::downgrade(&me));
@@ -497,6 +599,60 @@ impl BridgeWorker {
     /// 是否活跃（Go `BridgeWorker.IsActive`：state == Active && !Closed）。
     pub fn is_active(&self) -> bool {
         bridge_worker_is_active(self.state(), self.is_closed())
+    }
+
+    /// 新工作准入谓词（GH #143）：仅 Active 且未 Closing/Closed 为真。
+    #[must_use]
+    pub fn accepts_new_work(&self) -> bool {
+        !self.closing.load(Ordering::Acquire) && self.is_active()
+    }
+
+    /// 生命周期终态收据（GH #143）：carrier 关闭 + 帧循环（含 monitor join）
+    /// 结束 + 本 worker 账本在途任务归零。
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        self.is_closed() && self.frame_loop_finished() && self.fx.in_flight() == 0
+    }
+
+    /// 请求关闭（幂等 stop 请求；ADR-0004 §2.2 Q1）：置 Closing 并广播
+    /// ServerWorker done，唤醒阻塞的 carrier 帧读 + 触发 monitor 清理。
+    pub fn close(&self) {
+        if self.closing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(server) = self.server_worker() {
+            server.close();
+        }
+    }
+
+    /// 有界等待终态（close → 等帧循环/monitor/控制任务收口）；超时为
+    /// incomplete close（返回 Err），不伪装成功。
+    pub async fn shutdown(&self, timeout: Duration) -> Result<(), ReverseError> {
+        self.close();
+        let reached = tokio::time::timeout(timeout, async {
+            while !self.is_terminal() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        if reached.is_err() {
+            // 截止已过：强制 abort 本账本剩余任务（ADR-0004 drain 语义），
+            // 再如实上报 incomplete（timeout 不是成功终止）。
+            let report = self.fx.drain(Duration::from_millis(200)).await;
+            return Err(ReverseError::MonitorFailed(format!(
+                "bridge worker drain incomplete at deadline (in_flight={}, aborted_timeout={})",
+                self.fx.in_flight(),
+                report.timed_out
+            )));
+        }
+        // 终态已观测：关闭账本闸并收割（任务已终局，不应再有在途）。
+        let report = self.fx.drain(Duration::from_millis(200)).await;
+        if report.timed_out > 0 {
+            return Err(ReverseError::MonitorFailed(
+                "bridge worker scope contained in-flight tasks after terminal receipt".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// 活跃连接数（Go `BridgeWorker.Connections`）。
@@ -657,6 +813,18 @@ impl xray_mux::worker::Dispatcher for BridgeWorker {
                 xray_mux::worker::DispatchError::ConnectionFailed(e.to_string())
             })?;
         Ok(MuxLink { reader: link.reader, writer: link.writer })
+    }
+}
+
+/// 等待 `ClientWorker` 关闭广播（用于心跳任务的协作退出，不持 worker owner）。
+async fn wait_client_closed(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -947,6 +1115,32 @@ mod entity_tests {
         client.session_manager().remove(s1.id()).await;
         assert_eq!(client.session_count(), base_count + 2, "累计数不减（= 旧实现取的值）");
         assert_eq!(worker.active_connections(), base_active + 1, "活跃数必须随会话移除递减");
+    }
+
+    #[tokio::test]
+    async fn portal_worker_admission_rejected_when_draining_or_closed() {
+        use xray_mux::client::DispatchRejectReason;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = spawn_portal_topology(tx).await;
+        let before = worker.client().session_count();
+        assert!(worker.accepts_new_work());
+
+        worker.mark_draining_for_test();
+        assert!(!worker.accepts_new_work(), "draining worker is not selectable");
+        let err = match worker.admit_session().await {
+            Ok(_) => panic!("draining must reject"),
+            Err(e) => e,
+        };
+        assert_eq!(err, DispatchRejectReason::Draining);
+        assert_eq!(worker.client().session_count(), before, "reject allocates no session");
+
+        worker.close();
+        let err = match worker.admit_session().await {
+            Ok(_) => panic!("closed must reject"),
+            Err(e) => e,
+        };
+        assert_eq!(err, DispatchRejectReason::Closed);
+        assert_eq!(worker.client().session_count(), before);
     }
 
     #[tokio::test]
@@ -1245,5 +1439,35 @@ mod bridge_shutdown_cleanup_tests {
         })
         .await
         .expect("monitor cleanup must complete after frame-loop exit (GH #63)");
+    }
+
+    #[tokio::test]
+    async fn bridge_worker_close_wakes_blocked_partial_frame_read() {
+        let dispatcher = Arc::new(ShutdownDispatch {
+            carrier_writer: Mutex::new(None),
+            keepers: Mutex::new(Vec::new()),
+        });
+        let worker = BridgeWorker::new("t.example.com", "bridge-tag", dispatcher.clone())
+            .await
+            .expect("bridge worker");
+        let mut carrier = dispatcher.carrier_writer.lock().take().expect("carrier writer");
+
+        // 只写 2B 帧长度前缀的第 1 字节：帧循环卡在部分前缀读上。
+        let mut mb = MultiBuffer::new();
+        mb.merge_bytes(&[0x00]);
+        carrier.write_multi_buffer(mb).await.expect("write partial prefix");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        worker.close();
+        assert!(!worker.accepts_new_work(), "close rejects new work immediately");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !worker.is_terminal() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("close must wake partial-frame read and reach terminal receipt");
+        assert!(worker.is_closed());
+        drop(carrier);
     }
 }

@@ -64,12 +64,12 @@ fn self_signed_cert() -> (String, String, String) {
     (cert.pem(), key_pair.serialize_pem(), pin)
 }
 
-fn tls_server_settings(cert_path: &Path, key_path: &Path) -> StreamSettings {
+fn tls_server_settings_alpn(cert_path: &Path, key_path: &Path, alpn: &[&str]) -> StreamSettings {
     StreamSettings {
         protocol: "masque".into(),
         security: "tls".into(),
         security_json: Some(serde_json::json!({
-            "alpn": ["h2"],
+            "alpn": alpn,
             "certificates": [
                 {
                     "certificateFile": cert_path.display().to_string(),
@@ -81,13 +81,13 @@ fn tls_server_settings(cert_path: &Path, key_path: &Path) -> StreamSettings {
     }
 }
 
-fn tls_client_settings(pin: &str) -> StreamSettings {
+fn tls_client_settings_alpn(pin: &str, alpn: &[&str]) -> StreamSettings {
     StreamSettings {
         protocol: "masque".into(),
         security: "tls".into(),
         security_json: Some(serde_json::json!({
             "serverName": "localhost",
-            "alpn": ["h2"],
+            "alpn": alpn,
             "pinnedPeerCertSha256": pin,
         })),
         ..StreamSettings::tcp()
@@ -239,6 +239,10 @@ impl Drop for EchoServer {
 /// 起 Rust echo 服务端（hub TLS(h2) + gate（认证 + `198.18.0.x` 顺序分配）+ echo
 /// acceptor）。证书/配置自建自清（temp dir）。
 async fn start_echo_server() -> EchoServer {
+    start_echo_server_alpn(&["h2"]).await
+}
+
+async fn start_echo_server_alpn(alpn: &[&str]) -> EchoServer {
     let (cert_pem, key_pem, pin) = self_signed_cert();
     let tmp = std::env::temp_dir().join(format!("masque-echo-server-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).expect("mkdir");
@@ -280,7 +284,7 @@ async fn start_echo_server() -> EchoServer {
         })
     });
 
-    let settings = tls_server_settings(&cert_path, &key_path);
+    let settings = tls_server_settings_alpn(&cert_path, &key_path, alpn);
     let listener = hub::listen_masque(
         addr,
         &settings,
@@ -322,7 +326,7 @@ async fn echo_tunnel(conn: ServerConn, addrs: Vec<IpAddr>) {
             return;
         },
     };
-    let mut session = ConnectIpSession::server_session(stream);
+    let mut session = stream.into_session();
     let mut writer = match session.writer() {
         Ok(w) => w,
         Err(e) => {
@@ -424,7 +428,11 @@ fn udp_echo_reply(pkt: &[u8]) -> Option<Vec<u8>> {
 
 /// 拨 Rust echo 服务端隧道（establish 全链：finalmask 无 → TLS(pin) → h2 → 协商）。
 async fn dial_echo(srv: &EchoServer) -> ConnectIpSession {
-    let settings = tls_client_settings(&srv.pin);
+    dial_echo_alpn(srv, &["h2"]).await
+}
+
+async fn dial_echo_alpn(srv: &EchoServer, alpn: &[&str]) -> ConnectIpSession {
+    let settings = tls_client_settings_alpn(&srv.pin, alpn);
     let masque_cfg = xray_transport_masque::Config::from_json(Some(&serde_json::json!({
         "user": ECHO_USER,
         "pass": ECHO_PASS,
@@ -866,5 +874,290 @@ async fn rust_to_rust_dns_and_64k_roundtrip() {
 
     s1.close();
     s2.close();
+    drop(srv);
+}
+
+// ===== H3（HTTP/3 over QUIC）Go ↔ Rust 双向互操作 =====
+
+/// 方向 A-H3：Rust H3 client → Go v26.11.9 H3 server（h3-only ALPN）。
+#[tokio::test]
+#[ignore = "env 门控：需要 Go v26.11.9 二进制（MASQUE_GO_XRAY）——H3 互操作方向 A"]
+async fn go_server_dns_roundtrip_h3() {
+    for (server_alpn, client_alpn, tag) in [
+        (&["h3"][..], &["h3"][..], "h3-only"),
+        (&["h2", "h3"][..], &["h3"][..], "mixed-h3"),
+        (&["h2", "h3"][..], &["h2", "h3"][..], "mixed-mixed"),
+        (&["h2", "h3"][..], &["h2"][..], "mixed-h2"),
+    ] {
+        run_go_server_dns_roundtrip_h3(server_alpn, client_alpn, tag).await;
+    }
+}
+
+async fn run_go_server_dns_roundtrip_h3(server_alpn: &[&str], client_alpn: &[&str], tag: &str) {
+    let bin = go_binary();
+    let (cert_pem, key_pem, pin) = self_signed_cert();
+    let port = {
+        let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("udp probe");
+        let port = probe.local_addr().expect("addr").port();
+        drop(probe);
+        port
+    };
+    let tmp =
+        std::env::temp_dir().join(format!("masque-go-h3-server-{}-{tag}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let cert_path = tmp.join("cert.pem");
+    let key_path = tmp.join("key.pem");
+    std::fs::write(&cert_path, &cert_pem).expect("write cert");
+    std::fs::write(&key_path, &key_pem).expect("write key");
+    let go_config = serde_json::json!({
+        "log": { "loglevel": "debug" },
+        "inbounds": [{
+            "listen": "127.0.0.1",
+            "port": port,
+            "protocol": "masque",
+            "settings": {
+                "users": [{ "email": "t@example.com", "pass": "secret" }],
+                "address": ["198.18.0.1/15"],
+            },
+            "streamSettings": {
+                "network": "masque",
+                "security": "tls",
+                "tlsSettings": {
+                    "alpn": server_alpn,
+                    "certificates": [
+                        { "certificateFile": cert_path.display().to_string(), "keyFile": key_path.display().to_string() },
+                    ],
+                },
+            },
+        }],
+        "outbounds": [{ "protocol": "freedom" }],
+    });
+    let cfg_path = tmp.join("server.json");
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&go_config).expect("config json"))
+        .expect("write config");
+    let mut child = tokio::process::Command::new(&bin)
+        .arg("run")
+        .arg("-c")
+        .arg(&cfg_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn go xray");
+    let go_log: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    {
+        let go_log = Arc::clone(&go_log);
+        let stdout = child.stdout.take().expect("child stdout");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "测试基建日志收集任务（spawn 三分类②），随用随弃"
+        )]
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt as _;
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                go_log.lock().await.push(line);
+            }
+        });
+    }
+    let mut ready = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if go_log.lock().await.iter().any(|l| l.contains("listening UDP for MASQUE over HTTP/3")) {
+            ready = true;
+            break;
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !ready {
+        // 日志行可能延迟：进程仍存活时短等后继续（dial 失败会带日志）。
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            let log = go_log.lock().await;
+            let _ = child.kill().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!("Go H3 server exited early:\n{}", log.join("\n"));
+        }
+    }
+
+    let settings = tls_client_settings_alpn(&pin, client_alpn);
+    let masque_cfg = xray_transport_masque::Config::from_json(Some(&serde_json::json!({
+        "user": "t@example.com",
+        "pass": "secret",
+    })))
+    .expect("masque settings");
+    let dest = Destination::tcp(Address::ipv4(Ipv4Addr::LOCALHOST), Port::new(port));
+    let dialed = tokio::time::timeout(
+        Duration::from_secs(20),
+        xray_transport_masque::dialer::dial(
+            &dest,
+            &SocketOptions::default(),
+            &settings,
+            &masque_cfg,
+        ),
+    )
+    .await
+    .expect("h3 dial timeout");
+    let mut session = match dialed {
+        Ok(s) => s,
+        Err(e) => {
+            let log = go_log.lock().await;
+            println!("---- go H3 server log ({} lines) ----\n{}", log.len(), log.join("\n"));
+            let _ = child.kill().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!("Rust H3 client → Go H3 server dial failed: {e}");
+        },
+    };
+    let local4 = local_v4(&session);
+    assert_assigned_ok(local4);
+    let query_id: u16 = 0x5a01;
+    let packet = ipv4_udp(local4, 12345, Ipv4Addr::new(1, 1, 1, 1), 53, &dns_query(query_id));
+    assert!(session.send_packet(&packet).await.expect("send DNS").is_none());
+    let got = recv_dns_reply(&mut session, local4, query_id).await;
+    if got.is_none() {
+        let log = go_log.lock().await;
+        println!("---- go H3 server log ({} lines) ----\n{}", log.len(), log.join("\n"));
+    }
+    assert!(got.is_some(), "H3 Rust→Go DNS roundtrip must return the same id");
+    assert!(
+        go_log.lock().await.iter().any(|l| l.contains("assigned [")),
+        "Go H3 server log must record tunnel assignment"
+    );
+    session.close();
+    let _ = child.kill().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 方向 B-H3：Go v26.11.9 H3 client（dokodemo-door UDP）→ Rust H3 server。
+#[tokio::test]
+#[ignore = "env 门控：需要 Go v26.11.9 二进制（MASQUE_GO_XRAY）——H3 互操作方向 B"]
+async fn go_client_dns_roundtrip_via_rust_h3_server() {
+    for (server_alpn, client_alpn, tag) in [
+        (&["h3"][..], &["h3"][..], "h3-only"),
+        (&["h2", "h3"][..], &["h3"][..], "mixed-h3"),
+        (&["h2", "h3"][..], &["h2", "h3"][..], "mixed-mixed"),
+        (&["h2", "h3"][..], &["h2"][..], "mixed-h2"),
+    ] {
+        run_go_client_dns_roundtrip_via_rust_h3_server(server_alpn, client_alpn, tag).await;
+    }
+}
+
+async fn run_go_client_dns_roundtrip_via_rust_h3_server(
+    server_alpn: &[&str],
+    client_alpn: &[&str],
+    tag: &str,
+) {
+    let bin = go_binary();
+    let srv = start_echo_server_alpn(server_alpn).await;
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind probe");
+    let dokodemo_port = probe.local_addr().expect("addr").port();
+    drop(probe);
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{ECHO_USER}:{ECHO_PASS}"))
+    );
+    let go_config = serde_json::json!({
+        "log": { "loglevel": "debug" },
+        "inbounds": [{
+            "listen": "127.0.0.1",
+            "port": dokodemo_port,
+            "protocol": "dokodemo-door",
+            "settings": { "address": "1.1.1.1", "port": 53, "network": "udp" },
+        }],
+        "outbounds": [{
+            "protocol": "masque",
+            "settings": { "address": "127.0.0.1", "port": srv.port() },
+            "streamSettings": {
+                "network": "masque",
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "localhost",
+                    "alpn": client_alpn,
+                    "pinnedPeerCertSha256": srv.pin,
+                },
+                "masqueSettings": { "headers": { "Authorization": auth } },
+            },
+        }],
+    });
+    let tmp =
+        std::env::temp_dir().join(format!("masque-go-h3-client-{}-{tag}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let cfg_path = tmp.join("client.json");
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&go_config).expect("config json"))
+        .expect("write config");
+    let mut child = tokio::process::Command::new(&bin)
+        .arg("run")
+        .arg("-c")
+        .arg(&cfg_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn go xray");
+    let go_log: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    {
+        let go_log = Arc::clone(&go_log);
+        let stdout = child.stdout.take().expect("child stdout");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "测试基建日志收集任务（spawn 三分类②），随用随弃"
+        )]
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt as _;
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                go_log.lock().await.push(line);
+            }
+        });
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        let log = go_log.lock().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        panic!("Go H3 client exited early:\n{}", log.join("\n"));
+    }
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("udp bind");
+    let query_id: u16 = 0x5b02;
+    let dokodemo = SocketAddr::from((Ipv4Addr::LOCALHOST, dokodemo_port));
+    let mut buf = vec![0u8; 1500];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut got = None;
+    while got.is_none() && Instant::now() < deadline {
+        sock.send_to(&dns_query(query_id), dokodemo).await.expect("send DNS");
+        let recv_deadline = Instant::now() + Duration::from_secs(2);
+        while got.is_none() && Instant::now() < recv_deadline {
+            let (n, _) = match tokio::time::timeout(
+                Duration::from_secs(2),
+                sock.recv_from(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(x)) => x,
+                _ => break,
+            };
+            if n >= 4 {
+                let id = u16::from_be_bytes([buf[0], buf[1]]);
+                let qr = buf[2] >> 7;
+                if id == query_id && qr == 1 {
+                    got = Some(buf[..n].to_vec());
+                }
+            }
+        }
+    }
+    if got.is_none() {
+        let log = go_log.lock().await;
+        println!("---- go H3 client log ({} lines) ----\n{}", log.len(), log.join("\n"));
+    }
+    let users = srv.users().clone();
+    let assigned = srv.assigned().clone();
+    assert!(users.iter().any(|u| u == ECHO_USER), "Rust gate must authenticate Go H3 client");
+    let go_v4 = assigned.iter().find_map(|a| if let IpAddr::V4(v) = a { Some(*v) } else { None });
+    assert_assigned_ok(go_v4.expect("gate must assign v4 to Go H3 client"));
+    assert!(got.is_some(), "H3 Go→Rust DNS roundtrip must return same id");
+    let _ = child.kill().await;
+    let _ = std::fs::remove_dir_all(&tmp);
     drop(srv);
 }

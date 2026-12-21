@@ -36,7 +36,7 @@ use xray_frame::scope::ComponentScope;
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, SessionStatus},
     lanes::LaneGate,
-    session::{ClientStrategy, Session, SessionManager, TransferType},
+    session::{ClientStrategy, Session, SessionFailure, SessionManager, TransferType},
     writer::{MuxWriter, SharedWriter},
 };
 
@@ -464,8 +464,12 @@ impl ClientWorker {
     }
 
     /// 关闭 Worker。
+    ///
+    /// 同时带外中止 carrier writer 任务（GH #140）：不抢 writer 槽的锁，
+    /// 因此底层写永久 pending 时也能立即取消在途写并让泵退出。
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.lanes.abort_now();
         let _ = self.done_tx.send(true);
     }
 
@@ -742,10 +746,16 @@ impl ClientWorker {
                 if !mb.is_empty() {
                     session.add_uplink_bytes(mb.len() as u64);
                 }
-                errored = writer.write(mb).await.is_err();
+                if let Err(e) = writer.write(mb).await {
+                    session.record_failure(SessionFailure::CarrierWrite(e.to_string()));
+                    errored = true;
+                }
             },
             First::Probe => {
-                errored = writer.write(MultiBuffer::new()).await.is_err();
+                if let Err(e) = writer.write(MultiBuffer::new()).await {
+                    session.record_failure(SessionFailure::CarrierWrite(e.to_string()));
+                    errored = true;
+                }
             },
             First::Abort => {
                 // Go fetchInput（client.go:276-279）：首包前读失败（含 EOF）→
@@ -775,6 +785,11 @@ impl ClientWorker {
                     Some(Ok(mb)) => mb,
                     Some(Err(e)) => {
                         if !matches!(e, xray_buf::io::Error::Eof) {
+                            if !session.is_closed()
+                                && !matches!(e, xray_buf::io::Error::Interrupted)
+                            {
+                                session.record_failure(SessionFailure::Read(e.to_string()));
+                            }
                             writer.set_error();
                         }
                         break;
@@ -785,14 +800,18 @@ impl ClientWorker {
                     break;
                 }
                 session.add_uplink_bytes(mb.len() as u64);
-                if writer.write(mb).await.is_err() {
+                if let Err(e) = writer.write(mb).await {
+                    session.record_failure(SessionFailure::CarrierWrite(e.to_string()));
                     writer.set_error();
                     break;
                 }
             }
         }
-        // Go defer 顺序（client.go:272-273 LIFO）：End 帧先发，session 后关
-        let _ = writer.close().await;
+        // Go defer 顺序（client.go:272-273 LIFO）：End 帧先发，session 后关。
+        // End 写失败不得忽略（GH #140）：保留终结失败，不把未写出的 End 当成功。
+        if let Err(e) = writer.close().await {
+            session.record_failure(SessionFailure::EndWrite(e.to_string()));
+        }
         session.close().await;
     }
 
@@ -884,9 +903,9 @@ impl ClientWorker {
         // take 后立即 drop；裸写 `match session.output().await.take()` 会把
         // guard 活到 match 结束 = 锁又跨回 carrier 写。blocks_in_conditions 建议勿从。
         #[allow(clippy::blocks_in_conditions)]
-        let write_failed = match { session.output().await.take() } {
+        let write_failure = match { session.output().await.take() } {
             Some(mut w) => {
-                let failed = w.write_multi_buffer_impl(mb).await.is_err();
+                let failed = w.write_multi_buffer_impl(mb).await.err().map(|e| e.to_string());
                 let mut slot = session.output().await;
                 if session.is_closed() {
                     w.shutdown();
@@ -894,10 +913,12 @@ impl ClientWorker {
                 *slot = Some(w);
                 failed
             },
-            None => false,
+            None => None,
         };
-        if write_failed {
-            // 写下游失败：关闭 session，剩余数据丢弃（Go :363-367）
+        if let Some(err) = write_failure {
+            // 写下游失败：会话局部终结失败（不毒化 Carrier），关闭 session
+            // 并保留原因（Go :363-367；GH #140 错误传播）。
+            session.record_failure(SessionFailure::DestinationWrite(err));
             session.close().await;
         }
         false
@@ -933,6 +954,11 @@ impl ClientWorker {
             tokio::select! {
                 _ = wait_done(done.clone()) => {
                     self.session_manager.close().await;
+                    // GH #140：carrier 关闭先中止并 join writer 任务，再丢弃槽内
+                    // 残余 writer（任务已取走时槽为 None）；不持有槽锁跨 pending 写。
+                    self.lanes.close_and_abort().await;
+                    let _ = self.link_writer.lock().await.take();
+                    self.fx.reap();
                     return;
                 }
                 _ = ticker.tick() => {
@@ -2396,5 +2422,250 @@ mod tests {
             1,
             "12 short-lived sessions must reuse one carrier (bd 4uuo)"
         );
+    }
+
+    /// GH #140：carrier 写永久 pending 时 `ClientWorker::close` 必须带外中止
+    /// writer、释放泵与底层 link（不等待槽锁；泵退出后会话/读者被回收）。
+    #[tokio::test]
+    async fn worker_close_aborts_blocked_carrier_write_and_pump_exits() {
+        use std::sync::atomic::AtomicBool;
+
+        use xray_buf::io::Reader;
+
+        struct PendingCarrier {
+            started: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Writer for PendingCarrier {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+                self.started.store(true, Ordering::SeqCst);
+                Box::pin(std::future::pending())
+            }
+        }
+
+        impl Drop for PendingCarrier {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct DropProbeReader {
+            inner: pipe::Reader,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Reader for DropProbeReader {
+            fn read_multi_buffer(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>>
+            {
+                Reader::read_multi_buffer(&mut self.inner)
+            }
+
+            fn poll_read_multi_buffer(
+                &mut self,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<xray_buf::io::Result<MultiBuffer>> {
+                Reader::poll_read_multi_buffer(&mut self.inner, cx)
+            }
+
+            fn close(&mut self) {
+                Reader::close(&mut self.inner);
+            }
+
+            fn interrupt(&self) {
+                Reader::interrupt(&self.inner);
+            }
+
+            fn is_pipe_reader(&self) -> bool {
+                Reader::is_pipe_reader(&self.inner)
+            }
+        }
+
+        impl Drop for DropProbeReader {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let write_started = Arc::new(AtomicBool::new(false));
+        let writer_dropped = Arc::new(AtomicBool::new(false));
+        let carrier_reader_dropped = Arc::new(AtomicBool::new(false));
+        let input_reader_dropped = Arc::new(AtomicBool::new(false));
+
+        let (carrier_r, _carrier_w) = pipe::new();
+        let worker = ClientWorker::new(
+            Link {
+                reader: Box::new(DropProbeReader {
+                    inner: carrier_r,
+                    dropped: Arc::clone(&carrier_reader_dropped),
+                }),
+                writer: Box::new(PendingCarrier {
+                    started: Arc::clone(&write_started),
+                    dropped: Arc::clone(&writer_dropped),
+                }),
+            },
+            ClientStrategy::default(),
+        );
+
+        let (input_r, mut input_w) = pipe::new();
+        let (resp_r, resp_w) = pipe::new();
+        drop(resp_r);
+        let dest = Destination::new(
+            xray_common::net::address::Address::new_domain("stall.internal".to_string()),
+            xray_common::net::port::Port::new(80),
+            Network::TCP,
+        );
+        let outcome = worker
+            .dispatch(
+                &dest,
+                Link {
+                    reader: Box::new(DropProbeReader {
+                        inner: input_r,
+                        dropped: Arc::clone(&input_reader_dropped),
+                    }),
+                    writer: Box::new(resp_w),
+                },
+            )
+            .await;
+        assert!(
+            matches!(outcome, DispatchOutcome::Accepted { .. }),
+            "pipe-backed dispatch must accept immediately, got {outcome:?}"
+        );
+        input_w
+            .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(b"hello".to_vec())))
+            .await
+            .expect("feed session payload");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(write_started.load(Ordering::SeqCst) && worker.lanes.stats().in_flight) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("input pump must reach the pending carrier write");
+
+        worker.close();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(writer_dropped.load(Ordering::SeqCst)
+                && input_reader_dropped.load(Ordering::SeqCst)
+                && carrier_reader_dropped.load(Ordering::SeqCst))
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("worker close must abort pending carrier write and let input/output pumps exit");
+        assert!(worker.lanes.stats().aborted);
+        assert_eq!(worker.session_manager().active_count(), 0);
+    }
+
+    /// GH #140：客户端上行泵的 End 帧写失败必须保留为终止原因，不得
+    /// `let _ = writer.close().await` 静默忽略。
+    #[tokio::test]
+    async fn client_end_write_failure_is_retained_as_terminal_error() {
+        struct EofReader;
+
+        impl xray_buf::io::Reader for EofReader {
+            fn read_multi_buffer(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>>
+            {
+                Box::pin(async { Err(xray_buf::io::Error::Eof) })
+            }
+        }
+
+        struct EndFailWriter;
+
+        impl Writer for EndFailWriter {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+                Box::pin(async { Err(xray_buf::io::Error::WriteError("end boom".to_string())) })
+            }
+        }
+
+        let manager = SessionManager::new();
+        let session = manager.allocate(&ClientStrategy::default()).await.expect("allocate");
+        session
+            .set_input(BufferedReader::new(Box::new(EofReader)))
+            .await
+            .ok()
+            .expect("fresh session");
+        let slot: Arc<Mutex<Option<Box<dyn Writer>>>> =
+            Arc::new(Mutex::new(Some(Box::new(EndFailWriter))));
+        let dest = Destination::new(
+            xray_common::net::address::Address::new_domain("end-fail.internal".to_string()),
+            xray_common::net::port::Port::new(80),
+            Network::TCP,
+        );
+        ClientWorker::fetch_input(
+            Arc::clone(&session),
+            dest,
+            slot,
+            Arc::new(LaneGate::default()),
+            None,
+            None,
+        )
+        .await;
+        match session.failure() {
+            Some(SessionFailure::EndWrite(msg)) => {
+                assert!(msg.contains("end boom"), "End write failure must retain cause, got {msg}");
+            },
+            other => panic!("expected EndWrite terminal cause, got {other:?}"),
+        }
+    }
+
+    /// GH #140：客户端 Keep 写下游失败 = 会话局部终结失败（记录原因），
+    /// 返回 false 不让整条 carrier 退出。
+    #[tokio::test]
+    async fn client_keep_destination_write_failure_is_session_local_and_recorded() {
+        struct FailingDestination;
+
+        impl Writer for FailingDestination {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+                Box::pin(async {
+                    Err(xray_buf::io::Error::WriteError("client downstream boom".to_string()))
+                })
+            }
+        }
+
+        let worker = loop_worker(ClientStrategy::default());
+        let session = worker
+            .session_manager()
+            .allocate(&ClientStrategy::default())
+            .await
+            .expect("allocate session");
+        let sid = session.id();
+        let mut output = BufferedWriter::new(Box::new(FailingDestination));
+        output.set_buffered(false).await.expect("disable buffering");
+        session.set_output(output).await.ok().expect("fresh session");
+
+        let meta = FrameMetadata::keep_with_udp_target(
+            sid,
+            Destination::new(
+                xray_common::net::address::Address::ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+                xray_common::net::port::Port::new(53),
+                Network::UDP,
+            ),
+        );
+        let fatal = worker.handle_status_keep(&meta, Buffer::from_vec(b"payload".to_vec())).await;
+        assert!(!fatal, "session-local destination failure must not tear down carrier");
+        assert!(session.is_closed());
+        match session.failure() {
+            Some(SessionFailure::DestinationWrite(msg)) => {
+                assert!(msg.contains("client downstream boom"), "got {msg}");
+            },
+            other => panic!("expected DestinationWrite terminal cause, got {other:?}"),
+        }
+        worker.close();
     }
 }

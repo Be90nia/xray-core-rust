@@ -4,9 +4,8 @@
 //! TLS 前）** → TLS（指纹走 btls / 否则 rustls，同 splithttp/grpc 调用序）→
 //! ALPN=h2 硬校验 → [`crate::h2::connect_h2`] → `crate::connect::establish`。
 //!
-//! 硬约束（extra 条款 `MASQUE-TLS-REQUIRED` / `MASQUE-H2-ONLY`）：`security=tls`
-//! 必选；用户 ALPN 必须显式含 `h2` 且不含 `h3`——Go `hub.go:47-50` 对 ALPN 缺省
-//! 的解释是走 h3，本仓 h3 押后（规划 §7 R11/R9），缺省即 fail-visible 硬错。
+//! 硬约束 `MASQUE-TLS-REQUIRED`：`security=tls` 必选。ALPN 载具选择按 Go
+//! `usesHTTP2`：含 `h2` 且不含 `h3` → h2 路径；否则 → h3（QUIC）路径。
 //!
 //! `dial` 由聚合口 `xray_core::register::register_all_transports()` 包装成
 //! [`xray_transport::dialer::TransportDialFn`] 注册（已接：`masque dialer` 键）。
@@ -53,18 +52,7 @@ pub async fn dial(
     }
     let security_json = settings.security_json.as_ref();
 
-    // MASQUE-H2-ONLY：用户 ALPN 必须显式含 h2 且不含 h3（规划 §7 R9/R11）。
-    let alpn = security_json.and_then(|v| v.get("alpn")).and_then(|v| v.as_array());
-    let alpn_ok = alpn.is_some_and(|a| {
-        a.iter().any(|x| x.as_str() == Some("h2")) && !a.iter().any(|x| x.as_str() == Some("h3"))
-    });
-    if !alpn_ok {
-        return Err(MasqueError::Protocol(
-            "masque: tlsSettings.alpn must explicitly include \"h2\" \
-             (h3 is unsupported; Go treats a missing h2 as h3)"
-                .into(),
-        ));
-    }
+    let uses_h2 = uses_h2_alpn(security_json);
 
     let sni_owned = security_json
         .and_then(|v| v.get("serverName"))
@@ -106,6 +94,21 @@ pub async fn dial(
         Some(w) => w.client_config(&base_tls, crate::warp::pin_required(security_json))?,
         None => base_tls,
     };
+    let authority = resolve_authority(config, &sni_owned, dest.port().value());
+    let authority =
+        if warp.is_some() { crate::warp::cloudflare_authority(&authority) } else { authority };
+
+    if !uses_h2 {
+        // H3 载具（QUIC）：Go dialer h3 分支用 rustls 直连（不走 uTLS 指纹模板）。
+        if fingerprint.is_some() {
+            crate::LOG.warn("masque h3: tlsSettings.fingerprint ignored on QUIC stack");
+        }
+        let tls_h3 = (*tls_cfg).clone();
+        let session =
+            crate::h3::connect_h3(dest, sockopt, settings, config, tls_h3, &sni_owned, &authority)
+                .await?;
+        return establish(session, warp).await;
+    }
 
     // finalmask 配置解析前移到网络拨号之前（R12 fail-visible：配置含 finalmask 而
     // 不合法 → 装配期即报，不烧一次 TCP 拨号才发现；空 manager = 恒等）。
@@ -149,11 +152,19 @@ pub async fn dial(
         )));
     }
 
-    let authority = resolve_authority(config, &sni_owned, dest.port().value());
-    let authority =
-        if warp.is_some() { crate::warp::cloudflare_authority(&authority) } else { authority };
     let session = connect_h2(tls_stream, config, &authority).await?;
     establish(session, warp).await
+}
+
+/// Go `usesHTTP2`：ALPN 含 h2 且不含 h3 → h2 载具；否则（h3 / mixed / 无 h2）→ h3
+/// 载具。缺省 ALPN 与 tls config 构造器一致落 ["h2","http/1.1"]（h2 路径）。
+pub(crate) fn uses_h2_alpn(security_json: Option<&serde_json::Value>) -> bool {
+    let alpn: Vec<String> = security_json
+        .and_then(|v| v.get("alpn"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_else(|| vec!["h2".to_string(), "http/1.1".to_string()]);
+    alpn.iter().any(|v| v == "h2") && !alpn.iter().any(|v| v == "h3")
 }
 
 /// 请求 `:authority`（Go `dialer.go authority`）：config.host 优先；否则 SNI
@@ -479,26 +490,20 @@ mod tests {
         assert!(err.to_string().contains("security must be"), "{err}");
     }
 
-    /// MASQUE-H2-ONLY：ALPN 缺省 / 缺 h2 / 含 h3 均硬错（规划 §7 R9/R11）。
-    #[tokio::test]
-    async fn dial_rejects_alpn_violations() {
-        let dest = Destination::tcp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(1));
-        for (alpn_json, why) in [
-            (serde_json::json!({"serverName": "localhost"}), "missing alpn"),
-            (serde_json::json!({"serverName": "localhost", "alpn": ["http/1.1"]}), "no h2"),
-            (serde_json::json!({"serverName": "localhost", "alpn": ["h2", "h3"]}), "h3 present"),
-        ] {
-            let settings = StreamSettings {
-                protocol: "masque".into(),
-                security: "tls".into(),
-                security_json: Some(alpn_json),
-                ..StreamSettings::tcp()
-            };
-            let err = dial(&dest, &SocketOptions::default(), &settings, &test_config())
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("{why} must fail"));
-            assert!(err.to_string().contains("alpn"), "{why}: expected alpn error, got {err}");
+    /// Go `usesHTTP2` ALPN 载具选择矩阵：缺省/h2-only → h2；h3-only/mixed/缺 h2 → h3。
+    #[test]
+    fn alpn_selection_matches_go_uses_http2() {
+        let cases: [(Option<serde_json::Value>, bool); 7] = [
+            (None, true),
+            (Some(serde_json::json!({"serverName": "localhost"})), true),
+            (Some(serde_json::json!({"alpn": ["h2"]})), true),
+            (Some(serde_json::json!({"alpn": ["h2", "http/1.1"]})), true),
+            (Some(serde_json::json!({"alpn": ["h3"]})), false),
+            (Some(serde_json::json!({"alpn": ["h2", "h3"]})), false),
+            (Some(serde_json::json!({"alpn": ["http/1.1"]})), false),
+        ];
+        for (json, want) in cases {
+            assert_eq!(uses_h2_alpn(json.as_ref()), want, "json={json:?}");
         }
     }
 

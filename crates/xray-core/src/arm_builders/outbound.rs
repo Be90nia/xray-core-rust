@@ -635,24 +635,11 @@ pub(crate) fn build_masque_outbound(
     if transport_settings.protocol != "masque" {
         return Err(BuildError::from("not masque transport".to_string()));
     }
-    // 装配门 MASQUE-TLS-REQUIRED / MASQUE-H2-ONLY（extra 条款）：security=tls
-    // 必选；用户 ALPN 必须显式含 h2（Go hub.go:47-50 的 ALPN 缺省 = h3 语义，
-    // 本仓 h3 押后——缺省即 fail-visible，不静默）。
+    // 装配门 MASQUE-TLS-REQUIRED：security=tls 必选。ALPN 选择交 dialer 按 Go
+    // `usesHTTP2` 规则决定（含 h2 且不含 h3 → h2，否则 → h3）；h3-only / mixed
+    // 配置在此不再被拒绝。
     if transport_settings.security != "tls" {
         return Err(BuildError::from("masque outbound requires \"security\": \"tls\"".to_string()));
-    }
-    let alpn_ok = transport_settings
-        .security_json
-        .as_ref()
-        .and_then(|t| t.get("alpn"))
-        .and_then(|a| a.as_array())
-        .is_some_and(|list| list.iter().any(|v| v.as_str() == Some("h2")));
-    if !alpn_ok {
-        return Err(BuildError::from(
-            "masque outbound requires tlsSettings.alpn to explicitly contain \"h2\" \
-             (h3 is not implemented in this build)"
-                .to_string(),
-        ));
     }
     let sockopt = transport_settings.socket_options();
     let dial_fn = xray_proxy_masque::client::make_masque_dial_fn(

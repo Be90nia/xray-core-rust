@@ -13,10 +13,14 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use parking_lot::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use xray_buf::{io::Writer, multi::MultiBuffer};
+use xray_frame::scope::{ComponentScope, ScopeRef};
+
+use crate::scheduler::{Carrier, CarrierStats, EnqueueReceipt, SubmitError};
 
 /// 连续放行控制帧的上限：满额后让出一帧数据。
-const CONTROL_BURST: u32 = 8;
+pub(crate) const CONTROL_BURST: u32 = 8;
 
 /// 一帧的调度车道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,15 +31,33 @@ pub(crate) enum Lane {
     Data,
 }
 
-/// 车道闸门：同一时刻只放行一个持有者（单写端不变式）。
-#[derive(Clone, Default)]
+/// 车道闸门 + carrier writer 调度器（同一 carrier 的全部会话共享一份）。
+///
+/// 旧 `acquire`/`GateTicket` 保留为车道仲裁单元测试与纯仲裁语义；生产
+/// 写路径（[`crate::writer::SharedWriter`]）走 `enqueue` 进入单 writer 任务。
+#[derive(Clone)]
 pub(crate) struct LaneGate {
-    inner: Arc<GateInner>,
+    inner: Arc<LaneGateInner>,
 }
 
-#[derive(Default)]
-struct GateInner {
-    state: Mutex<GateState>,
+struct LaneGateInner {
+    arbiter: Mutex<GateState>,
+    carrier: Arc<Carrier>,
+    /// carrier 任务账本（持有强引用保活；writer 任务经 `scope_ref` 入账）。
+    scope: ComponentScope,
+    scope_ref: ScopeRef,
+}
+
+impl Default for LaneGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for LaneGateInner {
+    fn drop(&mut self) {
+        self.carrier.abort_now();
+    }
 }
 
 #[derive(Default)]
@@ -48,15 +70,71 @@ struct GateState {
 }
 
 /// 车道租约。drop 即归还车道，并立即按车道优先级放行下一个等待者。
-pub(crate) struct GateTicket(Option<Arc<GateInner>>);
+pub(crate) struct GateTicket(Option<Arc<LaneGateInner>>);
 
 impl LaneGate {
+    /// 新建一条 carrier 的闸门 + 调度器（含独立 carrier 任务账本）。
+    pub(crate) fn new() -> Self {
+        let scope = ComponentScope::new("xray_frame::mux:carrier-writer");
+        let scope_ref = scope.downgrade();
+        Self {
+            inner: Arc::new(LaneGateInner {
+                arbiter: Mutex::new(GateState::default()),
+                carrier: Arc::new(Carrier::default()),
+                scope,
+                scope_ref,
+            }),
+        }
+    }
+
+    /// 把完整编码帧提交给 carrier 的唯一 writer 任务（有界预算 + 背压）。
+    pub(crate) async fn enqueue(
+        &self,
+        slot: &Arc<AsyncMutex<Option<Box<dyn Writer>>>>,
+        session: u16,
+        lane: Lane,
+        mb: MultiBuffer,
+    ) -> Result<EnqueueReceipt, SubmitError> {
+        self.inner.carrier.enqueue(slot, &self.inner.scope_ref, session, lane, mb).await
+    }
+
+    /// 带外中止（同步，不触碰 writer 槽）：停止准入、取消在途写、拒绝排队帧。
+    pub(crate) fn abort_now(&self) {
+        self.inner.carrier.abort_now();
+    }
+
+    /// 中止并等待 writer 任务退出（Carrier 关闭的 join 面）。
+    pub(crate) async fn close_and_abort(&self) {
+        self.inner.carrier.abort_now();
+        self.inner.carrier.wait_task_done().await;
+        self.inner.scope.reap();
+    }
+
+    /// 等待 writer 任务退出（测试/停机编排用）。
+    #[allow(dead_code, reason = "停机编排/测试面等待 writer 任务退出")]
+    pub(crate) async fn wait_task_done(&self) {
+        self.inner.carrier.wait_task_done().await;
+    }
+
+    /// 当前排队帧数（不含在途）。
+    #[allow(dead_code, reason = "调度观测口：测试与指标面读取排队帧数")]
+    pub(crate) fn pending_frames(&self) -> usize {
+        self.inner.carrier.pending_frames()
+    }
+
+    /// carrier 调度观测快照。
+    #[allow(dead_code, reason = "调度观测口：测试与指标面读取 Carrier 统计")]
+    pub(crate) fn stats(&self) -> CarrierStats {
+        self.inner.carrier.stats()
+    }
+
     /// 申请车道；控制车道可越过排队中的数据帧。
+    #[allow(dead_code, reason = "旧车道仲裁单元测试仍消费 acquire/GateTicket 语义")]
     pub(crate) async fn acquire(&self, lane: Lane) -> GateTicket {
         loop {
             let inner = Arc::clone(&self.inner);
             let pending = {
-                let mut state = inner.state.lock();
+                let mut state = inner.arbiter.lock();
                 if !state.held {
                     state.held = true;
                     state.charge(lane);
@@ -81,7 +159,7 @@ impl LaneGate {
     /// 排队中的等待者数（测试断言用）。
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
-        let state = self.inner.state.lock();
+        let state = self.inner.arbiter.lock();
         state.control.len() + state.data.len()
     }
 }
@@ -90,7 +168,7 @@ impl Drop for GateTicket {
     fn drop(&mut self) {
         // None = 已解除武装（等待者取消后从队列取回的空租约），无需归还。
         let Some(inner) = self.0.take() else { return };
-        let mut state = inner.state.lock();
+        let mut state = inner.arbiter.lock();
         state.held = false;
         while let Some(lane) = state.next_lane() {
             let waiter = match lane {

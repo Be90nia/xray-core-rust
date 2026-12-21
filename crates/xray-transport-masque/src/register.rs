@@ -31,10 +31,7 @@ use xray_transport::{
     sockopt::SocketOptions,
 };
 
-use crate::{
-    connect::ConnectIpSession,
-    hub::{MasqueAuthRegistry, TunnelGate},
-};
+use crate::hub::{MasqueAuthRegistry, TunnelGate};
 
 /// transport 协议注册名（Go `TransportProtocol` 名单同款全小写；
 /// `xray_transport::dialer::protocol_settings_key` 的 `"masqueSettings"` 同源）。
@@ -137,7 +134,7 @@ impl crate::hub::TunnelAcceptor for HandlerAcceptor {
                     return;
                 },
             };
-            let mut session = ConnectIpSession::server_session(stream);
+            let mut session = stream.into_session();
             // 透传模式（bd anygg G2）：transport 形态载荷 = 协议裸字节（如 VLESS
             // 流）而非 IP 包——入站免 IP 验证（proxy 形态 server_session 不开启）。
             session.set_passthrough();

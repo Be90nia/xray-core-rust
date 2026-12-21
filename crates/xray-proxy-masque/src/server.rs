@@ -39,7 +39,7 @@ use xray_transport::{
 };
 use xray_transport_masque::{
     capsule::{AddressRequestEntry, AssignedAddress, IpPrefix, IpRoute},
-    connect::{ConnectIpSession, MIN_PACKET_SIZE, SessionWriter},
+    connect::{MIN_PACKET_SIZE, SessionWriter},
     hub::{self, GateDeny, GateGrant, RequestMeta, ServerConn, TunnelAcceptor, TunnelGate},
     pool::AddressPool,
 };
@@ -684,7 +684,7 @@ async fn process_tunnel(server: Arc<MasqueServer>, conn: ServerConn) {
             return;
         },
     };
-    let mut session = ConnectIpSession::server_session(stream);
+    let mut session = stream.into_session();
     // 地址分配 + 全路由通告（Go :305-317 AssignAddresses/AdvertiseRoute）。
     let mut writer = match session.writer() {
         Ok(w) => w,

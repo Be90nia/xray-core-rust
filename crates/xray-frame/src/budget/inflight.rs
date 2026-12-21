@@ -222,6 +222,9 @@ impl InflightBudget {
     /// shortcut (bd pnwer): CAS 占账无 FIFO barging——预算 ≤ 单块时新到者可一直
     /// 抢赢已登记等待者（后手完全饥饿由先手顺序决定）。生产比例（4MiB/512KiB=8 槽）
     /// 实测 0 等待不构成缺陷；出现 ≤1 槽预算或公平调度需求时改本方法调度语义。
+    // fetch_update 在 1.99 改名 try_update；本仓 pin nightly-2026-05-28 无 try_update，
+    // 待工具链 pin ≥1.99 后迁 try_update 并移除本豁免（bd vxts8）。
+    #[allow(deprecated)]
     fn try_take(&self, bytes: usize) -> bool {
         let Ok(prev) = self.used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             // 单块超预算永不阻塞（预算软上界，堵死 = 连接挂死）：只在本来空账

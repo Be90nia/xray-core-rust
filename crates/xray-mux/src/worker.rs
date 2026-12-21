@@ -24,7 +24,9 @@ use crate::{
     client::{Link, MUX_COOL_ADDRESS},
     frame::{FrameMetadata, MAX_METADATA_LEN, SessionStatus},
     lanes::LaneGate,
-    session::{Session, SessionManager, TransferType, XUDPManager, XudpClaim, XudpStatus},
+    session::{
+        Session, SessionFailure, SessionManager, TransferType, XUDPManager, XudpClaim, XudpStatus,
+    },
     writer::MuxWriter,
 };
 
@@ -213,6 +215,9 @@ impl ServerWorker {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        // GH #140：带外中止 carrier writer（不抢 writer 槽锁），在途写被取消、
+        // 排队回执失败；monitor done 分支随后 join 任务并释放槽内 writer。
+        self.lanes.abort_now();
         let _ = self.done_tx.send(true);
     }
 
@@ -254,6 +259,7 @@ impl ServerWorker {
         link_writer: Arc<tokio::sync::Mutex<Option<Box<dyn Writer>>>>,
     ) -> Spawned<()> {
         let session_manager = Arc::clone(&self.session_manager);
+        let lanes = Arc::clone(&self.lanes);
         let done_rx = self.done_rx.clone();
         let done_tx = self.done_tx.clone();
         let closed = Arc::clone(&self.closed);
@@ -283,7 +289,10 @@ impl ServerWorker {
                 tokio::select! {
                     _ = crate::client::wait_done(done_rx.clone()) => {
                         session_manager.close().await;
-                        link_writer.lock().await.take();
+                        // GH #140：先中止并 join 唯一 writer 任务（不与其槽锁
+                        // 竞争），再丢弃残余 writer。
+                        lanes.close_and_abort().await;
+                        let _ = link_writer.lock().await.take();
                         return;
                     }
                     _ = ticker.tick() => {
@@ -359,6 +368,7 @@ impl ServerWorker {
                 // Go server.go handleStatusNew：上游写失败走 `buf.IsWriteError` ⇒
                 // 只关该会话；目标拒收首包不是 carrier/protocol 错误，不得拆整
                 // 条 carrier（GH #66）。会话尚未入册，关掉新建 link 即回收。
+                session.record_failure(SessionFailure::DestinationWrite(e.to_string()));
                 output.shutdown();
                 session.close().await;
                 if !xray_buf::io::is_write_error(&e) {
@@ -716,7 +726,14 @@ impl ServerWorker {
             };
             let mb = match read {
                 Some(Ok(mb)) => mb,
-                Some(Err(_)) => {
+                Some(Err(e)) => {
+                    // 关闭/打断触发的 Interrupted 是预期收尾，不算终结失败
+                    //（GH #140：End 写失败必须能被保留为主因）。
+                    if !session.is_closed()
+                        && !matches!(e, xray_buf::io::Error::Eof | xray_buf::io::Error::Interrupted)
+                    {
+                        session.record_failure(SessionFailure::Read(e.to_string()));
+                    }
                     rw.set_error();
                     break;
                 },
@@ -727,12 +744,15 @@ impl ServerWorker {
             }
             let byte_count = mb.len() as u64;
             session.add_downlink_bytes(byte_count);
-            if rw.write(mb).await.is_err() {
+            if let Err(e) = rw.write(mb).await {
+                session.record_failure(SessionFailure::CarrierWrite(e.to_string()));
                 rw.set_error();
                 break;
             }
         }
-        let _ = rw.close().await;
+        if let Err(e) = rw.close().await {
+            session.record_failure(SessionFailure::EndWrite(e.to_string()));
+        }
         session.close().await;
     }
 
@@ -895,10 +915,10 @@ impl ServerWorker {
         // guard 活到 match 结束 = 锁又跨回 carrier 写（keep_write_output_lock_
         // free_while_carrier_pending 回归红）。blocks_in_conditions 建议勿从。
         #[allow(clippy::blocks_in_conditions)]
-        let write_failed = match { session.output().await.take() } {
+        let write_failure = match { session.output().await.take() } {
             Some(mut writer) => {
                 let mb = MultiBuffer::from_buffer(data);
-                let failed = writer.write_multi_buffer_impl(mb).await.is_err();
+                let failed = writer.write_multi_buffer_impl(mb).await.err().map(|e| e.to_string());
                 let mut slot = session.output().await;
                 if session.is_closed() {
                     writer.shutdown();
@@ -906,9 +926,11 @@ impl ServerWorker {
                 *slot = Some(writer);
                 failed
             },
-            None => false,
+            None => None,
         };
-        if write_failed {
+        if let Some(err) = write_failure {
+            // 目的地下游写失败 = 会话局部终结失败；不影响同 Carrier 其它会话。
+            session.record_failure(SessionFailure::DestinationWrite(err));
             warn!(
                 session = meta.session_id(),
                 "failed to write to downstream writer, closing session"
@@ -3094,6 +3116,351 @@ mod tests {
             );
             assert_eq!(worker.active_connections().await, 0, "conflict must not create a session");
             drop(held);
+        }
+    }
+
+    mod carrier_scheduler_tests {
+        use std::{
+            future::Future,
+            pin::Pin,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        use parking_lot::Mutex as SyncMutex;
+        use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+        use xray_buf::{
+            buffer::Buffer, multi::MultiBuffer, pipe, reader::BufferedReader,
+            writer::BufferedWriter,
+        };
+
+        use super::*;
+
+        type Slot = Arc<AsyncMutex<Option<Box<dyn Writer>>>>;
+
+        async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if cond() {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+
+        struct PendingCarrier {
+            started: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Writer for PendingCarrier {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+                self.started.store(true, Ordering::SeqCst);
+                Box::pin(std::future::pending())
+            }
+        }
+
+        impl Drop for PendingCarrier {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        /// GH #140：底层写永久 pending 时调用 ServerWorker::close，必须带外中止
+        /// writer、让 monitor 在限时内完成并取出/释放 carrier 槽（不抢槽锁）。
+        #[tokio::test]
+        async fn worker_close_interrupts_pending_carrier_write_and_monitor_completes() {
+            let started = Arc::new(AtomicBool::new(false));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let worker = Arc::new(ServerWorker::new(Arc::new(MockDispatcher)));
+            let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(PendingCarrier {
+                started: Arc::clone(&started),
+                dropped: Arc::clone(&dropped),
+            }))));
+            let monitor = worker.spawn_monitor(Arc::clone(&slot));
+
+            let keep_worker = Arc::clone(&worker);
+            let keep_slot = Arc::clone(&slot);
+            let keep_task = tokio::spawn(async move {
+                let meta = FrameMetadata::keep_with_udp_target(42, udp_dest());
+                keep_worker
+                    .handle_status_keep(&meta, Buffer::from_vec(b"x".to_vec()), &keep_slot)
+                    .await
+            });
+            wait_until("carrier write pending", || {
+                started.load(Ordering::SeqCst) && worker.lanes.stats().in_flight
+            })
+            .await;
+
+            worker.close();
+            tokio::time::timeout(Duration::from_secs(2), keep_task)
+                .await
+                .expect("unknown-session Keep must not hang after worker close")
+                .expect("keep task join")
+                .expect("unknown-session Keep still reports carrier protocol success");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                wait_until("monitor task completion", || monitor.is_finished()).await;
+            })
+            .await
+            .expect("monitor must complete within bounded deadline after close");
+
+            assert!(dropped.load(Ordering::SeqCst), "pending carrier writer must be dropped");
+            assert!(slot.lock().await.is_none(), "carrier writer slot must be emptied");
+            assert!(worker.lanes.stats().aborted, "carrier must be marked aborted");
+            monitor.abort();
+        }
+
+        struct AlwaysFailingOutput;
+
+        impl Writer for AlwaysFailingOutput {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+                Box::pin(async {
+                    Err(xray_buf::io::Error::WriteError("downstream boom".to_string()))
+                })
+            }
+        }
+
+        struct RecordingOutput(Arc<SyncMutex<Vec<u8>>>);
+
+        impl Writer for RecordingOutput {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+                let bytes = Arc::clone(&self.0);
+                Box::pin(async move {
+                    for buf in mb.iter() {
+                        bytes.lock().extend_from_slice(buf.bytes());
+                    }
+                    Ok(())
+                })
+            }
+        }
+
+        fn raw_keep_meta(sid: u16) -> FrameMetadata {
+            FrameMetadata::keep_with_udp_target(sid, udp_dest())
+        }
+
+        /// GH #140：Keep 写下游失败 = 该会话局部终结失败（有结构化原因，可观测），
+        /// 无关会话与同 carrier 的帧写继续可用（不毒化 Carrier）。
+        #[tokio::test]
+        async fn destination_write_failure_is_session_local_and_recorded() {
+            let worker = ServerWorker::new(Arc::new(MockDispatcher));
+
+            let session_a = Session::new(5, TransferType::Stream);
+            let mut output_a = BufferedWriter::new(Box::new(AlwaysFailingOutput));
+            output_a.set_buffered(false).await.expect("disable buffering");
+            session_a.set_output(output_a).await.ok().expect("fresh session");
+            let session_a = worker.session_manager().add(session_a).await.expect("add A");
+
+            let sink = Arc::new(SyncMutex::new(Vec::new()));
+            let session_b = Session::new(6, TransferType::Stream);
+            let mut output_b = BufferedWriter::new(Box::new(RecordingOutput(Arc::clone(&sink))));
+            output_b.set_buffered(false).await.expect("disable buffering");
+            session_b.set_output(output_b).await.ok().expect("fresh session");
+            let session_b = worker.session_manager().add(session_b).await.expect("add B");
+
+            let (carrier_r, carrier_w) = pipe::new();
+            let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(carrier_w))));
+
+            // A 写失败：会话局部关闭 + 记录 DestinationWrite，不影响 B
+            worker
+                .handle_status_keep(&raw_keep_meta(5), Buffer::from_vec(b"fail".to_vec()), &slot)
+                .await
+                .expect("destination failure is not a carrier error");
+            assert!(session_a.is_closed(), "failed destination must close only that session");
+            match session_a.failure() {
+                Some(SessionFailure::DestinationWrite(msg)) => {
+                    assert!(
+                        msg.contains("downstream boom"),
+                        "failure must retain cause, got {msg}"
+                    );
+                },
+                other => panic!("expected DestinationWrite terminal cause, got {other:?}"),
+            }
+            assert!(worker.session_manager().get(5).await.is_none());
+
+            // B 仍开放且可写
+            worker
+                .handle_status_keep(&raw_keep_meta(6), Buffer::from_vec(b"ok".to_vec()), &slot)
+                .await
+                .expect("unrelated keep");
+            assert!(!session_b.is_closed(), "unrelated session on same carrier must stay open");
+            assert!(session_b.failure().is_none());
+            assert_eq!(&sink.lock()[..], b"ok");
+
+            // Carrier 写端仍可用：未知会话 Keep 的 End 帧正常落盘
+            worker
+                .handle_status_keep(&raw_keep_meta(77), Buffer::from_vec(b"x".to_vec()), &slot)
+                .await
+                .expect("carrier remains usable");
+            let mut reader = BufferedReader::new(Box::new(carrier_r));
+            let mut head = [0u8; 2];
+            let mut off = 0;
+            while off < head.len() {
+                let n = reader.read(&mut head[off..]).await.expect("read End header");
+                assert!(n > 0, "End header must be present");
+                off += n;
+            }
+            let meta_len = u16::from_be_bytes(head) as usize;
+            let mut buf = vec![0u8; meta_len + 2];
+            buf[..2].copy_from_slice(&head);
+            let mut off = 0;
+            while off < meta_len {
+                let n = reader.read(&mut buf[2 + off..]).await.expect("read End meta");
+                assert!(n > 0, "End meta must be present");
+                off += n;
+            }
+            let (end_meta, _) = FrameMetadata::read_from_bytes(&buf).expect("parse End");
+            assert_eq!(end_meta.session_status(), SessionStatus::End);
+            assert_eq!(end_meta.session_id(), 77);
+            let stats = worker.lanes.stats();
+            assert!(!stats.poisoned, "session-local failure must not poison carrier");
+            assert_eq!(stats.written_frames, 1);
+        }
+
+        struct PendingReader;
+
+        impl Reader for PendingReader {
+            fn read_multi_buffer(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<MultiBuffer>> + Send + '_>>
+            {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        /// GH #140：服务端输出泵的 End 帧写失败必须保留为会话终结失败，
+        /// 不得 `let _ = close()` 静默吞掉。
+        #[tokio::test]
+        async fn server_end_write_failure_is_retained_as_terminal_error() {
+            let worker = ServerWorker::new(Arc::new(MockDispatcher));
+            let session = Arc::new(Session::new(9, TransferType::Stream));
+            session
+                .set_input(BufferedReader::new(Box::new(PendingReader)))
+                .await
+                .ok()
+                .expect("fresh session");
+            let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(AlwaysFailingOutput))));
+            let session_for_pump = Arc::clone(&session);
+            let lanes = Arc::clone(&worker.lanes);
+            #[allow(clippy::disallowed_methods, reason = "测试：输出泵任务句柄")]
+            let pump = tokio::spawn(async move {
+                ServerWorker::handle_session_output(session_for_pump, slot, lanes).await;
+            });
+
+            session.close().await;
+            tokio::time::timeout(Duration::from_secs(2), pump)
+                .await
+                .expect("pump must exit after session close")
+                .expect("pump join");
+            match session.failure() {
+                Some(SessionFailure::EndWrite(msg)) => {
+                    assert!(msg.contains("boom"), "End write failure must retain cause, got {msg}");
+                },
+                other => panic!("expected EndWrite terminal cause, got {other:?}"),
+            }
+        }
+
+        struct GatedCarrierWriter {
+            permits: Arc<Semaphore>,
+            statuses: Arc<SyncMutex<Vec<u8>>>,
+        }
+
+        impl Writer for GatedCarrierWriter {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = xray_buf::io::Result<()>> + Send + 'a>> {
+                let status =
+                    mb.iter().next().and_then(|buf| buf.bytes().get(4).copied()).unwrap_or(0);
+                self.statuses.lock().push(status);
+                let permits = Arc::clone(&self.permits);
+                Box::pin(async move {
+                    let permit = permits.acquire().await.expect("permit semaphore stays open");
+                    permit.forget();
+                    Ok(())
+                })
+            }
+        }
+
+        /// GH #140：#119 重绑静默点必须等旧输出泵的 End 帧**本地写回执**，
+        /// 新泵才允许在转移来的 I/O 上开始（否则旧 ID End 落在新泵之后）。
+        #[tokio::test]
+        async fn rebind_waits_for_old_end_write_receipt_before_new_pump_source() {
+            let worker = ServerWorker::new(Arc::new(MockDispatcher));
+            let session = Arc::new(Session::new(7, TransferType::Stream));
+            let (in_r, mut in_w) = pipe::new();
+            session
+                .set_input(BufferedReader::new(Box::new(in_r)))
+                .await
+                .ok()
+                .expect("fresh session");
+            in_w.write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(
+                b"payload".to_vec(),
+            )))
+            .await
+            .expect("queue session payload");
+
+            let permits = Arc::new(Semaphore::new(0));
+            let statuses = Arc::new(SyncMutex::new(Vec::new()));
+            let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(GatedCarrierWriter {
+                permits: Arc::clone(&permits),
+                statuses: Arc::clone(&statuses),
+            }))));
+            let pump_done = ServerWorker::register_output_pump(&session).await;
+            ServerWorker::spawn_session_output(
+                &session,
+                Arc::clone(&slot),
+                Arc::clone(&worker.lanes),
+                pump_done,
+            )
+            .await;
+            wait_until("output pump started Keep write", || statuses.lock().len() == 1).await;
+
+            session.close().await;
+            let wait_session = Arc::clone(&session);
+            #[allow(clippy::disallowed_methods, reason = "测试：等待旧泵退出任务")]
+            let waiter = tokio::spawn(async move {
+                wait_session.wait_output_pump_done().await;
+                true
+            });
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!waiter.is_finished(), "pump still blocked on Keep write receipt");
+
+            permits.add_permits(1);
+            wait_until("End write started", || statuses.lock().len() == 2).await;
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !waiter.is_finished(),
+                "pump_done must wait for the End frame local-write receipt"
+            );
+
+            permits.add_permits(1);
+            let exited = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("pump exits once End write receipt lands")
+                .expect("waiter join");
+            assert!(exited);
+            assert_eq!(
+                statuses.lock().clone(),
+                vec![SessionStatus::Keep.to_byte(), SessionStatus::End.to_byte()],
+                "old session emits Keep then End in order"
+            );
         }
     }
 }
