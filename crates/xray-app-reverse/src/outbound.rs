@@ -8,7 +8,10 @@
 //! - [`PortalOutbound`]：注册进 outbound manager 的 portal 出站 handler， `dispatch` = Go
 //!   `Outbound.Dispatch` → `Portal.HandleConnection`
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use xray_app_dispatcher::{DispatchHandler, default::SimpleOhm};
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
@@ -26,6 +29,64 @@ use crate::{
 /// 常规连接 dispatch 的换 worker 重试上限（Go `ClientManager.Dispatch`
 /// 的 `for i := 0; i < 16` 环，mux client.go:30-42）。
 const MAX_DISPATCH_RETRY: usize = 16;
+
+/// Portal generation 准入闸（GH #143）：close 原子关闭新工作准入，并记账
+/// 已准入调用（含已移交到 dispatch task 的 guard）直到其收口。
+pub(crate) struct PortalAdmissionGate {
+    closed: AtomicBool,
+    in_flight: AtomicUsize,
+}
+
+impl PortalAdmissionGate {
+    pub(crate) fn new() -> Self {
+        Self { closed: AtomicBool::new(false), in_flight: AtomicUsize::new(0) }
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// 原子准入：闸已关返 None；成功返回 guard（drop 记账归还）。
+    pub(crate) fn try_enter(self: &Arc<Self>) -> Option<PortalAdmissionGuard> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if self.closed.load(Ordering::Acquire) {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(PortalAdmissionGuard(Arc::clone(self)))
+    }
+
+    /// 等待已准入调用全部收口（有界；超时返 false）。
+    pub(crate) async fn wait_idle(&self, timeout: std::time::Duration) -> bool {
+        tokio::time::timeout(timeout, async {
+            while self.in_flight.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+/// 一次准入的 RAII guard：随 handle_connection / 已移交 dispatch task 存活。
+pub(crate) struct PortalAdmissionGuard(Arc<PortalAdmissionGate>);
+
+impl Drop for PortalAdmissionGuard {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Outbound handler 注册 trait。
 ///
@@ -76,6 +137,11 @@ impl StubOutboundRegistrar {
     pub fn tags(&self) -> Vec<String> {
         self.handlers.lock().iter().map(|(t, _)| t.clone()).collect()
     }
+
+    /// 取当前已注册 handler 的克隆（测试 stale handler 在 close 后仍被调用）。
+    pub fn handlers(&self) -> Vec<Arc<dyn DispatchHandler>> {
+        self.handlers.lock().iter().map(|(_, h)| Arc::clone(h)).collect()
+    }
 }
 
 impl Default for StubOutboundRegistrar {
@@ -119,6 +185,8 @@ pub struct PortalOutbound {
     /// B6（bd t975）：client dispatch 后台任务唯一托管口（坑约束 5）。scope 随
     /// Self drop 兜底 abort（RuntimePortal::close 摘除注册即回收）。
     fx: ComponentScope,
+    /// GH #143：Portal generation 准入闸（RuntimePortal 持有同一份；close 关闸）。
+    gate: Arc<PortalAdmissionGate>,
 }
 
 impl PortalOutbound {
@@ -128,7 +196,16 @@ impl PortalOutbound {
         picker: Arc<StaticMuxPicker<Arc<PortalWorker>>>,
         domain: String,
     ) -> Self {
-        Self { tag, picker, domain, fx: ComponentScope::new("xray_app_reverse::portal") }
+        Self::with_gate(tag, picker, domain, Arc::new(PortalAdmissionGate::new()))
+    }
+
+    pub(crate) fn with_gate(
+        tag: String,
+        picker: Arc<StaticMuxPicker<Arc<PortalWorker>>>,
+        domain: String,
+        gate: Arc<PortalAdmissionGate>,
+    ) -> Self {
+        Self { tag, picker, domain, fx: ComponentScope::new("xray_app_reverse::portal"), gate }
     }
 
     /// 对应 Go `Portal.HandleConnection`（portal.go:67-101）。
@@ -143,6 +220,11 @@ impl PortalOutbound {
         link: TransportLink,
         access: &xray_app_dispatcher::AccessContext,
     ) -> Result<(), ReverseError> {
+        // 每次 invocation（含 stale handler clone）先过 generation 准入闸：
+        // RuntimePortal close 关闸后直接拒绝，不创建 worker、不派发会话。
+        let Some(admission_guard) = self.gate.try_enter() else {
+            return Err(ReverseError::AlreadyDisposed);
+        };
         if is_domain(dest.address().as_domain(), &self.domain) {
             // 反向 carrier：在链路上起 mux client + portal worker
             let client = ClientWorker::new(
@@ -150,7 +232,12 @@ impl PortalOutbound {
                 ClientStrategy::default(),
             );
             let worker = PortalWorker::new(client).await?;
-            self.picker.add_worker(worker);
+            self.picker.add_worker(Arc::clone(&worker));
+            // 发布与 close 竞态：close 已关闸 ⇒ 不把该 worker 留在可选集。
+            if self.gate.is_closed() {
+                worker.close();
+                return Err(ReverseError::AlreadyDisposed);
+            }
             // Go portal.go:87-92：reader 为 pipe 时立即返回（carrier 会话由
             // ClientWorker 内部驱动，本函数无需等待）
             return Ok(());
@@ -167,34 +254,65 @@ impl PortalOutbound {
         let mux_link = MuxLink { reader: link.reader, writer: link.writer };
 
         // Go `ClientManager.Dispatch`（mux client.go:30-42）：同一 link 最多 16 次
-        // 换 worker 重选。重试落在「占位」这一步（`allocate_session` 不碰 link）；
-        // link 一旦装进会话即不可再换 worker（安装失败时两端已回收），故安装放到
-        // spawn 里做。rank 递增而非重调 `pick_available`：静态 picker 没有 Go
-        // `IncrementalWorkerPicker` 的新建/清理，重调只会拿到同一个 worker 重复
-        // 同一失败。rank 用尽（NoWorkerAvailable）即无 worker 可换，按 pick 失败上抛。
-        let mut reserved = None;
+        // 换 worker 重选。重试落在权威准入（worker 原子预留，不碰 link）；link
+        // 一旦提交进会话即不可再换 worker（安装失败时两端已回收，终态失败不重试），
+        // 故安装放到 spawn 里做。rank 递增枚举候选：静态 picker 没有 Go
+        // `IncrementalWorkerPicker` 的新建/清理，重调只会拿到同一候选。
+        // 预提交拒绝原因逐类区分：Capacity/Draining/Closed 都未消耗 link →
+        // 换下一候选；候选耗尽才返真实错误（绝不把丢 link 报成功）。
+        let mut reserved: Option<(Arc<PortalWorker>, Arc<xray_mux::session::Session>)> = None;
+        let mut last_reject = None;
+        let mut first_pick_error: Option<ReverseError> = None;
+        let mut attempts = 0usize;
         for rank in 0..MAX_DISPATCH_RETRY {
-            let worker = self.picker.pick_available_nth(rank)?;
-            if let Some(session) = worker.client().allocate_session().await {
-                reserved = Some((worker, session));
-                break;
+            if self.gate.is_closed() {
+                return Err(ReverseError::AlreadyDisposed);
+            }
+            let worker = match self.picker.pick_available_nth(rank) {
+                Ok(w) => w,
+                Err(e) => {
+                    if attempts == 0 {
+                        first_pick_error = Some(e);
+                    }
+                    break;
+                },
+            };
+            attempts += 1;
+            match worker.admit_session().await {
+                Ok(session) => {
+                    reserved = Some((worker, session));
+                    break;
+                },
+                Err(reason) => {
+                    last_reject = Some(reason);
+                },
             }
         }
         let Some((worker, session)) = reserved else {
+            if let Some(e) = first_pick_error {
+                return Err(e);
+            }
             return Err(ReverseError::PortalDispatchFailed(format!(
-                "no mux worker accepted the session after {MAX_DISPATCH_RETRY} attempts"
+                "no mux worker accepted the session after {attempts} attempt(s); last rejection: {last_reject:?}"
             )));
         };
+        // 准入守卫移交到 spawned dispatch task：RuntimePortal close_and_wait 据
+        // 此等待已提交 dispatch 收口；close 已关闸则回滚刚预留的空会话。
+        if self.gate.is_closed() {
+            session.close().await;
+            return Err(ReverseError::AlreadyDisposed);
+        }
 
         // 每连接 spawn 前先收割（bd 86i4h 阶段2）：条目不随累计连接数增长。
         let session_for_cleanup = Arc::clone(&session);
         let spawned = self.fx.spawn(async move {
+            let _admission_guard = admission_guard;
             if !worker.client().dispatch_on_session(session, &d, mux_link, None, inbound).await {
                 // 会话已分配但 link 装不进去（carrier 在占位与安装之间死亡）：
-                // 本连接只能丢弃，但必须可观测（旧实现丢弃 bool 静默丢连接）。
+                // 已提交的 link 不可重试/重放，mux 已关闭该会话；此处只留可观测终态。
                 tracing::warn!(
                     target: "xray_app_reverse",
-                    "reverse portal: mux session install failed, connection dropped"
+                    "reverse portal: mux session install failed after admission, connection dropped"
                 );
             }
         });
@@ -264,9 +382,10 @@ impl DispatchHandler for PortalOutbound {
         let picker = Arc::clone(&self.picker);
         let domain = self.domain.clone();
         let fx = self.fx.clone();
+        let gate = Arc::clone(&self.gate);
         let dest = dest.clone();
         Box::pin(async move {
-            let outbound = PortalOutbound { tag, picker, domain, fx };
+            let outbound = PortalOutbound { tag, picker, domain, fx, gate };
             if let Err(e) = outbound.handle_connection(&dest, link, &access).await {
                 tracing::info!(
                     target: "xray_app_reverse",
@@ -416,6 +535,34 @@ mod dispatch_retry_tests {
             healthy_before + 1,
             "次优 worker 应从第二次 pick 收到这条会话"
         );
+    }
+
+    #[tokio::test]
+    async fn draining_worker_rejects_admission_and_picker_never_routes_to_it() {
+        use xray_mux::client::DispatchRejectReason;
+        let (worker, before) = portal_worker(false).await;
+        worker.mark_draining_for_test();
+
+        // 权威准入拒绝（即使调用方手里还持有 stale candidate handle）。
+        let err = match worker.admit_session().await {
+            Ok(_) => panic!("draining worker must reject"),
+            Err(e) => e,
+        };
+        assert_eq!(err, DispatchRejectReason::Draining);
+        assert_eq!(worker.client().session_count(), before, "draining reject admits no session");
+
+        // Picker 只选 accepts_new_work：draining-only 不得成功派发。
+        let picker = Arc::new(StaticMuxPicker::new());
+        picker.add_worker(worker);
+        let err = outbound(picker)
+            .handle_connection(
+                &sample_dest(),
+                sample_link(),
+                &xray_app_dispatcher::AccessContext::default(),
+            )
+            .await
+            .expect_err("draining-only portal must not accept a connection");
+        assert!(matches!(err, ReverseError::NoWorkerAvailable), "got {err:?}");
     }
 
     #[tokio::test]

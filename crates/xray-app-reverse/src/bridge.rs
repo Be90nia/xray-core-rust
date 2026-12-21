@@ -125,6 +125,10 @@ pub const BRIDGE_MONITOR_INTERVAL: Duration = Duration::from_secs(2);
 /// Portal picker 清理周期（Go `portal.go:149` Interval: 30s）。
 pub const PICKER_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 
+/// RuntimeBridge / RuntimePortal 有界停机等待（monitor/worker 收口）；超时
+/// 即 incomplete close（返回 Err，不伪装终态）。
+pub const RUNTIME_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 等待停止信号（close 发 true 或 sender 被 drop/摘除）。
 async fn wait_stop(rx: &mut watch::Receiver<bool>) {
     loop {
@@ -262,17 +266,20 @@ struct BridgeWorkerPool {
     active: Vec<std::sync::Arc<BridgeWorker>>,
     /// 已摘出选择集、仍在 drain 的 worker：仅当 close 广播且帧循环跑完后回收。
     retained: Vec<std::sync::Arc<BridgeWorker>>,
+    /// 停机闸（GH #143）：close 置位后 monitor_step 不得再发布新 worker（含
+    /// 建 worker await 期间 close 胜出的竞态：新 carrier 立即关闭并入保留集）。
+    closing: bool,
 }
 
 impl BridgeWorkerPool {
-    /// 一轮清理（Go `Bridge.cleanup`）：非 active 移出选择集；已 closed 且帧
-    /// 循环结束（monitor 收尾完成）的保留项才可 drop（GH #63 收尾不可砍）。
+    /// 一轮清理（Go `Bridge.cleanup`）：非 active 移出选择集；终态收据
+    /// （closed + 帧循环结束 + 账本在途归零）出现的保留项才可 drop（GH #63/#143）。
     fn sweep(&mut self) {
         let (active, draining): (Vec<_>, Vec<_>) =
             self.active.drain(..).partition(|w| w.is_active());
         self.active = active;
         self.retained.extend(draining);
-        self.retained.retain(|w| !(w.is_closed() && w.frame_loop_finished()));
+        self.retained.retain(|w| !w.is_terminal());
     }
 
     fn len(&self) -> usize {
@@ -329,6 +336,7 @@ impl RuntimeBridge {
     }
 
     /// monitor 一轮（Go `Bridge.monitor`，bridge.go:68-91）。
+    #[cfg(test)]
     async fn monitor_step(
         dispatcher: &std::sync::Arc<dyn LinkDispatch>,
         domain: &str,
@@ -336,10 +344,32 @@ impl RuntimeBridge {
         workers: &std::sync::Arc<parking_lot::Mutex<BridgeWorkerPool>>,
         xudp_manager: Option<std::sync::Arc<xray_mux::session::XUDPManager>>,
     ) -> Result<(), ReverseError> {
+        Self::monitor_step_guarded(dispatcher, domain, tag, workers, xudp_manager, None).await
+    }
+
+    /// 带本轮 stop 信道栅栏的 monitor_step：close 后旧 monitor 即使与新
+    /// start 并发也不能把 worker 发布进 active（渠道自身已发停止）。
+    async fn monitor_step_guarded(
+        dispatcher: &std::sync::Arc<dyn LinkDispatch>,
+        domain: &str,
+        tag: &str,
+        workers: &std::sync::Arc<parking_lot::Mutex<BridgeWorkerPool>>,
+        xudp_manager: Option<std::sync::Arc<xray_mux::session::XUDPManager>>,
+        stop: Option<&watch::Receiver<bool>>,
+    ) -> Result<(), ReverseError> {
+        let stop_requested =
+            |stop: Option<&watch::Receiver<bool>>| stop.is_some_and(|rx| *rx.borrow());
         // cleanup（bridge.go:49-66）：非 active 移入保留集，不在此处销毁。
         // Go 对 Closed worker 调 Timer.SetTimeout(0)——terminate=worker.Close 已
         // 关闭，为幂等 no-op，此处等价省略。
-        workers.lock().sweep();
+        let closing = {
+            let mut pool = workers.lock();
+            pool.sweep();
+            pool.closing || stop_requested(stop)
+        };
+        if closing {
+            return Ok(());
+        }
 
         // 快照后逐个 await（parking_lot guard 不可跨 await）
         let active: Vec<std::sync::Arc<BridgeWorker>> = workers.lock().active.clone();
@@ -358,12 +388,65 @@ impl RuntimeBridge {
             )
             .await
             {
-                Ok(w) => workers.lock().active.push(w),
+                Ok(w) => {
+                    // 发布前复查停机闸（close 在 BridgeWorker::new await 期间胜出）：
+                    // 刚建的 carrier 立即关闭并进保留集，绝不发布进 active。
+                    let mut pool = workers.lock();
+                    if pool.closing || stop_requested(stop) {
+                        w.close();
+                        pool.retained.push(w);
+                    } else {
+                        pool.active.push(w);
+                    }
+                },
                 Err(e) => {
                     // Go bridge.go:83-86：LogWarning + return nil（不中断 monitor）
                     crate::error::at_warning(&e);
                 },
             }
+        }
+        Ok(())
+    }
+
+    /// 有界停机：停 monitor、关所有 worker、等终态收据（GH #143 §8）。
+    ///
+    /// 同步 [`Bridge::close`] 只是 stop 请求；本方法返回 Ok 才表示 monitor 与
+    /// 全部 owned worker 任务已收口（超时返回 Err，不伪装成功）。
+    pub async fn close_and_wait(&self) -> Result<(), ReverseError> {
+        self.close()?;
+        // 1) monitor 退出（fx 中仅 monitor 任务）；超时强制 drain 并报 incomplete。
+        let monitor_stopped = tokio::time::timeout(RUNTIME_CLOSE_TIMEOUT, async {
+            while self.fx.in_flight() != 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        if monitor_stopped.is_err() {
+            let report = self.fx.drain(Duration::from_millis(200)).await;
+            return Err(ReverseError::MonitorFailed(format!(
+                "bridge monitor did not stop before deadline (aborted_timeout={})",
+                report.timed_out
+            )));
+        }
+        // monitor 已停 ⇒ 不会再有新 worker；对快照逐关闭并等终态。
+        let workers: Vec<_> = {
+            let pool = self.workers.lock();
+            pool.active.iter().chain(pool.retained.iter()).cloned().collect()
+        };
+        for w in &workers {
+            w.close();
+        }
+        for w in &workers {
+            w.shutdown(RUNTIME_CLOSE_TIMEOUT).await?;
+        }
+        // 收割终态 worker（sweep 只摘除 is_terminal）。
+        self.workers.lock().sweep();
+        // 关闭 monitor 账本闸并收割已完成条目。
+        let report = self.fx.drain(Duration::from_millis(200)).await;
+        if report.timed_out > 0 {
+            return Err(ReverseError::MonitorFailed(
+                "bridge monitor scope had in-flight tasks after stop receipt".into(),
+            ));
         }
         Ok(())
     }
@@ -375,6 +458,7 @@ impl Bridge for RuntimeBridge {
         if guard.is_some() {
             return Ok(()); // monitor 已在跑
         }
+        self.workers.lock().closing = false;
         let (stop_tx, mut stop_rx) = watch::channel(false);
         *guard = Some(stop_tx);
         drop(guard);
@@ -386,9 +470,16 @@ impl Bridge for RuntimeBridge {
         let spawned = self.fx.spawn(async move {
             loop {
                 // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
-                if Self::monitor_step(&dispatcher, &domain, &tag, &workers, xudp_manager.clone())
-                    .await
-                    .is_err()
+                if Self::monitor_step_guarded(
+                    &dispatcher,
+                    &domain,
+                    &tag,
+                    &workers,
+                    xudp_manager.clone(),
+                    Some(&stop_rx),
+                )
+                .await
+                .is_err()
                 {
                     break;
                 }
@@ -406,9 +497,19 @@ impl Bridge for RuntimeBridge {
     }
 
     fn close(&self) -> Result<(), ReverseError> {
-        // Go `Bridge.Close` = monitorTask.Close()（worker 交由各自 timer 收尾）
+        // stop 请求（ADR-0004 §2.2 Q1）：先关停机闸（monitor 不再发布新 worker），
+        // 再停 monitor，并向所有仍被本 runtime 强持有的 worker 发 close。
+        // 终态收据由 `close_and_wait` 等待。
+        let workers = {
+            let mut pool = self.workers.lock();
+            pool.closing = true;
+            pool.active.iter().chain(pool.retained.iter()).cloned().collect::<Vec<_>>()
+        };
         if let Some(tx) = self.stop_tx.lock().take() {
             let _ = tx.send(true);
+        }
+        for w in workers {
+            w.close();
         }
         Ok(())
     }
@@ -437,14 +538,25 @@ impl Bridge for RuntimeBridge {
 /// - `Start`：`ohm.AddHandler(tag, &Outbound{...})`；`Close`：RemoveHandler
 /// - `HandleConnection`（经 [`crate::outbound::PortalOutbound`]）：目标域命中 → 建
 ///   ClientWorker+PortalWorker；否则 picker 选 worker dispatch
+#[derive(Default)]
+struct PortalLifecycle {
+    /// 本代 handler 是否已注册进 registrar（close 幂等依据；同 tag 重注册
+    /// 由 generation 生命周期串行化，close 只摘本代注册）。
+    registered: bool,
+    /// picker 清理循环停止信号：`Some` = 循环在跑；GH #77 要求同步 close 不
+    /// 发停止信号（cleanup 寿命随 RuntimePortal，直到 close_and_wait/drop）。
+    cleanup: Option<watch::Sender<bool>>,
+    /// 当前注册代的准入闸（每次 start 新建；旧代 stale handler 持旧闭闸）。
+    gate: Option<std::sync::Arc<crate::outbound::PortalAdmissionGate>>,
+}
+
 pub struct RuntimePortal {
     registrar: std::sync::Arc<dyn crate::outbound::OutboundRegistrar>,
     tag: String,
     domain: String,
     picker: std::sync::Arc<StaticMuxPicker<std::sync::Arc<PortalWorker>>>,
-    /// picker 清理循环在跑标记兼停止信号：`Some` = 循环在跑；sender 只随 Self
-    /// drop 摘除（GH #77：`close` 不发停止信号）。
-    stop_tx: parking_lot::Mutex<Option<watch::Sender<bool>>>,
+    /// start/close 串行化的单一 owner 状态（注册身份 + cleanup 信号 + 准入闸）。
+    lifecycle: parking_lot::Mutex<PortalLifecycle>,
     /// B6（bd t975）：picker cleanup 循环唯一托管口（坑约束 5）。scope 随 Self
     /// drop 兜底 abort；协作停机仍走 stop_rx。
     fx: ComponentScope,
@@ -462,61 +574,134 @@ impl RuntimePortal {
             tag: config.tag.clone(),
             domain: config.domain.clone(),
             picker: std::sync::Arc::new(StaticMuxPicker::new()),
-            stop_tx: parking_lot::Mutex::new(None),
-            fx: ComponentScope::new("xray_app_reverse::bridge"),
+            lifecycle: parking_lot::Mutex::new(PortalLifecycle::default()),
+            fx: ComponentScope::new("xray_app_reverse::portal"),
         })
     }
 
     pub fn picker(&self) -> &std::sync::Arc<StaticMuxPicker<std::sync::Arc<PortalWorker>>> {
         &self.picker
     }
+
+    /// 有界停机：关闸 + 注销 + 关全部 owned worker + 等 gate/dispatch task 与
+    /// worker 终态收据 + 停并 join cleanup 循环（GH #143 §8）。
+    pub async fn close_and_wait(&self) -> Result<(), ReverseError> {
+        self.close()?;
+        let gate = self.lifecycle.lock().gate.clone();
+        if let Some(gate) = gate {
+            if !gate.wait_idle(RUNTIME_CLOSE_TIMEOUT).await {
+                return Err(ReverseError::MonitorFailed(format!(
+                    "portal admission did not drain before deadline (in_flight={})",
+                    gate.in_flight()
+                )));
+            }
+        }
+        // 已准入的普通 dispatch / 新建 carrier worker 一律关闭并等终态。
+        let workers = self.picker.workers_snapshot();
+        for w in &workers {
+            w.close();
+        }
+        let drained = tokio::time::timeout(RUNTIME_CLOSE_TIMEOUT, async {
+            for w in &workers {
+                w.shutdown(RUNTIME_CLOSE_TIMEOUT).await?;
+            }
+            Ok::<(), ReverseError>(())
+        })
+        .await;
+        match drained {
+            Ok(Ok(())) => {},
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(ReverseError::MonitorFailed(
+                    "portal workers did not reach terminal state before deadline".into(),
+                ));
+            },
+        }
+        // 终态 worker 摘出所有权存储（sweep 只摘 terminal）。
+        self.picker.cleanup();
+        // 停 cleanup 循环并等它协作退出，再 drain 账本收口。
+        let stop = self.lifecycle.lock().cleanup.take();
+        if let Some(tx) = stop {
+            let _ = tx.send(true);
+        }
+        let report = self.fx.drain(RUNTIME_CLOSE_TIMEOUT).await;
+        if report.timed_out > 0 {
+            return Err(ReverseError::MonitorFailed(
+                "portal cleanup did not drain before deadline".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Portal for RuntimePortal {
     fn start(&self) -> Result<(), ReverseError> {
-        // Go portal.go:56-61：Start = AddHandler，先于「cleanup 循环已在跑」判定——
-        // close 不停 cleanup（见下），close→start 靠这一步重挂 handler。
+        let mut st = self.lifecycle.lock();
+        if st.registered {
+            return Ok(());
+        }
+        // 每代独立准入闸：旧代 stale handler 持旧闸（close 后恒闭），不可能
+        // 在新代重新打开或把 worker 发布进新代。
+        let gate = std::sync::Arc::new(crate::outbound::PortalAdmissionGate::new());
         self.registrar.add_handler(
             &self.tag,
-            std::sync::Arc::new(crate::outbound::PortalOutbound::new(
+            std::sync::Arc::new(crate::outbound::PortalOutbound::with_gate(
                 self.tag.clone(),
                 std::sync::Arc::clone(&self.picker),
                 self.domain.clone(),
+                std::sync::Arc::clone(&gate),
             )),
         )?;
-        // picker 30s cleanup（portal.go:145-152）：Go 侧随 NewStaticMuxPicker 起一次
-        let mut guard = self.stop_tx.lock();
-        if guard.is_some() {
-            return Ok(()); // cleanup 循环已在跑
-        }
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-        *guard = Some(stop_tx);
-        drop(guard);
-        let picker = std::sync::Arc::clone(&self.picker);
-        let spawned = self.fx.spawn(async move {
-            loop {
-                // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
-                picker.cleanup();
-                tokio::select! {
-                    _ = tokio::time::sleep(PICKER_CLEANUP_INTERVAL) => {}
-                    _ = wait_stop(&mut stop_rx) => break,
+        st.gate = Some(gate);
+        st.registered = true;
+        // picker 30s cleanup（portal.go:145-152）：Go 侧随 NewStaticMuxPicker 起一次；
+        // cleanup 寿命 = RuntimePortal（GH #77：同步 close 不停它）。
+        if st.cleanup.is_none() {
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let picker = std::sync::Arc::clone(&self.picker);
+            let spawned = self.fx.spawn(async move {
+                loop {
+                    // Go task.Periodic.Start 同步首执行：先跑再排下一个间隔
+                    picker.cleanup();
+                    tokio::select! {
+                        _ = tokio::time::sleep(PICKER_CLEANUP_INTERVAL) => {}
+                        _ = wait_stop(&mut stop_rx) => break,
+                    }
                 }
+            });
+            if spawned.is_err() {
+                st.registered = false;
+                st.gate = None;
+                let _ = self.registrar.remove_handler(&self.tag);
+                return Err(ReverseError::MonitorFailed("portal cleanup spawn rejected".into()));
             }
-        });
-        if spawned.is_err() {
-            *self.stop_tx.lock() = None;
-            let _ = self.registrar.remove_handler(&self.tag);
-            return Err(ReverseError::MonitorFailed("portal cleanup spawn rejected".into()));
+            st.cleanup = Some(stop_tx);
         }
         Ok(())
     }
 
     fn close(&self) -> Result<(), ReverseError> {
-        // Go portal.go:65-67：Close 只 RemoveHandler，picker cleanup 照跑（Go 侧
-        // 该 Periodic 无处 Close）。旧实现在此停掉 cleanup ⇒ close 之后才 closed
-        // 的 worker 永久留在 picker（GH #77）。cleanup 寿命 = 本对象：sender 随
-        // Self drop 摘除即协作退出，scope drop 兜底 abort。
-        self.registrar.remove_handler(&self.tag)
+        // GH #143 §8：先关准入闸（stale handler clone 立即被拒），再注销本代
+        // 注册（幂等：未注册/已注销不报错，失败保留注册态可重试），最后向全部
+        // owned worker 发 draining/close 信号；强引用留在 picker 直到终态。
+        // picker cleanup 不停（GH #77），终态由 cleanup/close_and_wait 摘除。
+        let mut st = self.lifecycle.lock();
+        if let Some(gate) = &st.gate {
+            gate.close();
+        }
+        if !st.registered {
+            return Ok(());
+        }
+        st.registered = false;
+        if let Err(e) = self.registrar.remove_handler(&self.tag) {
+            st.registered = true;
+            return Err(e);
+        }
+        drop(st);
+        for w in self.picker.workers_snapshot() {
+            w.close();
+        }
+        Ok(())
     }
 
     fn tag(&self) -> &str {
@@ -540,6 +725,14 @@ impl crate::picker::PickerWorker for std::sync::Arc<PortalWorker> {
 
     fn is_draining(&self) -> bool {
         (**self).is_draining()
+    }
+
+    fn accepts_new_work(&self) -> bool {
+        (**self).accepts_new_work()
+    }
+
+    fn is_terminal(&self) -> bool {
+        (**self).is_terminal()
     }
 
     fn active_connections(&self) -> u32 {
@@ -786,8 +979,8 @@ mod drain_retention_tests {
         {
             let w = std::sync::Arc::downgrade(&weak.upgrade().expect("still alive"));
             wait_until(
-                || w.upgrade().is_some_and(|w| w.is_closed() && w.frame_loop_finished()),
-                "frame loop and monitor cleanup finish",
+                || w.upgrade().is_some_and(|w| w.is_terminal()),
+                "frame loop, monitor cleanup and owned tasks finish",
             )
             .await;
         }
@@ -1017,5 +1210,198 @@ mod periodic_lifecycle_tests {
         let scope = portal.fx.downgrade();
         drop(portal);
         assert!(scope.spawn(async {}).is_err(), "cleanup loop lifetime = portal object");
+    }
+
+    #[tokio::test]
+    async fn portal_close_before_start_and_repeated_close_are_idempotent() {
+        let registrar = Arc::new(StubOutboundRegistrar::new());
+        let portal = RuntimePortal::new(&portal_config(), registrar.clone()).expect("portal");
+        portal.close().expect("close before start is safe");
+        portal.close().expect("repeated close before start is safe");
+        assert_eq!(registrar.count(), 0);
+
+        portal.start().expect("start");
+        assert_eq!(registrar.count(), 1);
+        portal.start().expect("repeated start is idempotent");
+        assert_eq!(registrar.count(), 1, "must not double-register");
+
+        portal.close().expect("close");
+        assert_eq!(registrar.count(), 0);
+        portal.close().expect("repeated close is idempotent");
+        assert_eq!(registrar.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn portal_stale_handler_is_rejected_after_close_and_restart() {
+        use xray_common::net::{address::Address, network::Network, port::Port};
+
+        let registrar = Arc::new(StubOutboundRegistrar::new());
+        let portal = RuntimePortal::new(&portal_config(), registrar.clone()).expect("portal");
+        portal.start().expect("start");
+        let stale = registrar.handlers().remove(0);
+        portal.close().expect("close");
+
+        // portal 目标域 = reverse-carrier 分支：若闸未拦，会建 ClientWorker+PortalWorker
+        // 并发布进 picker；close 后 stale Arc 必须直接被拒、picker 仍空。
+        let dest = Destination::new(
+            Address::new_domain(portal_config().domain),
+            Port::new(0),
+            Network::TCP,
+        );
+        let access = xray_app_dispatcher::AccessContext::default();
+        let (r, w) = pipe::new();
+        stale
+            .dispatch_with_access(
+                &dest,
+                xray_transport::link::Link::new(Box::new(r), Box::new(w)),
+                access.clone(),
+            )
+            .await;
+        assert_eq!(portal.picker().len(), 0, "stale handler must not create worker after close");
+
+        portal.start().expect("restart opens a new generation gate");
+        let (r, w) = pipe::new();
+        stale
+            .dispatch_with_access(
+                &dest,
+                xray_transport::link::Link::new(Box::new(r), Box::new(w)),
+                access,
+            )
+            .await;
+        assert_eq!(portal.picker().len(), 0, "old-generation gate stays closed after restart");
+    }
+
+    #[tokio::test]
+    async fn portal_close_and_wait_retires_workers_and_cleanup_task() {
+        let registrar = Arc::new(StubOutboundRegistrar::new());
+        let portal = RuntimePortal::new(&portal_config(), registrar.clone()).expect("portal");
+        portal.start().expect("start");
+        let (worker, _client) = portal_worker().await;
+        portal.picker().add_worker(worker);
+        assert_eq!(portal.fx.in_flight(), 1, "cleanup loop owned while running");
+
+        tokio::time::timeout(RUNTIME_CLOSE_TIMEOUT, portal.close_and_wait())
+            .await
+            .expect("close_and_wait timeout")
+            .expect("close_and_wait");
+        assert_eq!(registrar.count(), 0, "handler unregistered");
+        assert_eq!(portal.picker().len(), 0, "terminal worker evicted");
+        assert_eq!(portal.fx.in_flight(), 0, "cleanup task joined");
+        portal.close().expect("close after close_and_wait is idempotent");
+    }
+
+    /// 一条永不 EOF 的 carrier（携带 pipe 读写端）：用于验证停机收口。
+    struct HoldingDispatch;
+
+    #[async_trait::async_trait]
+    impl LinkDispatch for HoldingDispatch {
+        async fn dispatch(
+            &self,
+            _dest: &Destination,
+            _inbound_tag: Option<&str>,
+        ) -> Result<xray_transport::link::Link, ReverseError> {
+            let (r, w) = pipe::new();
+            Ok(xray_transport::link::Link::new(Box::new(r), Box::new(w)))
+        }
+
+        async fn dispatch_link(
+            &self,
+            _dest: &Destination,
+            _link: xray_transport::link::Link,
+            _inbound_tag: Option<&str>,
+        ) -> Result<(), ReverseError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_close_and_wait_joins_monitor_and_workers() {
+        let bridge = RuntimeBridge::new(
+            &BridgeConfig { tag: "bridge-tag".into(), domain: "t.example.com".into() },
+            Arc::new(HoldingDispatch),
+        )
+        .expect("bridge");
+        bridge.start().expect("start");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.worker_count() != 1 || bridge.fx.in_flight() == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("monitor creates one worker and stays owned");
+
+        tokio::time::timeout(RUNTIME_CLOSE_TIMEOUT, bridge.close_and_wait())
+            .await
+            .expect("close_and_wait timeout")
+            .expect("close_and_wait");
+        assert_eq!(bridge.worker_count(), 0, "all retired workers swept");
+        assert_eq!(bridge.fx.in_flight(), 0, "monitor task joined");
+        assert!(bridge.workers.lock().closing, "closing fence set");
+        assert_eq!(bridge.worker_count(), 0);
+    }
+
+    /// monitor_step 在 `BridgeWorker::new` 内 await dispatcher 时 close 胜出：
+    /// 新 carrier 必须立即关闭并入保留集，不得发布进 active 选择集。
+    struct GatedDispatch {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Arc<tokio::sync::Notify>,
+        dialed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl LinkDispatch for GatedDispatch {
+        async fn dispatch(
+            &self,
+            _dest: &Destination,
+            _inbound_tag: Option<&str>,
+        ) -> Result<xray_transport::link::Link, ReverseError> {
+            self.dialed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.started.send(());
+            self.release.notified().await;
+            let (r, w) = pipe::new();
+            Ok(xray_transport::link::Link::new(Box::new(r), Box::new(w)))
+        }
+
+        async fn dispatch_link(
+            &self,
+            _dest: &Destination,
+            _link: xray_transport::link::Link,
+            _inbound_tag: Option<&str>,
+        ) -> Result<(), ReverseError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_close_racing_worker_creation_never_publishes_worker() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let dialed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bridge = RuntimeBridge::new(
+            &BridgeConfig { tag: "bridge-tag".into(), domain: "t.example.com".into() },
+            Arc::new(GatedDispatch {
+                started: started_tx,
+                release: Arc::clone(&release),
+                dialed: Arc::clone(&dialed),
+            }),
+        )
+        .expect("bridge");
+        bridge.start().expect("start");
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("dispatcher entered")
+            .expect("started signal");
+
+        bridge.close().expect("close while monitor_step awaits dispatch");
+        assert_eq!(bridge.worker_count(), 0, "no worker published while creation in flight");
+        release.notify_one();
+        tokio::time::timeout(RUNTIME_CLOSE_TIMEOUT, bridge.close_and_wait())
+            .await
+            .expect("close_and_wait timeout")
+            .expect("close_and_wait");
+        assert_eq!(dialed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let pool = bridge.workers.lock();
+        assert!(pool.active.is_empty(), "late-created worker must never enter active set");
+        assert!(pool.retained.is_empty(), "retired worker terminal and swept");
     }
 }
