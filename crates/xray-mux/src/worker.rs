@@ -289,9 +289,11 @@ impl ServerWorker {
                 tokio::select! {
                     _ = crate::client::wait_done(done_rx.clone()) => {
                         session_manager.close().await;
-                        // GH #140：先中止并 join 唯一 writer 任务（不与其槽锁
-                        // 竞争），再丢弃残余 writer。
-                        lanes.close_and_abort().await;
+                        // GH #140 残余 4：停机链先关准入再排空（ADR-0004 close_gate
+                        // → drain 三档）；排空限时 join 唯一 writer 任务（join 结果
+                        // 随报告落日志），超时升级取消档，不与其槽锁竞争；随后丢弃
+                        // 残余 writer。
+                        lanes.close_and_drain(crate::lanes::CARRIER_DRAIN_TIMEOUT).await;
                         let _ = link_writer.lock().await.take();
                         return;
                     }
@@ -708,7 +710,9 @@ impl ServerWorker {
             session.id(),
             Box::new(crate::writer::SharedWriter::new(Arc::clone(&link_writer), lanes)),
             session.transfer_type(),
-        );
+        )
+        // GH #140 残余 3：注册身份随帧进调度键（wire id + token）。
+        .with_registration(session.registration_token());
         let done = session.done_receiver();
         loop {
             // huk7：guard 作用域收窄到读分支（仿 client.rs fetch_input first 块）

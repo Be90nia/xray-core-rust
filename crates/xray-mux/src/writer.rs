@@ -14,8 +14,8 @@ use xray_common::{bitmask::Bitmask, net::destination::Destination};
 use crate::{
     frame::{FrameMetadata, MAX_METADATA_LEN, MuxError, OPTION_DATA, OPTION_ERROR, SessionStatus},
     lanes::{Lane, LaneGate},
-    scheduler::{EnqueueReceipt, SubmitError},
-    session::TransferType,
+    scheduler::{EnqueueReceipt, SessionKey, SubmitError},
+    session::{RegistrationToken, TransferType},
 };
 
 /// 流式传输分块大小 (8KB)
@@ -43,6 +43,9 @@ pub struct MuxWriter {
     /// writer.go:23）。New 帧写出 source/local（Go frame.go:87-99），与
     /// GlobalID 互斥（frame.go:100 else 分支）。txno④ portal 写侧消费。
     inbound: Option<(Destination, Destination)>,
+    /// 注册身份（GH #140 残余 3）：随帧进调度键（wire id + token），杜绝将来
+    /// wire id 复用时的调度撞键。缺省 `UNREGISTERED`（无注册面的回帧）。
+    registration: RegistrationToken,
     /// meta 序列化 scratch（clear + 复用容量，免每帧 `Vec` 堆分配）。
     meta_scratch: Vec<u8>,
 }
@@ -69,8 +72,22 @@ impl MuxWriter {
             transfer_type,
             global_id,
             inbound: None,
+            registration: RegistrationToken::UNREGISTERED,
             meta_scratch: Vec::with_capacity(MAX_METADATA_LEN + 2),
         }
+    }
+
+    /// 绑定会话注册身份（GH #140 残余 3）：生产泵创建 writer 时从 `Session`
+    /// 带入；缺省 `UNREGISTERED`（对端未知会话的 End 回帧等无注册面）。
+    #[must_use]
+    pub(crate) fn with_registration(mut self, token: RegistrationToken) -> Self {
+        self.registration = token;
+        self
+    }
+
+    /// 本 writer 的调度键（wire id + 注册身份）。
+    fn schedule_key(&self) -> SessionKey {
+        SessionKey::new(self.id, self.registration)
     }
 
     /// 携带 Reverse-mux 入站 source/local（Go `NewWriter(..., inbound)` 的
@@ -97,6 +114,7 @@ impl MuxWriter {
             transfer_type,
             global_id: None,
             inbound: None,
+            registration: RegistrationToken::UNREGISTERED,
             meta_scratch: Vec::with_capacity(MAX_METADATA_LEN + 2),
         }
     }
@@ -147,7 +165,7 @@ impl MuxWriter {
         let written = frame.write_from(&self.meta_scratch);
         assert_eq!(written, self.meta_scratch.len(), "mux meta exceeds buffer writable capacity");
         let mb = MultiBuffer::from_buffer(frame);
-        match self.writer.write_frame(self.id, lane, mb).await {
+        match self.writer.write_frame(self.schedule_key(), lane, mb).await {
             Ok(()) => {
                 self.followup = true;
                 Ok(())
@@ -177,9 +195,11 @@ impl MuxWriter {
         let mut meta = self.next_frame_meta(target.as_ref());
         meta.set_option(OPTION_DATA);
         let lane = lane_for(meta.session_status(), true)?;
+        // 先取键再借写端：schedule_key 借 &self，与 writer 可变借用不相交。
+        let key = self.schedule_key();
         let result = write_meta_with_frame(
             self.writer.as_mut(),
-            self.id,
+            key,
             lane,
             meta,
             data,
@@ -251,7 +271,7 @@ impl MuxWriter {
         assert_eq!(written, self.meta_scratch.len(), "mux meta exceeds buffer writable capacity");
         let mb = MultiBuffer::from_buffer(frame);
         self.writer
-            .write_frame(self.id, lane, mb)
+            .write_frame(self.schedule_key(), lane, mb)
             .await
             .map_err(|e| MuxError::Io(format!("close write: {:?}", e)))
     }
@@ -287,7 +307,7 @@ impl MuxWriter {
 /// 解析出 `meta_len too large` → 整条 carrier 静默死亡，bd txhn）。
 async fn write_meta_with_frame(
     writer: &mut dyn FrameSink,
-    session: u16,
+    key: SessionKey,
     lane: Lane,
     meta: FrameMetadata,
     data: MultiBuffer,
@@ -318,7 +338,7 @@ async fn write_meta_with_frame(
     for buf in data.into_buffers() {
         mb.push(buf);
     }
-    writer.write_frame(session, lane, mb).await.map_err(|e| MuxError::Io(format!("write: {:?}", e)))
+    writer.write_frame(key, lane, mb).await.map_err(|e| MuxError::Io(format!("write: {:?}", e)))
 }
 
 // ========== 帧落盘端与车道分类 ==========
@@ -328,9 +348,11 @@ async fn write_meta_with_frame(
 /// 普通 [`Writer`]（测试替身、独占写端）走默认实现——它只有一条车道；控制/数据
 /// 的仲裁只属于被多会话共享的 carrier 写端。
 pub(crate) trait FrameSink: Send {
+    /// `key` = 调度键（wire id + 注册身份，GH #140 残余 3）：共享 carrier 写端
+    /// 时供调度器区分会话身份；独占写端实现可忽略。
     fn write_frame<'a>(
         &'a mut self,
-        session: u16,
+        key: SessionKey,
         lane: Lane,
         mb: MultiBuffer,
     ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>>;
@@ -339,7 +361,7 @@ pub(crate) trait FrameSink: Send {
 impl<T: Writer> FrameSink for T {
     fn write_frame<'a>(
         &'a mut self,
-        _session: u16,
+        _key: SessionKey,
         _lane: Lane,
         mb: MultiBuffer,
     ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
@@ -403,24 +425,24 @@ impl SharedWriter {
     /// 仅入队（返回入队接纳回执，不等待写完成）。测试用/指标面。
     pub(crate) async fn enqueue_frame(
         &mut self,
-        session: u16,
+        key: SessionKey,
         lane: Lane,
         mb: MultiBuffer,
     ) -> Result<EnqueueReceipt, SubmitError> {
-        self.gate.enqueue(&self.inner, session, lane, mb).await
+        self.gate.enqueue(&self.inner, key, lane, mb).await
     }
 }
 
 impl FrameSink for SharedWriter {
     fn write_frame<'a>(
         &'a mut self,
-        session: u16,
+        key: SessionKey,
         lane: Lane,
         mb: MultiBuffer,
     ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let receipt = self
-                .enqueue_frame(session, lane, mb)
+                .enqueue_frame(key, lane, mb)
                 .await
                 .map_err(|e| buf_io::Error::WriteError(e.to_string()))?;
             receipt

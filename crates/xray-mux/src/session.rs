@@ -99,6 +99,13 @@ pub struct RegistrationToken(u64);
 impl RegistrationToken {
     /// 未注册占位身份。
     pub(crate) const UNREGISTERED: Self = Self(0);
+
+    /// 测试面代际号构造（生产由 [`SessionManager`] 发号）：调度键唯一性测试
+    /// 需要在同一 wire id 上构造两代身份（GH #140 残余 3）。
+    #[cfg(test)]
+    pub(crate) const fn for_test(generation: u64) -> Self {
+        Self(generation)
+    }
 }
 
 // ========== 错误类型 ==========

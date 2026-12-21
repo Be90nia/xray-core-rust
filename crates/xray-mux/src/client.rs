@@ -712,7 +712,9 @@ impl ClientWorker {
             Box::new(SharedWriter::new(link_writer, lanes)),
             transfer_type,
             global_id,
-        );
+        )
+        // GH #140 残余 3：注册身份随帧进调度键（wire id + token）。
+        .with_registration(session.registration_token());
         if let Some((source, local)) = inbound {
             writer = writer.with_inbound(source, local);
         }
@@ -954,9 +956,11 @@ impl ClientWorker {
             tokio::select! {
                 _ = wait_done(done.clone()) => {
                     self.session_manager.close().await;
-                    // GH #140：carrier 关闭先中止并 join writer 任务，再丢弃槽内
-                    // 残余 writer（任务已取走时槽为 None）；不持有槽锁跨 pending 写。
-                    self.lanes.close_and_abort().await;
+                    // GH #140 残余 4：停机链先关准入再排空（ADR-0004 close_gate →
+                    // drain 三档）；排空限时 join writer 任务（join 结果随报告落
+                    // 日志），超时升级取消档。随后丢弃槽内残余 writer（任务已取走
+                    // 时槽为 None）；不持有槽锁跨 pending 写。
+                    self.lanes.close_and_drain(crate::lanes::CARRIER_DRAIN_TIMEOUT).await;
                     let _ = self.link_writer.lock().await.take();
                     self.fx.reap();
                     return;
