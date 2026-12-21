@@ -2032,13 +2032,14 @@ pub struct DialBridge {
     /// chained dispatch task 收口（bd 4a1zy）：bridge 自持托管 scope。
     ///
     /// 档位 = **排空档**（arm/dispatcher/tun 族口径，ADR-0004 §2.2 Q1 档位表）。
-    /// stop 面 = 外部（宿主 drop）：本持有件**无 `close_gate` / `drain` 调用面**
-    /// ⇒ 不得声称「在途归零」；收口只随 bridge 释放发生——Drop 时 `FxScope` 若为
-    /// 最后一份强引用，则 JoinSet drop ⇒ abort 全组（udf 语义，实现事实而非保证）。
+    /// stop 面 = [`Self::close_and_wait`]（GH #143 契约形态：关准入 → 排空 →
+    /// 完成回执）或宿主 drop 兜底——Drop 时 `FxScope` 若为最后一份强引用，则
+    /// JoinSet drop ⇒ abort 全组（udf 语义，实现事实而非保证）；走 drop 兜底
+    /// 即无回执，禁声称「在途归零」。
     scope: ComponentScope,
-    /// 代理链失败累计（chain handler 缺失 / 无 outbound manager 两种）。
+    /// 代理链失败累计（chain handler 缺失 / 无 outbound manager / 关闸拒发 三种）。
     ///
-    /// epyge：这两处原先只记 error 日志后**静默 return**——下行永不关闭，
+    /// epyge：前两类原先只记 error 日志后**静默 return**——下行永不关闭，
     /// 客户端侧表现为「挂起」（伪装成慢）。改为显式失败后，此计数 = 断链
     /// 次数（可观测面，配合 error 日志定位「哪条链、哪个 tag」）。
     proxy_chain_failures: Arc<std::sync::atomic::AtomicU64>,
@@ -2174,13 +2175,39 @@ impl DialBridge {
         self.splice_admitted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// 代理链失败累计（chain handler 缺失 / 无 outbound manager）。
+    /// 代理链失败累计（chain handler 缺失 / 无 outbound manager / 关闸拒发）。
     ///
-    /// epyge 的可观测面：这两类失败原先静默 return（连接挂起），现改为显式
+    /// epyge 的可观测面：这些失败原先静默 return（连接挂起），现改为显式
     /// 失败并断下行 ⇒ 计数 = 断链次数。
     #[must_use]
     pub fn proxy_chain_failures(&self) -> u64 {
         self.proxy_chain_failures.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 托管 scope 只读句柄（[`DefaultDispatcher::scope`] 同款约定）：宿主/测试
+    /// 据此读 `in_flight()` / `is_closed()` 等在途与停机态。
+    #[must_use]
+    pub fn scope(&self) -> &ComponentScope {
+        &self.scope
+    }
+
+    /// 排空收口（GH #143 / bd o0zmw：与 reverse portal `RuntimePortal::close_and_wait`
+    /// 同一契约形态——关准入 → 排空 → 完成回执）。
+    ///
+    /// 实现 = 本件托管 scope 的排空档（[`ComponentScope::drain`]：关闸 → abort
+    /// 在途 → 等净，带超时），复用框架既有 gate，不新造机制（§3.5.2）。关闸后
+    /// 新 chained dispatch 在私有 `dispatch_via_chain` 处拒发并显式断链计数
+    /// （fail-visible，见该处）。回执 = udf `ShutdownReport`：`timed_out > 0`
+    /// 即排空不完整，调用方禁声称「在途归零」。
+    ///
+    /// 生产接线残余（与 batch14 残余 #4 同类）：DialBridge 归出站表/装配层所有，
+    /// `Feature::close` 同步签名暂无法在实例停机序里 await 本口；宿主（测试 /
+    /// framework 装配路径）可显式调用本口做有界收口。
+    pub async fn close_and_wait(
+        &self,
+        timeout: std::time::Duration,
+    ) -> skeleton_infra::fx::ShutdownReport {
+        self.scope.drain(timeout).await
     }
 
     /// 标记本桥为 splice 出站（Go `ob.CanSpliceCopy = 1`，freedom.go:260）。
@@ -2475,13 +2502,29 @@ impl DialBridge {
                 let _ = chained_fut.await;
                 tracing::trace!(tag = %chained_tag, "chained handler dispatch done");
             };
-            let _ = scope.spawn(propagate_dial_scope(
-                chained_task,
-                hook_scope,
-                chain_scope,
-                dns_scope,
-                iface_scope,
-            ));
+            // 关闸拒发必须 fail-visible（GH #143 契约形态，同 dispatch_link 停机窗
+            // 口径）：链任务不 spawn 就无人消费 chained_link——显式断链 + 计数，
+            // 禁静默吞 Err（修前 `let _ =` 把停机拒发吞成「泵挂到 pipe 超时」）。
+            if scope
+                .spawn(propagate_dial_scope(
+                    chained_task,
+                    hook_scope,
+                    chain_scope,
+                    dns_scope,
+                    iface_scope,
+                ))
+                .is_err()
+            {
+                chain_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    tag = %tag,
+                    chain_tag = %chain_tag,
+                    reason = "proxy chain rejected: bridge scope closed (draining)",
+                    "proxy chain failed"
+                );
+                link.writer.shutdown();
+                return;
+            }
             // 立即释放 scope 引用：否则本 future 持 Arc 到桥接结束，
             // bridge drop 时 chained task 不会被 abort。
             drop(scope);
@@ -3491,6 +3534,189 @@ mod tests {
         assert!(
             matches!(read, Ok(Err(xray_buf::io::Error::Eof))),
             "下行关闭后必须读到 EOF，实际：{read:?}"
+        );
+    }
+    /// GH #143 / bd o0zmw（dialerProxy 链载体）：准入/排空契约行为级证据——
+    /// ①`close_and_wait` 关准入 + 在途 chained task 收口（回执 `timed_out == 0`、
+    /// `in_flight` 归零；挂起任务是被取消，不是跑完）；②关闸后新 chain dispatch
+    /// 拒发 fail-visible（断链 + 计数，不静默挂起）。机制面另有
+    /// `chained_dispatch_task_dies_with_bridge`（drop 兜底）。
+    #[tokio::test]
+    async fn dial_bridge_close_and_wait_drains_chain_task_and_rejects_new_dispatch() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        #[derive(Debug)]
+        struct HangingChain {
+            release: Arc<tokio::sync::Notify>,
+            done: Arc<AtomicBool>,
+        }
+        impl DispatchHandler for HangingChain {
+            fn tag(&self) -> &str {
+                "hanging-chain"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                _link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                let release = Arc::clone(&self.release);
+                let done = Arc::clone(&self.done);
+                Box::pin(async move {
+                    release.notified().await;
+                    done.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let ohm = SimpleOhm::new();
+        ohm.add(
+            "hanging-chain",
+            Arc::new(HangingChain { release: Arc::clone(&release), done: Arc::clone(&done) }),
+        );
+        let dial: DialFn = Arc::new(|_dest: &Destination| {
+            Box::pin(async { Err("unused: chain never dials".to_string()) })
+        });
+        let bridge = Arc::new(DialBridge::new("chain-close-under-test", dial));
+        bridge.set_proxy_chain("hanging-chain", Arc::new(ohm));
+
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1), Network::TCP);
+        let make_link = || {
+            let (up_r, _up_w) = xray_buf::pipe::new();
+            let (_dn_r, dn_w) = xray_buf::pipe::new();
+            xray_transport::link::Link::new(
+                Box::new(up_r) as Box<dyn xray_buf::io::Reader>,
+                Box::new(dn_w) as Box<dyn xray_buf::io::Writer>,
+            )
+        };
+
+        // ① 在途链任务在 bridge scope 可见。
+        tokio::spawn(bridge.dispatch(&dest, make_link()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(bridge.scope().in_flight(), 1, "chained task 必须在 bridge scope 在途可见");
+
+        // ② close_and_wait：关准入 + 排空 + 回执（挂起任务被取消收口，不等 release）。
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            bridge.close_and_wait(Duration::from_secs(2)),
+        )
+        .await
+        .expect("close_and_wait 不得超时包裹层");
+        assert_eq!(report.timed_out, 0, "可 abort 的在途链任务必须等净");
+        assert_eq!(bridge.scope().in_flight(), 0, "收口后在途归零（泄漏判据）");
+        release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!done.load(Ordering::SeqCst), "在途链任务是被取消收口，不是跑完");
+
+        // ③ 关闸后新 chain dispatch 拒发：及时失败 + 断链计数 + 客户端读端见 EOF。
+        let before = bridge.proxy_chain_failures();
+        let (up_r, _up_w) = xray_buf::pipe::new();
+        let (mut dn_r, dn_w) = xray_buf::pipe::new();
+        let link = xray_transport::link::Link::new(
+            Box::new(up_r) as Box<dyn xray_buf::io::Reader>,
+            Box::new(dn_w) as Box<dyn xray_buf::io::Writer>,
+        );
+        tokio::time::timeout(Duration::from_secs(2), bridge.dispatch(&dest, link))
+            .await
+            .expect("关闸后 chain dispatch 必须及时失败而非挂起");
+        assert_eq!(
+            bridge.proxy_chain_failures(),
+            before + 1,
+            "关闸拒发必须计入链失败（fail-visible）"
+        );
+        let read = tokio::time::timeout(Duration::from_secs(2), dn_r.read_multi_buffer()).await;
+        assert!(
+            matches!(read, Ok(Err(xray_buf::io::Error::Eof))),
+            "关闸后链路必须断下行（客户端读到 EOF），实际：{read:?}"
+        );
+    }
+
+    /// GH #143 / bd o0zmw（dispatcher 出站分发入口）：准入/排空契约行为级证据——
+    /// ①在途 dispatch task 随 scope drain 收口（挂起 handler 被 abort，不等它）；
+    /// ②排空后新 `dispatch_link` 拒发并回 typed Err（fail-visible，禁静默挂连接）。
+    /// 机制面（ComponentScope 契约）另有
+    /// `dispatcher_scope_drains_and_rejects_after_shutdown`。
+    #[tokio::test]
+    async fn dispatch_link_rejects_after_drain_and_aborts_inflight() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        #[derive(Debug)]
+        struct HangingHandler {
+            release: Arc<tokio::sync::Notify>,
+            done: Arc<AtomicBool>,
+        }
+        impl DispatchHandler for HangingHandler {
+            fn tag(&self) -> &str {
+                "hanging-out"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                _link: xray_transport::link::Link,
+            ) -> PinFuture<()> {
+                let release = Arc::clone(&self.release);
+                let done = Arc::clone(&self.done);
+                Box::pin(async move {
+                    release.notified().await;
+                    done.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let ohm = SimpleOhm::new();
+        ohm.add(
+            "hanging-out",
+            Arc::new(HangingHandler { release: Arc::clone(&release), done: Arc::clone(&done) }),
+        );
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::new(ohm));
+
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([127, 0, 0, 1]), Port::new(1), Network::TCP);
+        let sniffing = SniffingRequest::default();
+        let make_link = || {
+            let (up_r, _up_w) = xray_buf::pipe::new();
+            let (_dn_r, dn_w) = xray_buf::pipe::new();
+            xray_transport::link::Link::new(
+                Box::new(up_r) as Box<dyn xray_buf::io::Reader>,
+                Box::new(dn_w) as Box<dyn xray_buf::io::Writer>,
+            )
+        };
+
+        // ① 在途 dispatch task 进 dispatcher scope 且可见。
+        d.dispatch_link(&dest, make_link(), &sniffing, None, None).expect("关闸前必须受理");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(d.scope().in_flight(), 1, "在途 dispatch 必须可见");
+
+        // 排空：挂起任务被 abort 收口（不等 release），回执零超时。
+        let report =
+            tokio::time::timeout(Duration::from_secs(5), d.scope().drain(Duration::from_secs(2)))
+                .await
+                .expect("drain 不得超时包裹层");
+        assert_eq!(report.timed_out, 0, "可 abort 的在途 dispatch 必须等净");
+        assert_eq!(d.scope().in_flight(), 0, "收口后在途归零（泄漏判据）");
+        release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!done.load(Ordering::SeqCst), "在途 dispatch 是被取消收口，不是跑完");
+
+        // ② 关闸后新 dispatch_link 拒发：typed Err（停机原因，禁静默受理）。
+        let err =
+            d.dispatch_link(&dest, make_link(), &sniffing, None, None).expect_err("关闸后必须拒发");
+        assert!(
+            err.to_string().contains("dispatcher shutting down"),
+            "typed 停机拒发原因，实际：{err}"
         );
     }
 

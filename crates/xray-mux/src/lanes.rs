@@ -10,17 +10,27 @@
 //! 下一帧，因此闸门只重排**不同会话之间**的帧，同会话的 New → 数据 → End 不会
 //! 越过彼此。
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
+#[cfg(test)]
+use skeleton::clock::Clock;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tracing::{debug, error, warn};
 use xray_buf::{io::Writer, multi::MultiBuffer};
 use xray_frame::scope::{ComponentScope, ScopeRef};
 
-use crate::scheduler::{Carrier, CarrierStats, EnqueueReceipt, SubmitError};
+use crate::scheduler::{
+    Carrier, CarrierShutdownReport, CarrierStats, EnqueueReceipt, SessionKey, SubmitError,
+    WriterJoinOutcome,
+};
 
 /// 连续放行控制帧的上限：满额后让出一帧数据。
 pub(crate) const CONTROL_BURST: u32 = 8;
+
+/// 停机排空档的在途写截止（ADR-0004 `drain(timeout)` 同形）：超时即升级
+/// 取消档（`abort_now`），保证停机链有界。
+pub(crate) const CARRIER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 一帧的调度车道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,8 +43,12 @@ pub(crate) enum Lane {
 
 /// 车道闸门 + carrier writer 调度器（同一 carrier 的全部会话共享一份）。
 ///
-/// 旧 `acquire`/`GateTicket` 保留为车道仲裁单元测试与纯仲裁语义；生产
-/// 写路径（[`crate::writer::SharedWriter`]）走 `enqueue` 进入单 writer 任务。
+/// 停机三档（ADR-0004，词随 `xray_frame::scope`）：[`Self::close_gate`] 关准入
+/// （拒新帧/排队帧，在途自然写完）→ [`Self::close_and_drain`] 排空（关准入 +
+/// 限时 join，超时升级取消档）；[`Self::abort_now`] / [`Self::close_and_abort`]
+/// 为取消档（强制停机）。旧 `acquire`/`GateTicket` 保留为车道仲裁单元测试与纯
+/// 仲裁语义；生产写路径（[`crate::writer::SharedWriter`]）走 `enqueue` 进入单
+/// writer 任务。
 #[derive(Clone)]
 pub(crate) struct LaneGate {
     inner: Arc<LaneGateInner>,
@@ -87,15 +101,31 @@ impl LaneGate {
         }
     }
 
+    /// 注入时钟构造（测试面：MockClock 冻结时间线做确定性指标断言）。
+    #[cfg(test)]
+    pub(crate) fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        let scope = ComponentScope::new("xray_frame::mux:carrier-writer");
+        let scope_ref = scope.downgrade();
+        Self {
+            inner: Arc::new(LaneGateInner {
+                arbiter: Mutex::new(GateState::default()),
+                carrier: Arc::new(Carrier::with_clock(clock)),
+                scope,
+                scope_ref,
+            }),
+        }
+    }
+
     /// 把完整编码帧提交给 carrier 的唯一 writer 任务（有界预算 + 背压）。
+    /// 调度键 = [`SessionKey`]（wire id + 注册身份，GH #140 残余 3）。
     pub(crate) async fn enqueue(
         &self,
         slot: &Arc<AsyncMutex<Option<Box<dyn Writer>>>>,
-        session: u16,
+        key: SessionKey,
         lane: Lane,
         mb: MultiBuffer,
     ) -> Result<EnqueueReceipt, SubmitError> {
-        self.inner.carrier.enqueue(slot, &self.inner.scope_ref, session, lane, mb).await
+        self.inner.carrier.enqueue(slot, &self.inner.scope_ref, key, lane, mb).await
     }
 
     /// 带外中止（同步，不触碰 writer 槽）：停止准入、取消在途写、拒绝排队帧。
@@ -103,11 +133,51 @@ impl LaneGate {
         self.inner.carrier.abort_now();
     }
 
-    /// 中止并等待 writer 任务退出（Carrier 关闭的 join 面）。
-    pub(crate) async fn close_and_abort(&self) {
-        self.inner.carrier.abort_now();
-        self.inner.carrier.wait_task_done().await;
+    /// 关准入（ADR-0004 关闸档，词随 `xray_frame::scope` 的 `close_gate`）：
+    /// 停止接纳新帧、拒绝排队帧，在途帧自然写完。
+    pub(crate) fn close_gate(&self) {
+        self.inner.carrier.close_admission();
+    }
+
+    /// 排空（ADR-0004 drain 档，`drain(timeout)` 同形）：先走 [`Self::close_gate`]
+    /// 关准入，再限时等 writer 任务写完在途并收束；超时升级取消档（abort_now）。
+    /// 停机报告（join 结果）落日志后返回。生产停机链传 [`CARRIER_DRAIN_TIMEOUT`]。
+    pub(crate) async fn close_and_drain(&self, drain_timeout: Duration) -> CarrierShutdownReport {
+        self.close_gate();
+        let report = CarrierShutdownReport {
+            join: self.inner.carrier.drain_writer_task(drain_timeout).await,
+        };
+        match &report.join {
+            WriterJoinOutcome::Finished | WriterJoinOutcome::NotStarted => {
+                debug!(join = ?report.join, "mux carrier writer task drained");
+            },
+            WriterJoinOutcome::Cancelled => {
+                debug!(join = ?report.join, "mux carrier writer task cancelled on drain");
+            },
+            WriterJoinOutcome::TimedOut => {
+                warn!(
+                    join = ?report.join,
+                    timeout_secs = CARRIER_DRAIN_TIMEOUT.as_secs(),
+                    "mux carrier writer drain deadline passed, escalated to abort"
+                );
+            },
+            WriterJoinOutcome::Panicked(msg) => {
+                error!(join = ?report.join, msg, "mux carrier writer task panicked");
+            },
+        }
         self.inner.scope.reap();
+        report
+    }
+
+    /// 中止并显式 join writer 任务（取消档直连收束面）；返回停机报告。生产取消
+    /// 档 = `close()` 的 abort_now + done 分支 drain join；本面供测试直连验证
+    /// join 结果归一。
+    #[cfg(test)]
+    pub(crate) async fn close_and_abort(&self) -> CarrierShutdownReport {
+        self.inner.carrier.abort_now();
+        let join = self.inner.carrier.join_writer_task().await;
+        self.inner.scope.reap();
+        CarrierShutdownReport { join }
     }
 
     /// 等待 writer 任务退出（测试/停机编排用）。

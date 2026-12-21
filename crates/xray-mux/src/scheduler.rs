@@ -19,22 +19,65 @@
 //!   Carrier、失败全部排队回执、丢弃底层 writer；之后任何提交直接拒绝。
 //! - **带外中止**：`abort_now` 只置旗标 + 唤醒，不抢底层 writer 的槽/锁； 在途写经 select
 //!   取消，writer 任务退出后通知等待者（关闭方可随后 join 并释放 I/O）。
-//! - **身份绑定**：每张 `Carrier` 属一条 carrier（Carrier 身份），回执带 `(session wire id,
-//!   seq)`；wire id 在本 Carrier 用后不复用（GH #128）， RegistrationToken 的精确路由/摘除在
+//! - **身份绑定**：调度键 = [`SessionKey`]（wire id + RegistrationToken，GH #140 残余
+//!   3）——不依赖「wire id 本 Carrier 内不复用」（GH #128）这条约定：未来任何 carrier 允许复用 wire
+//!   id 时，调度队列/预算也不会同 wire id 撞键；RegistrationToken 的 精确路由/摘除仍在
 //!   [`crate::session::SessionManager`] 校验。
+//! - **显式 join**：writer 任务的句柄存进 `Carrier`（残余 1），`close_and_abort` /
+//!   `close_and_drain` 显式 join 并把 join 结果带回停机报告，不留隐式 detach。
+//! - **注入时钟**：队头年龄 / 控制等待指标取时走 `skeleton::clock`（残余 2）， 生产
+//!   `SystemClock`，测试注入 `MockClock` 冻结时间线。
 
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
+use skeleton::clock::{Clock, SystemClock};
+use skeleton_infra::fx::{Spawned, TaskError};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use xray_buf::{io::Writer, multi::MultiBuffer};
 use xray_frame::scope::ScopeRef;
 
-use crate::lanes::{CONTROL_BURST, Lane};
+use crate::{
+    lanes::{CONTROL_BURST, Lane},
+    session::RegistrationToken,
+};
+
+/// 调度键：wire id + 注册身份（GH #140 残余 3）。
+///
+/// wire id 在本 Carrier 内不复用（GH #128），但调度身份不依赖该约定：键内并入
+/// [`RegistrationToken`] 后，即使未来某 carrier 允许 wire id 复用，两代会话的
+/// 队列与预算也互不串（杜绝调度层撞键）。`UNREGISTERED` = 无注册面的帧
+/// （对端未知会话的 End 回执等）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SessionKey {
+    wire: u16,
+    registration: RegistrationToken,
+}
+
+impl SessionKey {
+    pub(crate) const fn new(wire: u16, registration: RegistrationToken) -> Self {
+        Self { wire, registration }
+    }
+
+    /// 无注册身份的调度键（对端未知会话回帧等）。
+    #[cfg(test)]
+    pub(crate) const fn unregistered(wire: u16) -> Self {
+        Self { wire, registration: RegistrationToken::UNREGISTERED }
+    }
+
+    pub(crate) const fn wire(&self) -> u16 {
+        self.wire
+    }
+
+    pub(crate) const fn registration(&self) -> RegistrationToken {
+        self.registration
+    }
+}
 
 /// 全局数据车道上限（帧数 / 字节）。
 pub(crate) const MAX_DATA_FRAMES: usize = 64;
@@ -105,7 +148,7 @@ impl std::error::Error for WriteFailure {}
 #[must_use = "丢弃该回执会放弃等待写结果；帧仍会被写端按终止策略处理"]
 #[derive(Debug)]
 pub(crate) struct EnqueueReceipt {
-    session: u16,
+    key: SessionKey,
     seq: u64,
     lane: Lane,
     bytes: usize,
@@ -115,7 +158,11 @@ pub(crate) struct EnqueueReceipt {
 #[allow(dead_code, reason = "入队回执身份字段供调度测试与观测面消费")]
 impl EnqueueReceipt {
     pub(crate) fn session(&self) -> u16 {
-        self.session
+        self.key.wire()
+    }
+
+    pub(crate) fn registration(&self) -> RegistrationToken {
+        self.key.registration()
     }
 
     pub(crate) fn seq(&self) -> u64 {
@@ -135,7 +182,7 @@ impl EnqueueReceipt {
     pub(crate) async fn await_write(self) -> Result<WriteReceipt, WriteFailure> {
         match self.rx.await {
             Ok(Ok(())) => Ok(WriteReceipt {
-                session: self.session,
+                key: self.key,
                 seq: self.seq,
                 lane: self.lane,
                 bytes: self.bytes,
@@ -152,7 +199,7 @@ impl EnqueueReceipt {
 /// （mux 协议无逐帧 ack）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WriteReceipt {
-    session: u16,
+    key: SessionKey,
     seq: u64,
     lane: Lane,
     bytes: usize,
@@ -161,7 +208,11 @@ pub(crate) struct WriteReceipt {
 #[allow(dead_code, reason = "本地写完成回执身份字段供调度测试与观测面消费")]
 impl WriteReceipt {
     pub(crate) fn session(&self) -> u16 {
-        self.session
+        self.key.wire()
+    }
+
+    pub(crate) fn registration(&self) -> RegistrationToken {
+        self.key.registration()
     }
 
     pub(crate) fn seq(&self) -> u64 {
@@ -194,6 +245,13 @@ pub(crate) struct CarrierStats {
     pub poisoned: bool,
     pub aborted: bool,
     pub closed: bool,
+    /// 队头年龄（GH #140 残余 2）：仍在排队的最老帧从入队到现在的时长；
+    /// 队列为空 = `None`。年龄只覆盖队列内等待（不含在途写）。
+    pub oldest_pending_age: Option<Duration>,
+    /// 控制帧排队等待计数：经队列被调度落盘的控制帧数（含瞬时排队）。
+    pub control_waits: u64,
+    /// 控制帧排队等待累计时长（入队 → 被调度取出）。
+    pub control_wait_total: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,15 +324,17 @@ impl Usage {
 }
 
 struct QueuedItem {
-    session: u16,
+    key: SessionKey,
     lane: Lane,
     bytes: usize,
+    /// 入队时刻（注入时钟面）：队头年龄与控制等待计时的起点。
+    enqueued_at: Instant,
     mb: MultiBuffer,
     tx: oneshot::Sender<Result<(), WriteFailure>>,
 }
 
 struct InFlight {
-    session: u16,
+    key: SessionKey,
     lane: Lane,
     bytes: usize,
 }
@@ -283,18 +343,21 @@ struct CarrierState {
     status: Status,
     task: TaskState,
     next_seq: u64,
-    queues: HashMap<u16, VecDeque<QueuedItem>>,
+    queues: HashMap<SessionKey, VecDeque<QueuedItem>>,
     /// 有排队帧的会话（每会话至多一项，轮转用）。
-    order: VecDeque<u16>,
+    order: VecDeque<SessionKey>,
     /// 含在途帧的全局/每会话占用（准入记账；终态回执才释放）。
     outstanding: Usage,
-    session_outstanding: HashMap<u16, Usage>,
+    session_outstanding: HashMap<SessionKey, Usage>,
     /// 仅在队列里（不含在途）的占用（指标）。
     queued: Usage,
     in_flight: Option<InFlight>,
     control_burst: u32,
     written_frames: u64,
     written_bytes: u64,
+    /// 控制帧排队等待计数/累计时长（调度取出时累计，GH #140 残余 2）。
+    control_waits: u64,
+    control_wait_total: Duration,
 }
 
 impl Default for CarrierState {
@@ -312,6 +375,8 @@ impl Default for CarrierState {
             control_burst: 0,
             written_frames: 0,
             written_bytes: 0,
+            control_waits: 0,
+            control_wait_total: Duration::ZERO,
         }
     }
 }
@@ -323,8 +388,8 @@ enum LimitDecision {
 }
 
 impl CarrierState {
-    fn check_limit(&self, session: u16, lane: Lane, bytes: usize) -> LimitDecision {
-        let per_session = self.session_outstanding.get(&session).copied().unwrap_or_default();
+    fn check_limit(&self, key: SessionKey, lane: Lane, bytes: usize) -> LimitDecision {
+        let per_session = self.session_outstanding.get(&key).copied().unwrap_or_default();
         match lane {
             Lane::Control => {
                 let limit = MAX_CONTROL_BYTES.min(MAX_SESSION_CONTROL_BYTES);
@@ -361,20 +426,21 @@ impl CarrierState {
 
     #[allow(dead_code, reason = "观测快照仅由指标/测试面读取")]
     fn enqueue_item(&mut self, item: QueuedItem) {
-        let session = item.session;
+        let key = item.key;
         let lane = item.lane;
         let bytes = item.bytes;
-        let entry = self.queues.entry(session).or_insert_with(|| {
-            self.order.push_back(session);
+        let entry = self.queues.entry(key).or_insert_with(|| {
+            self.order.push_back(key);
             VecDeque::new()
         });
         entry.push_back(item);
         self.outstanding.add(lane, bytes);
         self.queued.add(lane, bytes);
-        self.session_outstanding.entry(session).or_default().add(lane, bytes);
+        self.session_outstanding.entry(key).or_default().add(lane, bytes);
     }
 
-    fn pop_next(&mut self) -> Option<QueuedItem> {
+    /// 取出下一个待写帧（`now` = 注入时钟取时，控制等待计时用）。
+    fn pop_next(&mut self, now: Instant) -> Option<QueuedItem> {
         let try_lanes = if self.control_burst < CONTROL_BURST {
             [Lane::Control, Lane::Data]
         } else {
@@ -386,31 +452,35 @@ impl CarrierState {
             }) else {
                 continue;
             };
-            let Some(session) = self.order.remove(index) else {
+            let Some(key) = self.order.remove(index) else {
                 continue;
             };
-            let mut queue = self.queues.remove(&session)?;
+            let mut queue = self.queues.remove(&key)?;
             let item = queue.pop_front()?;
             if !queue.is_empty() {
-                self.queues.insert(session, queue);
-                self.order.push_back(session);
+                self.queues.insert(key, queue);
+                self.order.push_back(key);
             }
             if lane == Lane::Control {
                 self.control_burst = self.control_burst.saturating_add(1);
+                // 控制帧排队等待计时（GH #140 残余 2）：入队 → 被调度取出。
+                self.control_waits = self.control_waits.saturating_add(1);
+                let waited = now.saturating_duration_since(item.enqueued_at);
+                self.control_wait_total = self.control_wait_total.saturating_add(waited);
             } else {
                 self.control_burst = 0;
             }
             self.queued.sub(item.lane, item.bytes);
-            self.in_flight =
-                Some(InFlight { session: item.session, lane: item.lane, bytes: item.bytes });
+
+            self.in_flight = Some(InFlight { key: item.key, lane: item.lane, bytes: item.bytes });
             return Some(item);
         }
         None
     }
 
-    fn release_outstanding(&mut self, session: u16, lane: Lane, bytes: usize) {
+    fn release_outstanding(&mut self, key: SessionKey, lane: Lane, bytes: usize) {
         self.outstanding.sub(lane, bytes);
-        let remove = match self.session_outstanding.get_mut(&session) {
+        let remove = match self.session_outstanding.get_mut(&key) {
             Some(usage) => {
                 usage.sub(lane, bytes);
                 usage.is_zero()
@@ -418,7 +488,7 @@ impl CarrierState {
             None => false,
         };
         if remove {
-            self.session_outstanding.remove(&session);
+            self.session_outstanding.remove(&key);
         }
     }
 
@@ -429,7 +499,7 @@ impl CarrierState {
             while let Some(item) = queue.pop_front() {
                 self.outstanding.sub(item.lane, item.bytes);
                 self.queued.sub(item.lane, item.bytes);
-                let remove = match self.session_outstanding.get_mut(&item.session) {
+                let remove = match self.session_outstanding.get_mut(&item.key) {
                     Some(usage) => {
                         usage.sub(item.lane, item.bytes);
                         usage.is_zero()
@@ -437,7 +507,7 @@ impl CarrierState {
                     None => false,
                 };
                 if remove {
-                    self.session_outstanding.remove(&item.session);
+                    self.session_outstanding.remove(&item.key);
                 }
                 drained.push(item);
             }
@@ -448,12 +518,20 @@ impl CarrierState {
 
     fn release_in_flight(&mut self) {
         if let Some(inflight) = self.in_flight.take() {
-            self.release_outstanding(inflight.session, inflight.lane, inflight.bytes);
+            self.release_outstanding(inflight.key, inflight.lane, inflight.bytes);
         }
     }
 
     #[allow(dead_code, reason = "观测快照仅由指标/测试面读取")]
-    fn stats(&self) -> CarrierStats {
+    fn stats(&self, now: Instant) -> CarrierStats {
+        // 队头年龄 = 各会话队头中最老帧的排队时长（order 与非空队列一一对应）。
+        let oldest_pending_age = self
+            .order
+            .iter()
+            .filter_map(|key| self.queues.get(key).and_then(VecDeque::front))
+            .map(|item| item.enqueued_at)
+            .min()
+            .map(|enqueued_at| now.saturating_duration_since(enqueued_at));
         CarrierStats {
             queued_control_frames: self.queued.control_frames,
             queued_control_bytes: self.queued.control_bytes,
@@ -467,23 +545,76 @@ impl CarrierState {
             poisoned: matches!(self.status, Status::Poisoned(_)),
             aborted: matches!(self.status, Status::Aborted),
             closed: matches!(self.status, Status::Closed),
+            oldest_pending_age,
+            control_waits: self.control_waits,
+            control_wait_total: self.control_wait_total,
         }
     }
+}
+
+/// carrier writer 任务 join 结果（停机报告面，GH #140 残余 1）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WriterJoinOutcome {
+    /// 未启动过 writer 任务（无帧提交过）。
+    NotStarted,
+    /// 任务收束且 join 成功（正常退出：写完收束 / abort 取消收束 / 毒化收束）。
+    Finished,
+    /// 任务被账本 abort（cancel 档经 AbortHandle 生效）。
+    Cancelled,
+    /// 任务体 panic（消息已由 udf 归一为 String）。
+    Panicked(String),
+    /// 排空截止已过 ⇒ 升级取消档（abort_now），任务终止已确认。
+    TimedOut,
+}
+
+/// carrier 关闭停机报告：`close_and_abort` / `close_and_drain` 的 join 结果
+/// （GH #140 残余 1：停机报告含 join 结果）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CarrierShutdownReport {
+    pub join: WriterJoinOutcome,
 }
 
 /// 单 carrier 的调度器共享状态。`changed` 是容量/队列/状态变更唤醒源，
 /// `abort_tx` 是带外中止信号（不触碰 writer 槽）。
 pub(crate) struct Carrier {
     state: Mutex<CarrierState>,
+    /// 唯一 writer 任务的显式 join 句柄（GH #140 残余 1）：close/done 路径
+    /// 显式 join，不留隐式 detach。生命周期仍归 scope 账本托管，本句柄只管
+    /// 「等它收束并取回结果」。
+    writer_task: Mutex<Option<Spawned<()>>>,
     changed: watch::Sender<u64>,
     abort_tx: watch::Sender<bool>,
+    /// 注入时钟（skeleton::clock）：队头年龄/控制等待指标取时唯一源。
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for Carrier {
     fn default() -> Self {
         let (changed, _) = watch::channel(0u64);
         let (abort_tx, _) = watch::channel(false);
-        Self { state: Mutex::new(CarrierState::default()), changed, abort_tx }
+        Self {
+            state: Mutex::new(CarrierState::default()),
+            writer_task: Mutex::new(None),
+            changed,
+            abort_tx,
+            clock: Arc::new(SystemClock),
+        }
+    }
+}
+
+impl Carrier {
+    /// 注入时钟构造（测试面：MockClock 冻结时间线做确定性指标断言）。
+    #[cfg(test)]
+    pub(crate) fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        let (changed, _) = watch::channel(0u64);
+        let (abort_tx, _) = watch::channel(false);
+        Self {
+            state: Mutex::new(CarrierState::default()),
+            writer_task: Mutex::new(None),
+            changed,
+            abort_tx,
+            clock,
+        }
     }
 }
 
@@ -509,7 +640,7 @@ impl Carrier {
         self: &Arc<Self>,
         slot: &Arc<AsyncMutex<Option<Box<dyn Writer>>>>,
         scope_ref: &ScopeRef,
-        session: u16,
+        key: SessionKey,
         lane: Lane,
         mb: MultiBuffer,
     ) -> Result<EnqueueReceipt, SubmitError> {
@@ -524,7 +655,7 @@ impl Carrier {
                 if !matches!(state.status, Status::Open) {
                     Err(Self::submit_error(&state.status))
                 } else {
-                    match state.check_limit(session, lane, bytes) {
+                    match state.check_limit(key, lane, bytes) {
                         LimitDecision::TooLarge(limit) => {
                             Err(SubmitError::TooLarge { lane, bytes, limit })
                         },
@@ -534,13 +665,21 @@ impl Carrier {
                             state.next_seq = state.next_seq.wrapping_add(1);
                             let (tx, rx) = oneshot::channel();
                             let frame = pending_mb.take().unwrap_or_default();
-                            state.enqueue_item(QueuedItem { session, lane, bytes, mb: frame, tx });
+                            let enqueued_at = self.clock.now_instant();
+                            state.enqueue_item(QueuedItem {
+                                key,
+                                lane,
+                                bytes,
+                                enqueued_at,
+                                mb: frame,
+                                tx,
+                            });
                             if state.task == TaskState::Idle {
                                 state.task = TaskState::Running;
                                 spawn_needed = true;
                             }
                             enqueued = true;
-                            Ok(Some(EnqueueReceipt { session, seq, lane, bytes, rx }))
+                            Ok(Some(EnqueueReceipt { key, seq, lane, bytes, rx }))
                         },
                     }
                 }
@@ -554,13 +693,17 @@ impl Carrier {
                     if spawn_needed {
                         let carrier = Arc::clone(self);
                         let slot = Arc::clone(slot);
-                        let spawned = scope_ref.spawn(async move {
+                        // 句柄存进 Carrier（残余 1）：close/done 路径显式 join，
+                        // 不把 Spawned 丢掉造成「结果无人接收」的隐式 detach。
+                        match scope_ref.spawn(async move {
                             let exit_carrier = Arc::clone(&carrier);
                             let _exit = TaskExitGuard(exit_carrier);
                             writer_loop(carrier, slot).await;
-                        });
-                        if let Err(err) = spawned {
-                            self.fail_spawn(format!("mux writer task spawn rejected: {err}"));
+                        }) {
+                            Ok(handle) => *self.writer_task.lock() = Some(handle),
+                            Err(err) => {
+                                self.fail_spawn(format!("mux writer task spawn rejected: {err}"))
+                            },
                         }
                     }
                     return Ok(receipt);
@@ -576,11 +719,13 @@ impl Carrier {
 
     /// 带外中止（同步、幂等）：停止准入、取消在途写、拒绝全部排队帧。
     /// **不**请求 writer 槽的锁，因此底层写永久 pending 时也能立即调用。
+    /// 中止强于关准入：已关闸（Closed）的 carrier 被中止时升级为 Aborted，
+    /// 在途/后续回执统一报 Aborted（取消档语义压过关闸档）。
     pub(crate) fn abort_now(&self) {
         self.abort_tx.send_replace(true);
         let (drained, failure) = {
             let mut state = self.state.lock();
-            if matches!(state.status, Status::Open) {
+            if matches!(state.status, Status::Open | Status::Closed) {
                 state.status = Status::Aborted;
             }
             let failure = state.status.failure();
@@ -592,9 +737,10 @@ impl Carrier {
         }
     }
 
-    /// 优雅关闭准入（停止新提交、拒绝排队帧；在途帧自然写完）。强制停机走
-    /// [`Self::abort_now`]（会取消在途写）。
-    #[allow(dead_code, reason = "优雅关闭准入策略保留供停机编排与测试面选用")]
+    /// 关准入（ADR-0004 关闸档对应面）：停止接纳新提交、拒绝全部排队帧；
+    /// 在途帧继续自然写完（writer 任务随后 Stop 收束）。强制停机走
+    /// [`Self::abort_now`]（会取消在途写）。生产停机链经
+    /// [`Self::close_and_drain`] 先走本档。
     pub(crate) fn close_admission(&self) {
         let (drained, failure) = {
             let mut state = self.state.lock();
@@ -608,6 +754,59 @@ impl Carrier {
         for item in drained {
             let _ = item.tx.send(Err(failure.clone()));
         }
+    }
+
+    /// 排空 join 面（ADR-0004 drain 档对应面，GH #140 残余 4）：限时等 writer
+    /// 任务把在途帧写完并收束；截止已过 ⇒ 升级取消档（abort_now，不抢槽锁）
+    /// 并确认任务终止。准入关闭由调用方先走 [`Self::close_admission`]（关闸档）。
+    pub(crate) async fn drain_writer_task(&self, drain_timeout: Duration) -> WriterJoinOutcome {
+        let join = match self.take_writer_task() {
+            None => WriterJoinOutcome::NotStarted,
+            Some(handle) => {
+                // join 消费句柄；Elapsed 时句柄随 future 丢弃（Drop 不 abort，
+                // 账本仍托管），任务终止由下方 abort_now + wait_task_done 确认。
+                match tokio::time::timeout(drain_timeout, handle.join()).await {
+                    Ok(Ok(())) => WriterJoinOutcome::Finished,
+                    Ok(Err(TaskError::Cancelled)) => WriterJoinOutcome::Cancelled,
+                    Ok(Err(TaskError::Panicked(msg))) => WriterJoinOutcome::Panicked(msg),
+                    // join 无截止面：TimedOut 只可能来自账本侧 abort，归 Cancelled。
+                    Ok(Err(TaskError::TimedOut)) => WriterJoinOutcome::Cancelled,
+                    Err(_elapsed) => {
+                        self.abort_now();
+                        self.wait_task_done().await;
+                        WriterJoinOutcome::TimedOut
+                    },
+                }
+            },
+        };
+        self.bump_changed();
+        join
+    }
+
+    /// 取出 writer 任务句柄（join 消费面）；未启动 = None。
+    fn take_writer_task(&self) -> Option<Spawned<()>> {
+        self.writer_task.lock().take()
+    }
+
+    /// 显式 join 唯一 writer 任务并归一结果（取消档直连收束面，GH #140 残余 1）。
+    /// 生产取消档走 `close()` 的 abort_now + done 分支 drain join；本面供
+    /// 测试直连验证 join 结果归一。
+    #[cfg(test)]
+    pub(crate) async fn join_writer_task(&self) -> WriterJoinOutcome {
+        let outcome = match self.take_writer_task() {
+            None => WriterJoinOutcome::NotStarted,
+            Some(handle) => match handle.join().await {
+                Ok(()) => WriterJoinOutcome::Finished,
+                Err(TaskError::Cancelled) => WriterJoinOutcome::Cancelled,
+                Err(TaskError::Panicked(msg)) => WriterJoinOutcome::Panicked(msg),
+                // join 无截止面：TimedOut 只可能来自账本侧 abort，归 Cancelled。
+                Err(TaskError::TimedOut) => WriterJoinOutcome::Cancelled,
+            },
+        };
+        // join 完成 ⇒ 任务已终局（TaskExitGuard 已落 Done）；补一次唤醒让
+        // wait_task_done 的轮询者立即返回。
+        self.bump_changed();
+        outcome
     }
 
     /// 等待 writer 任务退出（含中止/毒化后的收束）；未启动视为已退出。
@@ -663,12 +862,12 @@ impl Carrier {
         (drained, failure)
     }
 
-    /// 写任务在途被中止：状态置 Aborted + 释放在途记账 + 清空排队。
+    /// 写任务在途被中止：状态置 Aborted（含关闸后升级）+ 释放在途记账 + 清空排队。
     fn abort_in_flight(&self) -> (Vec<QueuedItem>, WriteFailure) {
         self.abort_tx.send_replace(true);
         let drained = {
             let mut state = self.state.lock();
-            if matches!(state.status, Status::Open) {
+            if matches!(state.status, Status::Open | Status::Closed) {
                 state.status = Status::Aborted;
             }
             let drained = state.drain_queued();
@@ -691,11 +890,12 @@ impl Carrier {
     }
 
     fn try_pop(&self) -> PopOutcome {
+        let now = self.clock.now_instant();
         let mut state = self.state.lock();
         if !matches!(state.status, Status::Open) {
             return PopOutcome::Stop;
         }
-        match state.pop_next() {
+        match state.pop_next(now) {
             Some(item) => PopOutcome::Item(item),
             None => PopOutcome::Idle,
         }
@@ -735,7 +935,8 @@ impl Carrier {
 
     #[allow(dead_code, reason = "调度观测口：测试与指标面读取 Carrier 统计")]
     pub(crate) fn stats(&self) -> CarrierStats {
-        self.state.lock().stats()
+        let now = self.clock.now_instant();
+        self.state.lock().stats(now)
     }
 }
 
@@ -907,6 +1108,16 @@ mod tests {
         panic!("timed out waiting for {what}");
     }
 
+    /// 测试调度键：未注册身份（与既有用例的裸 wire id 等价）。
+    fn key(wire: u16) -> SessionKey {
+        SessionKey::unregistered(wire)
+    }
+
+    /// 测试调度键：显式代际号（键唯一性用例）。
+    fn key_reg(wire: u16, generation: u64) -> SessionKey {
+        SessionKey::new(wire, RegistrationToken::for_test(generation))
+    }
+
     type Slot = Arc<AsyncMutex<Option<Box<dyn Writer>>>>;
 
     /// 每帧写入前必须取得一个 permit 的 writer；记录每帧首字节标签。
@@ -962,7 +1173,7 @@ mod tests {
         let (gate, slot, permits, log, _dropped) = gated_setup();
 
         let first = gate
-            .enqueue(&slot, 0, Lane::Data, raw_mb(b'0', CHUNK))
+            .enqueue(&slot, key(0), Lane::Data, raw_mb(b'0', CHUNK))
             .await
             .expect("first frame admitted");
         wait_until("writer enters first frame", || gate.stats().in_flight).await;
@@ -970,7 +1181,7 @@ mod tests {
         let mut data_receipts = Vec::new();
         for sid in 1..=7u16 {
             data_receipts.push(
-                gate.enqueue(&slot, sid, Lane::Data, raw_mb(b'0' + sid as u8, CHUNK))
+                gate.enqueue(&slot, key(sid), Lane::Data, raw_mb(b'0' + sid as u8, CHUNK))
                     .await
                     .expect("data frame admitted within global budget"),
             );
@@ -984,7 +1195,7 @@ mod tests {
         let waiting_gate = gate.clone();
         let waiting_slot = Arc::clone(&slot);
         let waiter = tokio::spawn(async move {
-            waiting_gate.enqueue(&waiting_slot, 8, Lane::Data, raw_mb(b'8', CHUNK)).await
+            waiting_gate.enqueue(&waiting_slot, key(8), Lane::Data, raw_mb(b'8', CHUNK)).await
         });
         for _ in 0..64 {
             tokio::task::yield_now().await;
@@ -997,7 +1208,7 @@ mod tests {
 
         // 控制车道预留预算独立：数据打满时 End 类控制帧仍立即接纳
         let control = gate
-            .enqueue(&slot, 9, Lane::Control, raw_mb(b'E', 64))
+            .enqueue(&slot, key(9), Lane::Control, raw_mb(b'E', 64))
             .await
             .expect("control frame admitted under saturated data");
         assert_eq!(gate.stats().queued_control_frames, 1);
@@ -1043,19 +1254,23 @@ mod tests {
         const CHUNK: usize = 60 * 1024;
         let (gate, slot, permits, _log, _dropped) = gated_setup();
 
-        let first =
-            gate.enqueue(&slot, 0, Lane::Data, raw_mb(b'0', CHUNK)).await.expect("first frame");
+        let first = gate
+            .enqueue(&slot, key(0), Lane::Data, raw_mb(b'0', CHUNK))
+            .await
+            .expect("first frame");
         wait_until("writer enters first frame", || gate.stats().in_flight).await;
 
-        let noisy_a =
-            gate.enqueue(&slot, 1, Lane::Data, raw_mb(b'A', CHUNK)).await.expect("noisy frame 1");
+        let noisy_a = gate
+            .enqueue(&slot, key(1), Lane::Data, raw_mb(b'A', CHUNK))
+            .await
+            .expect("noisy frame 1");
         let noisy_b = gate
-            .enqueue(&slot, 1, Lane::Data, raw_mb(b'B', CHUNK))
+            .enqueue(&slot, key(1), Lane::Data, raw_mb(b'B', CHUNK))
             .await
             .expect("noisy frame 2 within per-session budget");
         // 无关会话在单会话预算打满时仍能接纳
         let quiet = gate
-            .enqueue(&slot, 2, Lane::Data, raw_mb(b'Q', CHUNK))
+            .enqueue(&slot, key(2), Lane::Data, raw_mb(b'Q', CHUNK))
             .await
             .expect("unrelated session admitted while noisy session saturated");
 
@@ -1063,7 +1278,7 @@ mod tests {
         let waiting_gate = gate.clone();
         let waiting_slot = Arc::clone(&slot);
         let waiter = tokio::spawn(async move {
-            waiting_gate.enqueue(&waiting_slot, 1, Lane::Data, raw_mb(b'C', CHUNK)).await
+            waiting_gate.enqueue(&waiting_slot, key(1), Lane::Data, raw_mb(b'C', CHUNK)).await
         });
         for _ in 0..64 {
             tokio::task::yield_now().await;
@@ -1095,7 +1310,7 @@ mod tests {
         let (gate, slot, permits, log, _dropped) = gated_setup();
 
         let first = gate
-            .enqueue(&slot, 0, Lane::Control, raw_mb(b'C', 32))
+            .enqueue(&slot, key(0), Lane::Control, raw_mb(b'C', 32))
             .await
             .expect("first control frame");
         wait_until("writer enters first frame", || gate.stats().in_flight).await;
@@ -1103,13 +1318,13 @@ mod tests {
         let mut receipts = vec![first];
         for _ in 0..(CONTROL_BURST as usize + EXTRA_CONTROLS) {
             receipts.push(
-                gate.enqueue(&slot, 1, Lane::Control, raw_mb(b'C', 32))
+                gate.enqueue(&slot, key(1), Lane::Control, raw_mb(b'C', 32))
                     .await
                     .expect("control frame admitted within reserved budget"),
             );
         }
         let data = gate
-            .enqueue(&slot, 2, Lane::Data, raw_mb(b'D', 32))
+            .enqueue(&slot, key(2), Lane::Data, raw_mb(b'D', 32))
             .await
             .expect("data frame admitted alongside control flood");
 
@@ -1144,31 +1359,39 @@ mod tests {
         let (gate, slot, permits, log, _dropped) = gated_setup();
 
         // 先占住在途写，让所有目标帧在队列里同时存在
-        let blocker =
-            gate.enqueue(&slot, 0, Lane::Data, raw_mb(b'X', 16)).await.expect("blocker admitted");
+        let blocker = gate
+            .enqueue(&slot, key(0), Lane::Data, raw_mb(b'X', 16))
+            .await
+            .expect("blocker admitted");
         wait_until("writer enters blocker", || gate.stats().in_flight).await;
 
         let mut session7 = Vec::new();
         session7.push(
-            gate.enqueue(&slot, 7, Lane::Control, raw_mb(b'N', 16)).await.expect("New admitted"),
+            gate.enqueue(&slot, key(7), Lane::Control, raw_mb(b'N', 16))
+                .await
+                .expect("New admitted"),
         );
         session7.push(
-            gate.enqueue(&slot, 7, Lane::Data, raw_mb(b'A', 16)).await.expect("data A admitted"),
+            gate.enqueue(&slot, key(7), Lane::Data, raw_mb(b'A', 16))
+                .await
+                .expect("data A admitted"),
         );
         session7.push(
-            gate.enqueue(&slot, 7, Lane::Data, raw_mb(b'B', 16)).await.expect("data B admitted"),
+            gate.enqueue(&slot, key(7), Lane::Data, raw_mb(b'B', 16))
+                .await
+                .expect("data B admitted"),
         );
         session7.push(
-            gate.enqueue(&slot, 7, Lane::Control, raw_mb(b'E', 16))
+            gate.enqueue(&slot, key(7), Lane::Control, raw_mb(b'E', 16))
                 .await
                 .expect("End admitted behind data"),
         );
         let foreign_c = gate
-            .enqueue(&slot, 8, Lane::Control, raw_mb(b'C', 16))
+            .enqueue(&slot, key(8), Lane::Control, raw_mb(b'C', 16))
             .await
             .expect("foreign control admitted");
         let foreign_f = gate
-            .enqueue(&slot, 8, Lane::Data, raw_mb(b'F', 16))
+            .enqueue(&slot, key(8), Lane::Data, raw_mb(b'F', 16))
             .await
             .expect("foreign data admitted");
 
@@ -1242,17 +1465,17 @@ mod tests {
         let gate = LaneGate::new();
 
         let first = gate
-            .enqueue(&slot, 1, Lane::Data, raw_mb(b'A', 1024))
+            .enqueue(&slot, key(1), Lane::Data, raw_mb(b'A', 1024))
             .await
             .expect("first frame admitted");
         wait_until("writer enters failing write", || entered.load(Ordering::SeqCst)).await;
 
         let queued_same = gate
-            .enqueue(&slot, 1, Lane::Data, raw_mb(b'B', 1024))
+            .enqueue(&slot, key(1), Lane::Data, raw_mb(b'B', 1024))
             .await
             .expect("same-session frame queued");
         let queued_other = gate
-            .enqueue(&slot, 2, Lane::Control, raw_mb(b'C', 128))
+            .enqueue(&slot, key(2), Lane::Control, raw_mb(b'C', 128))
             .await
             .expect("other-session control queued");
 
@@ -1274,7 +1497,7 @@ mod tests {
             "unrelated session receipt must fail poisoned, got {other_err:?}"
         );
 
-        let late = gate.enqueue(&slot, 3, Lane::Data, raw_mb(b'D', 64)).await;
+        let late = gate.enqueue(&slot, key(3), Lane::Data, raw_mb(b'D', 64)).await;
         assert!(
             matches!(late, Err(SubmitError::Poisoned(_))),
             "poisoned carrier must reject all later submissions, got {late:?}"
@@ -1325,7 +1548,7 @@ mod tests {
         let gate = LaneGate::new();
 
         let first = gate
-            .enqueue(&slot, 1, Lane::Control, raw_mb(b'N', 64))
+            .enqueue(&slot, key(1), Lane::Control, raw_mb(b'N', 64))
             .await
             .expect("first frame admitted");
         wait_until("pending write entered", || {
@@ -1333,7 +1556,7 @@ mod tests {
         })
         .await;
         let queued = gate
-            .enqueue(&slot, 2, Lane::Data, raw_mb(b'D', 64))
+            .enqueue(&slot, key(2), Lane::Data, raw_mb(b'D', 64))
             .await
             .expect("queued frame admitted");
 
@@ -1352,7 +1575,7 @@ mod tests {
             "queued frame must be rejected on abort, got {queued_err:?}"
         );
         assert!(dropped.load(Ordering::SeqCst), "aborted carrier writer must be dropped");
-        let late = gate.enqueue(&slot, 3, Lane::Data, raw_mb(b'X', 64)).await;
+        let late = gate.enqueue(&slot, key(3), Lane::Data, raw_mb(b'X', 64)).await;
         assert!(
             matches!(late, Err(SubmitError::Aborted)),
             "aborted carrier rejects all later submissions, got {late:?}"
@@ -1363,5 +1586,266 @@ mod tests {
         assert_eq!(stats.outstanding_control_bytes, 0);
         assert_eq!(stats.written_frames, 0);
         assert!(stats.queued_control_frames == 0 && stats.queued_data_frames == 0);
+    }
+
+    // ========== GH #140 残余 1：writer 任务句柄显式 join，停机报告含 join 结果 ==========
+
+    /// 残余 1a：`close_and_abort` 显式 join 存进 Carrier 的句柄——任务终止
+    /// （writer Drop 先于 join 返回）后才报告 Finished，不留隐式 detach。
+    #[tokio::test]
+    async fn close_and_abort_joins_writer_task_and_reports_finished() {
+        let write_started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(PendingWriter {
+            write_started: Arc::clone(&write_started),
+            dropped: Arc::clone(&dropped),
+        }))));
+        let gate = LaneGate::new();
+
+        let _ = gate
+            .enqueue(&slot, key(1), Lane::Control, raw_mb(b'N', 64))
+            .await
+            .expect("frame admitted");
+        wait_until("pending write entered", || {
+            write_started.load(Ordering::SeqCst) && gate.stats().in_flight
+        })
+        .await;
+
+        let report = tokio::time::timeout(Duration::from_secs(2), gate.close_and_abort())
+            .await
+            .expect("close_and_abort joins the writer task in time");
+        assert_eq!(report.join, WriterJoinOutcome::Finished, "abort-cancelled task exits normally");
+        assert!(dropped.load(Ordering::SeqCst), "join must wait for task exit (writer dropped)");
+        // 二次关闭幂等：句柄已被消费，报告 NotStarted（不再悬挂）。
+        let again = gate.close_and_abort().await;
+        assert_eq!(again.join, WriterJoinOutcome::NotStarted);
+    }
+
+    /// 残余 1b：任务体 panic 的 join 结果进停机报告（旧实现句柄丢弃，panic
+    /// 结果无人接收）。
+    #[tokio::test]
+    async fn join_reports_panicked_writer_task() {
+        struct PanickingWriter {
+            entered: Arc<AtomicBool>,
+        }
+        impl Writer for PanickingWriter {
+            fn write_multi_buffer<'a>(
+                &'a mut self,
+                _mb: MultiBuffer,
+            ) -> Pin<Box<dyn Future<Output = buf_io::Result<()>> + Send + 'a>> {
+                let entered = Arc::clone(&self.entered);
+                Box::pin(async move {
+                    entered.store(true, Ordering::SeqCst);
+                    panic!("boom-mux-writer");
+                })
+            }
+        }
+        let entered = Arc::new(AtomicBool::new(false));
+        let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(PanickingWriter {
+            entered: Arc::clone(&entered),
+        }))));
+        let gate = LaneGate::new();
+
+        let _ = gate
+            .enqueue(&slot, key(1), Lane::Data, raw_mb(b'D', 64))
+            .await
+            .expect("frame admitted");
+        wait_until("panicking write entered", || entered.load(Ordering::SeqCst)).await;
+
+        let report = tokio::time::timeout(Duration::from_secs(2), gate.close_and_abort())
+            .await
+            .expect("close_and_abort joins the panicking task in time");
+        assert!(
+            matches!(&report.join, WriterJoinOutcome::Panicked(msg) if msg.contains("boom-mux-writer")),
+            "panic must surface in the shutdown report, got {:?}",
+            report.join
+        );
+    }
+
+    // ========== GH #140 残余 2：队头年龄 + 控制等待指标（注入时钟） ==========
+
+    /// 残余 2：MockClock 冻结时间线——队头年龄随 advance 精确增长；控制帧
+    /// 出队时等待计数/时长累计；数据帧不计入控制等待。
+    #[tokio::test]
+    async fn metrics_report_queue_age_and_control_wait() {
+        use skeleton::clock::MockClock;
+
+        let permits = Arc::new(Semaphore::new(0));
+        let log = Arc::new(SyncMutex::new(Vec::new()));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(GatedWriter {
+            permits: Arc::clone(&permits),
+            log: Arc::clone(&log),
+            dropped: Arc::clone(&dropped),
+        }))));
+        let clock = Arc::new(MockClock::new());
+        let gate = LaneGate::with_clock(clock.clone());
+
+        let first = gate
+            .enqueue(&slot, key(0), Lane::Data, raw_mb(b'0', 1024))
+            .await
+            .expect("first frame admitted");
+        wait_until("writer enters first frame", || gate.stats().in_flight).await;
+
+        let control = gate
+            .enqueue(&slot, key(1), Lane::Control, raw_mb(b'E', 64))
+            .await
+            .expect("control frame queued behind in-flight write");
+        assert_eq!(
+            gate.stats().oldest_pending_age,
+            Some(Duration::ZERO),
+            "MockClock frozen: head age starts at zero"
+        );
+        clock.advance(Duration::from_millis(50));
+        let aged = gate.stats();
+        assert_eq!(aged.oldest_pending_age, Some(Duration::from_millis(50)));
+        assert_eq!(aged.control_waits, 0, "queued frame has not been scheduled yet");
+        assert_eq!(aged.control_wait_total, Duration::ZERO);
+
+        permits.add_permits(8);
+        first.await_write().await.expect("first write");
+        control.await_write().await.expect("control write");
+        let done = gate.stats();
+        assert_eq!(done.oldest_pending_age, None, "queue drained");
+        assert_eq!(done.control_waits, 1, "one control frame went through the queue");
+        assert_eq!(done.control_wait_total, Duration::from_millis(50));
+    }
+
+    // ========== GH #140 残余 3：调度键 = wire id + RegistrationToken ==========
+
+    /// 残余 3：同 wire id 的两代注册身份是不同调度键——各自独立预算互不串，
+    /// 将来 wire id 复用也不会撞键。
+    #[tokio::test]
+    async fn schedule_key_distinguishes_registrations_on_same_wire_id() {
+        assert_ne!(key_reg(7, 1), key_reg(7, 2), "same wire id, different generations");
+        assert_ne!(key_reg(7, 1), key(7), "registered vs unregistered");
+
+        const CHUNK: usize = 60 * 1024;
+        let (gate, slot, permits, _log, _dropped) = gated_setup();
+
+        let first = gate
+            .enqueue(&slot, key(0), Lane::Data, raw_mb(b'0', CHUNK))
+            .await
+            .expect("first frame admitted");
+        wait_until("writer enters first frame", || gate.stats().in_flight).await;
+
+        // 同 wire id(7)、两代身份：gen-1 连入两帧（120KiB ≤ 128KiB 单键预算）。
+        let gen1_a = gate
+            .enqueue(&slot, key_reg(7, 1), Lane::Data, raw_mb(b'A', CHUNK))
+            .await
+            .expect("gen-1 frame 1 admitted");
+        let gen1_b = gate
+            .enqueue(&slot, key_reg(7, 1), Lane::Data, raw_mb(b'B', CHUNK))
+            .await
+            .expect("gen-1 frame 2 admitted within its own budget");
+        // 键唯一 ⇒ gen-2 不受 gen-1 预算影响，立即接纳（若共键则必须 Wait）。
+        let gen2 = gate
+            .enqueue(&slot, key_reg(7, 2), Lane::Data, raw_mb(b'C', CHUNK))
+            .await
+            .expect("gen-2 admitted independently of gen-1 budget");
+        // gen-1 第三帧超自己键的 128KiB 预算 → 背压等待。
+        let waiting_gate = gate.clone();
+        let waiting_slot = Arc::clone(&slot);
+        let waiter = tokio::spawn(async move {
+            waiting_gate
+                .enqueue(&waiting_slot, key_reg(7, 1), Lane::Data, raw_mb(b'D', CHUNK))
+                .await
+        });
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiter.is_finished(), "gen-1 frames must share one per-key budget");
+
+        permits.add_permits(16);
+        first.await_write().await.expect("first write");
+        gen1_a.await_write().await.expect("gen-1 a write");
+        gen1_b.await_write().await.expect("gen-1 b write");
+        gen2.await_write().await.expect("gen-2 write");
+        let gen1_c = waiter
+            .await
+            .expect("waiter join")
+            .expect("gen-1 frame 3 admitted after its own budget frees");
+        gen1_c.await_write().await.expect("gen-1 c write");
+    }
+
+    // ========== GH #140 残余 4：close_admission 接生产停机链（close_gate → drain） ==========
+
+    /// 残余 4a：关准入后新提交被拒、排队帧立刻失败、在途帧自然写完；
+    /// 随后排空限时 join，报告 Finished。
+    #[tokio::test]
+    async fn close_gate_rejects_new_enqueue_and_drain_reports_finished() {
+        let (gate, slot, permits, _log, _dropped) = gated_setup();
+
+        let first = gate
+            .enqueue(&slot, key(0), Lane::Data, raw_mb(b'0', 1024))
+            .await
+            .expect("first frame admitted");
+        wait_until("writer enters first frame", || gate.stats().in_flight).await;
+        let queued =
+            gate.enqueue(&slot, key(1), Lane::Control, raw_mb(b'E', 64)).await.expect("queued");
+
+        // 关准入（ADR-0004 close_gate 档）：排队帧失败，在途不受影响。
+        gate.close_gate();
+        let queued_err = queued.await_write().await.expect_err("queued frame rejected on close");
+        assert!(matches!(queued_err, WriteFailure::Closed), "got {queued_err:?}");
+        let late = gate.enqueue(&slot, key(2), Lane::Data, raw_mb(b'X', 64)).await;
+        assert!(
+            matches!(late, Err(SubmitError::Closed)),
+            "closed admission must reject new submissions, got {late:?}"
+        );
+
+        // 在途帧自然写完（不被取消）。
+        permits.add_permits(8);
+        first.await_write().await.expect("in-flight write finishes after admission close");
+        assert!(gate.stats().closed);
+
+        // 排空档：writer 任务写完在途后 Stop 收束，限时 join 成功。
+        let report = tokio::time::timeout(
+            Duration::from_secs(2),
+            gate.close_and_drain(Duration::from_secs(1)),
+        )
+        .await
+        .expect("drain completes in time")
+        .join;
+        assert_eq!(report, WriterJoinOutcome::Finished);
+    }
+
+    /// 残余 4b：排空截止已过 ⇒ 升级取消档（abort_now）：在途回执以 Aborted
+    /// 失败、后续提交拒绝、任务终止被确认。
+    #[tokio::test]
+    async fn drain_timeout_escalates_to_abort_and_reports_timed_out() {
+        let write_started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let slot: Slot = Arc::new(AsyncMutex::new(Some(Box::new(PendingWriter {
+            write_started: Arc::clone(&write_started),
+            dropped: Arc::clone(&dropped),
+        }))));
+        let gate = LaneGate::new();
+
+        let first = gate
+            .enqueue(&slot, key(1), Lane::Control, raw_mb(b'N', 64))
+            .await
+            .expect("frame admitted");
+        wait_until("pending write entered", || {
+            write_started.load(Ordering::SeqCst) && gate.stats().in_flight
+        })
+        .await;
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(2),
+            gate.close_and_drain(Duration::from_millis(50)),
+        )
+        .await
+        .expect("drain escalation is bounded");
+        assert_eq!(report.join, WriterJoinOutcome::TimedOut);
+        let first_err = first.await_write().await.expect_err("in-flight write aborted");
+        assert!(matches!(first_err, WriteFailure::Aborted), "got {first_err:?}");
+        let late = gate.enqueue(&slot, key(2), Lane::Data, raw_mb(b'X', 64)).await;
+        assert!(
+            matches!(late, Err(SubmitError::Aborted)),
+            "escalated abort rejects later submissions, got {late:?}"
+        );
+        assert!(dropped.load(Ordering::SeqCst), "writer dropped on escalation");
+        assert!(gate.stats().aborted);
     }
 }

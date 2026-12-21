@@ -6356,6 +6356,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "udf-skeleton",
  "udf-skeleton-infra",
  "xray-app-dispatcher",
  "xray-buf",
