@@ -109,6 +109,14 @@ pub const MIN_INTERVAL_NANOS: i64 = 10_000_000_000;
 /// 默认 sampling count。
 pub const DEFAULT_SAMPLING_COUNT: i32 = 10;
 
+/// sampling_count 上界（GH #316 残余面）：环形缓冲按 `sampling_count` 预分配
+/// （每条样本 = time + value = 16 B），proto `int32` 上界（2³¹−1）会让首个样本
+/// 写入时尝试分配 ~34 GB——失败形态是 OOM abort 而非可见配置错误。Go 侧
+/// `make([]int64, samplingCount)` 同样无护栏（且会减半分配）；Rust 按 redesign
+/// 对齐条款在构造期显式拒绝 oversized 值。65536 = 每 tag 环 1 MiB，远超任何
+/// 健康采样档位（默认 10）。
+pub const MAX_SAMPLING_COUNT: i32 = 65_536;
+
 /// 默认 timeout（5 秒，纳秒）。
 pub const DEFAULT_TIMEOUT_NANOS: i64 = 5_000_000_000;
 
@@ -206,6 +214,12 @@ impl HealthPingSettings {
             return Err(ObservatoryError::InvalidConfig(format!(
                 "interval must be > 0, got {}",
                 self.interval
+            )));
+        }
+        if self.sampling_count > MAX_SAMPLING_COUNT {
+            return Err(ObservatoryError::InvalidConfig(format!(
+                "sampling_count must be <= {MAX_SAMPLING_COUNT} (ring preallocation bound), got {}",
+                self.sampling_count
             )));
         }
         if self.timeout <= 0 {
@@ -387,6 +401,39 @@ mod tests {
         let mut s = HealthPingSettings::default();
         s.interval = 0;
         assert!(s.validate().is_err());
+    }
+
+    /// GH #316 残余面：oversized sampling_count 在构造期显式拒绝（错误点名
+    /// 字段与上界），不让首个样本写入时才撞 ~34 GB 的环形预分配。
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // 测试/装配逐字段赋值对齐 Go 表意
+    fn validate_rejects_sampling_count_above_cap() {
+        let mut s = HealthPingSettings::default();
+        s.sampling_count = MAX_SAMPLING_COUNT + 1;
+        let err = s.validate().unwrap_err();
+        assert!(
+            matches!(&err, ObservatoryError::InvalidConfig(m)
+                if m.contains("sampling_count") && m.contains(&MAX_SAMPLING_COUNT.to_string())),
+            "must name field and cap, got: {err}"
+        );
+        // 上界本身合法。
+        let mut at_cap = HealthPingSettings::default();
+        at_cap.sampling_count = MAX_SAMPLING_COUNT;
+        assert!(at_cap.validate().is_ok(), "cap value itself must validate");
+    }
+
+    /// GH #316 残余面：构造路径（BurstObserver::new）同样拒绝 oversized
+    /// sampling_count——不等到 put_sample 的环形预分配才失败。
+    #[test]
+    fn observer_new_rejects_oversized_sampling_count() {
+        let s = HealthPingSettings {
+            sampling_count: MAX_SAMPLING_COUNT + 1,
+            ..HealthPingSettings::default()
+        };
+        assert!(matches!(
+            crate::burst::BurstObserver::new(s),
+            Err(ObservatoryError::InvalidConfig(m)) if m.contains("sampling_count")
+        ));
     }
 
     #[test]

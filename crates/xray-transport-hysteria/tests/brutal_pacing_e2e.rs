@@ -4,19 +4,19 @@
 //!
 //! quinn `poll_transmit`（`vendor/quinn-proto/src/connection/mod.rs`）对每个数据报有两道闸：
 //! 1. cwnd 闸：`in_flight + bytes_to_send >= window()` 即阻塞；
-//! 2. 内建 Pacer（`vendor/quinn-proto/src/connection/pacing.rs`）：token 桶，补充率 `1.25 × window
-//!    / smoothed_rtt`，容量 `clamp(window × 2ms / srtt, 10×MTU, 256×MTU)`。
+//! 2. 内建 Pacer（`vendor/quinn-proto/src/connection/pacing.rs`）：token 桶，补充率 `1.25 ×
+//!    pacing_window / smoothed_rtt`，容量 `clamp(pacing_window × 2ms / srtt, 10×MTU, 256×MTU)`。
 //!
-//! `QuinnCCAdapter::window()` 对 Brutal 报告 `congestion_window() + mtu`；
-//! `BrutalSender::congestion_window()` = `bps × smoothed_rtt / ack_rate`（1×BDP，下限 MTU）。
-//! 持续速率期望 `window / srtt = bps / ack_rate`。Pacer 补充率 = 1.25×window/srtt，桶容量
-//! `clamp(window×2ms/srtt, 10×MTU, 256×MTU)`（单测
-//! `pacer_capacity_bounds_and_ideal_refill_ceiling` 钉住桶容量界与理想 1.6ms 桶周期补充上限
-//! ≥1.25×bps）。quinn delay() 经 vendor 补丁（bd aghxe）等到**下一个数据报预算**而非补满
-//! 整个桶：宿主定时器 1ms 粒度 + 唤醒延迟不再把速率钉在 capacity/唤醒周期（原 ~0.62-0.85×
-//! 目标，RTT60 场景被 1ms 定时器 tic 与 MTU 放大）；持续速率由 1×BDP cwnd 闸兜底，
+//! bd aghxe 双预算契约：`QuinnCCAdapter::window()` 对 Brutal 报告
+//! `congestion_window() + mtu`，`BrutalSender::congestion_window()` = Go 字面
+//! `2×bps×srtt/ack_rate`（2×BDP，下限 MTU）——只兜 ACK 时钟抖动的在途余量，不强制速率。
+//! 速率闸在 vendor 钩子 `Controller::pacing_window()`（bd aghxe / GH #236）：
+//! `BrutalSender::pacing_budget()` = `0.8×1×BDP` ⇒ Pacer 补充率 1.25×预算/srtt =
+//! `bps/ack_rate`（恰为目标速率；srtt 在比值中相消）。quinn delay() 的 vendor 补丁等到
+//! **下一个数据报预算**而非补满整个桶：宿主定时器 1ms 粒度不再把速率钉在 capacity/周期。
 //! 回归由 `quinn-proto` 单测 `pacing::tests::coarse_timer_wake_preserves_target_rate` 钉住。
-//! 修复前系数 2.0 ⇒ 实发 ≈1.7-2.0× 目标（越容差上界）。
+//! 历史：PR #1029 曾把 cwnd 压到 1×BDP 兼任速率闸，实测欠速 0.83-0.88×（RTT60
+//! 0.62-0.83×）；本契约 = 双预算解耦（cwnd 2× 只兜在途，pacing 预算管速率）。
 //!
 //! Windows 11 会把后台进程的 `timeBeginPeriod(1)` 静默忽略（返回成功、tokio 睡眠 15.6ms）；
 //! 夹具的 `TimerGuard` 先 `SetProcessInformation(ProcessPowerThrottling, ControlMask=
@@ -36,10 +36,12 @@
 //!
 //! - 吞吐矩阵：10/50/100 Mbps × 短/长 RTT（注入 10/30ms 单向）。稳态速率（排除前 20% 进度）
 //!   必须落在目标 `[0.70, 1.40]`× 内（修复前 2× 预算同一夹具 1.73-2.0× 目标 ⇒ 越上界）。
-//! - 窗口比：`window_med / (bps × server_min_rtt)` ∈ `[0.60, 1.20]`（修复前 ≈2× ⇒ 红）。
-//! - 突发容量：quinn Pacer 容量公式对矩阵各行断言 ∈ `[10, 256]` 包且理想桶周期补充上限 ≥1.25×bps
-//!   （`quinn_bridge::tests::pacer_capacity_bounds_and_ideal_refill_ceiling`）；本文件打印每行
-//!   实测窗口对应的容量与补充上限对实测线上速率之比（断言 ≥1.10×）。
+//! - 窗口比：`cwnd_med / (bps × server_min_rtt)` ∈ `[1.40, 2.60]`（Go 字面 2× 契约； 1×BDP 回归 ≈1
+//!   ⇒ 红；下界含 sender/server RTT 估计口径差）。
+//! - 突发容量：quinn Pacer 容量公式对矩阵各行断言 ∈ `[10, 256]` 包
+//!   （`quinn_bridge::tests::pacer_capacity_bounds_and_ideal_refill_ceiling`）。持续速率与
+//!   容量/桶周期解耦（delay() 等下一个数据报预算，batch6 #1064）：本文件打印实测 capacity/1.6ms
+//!   对线上速率之比作证据（可 >1，不再是失败判据）。
 //! - 丢包补偿：client→server 注入 25% 丢包 ⇒ ack_rate 钳 0.8 ⇒ 预算/线上速率名义 1.25× （实测预算
 //!   +10%、线上 +8%：聚合事件桥按批计 ack/loss 的近似；单测钉精确 1.25×）； 交付 goodput 文档化带
 //!   [0.60, 1.15]× 目标（名义 0.94×）；数据仍完整交付（quinn RTX）。
@@ -86,9 +88,11 @@ const WINDOW_WARMUP: Duration = Duration::from_millis(300);
 /// achieved rate 的目标容差（文档化契约；2× 回归会越过上界）。
 const RATE_TOLERANCE_LOW: f64 = 0.70;
 const RATE_TOLERANCE_HIGH: f64 = 1.40;
-/// `window / (bps × min_rtt)` 预算带（1×BDP 目标和 srtt/ack_rate 噪声；2× 回归 ≥1.5）。
-const WINDOW_RATIO_LOW: f64 = 0.60;
-const WINDOW_RATIO_HIGH: f64 = 1.20;
+/// `cwnd / (bps × min_rtt)` 预算带（Go 字面 2×BDP 契约；1× 回归 ≈1 ⇒ 红）。
+/// 下界留 sender smoothed-RTT 与 server 实测 min-RTT 的估计口径差（实测比值 1.58-1.96，
+/// cwnd 按 sender 自己的 srtt 计是严格 2×/ack_rate，但分母是 server 侧观测 min）。
+const WINDOW_RATIO_LOW: f64 = 1.40;
+const WINDOW_RATIO_HIGH: f64 = 2.60;
 
 /// quinn Pacer 常量（`vendor/quinn-proto/src/connection/pacing.rs`）。
 const PACER_BURST_INTERVAL_NS: u128 = 2_000_000;
@@ -389,6 +393,7 @@ struct Measurement {
     payload: u64,
     window_ratio_med: f64,
     window_bytes_med: u64,
+    pacing_bytes_med: u64,
     burst_capacity_bytes: u64,
     injected_drops: u64,
     forwarded_rate_med: f64,
@@ -468,7 +473,8 @@ fn log_measurement(m: &Measurement) {
     let p99 = m.latency_p99_ms.map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}"));
     eprintln!(
         "RESULT [{}] target={} rate_med={:.0} wire_med={:.0} avg={:.0} window_ratio={:.3} \
-         window_bytes={} burst_cap_pkts={} srtt_min={:?} received={}/{} written={} elapsed={:.2}s \
+         window_bytes={} pacing_bytes={} burst_cap_pkts={} srtt_min={:?} received={}/{} \
+         written={} elapsed={:.2}s \
          cpu_ms={} lat_p50_ms={} lat_p99_ms={} lat_n={} drops={} pre_post={} teardown_ms={} \
          errors={:?}",
         m.label,
@@ -478,6 +484,7 @@ fn log_measurement(m: &Measurement) {
         m.forwarded_rate_avg,
         m.window_ratio_med,
         m.window_bytes_med,
+        m.pacing_bytes_med,
         m.burst_capacity_bytes / DEFAULT_MTU,
         m.srtt_ref,
         m.received_bytes,
@@ -505,6 +512,7 @@ fn finish_partial(spec: &CaseSpec, errors: Vec<String>, cpu_start: Option<u64>) 
         target_bps: spec.target_bps,
         payload: spec.payload,
         window_ratio_med: 0.0,
+        pacing_bytes_med: 0,
         window_bytes_med: 0,
         burst_capacity_bytes: 0,
         injected_drops: 0,
@@ -804,6 +812,7 @@ async fn run_case(spec: &CaseSpec) -> Measurement {
         stats.wire_client_bytes.load(Ordering::Relaxed),
     )];
     let mut window_samples: Vec<u64> = Vec::new();
+    let mut pacing_samples: Vec<u64> = Vec::new();
     let mut all_ratios: Vec<f64> = Vec::new();
     let mut pre_rebind_ratios: Vec<f64> = Vec::new();
     let mut post_rebind_ratios: Vec<f64> = Vec::new();
@@ -840,6 +849,9 @@ async fn run_case(spec: &CaseSpec) -> Measurement {
         }
 
         let win = slot.current_window();
+        if let Some(budget) = slot.current_pacing_window() {
+            pacing_samples.push(budget);
+        }
         if win > 0 && now.duration_since(t0) >= WINDOW_WARMUP {
             window_samples.push(win);
             if !srtt_ref.is_zero() {
@@ -941,7 +953,10 @@ async fn run_case(spec: &CaseSpec) -> Measurement {
     let mut ws = window_samples;
     ws.sort_unstable();
     let window_bytes_med = ws.get(ws.len() / 2).copied().unwrap_or(0);
-    let burst_capacity_bytes = pacer_capacity_bytes(window_bytes_med, srtt_ref);
+    // Pacer 容量按**pacing 预算**推导（bd aghxe 双预算契约）——cwnd 不再喂 Pacer。
+    pacing_samples.sort_unstable();
+    let pacing_bytes_med = pacing_samples.get(pacing_samples.len() / 2).copied().unwrap_or(0);
+    let burst_capacity_bytes = pacer_capacity_bytes(pacing_bytes_med, srtt_ref);
     let pre_rebind_ratio_med = median(&mut pre_rebind_ratios);
     let post_rebind_ratio_med = median(&mut post_rebind_ratios);
 
@@ -960,6 +975,7 @@ async fn run_case(spec: &CaseSpec) -> Measurement {
         payload: spec.payload,
         window_ratio_med,
         window_bytes_med,
+        pacing_bytes_med,
         burst_capacity_bytes,
         injected_drops,
         forwarded_rate_med,
@@ -990,7 +1006,7 @@ fn check_rate_case(m: &Measurement, failures: &mut Vec<String>) {
     }
     if !(WINDOW_RATIO_LOW..=WINDOW_RATIO_HIGH).contains(&m.window_ratio_med) {
         failures.push(format!(
-            "[{label}] 窗口预算比 {:.3} 越界 [{WINDOW_RATIO_LOW}, {WINDOW_RATIO_HIGH}]（2× 回归 ≈2）",
+            "[{label}] 窗口预算比 {:.3} 越界 [{WINDOW_RATIO_LOW}, {WINDOW_RATIO_HIGH}]（1×BDP 回归 ≈1）",
             m.window_ratio_med
         ));
     }
@@ -1020,15 +1036,28 @@ fn check_rate_case(m: &Measurement, failures: &mut Vec<String>) {
     if m.burst_capacity_bytes == 0 {
         failures.push(format!("[{label}] Pacer 突发容量为 0"));
     }
-    let refill_ceiling_bps =
-        m.burst_capacity_bytes as f64 / (PACER_REFILL_INTERVAL_NS as f64 / 1e9);
-    if refill_ceiling_bps < m.wire_rate_med * 1.10 {
+    if !(PACER_MIN_BURST_PACKETS * DEFAULT_MTU..=PACER_MAX_BURST_PACKETS * DEFAULT_MTU)
+        .contains(&m.burst_capacity_bytes)
+    {
         failures.push(format!(
-            "[{label}] Pacer 补充上限 {refill_ceiling_bps:.0} B/s 未高于线上速率 {:.0} B/s 的 1.10×\
-             （Pacer 成为绑定约束）",
-            m.wire_rate_med
+            "[{label}] Pacer 突发容量 {} B 越界 [{}, {}] 包界",
+            m.burst_capacity_bytes,
+            PACER_MIN_BURST_PACKETS * DEFAULT_MTU,
+            PACER_MAX_BURST_PACKETS * DEFAULT_MTU
         ));
     }
+    // 旧「补充上限 = capacity/1.6ms ≥ 1.10× 线上速率」检查已废除：delay() 的 vendor
+    // 补丁（batch6 #1064）等到**下一个数据报预算**而非补满整桶，持续速率 = 补充率
+    // 1.25×预算/srtt（= bps 恒等式），与 capacity/周期解耦——本矩阵实测线上速率
+    // （如 100M-short 11.63 MB/s）确实超过 capacity/1.6ms（11.10 MB/s）而无吞吐损失，
+    // 旧检查在新语义下恰好把正常态误判为「Pacer 成为绑定约束」。容量只封顶突发。
+    eprintln!(
+        "PACER [{}] capacity/1.6ms={:.0} wire_med={:.0} ratio={:.3}（>1 证明持续速率已与桶周期解耦）",
+        label,
+        m.burst_capacity_bytes as f64 / (PACER_REFILL_INTERVAL_NS as f64 / 1e9),
+        m.wire_rate_med,
+        m.wire_rate_med / (m.burst_capacity_bytes as f64 / (PACER_REFILL_INTERVAL_NS as f64 / 1e9)),
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -893,7 +893,11 @@ fn parse_httpish(url: &str, scheme: &str, default_port: u16) -> Result<WebhookTa
 /// `ValidHeaderFieldValue`，非法即报错且一个字节都不发；`Header.writeSubset` 自身
 /// 反而静默丢名、把 CRLF 换成空格，照抄它就留了 `"{k}: {v}\r\n"` 的头注入口。
 /// 本仓等价：名必须是 RFC 7230 `tchar` token、值不得含控制符（CR/LF 是注入形态），
-/// 否则整请求拒发并 Err 带字段名；合法值的裁剪语义见 `trim_header_value`。
+/// 否则整请求拒发并 Err 带字段名；框架头（Host/Content-Length/Transfer-Encoding）
+/// 由本序列化器自管，自定义值直接拒发（重复出现即歧义帧，#424-#297 设计决策
+/// 「reject ambiguous framing headers」；Go 客户端对这组头是写侧排除
+/// `reqWriteExcludeHeader`，本仓手写序列化器以显式拒绝实现 fail-visible）。
+/// 合法值的裁剪语义见 `trim_header_value`。
 fn build_request(
     method: &str,
     host: &str,
@@ -914,6 +918,12 @@ fn build_request(
                 "invalid webhook header name {k:?}: must be an RFC 7230 token"
             )));
         }
+        if is_framing_header(k) {
+            return Err(RouterError::Webhook(format!(
+                "invalid webhook header {k:?}: framing header is owned by the request; \
+                 a duplicate would create an ambiguous HTTP framing"
+            )));
+        }
         if has_invalid_header_value_byte(v) {
             return Err(RouterError::Webhook(format!(
                 "invalid webhook header value for {k:?}: contains CR/LF or other control characters"
@@ -926,6 +936,13 @@ fn build_request(
         s.push_str(body);
     }
     Ok(s)
+}
+
+/// 框架头（大小写不敏感）：Host / Content-Length / Transfer-Encoding。三者由
+/// 请求体序列化器生成，自定义值一旦再出现一条即成歧义帧（request smuggling
+/// 形态）⇒ 拒发（#424-#297 设计决策）。
+fn is_framing_header(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "host" | "content-length" | "transfer-encoding")
 }
 
 /// header 名是否 RFC 7230 `tchar` token（Go `httpguts.ValidHeaderFieldName`）：
@@ -1585,6 +1602,24 @@ mod tests {
             assert!(msg.contains("header value"), "错误须点名 header 值: {msg}");
             assert!(msg.contains("\"X-Token\""), "错误须带字段名: {msg}");
             assert!(req.is_empty(), "含 CR/LF 的 header 值不得发出请求, 实得: {req}");
+        }
+    }
+
+    /// 框架头（Host/Content-Length/Transfer-Encoding，大小写不敏感）自定义值必须
+    /// 拒发且**不发请求**：序列化器已自管这组头，重复出现即歧义帧（request
+    /// smuggling 形态；#424-#297 设计决策「reject ambiguous framing headers」，
+    /// Go 客户端对这组头是写侧排除）。
+    #[tokio::test]
+    async fn framing_header_config_is_rejected_before_sending() {
+        for name in ["Host", "Content-Length", "Transfer-Encoding", "content-LENGTH", "HOST"] {
+            let mut headers = std::collections::HashMap::new();
+            headers.insert(name.to_string(), "1".to_string());
+            let (res, req) = post_with_headers(headers).await;
+            let err = res.expect_err("框架头自定义值必须 Err");
+            let msg = err.to_string();
+            assert!(msg.contains("framing header"), "错误须点名框架头: {msg}");
+            assert!(msg.contains(&format!("{name:?}")), "错误须带字段名 {name:?}: {msg}");
+            assert!(req.is_empty(), "框架头自定义值不得发出请求, 实得: {req}");
         }
     }
 

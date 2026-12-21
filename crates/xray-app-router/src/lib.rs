@@ -30,8 +30,9 @@
 //! - `ObservationProvider`（Go `extension.Observatory`）：生产由
 //!   `xray-core::wiring::ObservatoryProviderBridge` 桥接真实 observatory feature
 //! - `WebhookNotifier::post`：已实装手写 HTTP/1.1 + TLS + UDS POST
-//! - `ProcessNameMatcher::find_process`：已实装（Linux `/proc` + Windows iphelper； macOS/FreeBSD
-//!   与 Go 一致——不支持进程反查）
+//! - `ProcessNameMatcher::find_process`：已实装（Linux `/proc` + Windows iphelper + macOS Darwin
+//!   socket finder（#424-#301，Go `find_process_darwin.go`）；其余平台与 Go
+//!   `find_process_others.go` 一致——不支持进程反查）
 //! - `command/`：gRPC RoutingService 已实装 7 个 RPC（`xray-core::functions` 注入 commander）
 //!
 //! **等接入**：`xray_features::routing::Router` trait 尚未实现（dispatcher 侧用本 crate

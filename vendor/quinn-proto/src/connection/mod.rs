@@ -630,12 +630,23 @@ impl Connection {
                     }
 
                     // Check whether the next datagram is blocked by pacing
+                    // quinn-proto local patch (bd aghxe / GH #236): a controller may
+                    // run the pacer on its own budget (`Controller::pacing_window`)
+                    // instead of the congestion window, decoupling the rate gate from
+                    // the in-flight ceiling. `None` keeps the previous derivation.
+                    // Red-line touch: vendor/quinn-proto (quinn-proto pacing hook).
+                    // 2026-12-21 PM 授权（bd aghxe / GH #236）。
+                    let pacing_window = self
+                        .path
+                        .congestion
+                        .pacing_window()
+                        .unwrap_or_else(|| self.path.congestion.window());
                     let smoothed_rtt = self.path.rtt.get();
                     if let Some(delay) = self.path.pacing.delay(
                         smoothed_rtt,
                         bytes_to_send,
                         self.path.current_mtu(),
-                        self.path.congestion.window(),
+                        pacing_window,
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);
