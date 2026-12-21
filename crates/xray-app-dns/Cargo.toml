@@ -43,6 +43,8 @@ bytes.workspace = true
 quinn.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Go DNS script（gopher-lua 5.1）对拍：instance-owned 脚本运行时，见 src/script.rs。
+mlua.workspace = true
 
 [dev-dependencies]
 rcgen = "0.13"

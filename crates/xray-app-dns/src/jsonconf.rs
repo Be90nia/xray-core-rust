@@ -74,9 +74,9 @@ pub struct DnsAppConfig {
     /// 使用系统 hosts 文件。对应 Go `useSystemHosts`。
     #[serde(rename = "useSystemHosts")]
     pub use_system_hosts: Option<bool>,
-    /// Lua 调度脚本。对应 Go `script`（infra/conf/dns.go:158）。
-    /// Rust 无 Lua 运行时——**解析但拒绝**（fail-loud），静默忽略会让查询
-    /// 走普通 nameserver 与用户意图完全不同（本票 alwc 要消灭的行为类）。
+    /// Lua 调度脚本文件路径。对应 Go `script`（infra/conf/dns.go:158）。
+    /// 构建期做 Go 兼容的互斥检查与 prepare（读取+语法编译）；运行期由
+    /// `DnsService` 的实例级脚本运行时执行 `HandleDNSQuery`。
     pub script: Option<String>,
     /// 未识别的顶层键（alwc：未知键不得静默丢弃，`build` 时 warn 列出）。
     #[serde(flatten)]
@@ -145,8 +145,8 @@ pub struct NameServerJson {
     /// 负缓存 TTL（秒）；None/0 = 禁用。Rust 内部 cache 字段，Go 端无对应 JSON 字段。
     #[serde(rename = "negativeTtlSecs")]
     pub negative_ttl_secs: Option<u32>,
-    /// 服务 id。对应 Go `id`（infra/conf/dns.go:19；Go 侧仅注入 Lua script 桥
-    /// app/dns/lua.go:48,61——Rust 无 script 运行时，解析保留仅作配置兼容）。
+    /// 服务 id。对应 Go `id`（infra/conf/dns.go:19；注入 Lua script 桥
+    /// `xray.dns.Servers[i].ID`，见 app/dns/lua.go:48,61 与 script.rs）。
     pub id: Option<String>,
     /// 未识别的键（alwc：未知键不得静默丢弃，`build` 时 warn 列出）。
     #[serde(flatten)]
@@ -254,12 +254,31 @@ impl DnsAppConfig {
             );
         }
 
-        // Go `script`（infra/conf/dns.go:158）走 Lua 调度引擎；Rust 无该运行时，
-        // 显式拒绝而非静默忽略（静默 = 查询走向与配置意图完全不同）。
-        if self.script.as_deref().is_some_and(|s| !s.is_empty()) {
-            return Err(DnsError::Features(xray_features::dns::DnsError::Other(
-                "dns script (Lua) is not supported by this build; remove the \"script\" key or use per-server \"domains\" routing instead".into(),
-            )));
+        // Go `infra/conf/dns.go:275-283`：script 与
+        // disableFallback/disableFallbackIfMatch/enableParallelQuery 及任何 server 的
+        // domains/skipFallback/finalQuery 互斥 → 配置构建期硬错（顺序先于脚本 prepare）。
+        if let Some(script) = self.script.as_deref().filter(|s| !s.is_empty()) {
+            if self.disable_fallback.unwrap_or(false)
+                || self.disable_fallback_if_match.unwrap_or(false)
+                || self.enable_parallel_query.unwrap_or(false)
+            {
+                return Err(DnsError::Features(xray_features::dns::DnsError::Other(
+                    "DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery".into(),
+                )));
+            }
+            for (i, server) in self.servers.iter().enumerate() {
+                if server.domains.as_ref().is_some_and(|d| !d.is_empty())
+                    || server.skip_fallback
+                    || server.final_query.unwrap_or(false)
+                {
+                    return Err(DnsError::Features(xray_features::dns::DnsError::Other(format!(
+                        "DNS script cannot be used with domains, skipFallback or finalQuery in server {i}"
+                    ))));
+                }
+            }
+            // Go `newScriptEngine`（app/dns/script.go:22 / dns.go:174-178）：解析脚本
+            // 文件并语法编译；失败即构建期报错，带脚本路径与行列上下文。
+            crate::script::validate_script(script)?;
         }
 
         let query_strategy = parse_query_strategy(self.query_strategy.as_deref());
@@ -410,6 +429,7 @@ impl DnsAppConfig {
             use_system_hosts: self.use_system_hosts.unwrap_or(false),
             domain_matcher,
             matcher_infos,
+            script: self.script.filter(|s| !s.is_empty()),
         })
     }
 }
@@ -570,7 +590,10 @@ fn build_client(
     // 4ah3：ns_cfg 全量经 new_server_with_config 流入具体 nameserver 构造
     // （Go nameserver.go NewServer 收全量 proto——cache/timeout/clientIp 不丢字段）。
     let (server, ns_cfg) = new_server_with_config(&url, ns_cfg)?;
-    Client::new(ns_cfg, base_ip_option, server)
+    let mut client = Client::new(ns_cfg, base_ip_option, server)?;
+    // Go nameserver.go:101 `client := &Client{id: ns.Id}`：仅 Lua 脚本桥使用。
+    client.id = ns.id.clone().unwrap_or_default();
+    Ok(client)
 }
 
 /// Go dns.go:94-96：`expectedIPs` 为空时回填 `expectIPs`（`Build` 内改写，
@@ -944,21 +967,45 @@ mod tests {
         assert!(cfg.build().is_err(), "unknown scheme must fail the build");
     }
 
-    /// bd 2bmns G-4：`script`（Go 走 Lua 调度引擎）本仓不支持 → 显式拒启并给替代
-    /// 路径，不得静默忽略（静默 = 查询走向与配置意图完全不同）。
-    ///
-    /// 反向断言：删掉 `build` 里的 script 拒启块，本测试变红（配置被静默接受）。
+    /// GH #715：`script` 指向 Lua 脚本文件（Go `infra/conf/dns.go:158` +
+    /// `newScriptEngine` 语义）。合法 .lua 文件构建成功并保留配置；非 .lua /
+    /// 缺失 / 语法错误在构建期带诊断硬错，不得静默忽略。
     #[test]
-    fn build_rejects_unsupported_lua_script() {
+    fn build_validates_lua_script_file() {
+        let dir = std::env::temp_dir();
+        let valid = dir.join(format!("dns-conf-valid-{}.lua", uuid::Uuid::new_v4()));
+        std::fs::write(&valid, "function HandleDNSQuery(domain, v4, v6, fake) return nil, 0 end")
+            .unwrap();
+        let json = format!(
+            r#"{{"servers":[{{"address":"8.8.8.8"}}],"script":{:?}}}"#,
+            valid.display().to_string()
+        );
+        let cfg: DnsAppConfig = serde_json::from_str(&json).unwrap();
+        let built = cfg.build().expect("valid lua script must build");
+        assert_eq!(built.script.as_deref(), Some(valid.display().to_string().as_str()));
+
+        // 非 .lua 路径（含内联源码）→ Go ResolveLuaFile 同语义硬错。
         let json = r#"{
             "servers": [{"address": "8.8.8.8"}],
             "script": "function dispatch(ctx) return ctx.server end"
         }"#;
         let cfg: DnsAppConfig = serde_json::from_str(json).unwrap();
-        let err = cfg.build().map(|_| ()).expect_err("dns script must be rejected");
+        let err = cfg.build().map(|_| ()).expect_err("non-.lua script must be rejected");
         let msg = err.to_string();
-        assert!(msg.contains("not supported"), "unexpected error: {msg}");
-        assert!(msg.contains("domains"), "错误必须指出替代路径: {msg}");
+        assert!(msg.contains("failed to prepare DNS script"), "unexpected error: {msg}");
+        assert!(msg.contains(".lua"), "error must explain script file rule: {msg}");
+
+        // 语法错误 → 带路径的 prepare 诊断。
+        let bad = dir.join(format!("dns-conf-syntax-{}.lua", uuid::Uuid::new_v4()));
+        std::fs::write(&bad, "function HandleDNSQuery(").unwrap();
+        let json = format!(
+            r#"{{"servers":[{{"address":"8.8.8.8"}}],"script":{:?}}}"#,
+            bad.display().to_string()
+        );
+        let cfg: DnsAppConfig = serde_json::from_str(&json).unwrap();
+        let msg = cfg.build().map(|_| ()).expect_err("syntax error must fail").to_string();
+        assert!(msg.contains("failed to prepare DNS script"), "{msg}");
+        assert!(msg.contains(&bad.display().to_string()), "missing script path: {msg}");
 
         // 空串 = 未设置（Go `if script != ""` 同语义），放行。
         let empty: DnsAppConfig =
@@ -966,17 +1013,89 @@ mod tests {
         assert!(empty.build().is_ok(), "empty script must be accepted");
     }
 
-    /// bd 2bmns G-9：`servers[].id` 在 Go 侧只服务 Lua 脚本桥（`app/dns/lua.go`），
-    /// 而 Lua 已不支持的当下它**在 Go 里同样无消费方**。故此处语义 = 接受且惰性
-    /// （Go 兼容），不是"解析了却偷偷丢掉一个会改变行为的键"。
+    /// 强制 Go 不兼容配置检查（infra/conf/dns.go:275-283）：script 不得与
+    /// disableFallback / disableFallbackIfMatch / enableParallelQuery 或任一
+    /// server 的 domains / skipFallback / finalQuery 组合。
     #[test]
-    fn servers_id_is_accepted_as_inert_metadata() {
+    fn build_enforces_script_incompatibility_matrix() {
+        let dir = std::env::temp_dir();
+        let valid = dir.join(format!("dns-conf-incompat-{}.lua", uuid::Uuid::new_v4()));
+        std::fs::write(&valid, "function HandleDNSQuery(d, v4, v6, fake) return nil, 0 end")
+            .unwrap();
+        let script = serde_json::json!(valid.display().to_string());
+
+        let top_bad = [
+            (
+                "disableFallback",
+                "DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery",
+            ),
+            (
+                "disableFallbackIfMatch",
+                "DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery",
+            ),
+            (
+                "enableParallelQuery",
+                "DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery",
+            ),
+        ];
+        for (key, want) in top_bad {
+            let mut v = serde_json::json!({"servers": [{"address": "8.8.8.8"}], "script": script});
+            v[key] = serde_json::json!(true);
+            let cfg: DnsAppConfig = serde_json::from_value(v).unwrap();
+            let msg = cfg.build().map(|_| ()).expect_err("incompat must fail").to_string();
+            assert!(msg.contains(want), "{key}: {msg}");
+        }
+        let server_bad = [
+            (
+                "domains",
+                serde_json::json!(["example.com"]),
+                "DNS script cannot be used with domains, skipFallback or finalQuery in server 0",
+            ),
+            (
+                "skipFallback",
+                serde_json::json!(true),
+                "DNS script cannot be used with domains, skipFallback or finalQuery in server 0",
+            ),
+            (
+                "finalQuery",
+                serde_json::json!(true),
+                "DNS script cannot be used with domains, skipFallback or finalQuery in server 0",
+            ),
+        ];
+        for (key, value, want) in server_bad {
+            let mut ns = serde_json::json!({"address": "8.8.8.8"});
+            ns[key] = value;
+            let v = serde_json::json!({"servers": [ns], "script": script});
+            let cfg: DnsAppConfig = serde_json::from_value(v).unwrap();
+            let msg = cfg.build().map(|_| ()).expect_err("incompat must fail").to_string();
+            assert!(msg.contains(want), "{key}: {msg}");
+        }
+        // 发送顺序之外：server index 1 报 1。
+        let v = serde_json::json!({
+            "servers": [{"address": "8.8.8.8"}, {"address": "1.1.1.1", "skipFallback": true}],
+            "script": script
+        });
+        let cfg: DnsAppConfig = serde_json::from_value(v).unwrap();
+        let msg = cfg.build().map(|_| ()).expect_err("incompat must fail").to_string();
+        assert!(msg.contains("server 1"), "{msg}");
+
+        // 无互斥项：合法脚本配置正常构建。
+        let v = serde_json::json!({"servers": [{"address": "8.8.8.8"}], "script": script});
+        let cfg: DnsAppConfig = serde_json::from_value(v).unwrap();
+        cfg.build().expect("plain script config builds");
+    }
+
+    /// `servers[].id` 对齐 Go：流入 `Client.id` 并由 Lua 脚本桥暴露为
+    /// `xray.dns.Servers[i].ID`（app/dns/lua.go:48,61）。
+    #[test]
+    fn servers_id_reaches_client_and_script_bridge() {
         let json = r#"{
             "servers": [{"address": "8.8.8.8", "id": "primary", "tag": "dns-primary"}]
         }"#;
         let cfg: DnsAppConfig = serde_json::from_str(json).unwrap();
         let built = cfg.build().expect("id must not block the build");
         assert_eq!(built.clients.len(), 1);
+        assert_eq!(built.clients[0].id, "primary");
         assert!(!built.clients[0].tag.is_empty(), "运行期寻址键 = tag（id 不参与）");
     }
 
@@ -1661,22 +1780,21 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
-    /// Go `DNSConfig.script`（infra/conf/dns.go:158）：解析到字段，build 显式
-    /// 拒绝（Rust 无 Lua 运行时，静默忽略 = 查询走向与配置意图不同）。
+    /// Go `DNSConfig.script`（infra/conf/dns.go:158）：字段解析保留，构建期
+    /// 走脚本 prepare（非 .lua 路径按 Go `ResolveLuaFile` 语义硬错）。
     #[test]
-    fn go_script_key_parsed_and_build_rejected() {
-        let cfg: DnsAppConfig = serde_json::from_str(
-            r#"{"servers": ["8.8.8.8"], "script": "function lookup(domain) end"}"#,
-        )
-        .unwrap();
-        assert_eq!(cfg.script.as_deref(), Some("function lookup(domain) end"));
+    fn go_script_key_parsed_and_prepare_failure_rejected() {
+        let cfg: DnsAppConfig =
+            serde_json::from_str(r#"{"servers": ["8.8.8.8"], "script": "not-a-lua-file.txt"}"#)
+                .unwrap();
+        assert_eq!(cfg.script.as_deref(), Some("not-a-lua-file.txt"));
         let err = match cfg.build() {
             Err(e) => e.to_string(),
-            Ok(_) => panic!("non-empty script must fail the build"),
+            Ok(_) => panic!("invalid script path must fail the build"),
         };
-        assert!(err.contains("script"), "error must mention script: {err}");
+        assert!(err.contains("failed to prepare DNS script"), "error must mention prepare: {err}");
 
-        // 空串 = 未设置（Go `if c.Script != ""`），不拒绝。
+        // 空串 = 未设置（Go `if c.Script != ""`），放行。
         let cfg: DnsAppConfig = serde_json::from_str(r#"{"script": ""}"#).unwrap();
         cfg.build().unwrap();
     }

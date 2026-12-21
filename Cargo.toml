@@ -113,6 +113,10 @@ serde_json = "1"
 serde_yaml = "0.9"
 toml = "0.8"
 
+# Lua 5.1 脚本引擎（Go gopher-lua 对拍；DNS script 等脚本面）
+# vendored = 内嵌 Lua 5.1 C 源（跨平台一致，无系统 liblua 依赖）；send = 供实例
+# 持有的状态池跨 tokio 阻塞线程移动（单状态独占借用，无共享并发访问）。
+mlua = { version = "0.11", features = ["lua51", "vendored", "send"] }
 # 错误处理
 thiserror = "2"
 # anyhow: RUSTSEC-2026-0190 (downcast_mut UB) fixed in >=1.0.103;全仓零 downcast_mut 调用,锁定到 patch 版。
