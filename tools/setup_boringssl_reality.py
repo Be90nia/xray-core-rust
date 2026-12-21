@@ -432,7 +432,7 @@ def apply_reality_patches(dest: Path) -> None:
         )
         changed = True
     if "ssl_reality_server_hello_out_maybe" not in text:
-        anchor = "bool ssl_reality_server_hello_maybe(SSL *ssl, const SSLMessage &msg);\n"
+        anchor = "bool ssl_reality_server_hello_maybe(SSLImpl *ssl, const SSLMessage &msg);\n"
         text = insert_after(
             text, anchor,
             "\n// REALITY (cert PQC): 服务端外发 ServerHello 捕获（tls13_server.cc\n"
