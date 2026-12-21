@@ -10,6 +10,11 @@
 //! 钉在 capacity/唤醒周期（原 ~0.62-0.85× 目标）；持续速率由 1×BDP cwnd 闸兜底。
 //! Go 字面 cwnd 是 2×bps×rtt：那是给「cwnd 只兜底、速率由 quic-go 真 pacer 单独管」的
 //! quic-go 准备的；quinn 下没有第二道闸，照搬 2× 会让实发 ≈1.7-1.9×目标（e2e RED 实测）。
+//!
+//! Windows 11 后台/受限进程会静默忽略 `timeBeginPeriod(1)`，导致 quinn `Timer::Pacing` 退化到
+//! ~15.6ms：本 sender 持有 `timer_resolution::TimerResolutionGuard`（bd gpw69），仅在
+//! 活跃 Brutal 会话期间清扫节流位并抬升进程计时器分辨率，最后一个会话 drop 时恢复原状态
+//! （PM 拍板：不做进程全局永久抬分辨率，功耗取舍不可接受）。
 
 use std::sync::Arc;
 
@@ -46,6 +51,9 @@ pub struct BrutalSender {
     pacer: Arc<Pacer>,
     /// 与 pacer 闭包共享的 ack_rate（用于 effective bps 计算）。
     shared_ack_rate: Arc<Mutex<f64>>,
+    /// 活跃 Brutal 会话的 Windows 计时器分辨率守卫（bd gpw69）：随本 sender 构造进入、
+    /// drop 退出；进程级 refcount，仅最后会话退出时恢复原状态。
+    _timer_resolution: super::timer_resolution::TimerResolutionGuard,
 }
 
 struct BrutalInner {
@@ -98,6 +106,7 @@ impl BrutalSender {
             }),
             pacer,
             shared_ack_rate,
+            _timer_resolution: super::timer_resolution::TimerResolutionGuard::acquire(),
         }
     }
 

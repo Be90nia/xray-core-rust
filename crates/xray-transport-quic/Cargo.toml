@@ -22,6 +22,15 @@ bytes = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 
+# bd gpw69：Brutal 活跃期 Windows 计时器分辨率守卫（Get/SetProcessInformation
+# ProcessPowerThrottling + timeBeginPeriod/timeEndPeriod）。workspace 既有依赖，无新增 crate。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Media",
+  "Win32_System_Threading",
+] }
+
 # bd g3cr: 生产代码零 unwrap（测试代码由 clippy.toml allow-unwrap-in-tests 豁免）
 [lints.clippy]
 unwrap_used = "deny"
