@@ -43,6 +43,8 @@ use std::{
     time::Duration,
 };
 
+// masque H3 每流 ConnScope 的任务句柄（close 时 abort 用）。
+pub use skeleton_infra::fx::Spawned as ScopedSpawned;
 use skeleton_infra::fx::{
     AdmissionError, CancelSource, CancelToken, FxCounts, FxScope, ShutdownReport, Spawned,
     cancel_pair,

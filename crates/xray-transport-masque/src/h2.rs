@@ -60,18 +60,18 @@ pub async fn connect_h2(
         .handshake::<_, Full<Bytes>>(TokioIo::new(io))
         .await
         .map_err(|e| hyper_err("h2 handshake", e))?;
-    // ②豁免（§3.5.6 ②-数据面逐包泵）：hyper h2 连接驱动（GOAWAY/EOF 侦听 + 帧泵），
-    // 随 h2 连接 EOF 自终；寿命不越 ConnectIpSession（同形态登记见
-    // xray-transport-naive/src/dial.rs）。
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "②豁免（§3.5.6 ②-数据面逐包泵）：hyper h2 连接驱动任务，随 h2 连接结束自终；寿命 = ConnectIpSession，close()/Drop 逐任务 abort"
-    )]
-    let driver = tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            crate::LOG.debug(format!("masque: h2 connection ended: {e}"));
-        }
-    });
+    // h2 连接驱动（ComponentScope-owned）：必须在发请求前开始 poll，否则 hyper
+    // 请求/upgrade 永不推进。
+    let conn_scope = xray_frame::scope::ComponentScope::new("masque-h2-conn");
+    let driver_task = conn_scope
+        .spawn(async move {
+            if let Err(e) = connection.await {
+                crate::LOG.debug(format!("masque: h2 connection ended: {e}"));
+            }
+        })
+        .map_err(|e| {
+            MasqueError::Io(std::io::Error::other(format!("masque h2 driver spawn: {e}")))
+        })?;
 
     // CONNECT-IP 请求（Go connectip/request.go NewRequest + establish 头合并）：
     // :method=CONNECT + 绝对 https URI + 空 body（hyper 对非空 CONNECT body 直接拒绝，
@@ -98,14 +98,14 @@ pub async fn connect_h2(
     let upgraded =
         hyper::upgrade::on(response).await.map_err(|e| hyper_err("stream upgrade", e))?;
     let framing = if config.warp.is_some() { Framing::Bare } else { Framing::Capsule };
-    Ok(ConnectIpSession::new(TokioIo::new(upgraded), driver, framing))
+    Ok(ConnectIpSession::new(TokioIo::new(upgraded), framing, conn_scope, driver_task))
 }
 
 /// 请求头装配（Go `establish`：config.Headers 合并 + `setUserAgent`）。
 ///
 /// WARP（Cloudflare）变体按 `connectip/http2.go:48-52` 改写：删 `Capsule-Protocol`，
 /// 加 `Cf-Connect-Proto: cf-connect-ip` + `Pq-Enabled: false`。
-fn build_request_headers(config: &Config) -> Result<HeaderMap> {
+pub(crate) fn build_request_headers(config: &Config) -> Result<HeaderMap> {
     let mut map = HeaderMap::new();
     if config.warp.is_some() {
         map.insert(

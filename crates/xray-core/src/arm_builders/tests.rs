@@ -574,6 +574,48 @@ fn masque_outbound_rejects_non_masque_network() {
     assert_eq!(handler.tag(), "t-arm-lookup");
 }
 
+#[test]
+fn masque_outbound_accepts_h3_only_and_mixed_alpn() {
+    for alpn in [json!(["h3"]), json!(["h2", "h3"]), json!(["http/3"])] {
+        let ob = ob_of(
+            "masque",
+            &json!({"address": "127.0.0.1", "port": 443}),
+            Some(&json!({
+                "network": "masque",
+                "security": "tls",
+                "tlsSettings": {"alpn": alpn},
+            })),
+        );
+        let (handler, _bridge, _chain) = crate::arm_builders::outbound::build_masque_outbound(
+            &ob,
+            Arc::new(xray_frame::PluginContext::for_plugin("t-masque-h3-alpn")),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("h3-capable ALPN {alpn} must pass builder: {e}"));
+        assert_eq!(handler.tag(), "t-arm-lookup");
+    }
+    // 缺省 ALPN 亦落入 Go 缺省规则（dialer 决定 h2/h3），builder 不再拒。
+    let ob = ob_of(
+        "masque",
+        &json!({"address": "127.0.0.1", "port": 443}),
+        Some(&json!({"network": "masque", "security": "tls", "tlsSettings": {}})),
+    );
+    crate::arm_builders::outbound::build_masque_outbound(
+        &ob,
+        Arc::new(xray_frame::PluginContext::for_plugin("t-masque-default-alpn")),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("default ALPN must pass builder");
+}
+
 // ============ bd fy8i0：tun arm 保活契约（Windows 网卡静默消失回归） ============
 
 /// bd fy8i0 回归契约：tun arm 的 serve future 在 `start()` 成功后**必须继续持有

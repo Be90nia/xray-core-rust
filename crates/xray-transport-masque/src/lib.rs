@@ -35,8 +35,9 @@
 //!
 //! ## 硬约束
 //!
-//! - h2-only：`security=tls` 且 ALPN 缺省 → 硬错，不静默走 h3（extra 条款 `MASQUE-H2-ONLY`；Go
-//!   `hub.go:47-50` 的反向语义）。h3 批次押后（§7 R11）。
+//! - ALPN 选择按 Go 语义：客户端 ALPN 含 h2 且不含 h3 → h2 载具；否则（h3/mixed/缺 h2）→ h3
+//!   载具（QUIC + 手工 HTTP/3 DATA 帧）。服务端 ALPN 含 h2 开 h2；含 h3 或 未含 h2 开 h3（Go
+//!   `serverVersions`）。`security=tls` 两端必选。
 //! - `warp`（Cloudflare WARP 变体）已启用：证书/pin/静态地址/Cloudflare 头见 [`warp`]；
 //!   已知偏差（PKCS #1 SEC1 私钥、`warp`+`fingerprint` 组合）见该模块文档。
 
@@ -52,6 +53,7 @@ pub mod connect;
 pub mod dialer;
 pub mod error;
 pub mod h2;
+mod h3;
 pub mod hub;
 pub mod pool;
 pub mod register;

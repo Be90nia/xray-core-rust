@@ -14,8 +14,9 @@
 //!   返回时发出 ⇒ 决策（gate + accept/reject）在 service_fn 内等待 [`ServerConn`] 的 answer
 //!   通道（10s fail-safe，超时 503 + WARN）。净行为等价： 拒绝状态码/头逐字节同 Go，Accept
 //!   前不向对端发任何头。
-//! - h3 分支（`serverVersions` 的 `!h2 → h3`）不实现——本批 h2-only （extra 条款
-//!   `MASQUE-H2-ONLY`，规划 §7 R11 押后 h3）。
+//! - 协议选择按 Go `serverVersions`：ALPN 含 h2 开 h2（TCP）；含 h3 或未含 h2 开 h3 （UDP/QUIC + h3
+//!   流）。H3 与 H2 共用 [`crate::connect::ConnectIpSession`] 会话/胶囊状态机，仅 carrier 不同（H3
+//!   IP 包走 QUIC DATAGRAM，控制胶囊走 HTTP/3 DATA 帧）。
 //!
 //! udf 不适用判定（CLAUDE.md §3.5.5）：协议 wire 语义（CONNECT-IP 拒绝码 /
 //! 胶囊升级握手），单消费方，无提炼候选。
@@ -27,16 +28,19 @@ use http_body_util::Full;
 use hyper::{body::Incoming, ext::Protocol};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, oneshot};
+use xray_frame::scope::{ComponentScope, ConnScope};
 use xray_transport::{
     connection::Connection, dialer::StreamSettings, listener_registry::TransportListener,
     sockopt::SocketOptions,
 };
 
 /// CONNECT-IP 请求的 `:protocol` 值（Go `connectip/request.go:20`；h2.rs 同源）。
-use crate::h2::CONNECT_IP_PROTOCOL;
+use crate::connect::ConnectIpSession;
 use crate::{
     config::Config,
     error::{MasqueError, Result as MasqueResult},
+    h2::CONNECT_IP_PROTOCOL,
+    h3,
 };
 
 /// `Capsule-Protocol` 头（Go `http3.CapsuleProtocolHeader`）合法值前缀
@@ -192,11 +196,17 @@ pub trait TunnelAcceptor: Send + Sync {
 }
 
 /// answer 通道载荷（hub service_fn ↔ ServerConn 决策传递）。
-enum Answer {
+pub(crate) enum Answer {
     /// 接受：service_fn 返回 200 + upgrade，IO 经 io 通道转交 [`ServerConn::accept`]。
     Accept,
     /// 拒绝：service_fn 返回对应状态码（连接结束，Go Reject 语义）。
     Reject(GateDeny),
+}
+
+/// 隧道载体（H2 upgraded 流 / H3 HTTP/3 流 + QUIC DATAGRAM 路由）。
+pub(crate) enum TunnelIo {
+    H2(TokioIo<hyper::upgrade::Upgraded>),
+    H3(h3::H3ServerTunnel),
 }
 
 /// 服务端隧道连接（未决状态）。proxy 层二选一：
@@ -212,7 +222,7 @@ pub struct ServerConn {
     /// gate 授权产物（email 挂接）。
     pub grant: GateGrant,
     answer_tx: Option<oneshot::Sender<Answer>>,
-    io_rx: Option<mpsc::Receiver<TokioIo<hyper::upgrade::Upgraded>>>,
+    io_rx: Option<mpsc::Receiver<TunnelIo>>,
 }
 
 impl ServerConn {
@@ -259,11 +269,10 @@ impl Drop for ServerConn {
     }
 }
 
-/// 服务端隧道字节流（upgraded h2 流；IP 包胶囊已由对端/本端会话编解码）。
-///
-/// 消费形态：。
+/// 服务端隧道句柄（H2 upgraded 流或 H3 流）；IP 包胶囊/数据报由共享
+/// [`ConnectIpSession`] 状态机承载。
 pub struct TunnelStream {
-    io: TokioIo<hyper::upgrade::Upgraded>,
+    io: TunnelIo,
     meta: RequestMeta,
 }
 
@@ -273,56 +282,27 @@ impl TunnelStream {
     pub fn meta(&self) -> &RequestMeta {
         &self.meta
     }
-}
 
-impl tokio::io::AsyncRead for TunnelStream {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::pin!(&mut self.io).poll_read(cx, buf)
+    /// 进入共享 CONNECT-IP 会话（H2/H3 同一状态机，仅 carrier 不同）。
+    #[must_use]
+    pub fn into_session(self) -> ConnectIpSession {
+        match self.io {
+            TunnelIo::H2(io) => ConnectIpSession::server_session(io),
+            TunnelIo::H3(tunnel) => tunnel.into_session(),
+        }
     }
 }
-
-impl tokio::io::AsyncWrite for TunnelStream {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        std::pin::pin!(&mut self.io).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::pin!(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::pin!(&mut self.io).poll_shutdown(cx)
-    }
-}
-
-// 注：TunnelStream 不实现 `Connection`——`hyper::upgrade::Upgraded` 内部
-// `dyn Io + Send` 非 `Sync`，不满足 `Connection: Sync` 界。消费面 = proxy 层
-// [`ConnectIpSession::server_session`]（只需 AsyncRead+AsyncWrite+Send+Unpin）。
 
 /// path 匹配器（Go `pathMatcher`：path 精确 + query 逐键逐值相等）。
 #[derive(Debug, Clone)]
-struct PathMatcher {
+pub(crate) struct PathMatcher {
     path: String,
     query: Vec<(String, String)>,
 }
 
 impl PathMatcher {
     /// 解析（Go `newPathMatcher`：非法 path（不以 `/` 开头）即 Err）。
-    fn new(path: &str) -> MasqueResult<Self> {
+    pub(crate) fn new(path: &str) -> MasqueResult<Self> {
         let Some((p, q)) = path.split_once('?') else {
             if !path.starts_with('/') {
                 return Err(MasqueError::Protocol(format!("masque: invalid path: {path}")));
@@ -346,7 +326,7 @@ impl PathMatcher {
     }
 
     /// 匹配（Go `pathMatcher.match`）。
-    fn matches(&self, path: &str, query: Option<&str>) -> bool {
+    pub(crate) fn matches(&self, path: &str, query: Option<&str>) -> bool {
         if path != self.path {
             return false;
         }
@@ -369,11 +349,15 @@ struct MasqueHubListener {
     local: SocketAddr,
     stop: Arc<Notify>,
     scope: xray_frame::scope::ComponentScope,
+    h3_endpoint: Option<quinn::Endpoint>,
 }
 
 impl TransportListener for MasqueHubListener {
     fn close(&self) -> io::Result<()> {
         self.stop.notify_waiters();
+        if let Some(ep) = &self.h3_endpoint {
+            ep.close(quinn::VarInt::from_u32(0), b"masque listener closed");
+        }
         // transport 族关闸档（ADR-0004 §2.2 Q1）：停新任务，不杀已建立隧道。
         self.scope.close_gate();
         Ok(())
@@ -384,11 +368,11 @@ impl TransportListener for MasqueHubListener {
     }
 }
 
-/// MASQUE 服务端监听（Go `Listen` h2 分支直译；h3 不实现——`MASQUE-H2-ONLY`）。
+/// MASQUE 服务端监听（Go `Listen`：ALPN 含 h2 开 TCP/h2，含 h3 或未含 h2 开 UDP/h3）。
 ///
-/// 硬约束：`security=tls` 必选（Go `hub.go:52-60`）；ALPN 强制 `h2`
-/// （Go `listenHTTP2` 覆写 `NextProtos`）；10s TLS 握手窗（Go
-/// `http2HandshakeTimeout`）；100 并发流（Go SETTINGS）。
+/// 硬约束：`security=tls` 必选（Go `hub.go:52-60`）；h2 子监听 ALPN=`h2`，h3 子监听
+/// ALPN=`h3`（Go `listenHTTP2`/`listenHTTP3` 覆写 `NextProtos`）；10s TLS 握手窗；
+/// h2 100 并发流（Go SETTINGS）。
 pub async fn listen_masque(
     addr: SocketAddr,
     settings: &StreamSettings,
@@ -416,7 +400,7 @@ pub async fn listen_masque(
 async fn listen_masque_with_gates(
     addr: SocketAddr,
     settings: &StreamSettings,
-    _sockopt: &SocketOptions,
+    sockopt: &SocketOptions,
     gate: TunnelGate,
     acceptor: Arc<dyn TunnelAcceptor>,
     accept_gate: Arc<xray_transport::handshake_gate::HandshakeGate>,
@@ -433,10 +417,11 @@ async fn listen_masque_with_gates(
     else {
         return Err(io::Error::other("masque: tls config is nil (\"security\": \"tls\" required)"));
     };
-    // ALPN 强制 h2（Go listenHTTP2：`gotlsConfig.NextProtos = [http2.NextProtoTLS]`）。
-    let mut tls_cfg = (*tls_cfg).clone();
-    tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
-    let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    // Go `serverVersions`：ALPN 含 h2 开 h2；含 h3 或未含 h2 开 h3（默认 ALPN
+    // 由 tls config 构造器补 ["h2","http/1.1"]，与 Go 缺省一致）。
+    let configured_alpn = tls_cfg.alpn_protocols.clone();
+    let h2_enabled = configured_alpn.iter().any(|p| p.as_slice() == b"h2");
+    let h3_enabled = configured_alpn.iter().any(|p| p.as_slice() == b"h3") || !h2_enabled;
 
     // path 匹配器（服务端消费 Config.path；host/headers 是客户端面字段）。
     let config = Config::from_json(settings.transport_json.as_ref())
@@ -446,101 +431,317 @@ async fn listen_masque_with_gates(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
     );
 
-    // finalmask（B4.7，Go hub.go:168-169 `FinalMask.Listen` 对应面；空 = 恒等）。
-    let tcpmask = Arc::new(xray_transport::finalmask::build_tcpmask_manager_from_json(
-        settings.finalmask_json.as_ref(),
-    )?);
-
-    let tcp = xray_transport::system_listener::bind_tcp_listener(
-        addr,
-        xray_transport::system_listener::effective_listen_backlog(),
-    )
-    .await?;
-    let local = tcp.local_addr()?;
-
     // §3.5.6 ①类托管：hub 账本 owner（accept 循环 + 每连接任务）；acceptor 经
     // Arc 反向持 proxy 层不回持 scope（无自引用环）。
     let scope = xray_frame::scope::ComponentScope::new("masque-hub");
     let stop = Arc::new(Notify::new());
-
-    let stop_loop = Arc::clone(&stop);
     let hub_scope_ref = scope.downgrade();
-    let accept_task = scope
-        .spawn(async move {
-            loop {
-                let accepted = tokio::select! {
-                    r = tcp.accept() => r,
-                    _ = stop_loop.notified() => break,
-                };
-                let Ok((stream, peer)) = accepted else {
-                    // accept 瞬时错误分类退避（accept_policy 纪律）；闸关态随 select 退出。
-                    continue;
-                };
-                let _ = stream.set_nodelay(true);
-                // Tcpmask wrap（Go hub.go:546-549 同位；wrap 失败丢连接继续）。
-                let stream: Box<dyn Connection> =
-                    match xray_transport::finalmask::wrap_conn_server_into_connection(
-                        &tcpmask,
-                        Box::new(xray_transport::connection::TcpConnection::new(stream)),
-                    ) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            LOG.warn(format!("masque hub: tcpmask wrap failed: {e}"));
-                            continue;
-                        },
-                    };
-                // 并发握手闸（jcnjb⑤ 同款）：满即 fail-fast 丢弃，不排队。
-                let Some(permit) = accept_gate.try_admit() else {
-                    accept_gate.record_reject("masque-hub");
-                    LOG.warn("masque hub: handshake inflight limit reached, connection dropped");
-                    continue;
-                };
-                let tls = tls_acceptor.clone();
-                let gate = Arc::clone(&gate);
-                let acceptor = Arc::clone(&acceptor);
-                let matcher = Arc::clone(&matcher);
-                let conn_scope = hub_scope_ref.clone();
-                let conn_gate = Arc::clone(&conn_gate);
-                // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）
-                // 与计数归持有件（ScopeRef → ComponentScope 共享分流件，R3/S7）；
-                // 拒发即握手任务不入账（连接随 stream/permit 释放，对端 EOF）。
-                let _ = hub_scope_ref.spawn(async move {
-                    // 握手许可仅覆盖 TLS 握手窗；已建立连接额度走 conn_gate（bd 7sax4）。
-                    if let Some((tls_stream, matcher, conn_permit)) =
-                        admit_tls_conn(stream, peer, tls, matcher, permit, conn_gate).await
-                    {
-                        serve_h2_conn(
-                            tls_stream,
-                            peer,
-                            matcher,
-                            gate,
-                            acceptor,
-                            conn_scope,
-                            conn_permit,
-                        )
-                        .await;
-                    }
-                });
-            }
-        })
-        // 监听启动期 spawn（fresh scope 首批）：任何拒发（含容量触顶）⇒ 干净
-        // 报错拒起（R3/F-2：禁 panic、禁半启动）。
-        .map_err(|err| {
-            io::Error::other(format!("masque hub {local}: accept loop spawn rejected: {err}"))
-        })?;
-    // 意外退出监控（accept 循环 panic 静默死亡 = 端口仍绑不服务；splithttp 同款）。
-    let _supervise = scope
-        .spawn(xray_transport::accept_policy::supervise_accept_loop(
-            "masque",
-            local.to_string(),
-            accept_task.join(),
-        ))
-        .map_err(|err| {
-            io::Error::other(format!("masque hub {local}: supervise spawn rejected: {err}"))
-        })?;
 
-    LOG.info(format!("{local} listening TCP for MASQUE over HTTP/2"));
-    Ok(Box::new(MasqueHubListener { local, stop, scope }))
+    let mut tcp_local = None;
+    if h2_enabled {
+        let mut tls_h2 = (*tls_cfg).clone();
+        tls_h2.alpn_protocols = vec![b"h2".to_vec()];
+        let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_h2));
+        // finalmask TCP（Go hub.go:168-169 `FinalMask.Listen` 对应面；空 = 恒等）。
+        let tcpmask = Arc::new(xray_transport::finalmask::build_tcpmask_manager_from_json(
+            settings.finalmask_json.as_ref(),
+        )?);
+        let tcp = xray_transport::system_listener::bind_tcp_listener(
+            addr,
+            xray_transport::system_listener::effective_listen_backlog(),
+        )
+        .await?;
+        let local = tcp.local_addr()?;
+        tcp_local = Some(local);
+        let stop_loop = Arc::clone(&stop);
+        let gate2 = Arc::clone(&gate);
+        let acceptor2 = Arc::clone(&acceptor);
+        let matcher2 = Arc::clone(&matcher);
+        let accept_gate2 = Arc::clone(&accept_gate);
+        let conn_gate2 = Arc::clone(&conn_gate);
+        let hub_scope_ref2 = hub_scope_ref.clone();
+        let accept_task = scope
+            .spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        r = tcp.accept() => r,
+                        _ = stop_loop.notified() => break,
+                    };
+                    let Ok((stream, peer)) = accepted else {
+                        // accept 瞬时错误分类退避（accept_policy 纪律）；闸关态随 select 退出。
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    // Tcpmask wrap（Go hub.go:546-549 同位；wrap 失败丢连接继续）。
+                    let stream: Box<dyn Connection> =
+                        match xray_transport::finalmask::wrap_conn_server_into_connection(
+                            &tcpmask,
+                            Box::new(xray_transport::connection::TcpConnection::new(stream)),
+                        ) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                LOG.warn(format!("masque hub: tcpmask wrap failed: {e}"));
+                                continue;
+                            },
+                        };
+                    // 并发握手闸（jcnjb⑤ 同款）：满即 fail-fast 丢弃，不排队。
+                    let Some(permit) = accept_gate2.try_admit() else {
+                        accept_gate2.record_reject("masque-hub");
+                        LOG.warn(
+                            "masque hub: handshake inflight limit reached, connection dropped",
+                        );
+                        continue;
+                    };
+                    let tls = tls_acceptor.clone();
+                    let gate = Arc::clone(&gate2);
+                    let acceptor = Arc::clone(&acceptor2);
+                    let matcher = Arc::clone(&matcher2);
+                    let conn_scope = hub_scope_ref2.clone();
+                    let conn_gate = Arc::clone(&conn_gate2);
+                    // 拒发分流（预期停机 DEBUG / 容量限频 WARN / NoRuntime ERROR）
+                    let _ = hub_scope_ref2.spawn(async move {
+                        // 握手许可仅覆盖 TLS 握手窗；已建立连接额度走 conn_gate（bd 7sax4）。
+                        if let Some((tls_stream, matcher, conn_permit)) =
+                            admit_tls_conn(stream, peer, tls, matcher, permit, conn_gate).await
+                        {
+                            serve_h2_conn(
+                                tls_stream,
+                                peer,
+                                matcher,
+                                gate,
+                                acceptor,
+                                conn_scope,
+                                conn_permit,
+                            )
+                            .await;
+                        }
+                    });
+                }
+            })
+            .map_err(|err| {
+                io::Error::other(format!("masque hub {local}: accept loop spawn rejected: {err}"))
+            })?;
+        let _supervise = scope
+            .spawn(xray_transport::accept_policy::supervise_accept_loop(
+                "masque",
+                local.to_string(),
+                accept_task.join(),
+            ))
+            .map_err(|err| {
+                io::Error::other(format!("masque hub {local}: supervise spawn rejected: {err}"))
+            })?;
+        LOG.info(format!("{local} listening TCP for MASQUE over HTTP/2"));
+    }
+
+    let mut h3_endpoint = None;
+    let mut h3_local = None;
+    if h3_enabled {
+        let mut tls_h3 = (*tls_cfg).clone();
+        tls_h3.alpn_protocols = vec![b"h3".to_vec()];
+        // h2+h3 同端口共用：port 0 时 UDP 复用 TCP 实际端口（Go 同端口语义）。
+        let h3_addr = if addr.port() == 0 {
+            SocketAddr::new(addr.ip(), tcp_local.map_or(0, |a| a.port()))
+        } else {
+            addr
+        };
+        let (endpoint, local) =
+            h3::build_server_endpoint(h3_addr, settings, sockopt, Arc::new(tls_h3))?;
+        h3_local = Some(local);
+        let ep_accept = endpoint.clone();
+        let stop_loop = Arc::clone(&stop);
+        let gate3 = Arc::clone(&gate);
+        let acceptor3 = Arc::clone(&acceptor);
+        let matcher3 = Arc::clone(&matcher);
+        let accept_gate3 = Arc::clone(&accept_gate);
+        let conn_gate3 = Arc::clone(&conn_gate);
+        let hub_scope_ref3 = hub_scope_ref.clone();
+        let accept_task = scope
+            .spawn(async move {
+                loop {
+                    let incoming = tokio::select! {
+                        r = ep_accept.accept() => r,
+                        _ = stop_loop.notified() => break,
+                    };
+                    let Some(incoming) = incoming else { break };
+                    let Some(permit) = accept_gate3.try_admit() else {
+                        accept_gate3.record_reject("masque-hub");
+                        LOG.warn(
+                            "masque hub: h3 handshake inflight limit reached, connection dropped",
+                        );
+                        drop(incoming);
+                        continue;
+                    };
+                    let matcher = Arc::clone(&matcher3);
+                    let gate = Arc::clone(&gate3);
+                    let acceptor = Arc::clone(&acceptor3);
+                    let conn_gate = Arc::clone(&conn_gate3);
+                    let _ = hub_scope_ref3.spawn(async move {
+                        let conn = match tokio::time::timeout(
+                            xray_transport::tls_handshake_gate::TLS_HANDSHAKE_TIMEOUT,
+                            incoming,
+                        )
+                        .await
+                        {
+                            Ok(Ok(conn)) => conn,
+                            Ok(Err(e)) => {
+                                LOG.debug(format!("masque hub: h3 handshake failed: {e}"));
+                                return;
+                            },
+                            Err(_) => return,
+                        };
+                        drop(permit);
+                        let Some(conn_permit) = conn_gate.try_admit() else {
+                            conn_gate.record_reject("masque-hub");
+                            conn.close(quinn::VarInt::from_u32(0), b"established limit");
+                            return;
+                        };
+                        serve_h3_conn(conn, matcher, gate, acceptor, conn_permit).await;
+                    });
+                }
+            })
+            .map_err(|err| {
+                io::Error::other(format!(
+                    "masque hub h3 {local}: accept loop spawn rejected: {err}"
+                ))
+            })?;
+        let _supervise = scope
+            .spawn(xray_transport::accept_policy::supervise_accept_loop(
+                "masque-h3",
+                local.to_string(),
+                accept_task.join(),
+            ))
+            .map_err(|err| {
+                io::Error::other(format!("masque hub h3 {local}: supervise spawn rejected: {err}"))
+            })?;
+        LOG.info(format!("{local} listening UDP for MASQUE over HTTP/3"));
+        h3_endpoint = Some(endpoint);
+    }
+
+    let local = tcp_local.or(h3_local).ok_or_else(|| {
+        io::Error::other("masque hub: neither h2 nor h3 enabled (empty ALPN selection)")
+    })?;
+    Ok(Box::new(MasqueHubListener { local, stop, scope, h3_endpoint }))
+}
+
+/// H3 单连接服务：控制 SETTINGS + uni 流排出 + DATAGRAM 路由 + bidi 请求 accept。
+async fn serve_h3_conn(
+    conn: quinn::Connection,
+    matcher: Arc<PathMatcher>,
+    gate: TunnelGate,
+    acceptor: Arc<dyn TunnelAcceptor>,
+    conn_permit: OwnedSemaphorePermit,
+) {
+    let conn_scope = ComponentScope::new("masque-h3-conn");
+    let router = h3::H3DatagramRouter::new();
+    if let Err(e) = h3::start_server_control(&conn, &conn_scope).await {
+        LOG.debug(format!("masque hub: h3 control failed: {e}"));
+        return;
+    }
+    if let Err(e) = h3::spawn_uni_drain(conn.clone(), &conn_scope) {
+        LOG.debug(format!("masque hub: h3 uni drain failed: {e}"));
+    }
+    if let Err(e) = router.spawn_demux(conn.clone(), &conn_scope) {
+        LOG.debug(format!("masque hub: h3 datagram demux failed: {e}"));
+    }
+    while let Ok((send, recv)) = conn.accept_bi().await {
+        let qsid = u64::from(send.id()) / 4;
+        let conn_h = conn.clone();
+        let matcher_h = Arc::clone(&matcher);
+        let gate_h = Arc::clone(&gate);
+        let acceptor_h = Arc::clone(&acceptor);
+        let router_h = Arc::clone(&router);
+        if let Err(e) = conn_scope.spawn(async move {
+            handle_h3_stream(conn_h, qsid, send, recv, matcher_h, gate_h, acceptor_h, router_h)
+                .await;
+        }) {
+            LOG.warn(format!("masque hub: h3 stream task rejected: {e}"));
+        }
+    }
+    drop(conn_permit);
+}
+
+/// 单条 H3 CONNECT 流：请求头校验 → gate → 决策 → 200/拒绝 → 移交共享会话载体。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "H3 流处理上下文（QUIC 连接/流半部/qsid/共享路由与 gate 依赖）由连接循环逐流传入"
+)]
+async fn handle_h3_stream(
+    conn: quinn::Connection,
+    qsid: u64,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    matcher: Arc<PathMatcher>,
+    gate: TunnelGate,
+    acceptor: Arc<dyn TunnelAcceptor>,
+    router: Arc<h3::H3DatagramRouter>,
+) {
+    let peer = conn.remote_address();
+    let head = match h3::read_request_head(&mut recv).await {
+        Ok(h) => h,
+        Err(e) => {
+            LOG.debug(format!("masque hub h3: request parse failed from {peer}: {e}"));
+            let _ = h3::send_error_response(&mut send, StatusCode::BAD_REQUEST, None).await;
+            return;
+        },
+    };
+    let parts = RequestParts {
+        method: head.method,
+        path: head.path,
+        query: head.query,
+        protocol: head.protocol,
+        authority: head.authority,
+        headers: head.headers,
+        peer,
+    };
+    let (meta, grant) = match evaluate_connect(parts, &matcher, &gate) {
+        Ok(v) => v,
+        Err(deny) => {
+            let www = deny.www_authenticate.then_some(WWW_AUTHENTICATE);
+            let _ = h3::send_error_response(&mut send, deny.status, www).await;
+            return;
+        },
+    };
+    let (answer_rx, io_tx) = offer_tunnel(&acceptor, meta.clone(), grant);
+    let decision = tokio::select! {
+        answer = answer_rx => answer,
+        _ = tokio::time::sleep(GATE_ANSWER_TIMEOUT) => {
+            LOG.warn(format!(
+                "masque hub: h3 gate answer timeout from {}, rejecting 503",
+                meta.peer
+            ));
+            let _ = h3::send_error_response(&mut send, StatusCode::SERVICE_UNAVAILABLE, None).await;
+            return;
+        },
+    };
+    match decision {
+        Ok(Answer::Accept) => {
+            if let Err(e) = h3::send_ok_headers(&mut send).await {
+                LOG.debug(format!("masque hub h3: write 200 failed: {e}"));
+                return;
+            }
+            let (dgram_rx, route_guard) = router.register(qsid);
+            let (app_io, pump_io) = tokio::io::duplex(128 * 1024);
+            let stream_scope = ConnScope::new();
+            if let Err(e) = h3::spawn_bidi_pump(&stream_scope, pump_io, send, recv) {
+                LOG.warn(format!("masque hub h3: stream pump spawn failed: {e}"));
+                return;
+            }
+            let tunnel =
+                h3::H3ServerTunnel { app_io, conn, qsid, dgram_rx, route_guard, stream_scope };
+            let _ = io_tx.send(TunnelIo::H3(tunnel)).await;
+        },
+        Ok(Answer::Reject(deny)) => {
+            let (status, www) = match deny {
+                GateDeny::Auth => (StatusCode::UNAUTHORIZED, Some(WWW_AUTHENTICATE)),
+                GateDeny::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, None),
+            };
+            let _ = h3::send_error_response(&mut send, status, www).await;
+        },
+        Err(_) => {
+            // ServerConn 被 drop（proxy 层消失）—— 503 兜底（不静默挂）。
+            let _ = h3::send_error_response(&mut send, StatusCode::SERVICE_UNAVAILABLE, None).await;
+        },
+    }
 }
 
 /// TLS 握手 + ALPN 校验 + 双闸交接（bd 7sax4）。
@@ -627,6 +828,89 @@ async fn serve_h2_conn(
 
 type HyperResult = std::result::Result<Response<Full<bytes::Bytes>>, std::convert::Infallible>;
 
+/// 协议无关的请求要素（h2 hyper request / h3 QPACK 头块共用校验入口）。
+pub(crate) struct RequestParts {
+    pub method: Method,
+    pub path: String,
+    pub query: Option<String>,
+    pub protocol: String,
+    pub authority: String,
+    pub headers: HeaderMap,
+    pub peer: SocketAddr,
+}
+
+/// 校验拒绝（状态码 + 是否需要 WWW-Authenticate）。
+pub(crate) struct RequestDeny {
+    pub status: StatusCode,
+    pub www_authenticate: bool,
+}
+
+/// 共享请求校验：path → CONNECT/:protocol/Capsule-Protocol → gate（Go `ServeHTTP`
+/// + `connectip.ParseProxyRequest` + proxy Process 前置段，h2/h3 同一份）。
+pub(crate) fn evaluate_connect(
+    parts: RequestParts,
+    matcher: &PathMatcher,
+    gate: &TunnelGate,
+) -> std::result::Result<(RequestMeta, GateGrant), RequestDeny> {
+    if !matcher.matches(&parts.path, parts.query.as_deref()) {
+        return Err(RequestDeny { status: StatusCode::NOT_FOUND, www_authenticate: false });
+    }
+    if parts.method != Method::CONNECT {
+        return Err(RequestDeny {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            www_authenticate: false,
+        });
+    }
+    if parts.protocol != CONNECT_IP_PROTOCOL {
+        return Err(RequestDeny { status: StatusCode::NOT_IMPLEMENTED, www_authenticate: false });
+    }
+    if !capsule_protocol_ok(&parts.headers) {
+        return Err(RequestDeny { status: StatusCode::BAD_REQUEST, www_authenticate: false });
+    }
+    let meta = meta_from_parts(&parts);
+    match gate(&meta) {
+        Ok(grant) => Ok((meta, grant)),
+        Err(GateDeny::Auth) => {
+            Err(RequestDeny { status: StatusCode::UNAUTHORIZED, www_authenticate: true })
+        },
+        Err(GateDeny::Unavailable) => {
+            Err(RequestDeny { status: StatusCode::SERVICE_UNAVAILABLE, www_authenticate: false })
+        },
+    }
+}
+
+/// 元数据提取（Basic 头解析 = Go `r.BasicAuth()`；畸形/缺失 → None——校验在 gate）。
+fn meta_from_parts(parts: &RequestParts) -> RequestMeta {
+    let (auth_user, auth_pass) = parts
+        .headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(basic_auth_decode)
+        .map_or((None, None), |(u, p)| (Some(u), Some(p)));
+    RequestMeta {
+        method: parts.method.clone(),
+        path: parts.path.clone(),
+        query: parts.query.clone(),
+        protocol: parts.protocol.clone(),
+        authority: parts.authority.clone(),
+        auth_user,
+        auth_pass,
+        peer: parts.peer,
+    }
+}
+
+/// 登记新隧道并返回 (answer_rx, io_tx)：H2/H3 共用同一条 ServerConn 决策通道。
+pub(crate) fn offer_tunnel(
+    acceptor: &Arc<dyn TunnelAcceptor>,
+    meta: RequestMeta,
+    grant: GateGrant,
+) -> (oneshot::Receiver<Answer>, mpsc::Sender<TunnelIo>) {
+    let (answer_tx, answer_rx) = oneshot::channel::<Answer>();
+    let (io_tx, io_rx) = mpsc::channel::<TunnelIo>(1);
+    acceptor.add_tunnel(ServerConn { meta, grant, answer_tx: Some(answer_tx), io_rx: Some(io_rx) });
+    (answer_rx, io_tx)
+}
+
 /// 单请求处理：path → CONNECT/protocol/Capsule-Protocol → gate → answer。
 async fn handle_request(
     req: Request<Incoming>,
@@ -636,43 +920,27 @@ async fn handle_request(
     acceptor: Arc<dyn TunnelAcceptor>,
     scope: xray_frame::scope::ScopeRef,
 ) -> HyperResult {
-    // 1) path 匹配（Go ServeHTTP 首段：不匹配 = 404）。
-    if !matcher.matches(req.uri().path(), req.uri().query()) {
-        return Ok(empty_response(StatusCode::NOT_FOUND, None));
-    }
-    // 2) extended CONNECT 校验（Go connectip.ParseProxyRequest）。
-    if req.method() != Method::CONNECT {
-        return Ok(empty_response(StatusCode::METHOD_NOT_ALLOWED, None));
-    }
-    let protocol =
-        req.extensions().get::<Protocol>().map_or(String::new(), |p| p.as_str().to_owned());
-    if protocol != CONNECT_IP_PROTOCOL {
-        return Ok(empty_response(StatusCode::NOT_IMPLEMENTED, None));
-    }
-    if !capsule_protocol_ok(req.headers()) {
-        return Ok(empty_response(StatusCode::BAD_REQUEST, None));
-    }
-    // 3) 元数据提取 + gate 决策（proxy 层认证/分配）。
-    let meta = extract_meta(&req, peer);
-    let grant = match gate(&meta) {
-        Ok(g) => g,
-        Err(GateDeny::Auth) => {
-            return Ok(empty_response(StatusCode::UNAUTHORIZED, Some(WWW_AUTHENTICATE)));
-        },
-        Err(GateDeny::Unavailable) => {
-            return Ok(empty_response(StatusCode::SERVICE_UNAVAILABLE, None));
+    let parts = RequestParts {
+        method: req.method().clone(),
+        path: req.uri().path().to_owned(),
+        query: req.uri().query().map(str::to_owned),
+        protocol: req
+            .extensions()
+            .get::<Protocol>()
+            .map_or(String::new(), |p| p.as_str().to_owned()),
+        authority: req.uri().host().unwrap_or_default().to_owned(),
+        headers: req.headers().clone(),
+        peer,
+    };
+    let (meta, grant) = match evaluate_connect(parts, &matcher, &gate) {
+        Ok(v) => v,
+        Err(deny) => {
+            let www = deny.www_authenticate.then_some(WWW_AUTHENTICATE);
+            return Ok(empty_response(deny.status, www));
         },
     };
-    // 4) 决策通道 + upgrade future（先建后答——响应头发出后 upgrade 才能完成）。
-    let (answer_tx, answer_rx) = oneshot::channel::<Answer>();
-    let (io_tx, io_rx) = mpsc::channel(1);
-    acceptor.add_tunnel(ServerConn {
-        meta: meta.clone(),
-        grant,
-
-        answer_tx: Some(answer_tx),
-        io_rx: Some(io_rx),
-    });
+    // 决策通道 + upgrade future（先建后答——响应头发出后 upgrade 才能完成）。
+    let (answer_rx, io_tx) = offer_tunnel(&acceptor, meta.clone(), grant);
     let upgrade = hyper::upgrade::on(req);
     tokio::select! {
         answer = answer_rx => match answer {
@@ -684,7 +952,7 @@ async fn handle_request(
                 let _ = scope.spawn(async move {
                     match upgrade.await {
                         Ok(io) => {
-                            let _ = io_tx.send(TokioIo::new(io)).await;
+                            let _ = io_tx.send(TunnelIo::H2(TokioIo::new(io))).await;
                         },
                         Err(e) => LOG.debug(format!("masque hub: upgrade failed: {e}")),
                     }
@@ -707,29 +975,6 @@ async fn handle_request(
             ));
             Ok(empty_response(StatusCode::SERVICE_UNAVAILABLE, None))
         },
-    }
-}
-
-/// 元数据提取（Basic 头解析 = Go `r.BasicAuth()`；畸形/缺失 → None——校验在 gate）。
-fn extract_meta(req: &Request<Incoming>, peer: SocketAddr) -> RequestMeta {
-    let (auth_user, auth_pass) = req
-        .headers()
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(basic_auth_decode)
-        .map_or((None, None), |(u, p)| (Some(u), Some(p)));
-    RequestMeta {
-        method: req.method().clone(),
-        path: req.uri().path().to_owned(),
-        query: req.uri().query().map(str::to_owned),
-        protocol: req
-            .extensions()
-            .get::<Protocol>()
-            .map_or(String::new(), |p| p.as_str().to_owned()),
-        authority: req.uri().host().unwrap_or_default().to_owned(),
-        auth_user,
-        auth_pass,
-        peer,
     }
 }
 

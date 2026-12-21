@@ -7098,6 +7098,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "quinn",
+ "rand 0.9.4",
  "rcgen 0.13.2",
  "rustls",
  "serde_json",
@@ -7115,6 +7117,7 @@ dependencies = [
  "xray-proxy-vless",
  "xray-tls",
  "xray-transport",
+ "xray-transport-quic",
 ]
 
 [[package]]

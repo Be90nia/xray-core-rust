@@ -5,10 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-# MASQUE transport：RFC 9484 CONNECT-IP over HTTP/2 胶囊隧道
-# （对应 Go transport/internet/masque/ + transport/internet/masque/connectip/）。
-# B2 批次依赖面：hyper/hyper-util/h2 绑定（B0.1 规划面）、xray-tls（TLS(ALPN=h2)
-# 同 splithttp 调用序）、xray-frame（LOG 门面）；h3 不引（规划 §7 R11 押后）。
+# MASQUE transport：RFC 9484 CONNECT-IP over HTTP/2 胶囊隧道 /
+# 纯 QUIC + HTTP/3（extended CONNECT）载具（对应 Go transport/internet/masque/
+# + transport/internet/masque/connectip/）。h3 复用 workspace 既有 quinn（零新增外部 crate）。
 [dependencies]
 xray-common = { path = "../xray-common" }
 xray-transport = { path = "../xray-transport" }
@@ -36,6 +35,10 @@ rcgen = "0.13"
 time = { version = "0.3", default-features = false, features = ["std"] }
 # WARP 客户端证书 + SPKI pin 验证器（`warp.rs`）；tokio-rustls 已间接依赖同一 rustls。
 rustls = { workspace = true }
+# h3 载具：quinn（QUIC）+ workspace 既有拥塞控制翻译（xray-transport-quic）；随机 CID 生成器用 rand。
+quinn = { workspace = true }
+xray-transport-quic = { path = "../xray-transport-quic" }
+rand = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
