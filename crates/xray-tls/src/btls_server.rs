@@ -512,7 +512,7 @@ where
     let accept_result = pinned.as_mut().accept().await;
     drop(hooks_guard); // 握手完成/失败均先注销再返回（SSL 释放前）
     accept_result.map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
-    Ok(BtlsServerStream { stream: pinned })
+    Ok(BtlsServerStream { stream: pinned, flush_owed: false })
 }
 
 #[cfg(test)]
