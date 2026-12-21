@@ -18,6 +18,10 @@ xray-frame = { path = "../xray-frame" }
 # B6（bd t975）第二波：spawn 托管面走 udf skeleton_infra::fx::FxScope（坑约束 5）。
 # path 形态同 xray-app-observatory（udf-frame 仓内工作副本即改即用；CI 由 fetch-udf 拉料，不锁 rev）。
 udf-skeleton-infra = { path = "../udf-frame/skeleton-infra", features = ["tokio"] }
+# 时钟唯一源契约（clippy.toml L3-5 / P1-12 同款）：调度指标（队头年龄/控制等待）
+# 取时走 skeleton::clock——生产 SystemClock，测试注入 MockClock 冻结时间线。
+# path 形态同 udf-skeleton-infra（udf-frame 仓内工作副本即改即用）。
+udf-skeleton = { path = "../udf-frame/skeleton" }
 parking_lot = { workspace = true }
 async-trait = "0.1"
 tokio = { workspace = true }
