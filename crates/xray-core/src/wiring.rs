@@ -1253,20 +1253,18 @@ fn parse_routing_json_to_proto_in(
         cfg.domain_strategy = parse_domain_strategy(s);
     }
 
-    // Go RouterConfig.script（infra/conf/router.go:75）走 Lua 路由脚本引擎；
-    // Rust 无该运行时，非空 script 显式拒绝而非静默忽略（票 5std M3，alwc
-    // fail-loud 模式——静默丢 = 路由走向与配置意图完全不同）。空串/null =
-    // 未设置（Go `if c.Script != ""` 同语义），放行。
+    // Go RouterConfig.script（infra/conf/router.go:75）走 Lua 路由脚本引擎
+    // （bd cp9gh，GH #4）：字符串键直通 proto `Config.script`；编译/入口点校验
+    // 在 `Router::init` fail-early（缺文件 / 语法错 / 缺 HandleRoute 均拒启，
+    // 见 xray-app-router::script）。空串/null = 未设置（Go `if c.Script != ""`
+    // 同语义）。非字符串键硬错（Go conf 解码同拒绝）。
     if let Some(s) = v.get("script") {
-        let requested = match s {
-            serde_json::Value::String(x) => !x.is_empty(),
-            serde_json::Value::Null => false,
-            _ => true,
-        };
-        if requested {
-            return Err(WiringError::JsonParse(
-                "routing script (Lua) is not supported by this build; remove the \"script\" key or use \"rules\" instead".into(),
-            ));
+        match s {
+            serde_json::Value::String(x) => cfg.script = x.clone(),
+            serde_json::Value::Null => {},
+            _ => {
+                return Err(WiringError::JsonParse("routing script must be a string".into()));
+            },
         }
     }
 
@@ -3209,18 +3207,27 @@ mod tests {
         assert_eq!(cfg.rule[0].domain.len(), 1, "domain 列表不得被 null 清空");
     }
 
-    /// 票 5std M3：routing 顶层 `script`（Go Lua 路由脚本引擎）非空硬错，
-    /// 不再静默丢（alwc fail-loud 模式）；空串 = 未设置，放行。
+    /// bd cp9gh（GH #4）：routing 顶层 `script` 直通 proto `Config.script`；
+    /// 编译/入口校验上移到 `Router::init`（缺文件/语法错/缺 HandleRoute 拒启）。
+    /// 空串/null = 未设置；非字符串键硬错（旧「本 build 不支持」拒绝随脚本引擎
+    /// 落地移除，5std M3 的 fail-loud 语义由 init 期校验承接）。
     #[test]
     #[allow(clippy::err_expect)] // 存量清零批次：测试断言期 expect
-    fn routing_script_key_rejected_loudly() {
-        let dir = temp_asset_dir("script-reject");
-        let err = parse_routing_json_to_proto_in(br#"{"script":"route.lua"}"#, &dir)
-            .err()
-            .expect("non-empty script must reject");
-        assert!(err.to_string().contains("script"), "{err:?}");
-        parse_routing_json_to_proto_in(br#"{"script":""}"#, &dir)
+    fn routing_script_key_passes_through_to_proto() {
+        let dir = temp_asset_dir("script-passthrough");
+        let cfg = parse_routing_json_to_proto_in(br#"{"script":"route.lua"}"#, &dir)
+            .expect("script key flows to proto; validation happens in Router::init");
+        assert_eq!(cfg.script, "route.lua");
+        let cfg = parse_routing_json_to_proto_in(br#"{"script":""}"#, &dir)
             .expect("empty script = unset, passes");
+        assert_eq!(cfg.script, "");
+        let cfg = parse_routing_json_to_proto_in(br#"{"script":null}"#, &dir)
+            .expect("null script = unset, passes");
+        assert_eq!(cfg.script, "");
+        let err = parse_routing_json_to_proto_in(br#"{"script":42}"#, &dir)
+            .err()
+            .expect("non-string script must reject");
+        assert!(err.to_string().contains("script"), "{err:?}");
     }
 
     /// 补票①：inboundTag / protocol 空串条目过滤（Go condition.go:207-215 /
