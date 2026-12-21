@@ -19,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use parking_lot::Mutex as SyncMutex;
 use skeleton_infra::fx::Spawned;
 use tokio::sync::{Mutex, RwLock, oneshot, watch};
 use tracing::{debug, warn};
@@ -101,6 +102,22 @@ impl RegistrationToken {
 }
 
 // ========== 错误类型 ==========
+
+/// 会话终结失败（GH #140 错误传播观测面）。
+///
+/// 区分「目的地下游 writer 失败（会话局部）」「carrier 帧写失败（共享写端）」
+/// 与「End 帧写失败」。只本地记录，不进 wire 协议。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionFailure {
+    /// 会话下游目标 writer 写失败（WriteError，会话级，不毒化 Carrier）。
+    DestinationWrite(String),
+    /// carrier 帧写失败（共享写端拒绝/毒化/关闭）。
+    CarrierWrite(String),
+    /// End 帧写失败（本地终结回执失败，不得静默忽略）。
+    EndWrite(String),
+    /// 输入读失败。
+    Read(String),
+}
 
 /// 会话管理错误。
 #[derive(thiserror::Error, Debug, Clone, PartialEq)]
@@ -205,6 +222,8 @@ pub struct Session {
     uplink_bytes: AtomicU64,
     /// 下行字节数（服务端→客户端方向）。
     downlink_bytes: AtomicU64,
+    /// 首个终结失败（GH #140）：只记录、不覆盖已有主因。
+    failure: SyncMutex<Option<SessionFailure>>,
 }
 
 impl Session {
@@ -228,6 +247,7 @@ impl Session {
             output_pump_done: Mutex::new(None),
             uplink_bytes: AtomicU64::new(0),
             downlink_bytes: AtomicU64::new(0),
+            failure: SyncMutex::new(None),
         }
     }
 
@@ -264,6 +284,20 @@ impl Session {
     #[must_use]
     pub fn closed_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.closed_flag)
+    }
+
+    /// 记录终结失败（GH #140）：保留首个主因，不静默丢错误。
+    pub(crate) fn record_failure(&self, failure: SessionFailure) {
+        let mut slot = self.failure.lock();
+        if slot.is_none() {
+            *slot = Some(failure);
+        }
+    }
+
+    /// 读取已记录的终结失败（无失败 = `None`）。
+    #[must_use]
+    pub fn failure(&self) -> Option<SessionFailure> {
+        self.failure.lock().clone()
     }
 
     /// 获取 done 信号接收端的克隆（用于等待关闭）。
