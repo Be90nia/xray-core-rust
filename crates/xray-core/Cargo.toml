@@ -113,7 +113,7 @@ webpki-roots = { workspace = true }
 uuid = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 serde_json = { workspace = true }
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 # 双主路一致性台账（tests/assembly_path_equivalence.rs）：框架路行为级观测面
 # （xray_cli::framework 投影）在本 crate 的集成测试里消费——Cargo 允许 dev-dep
 # 闭环（xray-cli 依赖 xray-core 为 normal dep）。framework-assembly 特性经

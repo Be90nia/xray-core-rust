@@ -21,7 +21,7 @@
 #[cfg(test)]
 use std::future::Future;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::SocketAddr,
     sync::{
         Arc,
@@ -3573,9 +3573,9 @@ fn per_inbound_ohm(
     arm_scopes: &Arc<xray_frame::ArmScopeRegistry>,
     generation: u64,
     xudp_manager: Arc<xray_mux::session::XUDPManager>,
-) -> std::io::Result<Arc<SimpleOhm>> {
+) -> std::io::Result<(Arc<SimpleOhm>, Option<Arc<PluginContext>>)> {
     let Some(d) = dispatcher else {
-        return Ok(Arc::clone(ohm));
+        return Ok((Arc::clone(ohm), None));
     };
     let snap = Arc::new(ohm.snapshot());
     let sniff = crate::wiring::try_sniffing_request_from_json(ib.sniffing_json.as_ref())?;
@@ -3589,17 +3589,24 @@ fn per_inbound_ohm(
     // 本函数结束释放（scope 自持副本仍在 ⇒ 条目不摘——mux arm 仍活，宿主 close
     // 仍须经本表关停它）。
     let mux_ctx = Arc::new(xray_frame::PluginContext::for_plugin("muxcarrier"));
+    // 无 tag 入站共用空 tag：mux arm 登记用代际号作内部键（GH #367），否则同 tag
+    // upsert 会把先前 untagged 入站的 mux scope 替换并取消。
+    let mux_scope_key = if ib.tag.is_empty() {
+        format!("\u{0}u-mux:{generation}")
+    } else {
+        format!("mux:{}", ib.tag)
+    };
     let _mux_registration = arm_scopes.register_with_generation(
-        format!("mux:{}", ib.tag),
+        mux_scope_key,
         generation,
         Arc::clone(mux_ctx.arm_scope()),
     );
     snap.set_default(Arc::new(crate::wiring::MuxCarrierHandler::new(
         inbound_handler,
-        mux_ctx,
+        Arc::clone(&mux_ctx),
         xudp_manager,
     )));
-    Ok(snap)
+    Ok((snap, Some(mux_ctx)))
 }
 
 // ===========================================================================
@@ -3959,6 +3966,9 @@ struct InboundSlot {
     /// 停止完成信号（GH #369）：RemoveInbound 取消令牌后等它排空再返回。
     stop: Arc<InboundStopSignal>,
     users: Option<Arc<dyn ApiUserManager>>,
+    /// 本入站的 mux carrier arm ctx（dispatcher 装配时存在，GH #363）：
+    /// RemoveInbound 须显式关停它，否则 registry 条目永久滞留。
+    mux_ctx: Option<Arc<PluginContext>>,
 }
 
 /// staged 启动候选（GH #355 redesign）：bind + serving task admission + arm registration
@@ -3971,6 +3981,8 @@ struct InboundCandidateSlot {
     users: Option<Arc<dyn ApiUserManager>>,
     /// `spawn_one_inbound` 返回 Ok（listener / serve 壳 / arm 登记均已准入）。
     admitted: bool,
+    /// per-inbound mux carrier arm ctx（启动失败/取消时须关停释放登记，GH #363）。
+    mux_ctx: Option<Arc<PluginContext>>,
 }
 
 /// 已被 RemoveInbound 摘除、等待本代 listener/arm 排空的旧代（#369 drain receipt）。
@@ -3984,6 +3996,9 @@ struct InboundRegistryState {
     active: BoundedRegistry<String, InboundSlot>,
     candidates: HashMap<String, InboundCandidateSlot>,
     retired: HashMap<String, Vec<RetiredInboundGeneration>>,
+    /// 无 tag 入站（GH #367）：Go `untaggedHandlers` 切片；以代际号作内部唯一
+    /// 身份（不占空字符串 tag 槽，按 tag 寻址的 API 看不到它们）。
+    untagged: BTreeMap<u64, InboundSlot>,
 }
 
 impl InboundRegistryState {
@@ -3992,6 +4007,7 @@ impl InboundRegistryState {
             active: BoundedRegistry::new(INBOUND_REGISTRY_CAP, Eviction::Reject),
             candidates: HashMap::new(),
             retired: HashMap::new(),
+            untagged: BTreeMap::new(),
         }
     }
 
@@ -4310,17 +4326,18 @@ impl InboundRuntime {
                 ib.tag.clone(),
                 InboundCandidateSlot {
                     generation,
-                    proxy_type_url: type_url,
+                    proxy_type_url: type_url.clone(),
                     cancel: cancel.clone(),
                     stop: Arc::clone(&stop),
                     users: None,
                     admitted: false,
+                    mux_ctx: None,
                 },
             );
         }
         #[cfg(test)]
         self.run_start_hook(StartPhase::AfterSlotInsert, &ib.tag, generation).await;
-        let per_ohm = match per_inbound_ohm(
+        let (per_ohm, mux_ctx) = match per_inbound_ohm(
             &self.ohm,
             self.dispatcher.as_ref(),
             ib,
@@ -4334,6 +4351,14 @@ impl InboundRuntime {
                 return Err(e);
             },
         };
+        if !ib.tag.is_empty() && mux_ctx.is_some() {
+            let mut state = self.slots.write();
+            if let Some(candidate) = state.candidates.get_mut(ib.tag.as_str())
+                && candidate.generation == generation
+            {
+                candidate.mux_ctx = mux_ctx.clone();
+            }
+        }
         let listener_limits = self.listener_limits;
         let spawn_fut =
             spawn_one_inbound(ib, per_ohm, self.policy.clone(), cancel.clone(), Some(self));
@@ -4374,20 +4399,38 @@ impl InboundRuntime {
             Err(e) => {
                 // 仅摘本代候选：旧代迟到失败不得删掉同 tag 新代替换者（GH #355）。
                 self.remove_candidate_if_generation(&ib.tag, generation);
+                let _ = shutdown_mux_ctx(mux_ctx.as_ref()).await;
                 Err(e)
             },
             Ok(handles) => {
-                self.commit_candidate(&ib.tag, generation, &cancel, &stop, handles).await
+                let result = self
+                    .commit_candidate(
+                        &ib.tag,
+                        generation,
+                        &type_url,
+                        mux_ctx.clone(),
+                        &cancel,
+                        &stop,
+                        handles,
+                    )
+                    .await;
+                if result.is_err() {
+                    let _ = shutdown_mux_ctx(mux_ctx.as_ref()).await;
+                }
+                result
             },
         }
     }
 
     /// 提交 staged 候选：等待所有旧代 retired drain receipt 后发布 active generation；
     /// 等待/发布均按 `(tag, generation)` 校验，迟到候选不能发布、不能触碰新代。
+    #[allow(clippy::too_many_arguments)]
     async fn commit_candidate(
         &self,
         tag: &str,
         generation: u64,
+        proxy_type_url: &str,
+        mux_ctx: Option<Arc<PluginContext>>,
         cancel: &CancellationToken,
         stop: &Arc<InboundStopSignal>,
         handles: Vec<JoinHandle<()>>,
@@ -4408,6 +4451,34 @@ impl InboundRuntime {
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
+            // 无 tag 入站（GH #367）：以本代 generation 作内部身份发布，对外列在
+            // `list()`（Go `ListHandlers` 含 untagged）；容量与 tagged 共用总上限。
+            let registry_full = {
+                let mut state = self.slots.write();
+                if state.active.len() + state.untagged.len() >= INBOUND_REGISTRY_CAP {
+                    true
+                } else {
+                    state.untagged.insert(
+                        generation,
+                        InboundSlot {
+                            generation,
+                            proxy_type_url: proxy_type_url.to_string(),
+                            cancel: cancel.clone(),
+                            stop: Arc::clone(stop),
+                            users: None,
+                            mux_ctx,
+                        },
+                    );
+                    false
+                }
+            };
+            if registry_full {
+                cancel.cancel();
+                stop.wait_drained().await;
+                return Err(std::io::Error::other(format!(
+                    "inbound registry full: capacity {INBOUND_REGISTRY_CAP}"
+                )));
+            }
             return Ok(handles);
         }
         loop {
@@ -4424,44 +4495,50 @@ impl InboundRuntime {
                 state.retired_waits(tag)
             };
             if waits.is_empty() {
-                let outcome =
-                    {
-                        let mut state = self.slots.write();
-                        let still_mine =
-                            state.candidates.get(tag).is_some_and(|c| c.generation == generation);
-                        if !still_mine || cancel.is_cancelled() {
-                            if still_mine {
-                                state.candidates.remove(tag);
-                            }
-                            Publish::Cancelled
-                        } else if state.retired.get(tag).is_some_and(|list| {
-                            list.iter().any(|retired| !retired.stop.is_drained())
-                        }) {
-                            Publish::Retry
-                        } else {
-                            let slot = {
-                                let candidate = state.candidates.get(tag).expect("checked above");
-                                InboundSlot {
-                                    generation,
-                                    proxy_type_url: candidate.proxy_type_url.clone(),
-                                    cancel: candidate.cancel.clone(),
-                                    stop: Arc::clone(&candidate.stop),
-                                    users: candidate.users.clone(),
-                                }
-                            };
-                            match state.active.insert(tag.to_string(), slot) {
-                                Ok(()) => {
-                                    state.candidates.remove(tag);
-                                    state.retired.remove(tag);
-                                    Publish::Done
-                                },
-                                Err(e) => {
-                                    state.candidates.remove(tag);
-                                    Publish::Full(e.to_string())
-                                },
-                            }
+                let outcome = {
+                    let mut state = self.slots.write();
+                    let still_mine =
+                        state.candidates.get(tag).is_some_and(|c| c.generation == generation);
+                    if !still_mine || cancel.is_cancelled() {
+                        if still_mine {
+                            state.candidates.remove(tag);
                         }
-                    };
+                        Publish::Cancelled
+                    } else if state
+                        .retired
+                        .get(tag)
+                        .is_some_and(|list| list.iter().any(|retired| !retired.stop.is_drained()))
+                    {
+                        Publish::Retry
+                    } else if state.active.len() + state.untagged.len() >= INBOUND_REGISTRY_CAP {
+                        // 总容量（tagged + untagged）共用上限（GH #367）。
+                        state.candidates.remove(tag);
+                        Publish::Full(format!("capacity {INBOUND_REGISTRY_CAP}"))
+                    } else {
+                        let slot = {
+                            let candidate = state.candidates.get(tag).expect("checked above");
+                            InboundSlot {
+                                generation,
+                                proxy_type_url: candidate.proxy_type_url.clone(),
+                                cancel: candidate.cancel.clone(),
+                                stop: Arc::clone(&candidate.stop),
+                                users: candidate.users.clone(),
+                                mux_ctx: candidate.mux_ctx.clone(),
+                            }
+                        };
+                        match state.active.insert(tag.to_string(), slot) {
+                            Ok(()) => {
+                                state.candidates.remove(tag);
+                                state.retired.remove(tag);
+                                Publish::Done
+                            },
+                            Err(e) => {
+                                state.candidates.remove(tag);
+                                Publish::Full(e.to_string())
+                            },
+                        }
+                    }
+                };
                 match outcome {
                     Publish::Done => return Ok(handles),
                     Publish::Retry => continue,
@@ -4513,11 +4590,19 @@ impl InboundRuntime {
         }
         let mut state = self.slots.write();
         if state.active.get(tag).is_some_and(|slot| slot.generation == generation) {
-            state.active.remove(tag);
+            if let Some(slot) = state.active.remove(tag)
+                && let Some(mux_ctx) = slot.mux_ctx
+            {
+                mux_ctx.arm_scope().cancel();
+            }
             return true;
         }
         if state.candidates.get(tag).is_some_and(|c| c.generation == generation) {
-            state.candidates.remove(tag);
+            if let Some(candidate) = state.candidates.remove(tag)
+                && let Some(mux_ctx) = candidate.mux_ctx
+            {
+                mux_ctx.arm_scope().cancel();
+            }
             return true;
         }
         false
@@ -4542,7 +4627,7 @@ impl InboundRuntime {
     /// - tag 不存在（无 active 无 candidate）→ [`ProxymanError::HandlerNotFound`]
     /// - 排空超时（剩余任务已 abort 兜底）→ [`ProxymanError::Other`]
     pub async fn remove_inbound(&self, tag: &str) -> Result<(), ProxymanError> {
-        let (stop, cancel, retired_generation) = {
+        let (stop, cancel, retired_generation, mux_ctx) = {
             let mut state = self.slots.write();
             if let Some(slot) = state.active.remove(tag) {
                 let generation = slot.generation;
@@ -4552,11 +4637,12 @@ impl InboundRuntime {
                     .entry(tag.to_string())
                     .or_default()
                     .push(RetiredInboundGeneration { generation, stop: Arc::clone(&stop) });
-                (slot.stop, slot.cancel, Some(generation))
+                (stop, slot.cancel, Some(generation), slot.mux_ctx)
             } else if let Some(candidate) = state.candidates.remove(tag) {
                 let generation = candidate.generation;
                 let stop = Arc::clone(&candidate.stop);
                 let cancel = candidate.cancel.clone();
+                let mux_ctx = candidate.mux_ctx;
                 let retired_generation = if candidate.admitted {
                     state
                         .retired
@@ -4567,7 +4653,7 @@ impl InboundRuntime {
                 } else {
                     None
                 };
-                (stop, cancel, retired_generation)
+                (stop, cancel, retired_generation, mux_ctx)
             } else {
                 return Err(ProxymanError::HandlerNotFound(tag.to_string()));
             }
@@ -4575,12 +4661,13 @@ impl InboundRuntime {
         cancel.cancel();
         // 旧代晚到的 serve 壳只完成本代 stop 信号（Arc 随条目所有权带走），摸不到
         // 同 tag 新代 active/candidate ⇒ 不会关掉替换者（GH #355 + #369）。
-        stop.wait_drained().await;
+        let (_, mux_timed_out) =
+            tokio::join!(stop.wait_drained(), shutdown_mux_ctx(mux_ctx.as_ref()));
         if let Some(generation) = retired_generation {
             let mut state = self.slots.write();
             state.cleanup_retired(tag, generation);
         }
-        if stop.timed_out.load(Ordering::Acquire) {
+        if stop.timed_out.load(Ordering::Acquire) || mux_timed_out {
             return Err(ProxymanError::Other(format!(
                 "inbound `{tag}` removed but arm drain timed out (residual tasks aborted)"
             )));
@@ -4588,15 +4675,20 @@ impl InboundRuntime {
         Ok(())
     }
 
-    /// 已启动入站的 (tag, proxy_settings type_url)，tag 升序（BTreeMap 确定序）。
+    /// 已启动入站的 (tag, proxy_settings type_url)：无 tag 条目在前（空 tag，
+    /// Go `ListHandlers` 口径，GH #367），随后 tagged 按 tag 升序（BTreeMap 确定序）。
     #[must_use]
     pub fn list(&self) -> Vec<(String, String)> {
-        self.slots
-            .read()
-            .active
-            .iter()
-            .map(|(tag, slot)| (tag.clone(), slot.proxy_type_url.clone()))
-            .collect()
+        let state = self.slots.read();
+        let mut out: Vec<(String, String)> = state
+            .untagged
+            .values()
+            .map(|slot| (String::new(), slot.proxy_type_url.clone()))
+            .collect();
+        out.extend(
+            state.active.iter().map(|(tag, slot)| (tag.clone(), slot.proxy_type_url.clone())),
+        );
+        out
     }
 
     /// 取入站的用户管理器。
@@ -4717,6 +4809,26 @@ fn record_inbound_serve_death(tag: &str, reason: &str) {
     tracing::error!(tag, reason, failures, "inbound serve died — 监听已停止，该端口不再接受连接");
 }
 
+/// 关停 per-inbound mux carrier arm scope 并等排空（GH #363）：返回是否排空超时。
+/// 不显式关停的话 `ArmScopeRegistry` 条目会被表内强引用钉住，直到 Instance 关闭。
+async fn shutdown_mux_ctx(mux_ctx: Option<&Arc<PluginContext>>) -> bool {
+    match mux_ctx {
+        Some(ctx) => ctx.arm_scope().shutdown_timeout(ARM_SCOPE_DRAIN_TIMEOUT).await.timed_out > 0,
+        None => false,
+    }
+}
+
+/// arm scope 登记表内部键（GH #367）：无 tag 入站用代际号作唯一身份，避免多个
+/// untagged 入站共用空字符串 tag 互相 upsert/取消；带 tag 入站中以 NUL 开头的
+/// tag 转义到 `\0t:` 命名空间，与 untagged 的 `\0u:` 命名空间不相交。
+fn arm_scope_registration_key(tag: &str, generation: Option<u64>) -> String {
+    match generation {
+        Some(generation) if tag.is_empty() => format!("\u{0}u:{generation}"),
+        _ if tag.starts_with('\u{0}') => format!("\u{0}t:{tag}"),
+        _ => tag.to_string(),
+    }
+}
+
 /// spawn 一个 inbound serve task，监听 shutdown_token 实现优雅关闭。
 ///
 /// token cancel 时取消 serve future（drop listener，accept 循环终止）。
@@ -4756,13 +4868,14 @@ pub(crate) fn spawn_inbound_serve(
     // 凭据）⇒ 两条释放路径互为兜底，任一先到都只摘一次（幂等）。
     let registration = arm.arm_registry().and_then(|registry| {
         let start_generation = INBOUND_START_GENERATION.try_with(|g| *g).ok();
+        let registry_key = arm_scope_registration_key(&tag, start_generation);
         match start_generation {
             Some(generation) => registry.register_with_generation(
-                tag.as_str(),
+                registry_key,
                 generation,
                 Arc::clone(arm.arm_scope()),
             ),
-            None => registry.register(tag.as_str(), Arc::clone(arm.arm_scope())),
+            None => registry.register(registry_key, Arc::clone(arm.arm_scope())),
         }
     });
     // 停机监视令牌（先于 inner 克隆：shutdown_token 本体随 inner future move）。
@@ -18117,6 +18230,92 @@ mod user_manager_resurrection {
         rt.start_inbound(&inbound("")).await.expect("first untagged inbound starts");
         rt.start_inbound(&inbound("")).await.expect("second untagged inbound must coexist");
         assert!(!rt.contains(""), "无 tag 不应占用 tag 注册表槽位（Go 语义）");
+        let listed = rt.list();
+        assert_eq!(listed.len(), 2, "ListInbounds 必须列出全部 untagged 入站（空 tag）");
+        assert!(
+            listed.iter().all(|(tag, _)| tag.is_empty()),
+            "untagged 条目标签必须为空：{listed:?}"
+        );
+        assert!(
+            matches!(rt.remove_inbound("").await, Err(ProxymanError::HandlerNotFound(_))),
+            "空 tag 无身份可寻址，RemoveInbound 必须失败"
+        );
+    }
+
+    /// GH #367/#363 生产形态（带 dispatcher）：多个 untagged 入站各自占独立的
+    /// arm 登记（内部代际键，不随空 tag 互相 upsert 取消），且全部出现在列表里；
+    /// 关闭后登记表回落基线。
+    #[tokio::test]
+    async fn multiple_untagged_inbounds_with_dispatcher_keep_distinct_arm_scopes_and_are_listed() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let mut d = xray_app_dispatcher::default::DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn xray_app_dispatcher::OutboundHandlerManager>);
+        let shutdown = CancellationToken::new();
+        let rt = Arc::new(InboundRuntime::new(
+            Arc::clone(&ohm),
+            Some(Arc::new(d)),
+            shutdown.clone(),
+            Arc::new(xray_frame::ArmScopeRegistry::new()),
+        ));
+        let handles_a = rt.start_inbound(&inbound("")).await.expect("first untagged starts");
+        let handles_b = rt.start_inbound(&inbound("")).await.expect("second untagged starts");
+        let listed = rt.list();
+        assert_eq!(listed.len(), 2, "both untagged inbounds must be listed: {listed:?}");
+        assert!(
+            listed.iter().all(|(tag, url)| tag.is_empty() && url == "xray.proxy.blackhole.Config"),
+            "listed entries must be untagged blackhole inbounds: {listed:?}"
+        );
+        assert_eq!(
+            rt.arm_scopes().registered(),
+            4,
+            "two untagged inbounds keep distinct inbound + mux arm registrations"
+        );
+        assert!(
+            matches!(rt.remove_inbound("").await, Err(ProxymanError::HandlerNotFound(_))),
+            "empty tag is not addressable"
+        );
+        shutdown.cancel();
+        for handle in handles_a.into_iter().chain(handles_b) {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        }
+        // Instance::close 的收尾面：cancel_all_reverse 释放仍在册的 mux carrier arm。
+        rt.arm_scopes().cancel_all_reverse();
+        assert_eq!(
+            rt.arm_scopes().registered(),
+            0,
+            "shutdown/cancel_all_reverse must clear all untagged inbound arm registrations"
+        );
+    }
+
+    /// GH #363：重复不同 tag 的 Add/Remove 后 ArmScopeRegistry 回到基线（生产形态
+    /// 含每入站 mux carrier 登记），条目不随 unique tag 数增长。
+    #[tokio::test]
+    async fn repeated_unique_tag_add_remove_returns_arm_registry_to_baseline() {
+        let ohm = Arc::new(SimpleOhm::new());
+        let mut d = xray_app_dispatcher::default::DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn xray_app_dispatcher::OutboundHandlerManager>);
+        let rt = Arc::new(InboundRuntime::new(
+            Arc::clone(&ohm),
+            Some(Arc::new(d)),
+            CancellationToken::new(),
+            Arc::new(xray_frame::ArmScopeRegistry::new()),
+        ));
+        let baseline = rt.arm_scopes().registered();
+        for i in 0..4 {
+            let tag = format!("t-unique-{i}");
+            let handles = rt.start_inbound(&inbound(&tag)).await.expect("start inbound");
+            assert!(
+                rt.arm_scopes().registered() >= baseline + 2,
+                "inbound + mux arm registrations expected while {tag} live"
+            );
+            rt.remove_inbound(&tag).await.expect("remove inbound");
+            assert_eq!(
+                rt.arm_scopes().registered(),
+                baseline,
+                "arm registry must return to baseline after removing {tag}"
+            );
+            drop(handles);
+        }
     }
 
     /// 确定性用例：**先删后登记** ⇒ 已删 tag 不得复活。
@@ -19072,6 +19271,11 @@ mod port_list_multi {
                 "expected addr-in-use, got: {err}"
             );
             assert!(!rt.contains("t-rollback"), "failed start must roll back the slot");
+            assert_eq!(
+                rt.arm_scopes().registered(),
+                0,
+                "failed start must roll back earlier listeners' arm registrations"
+            );
             // 已绑端口必须已释放（若被外部抢先则本轮重试）。
             if rebindable(&free).await {
                 verified = true;

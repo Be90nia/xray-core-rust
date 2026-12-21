@@ -30,7 +30,7 @@ base64 = "0.22"
 flate2 = { workspace = true }
 blake3 = "1"
 rand = { workspace = true }
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 # tls ping：tokio-rustls 握手 + x509-parser 证书字段提取
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }

@@ -2699,14 +2699,22 @@ impl SimpleOhm {
         true
     }
 
-    /// 列出全部 **tag 可寻址** handler 的 tag（动态 AddOutbound/ListOutbounds 用）。
-    ///
-    /// untagged 条目不列（Go `ListHandlers`（outbound.go:149-162）会把它们列出来，
-    /// 但空 tag 无前缀语义：
-    /// 塞进本列表会让 balancer/observatory 的前缀选择命中一个不可拨号的空 tag）。
+    /// 列出全部 **tag 可寻址** handler 的 tag（前缀选择面：Go `Select` 只遍历
+    /// `taggedHandler`，不含 untagged——空 tag 混入会让 balancer/observatory 的
+    /// 前缀选择命中不可拨号条目）。
     pub fn list_tags(&self) -> Vec<String> {
         // udf 注册表迭代恒升序（HashMap 时代为任意序）；调用方无顺序依赖。
         self.tagged.read().iter().map(|(tag, _)| tag.clone()).collect()
+    }
+
+    /// 列出全部 handler 的 tag（Go `Manager.ListHandlers`，outbound.go:149-162）：
+    /// untagged 在前（登记序）、tagged 在后（升序）。gRPC `ListOutbounds` 用本表；
+    /// 前缀选择仍用 [`Self::list_tags`]（Go `Select` 只见 tagged，GH #381）。
+    pub fn list_handler_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> =
+            self.untagged.read().iter().map(|h| h.tag().to_string()).collect();
+        tags.extend(self.tagged.read().iter().map(|(tag, _)| tag.clone()));
+        tags
     }
 }
 
@@ -6809,6 +6817,21 @@ mod tests {
         ohm.add_if_absent("tagged", mk("tagged")).expect("空位应插入");
         assert!(ohm.add_if_absent("tagged", mk("tagged-dup")).is_err(), "非空 tag 重复仍须失败");
         assert_eq!(ohm.get_handler("tagged").expect("已登记").tag(), "tagged");
+
+        // GH #381：ListOutbounds 口径（Go ListHandlers）列出 untagged（登记序在前）
+        // + tagged（升序在后）；前缀选择面 list_tags 仍只见 tagged。
+        assert_eq!(
+            ohm.list_handler_tags(),
+            vec![
+                "untagged-1".to_string(),
+                "untagged-2".to_string(),
+                "untagged-3".to_string(),
+                "untagged-4".to_string(),
+                "tagged".to_string(),
+            ],
+            "ListHandlers 必须包含 untagged 与 tagged 两集合"
+        );
+        assert_eq!(ohm.list_tags(), vec!["tagged".to_string()], "选择面只见 tagged");
     }
 
     /// GH #379/#385：空 default 槽时 Add（含非空 tag）填 default；Remove 掉
@@ -6834,6 +6857,13 @@ mod tests {
         // 已有 default 时再 Add 不得夺走 default。
         ohm.add("second", mk("second"));
         assert_eq!(ohm.get_default_handler().expect("default 仍在").tag(), "first");
+        // GH #379：重复 tag 失败不得改写 default。
+        assert!(ohm.add_if_absent("first", mk("first-dup")).is_err());
+        assert_eq!(
+            ohm.get_default_handler().expect("default 仍在").tag(),
+            "first",
+            "重复/容量失败不得改写 default"
+        );
 
         // Remove 非 default 不清 default；Remove default 后清空，下一次 Add 补位。
         assert!(ohm.remove("second"));
@@ -6934,6 +6964,70 @@ mod tests {
             .expect("read ok");
         assert_eq!(resp.to_vec(), b"quic-plain");
         assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// GH #386：并发 Add/Remove 与 dispatch 交错时，策略随 handler 对象一体发布，
+    /// 不存在「Reject handler 被放行调用」的混合代际（旧静态 policy map 形态的
+    /// stale 状态不可达）。不变量与调度时序无关：Reject handler 的 dispatch 计数恒 0。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_add_remove_dispatch_never_exposes_mixed_handler_policy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reject_called = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let allow_called = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.add(
+            "udp-out",
+            Arc::new(CountingEchoHandler {
+                called: Arc::clone(&reject_called),
+                policy: Some(Udp443Policy::Reject),
+            }),
+        );
+        let mut d = DefaultDispatcher::new();
+        d.ohm = Some(Arc::clone(&ohm) as Arc<dyn OutboundHandlerManager>);
+        let d = Arc::new(d);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (ohm, stop) = (Arc::clone(&ohm), Arc::clone(&stop));
+            let (reject_called, allow_called) =
+                (Arc::clone(&reject_called), Arc::clone(&allow_called));
+            tokio::spawn(async move {
+                let mut generation = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    ohm.remove("udp-out");
+                    let (called, policy) = if generation % 2 == 0 {
+                        (Arc::clone(&reject_called), Some(Udp443Policy::Reject))
+                    } else {
+                        (Arc::clone(&allow_called), Some(Udp443Policy::Allow))
+                    };
+                    ohm.add("udp-out", Arc::new(CountingEchoHandler { called, policy }));
+                    generation = generation.wrapping_add(1);
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        for _ in 0..500 {
+            if let Ok(inbound) =
+                d.dispatch(&udp_dest_port_443(), &SniffingRequest::default(), None, None)
+            {
+                drop(inbound);
+            }
+            tokio::task::yield_now().await;
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.await.expect("writer join");
+
+        assert_eq!(
+            reject_called.load(Ordering::SeqCst),
+            0,
+            "Reject handler must never be dispatched under any add/remove interleaving"
+        );
+        // 收敛形态：最后一代仍在册且可被原子移除（无残留 default/handler）。
+        assert!(ohm.remove("udp-out"));
+        assert!(ohm.get_handler("udp-out").is_none());
+        assert!(ohm.get_default_handler().is_none());
+        let _ = allow_called;
     }
 
     /// `SimpleOhm::snapshot()` 靠 `BoundedRegistry::Clone` 复制注册表（不手写重建）：

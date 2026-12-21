@@ -167,7 +167,7 @@ default-features = false
 package = "rustls-webpki"
 
 [dependencies.x25519-dalek]
-version = "2"
+version = "3"
 features = ["static_secrets"]
 
 [dependencies.zeroize]

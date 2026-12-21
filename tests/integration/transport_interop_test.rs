@@ -385,7 +385,9 @@ async fn reality_transport_via_vless_e2e() {
     // rustls ring crypto provider（REALITY watfaq fallback 路径必需）。
     ensure_crypto_provider();
 
-    let server_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let mut server_priv = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_priv);
+    let server_secret = StaticSecret::from(server_priv);
     let server_public = PublicKey::from(&server_secret);
     let priv_key_b64 =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_secret.to_bytes());
@@ -460,7 +462,9 @@ async fn reality_xhttp_echo(server_mode: &str, client_mode: Option<&str>, payloa
     let echo_addr = start_echo().await;
     ensure_crypto_provider();
 
-    let server_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let mut server_priv = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_priv);
+    let server_secret = StaticSecret::from(server_priv);
     let server_public = PublicKey::from(&server_secret);
     let priv_key_b64 =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_secret.to_bytes());
@@ -542,7 +546,9 @@ async fn xhttp_reality_download_settings_auto_mode_e2e() {
     let echo_addr = start_echo().await;
     ensure_crypto_provider();
 
-    let server_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let mut server_priv = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_priv);
+    let server_secret = StaticSecret::from(server_priv);
     let server_public = PublicKey::from(&server_secret);
     let priv_key_b64 =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_secret.to_bytes());

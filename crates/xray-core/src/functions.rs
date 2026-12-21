@@ -887,9 +887,8 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
         let cfg = req
             .inbound
             .ok_or_else(|| ProxymanError::Other("AddInboundRequest.inbound is required".into()))?;
-        if cfg.tag.is_empty() {
-            return Err(ProxymanError::Other("inbound.tag is required".into()));
-        }
+        // Go `inbound.Manager.AddHandler` 接受空 tag（append untaggedHandlers，
+        // 多次合法，GH #367）；空 tag 只在 RemoveInbound 无身份可寻址时拒绝。
         let ib = crate::inbound::built_inbound_from_proto(&cfg)?;
         if self.inbounds.contains(&ib.tag) {
             return Err(ProxymanError::ExistingTag(ib.tag.clone()));
@@ -1012,9 +1011,8 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
         let cfg = req.outbound.ok_or_else(|| {
             ProxymanError::Other("AddOutboundRequest.outbound is required".into())
         })?;
-        if cfg.tag.is_empty() {
-            return Err(ProxymanError::Other("outbound.tag is required".into()));
-        }
+        // Go `outbound.Manager.AddHandler` 接受空 tag（append untaggedHandlers，
+        // 多次合法，GH #381）；空 tag 只在 RemoveOutbound 报 ErrNoClue。
         self.register_outbound(&cfg)?;
         tracing::info!(tag = %cfg.tag, "commander: outbound added via gRPC");
         Ok(AddOutboundResponse {})
@@ -1051,9 +1049,10 @@ impl xray_app_proxyman::command::HandlerService for ApiHandlerService {
         &self,
         _req: ListOutboundsRequest,
     ) -> Result<ListOutboundsResponse, ProxymanError> {
+        // Go `ListHandlers`：untagged + tagged 全部列出（GH #381）。
         let outbounds = self
             .ohm
-            .list_tags()
+            .list_handler_tags()
             .into_iter()
             .map(|tag| xray_proto::xray::core::OutboundHandlerConfig { tag, ..Default::default() })
             .collect();
@@ -8503,5 +8502,114 @@ mod tests {
         dispatch_once(handler_b).await;
         assert_eq!(seen_a.lock().as_slice(), &[Some(11), None], "A revoked");
         assert_eq!(seen_b.lock().as_slice(), &[Some(22), Some(22)], "B unaffected by A revoke");
+    }
+
+    /// GH #381/#396：动态 AddOutbound 接受空 tag（untagged 多次合法，首条成 default），
+    /// ListOutbounds 按 Go `ListHandlers` 列出 untagged + tagged，空 tag Remove 拒绝；
+    /// 错误类型名/畸形 wire 字节在任何 manager 状态变更前失败。
+    #[tokio::test]
+    async fn api_handler_service_untagged_outbounds_listed_and_invalid_payloads_never_mutate() {
+        use prost::Message as _;
+        use xray_app_proxyman::command::HandlerService as _;
+        use xray_proto::xray::{
+            app::proxyman::command::{
+                AddOutboundRequest, ListOutboundsRequest, RemoveOutboundRequest,
+            },
+            common::serial::TypedMessage,
+            core::OutboundHandlerConfig,
+            proxy::freedom,
+        };
+
+        let ohm = Arc::new(SimpleOhm::new());
+        let svc = ApiHandlerService {
+            inbounds: Arc::new(crate::inbound::InboundRuntime::new(
+                Arc::clone(&ohm),
+                None,
+                tokio_util::sync::CancellationToken::new(),
+                Arc::new(xray_frame::ArmScopeRegistry::new()),
+            )),
+            ohm: Arc::clone(&ohm),
+            system_dns_client: None,
+            outbound_iface_policy: None,
+            loopback_sink: None,
+        };
+        let cfg = |tag: &str| OutboundHandlerConfig {
+            tag: tag.to_string(),
+            sender_settings: None,
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.freedom.Config".into(),
+                value: freedom::Config::default().encode_to_vec(),
+            }),
+            expire: 0,
+            comment: String::new(),
+        };
+        let list_tags = || {
+            let svc = &svc;
+            async move {
+                svc.list_outbounds(ListOutboundsRequest::default())
+                    .await
+                    .expect("list outbounds")
+                    .outbounds
+                    .into_iter()
+                    .map(|o| o.tag)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        svc.add_outbound(AddOutboundRequest { outbound: Some(cfg("")) })
+            .await
+            .expect("first untagged outbound");
+        svc.add_outbound(AddOutboundRequest { outbound: Some(cfg("")) })
+            .await
+            .expect("second untagged outbound must coexist");
+        svc.add_outbound(AddOutboundRequest { outbound: Some(cfg("tagged")) })
+            .await
+            .expect("tagged outbound");
+        assert_eq!(
+            list_tags().await,
+            vec![String::new(), String::new(), "tagged".to_string()],
+            "ListOutbounds must list untagged (order) then tagged"
+        );
+        assert!(ohm.get_default_handler().is_some(), "first untagged outbound is default");
+
+        // 空 tag Remove 仍拒绝（Go ErrNoClue）；非空 tag 移除正常。
+        assert!(
+            svc.remove_outbound(RemoveOutboundRequest { tag: String::new() }).await.is_err(),
+            "empty tag remove must fail"
+        );
+        svc.remove_outbound(RemoveOutboundRequest { tag: "tagged".into() })
+            .await
+            .expect("remove tagged");
+
+        let before = list_tags().await;
+        assert_eq!(before, vec![String::new(), String::new()]);
+        let default_before = ohm.get_default_handler().map(|h| h.tag().to_string());
+
+        // 畸形 protobuf wire（非法 tag 0 字节）→ 解码失败，零状态变更。
+        let mut bad_wire = cfg("bad-wire");
+        bad_wire.proxy_settings =
+            Some(TypedMessage { r#type: "xray.proxy.freedom.Config".into(), value: vec![0xFF] });
+        assert!(
+            svc.add_outbound(AddOutboundRequest { outbound: Some(bad_wire) }).await.is_err(),
+            "malformed protobuf wire must fail"
+        );
+        // 未注册类型名 → 不支持类型，零状态变更。
+        let mut bad_type = cfg("bad-type");
+        bad_type.proxy_settings = Some(TypedMessage {
+            r#type: "xray.proxy.not-registered.Config".into(),
+            value: freedom::Config::default().encode_to_vec(),
+        });
+        assert!(
+            svc.add_outbound(AddOutboundRequest { outbound: Some(bad_type) }).await.is_err(),
+            "unknown TypedMessage type must fail"
+        );
+        assert!(ohm.get_handler("bad-wire").is_none(), "failed add must not register handler");
+        assert!(ohm.get_handler("bad-type").is_none(), "failed add must not register handler");
+        assert_eq!(list_tags().await, before, "failed add must not mutate the handler list");
+        assert_eq!(
+            ohm.get_default_handler().map(|h| h.tag().to_string()),
+            default_before,
+            "failed add must not change default selection"
+        );
     }
 }
