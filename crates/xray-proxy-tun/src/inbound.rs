@@ -1277,14 +1277,7 @@ async fn tun_driver_loop(
                 fragments.expire(xray_frame::compat::clock().now_instant());
                 let (accepted, tx_pkts) = {
                     let mut stack = netstack.lock().await;
-                    stack.poll(smoltcp::time::Instant::now());
-                    // 处理 ICMP echo request 并自动回复
-                    stack.process_icmp_echo();
-                    // bd 2e47r：老化未完成握手的惰性 listen 条目（Established 不动，
-                    // 故必须先于 check_tcp_accepts 也不丢连接——两处都跳过 Established）。
-                    stack.sweep_tcp_listens(now_nanos());
-                    // 只收集 accept 事件，建桥 spawn 在锁外进行
-                    (stack.check_tcp_accepts(), stack.drain_tx())
+                    poll_stack_and_drain(&mut stack)
                 };
                 dispatch_accepted(&netstack, accepted, &dispatch, &scope, user_level, idle_timeout)
                     .await;
@@ -1935,6 +1928,19 @@ fn drive_stack_batch(
     // 处理 ICMP echo request 并自动回复
     stack.process_icmp_echo();
     // 只收集 accept 事件（状态机转移在锁内完成）；建桥 spawn 锁外
+    (stack.check_tcp_accepts(), stack.drain_tx())
+}
+
+/// 定时兜底分支的栈驱动：poll + ICMP 自动回复 + 惰性 listen 老化 + accept 收集 +
+/// TX 排空（锁内同步段；dispatch spawn 与写回由调用方锁外执行）。
+fn poll_stack_and_drain(stack: &mut TunNetStack) -> (Vec<TcpAcceptEvent>, Vec<Vec<u8>>) {
+    stack.poll(smoltcp::time::Instant::now());
+    // 处理 ICMP echo request 并自动回复
+    stack.process_icmp_echo();
+    // bd 2e47r：老化未完成握手的惰性 listen 条目（Established 不动，
+    // 故必须先于 check_tcp_accepts 也不丢连接——两处都跳过 Established）。
+    stack.sweep_tcp_listens(now_nanos());
+    // 只收集 accept 事件，建桥 spawn 在锁外进行
     (stack.check_tcp_accepts(), stack.drain_tx())
 }
 
@@ -5456,5 +5462,433 @@ mod tests {
         // 已有会话仍可入队（不做静默逐出）
         admit_udp_packet(&sessions, ep(0), cmd(1), spawn_ok);
         assert_eq!(sessions.lock().len(), MAX_UDP_SESSIONS, "已有会话不受影响");
+    }
+
+    // ===== fc9sa 验收：TUN TCP 中继吞吐 A/B（纯用户态 smoltcp + 内存设备，不经 OS TUN）=====
+
+    /// 测试侧 smoltcp 客户端的 TX 队列（PeerTxToken 入队，peer loop 统一搬给 driver）。
+    type PeerTxQueue = Arc<ParkMutex<std::collections::VecDeque<Vec<u8>>>>;
+
+    struct PeerDevice {
+        mtu: usize,
+        rx: std::collections::VecDeque<Vec<u8>>,
+        tx: PeerTxQueue,
+    }
+
+    struct PeerRxToken(Vec<u8>);
+
+    struct PeerTxToken(PeerTxQueue);
+
+    impl smoltcp::phy::RxToken for PeerRxToken {
+        fn consume<R, F>(self, f: F) -> R
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            f(&self.0)
+        }
+    }
+
+    impl smoltcp::phy::TxToken for PeerTxToken {
+        fn consume<R, F>(self, len: usize, f: F) -> R
+        where
+            F: FnOnce(&mut [u8]) -> R,
+        {
+            let mut buf = vec![0u8; len];
+            let result = f(&mut buf);
+            self.0.lock().push_back(buf);
+            result
+        }
+    }
+
+    impl smoltcp::phy::Device for PeerDevice {
+        type RxToken<'a> = PeerRxToken;
+        type TxToken<'a> = PeerTxToken;
+
+        fn receive(
+            &mut self,
+            _timestamp: smoltcp::time::Instant,
+        ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            self.rx.pop_front().map(|pkt| (PeerRxToken(pkt), PeerTxToken(Arc::clone(&self.tx))))
+        }
+
+        fn transmit(&mut self, _timestamp: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
+            Some(PeerTxToken(Arc::clone(&self.tx)))
+        }
+
+        fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+            let mut caps = smoltcp::phy::DeviceCapabilities::default();
+            caps.medium = smoltcp::phy::Medium::Ip;
+            caps.max_transmission_unit = self.mtu;
+            // 测试对端是内存设备：RX/TX 都不做校验和（TunNetStack 侧 RX 同样不校验）。
+            caps.checksum = smoltcp::phy::ChecksumCapabilities::ignored();
+            caps
+        }
+    }
+
+    /// 驱动形态开关：
+    /// - `EventAndTimer` = 生产现态（RX 支 poll+drain、`tx_wake` 事件排空、100ms 定时兜底）；
+    /// - `TimerOnly` = 「TX 排空只搭 100ms tick 车」的病理形态：RX 支仍 ingest+accept，但 TX
+    ///   队列只在 100ms 定时支排空（报告定位的 poll+drain_tx
+    ///   绑定时器结构，64KiB/拍天花板的直接复现）。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DriverWake {
+        EventAndTimer,
+        TimerOnly,
+    }
+
+    /// 只 ingest/poll/accept、不排空 TX 的批驱动（`TimerOnly` 控制组用）。
+    fn drive_batch_poll_only(stack: &mut TunNetStack, pkts: Vec<Vec<u8>>) -> Vec<TcpAcceptEvent> {
+        for pkt in pkts {
+            if stack.apply_icmp_error(&pkt) {
+                continue;
+            }
+            if let Some(dst) = parse_tcp_syn_dst(&pkt) {
+                let _ = stack.ensure_tcp_listen(dst);
+            }
+            stack.ingest_rx(pkt);
+        }
+        stack.poll(smoltcp::time::Instant::now());
+        stack.process_icmp_echo();
+        stack.check_tcp_accepts()
+    }
+
+    /// 对端退出时兜底发 stop，保证 driver 一定收尾（Join 不悬空）。
+    struct StopOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// 存储转发式 TCP 回显：收到对端 FIN 的 EOF 后整段回显 `total` 字节。
+    ///
+    /// 选存储转发（上行完成再下行）是判别力需要：把测量段收敛在「应用数据只在
+    /// 下行方向出线」的形态（真实下载流同形），避免边走边回时上下行互喂把
+    /// 定时兜底与事件唤醒混在一起；同时顺带覆盖 TUN 中继的半关闭路径。
+    #[derive(Debug)]
+    struct CadenceEchoDispatch {
+        total: usize,
+    }
+
+    impl DispatchHandler for CadenceEchoDispatch {
+        fn tag(&self) -> &str {
+            "tun-cadence-echo"
+        }
+
+        fn dispatch(
+            &self,
+            _dest: &Destination,
+            link: Link,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+            let total = self.total;
+            Box::pin(async move {
+                use xray_buf::io::Writer;
+                let mut reader = link.reader;
+                let mut writer = link.writer;
+                let mut request = Vec::with_capacity(total);
+                // 读到对端 FIN 传播的 EOF 才开始回显：等客户端上行全部收完且
+                // 最后一个入站包也处理完，回显下载阶段只剩客户端 ACK 唤醒。
+                loop {
+                    match reader.read_multi_buffer().await {
+                        Ok(mb) if mb.is_empty() => break,
+                        Ok(mb) => request.extend_from_slice(&mb.to_vec()),
+                        Err(_) => return,
+                    }
+                }
+                for chunk in request[..total].chunks(64 * 1024) {
+                    let mut out = xray_buf::multi::MultiBuffer::new();
+                    out.merge_bytes(chunk);
+                    if writer.write_multi_buffer(out).await.is_err() {
+                        return;
+                    }
+                }
+                // 保持写端存活到测试收尾（不触发 relay 的 dispatcher EOF 收尾路径）。
+                std::future::pending::<()>().await;
+            })
+        }
+    }
+
+    /// 内存 TCP 回显客户端：以真实 smoltcp Interface/TCP socket 走完整三次握手，
+    /// 发 `total` 字节并逐字节校验回显。完全不经 OS TUN（与生产 VirtualDevice 对等）。
+    async fn peer_echo_client(
+        mut from_driver: mpsc::Receiver<Vec<Vec<u8>>>,
+        to_driver: mpsc::Sender<Vec<Vec<u8>>>,
+        total: usize,
+        stop: tokio::sync::oneshot::Sender<()>,
+    ) -> std::result::Result<usize, String> {
+        use smoltcp::{
+            iface::{Config as IfaceConfig, Interface, SocketSet},
+            socket::tcp,
+            time::Instant,
+            wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address},
+        };
+
+        let _stop = StopOnDrop(Some(stop));
+        let tx_queue: PeerTxQueue = Arc::new(ParkMutex::new(std::collections::VecDeque::new()));
+        let mut device = PeerDevice {
+            mtu: 1500,
+            rx: std::collections::VecDeque::new(),
+            tx: Arc::clone(&tx_queue),
+        };
+        let mut iface =
+            Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut device, Instant::now());
+        iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 24))
+                .expect("peer addr");
+        });
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(10, 0, 0, 1))
+            .expect("peer default route");
+
+        let mut sockets = SocketSet::new(Vec::new());
+        let handle = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+        ));
+        {
+            let sock = sockets.get_mut::<tcp::Socket<'static>>(handle);
+            sock.set_nagle_enabled(false);
+            sock.set_ack_delay(None);
+            sock.connect(
+                iface.context(),
+                (IpAddress::Ipv4(Ipv4Address::new(1, 1, 1, 1)), 443),
+                40000,
+            )
+            .map_err(|e| format!("peer connect failed: {e:?}"))?;
+        }
+
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let mut sent = 0usize;
+        let mut fin_sent = false;
+        let mut received: Vec<u8> = Vec::with_capacity(total);
+        let mut rx_buf = vec![0u8; 64 * 1024];
+
+        loop {
+            let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
+            {
+                let sock = sockets.get_mut::<tcp::Socket<'static>>(handle);
+                loop {
+                    let n = sock.recv_slice(&mut rx_buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let start = received.len();
+                    received.extend_from_slice(&rx_buf[..n]);
+                    if received[start..] != payload[start..received.len()] {
+                        return Err(format!("echo mismatch at byte {start}"));
+                    }
+                }
+                while sent < total && sock.can_send() {
+                    let n = match sock.send_slice(&payload[sent..]) {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    sent += n;
+                }
+                if sent == total && !fin_sent {
+                    // 上行请求发完后半关闭：FIN 排在全部数据之后到服务端，
+                    // 派发端读到 EOF 才回显（下行只剩响应 + 客户端 ACK）。
+                    sock.close();
+                    fin_sent = true;
+                }
+                if !sock.is_active() && received.len() < total {
+                    return Err(format!(
+                        "peer socket closed early: sent={sent} recv={}/{}",
+                        received.len(),
+                        total
+                    ));
+                }
+            }
+            // 应用写入的数据/ACK 在这一拍出线。
+            let _ = iface.poll(Instant::now(), &mut device, &mut sockets);
+
+            let mut tx_batch = Vec::new();
+            {
+                let mut q = tx_queue.lock();
+                while let Some(pkt) = q.pop_front() {
+                    tx_batch.push(pkt);
+                }
+            }
+            if !tx_batch.is_empty() {
+                to_driver
+                    .send(tx_batch)
+                    .await
+                    .map_err(|_| "echo driver gone (tx send failed)".to_string())?;
+            }
+            if received.len() >= total {
+                return Ok(received.len());
+            }
+
+            let incoming = from_driver
+                .recv()
+                .await
+                .ok_or_else(|| format!("echo driver gone (sent={sent} recv={})", received.len()))?;
+            for pkt in incoming {
+                device.rx.push_back(pkt);
+            }
+        }
+    }
+
+    /// 与生产 `tun_driver_loop` 同形的内存驱动循环：
+    /// - RX 支（来自 peer 的 IP 包）→ `drive_stack_batch` → `dispatch_accepted` → 写回；
+    /// - 100ms 定时支 → `poll_stack_and_drain`（与生产共用同一 helper）→ 写回；
+    /// - `EventAndTimer` 额外启用 `tx_wake.notified()` 支（生产 fc9sa 现态）； `TimerOnly` 不启用
+    ///   `tx_wake` 且 RX 支不排空 TX ⇒ TX 只在 100ms tick 出线。
+    async fn test_driver_loop(
+        netstack: Arc<AsyncMutex<TunNetStack>>,
+        dispatch: Arc<dyn DispatchHandler>,
+        scope: xray_frame::scope::ScopeRef,
+        mut from_peer: mpsc::Receiver<Vec<Vec<u8>>>,
+        to_peer: mpsc::Sender<Vec<Vec<u8>>>,
+        wake_mode: DriverWake,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut timer = interval(POLL_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // TimerOnly 也取 handle（无副作用），但 select 支被 guard 关掉。
+        let tx_wake = netstack.lock().await.tx_wake();
+        let idle_timeout = Duration::from_secs(1800);
+
+        loop {
+            tokio::select! {
+                batch = from_peer.recv() => {
+                    let Some(pkts) = batch else { break };
+                    let (accepted, tx_pkts) = {
+                        let mut stack = netstack.lock().await;
+                        match wake_mode {
+                            DriverWake::EventAndTimer => drive_stack_batch(&mut stack, pkts),
+                            DriverWake::TimerOnly => {
+                                // 控制组：RX 支不排空 TX，TX 只等 100ms tick。
+                                (drive_batch_poll_only(&mut stack, pkts), Vec::new())
+                            },
+                        }
+                    };
+                    dispatch_accepted(&netstack, accepted, &dispatch, &scope, 0, idle_timeout)
+                        .await;
+                    if !tx_pkts.is_empty() && to_peer.send(tx_pkts).await.is_err() {
+                        break;
+                    }
+                }
+                _ = timer.tick() => {
+                    let (accepted, tx_pkts) = {
+                        let mut stack = netstack.lock().await;
+                        poll_stack_and_drain(&mut stack)
+                    };
+                    dispatch_accepted(&netstack, accepted, &dispatch, &scope, 0, idle_timeout).await;
+                    if !tx_pkts.is_empty() && to_peer.send(tx_pkts).await.is_err() {
+                        break;
+                    }
+                }
+                _ = tx_wake.notified(), if wake_mode == DriverWake::EventAndTimer => {
+                    let tx_pkts = {
+                        let mut stack = netstack.lock().await;
+                        stack.drain_tx()
+                    };
+                    if !tx_pkts.is_empty() && to_peer.send(tx_pkts).await.is_err() {
+                        break;
+                    }
+                }
+                _ = &mut stop => break,
+            }
+        }
+    }
+
+    /// 跑一轮 TCP 回显并返回 (MiB/s, 墙钟耗时)。
+    async fn measure_tun_echo_throughput(
+        wake_mode: DriverWake,
+        total: usize,
+    ) -> std::result::Result<(f64, Duration), String> {
+        use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address};
+
+        let local = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 24);
+        let netstack = Arc::new(AsyncMutex::new(TunNetStack::new(&[local], 1500)));
+        let dispatch: Arc<dyn DispatchHandler> = Arc::new(CadenceEchoDispatch { total });
+        let scope = test_scope();
+        let scope_ref = scope.downgrade();
+        let (to_driver_tx, to_driver_rx) = mpsc::channel(64);
+        let (to_peer_tx, to_peer_rx) = mpsc::channel(64);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+
+        let started = std::time::Instant::now();
+        let driver = test_driver_loop(
+            netstack,
+            dispatch,
+            scope_ref,
+            to_driver_rx,
+            to_peer_tx,
+            wake_mode,
+            stop_rx,
+        );
+        let peer = peer_echo_client(to_peer_rx, to_driver_tx, total, stop_tx);
+        let budget = match wake_mode {
+            DriverWake::EventAndTimer => Duration::from_secs(15),
+            DriverWake::TimerOnly => Duration::from_secs(30),
+        };
+        let result = tokio::time::timeout(budget, async {
+            let (peer_res, ()) = tokio::join!(peer, driver);
+            peer_res
+        })
+        .await
+        .map_err(|_| format!("{wake_mode:?} echo scenario timed out after {budget:?}"))?;
+        let elapsed = started.elapsed();
+        // 先落 scope 结束（abort relay/dispatch 任务）再返回，避免任务残留到下一轮。
+        drop(scope);
+        let received = result?;
+        if received != total {
+            return Err(format!("received {received}/{total} bytes"));
+        }
+        let mib = total as f64 / (1024.0 * 1024.0);
+        Ok((mib / elapsed.as_secs_f64(), elapsed))
+    }
+
+    /// fc9sa 验收：TUN TCP 回显吞吐 A/B——现态（tx_wake 事件唤醒 + 100ms 兜底）
+    /// 对 TX 只搭 100ms tick 的病理形态（`TimerOnly`）。
+    ///
+    /// 判据：
+    /// - 现态必须远离 100ms 节奏天花板：实测要求 ≥ 5 MiB/s（旧 64KiB/100–200ms ≈ 0.32–0.64 MiB/s
+    ///   量级，数倍余量）；
+    /// - 病理对照必须在 100ms 节拍天花板附近（≤ 1.5 MiB/s）且现态 / 对照 ≥ 5×—— 同测对照证明
+    ///   harness 真能抓到节拍病，而不是恒绿安慰剂。
+    #[tokio::test]
+    #[allow(clippy::print_stderr)] // 吞吐实测数字是验收证据（报告引用）
+    async fn tcp_echo_throughput_unblocked_by_tx_wake_and_100ms_cadence_is_slow() {
+        const CURRENT_BYTES: usize = 4 * 1024 * 1024;
+        const LEGACY_BYTES: usize = 1024 * 1024;
+
+        let (current_mbps, current_elapsed) =
+            measure_tun_echo_throughput(DriverWake::EventAndTimer, CURRENT_BYTES)
+                .await
+                .expect("event+timer echo scenario must complete");
+        let (legacy_mbps, legacy_elapsed) =
+            measure_tun_echo_throughput(DriverWake::TimerOnly, LEGACY_BYTES)
+                .await
+                .expect("timer-only control echo scenario must complete");
+        eprintln!(
+            "tun tcp echo cadence A/B: current {CURRENT_BYTES}B in {current_elapsed:?} = \
+             {current_mbps:.2} MiB/s; timer-only {LEGACY_BYTES}B in {legacy_elapsed:?} = \
+             {legacy_mbps:.2} MiB/s; ratio {:.1}x",
+            current_mbps / legacy_mbps
+        );
+
+        assert!(
+            current_mbps >= 5.0,
+            "fc9sa 现态吞吐必须远离 100ms 节奏天花板（目标 ≥5 MiB/s），实测 {current_mbps:.2} MiB/s"
+        );
+        assert!(
+            legacy_mbps <= 1.5,
+            "对照 harness 必须复现旧 100ms 节拍病（预期 ≤1.5 MiB/s），实测 {legacy_mbps:.2} MiB/s"
+        );
+        assert!(
+            current_mbps >= legacy_mbps * 5.0,
+            "现态/旧态吞吐比必须 ≥5×（实测 {current_mbps:.2} / {legacy_mbps:.2}）"
+        );
     }
 }

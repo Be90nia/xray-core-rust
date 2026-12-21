@@ -23,11 +23,12 @@
 //!   同源投影，禁从原文件二次解析），插件 build 期经 `ctx.section()` 取自己 那段（缺段
 //!   fail-fast，L5）。
 //!
-//! 探针（[`AssemblyProbe`]）恒注册：装配链贯通的金丝雀。v0.1 已知限制：同
-//! protocol 多实例条目只转换首个（xray-frame v0.1 每 protocol 只 build 首段，
-//! 余者记账失败）；传输层代理链与 mux 包装属 `register_outbounds` 内接线（全局
-//! 钩子 / MuxBridge），框架注入臂未接；core 单构建族的应用层代理链被
-//! `build_single_outbound` 丢参守卫。
+//! 探针（[`AssemblyProbe`]）恒注册：装配链贯通的金丝雀。同 protocol 多条目
+//! 逐条目各建插件实例（`ConfigTarget` 实例键，`PluginRegistry` 按
+//! `(插件名, 实例键)` 判重）⇒ 各读各段、互不串已 build 状态（#746/bd c3q5l）。
+//! 仍拒面：传输层代理链（`sockopt.dialerProxy`）与 mux 包装属 `register_outbounds`
+//! 内接线（全局钩子 / MuxBridge），框架注入臂未接；core 单构建族的应用层代理链
+//! 被 `build_single_outbound` 丢参守卫。
 
 use std::{
     collections::HashMap,
@@ -44,7 +45,7 @@ use xray_core::{
     wiring::{InboundDispatchHandler, sniffing_request_from_json},
 };
 use xray_frame::{
-    Framework, FrameworkOptions,
+    ConfigLayout, ConfigTarget, Framework, FrameworkOptions,
     context::PluginContext,
     error::PluginError,
     plugin::{Lifecycle, Plugin, PluginContract},
@@ -164,22 +165,21 @@ type OutboundConvert = Arc<
     dyn Fn(&BuiltOutbound) -> std::result::Result<Arc<dyn DispatchHandler>, String> + Send + Sync,
 >;
 
-/// 一个协议族的注册形态：插件实例（注册进 Framework，build 期状态被出站转换
-/// 消费——同一 Arc）+ 可选的出站桥转换缝（无 = 该族暂无 dispatcher 可调出站
-/// handler，如仅入站面的插件）+ 该族转换缝**不消费**的出站条目级配置面
-/// （[`EntryFacet`]：在场即拒，不静默丢语义）。
+/// 一个协议条目的注册形态（**一条目一插件实例**，#746）：插件实例（注册进
+/// Framework 并绑定该条目的 `ConfigTarget`，build 期读自己那段；转换缝捕获同一
+/// Arc 消费自己实例的已 build 状态）+ 可选的出站桥转换缝（无 = 该族暂无
+/// dispatcher 可调出站 handler，如仅入站面的插件）+ 该族转换缝**不消费**的
+/// 出站条目级配置面（[`EntryFacet`]：在场即拒，不静默丢语义）。
+///
+/// `target`：精确配置条目身份（#746）。`Some` = 框架路逐条目派生实例（注册表
+/// 按 `(插件名, ConfigTarget)` 成例，各读各段）；`None` = 单元测试直接
+/// `family_catalog` 的未绑定形态。
 struct RegisteredFamily {
     protocol: &'static str,
     plugin: Arc<dyn Plugin>,
     outbound: Option<OutboundConvert>,
-    /// 该族的**出站转换是否逐条目独立**（#746）。
-    ///
-    /// `true` = 转换缝只吃**本条目**的 [`BuiltOutbound`]（`build_single_outbound`
-    /// 逐条目解析客户端配置）⇒ 同 protocol 多个 outbound 条目**各走各的**上游
-    /// （转换面不依赖族级共享插件的已 build 状态）。
-    /// `false` = 转换缝读**族级共享插件**的已 build 状态（`built_outbound()` /
-    /// `built_config()`）⇒ 同 protocol 多条目会串状态，仍拒（fail-visible）。
-    per_entry_convert: bool,
+    /// 精确配置条目身份（逐条目派生 = `Some`；直接目录构造 = `None`）。
+    target: Option<ConfigTarget>,
     unhandled: &'static [EntryFacet],
     /// loopback 专用：回注 sink 的 late-bind 槽（其余族 `None`）。handler 构造期
     /// 生产 sink 尚不存在（dispatcher 在注入点内才就绪），装配返回后回填。
@@ -322,7 +322,7 @@ fn inbound_only<P: Plugin + Default + 'static>(protocol: &'static str) -> Regist
         protocol,
         plugin: Arc::new(P::default()),
         outbound: None,
-        per_entry_convert: false,
+        target: None,
         unhandled: &[],
         loopback_slot: None,
         chain_slot: None,
@@ -339,9 +339,9 @@ fn core_outbound_family<P: Plugin + Default + 'static>(protocol: &'static str) -
     RegisteredFamily {
         protocol,
         plugin: Arc::new(P::default()),
-        // 转换缝 = `build_single_outbound(ob)`：逐条目解析客户端配置 ⇒ 同 protocol
-        // 多个 outbound **各走各的**上游（#746）。
-        per_entry_convert: true,
+        // 转换缝 = `build_single_outbound(ob)`：逐条目解析客户端配置；每条目各一份
+        // 插件实例（#746）⇒ 同 protocol 多个 outbound **各走各的**上游。
+        target: None,
         unhandled: CORE_SINGLE_UNHANDLED,
         loopback_slot: None,
         chain_slot: None,
@@ -391,9 +391,9 @@ where
     let slots = Arc::clone(&chain_slot);
     RegisteredFamily {
         protocol,
-        // 转换缝读**族级共享插件**的 `built_outbound()` ⇒ 同 protocol 多条目会
-        // 串已 build 状态 ⇒ 仍按「首个 protocol 匹配」口径（fail-visible）。
-        per_entry_convert: false,
+        // 转换缝读**本条目专属插件实例**的 `built_outbound()`（每条目一实例 ⇒
+        // 同 protocol 多条目各读各段、互不串状态，#746）。
+        target: None,
         unhandled: PLUGIN_SEAM_UNHANDLED,
         loopback_slot: None,
         chain_slot: Some(chain_slot),
@@ -426,8 +426,9 @@ fn freedom_family(
     let inbound_rules = inbound_rules.clone();
     RegisteredFamily {
         protocol: "freedom",
-        // 转换缝读族级共享插件的 `built_config()` ⇒ 同 protocol 多条目串状态。
-        per_entry_convert: false,
+        // 转换缝读**本条目专属插件实例**的 `built_config()`（每条目一实例 ⇒
+        // 同 protocol 多条目各读各段、互不串状态，#746）。
+        target: None,
         unhandled: PLUGIN_SEAM_UNHANDLED,
         loopback_slot: None,
         chain_slot: Some(chain_slot),
@@ -495,8 +496,9 @@ fn blackhole_family() -> RegisteredFamily {
     let p = Arc::clone(&plugin);
     RegisteredFamily {
         protocol: "blackhole",
-        // 转换缝读族级共享插件的 `dispatch_handler` ⇒ 同 protocol 多条目串状态。
-        per_entry_convert: false,
+        // 转换缝读**本条目专属插件实例**的 `dispatch_handler`（每条目一实例 ⇒
+        // 同 protocol 多条目各读各段、互不串状态，#746）。
+        target: None,
         // 生产构造器不消费这些面：代理链/sendThrough/streamSettings 生产同样
         // 忽略；mux 包装对本族无语义（流量全丢）。
         unhandled: &[],
@@ -524,8 +526,9 @@ fn loopback_family() -> RegisteredFamily {
     let slot: LoopbackSlot = Arc::new(OnceLock::new());
     RegisteredFamily {
         protocol: "loopback",
-        // 转换缝读族级共享插件的 `handler` ⇒ 同 protocol 多条目串状态。
-        per_entry_convert: false,
+        // 转换缝读**本条目专属插件实例**的 `handler`（每条目一实例 ⇒ 同 protocol
+        // 多条目各读各段、互不串状态，#746）。
+        target: None,
         // 生产构造器只消费 inboundTag/sniffing：代理链/sendThrough/streamSettings
         // 生产同样忽略；mux 包装对本族无语义（链接回注即重新选路）。
         unhandled: &[],
@@ -621,39 +624,62 @@ struct FamilyPlan {
     unregistered: Vec<String>,
 }
 
-/// 从 `BuiltConfig` 的 inbound/outbound 段轮出协议族（首现去重）：注册集 =
-/// 配置引用集，禁硬编码清单。
-///
-/// **按 protocol 去重**（注册表按插件名唯一 ⇒ 同名多注册 = 装配门 `Duplicate`）：
-/// 一族一份插件实例（一次 build ⇒ 一份已 build 状态）。
-///
-/// **同 protocol 多个 outbound 的逐条目隔离**（#746）落在**转换缝**面：转换缝
-/// 只吃本条目配置（`build_single_outbound(ob)`）的族（`per_entry_convert`）
-/// ⇒ 多个条目各转各的 handler（各走各的上游）；读族级共享插件状态的族仍拒
-/// （串状态 = 语义错误）。
-fn derive_families(built: &BuiltConfig) -> FamilyPlan {
-    let mut plan = FamilyPlan { families: Vec::new(), unregistered: Vec::new() };
-    // 生产同源表（xray-core `register_outbounds` 同一函数）：freedom 的默认
-    // BlockPrivate 兜底按入站协议名生效。
-    let inbound_rules = xray_core::outbound::inbound_default_rules(built);
-    let push_family = |kind: &str, plan: &mut FamilyPlan| {
-        if plan.families.iter().any(|f| f.protocol == kind)
-            || plan.unregistered.iter().any(|u| u == kind)
-        {
+/// 目录解析投影（单份协议序语义）：从 `BuiltConfig` 条目轮出协议（首现去重），
+/// 逐协议真跑 [`family_catalog`] 判定已注册 / 未迁移（未迁移记账、不注册）。
+fn derive_family_protocols(
+    built: &BuiltConfig,
+    inbound_rules: &HashMap<String, xray_proxy_freedom::DefaultRuleType>,
+) -> (Vec<String>, Vec<String>) {
+    let mut known = Vec::new();
+    let mut unregistered = Vec::new();
+    let mut visit = |kind: &str| {
+        if known.iter().any(|k| k == kind) || unregistered.iter().any(|u| u == kind) {
             return;
         }
-        match family_catalog(kind, &inbound_rules) {
-            Some(family) => plan.families.push(family),
-            None => plan.unregistered.push(kind.to_string()),
+        match family_catalog(kind, inbound_rules) {
+            Some(_) => known.push(kind.to_string()),
+            None => unregistered.push(kind.to_string()),
         }
     };
     for ob in &built.outbounds {
-        push_family(&ob.entry.kind, &mut plan);
+        visit(&ob.entry.kind);
     }
     for ib in &built.inbounds {
-        push_family(&ib.entry.kind, &mut plan);
+        visit(&ib.entry.kind);
     }
-    plan
+    (known, unregistered)
+}
+
+/// 从配置条目逐条目派生族实例（**一条目一插件实例**，#746）：根条目身份
+/// `ConfigTarget` → 该条目专属插件实例 + 转换缝（读自己实例的已 build 状态）。
+/// 同 protocol 多条目各自一行（同协议多实例不再被注册表 `Duplicate` 拒，也不
+/// 串已 build 状态）；跨布局同 protocol 身份含 `layout` ⇒ 各自成例。
+///
+/// 未迁移族（目录无键）从 `BuiltConfig` 协议序记账（`unregistered`，调用方
+/// warn+skip）——配置根额外出现的未知协议一并记账。
+fn derive_families(built: &BuiltConfig, config_root: &serde_json::Value) -> Result<FamilyPlan> {
+    // 生产同源表（xray-core `register_outbounds` 同一函数）：freedom 的默认
+    // BlockPrivate 兜底按入站协议名生效。
+    let inbound_rules = xray_core::outbound::inbound_default_rules(built);
+    let (_, mut unregistered) = derive_family_protocols(built, &inbound_rules);
+    let entries = xray_frame::config::config_entries(config_root)
+        .map_err(|e| CliError::InvalidConfig(format!("framework config entries: {e}")))?;
+    let mut families = Vec::new();
+    for entry in entries {
+        let protocol = entry.target.protocol.clone();
+        match family_catalog(&protocol, &inbound_rules) {
+            Some(mut family) => {
+                family.target = Some(entry.target);
+                families.push(family);
+            },
+            None => {
+                if !unregistered.iter().any(|u| u == &protocol) {
+                    unregistered.push(protocol);
+                }
+            },
+        }
+    }
+    Ok(FamilyPlan { families, unregistered })
 }
 
 /// handler 桥：tag → `Arc<dyn DispatchHandler>` 查表（构造后只读，克隆廉价）。
@@ -749,9 +775,11 @@ fn fill_bridge(
             .filter_map(|family| family.chain_slot.as_ref().map(Arc::clone))
             .collect(),
     };
-    // v0.1：同 protocol 多实例只转换首个（xray-frame 每 protocol 只 build 首段）；
-    // 仅成功转换才占位，失败后同 protocol 后继条目仍可重试。
-    let mut converted_protocols: Vec<&'static str> = Vec::new();
+    // 一条目一实例（#746）：逐 outbound 消耗对应协议下一个未用的出站布局族
+    // 实例（族列表按配置条目序派生；同 protocol 多条目各有自己实例与已 build
+    // 状态 ⇒ 各读各段、互不串状态）。失败/守卫拒后该实例仍视为已对应本条目
+    // （下一条目配下一个实例），位置配对不漂移。
+    let mut used_families = vec![false; families.len()];
     let record_failure = |fill: &mut BridgeFill, tag: &str, reason: String| {
         fill.failed.push((tag.to_string(), reason));
     };
@@ -761,7 +789,12 @@ fn fill_bridge(
             record_failure(&mut fill, &ob.tag, "duplicate tag".into());
             continue;
         }
-        let Some(family) = families.iter().find(|f| f.protocol == ob.entry.kind) else {
+        let family_idx = families.iter().enumerate().position(|(idx, family)| {
+            !used_families[idx]
+                && family.protocol == ob.entry.kind
+                && family.target.as_ref().is_none_or(|t| t.layout == ConfigLayout::Outbound)
+        });
+        let Some(family_idx) = family_idx else {
             record_failure(
                 &mut fill,
                 &ob.tag,
@@ -772,6 +805,8 @@ fn fill_bridge(
             );
             continue;
         };
+        used_families[family_idx] = true;
+        let family = &families[family_idx];
         let Some(convert) = &family.outbound else {
             record_failure(
                 &mut fill,
@@ -787,31 +822,10 @@ fn fill_bridge(
             record_failure(&mut fill, &ob.tag, reason);
             continue;
         }
-        // 同 protocol 多条目：转换缝**逐条目独立**的族（`build_single_outbound`
-        // 逐条解析客户端配置）⇒ 放行（各走各的上游，#746）；读族级共享插件已
-        // build 状态的族 ⇒ 仍拒（串状态 = 语义错误，fail-visible）。
-        //
-        // **已知限制（#746 余项，治理票 bd c3q5l）**：共享状态族的同 protocol
-        // 第二条目在此被拒 ⇒ 该协议的多实例出站在框架路上不可用（生产主路
-        // xray-conf/BuiltConfig 不受影响）。bd c3q5l（PluginRegistry 实例键 +
-        // state_loop ctx 表 + 依赖解析）落地后，共享状态族方可逐条目各建实例。
-        if !family.per_entry_convert && converted_protocols.contains(&family.protocol) {
-            record_failure(
-                &mut fill,
-                &ob.tag,
-                "duplicate protocol entry: this family's conversion reads shared plugin state \
-                 (first section only)"
-                    .into(),
-            );
-            continue;
-        }
         match convert(ob) {
             Ok(handler) => {
                 fill.bridge.insert_outbound(ob.tag.clone(), Arc::clone(&handler));
                 fill.outbound_handlers.push(handler);
-                if !converted_protocols.contains(&family.protocol) {
-                    converted_protocols.push(family.protocol);
-                }
                 fill.ok += 1;
             },
             Err(reason) => record_failure(&mut fill, &ob.tag, reason),
@@ -858,7 +872,12 @@ fn assemble(config_root: serde_json::Value, families: &[RegisteredFamily]) -> Re
                 .with_config(config_root)
                 .register(Arc::new(AssemblyProbe::production()))?;
             for family in families {
-                builder = builder.register(Arc::clone(&family.plugin))?;
+                builder = match &family.target {
+                    Some(target) => {
+                        builder.register_with_target(Arc::clone(&family.plugin), target.clone())?
+                    },
+                    None => builder.register(Arc::clone(&family.plugin))?,
+                };
             }
             builder.build()
         })
@@ -904,7 +923,7 @@ pub(crate) async fn run_framework_until(
     shutdown_signal: impl Future<Output = ()>,
 ) -> Result<()> {
     // ① 配置派生（禁硬编码清单）：未迁移族记账不静默。
-    let plan = derive_families(built);
+    let plan = derive_families(built, &config_root)?;
     for name in &plan.unregistered {
         crate::LOG.warn(format!(
             "framework: protocol {name:?} has no plugin family (unmigrated); its entries will not reach the bridge"
@@ -1003,7 +1022,7 @@ pub(crate) fn check_assembly(
     config_root: serde_json::Value,
 ) -> Result<()> {
     // ① 与 run_framework_until 同款派生记账：未迁移族 warn 不静默。
-    let plan = derive_families(built);
+    let plan = derive_families(built, &config_root)?;
     for name in &plan.unregistered {
         crate::LOG.warn(format!(
             "framework: protocol {name:?} has no plugin family (unmigrated); its entries will not reach the bridge"
@@ -1015,14 +1034,13 @@ pub(crate) fn check_assembly(
 
 // ============ 台账观测面（双主路一致性，xray-core 集成测试消费） ============
 
-/// 框架路派生投影（轻量、纯同步）：只跑 [`derive_families`]（目录解析），不装配、
-/// 不 build 插件。目录键可派生性（族工厂真跑）由台账①的运行时探针消费。
+/// 框架路派生投影（轻量、纯同步）：只跑 [`derive_family_protocols`]（目录解析），
+/// 不装配、不 build 插件。目录键可派生性（族工厂真跑）由台账①的运行时探针消费。
 pub fn project_derivation(
     built: &BuiltConfig,
 ) -> (Vec<String> /* family_protocols */, Vec<String> /* unregistered */) {
-    let plan = derive_families(built);
-    let family_protocols = plan.families.iter().map(|f| f.protocol.to_string()).collect();
-    (family_protocols, plan.unregistered)
+    let inbound_rules = xray_core::outbound::inbound_default_rules(built);
+    derive_family_protocols(built, &inbound_rules)
 }
 
 /// 框架路装配投影：`run_framework_until` ①②③ 三段的**真实复现**——
@@ -1044,7 +1062,8 @@ pub async fn project_assembly(
     built: &BuiltConfig,
     config_root: serde_json::Value,
 ) -> AssemblyProjection {
-    let plan = derive_families(built);
+    let plan = derive_families(built, &config_root)
+        .unwrap_or_else(|e| panic!("台账投影 derive_families 失败：{e}"));
     let family_protocols = plan.families.iter().map(|f| f.protocol.to_string()).collect();
     let mut framework = assemble(config_root, &plan.families)
         .unwrap_or_else(|e| panic!("台账投影 assemble 失败（run_framework 同路径）：{e}"));
@@ -1095,7 +1114,7 @@ mod tests {
         let config = xray_conf::Config::from_json_str(json).unwrap();
         let built = config.build().unwrap();
         let root = config.to_json_value().unwrap();
-        let plan = derive_families(&built);
+        let plan = derive_families(&built, &root).expect("derive families");
         (built, root, plan)
     }
 
@@ -1377,7 +1396,11 @@ mod tests {
             sniffing_json: None,
         });
 
-        let plan = derive_families(&built);
+        let root = serde_json::json!({
+            "outbounds": [{"protocol": "shadowsocks", "settings": {}}],
+            "inbounds": [{"protocol": "socks", "settings": {}}]
+        });
+        let plan = derive_families(&built, &root).expect("derive families");
         assert_eq!(plan.families.len(), 2, "shadowsocks outbound + socks inbound derived");
         assert!(plan.unregistered.is_empty(), "unregistered: {:?}", plan.unregistered);
 
@@ -1807,6 +1830,136 @@ mod tests {
         });
     }
 
+    /// #746/bd c3q5l：同 protocol（共享状态族 freedom）两条目在框架路各建插件
+    /// 实例、各读各段——两条目 `redirect` 指向各自监听器，dispatch 各落各的目标
+    /// （配置值逐条目隔离，互不串 settings）。
+    #[test]
+    fn same_protocol_freedom_entries_build_isolated_instances() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use xray_buf::io::Writer as _;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr_a = listener_a.local_addr().unwrap();
+            let addr_b = listener_b.local_addr().unwrap();
+            let hits_a = Arc::new(AtomicUsize::new(0));
+            let hits_b = Arc::new(AtomicUsize::new(0));
+            let spawn_acceptor = |listener: tokio::net::TcpListener, hits: Arc<AtomicUsize>| {
+                tokio::spawn(async move {
+                    while let Ok((sock, _)) = listener.accept().await {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        drop(sock);
+                    }
+                })
+            };
+            let accept_a = spawn_acceptor(listener_a, Arc::clone(&hits_a));
+            let accept_b = spawn_acceptor(listener_b, Arc::clone(&hits_b));
+
+            let (built, root, plan) = plan_from_json(&format!(
+                r#"{{
+                "outbounds": [
+                    {{"protocol": "freedom", "tag": "freedom-a",
+                      "settings": {{"redirect": "{}"}}}},
+                    {{"protocol": "freedom", "tag": "freedom-b",
+                      "settings": {{"redirect": "{}"}}}}
+                ]
+            }}"#,
+                addr_a, addr_b
+            ));
+            assert_eq!(plan.families.len(), 2, "同 protocol 两条目各派生一族实例");
+            assert!(plan.unregistered.is_empty(), "unregistered: {:?}", plan.unregistered);
+            assert_eq!(
+                root["outbounds"][0]["settings"]["redirect"],
+                serde_json::json!(addr_a.to_string()),
+                "配置投影必须保留 redirect 设置"
+            );
+            assert_eq!(
+                root["outbounds"][1]["settings"]["redirect"],
+                serde_json::json!(addr_b.to_string()),
+                "配置投影必须保留 redirect 设置"
+            );
+            let target_a = plan.families[0].target.as_ref().expect("entry target A");
+            let target_b = plan.families[1].target.as_ref().expect("entry target B");
+            assert_ne!(target_a, target_b, "两条目 ConfigTarget 实例键必须互异");
+            assert!(
+                !Arc::ptr_eq(&plan.families[0].plugin, &plan.families[1].plugin),
+                "同 protocol 两条目必须各建独立插件实例"
+            );
+
+            let mut framework = assemble(root, &plan.families).expect("assemble");
+            framework.bring_up().expect("bring_up");
+            let dispatcher = Arc::new(DefaultDispatcher::new());
+            let fill = fill_bridge(&built, &plan.families, &dispatcher);
+            assert!(fill.failed.is_empty(), "unexpected failures: {:?}", fill.failed);
+            assert_eq!(fill.outbound_handlers.len(), 2);
+
+            let new_link = || {
+                let (up_r, up_w) = xray_buf::pipe::new();
+                let (dn_r, dn_w) = xray_buf::pipe::new();
+                (
+                    xray_transport::link::Link::new(
+                        Box::new(up_r) as Box<dyn xray_buf::io::Reader>,
+                        Box::new(dn_w) as Box<dyn xray_buf::io::Writer>,
+                    ),
+                    up_w,
+                    dn_r,
+                )
+            };
+            let dest = xray_common::net::destination::Destination::tcp(
+                "127.0.0.1".parse().unwrap(),
+                xray_common::net::port::Port::new(9),
+            );
+            let access = || xray_app_dispatcher::AccessContext {
+                inbound_tag: "socks-in".to_string(),
+                ..Default::default()
+            };
+
+            // 逐条目 dispatch：freedom-a 只落监听器 A，freedom-b 只落监听器 B。
+            let (link, up_w, _dn_r) = new_link();
+            let handler_a = Arc::clone(fill.bridge.get("freedom-a").expect("freedom-a handler"));
+            let dest_a = dest.clone();
+            let mut task_a = tokio::spawn(handler_a.dispatch_with_access(&dest_a, link, access()));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while hits_a.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(hits_a.load(Ordering::SeqCst) > 0, "freedom-a 必须走自己的 redirect 目标 A");
+            assert_eq!(hits_b.load(Ordering::SeqCst), 0, "freedom-a 不得串到 freedom-b 的配置");
+            up_w.shutdown();
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut task_a).await.is_err() {
+                task_a.abort();
+            }
+
+            let hits_a_before = hits_a.load(Ordering::SeqCst);
+            let (link, up_w, _dn_r) = new_link();
+            let handler_b = Arc::clone(fill.bridge.get("freedom-b").expect("freedom-b handler"));
+            let dest_b = dest.clone();
+            let mut task_b = tokio::spawn(handler_b.dispatch_with_access(&dest_b, link, access()));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while hits_b.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(hits_b.load(Ordering::SeqCst) > 0, "freedom-b 必须走自己的 redirect 目标 B");
+            assert_eq!(
+                hits_a.load(Ordering::SeqCst),
+                hits_a_before,
+                "freedom-b 不得串到 freedom-a 的配置"
+            );
+            up_w.shutdown();
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut task_b).await.is_err() {
+                task_b.abort();
+            }
+
+            accept_a.abort();
+            accept_b.abort();
+            let report = framework.shutdown().await;
+            assert!(report.is_clean(), "shutdown unclean: {report:?}");
+        });
+    }
+
     /// 真协议 handler 最小 dispatch：blackhole 桥 handler（插件产出）dispatch 即
     /// 关 link——查询与调用路径贯通，无网络依赖。
     #[test]
@@ -1817,7 +1970,7 @@ mod tests {
         .unwrap();
         let built = config.build().unwrap();
         let root = config.to_json_value().unwrap();
-        let plan = derive_families(&built);
+        let plan = derive_families(&built, &root).expect("derive families");
         assert_eq!(plan.families.len(), 1);
 
         let runtime = tokio::runtime::Runtime::new().unwrap();

@@ -335,37 +335,45 @@ pub struct AssemblyState {
 
 /// 依赖序计划（**单一顺序源** = [`PluginRegistry::start_order`]）。
 ///
+/// 每个条目 = **实例键**（单实例时 = 插件名；同名多实例时 = 插件名 + 精确配置
+/// 条目身份）+ 插件句柄。账本/效果/停机协调器全按实例键寻址（#746）。
+///
 /// 缺依赖 / 成环在计划产出处即 `Err`（`PluginError::MissingDep` / `CyclicDep`）——
 /// 启动前 fail-visible，零生命周期调用。
 #[derive(Clone)]
 pub struct Plan {
-    plugins: Vec<Arc<dyn Plugin>>,
+    entries: Vec<(String, Arc<dyn Plugin>)>,
 }
 
 impl Plan {
     /// 依注册表的依赖序建计划（缺依赖 / 成环 → `Err`，启动前 fail-visible）。
     pub fn from_registry(registry: &PluginRegistry) -> Result<Self, PluginError> {
-        Ok(Self { plugins: registry.start_order()? })
+        let entries = registry
+            .start_order_instances()?
+            .into_iter()
+            .map(|instance| (instance.key, instance.plugin))
+            .collect();
+        Ok(Self { entries })
     }
 
-    /// 依赖序插件名。
+    /// 依赖序实例键列表。
     pub fn names(&self) -> Vec<String> {
-        self.plugins.iter().map(|p| p.name().to_string()).collect()
+        self.entries.iter().map(|(key, _)| key.clone()).collect()
     }
 
     /// 计划规模。
     pub fn len(&self) -> usize {
-        self.plugins.len()
+        self.entries.len()
     }
 
     /// 计划为空。
     pub fn is_empty(&self) -> bool {
-        self.plugins.is_empty()
+        self.entries.is_empty()
     }
 
-    /// 依名取插件句柄。
-    pub fn plugin(&self, name: &str) -> Option<&Arc<dyn Plugin>> {
-        self.plugins.iter().find(|p| p.name() == name)
+    /// 依实例键取插件句柄。
+    pub fn plugin(&self, key: &str) -> Option<&Arc<dyn Plugin>> {
+        self.entries.iter().find(|(entry_key, _)| entry_key == key).map(|(_, plugin)| plugin)
     }
 }
 
@@ -375,12 +383,14 @@ impl std::fmt::Debug for Plan {
     }
 }
 
-/// ctx 工厂（逐插件取 ctx；失败即装配期 fail-visible）。
+/// ctx 工厂（逐实例取 ctx；失败即装配期 fail-visible）。入参 = 实例键 + 插件句柄；
+/// 单实例路径实例键 = 插件名。
 ///
 /// ctx 在解释器内**就地创建即用即弃**（不进账本、不跨线程）——故工厂只要求
 /// `Send + Sync`（闭包体可共享），返回的 `PluginContext` 无需 `Send`。
-pub type CtxFactory =
-    Arc<dyn Fn(&Arc<dyn Plugin>) -> Result<PluginContext, PluginError> + Send + Sync + 'static>;
+pub type CtxFactory = Arc<
+    dyn Fn(&str, &Arc<dyn Plugin>) -> Result<PluginContext, PluginError> + Send + Sync + 'static,
+>;
 
 /// 审计账本句柄（`JournalPort` 的装配层形态；`None` = 不写盘）。
 pub type AssemblyJournal =
@@ -864,9 +874,9 @@ impl AssemblyLoop {
     ///   受理，故**就地**执行协调器停机（bd rznvx：装配失败后不得残留运行中的组件）；
     /// - 结果缺失（`take()` 落空 / 覆盖不全）→ reducer 记 `Unknown` + `Failed`， 本层把它升级为
     ///   `Err`（fail-closed，bd euw4o）。
-    pub fn start(&self, names: &[&'static str]) -> Result<(), PluginError> {
+    pub fn start(&self, names: &[impl AsRef<str>]) -> Result<(), PluginError> {
         for name in names {
-            self.dispatch(LifecycleAction::Register { name: (*name).to_string() })?;
+            self.dispatch(LifecycleAction::Register { name: name.as_ref().to_string() })?;
         }
         self.dispatch(LifecycleAction::Start)?;
         if self.phase() != AssemblyPhase::Starting {
@@ -1047,7 +1057,8 @@ pub fn bring_up_with_journal(
     journal: Option<AssemblyJournal>,
 ) -> Result<StartedPlugins, PluginError> {
     let plan = Plan::from_registry(registry)?;
-    let names: Vec<&'static str> = registry.iter().map(|p| p.name()).collect();
+    let names: Vec<String> =
+        registry.instances().into_iter().map(|instance| instance.key).collect();
     let loop_ = AssemblyLoop::new(plan, ctx_factory, coordinator, journal);
     loop_.start(&names)?;
     Ok(StartedPlugins { loop_ })
@@ -1173,7 +1184,7 @@ mod tests {
     }
 
     fn ctx_factory() -> CtxFactory {
-        Arc::new(|plugin: &Arc<dyn Plugin>| Ok(ctx_of(plugin.name())))
+        Arc::new(|_key: &str, plugin: &Arc<dyn Plugin>| Ok(ctx_of(plugin.name())))
     }
 
     fn registry_of(plugins: Vec<Arc<dyn Plugin>>) -> PluginRegistry {

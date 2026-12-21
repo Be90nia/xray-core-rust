@@ -18,6 +18,7 @@ pub mod error;
 pub mod pacer;
 pub mod quic_params;
 pub mod quinn_bridge;
+mod timer_resolution;
 pub mod types;
 pub mod utils;
 

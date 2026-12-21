@@ -88,7 +88,7 @@ impl LoopFx {
             self.fail(name, PluginError::Other(format!("plugin {name} missing from plan").into()));
             return;
         };
-        let ctx = match (self.ctx_factory)(&plugin) {
+        let ctx = match (self.ctx_factory)(name, &plugin) {
             Ok(ctx) => ctx,
             Err(err) => {
                 self.fail(name, err);
@@ -114,24 +114,27 @@ impl LoopFx {
     /// 批次收尾：全部带起成功后登记 stop 闭包（逆启动序）；登记被拒 → 回滚 + 报错。
     fn finish_start(&mut self) {
         if self.failed.is_none() {
-            for name in self.started.iter().rev() {
-                let Some(plugin) = self.plan.plugin(name).cloned() else {
+            for idx in (0..self.started.len()).rev() {
+                let name = self.started[idx].clone();
+                let Some(plugin) = self.plan.plugin(&name).cloned() else {
                     continue;
                 };
-                let plugin_name = plugin.name();
+                // 协调器组件名 = 实例键（同名多实例互不撞 `Duplicate`；单实例 =
+                // 插件名，报告行文案零变化）。
                 let closer = {
+                    let key = name.clone();
                     let plugin = Arc::clone(&plugin);
                     move || {
                         // stop Err 升级为 panic：协调器装甲捕获记 `Failed`，
                         // is_clean()==false——fail-visible，不静默吞 Err。
                         if let Err(source) = plugin.lifecycle().stop() {
-                            panic!("plugin {plugin_name} stop failed: {source}");
+                            panic!("plugin {key} stop failed: {source}");
                         }
                     }
                 };
-                if let Err(source) = self.coordinator.register(plugin_name, closer) {
-                    let err = register_failure(plugin_name, source);
-                    self.fail(plugin_name, err);
+                if let Err(source) = self.coordinator.register(name.as_str(), closer) {
+                    let err = register_failure(&name, source);
+                    self.fail(&name, err);
                     return;
                 }
             }

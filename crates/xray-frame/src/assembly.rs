@@ -25,7 +25,10 @@ use std::{
     time::Duration,
 };
 
-use skeleton::{clock::SystemClock, config::StdEnv};
+use skeleton::{
+    clock::SystemClock,
+    config::{ConfigError, StdEnv},
+};
 use skeleton_infra::{
     journal::{JournalError, JsonlJournal},
     shutdown::{ComponentOutcome, OutcomeKind, ShutdownCoordinator, ShutdownReport},
@@ -68,8 +71,9 @@ pub struct Framework {
     shutdown_timeout: Duration,
     /// 启动账本：`None` = 未启动 / 启动失败已回滚（无半启动态外泄的观察锚）。
     started: Option<StartedPlugins>,
-    /// build 阶段构造的 per-plugin ctx（`build(ctx)` 变更后原样交 init/start）。
-    ctxs: Option<HashMap<&'static str, PluginContext>>,
+    /// build 阶段构造的 per-instance ctx（`build(ctx)` 变更后原样交 init/start；
+    /// 键 = [`PluginRegistry`] 实例键，单实例 = 插件名，同名多实例 = 精确条目身份）。
+    ctxs: Option<HashMap<String, PluginContext>>,
     /// 审计账本路径（`None` = 不写盘；用户显式配置才记账）。
     journal_path: Option<PathBuf>,
 }
@@ -109,17 +113,14 @@ impl Framework {
     /// fail-visible，零生命周期调用）；失败 → 已启动者回滚 + `started` 保持
     /// `None`。失败后本实例为终态（插件不保证 init 幂等，禁重试；`shutdown` 仍安全）。
     pub fn bring_up(&mut self) -> Result<(), PluginError> {
-        // factory 逐名取回 build 期 ctx（bring_up 单线程顺序调用；同注册表
+        // factory 逐实例键取回 build 期 ctx（bring_up 单线程顺序调用；同注册表
         // 重排序确定性 → build 期顺序与取用顺序一致）。
         let table = Mutex::new(self.ctxs.take().unwrap_or_default());
-        let factory: CtxFactory = Arc::new(move |plugin: &Arc<dyn Plugin>| {
-            lock(&table).remove(plugin.name()).ok_or_else(|| {
+        let factory: CtxFactory = Arc::new(move |key: &str, _plugin: &Arc<dyn Plugin>| {
+            lock(&table).remove(key).ok_or_else(|| {
                 PluginError::Other(
-                    format!(
-                        "plugin {} context missing from assembly table (assembly bug)",
-                        plugin.name()
-                    )
-                    .into(),
+                    format!("plugin {key} context missing from assembly table (assembly bug)")
+                        .into(),
                 )
             })
         });
@@ -247,7 +248,7 @@ pub struct FrameworkBuilder {
     coordinator: Arc<ShutdownCoordinator>,
     fingerprint: u64,
     shutdown_timeout: Duration,
-    ctxs: HashMap<&'static str, PluginContext>,
+    ctxs: HashMap<String, PluginContext>,
     /// 全局配置值面（段路由底座；P1-7 加法扩展：`with_config` 注入——缺省
     /// 空对象，真实配置文件接入归 P3-2）。
     config_root: serde_json::Value,
@@ -311,26 +312,54 @@ impl FrameworkBuilder {
         Ok(self)
     }
 
+    /// 阶段①按精确配置条目身份注册插件实例（#746）：同插件名不同条目各建一例
+    /// （`register` 单例语义不变；同 `(插件名, ConfigTarget)` 重复仍拒）。
+    /// `build()` 期为该实例绑定同名 `ConfigTarget` 的配置段。
+    pub fn register_with_target(
+        mut self,
+        plugin: Arc<dyn Plugin>,
+        target: crate::config::ConfigTarget,
+    ) -> Result<Self, PluginError> {
+        self.registry.register_with_target(plugin, target)?;
+        Ok(self)
+    }
+
     /// 阶段②：按拓扑序逐插件 `build(ctx)`（ctx 由装配根统一构造——L2）。
     /// 任一失败 → 整链 `Err`（此时零 init/start，无回滚对象——无半启动态）；
     /// panic 装甲同 P0-4 语义（坑约束 #8，payload 转 `Other` 留痕）。
     /// 成功 → [`Framework`]（未启动；启动走 [`Framework::bring_up`]）。
     pub fn build(mut self) -> Result<Framework, PluginError> {
-        // 逐条目绑定（#746）：本插件的 ctx 绑到**它那条**配置段（精确配置身份）
-        // ⇒ `ctx.section()` 直返那一条（**不**按 protocol 名回扫 root；未绑定
-        // 即 `Err` fail-visible，见 `PluginContext::section`）。
-        //
-        // 绑定源 = `config_root` 内**首个**同 protocol 条目（注册表按插件名唯一
-        // ⇒ 一个协议一个插件实例 ⇒ 一个实例只能有一条段；同 protocol 多条目的
-        // **逐条目隔离**由配置驱动装配面 `config::build_plugins_per_entry` 承担）。
+        // 逐条目绑定（#746）：每个插件实例的 ctx 绑到**它那条**配置段（精确配置
+        // 身份）⇒ `ctx.section()` 直返那一条（**不**按 protocol 名回扫 root）。
+        // - 带 `ConfigTarget` 的实例（框架路逐条目装配）：按 `target` 精确匹配 配置条目（缺条目 =
+        //   fail-visible）；同 protocol 多条目各建实例互不串段。
+        // - 无实例键的实例（单实例注册面）：保持既有「首个同 protocol 条目」绑定。
         let entries = crate::config::config_entries(&self.config_root)?;
-        for plugin in self.registry.start_order()? {
-            let mut ctx = self.new_ctx(plugin.name());
-            if let Some(entry) = entries.iter().find(|e| e.target.protocol == plugin.name()) {
-                ctx = ctx.bind_target(entry.target.clone(), entry.section.clone());
+        for instance in self.registry.start_order_instances()? {
+            let mut ctx = self.new_ctx(instance.plugin.name());
+            match &instance.target {
+                Some(target) => {
+                    let entry = entries.iter().find(|e| &e.target == target).ok_or_else(|| {
+                        PluginError::Config(ConfigError::Missing {
+                            key: format!(
+                                "registered plugin {} target {} missing from config",
+                                instance.plugin.name(),
+                                target.instance_key()
+                            ),
+                        })
+                    })?;
+                    ctx = ctx.bind_target(entry.target.clone(), entry.section.clone());
+                },
+                None => {
+                    if let Some(entry) =
+                        entries.iter().find(|e| e.target.protocol == instance.plugin.name())
+                    {
+                        ctx = ctx.bind_target(entry.target.clone(), entry.section.clone());
+                    }
+                },
             }
-            guarded_build(&plugin, &mut ctx)?;
-            self.ctxs.insert(plugin.name(), ctx);
+            guarded_build(&instance.plugin, &mut ctx)?;
+            self.ctxs.insert(instance.key, ctx);
         }
         let Self {
             registry,

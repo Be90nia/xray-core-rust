@@ -339,11 +339,12 @@ impl PluginContext {
 
     /// 段路由：**已绑定** ⇒ 直返绑定的那一条（#746 精确身份）。
     ///
-    /// **未绑定 ⇒ `Err`（fail-visible，禁静默回落）**（打回项 C9）：生产装配
-    /// 路径按插件绑定**首个**同 protocol 条目（注册表按插件名唯一 ⇒ 每插件
-    /// 一条段；同 protocol 第二条起在插件层不绑——已知限制，bd c3q5l），故
-    /// 常规路径恒返回**那一条**；确需旧「首个 protocol 匹配」语义 ⇒ 显式调
-    /// [`Self::section_first_match`]（**显式 opt-in 的兼容 API**，非生产默认）。
+    /// **未绑定 ⇒ `Err`（fail-visible，禁静默回落）**（打回项 C9）：逐条目装配
+    /// 路径（`FrameworkBuilder::register_with_target` / `build_plugins_per_entry`）
+    /// 每个插件实例绑到自己的 `ConfigTarget` 段；未键单例注册保持既有「首个同
+    /// protocol 条目」绑定（`Context` 只绑定一次）。确需旧「首个 protocol 匹配」
+    /// 语义 ⇒ 显式调 [`Self::section_first_match`]（**显式 opt-in 的兼容 API**，
+    /// 非生产默认）。
     pub fn section(&self) -> Result<&serde_json::Value, PluginError> {
         if let Some(section) = self.bound_section.as_ref() {
             return Ok(section);

@@ -21,7 +21,9 @@
 //! Windows 11 会把后台进程的 `timeBeginPeriod(1)` 静默忽略（返回成功、tokio 睡眠 15.6ms）；
 //! 夹具的 `TimerGuard` 先 `SetProcessInformation(ProcessPowerThrottling, ControlMask=
 //! IGNORE_TIMER_RESOLUTION, StateMask=0)` 清节流位再抬分辨率，否则 50/100Mbps 档被 15.6ms
-//! 唤醒压到 ~0.2× 目标（实测）。
+//! 唤醒压到 ~0.2× 目标（实测）。生产路径的同类守卫已按 Brutal 会话作用域落在
+//! `BrutalSender`（bd gpw69，进程 refcount + 保存/恢复原状态）；本夹具的 `TimerGuard`
+//! 保留为测试级守卫，额外覆盖 BrutalSender 构造前的握手/热身阶段（与生产守卫可叠加）。
 //!
 //! # 夹具
 //!
