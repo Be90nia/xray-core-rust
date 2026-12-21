@@ -48,7 +48,7 @@ cargo doc --workspace --no-deps
 
 **当前活跃票面**：以 `bd list --status open` 实时输出为准（上表审计时点的票号 `6su8`/`2ktp`/`fzir`/`75rv`/`sf5b`/`syvm`/`mc11`/`akqh`/`8pne` 均已 CLOSED，快照不写死票号）。
 
-**当前态（2026-11-06 审计轮，取代上表历史基线）**：多维终审 + 缺口台账 + 分维报告与修复交付已落 `reports/audit-2026-11-06/`（索引见 §3 文档地图该行）；上表 2026-10-12 评分仅为立项级历史快照，不得作为现状依据。
+**当前态（2026-11-06 审计轮，取代上表历史基线）**：多维终审 + 缺口台账 + 分维报告与修复交付曾落 `reports/audit-2026-11-06/`——⚠️ 2026-12-08 磁盘事故后该目录不在工作树上（未入 git），仅存历史引用；现状以 bd 票面 + `reports/2026-12-*` 批次审计报告为准；上表 2026-10-12 评分仅为立项级历史快照，不得作为现状依据。
 
 ---
 
@@ -60,7 +60,7 @@ cargo doc --workspace --no-deps
 | **`docs/refs/`** | 治理输入（v1/v2/v3 裁决 + alloc-audit 报告）——**红线** |
 | **`docs/benchmarks/baseline.md`** | 性能 baseline（loopback 154-167 MB/s + alloc/MB 2.15/2.22）|
 | **`docs/audit-*-2026-10-12.md`** | 立项级审计 6 份（架构/性能/安全/规范 + 综合 + 立项级）——**历史基线**，当前态以 `reports/audit-2026-11-06/` 为准 |
-| **`reports/audit-2026-11-06/`** | **2026-11-06 审计轮产物索引**——`FINAL-MULTIDIM-AUDIT.md`（多维终审）+ `MASTER-BACKLOG.md`（缺口台账/修复波次）+ 分维报告（`architecture.md`/`perf-memory.md`/`security.md`/`code-quality.md` + security-A/B/C 专项）+ `impl-*.md`（本轮修复交付记录）+ `HANDOFF-2026-11-06.md`（轮次交接）|
+| **`reports/audit-2026-11-06/`** | **2026-11-06 审计轮产物索引**——⚠️ 12-08 磁盘事故后不在树上（未入 git，历史引用）；现状以 bd 票面 + `reports/2026-12-*` 批次报告为准 |
 | **`bd list --status open`** | 当前活跃票面（label=audit/framework/standards 等）|
 | **`docs/architecture/xray-frame-强约束插件模型-2026-10-23.md`** | **框架纪律核心**——三层定位 + 五层强制约束 L1-L5 + 协议坑约束表 12 条（造件/评审必读）|
 | `docs/research/xray-frame-*.md` | 盘点底料：主仓 53 crate 能力盘点 / udf 机制差距 / 池化归 udf / DNS 面 / inbound-outbound 面（本地文档）|
