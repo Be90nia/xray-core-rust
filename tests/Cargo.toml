@@ -130,7 +130,7 @@ xray-app-dns = { path = "../crates/xray-app-dns" }
 xray-conf = { path = "../crates/xray-conf" }
 xray-proxy-wireguard = { path = "../crates/xray-proxy-wireguard" }
 base64 = "0.22"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 rand = "0.8"
 hex = "0.4"
 boringtun = { workspace = true }
