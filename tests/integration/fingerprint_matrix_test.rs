@@ -168,7 +168,9 @@ async fn run_reality_e2e(fingerprint: &str, payload: &[u8]) -> Result<(), String
 
     let echo_addr = start_echo().await;
 
-    let server_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let mut server_priv = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_priv);
+    let server_secret = StaticSecret::from(server_priv);
     let server_public = PublicKey::from(&server_secret);
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let priv_key_b64 = b64.encode(server_secret.to_bytes());

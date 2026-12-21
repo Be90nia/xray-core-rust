@@ -341,7 +341,7 @@ impl ClientInstance {
                     .try_into()
                     .map_err(|_| VlessError::Other("x25519 pub key not 32 bytes".into()))?;
                 let peer_pub = x25519_dalek::PublicKey::from(peer_pub_bytes);
-                // 手动生成随机字节→StaticSecret（避开 x25519-dalek 锁定 rand_core 0.6）
+                // 手动生成随机字节→StaticSecret（避开 x25519-dalek 锁定 rand_core 版本）
                 let mut ephemeral_priv = [0u8; 32];
                 rng.fill_bytes(&mut ephemeral_priv);
                 let ephemeral = x25519_dalek::StaticSecret::from(ephemeral_priv);
