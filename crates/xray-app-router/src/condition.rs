@@ -10,7 +10,8 @@
 //!
 //! # IO 边界
 //!
-//! - ProcessNameMatcher 的 `find_process`：跨平台进程反查（Linux /proc、Windows iphelper）
+//! - ProcessNameMatcher 的 `find_process`：跨平台进程反查（Linux /proc、Windows iphelper、 macOS
+//!   Darwin、Android 宿主注入 provider；iOS/其余平台显式不支持）
 //! - GeoSite 文件加载（domain rule 的 GeoSiteRule 变体）走 rule.rs 调用 geodata loader
 
 use std::{
@@ -632,13 +633,138 @@ pub struct ProcessNameMatcherCondition {
 }
 
 /// 进程查询结果。
-struct ProcessInfo {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
     /// 进程名。
-    name: String,
+    pub name: String,
     /// exe 绝对路径（可能为空）。
-    exe_path: String,
+    pub exe_path: String,
     /// 进程 PID。
-    pid: u32,
+    pub pid: u32,
+}
+
+// ── Android 进程反查 provider（Go `common/net/find_process_android.go`）───────
+
+/// 进程反查查询参数（平台中立，对应 Go
+/// `FindProcess(network, srcIP, srcPort, dstIP, destPort)`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessQuery {
+    /// 协议（TCP/UDP）。
+    pub network: Network,
+    /// 源 IP（xray 看到的连接对端本地地址；经 GH #350 v4-mapped 归一）。
+    pub source_ip: IpAddr,
+    /// 源端口。
+    pub source_port: u16,
+    /// 目标端点（原始目标 IP + 端口；`None` = Go 空 `dstIP`/`dstPort`）。
+    pub dest: Option<(IpAddr, u16)>,
+}
+
+/// Android 进程查找 provider 失败原因。
+///
+/// `Err` 与 `Ok(None)` 语义不同：`Ok(None)` = 查表无匹配（普通 no-match），
+/// `Err` = 查找失败（权限不足等），调用方诊断留痕后按不命中 fail-closed。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessFinderError {
+    /// 宿主拒绝访问平台信息（Android 权限不足等）。
+    PermissionDenied(String),
+    /// 其它查找失败。
+    Other(String),
+}
+
+impl std::fmt::Display for ProcessFinderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ProcessFinderError {}
+
+/// 平台中立进程查找 provider（Android 宿主注入；对齐 Go
+/// `RegisterAndroidProcessFinder`）。
+///
+/// 契约：
+/// - 线程安全：`Send + Sync`；可被并发调用，查找在注册表锁外执行。
+/// - 生命周期：以 `Arc` 存入全局注册表，直到被替换或 [`clear_android_process_finder`]
+///   摘除；在途调用持有自身 `Arc` 直到返回。
+/// - 失败语义：`Ok(Some)` = 命中、`Ok(None)` = 无匹配、`Err` = 查找失败（权限 不足等）。`Err`
+///   与无匹配在内部分开诊断，路由一律按不命中 fail-closed。
+/// - 取消/阻塞：同步调用、无取消令牌（Go 同）；provider 必须自行限制阻塞时长， Router 路由 apply
+///   无超时。
+pub trait ProcessFinder: Send + Sync {
+    /// 按连接端点反查进程。
+    fn find_process(&self, query: &ProcessQuery)
+    -> Result<Option<ProcessInfo>, ProcessFinderError>;
+}
+
+impl<F> ProcessFinder for F
+where
+    F: Fn(&ProcessQuery) -> Result<Option<ProcessInfo>, ProcessFinderError> + Send + Sync,
+{
+    fn find_process(
+        &self,
+        query: &ProcessQuery,
+    ) -> Result<Option<ProcessInfo>, ProcessFinderError> {
+        self(query)
+    }
+}
+
+/// Android 进程查找全局注册表（Go `androidProcessFinder`）。
+static ANDROID_PROCESS_FINDER: std::sync::LazyLock<
+    parking_lot::RwLock<Option<Arc<dyn ProcessFinder>>>,
+> = std::sync::LazyLock::new(|| parking_lot::RwLock::new(None));
+
+/// 注册 Android 进程查找 provider（宿主 bootstrap 期调用；对齐 Go
+/// `RegisterAndroidProcessFinder`）。
+///
+/// 重复注册 = **替换**旧 provider（last-writer-wins，与 Go 直接赋值一致）。
+/// 非 Android 平台可编译但不参与 `find_process` 分发（Linux/Windows/macOS
+/// 原生实现行为不变）。
+pub fn register_android_process_finder(finder: Arc<dyn ProcessFinder>) {
+    *ANDROID_PROCESS_FINDER.write() = Some(finder);
+}
+
+/// 摘除已注册的 Android provider（宿主停机 / 测试隔离用；Go 无对应 API）。
+pub fn clear_android_process_finder() {
+    *ANDROID_PROCESS_FINDER.write() = None;
+}
+
+/// 经 Android provider 查进程（[`find_process`] 的 android 分支入口；host
+/// fixture 测试直接调用）。
+///
+/// provider 查找在注册表锁外执行。未安装 provider / provider 返回 `Err` 时给出
+/// 明确诊断并返回 `None`（路由 fail-closed）；`Ok(None)` 为普通无匹配。
+#[cfg_attr(
+    not(any(target_os = "android", test)),
+    allow(
+        dead_code,
+        reason = "android 分发与 host fixture 共用入口；非 android 生产构建不经此函数"
+    )
+)]
+fn find_process_with_provider(query: &ProcessQuery) -> Option<ProcessInfo> {
+    let finder = ANDROID_PROCESS_FINDER.read().clone();
+    let Some(finder) = finder else {
+        tracing::error!(
+            target: "xray_router",
+            "android process finder is not installed; process rules cannot match \
+             (register via register_android_process_finder)"
+        );
+        return None;
+    };
+    match finder.find_process(query) {
+        Ok(Some(info)) => Some(info),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(
+                target: "xray_router",
+                error = %err,
+                "android process finder failed; process rule treated as non-match"
+            );
+            None
+        },
+    }
 }
 
 /// 根据网络类型、源地址与目标端点查找对应进程。
@@ -652,10 +778,14 @@ struct ProcessInfo {
 /// - macOS：`sysctl(kern.proc.all)` 枚举进程 + `proc_pidfdinfo(SOCKETINFO)` 按 socket
 ///   端点匹配强度排位、歧义最强者拒答（GH #301，Go `find_process_darwin.go`）； `dest`
 ///   参与远端排序匹配
+/// - Android：委托宿主注入的 [`ProcessFinder`]（[`register_android_process_finder`]， Go
+///   `find_process_android.go`）；未安装/失败给显式诊断并返回 `None`（fail-closed）， 不依赖 Linux
+///   `/proc`
+/// - iOS：显式不支持（Go `find_process_ios.go`）
 /// - 其他平台（FreeBSD 等）：返回 `None`（进程匹配不生效，不影响路由）
 ///
-/// `dest` = 目标端点（Go `destIP/destPort`）：仅 darwin 消费（远端排序匹配），
-/// Linux/Windows 忽略（Go 两实现只按源匹配）。
+/// `dest` = 目标端点（Go `destIP/destPort`）：darwin 消费远端排序、Android 原样
+/// 透传 provider；Linux/Windows 忽略（Go 两实现只按源匹配）。
 ///
 /// 匹配语义：`(source_ip, source_port)` 对应连接表中的 **local** endpoint
 /// （发起方 socket 的本地端，即 xray 看到的对端地址）。任一步失败返回 `None`
@@ -693,8 +823,27 @@ fn find_process(
     {
         proc_darwin::find_process(network, source_ip, source_port, dest)
     }
+    // Android：宿主注入 provider（Go find_process_android.go）；未安装给显式诊断并
+    // fail-closed，不依赖 Linux /proc 假设。
+    #[cfg(target_os = "android")]
+    {
+        find_process_with_provider(&ProcessQuery { network, source_ip, source_port, dest })
+    }
+    // iOS：显式不支持（Go find_process_ios.go）。
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (network, source_ip, source_port, dest);
+        tracing::error!(target: "xray_router", "process lookup is not supported on ios");
+        None
+    }
     // 其余平台（FreeBSD 等）：对齐 Go find_process_others.go——明确不支持进程反查。
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios"
+    )))]
     {
         let _ = (network, source_ip, source_port, dest);
         None
@@ -2360,6 +2509,178 @@ mod tests {
         let m = ProcessNameMatcherCondition::new(vec!["x".into()]);
         let ctx = RoutingData::new();
         assert!(!m.apply(&ctx));
+    }
+
+    // ── Android process finder provider（GH #17）──
+
+    /// 全局注册表测试隔离：串行化 + 前后清空（registry 是进程级 static）。
+    static FINDER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct FinderTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl FinderTestGuard {
+        fn acquire() -> Self {
+            let lock = FINDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            clear_android_process_finder();
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for FinderTestGuard {
+        fn drop(&mut self) {
+            clear_android_process_finder();
+        }
+    }
+
+    fn sample_process_query() -> ProcessQuery {
+        ProcessQuery {
+            network: Network::TCP,
+            source_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            source_port: 8080,
+            dest: Some((IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 443)),
+        }
+    }
+
+    #[test]
+    fn test_android_process_finder_registered_and_lookup() {
+        let _guard = FinderTestGuard::acquire();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<ProcessQuery>::new()));
+        let seen_in = Arc::clone(&seen);
+        register_android_process_finder(Arc::new(
+            move |query: &ProcessQuery| -> Result<Option<ProcessInfo>, ProcessFinderError> {
+                seen_in.lock().unwrap().push(*query);
+                Ok(Some(ProcessInfo {
+                    name: "com.example.app".into(),
+                    exe_path: "/data/app/com.example.app/base.apk".into(),
+                    pid: 4242,
+                }))
+            },
+        ));
+        let query = sample_process_query();
+        let info = find_process_with_provider(&query).expect("registered provider should hit");
+        assert_eq!(info.pid, 4242);
+        assert_eq!(info.name, "com.example.app");
+        // Go parity: provider 收到完整端点元组（含原始 dest）。
+        assert_eq!(seen.lock().unwrap().as_slice(), &[query]);
+    }
+
+    #[test]
+    fn test_android_process_finder_replacement_replaces_previous() {
+        let _guard = FinderTestGuard::acquire();
+        register_android_process_finder(Arc::new(
+            |_q: &ProcessQuery| -> Result<Option<ProcessInfo>, ProcessFinderError> {
+                Ok(Some(ProcessInfo { name: "old".into(), exe_path: String::new(), pid: 1 }))
+            },
+        ));
+        register_android_process_finder(Arc::new(
+            |_q: &ProcessQuery| -> Result<Option<ProcessInfo>, ProcessFinderError> {
+                Ok(Some(ProcessInfo { name: "new".into(), exe_path: String::new(), pid: 2 }))
+            },
+        ));
+        let query = sample_process_query();
+        let info = find_process_with_provider(&query).expect("replacement provider should hit");
+        assert_eq!(info.name, "new", "last registration wins（Go RegisterAndroidProcessFinder）");
+    }
+
+    #[test]
+    fn test_android_process_finder_unregistered_returns_none() {
+        let _guard = FinderTestGuard::acquire();
+        let query = sample_process_query();
+        assert!(
+            find_process_with_provider(&query).is_none(),
+            "未安装 provider ⇒ fail-closed 返回 None（诊断另走 tracing::error）"
+        );
+    }
+
+    #[test]
+    fn test_android_process_finder_no_match_returns_none() {
+        let _guard = FinderTestGuard::acquire();
+        register_android_process_finder(Arc::new(
+            |_q: &ProcessQuery| -> Result<Option<ProcessInfo>, ProcessFinderError> { Ok(None) },
+        ));
+        let query = sample_process_query();
+        assert!(find_process_with_provider(&query).is_none(), "Ok(None) = 普通无匹配");
+    }
+
+    #[test]
+    fn test_android_process_finder_error_fails_closed() {
+        let _guard = FinderTestGuard::acquire();
+        register_android_process_finder(Arc::new(
+            |_q: &ProcessQuery| -> Result<Option<ProcessInfo>, ProcessFinderError> {
+                Err(ProcessFinderError::PermissionDenied("no app lookup permission".into()))
+            },
+        ));
+        let query = sample_process_query();
+        assert!(find_process_with_provider(&query).is_none(), "provider Err ⇒ fail-closed");
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "并发查找 host fixture：测试内短生命周期线程，全部 join 后无残留"
+    )]
+    fn test_android_process_finder_concurrent_lookup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = FinderTestGuard::acquire();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_in = Arc::clone(&hits);
+        register_android_process_finder(Arc::new(
+            move |q: &ProcessQuery| -> Result<Option<ProcessInfo>, ProcessFinderError> {
+                hits_in.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(ProcessInfo {
+                    name: "concurrent".into(),
+                    exe_path: String::new(),
+                    pid: u32::from(q.source_port),
+                }))
+            },
+        ));
+        let query = sample_process_query();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    for _ in 0..64 {
+                        let info = find_process_with_provider(&query)
+                            .expect("concurrent lookup should hit");
+                        assert_eq!(info.pid, u32::from(query.source_port));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("lookup thread panicked");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 8 * 64);
+    }
+
+    /// Host fixture：注册 provider 后 process 规则按 provider 返回值命中；
+    /// 未注册时同一条件 fail-closed 不命中（不回落 Linux `/proc` 假设）。
+    #[test]
+    fn test_android_process_finder_registered_selects_process_rule() {
+        let _guard = FinderTestGuard::acquire();
+        let matcher = ProcessNameMatcherCondition::new(vec!["com.example.app".into()]);
+        let ctx = RoutingData::new()
+            .with_network(Network::TCP)
+            .with_source_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+            .with_source_port(Port::new(8080));
+        let lookup =
+            |network: Network, source_ip: IpAddr, source_port: u16, dest: Option<(IpAddr, u16)>| {
+                find_process_with_provider(&ProcessQuery { network, source_ip, source_port, dest })
+            };
+        assert!(!matcher.apply_with(&ctx, lookup), "未注册 provider ⇒ 条件不命中");
+
+        register_android_process_finder(Arc::new(
+            |_q: &ProcessQuery| -> Result<Option<ProcessInfo>, ProcessFinderError> {
+                Ok(Some(ProcessInfo {
+                    name: "com.example.app".into(),
+                    exe_path: String::new(),
+                    pid: 4242,
+                }))
+            },
+        ));
+        assert!(matcher.apply_with(&ctx, lookup), "注册 provider 后 process 规则应命中");
     }
 
     #[test]
