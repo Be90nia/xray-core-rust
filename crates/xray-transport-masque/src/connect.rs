@@ -20,16 +20,18 @@
 //! udf 不适用判定（CLAUDE.md §3.5.5）：协议 wire + 会话状态机，单消费方，无提炼候选。
 
 use std::{
-    io::Cursor,
+    io::{self, Cursor},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, Mutex},
 };
 
+use bytes::Bytes;
+use quinn::{Connection as QuinnConnection, SendDatagramError};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
-    task::JoinHandle,
 };
+use xray_frame::scope::{ComponentScope, ConnScope, ScopedSpawned};
 use xray_transport::wire::varint::read_varint;
 
 use crate::{
@@ -38,6 +40,7 @@ use crate::{
         MAX_CAPSULE_PAYLOAD, decode_capsule, encode_capsule,
     },
     error::{MasqueError, Result},
+    h3::qpack,
 };
 
 /// 隧道最小可承载包长（Go `transport/internet/masque/dialer.go:44 MinPacketSize`；
@@ -103,8 +106,48 @@ pub(crate) enum Framing {
     Bare,
 }
 
-/// CONNECT-IP 客户端会话（一条 upgraded h2 流上的 IP 包收发面）。
-#[derive(Debug)]
+/// 数据包承载面（carrier）：H2 走流内 DATAGRAM 胶囊，H3 走 QUIC DATAGRAM；
+/// 控制胶囊（地址/路由/请求）两端一律走流写泵（同一 [`WriteCmd`] 通道）。
+#[derive(Clone)]
+pub(crate) enum PacketLink {
+    /// H2：IP 包编码为胶囊帧走流写泵（`Framing` 决定 WARP bare 形态）。
+    Stream(Framing),
+    /// H3：IP 包走 QUIC DATAGRAM（RFC 9297 前缀 = quarter stream ID；payload
+    /// = contextID varint 0 + IP 包，bare 则省略 contextID——Go `connectip/conn.go`）。
+    Quic { conn: QuinnConnection, quarter_stream_id: u64, bare: bool },
+}
+
+impl std::fmt::Debug for PacketLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stream(framing) => f.debug_tuple("Stream").field(framing).finish(),
+            Self::Quic { quarter_stream_id, bare, .. } => f
+                .debug_struct("Quic")
+                .field("quarter_stream_id", quarter_stream_id)
+                .field("bare", bare)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// 释放时执行的注销钩子（H3 datagram 路由表条目随会话销毁摘除）。
+pub(crate) struct OnDrop(pub Option<Box<dyn FnOnce() + Send>>);
+
+impl std::fmt::Debug for OnDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnDrop(..)")
+    }
+}
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+/// CONNECT-IP 会话（transpor-neutral：同一状态机驱动 h2 胶囊流与 h3 QUIC 承载）。
 pub struct ConnectIpSession {
     cmd_tx: mpsc::Sender<WriteCmd>,
     packet_rx: mpsc::Receiver<Vec<u8>>,
@@ -114,78 +157,216 @@ pub struct ConnectIpSession {
     /// 共享验证态（与读泵同源：服务端 `assign_addresses`/`advertise_route` 更新，
     /// 读泵消费校验入站包）。
     state: SharedState,
-    reader_task: JoinHandle<()>,
-    writer_task: JoinHandle<()>,
-    driver_task: Option<JoinHandle<()>>,
+    /// 每 CONNECT 流的任务账本（读/写/数据报泵；close/Drop 逐任务 abort 后随本账本取消）。
+    stream_scope: ConnScope,
+    reader_task: ScopedSpawned<Option<()>>,
+    writer_task: ScopedSpawned<Option<()>>,
+    datagram_task: Option<ScopedSpawned<Option<()>>>,
+    driver_task: Option<ScopedSpawned<()>>,
+    /// H2 客户端 / H3 客户端的连接级驱动账本（ComponentScope 持有）。
+    conn_scope: Option<ComponentScope>,
+    /// H3 客户端独占的 QUIC 连接（关闭/析构时发 CONNECTION_CLOSE，释放 UDP socket）。
+    owned_quic: Option<QuinnConnection>,
+    /// H3 服务端 datagram 路由条目注销钩子（随会话销毁摘除）。
+    route_guard: Option<OnDrop>,
     max_packet_size: usize,
     /// establish 期确定的本端地址（每族一个；Go `masque.Conn.local`）。
     local_addrs: Vec<IpAddr>,
     last_request_id: u64,
-    framing: Framing,
+    link: PacketLink,
     closed: bool,
 }
 
+impl std::fmt::Debug for ConnectIpSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectIpSession")
+            .field("link", &self.link)
+            .field("max_packet_size", &self.max_packet_size)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 读泵模式：H2 流承载 DATAGRAM 胶囊；H3 流只带控制胶囊（数据走 QUIC DATAGRAM）。
+#[derive(Clone, Copy)]
+enum ReadMode {
+    Stream(Framing),
+    H3,
+}
+
+/// 会话共享构造核：H2/H3 两端唯一状态机接线点（读/写/数据报泵共享同一份实现）。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "构造核集中接线字段（io/link/读模式/服务端态/数据报源/驱动账本/注销钩子）——单一函数避免两份状态机"
+)]
+fn spawn_session<T>(
+    io: T,
+    link: PacketLink,
+    read_mode: ReadMode,
+    server: bool,
+    max_packet_size: usize,
+    incoming_datagrams: Option<(mpsc::Receiver<Vec<u8>>, bool)>,
+    driver: Option<(ComponentScope, ScopedSpawned<()>)>,
+    conn_scope: Option<ComponentScope>,
+    owned_quic: Option<QuinnConnection>,
+    route_guard: Option<OnDrop>,
+    stream_scope: Option<ConnScope>,
+) -> ConnectIpSession
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let stream_scope = stream_scope.unwrap_or_default();
+    let (rd, wr) = tokio::io::split(io);
+    let (cmd_tx, cmd_rx) = mpsc::channel(QUEUE_CAPSULES);
+    let (packet_tx, packet_rx) = mpsc::channel(QUEUE_DATAGRAMS);
+    let (assignment_tx, assignment_rx) = mpsc::channel(QUEUE_CAPSULES);
+    let (request_tx, request_rx) = if server {
+        let (tx, rx) = mpsc::channel(QUEUE_REQUESTS);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let state: SharedState = Arc::new(Mutex::new(SessionState::default()));
+    let reader_cmd_tx = cmd_tx.clone();
+    let stream_packet_tx = matches!(read_mode, ReadMode::Stream(_)).then(|| packet_tx.clone());
+    let reader_state = Arc::clone(&state);
+    let reader_task = stream_scope
+        .spawn(async move {
+            let outcome = read_loop(
+                rd,
+                reader_state,
+                stream_packet_tx,
+                assignment_tx,
+                reader_cmd_tx,
+                request_tx,
+                read_mode,
+            )
+            .await;
+            match outcome {
+                Ok(()) => crate::LOG.debug("masque: capsule stream closed by peer"),
+                Err(e) => crate::LOG.info(format!("masque: capsule read failed: {e}")),
+            }
+        })
+        .expect("fresh conn scope accepts stream reader spawn");
+    let writer_task = stream_scope
+        .spawn(write_loop(wr, cmd_rx))
+        .expect("fresh conn scope accepts stream writer spawn");
+    let datagram_task = incoming_datagrams.map(|(mut rx, bare)| {
+        let state = Arc::clone(&state);
+        let packet_tx = packet_tx.clone();
+        stream_scope
+            .spawn(async move { datagram_pump_loop(&mut rx, bare, state, packet_tx).await })
+            .expect("fresh conn scope accepts datagram pump spawn")
+    });
+    let (conn_scope, driver_task) = match driver {
+        Some((scope, task)) => (Some(scope), Some(task)),
+        None => (conn_scope, None),
+    };
+    ConnectIpSession {
+        cmd_tx,
+        packet_rx,
+        assignment_rx,
+        request_rx,
+        state,
+        stream_scope,
+        reader_task,
+        writer_task,
+        datagram_task,
+        driver_task,
+        conn_scope,
+        owned_quic,
+        route_guard,
+        max_packet_size,
+        local_addrs: Vec::new(),
+        last_request_id: 0,
+        link,
+        closed: false,
+    }
+}
+
 impl ConnectIpSession {
-    /// 由 upgraded IO 构造会话。必须在 tokio runtime 上下文内调用（内部 spawn 读/写泵）。
-    ///
-    /// `driver` 是 h2 连接驱动任务句柄（hyper `Connection` future）；会话关闭时随
-    /// 之中止以释放底层 TCP fd（grpc 侧教训：driver 不回收 = fd 滞留）。
-    /// `framing` 决定 DATAGRAM 载荷形态（WARP = [`Framing::Bare`]）。
+    /// 由 upgraded h2 IO 构造客户端会话（h2 连接驱动 future 住 ComponentScope）。
     pub(crate) fn new(
         io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        driver: JoinHandle<()>,
         framing: Framing,
+        conn_scope: ComponentScope,
+        driver_task: ScopedSpawned<()>,
     ) -> Self {
-        let (rd, wr) = tokio::io::split(io);
-        let (cmd_tx, cmd_rx) = mpsc::channel(QUEUE_CAPSULES);
-        let (packet_tx, packet_rx) = mpsc::channel(QUEUE_DATAGRAMS);
-        let (assignment_tx, assignment_rx) = mpsc::channel(QUEUE_CAPSULES);
-        let state: SharedState = Arc::new(Mutex::new(SessionState::default()));
-        // 读泵需要写队列句柄（回应 ADDRESS_REQUEST）；先克隆再 move，原句柄留给 Self。
-        let reader_cmd_tx = cmd_tx.clone();
-        // ②豁免（§3.5.6 ②-数据面逐包泵）：CONNECT-IP 胶囊读泵（解帧 → 验证 → 分发），
-        // 坑约束⑫ 数据面零改动红线；取消语义 = close()/Drop 逐任务选择性 abort（读泵
-        // 中止、写泵先排空 Fin），托管口 close_gate/drain 只作用于整账本，表达不了该语义。
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "②豁免（§3.5.6 ②-数据面逐包泵）：capsule 读泵，坑约束⑫；寿命 = ConnectIpSession，close()/Drop 逐任务 abort（选择性中止，托管口只有整账本闸/排空）"
-        )]
-        let reader_task = {
-            let state = Arc::clone(&state);
-            tokio::spawn(async move {
-                let outcome =
-                    read_loop(rd, state, packet_tx, assignment_tx, reader_cmd_tx, None, framing)
-                        .await;
-                match outcome {
-                    Ok(()) => crate::LOG.debug("masque: capsule stream closed by peer"),
-                    // Go `connectip/conn.go:151` = `errors.LogInfoInner(… "reading capsules
-                    // failed")`。
-                    Err(e) => crate::LOG.info(format!("masque: capsule read failed: {e}")),
-                }
-            })
-        };
-        // ②豁免（§3.5.6 ②-数据面逐包泵）：胶囊写泵（单 owner 写端）+ Fin 哨兵排空，
-        // 坑约束⑫；寿命 = ConnectIpSession，未 close 的 Drop 直接中止。
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "②豁免（§3.5.6 ②-数据面逐包泵）：capsule 写泵（单 owner 写端 + Fin 哨兵），坑约束⑫；寿命 = ConnectIpSession，Drop 中止"
-        )]
-        let writer_task = tokio::spawn(write_loop(wr, cmd_rx));
-        Self {
-            cmd_tx,
-            packet_rx,
-            assignment_rx,
-            request_rx: None,
-            state,
-            reader_task,
-            writer_task,
-            driver_task: Some(driver),
-            max_packet_size: h2_max_packet_size(),
-            local_addrs: Vec::new(),
-            last_request_id: 0,
-            framing,
-            closed: false,
-        }
+        spawn_session(
+            io,
+            PacketLink::Stream(framing),
+            ReadMode::Stream(framing),
+            false,
+            h2_max_packet_size(),
+            None,
+            Some((conn_scope, driver_task)),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// 由 H3 carrier 构造客户端会话：控制胶囊走 `io`（H3 DATA 帧适配），IP 包走
+    /// QUIC DATAGRAM（`conn` + `quarter_stream_id`）。连接级任务账本随 `conn_scope`
+    /// 传入，连接关闭由会话负责（独占连接）。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "H3 客户端载体装配参数（流适配器/QUIC 连接/四分之一流 ID/bare/数据报源/连接账本）不可再合并而不丢语义"
+    )]
+    pub(crate) fn new_h3_client(
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        conn: QuinnConnection,
+        quarter_stream_id: u64,
+        bare: bool,
+        incoming_datagrams: mpsc::Receiver<Vec<u8>>,
+        conn_scope: ComponentScope,
+        stream_scope: ConnScope,
+    ) -> Self {
+        let max_packet_size = h3_max_packet_size(&conn, quarter_stream_id);
+        spawn_session(
+            io,
+            PacketLink::Quic { conn: conn.clone(), quarter_stream_id, bare },
+            ReadMode::H3,
+            false,
+            max_packet_size,
+            Some((incoming_datagrams, bare)),
+            None,
+            Some(conn_scope),
+            Some(conn),
+            None,
+            Some(stream_scope),
+        )
+    }
+
+    /// 由 H3 carrier 构造服务端会话（共享 QUIC 连接上的单流；不拥有连接）。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "H3 服务端载体装配参数（流适配器/QUIC 连接/四分之一流 ID/bare/数据报源/路由注销）同客户端"
+    )]
+    pub(crate) fn new_h3_server(
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        conn: QuinnConnection,
+        quarter_stream_id: u64,
+        bare: bool,
+        incoming_datagrams: mpsc::Receiver<Vec<u8>>,
+        route_guard: OnDrop,
+        stream_scope: ConnScope,
+    ) -> Self {
+        let max_packet_size = h3_max_packet_size(&conn, quarter_stream_id);
+        spawn_session(
+            io,
+            PacketLink::Quic { conn, quarter_stream_id, bare },
+            ReadMode::H3,
+            true,
+            max_packet_size,
+            Some((incoming_datagrams, bare)),
+            None,
+            None,
+            None,
+            Some(route_guard),
+            Some(stream_scope),
+        )
     }
 
     /// 直接设定本端地址与验证态（Go `Conn.SetAssignedAddresses`；WARP 静态地址形态，
@@ -268,7 +449,7 @@ impl ConnectIpSession {
         &self.local_addrs
     }
 
-    /// 关闭会话（尽力优雅）：队列尾投递 Fin 半关闭 + 中止读泵与 h2 driver；
+    /// 关闭会话（尽力优雅）：队列尾投递 Fin 半关闭 + 中止读泵与连接驱动；
     /// 写泵若空闲则自然写出 Fin 后自行退出，阻塞（对端窗满）时由 Drop 兜底硬中止。
     pub fn close(&mut self) {
         if self.closed {
@@ -277,24 +458,35 @@ impl ConnectIpSession {
         self.closed = true;
         let _ = self.cmd_tx.try_send(WriteCmd::Fin);
         self.reader_task.abort();
+        if let Some(t) = self.datagram_task.take() {
+            t.abort();
+        }
         if let Some(d) = self.driver_task.take() {
             d.abort();
+        }
+        if let Some(conn) = self.owned_quic.take() {
+            conn.close(quinn::VarInt::from_u32(0), b"masque tunnel closed");
         }
     }
 }
 
 impl Drop for ConnectIpSession {
     fn drop(&mut self) {
-        if !self.closed {
-            // 未显式 close 的丢弃 = 立即中止（不等 Fin 排空）。
-            self.reader_task.abort();
-            self.writer_task.abort();
-            if let Some(d) = self.driver_task.take() {
-                d.abort();
-            }
-        } else {
-            self.writer_task.abort();
+        self.reader_task.abort();
+        self.writer_task.abort();
+        if let Some(t) = self.datagram_task.take() {
+            t.abort();
         }
+        if let Some(d) = self.driver_task.take() {
+            d.abort();
+        }
+        if let Some(conn) = self.owned_quic.take() {
+            conn.close(quinn::VarInt::from_u32(0), b"masque tunnel dropped");
+        }
+        // stream_scope / conn_scope 字段析构自动取消残余任务；route_guard Drop 注销路由。
+        let _ = &self.stream_scope;
+        let _ = &self.conn_scope;
+        let _ = &self.route_guard;
     }
 }
 
@@ -312,7 +504,7 @@ impl ConnectIpSession {
             cmd_tx: self.cmd_tx.clone(),
             state: Arc::clone(&self.state),
             max_packet_size: self.max_packet_size,
-            framing: self.framing,
+            link: self.link.clone(),
         })
     }
 
@@ -331,12 +523,20 @@ impl ConnectIpSession {
 /// 服务端形态下与读泵并存：读泵独占 `packet_rx/request_rx/assignment_rx`，
 /// 写面（地址分配/路由通告/请求回应/数据包出站）经本句柄从多个泵任务并发
 /// 投递（mpsc 串行化）。会话关闭（`Fin`/abort）后所有投递失败 = `closed_err`。
-#[derive(Debug)]
 pub struct SessionWriter {
     cmd_tx: mpsc::Sender<WriteCmd>,
     state: SharedState,
     max_packet_size: usize,
-    framing: Framing,
+    link: PacketLink,
+}
+
+impl std::fmt::Debug for SessionWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionWriter")
+            .field("link", &self.link)
+            .field("max_packet_size", &self.max_packet_size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SessionWriter {
@@ -349,29 +549,61 @@ impl SessionWriter {
         // 免 `compose_datagram` 的 IP 解析/TTL 递减（其对非 IP 载荷恒 Err 静默
         // 丢弃），原样进 DATAGRAM 胶囊；对端透传会话读面同语义。
         let passthrough = self.state.lock().map(|st| st.passthrough).unwrap_or(false);
-        let frame = if passthrough {
-            encode_capsule(&Capsule::Datagram(packet.to_vec()))?
+        let data = if passthrough {
+            Some(packet.to_vec())
         } else {
-            let data = match compose_datagram(packet) {
-                Ok(d) => d,
+            match compose_datagram(packet) {
+                Ok(d) => Some(d),
                 Err(e) => {
                     crate::LOG.debug(format!(
                         "masque: dropping proxied packet ({} bytes) that can't be proxied: {e}",
                         packet.len()
                     ));
-                    return Ok(None);
+                    None
                 },
-            };
-            match self.framing {
-                Framing::Capsule => encode_capsule(&Capsule::Datagram(data))?,
-                // WARP：载荷即裸 IP 包，无 contextID 前缀（Go `conn.go:667-671`）。
-                Framing::Bare => crate::capsule::encode_bare_datagram(&data)?,
             }
         };
-        // Go WritePacket → c.write：直写流（同步阻塞语义）；本仓经写泵队列，
-        // 满即背压（与 Go 流窗满阻塞等价）。
-        self.cmd_tx.send(WriteCmd::Frame(frame)).await.map_err(|_| closed_err())?;
-        Ok(None)
+        match &self.link {
+            PacketLink::Stream(framing) => {
+                let Some(data) = data else { return Ok(None) };
+                let frame = if passthrough {
+                    encode_capsule(&Capsule::Datagram(data))?
+                } else {
+                    match framing {
+                        Framing::Capsule => encode_capsule(&Capsule::Datagram(data))?,
+                        // WARP：载荷即裸 IP 包，无 contextID 前缀（Go `conn.go:667-671`）。
+                        Framing::Bare => crate::capsule::encode_bare_datagram(&data)?,
+                    }
+                };
+                // Go WritePacket → c.write：直写流（同步阻塞语义）；本仓经写泵队列，
+                // 满即背压（与 Go 流窗满阻塞等价）。
+                self.cmd_tx.send(WriteCmd::Frame(frame)).await.map_err(|_| closed_err())?;
+                Ok(None)
+            },
+            PacketLink::Quic { conn, quarter_stream_id, bare } => {
+                let Some(data) = data else { return Ok(None) };
+                let mut wire = Vec::with_capacity(data.len() + 12);
+                qpack::write_varint(&mut wire, *quarter_stream_id);
+                if !*bare {
+                    wire.push(0x00); // contextID varint 0（Go `connectip/conn.go`）
+                }
+                wire.extend_from_slice(&data);
+                match conn.send_datagram(Bytes::from(wire)) {
+                    Ok(()) => Ok(None),
+                    Err(SendDatagramError::TooLarge) => {
+                        compose_icmp_packet_too_big(packet, self.max_packet_size).map(Some)
+                    },
+                    Err(SendDatagramError::UnsupportedByPeer | SendDatagramError::Disabled) => {
+                        Err(MasqueError::Protocol(
+                            "masque h3: QUIC datagrams not negotiated by peer".into(),
+                        ))
+                    },
+                    Err(SendDatagramError::ConnectionLost(e)) => Err(MasqueError::Io(
+                        io::Error::other(format!("masque h3: send_datagram: {e}")),
+                    )),
+                }
+            },
+        }
     }
 
     /// 服务端主动地址分配（Go `AssignAddresses`；会话层包装的写面形态）。
@@ -439,61 +671,19 @@ impl ConnectIpSession {
     ///
     /// 必须在 tokio runtime 上下文内调用（内部 spawn 读/写泵）。
     pub fn server_session(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
-        let (rd, wr) = tokio::io::split(io);
-        let (cmd_tx, cmd_rx) = mpsc::channel(QUEUE_CAPSULES);
-        let (packet_tx, packet_rx) = mpsc::channel(QUEUE_DATAGRAMS);
-        let (assignment_tx, assignment_rx) = mpsc::channel(QUEUE_CAPSULES);
-        let (request_tx, request_rx) = mpsc::channel(QUEUE_REQUESTS);
-        let state: SharedState = Arc::new(Mutex::new(SessionState::default()));
-        let reader_cmd_tx = cmd_tx.clone();
-        // ②豁免（§3.5.6 ②-数据面逐包泵）：服务端胶囊读泵，坑约束⑫；寿命 =
-        // ConnectIpSession，close()/Drop 逐任务选择性 abort（同客户端读泵）。
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "②豁免（§3.5.6 ②-数据面逐包泵）：服务端 capsule 读泵，坑约束⑫；寿命 = ConnectIpSession，close()/Drop 逐任务 abort（选择性中止）"
-        )]
-        let reader_task = {
-            let state = Arc::clone(&state);
-            tokio::spawn(async move {
-                let outcome = read_loop(
-                    rd,
-                    state,
-                    packet_tx,
-                    assignment_tx,
-                    reader_cmd_tx,
-                    Some(request_tx),
-                    Framing::Capsule,
-                )
-                .await;
-                match outcome {
-                    Ok(()) => crate::LOG.debug("masque: capsule stream closed by peer"),
-                    // Go `connectip/conn.go:151` = `errors.LogInfoInner(… "reading capsules
-                    // failed")`。
-                    Err(e) => crate::LOG.info(format!("masque: capsule read failed: {e}")),
-                }
-            })
-        };
-        // ②豁免（§3.5.6 ②-数据面逐包泵）：服务端胶囊写泵，坑约束⑫；同上寿命/中止语义。
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "②豁免（§3.5.6 ②-数据面逐包泵）：服务端 capsule 写泵（单 owner 写端 + Fin 哨兵），坑约束⑫；寿命 = ConnectIpSession，Drop 中止"
-        )]
-        let writer_task = tokio::spawn(write_loop(wr, cmd_rx));
-        Self {
-            cmd_tx,
-            packet_rx,
-            assignment_rx,
-            request_rx: Some(request_rx),
-            state,
-            reader_task,
-            writer_task,
-            driver_task: None,
-            max_packet_size: h2_max_packet_size(),
-            local_addrs: Vec::new(),
-            last_request_id: 0,
-            framing: Framing::Capsule,
-            closed: false,
-        }
+        spawn_session(
+            io,
+            PacketLink::Stream(Framing::Capsule),
+            ReadMode::Stream(Framing::Capsule),
+            true,
+            h2_max_packet_size(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// 服务端主动地址分配（Go `AssignAddresses` 写面形态；见 [`SessionWriter`]）。
@@ -564,22 +754,34 @@ fn closed_err() -> MasqueError {
 async fn read_loop(
     mut rd: impl AsyncRead + Unpin,
     state: SharedState,
-    packet_tx: mpsc::Sender<Vec<u8>>,
+    packet_tx: Option<mpsc::Sender<Vec<u8>>>,
     assignment_tx: mpsc::Sender<Vec<AssignedAddress>>,
     cmd_tx: mpsc::Sender<WriteCmd>,
     // 服务端模式：`Some` = ADDRESS_REQUEST 投递到该通道（Go `addressRequests`）；
     // `None` = 客户端模式：读泵直接以同族拒绝前缀回应（Go 客户端外壳语义）。
     request_tx: Option<mpsc::Sender<Vec<AddressRequestEntry>>>,
-    framing: Framing,
+    mode: ReadMode,
 ) -> Result<()> {
     loop {
         let (ty, payload) = read_frame(&mut rd).await?;
-        let capsule = match framing {
-            Framing::Capsule => decode_capsule(ty, &payload)?,
-            Framing::Bare => crate::capsule::decode_capsule_bare(ty, &payload)?,
+        let capsule = match mode {
+            ReadMode::Stream(Framing::Capsule) => decode_capsule(ty, &payload)?,
+            ReadMode::Stream(Framing::Bare) => crate::capsule::decode_capsule_bare(ty, &payload)?,
+            ReadMode::H3 => decode_capsule(ty, &payload)?,
         };
         match capsule {
             Some(Capsule::Datagram(packet)) => {
+                let Some(packet_tx) = &packet_tx else {
+                    static WARNED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        crate::LOG.warn(format!(
+                            "masque h3: dropping DATAGRAM capsules on stream (only QUIC DATAGRAM supported), {} bytes",
+                            packet.len()
+                        ));
+                    }
+                    continue;
+                };
                 if !validate_incoming(&packet, &state) {
                     crate::LOG.debug(format!(
                         "masque: dropping proxied packet ({} bytes): not allowed",
@@ -651,6 +853,52 @@ async fn read_loop(
 
 fn poisoned_err() -> MasqueError {
     MasqueError::Protocol("masque: session state mutex poisoned".into())
+}
+
+/// H3 入站数据报载荷解析（qsid 前缀已由连接级 demux 剥离）：bare 且首字节非 0
+/// 直接为裸 IP 包；否则 varint contextID 必须为 0（Go `connectip/conn.go ReadPacket`）。
+fn parse_h3_datagram(payload: &[u8], bare: bool) -> Option<Vec<u8>> {
+    if bare && !payload.is_empty() && payload[0] != 0 {
+        return Some(payload.to_vec());
+    }
+    let mut cur = payload;
+    let cid = qpack::read_varint(&mut cur)?;
+    if cid != 0 {
+        return None;
+    }
+    Some(cur.to_vec())
+}
+
+/// H3 QUIC DATAGRAM 收泵：解析 contextID/bare → 验证态 → 包队列。
+async fn datagram_pump_loop(
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    bare: bool,
+    state: SharedState,
+    packet_tx: mpsc::Sender<Vec<u8>>,
+) {
+    while let Some(payload) = rx.recv().await {
+        let Some(packet) = parse_h3_datagram(&payload, bare) else {
+            crate::LOG
+                .debug(format!("masque h3: dropping malformed datagram ({} bytes)", payload.len()));
+            continue;
+        };
+        if !validate_incoming(&packet, &state) {
+            crate::LOG.debug(format!(
+                "masque h3: dropping proxied packet ({} bytes): not allowed",
+                packet.len()
+            ));
+            continue;
+        }
+        if packet_tx.send(packet).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// H3 单包上限（Go `MaxPacketSize` = 最大 QUIC DATAGRAM 载荷 - qsid/contextID 开销）。
+pub(crate) fn h3_max_packet_size(conn: &QuinnConnection, quarter_stream_id: u64) -> usize {
+    let overhead = qpack::varint_len(quarter_stream_id) + 1; // contextIDZero 恒减 1（Go 同）
+    conn.max_datagram_size().unwrap_or(0).saturating_sub(overhead)
 }
 
 async fn write_loop(mut wr: impl AsyncWrite + Unpin, mut cmd_rx: mpsc::Receiver<WriteCmd>) {

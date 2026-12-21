@@ -911,7 +911,7 @@ pub(crate) async fn build_masque_inbound(
         masque_auth,
     )
     .await?;
-    tracing::info!(tag = %ib.tag, addr = %addr, "masque inbound listening (h2)");
+    tracing::info!(tag = %ib.tag, addr = %addr, "masque inbound listening (h2/h3 by ALPN)");
 
     // 停机面：token cancel → 关 listener（accept 闸）+ 关 server scope（隧道泵）。
     Ok(Some(spawn_inbound_serve(
