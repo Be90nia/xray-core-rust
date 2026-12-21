@@ -469,7 +469,7 @@ impl Condition for UserMatcherCondition {
 /// Go `NewLocalOSMatcher` 比的是 GOOS，而 Rust `std::env::consts::OS` 并不处处与之一致：
 /// macOS 在 Rust 是 `macos`、在 Go 是 `darwin`（`local_os:["darwin"]` 曾因此永不命中）。
 /// windows/linux/freebsd/android/ios 等名字两边相同，原样返回。
-fn go_os_name(os: &str) -> &str {
+pub(crate) fn go_os_name(os: &str) -> &str {
     match os {
         "macos" => "darwin",
         other => other,
@@ -797,7 +797,10 @@ fn find_process_with_provider(query: &ProcessQuery) -> Option<ProcessInfo> {
 /// **UDP 能力 = Linux + Windows + macOS**（Go 同）：Linux/Windows 表中无对应行
 /// ⇒ `None`，不静默退化成 TCP 表查询——否则 UDP 命中的是同端口的 TCP socket，
 /// 语义错误。其余平台（Go `find_process_others.go` 口径）两协议均 `None`。
-fn find_process(
+///
+/// `pub(crate)`：脚本面（`script.rs`）的 Lua `FindProcess` 桥与进程规则条件共用
+/// 同一平台实现（Go `net.FindProcess` 单口）。
+pub(crate) fn find_process(
     network: Network,
     source_ip: std::net::IpAddr,
     source_port: u16,
