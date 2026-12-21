@@ -641,15 +641,21 @@ struct ProcessInfo {
     pid: u32,
 }
 
-/// 根据网络类型、源地址和端口查找对应进程。
+/// 根据网络类型、源地址与目标端点查找对应进程。
 ///
 /// 对应 Go `net.FindProcess(network, srcIP, srcPort, dstIP, dstPort)`。
-/// 通过 OS-specific 网络连接表反查 PID：
+/// 通过 OS-specific 连接表/系统接口反查 PID：
 /// - Linux：`/proc/net/{tcp,tcp6}`（TCP）或 `/proc/net/{udp,udp6}`（UDP）取 socket inode， 再扫描
 ///   `/proc/*/fd/*` 匹配 inode → PID
 /// - Windows：`GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)`（TCP）/
 ///   `GetExtendedUdpTable(UDP_TABLE_OWNER_PID)`（UDP）直接取 owning PID
-/// - 其他平台（macOS 等）：返回 `None`（进程匹配不生效，不影响路由）
+/// - macOS：`sysctl(kern.proc.all)` 枚举进程 + `proc_pidfdinfo(SOCKETINFO)` 按 socket
+///   端点匹配强度排位、歧义最强者拒答（GH #301，Go `find_process_darwin.go`）； `dest`
+///   参与远端排序匹配
+/// - 其他平台（FreeBSD 等）：返回 `None`（进程匹配不生效，不影响路由）
+///
+/// `dest` = 目标端点（Go `destIP/destPort`）：仅 darwin 消费（远端排序匹配），
+/// Linux/Windows 忽略（Go 两实现只按源匹配）。
 ///
 /// 匹配语义：`(source_ip, source_port)` 对应连接表中的 **local** endpoint
 /// （发起方 socket 的本地端，即 xray 看到的对端地址）。任一步失败返回 `None`
@@ -658,13 +664,14 @@ struct ProcessInfo {
 /// **前置门（TCP/UDP 同）**：源地址必须是本机地址（Go `net.IsLocal`），否则 `None`
 /// 不查表——远端目标按端口查表会命中本机恰好同端口的 socket（假命中）。
 ///
-/// **UDP 能力 = Linux + Windows**（Go 同）：表中无对应行 ⇒ `None`，
-/// 不静默退化成 TCP 表查询——否则 UDP 命中的是同端口的 TCP socket，语义错误。
-/// macOS/FreeBSD 两协议均 `None`（Go `find_process_others.go` 不收）。
+/// **UDP 能力 = Linux + Windows + macOS**（Go 同）：Linux/Windows 表中无对应行
+/// ⇒ `None`，不静默退化成 TCP 表查询——否则 UDP 命中的是同端口的 TCP socket，
+/// 语义错误。其余平台（Go `find_process_others.go` 口径）两协议均 `None`。
 fn find_process(
     network: Network,
     source_ip: std::net::IpAddr,
     source_port: u16,
+    dest: Option<(std::net::IpAddr, u16)>,
 ) -> Option<ProcessInfo> {
     // GH #350：IPv4-mapped IPv6 源（`::ffff:192.0.2.10`）先归一化为 IPv4 再做
     // 本机地址校验与表族选择（Go Linux `net.IP.To4()` / Windows
@@ -673,17 +680,23 @@ fn find_process(
     let source_ip = unmap_ipv4_mapped(source_ip);
     #[cfg(target_os = "linux")]
     {
+        let _ = dest;
         proc_linux::find_process(network, source_ip, source_port)
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = dest;
         proc_windows::find_process(network, source_ip, source_port)
     }
-    // macOS/FreeBSD：对齐 Go find_process_others.go——明确不支持进程反查
-    // （lsof/procstat 方案在 CI 环境时序不可控，Go 语义仅 linux/windows）。
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    // macOS：Darwin socket/process finder（GH #301，Go find_process_darwin.go）。
+    #[cfg(target_os = "macos")]
     {
-        let _ = (network, source_ip, source_port);
+        proc_darwin::find_process(network, source_ip, source_port, dest)
+    }
+    // 其余平台（FreeBSD 等）：对齐 Go find_process_others.go——明确不支持进程反查。
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (network, source_ip, source_port, dest);
         None
     }
 }
@@ -701,6 +714,430 @@ fn unmap_ipv4_mapped(ip: std::net::IpAddr) -> std::net::IpAddr {
             None => std::net::IpAddr::V6(v6),
         },
         v4 => v4,
+    }
+}
+
+// ── GH #301：Darwin 进程反查（Go `common/net/find_process_darwin.go`）─────────
+
+/// Darwin socket fdinfo 匹配的**纯判定层**（cfg 含 `test` ⇒ 跨平台编译，匹配/排位
+/// 逻辑在任意平台单测，Go find_process_darwin_test.go 的 fixture 同形）。平台系统
+/// 调用面（sysctl / proc_pidinfo 族）在 [`proc_darwin`]（macOS-only）。
+#[cfg(any(target_os = "macos", test))]
+mod darwin_parse {
+    use std::net::IpAddr;
+
+    use xray_common::net::network::Network;
+
+    // 协议族 / socket 类型常量（Go 引 unix 包，数值 darwin 稳定）。
+    pub(super) const AF_INET: u32 = 2;
+    pub(super) const AF_INET6: u32 = 30;
+    pub(super) const IPPROTO_TCP: u32 = 6;
+    pub(super) const IPPROTO_UDP: u32 = 17;
+    /// `ini_vflag` 位：端点为 IPv4（Go `darwinInSockInfoIPv4`）。
+    pub(super) const VFLAG_IPV4: u8 = 0x1;
+    /// `ini_vflag` 位：端点为 IPv6（Go `darwinInSockInfoIPv6`）。
+    pub(super) const VFLAG_IPV6: u8 = 0x2;
+    /// socket_info `kind`：IN（UDP 判据，Go `darwinSockInfoIN`）。
+    pub(super) const KIND_IN: u32 = 1;
+    /// socket_info `kind`：TCP（Go `darwinSockInfoTCP`）。
+    pub(super) const KIND_TCP: u32 = 2;
+
+    // `socket_fdinfo` 内字段偏移（Go darwinSocketInfo*Off 常量族；`psi` 起始 24）。
+    pub(super) const PROTO_OFF: usize = 24 + 156;
+    pub(super) const FAMILY_OFF: usize = 24 + 160;
+    pub(super) const KIND_OFF: usize = 24 + 232;
+    pub(super) const FPORT_OFF: usize = 24 + 240;
+    pub(super) const LPORT_OFF: usize = 24 + 240 + 4;
+    pub(super) const VFLAG_OFF: usize = 24 + 240 + 24;
+    pub(super) const FADDR_OFF: usize = 24 + 240 + 32;
+    pub(super) const LADDR_OFF: usize = 24 + 240 + 48;
+    /// `proc_pidfdinfo(SOCKETINFO)` 参与判定的最小字节数
+    /// （Go `n < darwinSocketInfoInSockOff + darwinInSockInfoSize`）。
+    pub(super) const MIN_SOCKET_INFO: usize = 24 + 240 + 80;
+
+    /// 匹配强度（Go `darwinSocketMatchLevel`）：序即强度，`Exact` 一票定音。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum MatchLevel {
+        NoMatch,
+        Port,
+        Remote,
+        Local,
+        Exact,
+    }
+
+    /// 排位候选（Go FindProcess 主循环的 bestPID/bestLevel/ambiguousBest 三元组）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Candidate {
+        pub(super) pid: i32,
+        pub(super) level: MatchLevel,
+        pub(super) ambiguous: bool,
+    }
+
+    /// `proc_pidfdinfo(SOCKETINFO)` 参与判定的解码字段（native u32 直读，Go 同）。
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct SocketInfo {
+        pub(super) proto: u32,
+        pub(super) family: u32,
+        pub(super) kind: u32,
+        pub(super) vflag: u8,
+        /// 本端地址 raw（16 字节；v4 存末 4 字节，Go `darwinAddrMatches`）。
+        pub(super) laddr: [u8; 16],
+        /// 远端地址 raw（16 字节）。
+        pub(super) faddr: [u8; 16],
+        /// 本端端口 raw（低 16 位参与比对，Go `darwinPortMatches`）。
+        pub(super) lport: u32,
+        /// 远端端口 raw。
+        pub(super) fport: u32,
+    }
+
+    /// 从 fdinfo 缓冲解码（Go `darwinSocketInfoMatchLevel` 开头的字段读取）。
+    /// 缓冲不足 [`MIN_SOCKET_INFO`] ⇒ `None`（调用方跳过该 fd，Go 同）。
+    pub(super) fn decode_socket_info(info: &[u8]) -> Option<SocketInfo> {
+        if info.len() < MIN_SOCKET_INFO {
+            return None;
+        }
+        let read_u32 =
+            |off: usize| u32::from_ne_bytes(info[off..off + 4].try_into().expect("长度已检查"));
+        let mut laddr = [0u8; 16];
+        laddr.copy_from_slice(&info[LADDR_OFF..LADDR_OFF + 16]);
+        let mut faddr = [0u8; 16];
+        faddr.copy_from_slice(&info[FADDR_OFF..FADDR_OFF + 16]);
+        Some(SocketInfo {
+            proto: read_u32(PROTO_OFF),
+            family: read_u32(FAMILY_OFF),
+            kind: read_u32(KIND_OFF),
+            vflag: info[VFLAG_OFF],
+            lport: read_u32(LPORT_OFF),
+            fport: read_u32(FPORT_OFF),
+            laddr,
+            faddr,
+        })
+    }
+
+    /// 端口 raw 与目标端口比对：raw 或字节反序任一相等（Go `darwinPortMatches`
+    /// ——内核按网络序存端口，Go 同时容两种形态）。
+    pub(super) fn port_matches(value: u32, port: u16) -> bool {
+        let raw = value as u16;
+        raw == port || raw.swap_bytes() == port
+    }
+
+    /// 地址 raw 与目标地址比对：v4 比末 4 字节，v6 比全 16 字节（Go 同名函数）。
+    pub(super) fn addr_matches(raw: &[u8; 16], addr: IpAddr) -> bool {
+        match addr {
+            IpAddr::V4(v4) => raw[12..] == v4.octets()[..],
+            IpAddr::V6(v6) => raw[..] == v6.octets()[..],
+        }
+    }
+
+    /// 地址 raw 与目标相等**或** raw 为全零通配（Go `darwinAddrMatchesOrUnspecified`
+    /// ——绑 `0.0.0.0`/`::` 的 socket 按本端通配命中）。
+    pub(super) fn addr_matches_or_unspecified(raw: &[u8; 16], addr: IpAddr) -> bool {
+        if addr_matches(raw, addr) {
+            return true;
+        }
+        let tail: &[u8] = match addr {
+            IpAddr::V4(_) => &raw[12..16],
+            IpAddr::V6(_) => &raw[..],
+        };
+        tail.iter().all(|&b| b == 0)
+    }
+
+    /// 远端是否零端点（Go `darwinEndpointIsZero`：UDP 未连接 socket 的远端形态）。
+    pub(super) fn endpoint_is_zero(fport: u32, faddr: &[u8; 16]) -> bool {
+        fport == 0 && faddr.iter().all(|&b| b == 0)
+    }
+
+    /// 单 fd 匹配强度判定（Go `darwinSocketInfoMatchLevel`）。
+    ///
+    /// `dst` = 路由目标 `(IP, port)`；Go `destIP != "" && destPort != 0` 才算有目标
+    /// ——端口 0 视为无目标（Go 同判）。src/dst 内部做 v4-mapped 归一（Go 在
+    /// `FindProcess` 入口 `Unmap`，这里下沉 ⇒ 调用方忘记归一也不失配）。
+    pub(super) fn socket_match_level(
+        network: Network,
+        src: IpAddr,
+        src_port: u16,
+        dst: Option<(IpAddr, u16)>,
+        si: &SocketInfo,
+    ) -> MatchLevel {
+        match network {
+            Network::TCP if si.proto == IPPROTO_TCP && si.kind == KIND_TCP => {},
+            Network::UDP if si.proto == IPPROTO_UDP && si.kind == KIND_IN => {},
+            _ => return MatchLevel::NoMatch,
+        }
+        let src = unmap(src);
+        // 双栈 socket 把 v4-mapped 连接记作 AF_INET6 + v4 端点（Go 同判）。
+        let family_ok = match src {
+            IpAddr::V4(_) => si.family == AF_INET || si.family == AF_INET6,
+            IpAddr::V6(_) => si.family == AF_INET6,
+        };
+        let want_vflag = match src {
+            IpAddr::V4(_) => VFLAG_IPV4,
+            IpAddr::V6(_) => VFLAG_IPV6,
+        };
+        if !family_ok || si.vflag & want_vflag == 0 || !port_matches(si.lport, src_port) {
+            return MatchLevel::NoMatch;
+        }
+        let local_addr_matches = addr_matches_or_unspecified(&si.laddr, src);
+        let Some((dst_ip, dst_port)) = dst.filter(|(_, port)| *port != 0) else {
+            // 无目标：本端匹配即精确命中（Go `!hasDstAddr` 分支）。
+            return if local_addr_matches { MatchLevel::Exact } else { MatchLevel::NoMatch };
+        };
+        let dst_ip = unmap(dst_ip);
+        let remote_matches = port_matches(si.fport, dst_port) && addr_matches(&si.faddr, dst_ip);
+        // UDP 未连接 socket：零远端 + 本端匹配 ⇒ 精确（Go 同，先于分级 switch）。
+        if matches!(network, Network::UDP)
+            && endpoint_is_zero(si.fport, &si.faddr)
+            && local_addr_matches
+        {
+            return MatchLevel::Exact;
+        }
+        if local_addr_matches && remote_matches {
+            MatchLevel::Exact
+        } else if local_addr_matches {
+            MatchLevel::Local
+        } else if remote_matches {
+            MatchLevel::Remote
+        } else {
+            MatchLevel::Port
+        }
+    }
+
+    /// 候选排位（Go `FindProcess` 主循环 best/ambiguous 语义）。返回 `true` =
+    /// 精确命中可提前终止（Go `break`）。
+    pub(super) fn rank_candidate(
+        best: &mut Option<Candidate>,
+        pid: i32,
+        level: MatchLevel,
+    ) -> bool {
+        if level == MatchLevel::Exact {
+            *best = Some(Candidate { pid, level, ambiguous: false });
+            return true;
+        }
+        match best {
+            Some(c) if level > c.level => *c = Candidate { pid, level, ambiguous: false },
+            Some(c) if level == c.level => c.ambiguous = true,
+            None => *best = Some(Candidate { pid, level, ambiguous: false }),
+            _ => {},
+        }
+        false
+    }
+
+    /// IPv4-mapped IPv6 → IPv4（Go `netip.Addr.Unmap()`）。
+    fn unmap(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        }
+    }
+}
+
+/// Darwin（macOS）进程反查（GH #301；Go `common/net/find_process_darwin.go`）。
+///
+/// 链路：`sysctl(kern.proc.all)` 枚举 PID → `proc_pidinfo(PROC_PIDLISTFDS)` 列
+/// fd → `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` 逐 socket fd 判匹配强度
+/// （[`darwin_parse`]）→ 最强候选（同强度平手 ⇒ 拒答）→ `proc_pidpath` 取 exe
+/// 路径。任何失败（枚举失败/无候选/歧义/路径不可得）都 `None` = 进程匹配不生效、
+/// 不影响路由——Go 侧报错，Rust `FindProcess` 失败即不匹配。
+#[cfg(target_os = "macos")]
+mod proc_darwin {
+    use std::{net::IpAddr, ptr};
+
+    use xray_common::net::{interface::is_local_ip, network::Network};
+
+    use super::{
+        ProcessInfo,
+        darwin_parse::{self, Candidate, MatchLevel},
+    };
+
+    /// `proc_pidinfo` flavor：列进程 fd（Go `darwinProcPIDListFDs`）。
+    const PROC_PIDLISTFDS: i32 = 1;
+    /// `proc_pidfdinfo` flavor：socket fdinfo（Go `darwinProcPIDFDSocketInfo`）。
+    const PROC_PIDFDSOCKETINFO: i32 = 3;
+    /// fdinfo 条目类型 = socket（Go `darwinProcFDTypeSocket`）。
+    const PROC_FDTYPE_SOCKET: u32 = 2;
+    /// LISTFDS 条目宽：fd + fdtype 各 4 字节（Go `darwinProcFDInfoSize`）。
+    const FD_ENTRY_SIZE: usize = 8;
+    /// `proc_pidfdinfo(SOCKETINFO)` 缓冲宽（Go `darwinSocketFDInfoSize`）。
+    const SOCKET_FDINFO_SIZE: usize = 792;
+    /// proc_pidpath 缓冲宽（Go `unix.PathMax`）。
+    const PATH_MAX: usize = 1024;
+
+    // libproc 三件套（libSystem 直出、无需 link 配置；libc crate 未声明这几个符号）。
+    unsafe extern "C" {
+        /// 进程 fd 表：`PROC_PIDLISTFDS`。返回字节数，失败负数。
+        fn proc_pidinfo(
+            pid: i32,
+            flavor: i32,
+            arg: u64,
+            buffer: *mut core::ffi::c_void,
+            buffersize: i32,
+        ) -> i32;
+        /// 按 fd 取 socket fdinfo：`PROC_PIDFDSOCKETINFO`。返回字节数。
+        fn proc_pidfdinfo(
+            pid: i32,
+            fd: i32,
+            flavor: i32,
+            buffer: *mut core::ffi::c_void,
+            buffersize: i32,
+        ) -> i32;
+        /// 进程 exe 路径。返回写入字节数（不含 NUL）。
+        fn proc_pidpath(pid: i32, buffer: *mut core::ffi::c_void, buffersize: u32) -> i32;
+    }
+
+    pub(super) fn find_process(
+        network: Network,
+        source_ip: IpAddr,
+        source_port: u16,
+        dest: Option<(IpAddr, u16)>,
+    ) -> Option<ProcessInfo> {
+        // Go：IsLocal 门（ErrNotLocal）——远端目标不反查（防假命中）。
+        if !is_local_ip(source_ip) {
+            return None;
+        }
+        // Go：network 只收 tcp/udp（其余 panic）；本仓按「条件不命中」处理。
+        if !matches!(network, Network::TCP | Network::UDP) {
+            return None;
+        }
+        let mut best: Option<Candidate> = None;
+        for pid in list_pids()? {
+            if pid <= 0 {
+                continue;
+            }
+            let Some(level) =
+                process_socket_match_level(pid, network, source_ip, source_port, dest)
+            else {
+                continue;
+            };
+            if darwin_parse::rank_candidate(&mut best, pid, level) {
+                break;
+            }
+        }
+        let cand = best?;
+        if cand.ambiguous {
+            // Go ambiguous process match：最强候选平手 ⇒ 明确拒答，不猜。
+            return None;
+        }
+        let exe_path = process_path(cand.pid)?;
+        // Go：name = filepath.Base(absPath)（proc_pidpath 无尾分隔符）。
+        let name = exe_path.rsplit('/').next().unwrap_or(&exe_path).to_string();
+        Some(ProcessInfo { name, exe_path, pid: cand.pid as u32 })
+    }
+
+    /// 枚举全系统 PID（Go `unix.SysctlKinfoProcSlice("kern.proc.all")` 两段式）。
+    fn list_pids() -> Option<Vec<i32>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+        let mut size: libc::size_t = 0;
+        // SAFETY：第一段 = 尺寸探测（oldp 为 null），libc::sysctl 标准两段式。
+        let rc = unsafe {
+            libc::sysctl(mib.as_mut_ptr(), 3, ptr::null_mut(), &mut size, ptr::null_mut(), 0)
+        };
+        if rc != 0 || size == 0 {
+            return None;
+        }
+        // Go：预留 size/8 + 16 条 kinfo_proc 增长余量（探测与取数间隙有进程生灭）。
+        let unit = std::mem::size_of::<libc::kinfo_proc>();
+        let bytes = size + size / 8 + 16 * unit;
+        // u64 步进保证 ≥ kinfo_proc 的 8 字节对齐（裸 u8 vec 对齐 1，from_raw_parts 会 UB）。
+        let mut buf = vec![0u64; bytes.div_ceil(std::mem::size_of::<u64>())];
+        let cap = buf.len() * std::mem::size_of::<u64>();
+        let mut filled = cap;
+        // SAFETY：buf 对齐 8、filled 即缓冲上限；内核回填实际写入量。
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut filled,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || filled < unit {
+            return None;
+        }
+        let n = filled / unit;
+        // SAFETY：sysctl 成功 ⇒ 前 filled 字节是 n 个完整 kinfo_proc，对齐 ≥ 8。
+        let procs =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<libc::kinfo_proc>(), n) };
+        Some(procs.iter().map(|p| p.kp_proc.p_pid).collect())
+    }
+
+    /// 列进程 fd（Go `darwinProcessFDs` 两段式）。
+    fn process_fds(pid: i32) -> Option<Vec<u8>> {
+        // SAFETY：第一段 = 尺寸探测（buffer 为 null）。
+        let n = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
+        if n <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; n as usize];
+        // SAFETY：buf 长度即 buffersize。
+        let got = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf.as_mut_ptr().cast(), n) };
+        if got <= 0 {
+            return None;
+        }
+        buf.truncate(got as usize);
+        Some(buf)
+    }
+
+    /// 单 PID 的最强 socket 匹配强度（Go `darwinProcessSocketMatchLevel`）。
+    /// 任一 fd 精确命中即提前返回；无任何匹配 ⇒ `None`（Go err/NoMatch 同流）。
+    fn process_socket_match_level(
+        pid: i32,
+        network: Network,
+        src: IpAddr,
+        src_port: u16,
+        dest: Option<(IpAddr, u16)>,
+    ) -> Option<MatchLevel> {
+        let fds = process_fds(pid)?;
+        let mut best = MatchLevel::NoMatch;
+        for entry in fds.chunks_exact(FD_ENTRY_SIZE) {
+            let fd_type = u32::from_ne_bytes(entry[4..8].try_into().expect("条目 8 字节"));
+            if fd_type != PROC_FDTYPE_SOCKET {
+                continue;
+            }
+            let fd = i32::from_ne_bytes(entry[0..4].try_into().expect("条目 8 字节"));
+            let mut info = [0u8; SOCKET_FDINFO_SIZE];
+            // SAFETY：info 长度即 buffersize（Go 同款 792 字节缓冲）。
+            let n = unsafe {
+                proc_pidfdinfo(
+                    pid,
+                    fd,
+                    PROC_PIDFDSOCKETINFO,
+                    info.as_mut_ptr().cast(),
+                    SOCKET_FDINFO_SIZE as i32,
+                )
+            };
+            if (n as usize) < darwin_parse::MIN_SOCKET_INFO {
+                continue;
+            }
+            let Some(si) = darwin_parse::decode_socket_info(&info) else {
+                continue;
+            };
+            let level = darwin_parse::socket_match_level(network, src, src_port, dest, &si);
+            if level == MatchLevel::Exact {
+                return Some(level);
+            }
+            if level > best {
+                best = level;
+            }
+        }
+        (best != MatchLevel::NoMatch).then_some(best)
+    }
+
+    /// exe 路径（Go `darwinProcessPath`）：proc_pidpath + 去尾部 NUL。
+    fn process_path(pid: i32) -> Option<String> {
+        let mut buf = vec![0u8; PATH_MAX];
+        // SAFETY：buf 长度即 buffersize（Go 同款 PathMax）。
+        let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), PATH_MAX as u32) };
+        if n <= 0 {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&buf[..n as usize]);
+        let s = s.trim_end_matches('\0');
+        if s.is_empty() {
+            return None;
+        }
+        Some(s.to_string())
     }
 }
 
@@ -1329,7 +1766,7 @@ impl ProcessNameMatcherCondition {
     fn apply_with(
         &self,
         ctx: &dyn RoutingContext,
-        lookup: impl Fn(Network, IpAddr, u16) -> Option<ProcessInfo>,
+        lookup: impl Fn(Network, IpAddr, u16, Option<(IpAddr, u16)>) -> Option<ProcessInfo>,
     ) -> bool {
         let network = match ctx.get_network() {
             Network::TCP => Network::TCP,
@@ -1338,10 +1775,14 @@ impl ProcessNameMatcherCondition {
         };
         let source_ips = ctx.get_source_ips();
         let source_port = ctx.get_source_port().value();
+        // GH #301：目标端点照 Go condition.go 传给 FindProcess——取**原始**目标 IP
+        // （Go 注释明示不走已解析 IP，Android 反查需要原始 dst）+ 目标端口；无目标
+        // IP ⇒ None（Go dstIP = ""）。
+        let dest = ctx.get_target_ips().first().map(|ip| (*ip, ctx.get_target_port().value()));
         // 尝试按源地址查找进程
         let source_ip = source_ips.first().copied();
         if let Some(ip) = source_ip {
-            if let Some(info) = lookup(network, ip, source_port) {
+            if let Some(info) = lookup(network, ip, source_port, dest) {
                 return self.matches_info(&info);
             }
         }
@@ -2183,22 +2624,21 @@ mod tests {
         // 连接表更新可能有微小延迟，重试若干次。
         let mut info = None;
         for _ in 0..20 {
-            info = find_process(Network::TCP, local.ip(), local.port());
+            info = find_process(Network::TCP, local.ip(), local.port(), None);
             if info.is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
-        // 对齐 Go find_process_others.go：仅 linux/windows 支持进程反查，
-        // macOS/FreeBSD 恒 None（CI 上 lsof/procstat 时序不可控）。
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        // 进程反查已实现平台（linux/windows/macos）强校验；其余平台恒 None。
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             let info = info.expect("find_process 应能解析本进程 loopback 连接");
             assert_eq!(info.pid, std::process::id(), "应解析到本测试进程");
             assert!(!info.name.is_empty(), "进程名不应为空");
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             assert!(info.is_none(), "未支持平台应返回 None（对齐 Go）");
         }
@@ -2252,7 +2692,7 @@ mod tests {
         let ip = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
         let mut info = None;
         for _ in 0..50 {
-            info = find_process(Network::UDP, ip, port);
+            info = find_process(Network::UDP, ip, port, None);
             if info.is_some() {
                 break;
             }
@@ -2269,7 +2709,7 @@ mod tests {
         // 子进程已退出 ⇒ 该端口无属主，必须明确返回 None（不静默取别的 socket）。
         let mut released = false;
         for _ in 0..50 {
-            if find_process(Network::UDP, ip, port).is_none() {
+            if find_process(Network::UDP, ip, port, None).is_none() {
                 released = true;
                 break;
             }
@@ -2365,7 +2805,7 @@ mod tests {
             .with_source_port(Port::new(8080));
         // 闭包是 `Fn`（非 FnMut）⇒ 用内部可变性记录被传入的网络维度。
         let seen_network = std::cell::RefCell::new(None);
-        let hit = m.apply_with(&ctx, |network, _ip, _port| {
+        let hit = m.apply_with(&ctx, |network, _ip, _port, _dest| {
             *seen_network.borrow_mut() = Some(network);
             Some(ProcessInfo {
                 name: "myapp".to_string(),
@@ -2385,7 +2825,7 @@ mod tests {
             .with_network(Network::UDP)
             .with_source_ip(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
             .with_source_port(Port::new(8080));
-        let hit = m.apply_with(&ctx, |_network, _ip, _port| None);
+        let hit = m.apply_with(&ctx, |_network, _ip, _port, _dest| None);
         assert!(!hit, "查找层未命中 ⇒ 条件不匹配（Go：FindProcess 失败即不匹配）");
     }
 
@@ -2398,7 +2838,7 @@ mod tests {
             .with_source_ip(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
             .with_source_port(Port::new(8080));
         let called = std::cell::Cell::new(false);
-        let hit = m.apply_with(&ctx, |_network, _ip, _port| {
+        let hit = m.apply_with(&ctx, |_network, _ip, _port, _dest| {
             called.set(true);
             Some(ProcessInfo {
                 name: "myapp".to_string(),
@@ -2410,16 +2850,16 @@ mod tests {
         assert!(!called.get(), "Unix 网络不应触发进程反查");
     }
 
-    /// 未实现平台（macOS/FreeBSD）：UDP 进程反查**显式不可用**（返回 None）。
+    /// 未实现平台（FreeBSD 等）：UDP 进程反查**显式不可用**（返回 None）。
     ///
-    /// Go 侧进程反查仅 linux/windows（`find_process_others.go`）；本仓同口径——
-    /// 两个已实现平台各有正例（见 `test_find_process_resolves_udp_socket_in_other_process`）。
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    /// Go 侧进程反查 = linux/windows/darwin（`find_process_others.go` 收窄后的
+    /// 其余平台）；macOS 的正例见 darwin 真机用例。
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     #[test]
     fn test_udp_process_lookup_unavailable_off_linux() {
         let ip = std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
         assert!(
-            find_process(Network::UDP, ip, 8080).is_none(),
+            find_process(Network::UDP, ip, 8080, None).is_none(),
             "未支持平台的 UDP 进程反查应显式不可用（不得回落 TCP 表）"
         );
     }
@@ -2430,12 +2870,359 @@ mod tests {
     /// 「本机目标 ⇒ 反查」由真机用例覆盖：TCP 见 `test_find_process_resolves_self_connection`，
     /// UDP 见 `test_find_process_resolves_udp_socket_in_other_process`（若门误拒本机地址，
     /// 那两个用例必挂）。
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[test]
     fn test_process_lookup_non_local_source_returns_none() {
         let ip = std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
-        assert!(find_process(Network::TCP, ip, 53).is_none(), "远端目标 ⇒ TCP 不得反查");
-        assert!(find_process(Network::UDP, ip, 53).is_none(), "远端目标 ⇒ UDP 不得反查");
+        assert!(find_process(Network::TCP, ip, 53, None).is_none(), "远端目标 ⇒ TCP 不得反查");
+        assert!(find_process(Network::UDP, ip, 53, None).is_none(), "远端目标 ⇒ UDP 不得反查");
+    }
+
+    // ── GH #301：Darwin 进程反查 ──
+
+    /// 合成 `socket_fdinfo` 缓冲（Go `newDarwinSocketInfo` 同款 fixture：native u32
+    /// 直写；v4 地址写 16 字节字段的末 4 字节）。
+    fn darwin_socket_info_buf(
+        network: Network,
+        family: u32,
+        vflag: u8,
+        local: IpAddr,
+        local_port: u16,
+        remote: IpAddr,
+        remote_port: u16,
+    ) -> Vec<u8> {
+        let mut info = vec![0u8; 792];
+        let mut put = |off: usize, v: u32| info[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        match network {
+            Network::TCP => {
+                put(darwin_parse::PROTO_OFF, darwin_parse::IPPROTO_TCP);
+                put(darwin_parse::KIND_OFF, darwin_parse::KIND_TCP);
+            },
+            Network::UDP => {
+                put(darwin_parse::PROTO_OFF, darwin_parse::IPPROTO_UDP);
+                put(darwin_parse::KIND_OFF, darwin_parse::KIND_IN);
+            },
+            Network::Unix => {},
+        }
+        put(darwin_parse::FAMILY_OFF, family);
+        put(darwin_parse::LPORT_OFF, u32::from(local_port));
+        put(darwin_parse::FPORT_OFF, u32::from(remote_port));
+        info[darwin_parse::VFLAG_OFF] = vflag;
+        let mut put_addr = |off: usize, addr: IpAddr| match addr {
+            IpAddr::V4(v4) => info[off + 12..off + 16].copy_from_slice(&v4.octets()),
+            IpAddr::V6(v6) => info[off..off + 16].copy_from_slice(&v6.octets()),
+        };
+        put_addr(darwin_parse::LADDR_OFF, local);
+        put_addr(darwin_parse::FADDR_OFF, remote);
+        info
+    }
+
+    /// 解码 + 判级一步（测试便捷入口）。
+    fn darwin_level(
+        network: Network,
+        src: IpAddr,
+        src_port: u16,
+        dst: Option<(IpAddr, u16)>,
+        buf: &[u8],
+    ) -> darwin_parse::MatchLevel {
+        let si = darwin_parse::decode_socket_info(buf).expect("合成缓冲应可解码");
+        darwin_parse::socket_match_level(network, src, src_port, dst, &si)
+    }
+
+    /// GH #301（Go `TestDarwinSocketInfoMatchLevelFallbacks`）：七态分级——精确 /
+    /// 通配本端+匹配远端 / 通配本端无目标 / 仅本端 / 仅远端 / 仅端口 / 无目标且不本端。
+    #[test]
+    fn test_darwin_socket_match_level_fallbacks() {
+        use darwin_parse::MatchLevel as L;
+        let src = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
+        let dst = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let other_local = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let other_remote = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let unspecified = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let cases = [
+            ("exact", src, dst, true, L::Exact),
+            ("unspecified local with matching remote", unspecified, dst, true, L::Exact),
+            ("unspecified local without destination", unspecified, other_remote, false, L::Exact),
+            ("local match with different remote", src, other_remote, true, L::Local),
+            ("remote match with different local", other_local, dst, true, L::Remote),
+            ("port only with destination", other_local, other_remote, true, L::Port),
+            ("different local without destination", other_local, other_remote, false, L::NoMatch),
+        ];
+        for (name, local, remote, has_dst, want) in cases {
+            let buf = darwin_socket_info_buf(
+                Network::TCP,
+                darwin_parse::AF_INET,
+                darwin_parse::VFLAG_IPV4,
+                local,
+                12345,
+                remote,
+                443,
+            );
+            let dst_opt = has_dst.then_some((dst, 443u16));
+            assert_eq!(darwin_level(Network::TCP, src, 12345, dst_opt, &buf), want, "case {name}");
+        }
+    }
+
+    /// GH #301（Go `TestDarwinSocketInfoMatchLevelIPv4Mapped`）：双栈 socket 报
+    /// AF_INET6 + v4 端点 ⇒ 仍精确命中。
+    #[test]
+    fn test_darwin_socket_match_level_ipv4_mapped_family() {
+        let src = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let dst = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let buf = darwin_socket_info_buf(
+            Network::TCP,
+            darwin_parse::AF_INET6,
+            darwin_parse::VFLAG_IPV4,
+            src,
+            12345,
+            dst,
+            443,
+        );
+        assert_eq!(
+            darwin_level(Network::TCP, src, 12345, Some((dst, 443)), &buf),
+            darwin_parse::MatchLevel::Exact
+        );
+    }
+
+    /// 协议/kind 不匹配 ⇒ NoMatch：TCP 查询不吃 UDP socket（kind=TCP），UDP 查询
+    /// 不吃 TCP socket（Go `darwinSockInfoTCP`/`darwinSockInfoIN` 判据）。
+    #[test]
+    fn test_darwin_socket_match_level_protocol_kind_mismatch() {
+        let src = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let tcp_buf = darwin_socket_info_buf(
+            Network::TCP,
+            darwin_parse::AF_INET,
+            darwin_parse::VFLAG_IPV4,
+            src,
+            12345,
+            src,
+            443,
+        );
+        assert_eq!(
+            darwin_level(Network::UDP, src, 12345, Some((src, 443)), &tcp_buf),
+            darwin_parse::MatchLevel::NoMatch,
+            "UDP 查询不得命中 TCP socket"
+        );
+        let udp_buf = darwin_socket_info_buf(
+            Network::UDP,
+            darwin_parse::AF_INET,
+            darwin_parse::VFLAG_IPV4,
+            src,
+            12345,
+            src,
+            443,
+        );
+        assert_eq!(
+            darwin_level(Network::TCP, src, 12345, Some((src, 443)), &udp_buf),
+            darwin_parse::MatchLevel::NoMatch,
+            "TCP 查询不得命中 UDP socket"
+        );
+    }
+
+    /// UDP 未连接 socket（零远端端点）+ 本端匹配 ⇒ 精确命中（Go：先于分级 switch）；
+    /// 远端非零且不匹配 ⇒ 降级 Local。
+    #[test]
+    fn test_darwin_socket_match_level_udp_zero_remote_exact() {
+        let src = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let dst = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let zero = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let buf = darwin_socket_info_buf(
+            Network::UDP,
+            darwin_parse::AF_INET,
+            darwin_parse::VFLAG_IPV4,
+            src,
+            12345,
+            zero,
+            0,
+        );
+        assert_eq!(
+            darwin_level(Network::UDP, src, 12345, Some((dst, 443)), &buf),
+            darwin_parse::MatchLevel::Exact,
+            "UDP 零远端 + 本端匹配 ⇒ Exact"
+        );
+        let other = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let buf2 = darwin_socket_info_buf(
+            Network::UDP,
+            darwin_parse::AF_INET,
+            darwin_parse::VFLAG_IPV4,
+            src,
+            12345,
+            other,
+            443,
+        );
+        assert_eq!(
+            darwin_level(Network::UDP, src, 12345, Some((dst, 443)), &buf2),
+            darwin_parse::MatchLevel::Local,
+            "远端非零且不匹配 ⇒ 仅本端"
+        );
+    }
+
+    /// 端口 raw 两种字节序都容（Go `darwinPortMatches`：raw 或 ntohs 任一相等）。
+    #[test]
+    fn test_darwin_port_matches_both_byte_orders() {
+        assert!(darwin_parse::port_matches(443, 443));
+        assert!(darwin_parse::port_matches(u32::from(443u16.swap_bytes()), 443));
+        assert!(!darwin_parse::port_matches(8443, 443));
+    }
+
+    /// fdinfo 字段解码偏移逐一对上（Go 测试经合成缓冲间接覆盖，这里直验）；
+    /// 截断缓冲 ⇒ None（Go `n < inSockOff+inSockInfoSize` 跳过该 fd）。
+    #[test]
+    fn test_darwin_decode_socket_info_offsets() {
+        let buf = darwin_socket_info_buf(
+            Network::TCP,
+            darwin_parse::AF_INET,
+            darwin_parse::VFLAG_IPV4,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            12345,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            443,
+        );
+        let si = darwin_parse::decode_socket_info(&buf).unwrap();
+        assert_eq!(si.proto, darwin_parse::IPPROTO_TCP);
+        assert_eq!(si.family, darwin_parse::AF_INET);
+        assert_eq!(si.kind, darwin_parse::KIND_TCP);
+        assert_eq!(si.vflag, darwin_parse::VFLAG_IPV4);
+        assert_eq!(si.lport, 12345);
+        assert_eq!(si.fport, 443);
+        assert_eq!(&si.laddr[12..], &[10, 0, 0, 1]);
+        assert_eq!(&si.faddr[12..], &[10, 0, 0, 2]);
+        assert!(
+            darwin_parse::decode_socket_info(&buf[..darwin_parse::MIN_SOCKET_INFO - 1]).is_none(),
+            "不足 in_sockinfo 尾的缓冲必须拒绝解码"
+        );
+    }
+
+    /// 排位语义（Go FindProcess 主循环）：精确一票定音；同强平手 ⇒ ambiguous；
+    /// 更强者替换并清除 ambiguous。
+    #[test]
+    fn test_darwin_rank_candidate_ambiguity_and_upgrade() {
+        use darwin_parse::{Candidate, MatchLevel as L};
+        let mut best = None;
+        assert!(!darwin_parse::rank_candidate(&mut best, 1, L::Port));
+        assert_eq!(best, Some(Candidate { pid: 1, level: L::Port, ambiguous: false }));
+        assert!(!darwin_parse::rank_candidate(&mut best, 2, L::Port));
+        assert!(best.unwrap().ambiguous, "同强第二候选 ⇒ 歧义");
+        assert!(!darwin_parse::rank_candidate(&mut best, 3, L::Remote));
+        assert_eq!(
+            best,
+            Some(Candidate { pid: 3, level: L::Remote, ambiguous: false }),
+            "更强候选替换并清除歧义"
+        );
+        assert!(darwin_parse::rank_candidate(&mut best, 4, L::Exact));
+        assert_eq!(
+            best,
+            Some(Candidate { pid: 4, level: L::Exact, ambiguous: false }),
+            "精确一票定音"
+        );
+    }
+
+    /// GH #301：目标端点自 ctx 传入查找层（Go condition.go 取原始目标 IP[0] +
+    /// 目标端口；无目标 IP ⇒ None）。
+    #[test]
+    fn test_process_matcher_passes_target_as_dest() {
+        let m = ProcessNameMatcherCondition::new(vec!["myapp".into()]);
+        let ctx = RoutingData::new()
+            .with_network(Network::TCP)
+            .with_source_ip(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+            .with_source_port(Port::new(8080))
+            .with_target_ip(std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
+            .with_target_port(Port::new(443));
+        let seen = std::cell::RefCell::new(None);
+        m.apply_with(&ctx, |_network, _ip, _port, dest| {
+            *seen.borrow_mut() = dest;
+            None
+        });
+        assert_eq!(
+            seen.borrow().as_ref(),
+            Some(&(std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 443u16)),
+            "目标端点应传给查找层"
+        );
+        // 无目标 IP ⇒ dest = None（Go dstIP = ""）。
+        let ctx2 = RoutingData::new()
+            .with_network(Network::TCP)
+            .with_source_ip(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+            .with_source_port(Port::new(8080))
+            .with_target_domain("example.com");
+        let seen2 = std::cell::RefCell::new(None);
+        m.apply_with(&ctx2, |_network, _ip, _port, dest| {
+            *seen2.borrow_mut() = dest;
+            None
+        });
+        assert!(seen2.borrow().is_none(), "无目标 IP ⇒ dest=None");
+    }
+
+    /// GH #301 真机链路（macOS）：本进程 loopback TCP 连接 + 目标端点 ⇒ 反查本
+    /// PID（Go TestFindProcessDarwinTCP/TCPWithDifferentDestination 同形）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_find_process_darwin_resolves_self_tcp_with_dest() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().ok();
+        let local = client.local_addr().unwrap();
+        let remote = server.as_ref().map(|s| s.local_addr().unwrap());
+        let mut info = None;
+        for _ in 0..20 {
+            info = find_process(
+                Network::TCP,
+                local.ip(),
+                local.port(),
+                remote.map(|r| (r.ip(), r.port())),
+            );
+            if info.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let info = info.expect("darwin 反查应命中本进程 loopback 连接");
+        assert_eq!(info.pid, std::process::id(), "应解析到本测试进程");
+        assert!(!info.name.is_empty(), "进程名不应为空");
+        assert!(!info.exe_path.is_empty(), "exe 路径不应为空");
+        drop(server);
+        drop(client);
+    }
+
+    /// GH #301 真机链路（macOS）：无目标端点 ⇒ 仅按本端精确匹配（Go
+    /// TestFindProcessDarwinTCPWithoutDestination 同形）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_find_process_darwin_resolves_self_tcp_without_dest() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().ok();
+        let local = client.local_addr().unwrap();
+        let mut info = None;
+        for _ in 0..20 {
+            info = find_process(Network::TCP, local.ip(), local.port(), None);
+            if info.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let info = info.expect("darwin 无目标反查应精确命中");
+        assert_eq!(info.pid, std::process::id());
+        drop(server);
+        drop(client);
+    }
+
+    /// GH #301 真机链路（macOS）：UDP socket 无目标 ⇒ 反查本进程（Go
+    /// TestFindProcessDarwinUDP 同形；UDP 未连接 socket 走零远端精确分支）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_find_process_darwin_resolves_self_udp_without_dest() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = sock.local_addr().unwrap();
+        let mut info = None;
+        for _ in 0..20 {
+            info = find_process(Network::UDP, local.ip(), local.port(), None);
+            if info.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let info = info.expect("darwin UDP 反查应命中本进程 socket");
+        assert_eq!(info.pid, std::process::id());
     }
 
     /// 端到端：真实配置规则 `process` 经 `build_condition` 入口构建，对一条本进程持有的真实

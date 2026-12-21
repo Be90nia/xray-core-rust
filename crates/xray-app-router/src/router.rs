@@ -1034,6 +1034,143 @@ mod tests {
         assert_eq!(tags.len(), 4000 + acked.len(), "规则数 = reload 批 + 已 ack 的 add");
     }
 
+    /// #424-#116：add/remove/reload 三写者 barrier 并发。写者单一串行口（snapshot
+    /// 写锁）下：不死锁（30s 超时内全部完成）、已 ack 的 add 不丢、已 ack 的 remove
+    /// 不复活。旧实现 rules/balancers 双锁相反序（add: rules.write→balancers.read；
+    /// reload: balancers.write→rules 读）是死锁面；现单锁结构不可能倒挂，本测试锁
+    /// 该行为回归。
+    #[test]
+    fn test_concurrent_add_remove_reload_never_deadlocks_or_loses() {
+        use std::sync::mpsc;
+        let r = Router::empty(Arc::new(SimpleSelector::default()), None);
+        const SEEDS: usize = 20;
+        const ADDS: usize = 100;
+        const RELOADS: usize = 50;
+        for i in 0..SEEDS {
+            r.add_rule(format!("seed-{i}"), simple_tag_rule("direct", &format!("seed-{i}.test")))
+                .expect("种子规则应构建成功");
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let (tx, rx) = mpsc::channel();
+        let adder = {
+            let (r, barrier, tx) = (Arc::clone(&r), Arc::clone(&barrier), tx.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..ADDS {
+                    let tag = format!("ack-{i}");
+                    r.add_rule(tag.clone(), simple_tag_rule("direct", &format!("{tag}.test")))
+                        .expect("并发 add_rule 不得失败");
+                }
+                tx.send("add").ok();
+            })
+        };
+        let remover = {
+            let (r, barrier, tx) = (Arc::clone(&r), Arc::clone(&barrier), tx.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..SEEDS {
+                    r.remove_rule(&format!("seed-{i}")).expect("种子规则存在 ⇒ remove 应成功");
+                }
+                tx.send("remove").ok();
+            })
+        };
+        let reloader = {
+            let (r, barrier, tx) = (Arc::clone(&r), Arc::clone(&barrier), tx);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let cfg = Config {
+                    rule: (0..RELOADS)
+                        .map(|i| {
+                            let mut rule = simple_tag_rule("direct", &format!("rel-{i}.test"));
+                            rule.rule_tag = format!("rel-{i}");
+                            rule
+                        })
+                        .collect(),
+                    ..Config::default()
+                };
+                r.reload_rules(&cfg, true).expect("append reload 不得失败");
+                tx.send("reload").ok();
+            })
+        };
+        // 死锁守卫：任一写者 30s 未完成即失败（旧实现锁序倒挂可挂死）。
+        for _ in 0..3 {
+            rx.recv_timeout(Duration::from_secs(30)).expect("并发写者未在 30s 内完成 ⇒ 死锁");
+        }
+        adder.join().unwrap();
+        remover.join().unwrap();
+        reloader.join().unwrap();
+
+        let mut tags: Vec<String> = r.list_rules().into_iter().map(|(_, t)| t).collect();
+        tags.sort();
+        // 种子全被移除 ⇒ 终态 = add 批 + reload 批。
+        assert_eq!(tags.len(), ADDS + RELOADS, "规则数 = add 批 + reload 批（种子全移除）");
+        for i in 0..ADDS {
+            let tag = format!("ack-{i}");
+            assert!(tags.contains(&tag), "已 ack 的 add 被丢失: {tag}");
+        }
+        for i in 0..SEEDS {
+            let tag = format!("seed-{i}");
+            assert!(!tags.contains(&tag), "已移除的规则被复活: {tag}");
+        }
+        for i in 0..RELOADS {
+            let tag = format!("rel-{i}");
+            assert!(tags.contains(&tag), "reload 批规则被丢失: {tag}");
+        }
+    }
+
+    // ── #424-#94：append 保留旧 notifier；失败 reload 不关旧 notifier ──
+
+    /// #424-#94：append reload 保留旧规则 ⇒ 旧 notifier 不得被关闭（Go append 分支
+    /// 不 closeWebhooks）。fire 返回 true = notifier 仍存活（close 后必 false）。
+    #[test]
+    fn reload_append_retains_existing_webhook_notifier() {
+        let mut rule = webhook_rule("http://127.0.0.1:1/hook");
+        rule.rule_tag = "keep".into();
+        let cfg = Config { rule: vec![rule], ..Config::default() };
+        let r = Router::init(&cfg, Arc::new(SimpleSelector::default()), None, None).unwrap();
+        let ctx = RoutingData::new().with_target_domain("example.com");
+        assert!(r.pick_route(&ctx).is_ok(), "首次 fire 应入队");
+
+        let mut added = simple_tag_rule("direct", "added.example");
+        added.rule_tag = "added".into();
+        let append = Config { rule: vec![added], ..Config::default() };
+        r.reload_rules(&append, true).expect("append reload");
+
+        assert!(r.pick_route(&ctx).is_ok(), "append reload 后旧规则 notifier 不得被关闭");
+        let tags: Vec<String> = r.list_rules().into_iter().map(|(_, t)| t).collect();
+        assert!(tags.contains(&"keep".to_string()), "append 保留旧规则");
+    }
+
+    /// #424-#94：失败的 reload（任一规则构建失败）不动旧代 ⇒ 旧 notifier 存活
+    /// （Go：build 失败先 return，closeWebhooks 不执行）。
+    #[test]
+    fn failed_reload_leaves_existing_webhook_notifier_alive() {
+        let mut rule = webhook_rule("http://127.0.0.1:1/hook");
+        rule.rule_tag = "keep".into();
+        let cfg = Config { rule: vec![rule], ..Config::default() };
+        let r = Router::init(&cfg, Arc::new(SimpleSelector::default()), None, None).unwrap();
+        let ctx = RoutingData::new().with_target_domain("example.com");
+        assert!(r.pick_route(&ctx).is_ok(), "首次 fire 应入队");
+
+        // 引用未注册 balancer 的规则 ⇒ 构建期失败（Go "balancer not found"）。
+        let bad_rule = RoutingRule {
+            target_tag: Some(xray_proto::xray::app::router::routing_rule::TargetTag::BalancingTag(
+                "nope".into(),
+            )),
+            rule_tag: "bad".into(),
+            ..Default::default()
+        };
+        let bad = Config { rule: vec![bad_rule], ..Config::default() };
+        assert!(r.reload_rules(&bad, false).is_err(), "坏配置必须失败");
+
+        assert!(r.pick_route(&ctx).is_ok(), "失败 reload 后旧 notifier 不得被关闭");
+        assert_eq!(
+            r.list_rules().into_iter().map(|(_, t)| t).collect::<Vec<_>>(),
+            vec!["keep".to_string()],
+            "失败 reload 不动旧代"
+        );
+    }
+
     #[test]
     fn test_override_balancer_not_found() {
         let r = Router::empty(Arc::new(SimpleSelector::default()), None);
