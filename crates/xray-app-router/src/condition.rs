@@ -961,6 +961,27 @@ mod proc_darwin {
     const SOCKET_FDINFO_SIZE: usize = 792;
     /// proc_pidpath 缓冲宽（Go `unix.PathMax`）。
     const PATH_MAX: usize = 1024;
+    /// `struct kinfo_proc` 的 macOS 64-bit 布局（Go `x/sys/unix`
+    /// `SizeofKinfoProc = 0x288` = 648）。libc crate 的 Apple 目标未导出
+    /// `kinfo_proc`，此处只取 `kp_proc.p_pid`：`ExternProc` 前缀到 `P_pid` 为
+    /// 40 字节（Timeval 16 + vmspace 8 + sigacts 8 + flag 4 + stat 1 + pad 3），
+    /// 其余按原始字节补齐到 648，用于 `sysctl(kern.proc.all)` 的条宽切分。
+    /// 布局由下方 `const` 断言钉死（size=648 / offset=40），错位即编译失败。
+    #[repr(C)]
+    struct KinfoProc {
+        /// `extern_proc` 起点到 `p_pid` 之前（含 8 字节对齐前缀）。
+        _prefix: [u64; 5],
+        /// `kp_proc.p_pid`（pid_t）。
+        kp_proc_pid: i32,
+        /// `kp_proc.p_pid` 之后到 `sizeof(kinfo_proc)` 的剩余字节。
+        _rest: [u8; KINFO_PROC_SIZE - 44],
+    }
+    /// `sizeof(struct kinfo_proc)`（Go `x/sys/unix.SizeofKinfoProc`）。
+    const KINFO_PROC_SIZE: usize = 0x288;
+    const _: () = {
+        assert!(std::mem::size_of::<KinfoProc>() == KINFO_PROC_SIZE);
+        assert!(std::mem::offset_of!(KinfoProc, kp_proc_pid) == 40);
+    };
 
     // libproc 三件套（libSystem 直出、无需 link 配置；libc crate 未声明这几个符号）。
     unsafe extern "C" {
@@ -1035,7 +1056,7 @@ mod proc_darwin {
             return None;
         }
         // Go：预留 size/8 + 16 条 kinfo_proc 增长余量（探测与取数间隙有进程生灭）。
-        let unit = std::mem::size_of::<libc::kinfo_proc>();
+        let unit = std::mem::size_of::<KinfoProc>();
         let bytes = size + size / 8 + 16 * unit;
         // u64 步进保证 ≥ kinfo_proc 的 8 字节对齐（裸 u8 vec 对齐 1，from_raw_parts 会 UB）。
         let mut buf = vec![0u64; bytes.div_ceil(std::mem::size_of::<u64>())];
@@ -1057,9 +1078,8 @@ mod proc_darwin {
         }
         let n = filled / unit;
         // SAFETY：sysctl 成功 ⇒ 前 filled 字节是 n 个完整 kinfo_proc，对齐 ≥ 8。
-        let procs =
-            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<libc::kinfo_proc>(), n) };
-        Some(procs.iter().map(|p| p.kp_proc.p_pid).collect())
+        let procs = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<KinfoProc>(), n) };
+        Some(procs.iter().map(|p| p.kp_proc_pid).collect())
     }
 
     /// 列进程 fd（Go `darwinProcessFDs` 两段式）。
