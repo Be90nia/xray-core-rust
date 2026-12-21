@@ -331,6 +331,7 @@ fn dns_service(clients: Vec<Arc<xray_app_dns::nameserver::Client>>, parallel: bo
         use_system_hosts: false,
         domain_matcher: None,
         matcher_infos: Vec::new(),
+        script: None,
     })
 }
 
