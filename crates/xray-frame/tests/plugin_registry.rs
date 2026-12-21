@@ -9,7 +9,7 @@ use std::{
 };
 
 use xray_frame::{
-    PluginError, PluginRegistry,
+    ConfigTarget, Framework, FrameworkOptions, PluginError, PluginRegistry,
     context::PluginContext,
     plugin::{Lifecycle, Plugin, PluginContract, PluginDep},
 };
@@ -141,6 +141,141 @@ fn duplicate_name_rejected() {
         other => panic!("expected Duplicate, got {other:?}"),
     }
     assert_eq!(reg.len(), 1, "重名拒后不得覆盖");
+}
+
+/// #746/bd c3q5l：重复判定 = `(插件名, 实例键)`——同插件名不同 `ConfigTarget`
+/// 各自成例，同键/与未键混合仍拒；装配根逐条目绑定段，同名两实例各读各段、
+/// 各自 build/stop（state_loop 账本与停机协调器按实例键区分）。
+#[test]
+fn same_plugin_name_distinct_targets_are_distinct_instances() {
+    use std::sync::Mutex;
+
+    static CONTRACT: PluginContract =
+        PluginContract { clauses: &[], extra: &[], not_applicable: &[] };
+
+    struct DupLifecycle {
+        stops: Arc<Mutex<usize>>,
+    }
+
+    impl Lifecycle for DupLifecycle {
+        fn init(&self, _ctx: &PluginContext) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn start(&self, _ctx: &PluginContext) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), PluginError> {
+            *self.stops.lock().expect("stops lock") += 1;
+            Ok(())
+        }
+    }
+
+    struct DupPlugin {
+        built: Arc<Mutex<Vec<String>>>,
+        lifecycle: DupLifecycle,
+    }
+
+    impl Plugin for DupPlugin {
+        fn name(&self) -> &'static str {
+            "dup"
+        }
+
+        fn version(&self) -> &'static str {
+            "0.0.0"
+        }
+
+        fn deps(&self) -> &'static [PluginDep] {
+            &[]
+        }
+
+        fn contract(&self) -> &PluginContract {
+            &CONTRACT
+        }
+
+        fn lifecycle(&self) -> &dyn Lifecycle {
+            &self.lifecycle
+        }
+
+        fn build(&self, ctx: &mut PluginContext) -> Result<(), PluginError> {
+            let section = ctx.section()?;
+            let value = section["settings"]["v"].as_str().unwrap_or("").to_string();
+            self.built.lock().expect("built lock").push(value);
+            Ok(())
+        }
+    }
+
+    let target = |layout: xray_frame::ConfigLayout, index: usize, tag: &str| ConfigTarget {
+        layout,
+        original_index: index,
+        protocol: "dup".to_string(),
+        tag: Some(tag.to_string()),
+    };
+    let make = |built: &Arc<Mutex<Vec<String>>>, stops: &Arc<Mutex<usize>>| DupPlugin {
+        built: Arc::clone(built),
+        lifecycle: DupLifecycle { stops: Arc::clone(stops) },
+    };
+
+    // 注册表门：同插件名 + 不同 ConfigTarget 放行；同键 / 与未键同名混合仍 Duplicate。
+    let mut reg = PluginRegistry::new(8).expect("cap ok");
+    let dummy_built = Arc::new(Mutex::new(Vec::new()));
+    let dummy_stops = Arc::new(Mutex::new(0));
+    let t1 = target(xray_frame::ConfigLayout::Outbound, 0, "a");
+    let t2 = target(xray_frame::ConfigLayout::Outbound, 1, "b");
+    reg.register_with_target(Arc::new(make(&dummy_built, &dummy_stops)), t1.clone())
+        .expect("first target");
+    reg.register_with_target(Arc::new(make(&dummy_built, &dummy_stops)), t2.clone())
+        .expect("distinct target");
+    assert_eq!(reg.len(), 2, "同插件名不同实例键各自成例");
+    assert!(
+        matches!(
+            reg.register_with_target(Arc::new(make(&dummy_built, &dummy_stops)), t1.clone()),
+            Err(PluginError::Duplicate { .. })
+        ),
+        "同插件名 + 同实例键必须拒"
+    );
+    assert!(
+        matches!(
+            reg.register(Arc::new(make(&dummy_built, &dummy_stops))),
+            Err(PluginError::Duplicate { .. })
+        ),
+        "未键同名注册与实例键注册不得混用"
+    );
+
+    // 装配根：两条目同 name="dup"，各自绑定自己那段、各自 build/stop。
+    let built = Arc::new(Mutex::new(Vec::new()));
+    let stops = Arc::new(Mutex::new(0));
+    let config_root = serde_json::json!({
+        "outbounds": [
+            {"protocol": "dup", "tag": "a", "settings": {"v": "one"}},
+            {"protocol": "dup", "tag": "b", "settings": {"v": "two"}}
+        ]
+    });
+    let entries = xray_frame::config_entries(&config_root).expect("entries");
+    assert_eq!(entries.len(), 2, "两条目枚举");
+    let mut builder = Framework::builder(FrameworkOptions {
+        registry_cap: 4,
+        id_fingerprint: None,
+        shutdown_timeout: None,
+    })
+    .expect("builder")
+    .with_config(config_root);
+    for entry in entries {
+        builder = builder
+            .register_with_target(Arc::new(make(&built, &stops)), entry.target)
+            .expect("register_with_target");
+    }
+    let mut framework = builder.build().expect("build");
+    let values = built.lock().expect("built lock").clone();
+    assert_eq!(values.len(), 2, "两条目各 build 一次");
+    assert!(values.iter().any(|v| v == "one"), "首条目段绑定：{values:?}");
+    assert!(values.iter().any(|v| v == "two"), "次条目段绑定：{values:?}");
+    framework.bring_up().expect("bring_up（同名两实例）");
+    let report = tokio::runtime::Runtime::new().expect("runtime").block_on(framework.shutdown());
+    assert!(report.is_clean(), "同名两实例停机干净：{report:?}");
+    assert_eq!(report.per_component.len(), 2, "两实例各一条停机报告");
+    assert_eq!(*stops.lock().expect("stops lock"), 2, "两实例各 stop 一次");
 }
 
 /// ⑤容量 fail-closed：new(0) 即 Err(Full{cap:0})；new(1) 第二个注册 → Full。

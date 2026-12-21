@@ -10,8 +10,9 @@
 //!   `ctx.section()?` 承担（L5：经
 //!   [`FrameworkBuilder::with_config`](crate::assembly::FrameworkBuilder::with_config) 全量 build
 //!   管线时，注册链插件无段即整链 `Err`，见 tests/config_routing.rs）。
-//! - 已知限制（与 `ctx.section()` 首匹配语义镜像）：同 protocol 多实例条目 v0.1 只 build
-//!   首个；按实例 index/tag 路由属 P3 后续批次升级。
+//! - [`build_plugins_from_config`] 仍按插件名去重（每个插件 slice 条目只 build
+//!   首个）；逐条目多实例装配走 [`build_plugins_per_entry`]（`ConfigTarget`
+//!   精确身份，每条目一份实例）与 `FrameworkBuilder::register_with_target`。
 
 use std::sync::Arc;
 
@@ -62,6 +63,20 @@ pub struct ConfigTarget {
     pub protocol: String,
     /// 条目的 `tag` 字段（未声明 = `None`）。
     pub tag: Option<String>,
+}
+
+impl ConfigTarget {
+    /// 稳定实例键标签（#746）：由 `ConfigTarget` 配置内容派生（布局 + 布局内
+    /// 原始序 + tag）⇒ 同一配置两次装配标签相同；幂等且可读（错误/台账定位用）。
+    #[must_use]
+    pub fn instance_key(&self) -> String {
+        let mut out = format!("{}[{}]", self.layout.key(), self.original_index);
+        if let Some(tag) = &self.tag {
+            out.push(':');
+            out.push_str(tag);
+        }
+        out
+    }
 }
 
 /// per-plugin 配置段句柄：只能看到该插件自己的条目（段隔离由构造保证——
@@ -238,13 +253,12 @@ pub struct BuiltPluginEntry {
 /// **一条畸形条目 ⇒ 全部候选插件回滚**：任一条目 build 失败 ⇒ 已 build 的
 /// 候选插件**全部丢弃**（不进返回值）⇒ 返回 `Err`（fail-visible，禁半发布）。
 ///
-/// **已知限制（#746 余项，治理票 bd c3q5l）**：本件的「每条目一份插件实例」要求
-/// 调用方提供**不同实例**（同 protocol 多条目 ⇒ `resolve` 须给出不同实例）；而
-/// `PluginRegistry` 按**插件名唯一**（重名 = 装配门 `Duplicate`，L5 治理面）⇒ 生产
-/// 装配根**尚不能**为同 protocol 多条目各建一个插件实例。bd c3q5l（注册表实例键、
-/// state_loop ctx 表、依赖解析）落地后本路径才可作生产默认；在此之前，生产面
-/// 的逐条目隔离由**转换面**承担（`xray-cli` 的 `per_entry_convert` 族各转各的
-/// handler ⇒ 各走各的上游；读族级共享插件状态的族仍 fail-visible 拒绝）。
+/// **实例身份（#746/bd c3q5l）**：本件的「每条目一份插件实例」要求调用方提供
+/// **不同实例**（同 protocol 多条目 ⇒ `resolve` 须给出不同实例；同一实例 resolve
+/// 给两条目 → N5 `Err`）。`PluginRegistry` 按 `(插件名, ConfigTarget)` 判重、
+/// `FrameworkBuilder::register_with_target` 逐条目绑定段 ⇒ 生产装配根可为同
+/// protocol 多条目各建实例；`xray-cli` 框架路逐条目派生实例（各读各段、互不串
+/// 已 build 状态）。
 pub fn build_plugins_per_entry(
     recipe: &crate::assembly::CtxRecipe,
     mut resolve: impl FnMut(&ConfigTarget) -> Option<Arc<dyn Plugin>>,

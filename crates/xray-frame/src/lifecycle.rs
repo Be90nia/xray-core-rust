@@ -24,6 +24,9 @@ pub fn bring_up(
     ctx_factory: impl Fn(&Arc<dyn Plugin>) -> Result<PluginContext, PluginError> + Send + Sync + 'static,
     coordinator: Arc<ShutdownCoordinator>,
 ) -> Result<StartedPlugins, PluginError> {
-    let factory: CtxFactory = Arc::new(ctx_factory);
+    // 薄转发保持旧契约面（仅插件句柄）：实例键参数在下层丢弃（单实例路径
+    // 实例键 = 插件名；逐条目装配根直接消费 CtxFactory / Framework）。
+    let factory: CtxFactory =
+        Arc::new(move |_key: &str, plugin: &Arc<dyn Plugin>| ctx_factory(plugin));
     crate::state_loop::bring_up(registry, factory, coordinator)
 }
