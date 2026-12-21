@@ -290,6 +290,10 @@ impl OutboundHandler for OutboundHandlerEntry {
         if self.sender_config.is_some() { Some("xray.app.proxyman.SenderConfig") } else { None }
     }
 
+    fn sender_settings(&self) -> Option<&SenderConfig> {
+        self.sender_config.as_ref()
+    }
+
     fn proxy_type_url(&self) -> &str {
         &self.proxy_type_url
     }

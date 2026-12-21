@@ -28,7 +28,7 @@ use xray_app_dispatcher::{
     default::{DialBridge, PinFuture, SimpleOhm},
 };
 use xray_common::net::destination::Destination;
-use xray_features::inbound::InboundHandler;
+use xray_features::inbound::InboundListener;
 use xray_proxy_anytls::{
     DispatchUntilLinkClosed,
     client::{AnytlsClient, ClientConfig},

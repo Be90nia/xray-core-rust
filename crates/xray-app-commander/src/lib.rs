@@ -18,7 +18,7 @@
 //! 对应 Go `app/commander/`：
 //! - `commander.go` → [`commander::Commander`]（service 容器 + 配置载体）
 //! - `service.go` → [`commander::Service`] trait + [`commander::ReflectionService`]
-//! - `outbound.go` → [`outbound::OutboundListener`] / `outbound::OutboundHandler` trait stub（依赖
+//! - `outbound.go` → [`outbound::OutboundListener`] / `outbound::OutboundDialer` trait stub（依赖
 //!   transport 全链路）
 //! - `config.proto` → [`commander::Config`] + [`commander::TypedMessageConfig`]
 //!
@@ -57,5 +57,5 @@ pub use error::CommanderError;
 pub use grpc::{LoggerServiceImpl, OutboundRuntime};
 pub use outbound::{CommanderConn, OutboundListener, OutboundRegistrar, StubOutboundHandler};
 pub use server::{OutboundHandlerImpl, OutboundHandlerRegistry, OutboundListenerImpl};
-// Re-export xray-features 的 OutboundHandler（统一 trait 入口）
-pub use xray_features::outbound::OutboundHandler;
+// Re-export xray-features 的 OutboundDialer（统一 trait 入口）
+pub use xray_features::outbound::OutboundDialer;

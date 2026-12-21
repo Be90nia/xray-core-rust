@@ -14,7 +14,7 @@ use hickory_resolver::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use xray_common::{net::destination::Destination, session::Session};
-use xray_features::outbound::{OutboundError, OutboundHandler};
+use xray_features::outbound::{OutboundDialer, OutboundError};
 use xray_frame::deadline::{Budget, BudgetDeadline};
 
 use crate::error::{DnsProxyError, Result};
@@ -246,7 +246,7 @@ pub async fn forward_tcp_raw(
 }
 
 #[async_trait]
-impl OutboundHandler for DnsOutbound {
+impl OutboundDialer for DnsOutbound {
     fn tag(&self) -> &str {
         &self.tag
     }

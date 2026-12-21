@@ -24,7 +24,7 @@ use xray_buf::{
     multi::MultiBuffer,
 };
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
-use xray_features::inbound::InboundHandler as _;
+use xray_features::inbound::InboundListener as _;
 use xray_frame::PluginContext;
 use xray_proto::xray::proxy::blackhole::Config;
 use xray_proxy_blackhole::{BlackholeInboundHandler, ResponseConfig, make_blackhole_handler};

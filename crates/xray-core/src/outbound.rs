@@ -7987,6 +7987,7 @@ mod tests {
             use_system_hosts: false,
             domain_matcher: None,
             matcher_infos: Vec::new(),
+            script: None,
         }))
     }
 
@@ -9783,6 +9784,7 @@ mod tests {
             use_system_hosts: false,
             domain_matcher: None,
             matcher_infos: Vec::new(),
+            script: None,
         }))
     }
 

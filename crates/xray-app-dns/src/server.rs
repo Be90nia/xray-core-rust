@@ -70,6 +70,10 @@ pub struct DnsServiceConfig {
     pub domain_matcher: Option<Box<dyn xray_geodata::matcher::domain::DomainMatcher>>,
     /// 匹配信息（rule_id → client 索引）。对应 Go `DNS.matcherInfos`。
     pub matcher_infos: Vec<DomainMatcherInfo>,
+    /// Lua 调度脚本配置路径/源码标识（空/None = 未启用）。对应 Go
+    /// `Config.Script`：非空时 `DnsService::new` 准备脚本快照，`start` 初始化
+    /// 运行时，查询经脚本而非 nameserver 编排。
+    pub script: Option<String>,
 }
 
 /// 域名匹配器 + 伴生索引 `(matcher, matcher_infos)`。
@@ -79,6 +83,9 @@ type MatcherSlot =
 /// 顶层 DNS 服务。对应 Go `DNS` struct。
 pub struct DnsService {
     cfg: DnsServiceConfig,
+    /// 实例所属 DNS 脚本运行时（脚本配置非空时由 `DnsService::new` 准备；
+    /// 生命周期随 feature start/close，无进程全局状态）。
+    script: Option<Arc<crate::script::ScriptRuntime>>,
     /// 实例托管 scope（P1-11）：构造即建（零 spawn）；`Feature::start` 经
     /// `Server::start_managed_tasks` 逐 NS 注单并 spawn cleanup 托管任务。
     /// component 域 `ComponentScope`（bd 34nb2 残余）：停机闸 = `Feature::close`
@@ -104,8 +111,14 @@ impl DnsService {
     pub fn new(mut cfg: DnsServiceConfig) -> Self {
         let domain_matcher = cfg.domain_matcher.take();
         let matcher_infos = std::mem::take(&mut cfg.matcher_infos);
+        let script = cfg
+            .script
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| Arc::new(crate::script::ScriptRuntime::new(s)));
         Self {
             cfg,
+            script,
             fx: ComponentScope::new("xray_app_dns::service"),
             matcher: Mutex::new((domain_matcher, matcher_infos)),
             query_dialer: RwLock::new(None),
@@ -357,6 +370,12 @@ impl DnsService {
             },
         }
 
+        // Go dns.go:274-278：脚本引擎接管 nameserver 查询（先于 sortClients /
+        // parallel/serial 编排；hosts 命中与域名替换仍走上面）。
+        if let Some(script) = &self.script {
+            return self.script_lookup(script, &ns_domain, effective).await;
+        }
+
         // Nameservers 查询（hosts 域名替换后的尾域名也走这里）。
         let clients = self.sort_clients(&ns_domain);
         if clients.is_empty() {
@@ -381,10 +400,15 @@ impl Feature for DnsService {
     }
 
     /// 启动期注册（P1-11）：cleanup 托管任务统一在此 spawn——配置期
-    /// （`DnsAppConfig::build`/`DnsService::new`）零 spawn。逐 NS 经
-    /// `Server::start_managed_tasks` 注单实例 scope；scope 已关/无 runtime
-    /// 由 `CacheController::start_managed` 留痕处理（不 panic、不致命）。
+    /// （`DnsAppConfig::build`/`DnsService::new`）零 spawn。脚本运行时先初始化
+    /// （执行顶层 + 校验 `HandleDNSQuery`，Go `DNS.Start` 顺序），再逐 NS 经
+    /// `Server::start_managed_tasks` 注单实例 scope。
     fn start(&self) -> xray_features::Result<()> {
+        if let Some(script) = &self.script {
+            script.start(&self.cfg.clients).map_err(|e| {
+                xray_features::FeatureError::StartFailed { name: "dns", message: e.to_string() }
+            })?;
+        }
         for client in &self.cfg.clients {
             client.server.start_managed_tasks(&self.fx);
         }
@@ -395,11 +419,43 @@ impl Feature for DnsService {
     /// DoH h2 conn 拒新（调用方留痕/错误归类）。在途排空由所属 Instance 关闭路径
     /// 统一执行（`Instance::close` / `close_async` 排空 [`DnsService::scope`] 至归零）。
     fn close(&self) -> xray_features::Result<()> {
+        if let Some(script) = &self.script {
+            script.close();
+        }
         for client in &self.cfg.clients {
             client.server.close();
         }
         self.fx.close_gate();
         Ok(())
+    }
+}
+
+impl DnsService {
+    /// 脚本查询路径：在实例 scope 内托管执行（close/drain 可观测并可排空）。
+    /// 对应 Go `DNS.LookupIP` 的 `return s.script.query(domain, option)` 分支。
+    async fn script_lookup(
+        &self,
+        script: &Arc<crate::script::ScriptRuntime>,
+        domain: &str,
+        option: IpOption,
+    ) -> Result<(Vec<IpAddr>, u32), DnsError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let script = Arc::clone(script);
+        let domain_owned = domain.to_string();
+        let fut = async move {
+            let result = script.query(&domain_owned, option).await;
+            let _ = tx.send(result);
+        };
+        self.fx.spawn(fut).map_err(|e| {
+            DnsError::Features(xray_features::dns::DnsError::Other(format!(
+                "DNS script runtime is unavailable: {e}"
+            )))
+        })?;
+        rx.await.map_err(|_| {
+            DnsError::Features(xray_features::dns::DnsError::Other(
+                "DNS script task was cancelled".into(),
+            ))
+        })?
     }
 }
 
@@ -951,6 +1007,7 @@ mod tests {
             use_system_hosts: false,
             domain_matcher: None,
             matcher_infos: Vec::new(),
+            script: None,
         })
     }
 

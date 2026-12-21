@@ -30,7 +30,7 @@
 //! - [`outbound`] — [`WireguardOutboundHandler`]（driver/netstack lazy-init 容器； 生产 dial 走
 //!   ``dispatcher::make_wireguard_dial_fn`）
 //! - [`inbound`] — [`WireguardInboundHandler`] 实现
-//!   [`InboundHandler`](xray_features::inbound::InboundHandler)
+//!   [`InboundListener`](xray_features::inbound::InboundListener)
 //!
 //! 数据面已实装：TCP/UDP 双向经 smoltcp netstack ↔ dispatcher 桥接（`inbound` 收 +
 //! `dispatcher::make_wireguard_dial_fn` 发）。端到端验收见本 crate

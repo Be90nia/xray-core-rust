@@ -37,7 +37,7 @@ use tokio::{
 use xray_app_dispatcher::{AccessContext, DispatchHandler, UdpDispatchSession};
 use xray_buf::io::{new_reader, new_writer};
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::scope::{ComponentScope, ScopeRef};
 use xray_transport::link::Link;
 
@@ -403,7 +403,7 @@ impl WireguardInboundHandler {
 }
 
 #[async_trait]
-impl InboundHandler for WireguardInboundHandler {
+impl InboundListener for WireguardInboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

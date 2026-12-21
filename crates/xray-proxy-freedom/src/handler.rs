@@ -2,7 +2,7 @@
 //!
 //! ## 切片边界（P6-5 切片2）
 //!
-//! 实现 [`OutboundHandler`] trait，内部调 [`xray_transport::system_dialer::dial_system`]
+//! 实现 [`FeatureOutboundDialer`] trait，内部调 [`xray_transport::system_dialer::dial_system`]
 //! 验证 TCP 拨号端到端可用。桥接 `transport::Link`（link.reader/writer ↔ Connection）
 //! 与 Domain DNS 解析留切片3。
 
@@ -14,7 +14,7 @@ use xray_app_proxyman::{
     outbound::proxy_outbound::{OutboundDialer, ProxyOutbound},
 };
 use xray_common::{net::destination::Destination, session::Session};
-use xray_features::outbound::{OutboundError, OutboundHandler};
+use xray_features::outbound::{OutboundDialer as FeatureOutboundDialer, OutboundError};
 use xray_transport::{
     bridge::bridge_link_with_stream_full_default, build_proxy_header, link::Link,
     sockopt::SocketOptions, system_dialer::dial_system,
@@ -27,7 +27,7 @@ use crate::{
 
 /// Freedom 出站 Handler。
 ///
-/// 持有配置 + tag，实现 [`OutboundHandler`]。dial 方法通过 [`dial_system`] 建立到
+/// 持有配置 + tag，实现 [`FeatureOutboundDialer`]。dial 方法通过 [`dial_system`] 建立到
 /// `destination` 的直连 TCP 连接。
 pub struct FreedomHandler {
     tag: String,
@@ -140,7 +140,7 @@ impl FreedomHandler {
 }
 
 #[async_trait]
-impl OutboundHandler for FreedomHandler {
+impl FeatureOutboundDialer for FreedomHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

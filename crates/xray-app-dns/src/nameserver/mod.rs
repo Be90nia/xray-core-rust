@@ -72,6 +72,9 @@ pub trait Server: Send + Sync {
 
 /// DNS 客户端：包装单个 Server，附加期望 IP / 超时 / 标签等。对应 Go `Client`。
 pub struct Client {
+    /// Go `Client.id`（infra/conf `servers[].id`，仅 Lua 脚本桥
+    /// `xray.dns.Servers[i].ID` 消费；不参与 tag 匹配/tag 随机生成）。
+    pub id: String,
     /// 内部 Server 实现。
     pub server: Box<dyn Server>,
     /// 是否跳过 fallback。
@@ -205,6 +208,7 @@ impl Client {
         };
 
         Ok(Self {
+            id: String::new(),
             server,
             skip_fallback: ns.skip_fallback,
             // Go dns.go:89-92/142-145：tag 空 → `xray.system.<uuid>`（全局唯一，

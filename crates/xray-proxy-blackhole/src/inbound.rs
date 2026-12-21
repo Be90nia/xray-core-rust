@@ -1,7 +1,7 @@
 //! Blackhole 入站处理器：accept 连接后静默关闭。
 //!
 //! 对应 Go 版本中 blackhole 不注册 inbound（Go 只有 outbound），
-//! 但 Rust 侧为满足 InboundHandler 注册要求，提供此实现。
+//! 但 Rust 侧为满足 InboundListener 注册要求，提供此实现。
 //!
 //! ## 行为
 //!
@@ -18,7 +18,7 @@ use std::{
 
 use async_trait::async_trait;
 use tokio::{net::TcpListener, sync::Mutex};
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::{PluginContext, scope::ComponentScope};
 
 use crate::response::ResponseConfig;
@@ -37,7 +37,7 @@ pub struct BlackholeInboundHandler {
     /// 缓存的监听端口（start 成功后填；close 排空后才归零——「真正停下」才报 0）。
     cached_port: AtomicU16,
     /// 本组件的任务账本（accept 环 + 每连接响应任务同账，ADR-0004 组件自有
-    /// 账本；`Some` = 已启动）。stop 面 = [`InboundHandler::close`] 的 drain；
+    /// 账本；`Some` = 已启动）。stop 面 = [`InboundListener::close`] 的 drain；
     /// start/close 同锁串行 ⇒ 并发调用不产生第二份 listener/账本。
     scope: Mutex<Option<ComponentScope>>,
     /// L2 能力句柄：日志门面（spawn 不再经 ctx——任务账本归 `scope`）。
@@ -64,7 +64,7 @@ impl BlackholeInboundHandler {
 }
 
 #[async_trait]
-impl InboundHandler for BlackholeInboundHandler {
+impl InboundListener for BlackholeInboundHandler {
     fn tag(&self) -> &str {
         &self.tag
     }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 use xray_common::signal::ActivityTimer;
-use xray_features::inbound::{InboundError, InboundHandler};
+use xray_features::inbound::{InboundError, InboundListener};
 use xray_frame::scope::ComponentScope;
 
 use crate::{
@@ -135,7 +135,7 @@ async fn route_outcome(outbound: &DnsOutbound, outcome: ProcessOutcome) -> Resul
 }
 
 #[async_trait]
-impl InboundHandler for DnsInbound {
+impl InboundListener for DnsInbound {
     fn tag(&self) -> &str {
         &self.tag
     }

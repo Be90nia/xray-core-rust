@@ -1106,7 +1106,7 @@ mod udp_assoc_tests {
     use xray_common::net::{
         address::Address as XAddress, destination::Destination, network::Network, port::Port,
     };
-    use xray_features::inbound::InboundHandler;
+    use xray_features::inbound::InboundListener;
     use xray_transport::link::Link;
 
     use crate::{

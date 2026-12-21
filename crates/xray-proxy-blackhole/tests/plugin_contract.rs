@@ -18,7 +18,7 @@ use xray_buf::{
     multi::MultiBuffer,
 };
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
-use xray_features::inbound::InboundHandler;
+use xray_features::inbound::InboundListener;
 use xray_frame::{
     ClauseId, Plugin, PluginDep,
     assembly::{Framework, FrameworkOptions},
@@ -141,7 +141,7 @@ async fn http403_bytes_frozen_through_plugin_chain() {
     framework.shutdown().await;
 }
 
-/// 入站 handler 同样由插件产出（构造面；bind 行为属既有 InboundHandler 实测）。
+/// 入站 handler 同样由插件产出（构造面；bind 行为属既有 InboundListener 实测）。
 #[tokio::test]
 async fn inbound_handler_produced_by_plugin() {
     let plugin = Arc::new(BlackholePlugin::default());

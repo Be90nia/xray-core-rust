@@ -1021,6 +1021,10 @@ mod tests {
             Some("sender_url")
         }
 
+        fn sender_settings(&self) -> Option<&xray_proto::xray::app::proxyman::SenderConfig> {
+            None
+        }
+
         fn proxy_type_url(&self) -> &str {
             "xray.test.outbound"
         }
