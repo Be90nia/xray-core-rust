@@ -1523,6 +1523,131 @@ mod tests {
         assert_eq!(got, downlink, "downlink bytes delivered verbatim");
     }
 
+    /// bd ou1oe 回归：对端停在零窗口、且重开窗口的更新整簇丢失时，smoltcp 0.13
+    /// 的原生零窗探测（`Timer::ZeroWindowProbe`）是带外恢复路径：
+    /// - 首探 RTO（1 s）到点前不发任何段；到点只发 **1 字节**探测（不推进窗口外数据）；
+    /// - 探测丢包后按指数退避（2 s）重探，不刷探测也不重发整段；
+    /// - 对端以真实窗口 ACK 探测字节后，剩余数据立刻继续流动。
+    #[test]
+    fn zero_window_lost_updates_recover_by_probe_without_reflood() {
+        use smoltcp::{
+            socket::tcp::State,
+            time::{Duration as SmolDuration, Instant},
+            wire::{IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket},
+        };
+
+        use crate::netstack::test_packets::TCP_SYN;
+
+        fn tcp_segments(stack: &mut WgNetStack) -> Vec<(u32, Vec<u8>)> {
+            stack
+                .drain_tx()
+                .iter()
+                .filter_map(|p| {
+                    let v4 = Ipv4Packet::new_checked(p).ok()?;
+                    if v4.next_header() != IpProtocol::Tcp {
+                        return None;
+                    }
+                    let tcp = TcpPacket::new_checked(v4.payload()).ok()?;
+                    Some((tcp.seq_number().0 as u32, tcp.payload().to_vec()))
+                })
+                .collect()
+        }
+
+        let server = ([10, 0, 0, 1], 80);
+        let local_cidr = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 32);
+        let mut stack = WgNetStack::new(&[local_cidr], 1420);
+        let handle = stack.add_tcp_socket();
+        stack
+            .tcp_connect(handle, IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 80)
+            .expect("tcp connect");
+        let base = Instant::now();
+        stack.poll(base);
+        let syn = stack.drain_tx().pop().expect("SYN");
+        let v4 = Ipv4Packet::new_checked(&syn).expect("ipv4");
+        let tcp = TcpPacket::new_checked(v4.payload()).expect("tcp");
+        let local = ([10, 0, 0, 2], tcp.src_port());
+        let our_isn = tcp.seq_number().0 as u32;
+
+        const PEER_ISN: u32 = 9000;
+        const PEER_WIN: u16 = 2048;
+        stack.ingest_rx(make_tcp_packet_with_window(
+            server,
+            local,
+            TCP_SYN | TCP_ACK,
+            PEER_ISN,
+            our_isn + 1,
+            PEER_WIN,
+        ));
+        stack.poll(base);
+        assert!(tcp_segments(&mut stack).iter().any(|(_, p)| p.is_empty()), "握手 ACK");
+        stack.with_tcp_socket(handle, |s| assert_eq!(s.state(), State::Established));
+        let first_data_seq = our_isn + 1;
+        // 关 Nagle：本用例断言按窗口的精确发出量（Nagle 会扣住窗口尾部的零头段）。
+        stack.with_tcp_socket(handle, |s| s.set_nagle_enabled(false));
+
+        // 写入 4 KiB：首轮按对端 2 KiB 窗口发出两段，余下 2 KiB 留在 tx 缓冲。
+        stack.with_tcp_socket(handle, |s| {
+            assert_eq!(s.send_slice(&[0x5A; 4096]), Ok(4096));
+        });
+        stack.poll(base);
+        let initial: Vec<(u32, Vec<u8>)> = tcp_segments(&mut stack);
+        let sent: usize = initial.iter().map(|(_, p)| p.len()).sum();
+        assert_eq!(sent, PEER_WIN as usize, "首轮只按窗口发出 2 KiB");
+
+        // 对端收下后通告零窗（模拟对端接收缓冲满）：无段可发，启动零窗探测定时器。
+        stack.ingest_rx(make_tcp_packet_with_window(
+            server,
+            local,
+            TCP_ACK,
+            PEER_ISN + 1,
+            first_data_seq + sent as u32,
+            0,
+        ));
+        stack.poll(base);
+        assert!(tcp_segments(&mut stack).is_empty(), "零窗 ⇒ 零出站段");
+
+        // 对端重开窗口的更新「整簇丢失」——本端只收到零窗 ACK；RTO 前不得出声。
+        stack.poll(base + SmolDuration::from_millis(999));
+        assert!(tcp_segments(&mut stack).is_empty(), "RTO 未到不得发探测");
+
+        // 首个零窗探测：1 字节、复用下一个待发字节的序号。
+        let probe_seq = first_data_seq + sent as u32;
+        stack.poll(base + SmolDuration::from_millis(1000));
+        let probe1 = tcp_segments(&mut stack);
+        assert_eq!(probe1.len(), 1, "RTO 到点只发一个探测段: {probe1:?}");
+        assert_eq!(probe1[0].0, probe_seq, "探测复用下一待发序号且不推进");
+        assert_eq!(probe1[0].1.len(), 1, "探测只带 1 字节");
+        assert_eq!(probe1[0].1[0], 0x5A, "探测携带 tx 缓冲首个未发字节");
+
+        // 探测本身也丢失：退避到 2 s 后再探，中间不刷探测（不过度重发）。
+        stack.poll(base + SmolDuration::from_millis(1500));
+        assert!(tcp_segments(&mut stack).is_empty(), "退避窗内不得重探");
+        stack.poll(base + SmolDuration::from_millis(2999));
+        assert!(tcp_segments(&mut stack).is_empty(), "退避未满不得重探");
+
+        stack.poll(base + SmolDuration::from_millis(3000));
+        let probe2 = tcp_segments(&mut stack);
+        assert_eq!(probe2.len(), 1, "第二个探测仍只发一段: {probe2:?}");
+        assert_eq!(probe2[0].0, probe_seq, "重探序号不前进（未确认窗口外数据）");
+        assert_eq!(probe2[0].1, vec![0x5A], "重探仍只带 1 字节");
+
+        // 探测唤起对端响应：ACK 确认探测字节并通告 32 KiB 真实窗口 ⇒ 剩余数据继续流动。
+        stack.ingest_rx(make_tcp_packet_with_window(
+            server,
+            local,
+            TCP_ACK,
+            PEER_ISN + 1,
+            probe_seq + 1,
+            32768,
+        ));
+        stack.poll(base + SmolDuration::from_millis(3001));
+        let resumed = tcp_segments(&mut stack);
+        let resumed_bytes: usize = resumed.iter().map(|(_, p)| p.len()).sum();
+        assert_eq!(resumed_bytes, 4096 - sent - 1, "探测确认后发完剩余数据");
+        assert_eq!(resumed[0].0, probe_seq + 1, "恢复发送从探测字节之后续写，不重发已确认前缀");
+        assert!(resumed.iter().all(|(_, p)| p.iter().all(|b| *b == 0x5A)));
+    }
+
     /// bd jgan9 回归：单次 `recv_from_smoltcp` 必须排空整个接收窗（>8 KiB），
     /// 不再一拍只交付 8 KiB（旧形态纯下载被 `8KiB / RELAY_POLL_MS` 钉死）。
     #[tokio::test]
