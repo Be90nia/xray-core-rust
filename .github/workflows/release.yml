@@ -189,14 +189,19 @@ jobs:
               exit 1
             fi
             echo "[ok] CMakeCache 无 OPENSSL_NO_ASM（汇编开）"
-            # 补第二条判据（bd jgj9l）：仅有「无 NO_ASM」不足以证明汇编真编了 ——
-            # NASM 汇编器不可用时 cmake 也可能不写 NO_ASM，但会缺 WORKS=1。
-            if ! grep -Fq 'CMAKE_ASM_NASM_COMPILER_WORKS:INTERNAL=1' "$cache"; then
-              echo "::error::CMakeCache 缺 CMAKE_ASM_NASM_COMPILER_WORKS=1 → NASM 汇编器不可用，汇编未编入"
-              grep -E 'CMAKE_ASM_NASM|OPENSSL_NO_ASM' "$cache" || true
+            # 补第二条判据（bd jgj9l）：仅有「无 NO_ASM」不足以证明汇编真编了。
+            # 2026-12-22 修正：boringssl 的 cmake 在非 Windows host 走 perl→GAS/.S，
+            # CMakeCache 从不出现 NASM 键（上方注释本就写明「NASM 并非其消费者」），
+            # 原 NASM WORKS=1 判据对 Linux/macOS/musl 结构性恒红（v26.12.22-rust.1
+            # 首跑实锤：CMakeCache 既无 NASM 也无 NO_ASM 键）。非 Windows 的等强度
+            # 证据 = ASM 语言已启用（cache 有 CMAKE_ASM 编译器键）且无 NO_ASM；
+            # NASM WORKS=1 判据保留给 Windows host（走预构建路线，不进本分支）。
+            if ! grep -qE '^CMAKE_ASM(_[^:]*)?COMPILER' "$cache"; then
+              echo "::error::CMakeCache 无 CMAKE_ASM 编译器键 → ASM 语言未启用，汇编未编入"
+              grep -E 'CMAKE_ASM|OPENSSL_NO_ASM' "$cache" || true
               exit 1
             fi
-            echo "[ok] CMakeCache 含 CMAKE_ASM_NASM_COMPILER_WORKS=1（NASM 可用）"
+            echo "[ok] CMakeCache 含 CMAKE_ASM 编译器键（perl→GAS 汇编启用）"
           fi
 
       # bd 3t30l：发布产物此前「只构建、零测试」——发出去的二进制从未在任何门里跑过。
