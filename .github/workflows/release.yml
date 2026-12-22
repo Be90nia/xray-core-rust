@@ -159,8 +159,9 @@ jobs:
             # 唯一直接证据 = btls-sys 本次构建 output 里的 rustc-link-search。
             out="$(ls -t "target/${{ matrix.target }}"/release/build/btls-sys-*/output 2>/dev/null | sed -n 1p || true)"
             [ -n "$out" ] || { echo "::error::未找到 btls-sys 的构建 output，无法证明产物链的是预构建汇编库"; exit 1; }
-            if ! tr '\\' '/' < "$out" | grep -Fq -- 'boringssl-asm/prebuilt'; then
-              echo "::error::btls-sys 未链接 boringssl-asm/prebuilt（疑似回退 cmake→OPENSSL_NO_ASM 慢库，31.6 vs 241.2 MB/s，bd jyipl）"
+            boring_norm="${BORING_BSSL_PATH//\\//}"
+            if ! tr '\\' '/' < "$out" | grep -Fq -- "$boring_norm"; then
+              echo "::error::btls-sys 未链接 $BORING_BSSL_PATH（疑似回退 cmake→OPENSSL_NO_ASM 慢库，31.6 vs 241.2 MB/s，bd jyipl）"
               sed -n '1,40p' "$out"
               exit 1
             fi
@@ -254,7 +255,7 @@ jobs:
         run: |
           set -euo pipefail
           rel="target/${{ matrix.target }}/release"
-          n=$(ls "$rel"/*.dwo "$rel"/*.dwp "$rel"/deps/*.dwo "$rel"/deps/*.dwp 2>/dev/null | wc -l)
+          n=$(find "$rel" -maxdepth 2 -type f \( -name '*.dwo' -o -name '*.dwp' \) 2>/dev/null | wc -l)
           echo "调试符号旁路文件: $n（$rel）"
           if [ "$n" -eq 0 ]; then
             echo "::error::未产出 .dwo/.dwp——debug/split-debuginfo 配置失效，线上 panic 无法符号化"
