@@ -750,6 +750,10 @@ pub(crate) fn adapter_props_cmds(interface: &str, ipv6: bool) -> Vec<Cmd> {
             "interface".into(),
             format!("interface={interface}"),
             "routerdiscovery=disabled".into(),
+            // GH #158：Go 对两个族都清 ManagedAddressConfigurationSupported /
+            // OtherStatefulConfigurationSupported（tun_windows.go:214-215）。
+            "managedaddress=disabled".into(),
+            "otherstateful=disabled".into(),
         ],
     )];
     if ipv6 {
@@ -800,33 +804,62 @@ pub(crate) fn retry_with_backoff(
     false
 }
 
+/// 单轮适配器属性命令执行（GH #159）：逐条尝试、首错不中断，返回失败命令明细。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn run_adapter_props_once(
+    cmds: &[Cmd],
+    mut run: impl FnMut(&Cmd) -> std::io::Result<()>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for cmd in cmds {
+        if let Err(e) = run(cmd) {
+            failures.push(format!("`{cmd}`: {e}"));
+        }
+    }
+    failures
+}
+
+/// 带重试的适配器属性执行（GH #159）：每轮跑全部命令，IPv4 失败不跳过 IPv6；
+/// 最后一次尝试的失败命令逐条返回（调用方据此点名未生效的族/命令）。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn retry_adapter_props(
+    cmds: &[Cmd],
+    attempts: u32,
+    backoff: std::time::Duration,
+    mut run: impl FnMut(&Cmd) -> std::io::Result<()>,
+    sleep: impl FnMut(std::time::Duration),
+) -> std::result::Result<(), Vec<String>> {
+    let mut failures = Vec::new();
+    let ok = retry_with_backoff(
+        attempts,
+        backoff,
+        || {
+            failures = run_adapter_props_once(cmds, &mut run);
+            failures.is_empty()
+        },
+        sleep,
+    );
+    if ok { Ok(()) } else { Err(failures) }
+}
+
 /// 启动侧接线：设 TUN 适配器属性（`adapter_props_cmds`）。失败不致命——
 /// 适配器刚建时 IP 接口条目可能暂不可枚举，重试（`ADAPTER_PROPS_ATTEMPTS`）
 /// 仍失败仅记 error 继续启动（完整 startOver 15×1s 致命重试留待后续票）。
 #[cfg(target_os = "windows")]
 pub(crate) fn apply_adapter_props(options: &StackOptions) {
     let cmds = adapter_props_cmds(&options.name, ipv6_configured(options));
-    let ok = retry_with_backoff(
+    if let Err(failures) = retry_adapter_props(
+        &cmds,
         ADAPTER_PROPS_ATTEMPTS,
         ADAPTER_PROPS_BACKOFF,
-        // GH #159：逐条执行不短路——`Iterator::all` 在 v4 失败时跳过 v6，
-        // 持续性 v4-only 故障会让 v6 router discovery 永远不被关。
-        || {
-            let mut all_ok = true;
-            for cmd in &cmds {
-                if cmd.run().is_err() {
-                    all_ok = false;
-                }
-            }
-            all_ok
-        },
+        |cmd| cmd.run(),
         std::thread::sleep,
-    );
-    if !ok {
+    ) {
         crate::TUN_LOG.error(format!(
-            "tun adapter props (routerdiscovery) failed after retries; continuing (non-fatal) \
-             interface={}",
-            options.name
+            "tun adapter props failed after retries; continuing (non-fatal) interface={} \
+             failed=[{}]",
+            options.name,
+            failures.join("; ")
         ));
     }
 }
@@ -2469,7 +2502,10 @@ mod tests {
         let cmds = adapter_props_cmds("xray0", false);
         assert_eq!(
             render(&cmds),
-            vec!["netsh interface ipv4 set interface interface=xray0 routerdiscovery=disabled"]
+            vec![
+                "netsh interface ipv4 set interface interface=xray0 routerdiscovery=disabled \
+                 managedaddress=disabled otherstateful=disabled"
+            ]
         );
     }
 
@@ -2482,11 +2518,43 @@ mod tests {
         assert_eq!(
             render(&cmds),
             vec![
-                "netsh interface ipv4 set interface interface=xray0 routerdiscovery=disabled",
+                "netsh interface ipv4 set interface interface=xray0 routerdiscovery=disabled \
+                 managedaddress=disabled otherstateful=disabled",
                 "netsh interface ipv6 set interface interface=xray0 routerdiscovery=disabled \
                  dadtransmits=0 managedaddress=disabled otherstateful=disabled",
             ]
         );
+    }
+
+    /// GH #159：IPv4 失败不得阻止 IPv6 执行；重试仍跑两条，错误明细点名失败命令。
+    #[test]
+    fn adapter_props_v4_failure_does_not_skip_v6_and_reports_failed_command() {
+        #[cfg(target_os = "windows")]
+        let cmds = adapter_props_cmds("xray0", true);
+        #[cfg(not(target_os = "windows"))]
+        let cmds =
+            vec![Cmd::new("netsh", vec!["ipv4".into()]), Cmd::new("netsh", vec!["ipv6".into()])];
+        let mut attempted: Vec<String> = Vec::new();
+        let err = retry_adapter_props(
+            &cmds,
+            2,
+            std::time::Duration::from_millis(1),
+            |cmd| {
+                attempted.push(cmd.to_string());
+                if cmd.to_string().contains("ipv4") {
+                    Err(std::io::Error::other("v4 failed"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        )
+        .expect_err("ipv4 persistent failure must be reported");
+        assert_eq!(attempted.len(), cmds.len() * 2, "两轮都必须执行全部命令");
+        assert!(attempted.iter().any(|c| c.contains("ipv6")), "v4 失败不得跳过 v6");
+        assert_eq!(err.len(), 1, "只有 v4 命令失败: {err:?}");
+        assert!(err[0].contains("ipv4"), "点名失败命令: {:?}", err[0]);
+        assert!(!err[0].contains("ipv6"), "成功命令不得报告为失败: {:?}", err[0]);
     }
 
     // ===== 票 1qmer B-8：Windows IPv6 双栈 =====

@@ -50,6 +50,9 @@
 //! 按 source 分桶天然 cone NAT。session 生命周期由 inbound handler 持有
 //! （`Arc<Mutex<HashMap>>`），空闲淘汰阈值取配置 `idleTimeout`
 //! （[`StackOptions::idle_timeout`]，GH #177）。
+// 仅非 Linux（顺序写回路径）或测试（注入 send）使用 Future。
+#[cfg(any(not(target_os = "linux"), test))]
+use std::future::Future;
 use std::{
     collections::HashMap,
     sync::{
@@ -896,6 +899,33 @@ static UDP_SESSION_LIMIT_REJECTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// TUN 写回失败丢弃计数（进程级累计，GH #154：写回失败不再静默）。
 static TX_WRITEBACK_FAILED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// TUN 写回连续整轮失败上限（GH #154）：达顶判定设备不可写，driver 退出按失败收尾。
+const TX_WRITEBACK_FAILURE_LIMIT: u32 = 20;
+
+/// 单轮 TUN TX 写回结果（GH #154）：sent/failed 均为包数；失败批次不重放已发条目。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TxWritebackOutcome {
+    sent: usize,
+    failed: usize,
+}
+
+/// 累计写回连续整轮失败，达阈值返回 true（设备不可写 → 调用方退出 driver）。
+/// 部分成功（sent>0 && failed>0）说明设备仍可写，清零连续失败计数。
+fn record_tx_writeback(consecutive_failed_rounds: &mut u32, outcome: TxWritebackOutcome) -> bool {
+    if outcome.failed == 0 {
+        if outcome.sent > 0 {
+            *consecutive_failed_rounds = 0;
+        }
+        return false;
+    }
+    if outcome.sent == 0 {
+        *consecutive_failed_rounds = consecutive_failed_rounds.saturating_add(1);
+    } else {
+        *consecutive_failed_rounds = 0;
+    }
+    *consecutive_failed_rounds >= TX_WRITEBACK_FAILURE_LIMIT
+}
+
 /// full-cone UDP 会话表硬顶（GH #175）。
 ///
 /// 改前无任何条目数上限：持续低速率发包的源端点永不过期（每次命中刷新活跃
@@ -1161,6 +1191,8 @@ async fn tun_driver_loop(
 
     // 连续读错误计数（票 yq6gv e）：成功后清零；触顶即退出循环（见 RECV_ERROR_LIMIT）。
     let mut consecutive_read_errors = 0u32;
+    // GH #154：连续整轮 TX 写回失败计数；触顶（设备不可写）退出 driver。
+    let mut tx_failure_rounds = 0u32;
 
     loop {
         tokio::select! {
@@ -1226,7 +1258,14 @@ async fn tun_driver_loop(
                         // echo reply 写回与 TCP 批处理解耦：先回 ping（诊断面低延迟），
                         // 失败由 write_tx_back 计数告警（GH #154）。
                         if !icmp_replies.is_empty() {
-                            write_tx_back(&device, icmp_replies).await;
+                            let outcome = write_tx_back(&device, icmp_replies).await;
+                            if record_tx_writeback(&mut tx_failure_rounds, outcome) {
+                                crate::TUN_LOG.error(format!(
+                                    "tun tx: writeback failed {TX_WRITEBACK_FAILURE_LIMIT} \
+                                     consecutive rounds; device unusable, driver exits"
+                                ));
+                                break;
+                            }
                         }
 
                         // 唯一临界区：整批 TCP ingest + 批尾一次 poll/accept/drain。
@@ -1247,7 +1286,14 @@ async fn tun_driver_loop(
                             idle_timeout,
                         )
                         .await;
-                        write_tx_back(&device, tx_pkts).await;
+                        let outcome = write_tx_back(&device, tx_pkts).await;
+                        if record_tx_writeback(&mut tx_failure_rounds, outcome) {
+                            crate::TUN_LOG.error(format!(
+                                "tun tx: writeback failed {TX_WRITEBACK_FAILURE_LIMIT} \
+                                 consecutive rounds; device unusable, driver exits"
+                            ));
+                            break;
+                        }
                     }
                     Err(e) => {
                         if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -1281,7 +1327,14 @@ async fn tun_driver_loop(
                 };
                 dispatch_accepted(&netstack, accepted, &dispatch, &scope, user_level, idle_timeout)
                     .await;
-                write_tx_back(&device, tx_pkts).await;
+                let outcome = write_tx_back(&device, tx_pkts).await;
+                if record_tx_writeback(&mut tx_failure_rounds, outcome) {
+                    crate::TUN_LOG.error(format!(
+                        "tun tx: writeback failed {TX_WRITEBACK_FAILURE_LIMIT} consecutive \
+                         rounds; device unusable, driver exits"
+                    ));
+                    break;
+                }
             }
             // fc9sa：smoltcp 一入队就有包待发 → 立刻取走写回 TUN；中继在读侧
             // poll 产生的 ACK/窗口更新不再等下一个 100ms tick。
@@ -1291,7 +1344,14 @@ async fn tun_driver_loop(
                     stack.drain_tx()
                 };
                 if !tx_pkts.is_empty() {
-                    write_tx_back(&device, tx_pkts).await;
+                    let outcome = write_tx_back(&device, tx_pkts).await;
+                    if record_tx_writeback(&mut tx_failure_rounds, outcome) {
+                        crate::TUN_LOG.error(format!(
+                            "tun tx: writeback failed {TX_WRITEBACK_FAILURE_LIMIT} consecutive \
+                             rounds; device unusable, driver exits"
+                        ));
+                        break;
+                    }
                 }
             }
         }
@@ -1411,35 +1471,60 @@ impl RxPackets {
 ///
 /// GH #154：写回失败不再静默——TCP 可由内核重传兜底，UDP 无重传，操作员
 /// 必须有可观测信号。每轮聚合一条 WARN + [`TX_WRITEBACK_FAILED_TOTAL`]
-/// 计数（防持续设备故障把日志刷成洪水；计数仍在逐包累加）。
-async fn write_tx_back(device: &TunDevice, tx_pkts: Vec<Vec<u8>>) {
+/// 计数（防持续设备故障把日志刷成洪水；计数仍在逐包累加）。结果交回 driver
+/// 按 [`record_tx_writeback`] 累计，连续整轮失败即判定设备不可写并退出。
+async fn write_tx_back(device: &TunDevice, tx_pkts: Vec<Vec<u8>>) -> TxWritebackOutcome {
     if tx_pkts.is_empty() {
-        return;
+        return TxWritebackOutcome::default();
     }
+    let total = tx_pkts.len();
     #[cfg(target_os = "linux")]
     {
-        if let Err(e) = device.send_batch(tx_pkts).await {
-            TX_WRITEBACK_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
-            crate::TUN_LOG
-                .warn(format!("tun tx: batch writeback failed, packets dropped error={e}"));
+        match device.send_batch(tx_pkts).await {
+            Ok(_) => TxWritebackOutcome { sent: total, failed: 0 },
+            Err(e) => {
+                TX_WRITEBACK_FAILED_TOTAL.fetch_add(total as u64, Ordering::Relaxed);
+                crate::TUN_LOG.warn(format!(
+                    "tun tx: batch writeback failed {total} packets dropped error={e}"
+                ));
+                // 部分成功不可识别：不重放整批（避免重复已写包），剩余按失败记账。
+                TxWritebackOutcome { sent: 0, failed: total }
+            },
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let mut failed = 0usize;
-        for pkt in &tx_pkts {
-            if device.send(pkt).await.is_err() {
-                failed += 1;
-            }
-        }
-        if failed > 0 {
-            TX_WRITEBACK_FAILED_TOTAL.fetch_add(failed as u64, Ordering::Relaxed);
+        let outcome = write_tx_back_sequential(&tx_pkts, |pkt| device.send(pkt)).await;
+        if outcome.failed > 0 {
+            TX_WRITEBACK_FAILED_TOTAL.fetch_add(outcome.failed as u64, Ordering::Relaxed);
             crate::TUN_LOG.warn(format!(
-                "tun tx: writeback failed {failed}/{} packets dropped this round",
-                tx_pkts.len()
+                "tun tx: writeback failed {}/{} packets dropped this round",
+                outcome.failed, total
             ));
         }
+        outcome
     }
+}
+
+/// 非 Linux 逐包写回核（GH #154；测试注入 send 以覆盖部分失败不重放）。
+#[cfg(any(not(target_os = "linux"), test))]
+async fn write_tx_back_sequential<'a, F, Fut>(
+    pkts: &'a [Vec<u8>],
+    mut send: F,
+) -> TxWritebackOutcome
+where
+    F: FnMut(&'a [u8]) -> Fut,
+    Fut: Future<Output = std::io::Result<usize>>,
+{
+    let mut outcome = TxWritebackOutcome::default();
+    for pkt in pkts {
+        if send(pkt).await.is_ok() {
+            outcome.sent += 1;
+        } else {
+            outcome.failed += 1;
+        }
+    }
+    outcome
 }
 
 /// 单 UDP 数据报 → dispatch（full-cone NAT）。
@@ -1745,6 +1830,7 @@ fn spawn_udp_session_task(
         .spawn(async move {
             while let Some(reply) = reply_rx.recv().await {
                 if let Err(e) = device.send(&reply).await {
+                    TX_WRITEBACK_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
                     crate::TUN_LOG.warn(format!("udp: write reply to tun failed error={e}"));
                     break;
                 }
@@ -5426,10 +5512,14 @@ mod tests {
         );
     }
 
+    /// GH #175：会话硬顶测试串行（触顶会递增进程级计数，并行断言会被打穿）。
+    static UDP_CAP_TEST_SERIAL: ParkMutex<()> = ParkMutex::new(());
+
     /// GH #175：full-cone 会话表硬顶——超限后新源端点被拒（计数 + 不入表），
     /// 已有会话不受影响；同源既有会话仍可入队。
     #[test]
     fn udp_session_cap_rejects_new_sources() {
+        let _serial = UDP_CAP_TEST_SERIAL.lock();
         let sessions: UdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
         let spawn_ok = |_: &Arc<UdpSessionEntry>, _: mpsc::Receiver<SessionCmd>| true;
         let ep = |p: u16| {
@@ -5462,6 +5552,69 @@ mod tests {
         // 已有会话仍可入队（不做静默逐出）
         admit_udp_packet(&sessions, ep(0), cmd(1), spawn_ok);
         assert_eq!(sessions.lock().len(), MAX_UDP_SESSIONS, "已有会话不受影响");
+    }
+
+    /// GH #175：并发首包准入必须原子——多线程同时灌入 > 上限的唯一源，
+    /// map 条目数仍不超过 MAX_UDP_SESSIONS（判定与插入同持 sessions 锁）。
+    #[test]
+    fn udp_session_cap_concurrent_admission_stays_bounded() {
+        let _serial = UDP_CAP_TEST_SERIAL.lock();
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 200;
+        let total = THREADS * PER_THREAD;
+        assert!(total > MAX_UDP_SESSIONS);
+        let sessions: UdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
+        let dest = Destination::new(
+            Address::IPv4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            Port::new(53),
+            Network::UDP,
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let rejected_before = UDP_SESSION_LIMIT_REJECTED_TOTAL.load(Ordering::Relaxed);
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let sessions = Arc::clone(&sessions);
+                let barrier = Arc::clone(&barrier);
+                let dest = dest.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for i in 0..PER_THREAD {
+                        let index = t * PER_THREAD + i;
+                        let ep = IpEndpoint::new(
+                            smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(
+                                10,
+                                2,
+                                (index / 256) as u8,
+                                (index % 256) as u8,
+                            )),
+                            1234,
+                        );
+                        admit_udp_packet(
+                            &sessions,
+                            ep,
+                            SessionCmd::Send {
+                                dest: dest.clone(),
+                                payload: Bytes::from_static(b"q"),
+                            },
+                            |_, _| true,
+                        );
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("admission thread");
+        }
+
+        let len = sessions.lock().len();
+        assert!(len <= MAX_UDP_SESSIONS, "并发准入不得越过硬顶: len={len}");
+        assert_eq!(len, MAX_UDP_SESSIONS, "灌入 {total} 个唯一源后应恰好填满硬顶");
+        let rejected = UDP_SESSION_LIMIT_REJECTED_TOTAL.load(Ordering::Relaxed) - rejected_before;
+        assert!(
+            rejected >= (total - MAX_UDP_SESSIONS) as u64,
+            "超限源必须计数: rejected={rejected}"
+        );
     }
 
     // ===== fc9sa 验收：TUN TCP 中继吞吐 A/B（纯用户态 smoltcp + 内存设备，不经 OS TUN）=====
@@ -5889,6 +6042,175 @@ mod tests {
         assert!(
             current_mbps >= legacy_mbps * 5.0,
             "现态/旧态吞吐比必须 ≥5×（实测 {current_mbps:.2} / {legacy_mbps:.2}）"
+        );
+    }
+
+    // ===== GH #154：TX 写回失败不再静默 =====
+
+    /// 部分失败：成功包照常计数、失败包计数，逐包只尝试一次（不重放已送达条目）。
+    #[tokio::test]
+    async fn write_tx_back_sequential_counts_partial_failure_without_replay() {
+        let pkts = vec![vec![1u8], vec![2u8], vec![3u8]];
+        let mut attempted = Vec::new();
+        let outcome = write_tx_back_sequential(&pkts, |pkt| {
+            let first = pkt[0];
+            attempted.push(first);
+            async move {
+                if first == 2 { Err(std::io::Error::other("device write failed")) } else { Ok(1) }
+            }
+        })
+        .await;
+        assert_eq!(outcome, TxWritebackOutcome { sent: 2, failed: 1 });
+        assert_eq!(attempted, vec![1, 2, 3], "每个包只尝试一次，已送达包不得重放");
+    }
+
+    /// 连续整轮失败达到阈值 → 判定设备不可写（driver 退出）；部分成功/成功会清零。
+    #[test]
+    fn persistent_tx_writeback_failure_declares_device_unusable() {
+        let mut consecutive = 0u32;
+        for round in 1..=TX_WRITEBACK_FAILURE_LIMIT {
+            let fatal =
+                record_tx_writeback(&mut consecutive, TxWritebackOutcome { sent: 0, failed: 2 });
+            assert_eq!(
+                fatal,
+                round >= TX_WRITEBACK_FAILURE_LIMIT,
+                "达阈值才判不可写 round={round}"
+            );
+        }
+        // 一轮成功即清零：再失败需重新累计满阈值。
+        assert!(!record_tx_writeback(&mut consecutive, TxWritebackOutcome { sent: 1, failed: 0 }));
+        assert!(!record_tx_writeback(&mut consecutive, TxWritebackOutcome { sent: 0, failed: 1 }));
+        assert!(!record_tx_writeback(&mut consecutive, TxWritebackOutcome { sent: 1, failed: 1 }));
+        assert_eq!(consecutive, 0, "部分成功说明设备仍可写，清零连续失败");
+        // 空轮不刷新计数。
+        let mut c = 5;
+        assert!(!record_tx_writeback(&mut c, TxWritebackOutcome::default()));
+        assert_eq!(c, 5);
+    }
+
+    // ===== GH #141：dispatcher 写端消失后中继必须收尾而非继续吞客户端数据 =====
+
+    #[tokio::test]
+    async fn relay_dispatcher_write_failure_tears_down_socket() {
+        let netstack = admission_netstack();
+        let (accepted, server_isn) = handshake_via_driver(&netstack, 40000).await;
+        let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
+
+        let (dispatcher_writer, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, dispatcher_reader) = tokio::io::duplex(DUPLEX_BUF);
+        // 消费端消失（dispatcher 已退出）：relay 写回必失败。
+        drop(dispatcher_reader);
+        let relay = TunTcpRelay {
+            from_client: relay_from_client,
+            to_client: relay_to_client,
+            netstack: Arc::clone(&netstack),
+            handle,
+            idle: Duration::from_secs(1800),
+            last_activity: xray_frame::compat::clock().now_instant(),
+            upstream_eof: false,
+            _permit: permit,
+            recv_buf: vec![0u8; RELAY_RECV_BUF],
+        };
+        let relay_task = xray_common::testing::spawn("relay-dispatcher-gone", relay.run());
+        tokio::task::yield_now().await;
+
+        // 客户端继续发数据：中继必须检测写失败并收尾（不得继续消费即使客户端以为已送达）。
+        let payload = b"client-data-after-dispatcher-gone";
+        let data_pkt = make_test_ipv4_tcp_packet_with_payload(
+            [10, 0, 0, 2],
+            40000,
+            [1, 1, 1, 1],
+            443,
+            1001,
+            server_isn.wrapping_add(1),
+            0x18,
+            payload,
+        );
+        {
+            let mut stack = netstack.lock().await;
+            let _ = drive_stack_batch(&mut stack, vec![data_pkt]);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !relay_task.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("relay must terminate when dispatcher-facing write fails");
+        assert_eq!(
+            netstack.lock().await.socket_count(),
+            1,
+            "terminal write failure must teardown the TUN socket (only ICMP socket remains)"
+        );
+        drop(dispatcher_writer);
+    }
+
+    // ===== GH #138：dispatcher EOF 后等待 TX 排空的有界兜底 =====
+
+    /// 对端通告零窗口且不再重开：dispatcher EOF 后不能立即摘 socket，但必须在
+    /// 有界时间（TCP_DRAIN_MS=2s）内收尾摘除，不得永久保留。
+    #[tokio::test]
+    async fn relay_dispatcher_eof_with_zero_window_removes_socket_after_bound() {
+        let netstack = admission_netstack();
+        let (accepted, server_isn) = handshake_via_driver(&netstack, 40000).await;
+        let handle = accepted[0].handle;
+        let permit = accepted.into_iter().next().expect("one accept").permit;
+
+        let (mut dispatcher_writer, relay_from_client) = tokio::io::duplex(DUPLEX_BUF);
+        let (relay_to_client, _dispatcher_reader) = tokio::io::duplex(DUPLEX_BUF);
+        let relay = TunTcpRelay {
+            from_client: relay_from_client,
+            to_client: relay_to_client,
+            netstack: Arc::clone(&netstack),
+            handle,
+            idle: Duration::from_secs(1800),
+            last_activity: xray_frame::compat::clock().now_instant(),
+            upstream_eof: false,
+            _permit: permit,
+            recv_buf: vec![0u8; RELAY_RECV_BUF],
+        };
+        let _relay_task = xray_common::testing::spawn("relay-zero-window-eof", relay.run());
+
+        // 对端 ACK 通告零窗口（TCP window 字段 = IP 20 + TCP 14）。
+        let mut zero_window_ack = make_test_ipv4_tcp_packet(
+            [10, 0, 0, 2],
+            40000,
+            [1, 1, 1, 1],
+            443,
+            1001,
+            server_isn.wrapping_add(1),
+            0x10,
+        );
+        zero_window_ack[34..36].copy_from_slice(&0u16.to_be_bytes());
+        {
+            let mut stack = netstack.lock().await;
+            let _ = drive_stack_batch(&mut stack, vec![zero_window_ack]);
+        }
+
+        // 响应写入 socket TX 缓冲，但零窗口下无法发到对端。
+        dispatcher_writer.write_all(b"queued-response").await.expect("write response");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(netstack.lock().await.socket_count(), 2, "response queued, socket alive");
+
+        // dispatcher EOF（写端关闭）→ 有界等待后排空失败必须收尾摘除。
+        let eof_at = std::time::Instant::now();
+        drop(dispatcher_writer);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if netstack.lock().await.socket_count() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("zero-window socket must be removed after bounded drain timeout");
+        assert!(
+            eof_at.elapsed() >= Duration::from_millis(1500),
+            "must wait drain bound instead of removing immediately, elapsed={:?}",
+            eof_at.elapsed()
         );
     }
 }

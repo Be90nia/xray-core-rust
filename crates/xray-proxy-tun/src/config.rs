@@ -240,39 +240,10 @@ impl StackOptions {
         // 空数组/null 在 Go 侧同为无操作，放行；非数组类型手误按"已设置"拒启
         // （bd zl5t 惯例）。
         if let Some(arr) = field(&v, "autoSystemWfpBlockLeak", "string array", |x| x.as_array())? {
-            let raw = str_list(arr, "autoSystemWfpBlockLeak")?;
-            opts.auto_system_wfp_block_leak =
-                crate::wfp::leak::expand(&raw).map_err(TunError::InvalidConfig)?;
+            opts.auto_system_wfp_block_leak = str_list(arr, "autoSystemWfpBlockLeak")?;
         }
-        // 平台交叉校验（Go tun.go:51-60）：Windows 上非空须有 autoSystemRoutingTable，
-        // 含 "dns" 须有 dns 列表。非 Windows：WFP 是 Windows 专有机制，非空即拒
-        // （票 5std M7：静默忽略 = 用户以为有防泄漏保护实际裸奔）。
-        #[cfg(windows)]
-        if !opts.auto_system_wfp_block_leak.is_empty() {
-            if opts.auto_system_routing_table.is_empty() {
-                return Err(TunError::InvalidConfig(
-                    "autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".into(),
-                ));
-            }
-            // 把系统的 DNS 留在 TUN 内（53 / 853 / windnsclient / all / …）就需要 TUN
-            // 自己的 DNS 服务器（Go tun.go:54-56）。
-            if crate::wfp::leak::blocks_system_dns(&opts.auto_system_wfp_block_leak)
-                && opts.dns.is_empty()
-            {
-                return Err(TunError::InvalidConfig(
-                    "autoSystemWfpBlockLeak \"all\", \"allexceptlan\", \"dns\", \"windnsclient\", \
-                     or TCP or UDP port 53, needs dns to be set"
-                        .into(),
-                ));
-            }
-        }
-        #[cfg(not(windows))]
-        if !opts.auto_system_wfp_block_leak.is_empty() {
-            return Err(TunError::InvalidConfig(format!(
-                "autoSystemWfpBlockLeak is only implemented on Windows (current platform={}); remove the key to run without",
-                std::env::consts::OS
-            )));
-        }
+        // 值文法展开 + 平台交叉校验（Go tun.go:51-60；JSON/proto 同口径，GH #172）。
+        normalize_wfp_leak(&mut opts)?;
         // idleTimeout：Rust 扩展（Go TunConfig 无此字段）；数字（秒）或 "30s"/"5m"。
         if let Some(val) = v.get("idleTimeout") {
             opts.idle_timeout = parse_duration_value(val, "idleTimeout")?;
@@ -437,7 +408,7 @@ impl StackOptions {
             return Err(TunError::InvalidConfig(format!("mtu: {mtu} exceeds 65535")));
         }
         validate_gateway(&p.gateway)?;
-        Ok(Self {
+        let mut opts = Self {
             name,
             mtu,
             gateway: p.gateway.clone(),
@@ -451,7 +422,10 @@ impl StackOptions {
             auto_system_dns_to_gateway: p.auto_system_dns_to_gateway,
             auto_system_wfp_block_leak: p.auto_system_wfp_block_leak.clone(),
             ..Self::default()
-        })
+        };
+        // JSON 同口径：值文法展开 + 平台交叉校验（GH #172）。
+        normalize_wfp_leak(&mut opts)?;
+        Ok(opts)
     }
 
     /// 转换为 prost `Config`（10 字段；`auto_outbounds_interface` None → `""`）。
@@ -474,6 +448,41 @@ impl StackOptions {
             auto_system_wfp_block_leak: self.auto_system_wfp_block_leak.clone(),
         }
     }
+}
+
+/// `autoSystemWfpBlockLeak` 归一化 + 平台交叉校验（JSON 与 proto 共用，GH #172）。
+///
+/// Windows：值文法展开后非空须有 `autoSystemRoutingTable`，把系统 DNS 留在 TUN
+/// 内时还须有 `dns` 列表（Go tun.go:51-60）。非 Windows：WFP 是 Windows 专有
+/// 机制，非空即拒（票 5std M7：静默忽略 = 用户以为有防泄漏保护实际裸奔）。
+fn normalize_wfp_leak(opts: &mut StackOptions) -> Result<()> {
+    opts.auto_system_wfp_block_leak = crate::wfp::leak::expand(&opts.auto_system_wfp_block_leak)
+        .map_err(TunError::InvalidConfig)?;
+    #[cfg(windows)]
+    if !opts.auto_system_wfp_block_leak.is_empty() {
+        if opts.auto_system_routing_table.is_empty() {
+            return Err(TunError::InvalidConfig(
+                "autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".into(),
+            ));
+        }
+        if crate::wfp::leak::blocks_system_dns(&opts.auto_system_wfp_block_leak)
+            && opts.dns.is_empty()
+        {
+            return Err(TunError::InvalidConfig(
+                "autoSystemWfpBlockLeak \"all\", \"allexceptlan\", \"dns\", \"windnsclient\", \
+                 or TCP or UDP port 53, needs dns to be set"
+                    .into(),
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    if !opts.auto_system_wfp_block_leak.is_empty() {
+        return Err(TunError::InvalidConfig(format!(
+            "autoSystemWfpBlockLeak is only implemented on Windows (current platform={}); remove the key to run without",
+            std::env::consts::OS
+        )));
+    }
+    Ok(())
 }
 
 /// `GetAvailableTunName`（Go `infra/conf/tun.go:72-106`）：从既有接口名中选一个
@@ -1098,7 +1107,12 @@ mod tests {
             // GH #172：fields 8–10 非默认值——round trip 必须无损
             desc: "test-adapter".into(),
             auto_system_dns_to_gateway: true,
-            auto_system_wfp_block_leak: vec!["tcp".into(), "udp".into()],
+            // 非 Windows 平台 WFP 键不可用（GH #172 与 JSON 同口径）。
+            auto_system_wfp_block_leak: if cfg!(windows) {
+                vec!["tcp".into(), "udp".into()]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -1117,17 +1131,71 @@ mod tests {
         // GH #172：fields 8–10 原样映射（改前被静默丢弃）
         assert_eq!(opts.desc, "test-adapter");
         assert!(opts.auto_system_dns_to_gateway);
-        assert_eq!(opts.auto_system_wfp_block_leak, vec!["tcp".to_string(), "udp".to_string()]);
+        if cfg!(windows) {
+            assert_eq!(opts.auto_system_wfp_block_leak, vec!["tcp".to_string(), "udp".to_string()]);
+        } else {
+            assert!(opts.auto_system_wfp_block_leak.is_empty());
+        }
         // 双向 round-trip（proto 等价断言：StackOptions 含 dyn Tun 不可 derive）
         let back = StackOptions::from_proto(&opts.to_proto()).expect("roundtrip");
         assert_eq!(back.desc, "test-adapter", "desc 不得被 round trip 抹掉");
         assert!(back.auto_system_dns_to_gateway, "DNS 接管不得被 round trip 抹掉");
         assert_eq!(
-            back.auto_system_wfp_block_leak,
-            vec!["tcp".to_string(), "udp".to_string()],
+            back.auto_system_wfp_block_leak, opts.auto_system_wfp_block_leak,
             "WFP 泄漏规则不得被 round trip 抹掉"
         );
         assert_eq!(opts.to_proto(), back.to_proto());
+    }
+
+    /// GH #172：proto 路径的 WFP 值文法校验/展开必须与 JSON 同口径。
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_rejects_malformed_wfp_value() {
+        let p =
+            ProtoConfig { auto_system_wfp_block_leak: vec!["bogus".into()], ..Default::default() };
+        let err = StackOptions::from_proto(&p).err().expect("unknown WFP value must reject");
+        assert!(err.to_string().contains("unknown autoSystemWfpBlockLeak value: bogus"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_wfp_matches_json_expansion_and_platform_rules() {
+        let p = ProtoConfig {
+            auto_system_routing_table: vec!["0.0.0.0/0".into()],
+            dns: vec!["1.1.1.1".into()],
+            auto_system_wfp_block_leak: vec!["DNS".into()],
+            ..ProtoConfig::default()
+        };
+        let from_proto = StackOptions::from_proto(&p).expect("valid WFP proto");
+        let from_json = StackOptions::parse_json(
+            br#"{"autoSystemRoutingTable":["0.0.0.0/0"],"dns":["1.1.1.1"],"autoSystemWfpBlockLeak":["DNS"]}"#,
+        )
+        .expect("valid WFP json");
+        assert_eq!(
+            from_proto.auto_system_wfp_block_leak, from_json.auto_system_wfp_block_leak,
+            "proto 与 JSON 展开必须一致"
+        );
+        assert_eq!(from_proto.auto_system_wfp_block_leak, vec!["53", "853", "windnsclient"]);
+        // 缺 autoSystemRoutingTable 与 JSON 同拒。
+        let missing_routes = ProtoConfig {
+            auto_system_wfp_block_leak: vec!["misconfigtun".into()],
+            ..ProtoConfig::default()
+        };
+        let err = StackOptions::from_proto(&missing_routes)
+            .err()
+            .expect("WFP without routing table must reject");
+        assert!(err.to_string().contains("needs autoSystemRoutingTable"), "{err}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    #[allow(clippy::err_expect)] // 测试断言期 expect（StackOptions 无 Debug，禁 expect_err）
+    fn from_proto_rejects_wfp_on_non_windows_like_json() {
+        let p =
+            ProtoConfig { auto_system_wfp_block_leak: vec!["tcp".into()], ..Default::default() };
+        let err = StackOptions::from_proto(&p).err().expect("WFP must reject off Windows");
+        assert!(err.to_string().contains("only implemented on Windows"), "{err}");
     }
 
     /// GH #173：v6-only gateway 配置下 netstack 必须补合成 v4（设备侧
