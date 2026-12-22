@@ -744,17 +744,14 @@ impl AssetDownloader for RealAssetDownloader {
     }
 
     fn resolve_target(&self, file: &str) -> Result<PathBuf, GeodataError> {
-        let default_dir = xray_common::platform::get_asset_dir();
-        if self.asset_dir == default_dir {
-            if file.is_empty() {
-                return Err(GeodataError::InvalidFilePath("empty asset file".into()));
-            }
-            validate_local_name(file)
-                .map_err(|e| GeodataError::InvalidFilePath(format!("{file}: {e}")))?;
-            // GH #419：下载目标与 loader 用同一按文件解析结果，避免写错目录。
-            return Ok(xray_common::platform::get_geodata_asset_location(file));
+        if file.is_empty() {
+            return Err(GeodataError::InvalidFilePath("empty asset file".into()));
         }
-        resolve_under_dir(&self.asset_dir, file)
+        validate_local_name(file)
+            .map_err(|e| GeodataError::InvalidFilePath(format!("{file}: {e}")))?;
+        // GH #419：下载目标与 loader 共用同一按文件解析（平台候选目录→按文件
+        // 回退；自定义注入目录→目录内直拼），且判定不随文件存在性漂移。
+        Ok(xray_common::platform::resolve_geodata_file(&self.asset_dir, file))
     }
 
     fn cancel_in_flight(&self) {

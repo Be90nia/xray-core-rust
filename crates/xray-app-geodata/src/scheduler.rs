@@ -768,15 +768,31 @@ fn parse_go_duration(input: &str) -> Result<i128, GeodataError> {
         let int_val: i128 = int_part
             .parse()
             .map_err(|_| GeodataError::InvalidCron(format!("invalid duration {input:?}")))?;
+        // 分数纳秒精度：最多取 18 位小数（1e-18 * 1h < 1ns，余位不影响 ns 整数）。
+        // 不设上限会让 scale 溢出 i128 并在 debug 下 panic（GH #394 非法输入不得 panic）。
         let mut frac_val: i128 = 0;
         let mut scale: i128 = 1;
-        for b in frac_part.bytes() {
-            frac_val = frac_val * 10 + i128::from(b - b'0');
-            scale *= 10;
+        for (idx, b) in frac_part.bytes().enumerate() {
+            if idx < 18 {
+                frac_val = frac_val * 10 + i128::from(b - b'0');
+                scale *= 10;
+            }
         }
-        total_ns = total_ns
-            .checked_add(int_val * unit_ns + frac_val * unit_ns / scale)
+        let int_ns = int_val
+            .checked_mul(unit_ns)
             .ok_or_else(|| GeodataError::InvalidCron("duration overflow".into()))?;
+        let frac_ns = frac_val
+            .checked_mul(unit_ns)
+            .ok_or_else(|| GeodataError::InvalidCron("duration overflow".into()))?
+            / scale;
+        total_ns = total_ns
+            .checked_add(int_ns)
+            .and_then(|v| v.checked_add(frac_ns))
+            .ok_or_else(|| GeodataError::InvalidCron("duration overflow".into()))?;
+        // Go `time.ParseDuration` 上限 = int64 纳秒（约 292 年）。
+        if total_ns > i128::from(i64::MAX) {
+            return Err(GeodataError::InvalidCron("duration overflow".into()));
+        }
         rest = &rest[i..];
         bytes = rest.as_bytes();
         i = 0;
@@ -1142,6 +1158,14 @@ mod tests {
         assert!(parse_cron("@bogus").is_err());
         assert!(parse_cron("@every nonsense").is_err());
         assert!(parse_cron("@every -5m").is_err());
+        // 溢出/过长数值：必须是 config error 而非算术 panic（GH #394）
+        assert!(parse_cron("@every 2562048h").is_err(), "above Go int64-ns max");
+        assert!(parse_cron("@every 100000000000000000000000000000000000h").is_err());
+        assert!(
+            parse_cron(&format!("@every 1.{}h", "9".repeat(200))).is_ok(),
+            "long fractional digits must not overflow/panic"
+        );
+        assert!(parse_cron("@every 999999999999999999999999999999999999999999999h").is_err());
     }
 
     /// GH #394 追加语法：JAN..DEC / SUN..SAT（大小写不敏感，含范围）+ `?`。
@@ -1181,6 +1205,14 @@ mod tests {
         // 不可能日期：五年来界内无解 → Err（不是 panic/无限循环）。
         let bad = parse_cron("0 0 30 2 *").unwrap();
         assert!(compute_next_fire_at(&bad, start, &Zone::Utc).is_err());
+
+        // 非闰年起点：合法 2/29 同样可解析并在五年窗口内落到下一个闰日（2028）。
+        let non_leap = UNIX_EPOCH + Duration::from_secs(1_735_689_600); // 2025-01-01T00:00Z
+        let delay_non_leap = compute_next_fire_at(&s, non_leap, &Zone::Utc).unwrap();
+        let next_non_leap = non_leap + delay_non_leap;
+        let secs = next_non_leap.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+        assert_eq!((y, m, d), (2028, 2, 29), "non-leap start must find next Feb 29");
     }
 
     /// GH #390：sleep 中 cancel 及时 join；阻塞回调中 cancel 等到回调释放
@@ -1284,6 +1316,33 @@ mod tests {
         assert!(cancelled.load(Ordering::SeqCst));
         // worker 已被 join（handle 取走），重复 cancel 安全（new handle）
         assert!(sched.worker.lock().is_none(), "worker must be joined and taken");
+    }
+
+    /// GH #390：回调线程内自取消（reentrant）不得自 join 死锁；下一次 schedule
+    /// 的重建路径负责 join 旧 worker。
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "测试：自取消重入需真实 worker 线程与有界等待")]
+    fn callback_can_cancel_itself_without_self_join_deadlock() {
+        let sched = Arc::new(CronScheduler::new());
+        let slot: Arc<Mutex<Option<ScheduleHandle>>> = Arc::new(Mutex::new(None));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let slot_cb = Arc::clone(&slot);
+        let handle = schedule_after_for_test(
+            &sched,
+            Duration::from_secs(1),
+            Box::new(move || {
+                if let Some(handle) = slot_cb.lock().take() {
+                    handle.cancel();
+                }
+                let _ = done_tx.send(());
+            }),
+        );
+        *slot.lock() = Some(handle);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("callback must self-cancel without deadlocking");
+        let next = sched.schedule("* * * * *", Box::new(|| {})).expect("reschedule after rebuild");
+        next.cancel();
     }
 
     /// GH #416：close 重建执行面后仍使用注入时钟（以计数时钟验证 UdfScheduler

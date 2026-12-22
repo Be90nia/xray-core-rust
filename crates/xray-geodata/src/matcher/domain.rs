@@ -1176,6 +1176,56 @@ mod tests {
         assert!(matcher.match_any("sub.test.org"));
     }
 
+    /// GH #430：正常 matcher rebuild（不靠 geodata reload）回收弱表死条目；
+    /// 重复重建唯一规则时表长有界、live 条目仍可升级。
+    #[test]
+    fn factory_and_registry_weak_caches_bounded_after_rebuilds() {
+        let mph = MphDomainMatcherFactory::new();
+        let live_rules = vec![DomainRule::full("keep.example", 1)];
+        let live = mph.build_matcher(&live_rules).unwrap();
+        for i in 0..100 {
+            let rules = vec![DomainRule::full(format!("drop{i}.example"), 1)];
+            let matcher = mph.build_matcher(&rules).unwrap();
+            drop(matcher);
+        }
+        assert!(
+            mph.shared.len() <= crate::weak_cache::PRUNE_INTERVAL as usize + 1,
+            "mph cache raw len={} not bounded",
+            mph.shared.len()
+        );
+        assert!(mph.shared.live_len() >= 1, "live cache entry kept");
+        assert!(live.match_any("keep.example"));
+        let key = build_domain_rules_key(&live_rules);
+        let before = mph.shared.load(&key).unwrap().upgrade().unwrap();
+        let again = mph.build_matcher(&live_rules).unwrap();
+        let after = mph.shared.load(&key).unwrap().upgrade().unwrap();
+        assert!(Arc::ptr_eq(&before, &after), "live key keeps shared Arc identity");
+        assert!(again.match_any("keep.example"));
+
+        let dir = temp_datadir("weak_prune");
+        let registry = DomainRegistry::with_datadir(dir.clone());
+        let keep = registry
+            .build_domain_matcher(&[pb_custom(crate::pb::domain::Type::Full, "keep.example")])
+            .unwrap();
+        for i in 0..100 {
+            let matcher = registry
+                .build_domain_matcher(&[pb_custom(
+                    crate::pb::domain::Type::Full,
+                    &format!("drop{i}.example"),
+                )])
+                .unwrap();
+            drop(matcher);
+        }
+        assert!(
+            registry.len() <= crate::weak_cache::PRUNE_INTERVAL as usize,
+            "registry raw len={} not bounded",
+            registry.len()
+        );
+        assert!(registry.matchers.live_len() >= 1, "live registry entry kept");
+        assert!(keep.match_any("keep.example"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// GH #673：缓存命中不得再走构造，且两次调用复用同一底层 `Arc`。
     #[test]
     fn factory_cache_hit_skips_rebuild() {

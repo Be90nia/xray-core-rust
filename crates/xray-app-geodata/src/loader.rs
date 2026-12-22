@@ -23,7 +23,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -130,6 +130,19 @@ pub struct GeodataLoadPool {
     params: PoolParams,
     /// 已 shutdown（GH #722）：关闭后提交一律拒绝，绝不内联执行。
     closed: AtomicBool,
+    /// 线性化「close 置闸 + shutdown」与「首次建池 + 提交」（GH #722：
+    /// 避免关闭与未建池 submit 竞态——close 后绝不再建池/收任务）。
+    lifecycle: StdMutex<()>,
+}
+
+/// [`GeodataLoadPool::submit`] 的拒绝原因。
+#[derive(Debug)]
+pub enum SubmitError {
+    /// 池已 shutdown（GH #722）：关闭后不再受理任务，且不得为此建池。
+    Closed,
+    /// 池拒绝本次提交（队列满 / worker 创建失败），原始任务随
+    /// [`RejectedTask`] 退还调用方。
+    Rejected(RejectedTask),
 }
 
 impl GeodataLoadPool {
@@ -151,6 +164,7 @@ impl GeodataLoadPool {
             pool: OnceLock::new(),
             params: PoolParams { core, max, queue_cap },
             closed: AtomicBool::new(false),
+            lifecycle: StdMutex::new(()),
         }
     }
 
@@ -158,6 +172,10 @@ impl GeodataLoadPool {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    fn lock_lifecycle(&self) -> StdMutexGuard<'_, ()> {
+        self.lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 取池体（首次调用才组装 ⇒ 首次组装才 spawn worker 线程）。
@@ -185,13 +203,15 @@ impl GeodataLoadPool {
     }
 
     /// 提交一个加载任务（worker 内借缓冲 → 跑 → RAII 还）。
-    /// 返回 `Err(RejectedTask)` = 提交侧拒绝（队列满/shutdown），任务原样退还，
+    /// 返回 `Err(SubmitError)` = 池已关闭（GH #722，未建池也不得再建）或
+    /// 提交侧拒绝（队列满/worker 创建失败，任务随 `Rejected` 原样退还），
     /// 不 panic。
-    pub fn submit(
-        &self,
-        f: impl FnOnce(&mut Vec<u8>) + Send + 'static,
-    ) -> Result<(), RejectedTask> {
-        self.pool().submit(f)
+    pub fn submit(&self, f: impl FnOnce(&mut Vec<u8>) + Send + 'static) -> Result<(), SubmitError> {
+        let _lifecycle = self.lock_lifecycle();
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(SubmitError::Closed);
+        }
+        self.pool().submit(f).map_err(SubmitError::Rejected)
     }
 
     /// 线程池管理面（resize / metrics / shutdown+join / 审计订阅）。
@@ -210,10 +230,19 @@ impl GeodataLoadPool {
 
     /// 停机面：停止接收新任务 → 排空已入队任务 → 等 worker 退役
     /// （契约坑约束 5：后台任务必托管）。幂等。未建池 ⇒ 空操作（零线程）。
+    ///
+    /// GH #722：置闸与「首次建池 + 提交」同锁线性化——close 返回后
+    /// [`Self::submit`] 恒得 [`SubmitError::Closed`]，且不会再为本池起线程。
+    /// 锁只护置闸/shutdown 信号（非阻塞），join 在锁外等待。
     pub fn shutdown_join(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        {
+            let _lifecycle = self.lock_lifecycle();
+            self.closed.store(true, Ordering::SeqCst);
+            if let Some(p) = self.pool.get() {
+                p.threads().shutdown();
+            }
+        }
         if let Some(p) = self.pool.get() {
-            p.threads().shutdown();
             p.threads().join();
         }
     }
@@ -256,7 +285,13 @@ impl GeodataLoadPool {
             });
             match submitted {
                 Ok(()) => queued += 1,
-                Err(rejected) => {
+                Err(SubmitError::Closed) => {
+                    inline.push((
+                        idx,
+                        Err(LoaderError::PoolUnavailable { message: "pool closed".into() }),
+                    ));
+                },
+                Err(SubmitError::Rejected(rejected)) => {
                     // GH #722：queue-full 策略拒绝才 CallerRuns 内联；shutdown 后
                     // 或 worker 创建失败必须显式报错，绝不内联执行。
                     if self.is_closed() || matches!(rejected.cause(), RejectCause::SpawnFailed(_)) {
@@ -395,7 +430,15 @@ pub fn download_assets_parallel(
         });
         match submitted {
             Ok(()) => queued += 1,
-            Err(rejected) => {
+            Err(SubmitError::Closed) => {
+                inline.push((
+                    idx,
+                    Err(GeodataError::Other(
+                        format!("asset[{idx}] {:?}: pool unavailable: closed", asset.file).into(),
+                    )),
+                ));
+            },
+            Err(SubmitError::Rejected(rejected)) => {
                 if pool.is_closed() || matches!(rejected.cause(), RejectCause::SpawnFailed(_)) {
                     inline.push((
                         idx,
@@ -554,15 +597,16 @@ mod tests {
     /// 线程纯空转（线程栈 + 调度开销）。修复后：首次 submit 才建池。
     #[test]
     fn pool_spawns_no_threads_until_first_submit() {
-        let pool = GeodataLoadPool::new(2, 2, 8);
+        let idle = GeodataLoadPool::new(2, 2, 8);
         // 未提交 ⇒ 池未建 ⇒ 零线程、零缓冲池。
-        assert!(pool.threads().is_none(), "构造池不得起线程（未提交即未建池）");
-        assert!(pool.buffer_pool().is_none(), "构造池不得分配缓冲池");
+        assert!(idle.threads().is_none(), "构造池不得起线程（未提交即未建池）");
+        assert!(idle.buffer_pool().is_none(), "构造池不得分配缓冲池");
         // 停机面在未建池时为空操作（不得 panic，也不得顺带把池建起来）。
-        pool.shutdown_join();
-        assert!(pool.threads().is_none(), "shutdown_join 不得建池");
+        idle.shutdown_join();
+        assert!(idle.threads().is_none(), "shutdown_join 不得建池");
 
         // 首次提交 ⇒ 建池 ⇒ worker 按需拉起（消费方真用时才付线程代价）。
+        let pool = GeodataLoadPool::new(2, 2, 8);
         pool.submit(|_buf| {}).expect("首次提交必须被受理");
         let threads = pool.threads().expect("首次提交后池必须已建");
         assert!(threads.metrics().workers >= 1, "首次提交后必须有 worker 在跑");
@@ -762,7 +806,10 @@ mod tests {
                 let _ = done_tx.send("refunded-inline");
             })
             .expect_err("queue_cap=1 + busy worker must reject");
-        let recovered = rejected.into_task();
+        let recovered = match rejected {
+            SubmitError::Rejected(task) => task.into_task(),
+            SubmitError::Closed => panic!("pool must not be closed here"),
+        };
 
         drop(ack_tx);
         pool.shutdown_join();
@@ -909,6 +956,53 @@ mod tests {
         }
         pool.shutdown_join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GH #414：多个失败按 asset 输入序返回首个错误（与完成顺序无关）。
+    #[test]
+    fn download_assets_parallel_returns_first_error_in_input_order() {
+        let dir = unique_dir("dl-first-err");
+        let pool = GeodataLoadPool::new(2, 2, 8);
+        let dl: Arc<dyn AssetDownloader> = Arc::new(CountingDownloader { root: dir.clone() });
+        let assets = vec![
+            GeodataAsset { url: "u0".into(), file: "ok0.dat".into() },
+            GeodataAsset { url: "boom-first".into(), file: "first-bad.dat".into() },
+            GeodataAsset { url: "boom-second".into(), file: "second-bad.dat".into() },
+        ];
+        let err = download_assets_parallel(&pool, dl, &assets).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("first-bad.dat"), "must return input-first error: {msg}");
+        assert!(!msg.contains("second-bad.dat"), "must not return later error: {msg}");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "staged temps leaked: {leftovers:?}");
+        pool.shutdown_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GH #722：close 后（即便从未建池）submit 拒绝且不得再起线程；
+    /// load_parallel 同样逐项显式失败。
+    #[test]
+    fn closed_pool_rejects_submit_without_building_workers() {
+        let pool = GeodataLoadPool::new(2, 2, 8);
+        pool.shutdown_join();
+        assert!(pool.threads().is_none(), "close before first submit must not build pool");
+        assert!(matches!(pool.submit(|_| {}), Err(SubmitError::Closed)));
+        assert!(pool.threads().is_none(), "rejected submit after close must not build pool");
+
+        let reqs =
+            vec![LoadRequest { kind: LoadKind::Ip, file: "geoip.dat".into(), code: "CN".into() }];
+        let results = pool.load_parallel(Path::new("."), &reqs);
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(&results[0], Err(LoaderError::PoolUnavailable { message }) if message.contains("closed")),
+            "{:?}",
+            results[0]
+        );
+        assert!(pool.threads().is_none(), "closed load_parallel must not build pool");
     }
 
     /// 测试下载器：写 url 内容到 temp；url 含 "boom" 则失败。
