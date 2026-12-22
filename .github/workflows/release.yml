@@ -227,6 +227,9 @@ jobs:
       - name: Hermetic interop smoke (built artifact, rust-only, local upstream)
         if: matrix.target != 'x86_64-apple-darwin'
         shell: bash
+        env:
+          # Windows runner 的 Python stdio 默认 cp1252，脚本里的中文 print 会 UnicodeEncodeError
+          PYTHONUTF8: "1"
         run: |
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
