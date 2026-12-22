@@ -228,7 +228,7 @@ fn bounded_submit_overflow_returns_rejected_task_without_panic() {
     started_rx.recv_timeout(Duration::from_secs(5)).expect("worker claimed blocker");
 
     let mut rejected = 0;
-    let mut recovered: Vec<skeleton_infra::pool::RejectedTask> = Vec::new();
+    let mut recovered: Vec<xray_app_geodata::SubmitError> = Vec::new();
     for req in &reqs {
         let req = req.clone();
         match pool.submit(move |buf: &mut Vec<u8>| {
@@ -248,7 +248,10 @@ fn bounded_submit_overflow_returns_rejected_task_without_panic() {
     pool.shutdown_join();
     // 排空期间被排队的任务正常完成；退还任务由调用方处置（此处取回即弃）
     for task in recovered {
-        drop(task.into_task());
+        match task {
+            xray_app_geodata::SubmitError::Rejected(rejected) => drop(rejected.into_task()),
+            xray_app_geodata::SubmitError::Closed => panic!("pool was open during overflow test"),
+        }
     }
     assert_eq!(pool.buffer_pool().expect("已提交任务 ⇒ 池已建").metrics().degraded, 0);
     let _ = std::fs::remove_dir_all(&dir);

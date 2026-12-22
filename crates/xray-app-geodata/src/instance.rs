@@ -291,6 +291,28 @@ mod tests {
         assert!(!inst.is_running());
     }
 
+    /// GH #404：schedule 注册失败后实例仍未运行，close 必须安全幂等。
+    #[test]
+    fn instance_close_after_failed_schedule_is_safe() {
+        struct FailingScheduler;
+        impl Scheduler for FailingScheduler {
+            fn schedule(
+                &self,
+                _cron: &str,
+                _cb: Box<dyn Fn() + Send + Sync>,
+            ) -> Result<ScheduleHandle, GeodataError> {
+                Err(GeodataError::ScheduleFailed("boom".into()))
+            }
+        }
+        let cfg = GeodataConfig { cron: "* * * * *".into(), ..Default::default() };
+        let inst = GeodataInstance::new(cfg);
+        let err = inst.start_with_callback(&FailingScheduler, Box::new(|| {})).unwrap_err();
+        assert!(matches!(err, GeodataError::ScheduleFailed(_)), "got {err:?}");
+        assert!(!inst.is_running());
+        inst.close().expect("close after failed schedule must be safe");
+        inst.close().expect("repeated close stays idempotent");
+    }
+
     #[test]
     fn instance_restart_after_close() {
         let cfg = GeodataConfig { cron: "*".into(), ..Default::default() };
