@@ -1522,7 +1522,7 @@ mod proc_linux {
     /// 读 `/proc/<pid>/exe`（exe 路径）；进程名 = exe basename（Go 同语义）。
     /// exe 链接不可读（权限/退出竞态）时才回退 comm——维持既有可用性，
     /// 可读时不再拿可变的 comm 名（GH #19 / o6mit）。
-    fn read_process_info(pid: u32) -> Option<ProcessInfo> {
+    pub(super) fn read_process_info(pid: u32) -> Option<ProcessInfo> {
         let exe_path = fs::read_link(format!("/proc/{pid}/exe"))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -2486,6 +2486,71 @@ mod tests {
         assert_eq!(proc_parse::proc_name_from_exe(""), "");
         // 空串时 Go 侧 nameSplit 取最后一段也为空；read_process_info 的
         // comm 回退由 read_process_info 自己处理（Linux-only，不在本测试面）。
+    }
+
+    /// GH #19：Linux 进程名与路由匹配取 `/proc/<pid>/exe` 的 basename，而非可被
+    /// 改写/15 字节截断的 `/proc/<pid>/comm`。子进程把 comm 改到 15 字节上限后，
+    /// 以 exe basename 的规则必须命中、以 comm 的规则不得命中。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_process_name_uses_exe_basename_not_mutable_comm() {
+        use std::{io::BufRead, process::Stdio};
+
+        const CHILD_ENV: &str = "XRAY_ROUTER_LINUX_COMM_E2E_CHILD";
+        // 子进程 libtest 过滤器用短名（不带 --exact：--exact 需完整模块路径）。
+        const TEST_NAME: &str = "test_linux_process_name_uses_exe_basename_not_mutable_comm";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // 15 字节 = TASK_COMM_LEN-1 上限，与测试二进制 exe basename 不同。
+            std::fs::write("/proc/self/comm", b"worker-comm-123").expect("write /proc/self/comm");
+            let comm = std::fs::read_to_string("/proc/self/comm").expect("read comm");
+            let ready = format!("COMM_READY={}\n", comm.trim_end());
+            std::io::Write::write_all(&mut std::io::stdout(), ready.as_bytes())
+                .expect("write ready line");
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            return;
+        }
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut child = ChildGuard(
+            std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                .args([TEST_NAME, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn child test process"),
+        );
+        let mut lines =
+            std::io::BufReader::new(child.0.stdout.take().expect("child stdout")).lines();
+        let comm = loop {
+            let line = lines.next().expect("child ready line").expect("read line");
+            if let Some(rest) = line.strip_prefix("COMM_READY=") {
+                break rest.to_string();
+            }
+        };
+        let pid = child.0.id();
+        let exe_path = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .expect("readlink child exe")
+            .to_string_lossy()
+            .into_owned();
+        let expected = proc_parse::proc_name_from_exe(&exe_path);
+        let info = proc_linux::read_process_info(pid).expect("read child process info");
+        assert_eq!(info.pid, pid);
+        assert_eq!(info.name, expected, "进程名必须取 exe basename（GH #19）");
+        assert_ne!(info.name, comm, "不得使用可变的 comm 作为匹配名");
+        assert_eq!(info.exe_path, exe_path);
+        assert_eq!(comm.len(), 15, "comm 应处于 15 字节截断上限: {comm:?}");
+
+        let by_exe = ProcessNameMatcherCondition::new(vec![expected.clone()]);
+        assert!(by_exe.matches_info(&info), "exe basename rule must match");
+        let by_comm = ProcessNameMatcherCondition::new(vec![comm.clone()]);
+        assert!(!by_comm.matches_info(&info), "comm must not satisfy process name rule");
     }
 
     #[test]

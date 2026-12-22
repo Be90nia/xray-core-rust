@@ -520,6 +520,8 @@ const DEFAULT_ROTATION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 统一文件打开助手（GH #371）：所有创建/预检/重开/轮转路径共用；Unix 新建
 /// 文件 mode 0600（受 umask 只能更严），已存在文件权限原样保留。
+/// Windows 不设 POSIX mode 位（不假装 0600 可生效）：新建文件继承目录 ACL，
+/// 已有文件 ACL/权限同样不主动改写。
 fn open_log_file(path: &str) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
@@ -1926,6 +1928,38 @@ mod tests {
         assert!(format!("{err}").contains("boom"), "{err}");
         assert!(!inst.is_active());
         assert_eq!(drops.load(Relaxed), 1, "first candidate handler must be dropped");
+    }
+
+    /// GH #370：Console/None/File 的 creator Err 一律上抛（不再仅 File 上抛、
+    /// 非 File 降级 warn 后继续启动）。
+    #[test]
+    fn instance_start_propagates_creator_error_for_console_none_and_file() {
+        struct FailingCreator;
+        impl HandlerCreator for FailingCreator {
+            fn create(
+                &self,
+                _log_type: LogType,
+                _options: &HandlerCreatorOptions,
+            ) -> Result<Option<Arc<dyn LogHandler>>, LogError> {
+                Err(LogError::HandlerCreate("custom creator failure".into()))
+            }
+        }
+
+        for log_type in [LogType::Console, LogType::None, LogType::File] {
+            let registry = HandlerCreatorRegistry::new();
+            registry.register(log_type, Arc::new(FailingCreator)).unwrap();
+            if log_type != LogType::None {
+                registry.register(LogType::None, Arc::new(NoneHandlerCreator)).unwrap();
+            }
+            let cfg = LogConfig { error_log_type: log_type, ..LogConfig::default() };
+            let inst = LogInstance::new(cfg).unwrap();
+            let err = inst.start(&registry).expect_err("creator error must propagate");
+            assert!(
+                matches!(&err, LogError::HandlerCreate(msg) if msg == "custom creator failure"),
+                "log_type={log_type:?}: {err}"
+            );
+            assert!(!inst.is_active(), "log_type={log_type:?}: failed start must stay inactive");
+        }
     }
 
     #[test]
