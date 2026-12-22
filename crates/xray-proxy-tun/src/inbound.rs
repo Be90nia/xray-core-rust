@@ -899,7 +899,7 @@ static UDP_SESSION_LIMIT_REJECTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// TUN 写回失败丢弃计数（进程级累计，GH #154：写回失败不再静默）。
 static TX_WRITEBACK_FAILED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// TUN 写回连续整轮失败上限（GH #154）：达顶判定设备不可写，driver 退出按失败收尾。
+/// TUN 写回连续整轮失败阈值（GH #154）：连续达此轮数判定设备不可写，driver 退出按失败收尾。
 const TX_WRITEBACK_FAILURE_LIMIT: u32 = 20;
 
 /// 单轮 TUN TX 写回结果（GH #154）：sent/failed 均为包数；失败批次不重放已发条目。
@@ -3223,8 +3223,8 @@ mod tests {
         assert_capacity_restored_exactly_once(&netstack).await;
     }
 
-    /// 路径 4·任务取消（TUN 关闭：托管账本归零 ⇒ 全组 abort）：relay future 被 Drop，
-    /// 许可随之归还——取消不经过 `finish()`，靠 RAII 兜底。
+    /// 路径 4·任务取消（TUN 关闭：托管账本归零后 udf FxScope 取消在途 relay task）：
+    /// relay future 被丢弃，RAII 守卫随之归还许可——取消不经过 `finish()`。
     #[tokio::test]
     async fn established_permit_released_when_relay_task_is_cancelled() {
         let netstack = admission_netstack();
