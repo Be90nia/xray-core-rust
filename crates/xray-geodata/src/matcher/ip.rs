@@ -1663,6 +1663,39 @@ mod tests {
         assert!(!matcher.match_ip("8.8.8.8".parse().unwrap()), "资产外 IP 不得命中");
     }
 
+    /// GH #430：IPSetFactory 弱缓存按 store 周期清扫死条目（不依赖 reload）；
+    /// live 条目保留且共享同一 `Arc`。
+    #[test]
+    fn ip_factory_weak_cache_bounded_and_live_shared() {
+        let dir = tmp_dir("geoip_weak_prune");
+        let entries: Vec<(String, Vec<Cidr>)> = (0..100)
+            .map(|i| (format!("C{i:03}"), vec![Cidr::new(vec![10, i as u8, 0, 0], 16)]))
+            .collect();
+        let refs: Vec<(&str, Vec<Cidr>)> =
+            entries.iter().map(|(code, cidrs)| (code.as_str(), cidrs.clone())).collect();
+        write_geoip_dat(&dir, &refs);
+
+        let factory = IPSetFactory::new(dir.clone());
+        let live =
+            factory.get_or_create_from_geoip_rules(&[geoip_group_rule("", "C000", false)]).unwrap();
+        for i in 1..100 {
+            let matcher = factory
+                .get_or_create_from_geoip_rules(&[geoip_group_rule("", &format!("C{i:03}"), false)])
+                .unwrap();
+            drop(matcher);
+        }
+        assert!(
+            factory.cache.len() <= crate::weak_cache::PRUNE_INTERVAL as usize + 2,
+            "ipset cache raw len={} not bounded",
+            factory.cache.len()
+        );
+        assert!(factory.cache.live_len() >= 1, "live IPSet entry kept");
+        let again =
+            factory.get_or_create_from_geoip_rules(&[geoip_group_rule("", "C000", false)]).unwrap();
+        assert!(Arc::ptr_eq(&live, &again), "live IPSet stays shared/upgradeable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// GH #671 判别门：并发同 key 未命中只构建一次，所有调用者共享同一 `Arc`。
     ///
     /// 修复前每个调用者各自缓存 MISS ⇒ 各构建一份（`build_count` > 1、指针各异）；

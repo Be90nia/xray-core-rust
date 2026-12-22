@@ -166,10 +166,25 @@ pub fn get_geodata_asset_location(file: &str) -> PathBuf {
     base.join(file)
 }
 
-/// 解析 geodata 文件路径：注入的自定义目录原样使用；默认资产目录
-/// （`get_asset_dir()`）走按文件回退解析（GH #419）。
+/// 目录是否属于平台 geodata 候选目录（env/exe 目录 + 共享目录；见
+/// [`geodata_candidate_dirs`]）。
+///
+/// GH #419：判定只看候选目录本身，**不看当前有哪些 `.dat` 存在**——
+/// `get_asset_dir()` 会因文件下载/删除而漂移，用它比较会让同一默认
+/// loader 在不同时刻走不同分支（先按目录、下载后又按目录拼接），写盘
+/// 目录与随后读取目录不一致。
+fn is_geodata_candidate_dir(dir: &std::path::Path) -> bool {
+    geodata_candidate_dirs().iter().any(|d| d == dir)
+}
+
+/// 解析 geodata 文件路径：注入的自定义目录原样使用；平台候选目录
+/// （`get_asset_dir()` 的取值恒属候选集）走按文件回退解析（GH #419）。
 pub fn resolve_geodata_file(datadir: &std::path::Path, file: &str) -> PathBuf {
-    if datadir == get_asset_dir() { get_geodata_asset_location(file) } else { datadir.join(file) }
+    if is_geodata_candidate_dir(datadir) {
+        get_geodata_asset_location(file)
+    } else {
+        datadir.join(file)
+    }
 }
 
 /// 首个含 geodata 文件的候选目录（探测顺序即优先级）。
@@ -371,6 +386,23 @@ mod tests {
         let custom = root.join("custom");
         std::fs::create_dir_all(&custom).unwrap();
         assert_eq!(resolve_geodata_file(&custom, "geosite.dat"), custom.join("geosite.dat"));
+        assert!(!is_geodata_candidate_dir(&custom));
+
+        // GH #419 稳定性：候选目录（env/exe）即使此刻没有任何 .dat，也保持按文件
+        // 解析（旧实现 `datadir == get_asset_dir()` 会因父/共享目录出现文件而漂移）。
+        #[cfg(windows)]
+        {
+            let empty = root.join("empty");
+            std::fs::create_dir_all(&empty).unwrap();
+            // SAFETY: 持 env 锁
+            unsafe { std::env::set_var(ALT, empty.to_str().unwrap()) };
+            assert_eq!(get_asset_dir(), root, "parent has geosite.dat → get_asset_dir drifts");
+            assert_eq!(
+                resolve_geodata_file(&empty, "geosite.dat"),
+                root.join("geosite.dat"),
+                "candidate dir must resolve per file even when get_asset_dir() drifted"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

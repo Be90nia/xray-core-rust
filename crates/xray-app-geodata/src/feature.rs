@@ -488,4 +488,57 @@ mod tests {
         feature.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// GH #722：close 先于任何更新时不得建池（零线程）；关闭后回调再触发
+    /// 也拿不到池（submit 拒绝），零下载/零 reload/零 temp 残留。
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "测试 unique_dir 取时保持原语义（测试断言不得改语义）"
+    )]
+    fn close_before_update_keeps_pool_unbuilt_and_rejects_late_callback() {
+        let dir = std::env::temp_dir().join(format!(
+            "xray-geodata-feature-close-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scheduler: Arc<CallbackCapturingScheduler> = CallbackCapturingScheduler::new();
+        let reload_count = Arc::new(AtomicUsize::new(0));
+        let downloader: Arc<dyn AssetDownloader> = Arc::new(DummyDownloader);
+        let reloader: Arc<dyn GeodataReloader> =
+            Arc::new(CountingReloader(Arc::clone(&reload_count)));
+        let feature = GeodataFeature::new(
+            GeodataConfig {
+                cron: "* * * * *".into(),
+                assets: vec![crate::config::GeodataAsset {
+                    url: "https://example.com/a.dat".into(),
+                    file: "a.dat".into(),
+                }],
+                outbound: String::new(),
+            },
+            scheduler.clone() as Arc<dyn Scheduler>,
+            downloader,
+            reloader,
+        );
+        feature.start().expect("start");
+        let cb = scheduler.captured.lock().take().expect("callback captured");
+        feature.close().expect("close before first update");
+        assert!(feature.load_pool().is_closed(), "close must gate the pool");
+        assert!(
+            feature.load_pool().threads().is_none(),
+            "close with no updates must not build pool"
+        );
+
+        cb();
+        assert_eq!(reload_count.load(Ordering::SeqCst), 0, "closed update must not reload");
+        assert!(feature.load_pool().submit(|_| {}).is_err(), "closed pool must reject submissions");
+        assert!(
+            feature.load_pool().threads().is_none(),
+            "rejected post-close submit must not build pool"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
+        assert!(leftovers.is_empty(), "post-close update must leave no files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

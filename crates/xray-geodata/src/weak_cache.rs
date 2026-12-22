@@ -32,7 +32,7 @@ use parking_lot::Mutex;
 /// GH #430：每 N 次 store 做一次整表 retain 清扫（分摊 O(1)/insert；避免
 /// 每次 lookup/insert 全表扫描，也让仅靠 insert 的正常 matcher rebuild 就能
 /// 回收已 drop 的弱条目，不必等 geodata 全量 reload）。
-const PRUNE_INTERVAL: u64 = 16;
+pub(crate) const PRUNE_INTERVAL: u64 = 16;
 
 /// 弱引用缓存。
 ///

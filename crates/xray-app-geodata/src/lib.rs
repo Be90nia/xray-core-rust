@@ -38,5 +38,7 @@ pub use downloader::{
 pub use error::{GeodataError, at_error, at_warning};
 pub use feature::GeodataFeature;
 pub use instance::{GeodataInstance, NoopScheduler, ScheduleHandle, Scheduler};
-pub use loader::{GeodataLoadPool, LoadKind, LoadRequest, LoadedEntry, download_assets_parallel};
+pub use loader::{
+    GeodataLoadPool, LoadKind, LoadRequest, LoadedEntry, SubmitError, download_assets_parallel,
+};
 pub use scheduler::CronScheduler;

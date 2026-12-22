@@ -1454,6 +1454,12 @@ fn parse_syn_dst_from_tcp_header(tcp: &[u8], dst_addr: IpAddress) -> Option<IpEn
     if tcp.len() < 20 {
         return None;
     }
+    // GH #146：与 smoltcp `Repr::parse` 同口径校验 data offset——< 5 或超段长
+    // 的畸形 SYN 不得分配惰性 listen（否则被 smoltcp 拒后仍占表直到老化）。
+    let data_offset = usize::from(tcp[12] >> 4) * 4;
+    if data_offset < 20 || data_offset > tcp.len() {
+        return None;
+    }
     // flags 字节（低 9 位标志中的低 8 位在此）：bit0=FIN bit1=SYN bit2=RST bit4=ACK
     let flags = tcp[13];
     // GH #146：只认纯 SYN——RST/FIN/ACK 置位的段不得分配惰性 listen
@@ -2864,9 +2870,36 @@ mod tests {
         assert!(parse_tcp_syn_dst(&rst).is_none(), "SYN+RST");
         let fin = make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 2, 3, 4], 443, 1000, 0, 0x03);
         assert!(parse_tcp_syn_dst(&fin).is_none(), "SYN+FIN");
-        // 纯 SYN 仍放行
+        // data offset < 5（malformed）与超段长同样拒，且不得占监听表。
+        let mut bad_offset =
+            make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 2, 3, 4], 443, 1000, 0, 0x02);
+        bad_offset[20 + 12] = 4 << 4;
+        assert!(parse_tcp_syn_dst(&bad_offset).is_none(), "data offset < 5");
+        let mut past_end =
+            make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 2, 3, 4], 443, 1000, 0, 0x02);
+        past_end[20 + 12] = 6 << 4;
+        assert!(parse_tcp_syn_dst(&past_end).is_none(), "data offset past segment");
+        // 纯 SYN（含合法 options，data offset 6 且段长足够）仍放行
         let syn = make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 2, 3, 4], 443, 1000, 0, 0x02);
         assert!(parse_tcp_syn_dst(&syn).is_some());
+        let mut with_opts =
+            make_ipv4_tcp_packet([10, 0, 0, 2], 40000, [1, 2, 3, 4], 443, 1000, 0, 0x02);
+        with_opts[2..4].copy_from_slice(&44u16.to_be_bytes());
+        with_opts.resize(44, 0);
+        with_opts[20 + 12] = 6 << 4;
+        assert!(parse_tcp_syn_dst(&with_opts).is_some(), "valid SYN options");
+        // 畸形 SYN 不增长 listen 缓存/socket 计数。
+        let mut stack = make_stack();
+        let before = stack.socket_count();
+        assert!(
+            stack
+                .ensure_tcp_listen(IpEndpoint::new(
+                    IpAddress::Ipv4(Ipv4Address::new(1, 2, 3, 4)),
+                    0
+                ))
+                .is_err()
+        );
+        assert_eq!(stack.socket_count(), before, "rejected setup must roll back");
     }
 
     // ===== GH #135：listen 失败摘除刚分配的 socket =====
@@ -2875,11 +2908,16 @@ mod tests {
     fn failed_listen_removes_newly_allocated_socket() {
         let mut stack = make_stack();
         let before = stack.socket_count();
-        // port 0：smoltcp listen 拒绝（Unaddressable）
-        let err = stack
-            .ensure_tcp_listen(IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(1, 2, 3, 4)), 0));
-        assert!(err.is_err(), "port 0 listen 必须被拒");
-        assert_eq!(stack.socket_count(), before, "失败分配的 socket 必须被摘除");
+        // port 0：smoltcp listen 拒绝（Unaddressable）；重复失败必须有界（不得每次泄漏）
+        for _ in 0..16 {
+            let err = stack.ensure_tcp_listen(IpEndpoint::new(
+                IpAddress::Ipv4(Ipv4Address::new(1, 2, 3, 4)),
+                0,
+            ));
+            assert!(err.is_err(), "port 0 listen 必须被拒");
+            assert_eq!(stack.socket_count(), before, "失败分配的 socket 必须被摘除");
+            assert!(stack.tcp_listens.is_empty(), "失败条目不得进缓存");
+        }
     }
 
     // ===== GH #144：IPv6 扩展头遍历 =====
@@ -2911,6 +2949,17 @@ mod tests {
         let dst = parse_tcp_syn_dst(&pkt).expect("带扩展头的 SYN 必须注册惰性 listen");
         assert_eq!(dst.addr, IpAddress::Ipv6(d6));
         assert_eq!(dst.port, 8080);
+
+        // Destination Options(60) + TCP SYN 同走遍历。
+        let mut dst_opts = make_ipv6_syn_hopbyhop(s6, d6, 8081);
+        dst_opts[6] = 60;
+        let dst = parse_tcp_syn_dst(&dst_opts).expect("Destination Options + SYN");
+        assert_eq!(dst.port, 8081);
+
+        // Fragment(44) 不穿透：SYN 带分片头不得当 TCP 注册，也不得 panic。
+        let mut frag = make_ipv6_syn_hopbyhop(s6, d6, 8082);
+        frag[6] = 44;
+        assert!(parse_tcp_syn_dst(&frag).is_none(), "fragment 头不得当 TCP 解析");
     }
 
     // ===== GH #151：目的端口 0 数据报保留 =====
