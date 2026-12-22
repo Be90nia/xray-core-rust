@@ -64,10 +64,10 @@ impl Cmd {
             .info(format!("tun sysroute exec program={} args={:?}", self.program, self.args));
         if self.program.eq_ignore_ascii_case("netsh") {
             let output = Command::new(&self.program).args(&self.args).output()?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let combined = stdout.trim_end().to_string() + stderr.trim_end();
-            if !output.status.success() || !combined.trim().is_empty() {
+            if netsh_reports_failure(output.status.success(), &output.stdout, &output.stderr) {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let combined = stdout.trim_end().to_string() + stderr.trim_end();
                 crate::TUN_LOG.error(format!(
                     "tun sysroute command failed program={} args={:?} status={} output={combined:?}",
                     self.program,
@@ -97,6 +97,17 @@ impl Cmd {
         }
         Ok(())
     }
+}
+
+/// GH #188：netsh 关闭语义判定——非零退出或任意 stdout/stderr（去空白后）都算失败
+/// （Go `runNetsh`：netsh 语法错等只写输出而 exit code 仍为 0）。
+fn netsh_reports_failure(status_success: bool, stdout: &[u8], stderr: &[u8]) -> bool {
+    if !status_success {
+        return true;
+    }
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    !(stdout.trim().is_empty() && stderr.trim().is_empty())
 }
 
 impl fmt::Display for Cmd {
@@ -653,6 +664,22 @@ mod tests {
         let err = TwoBadRollbacks.rollback_exec(&route_plan()).unwrap_err().to_string();
         assert!(err.contains("xray-sysrollback-missing-rb-a"), "{err}");
         assert!(err.contains("xray-sysrollback-missing-rb-b"), "首错后必须继续：{err}");
+    }
+
+    /// GH #188：netsh「exit code 0 + 错误输出」必须判失败；成功静默操作判成功。
+    #[test]
+    fn netsh_exit_zero_with_output_counts_as_failure() {
+        assert!(
+            netsh_reports_failure(true, b"Invalid argument/option - 'bad'\r\n", b""),
+            "exit 0 + stdout 错误输出必须判失败"
+        );
+        assert!(
+            netsh_reports_failure(true, b"", b"The following command was not found\r\n"),
+            "exit 0 + stderr 错误输出必须判失败"
+        );
+        assert!(netsh_reports_failure(false, b"", b""), "非零退出判失败");
+        assert!(!netsh_reports_failure(true, b"", b""), "成功静默操作判成功");
+        assert!(!netsh_reports_failure(true, b"  \r\n", b" \n"), "纯空白输出不算错误");
     }
 
     /// GH #174：Linux 路由按目标族选 `-4`/`-6` 表，apply/rollback 同函数渲染。
