@@ -56,8 +56,12 @@ const DRIVE_MAX_BACKOFF: Duration = Duration::from_secs(8);
 /// 单对象响应上限（Go `params.go maxSegmentBytes`；params.rs 同值私有，本地
 /// 常量避免跨模块扩公开面）。
 const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
-/// 非 2xx 响应体上限（Go `64 << 10` = 64KiB；错误 XML 足够）。
+/// 非 2xx 响应体上限（Go `adapterMaxErrorBody` = 64KiB；错误 XML 足够）。
 const ERROR_BODY_LIMIT: usize = 64 << 10;
+/// 列表响应体上限（Go `adapterMaxListResponse` = 32MiB，c932fd8f）。
+const ADAPTER_MAX_LIST_RESPONSE: usize = 32 << 20;
+/// 非对象/列表 2xx 响应体上限（Go `adapterMaxMetadataBody` = 1MiB，c932fd8f）。
+const ADAPTER_MAX_METADATA_BODY: usize = 1 << 20;
 /// 对象 key 字节上限（Go `objectKey`）。
 const S3_KEY_MAX_BYTES: usize = 1024;
 /// `Content-Type`（Go `http.MethodPut` 分支固定值）。
@@ -737,6 +741,10 @@ impl S3Storage {
                 };
             },
         };
+        let is_get = method == Method::GET;
+        // Go `query.Get("list-type") != ""`：列表请求的响应上限独立（32MiB）。
+        let is_list = query.split('&').any(|part| part.starts_with("list-type="));
+
         let content_type = if method == Method::PUT { PUT_CONTENT_TYPE } else { "" };
         let mut headers = sign_request(
             method.as_str(),
@@ -760,7 +768,11 @@ impl S3Storage {
             Err(e) => AttemptOutcome { status: 0, payload: bytes::Bytes::new(), err: Some(e) },
             Ok((status, payload)) => {
                 let limit = if (200..300).contains(&status.as_u16()) {
-                    MAX_SEGMENT_BYTES
+                    if is_get {
+                        if is_list { ADAPTER_MAX_LIST_RESPONSE } else { MAX_SEGMENT_BYTES }
+                    } else {
+                        ADAPTER_MAX_METADATA_BODY
+                    }
                 } else {
                     ERROR_BODY_LIMIT
                 };

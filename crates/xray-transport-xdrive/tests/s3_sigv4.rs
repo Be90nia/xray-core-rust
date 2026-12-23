@@ -317,6 +317,18 @@ async fn delete_recursive_rejects_outside_prefix() {
     assert_eq!(state.lock().await.requests.len(), 1, "越界即拒，不得发出任何 DELETE");
 }
 
+/// c932fd8f `adapterMaxMetadataBody`：非 GET 2xx 响应 > 1MiB ⇒ 拒（旧口径按
+/// 16MiB 段上限放行）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn put_rejects_oversize_success_body() {
+    let body = "x".repeat((1 << 20) + 1);
+    let (state, port) = start_mock(vec![Step::at(StatusCode::OK, body)]).await;
+    let storage = new_storage(&s3_settings(port, true, "examplebucket"));
+    let err = storage.put("big", b"data").await.unwrap_err();
+    assert!(err.to_string().contains("exceeds size limit"), "{err}");
+    assert_eq!(state.lock().await.requests.len(), 1, "oversize response must not be retried");
+}
+
 /// 429 → 重试且重签：首响应压到下一整秒界，第二次 attempt 的 x-amz-date 必
 /// 跨秒 ⇒ Authorization 必不同。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

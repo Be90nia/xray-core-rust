@@ -109,11 +109,13 @@ impl Conn {
         read_prefix: &str,
         params: &Params,
         label: &str,
+        discard: bool,
         on_close: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let tasks = SessionTasks::new(label);
         let writer = WalWriter::new(Arc::clone(&storage), write_prefix, params, tasks.clone());
-        let reader = WalReader::new(Arc::clone(&storage), read_prefix, params, tasks.clone());
+        let reader =
+            WalReader::new(Arc::clone(&storage), read_prefix, params, tasks.clone(), discard);
         Self {
             pipe: ConnPipe::Wal { writer, reader },
             storage,
@@ -440,6 +442,7 @@ mod tests {
             "streams/t1/s2c",
             &params,
             "xdrive-test-close1",
+            false,
             None,
         );
         conn.write_all(b"hello").await.unwrap();
@@ -468,6 +471,7 @@ mod tests {
             "streams/t2/s2c",
             &params,
             "xdrive-test-close2",
+            false,
             None,
         );
         conn.write_all(b"hello").await.unwrap();
@@ -492,6 +496,7 @@ mod tests {
             "streams/t3/s2c",
             &params,
             "xdrive-test-close3",
+            false,
             None,
         );
         // 跨多段写入 ⇒ 关闭序要等在飞上传收净，首轮 poll 大概率 Pending。
@@ -527,6 +532,7 @@ mod tests {
             "streams/t1/s2c",
             &params,
             "xdrive-test-writer",
+            false,
             None,
         );
         let mut reader_conn = Conn::new_wal(
@@ -535,6 +541,7 @@ mod tests {
             "streams/t1/c2s",
             &params,
             "xdrive-test-reader",
+            true,
             None,
         );
 

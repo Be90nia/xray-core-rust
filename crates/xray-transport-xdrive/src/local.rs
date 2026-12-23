@@ -45,8 +45,9 @@ impl LocalStorage {
     }
 
     /// 对象名 → 磁盘路径（Go `resolve`）：
-    /// `path.Clean("/"+name)` 根植化（`..` 永不出根）→ 空路径/临时件前缀拒绝 →
-    /// 拼进 root。
+    /// `path.Clean("/"+name)` 根植化（`..` 永不出根）→ `filepath.Localize`
+    /// （Windows 拒 `:`/`\`/设备名，防 `C:` 前缀替换 root）→ 空路径/临时件
+    /// 前缀拒绝 → 拼进 root。
     fn resolve(&self, name: &str) -> io::Result<PathBuf> {
         let clean = clean_rooted(name);
         if clean == "/" {
@@ -55,14 +56,17 @@ impl LocalStorage {
                 format!("invalid object name: {name}"),
             ));
         }
-        let base = clean.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
+        let local = localize(&clean[1..]).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid object name: {name}: {e}"))
+        })?;
+        let base = std::path::Path::new(&local).file_name().and_then(|s| s.to_str()).unwrap_or("");
         if base.starts_with(TEMP_PREFIX) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("reserved object name: {name}"),
             ));
         }
-        Ok(self.root.join(&clean[1..]))
+        Ok(self.root.join(local))
     }
 
     /// 平台分派的文件读（Go `readFile`：Windows 带共享冲突重试，其余直读）。
@@ -77,6 +81,64 @@ impl LocalStorage {
             .await
             .unwrap_or_else(|e| Err(io::Error::other(format!("read task panicked: {e}"))))
     }
+}
+
+/// Go `fs.ValidPath` + `filepath.Localize` 的词法等价面（`resolve` 的路径本地化
+/// 闸，c932fd8f `local.go`）。`clean_rooted` 已消掉 `.`/`..`/空段；这里仍复核
+/// 一遍，并按平台拒非法字节：
+/// - Unix：只拒 NUL；
+/// - Windows：拒 `:`（`C:` 驱动器前缀会让 `PathBuf::join` 整体替换 root）、 `\`（Windows
+///   分隔符，`path.Clean` 看不出来）、NUL 与保留设备名。
+///
+/// 设备名的「带扩展名」分支 Go 走 `RtlIsDosDeviceName_U`（Win11 起 `CON.txt`
+/// 合法）；此处一律按保留名 fail-closed（偏严，拒坏名不静默逃根）。
+fn localize(rel: &str) -> io::Result<String> {
+    if rel.is_empty() || rel.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path"));
+    }
+    localize_platform(rel)
+}
+
+#[cfg(not(windows))]
+fn localize_platform(rel: &str) -> io::Result<String> {
+    if rel.bytes().any(|b| b == 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path"));
+    }
+    Ok(rel.to_string())
+}
+
+#[cfg(windows)]
+fn localize_platform(rel: &str) -> io::Result<String> {
+    if rel.bytes().any(|b| matches!(b, b':' | b'\\' | 0)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path"));
+    }
+    for element in rel.split('/') {
+        if windows_reserved_name(element) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path"));
+        }
+    }
+    Ok(rel.replace('/', "\\"))
+}
+
+#[cfg(windows)]
+fn windows_reserved_name(name: &str) -> bool {
+    let base = name.split([':', '.']).next().unwrap_or("");
+    let base = base.trim_end_matches(' ');
+    let upper = base.to_ascii_uppercase();
+    match upper.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => return true,
+        _ => {},
+    }
+    let bytes = upper.as_bytes();
+    if bytes.len() > 3
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+    {
+        if bytes.len() == 4 {
+            return (b'1'..=b'9').contains(&bytes[3]);
+        }
+        return matches!(&base[3..], "¹" | "²" | "³");
+    }
+    false
 }
 
 /// Go `path.Clean("/" + name)` 的词法移植：折叠重复 `/`、消除 `.`、
@@ -302,6 +364,29 @@ mod tests {
     #[test]
     fn empty_root_is_rejected() {
         assert!(LocalStorage::new("").is_err());
+    }
+
+    #[test]
+    fn resolve_rejects_nul_bytes() {
+        let root = temp_root("nul");
+        let storage = LocalStorage::new(root.to_string_lossy().as_ref()).unwrap();
+        assert!(storage.resolve("a\0b").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// c932fd8f `local.go`：`filepath.Localize` 拒绝 Windows `:`/`\`/保留设备名。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn resolve_rejects_windows_escapes_and_reserved_names() {
+        let root = temp_root("localize-win");
+        let storage = LocalStorage::new(root.to_string_lossy().as_ref()).unwrap();
+        for bad in ["C:/escape", "a\\b", "a:b", "CON", "sub/NUL", "COM1", "LPT9", "CONIN$"] {
+            assert!(storage.resolve(bad).is_err(), "{bad:?} must be rejected");
+            assert!(storage.put(bad, b"x").await.is_err(), "{bad:?} must not write");
+        }
+        storage.put("streams/abc/c2s/000000000.seg", b"ok").await.unwrap();
+        assert!(root.join("streams/abc/c2s/000000000.seg").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

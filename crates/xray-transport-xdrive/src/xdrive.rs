@@ -68,6 +68,41 @@ pub(crate) fn parse_announce(entry: &str) -> Option<(String, i64)> {
     Some((entry[dash + 1..].to_string(), nanos))
 }
 
+/// 会话 ID 成对象名：拒路径分隔、点边界、Windows 保留设备名（Go c932fd8f
+/// `safeSessionID`/`safeNameChars`/`reservedName`）。远端 listing 的条目名
+/// 不可信——未校验的 `..`/`C:` 会进 `session_prefix` 再去删/读。
+#[must_use]
+pub(crate) fn safe_session_id(session: &str) -> bool {
+    safe_name_chars(session) && !reserved_name(session)
+}
+
+fn safe_name_chars(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if bytes[0] == b'.' || bytes[bytes.len() - 1] == b'.' {
+        return false;
+    }
+    bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("");
+    let upper = base.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    if bytes.len() == 4
+        && (b'1'..=b'9').contains(&bytes[3])
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+    {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn session_prefix(session: &str) -> String {
     format!("{STREAMS_DIR}/{session}")
 }
@@ -456,6 +491,7 @@ pub async fn dial(
         &downlink_prefix(&session),
         &params,
         &format!("{PROTOCOL_NAME}-dialer:{session}"),
+        false,
         None,
     )))
 }
@@ -572,9 +608,15 @@ impl Listener {
         for listed in &sessions {
             let entry = listed.name.as_str();
             let Some((session, _)) = parse_announce(entry) else {
-                self.drop_object(&format!("{SESSIONS_DIR}/{entry}")).await;
+                // Go c932fd8f：只清理「整体看起来就是合法会话名」的无效条目。
+                if safe_session_id(entry) {
+                    self.drop_object(&format!("{SESSIONS_DIR}/{entry}")).await;
+                }
                 continue;
             };
+            if !safe_session_id(&session) {
+                continue;
+            }
             // 超过 TTL 的陈旧 announce：丢弃；无活连接且从未处理过的流也一并清。
             let age = {
                 let state = self.state.lock();
@@ -657,6 +699,7 @@ impl Listener {
                         &uplink_prefix(&session),
                         &self.params,
                         &label,
+                        true,
                         Some(on_close),
                     ),
                 },
@@ -666,6 +709,7 @@ impl Listener {
                     &uplink_prefix(&session),
                     &self.params,
                     &label,
+                    true,
                     Some(on_close),
                 ),
             };
@@ -716,6 +760,9 @@ impl Listener {
             let present: HashSet<&str> = sessions.iter().map(|e| e.name.as_str()).collect();
             for listed in &sessions {
                 let session = listed.name.as_str();
+                if !safe_session_id(session) {
+                    continue;
+                }
                 if state.active.contains(session) {
                     state.idle_since.remove(session);
                     continue;
@@ -840,6 +887,24 @@ mod tests {
         assert_eq!(session_prefix("s1"), "streams/s1");
         assert_eq!(uplink_prefix("s1"), "streams/s1/c2s");
         assert_eq!(downlink_prefix("s1"), "streams/s1/s2c");
+    }
+
+    /// c932fd8f `safeSessionID`：只收安全字符、点不在首尾、拒 Windows 设备名。
+    #[test]
+    fn safe_session_id_matches_go() {
+        for ok in ["abc", "0123456789abcdef", "a-b_c.d", "A1", "COM10", "CONX"] {
+            assert!(safe_session_id(ok), "{ok:?} must be accepted");
+        }
+        for bad in [
+            "", ".", "..", ".a", "a.", "a/b", "a\\b", "a b", "a:b", "CON", "prn", "NUL", "com1",
+            "LPT9", "CON.txt", "NUL.old",
+        ] {
+            assert!(!safe_session_id(bad), "{bad:?} must be rejected");
+        }
+        let long = "a".repeat(256);
+        assert!(!safe_session_id(&long));
+        let max = "a".repeat(255);
+        assert!(safe_session_id(&max));
     }
 
     /// serve 闸拒绝路径（预算面显式注入）：槽位缺省会话面（并发 64 ⇒

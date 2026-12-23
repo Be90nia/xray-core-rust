@@ -340,16 +340,23 @@ pub struct WalReader {
 }
 
 impl WalReader {
-    /// 构造并启动 poll 循环 + discard 循环（Go `newWALReader` 的两个 goroutine）。
+    /// 构造并启动 poll 循环；`discard` 为真时另起 discard 循环（Go c932fd8f
+    /// `newWALReader(..., discard bool)`：客户端读下行段不删，留给服务端会话
+    /// collector 按 TTL 回收；服务端读上行段即删）。
     pub(crate) fn new(
         storage: Arc<dyn Storage>,
         prefix: &str,
         params: &Params,
         tasks: crate::conn::SessionTasks,
+        discard: bool,
     ) -> Self {
         let (tx, receiver) = tokio::sync::mpsc::channel(params.concurrency);
-        let (discards_tx, discards_rx) =
-            tokio::sync::mpsc::channel(params.concurrency.saturating_mul(4));
+        let (discards_tx, discards_rx) = if discard {
+            let (tx, rx) = tokio::sync::mpsc::channel(params.concurrency.saturating_mul(4));
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let err = Arc::new(Mutex::new(None));
         let wake = Arc::new(tokio::sync::Notify::new());
         let runner = WalReaderRun {
@@ -372,9 +379,12 @@ impl WalReader {
             LOG.warn(format!("xdrive wal: reader poll loop spawn rejected: {e}"));
             *err.lock() = Some(io::Error::other(format!("reader loop spawn rejected: {e}")));
         }
-        let discard_runner = WalReaderDiscard { storage, discards_rx, token: tasks.token.clone() };
-        if let Err(e) = tasks.spawn(wal_reader_discard_loop(discard_runner)) {
-            LOG.warn(format!("xdrive wal: reader discard loop spawn rejected: {e}"));
+        if let Some(discards_rx) = discards_rx {
+            let discard_runner =
+                WalReaderDiscard { storage, discards_rx, token: tasks.token.clone() };
+            if let Err(e) = tasks.spawn(wal_reader_discard_loop(discard_runner)) {
+                LOG.warn(format!("xdrive wal: reader discard loop spawn rejected: {e}"));
+            }
         }
         Self { receiver, err, wake }
     }
@@ -413,7 +423,7 @@ struct WalReaderRun {
     hole_timeout: Duration,
     token: CancelToken,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    discards_tx: tokio::sync::mpsc::Sender<String>,
+    discards_tx: Option<tokio::sync::mpsc::Sender<String>>,
     /// discard 队列满被放弃的条数（GH #732 可观测性；残留由会话 collector 按 TTL 回收）。
     discards_dropped: AtomicU64,
     wake: Arc<tokio::sync::Notify>,
@@ -423,7 +433,10 @@ struct WalReaderRun {
 impl WalReaderRun {
     /// 交删除（尽力而为）：队列满即计不可删数并告警，不阻塞读循环。
     fn enqueue_discard(&self, name: String) {
-        if self.discards_tx.try_send(name).is_ok() {
+        let Some(discards_tx) = &self.discards_tx else {
+            return;
+        };
+        if discards_tx.try_send(name).is_ok() {
             return;
         }
         let dropped = self.discards_dropped.fetch_add(1, Ordering::Relaxed) + 1;
@@ -732,6 +745,7 @@ mod tests {
             "streams/s/c2s",
             &p,
             tasks.clone(),
+            true,
         );
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -810,7 +824,7 @@ mod tests {
             ..Config::default()
         });
         let tasks = crate::conn::SessionTasks::new("wal-slow-consumer-test");
-        let mut reader = WalReader::new(Arc::clone(&storage), prefix, &params, tasks.clone());
+        let mut reader = WalReader::new(Arc::clone(&storage), prefix, &params, tasks.clone(), true);
 
         // 不消费：等取段停住（通道满 + 在取 1 段）。
         let mut last = 0;
@@ -1047,7 +1061,7 @@ mod tests {
             ..Config::default()
         });
         let tasks = crate::conn::SessionTasks::new("wal-window-test");
-        let mut reader = WalReader::new(storage, "streams/w2/c2s", &params, tasks.clone());
+        let mut reader = WalReader::new(storage, "streams/w2/c2s", &params, tasks.clone(), true);
 
         let mut seen = Vec::new();
         while let Some(chunk) = reader.receiver.recv().await {
@@ -1130,7 +1144,7 @@ mod tests {
             ..Config::default()
         });
         let tasks = crate::conn::SessionTasks::new("wal-discard-retry-test");
-        let mut reader = WalReader::new(Arc::clone(&storage), prefix, &params, tasks.clone());
+        let mut reader = WalReader::new(Arc::clone(&storage), prefix, &params, tasks.clone(), true);
         for _ in 0..3 {
             reader.receiver.recv().await.expect("segment channel closed early");
         }
@@ -1155,7 +1169,7 @@ mod tests {
             hole_timeout: Duration::ZERO,
             token: tasks.token.clone(),
             tx,
-            discards_tx,
+            discards_tx: Some(discards_tx),
             discards_dropped: AtomicU64::new(0),
             wake: Arc::new(tokio::sync::Notify::new()),
             err: Arc::new(Mutex::new(None)),
@@ -1165,6 +1179,42 @@ mod tests {
 
         tasks.close();
         drop(reader);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// c932fd8f：客户端 reader（discard=false）不删下行段/.end，留给服务端
+    /// 会话 collector；服务端 reader（discard=true）读后即删。
+    #[tokio::test]
+    async fn client_reader_leaves_downlink_objects_for_collector() {
+        let root =
+            std::env::temp_dir().join(format!("xdrive-wal-nodiscard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let storage: Arc<dyn Storage> =
+            Arc::new(LocalStorage::new(&root.join("r").to_string_lossy()).unwrap());
+        let prefix = "streams/nd/c2s";
+        storage.put(&object_name(prefix, 0, SEG_SUFFIX), b"aa").await.unwrap();
+        storage.put(&object_name(prefix, 1, END_SUFFIX), b"").await.unwrap();
+        let params = Params::from_config(&Config {
+            service: "local".to_string(),
+            segment_bytes: 1024,
+            concurrency: 2,
+            poll_interval_ms: 1,
+            ..Config::default()
+        });
+        let tasks = crate::conn::SessionTasks::new("wal-nodiscard-test");
+        let mut reader =
+            WalReader::new(Arc::clone(&storage), prefix, &params, tasks.clone(), false);
+        let chunk = reader.receiver.recv().await.expect("the segment must arrive");
+        assert_eq!(chunk, b"aa");
+        assert!(reader.receiver.recv().await.is_none(), "END must terminate the stream");
+        tasks.close();
+
+        let left = storage.list(prefix).await.unwrap();
+        assert_eq!(
+            left.len(),
+            2,
+            "client reader must leave downlink .seg/.end for the session collector: {left:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
