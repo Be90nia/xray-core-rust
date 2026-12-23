@@ -297,8 +297,12 @@ pub fn frag_udp_message(m: &UdpMessage, max_size: usize) -> Vec<UdpMessage> {
         return vec![];
     }
     let full = &m.data;
-    #[allow(clippy::manual_div_ceil)] // usize 运算显式表达分片上限
-    let frag_count = ((full.len() + max_payload - 1) / max_payload) as u8;
+    let frag_count = full.len().div_ceil(max_payload);
+    if frag_count > usize::from(u8::MAX) {
+        // FragCount 线上是 uint8：超过 255 片直接丢弃（对应 Go 61fc41d2）。
+        return Vec::new();
+    }
+    let frag_count = frag_count as u8;
     let mut frags = Vec::with_capacity(frag_count as usize);
     let mut off = 0;
     let mut frag_id: u8 = 0;
@@ -524,6 +528,31 @@ mod tests {
         let complete = result.expect("should defrag");
         assert_eq!(complete.data, vec![0xAA; 200]);
         assert_eq!(complete.addr, "1.2.3.4:53");
+    }
+
+    /// 分片数边界（对齐 Go `TestFragUDPMessageFragCountBoundary`）：255 片合法，
+    /// 256 片超过 uint8 上限必须丢弃而不回绕。
+    #[test]
+    fn frag_udp_message_frag_count_boundary() {
+        let mut msg = UdpMessage {
+            session_id: 0,
+            packet_id: 1,
+            frag_id: 0,
+            frag_count: 1,
+            addr: "a.example:443".into(),
+            data: vec![0u8; 255 * 10],
+        };
+        let max_size = 10 + msg.header_size();
+        let frags = frag_udp_message(&msg, max_size);
+        assert_eq!(frags.len(), 255);
+        for (i, frag) in frags.iter().enumerate() {
+            assert_eq!(frag.frag_id, i as u8);
+            assert_eq!(frag.frag_count, 255);
+        }
+        assert_eq!(frags[254].data.len(), 10);
+
+        msg.data = vec![0u8; 256 * 10];
+        assert!(frag_udp_message(&msg, max_size).is_empty(), "256 片必须丢弃");
     }
 
     #[test]

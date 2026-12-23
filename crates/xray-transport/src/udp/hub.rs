@@ -242,6 +242,12 @@ impl UdpHub {
 
 // ===== recv 循环 =====
 
+/// Windows 上超过缓冲的 UDP 数据报会以 WSAEMSGSIZE(10040) 报错；对齐 Go
+/// 26.12.22：丢弃该包继续读，不得打死 listener。其他平台无 errno 10040。
+fn is_oversized_datagram_error(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(10040)
+}
+
 /// UDP 收包循环。对应 Go `Hub.start()`。
 ///
 /// 普通 UDP 走 `recv_from`；Linux + `recv_orig_dest`（TPROXY）走 `recvmsg`，
@@ -280,6 +286,9 @@ async fn start_recv_loop(
                         if tx.try_send(packet).is_err() {
                             crate::hot_log!(DEBUG, "UDP hub cache full, dropping packet");
                         }
+                    }
+                    Err(e) if is_oversized_datagram_error(&e) => {
+                        crate::hot_log!(DEBUG, "oversized UDP datagram dropped");
                     }
                     Err(e) => {
                         // 对应 Go：recv 错误 → log + break。
@@ -323,6 +332,9 @@ async fn start_recv_loop_masked(
                         if tx.try_send(packet).is_err() {
                             crate::hot_log!(DEBUG, "UDP hub cache full, dropping packet");
                         }
+                    }
+                    Err(e) if is_oversized_datagram_error(&e) => {
+                        crate::hot_log!(DEBUG, "oversized UDP datagram dropped");
                     }
                     Err(e) => {
                         crate::hot_log!(tracing::Level::WARN, "error={e} failed to read UDP msg");
@@ -593,6 +605,14 @@ fn parse_orig_dst_from_cmsg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows 超长包错误分类：10040 跳过，其他错误仍按失败退出。
+    #[test]
+    fn oversized_datagram_error_classification() {
+        assert!(is_oversized_datagram_error(&io::Error::from_raw_os_error(10040)));
+        assert!(!is_oversized_datagram_error(&io::Error::from_raw_os_error(10054)));
+        assert!(!is_oversized_datagram_error(&io::Error::other("boom")));
+    }
 
     #[tokio::test]
     async fn udp_hub_bind_and_recv() {

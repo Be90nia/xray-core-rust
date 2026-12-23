@@ -58,6 +58,15 @@ impl super::super::UdpIo for UdpCustomClient {
             ctx.vars = initial;
         }
         let evaluated = evaluate_udp_items(&self.client_items, &mut ctx)?;
+        if evaluated.len() + buf.len() > super::super::UDP_SIZE {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "len={} addr={} custom udp: drop packet exceeding UDP size",
+                buf.len(),
+                addr
+            );
+            return Ok(0);
+        }
         self.state.set(&key, &ctx.vars);
 
         let mut packet = evaluated;
@@ -140,6 +149,15 @@ impl super::super::UdpIo for UdpCustomServer {
             ctx.vars = initial;
         }
         let evaluated = evaluate_udp_items(&self.server_items, &mut ctx)?;
+        if evaluated.len() + buf.len() > super::super::UDP_SIZE {
+            crate::hot_log!(
+                tracing::Level::WARN,
+                "len={} addr={} custom udp: drop packet exceeding UDP size",
+                buf.len(),
+                addr
+            );
+            return Ok(0);
+        }
         self.state.set(&key, &ctx.vars);
 
         let mut packet = evaluated;
@@ -277,6 +295,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n], b"pong");
+    }
+
+    /// 写侧超限（对齐 Go 0e7cdd03）：header+payload 超过 UDP_SIZE 时丢弃返 0。
+    #[tokio::test]
+    async fn send_to_drops_packet_exceeding_udp_size() {
+        let cfg = super::super::Config {
+            tcp: None,
+            udp: Some(UDPConfig {
+                client: vec![item_packet(b"CHDR")],
+                server: vec![item_packet(b"SHDR")],
+            }),
+            udp_standalone: None,
+            state_ttl: Duration::from_secs(5),
+        };
+        let a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = a.local_addr().unwrap();
+        let addr_b = b.local_addr().unwrap();
+        let wrapped_a: Box<dyn super::super::UdpIo> =
+            cfg.wrap_packet_conn_client(Box::new(a), 0, 0).unwrap();
+        let wrapped_b: Box<dyn super::super::UdpIo> =
+            cfg.wrap_packet_conn_server(Box::new(b), 0, 0).unwrap();
+
+        let max_payload = crate::finalmask::UDP_SIZE - b"CHDR".len();
+        let payload = vec![0x5Au8; max_payload];
+        assert_eq!(wrapped_a.send_to(&payload, addr_b).await.unwrap(), max_payload);
+        let mut recv = vec![0u8; crate::finalmask::UDP_SIZE];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), wrapped_b.recv_from(&mut recv))
+            .await
+            .expect("recv_from did not complete in time")
+            .unwrap();
+        assert_eq!(n, max_payload);
+        assert_eq!(&recv[..n], payload.as_slice());
+
+        let too_big = vec![0x5Au8; max_payload + 1];
+        assert_eq!(wrapped_a.send_to(&too_big, addr_b).await.unwrap(), 0);
+        let mut recv2 = vec![0u8; crate::finalmask::UDP_SIZE];
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(100), wrapped_b.recv_from(&mut recv2)).await;
+        assert!(timed_out.is_err(), "oversized packet must be dropped before send");
+
+        // server 写侧同守卫
+        assert_eq!(wrapped_b.send_to(&too_big, addr_a).await.unwrap(), 0);
     }
 
     #[test]
