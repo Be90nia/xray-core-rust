@@ -92,10 +92,6 @@ pub struct VmessOutboundConfig {
     /// Go 用 `strings.Contains` 判两个子串：`AuthenticatedLength`（length 字段
     /// 单独 AEAD 加密）与 `NoTerminationSignal`（不写终止 chunk）。
     pub experiments: String,
-    /// cone 模式（Go `core/xray.go:195` `ctx.Value("cone")`）。启用时 UDP 非
-    /// 53/443 目标改发 Mux command（`v1.mux.cool:666`）+ XUDP 帧
-    /// （Go `outbound.go:151-155`）。进程缺省 = `!xray.cone.disabled`。
-    pub cone: bool,
 }
 
 impl VmessOutboundConfig {
@@ -111,7 +107,6 @@ impl VmessOutboundConfig {
             level: 0,
             email: String::new(),
             experiments: String::new(),
-            cone: !xray_common::platform::env::cone_disabled(),
         }
     }
 
@@ -150,13 +145,6 @@ impl VmessOutboundConfig {
     #[must_use]
     pub fn with_experiments(mut self, experiments: impl Into<String>) -> Self {
         self.experiments = experiments.into();
-        self
-    }
-
-    /// 设置 cone 模式（builder 风格）。测试用它固定模式，免读进程 env。
-    #[must_use]
-    pub fn with_cone(mut self, cone: bool) -> Self {
-        self.cone = cone;
         self
     }
 
@@ -390,18 +378,18 @@ pub fn make_vmess_dial_fn(config: Arc<VmessOutboundConfig>, ctx: Arc<PluginConte
             account.authenticated_length_experiment = authenticated_length;
             account.no_termination_signal = no_termination_signal;
             let session = ClientSession::with_behavior_seed(behavior_seed(&config.user_uuid));
-            // 命令选择（Go outbound.go:91-93 + :151-155）：
+            // 命令选择（Go outbound.go:91-93 + :151-155；Go ce074ce5 后 cone 恒开）：
             // - TCP 目标 → TCP；
-            // - UDP 目标 → UDP（body 传裸载荷，仅 53/443 或 cone 关闭时保留）；
+            // - UDP 目标 → UDP（body 传裸载荷，仅 53/443 保留）；
             // - `v1.mux.cool` 目标 → Mux（mux carrier 9527，body 已是 mux 帧流）；
-            // - cone 下 UDP 非 53/443 → Mux + `v1.mux.cool:666`，body 是 XUDP 帧流。
+            // - UDP 非 53/443 → Mux + `v1.mux.cool:666`，body 是 XUDP 帧流。
             let network = if is_udp { Network::UDP } else { Network::TCP };
             let mut command = if is_udp { Command::Udp } else { Command::Tcp };
             let mut header_addr = target_addr;
             let mut header_port = target_port;
             if header_addr.as_domain() == Some(MUX_COOL_DOMAIN) {
                 command = Command::Mux;
-            } else if is_udp && config.cone && !matches!(header_port.value(), 53 | 443) {
+            } else if is_udp && !matches!(header_port.value(), 53 | 443) {
                 command = Command::Mux;
                 header_addr = Address::new_domain(MUX_COOL_DOMAIN);
                 header_port = Port::new(666);
@@ -1555,44 +1543,69 @@ mod tests {
         (port, rx, handle)
     }
 
-    fn capture_cfg(server_port: u16, cone: bool) -> Arc<VmessOutboundConfig> {
-        Arc::new(
-            VmessOutboundConfig::new(
-                UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid"),
-                Address::from_ipv4_bytes([127, 0, 0, 1]),
-                Port::new(server_port),
-            )
-            .with_cone(cone),
-        )
+    fn capture_cfg(server_port: u16) -> Arc<VmessOutboundConfig> {
+        Arc::new(VmessOutboundConfig::new(
+            UUID::parse("66ad4540-b58c-4ad2-9926-ea63445a9b57").expect("uuid"),
+            Address::from_ipv4_bytes([127, 0, 0, 1]),
+            Port::new(server_port),
+        ))
     }
 
-    /// GH #539：出站命令选择对齐 Go `outbound.go:91-93/151-155`——UDP 非 53/443
-    /// （cone 开启）发 Mux + `v1.mux.cool:666`；53/443 与 cone 关闭保持直发 UDP；
-    /// `v1.mux.cool` 目标（mux carrier）发 Mux；普通 TCP 不变。
+    /// 在已移除的 `xray.cone.disabled` / `XRAY_CONE_DISABLED` 设为 `"true"` 的
+    /// 环境下执行 `f`（Go ce074ce5 后 cone 恒开）；返回前恢复原环境。
+    fn with_cone_env_set<T>(f: impl FnOnce() -> T) -> T {
+        const KEYS: [&str; 2] = ["xray.cone.disabled", "XRAY_CONE_DISABLED"];
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: 测试同步窗口内恢复 env，不把测试态泄漏给同进程其它测试
+                unsafe {
+                    for (k, v) in &mut self.0 {
+                        match v.take() {
+                            Some(v) => std::env::set_var(k, v),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore(KEYS.map(|k| (k, std::env::var_os(k))));
+        // SAFETY: 同上；写窗口仅覆盖同步的 f() 调用
+        unsafe {
+            for k in KEYS {
+                std::env::set_var(k, "true");
+            }
+        }
+        f()
+    }
+
+    /// GH #539 + Go ce074ce5：出站命令选择对齐 Go `outbound.go:91-93/151-155`——
+    /// 移除 `XRAY_CONE_DISABLED` 后 cone 恒开：UDP 非 53/443 发 Mux +
+    /// `v1.mux.cool:666`；53/443 保持直发 UDP；`v1.mux.cool` 目标（mux carrier）
+    /// 发 Mux；普通 TCP 不变。
+    ///
+    /// 判别力：构造配置时旧 env 两名均设 `"true"`，UDP 8080 仍须选 Mux
+    /// （旧实现 `cone_disabled()` 会翻成 `Command::Udp`）。
     #[tokio::test]
     async fn udp_mode_selection_matches_go() {
         let host = || Address::from_ipv4_bytes([8, 8, 8, 8]);
         let cases = [
-            (Destination::udp(host(), Port::new(8080)), true, Command::Mux),
-            (Destination::udp(host(), Port::new(53)), true, Command::Udp),
-            (Destination::udp(host(), Port::new(443)), true, Command::Udp),
-            (Destination::udp(host(), Port::new(8080)), false, Command::Udp),
-            (
-                Destination::tcp(Address::new_domain("v1.mux.cool"), Port::new(9527)),
-                true,
-                Command::Mux,
-            ),
-            (Destination::tcp(host(), Port::new(80)), true, Command::Tcp),
+            (Destination::udp(host(), Port::new(8080)), Command::Mux),
+            (Destination::udp(host(), Port::new(53)), Command::Udp),
+            (Destination::udp(host(), Port::new(443)), Command::Udp),
+            (Destination::tcp(Address::new_domain("v1.mux.cool"), Port::new(9527)), Command::Mux),
+            (Destination::tcp(host(), Port::new(80)), Command::Tcp),
         ];
-        for (dest, cone, want) in cases {
+        for (dest, want) in cases {
             let (port, rx, handle) = spawn_vmess_header_capture(false);
-            let dial = make_vmess_dial_fn(capture_cfg(port, cone), test_ctx());
+            let cfg = with_cone_env_set(|| capture_cfg(port));
+            let dial = make_vmess_dial_fn(cfg, test_ctx());
             let conn = dial(&dest).await.expect("dial");
             let (cmd, decoded, _) = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
                 .await
                 .expect("header capture timeout")
                 .expect("header capture");
-            assert_eq!(cmd, want, "dest={dest:?} cone={cone}");
+            assert_eq!(cmd, want, "dest={dest:?}");
             match want {
                 Command::Mux => {
                     assert_eq!(
@@ -1618,7 +1631,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         let (port, rx, handle) = spawn_vmess_header_capture(true);
-        let dial = make_vmess_dial_fn(capture_cfg(port, true), test_ctx());
+        let dial = make_vmess_dial_fn(capture_cfg(port), test_ctx());
         let dest = Destination::udp(Address::from_ipv4_bytes([8, 8, 8, 8]), Port::new(8080));
         let mut conn = dial(&dest).await.expect("dial");
         let frame = xudp_frame(b"ping", true);

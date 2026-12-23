@@ -1319,7 +1319,7 @@ impl DispatchHandler for MuxBridge {
     }
 
     /// bd 4jyhm：带源调度（Go client.go:271 `xudp.GetGlobalID(ctx)`）——
-    /// UDP 目标 + cone 启用（`xray.cone.disabled` 未设）时按入站源
+    /// UDP 目标 + cone 恒开（Go ce074ce5 移除 `XRAY_CONE_DISABLED`）时按入站源
     /// （`access.from`）计算 XUDP GlobalID 随 New 帧下发，服务端按 GlobalID
     /// 复用 cone 会话。TCP/无源/非白名单入站走普通 dispatch。
     /// 入站白名单逐字对齐 Go（`xudp.go:69-70`，单一事实源
@@ -1364,7 +1364,7 @@ impl DispatchHandler for MuxBridge {
         let input = xray_xudp::GlobalIdInput {
             source: format!("udp:{}", access.from),
             source_network: xray_common::net::network::Network::UDP,
-            cone: !xray_common::platform::env::cone_disabled(),
+            cone: true,
             inbound: access.inbound_name,
         };
         Box::pin(async move {
@@ -8610,7 +8610,33 @@ mod tests {
             ..Default::default()
         };
         // session done 永不等来（无回程），spawn 丢后半程——只关心 carrier 字节。
-        let fut = bridge.dispatch_with_access(&dest, link, access);
+        // Go ce074ce5：旧 `XRAY_CONE_DISABLED`/`xray.cone.disabled` 已移除，cone 恒开；
+        // 构造调用期间把两个旧 env 名都设 `"true"`，GlobalID 仍必须派生（旧实现会归零）。
+        let fut = {
+            let keys = ["xray.cone.disabled", "XRAY_CONE_DISABLED"];
+            struct Restore([(&'static str, Option<std::ffi::OsString>); 2]);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    // SAFETY: 测试同步窗口内恢复 env，不把测试态泄漏给同进程其它测试
+                    unsafe {
+                        for (k, v) in &mut self.0 {
+                            match v.take() {
+                                Some(v) => std::env::set_var(k, v),
+                                None => std::env::remove_var(k),
+                            }
+                        }
+                    }
+                }
+            }
+            let _restore = Restore(keys.map(|k| (k, std::env::var_os(k))));
+            // SAFETY: 同上；写窗口仅覆盖同步的 dispatch_with_access 调用
+            unsafe {
+                for k in keys {
+                    std::env::set_var(k, "true");
+                }
+            }
+            bridge.dispatch_with_access(&dest, link, access)
+        };
         let task = tokio::spawn(fut);
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

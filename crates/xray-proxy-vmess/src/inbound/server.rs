@@ -861,6 +861,23 @@ mod tests {
         ohm
     }
 
+    /// 同 [`make_ohm_with_freedom`]，但用 freedom `redirect` 把 UDP 目标端口改写到
+    /// `udp_port`——cone 恒开后出站仅 53/443 走 `Command::Udp`，测试用 443 触发该
+    /// 路径、再回环到临时 echo 端口。
+    fn make_ohm_with_freedom_udp_rewrite(udp_port: u16) -> Arc<SimpleOhm> {
+        let ohm = Arc::new(SimpleOhm::new());
+        let tcp_bridge = Arc::new(DialBridge::new("freedom", make_freedom_dial_fn()));
+        let ov =
+            xray_proxy_freedom::config::DestinationOverride::from_redirect(&format!(":{udp_port}"))
+                .expect("redirect :port");
+        let freedom = Arc::new(
+            FreedomDispatchBridge::from_bridge(test_ctx(), tcp_bridge)
+                .with_destination_override(Some(ov)),
+        ) as Arc<dyn DispatchHandler>;
+        ohm.set_default(freedom);
+        ohm
+    }
+
     /// 记录被读走字节数的内存流（GH #554 drain 行为测试）。
     struct CountingStream {
         data: Vec<u8>,
@@ -1374,8 +1391,9 @@ mod tests {
     /// e2e（bd uhg2）：vmess 出站 UDP（make_vmess_dial_fn + UDP dest，chunk 即 packet）
     /// → serve_vmess `pump_udp_session` → freedom → UDP echo 全链路往返。
     ///
-    /// GH #539 起 cone 模式（缺省）会把非 53/443 UDP 转成 Mux command；本用例
-    /// 专测 Go 的**非 cone 直发 UDP** 链路，故显式 `with_cone(false)`。
+    /// Go ce074ce5 移除 `XRAY_CONE_DISABLED` 后 cone 恒开：出站仅 53/443 走
+    /// `Command::Udp`（其余目标转 Mux）。本用例目标钉 443 以覆盖直发 UDP 链路，
+    /// 服务端把 443 改写到临时 echo 端口。
     #[tokio::test]
     async fn vmess_outbound_udp_roundtrip_e2e() {
         use std::time::Duration;
@@ -1394,8 +1412,8 @@ mod tests {
             }
         });
 
-        // 2. serve_vmess（freedom UDP 腿，与生产 wiring 一致）
-        let ohm = make_ohm_with_freedom();
+        // 2. serve_vmess（freedom UDP 腿，与生产 wiring 一致；443 → echo_port）
+        let ohm = make_ohm_with_freedom_udp_rewrite(echo_port);
         let (validator, _cmd_key) = make_validator_with_user();
         let vmess_listener = InboundTcpListener::bind(
             "127.0.0.1:0",
@@ -1424,18 +1442,17 @@ mod tests {
                 Address::ipv4(std::net::Ipv4Addr::LOCALHOST),
                 Port::new(vmess_addr.port()),
             )
-            .with_security(SecurityType::Aes128Gcm)
-            .with_cone(false),
+            .with_security(SecurityType::Aes128Gcm),
         );
         let dial = make_vmess_dial_fn(cfg, test_ctx());
-        let dest =
-            Destination::udp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(echo_port));
+        let dest = Destination::udp(Address::ipv4(std::net::Ipv4Addr::LOCALHOST), Port::new(443));
         let mut conn = timeout(Duration::from_secs(10), dial(&dest))
             .await
             .expect("dial timeout")
             .expect("udp dial");
 
-        // 4. 往返（两包不同尺寸）：上下行都是 XUDP 帧（上行剥帧、下行裹帧）
+        // 4. 往返（两包不同尺寸）：Command::Udp chunk 原样透传 xudp_frame 字节， 下行 chunk
+        //    原样回显，read_xudp_payload 按 XUDP 帧解析验证往返。
         use tokio::io::AsyncWriteExt;
         for (idx, payload) in [&b"ping"[..], &[9u8; 600][..]].into_iter().enumerate() {
             conn.write_all(&xudp_frame(payload, idx == 0)).await.unwrap();
