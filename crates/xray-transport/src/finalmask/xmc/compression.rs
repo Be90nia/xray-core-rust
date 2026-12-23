@@ -24,7 +24,7 @@ use super::protocol;
 
 /// Packet Length 是 VarInt，单帧上限 2^21-1 字节（Go `maxCompressedFrameLength`）。
 const MAX_COMPRESSED_FRAME_LENGTH: i32 = (1 << 21) - 1;
-/// vanilla 对服务端收到的未压缩包体上限 2^23 字节（Go `maxUncompressedFrameBody`）。
+/// vanilla 对服务端收到的未压缩包体上限（Go `maxUncompressedFrameBody`）。
 const MAX_UNCOMPRESSED_FRAME_BODY: i32 = 1 << 23;
 
 fn io_err(msg: impl Into<String>) -> io::Error {

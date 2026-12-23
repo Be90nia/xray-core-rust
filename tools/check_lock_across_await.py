@@ -133,6 +133,11 @@ GUARD_ACROSS_AWAIT_REGISTRY: dict[str, str] = {
     "crates/xray-transport/src/finalmask/realm/conn.rs#guard": (
         "accepted：Mutex<Receiver> 独占读（realm 数据面单读者）"
     ),
+    "crates/xray-transport/src/finalmask/xmc/yggdrasil.rs#guard": (
+        "accepted：Yggdrasil token 单飞与签名公钥缓存单飞——持锁跨 token/metadata 请求"
+        "就是「同账号/公钥只刷新一次」本体（Go loginMu/token cache 语义），去掉会并发"
+        "重复登录或重复拉取 metadata"
+    ),
     "crates/xray-transport/src/finalmask/xdns/client.rs#pkt": (
         "accepted：Mutex<Receiver> 独占读（xdns 客户端应答取包）"
     ),

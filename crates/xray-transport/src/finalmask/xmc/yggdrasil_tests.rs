@@ -64,10 +64,12 @@ impl MockServer {
     async fn start(handler: Handler) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
         let addr = listener.local_addr().expect("local addr");
+        #[allow(clippy::disallowed_methods, reason = "测试：Yggdrasil mock HTTP accept 环")]
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else { break };
                 let handler = Arc::clone(&handler);
+                #[allow(clippy::disallowed_methods, reason = "测试：Yggdrasil mock HTTP 每连接任务")]
                 tokio::spawn(async move { handle_connection(stream, handler).await });
             }
         });
@@ -870,6 +872,7 @@ async fn yggdrasil_allow_list_rejects_unlisted_player() {
     };
 
     let (mut client, server_raw) = tokio::io::duplex(256 * 1024);
+    #[allow(clippy::disallowed_methods, reason = "测试：Yggdrasil allow-list 握手服务端任务")]
     let server_task = tokio::spawn(async move {
         conn::handshake_phase(Box::new(server_raw), false, &server_config, &[], "xmc:pad", None)
             .await

@@ -645,7 +645,7 @@ impl Listener {
             };
             if let Err(e) = result {
                 if !is_not_found_or_scope(&e) {
-                    LOG.debug(format!("xdrive: failed to drop {name}: {e}"));
+                    LOG.warn(format!("xdrive: failed to drop {name}: {e}"));
                 }
                 backoff = crate::drive::CLEANUP_RETRY_DELAY
                     + crate::drive::jitter(crate::drive::CLEANUP_RETRY_DELAY);
