@@ -508,7 +508,7 @@ async fn serial_query(
             },
         }
     }
-    Err(merge_query_errors(domain, &outcomes).expect_err("serial_query outcomes are all Err"))
+    Err(merge_query_errors(&outcomes).expect_err("serial_query outcomes are all Err"))
 }
 
 /// 名称服务器组（按相邻 `policy_id` 合并）。对应 Go `type group struct{ start, end int }`。
@@ -685,7 +685,7 @@ async fn parallel_query(
         return Ok(r);
     }
 
-    Err(merge_query_errors(domain, &raw_errs).expect_err("parallel_query raw_errs are all Err"))
+    Err(merge_query_errors(&raw_errs).expect_err("parallel_query raw_errs are all Err"))
 }
 
 /// 组推进检查（Go dns.go:418-437 的 `for nextGroup < len(groups)`）：从
@@ -763,63 +763,56 @@ pub(crate) fn clone_dns_err(e: &DnsError) -> DnsError {
     }
 }
 
-/// 把 N 个 client 的查询结果聚合成单一错误。对应 Go `mergeQueryErrors` (dns.go:339-361)：
+/// 把 N 个 client 的查询结果聚合成单一错误。对应 Go `mergeQueryErrors`
+/// （v26.12.22 / commit ca37c21c，app/dns/dns.go）：
 ///
-/// - 忽略 `RecordNotFound`（Go `errRecordNotFound`，对应「服务器无响应/未应答」）；
-/// - 取第一个非 RNF 错误作为 `noRNF`；
-/// - 出现第二个不同种类的非 RNF → 返回 combined 错误（Go `errors.Combine(errs...)`）；
-/// - 全 RNF → `RecordNotFound`；
-/// - 全 `EmptyResponse` → `EmptyResponse`；
-/// - 单一 `EmptyResponse` → `EmptyResponse`。
+/// - 空输入 → `EmptyResponse`；
+/// - 忽略 `RecordNotFound`；
+/// - 非 `EmptyResponse` 且不是非 0 `RCodeError`（未知/transport 错误或 rcode 0）→
+///   `SERVFAIL`（RCodeError(2)）；
+/// - 两个不同的非 RNF 错误（含不同 RCode / RCode 与 `EmptyResponse` 混合）→ `SERVFAIL`；
+/// - 全 RNF / 全未知 → `SERVFAIL`；一致的非 RNF → 该错误。
 fn merge_query_errors(
-    domain: &str,
     outcomes: &[Result<(Vec<IpAddr>, u32), DnsError>],
 ) -> Result<(Vec<IpAddr>, u32), DnsError> {
+    const SERVFAIL: u16 = 2;
     let errs: Vec<&DnsError> = outcomes.iter().filter_map(|r| r.as_ref().err()).collect();
 
     if errs.is_empty() {
         return Err(DnsError::EmptyResponse);
     }
 
-    // 第一遍：识别 distinct error（非 RNF）。
-    let mut first_non_rnf: Option<&DnsError> = None;
-    let mut has_multiple_distinct = false;
-    for e in errs.iter().copied() {
-        if matches!(e, DnsError::RecordNotFound) {
+    let mut result: Option<&DnsError> = None;
+    for err in errs {
+        if matches!(err, DnsError::RecordNotFound) {
             continue;
         }
-        match first_non_rnf {
-            None => first_non_rnf = Some(e),
-            Some(prev) if !same_dns_error_kind(prev, e) => {
-                has_multiple_distinct = true;
-                break;
+        if !matches!(err, DnsError::EmptyResponse)
+            && !matches!(err, DnsError::RCodeError(code) if *code != 0)
+        {
+            return Err(DnsError::RCodeError(SERVFAIL));
+        }
+        match result {
+            Some(prev) if !same_query_error(prev, err) => {
+                return Err(DnsError::RCodeError(SERVFAIL));
             },
-            _ => {},
+            _ => result = Some(err),
         }
     }
 
-    if has_multiple_distinct {
-        // Go: errors.New("returning nil for domain ").Base(errors.Combine(errs...))
-        let combined = errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ");
-        return Err(DnsError::SystemResolve(format!(
-            "returning nil for domain {domain}: {combined}"
-        )));
+    match result {
+        Some(err) => Err(clone_dns_err(err)),
+        None => Err(DnsError::RCodeError(SERVFAIL)),
     }
-
-    if let Some(e) = first_non_rnf {
-        if matches!(e, DnsError::EmptyResponse) {
-            return Err(DnsError::EmptyResponse);
-        }
-        return Err(clone_dns_err(e));
-    }
-
-    Err(DnsError::RecordNotFound)
 }
 
-/// 两个 `DnsError` 是否属于"同类"。对应 Go `errors.Is(err, noRNF)`——
-/// 只对相同 enum 变体返回 true（简化版，不递归展开 nested error）。
-fn same_dns_error_kind(a: &DnsError, b: &DnsError) -> bool {
-    std::mem::discriminant(a) == std::mem::discriminant(b)
+/// Go 接口值 `==` 语义：`EmptyResponse` 哨兵或同值 `RCodeError` 才算相同。
+fn same_query_error(a: &DnsError, b: &DnsError) -> bool {
+    match (a, b) {
+        (DnsError::EmptyResponse, DnsError::EmptyResponse) => true,
+        (DnsError::RCodeError(x), DnsError::RCodeError(y)) => x == y,
+        _ => false,
+    }
 }
 
 /// 输出 DNS 决策日志。对应 Go `logDecision` (dns.go:330-337)：
@@ -1820,72 +1813,85 @@ mod tests {
     // ---- merge_query_errors / log_decision 单元测试 ----
 
     #[test]
-    fn merge_query_errors_all_rnf_returns_rnf() {
-        // Go dns.go:357-359：全 RNF → 返回 errRecordNotFound。
+    fn merge_query_errors_all_rnf_returns_servfail() {
+        // Go ca37c21c：result 保持 nil → RCodeServerFailure。
         let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> = vec![
             Err(DnsError::RecordNotFound),
             Err(DnsError::RecordNotFound),
             Err(DnsError::RecordNotFound),
         ];
-        let err = merge_query_errors("x.com", &outcomes).unwrap_err();
-        assert!(
-            matches!(err, DnsError::RecordNotFound),
-            "全 RNF → RecordNotFound (Go errRecordNotFound)"
-        );
+        let err = merge_query_errors(&outcomes).unwrap_err();
+        assert!(matches!(err, DnsError::RCodeError(2)), "全 RNF → SERVFAIL");
     }
 
     #[test]
     fn merge_query_errors_all_empty_returns_empty() {
-        // Go dns.go:354-356：noRNF == ErrEmptyResponse → ErrEmptyResponse。
         let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> =
             vec![Err(DnsError::EmptyResponse), Err(DnsError::EmptyResponse)];
-        let err = merge_query_errors("x.com", &outcomes).unwrap_err();
+        let err = merge_query_errors(&outcomes).unwrap_err();
         assert!(matches!(err, DnsError::EmptyResponse), "全 EmptyResponse → EmptyResponse");
     }
 
     #[test]
-    fn merge_query_errors_rnf_plus_real_returns_real() {
-        // Go dns.go:344-353：errRNF 忽略、第一个非 RNF 作为 noRNF。
+    fn merge_query_errors_rnf_plus_nxdomain_returns_nxdomain() {
+        // RNF 忽略，单值 NXDOMAIN(3) 原样返回。
         let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> = vec![
             Err(DnsError::RecordNotFound),
             Err(DnsError::RCodeError(3)),
             Err(DnsError::RecordNotFound),
         ];
-        let err = merge_query_errors("x.com", &outcomes).unwrap_err();
-        assert!(matches!(err, DnsError::RCodeError(3)), "errRNF 忽略 + 第一个非 RNF 取回");
+        let err = merge_query_errors(&outcomes).unwrap_err();
+        assert!(matches!(err, DnsError::RCodeError(3)), "RNF 忽略 + NXDOMAIN 取回");
     }
 
     #[test]
-    fn merge_query_errors_two_distinct_returns_combined() {
-        // Go dns.go:350-352：第二个不同的非 RNF → errors.Combine。
+    fn merge_query_errors_same_rcode_returns_rcode() {
         let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> =
-            vec![Err(DnsError::RCodeError(3)), Err(DnsError::WireFormat("bad packet".into()))];
-        let err = merge_query_errors("x.com", &outcomes).unwrap_err();
-        // combined 包在 SystemResolve variant（包含原始 combined 字符串）。
-        match err {
-            DnsError::SystemResolve(s) => {
-                assert!(s.contains("returning nil for domain x.com"));
-                assert!(s.contains("dns rcode error: 3"));
-                assert!(s.contains("dns wire format error: bad packet"));
-            },
-            other => panic!("expected SystemResolve combined, got {other:?}"),
-        }
+            vec![Err(DnsError::RCodeError(3)), Err(DnsError::RCodeError(3))];
+        let err = merge_query_errors(&outcomes).unwrap_err();
+        assert!(matches!(err, DnsError::RCodeError(3)), "同值 RCode 一致 → 该 RCode");
+        let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> =
+            vec![Err(DnsError::RCodeError(2)), Err(DnsError::RCodeError(2))];
+        assert!(matches!(merge_query_errors(&outcomes).unwrap_err(), DnsError::RCodeError(2)));
     }
 
     #[test]
-    fn merge_query_errors_same_kind_non_rnf_returns_first() {
-        // 两个同类非 RNF 不算 distinct。
+    fn merge_query_errors_distinct_rcodes_returns_servfail() {
         let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> =
             vec![Err(DnsError::RCodeError(3)), Err(DnsError::RCodeError(5))];
-        let err = merge_query_errors("x.com", &outcomes).unwrap_err();
-        // 取第一个（RCodeError(3)）。
-        assert!(matches!(err, DnsError::RCodeError(3)));
+        let err = merge_query_errors(&outcomes).unwrap_err();
+        assert!(matches!(err, DnsError::RCodeError(2)), "不同 RCode → SERVFAIL");
+    }
+
+    #[test]
+    fn merge_query_errors_transport_or_unknown_returns_servfail() {
+        // 未知非 RCode 错误（transport/WireFormat）→ SERVFAIL。
+        let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> =
+            vec![Err(DnsError::WireFormat("bad packet".into()))];
+        assert!(matches!(merge_query_errors(&outcomes).unwrap_err(), DnsError::RCodeError(2)));
+        // NXDOMAIN 与非 RCode transport 混合 → SERVFAIL。
+        let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> = vec![
+            Err(DnsError::RCodeError(3)),
+            Err(DnsError::WireFormat("connection reset".into())),
+        ];
+        assert!(matches!(merge_query_errors(&outcomes).unwrap_err(), DnsError::RCodeError(2)));
+        // rcode 0 不是合法错误 → SERVFAIL。
+        let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> =
+            vec![Err(DnsError::RCodeError(0))];
+        assert!(matches!(merge_query_errors(&outcomes).unwrap_err(), DnsError::RCodeError(2)));
+    }
+
+    #[test]
+    fn merge_query_errors_nxdomain_plus_empty_returns_servfail() {
+        let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> =
+            vec![Err(DnsError::RCodeError(3)), Err(DnsError::EmptyResponse)];
+        assert!(matches!(merge_query_errors(&outcomes).unwrap_err(), DnsError::RCodeError(2)));
     }
 
     #[test]
     fn merge_query_errors_empty_inputs_returns_empty() {
         let outcomes: Vec<Result<(Vec<IpAddr>, u32), DnsError>> = vec![];
-        let err = merge_query_errors("x.com", &outcomes).unwrap_err();
+        let err = merge_query_errors(&outcomes).unwrap_err();
         assert!(matches!(err, DnsError::EmptyResponse));
     }
 

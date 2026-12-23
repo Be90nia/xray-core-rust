@@ -1408,9 +1408,21 @@ mod proc_parse {
     /// 回落候选按 Go 语义**后者覆盖前者**（Go 每次命中即覆写 `onlyMatchedPort`）。
     ///
     /// 纯函数（表文本由调用方注入）⇒ 跨平台可单测，不依赖真 `/proc`。
+    #[cfg(test)]
     pub(super) fn find_inode_in_tables(
         tables: &[&str],
         target_ip: IpAddr,
+        target_port: u16,
+        allow_port_fallback: bool,
+    ) -> Option<u64> {
+        find_inode_in_tables_any(tables, &[target_ip], target_port, allow_port_fallback)
+    }
+
+    /// 同 [`find_inode_in_tables`]，但接受多个候选 local IP（Go commit 36112cd8：
+    /// v4 源同时匹配 tcp 的 8-hex v4 与 tcp6 的 32-hex v4-mapped 形态）。
+    pub(super) fn find_inode_in_tables_any(
+        tables: &[&str],
+        target_ips: &[IpAddr],
         target_port: u16,
         allow_port_fallback: bool,
     ) -> Option<u64> {
@@ -1420,7 +1432,7 @@ mod proc_parse {
                 let Some((ip, port, inode)) = parse_socket_line(line) else {
                     continue;
                 };
-                if ip == target_ip && port == target_port {
+                if target_ips.contains(&ip) && port == target_port {
                     return Some(inode);
                 }
                 if allow_port_fallback && port == target_port && ip.is_unspecified() {
@@ -1429,6 +1441,19 @@ mod proc_parse {
             }
         }
         fallback
+    }
+
+    /// Go `FindProcess` 的 local endpoint 候选（v26.12.22 / commit 36112cd8，
+    /// tcp/udp 共用）：v4 源查 `/proc/net/{tcp,udp}` + `/proc/net/{tcp6,udp6}`，
+    /// 目标地址取 `To16` 的 v4-mapped 形态与 `To4` 的 v4 形态；原生 v6 只查 v6 表。
+    pub(super) fn proc_lookup_targets(source_ip: IpAddr) -> (&'static [&'static str], Vec<IpAddr>) {
+        match source_ip {
+            IpAddr::V4(v4) => (
+                &["/proc/net/tcp", "/proc/net/tcp6"],
+                vec![IpAddr::V6(v4.to_ipv6_mapped()), IpAddr::V4(v4)],
+            ),
+            IpAddr::V6(v6) => (&["/proc/net/tcp6"], vec![IpAddr::V6(v6)]),
+        }
     }
 }
 
@@ -1439,10 +1464,7 @@ mod proc_linux {
 
     use xray_common::net::{interface::is_local_ip, network::Network};
 
-    use super::{
-        ProcessInfo,
-        proc_parse::{find_inode_in_tables, pids_in_name_order},
-    };
+    use super::{ProcessInfo, proc_parse::pids_in_name_order};
 
     pub(super) fn find_process(
         network: Network,
@@ -1464,13 +1486,19 @@ mod proc_linux {
     fn find_socket_inode(network: Network, source_ip: IpAddr, source_port: u16) -> Option<u64> {
         match network {
             Network::TCP => {
-                // TCP：单表（按地址族）+ 精确匹配（Go `find_process_linux.go` tcp 分支）。
-                let file = match source_ip {
-                    IpAddr::V4(_) => "/proc/net/tcp",
-                    IpAddr::V6(_) => "/proc/net/tcp6",
-                };
-                let content = fs::read_to_string(file).ok()?;
-                find_inode_in_tables(&[&content], source_ip, source_port, false)
+                // Go: v4 源查 tcp + tcp6（Java/.NET 的 IPv6 socket 以 v4-mapped
+                // 形态出现在 tcp6）；第二张表缺失按 not-exist 跳过。
+                let (files, targets) = super::proc_parse::proc_lookup_targets(source_ip);
+                let mut contents = Vec::with_capacity(files.len());
+                for (i, file) in files.iter().enumerate() {
+                    match fs::read_to_string(file) {
+                        Ok(content) => contents.push(content),
+                        Err(_) if i > 0 => {}, // Go: i>0 && os.IsNotExist → continue
+                        Err(_) => return None,
+                    }
+                }
+                let tables: Vec<&str> = contents.iter().map(String::as_str).collect();
+                super::proc_parse::find_inode_in_tables_any(&tables, &targets, source_port, false)
             },
             Network::UDP => find_udp_socket_inode(source_ip, source_port),
             // Go `FindProcess` 只接受 tcp/udp，其余 panic；本仓按「条件不命中」处理。
@@ -1478,12 +1506,14 @@ mod proc_linux {
         }
     }
 
-    /// UDP 进程反查（Go v26.11.9 / commit 12b7f85d 语义）。
+    /// UDP 进程反查（Go v26.11.9 / commit 12b7f85d + v26.12.22 / commit 36112cd8 语义）。
     ///
     /// 与 TCP 的差异（均为上游修复点；本机地址门在 `find_process` 入口，两协议共用）：
     /// 1. **两张表都查**：`/proc/net/udp` + `/proc/net/udp6`（Go `procFiles` 列表）；
     /// 2. **端口回落**：精确 local endpoint 对不上时，回落到「通配地址（`0.0.0.0`/`::`）
     ///    + 同端口」的 socket——UDP socket 常绑通配地址（Go `portFallback`）。
+    /// 3. **双 hex 候选**：v4 源同时匹配 8-hex v4 与 32-hex v4-mapped（Go 36112cd8， tcp/udp
+    ///    共用候选路径，Java/.NET 的 v6 UDP socket 以 mapped 形态记在 udp6）。
     fn find_udp_socket_inode(source_ip: IpAddr, source_port: u16) -> Option<u64> {
         // Go：v4 源先 udp 后 udp6；v6 源先 udp6 后 udp。
         let (first, second) = match source_ip {
@@ -1493,7 +1523,8 @@ mod proc_linux {
         let first_content = fs::read_to_string(first).ok()?;
         let second_content = fs::read_to_string(second).ok();
         let tables = [first_content.as_str(), second_content.as_deref().unwrap_or_default()];
-        find_inode_in_tables(&tables, source_ip, source_port, true)
+        let targets = super::proc_parse::proc_lookup_targets(source_ip).1;
+        super::proc_parse::find_inode_in_tables_any(&tables, &targets, source_port, true)
     }
 
     /// 扫描 `/proc/*/fd/*`，找到拥有该 socket inode 的 PID。
@@ -1832,6 +1863,13 @@ mod proc_windows {
     }
 }
 
+/// 解析 `Destination::to_string()`（`tcp:ip:port` / `udp:[v6]:port`）为 IP+端口；
+/// 域名目标或畸形串返回 None。
+fn parse_original_target_dest(target: Option<&str>) -> Option<(IpAddr, u16)> {
+    let rest = target?.strip_prefix("tcp:").or_else(|| target?.strip_prefix("udp:"))?;
+    rest.parse::<std::net::SocketAddr>().ok().map(|a| (a.ip(), a.port()))
+}
+
 /// 获取当前进程信息。
 fn current_process_info() -> Option<ProcessInfo> {
     let mut sys = sysinfo::System::new();
@@ -1947,10 +1985,11 @@ impl ProcessNameMatcherCondition {
         };
         let source_ips = ctx.get_source_ips();
         let source_port = ctx.get_source_port().value();
-        // GH #301：目标端点照 Go condition.go 传给 FindProcess——取**原始**目标 IP
-        // （Go 注释明示不走已解析 IP，Android 反查需要原始 dst）+ 目标端口；无目标
-        // IP ⇒ None（Go dstIP = ""）。
-        let dest = ctx.get_target_ips().first().map(|ip| (*ip, ctx.get_target_port().value()));
+        // Go commit 43b357a1：process 查找用 dispatch 入口的原始目标
+        // （OriginalTarget，嗅探改写域名前），无 IP 形态再回落已解析目标首项。
+        let dest = parse_original_target_dest(ctx.get_original_target()).or_else(|| {
+            ctx.get_target_ips().first().map(|ip| (*ip, ctx.get_target_port().value()))
+        });
         // 尝试按源地址查找进程
         let source_ip = source_ips.first().copied();
         if let Some(ip) = source_ip {
@@ -2571,6 +2610,72 @@ mod tests {
         assert!(m.abs_paths[0].contains('/'), "xray/ 产生的路径必须已 ToSlash 归一");
     }
 
+    /// `parse_original_target_dest`：tcp/udp 前缀 + SocketAddr 才有 IP 形态；
+    /// 域名、无前缀、畸形端口、None 均无。
+    #[test]
+    fn test_parse_original_target_dest() {
+        assert_eq!(
+            parse_original_target_dest(Some("tcp:203.0.113.9:443")),
+            Some((IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 443))
+        );
+        assert_eq!(
+            parse_original_target_dest(Some("udp:[2001:db8::1]:53")),
+            Some((IpAddr::V6("2001:db8::1".parse().unwrap()), 53))
+        );
+        assert_eq!(parse_original_target_dest(Some("tcp:example.com:443")), None);
+        assert_eq!(parse_original_target_dest(Some("203.0.113.9:443")), None);
+        assert_eq!(parse_original_target_dest(Some("tcp:203.0.113.9:99999")), None);
+        assert_eq!(parse_original_target_dest(None), None);
+    }
+
+    /// Go 43b357a1：process 查找的目标端点**优先取 OriginalTarget**（嗅探改写
+    /// 域名前的原始 dst），而非已解析 target_ips；原始目标缺失/为域名时回落
+    /// 已解析首项（桌面平台 FindProcess 不消费 dest，回落只为 Android 形态
+    /// finder 兜底）。
+    #[test]
+    fn test_process_matcher_prefers_original_target_dest() {
+        let m = ProcessNameMatcherCondition::new(vec!["app".into()]);
+        let base = || {
+            RoutingData::new()
+                .with_network(Network::TCP)
+                .with_source_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
+                .with_source_port(Port::new(5000))
+                .with_target_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+                .with_target_port(Port::new(8443))
+        };
+
+        // 原始目标 203.0.113.9:443 ≠ 已解析 192.0.2.1:8443 ⇒ 必须用前者。
+        let ctx = base().with_original_target("tcp:203.0.113.9:443");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let hit = m.apply_with(&ctx, |_, _, _, dest| {
+            seen.borrow_mut().push(dest);
+            Some(ProcessInfo { name: "app".into(), exe_path: String::new(), pid: 1 })
+        });
+        assert!(hit);
+        assert_eq!(
+            seen.into_inner(),
+            vec![Some((IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 443))],
+            "必须用 OriginalTarget 而非已解析目标"
+        );
+
+        // 无 OriginalTarget ⇒ 回落已解析目标首项。
+        let ctx = base();
+        let seen = std::cell::RefCell::new(Vec::new());
+        m.apply_with(&ctx, |_, _, _, dest| {
+            seen.borrow_mut().push(dest);
+            Some(ProcessInfo { name: "app".into(), exe_path: String::new(), pid: 2 })
+        });
+        assert_eq!(seen.into_inner(), vec![Some((IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 8443))],);
+
+        // 原始目标是域名（无 IP 形态）⇒ 回落已解析目标首项。
+        let ctx = base().with_original_target("tcp:example.com:443");
+        let seen = std::cell::RefCell::new(Vec::new());
+        m.apply_with(&ctx, |_, _, _, dest| {
+            seen.borrow_mut().push(dest);
+            Some(ProcessInfo { name: "app".into(), exe_path: String::new(), pid: 3 })
+        });
+        assert_eq!(seen.into_inner(), vec![Some((IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 8443))],);
+    }
     #[test]
     fn test_process_name_matcher_apply_no_source_returns_false() {
         // 无源 IP 时 find_process 无法查找，apply 返回 false
@@ -3200,6 +3305,46 @@ mod tests {
         let inode =
             proc_parse::find_inode_in_tables(&[table], ip, 8080, true).expect("精确行应命中");
         assert_eq!(inode, 44444, "精确匹配优先于端口回落");
+    }
+
+    /// Go 36112cd8：local endpoint 候选形态——v4 源 = v4-mapped(32hex, v6 表) +
+    /// v4(8hex, v4 表) 双候选；v6 源只有原样 v6。
+    #[test]
+    fn test_proc_lookup_targets_dual_hex_for_v4_source() {
+        let v4 = Ipv4Addr::new(127, 0, 0, 1);
+        let (files, targets) = proc_parse::proc_lookup_targets(IpAddr::V4(v4));
+        assert_eq!(files, &["/proc/net/tcp", "/proc/net/tcp6"]);
+        assert_eq!(targets, vec![IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()), IpAddr::V4(v4)]);
+        let v6 = "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap();
+        let (files, targets) = proc_parse::proc_lookup_targets(IpAddr::V6(v6));
+        assert_eq!(files, &["/proc/net/tcp6"]);
+        assert_eq!(targets, vec![IpAddr::V6(v6)]);
+    }
+
+    /// Go 36112cd8 核心场景：Java/.NET 的 IPv6 socket 以 v4-mapped 形态（32-hex）
+    /// 记录在 tcp6 表，tcp 表（8-hex）查不到——v4 源必须双 hex 候选同扫两张表。
+    #[test]
+    fn test_find_inode_in_tables_any_matches_mapped_v4_in_tcp6() {
+        // tcp 表：127.0.0.1:8080（8-hex）；tcp6 表：::ffff:127.0.0.1:8443（32-hex，
+        // 4 个小端 u32 字 = 00000000 00000000 FFFF0000 0100007F）。
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 55555 1 0000000000000000\n";
+        let tcp6 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: 0000000000000000FFFF00000100007F:20FB 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 66666 1 0000000000000000\n";
+        let (_, targets) = proc_parse::proc_lookup_targets(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let inode = proc_parse::find_inode_in_tables_any(&[tcp, tcp6], &targets, 8443, false)
+            .expect("tcp6 表的 v4-mapped 形态应命中");
+        assert_eq!(inode, 66666);
+        // 对照：8080 端口按 8-hex 行命中 tcp 表（双表各按自己的 hex 形态命中）。
+        assert_eq!(
+            proc_parse::find_inode_in_tables_any(&[tcp, tcp6], &targets, 8080, false),
+            Some(55555),
+            "tcp 表的 8-hex v4 行应按 v4 候选命中"
+        );
+        // 两表都无该端口 ⇒ None（不静默取错 socket）。
+        assert!(
+            proc_parse::find_inode_in_tables_any(&[tcp, tcp6], &targets, 1234, false).is_none()
+        );
     }
 
     /// 条件层：UDP 上下文 ⇒ 走 UDP 查找（命中用例）。

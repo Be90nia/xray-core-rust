@@ -423,23 +423,43 @@ impl ProtocolSniffer for TlsSniffer {
     }
 }
 
+/// TLS 版本号合法性（Go `IsValidTLSVersion`）：major=3, minor 1..=4（TLS 1.0–1.3）。
+fn is_valid_tls_version(major: u8, minor: u8) -> bool {
+    major == 3 && (1..=4).contains(&minor)
+}
+
 /// 从 TLS ClientHello 中提取 SNI 域名
 ///
 /// `payload` 须包含完整 TLS record layer（content_type + version + length）。
 fn parse_tls_client_hello(payload: &[u8]) -> Result<Option<Box<dyn SniffResult>>, SniffError> {
-    // TLS record layer: content_type(1) + version(2) + length(2)
-    // ny1g：首读 <5B 无法判定是否 TLS → ErrNoClue（Go tls/sniff.go:132-134），可重试
-    if payload.len() < 5 {
+    // Go tls/sniff.go `SniffTLS`（57134e75）：先校验 record(5)+handshake(6) 头最少 11B，
+    // 不足 = ErrNoClue（可重试）；record/版本/ClientHello 类型/长度任一畸形 = 永久拒。
+    if payload.len() < 11 {
         return Err(SniffError::NoClue);
     }
+    // Record type: Handshake
     if payload[0] != 0x16 {
         return Ok(None);
     }
-    if payload[1] != 3 {
+    // Record version
+    if !is_valid_tls_version(payload[1], payload[2]) {
+        return Ok(None);
+    }
+    // Message type: ClientHello
+    if payload[5] != 0x01 {
+        return Ok(None);
+    }
+    // Handshake version
+    if !is_valid_tls_version(payload[9], payload[10]) {
         return Ok(None);
     }
 
     let record_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+    // TLS maximum record length
+    if record_len > 16384 {
+        return Ok(None);
+    }
+    // In rare cases, the record might still be incomplete after 2 read operations
     let record_body = if payload.len() >= 5 + record_len {
         &payload[5..5 + record_len]
     } else {
@@ -1774,16 +1794,85 @@ mod tests {
 
     #[test]
     fn tls_sniff_non_tls() {
-        let result = TlsSniffer.sniff(b"not tls").expect("ok");
+        let result = TlsSniffer.sniff(b"not tls at all").expect("ok");
         assert!(result.is_none());
+    }
+
+    /// Go `SniffTLS` 57134e75：<11B（含非 TLS 短包）无定论 → NoClue（可重试），非永久跳过
+    #[test]
+    fn tls_sniff_shorter_than_eleven_bytes_returns_noclue() {
+        for payload in
+            [&b"not tls"[..], &[0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0, 0, 0x10, 0x03][..]]
+        {
+            let result = TlsSniffer.sniff(payload);
+            assert!(
+                matches!(result, Err(SniffError::NoClue)),
+                "len={} must be NoClue, got {result:?}",
+                payload.len()
+            );
+        }
     }
 
     #[test]
     fn tls_sniff_truncated_returns_need_more_data() {
-        let mut payload = vec![0x16, 0x03, 0x01, 0x00, 0x20];
-        payload.extend_from_slice(&[0u8; 10]); // 不够 record_len=32
+        let mut payload = vec![0x16, 0x03, 0x01, 0x00, 0x20, 0x01, 0, 0, 0x20, 0x03, 0x03];
+        payload.extend_from_slice(&[0u8; 4]); // 不够 record_len=32
         let result = TlsSniffer.sniff(&payload);
         assert!(matches!(result, Err(SniffError::NeedMoreData)));
+    }
+
+    /// Go `IsValidTLSVersion` + `SniffTLS` 57134e75：版本非法、record[5]!=ClientHello、
+    /// record_len>16384、握手版本非法均永久拒（Ok(None)）；record_len=16384 未到齐仍
+    /// 保持 NeedMoreData；TLS 1.0（minor=1）与 1.3（minor=4）边界放行。
+    #[test]
+    fn tls_sniff_structure_precheck_matches_go() {
+        let hello = build_minimal_client_hello(b"precheck.example.com");
+        let whole = wrap_record(&hello);
+
+        // 版本边界：record/handshake 版本 minor 均须在 1..=4
+        for (record_minor, handshake_minor, expect_ok) in
+            [(0u8, 3u8, false), (5, 3, false), (1, 1, true), (4, 4, true)]
+        {
+            let mut p = whole.clone();
+            p[2] = record_minor;
+            p[10] = handshake_minor;
+            let r = TlsSniffer.sniff(&p);
+            if expect_ok {
+                assert_eq!(
+                    r.expect("ok").expect("some").domain(),
+                    "precheck.example.com",
+                    "record/handshake minor=({record_minor},{handshake_minor}) must pass"
+                );
+            } else {
+                assert!(
+                    matches!(r, Ok(None)),
+                    "minor=({record_minor},{handshake_minor}) must be rejected, got {r:?}"
+                );
+            }
+        }
+
+        // record[5] 非 ClientHello（0x02 ServerHello）→ 永久拒
+        let mut p = whole.clone();
+        p[5] = 0x02;
+        assert!(matches!(TlsSniffer.sniff(&p), Ok(None)), "non-ClientHello must be rejected");
+
+        // record 版本 major != 3 / 握手版本 major != 3 → 永久拒
+        let mut p = whole.clone();
+        p[1] = 0x02;
+        assert!(matches!(TlsSniffer.sniff(&p), Ok(None)), "bad record major must be rejected");
+        let mut p = whole.clone();
+        p[9] = 0x02;
+        assert!(matches!(TlsSniffer.sniff(&p), Ok(None)), "bad handshake major must be rejected");
+
+        // record_len=16385（> TLS 最大 16384）→ 永久拒，不得当截断待续
+        let mut p = whole.clone();
+        p[3..5].copy_from_slice(&16385u16.to_be_bytes());
+        assert!(matches!(TlsSniffer.sniff(&p), Ok(None)), "oversized record must be rejected");
+
+        // record_len=16384（边界）且未到齐 → NeedMoreData
+        let mut p = vec![0x16, 0x03, 0x01, 0x40, 0x00, 0x01, 0, 0, 0x40, 0x03, 0x03];
+        p.extend_from_slice(&[0u8; 16]);
+        assert!(matches!(TlsSniffer.sniff(&p), Err(SniffError::NeedMoreData)));
     }
 
     /// va51⑥：首条目非 host_name 时跳过继续，第二个 host_name 条目命中

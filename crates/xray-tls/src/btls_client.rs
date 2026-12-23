@@ -1096,6 +1096,9 @@ pub fn effective_fingerprint(fp: &Fingerprint) -> FingerprintResolution {
         | Edge | HelloEdge106
         | Qihoo360 | Hello360_11_0
         | Qq | HelloQq_11_1 => FingerprintResolution::Native,
+        // btls 无 Chrome 155 模板：显式降级到最近的 Chrome 133 模板（保留
+        // X25519MLKEM768 首序，REALITY 兼容）。
+        HelloChrome155 => FingerprintResolution::Degraded { effective: HelloChrome133 },
         // 旧 Chrome 族 → Chrome 120（btls 最老 Chrome 实现）
         HelloChromeAuto
         | HelloChrome58
@@ -1646,6 +1649,24 @@ pub struct BtlsConn<S> {
     verifier: Option<Arc<dyn ServerCertVerifier>>,
 }
 
+/// Chrome 的 uTLS 握手超时（Go `UConn.HandshakeContext` 的 30s 常量；对齐
+/// chromium `net/socket/tls_stream_attempt.h:36-37`）。外层协议/拨号超时更短时
+/// 由外层先取消，不构成双重计时的行为冲突。
+const UTLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 驱动 btls 异步握手并施加超时；超时回 `TimedOut`（不静默降级）。
+async fn handshake_with_timeout<S: Connection + Unpin>(
+    stream: Pin<&mut TokioSslStream<S>>,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    match tokio::time::timeout(timeout, stream.connect()).await {
+        Ok(result) => {
+            result.map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))
+        },
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "btls uTLS handshake timed out")),
+    }
+}
+
 impl<S: Connection + Unpin> BtlsConn<S> {
     /// 创建 btls uTLS 连接（完成握手）。
     ///
@@ -1791,11 +1812,7 @@ impl<S: Connection + Unpin> BtlsConn<S> {
             // 0-RTT flag 必须在首个握手字节前设置（ssl.h 契约）。
             unsafe { SSL_set_early_data_enabled(pinned.ssl().as_ptr(), 1) };
         }
-        pinned
-            .as_mut()
-            .connect()
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()))?;
+        handshake_with_timeout(pinned.as_mut(), UTLS_HANDSHAKE_TIMEOUT).await?;
 
         // 0-RTT 写窗检测：缓存 session 带 max_early_data_size 宣告时，握手停在
         // ClientHello 后（handshake.cc:642 early_return），应用首写将以 early
@@ -2281,6 +2298,7 @@ mod tests {
             "hellochrome_120",
             "hellochrome_131",
             "hellochrome_133",
+            "hellochrome_155",
             "helloios_13",
             "helloios_14",
             "helloedge_106",
@@ -2318,6 +2336,34 @@ mod tests {
         // 有 ALPN 变体对照：Chrome 133 携带 h2 ALPS
         let with = connector_for_fingerprint(&Fingerprint::Chrome, None, None).expect("Ok");
         assert!(!with.alps.is_empty());
+    }
+
+    /// Go `UConn.HandshakeContext` 30s 握手超时：对端 accept 后黑洞（不回
+    /// ServerHello）时按注入短超时以 `TimedOut` 结束，不永久挂起。
+    #[tokio::test]
+    async fn handshake_timeout_fires_on_blackhole_peer() {
+        use xray_transport::connection::TcpConnection;
+
+        assert_eq!(UTLS_HANDSHAKE_TIMEOUT, std::time::Duration::from_secs(30));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fp_config = connector_for_fingerprint(&Fingerprint::Chrome, None, None).unwrap();
+        let mut cfg = fp_config.connector.configure().unwrap();
+        cfg.set_verify_hostname(false);
+        let mut ssl = cfg.into_ssl("handshake-timeout.test").unwrap();
+        configure_connection_ssl(&mut ssl, &fp_config, None, None).unwrap();
+        let tcp = TcpConnection::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let mut stream = Box::pin(TokioSslStream::new(ssl, tcp).unwrap());
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handshake_with_timeout(stream.as_mut(), std::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect("short handshake timeout must fire before outer guard")
+        .expect_err("blackhole peer must not complete handshake");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got: {err}");
+        drop(listener);
     }
 
     /// TLS 1.3 0-RTT 三相回环：①首连 full handshake（无 0-RTT）②warm cache

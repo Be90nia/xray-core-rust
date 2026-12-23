@@ -919,16 +919,23 @@ impl Storage for S3Storage {
 
     async fn delete(&self, name: &str) -> io::Result<()> {
         let key = self.object_key(name)?;
-        self.delete_object(&key).await?;
-        // The trailing "/" prevents deleting streams/abcd when removing streams/abc.
-        let mut nested = Vec::new();
-        self.list_pages(&format!("{key}/"), "", |page| {
-            nested.extend(page.keys.iter().cloned());
+        let Some(session) = name.strip_prefix("streams/") else {
+            return self.delete_object(&key).await;
+        };
+        if session.contains('/') {
+            return self.delete_object(&key).await;
+        }
+        // 会话目录：带尾 / 列举（防 streams/abcd 误删），逆序删除使子对象先于目录键。
+        let prefix = format!("{key}/");
+        let mut keys = vec![key];
+        self.list_pages(&prefix, "", |page| {
+            keys.extend(page.keys.iter().cloned());
             Ok(())
         })
         .await?;
-        for key in nested {
-            self.delete_object(&key).await?;
+        keys.sort();
+        for key in keys.iter().rev() {
+            self.delete_object(key).await?;
         }
         Ok(())
     }

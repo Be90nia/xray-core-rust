@@ -8053,6 +8053,20 @@ mod tests {
         }
     }
 
+    /// rCode 0 且非 EmptyResponse 的错误由代理层留痕（Go proxy/dns/dns.go:334-337）。
+    struct OtherFailDnsClient;
+
+    #[async_trait::async_trait]
+    impl xray_features::dns::DnsClient for OtherFailDnsClient {
+        async fn lookup_ip(
+            &self,
+            _domain: &str,
+            _option: xray_features::dns::IpOption,
+        ) -> Result<(Vec<std::net::IpAddr>, u32), xray_features::dns::DnsError> {
+            Err(xray_features::dns::DnsError::Other("record not found".into()))
+        }
+    }
+
     /// bd lvjw1：hijack 的上游查询失败必须留痕（Go dns.go:334-337 `LogInfoInner`）。
     ///
     /// 修前 `Ok((_, _)) | Err(_) => None` 全程零日志，现场只见 DNS 无响应直到超时。
@@ -8086,8 +8100,10 @@ mod tests {
         .is_ok();
 
         if own_sink {
-            let svc = make_dns_service("failing-upstream", Box::new(FailingNameServer));
-            let resolver = DnsResolver::Service(svc);
+            // rCode 0 且非 EmptyResponse 的错误走代理层留痕（Go proxy/dns/dns.go:334-337）。
+            // Service 路径的 all RecordNotFound 在 v26.12.22 已归并为 SERVFAIL，
+            // 故此处用 Client 路径直接注入 Other 错误验证日志分支。
+            let resolver = DnsResolver::Client(Arc::new(OtherFailDnsClient));
             let query = dns_make_query(0x1234, "failing.example.com", 1);
             assert!(
                 handle_ip_query(&query, &resolver).await.is_none(),
@@ -8115,6 +8131,19 @@ mod tests {
             "子进程未执行本用例（filter 失配 = 假绿）:\n{}",
             String::from_utf8_lossy(&output.stdout)
         );
+    }
+
+    /// Go ca37c21c：全部 nameserver 返回 RecordNotFound 时 mergeQueryErrors 产
+    /// `RCodeServerFailure(2)`，代理层按 RCode 回 SERVFAIL 响应（不再静默丢包）。
+    #[tokio::test]
+    async fn hijack_ip_query_all_servers_not_found_returns_servfail() {
+        let svc = make_dns_service("failing-upstream", Box::new(FailingNameServer));
+        let resolver = DnsResolver::Service(svc);
+        let query = dns_make_query(0x1234, "failing.example.com", 1);
+        let resp = handle_ip_query(&query, &resolver)
+            .await
+            .expect("all RecordNotFound must produce SERVFAIL response");
+        assert_eq!(resp[3] & 0x0F, 2, "RCodeServerFailure(2)");
     }
 
     /// dispatch bridge 并返回 (up_writer, dn_reader)。

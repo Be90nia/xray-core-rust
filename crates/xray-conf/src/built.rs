@@ -276,6 +276,20 @@ impl Config {
                 &data,
                 stream_settings_json.as_ref(),
             )?;
+            // 35805f93（Go `infra/conf/xray.go:376-379`）：XHTTP（splithttp/xhttp）
+            // 与 VLESS Multiplex 同开时告警不拦截（文案逐字对齐 Go）。本仓 VLESS
+            // multiplex 开关仍是出站顶层 `mux`（Go 26.12.22 已迁 `settings.multiplex`，
+            // 本仓尚未迁移 schema）⇒ 按本仓实际生效判据 `enabled && concurrency >= 0`
+            // （与 `xray-core::outbound::outbound_mux_concurrency` 同源）。
+            if ob.protocol.eq_ignore_ascii_case("vless")
+                && ob.mux.as_ref().is_some_and(|m| m.enabled && m.concurrency >= 0)
+                && is_xhttp_stream_settings(stream_settings_json.as_ref())
+            {
+                tracing::warn!(
+                    target: "xray_conf",
+                    "ATTENTION: Using VLESS Multiplex over XHTTP XMUX"
+                );
+            }
             out.outbounds.push(BuiltOutbound {
                 entry: BuiltEntry { kind: ob.protocol.clone(), data },
                 tag: ob.tag.clone(),
@@ -311,6 +325,15 @@ fn is_valid_target_strategy(s: &str) -> bool {
             | "forceipv4v6"
             | "forceipv6v4"
     )
+}
+
+/// streamSettings 是否 XHTTP（Go `StreamSettings.ProtocolName == "xhttp"`）。
+/// 本仓接受 `xhttp`/`splithttp` 两种写法；`method` 优先于 `network`（与
+/// `check_stream_strictness` 及 Go `transport_internet.go:85-88` 同序）。
+fn is_xhttp_stream_settings(ss: Option<&Value>) -> bool {
+    let net =
+        ss.and_then(|s| s.get("method").or_else(|| s.get("network"))).and_then(|v| v.as_str());
+    matches!(net.map(str::to_ascii_lowercase).as_deref(), Some("xhttp" | "splithttp"))
 }
 
 /// proxySettings/streamSettings 的代理门控归一化（bd enk）。
@@ -819,5 +842,90 @@ mod tests {
         let built = cfg.build().expect("multi-range inbound should build");
         assert_eq!(built.inbounds.len(), 1);
         assert_eq!(built.inbounds[0].ports, vec![10000, 10001, 10005]);
+    }
+
+    /// 35805f93（Go `infra/conf/xray.go:376-379`）：XHTTP（splithttp/xhttp）与
+    /// VLESS multiplex 同时启用时输出 Go 等价警告，仅告警不拦截；缺一不告警。
+    #[test]
+    fn build_warns_vless_multiplex_over_xhttp() {
+        let _g = registry_lock();
+        #[derive(Clone, Default)]
+        struct WarnCapture(std::sync::Arc<parking_lot::Mutex<Vec<String>>>);
+        impl tracing::Subscriber for WarnCapture {
+            fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+                meta.level() <= &tracing::Level::WARN
+            }
+
+            fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Fmt(String);
+                impl tracing::field::Visit for Fmt {
+                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                        self.0.push_str(&format!("{}={value} ", field.name()));
+                    }
+
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        self.0.push_str(&format!("{}={value:?} ", field.name()));
+                    }
+                }
+                let mut v = Fmt(String::new());
+                event.record(&mut v);
+                self.0.lock().push(v.0);
+            }
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let json = r#"{
+            "outbounds": [
+                { "protocol": "vless", "tag": "xhttp-mux", "settings": {},
+                  "streamSettings": { "network": "xhttp", "security": "tls" },
+                  "mux": { "enabled": true, "concurrency": 8 } },
+                { "protocol": "vless", "tag": "method-splithttp-mux", "settings": {},
+                  "streamSettings": { "network": "tcp", "method": "splithttp", "security": "tls" },
+                  "mux": { "enabled": true, "concurrency": 0 } },
+                { "protocol": "vless", "tag": "xhttp-no-mux", "settings": {},
+                  "streamSettings": { "network": "xhttp", "security": "tls" } },
+                { "protocol": "vless", "tag": "tcp-mux", "settings": {},
+                  "streamSettings": { "network": "tcp", "security": "tls" },
+                  "mux": { "enabled": true, "concurrency": 8 } },
+                { "protocol": "vless", "tag": "xhttp-mux-disabled", "settings": {},
+                  "streamSettings": { "network": "xhttp", "security": "tls" },
+                  "mux": { "enabled": false, "concurrency": 8 } },
+                { "protocol": "vless", "tag": "xhttp-mux-negative", "settings": {},
+                  "streamSettings": { "network": "xhttp", "security": "tls" },
+                  "mux": { "enabled": true, "concurrency": -1 } },
+                { "protocol": "vmess", "tag": "vmess-xhttp-mux", "settings": {},
+                  "streamSettings": { "network": "xhttp", "security": "tls" },
+                  "mux": { "enabled": true, "concurrency": 8 } }
+            ]
+        }"#;
+        let cfg = Config::from_json_str(json).expect("parse");
+        let capture = WarnCapture::default();
+        let built = tracing::subscriber::with_default(capture.clone(), || cfg.build())
+            .expect("warning must not reject config");
+        assert_eq!(built.outbound_count(), 7);
+        let warns = capture.0.lock();
+        assert_eq!(warns.len(), 2, "only xhttp+vless+mux entries warn, got: {warns:?}");
+        for w in warns.iter() {
+            assert!(
+                w.contains("ATTENTION: Using VLESS Multiplex over XHTTP XMUX"),
+                "unexpected warn: {w}"
+            );
+        }
     }
 }
