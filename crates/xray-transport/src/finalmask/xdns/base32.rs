@@ -1,58 +1,84 @@
-//! # RFC4648 base32 编解码（无 padding）
+//! # RFC4648 base32 编解码（无 padding，可自定义字母表）
 //!
-//! 对应 Go `base32.StdEncoding.WithPadding(base32.NoPadding)`：
-//! - 编码：字节流 → A-Z 2-7 字符（小写形式输出）。
-//! - 解码：A-Z a-z 2-7 → 字节流；非法字符返回错误。
+//! 对应 Go `base32.Encoding`（`WithPadding(base32.NoPadding)`）：
+//! - 缺省字母表同 Go v26.12.22 `xdns/domain.go`：`abcdefghijklmnopqrstuvwxyz234567`
+//!   （小写输出，与旧版 `StdEncoding` + `ToLower` 的 wire 完全一致）。
+//! - 自定义字母表：转小写后须为 32 个互不重复的 `[a-z0-9]`（Go `NewDomain` 校验）。
+//! - 编码：字节流 → 字母表字符；解码：接受字母大小写 → 字节流；非法字符返回错误。
 //!
-//! 不依赖外部 crate，自实现约 60 行。
+//! 不依赖外部 crate，自实现约 90 行。
 
 use std::io;
 
-const ALPHABET_UPPER: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const DEFAULT_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
-/// 编码为 base32 小写字符串（无 padding）。返回 `Vec<u8>` 便于直接拼接到 name。
-pub(crate) fn encode_lower(p: &[u8]) -> Vec<u8> {
-    let encoded_len = encoded_len(p.len());
-    let mut out = vec![0u8; encoded_len];
-    encode_into(p, &mut out);
-    // 转小写
-    for b in &mut out {
-        b.make_ascii_lowercase();
-    }
-    out
+/// base32 字母表（无 padding）。
+#[derive(Debug, Clone)]
+pub(crate) struct Encoding {
+    alphabet: [u8; 32],
 }
 
-/// 解码 base32 字符串（接受大小写）。返回 `Vec<u8>`。
-pub(crate) fn decode_upper(p: &[u8]) -> io::Result<Vec<u8>> {
-    // 接受任意大小写，统一转大写查表
-    let mut bits: u32 = 0;
-    let mut nbits: u32 = 0;
-    let mut out = Vec::with_capacity(decoded_len(p.len()));
-    for &c in p {
-        let v = decode_char(c)?;
-        bits = (bits << 5) | v;
-        nbits += 5;
-        if nbits >= 8 {
-            nbits -= 8;
-            out.push((bits >> nbits) as u8);
+impl Default for Encoding {
+    fn default() -> Self {
+        let mut alphabet = [0u8; 32];
+        alphabet.copy_from_slice(DEFAULT_ALPHABET);
+        Self { alphabet }
+    }
+}
+
+impl Encoding {
+    /// 校验并构造自定义字母表，对齐 Go `NewDomain` 的校验 + `base32.NewEncoding`：
+    /// 转小写、长度 32、每字符属 `[a-z0-9]` 且互不重复。
+    pub(crate) fn new(alphabet: &str) -> io::Result<Self> {
+        let lowered = alphabet.to_ascii_lowercase();
+        let bytes = lowered.as_bytes();
+        if bytes.len() != 32 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "len(alphabet) != 32"));
         }
+        for (i, &c) in bytes.iter().enumerate() {
+            if !(c.is_ascii_lowercase() || c.is_ascii_digit()) || bytes[..i].contains(&c) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid alphabet"));
+            }
+        }
+        let mut alphabet = [0u8; 32];
+        alphabet.copy_from_slice(bytes);
+        Ok(Self { alphabet })
     }
-    Ok(out)
-}
 
-fn decode_char(c: u8) -> io::Result<u32> {
-    let upper = c.to_ascii_uppercase();
-    let v = match upper {
-        b'A'..=b'Z' => (upper - b'A') as u32,
-        b'2'..=b'7' => (upper - b'2' + 26) as u32,
-        _ => {
+    /// 编码为字母表中的字符串（无 padding）。
+    pub(crate) fn encode(&self, p: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; encoded_len(p.len())];
+        encode_into(p, &mut out, &self.alphabet);
+        out
+    }
+
+    /// 解码（接受字母大小写）。非法字符返回错误。
+    pub(crate) fn decode(&self, p: &[u8]) -> io::Result<Vec<u8>> {
+        let mut bits: u32 = 0;
+        let mut nbits: u32 = 0;
+        let mut out = Vec::with_capacity(decoded_len(p.len()));
+        for &c in p {
+            let v = self.decode_char(c)?;
+            bits = (bits << 5) | v;
+            nbits += 5;
+            if nbits >= 8 {
+                nbits -= 8;
+                out.push((bits >> nbits) as u8);
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_char(&self, c: u8) -> io::Result<u32> {
+        let lowered = c.to_ascii_lowercase();
+        let Some(idx) = self.alphabet.iter().position(|&a| a == lowered) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid base32 char: {c:#x}"),
             ));
-        },
-    };
-    Ok(v)
+        };
+        Ok(idx as u32)
+    }
 }
 
 /// 计算 base32 编码后长度（无 padding）：ceil(n * 8 / 5)。
@@ -66,7 +92,7 @@ fn decoded_len(n: usize) -> usize {
 }
 
 /// 把 `input` 编码到 `output`（output 已分配好长度，由 encoded_len 计算）。
-fn encode_into(input: &[u8], output: &mut [u8]) {
+fn encode_into(input: &[u8], output: &mut [u8], alphabet: &[u8; 32]) {
     let mut bits: u32 = 0;
     let mut nbits: u32 = 0;
     let mut idx = 0;
@@ -75,18 +101,26 @@ fn encode_into(input: &[u8], output: &mut [u8]) {
         nbits += 8;
         while nbits >= 5 {
             nbits -= 5;
-            output[idx] = ALPHABET_UPPER[((bits >> nbits) & 0x1f) as usize];
+            output[idx] = alphabet[((bits >> nbits) & 0x1f) as usize];
             idx += 1;
         }
     }
     if nbits > 0 {
-        output[idx] = ALPHABET_UPPER[((bits << (5 - nbits)) & 0x1f) as usize];
+        output[idx] = alphabet[((bits << (5 - nbits)) & 0x1f) as usize];
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode_lower(p: &[u8]) -> Vec<u8> {
+        Encoding::default().encode(p)
+    }
+
+    fn decode_upper(p: &[u8]) -> io::Result<Vec<u8>> {
+        Encoding::default().decode(p)
+    }
 
     #[test]
     fn encode_known_vectors() {

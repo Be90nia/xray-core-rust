@@ -1,14 +1,12 @@
-//! # Domain：伪装域名与容量计算（对应 Go `xdns/domain.go`，v26.9.30）
+//! # Domain：伪装域名与容量计算（对应 Go `xdns/domain.go`，v26.12.22）
 //!
 //! 把 payload base32 编码进 query name 的前缀 label；`cap` 是单条 query 可
 //! 携带的最大 payload 字节数（由 lenLimit/labelLimit 推导）。
+//! 每个域可带自定义 base32 `alphabet`（缺省小写标准表，与旧 wire 一致）。
 
 use std::io;
 
-use super::{
-    base32::{decode_upper, encode_lower},
-    dns::Name,
-};
+use super::{base32, dns::Name};
 
 /// 支持的 RR 类型（Go `TypeA/TypeCNAME/TypeTXT/TypeAAAA`）。
 pub(crate) const TYPE_A: u16 = 1;
@@ -67,6 +65,8 @@ pub(crate) struct Domain {
     label_limit: usize,
     types: Vec<u16>,
     edns0: u16,
+    /// 该域的 base32 字母表（缺省小写标准表或自定义 alphabet）。
+    encoding: base32::Encoding,
     /// 单条 query 最大 payload 容量。
     pub(crate) cap: usize,
     /// CNAME 单条 answer 编码后 name 的最大 wire 长度。
@@ -81,6 +81,7 @@ impl Domain {
         label_limit: usize,
         types: &[u16],
         edns0: u16,
+        alphabet: &str,
     ) -> io::Result<Self> {
         if domain.contains("..") {
             return Err(invalid_data("invalid domain"));
@@ -100,6 +101,11 @@ impl Domain {
         if edns0 != 0 && !(512..=4096).contains(&edns0) {
             return Err(invalid_data("edns0 != 0 && (edns0 < 512 || edns0 > 4096)"));
         }
+        let encoding = if alphabet.is_empty() {
+            base32::Encoding::default()
+        } else {
+            base32::Encoding::new(alphabet)?
+        };
 
         // Go idna.ToASCII 后 Trim "."——本实现按配置即 ASCII 处理（配置面
         // 偏差：非 ASCII 域名由 Name::parse 字节直收，无 punycode）。
@@ -125,7 +131,16 @@ impl Domain {
         if total % label_limit > 0 {
             len_max += 1;
         }
-        Ok(Self { name, len_limit, label_limit, types: types.to_vec(), edns0, cap, len_max })
+        Ok(Self {
+            name,
+            len_limit,
+            label_limit,
+            types: types.to_vec(),
+            edns0,
+            encoding,
+            cap,
+            len_max,
+        })
     }
 
     /// name 是否以本域名为后缀（大小写不敏感且严格更长），对齐 Go `IsDomain`。
@@ -169,10 +184,7 @@ impl Domain {
     ///
     /// Go 端超 254 字节 panic；本实现返回错误（调用路径由 cap 保证不触达）。
     pub(crate) fn encode(&self, data: &[u8]) -> io::Result<Name> {
-        let mut encoded = encode_lower(data);
-        // 解码长度与编码长度严格对应（无 padding），直接按 encoded_len 截齐
-        let enc_len = encoded_len(data.len());
-        encoded.truncate(enc_len);
+        let encoded = self.encoding.encode(data);
 
         let mut labels: Vec<Vec<u8>> = Vec::new();
         let mut rest = encoded.as_slice();
@@ -195,8 +207,7 @@ impl Domain {
         for label in name.labels().take(name.label_count() - suffix_len) {
             b1.extend_from_slice(label);
         }
-        b1.iter_mut().for_each(|b| b.make_ascii_uppercase());
-        decode_upper(&b1).unwrap_or_default()
+        self.encoding.decode(&b1).unwrap_or_default()
     }
 }
 
@@ -214,16 +225,16 @@ mod tests {
 
     #[test]
     fn new_domain_validates() {
-        assert!(Domain::new("a..com", 255, 63, &[TYPE_A], 0).is_err());
-        assert!(Domain::new("a.com", 256, 63, &[TYPE_A], 0).is_err());
-        assert!(Domain::new("a.com", 255, 64, &[TYPE_A], 0).is_err());
-        assert!(Domain::new("a.com", 255, 63, &[], 0).is_err());
-        assert!(Domain::new("a.com", 255, 63, &[42], 0).is_err());
-        assert!(Domain::new("a.com", 255, 63, &[TYPE_TXT], 100).is_err());
-        assert!(Domain::new("a.com", 255, 63, &[TYPE_TXT], 511).is_err());
+        assert!(Domain::new("a..com", 255, 63, &[TYPE_A], 0, "").is_err());
+        assert!(Domain::new("a.com", 256, 63, &[TYPE_A], 0, "").is_err());
+        assert!(Domain::new("a.com", 255, 64, &[TYPE_A], 0, "").is_err());
+        assert!(Domain::new("a.com", 255, 63, &[], 0, "").is_err());
+        assert!(Domain::new("a.com", 255, 63, &[42], 0, "").is_err());
+        assert!(Domain::new("a.com", 255, 63, &[TYPE_TXT], 100, "").is_err());
+        assert!(Domain::new("a.com", 255, 63, &[TYPE_TXT], 511, "").is_err());
         // lenLimit < name.Length + 1（"a.com." wire = 6）
-        assert!(Domain::new("a.com", 6, 63, &[TYPE_A], 0).is_err());
-        let d = Domain::new("a.com", 255, 63, &[TYPE_A, TYPE_TXT], 0).unwrap();
+        assert!(Domain::new("a.com", 6, 63, &[TYPE_A], 0, "").is_err());
+        let d = Domain::new("a.com", 255, 63, &[TYPE_A, TYPE_TXT], 0, "").unwrap();
         assert!(d.cap >= 17);
         assert!(d.has_type(TYPE_A));
         assert!(!d.has_type(TYPE_CNAME));
@@ -231,7 +242,7 @@ mod tests {
 
     #[test]
     fn encode_decode_round_trip() {
-        let d = Domain::new("a.example.com", 255, 63, &[TYPE_A], 0).unwrap();
+        let d = Domain::new("a.example.com", 255, 63, &[TYPE_A], 0, "").unwrap();
         // 容量内最大 payload（Go 超容量在 Encode panic，本实现报错——都用 cap 定界）
         let payload: Vec<u8> = (0..d.cap as u8).cycle().take(d.cap).collect();
         let name = d.encode(&payload).unwrap();
@@ -245,7 +256,7 @@ mod tests {
 
     #[test]
     fn is_domain_case_insensitive() {
-        let d = Domain::new("a.example.com", 255, 63, &[TYPE_A], 0).unwrap();
+        let d = Domain::new("a.example.com", 255, 63, &[TYPE_A], 0, "").unwrap();
         let q = Name::parse("XxYz.A.EXAMPLE.COM").unwrap();
         assert!(d.is_domain(&q));
         // "XxYz" 4 字符 base32 → 2 字节
@@ -254,7 +265,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_non_base32() {
-        let d = Domain::new("a.example.com", 255, 63, &[TYPE_A], 0).unwrap();
+        let d = Domain::new("a.example.com", 255, 63, &[TYPE_A], 0, "").unwrap();
         let q = Name::parse("!!!.a.example.com").unwrap();
         assert!(d.decode(&q).is_empty());
         assert!(d.decode(&Name::parse("other.com").unwrap()).is_empty());
@@ -263,11 +274,44 @@ mod tests {
     #[test]
     fn cap_formula_matches_go() {
         // Go TestXxx：NewDomain("a.example.com", 200, 1, [TypeA], 0)
-        let d = Domain::new("a.example.com", 200, 1, &[TYPE_A], 0).unwrap();
+        let d = Domain::new("a.example.com", 200, 1, &[TYPE_A], 0, "").unwrap();
         // name wire: "a.example.com." = 1+1 +1+7 +1+3 +1+3 +1 = 18? 逐 label：a(2) example(8)
         // com(4) root(1) = 15 lenLimit 200: n=(200-15-1)/2=92, left=0, total=92*1=92,
         // cap=92*5/8=57
         assert_eq!(d.cap, 57);
         assert_eq!(d.len_max, 15 + 1 + encoded_len(57) + encoded_len(57));
+    }
+
+    /// Go `TestAlphabet`（`xdns_test.go`，v26.12.22）：缺省字母表 = 小写标准
+    /// base32；自定义 alphabet 编解码往返（name 大小写混写仍可解）；非法字母表拒绝。
+    #[test]
+    fn alphabet_round_trip_and_validation_matches_go() {
+        // 17 字节固定向量；期望值 = 标准 base32 无 padding 小写。
+        let data = b"xdns-alphabet-017";
+        let default = Domain::new("example.com", 255, 63, &[TYPE_TXT], 0, "").unwrap();
+        let default_name = default.encode(data).unwrap();
+        assert_eq!(default_name.to_string_repr(), "pbsg44znmfwha2dbmjsxiljqge3q.example.com");
+
+        for alphabet in ["", "0123456789ABCDEFGHIJKLMNOPQRSTUV", "v9u8t0s1rqponmlkjihgfedcba765432"]
+        {
+            let domain = Domain::new("example.com", 255, 63, &[TYPE_TXT], 0, alphabet).unwrap();
+            let name = domain.encode(data).unwrap();
+            if !alphabet.is_empty() {
+                assert_ne!(name, default_name, "自定义字母表必须改变编码 {alphabet}");
+            }
+            // Go 测试把编码名字母改大写后仍可解码（解码大小写不敏感）。
+            let upper = Name::parse(&name.to_string_repr().to_ascii_uppercase()).unwrap();
+            assert_eq!(domain.decode(&upper), data, "alphabet={alphabet:?}");
+        }
+
+        for bad in [
+            "abcdefghijklmnopqrstuvwxyz23456",
+            "abcdefghijklmnopqrstuvwxyz2345678",
+            "abcdefghijklmnopqrstuvwxyz23456A",
+            "abcdefghijklmnopqrstuvwxyz23456-",
+            "abcdefghijklmnopqrstuvwxyz23456=",
+        ] {
+            assert!(Domain::new("example.com", 255, 63, &[TYPE_TXT], 0, bad).is_err(), "{bad}");
+        }
     }
 }
