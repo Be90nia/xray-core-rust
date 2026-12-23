@@ -69,7 +69,10 @@ impl MockServer {
             loop {
                 let Ok((stream, _)) = listener.accept().await else { break };
                 let handler = Arc::clone(&handler);
-                #[allow(clippy::disallowed_methods, reason = "测试：Yggdrasil mock HTTP 每连接任务")]
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "测试：Yggdrasil mock HTTP 每连接任务"
+                )]
                 tokio::spawn(async move { handle_connection(stream, handler).await });
             }
         });
