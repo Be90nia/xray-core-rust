@@ -22,7 +22,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, LazyLock},
-    time::Instant,
+    time::SystemTime,
 };
 
 use ml_kem::KeyExport;
@@ -138,11 +138,19 @@ pub trait EncryptionConn:
 pub(crate) const TICKET_REJECTED_MSG: &str = "vless enc 0-RTT ticket rejected";
 
 /// 0-RTT 缓存条目（pfs_key/ticket/expire）。
+///
+/// `expire` = 墙钟（Go `time.Now().Round(0)`）：服务端按墙钟丢弃 ticket，
+/// 单调钟在设备休眠（Android）时会停走，用 Instant 会让本地票据活得比服务端久。
 #[derive(Debug, Default, Clone)]
 struct ZeroRttEntry {
     pfs_key: Option<Vec<u8>>,
     ticket: Option<[u8; 16]>,
-    expire: Option<Instant>,
+    expire: Option<SystemTime>,
+}
+
+/// 墙钟过期判定（Go `time.Now().Round(0).Before(i.Expire)` 的反面）。
+fn zero_rtt_expired(now: SystemTime, expire: SystemTime) -> bool {
+    now >= expire
 }
 
 /// 0-RTT 缓存。独立类型 + `Arc` 共享：握手产物
@@ -483,14 +491,8 @@ impl ClientInstance {
             if let (Some(pfs_key), Some(ticket), Some(expire)) =
                 (snap.pfs_key, snap.ticket, snap.expire)
             {
-                // 713x6 台账：0-RTT ticket TTL 判定；`ClientInstance` 纯协议
-                // 结构（pub init 从 ClientEncParams 构造）无 ctx 注入面，迁
-                // Clock 需改 pub init 契约 + 测试构造点（测试面不动）。
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "0-RTT ticket TTL 判定；ClientInstance 纯协议结构无 ctx 注入面（713x6 台账：结构性不可达→出口已就位 xray-frame::compat::clock，待迁）"
-                )]
-                if Instant::now() < expire && pfs_key.len() == 64 {
+                let now = xray_frame::compat::clock().now_system();
+                if !zero_rtt_expired(now, expire) && pfs_key.len() == 64 {
                     let iv_and_relays_len = 16 + self.relays_length;
                     let mut pre_write = vec![0u8; iv_and_relays_len + 18 + 32];
                     // ThreadRng !Send → scope 后 await 前 drop。
@@ -687,11 +689,8 @@ impl ClientInstance {
             let ticket16: [u8; 16] = ticket_pt[..16]
                 .try_into()
                 .map_err(|_| VlessError::Other("ticket plaintext not 16 bytes".into()))?;
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "0-RTT ticket expire 写入；ClientInstance 纯协议结构无 ctx 注入面（713x6 台账：结构性不可达→出口已就位 xray-frame::compat::clock，待迁）"
-            )]
-            let expire = Instant::now() + std::time::Duration::from_secs(server_seconds as u64);
+            let expire = xray_frame::compat::clock().now_system()
+                + std::time::Duration::from_secs(server_seconds as u64);
             // 单写锁原子更新三字段（原三把写锁各自持放，读者可观察到中间态）
             *self.cache.entry.write() = ZeroRttEntry {
                 pfs_key: Some(pfs_key),
@@ -1797,7 +1796,8 @@ mod tests {
                 continue;
             }
             let ex = client.cache.entry.read().expire.expect("seconds=1 → client 必缓存");
-            let ttl = ex.duration_since(std::time::Instant::now());
+            // 墙钟：expire 是 SystemTime，TTL = expire - now（绝对时刻差）。
+            let ttl = ex.duration_since(std::time::SystemTime::now()).expect("expire 必在未来");
             assert!(
                 ttl >= std::time::Duration::from_millis(200)
                     && ttl <= std::time::Duration::from_secs(3),
@@ -2198,6 +2198,18 @@ mod tests {
         assert!(!store.lasts.contains_key(&(expiry_minute - 1)), "minute-1 保险删除");
     }
 
+    /// 墙钟语义：expire 是 SystemTime（非单调 Instant），绝对时刻比较决定过期。
+    #[test]
+    fn zero_rtt_expiry_uses_wall_clock_semantics() {
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        assert!(!zero_rtt_expired(base, base + std::time::Duration::from_secs(60)));
+        assert!(zero_rtt_expired(base + std::time::Duration::from_secs(60), base));
+        assert!(zero_rtt_expired(base, base), "deadline reached at equality");
+        // 字段类型即墙钟（Go Round(0) 守护：单调钟暂停不延长本地票据）。
+        let entry = ZeroRttEntry { expire: Some(base), ..ZeroRttEntry::default() };
+        assert!(entry.expire.is_some(), "expire 必须是墙钟 SystemTime 形态");
+    }
+
     /// seconds 全 0 配置拒绝 0-RTT（Go server.go:199-201 "0-RTT is not allowed"）。
     #[tokio::test]
     async fn zero_rtt_rejected_when_seconds_disabled() {
@@ -2208,7 +2220,7 @@ mod tests {
         *client.cache.entry.write() = ZeroRttEntry {
             pfs_key: Some(vec![0xAA; 64]),
             ticket: Some([0xBB; 16]),
-            expire: Some(Instant::now() + std::time::Duration::from_secs(60)),
+            expire: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(60)),
         };
         let mut server = ServerInstance::new();
         server.init(server_skeys.clone(), 0, 0, 0, "", test_ctx()).unwrap();
