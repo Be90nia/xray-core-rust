@@ -493,6 +493,12 @@ pub fn is_mux_destination(dest: &Destination) -> bool {
         && dest.port().value() == MUX_COOL_PORT
 }
 
+/// carrier 拆除后等待 monitor done 分支完成会话清理的上限。
+///
+/// monitor 自身排空预算 = `xray_mux::lanes::CARRIER_DRAIN_TIMEOUT`（5s）+
+/// `session_manager.close()`；这里留出余量，确保不会先于清理预算取消 monitor。
+const MUX_MONITOR_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// 处理 mux.cool 入站连接：创建 ServerWorker，循环读帧，为每个子 session dispatch。
 ///
 /// 对应 Go `mux.Server.OnTransport(link.Reader, link.Writer)`。socks/http 在
@@ -542,7 +548,23 @@ pub(crate) async fn handle_mux_inbound_link(
     }
 
     worker.close();
-    monitor_h.abort();
+    // 必须等 monitor done 分支完成清理（session_manager.close() → 活跃子会话
+    // 的 outbound dispatch 结束并归还 DispatchLinkBudget 许可）；立即 abort 会
+    // 跳过清理，让子会话与预算许可永久泄漏（bd aogsj）。超时由 join_timeout
+    // 请求 abort 并返回 TimedOut（终止未确认，仅收敛清理）。
+    match monitor_h.join_timeout(MUX_MONITOR_TEARDOWN_TIMEOUT).await {
+        Ok(()) => {},
+        Err(skeleton_infra::fx::TaskError::Panicked(msg)) => {
+            tracing::error!(error = %msg, "mux carrier monitor panicked during teardown");
+        },
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                timeout_secs = MUX_MONITOR_TEARDOWN_TIMEOUT.as_secs(),
+                "mux carrier monitor teardown did not finish cleanly"
+            );
+        },
+    }
 }
 
 /// `SocksAddr` → `Destination`（`network` 指定 TCP/UDP）。
@@ -16860,6 +16882,132 @@ mod tests {
             Network::TCP,
         );
         assert!(!super::is_mux_destination(&dest));
+    }
+
+    /// bd aogsj：mux carrier 拆除必须等 monitor done 分支关闭活跃子会话，让子会话
+    /// outbound dispatch 结束并归还共享调度许可；不能 `worker.close()` 后立即
+    /// `abort()`（旧实现跳过 `session_manager.close()` → 子会话与
+    /// `DispatchLinkBudget` 许可泄漏 → 预算耗尽后新 dispatch 被拒）。
+    #[tokio::test]
+    async fn mux_carrier_teardown_releases_active_session_dispatch_permits() {
+        use xray_app_dispatcher::{
+            AccessContext, DefaultDispatcher, DispatchLinkBudget, default::SniffingRequest,
+        };
+        use xray_buf::{buffer::Buffer, multi::MultiBuffer};
+        use xray_mux::frame::FrameMetadata;
+
+        /// 空闲出站：阻塞在 downlink 读端（模拟静默长连接），只在子会话关闭
+        /// （output 写端 shutdown → pipe EOF）时返回并 drop future（归还许可）。
+        #[derive(Debug)]
+        struct IdleOutbound {
+            active: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl DispatchHandler for IdleOutbound {
+            fn tag(&self) -> &str {
+                "direct"
+            }
+
+            fn dispatch(
+                &self,
+                _dest: &Destination,
+                mut link: Link,
+            ) -> xray_app_dispatcher::default::PinFuture<()> {
+                let active = Arc::clone(&self.active);
+                Box::pin(async move {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    let _ = link.reader.read_multi_buffer().await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+            }
+        }
+
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ohm = Arc::new(SimpleOhm::new());
+        ohm.set_default(Arc::new(IdleOutbound { active: Arc::clone(&active) }));
+        let ohm: Arc<dyn OutboundHandlerManager> = ohm;
+
+        let mut dispatcher = DefaultDispatcher::new();
+        // 2 条上限：两条活跃子会话即占满，拆除后第 3 条必须能重新获批。
+        let budget = DispatchLinkBudget::new(2, usize::MAX);
+        dispatcher.set_link_budget(Arc::clone(&budget));
+        dispatcher.init(
+            &xray_app_dispatcher::Config::default(),
+            ohm,
+            None,
+            xray_features::policy::Policy::default(),
+            None,
+        );
+        let dispatcher = Arc::new(dispatcher);
+        let handler: Arc<dyn DispatchHandler> =
+            Arc::new(crate::wiring::InboundDispatchHandler::new(
+                Arc::clone(&dispatcher),
+                SniffingRequest::default(),
+                "mux-in",
+            ));
+
+        // carrier link：服务端读 client_write、写另一对 pipe 的写端。
+        let (carrier_read, mut client_write) = xray_buf::pipe::new();
+        let (_client_read, carrier_write) = xray_buf::pipe::new();
+        let carrier = tokio::spawn(handle_mux_inbound_link(
+            Link::new(Box::new(carrier_read), Box::new(carrier_write)),
+            handler,
+            None,
+            None,
+        ));
+
+        let dest = Destination::new(
+            Address::Domain("example.com".to_string()),
+            Port::new(443),
+            Network::TCP,
+        );
+        for id in [1u16, 2u16] {
+            let mut frame = FrameMetadata::new_session(id, dest.clone())
+                .to_bytes()
+                .expect("encode mux New frame");
+            // new_session 带 OPTION_DATA：线格式后接 2B data length（0 字节载荷）。
+            frame.extend_from_slice(&[0, 0]);
+            client_write
+                .write_multi_buffer(MultiBuffer::from_buffer(Buffer::from_vec(frame)))
+                .await
+                .expect("write mux New frame");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (budget.active_links() != 2 || active.load(Ordering::SeqCst) != 2)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(budget.active_links(), 2, "两条活跃子会话各占一条许可");
+        assert_eq!(active.load(Ordering::SeqCst), 2, "两条出站 dispatch 都在途");
+
+        // carrier EOF（干净关闭）：触发 worker.close + monitor 清理路径。
+        client_write.close().expect("close carrier write side");
+        tokio::time::timeout(std::time::Duration::from_secs(15), carrier)
+            .await
+            .expect("carrier task must finish teardown within bounded time")
+            .expect("carrier task join");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (budget.active_links() != 0 || active.load(Ordering::SeqCst) != 0)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(budget.active_links(), 0, "carrier 拆除后活跃子会话的 dispatch 许可必须归还");
+        assert_eq!(active.load(Ordering::SeqCst), 0, "子会话 outbound dispatch 必须结束");
+
+        // 预算重新可用：拆除后新 dispatch 必须获批（旧实现预算已被 2 条泄漏占满）。
+        let (r, w) = xray_buf::pipe::new();
+        dispatcher
+            .dispatch_link(
+                &dest,
+                Link::new(Box::new(r), Box::new(w)),
+                &SniffingRequest::default(),
+                Some(AccessContext { inbound_tag: "mux-in".to_string(), ..Default::default() }),
+                None,
+            )
+            .expect("dispatch must succeed after teardown released permits");
     }
 
     /// FieldAudit P1 回归：users 形态（生产 xr.json 全族形态）必须可达——
