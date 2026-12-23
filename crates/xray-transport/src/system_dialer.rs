@@ -518,19 +518,67 @@ pub(crate) fn run_dialer_controllers(socket: &Socket2, dest: &SocketAddr) -> io:
     Ok(())
 }
 
-/// UDP 出站 PacketConn：bind `bind_addr` → controllers → 返回**未 connect** 的
-/// socket。对应 Go `DefaultSystemDialer.Dial` 的 UDP 分支（system_dialer.go:52-102）：
-/// `lc.ListenPacket` 阶段 controllers 收 `destAddr` 而非本地地址（Go 源注释：
-/// ListenPacket supplies a local address; dialer controllers need the destination）；
-/// 返回 PacketConn 不 connect——per-packet 目标由调用方 `send_to`（Go
-/// `PacketConnWrapper` 同）。controller 错误即失败（Go :74-77 同语义）。
+/// 出站拨号的入站会话信息（Go `session.InboundFromContext(ctx)` 的最小投影）。
 ///
-/// freedom UDP relay 与 [`crate::udp::relay::UdpRelay`] 复用本函数（Go 中两者
-/// 均经 `DialSystem` UDP 分支），保证 TUN 出站绑定等注册方对 UDP 同样生效。
+/// 供 Darwin TUN 出站 UDP 源口避让（Go d0a99089 `avoidDarwinTunUDPPort`）消费：
+/// `name` / `source_network` / `source_port` 对应 Go `Inbound.Name` /
+/// `Inbound.Source.Network` / `Inbound.Source.Port`。未提供 = 不避让。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialInbound {
+    /// Go `session.Inbound.Name`（仅 `"tun"` 触发避让）。
+    pub name: String,
+    /// Go `session.Inbound.Source.Network`（仅 UDP 触发避让）。
+    pub source_network: Network,
+    /// Go `session.Inbound.Source.Port`（0 = 未提供/不触发）。
+    pub source_port: u16,
+}
+
+tokio::task_local! {
+    /// 当前 dispatch 的入站会话信息（Go `session.InboundFromContext(ctx)` 的最小投影）。
+    ///
+    /// 设置点 = `xray-app-dispatcher` 的 `dispatch_link`（从 `AccessContext` 取
+    /// `inbound_name` / `from` 端口 + dispatch 网络）；消费点 = [`dial_udp_packet_conn`]
+    /// 的 macOS 分支（Go d0a99089）。作用域外/未设置 = `None`（不避让）。
+    /// 非 macOS 生产构建不读写（编译零开销），测试构建保留以验证传导。
+    pub static DIAL_INBOUND: Option<DialInbound>;
+}
+
+/// Darwin 出站 UDP 源口避让：Go d0a99089 `avoidDarwinTunUDPPort`。
 ///
-/// # Errors
-/// socket 创建 / bind / controller 失败时返回 `io::Error`。
-pub async fn dial_udp_packet_conn(
+/// 若入站为 `tun`（且源网络 UDP、源端口非 0）、刚绑定的 wildcard socket 恰好落在
+/// 该源口，则在**旧 socket 仍打开**时调 `rebind` 重绑一次（内核被迫另选端口），
+/// 随后无条件关闭旧 socket；`rebind` 错误原样透传。不命中返回原 socket（零动作）。
+#[cfg(any(target_os = "macos", test))]
+fn avoid_darwin_tun_udp_port<F>(
+    inbound: Option<&DialInbound>,
+    packet_conn: tokio::net::UdpSocket,
+    rebind: F,
+) -> io::Result<tokio::net::UdpSocket>
+where
+    F: FnOnce() -> io::Result<tokio::net::UdpSocket>,
+{
+    let Some(inbound) = inbound else { return Ok(packet_conn) };
+    if inbound.name != "tun" || inbound.source_network != Network::UDP || inbound.source_port == 0 {
+        return Ok(packet_conn);
+    }
+    let addr = packet_conn.local_addr()?;
+    if !addr.ip().is_unspecified() || addr.port() != inbound.source_port {
+        return Ok(packet_conn);
+    }
+    let next = rebind();
+    // Go 语义：先 rebind（旧 socket 仍占端口迫使内核换端口），无论成败关旧 socket。
+    drop(packet_conn);
+    next
+}
+
+/// 读取当前 dispatch 作用域下发的入站会话信息（未设置/作用域外 = None）。
+#[cfg(any(target_os = "macos", test))]
+fn current_dial_inbound() -> Option<DialInbound> {
+    DIAL_INBOUND.try_with(Clone::clone).ok().flatten()
+}
+
+/// 创建并绑定一个未 connect 的 UDP 出站 socket（bind → controllers → 非阻塞）。
+fn bind_udp_packet_conn(
     bind_addr: SocketAddr,
     dest: SocketAddr,
 ) -> io::Result<tokio::net::UdpSocket> {
@@ -547,6 +595,38 @@ pub async fn dial_udp_packet_conn(
     // bd d597w）；fail-open 同 [`crate::udp::bind_udp_no_connreset`]。
     crate::udp::disable_icmp_unreachable_report(&std_sock);
     tokio::net::UdpSocket::from_std(std_sock)
+}
+
+/// UDP 出站 PacketConn：bind `bind_addr` → controllers → 返回**未 connect** 的
+/// socket。对应 Go `DefaultSystemDialer.Dial` 的 UDP 分支（system_dialer.go:52-102）：
+/// `lc.ListenPacket` 阶段 controllers 收 `destAddr` 而非本地地址（Go 源注释：
+/// ListenPacket supplies a local address; dialer controllers need the destination）；
+/// 返回 PacketConn 不 connect——per-packet 目标由调用方 `send_to`（Go
+/// `PacketConnWrapper` 同）。controller 错误即失败（Go :74-77 同语义）。
+///
+/// Darwin 追加 `avoidDarwinTunUDPPort` 等价步骤（Go d0a99089）：TUN 入站流源口与
+/// 刚绑定的 wildcard 源口相同时保持旧 socket 重绑一次（见 [`DialInbound`] /
+/// [`DIAL_INBOUND`]）；其余平台不编译该分支。
+///
+/// freedom UDP relay 与 [`crate::udp::relay::UdpRelay`] 复用本函数（Go 中两者
+/// 均经 `DialSystem` UDP 分支），保证 TUN 出站绑定等注册方对 UDP 同样生效。
+///
+/// # Errors
+/// socket 创建 / bind / controller 失败（含 Darwin 重绑失败）时返回 `io::Error`。
+pub async fn dial_udp_packet_conn(
+    bind_addr: SocketAddr,
+    dest: SocketAddr,
+) -> io::Result<tokio::net::UdpSocket> {
+    let first = bind_udp_packet_conn(bind_addr, dest)?;
+    #[cfg(any(target_os = "macos", test))]
+    {
+        let inbound = current_dial_inbound();
+        avoid_darwin_tun_udp_port(inbound.as_ref(), first, || bind_udp_packet_conn(bind_addr, dest))
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    {
+        Ok(first)
+    }
 }
 
 /// LocalNameServer（系统 DNS 客户端）TCP 拨号（GH #90）：对应 Go
@@ -3293,5 +3373,130 @@ mod tests {
 
         assert!(lease.revoke());
         mock_task.abort();
+    }
+
+    // ===== Darwin TUN UDP 源口避让（Go d0a99089 avoidDarwinTunUDPPort）=====
+
+    fn bind_wildcard_udp(v6: bool) -> io::Result<tokio::net::UdpSocket> {
+        let std_sock = if v6 {
+            std::net::UdpSocket::bind("[::]:0")?
+        } else {
+            std::net::UdpSocket::bind("0.0.0.0:0")?
+        };
+        std_sock.set_nonblocking(true)?;
+        tokio::net::UdpSocket::from_std(std_sock)
+    }
+
+    fn tun_inbound(port: u16) -> DialInbound {
+        DialInbound { name: "tun".into(), source_network: Network::UDP, source_port: port }
+    }
+
+    #[tokio::test]
+    async fn avoid_darwin_tun_udp_port_rebinds_colliding_wildcard_v4_and_v6() {
+        for v6 in [false, true] {
+            let first = bind_wildcard_udp(v6).expect("bind first");
+            let first_addr = first.local_addr().expect("first local addr");
+            let inbound = tun_inbound(first_addr.port());
+            let got = avoid_darwin_tun_udp_port(Some(&inbound), first, || bind_wildcard_udp(v6))
+                .expect("rebind must succeed");
+            let got_addr = got.local_addr().expect("rebound local addr");
+            assert_ne!(got_addr.port(), first_addr.port(), "must land on a different port");
+            // 旧 socket 已关闭：同端口重新绑定可用（旧仍占端口时 bind 会失败）。
+            std::net::UdpSocket::bind(first_addr).expect("old socket must be closed");
+            drop(got);
+        }
+    }
+
+    #[tokio::test]
+    async fn avoid_darwin_tun_udp_port_skips_non_collision_cases() {
+        let mut cases: Vec<(&str, Option<DialInbound>, bool)> = vec![
+            ("no inbound", None, false),
+            (
+                "non-tun name",
+                Some(DialInbound {
+                    name: "socks".into(),
+                    source_network: Network::UDP,
+                    source_port: 1,
+                }),
+                false,
+            ),
+            (
+                "tcp source network",
+                Some(DialInbound {
+                    name: "tun".into(),
+                    source_network: Network::TCP,
+                    source_port: 1,
+                }),
+                false,
+            ),
+            (
+                "zero source port",
+                Some(DialInbound {
+                    name: "tun".into(),
+                    source_network: Network::UDP,
+                    source_port: 0,
+                }),
+                false,
+            ),
+            ("port mismatch", None, true),
+        ];
+        for (label, inbound, tie_port) in cases.drain(..) {
+            let sock = bind_wildcard_udp(false).expect("bind");
+            let local = sock.local_addr().expect("local");
+            let inbound = if tie_port {
+                let other = if local.port() == u16::MAX { 1 } else { local.port() + 1 };
+                Some(tun_inbound(other))
+            } else {
+                inbound
+            };
+            let got = avoid_darwin_tun_udp_port(inbound.as_ref(), sock, || {
+                panic!("rebind must not run for {label}")
+            })
+            .expect("non-collision must return original socket");
+            assert_eq!(got.local_addr().expect("local"), local, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn avoid_darwin_tun_udp_port_skips_specific_local_ip() {
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind specific");
+        std_sock.set_nonblocking(true).expect("nonblocking");
+        let sock = tokio::net::UdpSocket::from_std(std_sock).expect("from_std");
+        let local = sock.local_addr().expect("local");
+        let inbound = tun_inbound(local.port());
+        let got = avoid_darwin_tun_udp_port(Some(&inbound), sock, || {
+            panic!("specific local IP must not rebind")
+        })
+        .expect("returns original");
+        assert_eq!(got.local_addr().expect("local"), local);
+    }
+
+    #[tokio::test]
+    async fn avoid_darwin_tun_udp_port_propagates_rebind_error_and_closes_old() {
+        let first = bind_wildcard_udp(false).expect("bind");
+        let first_addr = first.local_addr().expect("local");
+        let inbound = tun_inbound(first_addr.port());
+        let err = avoid_darwin_tun_udp_port(Some(&inbound), first, || {
+            Err(io::Error::new(io::ErrorKind::AddrInUse, "rebind denied"))
+        })
+        .expect_err("rebind error must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(err.to_string().contains("rebind denied"), "{err}");
+        std::net::UdpSocket::bind(first_addr).expect("old socket must be closed on rebind error");
+    }
+
+    #[tokio::test]
+    async fn dial_inbound_task_local_feeds_avoid_decision() {
+        let first = bind_wildcard_udp(false).expect("bind");
+        let first_addr = first.local_addr().expect("local");
+        let inbound = tun_inbound(first_addr.port());
+        let got = DIAL_INBOUND
+            .scope(Some(inbound), async move {
+                let scoped = current_dial_inbound();
+                avoid_darwin_tun_udp_port(scoped.as_ref(), first, || bind_wildcard_udp(false))
+            })
+            .await
+            .expect("scoped inbound must trigger rebind");
+        assert_ne!(got.local_addr().expect("local").port(), first_addr.port());
     }
 }
