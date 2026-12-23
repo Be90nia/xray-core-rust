@@ -124,13 +124,22 @@ async fn start_mock(script: Vec<Step>) -> (Arc<Mutex<MockState>>, u16) {
 }
 
 fn s3_settings(port: u16, path_style: bool, bucket: &str) -> StreamSettings {
+    s3_settings_with_folder(port, path_style, bucket, "streams")
+}
+
+fn s3_settings_with_folder(
+    port: u16,
+    path_style: bool,
+    bucket: &str,
+    folder: &str,
+) -> StreamSettings {
     StreamSettings::from_json(Some(&json!({
         "network": "xdrive",
         "address": "127.0.0.1",
         "port": port,
         "xdriveSettings": {
             "service": "s3",
-            "remoteFolder": "streams",
+            "remoteFolder": folder,
             "secrets": ["AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"],
             "s3": {
                 "endpoint": format!("http://s3.local:{port}"),
@@ -244,50 +253,68 @@ async fn list_pagination_uses_continuation_token() {
     );
 }
 
-/// DELETE 递归：list query 带尾 `/` 前缀（防 streams/abcd 误删），逐 key 删除。
+/// 会话目录删除：先带尾 `/` 列举，再逆序删（子对象先于目录键；对齐 Go 7ef7f425）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delete_recursive_scoped_by_trailing_slash() {
+async fn delete_session_dir_removes_children_before_parent() {
     let page = "<ListBucketResult><IsTruncated>false</IsTruncated>\
-        <Contents><Key>streams/abc/x</Key></Contents>\
-        <Contents><Key>streams/abc/sub/y</Key></Contents></ListBucketResult>";
+        <Contents><Key>remote/streams/abc/x</Key></Contents>\
+        <Contents><Key>remote/streams/abc/sub/y</Key></Contents></ListBucketResult>";
     let (state, port) = start_mock(vec![
-        Step::at(StatusCode::NO_CONTENT, ""),
         Step::at(StatusCode::OK, page),
+        Step::at(StatusCode::NO_CONTENT, ""),
         Step::at(StatusCode::NO_CONTENT, ""),
         Step::at(StatusCode::NO_CONTENT, ""),
     ])
     .await;
-    let storage = new_storage(&s3_settings(port, true, "examplebucket"));
+    let storage = new_storage(&s3_settings_with_folder(port, true, "examplebucket", "remote"));
 
-    storage.delete("abc").await.unwrap();
+    storage.delete("streams/abc").await.unwrap();
 
     let requests = state.lock().await.requests.clone();
     assert_eq!(requests.len(), 4);
-    assert_eq!(requests[0].method, "DELETE");
-    assert_eq!(requests[0].target, "/examplebucket/streams/abc");
-    assert!(requests[1].target.contains("prefix=streams%2Fabc%2F"), "{}", requests[1].target);
+    assert_eq!(requests[0].method, "GET");
     assert!(
-        !requests[1].target.contains("delimiter"),
-        "递归层无 delimiter：{}",
-        requests[1].target
+        requests[0].target.contains("prefix=remote%2Fstreams%2Fabc%2F"),
+        "{}",
+        requests[0].target
     );
+    assert!(
+        !requests[0].target.contains("delimiter"),
+        "递归层无 delimiter：{}",
+        requests[0].target
+    );
+    assert_eq!(requests[1].method, "DELETE");
+    assert_eq!(requests[1].target, "/examplebucket/remote/streams/abc/x");
     assert_eq!(requests[2].method, "DELETE");
-    assert_eq!(requests[2].target, "/examplebucket/streams/abc/x");
+    assert_eq!(requests[2].target, "/examplebucket/remote/streams/abc/sub/y");
     assert_eq!(requests[3].method, "DELETE");
-    assert_eq!(requests[3].target, "/examplebucket/streams/abc/sub/y");
+    assert_eq!(requests[3].target, "/examplebucket/remote/streams/abc");
+}
+
+/// 单对象删除：非会话路径直接 DELETE，不再列举子树（对齐 Go 7ef7f425）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_individual_file_skips_list() {
+    let (state, port) = start_mock(vec![Step::at(StatusCode::NO_CONTENT, "")]).await;
+    let storage = new_storage(&s3_settings_with_folder(port, true, "examplebucket", "remote"));
+
+    storage.delete("streams/abc/c2s/000000001.seg").await.unwrap();
+
+    let requests = state.lock().await.requests.clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "DELETE");
+    assert_eq!(requests[0].target, "/examplebucket/remote/streams/abc/c2s/000000001.seg");
 }
 
 /// 递归层回传 prefix 越界 key ⇒ 拒（防坏服务端拖删非请求子树）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_recursive_rejects_outside_prefix() {
     let page = "<ListBucketResult><IsTruncated>false</IsTruncated>\
-        <Contents><Key>streams/abcd/y</Key></Contents></ListBucketResult>";
-    let (_state, port) =
-        start_mock(vec![Step::at(StatusCode::NO_CONTENT, ""), Step::at(StatusCode::OK, page)])
-            .await;
-    let storage = new_storage(&s3_settings(port, true, "examplebucket"));
-    let err = storage.delete("abc").await.unwrap_err();
+        <Contents><Key>remote/streams/abcd/y</Key></Contents></ListBucketResult>";
+    let (state, port) = start_mock(vec![Step::at(StatusCode::OK, page)]).await;
+    let storage = new_storage(&s3_settings_with_folder(port, true, "examplebucket", "remote"));
+    let err = storage.delete("streams/abc").await.unwrap_err();
     assert!(err.to_string().contains("outside the requested prefix"), "{err}");
+    assert_eq!(state.lock().await.requests.len(), 1, "越界即拒，不得发出任何 DELETE");
 }
 
 /// 429 → 重试且重签：首响应压到下一整秒界，第二次 attempt 的 x-amz-date 必

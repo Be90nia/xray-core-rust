@@ -295,7 +295,10 @@ impl ReceivingWorker {
             };
             inner.next_number = inner.next_number.wrapping_add(1);
             if let Some(buf) = seg.detach() {
-                mb.push(buf);
+                // 空段入 MultiBuffer 会让上层 read() 返 0 误判 EOF（对应 Go 9729c7bb）。
+                if !buf.is_empty() {
+                    mb.push(buf);
+                }
             }
             seg.release();
         }
@@ -622,6 +625,23 @@ mod tests {
         let mb = worker.read_multi_buffer();
         assert_eq!(mb.buffer_count(), 3);
         assert_eq!(worker.next_number(), 3);
+    }
+
+    #[test]
+    fn worker_read_multi_buffer_skips_empty_segments() {
+        let worker = make_worker(0, 32);
+        worker.process_segment(make_data_segment(0, b"abc"));
+        worker.process_segment(make_data_segment(1, b""));
+        worker.process_segment(make_data_segment(2, b"d"));
+
+        let mb = worker.read_multi_buffer();
+        assert_eq!(mb.buffer_count(), 2);
+        assert_eq!(worker.next_number(), 3);
+        let mut got = Vec::new();
+        for buf in mb.iter() {
+            got.extend_from_slice(buf.bytes());
+        }
+        assert_eq!(got, b"abcd");
     }
 
     #[test]
