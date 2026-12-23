@@ -7,8 +7,8 @@
 //!   fail-fast，坑约束 7 装配半边）。
 //! - **L3**：无裸能力（无 println/裸 spawn/裸 sleep/Instant）。
 //! - **L4**：`assert_plugin_contract!(VlessPlugin)`（tests/plugin_contract.rs）。
-//! - **L5**：装配门——缺段 / `decryption` 缺省 / `settings.flow` 非法 / vnext 多成员 / encryption
-//!   非法 → build `Err` → 整链 fail-visible（tests/plugin_contract.rs）。
+//! - **L5**：装配门——缺段 / `decryption` 缺省 / `settings.flow` 非法 / 已移除的嵌套 `vnext` /
+//!   encryption 非法 → build `Err` → 整链 fail-visible（tests/plugin_contract.rs）。
 //!
 //! wire 零改动：`encoding/`、`encryption/`（vision）、`inbound/`、`outbound/`
 //! 一行不动。两条协议专属红线（见 `VLESS_EXTRA`）：
@@ -38,6 +38,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use xray_app_dispatcher::default::DialFn;
 use xray_common::{
+    errors::removed_feature_message,
     net::{address::Address, port::Port},
     uuid::UUID,
 };
@@ -92,7 +93,7 @@ static VLESS_CONTRACT: PluginContract =
 static VLESS_LIFECYCLE: VlessLifecycle = VlessLifecycle;
 
 /// 段解析产物：一份 vless 段只可能是入站（`clients`/`users` + `decryption`）或
-/// 出站（`vnext` / 扁平 `address`）之一（Go `infra/conf/vless.go` 两侧配置面互斥）。
+/// 出站（扁平 `address`）之一（Go `infra/conf/vless.go` 两侧配置面互斥；嵌套 `vnext` 已移除）。
 pub enum VlessFace {
     /// 入站构建产物（用户表 + 可选 ENC 解密实例 + 可选 fallback 决策树）。
     Inbound(VlessInboundBuild),
@@ -232,12 +233,20 @@ impl Lifecycle for VlessLifecycle {
 }
 
 /// per-plugin 段 → 面判定 + 解析。入站/出站互斥（Go `infra/conf/vless.go`
-/// 两个 Build 分支消费不同键）：`vnext` 在场或顶层 `address` 在场 → 出站
-/// （同规 xray-core `parse_vless_config` 扁平形式判定）。
+/// 两个 Build 分支消费不同键）：顶层 `address` 在场 → 出站；嵌套 `vnext`
+/// 已在 Go 5780f0df / 4bcc8d55 移除 → 键在场即明确硬错。
 fn parse_section(section: &serde_json::Value) -> Result<VlessFace, PluginError> {
     let settings = section.get("settings").unwrap_or(section);
-    let flat_outbound = settings.get("address").and_then(|a| a.as_str()).is_some();
-    if settings.get("vnext").is_some() || flat_outbound {
+    if settings.get("vnext").is_some() {
+        return Err(PluginError::Other(
+            removed_feature_message(
+                r#"VLESS outbound "settings.vnext""#,
+                r#"flat "settings" ("address", "port", ... directly in "settings")"#,
+            )
+            .into(),
+        ));
+    }
+    if settings.get("address").and_then(|a| a.as_str()).is_some() {
         parse_outbound_config(settings).map(|config| VlessFace::Outbound(Arc::new(config)))
     } else {
         parse_inbound_build(settings).map(VlessFace::Inbound)
@@ -247,79 +256,32 @@ fn parse_section(section: &serde_json::Value) -> Result<VlessFace, PluginError> 
 /// 出站段 → [`VlessOutboundConfig`]。
 ///
 /// 同规 xray-core `outbound.rs::parse_vless_config`（权威生产解析），字段对齐
-/// Go `infra/conf/vless.go`：顶层 `address` 在场 → 以顶层 id/flow/encryption/
-/// level/email/reverse 构造 vnext[0]（Go :263-271 扁平形式，覆盖显式 vnext）；
-/// vnext/users 必须恰好 1 个（多端点拆多出站 + balancer）；非空非 none 的
-/// encryption 解析失败 = 启动硬错（Go :355-360，拼错 mlkem 串静默降级明文是
-/// 机密性回退）；`testseed`/`testpre` user 级优先、顶层回退（Go :296-321）；
-/// `reverse.tag` 挂 user 上派生 Bridge 注册表（Go :302-308）。
+/// Go `infra/conf/vless.go` 扁平形态：顶层 `address`/`id`/`flow`/`encryption`/
+/// `level`/`email`/`reverse`；非空非 none 的 encryption 解析失败 = 启动硬错
+/// （Go :355-360）；`testseed`/`testpre` 顶层；`reverse.tag` 派生 Bridge 注册表。
 fn parse_outbound_config(settings: &serde_json::Value) -> Result<VlessOutboundConfig, PluginError> {
-    // 扁平形式归一（xray-core 同款 json! 合成，testseed/testpre 顶层回退随之成立）。
-    let simplified = settings.get("address").and_then(|a| a.as_str()).is_some();
-    let v = if simplified {
-        serde_json::json!({
-            "vnext": [{
-                "address": settings.get("address"),
-                "port": settings.get("port"),
-                "users": [{
-                    "id": settings.get("id"),
-                    "flow": settings.get("flow"),
-                    "encryption": settings.get("encryption"),
-                    "level": settings.get("level"),
-                    "email": settings.get("email"),
-                    "reverse": settings.get("reverse"),
-                }],
-            }],
-            "testseed": settings.get("testseed"),
-            "testpre": settings.get("testpre"),
-        })
-    } else {
-        settings.clone()
-    };
-    let vnext = v
-        .get("vnext")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| PluginError::Other("missing vnext array".into()))?;
-    // Go infra/conf/vless.go：vnext/users 必须恰好 1 个，多端点应配多个 outbound + balancer。
-    if vnext.len() != 1 {
-        return Err(PluginError::Other(
-            r#"vless "vnext" should have one and only one member. Multiple endpoints should use multiple VLESS outbounds and routing balancer instead"#
-                .into(),
-        ));
-    }
-    let first = vnext.first().expect("vnext.len() == 1 checked above");
-    let address = first
+    let address = settings
         .get("address")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| PluginError::Other("missing vnext[0].address".into()))?;
-    let port = first
+        .ok_or_else(|| PluginError::Other(r#"VLESS: "address" is not set"#.into()))?;
+    let port = settings
         .get("port")
         .and_then(|v| v.as_u64())
-        .ok_or_else(|| PluginError::Other("missing vnext[0].port".into()))?;
-    let users = first
-        .get("users")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| PluginError::Other("missing vnext[0].users".into()))?;
-    if users.len() != 1 {
-        return Err(PluginError::Other(
-            r#"vless "users" should have one and only one member. Multiple members should use multiple VLESS outbounds and routing balancer instead"#
-                .into(),
-        ));
-    }
-    let user = users.first().expect("users.len() == 1 checked above");
-    let user_id = user
+        .ok_or_else(|| PluginError::Other(r#"VLESS: "port" is not set"#.into()))?;
+    let user_id = settings
         .get("id")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| PluginError::Other("missing vnext[0].users[0].id".into()))?;
+        .ok_or_else(|| PluginError::Other(r#"VLESS: "id" is not set"#.into()))?;
     // UUID 即认证凭据：错误信息不回显 id（坑约束 11 密钥掩码；同规
     // MemoryAccount::InvalidUuid 之外的展示面纪律）。
     let uuid = UUID::parse(user_id)
-        .ok_or_else(|| PluginError::Other("vless outbound users[0].id: invalid UUID".into()))?;
+        .ok_or_else(|| PluginError::Other("vless outbound \"id\": invalid UUID".into()))?;
     // Go infra/conf/vless.go:329-334：flow 白名单仅 "" / XRV / XRV+"-udp443"，
     // 其余拒启（-udp443 由 `with_flow` 归一成 XRV + allow_udp443）。
-    let raw_flow = user.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_flow = settings.get("flow").and_then(|v| v.as_str()).unwrap_or("");
     crate::normalize_outbound_flow(raw_flow).map_err(|e| PluginError::Other(e.into()))?;
-    let encryption = user.get("encryption").and_then(|v| v.as_str()).unwrap_or("none").to_string();
+    let encryption =
+        settings.get("encryption").and_then(|v| v.as_str()).unwrap_or("none").to_string();
     // Go infra/conf/vless.go:355-360：非空且非 none 的 encryption 解析失败 = 启动
     // 硬错；空串/none 走明文通过（Rust 缺字段 unwrap_or("none")，较 Go 宽松，
     // 存量配置兼容，同规生产）。encryption 串只含公钥材料，回显同规生产。
@@ -329,33 +291,23 @@ fn parse_outbound_config(settings: &serde_json::Value) -> Result<VlessOutboundCo
             format!(r#"VLESS users: unsupported "encryption": {encryption}"#).into(),
         ));
     }
-    let level = user.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let email = user.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    // 反向代理 Bridge 装配（Go infra/conf/vless.go:302-308：`reverse.tag` 挂在
-    // user 上；空 tag（或未配置）→ 普通出站，反向域名拨号显式报错）。
-    let reverse_tag = user
+    let level = settings.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let email = settings.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    // 反向代理 Bridge 装配（Go infra/conf/vless.go:302-308：`reverse.tag` 挂在扁平
+    // settings 上；空 tag（或未配置）→ 普通出站，反向域名拨号显式报错）。
+    let reverse_tag = settings
         .get("reverse")
         .and_then(|r| r.get("tag"))
         .and_then(|t| t.as_str())
         .filter(|t| !t.is_empty())
         .map(String::from);
-    // Go infra/conf/vless.go:318-322：`reverse` 只在 simplified（顶层 address）形态
-    // 可用，vnext 形态显式拒启（k873k G-13，与 xray-core 解析面同规）。
-    if reverse_tag.is_some() && !simplified {
-        return Err(PluginError::Other(
-            r#"VLESS users: please use simplified outbound's config style to use "reverse""#.into(),
-        ));
-    }
-    // testseed/testpre（Go infra/conf/vless.go:296-321）：user 级优先、顶层回退。
-    let testseed = user
+    // testseed/testpre（Go infra/conf/vless.go:296-321）：扁平形态读顶层字段。
+    let testseed = settings
         .get("testseed")
-        .or_else(|| v.get("testseed"))
         .and_then(|s| s.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect::<Vec<u32>>())
         .unwrap_or_default();
-    let testpre =
-        user.get("testpre").or_else(|| v.get("testpre")).and_then(|x| x.as_u64()).unwrap_or(0)
-            as u32;
+    let testpre = settings.get("testpre").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let config = VlessOutboundConfig::new(
         uuid,
         Address::Domain(address.to_string()),
@@ -831,56 +783,39 @@ mod tests {
     }
 
     #[test]
-    fn outbound_vnext_and_flat_forms_parse() {
-        let VlessFace::Outbound(vnext) = parse_section(&json!({
-            "vnext": [{ "address": "example.com", "port": 443,
-                        "users": [{ "id": UUID_A, "flow": "xtls-rprx-vision", "level": 1,
-                                    "email": "cli@x" }] }]
-        }))
-        .expect("vnext parse") else {
-            panic!("vnext 段必须解析为 Outbound")
-        };
-        assert_eq!(vnext.server_port.value(), 443);
-        assert_eq!(vnext.flow, "xtls-rprx-vision");
-        assert_eq!(vnext.level, 1);
-        assert_eq!(vnext.email, "cli@x");
-        assert!(vnext.reverse.is_none(), "无 reverse.tag → 普通出站");
-
+    fn outbound_flat_form_parses_and_vnext_rejected() {
         let VlessFace::Outbound(flat) = parse_section(&json!({
             "address": "flat.example.com",
-            "port": 8443,
-            "id": UUID_B
+            "port": 443,
+            "id": UUID_A,
+            "flow": "xtls-rprx-vision",
+            "level": 1,
+            "email": "cli@x"
         }))
         .expect("flat parse") else {
             panic!("扁平 address 段必须解析为 Outbound")
         };
-        assert_eq!(flat.server_port.value(), 8443);
-        assert_eq!(flat.flow, "", "扁平形式缺省 flow 为空");
-    }
+        assert_eq!(flat.server_port.value(), 443);
+        assert_eq!(flat.flow, "xtls-rprx-vision");
+        assert_eq!(flat.level, 1);
+        assert_eq!(flat.email, "cli@x");
+        assert!(flat.reverse.is_none(), "无 reverse.tag → 普通出站");
 
-    #[test]
-    fn outbound_multi_vnext_and_multi_users_rejected() {
+        // Go 5780f0df + 4bcc8d55：嵌套 vnext 已移除 → 明确硬错。
         let err = parse_err(&json!({
-            "vnext": [
-                { "address": "a.com", "port": 443, "users": [{ "id": UUID_A }] },
-                { "address": "b.com", "port": 443, "users": [{ "id": UUID_A }] }
-            ]
+            "vnext": [{ "address": "example.com", "port": 443,
+                        "users": [{ "id": UUID_A }] }]
         }));
-        assert!(err.to_string().contains("one and only one"), "实际: {err}");
-
-        let err = parse_err(&json!({
-            "vnext": [{ "address": "a.com", "port": 443,
-                        "users": [{ "id": UUID_A }, { "id": UUID_B }] }]
-        }));
-        assert!(err.to_string().contains("one and only one"), "实际: {err}");
+        assert!(err.to_string().contains(r#"VLESS outbound "settings.vnext""#), "实际: {err}");
+        assert!(err.to_string().contains("has been removed"), "实际: {err}");
     }
 
     #[test]
     fn outbound_unsupported_encryption_rejected() {
         // Go vless.go:355-360：拼错 mlkem 串 = 启动硬错，禁静默降级明文。
         let err = parse_err(&json!({
-            "vnext": [{ "address": "a.com", "port": 443,
-                        "users": [{ "id": UUID_A, "encryption": "mlkem768x25519plus.bogus.0rtt.x" }] }]
+            "address": "a.com", "port": 443, "id": UUID_A,
+            "encryption": "mlkem768x25519plus.bogus.0rtt.x"
         }));
         assert!(err.to_string().contains("unsupported \"encryption\""), "实际: {err}");
     }
@@ -901,20 +836,20 @@ mod tests {
 
     #[test]
     fn outbound_vnext_form_reverse_rejected() {
-        // Go infra/conf/vless.go:318-322：vnext 形态的 reverse 显式拒启（k873k G-13）。
+        // 嵌套 vnext 形态整体已移除（Go 5780f0df + 4bcc8d55）→ 无论是否带 reverse 均拒。
         let err = parse_err(&json!({
             "vnext": [{ "address": "a.com", "port": 443,
                         "users": [{ "id": UUID_A, "reverse": { "tag": "portal-1" } }] }]
         }));
-        assert!(err.to_string().contains("simplified"), "实际: {err}");
+        assert!(err.to_string().contains("has been removed"), "实际: {err}");
     }
 
     #[test]
     fn outbound_flow_udp443_normalized_and_unknown_rejected() {
         // Go :331 白名单三值；`-udp443` 上 wire 前截成 XRV（outbound.go:250）。
         let VlessFace::Outbound(config) = parse_section(&json!({
-            "vnext": [{ "address": "a.com", "port": 443,
-                        "users": [{ "id": UUID_A, "flow": "xtls-rprx-vision-udp443" }] }]
+            "address": "a.com", "port": 443, "id": UUID_A,
+            "flow": "xtls-rprx-vision-udp443"
         }))
         .expect("parse") else {
             panic!("出站段必须解析为 Outbound")
@@ -922,8 +857,7 @@ mod tests {
         assert_eq!(config.flow, FLOW_XRV, "上 wire 的 flow 必须是 XRV");
         assert!(config.allow_udp443, "-udp443 记进 allow_udp443");
         let err = parse_err(&json!({
-            "vnext": [{ "address": "a.com", "port": 443,
-                        "users": [{ "id": UUID_A, "flow": "xtls-rprx-direct" }] }]
+            "address": "a.com", "port": 443, "id": UUID_A, "flow": "xtls-rprx-direct"
         }));
         assert!(err.to_string().contains("doesn't support"), "实际: {err}");
     }
@@ -943,17 +877,15 @@ mod tests {
     }
 
     #[test]
-    fn outbound_testseed_testpre_user_over_top_level() {
+    fn outbound_testseed_testpre_from_flat_top_level() {
         let VlessFace::Outbound(config) = parse_section(&json!({
-            "testseed": [1, 2, 3, 4],
-            "testpre": 1,
-            "vnext": [{ "address": "a.com", "port": 443,
-                        "users": [{ "id": UUID_A, "testseed": [9, 9, 9, 9], "testpre": 2 }] }]
+            "address": "a.com", "port": 443, "id": UUID_A,
+            "testseed": [9, 9, 9, 9], "testpre": 2
         }))
         .expect("parse") else {
             panic!("出站段必须解析为 Outbound")
         };
-        assert_eq!(config.testseed, vec![9, 9, 9, 9], "user 级优先");
+        assert_eq!(config.testseed, vec![9, 9, 9, 9]);
         assert_eq!(config.testpre, 2);
     }
 }

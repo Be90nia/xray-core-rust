@@ -29,7 +29,7 @@ use serde_json::Value;
 use crate::{
     config::Config,
     error::{ConfError, Result},
-    outbound_security::validate_outbound_transport_security,
+    outbound_security::{validate_outbound_flat_format, validate_outbound_transport_security},
 };
 
 /// 单个构建产物条目：种类键 + JSON 字节。
@@ -269,6 +269,9 @@ impl Config {
             // transportLayer 代理门控（bd enk，Go infra/conf/xray.go:244-252 + 316-327）：
             let (stream_settings_json, proxy_settings_json) =
                 normalize_outbound_proxy(ob.stream_settings.as_ref(), ob.proxy_settings.as_ref())?;
+            // Go 5780f0df + 4bcc8d55：六族出站 settings 带 vnext/servers 键 →
+            // `PrintRemovedFeatureError` 同文硬错（flat 形态继续可用）。
+            validate_outbound_flat_format(&ob.protocol, ob.settings.as_ref())?;
             // 明文出站禁令（d7fa2076，对应 Go infra/conf/xray.go:245-266）：
             // vless encryption=none 或 trojan 无 TLS 且目标非私网时报错。
             validate_outbound_transport_security(
@@ -414,7 +417,7 @@ mod tests {
         "outbounds": [
             { "protocol": "freedom", "tag": "direct" },
             { "protocol": "vless", "tag": "proxy",
-              "settings": { "vnext": [{ "address": "127.0.0.1", "port": 443 }] } }
+              "settings": { "address": "127.0.0.1", "port": 443 } }
         ],
         "routing": { "rules": [] },
         "log": { "loglevel": "warning" }
@@ -521,7 +524,7 @@ mod tests {
         let proxy = built.outbounds.iter().find(|o| o.tag == "proxy").unwrap();
         assert_eq!(proxy.entry.kind, "vless");
         let s: Value = serde_json::from_slice(&proxy.entry.data).unwrap();
-        assert!(s["vnext"].is_array());
+        assert_eq!(s["address"], "127.0.0.1");
     }
 
     #[test]
@@ -676,7 +679,7 @@ mod tests {
             "outbounds": [
                 {
                     "protocol": "vless", "tag": "out",
-                    "settings": { "vnext": [{ "address": "127.0.0.1", "port": 443 }] },
+                    "settings": { "address": "127.0.0.1", "port": 443 },
                     "proxySettings": { "tag": "proxy-out", "transportLayer": true }
                 }
             ]
@@ -699,7 +702,7 @@ mod tests {
             "outbounds": [
                 {
                     "protocol": "vless", "tag": "out",
-                    "settings": { "vnext": [{ "address": "127.0.0.1", "port": 443 }] },
+                    "settings": { "address": "127.0.0.1", "port": 443 },
                     "proxySettings": { "tag": "proxy-out" }
                 }
             ]
@@ -926,6 +929,56 @@ mod tests {
                 w.contains("ATTENTION: Using VLESS Multiplex over XHTTP XMUX"),
                 "unexpected warn: {w}"
             );
+        }
+    }
+
+    /// Go 5780f0df + 4bcc8d55：六族出站 settings 带 `vnext`/`servers` 键 → 启动期
+    /// `Config::build()` 硬错（`PrintRemovedFeatureError` 同文）；flat 字段继续可用。
+    #[test]
+    fn build_rejects_removed_nested_outbound_format_six_families() {
+        let _g = registry_lock();
+        let migrate = r#"flat "settings" ("address", "port", ... directly in "settings")"#;
+        let cases = [
+            ("vless", r#"{"vnext":[]}"#, r#"VLESS outbound "settings.vnext""#),
+            ("vmess", r#"{"vnext":[]}"#, r#"VMess outbound "settings.vnext""#),
+            ("trojan", r#"{"servers":[]}"#, r#"Trojan outbound "settings.servers""#),
+            ("shadowsocks", r#"{"servers":[]}"#, r#"Shadowsocks outbound "settings.servers""#),
+            ("socks", r#"{"servers":[]}"#, r#"SOCKS outbound "settings.servers""#),
+            ("http", r#"{"servers":[]}"#, r#"HTTP outbound "settings.servers""#),
+        ];
+        for (protocol, nested, feature) in cases {
+            let json = format!(
+                r#"{{"outbounds":[{{"protocol":"{protocol}","tag":"out","settings":{nested}}}]}}"#
+            );
+            let cfg = Config::from_json_str(&json).unwrap();
+            let err = cfg.build().unwrap_err();
+            let expected = xray_common::errors::removed_feature_message(feature, migrate);
+            assert_eq!(err.to_string(), expected, "protocol={protocol}");
+        }
+        let flats = [
+            (
+                "vless",
+                r#"{"address":"127.0.0.1","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}"#,
+            ),
+            (
+                "vmess",
+                r#"{"address":"127.0.0.1","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}"#,
+            ),
+            ("trojan", r#"{"address":"127.0.0.1","port":443,"password":"pw"}"#),
+            (
+                "shadowsocks",
+                r#"{"address":"127.0.0.1","port":8388,"method":"aes-256-gcm","password":"pw"}"#,
+            ),
+            ("socks", r#"{"address":"127.0.0.1","port":1080}"#),
+            ("http", r#"{"address":"127.0.0.1","port":8080}"#),
+        ];
+        for (protocol, flat) in flats {
+            let json = format!(
+                r#"{{"outbounds":[{{"protocol":"{protocol}","tag":"out","settings":{flat}}}]}}"#
+            );
+            let cfg = Config::from_json_str(&json).unwrap();
+            let built = cfg.build().unwrap_or_else(|e| panic!("{protocol} flat must build: {e}"));
+            assert_eq!(built.outbound_count(), 1);
         }
     }
 }

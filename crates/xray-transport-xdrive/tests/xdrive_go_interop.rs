@@ -176,11 +176,8 @@ fn client_config(folder: &Path, socks_port: u16, server_port: u16) -> Value {
         "outbounds": [{
             "tag": "xdrive-out",
             "protocol": "vless",
-            "settings": {"vnext": [{
-                "address": "127.0.0.1",
-                "port": server_port,
-                "users": [{"id": UUID, "encryption": ENC}],
-            }]},
+            "settings": {"address": "127.0.0.1", "port": server_port,
+                         "id": UUID, "encryption": ENC},
             "streamSettings": {
                 "network": "xdrive",
                 "xdriveSettings": xdrive_settings(folder),

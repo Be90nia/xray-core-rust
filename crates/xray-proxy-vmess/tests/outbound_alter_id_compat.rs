@@ -46,11 +46,10 @@ fn sample_uuid() -> UUID {
 #[test]
 fn outbound_alter_id_nonzero_is_accepted() {
     let data = br#"{
-        "vnext": [{
-            "address": "127.0.0.1",
-            "port": 8443,
-            "users": [{ "id": "66ad4540-b58c-4ad2-9926-ea63445a9b57", "alterId": 64 }]
-        }]
+        "address": "127.0.0.1",
+        "port": 8443,
+        "id": "66ad4540-b58c-4ad2-9926-ea63445a9b57",
+        "alterId": 64
     }"#;
     let cfg = parse_vmess_config(data).expect("alterId=64 不得拒启（Go 忽略未知键）");
     assert_eq!(cfg.user_uuid.to_string(), "66ad4540-b58c-4ad2-9926-ea63445a9b57");
@@ -60,11 +59,10 @@ fn outbound_alter_id_nonzero_is_accepted() {
 #[test]
 fn outbound_alter_id_string_is_accepted() {
     let data = br#"{
-        "vnext": [{
-            "address": "127.0.0.1",
-            "port": 8443,
-            "users": [{ "id": "66ad4540-b58c-4ad2-9926-ea63445a9b57", "alterId": "64" }]
-        }]
+        "address": "127.0.0.1",
+        "port": 8443,
+        "id": "66ad4540-b58c-4ad2-9926-ea63445a9b57",
+        "alterId": "64"
     }"#;
     assert!(parse_vmess_config(data).is_ok(), "字符串 alterId 不得拒启");
 }
@@ -124,7 +122,7 @@ async fn outbound_with_alter_id_64_connects_end_to_end() {
 
     // 出站：配置里带 alterId=64（生产同源的解析点）
     let settings = format!(
-        r#"{{"vnext":[{{"address":"127.0.0.1","port":{vmess_port},"users":[{{"id":"66ad4540-b58c-4ad2-9926-ea63445a9b57","security":"auto","alterId":64}}]}}]}}"#
+        r#"{{"address":"127.0.0.1","port":{vmess_port},"id":"66ad4540-b58c-4ad2-9926-ea63445a9b57","security":"auto","alterId":64}}"#
     );
     let cfg =
         Arc::new(parse_vmess_config(settings.as_bytes()).expect("alterId=64 出站配置必须装配成功"));

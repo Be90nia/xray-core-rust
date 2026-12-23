@@ -870,9 +870,9 @@ mod tests {
         let enc = "mlkem768x25519plus.native.0rtt.GS1D3kYFox-0dmcTK1u-2LaiSB-iM_Kve8N4bT--DhE";
         let mut xdrive = mk(json!({"network": "xdrive", "xdriveSettings": {"service": "local"}}));
         xdrive.outbound_configs[0].settings = Some(json!({
-            "vnext": [{"address": "s.example.com", "port": 443,
-                        "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811",
-                                    "encryption": enc}]}]
+            "address": "s.example.com", "port": 443,
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "encryption": enc
         }));
         xdrive.outbound_configs[0].mux = Some(crate::config::MuxConfig {
             enabled: true,
@@ -910,9 +910,9 @@ mod tests {
                 ..Default::default()
             };
             cfg.outbound_configs[0].settings = Some(json!({
-                "vnext": [{"address": "s.example.com", "port": 443,
-                            "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811",
-                                        "encryption": enc}]}]
+                "address": "s.example.com", "port": 443,
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": enc
             }));
             cfg.outbound_configs[0].mux = Some(crate::config::MuxConfig {
                 enabled: true,

@@ -17,13 +17,10 @@
       "protocol": "vless",
       "tag": "proxy",
       "settings": {
-        "vnext": [
-          {
-            "address": "example.com",
-            "port": 443,
-            "users": [ { "id": "5c1e9d17-ee1e-4b1a-a1c8-7d0fca0a44ee", "encryption": "none" } ]
-          }
-        ]
+        "address": "example.com",
+        "port": 443,
+        "id": "5c1e9d17-ee1e-4b1a-a1c8-7d0fca0a44ee",
+        "encryption": "none"
       },
       "mux": { "enabled": true, "concurrency": 8 }
     },

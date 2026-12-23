@@ -331,16 +331,12 @@ fn missing_section_fails_fast_not_global_fallback() {
 #[test]
 fn vless_parity_outbound_vnext_fields() {
     let settings = json!({
-        "vnext": [{
-            "address": "server.example.com",
-            "port": 443,
-            "users": [{
-                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
-                "flow": "xtls-rprx-vision",
-                "level": 1,
-                "email": "cli@x",
-            }],
-        }],
+        "address": "server.example.com",
+        "port": 443,
+        "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "flow": "xtls-rprx-vision",
+        "level": 1,
+        "email": "cli@x",
     });
     let core = crate::outbound::parse_vless_config(&serde_json::to_vec(&settings).unwrap())
         .expect("core parse");
@@ -370,15 +366,11 @@ fn vless_parity_outbound_vnext_fields() {
 #[test]
 fn vless_parity_outbound_level_email() {
     let settings = json!({
-        "vnext": [{
-            "address": "server.example.com",
-            "port": 443,
-            "users": [{
-                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
-                "level": 1,
-                "email": "cli@x",
-            }],
-        }],
+        "address": "server.example.com",
+        "port": 443,
+        "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "level": 1,
+        "email": "cli@x",
     });
     let core = crate::outbound::parse_vless_config(&serde_json::to_vec(&settings).unwrap())
         .expect("core parse");

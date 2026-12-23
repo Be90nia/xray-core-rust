@@ -350,14 +350,12 @@ fn socks_client_to_json(cfg: &socks::ClientConfig) -> Result<Value, TypedMessage
     entry.insert("port".into(), Value::from(endpoint_port(endpoint, "proxy_settings")?));
     if let Some(user) = &endpoint.user {
         let account: socks::Account = decode_account(user, SOCKS_ACCOUNT, "proxy_settings")?;
-        entry.insert(
-            "users".into(),
-            json!([{ "user": account.username, "pass": account.password }]),
-        );
+        entry.insert("user".into(), Value::String(account.username));
+        entry.insert("pass".into(), Value::String(account.password));
         entry.insert("level".into(), Value::from(user.level));
         entry.insert("email".into(), Value::String(user.email.clone()));
     }
-    Ok(json!({ "servers": [Value::Object(entry)] }))
+    Ok(Value::Object(entry))
 }
 
 // ---------- HTTP ----------
@@ -380,10 +378,8 @@ fn http_client_to_json(cfg: &http::ClientConfig) -> Result<Value, TypedMessageEr
     entry.insert("port".into(), Value::from(endpoint_port(endpoint, "proxy_settings")?));
     if let Some(user) = &endpoint.user {
         let account: http::Account = decode_account(user, HTTP_ACCOUNT, "proxy_settings")?;
-        entry.insert(
-            "users".into(),
-            json!([{ "user": account.username, "pass": account.password }]),
-        );
+        entry.insert("user".into(), Value::String(account.username));
+        entry.insert("pass".into(), Value::String(account.password));
         entry.insert("level".into(), Value::from(user.level));
         entry.insert("email".into(), Value::String(user.email.clone()));
     }
@@ -391,10 +387,8 @@ fn http_client_to_json(cfg: &http::ClientConfig) -> Result<Value, TypedMessageEr
     for h in &cfg.header {
         headers.insert(h.key.clone(), Value::String(h.value.clone()));
     }
-    Ok(json!({
-        "servers": [Value::Object(entry)],
-        "headers": Value::Object(headers),
-    }))
+    entry.insert("headers".into(), Value::Object(headers));
+    Ok(Value::Object(entry))
 }
 
 // ---------- VLESS ----------
@@ -580,13 +574,11 @@ fn trojan_client_to_json(cfg: &trojan::ClientConfig) -> Result<Value, TypedMessa
         .ok_or_else(|| invalid("proxy_settings", "trojan server endpoint user is missing"))?;
     let account: trojan::Account = decode_account(user, TROJAN_ACCOUNT, "proxy_settings")?;
     Ok(json!({
-        "servers": [{
-            "address": endpoint_address(endpoint, "proxy_settings")?,
-            "port": endpoint_port(endpoint, "proxy_settings")?,
-            "password": account.password,
-            "level": user.level,
-            "email": user.email,
-        }],
+        "address": endpoint_address(endpoint, "proxy_settings")?,
+        "port": endpoint_port(endpoint, "proxy_settings")?,
+        "password": account.password,
+        "level": user.level,
+        "email": user.email,
     }))
 }
 
@@ -634,17 +626,13 @@ fn vmess_outbound_to_json(cfg: &vmess::outbound::Config) -> Result<Value, TypedM
         .ok_or_else(|| invalid("proxy_settings", "vmess receiver.user is missing"))?;
     let account: vmess::Account = decode_account(user, VMESS_ACCOUNT, "proxy_settings")?;
     Ok(json!({
-        "vnext": [{
-            "address": endpoint_address(endpoint, "proxy_settings")?,
-            "port": endpoint_port(endpoint, "proxy_settings")?,
-            "users": [{
-                "id": account.id,
-                "security": vmess_security_name(account.security_settings.as_ref()),
-                "level": user.level,
-                "email": user.email,
-                "experiments": account.tests_enabled,
-            }],
-        }],
+        "address": endpoint_address(endpoint, "proxy_settings")?,
+        "port": endpoint_port(endpoint, "proxy_settings")?,
+        "id": account.id,
+        "security": vmess_security_name(account.security_settings.as_ref()),
+        "level": user.level,
+        "email": user.email,
+        "experiments": account.tests_enabled,
     }))
 }
 

@@ -39,19 +39,15 @@ fn outbound_cases() -> Vec<(&'static str, serde_json::Value, Option<serde_json::
     let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
     vec![
         ("freedom", json!({}), None),
-        (
-            "vless",
-            json!({"vnext":[{"address":"1.2.3.4","port":443,"users":[{"id":uuid,"encryption":"none"}]}]}),
-            None,
-        ),
-        ("trojan", json!({"servers":[{"address":"1.2.3.4","port":443,"password":"pw"}]}), None),
+        ("vless", json!({"address":"1.2.3.4","port":443,"id":uuid,"encryption":"none"}), None),
+        ("trojan", json!({"address":"1.2.3.4","port":443,"password":"pw"}), None),
         ("blackhole", json!({}), None),
-        ("socks", json!({"servers":[{"address":"1.2.3.4","port":1080}]}), None),
+        ("socks", json!({"address":"1.2.3.4","port":1080}), None),
         ("mux", json!({"concurrency": 8}), None),
-        ("vmess", json!({"vnext":[{"address":"1.2.3.4","port":443,"users":[{"id":uuid}]}]}), None),
+        ("vmess", json!({"address":"1.2.3.4","port":443,"id":uuid}), None),
         (
             "shadowsocks",
-            json!({"servers":[{"address":"1.2.3.4","port":8388,"method":"aes-128-gcm","password":"pw"}]}),
+            json!({"address":"1.2.3.4","port":8388,"method":"aes-128-gcm","password":"pw"}),
             None,
         ),
         (
@@ -68,7 +64,7 @@ fn outbound_cases() -> Vec<(&'static str, serde_json::Value, Option<serde_json::
         ("wireguard", json!({"secretKey": "aa".repeat(32), "peers": []}), None),
         ("dns", json!({"servers":["8.8.8.8:53"]}), None),
         ("loopback", json!({"inboundTag": "in-main"}), None),
-        ("http", json!({"servers":[{"address":"1.2.3.4","port":8080}]}), None),
+        ("http", json!({"address":"1.2.3.4","port":8080}), None),
         ("naive", json!({"server":"1.2.3.4","port":443,"username":"u","password":"p"}), None),
         ("dokodemo", json!({"address":"1.2.3.4","port":443}), None),
         // Go 老式别名（infra/conf/xray.go:42-46：`direct`→FreedomConfig、

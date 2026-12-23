@@ -25,7 +25,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use xray_common::net::address::Address;
+use xray_common::{errors::removed_feature_message, net::address::Address};
 use xray_frame::{
     ClauseId, Lifecycle, Plugin, PluginContext, PluginContract, PluginDep, PluginError,
 };
@@ -179,13 +179,22 @@ impl Lifecycle for SsLifecycle {
     }
 }
 
-/// per-plugin 段 → 面判定 + 解析。出站判据：`servers` 键在场（parse_ss_config
-/// 形 1）或扁平 `address` 非空（形 2，v2rayN/旧 v2ray-core 形态）；否则入站。
+/// per-plugin 段 → 面判定 + 解析。出站判据：扁平 `address` 非空；嵌套 `servers`
+/// 已在 Go 5780f0df / 4bcc8d55 移除 → 键在场即明确硬错。
 fn parse_section(section: &serde_json::Value) -> Result<SsFace, PluginError> {
     let settings = section.get("settings").unwrap_or(section);
+    if settings.get("servers").is_some() {
+        return Err(PluginError::Other(
+            removed_feature_message(
+                r#"Shadowsocks outbound "settings.servers""#,
+                r#"flat "settings" ("address", "port", ... directly in "settings")"#,
+            )
+            .into(),
+        ));
+    }
     let flat_outbound =
         settings.get("address").and_then(|a| a.as_str()).is_some_and(|a| !a.is_empty());
-    if settings.get("servers").is_some() || flat_outbound {
+    if flat_outbound {
         let bytes = serde_json::to_vec(settings).map_err(|e| {
             PluginError::Other(format!("ss outbound settings re-encode: {e}").into())
         })?;

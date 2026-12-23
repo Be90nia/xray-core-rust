@@ -96,7 +96,7 @@ fn client_cfg(
         entry: BuiltEntry {
             kind: "vmess".into(),
             data: format!(
-                r#"{{"vnext":[{{"address":"127.0.0.1","port":{vmess_port},"users":[{{"id":"{VMESS_UUID}","security":"aes-128-gcm"}}]}}]}}"#
+                r#"{{"address":"127.0.0.1","port":{vmess_port},"id":"{VMESS_UUID}","security":"aes-128-gcm"}}"#
             )
             .into_bytes(),
         },

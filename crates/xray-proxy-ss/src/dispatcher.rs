@@ -224,52 +224,36 @@ impl SsOutboundConfig {
 
 /// 解析 SS outbound settings JSON → `SsOutboundConfig`。
 ///
-/// 支持两种形态（v2ray-core 历史遗留，v2rayN 客户端测速仍用裸字段）：
-/// - 数组形态：`{ "servers": [{ "address": "...", "port": 8388, "method": "aes-256-gcm",
-///   "password": "..." }] }`（Go infra/conf/shadowsocks.go 标准）
-/// - 裸字段形态：`{ "address": "...", "port": 8388, "method": "...", "password": "..." }` （v2rayN
-///   / 旧 v2ray-core，2022 节点亦用此形）
+/// JSON 格式（Go 扁平形态）：`{ "address": "...", "port": 8388, "method": "aes-256-gcm",
+/// "password": "..." }`。嵌套 `servers` 已在 Go 5780f0df / 4bcc8d55 移除 → 键在场
+/// 即明确硬错。
 ///
 /// SS-2022 的 `uot`/`uotVersion` 扩展不受支持（UoT 传输未实现）：任一键出现
 /// 即配置拒绝，不再保留「已解析但运行期忽略」的假生效状态（GH #11）。
-///
-/// `servers` 数组基数对齐 Go `infra/conf/shadowsocks.go:214`：`len != 1`（空/
-/// 多条目）一律配置即拒——多条目静默取第一条会让运维误以为 failover/balancer
-/// 生效（GH #507）；多端点应拆多个 outbound + 路由 balancer。
 pub fn parse_ss_config(data: &[u8]) -> Result<SsOutboundConfig, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-    // 形 1: servers 数组; 形 2: settings 裸字段(顶层含 address)。两种都映射到 `first`。
-    let first: &serde_json::Value = match v.get("servers") {
-        Some(serde_json::Value::Array(arr)) => {
-            if arr.len() != 1 {
-                return Err(
-                    "Shadowsocks settings: \"servers\" should have one and only one member. \
-                     Multiple endpoints in \"servers\" should use multiple Shadowsocks outbounds \
-                     and routing balancer instead"
-                        .to_string(),
-                );
-            }
-            &arr[0]
-        },
-        None if v.get("address").is_some() => &v,
-        _ => return Err("missing servers array".to_string()),
-    };
+    if v.get("servers").is_some() {
+        return Err(xray_common::errors::removed_feature_message(
+            r#"Shadowsocks outbound "settings.servers""#,
+            r#"flat "settings" ("address", "port", ... directly in "settings")"#,
+        ));
+    }
+    if v.get("address").is_none() {
+        return Err("missing address".to_string());
+    }
+    let first = &v;
     let address = first
         .get("address")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing servers[0].address".to_string())?;
-    let port = first
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| "missing servers[0].port".to_string())?;
-    let method = first
-        .get("method")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing servers[0].method".to_string())?;
+        .ok_or_else(|| "missing address".to_string())?;
+    let port =
+        first.get("port").and_then(|v| v.as_u64()).ok_or_else(|| "missing port".to_string())?;
+    let method =
+        first.get("method").and_then(|v| v.as_str()).ok_or_else(|| "missing method".to_string())?;
     let password = first
         .get("password")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing servers[0].password".to_string())?;
+        .ok_or_else(|| "missing password".to_string())?;
     // SS-2022 分支（Go infra/conf/shadowsocks.go：method 命中 shadowaead_2022.List
     // 时转 shadowsocks_2022.ClientConfig；密码为 base64 PSK，多用户 "iPSK:uPSK"）。
     if crate::ss2022::key::CipherKind2022::from_name(method).is_ok() {
@@ -1059,9 +1043,9 @@ mod tests {
 
     #[test]
     fn parse_ss_config_2022_single_user() {
-        let data = br#"{"servers":[{"address":"ss.example.com","port":8388,
+        let data = br#"{"address":"ss.example.com","port":8388,
             "method":"2022-blake3-aes-256-gcm",
-            "password":"aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ=="}]}"#;
+            "password":"aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ=="}"#;
         let cfg = parse_ss_config(data).expect("parse 2022");
         let p = cfg.ss2022.expect("ss2022 params");
         assert_eq!(p.method, "2022-blake3-aes-256-gcm");
@@ -1075,9 +1059,9 @@ mod tests {
         let ipsk = "serverpskserverpskserverpskserver".to_string();
         let upsk = "userpskuserpskuserpskuserpskuser".to_string();
         let data = format!(
-            r#"{{"servers":[{{"address":"ss.example.com","port":8388,
+            r#"{{"address":"ss.example.com","port":8388,
             "method":"2022-blake3-aes-128-gcm",
-            "password":"{ipsk}:{upsk}"}}]}}"#
+            "password":"{ipsk}:{upsk}"}}"#
         );
         // 长度不匹配（非 16/32B 解码）会报 InvalidPassword——这里只验证解析分流
         let r = parse_ss_config(data.as_bytes());
@@ -1092,9 +1076,9 @@ mod tests {
     /// NewClient 构造期错误 → 配置装载即拒）。
     #[test]
     fn parse_ss_config_2022_chacha_multi_psk_rejected() {
-        let data = br#"{"servers":[{"address":"ss.example.com","port":8388,
+        let data = br#"{"address":"ss.example.com","port":8388,
             "method":"2022-blake3-chacha20-poly1305",
-            "password":"cHNrMQ==:cHNyMg=="}]}"#;
+            "password":"cHNrMQ==:cHNyMg=="}"#;
         let err = parse_ss_config(data).unwrap_err();
         assert!(err.contains("multi-key is not supported for chacha20-poly1305"));
     }
@@ -1113,12 +1097,10 @@ mod tests {
     #[test]
     fn parse_ss_config_extracts_fields() {
         let data = r#"{
-            "servers": [{
-                "address": "ss.example.com",
-                "port": 8388,
-                "method": "aes-128-gcm",
-                "password": "test-password"
-            }]
+            "address": "ss.example.com",
+            "port": 8388,
+            "method": "aes-128-gcm",
+            "password": "test-password"
         }"#;
         let config = parse_ss_config(data.as_bytes()).unwrap();
         assert_eq!(config.server_port, 8388);
@@ -1129,9 +1111,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_ss_config_missing_servers_fails() {
-        let result = parse_ss_config(b"{}");
-        assert!(result.is_err());
+    fn parse_ss_config_missing_address_fails() {
+        let err = parse_ss_config(b"{}").unwrap_err();
+        assert!(err.contains("address"), "unexpected error: {err}");
     }
 
     /// GH #11：UoT 未实现 → `uot`（非 false）/`uotVersion` 任一出现即配置拒绝，
@@ -1140,9 +1122,9 @@ mod tests {
     fn parse_ss_config_rejects_uot() {
         let base = |extra: &str| {
             format!(
-                r#"{{"servers":[{{"address":"ss.example.com","port":8388,
+                r#"{{"address":"ss.example.com","port":8388,
                 "method":"2022-blake3-aes-256-gcm",
-                "password":"aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ=="{extra}}}]}}"#
+                "password":"aGkgZnJvbSBzczIwMjIgc2VydmVyIHByaW1hcnkga2V5IQ=="{extra}}}"#
             )
         };
         for extra in [
@@ -1379,12 +1361,13 @@ mod tests {
         assert_eq!(source.port(), dest.port());
     }
 
-    /// 数组形态（Go infra/conf 标准）→ 解析成功。
+    /// Go 5780f0df + 4bcc8d55：嵌套 `servers` 形态已移除 → 明确硬错。
     #[test]
-    fn parse_ss_config_servers_array_form() {
+    fn parse_ss_config_servers_array_rejected() {
         let data = br#"{"servers":[{"address":"a.com","port":8388,"method":"aes-256-gcm","password":"pw"}]}"#;
-        let cfg = parse_ss_config(data).expect("servers-array form");
-        assert_eq!(cfg.server_port, 8388);
+        let err = parse_ss_config(data).unwrap_err();
+        assert!(err.contains(r#"Shadowsocks outbound "settings.servers""#), "got: {err}");
+        assert!(err.contains("has been removed and migrated to"), "got: {err}");
     }
 
     /// 裸字段形态（v2rayN / 旧 v2ray-core 测速 config）→ 也应解析成功。
@@ -1421,8 +1404,7 @@ mod tests {
         assert!(parse_ss_config(data).is_err());
     }
 
-    /// GH #507：`servers` 数组多条目/空数组一律配置即拒（Go infra/conf/
-    /// shadowsocks.go:214 `len != 1` 同文案），不再静默取第一条。
+    /// Go 4bcc8d55：`servers` 数组（多条目/空数组）统一按已移除形态拒启。
     #[test]
     fn parse_ss_config_multi_servers_rejected() {
         let one = r#"{"address":"a.com","port":8388,"method":"aes-256-gcm","password":"pw"}"#;
@@ -1440,8 +1422,9 @@ mod tests {
         ] {
             let err = parse_ss_config(arr.as_bytes()).unwrap_err();
             assert!(
-                err.contains("should have one and only one member"),
-                "multi/empty servers must be rejected, got {err}"
+                err.contains(r#"Shadowsocks outbound "settings.servers""#)
+                    && err.contains("has been removed"),
+                "servers shape must be rejected as removed, got {err}"
             );
         }
     }

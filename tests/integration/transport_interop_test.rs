@@ -125,7 +125,7 @@ fn vless_outbound(upstream_port: u16, stream_settings_json: serde_json::Value) -
         entry: BuiltEntry {
             kind: "vless".into(),
             data: format!(
-                r#"{{"vnext":[{{"address":"127.0.0.1","port":{upstream_port},"users":[{{"id":"{TEST_UUID}","encryption":"none"}}]}}]}}"#
+                r#"{{"address":"127.0.0.1","port":{upstream_port},"id":"{TEST_UUID}","encryption":"none"}}"#
             )
             .into_bytes(),
         },
@@ -158,7 +158,7 @@ fn vmess_outbound(upstream_port: u16, stream_settings_json: serde_json::Value) -
         entry: BuiltEntry {
             kind: "vmess".into(),
             data: format!(
-                r#"{{"vnext":[{{"address":"127.0.0.1","port":{upstream_port},"users":[{{"id":"{TEST_UUID}","security":"auto"}}]}}]}}"#
+                r#"{{"address":"127.0.0.1","port":{upstream_port},"id":"{TEST_UUID}","security":"auto"}}"#
             )
             .into_bytes(),
         },
