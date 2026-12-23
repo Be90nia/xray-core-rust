@@ -48,14 +48,12 @@ type DynIo = Box<dyn AsyncIo>;
 pub const SHARED_SECRET_SIZE: usize = 16;
 /// MC 协议版本（1.17.x，对应 Go `775`）。
 pub const PROTOCOL_VERSION: i32 = 775;
-/// 单包 payload 上限。
-const PACKET_DATA_MAX: i32 = 32 * 1024;
 /// 握手整体 deadline（对应 Go `deadline.go` `handshakeTimeout`）。
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 
 // packetStream 常量（对应 Go `packet_stream.go`）。
-const CONFIGURATION_CLIENTBOUND_CUSTOM_PAYLOAD: i32 = 0x01;
-const CONFIGURATION_SERVERBOUND_CUSTOM_PAYLOAD: i32 = 0x02;
+pub(super) const CONFIGURATION_CLIENTBOUND_CUSTOM_PAYLOAD: i32 = 0x01;
+pub(super) const CONFIGURATION_SERVERBOUND_CUSTOM_PAYLOAD: i32 = 0x02;
 const CONFIGURATION_KEEP_ALIVE: i32 = 0x04;
 const PACKET_CHANNEL: &str = "xmc:data";
 const MAX_PACKET_DATA: usize = 24 * 1024;
@@ -124,7 +122,7 @@ async fn read_packet_with_length_async<R: AsyncRead + Unpin>(
     let data_length = packet_length
         .checked_sub(id_size)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "xmc packet length underflow"))?;
-    if !(0..=PACKET_DATA_MAX).contains(&data_length) {
+    if !(0..=protocol::PACKET_DATA_MAX).contains(&data_length) {
         return Err(io_err(format!("xmc packet bad data length: {data_length}")));
     }
     let mut data = vec![0u8; data_length as usize];
@@ -633,7 +631,7 @@ async fn handshake_phase(
     is_client: bool,
     config: &Config,
     padding_schedule: &[super::padding::PaddingTurn],
-) -> io::Result<(DecryptReader<ReadHalf<DynIo>>, WriteHalf<DynIo>, Cfb8Enc)> {
+) -> io::Result<(DecryptReader<ReadHalf<DynIo>>, WriteHalf<DynIo>, Cfb8Enc, Vec<u8>)> {
     let phase = async {
         let done = if is_client {
             client_handshake(
@@ -662,7 +660,8 @@ async fn handshake_phase(
         // padding 跑在加密流上（对应 Go cryptoWriter 启用后的 runPaddingSchedule），
         // 首轮前缀 = Login Acknowledged 完整 wire 长度。空 schedule 为 no-op
         // （no_padding / 显式空配置），否则本地写与对端 padding 读取并发执行。
-        super::padding::run_padding_schedule(
+        // 并发期间排空对端 padding frame，已读出的尾随字节作为前缀交还 packet stream。
+        let padding_prefix = super::padding::run_padding_schedule(
             &mut dec_reader,
             &mut EncryptSink::new(&mut ww, &mut enc),
             is_client,
@@ -671,7 +670,7 @@ async fn handshake_phase(
         )
         .await?;
 
-        Ok::<_, io::Error>((dec_reader, ww, enc))
+        Ok::<_, io::Error>((dec_reader, ww, enc, padding_prefix))
     };
 
     match Budget::tokio().deadline(HANDSHAKE_TIMEOUT).timeout(phase).await {
@@ -715,6 +714,42 @@ async fn run_encode_pump<R: AsyncRead + Unpin>(
     }
 }
 
+/// 解密读流前缀包装：先吐出 padding 阶段已读出的字节，再读底层流（对应 Go
+/// `paddingReader` 的首包缓冲）。
+struct PrefixedReader<R> {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: R,
+}
+
+impl<R: AsyncRead + Unpin> PrefixedReader<R> {
+    fn new(inner: R, prefix: Vec<u8>) -> Self {
+        Self { prefix, offset: 0, inner }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if this.offset < this.prefix.len() {
+            let remaining = &this.prefix[this.offset..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            this.offset += n;
+            if this.offset == this.prefix.len() {
+                this.prefix.clear();
+                this.offset = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
 /// TCP bridge task：握手 + padding（2 分钟 deadline），随后进入 packetStream 数据面。
 pub(super) async fn tcp_bridge(
     raw: DynIo,
@@ -723,7 +758,7 @@ pub(super) async fn tcp_bridge(
     config: Config,
     padding_schedule: Vec<super::padding::PaddingTurn>,
 ) {
-    let (mut dec_reader, ww, mut enc) =
+    let (dec_reader, ww, mut enc, padding_prefix) =
         match handshake_phase(raw, is_client, &config, &padding_schedule).await {
             Ok(v) => v,
             Err(e) => {
@@ -797,6 +832,7 @@ pub(super) async fn tcp_bridge(
     tokio::spawn(async move {
         let _keepalive_scope = keepalive_scope;
         let tx = tx_read;
+        let mut dec_reader = PrefixedReader::new(dec_reader, padding_prefix);
         loop {
             let (id, data) = match read_packet_async(&mut dec_reader).await {
                 Ok(v) => v,
@@ -982,6 +1018,64 @@ mod tests {
             .expect("full pipeline should complete well under 2 minutes");
     }
 
+    /// Go 82b5b76b `TestHandshakeWithBidirectionalPadding` 同型回归：受限连接缓冲
+    /// 上双方都发 1 MiB startup padding，handshake 不得死锁；padding frame 排空
+    /// 后首笔代理 payload 双向逐字节到达（native frame 线格式端到端）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn handshake_with_bidirectional_large_padding_roundtrips() {
+        let mut config = test_config();
+        let length = 1024 * 1024;
+        config.paddings = vec![
+            super::super::Padding {
+                length_min: length,
+                length_max: length,
+                direction: 1,
+                delay_min: 0,
+                delay_max: 0,
+            },
+            super::super::Padding {
+                length_min: length,
+                length_max: length,
+                direction: 2,
+                delay_min: 0,
+                delay_max: 0,
+            },
+        ];
+        let (client_raw, server_raw) = tokio::io::duplex(64 * 1024);
+        let wrapped_client: DynIo = config.wrap_conn_client(Box::new(client_raw)).unwrap();
+        let wrapped_server: DynIo = config.wrap_conn_server(Box::new(server_raw)).unwrap();
+        let (mut cr, mut cw) = tokio::io::split(wrapped_client);
+        let (mut sr, mut sw) = tokio::io::split(wrapped_server);
+
+        let c2s: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        let s2c: Vec<u8> = (0..64 * 1024).map(|i| (i % 239) as u8).collect();
+        let c2s_expect = c2s.clone();
+        #[allow(clippy::disallowed_methods, reason = "测试：xmc 双向 payload 任务")]
+        let client_task = tokio::spawn(async move {
+            cw.write_all(&c2s).await.unwrap();
+            cw.flush().await.unwrap();
+            let mut got = vec![0u8; 64 * 1024];
+            cr.read_exact(&mut got).await.unwrap();
+            got
+        });
+        let s2c_expect = s2c.clone();
+        let server_task = async move {
+            let mut got = vec![0u8; 64 * 1024];
+            sr.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, c2s_expect, "c2s payload after padding changed");
+            sw.write_all(&s2c).await.unwrap();
+            sw.flush().await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), server_task)
+            .await
+            .expect("bidirectional startup padding deadlocked");
+        let client_got = tokio::time::timeout(std::time::Duration::from_secs(30), client_task)
+            .await
+            .expect("client payload wait deadlocked")
+            .unwrap();
+        assert_eq!(client_got, s2c_expect, "s2c payload after padding changed");
+    }
+
     /// 写方向不饿死（bd hjkf 同族复核）：xmc 数据面是「每方向各自独立 task +
     /// 写方向有界队列（深度见 [`PIPE_QUEUE_DEPTH`]）」，app 不读时回程只堆在回程
     /// task 里，不传染写方向——无需改造成 fragment 的 spawn 形态。阶梯
@@ -1063,6 +1157,21 @@ mod tests {
         assert!(!ct_password_eq(b"secret-abc", b"secret-abcd"));
         assert!(!ct_password_eq(b"", b"x"));
         assert!(ct_password_eq(b"", b""));
+    }
+
+    /// PrefixedReader 先吐出 padding 阶段已读出的前缀，再无缝接底层流。
+    #[tokio::test]
+    async fn prefixed_reader_serves_prefix_then_inner() {
+        let mut prefix = Vec::new();
+        protocol::write_packet(&mut prefix, 0x04, &[0x01, 0x02]).unwrap();
+        let mut wire = Vec::new();
+        protocol::write_packet(&mut wire, 0x04, &[0x03, 0x04]).unwrap();
+        let inner: &[u8] = &wire;
+        let mut reader = PrefixedReader::new(inner, prefix);
+        let (id1, data1) = read_packet_async(&mut reader).await.unwrap();
+        assert_eq!((id1, data1), (0x04, vec![0x01, 0x02]));
+        let (id2, data2) = read_packet_async(&mut reader).await.unwrap();
+        assert_eq!((id2, data2), (0x04, vec![0x03, 0x04]));
     }
 
     /// nextState=1 主动探测（对应 Go server.go:83-118）：Status Request→回静态

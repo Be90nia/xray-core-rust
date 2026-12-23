@@ -5,20 +5,22 @@
 //! 流量形状（短握手 burst + play_join 大量随机的 client/server 字节流）。
 //!
 //! 设计要点：
-//! - 每个 turn 一段连续字节流，由 VarInt 长度前缀 + body 组成。
+//! - 每个 turn 写成普通 Minecraft custom payload 包（channel `xmc:pad`，零填充 body），对应 Go
+//!   f781c687 native frame padding（packet id 取 configuration state 的 clientbound/serverbound
+//!   custom payload）。
 //! - 调度方向（client→server / server→client）由调用方的 `is_client` 与 `turn.direction`
-//!   共同决定；本地发送与对端 padding 的读取并发进行（对应 Go `runPaddingSchedule` +
-//!   `paddingReader`），避免双向 startup padding 写满两端缓冲而死锁。
+//!   共同决定；本地写 padding 的同时并发排空对端来的 `xmc:pad` 包（对应 Go
+//!   `paddingReader`），避免双向 startup padding 写满两端缓冲而死锁；遇到首个非 padding
+//!   包即停止排空，把它原样留给后续 packet stream 读取。
 //! - 每个 turn 的 `delay` 落在该 turn 之前：发送侧在区间内采样，对端在其 turn 位置
 //!   等待区间下界；最后一个 turn 的发送写完后不再停顿（Go a32023be 语义）。
-//! - 多 chunk 写入时按 chunk 间 `chunk_delay` 切分；每个 chunk 写完即 flush（对应 Go
+//! - 多 chunk 写入时按 chunk 间 `chunk_delay` 切分；每个 frame 写完即 flush（对应 Go
 //!   writeFull，确保停顿前字节已交给底层流）。
 //! - 异步包装 `tokio::time::sleep`；测试可注入 fake sleeper 跳过延时或模拟关闭错误。
 
 use std::{future::Future, io, pin::Pin, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use xray_common::padding::validate_padding_len;
 
 use super::protocol;
 
@@ -31,6 +33,22 @@ pub type Sleeper =
 pub const PADDING_BUFFER_LENGTH: usize = 16 * 1024;
 pub const MAX_PADDING_CHUNK_LENGTH: i32 = 48 * 1024;
 pub const MAX_PADDING_TURN_LENGTH: i32 = 8 * 1024 * 1024;
+
+/// Native frame padding 的 custom payload channel（与数据面 `xmc:data` 不同，
+/// 两端都会丢弃未知 payload）。
+const PADDING_FRAME_CHANNEL: &str = "xmc:pad";
+/// ServerboundCustomPayloadPacket 的 data 上限 32767 字节（双向同用）。
+const MAX_PADDING_FRAME_DATA_LENGTH: usize = 32767;
+/// Packet length varint、packet id、channel 长度 varint 与 channel 本身。
+const PADDING_FRAME_OVERHEAD: usize = 1 + 1 + 1 + PADDING_FRAME_CHANNEL.len();
+
+fn padding_frame_packet_id(is_client: bool) -> i32 {
+    if is_client {
+        super::conn::CONFIGURATION_SERVERBOUND_CUSTOM_PAYLOAD
+    } else {
+        super::conn::CONFIGURATION_CLIENTBOUND_CUSTOM_PAYLOAD
+    }
+}
 
 /// 配置化 schedule 的上界（对应 Go `maxPaddingTurns` / `maxPaddingTotalLength`）。
 pub const MAX_PADDING_TURNS: usize = 256;
@@ -215,13 +233,6 @@ fn turn_bounds(turn: &PaddingTurn) -> Result<(i32, i32), io::Error> {
         }
     }
     Ok((min_length, max_length))
-}
-
-fn turn_accepts_length(turn: &PaddingTurn, length: i32) -> bool {
-    if turn.variants.is_empty() {
-        return length >= turn.min_length && length <= turn.max_length;
-    }
-    turn.variants.iter().any(|v| variant_length(v) == length)
 }
 
 fn default_chunks(record_length: i32, chunk_length: i32) -> Vec<i32> {
@@ -470,87 +481,93 @@ where
     sleep_duration(rand_delay(range), sleeper).await
 }
 
-async fn read_varint_async<R>(reader: &mut R) -> io::Result<i32>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut value: i32 = 0;
-    let mut position: i32 = 0;
-    let mut buf = [0u8; 1];
-    for _ in 0..5 {
-        reader.read_exact(&mut buf).await?;
-        let b = buf[0];
-        value |= i32::from(b & 0x7F) << position;
-        if b & 0x80 == 0 {
-            return Ok(value);
-        }
-        position += 7;
-    }
-    Err(io::Error::new(io::ErrorKind::InvalidData, "xmc padding varint too large"))
+/// 一个 custom payload frame（payload body = `data_length` 字节）的 wire 长度。
+fn padding_frame_length(data_length: usize) -> usize {
+    let body_length = 1 + 1 + PADDING_FRAME_CHANNEL.len() + data_length;
+    protocol::varint_size(body_length as i32) + body_length
 }
 
-async fn read_padding_turn<R>(
-    reader: &mut R,
-    turn: &PaddingTurn,
-    prefix_length: i32,
-) -> Result<(), io::Error>
-where
-    R: AsyncRead + Unpin,
-{
-    let encoded_length = read_varint_async(reader).await?;
-    let header_length = protocol::varint_size(encoded_length) as i32;
-    let record_length = encoded_length;
-    if record_length < header_length
-        || validate_padding_len(record_length as u64, MAX_PADDING_TURN_LENGTH as u64).is_err()
-    {
-        return Err(io_err(format!("invalid padding record length: {record_length}")));
-    }
-    let total_length = prefix_length + record_length;
-    if !turn_accepts_length(turn, total_length) {
-        if !turn.variants.is_empty() {
-            return Err(io_err(format!(
-                "padding turn length {total_length} is not an allowed variant"
-            )));
-        }
-        return Err(io_err(format!(
-            "padding turn length {total_length} is outside {}-{}",
-            turn.min_length, turn.max_length
-        )));
-    }
+fn max_padding_frame_length() -> usize {
+    padding_frame_length(MAX_PADDING_FRAME_DATA_LENGTH)
+}
 
-    let mut buf = [0u8; PADDING_BUFFER_LENGTH];
-    let mut remaining = record_length - header_length;
+/// 使 frame 长度恰为 `frame_length` 的 payload body 字节数；length varint
+/// 跳档会造成不可达长度。
+fn padding_frame_data_length(frame_length: usize) -> Option<usize> {
+    for overhead in PADDING_FRAME_OVERHEAD..=PADDING_FRAME_OVERHEAD + 2 {
+        if frame_length < overhead {
+            continue;
+        }
+        let data_length = frame_length - overhead;
+        if data_length > MAX_PADDING_FRAME_DATA_LENGTH {
+            continue;
+        }
+        if padding_frame_length(data_length) == frame_length {
+            return Some(data_length);
+        }
+    }
+    None
+}
+
+/// 把 `length` 字节切成可达的 frame 长度；短于最小 frame（2 字节回合）时向上
+/// 取整到最小 frame（对应 Go `paddingFramePlan`）。
+fn padding_frame_plan(length: i32) -> Result<Vec<i32>, io::Error> {
+    if length <= 0 {
+        return Ok(Vec::new());
+    }
+    let overhead = PADDING_FRAME_OVERHEAD as i32;
+    if length < overhead {
+        return Ok(vec![overhead]);
+    }
+    let max_frame = max_padding_frame_length() as i32;
+    let mut frame_lengths = Vec::new();
+    let mut remaining = length;
     while remaining > 0 {
-        let chunk_length = remaining.min(buf.len() as i32) as usize;
-        reader.read_exact(&mut buf[..chunk_length]).await?;
-        remaining -= chunk_length as i32;
+        let mut candidate = remaining.min(max_frame);
+        let mut picked = 0;
+        while candidate >= overhead {
+            if padding_frame_data_length(candidate as usize).is_none() {
+                candidate -= 1;
+                continue;
+            }
+            let rest = remaining - candidate;
+            if rest > 0 && rest < overhead {
+                candidate -= 1;
+                continue;
+            }
+            picked = candidate;
+            break;
+        }
+        if picked == 0 {
+            return Err(io_err(format!("cannot frame {length} padding bytes")));
+        }
+        frame_lengths.push(picked);
+        remaining -= picked;
     }
-    Ok(())
+    Ok(frame_lengths)
 }
 
-pub async fn write_padding_turn_with_sleeper<W, F>(
+/// 写一个 padding turn：拆成若干合法 Minecraft custom payload frame，body 全零
+/// 保留抓包形状（对应 Go `writePaddingTurnFrames`）。
+async fn write_padding_turn_frames<W, F>(
     writer: &mut W,
     turn: &PaddingTurn,
     prefix_length: i32,
+    packet_id: i32,
     sleeper: &F,
-) -> Result<(), io::Error>
+) -> Result<i32, io::Error>
 where
     W: AsyncWrite + Unpin,
     F: Fn(Duration) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync,
 {
     sleep_range(turn.start_delay, sleeper).await?;
     let (target_length, mut chunks, mut delays) = select_variant(turn, prefix_length)?;
-    let record_length = target_length - prefix_length;
-    if record_length < 1 {
+    let payload_length = target_length - prefix_length;
+    if payload_length < 1 {
         return Err(io_err(format!(
-            "target length {target_length} leaves an invalid record length {record_length}"
+            "target length {target_length} leaves an invalid padding payload of {payload_length} bytes"
         )));
     }
-
-    let header_length = protocol::varint_size(record_length);
-    let mut header = Vec::with_capacity(header_length);
-    protocol::write_varint(&mut header, record_length)?;
-
     if chunks.is_empty() {
         let mut write_chunk_length = turn.write_chunk_length;
         if write_chunk_length == 0 {
@@ -558,53 +575,105 @@ where
         } else if turn.write_chunk_min_length > 0 {
             write_chunk_length = rand_target(turn.write_chunk_min_length, write_chunk_length);
         }
-        chunks = default_chunks(record_length, write_chunk_length);
+        chunks = default_chunks(payload_length, write_chunk_length);
         delays = vec![PaddingDelayRange::ZERO; chunks.len()];
         for d in delays.iter_mut().skip(1) {
             *d = turn.chunk_delay;
         }
     }
 
-    if chunks[0] < header_length as i32 {
-        return Err(io_err(format!(
-            "first padding chunk {} is shorter than header {}",
-            chunks[0], header_length
-        )));
-    }
-    let max_chunk_length = chunks.iter().copied().max().unwrap_or(0);
-    let mut buffer = vec![0u8; max_chunk_length as usize];
-    buffer[..header_length].copy_from_slice(&header);
-
+    let zeros = vec![0u8; MAX_PADDING_FRAME_DATA_LENGTH];
     let mut written = 0i32;
     for (i, chunk_length) in chunks.iter().enumerate() {
         if i < delays.len() {
             sleep_range(delays[i], sleeper).await?;
         }
-        writer.write_all(&buffer[..*chunk_length as usize]).await?;
-        // Flush before the next optional pause so a buffering wrapper (e.g.
-        // the CFB8 sink) hands every byte to the connection before sleeping.
-        writer.flush().await?;
-        written += *chunk_length;
-        if i == 0 {
-            for b in buffer[..header_length].iter_mut() {
-                *b = 0;
+        for frame_length in padding_frame_plan(*chunk_length)? {
+            let data_length = padding_frame_data_length(frame_length as usize)
+                .ok_or_else(|| io_err(format!("unframed padding length {frame_length}")))?;
+            let mut payload = Vec::with_capacity(1 + PADDING_FRAME_CHANNEL.len() + data_length);
+            protocol::write_string(&mut payload, PADDING_FRAME_CHANNEL)?;
+            payload.extend_from_slice(&zeros[..data_length]);
+            let mut frame = Vec::with_capacity(frame_length as usize);
+            protocol::write_packet(&mut frame, packet_id, &payload)?;
+            debug_assert_eq!(frame.len(), frame_length as usize);
+            writer.write_all(&frame).await?;
+            // Flush before the next optional pause so a buffering wrapper (e.g.
+            // the CFB8 sink) hands every byte to the connection before sleeping.
+            writer.flush().await?;
+            written += frame_length;
+        }
+    }
+    Ok(written)
+}
+
+enum FrontFrame {
+    Incomplete,
+    Padding(usize),
+    Other,
+}
+
+fn decode_varint_slice(buf: &[u8]) -> io::Result<Option<(i32, usize)>> {
+    let mut value: i32 = 0;
+    for i in 0..5 {
+        if i >= buf.len() {
+            return Ok(None);
+        }
+        let b = buf[i];
+        value |= i32::from(b & 0x7F) << (7 * i);
+        if b & 0x80 == 0 {
+            return Ok(Some((value, i + 1)));
+        }
+    }
+    Err(io_err("xmc padding varint too large"))
+}
+
+/// 检查缓冲头部的一个完整 MC 包：对端 padding frame（peer 的 custom payload id +
+/// channel `xmc:pad`）返回其字节数，其它完整包返回 `Other`，不足一包返回 `Incomplete`。
+fn inspect_front(buf: &[u8], expected_padding_id: i32) -> io::Result<FrontFrame> {
+    let Some((packet_length, length_varint_len)) = decode_varint_slice(buf)? else {
+        return Ok(FrontFrame::Incomplete);
+    };
+    let max_packet_body = protocol::PACKET_DATA_MAX + 5;
+    if packet_length < 1 || packet_length > max_packet_body {
+        return Err(io_err(format!("xmc packet bad length: {packet_length}")));
+    }
+    let total = length_varint_len + packet_length as usize;
+    if buf.len() < total {
+        return Ok(FrontFrame::Incomplete);
+    }
+    let body = &buf[length_varint_len..total];
+    let Some((packet_id, id_len)) = decode_varint_slice(body)? else {
+        return Err(io_err("xmc packet truncated packet id"));
+    };
+    let data = &body[id_len..];
+    if data.len() > protocol::PACKET_DATA_MAX as usize {
+        return Err(io_err(format!("xmc packet bad data length: {}", data.len())));
+    }
+    if packet_id == expected_padding_id {
+        let mut cursor = io::Cursor::new(data);
+        if let Ok(channel) = protocol::read_string(&mut cursor) {
+            if channel == PADDING_FRAME_CHANNEL {
+                return Ok(FrontFrame::Padding(total));
             }
         }
     }
-    if written != record_length {
-        return Err(io_err(format!("padding chunks total {written}, want {record_length}")));
-    }
-    Ok(())
+    Ok(FrontFrame::Other)
 }
 
 /// 异步跑 padding 调度（对应 Go a32023be `runPaddingSchedule` + 82b5b76b
 /// `paddingReader` 语义）。
 ///
-/// 本端发送的 turn 按 `delay`（进入 turn 前）和 `start_delay`/chunk 延时写出；
-/// 对端发送的 turn 由并发 reader 立即排空，避免两端同时写入时把连接缓冲写满
-/// 而死锁。`delay` 的对端停顿仍按 `min` 在本地 schedule 的同一 turn 位置等待，
-/// 让两端时间线保持同相；最后一个 turn 发送写完后不再停顿。任一方向出现错误
-/// 会立刻取消另一方向的等待（对应 Go 关闭连接时 `paddingPause` 提前返回）。
+/// 本端发送的 turn 按 `delay`（进入 turn 前）和 `start_delay`/chunk 延时写成
+/// native custom payload frame；对端发送的 turn 由并发 reader 排空（只丢弃
+/// custom payload id 匹配、channel 为 `xmc:pad` 的完整包），避免两端同时写入时
+/// 把连接缓冲写满而死锁。`delay` 的对端停顿仍按 `min` 在本地 schedule 的同一
+/// turn 位置等待，让两端时间线保持同相；最后一个 turn 发送写完后不再停顿。
+/// 任一方向出现错误会立刻取消另一方向（对应 Go 关闭连接时 `paddingPause`
+/// 提前返回）。
+///
+/// 返回尚未消费的已读字节（首包可能已被读出或只读到半包）：调用方须先由这段
+/// 前缀供给后续 packet stream 读取（对应 Go `paddingReader` 的首包缓冲）。
 ///
 /// `is_client=true`：本端是 MC 客户端，按 `direction == ClientToServer` 判定本端是否发送。
 pub async fn run_padding_schedule<R, W>(
@@ -613,7 +682,7 @@ pub async fn run_padding_schedule<R, W>(
     is_client: bool,
     first_turn_prefix_length: i32,
     schedule: &[PaddingTurn],
-) -> Result<(), io::Error>
+) -> io::Result<Vec<u8>>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -642,45 +711,51 @@ pub async fn run_padding_schedule_with_sleeper<R, W, F>(
     first_turn_prefix_length: i32,
     schedule: &[PaddingTurn],
     sleeper: &F,
-) -> Result<(), io::Error>
+) -> io::Result<Vec<u8>>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
     F: Fn(Duration) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync,
 {
     if schedule.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     validate_padding_schedule(schedule, first_turn_prefix_length)?;
-    tokio::try_join!(
-        read_peer_padding(reader, is_client, first_turn_prefix_length, schedule),
-        write_local_padding(writer, is_client, first_turn_prefix_length, schedule, sleeper),
-    )?;
-    Ok(())
-}
 
-/// 排空对端在 startup schedule 里发送的 padding turn。只消费精确的 padding
-/// 回合，不预读数据面包；错误立刻返回并取消本地写方向（Go `paddingReader` +
-/// 首包缓冲的等价形态：Rust 的 raw record 以 varint 长度自定界，按 schedule
-/// 读取即可，无须缓冲后续包）。
-async fn read_peer_padding<R>(
-    reader: &mut R,
-    is_client: bool,
-    first_turn_prefix_length: i32,
-    schedule: &[PaddingTurn],
-) -> Result<(), io::Error>
-where
-    R: AsyncRead + Unpin,
-{
-    for (i, turn) in schedule.iter().enumerate() {
-        let local_sends = is_client == (turn.direction == PaddingDirection::ClientToServer);
-        if local_sends {
-            continue;
+    let expected_padding_id = padding_frame_packet_id(!is_client);
+    let mut buffered = Vec::new();
+    let mut scratch = vec![0u8; PADDING_BUFFER_LENGTH];
+    let write = write_local_padding(writer, is_client, first_turn_prefix_length, schedule, sleeper);
+    tokio::pin!(write);
+    loop {
+        match inspect_front(&buffered, expected_padding_id)? {
+            FrontFrame::Padding(total) => {
+                buffered.drain(..total);
+                continue;
+            },
+            FrontFrame::Other => {
+                write.as_mut().await?;
+                return Ok(buffered);
+            },
+            FrontFrame::Incomplete => {},
         }
-        let prefix_length = if i == 0 { first_turn_prefix_length } else { 0 };
-        read_padding_turn(reader, turn, prefix_length).await?;
+        tokio::select! {
+            result = write.as_mut() => {
+                result?;
+                return Ok(buffered);
+            },
+            read = reader.read(&mut scratch) => {
+                let n = read?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "xmc peer closed during startup padding",
+                    ));
+                }
+                buffered.extend_from_slice(&scratch[..n]);
+            },
+        }
     }
-    Ok(())
 }
 
 /// 按 schedule 写本地 padding turn 并施加停顿（对应 Go `runPaddingSchedule`）。
@@ -706,7 +781,14 @@ where
         // delay 属于本 turn：先停顿再写字节；最后一个 turn 之后不再停顿。
         let delay = rand_delay(turn.delay);
         sleep_duration(delay, sleeper).await?;
-        write_padding_turn_with_sleeper(writer, turn, prefix_length, sleeper).await?;
+        write_padding_turn_frames(
+            writer,
+            turn,
+            prefix_length,
+            padding_frame_packet_id(is_client),
+            sleeper,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -718,7 +800,44 @@ pub fn no_op_sleeper(_: Duration) -> Pin<Box<dyn Future<Output = io::Result<()>>
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Poll};
+
     use super::*;
+
+    struct YieldingWriter {
+        yielded: bool,
+        written: Vec<u8>,
+    }
+
+    impl AsyncWrite for YieldingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.yielded {
+                self.yielded = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn parse_channel(data: &[u8]) -> (String, usize) {
+        let mut cursor = io::Cursor::new(data);
+        let channel = protocol::read_string(&mut cursor).unwrap();
+        (channel, cursor.position() as usize)
+    }
 
     #[test]
     fn reject_empty_schedule() {
@@ -839,10 +958,7 @@ mod tests {
     }
 
     async fn run_writer_events(is_client: bool, schedule: &[PaddingTurn]) -> Vec<String> {
-        use std::{
-            sync::{Arc, Mutex},
-            task::{Context, Poll},
-        };
+        use std::sync::{Arc, Mutex};
 
         struct EventWriter {
             events: Arc<Mutex<Vec<String>>>,
@@ -991,7 +1107,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn padding_turn_wire_format_is_varint_length_and_zero_body() {
+    async fn padding_turn_frames_match_go_native_wire_vector() {
         let turn = PaddingTurn {
             direction: PaddingDirection::ClientToServer,
             min_length: 44,
@@ -999,16 +1115,235 @@ mod tests {
             ..PaddingTurn::default()
         };
         let mut sink = Vec::new();
-        write_padding_turn_with_sleeper(&mut sink, &turn, 2, &no_op_sleeper).await.unwrap();
-        // target 44 with 2-byte Login Ack prefix -> record_length 42:
-        // VarInt(42) + 41 zero bytes.
-        assert_eq!(sink.len(), 42);
-        assert_eq!(sink[0], 42);
-        assert!(sink[1..].iter().all(|b| *b == 0));
+        let written = write_padding_turn_frames(
+            &mut sink,
+            &turn,
+            2,
+            padding_frame_packet_id(true),
+            &no_op_sleeper,
+        )
+        .await
+        .unwrap();
+        // payload 44-2=42 -> single frame: VarInt(41) + id 0x02 + String("xmc:pad")
+        // + 32 zero bytes.
+        assert_eq!(written, 42);
+        let mut want = vec![0x29, 0x02, 0x07];
+        want.extend_from_slice(b"xmc:pad");
+        want.extend_from_slice(&[0u8; 32]);
+        assert_eq!(sink, want);
+        let mut cursor = io::Cursor::new(&sink[..]);
+        let (id, data) = protocol::read_packet(&mut cursor).unwrap();
+        assert_eq!(id, 0x02);
+        let (channel, pos) = parse_channel(&data);
+        assert_eq!(channel, "xmc:pad");
+        assert_eq!(&data[pos..], &[0u8; 32]);
+        assert_eq!(cursor.position() as usize, sink.len());
     }
 
     #[tokio::test]
-    async fn padding_reader_stops_before_following_packets() {
+    async fn padding_turn_frames_use_configuration_packet_ids() {
+        let turn = PaddingTurn {
+            direction: PaddingDirection::ClientToServer,
+            min_length: 10,
+            max_length: 10,
+            ..PaddingTurn::default()
+        };
+        for is_client in [true, false] {
+            let mut sink = Vec::new();
+            write_padding_turn_frames(
+                &mut sink,
+                &turn,
+                0,
+                padding_frame_packet_id(is_client),
+                &no_op_sleeper,
+            )
+            .await
+            .unwrap();
+            // target 10 -> minimal frame: VarInt(9) + id + String("xmc:pad").
+            let mut want = vec![0x09, if is_client { 0x02 } else { 0x01 }, 0x07];
+            want.extend_from_slice(b"xmc:pad");
+            assert_eq!(sink, want, "is_client={is_client}");
+        }
+    }
+
+    #[test]
+    fn padding_frame_length_round_trips_every_data_length() {
+        for data_length in 0..=MAX_PADDING_FRAME_DATA_LENGTH {
+            let frame_length = padding_frame_length(data_length);
+            assert_eq!(padding_frame_data_length(frame_length), Some(data_length));
+        }
+        assert_eq!(max_padding_frame_length(), 32779);
+    }
+
+    #[test]
+    fn padding_frame_plan_totals_match_requested_length() {
+        let max_frame = max_padding_frame_length() as i32;
+        let lengths = [
+            PADDING_FRAME_OVERHEAD as i32,
+            PADDING_FRAME_OVERHEAD as i32 + 1,
+            128,
+            129,
+            130,
+            131,
+            140,
+            1024,
+            48 * 1024,
+            max_frame - 1,
+            max_frame,
+            max_frame + 1,
+            3 * max_frame,
+            1024 * 1024,
+        ];
+        for length in lengths {
+            let plan = padding_frame_plan(length).unwrap();
+            let mut total = 0;
+            for frame_length in plan {
+                assert!(
+                    padding_frame_data_length(frame_length as usize).is_some(),
+                    "unreachable frame {frame_length}"
+                );
+                assert!(frame_length <= max_frame, "oversized frame {frame_length}");
+                total += frame_length;
+            }
+            assert_eq!(total, length, "plan {length}");
+        }
+    }
+
+    #[test]
+    fn padding_frame_plan_rounds_up_short_turn() {
+        assert_eq!(padding_frame_plan(2).unwrap(), vec![PADDING_FRAME_OVERHEAD as i32]);
+    }
+
+    #[tokio::test]
+    async fn write_padding_turn_frames_is_minecraft_traffic() {
+        let max_frame = max_padding_frame_length() as i32;
+        let turns = [
+            PaddingTurn {
+                direction: PaddingDirection::ClientToServer,
+                min_length: 44,
+                max_length: 44,
+                ..PaddingTurn::default()
+            },
+            PaddingTurn {
+                direction: PaddingDirection::ClientToServer,
+                min_length: 2,
+                max_length: 2,
+                ..PaddingTurn::default()
+            },
+            PaddingTurn {
+                direction: PaddingDirection::ClientToServer,
+                min_length: max_frame,
+                max_length: max_frame,
+                ..PaddingTurn::default()
+            },
+            PaddingTurn {
+                direction: PaddingDirection::ClientToServer,
+                min_length: 3 * max_frame + 7,
+                max_length: 3 * max_frame + 7,
+                ..PaddingTurn::default()
+            },
+        ];
+        for (i, turn) in turns.iter().enumerate() {
+            let mut buffer = Vec::new();
+            let written = write_padding_turn_frames(
+                &mut buffer,
+                turn,
+                0,
+                padding_frame_packet_id(true),
+                &no_op_sleeper,
+            )
+            .await
+            .unwrap();
+            assert_eq!(written as usize, buffer.len(), "turn {i}");
+            assert!(written >= turn.min_length, "turn {i} wrote {written}");
+            let mut cursor = io::Cursor::new(&buffer[..]);
+            let mut frames = 0;
+            while (cursor.position() as usize) < buffer.len() {
+                let (id, data) = protocol::read_packet(&mut cursor).unwrap();
+                assert_eq!(id, 0x02, "turn {i} frame {frames}");
+                let (channel, _) = parse_channel(&data);
+                assert_eq!(channel, PADDING_FRAME_CHANNEL, "turn {i} frame {frames}");
+                frames += 1;
+            }
+            assert!(frames > 0);
+        }
+    }
+
+    /// Go f781c687 `TestRunPaddingScheduleLeavesPeerTurnsAlone`：schedule 里对端
+    /// 的 turn 不写；首轮前缀 2B 计入 target，总字节 = 44-2+25。
+    #[tokio::test]
+    async fn run_padding_schedule_leaves_peer_turns_alone() {
+        let schedule = vec![
+            PaddingTurn {
+                direction: PaddingDirection::ClientToServer,
+                min_length: 44,
+                max_length: 44,
+                ..PaddingTurn::default()
+            },
+            PaddingTurn {
+                direction: PaddingDirection::ServerToClient,
+                min_length: 64,
+                max_length: 64,
+                ..PaddingTurn::default()
+            },
+            PaddingTurn {
+                direction: PaddingDirection::ClientToServer,
+                min_length: 25,
+                max_length: 25,
+                ..PaddingTurn::default()
+            },
+        ];
+        let mut out = Vec::new();
+        let (_peer_tx, mut peer_rx) = tokio::io::duplex(64);
+        run_padding_schedule_with_sleeper(
+            &mut peer_rx,
+            &mut out,
+            true,
+            2,
+            &schedule,
+            &no_op_sleeper,
+        )
+        .await
+        .unwrap();
+        let mut cursor = io::Cursor::new(&out[..]);
+        let mut total = 0;
+        while (cursor.position() as usize) < out.len() {
+            let (id, data) = protocol::read_packet(&mut cursor).unwrap();
+            assert_eq!(id, 0x02);
+            let (channel, _) = parse_channel(&data);
+            assert_eq!(channel, PADDING_FRAME_CHANNEL);
+            total += data.len() - (1 + 1 + PADDING_FRAME_CHANNEL.len());
+        }
+        assert_eq!(out.len(), 44 - 2 + 25);
+        assert!(total > 0);
+    }
+
+    #[tokio::test]
+    async fn run_padding_schedule_rejects_invalid_schedule() {
+        let schedule = vec![PaddingTurn {
+            direction: PaddingDirection::ServerToClient,
+            min_length: 10,
+            max_length: 10,
+            ..PaddingTurn::default()
+        }];
+        let mut writer = Vec::new();
+        let mut reader: &[u8] = b"";
+        let err = run_padding_schedule_with_sleeper(
+            &mut reader,
+            &mut writer,
+            true,
+            2,
+            &schedule,
+            &no_op_sleeper,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("client-to-server"), "{err}");
+    }
+
+    /// 排空对端 padding frame 后，紧随其后的非 padding 包必须原样留在返回前缀里。
+    #[tokio::test]
+    async fn padding_reader_preserves_trailing_packet() {
         for is_client in [true, false] {
             let schedule = vec![
                 PaddingTurn {
@@ -1023,12 +1358,6 @@ mod tests {
                     max_length: 12,
                     ..PaddingTurn::default()
                 },
-                PaddingTurn {
-                    direction: PaddingDirection::ClientToServer,
-                    min_length: 14,
-                    max_length: 14,
-                    ..PaddingTurn::default()
-                },
             ];
             let mut wire = Vec::new();
             for (i, turn) in schedule.iter().enumerate() {
@@ -1037,64 +1366,35 @@ mod tests {
                     continue;
                 }
                 let prefix = if i == 0 { 2 } else { 0 };
-                let record = turn.min_length - prefix;
-                let mut header = Vec::new();
-                protocol::write_varint(&mut header, record).unwrap();
-                let mut frame = vec![0u8; record as usize];
-                frame[..header.len()].copy_from_slice(&header);
-                wire.extend_from_slice(&frame);
+                write_padding_turn_frames(
+                    &mut wire,
+                    turn,
+                    prefix,
+                    padding_frame_packet_id(!is_client),
+                    &no_op_sleeper,
+                )
+                .await
+                .unwrap();
             }
-            let trailing = b"\x02\x04data";
-            wire.extend_from_slice(trailing);
-            let mut cursor: &[u8] = &wire;
-            read_peer_padding(&mut cursor, is_client, 2, &schedule).await.unwrap();
-            assert_eq!(cursor, &trailing[..], "is_client={is_client}: trailing bytes changed");
-        }
-    }
+            let mut trailing = Vec::new();
+            protocol::write_packet(&mut trailing, 0x04, &[0x2a, 0x2b]).unwrap();
+            wire.extend_from_slice(&trailing);
 
-    /// Go 82b5b76b 同型回归：双向大 padding 在受限连接缓冲上不能死锁。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bidirectional_large_padding_does_not_deadlock() {
-        let length = 1024 * 1024;
-        let turns = vec![
-            PaddingTurn {
-                direction: PaddingDirection::ClientToServer,
-                min_length: length,
-                max_length: length,
-                ..PaddingTurn::default()
-            },
-            PaddingTurn {
-                direction: PaddingDirection::ServerToClient,
-                min_length: length,
-                max_length: length,
-                ..PaddingTurn::default()
-            },
-        ];
-        let (client_raw, server_raw) = tokio::io::duplex(64 * 1024);
-        let (mut cr, mut cw) = tokio::io::split(client_raw);
-        let (mut sr, mut sw) = tokio::io::split(server_raw);
-        let run = async {
-            let client = run_padding_schedule_with_sleeper(
-                &mut cr,
-                &mut cw,
-                true,
-                0,
-                &turns,
+            let mut reader: &[u8] = &wire;
+            let mut writer = YieldingWriter { yielded: false, written: Vec::new() };
+            let buffered = run_padding_schedule_with_sleeper(
+                &mut reader,
+                &mut writer,
+                is_client,
+                2,
+                &schedule,
                 &no_op_sleeper,
-            );
-            let server = run_padding_schedule_with_sleeper(
-                &mut sr,
-                &mut sw,
-                false,
-                0,
-                &turns,
-                &no_op_sleeper,
-            );
-            tokio::try_join!(client, server).unwrap();
-        };
-        tokio::time::timeout(Duration::from_secs(10), run)
+            )
             .await
-            .expect("bidirectional startup padding must not deadlock");
+            .unwrap();
+            assert_eq!(buffered, trailing, "is_client={is_client}: trailing packet changed");
+            assert!(!writer.written.is_empty(), "local padding must still be written");
+        }
     }
 
     #[test]
@@ -1192,27 +1492,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_rejects_oversized_record_length() {
-        // bd p67v 收敛点：wire 声明 record_length 超 8 MiB 必须在读 padding 前拒绝。
+    async fn padding_reader_rejects_oversized_packet_length() {
         let turn = PaddingTurn {
             direction: PaddingDirection::ClientToServer,
             min_length: 100,
-            max_length: 200,
+            max_length: 100,
             ..PaddingTurn::default()
         };
-        let mut payload = Vec::new();
-        protocol::write_varint(&mut payload, MAX_PADDING_TURN_LENGTH + 1).unwrap();
-        let mut sink = Vec::new();
+        let mut wire = Vec::new();
+        protocol::write_varint(&mut wire, protocol::PACKET_DATA_MAX + 6).unwrap();
+        let mut reader: &[u8] = &wire;
+        let mut writer = YieldingWriter { yielded: false, written: Vec::new() };
         let err = run_padding_schedule_with_sleeper(
-            &mut &payload[..],
-            &mut sink,
-            false,
+            &mut reader,
+            &mut writer,
+            true,
             0,
             &[turn],
             &no_op_sleeper,
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("invalid padding record length: 8388609"), "got {err}");
+        assert!(err.to_string().contains("bad length"), "got {err}");
     }
 }

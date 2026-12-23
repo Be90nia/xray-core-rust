@@ -11,8 +11,8 @@ const VARINT_MAX_BYTES: usize = 5;
 const STRING_MAX: i32 = 4096;
 /// Bytes 长度上限。
 const BYTES_MAX: i32 = 1024;
-/// 单包 payload 上限（32 KiB，对应 Go `1024*32`）。
-const PACKET_DATA_MAX: i32 = 32 * 1024;
+/// 单包 payload 上限（1 MiB，对应 Go f781c687 `1024*1024`）。
+pub(crate) const PACKET_DATA_MAX: i32 = 1024 * 1024;
 
 #[inline]
 fn read_byte<R: Read>(r: &mut R) -> io::Result<u8> {
