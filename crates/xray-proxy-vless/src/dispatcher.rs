@@ -475,13 +475,14 @@ async fn establish_conn(
     // Go outbound.go:246-258 + 303-306：XRV 的 UDP 一律转 mux 承载
     // （命令= Mux、地址固定 `v1.mux.cool`、端口 666）；`-udp443` 只是「放行
     // UDP/443」的配置门，不是「不走 mux」。UDP/443 的拒绝在请求头之前发生
-    // （Go 同序：拒了就不建 mux）。
+    // （Go 同序：拒了就不建 mux）；error 文本与 DialBridge 的 DropUDP 排水路径
+    // 共用同一常量（5d8b2023）。
     let udp_via_mux = command == VlessCommand::Udp && config.flow == crate::FLOW_XRV;
     if udp_via_mux
         && !config.allow_udp443
         && crate::encryption::vision::is_udp443(target_port.value(), true)
     {
-        return Err("XTLS rejected UDP/443 traffic".to_string());
+        return Err(xray_app_dispatcher::drop_udp::XTLS_REJECTED_UDP443.to_string());
     }
     // 1. 取连接：testpre 池命中（免 TCP 握手）→ 用预连接。Go testpre>0 时
     //    消费端阻塞等池（outbound.go:174-183 `<-h.preConns`），从不自拨； worker 与消费者同
@@ -901,7 +902,11 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("UDP/443 without -udp443 must be rejected"),
         };
-        assert_eq!(err, "XTLS rejected UDP/443 traffic");
+        assert_eq!(
+            err,
+            xray_app_dispatcher::drop_udp::XTLS_REJECTED_UDP443,
+            "DialBridge 按该常量触发 DropUDP 排水（Go 5d8b2023）"
+        );
     }
 
     /// 读一个 Vision padding 块：`[uuid(16, 仅首块)][command(1)][content_len(2 BE)]
@@ -1074,6 +1079,66 @@ mod tests {
             crate::FLOW_XRV,
             "wire 上的 flow 必须是截断后的 XRV（Go outbound.go:250）"
         );
+    }
+
+    /// Go 5d8b2023 拒绝判据 `account.Flow == vless.XRV`：`-udp443` 归一为 XRV
+    /// 但 allow_udp443 置位 ⇒ UDP/443 放行，随后仍经 mux 承载（wire 命令 Mux）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)] // 测试/装配逐字段赋值对齐 Go 表意
+    async fn make_dial_fn_flow_udp443_allows_udp443_and_encodes_mux_command() {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+        use xray_proto::xray::proxy::vless::Account as ProtoAccount;
+
+        use crate::{
+            MemoryAccount, MemoryUser, MemoryValidator, Validator as _,
+            encoding::server::decode_request_header,
+        };
+
+        let test_uuid = UUID::parse("b831381d-6324-4d53-ad4f-8cda48b30811").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let validator = MemoryValidator::new();
+        let mut proto_account = ProtoAccount::default();
+        proto_account.id = "b831381d-6324-4d53-ad4f-8cda48b30811".to_string();
+        let account = MemoryAccount::from_proto_account(&proto_account).unwrap();
+        validator.add(MemoryUser::new("u", 0, account)).unwrap();
+
+        let server = xray_common::testing::spawn("make-dial-fn-udp443-udp", async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let decoded =
+                decode_request_header(false, &mut None, &mut sock, &validator).await.unwrap();
+            crate::encoding::server::encode_response_header(&mut sock, VERSION, &empty_addons())
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf).await;
+            (
+                decoded.command,
+                decoded.address.map(|a| a.to_string()),
+                decoded.port,
+                decoded.addons.flow,
+            )
+        });
+
+        let cfg = Arc::new(
+            VlessOutboundConfig::new(
+                test_uuid,
+                Address::from_ipv4_bytes([127, 0, 0, 1]),
+                Port::new(addr.port()),
+            )
+            .with_flow(crate::FLOW_XRV_UDP443),
+        );
+        assert!(cfg.allow_udp443, "-udp443 归一进 allow_udp443");
+        let dial = make_dial_fn(cfg);
+        let dest =
+            Destination::new(Address::from_ipv4_bytes([8, 8, 8, 8]), Port::new(443), Network::UDP);
+        let _conn = dial(&dest).await.expect("flow -udp443 必须放行 UDP/443（Go 5d8b2023）");
+
+        let (command, address, port, flow) = server.await.unwrap();
+        assert_eq!(command, VlessCommand::Mux, "放行的 UDP/443 仍经 mux 承载");
+        assert_eq!(address.as_deref(), Some("v1.mux.cool"));
+        assert_eq!(port, None);
+        assert_eq!(flow, crate::FLOW_XRV);
     }
 
     /// flow=XRV 时 make_dial_fn 返回的连接必须已包 VisionConn。线上形态：

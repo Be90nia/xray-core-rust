@@ -8264,7 +8264,7 @@ mod tests {
     async fn dynamic_outbound_udp443_policy_is_enforced_and_replaced_on_readd() {
         use prost::Message as _;
         use xray_app_commander::OutboundRuntime as _;
-        use xray_buf::io::Reader as _;
+        use xray_buf::io::{Reader as _, Writer as _};
         use xray_proto::xray::{
             app::proxyman::{MultiplexingConfig, SenderConfig},
             common::serial::TypedMessage,
@@ -8329,26 +8329,29 @@ mod tests {
         );
         let sniff = xray_app_dispatcher::default::SniffingRequest::default();
 
-        // 1) 动态加 mux 出站（默认 Reject）→ 实际 dispatch UDP/443 被拒： 下行立即 EOF、sink
-        //    从未被调用。
+        // 1) 动态加 mux 出站（默认 Reject）→ 实际 dispatch UDP/443 被拒：Go 5d8b2023 DropUDP
+        //    先排水（不活动窗 30+rand(60)s）再收口，sink 从未被调用。
         runtime.add_outbound(&cfg("dyn-policy", "reject")).expect("dynamic add");
         assert_eq!(
             ohm.get_handler("dyn-policy").expect("handler").udp443_policy(),
             Some(xray_app_dispatcher::default::Udp443Policy::Reject)
         );
         let mut inbound = dispatcher.dispatch(&dest, &sniff, None, None).expect("dispatch link");
-        let eof = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+        let early = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
             inbound.reader.read_multi_buffer(),
         )
-        .await
-        .expect("reader must resolve after reject");
-        assert!(eof.is_err(), "reject must close downlink, got {eof:?}");
+        .await;
+        assert!(early.is_err(), "reject must drain before closing downlink, got {early:?}");
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "reject must not reach loopback outbound"
         );
+        // 入站关闭（上行写端 shutdown → 排水读端 EOF）后收口。
+        inbound.writer.shutdown();
+        tokio::task::yield_now().await;
+        drop(inbound);
 
         // 2) 重复 Add 失败不改变既有 handler/策略。
         let err =

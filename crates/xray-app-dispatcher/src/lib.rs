@@ -36,6 +36,7 @@
 pub mod admission;
 pub mod config;
 pub mod default;
+pub mod drop_udp;
 pub mod endpoint_override;
 pub mod error;
 pub mod fakednssniffer;
