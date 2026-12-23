@@ -39,11 +39,16 @@ pub enum CurveId {
     SecP256r1Mlkem768,
     /// Go `tls.SecP384r1MLKEM1024`。
     SecP384r1Mlkem1024,
+    /// Go `tls.MLKEM1024`（Go 1.27 `CurveID` 命名集新增，0x0202）。
+    Mlkem1024,
 }
 
 /// 按名查 CurveId。
 ///
-/// 对应 Go `ParseCurveName`，接受大小写不敏感的曲线名称。
+/// 对应 Go `ParseCurveName`（v26.12.22 起经 `CurveID.String()` 动态枚举，Go 1.27
+/// 全部命名曲线 = 本表 8 项），接受大小写不敏感的曲线名称。
+/// 本表是 Go 1.27 命名集的静态镜像：Go 未来新增命名曲线时须同步扩充本表
+/// （Go 动态枚举会自动纳入新名字）。
 /// 未知名称返回 `None`（与 Go 一样仅记 warning 后跳过）--上层不需在此处报错。
 ///
 /// # 示例
@@ -62,6 +67,7 @@ pub fn parse_curve_name(name: &str) -> Option<CurveId> {
         "x25519mlkem768" => CurveId::X25519Mlkem768,
         "secp256r1mlkem768" => CurveId::SecP256r1Mlkem768,
         "secp384r1mlkem1024" => CurveId::SecP384r1Mlkem1024,
+        "mlkem1024" => CurveId::Mlkem1024,
         _ => return None,
     };
     Some(curve)
@@ -291,7 +297,8 @@ fn kx_named_group(c: CurveId) -> Option<rustls::NamedGroup> {
         CurveId::P521
         | CurveId::X25519Mlkem768
         | CurveId::SecP256r1Mlkem768
-        | CurveId::SecP384r1Mlkem1024 => None,
+        | CurveId::SecP384r1Mlkem1024
+        | CurveId::Mlkem1024 => None,
     }
 }
 
@@ -346,8 +353,8 @@ fn go_cipher_suite_preference() -> Vec<SupportedCipherSuite> {
 /// 不静默假装生效、不硬塞）：
 /// - **TLS 1.0/1.1**：rustls 已移除（仅 1.2/1.3）→ Unsupported warn； minVersion 钳到
 ///   1.2，maxVersion < 1.2 时无可用版本 → 回落默认 [1.3, 1.2]。
-/// - **curvep521 / x25519mlkem768 / secp256r1mlkem768 / secp384r1mlkem1024**： ring provider 无对应
-///   kx 组（aws-lc 才有）→ Unsupported warn 跳过。
+/// - **curvep521 / x25519mlkem768 / secp256r1mlkem768 / secp384r1mlkem1024 / mlkem1024**： ring
+///   provider 无对应 kx 组（aws-lc 才有）→ Unsupported warn 跳过。
 /// - **CBC / 非 ECDHE / RSA 密钥交换套件名**：rustls 永不支持 → warn 跳过。
 /// - 名字全不可用导致过滤结果为空 → 保留 provider 默认并 warn。
 ///
@@ -495,6 +502,7 @@ mod tests {
         assert_eq!(parse_curve_name("x25519mlkem768"), Some(CurveId::X25519Mlkem768));
         assert_eq!(parse_curve_name("secp256r1mlkem768"), Some(CurveId::SecP256r1Mlkem768));
         assert_eq!(parse_curve_name("secp384r1mlkem1024"), Some(CurveId::SecP384r1Mlkem1024));
+        assert_eq!(parse_curve_name("mlkem1024"), Some(CurveId::Mlkem1024));
     }
 
     #[test]
@@ -503,12 +511,15 @@ mod tests {
         assert_eq!(parse_curve_name("CURVEP256"), Some(CurveId::P256));
         assert_eq!(parse_curve_name("X25519"), Some(CurveId::X25519));
         assert_eq!(parse_curve_name("X25519MLKEM768"), Some(CurveId::X25519Mlkem768));
+        assert_eq!(parse_curve_name("MLKEM1024"), Some(CurveId::Mlkem1024));
     }
 
     #[test]
     fn parse_curve_name_unknown() {
         assert_eq!(parse_curve_name("unknown"), None);
         assert_eq!(parse_curve_name(""), None);
+        // Go 动态枚举只收 String() 非 "CurveID(" 的命名项
+        assert_eq!(parse_curve_name("CurveID(514)"), None);
     }
 
     // ---- is_from_mitm ----
