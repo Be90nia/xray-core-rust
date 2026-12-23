@@ -61,7 +61,8 @@ pub fn make_dial_fn() -> DialFn {
 
 /// dial 路径消费：SocketOptions、`fragment`（TCP 分片包装，对齐 Go :410-418）、
 /// `destinationOverride`（拨号前改写目标，对齐 Go :269-279；UDP 逐包改写见
-/// [`crate::udp`]）、`proxyProtocol`（拨号后写 PROXY protocol 头，对齐 Go :367-376）。
+/// [`crate::udp`]）。旧 `proxyProtocol` 自 D8 起废弃且不生效（改用
+/// `streamSettings.finalmask.tcp` 的 `proxy-protocol` 掩码）。
 /// domainStrategy 注入 sockopt（dial_system 预解析 + ForceIP 硬错，bd 2yj2，
 /// 对齐 Go :282-296 LookupForIP）。dial 经 `retry.ExponentialBackoff(5,100)`
 /// 等价重试吸收瞬时失败（bd czwu，Go :281）。noises 由
@@ -81,7 +82,6 @@ pub fn make_dial_fn_with_config(config: Config) -> DialFn {
 pub fn make_dial_fn_with_sockopt(config: Config, dialer_proxy: String) -> DialFn {
     let fragment = config.fragment;
     let destination_override = config.destination_override;
-    let proxy_protocol = config.proxy_protocol;
     // freedom DomainStrategy 与 transport sockopt 的 proto i32 值域一致
     // （Go 两者同源自 config.proto，转换后写入 SocketConfig.DomainStrategy 进拨号层）
     let domain_strategy = xray_transport::sockopt::DomainStrategy::from_i32(config.domain_strategy);
@@ -122,8 +122,6 @@ pub fn make_dial_fn_with_sockopt(config: Config, dialer_proxy: String) -> DialFn
             // Go freedom.go:380-386：域名拨号后按实际远端地址再查一次 final rule
             // （预检可能解析失败或拨号层选了另一个 IP）——命中 Block 关真实连接并黑洞。
             let conn = apply_post_dial_block(&dial_dest, conn);
-            // PROXY protocol 头（Go :367-376）：拨号后、任何业务数据前写
-            let conn = write_proxy_protocol_header(conn, proxy_protocol).await?;
             // Go :400 `LogInfo(ctx, "connection opened to ", destination, ", local
             // endpoint ", conn.LocalAddr(), ", remote endpoint ", conn.RemoteAddr())`：
             // 拨号结果 + 目标地址留痕（惰性载荷，见 [`crate::ConnectionOpened`]）。
@@ -197,6 +195,7 @@ fn apply_post_dial_block(
     };
     // Go :383 `conn.Close()`：真实连接立即关闭，业务数据只进黑洞。
     drop(conn);
+    // reply 随规则带入 BlackholeConnection，由读侧先回写（Go `blackhole` reply 分支）。
     let delay = crate::config::block_delay(&rule);
     crate::config::log_blocked(
         &rule,
@@ -216,6 +215,10 @@ fn apply_post_dial_block(
 struct BlackholeConnection {
     remote: SocketAddr,
     rule: crate::config::FinalRule,
+    /// 待回写的 firewall reply 字节（Go `Firewall.reply`）；空 = 无回复。
+    reply: Vec<u8>,
+    /// 已回写的 reply 字节数。
+    reply_sent: usize,
     /// `delay` 定时器（Go `time.After(delay)`）。
     sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
     /// 对端已关写（桥接层 `s_write.shutdown()` 落到 `poll_shutdown`）。
@@ -231,6 +234,8 @@ impl BlackholeConnection {
         Self {
             remote,
             rule: rule.clone(),
+            reply: rule.reply.clone(),
+            reply_sent: 0,
             sleep: Box::pin(tokio::time::sleep(delay)),
             client_done: false,
             expired: false,
@@ -263,9 +268,16 @@ impl tokio::io::AsyncRead for BlackholeConnection {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-        _buf: &mut tokio::io::ReadBuf<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        if this.reply_sent < this.reply.len() {
+            let remaining = &this.reply[this.reply_sent..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            this.reply_sent += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
         if this.client_done {
             // 输入先结束（Go `<-done`）：立即关下行。
             return std::task::Poll::Ready(Ok(()));
@@ -325,47 +337,6 @@ impl Connection for BlackholeConnection {
     }
 }
 
-tokio::task_local! {
-    /// PROXY protocol 头的源地址（入站客户端源，对应 Go `session.Inbound.Source`）。
-    /// 由 [`FreedomDispatchBridge::dispatch_with_access`] 从 `AccessContext.from`
-    /// 注入；纯 DialFn 调用方无此值 → warn + 跳过（Go `inbound == nil` 场景）。
-    static PROXY_PROTO_SRC: Option<SocketAddr>;
-}
-
-/// `proxyProtocol` ∈ {1,2} 时在连接上写 PROXY protocol 头（Go :367-376）。
-///
-/// 源地址来自 [`PROXY_PROTO_SRC`] task-local；无源信息（无入站上下文）→
-/// warn + 跳过，不为改 DialFn 签名。
-async fn write_proxy_protocol_header(
-    mut conn: Box<dyn Connection>,
-    version: u32,
-) -> Result<Box<dyn Connection>, String> {
-    if version != 1 && version != 2 {
-        return Ok(conn);
-    }
-    let src = PROXY_PROTO_SRC.try_with(|v| *v).ok().flatten();
-    let dst = conn.remote_addr().ok().flatten();
-    let (Some(src), Some(dst)) = (src, dst) else {
-        crate::FREEDOM_LOG.warn(format!(
-            "freedom: proxyProtocol enabled but session has no source info, skipping header version={version}"
-        ));
-        return Ok(conn);
-    };
-    let header = xray_transport::build_proxy_header(version as u8, src, dst);
-    if header.is_empty() {
-        crate::FREEDOM_LOG.warn(format!(
-            "freedom: invalid PROXY protocol version, skipping header version={version}"
-        ));
-        return Ok(conn);
-    }
-    use tokio::io::AsyncWriteExt;
-    conn.as_mut()
-        .write_all(&header)
-        .await
-        .map_err(|e| format!("freedom: PROXY protocol write failed: {e}"))?;
-    Ok(conn)
-}
-
 use xray_app_dispatcher::{
     DispatchHandler,
     default::{DialBridge, PinFuture},
@@ -376,7 +347,7 @@ use xray_transport::link::Link;
 /// Freedom dispatch handler——在 TCP DialBridge 之上增加 UDP relay。
 ///
 /// 对应 Go `proxy/freedom/freedom.go::Handler`：TCP 走 `dial_system` 流桥接
-/// （委托内部 [`DialBridge`]，fragment/destinationOverride/proxyProtocol 配置经
+/// （委托内部 [`DialBridge`]，fragment/destinationOverride 配置经
 /// [`make_dial_fn_with_config`] 消费）；UDP 走 [`crate::udp::relay_policy`]
 /// （XUDP 帧 ↔ 原始数据报，noises 首包前注入 + 逐包 override/Block 检查，
 /// 对齐 Go `PacketWriter`/`NoisePacketWriter`）。
@@ -586,7 +557,6 @@ impl DispatchHandler for FreedomDispatchBridge {
             // 会再走 dispatcher → 再次进本出站 → 再解析，成无界递归（Go handler.go:182
             // 在 targetStrategy 面门控；Go freedom 自身未门控，同链在 Go 侧同样递归）。
             let skip_dns_resolve = access.skip_dns_resolve;
-            let src = access.from.parse::<SocketAddr>().ok();
             let tcp = Arc::clone(&self.tcp);
             Box::pin(async move {
                 let blocked = if check_dest.address().is_domain() {
@@ -645,11 +615,8 @@ impl DispatchHandler for FreedomDispatchBridge {
                     down_out: access.splice_down_out.clone(),
                     down_in: access.splice_down_in.clone(),
                 };
-                let dispatch_fut = PROXY_PROTO_SRC.scope(
-                    src,
-                    xray_app_dispatcher::INBOUND_SPLICE
-                        .scope(splice_meta, tcp.dispatch(&check_dest, link)),
-                );
+                let dispatch_fut = xray_app_dispatcher::INBOUND_SPLICE
+                    .scope(splice_meta, tcp.dispatch(&check_dest, link));
                 // Go freedom.go:380-386：域名目标拨号后按实际远端地址二次复查
                 // final rule——规则快照经 task-local 抵达 dial_fn（DialFn 无 ctx）。
                 if check_dest.address().is_domain() && has_precheck_rules {
@@ -1194,48 +1161,27 @@ mod tests {
         }
     }
 
-    /// proxyProtocol=1 + access.from → 拨号后首字节为 PROXY v1 头（Go :367-376）。
+    /// D8：`proxyProtocol` 废弃且不生效——config 带 proxy_protocol=1 且 access.from
+    /// 有源时，拨号连接首字节仍是业务 payload（绝非 PROXY 头）；迁移路径是
+    /// `streamSettings.finalmask.tcp` 的 `proxy-protocol`。
     #[tokio::test]
-    async fn proxy_protocol_header_written_when_source_available() {
+    async fn proxy_protocol_setting_is_ignored_without_header() {
+        const PAYLOAD: &[u8] = b"payload-no-proxy";
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = listener.local_addr().unwrap();
-        // 同步 barrier：服务端读完 PROXY header 行后通知测试线程写 payload——
-        // 消除「macOS loopback 把 header 与 payload 分两段送达、单次 read 只
-        // 见头→rest 为空→不回显→5s 超时」竞态。
-        let (header_ready_tx, header_ready_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = xray_common::testing::spawn(
-            "proxy-protocol-header-written-when-source-available-accept",
-            async move {
+        let first_bytes = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let seen = Arc::clone(&first_bytes);
+        let server =
+            xray_common::testing::spawn("proxy-protocol-setting-ignored-accept", async move {
                 use tokio::io::AsyncWriteExt;
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut header = Vec::with_capacity(64);
-                loop {
-                    let mut one = [0u8; 1];
-                    let n = sock.read(&mut one).await.unwrap_or(0);
-                    if n == 0 {
-                        panic!("server: conn closed before PROXY header terminator");
-                    }
-                    header.push(one[0]);
-                    if header.ends_with(b"\r\n") {
-                        break;
-                    }
-                }
-                assert!(
-                    header.starts_with(b"PROXY "),
-                    "first bytes must be PROXY header, got: {:?}",
-                    String::from_utf8_lossy(&header)
-                );
-                // 通知测试线程：header 已消费完，可安全写 payload
-                let _ = header_ready_tx.send(());
-                // 等 payload 全部到达后再回显（payload 长度固定 20B；read_exact 等满）
-                let mut payload = [0u8; 20];
-                if sock.read_exact(&mut payload).await.is_ok() {
+                let mut payload = [0u8; PAYLOAD.len()];
+                if tokio::io::AsyncReadExt::read_exact(&mut sock, &mut payload).await.is_ok() {
+                    seen.lock().extend_from_slice(&payload);
                     let _ = sock.write_all(&payload).await;
                 }
-            },
-        );
+            });
 
-        // proxyProtocol=1 进 dial_fn（生产 parse_freedom_config 路径等价）
         let config = Config { proxy_protocol: 1, ..Default::default() };
         let bridge = FreedomDispatchBridge::from_bridge(
             test_ctx(),
@@ -1259,16 +1205,13 @@ mod tests {
             ..Default::default()
         };
         let task = xray_common::testing::spawn(
-            "proxy-protocol-header-written-when-source-available",
+            "proxy-protocol-setting-ignored-without-header",
             bridge.dispatch_with_access(&dest, link, access),
         );
 
-        // 等服务端确认 header 已读完 → 再写 payload（payload 经 bridge → conn
-        // → 服务端 read_exact 收齐）。
-        header_ready_rx.await.expect("server did not signal PROXY header ready");
         let mut w = Box::new(up_w) as Box<dyn Writer>;
         let mut mb = MultiBuffer::new();
-        mb.merge_bytes(b"payload-after-header");
+        mb.merge_bytes(PAYLOAD);
         w.write_multi_buffer(mb).await.unwrap();
 
         let mut r = Box::new(dn_r) as Box<dyn Reader>;
@@ -1276,10 +1219,13 @@ mod tests {
             .await
             .expect("timeout waiting echo")
             .expect("read ok");
-        assert_eq!(resp.to_vec(), b"payload-after-header");
+        assert_eq!(resp.to_vec(), PAYLOAD);
         w.shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
         let _ = server.await;
+        let seen = first_bytes.lock().clone();
+        assert_eq!(seen.as_slice(), PAYLOAD, "旧 proxyProtocol 不得再写 PROXY 头");
+        assert!(!seen.starts_with(b"PROXY "), "首字节不得是 PROXY 头");
     }
 
     /// bd 2yj2：domainStrategy=UseIPv4 注入 sockopt → dial_system 经

@@ -76,6 +76,7 @@ use xray_app_dispatcher::{DispatchHandler, UdpDispatchSession};
 use xray_buf::io::{new_reader, new_writer};
 use xray_common::net::{address::Address, destination::Destination, network::Network, port::Port};
 use xray_features::inbound::{InboundError, InboundListener};
+use xray_frame::HotSlot;
 use xray_transport::link::Link;
 
 use crate::{
@@ -160,6 +161,14 @@ fn resolve_on_own_wanted(block: &[crate::wfp::Leak], outbound_binding_active: bo
 /// （两 Instance 可并存，冲突 claim 失败方回滚不碰前一 owner）。
 static NEXT_TUN_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// TUN flow 准入回调（对齐 Go `proxy/tun/handler.go` 0176bef6
+/// `type FlowAdmission func(source, destination net.Destination) bool`）。
+///
+/// 返回 `false` 时新 flow 在路由/派发前被关闭（TCP）或丢弃（UDP）；
+/// `source` = 内层对端端点（TCP remote / UDP 源），`destination` = 本 TUN 侧目的端点，
+/// 均携带各自 TCP/UDP network 类型。回调同步执行，不得阻塞。
+pub type FlowAdmission = Arc<dyn Fn(&Destination, &Destination) -> bool + Send + Sync>;
+
 pub struct TunInboundHandler {
     tag: String,
     started: AtomicBool,
@@ -192,6 +201,9 @@ pub struct TunInboundHandler {
     options: StackOptions,
     /// dispatcher handler（TCP accept 后桥接到 outbound）。
     dispatch: Arc<dyn DispatchHandler>,
+    /// per-handler flow 准入 hook（Go 0176bef6）：跨 handler 实例隔离，不落全局
+    /// static；读侧无锁（`HotSlot::with`），写侧原子整体替换；`None` = 全放行。
+    flow_admission: Arc<HotSlot<Option<FlowAdmission>>>,
     /// 已应用的系统路由/DNS 接管计划（A3/A4，close 时整体回滚；默认 None）。
     applied_sysroute: ParkMutex<Option<AppliedSystemChanges>>,
     /// WFP 泄漏过滤器守卫（Windows 专有；Drop 即关引擎删过滤器）。
@@ -225,6 +237,15 @@ impl TunInboundHandler {
     ) -> Self {
         self.outbound_iface_policy = policy;
         self
+    }
+
+    /// 设置（`Some`）或清除（`None`）本 handler 的新 flow 准入回调
+    /// （Go 0176bef6 `Handler.SetFlowAdmission`）。
+    ///
+    /// 只影响此后新建的 flow：已有 TCP 连接 / UDP 会话不受影响；多 handler 实例
+    /// 各自独立（无全局 static）。
+    pub fn set_flow_admission(&self, admission: Option<FlowAdmission>) {
+        self.flow_admission.replace(Arc::new(admission));
     }
 
     /// 系统资源 claim 归属键（tag + 进程内唯一 id；同名 tag 不同 Instance 不混淆）。
@@ -277,6 +298,7 @@ impl TunInboundHandler {
             netstack,
             options,
             dispatch,
+            flow_admission: Arc::new(HotSlot::new(Arc::new(None))),
             applied_sysroute: ParkMutex::new(None),
             #[cfg(target_os = "windows")]
             leak_filter: ParkMutex::new(None),
@@ -715,6 +737,7 @@ impl InboundListener for TunInboundHandler {
         // TUN 会话按配置的 userLevel 取 per-level policy（buffer/connIdle）。
         let user_level = cfg.user_level;
         let idle_timeout = cfg.idle_timeout;
+        let flow_admission = Arc::clone(&self.flow_admission);
         if scope
             .spawn(async move {
                 tun_driver_loop(
@@ -724,6 +747,7 @@ impl InboundListener for TunInboundHandler {
                     driver_flow_scope,
                     user_level,
                     idle_timeout,
+                    flow_admission,
                 )
                 .await;
             })
@@ -1162,6 +1186,8 @@ async fn tun_driver_loop(
     user_level: u32,
     // 配置空闲阈值（GH #177）：UDP full-cone 会话淘汰 + TCP 中继空闲关闭。
     idle_timeout: Duration,
+    // per-handler flow 准入 hook（Go 0176bef6 `Handler.flowAdmission`）。
+    flow_admission: Arc<HotSlot<Option<FlowAdmission>>>,
 ) {
     let scope = flow_scope.downgrade();
     let mut timer = interval(POLL_INTERVAL);
@@ -1245,6 +1271,7 @@ async fn tun_driver_loop(
                                     Arc::clone(&device),
                                     &scope,
                                     user_level,
+                                    Some(flow_admission.as_ref()),
                                 );
                             } else if let Some(reply) = crate::netstack::build_icmp_echo_reply(pkt)
                             {
@@ -1285,6 +1312,7 @@ async fn tun_driver_loop(
                             &scope,
                             user_level,
                             idle_timeout,
+                            Some(flow_admission.as_ref()),
                         )
                         .await;
                         let outcome = write_tx_back(&device, tx_pkts).await;
@@ -1326,8 +1354,16 @@ async fn tun_driver_loop(
                     let mut stack = netstack.lock().await;
                     poll_stack_and_drain(&mut stack)
                 };
-                dispatch_accepted(&netstack, accepted, &dispatch, &scope, user_level, idle_timeout)
-                    .await;
+                dispatch_accepted(
+                    &netstack,
+                    accepted,
+                    &dispatch,
+                    &scope,
+                    user_level,
+                    idle_timeout,
+                    Some(flow_admission.as_ref()),
+                )
+                .await;
                 let outcome = write_tx_back(&device, tx_pkts).await;
                 if record_tx_writeback(&mut tx_failure_rounds, outcome) {
                     crate::TUN_LOG.error(format!(
@@ -1547,6 +1583,8 @@ fn handle_udp_packet(
     scope: &xray_frame::scope::ScopeRef,
     // 会话 policy 层级（Go `handler.go:171 ForLevel(config.UserLevel)`）。
     user_level: u32,
+    // per-handler flow 准入 hook：仅在新建 UDP 会话时判定（Go 0176bef6）。
+    flow_admission: Option<&HotSlot<Option<FlowAdmission>>>,
 ) {
     // 票 ijn7：目的组播/广播不进 relay；relay 刚失败过的目的地址在冷却窗内
     // 也不再新建会话（防「失败 → 立刻重建」的忙循环）。判定与计数在
@@ -1573,6 +1611,7 @@ fn handle_udp_packet(
         sessions,
         src,
         SessionCmd::Send { dest, payload: Bytes::copy_from_slice(payload) },
+        flow_admission,
         // 返回值 = 托管口是否真把会话 task 发出去（false 时不发配 map 条目）。
         |entry, cmd_rx| {
             spawn_udp_session_task(
@@ -1608,6 +1647,7 @@ fn admit_udp_packet(
     sessions: &UdpSessions,
     src: IpEndpoint,
     cmd: SessionCmd,
+    flow_admission: Option<&HotSlot<Option<FlowAdmission>>>,
     spawn_owner: impl FnOnce(&Arc<UdpSessionEntry>, mpsc::Receiver<SessionCmd>) -> bool,
 ) {
     let mut map = sessions.lock();
@@ -1620,6 +1660,19 @@ fn admit_udp_packet(
         // 锁内取到的就是 map 里的那一条，无需再比对身份。
         Some(existing) if !existing.cmd_tx.is_closed() => Arc::clone(existing),
         _ => {
+            // Go 0176bef6：新 flow 建会话前过 per-handler admission hook（已有活跃
+            // 会话走上一分支复用，不受 hook 后续变更影响）。回调在 sessions 锁内
+            // 同步判定（纯谓词，无重入/阻塞）；拒绝时不建条目、不发 task、不计派发。
+            if let Some(slot) = flow_admission {
+                let SessionCmd::Send { dest, .. } = &cmd;
+                let source = ip_endpoint_to_net_destination(&src, Network::UDP);
+                if !flow_admitted(Some(slot), &source, dest) {
+                    crate::TUN_LOG.debug(format!(
+                        "tun udp: flow rejected by admission hook src={src} dst={dest}"
+                    ));
+                    return;
+                }
+            }
             // GH #175：会话硬顶（fail-visible）。只有真新建（该 src 无活条目）
             // 才受闸；死条目重建不增总量。判定在 map 锁内 ⇒ 并发首包不超限。
             if !map.contains_key(&src) && map.len() >= MAX_UDP_SESSIONS {
@@ -1761,14 +1814,34 @@ fn sweep_udp_sessions(sessions: &UdpSessions, idle_timeout: Duration) {
     }
 }
 
-/// 把 IP 协议族的 smoltcp IpEndpoint 转 xray Destination（UDP）。
-fn ip_endpoint_to_udp_destination(ep: &IpEndpoint) -> Option<Destination> {
+/// smoltcp IpEndpoint → xray Destination（按给定传输网络；IPv4/IPv6，无域名）。
+fn ip_endpoint_to_net_destination(ep: &IpEndpoint, network: Network) -> Destination {
     let address = match ep.addr {
         smoltcp::wire::IpAddress::Ipv4(v4) => Address::IPv4(std::net::Ipv4Addr::from(v4.octets())),
         smoltcp::wire::IpAddress::Ipv6(v6) => Address::IPv6(std::net::Ipv6Addr::from(v6.octets())),
     };
-    Some(Destination::new(address, Port::new(ep.port), Network::UDP))
+    Destination::new(address, Port::new(ep.port), network)
 }
+
+/// 把 IP 协议族的 smoltcp IpEndpoint 转 xray Destination（UDP）。
+fn ip_endpoint_to_udp_destination(ep: &IpEndpoint) -> Option<Destination> {
+    Some(ip_endpoint_to_net_destination(ep, Network::UDP))
+}
+
+/// 新 flow 准入判定（Go 0176bef6
+/// `if admit := t.flowAdmission.Load(); admit != nil && !(*admit)(source, destination)`）。
+///
+/// `slot` 或回调缺失 = 放行；同步热路径用 `HotSlot::with`（纯原子 load）。
+fn flow_admitted(
+    slot: Option<&HotSlot<Option<FlowAdmission>>>,
+    source: &Destination,
+    destination: &Destination,
+) -> bool {
+    slot.is_none_or(|slot| {
+        slot.with(|hook| hook.as_ref().is_none_or(|admit| admit(source, destination)))
+    })
+}
+
 /// xray Address → smoltcp IpAddress（域名返回 None；build_udp_response 需要 IP）。
 #[allow(clippy::incompatible_msrv)] // smoltcp 唯一公开构造 from_octets（1.91 stable，晚于 workspace MSRV 声明）
 fn address_to_smoltcp(addr: &Address) -> Option<smoltcp::wire::IpAddress> {
@@ -2040,9 +2113,19 @@ async fn dispatch_accepted(
     scope: &xray_frame::scope::ScopeRef,
     user_level: u32,
     idle_timeout: Duration,
+    flow_admission: Option<&HotSlot<Option<FlowAdmission>>>,
 ) {
     for event in events {
-        accept_tcp_connection(netstack, event, dispatch, scope, user_level, idle_timeout).await;
+        accept_tcp_connection(
+            netstack,
+            event,
+            dispatch,
+            scope,
+            user_level,
+            idle_timeout,
+            flow_admission,
+        )
+        .await;
     }
 }
 
@@ -2057,6 +2140,8 @@ async fn accept_tcp_connection(
     user_level: u32,
     // 配置空闲阈值（GH #177）：中继双向无数据超过此值即关连接。
     idle_timeout: Duration,
+    // per-handler flow 准入 hook（Go 0176bef6 `flowAdmission`）。
+    flow_admission: Option<&HotSlot<Option<FlowAdmission>>>,
 ) {
     // 从 local endpoint 构建 destination
     let dest = match ip_endpoint_to_destination(&event.local) {
@@ -2070,6 +2155,18 @@ async fn accept_tcp_connection(
             return;
         },
     };
+
+    // Go 0176bef6：新连接在路由/派发前过 admission hook；拒绝时摘除已 Established
+    // 的 socket（等价 Go `defer conn.Close()`），不建 duplex/relay/派发任务。
+    let source = ip_endpoint_to_net_destination(&event.remote, Network::TCP);
+    if !flow_admitted(flow_admission, &source, &dest) {
+        crate::TUN_LOG.debug(format!(
+            "tcp accept: flow rejected by admission hook remote={} dest={dest:?}",
+            event.remote
+        ));
+        netstack.lock().await.remove_socket(event.handle);
+        return;
+    }
 
     // 创建两路 duplex 桥接 smoltcp socket ↔ Link
     // ponytail: 双 duplex（up/down 独立），与 wireguard TcpRelay 一致
@@ -2118,12 +2215,7 @@ async fn accept_tcp_connection(
 
 /// smoltcp IpEndpoint → Destination（TCP）。
 fn ip_endpoint_to_destination(local: &Option<IpEndpoint>) -> Option<Destination> {
-    let ep = local.as_ref()?;
-    let address = match ep.addr {
-        smoltcp::wire::IpAddress::Ipv4(v4) => Address::IPv4(std::net::Ipv4Addr::from(v4.octets())),
-        smoltcp::wire::IpAddress::Ipv6(v6) => Address::IPv6(std::net::Ipv6Addr::from(v6.octets())),
-    };
-    Some(Destination::new(address, Port::new(ep.port), Network::TCP))
+    local.as_ref().map(|ep| ip_endpoint_to_net_destination(ep, Network::TCP))
 }
 
 /// 包 `Notify` 的 waker：smoltcp 在栈锁内同步调用，只做非阻塞通知。
@@ -2684,6 +2776,213 @@ mod tests {
         assert!(ip_endpoint_to_destination(&None).is_none());
     }
 
+    /// 0176bef6：flow admission hook 按 handler 实例隔离，清除后恢复放行。
+    #[tokio::test]
+    async fn flow_admission_is_per_handler_and_clearable() {
+        let (dispatch, _) = make_dispatch();
+        let dispatch: Arc<dyn DispatchHandler> = dispatch;
+        let h1 = TunInboundHandler::new("h1", make_options(), Arc::clone(&dispatch))
+            .await
+            .expect("construct h1");
+        let h2 =
+            TunInboundHandler::new("h2", make_options(), dispatch).await.expect("construct h2");
+        let source = Destination::tcp(Address::IPv4("10.0.0.2".parse().unwrap()), Port::new(12345));
+        let dest = Destination::tcp(Address::IPv4("1.1.1.1".parse().unwrap()), Port::new(443));
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_hook = Arc::clone(&calls);
+        h1.set_flow_admission(Some(Arc::new(move |_, _| {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            false
+        })));
+
+        assert!(!flow_admitted(Some(h1.flow_admission.as_ref()), &source, &dest));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(flow_admitted(Some(h2.flow_admission.as_ref()), &source, &dest));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "h2 must not invoke h1's hook");
+
+        h1.set_flow_admission(None);
+        assert!(flow_admitted(Some(h1.flow_admission.as_ref()), &source, &dest));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "cleared hook must not be invoked");
+    }
+
+    /// 0176bef6：TCP 新连接 admission hook——拒绝在派发前摘除 socket 且不派发，
+    /// 放行时正常派发，清除后新连接仍放行。
+    #[tokio::test]
+    async fn tcp_flow_admission_hook_rejects_before_dispatch_and_clear_allows() {
+        let netstack = admission_netstack();
+        let scope = test_scope();
+        let sref = scope.downgrade();
+        let (dispatch, calls) = make_dispatch();
+        let dispatch: Arc<dyn DispatchHandler> = dispatch;
+        let slot: HotSlot<Option<FlowAdmission>> = HotSlot::new(Arc::new(None));
+        let seen = Arc::new(ParkMutex::new(None::<(Destination, Destination)>));
+        let allow = Arc::new(AtomicBool::new(false));
+        let seen_hook = Arc::clone(&seen);
+        let allow_hook = Arc::clone(&allow);
+        slot.replace(Arc::new(Some(Arc::new(move |src: &Destination, dst: &Destination| {
+            *seen_hook.lock() = Some((src.clone(), dst.clone()));
+            allow_hook.load(Ordering::SeqCst)
+        }))));
+
+        // 拒绝：hook 收到 (source=内层对端, destination=TUN 侧目的)，不派发、socket 摘除。
+        let (accepted, _) = handshake_via_driver(&netstack, 40010).await;
+        assert_eq!(accepted.len(), 1);
+        dispatch_accepted(
+            &netstack,
+            accepted,
+            &dispatch,
+            &sref,
+            0,
+            Duration::from_secs(1800),
+            Some(&slot),
+        )
+        .await;
+        {
+            let (src, dst) = seen.lock().clone().expect("hook must be invoked");
+            assert_eq!(
+                src,
+                Destination::tcp(Address::IPv4("10.0.0.2".parse().unwrap()), Port::new(40010))
+            );
+            assert_eq!(
+                dst,
+                Destination::tcp(Address::IPv4("1.1.1.1".parse().unwrap()), Port::new(443))
+            );
+        }
+        assert_eq!(active_established(&netstack).await, 0, "拒绝后许可归还");
+        assert_eq!(
+            netstack.lock().await.socket_count(),
+            1,
+            "拒绝后 accepted socket 摘除，仅剩 ICMP"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "拒绝不得派发");
+
+        // 放行：新连接正常派发（dispatch 任务异步执行）。
+        allow.store(true, Ordering::SeqCst);
+        let (accepted, _) = handshake_via_driver(&netstack, 40011).await;
+        assert_eq!(accepted.len(), 1);
+        dispatch_accepted(
+            &netstack,
+            accepted,
+            &dispatch,
+            &sref,
+            0,
+            Duration::from_secs(1800),
+            Some(&slot),
+        )
+        .await;
+        wait_permit_released(&netstack).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "放行后连接必须派发");
+
+        // 清除 hook：hook 不再被调用，新连接放行。
+        allow.store(false, Ordering::SeqCst);
+        slot.replace(Arc::new(None));
+        let (accepted, _) = handshake_via_driver(&netstack, 40012).await;
+        assert_eq!(accepted.len(), 1);
+        dispatch_accepted(
+            &netstack,
+            accepted,
+            &dispatch,
+            &sref,
+            0,
+            Duration::from_secs(1800),
+            Some(&slot),
+        )
+        .await;
+        wait_permit_released(&netstack).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "清除 hook 后必须放行");
+    }
+
+    /// 0176bef6：UDP 新 flow admission hook——拒绝不建会话不派发，已有会话不受
+    /// 后续拒绝影响（也不重复判定），清除 hook 后新 flow 放行。
+    #[test]
+    fn udp_flow_admission_hook_gates_only_new_flows() {
+        let sessions: UdpSessions = Arc::new(ParkMutex::new(HashMap::new()));
+        let slot: HotSlot<Option<FlowAdmission>> = HotSlot::new(Arc::new(None));
+        let src1 = udp_test_endpoint(40, 7000);
+        let src2 = udp_test_endpoint(41, 7000);
+        let dst = udp_test_endpoint(8, 53);
+        let make_cmd = || SessionCmd::Send {
+            dest: ip_endpoint_to_udp_destination(&dst).expect("udp dest"),
+            payload: Bytes::from_static(b"q"),
+        };
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = Arc::new(ParkMutex::new(None::<(Destination, Destination)>));
+        let allow = Arc::new(AtomicBool::new(false));
+        let calls_hook = Arc::clone(&calls);
+        let seen_hook = Arc::clone(&seen);
+        let allow_hook = Arc::clone(&allow);
+        slot.replace(Arc::new(Some(Arc::new(move |source: &Destination, dest: &Destination| {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            *seen_hook.lock() = Some((source.clone(), dest.clone()));
+            allow_hook.load(Ordering::SeqCst)
+        }))));
+
+        // 拒绝新 flow：不建 session、不派发。
+        let mut spawned = 0u32;
+        admit_udp_packet(&sessions, src1, make_cmd(), Some(&slot), |_, _| {
+            spawned += 1;
+            true
+        });
+        assert_eq!(spawned, 0);
+        assert!(sessions.lock().is_empty(), "rejected UDP flow must not create session");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        {
+            let (source, dest) = seen.lock().clone().expect("hook must run for new flow");
+            assert_eq!(
+                source,
+                Destination::udp(Address::IPv4("10.0.0.40".parse().unwrap()), Port::new(7000))
+            );
+            assert_eq!(
+                dest,
+                Destination::udp(Address::IPv4("10.0.0.8".parse().unwrap()), Port::new(53))
+            );
+        }
+
+        // 放行新 flow：建会话并交付 cmd 接收端。
+        allow.store(true, Ordering::SeqCst);
+        let mut rx = None;
+        admit_udp_packet(&sessions, src1, make_cmd(), Some(&slot), |_, cmd_rx| {
+            rx = Some(cmd_rx);
+            true
+        });
+        assert!(sessions.lock().contains_key(&src1), "admitted UDP flow creates session");
+        let mut rx = rx.expect("admitted flow spawns owner task");
+        assert!(matches!(rx.try_recv(), Ok(SessionCmd::Send { .. })));
+
+        // 已有会话不受 hook 后续拒绝影响（也不重复调用 hook）。
+        allow.store(false, Ordering::SeqCst);
+        admit_udp_packet(&sessions, src1, make_cmd(), Some(&slot), |_, _| {
+            panic!("existing session must reuse without spawning");
+        });
+        assert!(matches!(rx.try_recv(), Ok(SessionCmd::Send { .. })));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "existing UDP flow must not re-run admission hook"
+        );
+        assert_eq!(sessions.lock().len(), 1);
+
+        // 新 src 仍被拒；清除 hook 后放行。
+        admit_udp_packet(&sessions, src2, make_cmd(), Some(&slot), |_, _| {
+            panic!("rejected new flow must not spawn");
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(sessions.lock().len(), 1);
+        slot.replace(Arc::new(None));
+        let mut rx2 = None;
+        admit_udp_packet(&sessions, src2, make_cmd(), Some(&slot), |_, cmd_rx| {
+            rx2 = Some(cmd_rx);
+            true
+        });
+        assert!(rx2.is_some(), "cleared hook admits new flow");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "cleared hook must not be invoked");
+        assert_eq!(sessions.lock().len(), 2);
+    }
+
     #[test]
     fn ip_endpoint_to_udp_destination_ipv4() {
         // UDP destination 从 IP+UDP 头的 dst 端提取（不是 socket local endpoint）
@@ -2990,6 +3289,7 @@ mod tests {
                 &sref,
                 0,
                 Duration::from_secs(1800),
+                None,
             )
             .await;
         }
@@ -3034,6 +3334,7 @@ mod tests {
                 &sref,
                 0,
                 Duration::from_secs(1800),
+                None,
             )
             .await;
         }
@@ -3154,6 +3455,7 @@ mod tests {
             &sref,
             0,
             Duration::from_secs(1800),
+            None,
         )
         .await;
         assert_eq!(active_established(&netstack).await, 1, "relay 存活期间许可被持有");
@@ -3174,8 +3476,16 @@ mod tests {
         let dispatch: Arc<dyn DispatchHandler> = Arc::new(HoldLinkDispatch::default());
 
         let (accepted, server_isn) = handshake_via_driver(&netstack, 40002).await;
-        dispatch_accepted(&netstack, accepted, &dispatch, &sref, 0, Duration::from_secs(1800))
-            .await;
+        dispatch_accepted(
+            &netstack,
+            accepted,
+            &dispatch,
+            &sref,
+            0,
+            Duration::from_secs(1800),
+            None,
+        )
+        .await;
         assert_eq!(active_established(&netstack).await, 1, "relay 存活期间许可被持有");
 
         let rst = make_test_ipv4_tcp_packet(
@@ -3216,6 +3526,7 @@ mod tests {
             &sref,
             0,
             Duration::from_secs(1800),
+            None,
         )
         .await;
         assert_eq!(active_established(&netstack).await, 0, "拒发路径必须同步归还许可");
@@ -3234,8 +3545,16 @@ mod tests {
         let dispatch: Arc<dyn DispatchHandler> = Arc::new(HoldLinkDispatch::default());
 
         let (accepted, _) = handshake_via_driver(&netstack, 40004).await;
-        dispatch_accepted(&netstack, accepted, &dispatch, &sref, 0, Duration::from_secs(1800))
-            .await;
+        dispatch_accepted(
+            &netstack,
+            accepted,
+            &dispatch,
+            &sref,
+            0,
+            Duration::from_secs(1800),
+            None,
+        )
+        .await;
         // 让 relay 起跑并进入等待（它每个 tick 轮询一次栈）。
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(active_established(&netstack).await, 1, "relay 存活期间许可被持有");
@@ -3255,8 +3574,16 @@ mod tests {
         let dispatch: Arc<dyn DispatchHandler> = Arc::new(HoldLinkDispatch::default());
 
         let (accepted, _) = handshake_via_driver(&netstack, 40005).await;
-        dispatch_accepted(&netstack, accepted, &dispatch, &sref, 0, Duration::from_millis(200))
-            .await;
+        dispatch_accepted(
+            &netstack,
+            accepted,
+            &dispatch,
+            &sref,
+            0,
+            Duration::from_millis(200),
+            None,
+        )
+        .await;
         assert_eq!(active_established(&netstack).await, 1, "relay 存活期间许可被持有");
 
         wait_permit_released(&netstack).await;
@@ -3486,6 +3813,7 @@ mod tests {
             &sessions,
             src,
             SessionCmd::Send { dest, payload: Bytes::copy_from_slice(&[7u8; 8]) },
+            None,
             |_, _| panic!("must reuse the mapped session, not create a new one"),
         );
 
@@ -3525,6 +3853,7 @@ mod tests {
             &sessions,
             src,
             SessionCmd::Send { dest, payload: Bytes::copy_from_slice(&[9u8; 4]) },
+            None,
             |entry, rx| {
                 replacement = Some((Arc::clone(entry), rx));
                 true
@@ -3906,8 +4235,16 @@ mod tests {
         let scope = test_scope();
         let sref = scope.downgrade();
         // 锁外建桥 → dispatch 收到 SYN 的 dst（与真实 driver loop 两段式一致）
-        dispatch_accepted(&netstack, accepted2, &handler, &sref, 0, Duration::from_secs(1800))
-            .await;
+        dispatch_accepted(
+            &netstack,
+            accepted2,
+            &handler,
+            &sref,
+            0,
+            Duration::from_secs(1800),
+            None,
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let dest = captured.lock().clone().expect("dispatch must fire from lock-external bridge");
         assert_eq!(dest.address(), &Address::IPv4(std::net::Ipv4Addr::new(93, 184, 216, 34)));
@@ -5289,6 +5626,7 @@ mod tests {
                 dest: ip_endpoint_to_udp_destination(&dst).expect("udp dest"),
                 payload: Bytes::from_static(b"r"),
             },
+            None,
             |new_entry, rx| {
                 rebuilt = Some(Arc::clone(new_entry));
                 rebuilt_rx = Some(rx);
@@ -5329,6 +5667,7 @@ mod tests {
                 dest: ip_endpoint_to_udp_destination(&dst).expect("udp dest"),
                 payload: Bytes::from_static(b"z"),
             },
+            None,
             |entry, rx| {
                 rebuilt = Some(Arc::clone(entry));
                 rebuilt_rx = Some(rx);
@@ -5360,6 +5699,7 @@ mod tests {
                 dest: ip_endpoint_to_udp_destination(&dst).expect("udp dest"),
                 payload: Bytes::from_static(b"z"),
             },
+            None,
             |_, _| false,
         );
         assert!(sessions.lock().is_empty(), "拒发不得发配死 channel 条目");
@@ -5538,12 +5878,12 @@ mod tests {
             payload: Bytes::from_static(b"q"),
         };
         for i in 0..MAX_UDP_SESSIONS {
-            admit_udp_packet(&sessions, ep(i as u16), cmd(0), spawn_ok);
+            admit_udp_packet(&sessions, ep(i as u16), cmd(0), None, spawn_ok);
         }
         assert_eq!(sessions.lock().len(), MAX_UDP_SESSIONS, "灌满到上界");
         // 触顶：新源被拒（fail-visible：计数 + 不入表）
         let rejected_before = UDP_SESSION_LIMIT_REJECTED_TOTAL.load(Ordering::Relaxed);
-        admit_udp_packet(&sessions, ep(u16::MAX), cmd(0), spawn_ok);
+        admit_udp_packet(&sessions, ep(u16::MAX), cmd(0), None, spawn_ok);
         assert_eq!(sessions.lock().len(), MAX_UDP_SESSIONS, "超限源不得入表");
         assert_eq!(
             UDP_SESSION_LIMIT_REJECTED_TOTAL.load(Ordering::Relaxed),
@@ -5551,7 +5891,7 @@ mod tests {
             "触顶必须记账"
         );
         // 已有会话仍可入队（不做静默逐出）
-        admit_udp_packet(&sessions, ep(0), cmd(1), spawn_ok);
+        admit_udp_packet(&sessions, ep(0), cmd(1), None, spawn_ok);
         assert_eq!(sessions.lock().len(), MAX_UDP_SESSIONS, "已有会话不受影响");
     }
 
@@ -5598,6 +5938,7 @@ mod tests {
                                 dest: dest.clone(),
                                 payload: Bytes::from_static(b"q"),
                             },
+                            None,
                             |_, _| true,
                         );
                     }
@@ -5925,7 +6266,7 @@ mod tests {
                             },
                         }
                     };
-                    dispatch_accepted(&netstack, accepted, &dispatch, &scope, 0, idle_timeout)
+                    dispatch_accepted(&netstack, accepted, &dispatch, &scope, 0, idle_timeout, None)
                         .await;
                     if !tx_pkts.is_empty() && to_peer.send(tx_pkts).await.is_err() {
                         break;
@@ -5936,7 +6277,16 @@ mod tests {
                         let mut stack = netstack.lock().await;
                         poll_stack_and_drain(&mut stack)
                     };
-                    dispatch_accepted(&netstack, accepted, &dispatch, &scope, 0, idle_timeout).await;
+                    dispatch_accepted(
+                        &netstack,
+                        accepted,
+                        &dispatch,
+                        &scope,
+                        0,
+                        idle_timeout,
+                        None,
+                    )
+                    .await;
                     if !tx_pkts.is_empty() && to_peer.send(tx_pkts).await.is_err() {
                         break;
                     }

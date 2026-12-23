@@ -12,6 +12,7 @@
 //! - `resp`：响应编解码 + SendManager（Go `resp.go`）
 //! - `client`：`XdnsConnClient` 实现 [`super::UdpIo`]（Go `client.go`）
 //! - `server`：`XdnsConnServer` 实现 [`super::UdpIo`]（Go `server.go`）
+//! - `resolver_tcp`：TCP resolver worker 组（Go `resolver_tcp.go`，14df0738）
 //! - `doh`：DoH resolver（RFC 8484，对应 Go `resolver_doh.go`）
 //! - `doh3`：DoH-over-QUIC（HTTP/3，ALPN `["h3"]` 时启用，对应 `resolver_doh.go:52-104`）
 //! - `base32`：RFC4648 base32（无 padding）
@@ -19,10 +20,11 @@
 //! 配置形态对齐 Go v26.10.17 `XDNS`（`infra/conf/transport_finalmask.go:815-911`）：
 //! `resolvers[]` 为 `{addrs[], worker, tlsConfig, quicConfig}`，`type` 由每个
 //! `addrs` 项的 URL scheme 决定（见 `build_resolver_configs`）：`udp` / `tcp` /
-//! `https`（DoH）。Rust finalmask 隧道为 UDP-only ⇒ `tcp` resolver 运行期拒绝
-//! （Go `resolver_tcp.go` 经 finalmask 拨号，本栈无 TCP 拨号句柄）；DoH 走独立
-//! TLS+h2 直连，`tlsConfig.alpn == ["h3"]` 时改走 HTTP/3 over QUIC（差异见 `doh`
-//! 与 `doh3` 模块头）。
+//! `https`（DoH）。`tcp` 走 `resolver_tcp` 的 worker 组（各自懒拨并复用
+//! DNS-over-TCP 连接）、`worker` = 并发 worker 数；`https` 走独立 TLS+h2 直连，
+//! `tlsConfig.alpn == ["h3"]` 时改走 HTTP/3 over QUIC（差异见 `doh` 与 `doh3`
+//! 模块头）。`udp`/`tcp` 均无 finalmask 拨号句柄（本栈只拿得到 `UdpIo`），TCP
+//! 与 DoH 同走直连差异。
 
 pub(crate) mod base32;
 mod client;
@@ -33,6 +35,7 @@ mod domain;
 /// 分片重组器（对应 Go `xdns/frag.go`）。**pub 是为了登记簿交叉断言**
 /// （bd wpa3o-b，同 `sockopt::QUIC_UDP_MIN_BUFFER` 先例；类型面仍 pub(crate)）。
 pub mod frag;
+mod resolver_tcp;
 mod resp;
 mod server;
 
@@ -70,11 +73,11 @@ pub enum ResolverKind {
 
 /// resolver 配置（对应 Go `ResolverProto`：type/addr/worker/tls_config/quic_config）。
 ///
-/// `worker`/`tls_config`/`quic_config` 对 udp/tcp 在 Go 运行时同样不读
-/// （`resolver_udp.go`/`resolver_tcp.go` 只取 Addr，仅 DOH 读 worker/tls/quic），
-/// 此处无损承载以对齐 wire；`tcp` 在本栈运行期拒绝（UDP-only 隧道），`https`
-/// 的 TLS 参数在配置期校验后落 `doh::DohParams`。JSON 层由
-/// `build_resolver_configs` 供给。
+/// `worker` 只被 Go `NewTCPResolver`（worker 数）与 `NewDOHResolver` 读取，
+/// `udp` 运行时忽略；`tls_config`/`quic_config` 仅 DOH 读。此处无损承载以对齐
+/// wire；`https` 的 TLS 参数在配置期校验后落 `doh::DohParams`，`tcp` 的 worker
+/// 数与 addr 在 `XdnsConnClient::new` 消费。JSON 层由 `build_resolver_configs`
+/// 供给。
 #[derive(Clone)]
 pub struct ResolverConfig {
     pub kind: ResolverKind,
@@ -1057,5 +1060,76 @@ mod tests {
         assert_eq!(&cbuf[..cn], b"doh pong");
 
         doh_server.abort();
+    }
+
+    /// TCP resolver 端到端：真实 TcpListener fake DNS-over-TCP 服务器（2B 长度
+    /// framing + xdns Resp 编码），client 经 `tcp://` resolver 发查询并取回 payload。
+    #[tokio::test]
+    async fn tcp_resolver_loopback_end_to_end() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        use super::{dns::message_from_wire_format, domain::Domain, resp::Resp};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns_addr = listener.local_addr().unwrap();
+        let cfg = Config {
+            domains: build_domain_config(&serde_json::json!({
+                "names": ["t.example.com"], "types": [16]
+            }))
+            .unwrap(),
+            resolvers: build_resolver_configs(&serde_json::json!({"resolvers": [{
+                "addrs": [format!("tcp://{dns_addr}")],
+                "worker": 1
+            }]}))
+            .unwrap(),
+            extra_poll: 0,
+        };
+        assert_eq!(cfg.resolvers[0].kind, ResolverKind::Tcp);
+        assert_eq!(cfg.resolvers[0].addr, dns_addr.to_string());
+        let domain = Domain::new("t.example.com", 255, 63, &[16], 0, "").unwrap();
+
+        let fake_dns = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            loop {
+                let mut hdr = [0u8; 2];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let n = usize::from(u16::from_be_bytes(hdr));
+                let mut query = vec![0u8; n];
+                if sock.read_exact(&mut query).await.is_err() {
+                    return;
+                }
+                let Ok(msg) = message_from_wire_format(&query) else { continue };
+                let payload = b"tcp pong";
+                let mut framed = Vec::with_capacity(2 + payload.len());
+                let l = u16::try_from(payload.len()).unwrap() | 0xC000;
+                framed.extend_from_slice(&l.to_be_bytes());
+                framed.extend_from_slice(payload);
+                let resp = Resp::new(msg, domain.clone(), 0).encode(&framed).unwrap();
+                let len = u16::try_from(resp.len()).unwrap();
+                sock.write_all(&len.to_be_bytes()).await.unwrap();
+                sock.write_all(&resp).await.unwrap();
+            }
+        });
+
+        // TCP resolver 不经 inner 隧道 conn（直连同 DoH 既有差异）
+        let (dummy_tx, dummy_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, SocketAddr)>(1);
+        let unused_pipe: Arc<dyn UdpIo> =
+            Arc::new(PipeEnd { peer: dummy_tx, inbox: tokio::sync::Mutex::new(dummy_rx) });
+        let client = client::XdnsConnClient::new(unused_pipe, &cfg).unwrap();
+        client.send_to(b"hello tcp", "127.0.0.1:53".parse().unwrap()).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let (n, addr) = tokio::time::timeout(Duration::from_secs(10), client.recv_from(&mut buf))
+            .await
+            .expect("TCP resolver uplink timeout")
+            .unwrap();
+        assert_eq!(&buf[..n], b"tcp pong");
+        assert_eq!(addr, dns_addr, "响应 addr = TCP resolver 对端地址（Go setaddr）");
+        drop(client);
+        fake_dns.abort();
     }
 }

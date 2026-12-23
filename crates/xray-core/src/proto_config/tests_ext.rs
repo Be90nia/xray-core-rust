@@ -960,6 +960,12 @@ fn all_tcpmasks() -> Vec<TypedMessage> {
             },
         ),
         mask_tm("xray.transport.internet.finalmask.xmc.Config", &xmc_config()),
+        // Go 7daa8e4b：proxyprotocol.Config{version:2}（tag1 varint 2）；本地 prost
+        // 解码（protos/ 镜像红线未同步该命名空间，wire 与 Go 一致）。
+        TypedMessage {
+            r#type: "xray.transport.internet.finalmask.proxyprotocol.Config".into(),
+            value: vec![0x08, 0x02],
+        },
     ]
 }
 
@@ -1031,7 +1037,7 @@ fn stream_finalmask_tcpmasks_and_udpmasks_roundtrip() {
     let v = super::stream::stream_config_to_json(&stream).expect("stream config with masks");
     let fm = v.get("finalmask").expect("finalmask section");
     let tcp = fm["tcp"].as_array().expect("tcp masks");
-    assert_eq!(tcp.len(), 5);
+    assert_eq!(tcp.len(), 6);
     assert_eq!(tcp[0]["type"], "filter");
     assert_eq!(tcp[0]["settings"]["blockedSourceIPs"], json!(["10.0.0.0/8"]));
     assert_eq!(tcp[1]["type"], "fragment");
@@ -1046,6 +1052,8 @@ fn stream_finalmask_tcpmasks_and_udpmasks_roundtrip() {
     assert_eq!(tcp[3]["settings"]["customTables"], json!(["t1"]));
     assert_eq!(tcp[4]["type"], "xmc");
     assert_eq!(tcp[4]["settings"]["profiles"][0]["uuid"], "00112233-4455-6677-8899-aabbccddeeff");
+    assert_eq!(tcp[5]["type"], "proxy-protocol");
+    assert_eq!(tcp[5]["settings"]["version"], 2);
 
     let udp = fm["udp"].as_array().expect("udp masks");
     assert_eq!(udp.len(), 13);

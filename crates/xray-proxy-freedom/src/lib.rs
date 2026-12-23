@@ -85,8 +85,8 @@ pub(crate) mod test_support;
 
 pub use config::{
     ALL_NETWORKS, Config, DEFAULT_BLOCK_PRIVATE_CIDRS, DefaultRuleType, DestinationOverride,
-    DomainStrategy, FinalRule, FinalRuleConfig, Fragment, Noise, Range, RuleAction,
-    get_default_rule_type,
+    DomainStrategy, FinalRule, FinalRuleConfig, Fragment, Noise, Range, ReplyConfig, RuleAction,
+    get_default_rule_type, parse_firewall_rules, warn_deprecated_proxy_protocol,
 };
 pub use dispatcher::{
     FreedomDispatchBridge, make_dial_fn as make_freedom_dial_fn,

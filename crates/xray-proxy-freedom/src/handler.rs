@@ -6,7 +6,7 @@
 //! 验证 TCP 拨号端到端可用。桥接 `transport::Link`（link.reader/writer ↔ Connection）
 //! 与 Domain DNS 解析留切片3。
 
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use xray_app_proxyman::{
@@ -16,8 +16,8 @@ use xray_app_proxyman::{
 use xray_common::{net::destination::Destination, session::Session};
 use xray_features::outbound::{OutboundDialer as FeatureOutboundDialer, OutboundError};
 use xray_transport::{
-    bridge::bridge_link_with_stream_full_default, build_proxy_header, link::Link,
-    sockopt::SocketOptions, system_dialer::dial_system,
+    bridge::bridge_link_with_stream_full_default, link::Link, sockopt::SocketOptions,
+    system_dialer::dial_system,
 };
 
 use crate::{
@@ -211,7 +211,7 @@ impl ProxyOutbound for FreedomHandler {
         }
 
         // 拨号恒用原始目标（#6058：Go :339 dialer.Dial(destination)，域名由 dialer 解析）。
-        let mut conn = dialer.dial(dest).await.map_err(|e| {
+        let conn = dialer.dial(dest).await.map_err(|e| {
             ProxymanError::OutboundProcessFailed(format!("freedom dial failed: {e}"))
         })?;
         // Go freedom.go:380-386：域名目标拨号后按实际远端地址二次复查 final rule
@@ -243,37 +243,8 @@ impl ProxyOutbound for FreedomHandler {
             }
         }
 
-        // PROXY protocol：在拨号连接上写入 PROXY header（v1/v2）。
-        // 对应 Go `proxyproto.HeaderProxyFromAddrs(version, srcAddr, dstAddr)`。
-        if self.config.proxy_protocol == 1 || self.config.proxy_protocol == 2 {
-            let src =
-                session.source().and_then(|d| d.address().ip()).map(|ip| SocketAddr::new(ip, 0));
-            let dst = conn.remote_addr().ok().flatten();
-            if let (Some(src), Some(dst)) = (src, dst) {
-                let header = build_proxy_header(self.config.proxy_protocol as u8, src, dst);
-                if !header.is_empty() {
-                    use tokio::io::AsyncWriteExt;
-                    if let Err(e) = conn.as_mut().write_all(&header).await {
-                        crate::FREEDOM_LOG.warn(format!(
-                            "freedom: PROXY protocol write failed tag={} error={e}",
-                            self.tag
-                        ));
-                        return Err(ProxymanError::OutboundProcessFailed(format!(
-                            "PROXY protocol write failed: {e}"
-                        )));
-                    }
-                    crate::FREEDOM_LOG.debug(format!(
-                        "freedom: PROXY protocol header written tag={} version={}",
-                        self.tag, self.config.proxy_protocol
-                    ));
-                }
-            } else {
-                crate::FREEDOM_LOG.debug(format!(
-                    "freedom: PROXY protocol enabled but src/dst addr unavailable, skipping tag={}",
-                    self.tag
-                ));
-            }
-        }
+        // D8：旧 `proxyProtocol` 已废弃且不生效（不再写 PROXY 头）；迁移到
+        // `streamSettings.finalmask.tcp` 的 `proxy-protocol` 掩码。
         // Fragment 配置存在时 dial 后包 writer（对齐 Go :410-418 FragmentWriter）；
         // noises 是 UDP 路径特性（Go NoisePacketWriter 只包 UDP PacketWriter），
         // TCP 路径不注入。

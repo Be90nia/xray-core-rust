@@ -147,7 +147,10 @@ fn freedom_parity_strategy_override_and_final_rules() {
         "redirect": "1.2.3.4:443",
         "userLevel": 1,
         "proxyProtocol": 2,
-        "finalRules": [{"action": "allow"}],
+        "firewall": [{
+            "action": "block",
+            "reply": {"type": "custom", "customResponseData": "Y3VzdG9t"}
+        }],
     });
     let core = crate::outbound::parse_freedom_config(&serde_json::to_vec(&settings).unwrap())
         .expect("core parse");
@@ -164,6 +167,13 @@ fn freedom_parity_strategy_override_and_final_rules() {
         core.destination_override.and_then(|o| o.server).map(|s| s.port),
         Some(443),
         "redirect 接线进 DestinationOverride.Server"
+    );
+    assert_eq!(core.final_rules.len(), 1);
+    assert_eq!(core.final_rules[0].action, xray_proxy_freedom::RuleAction::Block);
+    assert_eq!(
+        core.final_rules[0].reply.as_ref().map(|r| r.custom_response_data.as_slice()),
+        Some(&b"custom"[..]),
+        "firewall.reply 接入两路解析"
     );
 }
 

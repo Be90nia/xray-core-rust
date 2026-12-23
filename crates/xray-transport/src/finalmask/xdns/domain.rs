@@ -110,6 +110,13 @@ impl Domain {
         // Go idna.ToASCII 后 Trim "."——本实现按配置即 ASCII 处理（配置面
         // 偏差：非 ASCII 域名由 Name::parse 字节直收，无 punycode）。
         let ascii = domain.trim_matches('.');
+        // Go 14df0738 `NewDomain`：空域名 / 空 label / label >63 字节在 NewName 前拒绝。
+        if ascii.is_empty() {
+            return Err(invalid_data("empty domain"));
+        }
+        if ascii.split('.').any(|label| label.is_empty() || label.len() > 63) {
+            return Err(invalid_data("invalid domain"));
+        }
         let name = Name::parse(&format!("{ascii}."))?;
         let name_len = name_wire_len(&name);
 
@@ -226,6 +233,17 @@ mod tests {
     #[test]
     fn new_domain_validates() {
         assert!(Domain::new("a..com", 255, 63, &[TYPE_A], 0, "").is_err());
+        // Go 14df0738：空域名 / 空 label / label >63 字节（`invalid domain` / `empty domain`）
+        let empty = Domain::new("", 255, 63, &[TYPE_A], 0, "").unwrap_err();
+        assert_eq!(empty.to_string(), "empty domain");
+        let dot = Domain::new(".", 255, 63, &[TYPE_A], 0, "").unwrap_err();
+        assert_eq!(dot.to_string(), "empty domain");
+        let long = format!("{}.com", "a".repeat(64));
+        let long_err = Domain::new(&long, 255, 63, &[TYPE_A], 0, "").unwrap_err();
+        assert_eq!(long_err.to_string(), "invalid domain");
+        // 首尾单点由 Go Trim(".") 归一化后合法（label 长度 ≤63）
+        let dotted = Domain::new(".a.com.", 255, 63, &[TYPE_A], 0, "").unwrap();
+        assert_eq!(dotted.name.to_string_repr(), "a.com");
         assert!(Domain::new("a.com", 256, 63, &[TYPE_A], 0, "").is_err());
         assert!(Domain::new("a.com", 255, 64, &[TYPE_A], 0, "").is_err());
         assert!(Domain::new("a.com", 255, 63, &[], 0, "").is_err());

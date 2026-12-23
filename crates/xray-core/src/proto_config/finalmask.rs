@@ -55,6 +55,15 @@ fn mask_entry(mask_type: &str, settings: Value) -> Value {
     json!({ "type": mask_type, "settings": settings })
 }
 
+/// `xray.transport.internet.finalmask.proxyprotocol.Config`（Go 7daa8e4b）的
+/// wire 形态：`{ uint32 version = 1; }`。`protos/` 镜像红线未同步该命名空间，
+/// 此处以同 tag 的本地 prost 类型严格解码（wire 与 Go 生成类型一一对应）。
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProxyProtocolConfig {
+    #[prost(uint32, tag = "1")]
+    version: u32,
+}
+
 fn tcp_mask_to_json(tm: &TypedMessage) -> Result<Value, TypedMessageError> {
     const FIELD: &str = "transport_settings.tcpmasks";
     match tm.r#type.as_str() {
@@ -69,6 +78,10 @@ fn tcp_mask_to_json(tm: &TypedMessage) -> Result<Value, TypedMessageError> {
         "xray.transport.internet.finalmask.header.custom.TCPConfig" => {
             let cfg = decode_typed::<TcpConfig>(tm, &tm.r#type, FIELD)?;
             Ok(mask_entry("header-custom", tcp_custom_settings(&cfg)?))
+        },
+        "xray.transport.internet.finalmask.proxyprotocol.Config" => {
+            let cfg = decode_typed::<ProxyProtocolConfig>(tm, &tm.r#type, FIELD)?;
+            Ok(mask_entry("proxy-protocol", json!({ "version": cfg.version })))
         },
         "xray.transport.internet.finalmask.sudoku.Config" => {
             let cfg = decode_typed::<sudoku::Config>(tm, &tm.r#type, FIELD)?;

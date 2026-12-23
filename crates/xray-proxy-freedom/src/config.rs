@@ -566,7 +566,67 @@ fn decode_base64(s: &str) -> Result<Vec<u8>> {
         .map_err(|e| invalid(format!("Invalid base64 string: {e}")))
 }
 
-/// 最终规则配置。对应 proto `FinalRuleConfig`。
+/// `firewall` block 规则的回写响应配置。对应 proto `Reply`（Go 7daa8e4b）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplyConfig {
+    /// `"none"` / `"http"` / `"custom"`（`""` 归一为 `"none"`）。
+    pub reply_type: String,
+    /// `"custom"` 的 base64 解码后字节。
+    pub custom_response_data: Vec<u8>,
+}
+
+/// Go `freedom.go` `http403response` 经 `net/http.Response.Write` 的字节（实测 Go 1.25）：
+/// HTTP/1.1 403 Forbidden + 排序后的头（Cache-Control / Connection）+ Content-Length: 0。
+const HTTP_403_RESPONSE: &[u8] =
+    b"HTTP/1.1 403 Forbidden\r\nCache-Control: max-age=3600, public\r\n\
+Connection: close\r\nContent-Length: 0\r\n\r\n";
+
+impl ReplyConfig {
+    /// 解析 `firewall[].reply` JSON（Go `FreedomReplyConfig.Build`）。
+    pub fn from_json(v: &serde_json::Value) -> Result<Self> {
+        if !v.is_object() {
+            return Err(invalid(format!("firewall reply must be an object, got {v}")));
+        }
+        let reply_type = json_string_field(v, "type")?.to_ascii_lowercase();
+        let data_raw = json_string_field(v, "customResponseData")?;
+        match reply_type.as_str() {
+            "" | "none" => Ok(Self { reply_type: "none".into(), custom_response_data: Vec::new() }),
+            "http" => Ok(Self { reply_type: "http".into(), custom_response_data: Vec::new() }),
+            "custom" => {
+                use base64::Engine as _;
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(data_raw)
+                    .map_err(|e| invalid(format!("failed to decode custom reply data: {e}")))?;
+                Ok(Self { reply_type: "custom".into(), custom_response_data: data })
+            },
+            other => Err(invalid(format!("unknown firewall reply: {other}"))),
+        }
+    }
+
+    /// 运行时回写字节（Go `buildRule` 对 reply 的解析结果）。
+    fn resolve_bytes(&self) -> Result<Vec<u8>> {
+        match self.reply_type.as_str() {
+            "" | "none" => Ok(Vec::new()),
+            "http" => Ok(HTTP_403_RESPONSE.to_vec()),
+            "custom" => Ok(self.custom_response_data.clone()),
+            other => Err(invalid(format!("unknown firewall reply: {other}"))),
+        }
+    }
+}
+
+/// Go JSON string 字段解码语义：缺省/null → 空串，非字符串硬错。
+fn json_string_field<'a>(v: &'a serde_json::Value, key: &str) -> Result<&'a str> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(""),
+        Some(serde_json::Value::String(s)) => Ok(s.as_str()),
+        Some(other) => {
+            Err(invalid(format!("firewall reply `{key}` must be a string, got {other}")))
+        },
+    }
+}
+
+/// `firewall` 规则配置。对应 proto `FirewallConfig`（本仓类型名保留 FinalRuleConfig
+/// 以维持既有公共 API）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FinalRuleConfig {
     pub action: RuleAction,
@@ -579,6 +639,8 @@ pub struct FinalRuleConfig {
     pub delay: Option<Range>,
     /// 阻断期日志级别（proto `optional log.Severity`，仅 block 规则有值）。
     pub log_level: Option<i32>,
+    /// 阻断期回写响应（proto `Reply reply`，仅 block 规则有值）。
+    pub reply: Option<ReplyConfig>,
 }
 
 impl FinalRuleConfig {
@@ -597,18 +659,13 @@ impl FinalRuleConfig {
 
     /// [`FinalRuleConfig::from_json`] 的显式资产目录形态（测试 / 非默认资产目录部署）。
     pub fn from_json_with_datadir(v: &serde_json::Value, datadir: &Path) -> Result<Self> {
-        let action = match v
-            .get("action")
-            .and_then(|a| a.as_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+        let raw_action = v.get("action").and_then(|a| a.as_str()).unwrap_or_default();
+        let action = match raw_action.to_ascii_lowercase().as_str() {
             "allow" => RuleAction::Allow,
             "block" => RuleAction::Block,
-            other => {
+            _ => {
                 return Err(crate::error::FreedomError::InvalidConfig(format!(
-                    "unknown finalRule action: {other}"
+                    "unknown action: {raw_action}"
                 )));
             },
         };
@@ -642,7 +699,7 @@ impl FinalRuleConfig {
         };
         if let Some(d) = legacy_delay {
             crate::FREEDOM_LOG
-                .warn("freedom: \"finalRules.blockDelay\" is deprecated, use \"finalRules.delay\"");
+                .warn("This feature firewall.blockDelay is deprecated, will be removed soon and being migrated to firewall.delay. Please update your config(s) according to release note and documentation before removal.");
             delay = Some(d);
         }
         let log_level_str = match v.get("logLevel") {
@@ -652,13 +709,31 @@ impl FinalRuleConfig {
                 return Err(invalid("finalRule logLevel must be a string"));
             },
         };
-        // Go :290-293：allow 规则带 delay/logLevel 直接报错（不是忽略）。
-        if action != RuleAction::Block {
-            if delay.is_some() || !log_level_str.is_empty() {
-                return Err(invalid("delay and logLevel are only supported for block finalRules"));
-            }
-            return Ok(Self { action, networks, port_list, ip, delay: None, log_level: None });
+        // Go :290-297：非 block 规则带 delay/logLevel/reply 直接报错（不是忽略）。
+        let reply_present = matches!(v.get("reply"), Some(x) if !x.is_null());
+        if reply_present && !v.get("reply").is_some_and(serde_json::Value::is_object) {
+            return Err(invalid("firewall reply must be an object"));
         }
+        if action != RuleAction::Block {
+            if delay.is_some() || !log_level_str.is_empty() || reply_present {
+                return Err(invalid(
+                    "delay, logLevel and reply are only supported for firewall action block",
+                ));
+            }
+            return Ok(Self {
+                action,
+                networks,
+                port_list,
+                ip,
+                delay: None,
+                log_level: None,
+                reply: None,
+            });
+        }
+        let reply = match v.get("reply") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(r) => Some(ReplyConfig::from_json(r)?),
+        };
         Ok(Self {
             action,
             networks,
@@ -666,6 +741,7 @@ impl FinalRuleConfig {
             ip,
             delay,
             log_level: Some(parse_log_level(log_level_str)?),
+            reply,
         })
     }
 }
@@ -680,7 +756,46 @@ fn parse_log_level(s: &str) -> Result<i32> {
         "debug" => Ok(Severity::Debug as i32),
         "warning" => Ok(Severity::Warning as i32),
         "error" => Ok(Severity::Error as i32),
-        other => Err(invalid(format!("unknown finalRules.logLevel: {other}"))),
+        other => Err(invalid(format!("unknown firewall.logLevel: {other}"))),
+    }
+}
+
+/// 解析 freedom settings 的 `firewall` 规则表（兼容旧 `finalRules`）。
+///
+/// 对齐 Go `infra/conf/freedom.go:216-223`：`finalRules` 出现即发一条 deprecated
+/// 警告；两者并存时 `firewall` 优先（空数组也算出现），旧键被忽略。
+pub fn parse_firewall_rules(settings: &serde_json::Value) -> Result<Vec<FinalRuleConfig>> {
+    let legacy = match settings.get("finalRules") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(arr)) => Some(arr),
+        Some(other) => return Err(invalid(format!("finalRules: expected array, got {other}"))),
+    };
+    let firewall = match settings.get("firewall") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(arr)) => Some(arr),
+        Some(other) => return Err(invalid(format!("firewall: expected array, got {other}"))),
+    };
+    if legacy.is_some() {
+        crate::FREEDOM_LOG.warn(
+            "This feature finalRules is deprecated, will be removed soon and being migrated to firewall. Please update your config(s) according to release note and documentation before removal.",
+        );
+    }
+    let parse_list = |arr: &[serde_json::Value]| {
+        arr.iter().map(FinalRuleConfig::from_json).collect::<Result<Vec<_>>>()
+    };
+    match (firewall, legacy) {
+        (Some(arr), _) => parse_list(arr),
+        (None, Some(arr)) => parse_list(arr),
+        (None, None) => Ok(Vec::new()),
+    }
+}
+
+/// `proxyProtocol` 废弃警告（Go `infra/conf/freedom.go:211-213` + D8 不生效语义）。
+pub fn warn_deprecated_proxy_protocol(raw: u32) {
+    if (1..=2).contains(&raw) {
+        crate::FREEDOM_LOG.warn(
+            "This feature \"proxyProtocol\" in Freedom is deprecated, will be removed soon and being migrated to \"proxy-protocol\" in \"streamSettings.finalmask.tcp\". Please update your config(s) according to release note and documentation before removal.",
+        );
     }
 }
 
@@ -908,8 +1023,11 @@ pub struct Config {
     pub destination_override: Option<DestinationOverride>,
     pub user_level: u32,
     pub fragment: Option<Fragment>,
+    /// 兼容读的旧 `proxyProtocol` 字段：D8 起废弃且**不生效**（仅保留值供配置检查；
+    /// 运行时不写 PROXY 头，改用 `streamSettings.finalmask.tcp` 的 `proxy-protocol`）。
     pub proxy_protocol: u32,
     pub noises: Vec<Noise>,
+    /// `firewall` 规则表（Go `Config.Firewall`，JSON 旧键 `finalRules` 兼容解析）。
     pub final_rules: Vec<FinalRuleConfig>,
 }
 
@@ -955,6 +1073,9 @@ impl Config {
                     ip: r.ip,
                     delay: r.delay.map(|b| Range { min: b.min, max: b.max }),
                     log_level: r.log_level,
+                    // protos/ 镜像尚未同步 Go 7daa8e4b 的 Reply 字段（红线只读）：
+                    // 旧镜像口径下 reply=None（JSON 路径已完整支持；恢复点见报告）。
+                    reply: None,
                 })
                 .collect(),
         })
@@ -1007,6 +1128,7 @@ impl Config {
                     log_level: r.log_level,
                 })
                 .collect(),
+            // note: 生成类型无 reply 字段（旧 protos 镜像），reply 在此路径不落盘。
         }
     }
 }
@@ -1021,6 +1143,7 @@ impl std::fmt::Debug for FinalRule {
             .field("has_ip_matcher", &self.ip.is_some())
             .field("delay", &self.delay)
             .field("log_level", &self.log_level)
+            .field("reply_bytes", &self.reply.len())
             .finish()
     }
 }
@@ -1037,6 +1160,8 @@ pub struct FinalRule {
     pub delay: Option<Range>,
     /// 阻断期日志级别（proto `Severity` 值）；None = Info。对应 Go `FinalRule.logLevel`。
     pub log_level: Option<i32>,
+    /// 阻断时先回写给客户端的字节（Go `Firewall.reply`；空 = 无回复）。
+    pub reply: Vec<u8>,
 }
 
 impl Clone for FinalRule {
@@ -1048,6 +1173,7 @@ impl Clone for FinalRule {
             ip: self.ip.clone(),
             delay: self.delay,
             log_level: self.log_level,
+            reply: self.reply.clone(),
         }
     }
 }
@@ -1147,6 +1273,10 @@ impl FinalRule {
 
         let port = config.port_list.as_ref().map(to_mem_port_list);
 
+        let reply = match &config.reply {
+            Some(reply) => reply.resolve_bytes()?,
+            None => Vec::new(),
+        };
         Ok(Self {
             action: config.action,
             network,
@@ -1154,6 +1284,7 @@ impl FinalRule {
             ip: build_ip_matcher_from_rules(registry, &config.ip)?,
             delay: config.delay,
             log_level: config.log_level,
+            reply,
         })
     }
 
@@ -1176,6 +1307,7 @@ impl FinalRule {
                 ip: Some(private_ip_matcher()),
                 delay: None,
                 log_level,
+                reply: Vec::new(),
             },
             DefaultRuleType::BlockAll => Self {
                 action: RuleAction::Block,
@@ -1184,6 +1316,7 @@ impl FinalRule {
                 ip: None,
                 delay: None,
                 log_level,
+                reply: Vec::new(),
             },
         }
     }
@@ -1463,7 +1596,18 @@ pub(crate) async fn blackhole_link(
             "freedom: target blocked by final rule: {dest}, blackholing connection for {delay:?} tag={tag}"
         ),
     );
-    let xray_transport::link::Link { mut reader, writer } = link;
+    let xray_transport::link::Link { mut reader, mut writer } = link;
+    // Go `blackhole` :254-258：先回写 reply（若有），等 1s 确保送达，再开始 drain。
+    if !rule.reply.is_empty() {
+        let mut mb = xray_buf::multi::MultiBuffer::new();
+        mb.merge_bytes(&rule.reply);
+        if let Err(e) = writer.write_multi_buffer(mb).await {
+            crate::FREEDOM_LOG.warn(format!(
+                "freedom: failed to write firewall reply dest={dest} tag={tag} error={e}"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
     // EOF 语义与 udp pump 一致：Err 或 Ok(空 buffer) 都视为对端关闭
     let drain = async {
         loop {
@@ -1966,6 +2110,7 @@ mod tests {
             ip: None,
             delay: None,
             log_level: None,
+            reply: Vec::new(),
         };
         assert!(rule.match_network(0)); // TCP
         assert!(!rule.match_network(1)); // UDP
@@ -1983,6 +2128,7 @@ mod tests {
             ip: None,
             delay: None,
             log_level: None,
+            reply: Vec::new(),
         };
         assert!(rule.match_port(80));
         assert!(rule.match_port(443));
@@ -1997,6 +2143,7 @@ mod tests {
             ip: None,
             delay: None,
             log_level: None,
+            reply: Vec::new(),
         };
         assert!(rule.match_port(80));
         assert!(!rule.match_port(443));
@@ -2013,6 +2160,7 @@ mod tests {
             ip: None,
             delay: None,
             log_level: None,
+            reply: Vec::new(),
         };
         assert!(rule.match_ip(Some("8.8.8.8".parse().unwrap())));
         assert!(rule.match_ip(Some("::1".parse().unwrap())));
@@ -2028,6 +2176,7 @@ mod tests {
             ip: None,
             delay: None,
             log_level: None,
+            reply: Vec::new(),
         };
         assert!(rule.apply(0, 80, Some("1.2.3.4".parse().unwrap()))); // TCP:80
         assert!(rule.apply(1, 443, Some("1.2.3.4".parse().unwrap()))); // UDP:443
@@ -2476,7 +2625,7 @@ mod tests {
         ] {
             let e = FinalRuleConfig::from_json(&rule).unwrap_err();
             assert!(
-                e.to_string().contains("only supported for block finalRules"),
+                e.to_string().contains("only supported for firewall action block"),
                 "unexpected error for {rule}: {e}"
             );
         }
@@ -2563,7 +2712,7 @@ mod tests {
             &serde_json::json!({"action": "block", "logLevel": "verbose"}),
         )
         .unwrap_err();
-        assert!(e.to_string().contains("unknown finalRules.logLevel"), "{e}");
+        assert!(e.to_string().contains("unknown firewall.logLevel"), "{e}");
     }
 
     /// unset 级别 = Info、`none` = 不打日志（Go `FinalRule.log` 的 switch 无 Unknown 分支）。
@@ -2604,6 +2753,7 @@ mod tests {
                 // 0 延时 = 立即走 Go :262 定时分支（关闭行才发得出来）
                 delay: Some(Range { min: 0, max: 0 }),
                 log_level: None,
+                reply: Vec::new(),
             };
             let (up_r, up_w) = xray_buf::pipe::new();
             let link = xray_transport::link::Link::new(Box::new(up_r), Box::new(up_w));
@@ -2636,5 +2786,162 @@ mod tests {
         assert_eq!(network_index(Network::TCP), 2);
         assert_eq!(network_index(Network::UDP), 3);
         assert_eq!(network_index(Network::Unix), 4);
+    }
+
+    // ===== Go 7daa8e4b：firewall / reply / finalRules 兼容 =====
+
+    #[test]
+    fn firewall_key_parses_reply_actions() {
+        let parsed = parse_firewall_rules(&serde_json::json!({
+            "firewall": [{
+                "action": "block",
+                "reply": {"type": "custom", "customResponseData": "Y3VzdG9t"}
+            }]
+        }))
+        .expect("firewall parses");
+        assert_eq!(parsed.len(), 1);
+        let reply = parsed[0].reply.as_ref().expect("reply set");
+        assert_eq!(reply.reply_type, "custom");
+        assert_eq!(reply.custom_response_data.as_slice(), b"custom");
+        let rule = FinalRule::build(&parsed[0]).expect("build");
+        assert_eq!(rule.reply.as_slice(), b"custom");
+
+        let http = parse_firewall_rules(&serde_json::json!({
+            "firewall": [{"action": "block", "reply": {"type": "HTTP"}}]
+        }))
+        .expect("http reply");
+        let rule = FinalRule::build(&http[0]).expect("build");
+        assert_eq!(
+            rule.reply.as_slice(),
+            &b"HTTP/1.1 403 Forbidden\r\nCache-Control: max-age=3600, public\r\n\
+Connection: close\r\nContent-Length: 0\r\n\r\n"[..]
+        );
+
+        for reply in [
+            serde_json::json!({"type": "none"}),
+            serde_json::json!({"type": ""}),
+            serde_json::json!({}),
+        ] {
+            let parsed = parse_firewall_rules(&serde_json::json!({
+                "firewall": [{"action": "block", "reply": reply}]
+            }))
+            .expect("none reply");
+            let rule = FinalRule::build(&parsed[0]).expect("build");
+            assert!(rule.reply.is_empty(), "non-reply type must write nothing");
+        }
+
+        let err = parse_firewall_rules(&serde_json::json!({
+            "firewall": [{"action": "block", "reply": {"type": "teapot"}}]
+        }))
+        .expect_err("unknown reply type");
+        assert!(err.to_string().contains("unknown firewall reply: teapot"), "{err}");
+
+        let err = parse_firewall_rules(&serde_json::json!({
+            "firewall": [{"action": "block", "reply": {"type": "custom", "customResponseData": "%%%"}}]
+        }))
+        .expect_err("bad base64");
+        assert!(err.to_string().contains("failed to decode custom reply data"), "{err}");
+
+        let err = parse_firewall_rules(&serde_json::json!({
+            "firewall": [{"action": "allow", "reply": {"type": "none"}}]
+        }))
+        .expect_err("reply on allow");
+        assert!(err.to_string().contains("only supported for firewall action block"), "{err}");
+    }
+
+    #[test]
+    fn firewall_legacy_final_rules_warns_and_firewall_wins() {
+        let capture = crate::test_support::EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+
+        let legacy = parse_firewall_rules(&serde_json::json!({
+            "finalRules": [{"action": "block"}]
+        }))
+        .expect("legacy parses");
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].action, RuleAction::Block);
+        assert!(
+            capture.has_line_with(&["finalRules is deprecated", "migrated to firewall"]),
+            "legacy finalRules 必须发一条 deprecated 警告，got: {:?}",
+            capture.lines()
+        );
+
+        let capture2 = crate::test_support::EventCapture::default();
+        let _guard2 = tracing::subscriber::set_default(capture2.clone());
+        let both = parse_firewall_rules(&serde_json::json!({
+            "firewall": [{"action": "allow"}],
+            "finalRules": [{"action": "block"}]
+        }))
+        .expect("both parses");
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].action, RuleAction::Allow, "firewall 优先于 finalRules");
+        assert!(
+            capture2.has_line_with(&["finalRules is deprecated"]),
+            "双键并存仍须警告旧键，got: {:?}",
+            capture2.lines()
+        );
+
+        let empty_firewall = parse_firewall_rules(&serde_json::json!({
+            "firewall": [],
+            "finalRules": [{"action": "block"}]
+        }))
+        .expect("empty firewall still wins");
+        assert!(empty_firewall.is_empty(), "空 firewall 出现即忽略 finalRules（Go nil 语义）");
+
+        assert!(parse_firewall_rules(&serde_json::json!({"firewall": {}})).is_err());
+        assert!(parse_firewall_rules(&serde_json::json!({"finalRules": {}})).is_err());
+    }
+
+    #[test]
+    fn proxy_protocol_deprecation_warning_matches_go_copy() {
+        let capture = crate::test_support::EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        warn_deprecated_proxy_protocol(2);
+        assert!(
+            capture.has_line_with(&[
+                "\"proxyProtocol\" in Freedom is deprecated",
+                "\"proxy-protocol\" in \"streamSettings.finalmask.tcp\"",
+            ]),
+            "警告必须点名废弃键与迁移目标，got: {:?}",
+            capture.lines()
+        );
+        let capture2 = crate::test_support::EventCapture::default();
+        let _guard2 = tracing::subscriber::set_default(capture2.clone());
+        warn_deprecated_proxy_protocol(0);
+        warn_deprecated_proxy_protocol(3);
+        assert!(capture2.lines().is_empty(), "非 1/2 值不告警");
+    }
+
+    #[test]
+    fn blackhole_link_writes_firewall_reply_before_drain() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cfg = parse_firewall_rules(&serde_json::json!({
+                "firewall": [{
+                    "action": "block",
+                    "delay": "0",
+                    "reply": {"type": "custom", "customResponseData": "Y3VzdG9t"}
+                }]
+            }))
+            .expect("firewall");
+            let rule = FinalRule::build(&cfg[0]).expect("build");
+
+            let (_up_r, up_w) = xray_buf::pipe::new();
+            let (dn_r, dn_w) = xray_buf::pipe::new();
+            let link = xray_transport::link::Link::new(Box::new(_up_r), Box::new(dn_w));
+            let dest = Destination::new(
+                Address::from_ipv4_bytes([192, 0, 2, 7]),
+                Port::new(443),
+                Network::TCP,
+            );
+            blackhole_link(link, "direct", &rule, &dest).await;
+            let mut r = dn_r;
+            let mb = tokio::time::timeout(std::time::Duration::from_secs(3), r.read_multi_buffer())
+                .await
+                .expect("timeout waiting reply")
+                .expect("read reply");
+            assert_eq!(mb.to_vec().as_slice(), b"custom", "block 规则 reply 必须先写回客户端");
+            drop(up_w);
+        });
     }
 }

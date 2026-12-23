@@ -16,6 +16,7 @@ use xray_frame::{
     assembly::{Framework, FrameworkOptions},
     assert_plugin_contract,
 };
+use xray_proto::xray::common::log::Severity;
 use xray_proxy_freedom::{
     Config, DomainStrategy, FinalRuleConfig, FreedomHandler, FreedomInboundHandler, FreedomPlugin,
     RuleAction,
@@ -93,7 +94,7 @@ fn contract_surface_declares_subset_na_and_extra() {
             ),
             (
                 "FREEDOM-FINALRULES",
-                "裸 freedom outbound 必带 settings.finalRules=[{action:allow}]，否则 final rule 默认 blackholing，会伪装成数据面 bug"
+                "裸 freedom outbound 必带 settings.firewall=[{action:allow}]（旧 finalRules 兼容），否则 final rule 默认 blackholing，会伪装成数据面 bug"
             ),
         ],
         "协议专属条款 FREEDOM-SPLICE + FREEDOM-FINALRULES"
@@ -111,7 +112,7 @@ async fn freedom_assembles_bring_up_and_shuts_down_clean() {
             "domainStrategy": "UseIP",
             "userLevel": 2,
             "proxyProtocol": 2,
-            "finalRules": [{ "action": "allow" }]
+            "firewall": [{ "action": "block", "reply": { "type": "http" } }]
         })))
         .register(Arc::clone(&plugin) as Arc<dyn Plugin>)
         .expect("register")
@@ -132,7 +133,12 @@ async fn freedom_assembles_bring_up_and_shuts_down_clean() {
         user_level: 2,
         proxy_protocol: 2,
         final_rules: vec![FinalRuleConfig {
-            action: RuleAction::Allow,
+            action: RuleAction::Block,
+            log_level: Some(Severity::Info as i32),
+            reply: Some(xray_proxy_freedom::ReplyConfig {
+                reply_type: "http".into(),
+                custom_response_data: Vec::new(),
+            }),
             ..FinalRuleConfig::default()
         }],
         ..Config::default()

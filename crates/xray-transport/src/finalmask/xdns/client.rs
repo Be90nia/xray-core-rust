@@ -7,9 +7,10 @@
 //!
 //! 响应按 [len2|0xC0][bytes] 帧拆包投递上层。
 //!
-//! bd 2ktp ④：对齐 Xray-core fc8f8a45；resolver 形态见 [`Resolver`]：`udp://` 走
-//! wrap 期拿到的隧道 conn，`https://`（DoH）走独立 TLS+h2 请求（[`super::doh`]）。
-//! `tcp://` 在本栈运行期拒绝（隧道为 UDP-only，无 TCP 拨号句柄）。
+//! bd 2ktp ④ + Go 14df0738：resolver 形态见 [`Resolver`]：`udp://` 走 wrap 期
+//! 拿到的隧道 conn，`tcp://` 走 worker 组（[`super::resolver_tcp`]：懒拨/复用
+//! DNS-over-TCP 连接），`https://`（DoH）走独立 TLS+h2 请求（[`super::doh`]）。
+//! TCP/DoH 的拨号面均为直连（本栈无 finalmask dialer 句柄，见各模块头差异）。
 
 use std::{
     io,
@@ -31,6 +32,7 @@ use super::{
     dns::{CLASS_IN, Message, Question, RR, RR_TYPE_OPT, message_from_wire_format},
     doh,
     domain::{DEFAULT_CLIENT_TYPES, Domain, type_map},
+    resolver_tcp::TcpResolver,
     resp::Resp,
 };
 
@@ -61,10 +63,12 @@ struct ClientState {
     extra_poll: i32,
 }
 
-/// resolver 运行形态（Go `Resolver` 接口的两种实现，`resolver.go:17-27`）。
+/// resolver 运行形态（Go `Resolver` 接口的三种实现，`resolver.go:17-27`）。
 enum Resolver {
     /// `udp://`：经 wrap 期隧道 conn 发往解析器地址（Go `UDPResolver`）。
     Udp(SocketAddr),
+    /// `tcp://`：DNS-over-TCP worker 组（Go `TCPResolver`）。
+    Tcp(TcpResolver),
     /// `https://`：DoH worker 组（Go `DOHResolver`）。
     Doh(doh::DohResolver),
 }
@@ -111,8 +115,8 @@ impl XdnsConnClient {
             )?);
         }
         let mut resolvers = Vec::with_capacity(config.resolvers.len());
-        // DoH worker → 解码环（无 DoH resolver 时 channel 无人使用，随 state 落空）。
-        let (doh_tx, doh_rx) = mpsc::channel::<(usize, Vec<u8>)>(SEND_QUEUE_CAP);
+        // DoH / TCP resolver → 解码环（无此类 resolver 时 channel 无人使用，随 state 落空）。
+        let (resp_tx, resp_rx) = mpsc::channel::<(usize, Vec<u8>)>(SEND_QUEUE_CAP);
         for (idx, r) in config.resolvers.iter().enumerate() {
             match r.kind {
                 ResolverKind::Udp => {
@@ -125,10 +129,18 @@ impl XdnsConnClient {
                     resolvers.push(Resolver::Udp(addr));
                 },
                 ResolverKind::Tcp => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "xdns: TCP resolver not supported (UDP-only stack)",
-                    ));
+                    let addr: SocketAddr = r.addr.parse().map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid resolver addr: {e}"),
+                        )
+                    })?;
+                    resolvers.push(Resolver::Tcp(TcpResolver::new(
+                        addr,
+                        r.worker,
+                        idx,
+                        resp_tx.clone(),
+                    )?));
                 },
                 ResolverKind::Doh => {
                     let params = r.doh.as_ref().ok_or_else(|| {
@@ -141,13 +153,13 @@ impl XdnsConnClient {
                         params,
                         r.worker,
                         idx,
-                        doh_tx.clone(),
+                        resp_tx.clone(),
                     )?));
                 },
             }
         }
-        // 所有 DoH worker 的发送端都在 resolvers 里；这里只留读端。
-        drop(doh_tx);
+        // 所有 DoH/TCP worker 的发送端都在 resolvers 里；这里只留读端。
+        drop(resp_tx);
 
         let mut client_id = [0u8; 8];
         rand::rng().fill_bytes(&mut client_id);
@@ -195,10 +207,10 @@ impl XdnsConnClient {
         }
         if this
             .fx
-            .spawn(doh_recv_loop(state.clone(), doh_rx, read_tx, poll_tx, closed.clone()))
+            .spawn(resolver_resp_loop(state.clone(), resp_rx, read_tx, poll_tx, closed.clone()))
             .is_err()
         {
-            return Err(io::Error::other("xdns client doh recv spawn rejected"));
+            return Err(io::Error::other("xdns client resolver resp spawn rejected"));
         }
         if this
             .fx
@@ -384,13 +396,14 @@ async fn send_msg(
     state.index.store(i as u32, Ordering::Relaxed);
     match &state.resolvers[index] {
         Resolver::Udp(addr) => inner.send_to(&pack, *addr).await.map(|_| ()),
+        Resolver::Tcp(tcp) => tcp.send(&pack).await,
         Resolver::Doh(doh) => doh.send(&pack).await,
     }
 }
 
-/// DoH 响应解码环：worker 取回的原始 DNS 响应 → 与 UDP 路径同一套解码/拆包
-/// （Go `DOHResolver.Read` → `xdnsClient.recv`）。
-async fn doh_recv_loop(
+/// DoH / TCP resolver 响应解码环：worker 取回的原始 DNS 响应 → 与 UDP 路径同一套
+/// 解码/拆包（Go `DOHResolver.Read`/`TCPResolver.Read` → `xdnsClient.recv`）。
+async fn resolver_resp_loop(
     state: Arc<ClientState>,
     mut resp_rx: mpsc::Receiver<(usize, Vec<u8>)>,
     read_tx: mpsc::Sender<Packet>,
@@ -403,6 +416,7 @@ async fn doh_recv_loop(
         }
         let addr = match state.resolvers.get(idx) {
             Some(Resolver::Doh(doh)) => doh.remote_addr(),
+            Some(Resolver::Tcp(tcp)) => tcp.remote_addr(),
             // 下标不变量：worker 只回投本 client 的 resolver 下标
             _ => continue,
         };

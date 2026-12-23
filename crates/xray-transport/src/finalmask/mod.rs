@@ -39,6 +39,7 @@ pub mod filter;
 pub mod fragment;
 pub mod mkcp;
 pub mod noise;
+pub mod proxyprotocol;
 pub mod realm;
 pub mod salamander;
 pub mod salamander_gecko;
@@ -890,7 +891,8 @@ pub fn build_udpmask_manager(config: &FinalmaskConfig) -> io::Result<UdpmaskMana
 /// - `salamander` —— `SalamanderConfig{ password }`
 /// - `noise` —— `NoiseConfig{ reset, noise[] }`（周期重置 + 噪声包序列）
 /// - `sudoku` —— `SudokuConfig`（UDP/TCP 共用同一配置形态）
-/// - `xdns` —— `xdns::Config{ domains, resolvers, extra_poll }`（DNS-over-UDP 隧道，v26.9.30 形态）
+/// - `xdns` —— `xdns::Config{ domains, resolvers, extra_poll }`（DNS 伪装隧道，resolver 支持
+///   udp/tcp/https，v26.12.22 形态）
 /// - `xicmp` —— `XicmpConfig{ ips, dgram }`（wrap 时仅允许最外层）
 /// - `realm` —— `realm::Config`（STUN/HTTP NAT 穿透，settings 从 `url` 解析； `tlsConfig` 结构化
 ///   TLS，`portMapping` 网关 UDP 端口映射）
@@ -1037,6 +1039,8 @@ fn build_mkcp_legacy_udpmask(settings: &serde_json::Value) -> io::Result<Box<dyn
 /// `infra/conf` `tcpmaskLoader`）：
 ///
 /// - `fragment` —— `FragmentConfig{ packets_from, packets_to, length, interval }`
+/// - `proxy-protocol` —— `proxyprotocol::Config{ version }`（PROXY protocol v1/v2 头； 对应 Go
+///   `finalmask/proxyprotocol`）
 /// - `sudoku` —— `SudokuConfig`（与 UDP 同一配置形态）
 /// - `xmc` —— `xmc::Config`（Minecraft 握手伪装，profiles + password 派生 RSA）
 /// - `header-custom` —— `custom::Config`（自定义 TCP 序列 clients/servers/errors）
@@ -1074,6 +1078,9 @@ fn build_tcpmask_entry(entry: &serde_json::Value) -> io::Result<Box<dyn Tcpmask>
     let settings = obj.get("settings").cloned().unwrap_or(serde_json::Value::Null);
     match mask_type {
         "fragment" => build_fragment_config(&settings).map(|c| Box::new(c) as Box<dyn Tcpmask>),
+        "proxy-protocol" => {
+            proxyprotocol::Config::from_json(&settings).map(|c| Box::new(c) as Box<dyn Tcpmask>)
+        },
         "sudoku" => Ok(Box::new(build_sudoku_config(&settings))),
         "xmc" => build_xmc_config(&settings).map(|c| Box::new(c) as Box<dyn Tcpmask>),
         "header-custom" => build_custom_tcp(&settings).map(|tcp| {
@@ -2810,10 +2817,12 @@ mod tests {
             panic!("legacy dialect must reject");
         };
         assert!(e.to_string().contains("addrs"), "{e}");
-        // tcp resolver 可解析（wrap 期报 UDP-only 不支持）
-        assert!(
-            build_xdns_config(&fm(r#"{"resolvers":[{"addrs":["tcp://1.1.1.1:53"]}]}"#)).is_ok()
-        );
+        // tcp resolver：14df0738 起真实现（worker 组），配置期解析且 wrap 期不再拒绝
+        let cfg =
+            build_xdns_config(&fm(r#"{"resolvers":[{"addrs":["tcp://1.1.1.1:53"]}]}"#)).unwrap();
+        assert_eq!(cfg.resolvers[0].kind, xdns::ResolverKind::Tcp);
+        assert_eq!(cfg.resolvers[0].addr, "1.1.1.1:53");
+        assert_eq!(cfg.resolvers[0].worker, 32);
     }
 
     #[test]

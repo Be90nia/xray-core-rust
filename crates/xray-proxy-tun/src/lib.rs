@@ -75,7 +75,7 @@ pub use dns_verify::{
     verify_dns_routing,
 };
 pub use error::{Result, TunError};
-pub use inbound::TunInboundHandler;
+pub use inbound::{FlowAdmission, TunInboundHandler};
 pub use netstack::{TcpAcceptEvent, TunNetStack, UdpRecvEvent};
 pub use outbound::make_tun_dial_fn;
 pub use plugin::{TunLifecycle, TunPlugin};

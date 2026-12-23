@@ -1340,7 +1340,7 @@ mod tests {
     /// vless/vmess/trojan/shadowsocks* 入站 → BlockPrivate（geoip:private 含
     /// 127.0.0.0/8）——回环 echo 会被黑洞。Go 语义下配置 finalRules 先于默认
     /// 规则匹配（matchFinalRule），显式 allow 即逃生门。
-    const FREEDOM_ALLOW_ALL_SETTINGS: &[u8] = br#"{"finalRules":[{"action":"allow"}]}"#;
+    const FREEDOM_ALLOW_ALL_SETTINGS: &[u8] = br#"{"firewall":[{"action":"allow"}]}"#;
 
     /// 捕获 sink：把落样文本收进共享账本（断言用）。
     struct CaptureSink {
@@ -7693,7 +7693,7 @@ mod tests {
                 "outbounds": [{
                     "protocol": "freedom",
                     "tag": "direct",
-                    "settings": { "finalRules": [{ "action": "allow" }] },
+                    "settings": { "firewall": [{ "action": "allow" }] },
                 }],
             });
             xray_conf::Config::from_json_str(&root.to_string())
@@ -7806,7 +7806,7 @@ mod tests {
                     entry: BuiltEntry {
                         kind: "freedom".into(),
                         data: format!(
-                            r#"{{"redirect":"127.0.0.1:{redirect_port}","finalRules":[{{"action":"allow"}}]}}"#
+                            r#"{{"redirect":"127.0.0.1:{redirect_port}","firewall":[{{"action":"allow"}}]}}"#
                         )
                         .into_bytes(),
                     },

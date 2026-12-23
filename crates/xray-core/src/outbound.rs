@@ -1549,13 +1549,13 @@ pub(crate) fn parse_freedom_config(data: &[u8]) -> std::io::Result<FreedomConfig
     if let Some(w) = freedom_noise_removed_warning(&v) {
         return Err(std::io::Error::other(w));
     }
-    // Go infra/conf/freedom.go:59-62：`ipsBlocked` 已删除并迁移到 `finalRules`，
+    // Go infra/conf/freedom.go:59-62：`ipsBlocked` 已删除并迁移到 `firewall`，
     // 配置期只 LogWarning（行为 = 忽略该键，与 Go 一致）；本仓此前完全静默
     // （k873k G-15：按老文档写 ipsBlocked 毫无提示）。warn 不带取值（可能很长且
     // 已废弃），只点名键与迁移目标。
     if v.get("ipsBlocked").is_some_and(|x| !x.is_null()) {
         tracing::warn!(
-            "freedom: `ipsBlocked` has been removed and migrated to `finalRules`; \
+            "freedom: `ipsBlocked` has been removed and migrated to `firewall`; \
              please update your config according to the release note"
         );
     }
@@ -1605,26 +1605,15 @@ pub(crate) fn parse_freedom_config(data: &[u8]) -> std::io::Result<FreedomConfig
         .map_err(std::io::Error::other)?;
     // userLevel（Go infra/conf/freedom.go UserLevel json 键；czwu③ 出站 policy 档位）
     let user_level = freedom_json_u32(&v, "userLevel")?;
-    // Go :182-184：`if c.ProxyProtocol > 0 && c.ProxyProtocol <= 2` 才生效，其余留 0。
+    // D8：`proxyProtocol` 废弃化——兼容读+警告，但不再生效（不写 PROXY 头）；
+    // 迁移目标 `streamSettings.finalmask.tcp` 的 `proxy-protocol`。
     let raw_proxy_protocol = freedom_json_u32(&v, "proxyProtocol")?;
+    xray_proxy_freedom::warn_deprecated_proxy_protocol(raw_proxy_protocol);
     let proxy_protocol = if (1..=2).contains(&raw_proxy_protocol) { raw_proxy_protocol } else { 0 };
-    // finalRules：单条非法整出站拒启（Go freedom.go:186-191 `r.Build() 失败
-    // 即 return nil, err`），不再逐条 warn+丢弃。
-    let final_rules: Vec<xray_proxy_freedom::FinalRuleConfig> = match v.get("finalRules") {
-        None | Some(serde_json::Value::Null) => Vec::new(),
-        Some(serde_json::Value::Array(arr)) => arr
-            .iter()
-            .map(|rv| {
-                xray_proxy_freedom::FinalRuleConfig::from_json(rv)
-                    .map_err(|e| std::io::Error::other(format!("freedom finalRule: {e}")))
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?,
-        Some(other) => {
-            return Err(std::io::Error::other(format!(
-                "freedom finalRules: expected array, got {other}"
-            )));
-        },
-    };
+    // firewall（旧 finalRules 兼容读 + 警告）：单条非法整出站拒启（Go Build 硬错）。
+    let final_rules: Vec<xray_proxy_freedom::FinalRuleConfig> =
+        xray_proxy_freedom::parse_firewall_rules(&v)
+            .map_err(|e| std::io::Error::other(format!("freedom finalRule: {e}")))?;
     Ok(FreedomConfig {
         domain_strategy: domain_strategy as i32,
         destination_override,
@@ -5915,16 +5904,22 @@ mod tests {
     }
 
     /// 装配接线：freedom settings JSON 的 redirect / proxyProtocol /
-    /// finalRules 经 parse_freedom_config 进入强类型 Config（Go 键，
-    /// `infra/conf/freedom.go:23,166-180`）。
+    /// firewall（reply）经 parse_freedom_config 进入强类型 Config（Go 键，
+    /// `infra/conf/freedom.go:23,166-180` + 7daa8e4b）。
     #[test]
-    fn parse_freedom_config_wires_override_proxy_protocol_and_final_rules() {
+    fn parse_freedom_config_wires_override_proxy_protocol_and_firewall() {
         let json = r#"{
             "domainStrategy": "UseIP",
             "redirect": "9.9.9.9:1080",
             "proxyProtocol": 2,
-            "finalRules": [
-                {"action": "block", "network": "tcp,udp", "port": "53", "ip": ["10.0.0.0/8"]}
+            "firewall": [
+                {
+                    "action": "block",
+                    "network": "tcp,udp",
+                    "port": "53",
+                    "ip": ["10.0.0.0/8"],
+                    "reply": {"type": "custom", "customResponseData": "Y3VzdG9t"}
+                }
             ]
         }"#;
         let cfg = parse_freedom_config(json.as_bytes()).expect("valid freedom settings");
@@ -5932,10 +5927,11 @@ mod tests {
         let server = ov.server.expect("server set");
         assert_eq!(server.port, 1080);
         assert!(server.address.is_some(), "redirect 带 host → 改写地址");
-        assert_eq!(cfg.proxy_protocol, 2);
+        assert_eq!(cfg.proxy_protocol, 2, "旧键兼容读保留；运行时不生效");
         assert_eq!(cfg.final_rules.len(), 1);
         let rule = xray_proxy_freedom::FinalRule::build(&cfg.final_rules[0]).unwrap();
         assert_eq!(rule.action, xray_proxy_freedom::RuleAction::Block);
+        assert_eq!(rule.reply, b"custom");
         assert!(rule.apply(2, 53, Some("10.1.2.3".parse().unwrap())));
         assert!(!rule.apply(2, 53, Some("8.8.8.8".parse().unwrap())));
     }
@@ -6014,7 +6010,7 @@ mod tests {
         assert!(cfg.final_rules.is_empty());
         assert_eq!((cfg.user_level, cfg.proxy_protocol), (0, 0));
 
-        // Go :182-184：proxyProtocol 只在 1..=2 生效，其余留 0。
+        // 兼容读：1..=2 保留原值（D8 运行时不生效），其余留 0。
         assert_eq!(parse_freedom_config(br#"{"proxyProtocol": 3}"#).unwrap().proxy_protocol, 0);
         assert_eq!(parse_freedom_config(br#"{"proxyProtocol": 2}"#).unwrap().proxy_protocol, 2);
 
@@ -6024,6 +6020,7 @@ mod tests {
             r#"{"targetStrategy": 1}"#,
             r#"{"noises": {"type": "str"}}"#,
             r#"{"noises": ["raw"]}"#,
+            r#"{"firewall": {"action": "block"}}"#,
             r#"{"finalRules": {"action": "block"}}"#,
             r#"{"userLevel": "1"}"#,
             r#"{"proxyProtocol": -1}"#,
@@ -6147,8 +6144,8 @@ mod tests {
         assert!(parse_freedom_config(b"").unwrap().domain_strategy == 0, "empty settings default");
         let unknown = br#"{"domainStrategy":"UseIPv3"}"#;
         assert!(parse_freedom_config(unknown).is_err(), "unknown strategy rejected");
-        // finalRules：一条合法 + 一条非法 → 整体 Err（Go freedom.go:186-191）。
-        let mixed = br#"{"finalRules":[
+        // firewall：一条合法 + 一条非法 → 整体 Err（Go freedom.go Build 硬错）。
+        let mixed = br#"{"firewall":[
             {"action":"block","port":"53"},
             {"action":"nope","port":"443"}
         ]}"#;
@@ -7702,7 +7699,7 @@ mod tests {
             let json = format!(
                 r#"{{"outbounds": [
                     {{"protocol": "freedom", "tag": "freedom-out",
-                      "settings": {{"finalRules": [{{"action": "block"}}]}}{proxy_json}{stream_json}}},
+                      "settings": {{"firewall": [{{"action": "block"}}]}}{proxy_json}{stream_json}}},
                     {{"protocol": "socks", "tag": "socks-out",
                       "settings": {{"address": "127.0.0.1", "port": {socks_port}}}}}
                 ]}}"#
