@@ -55,6 +55,8 @@ pub struct DomainConfig {
     pub(crate) label_limit: i32,
     pub(crate) types: Vec<u16>,
     pub(crate) edns0: i32,
+    /// 自定义 base32 字母表（Go `XDNSDomain.Alphabet`；空 = 缺省小写标准表）。
+    pub(crate) alphabet: String,
 }
 
 /// resolver 分派类型（Go `resolver.go NewResolver` 按 `ResolverProto.type` 分派）。
@@ -236,9 +238,30 @@ pub(crate) fn build_domain_config(v: &serde_json::Value) -> io::Result<Vec<Domai
             as i32,
         _ => 0,
     };
+    let alphabet = match obj.get("alphabet") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "xdns: alphabet must be a string",
+            ));
+        },
+    };
+    // Go `XDNS.Build` 在配置期即调 `xdns.NewDomain` 校验 alphabet（非法即拒）。
+    if !alphabet.is_empty() {
+        base32::Encoding::new(&alphabet)?;
+    }
     Ok(names
         .into_iter()
-        .map(|name| DomainConfig { name, len_limit, label_limit, types: types.clone(), edns0 })
+        .map(|name| DomainConfig {
+            name,
+            len_limit,
+            label_limit,
+            types: types.clone(),
+            edns0,
+            alphabet: alphabet.clone(),
+        })
         .collect())
 }
 
@@ -370,6 +393,45 @@ mod tests {
         assert_eq!((zero[0].len_limit, zero[0].label_limit), (255, 63));
         // types 未给 = 空列表（Go :850 原样转出 nil，运行期按侧取缺省）
         assert!(zero[0].types.is_empty());
+        assert!(zero[0].alphabet.is_empty());
+    }
+
+    /// Go `XDNSDomain.Alphabet`（v26.12.22 #7457）：JSON `domains[].alphabet`
+    /// 原样承载；缺省/null/空串为空（= 标准字母表）；非字符串与非法字母表配置期硬错。
+    #[test]
+    fn domain_config_alphabet_field_and_validation() {
+        let cfg = build_domain_config(&serde_json::json!({
+            "names": ["example.com"],
+            "alphabet": "0123456789ABCDEFGHIJKLMNOPQRSTUV"
+        }))
+        .unwrap();
+        assert_eq!(cfg[0].alphabet, "0123456789ABCDEFGHIJKLMNOPQRSTUV");
+        let absent = build_domain_config(&serde_json::json!({"names": ["a.com"]})).unwrap();
+        assert!(absent[0].alphabet.is_empty());
+        let null = build_domain_config(&serde_json::json!({"names": ["a.com"], "alphabet": null}))
+            .unwrap();
+        assert!(null[0].alphabet.is_empty());
+        let empty =
+            build_domain_config(&serde_json::json!({"names": ["a.com"], "alphabet": ""})).unwrap();
+        assert!(empty[0].alphabet.is_empty());
+        // 非法 alphabet 配置期即拒（Go `XDNS.Build` 调 `NewDomain`）。
+        for bad in [
+            "abcdefghijklmnopqrstuvwxyz23456",
+            "abcdefghijklmnopqrstuvwxyz2345678",
+            "abcdefghijklmnopqrstuvwxyz23456A",
+            "abcdefghijklmnopqrstuvwxyz23456-",
+            "abcdefghijklmnopqrstuvwxyz23456=",
+        ] {
+            assert!(
+                build_domain_config(&serde_json::json!({"names": ["a.com"], "alphabet": bad}))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        // 非字符串（Go json.Unmarshal 到 string 字段报错）。
+        assert!(
+            build_domain_config(&serde_json::json!({"names": ["a.com"], "alphabet": 123})).is_err()
+        );
     }
 
     /// Go `XDNSDomain.Names[]`（transport_finalmask.go:813，Build :841-858）：数组
@@ -713,6 +775,7 @@ mod tests {
                 label_limit: 63,
                 types: vec![16, 1], // TXT + A（随机域/类型覆盖）
                 edns0: 0,
+                alphabet: String::new(),
             }],
             resolvers: vec![ResolverConfig {
                 kind: ResolverKind::Udp,
@@ -807,7 +870,7 @@ mod tests {
     /// 但分片头 `[12..15)` 越界。无凭据、无需客户端实现即可构造。
     fn short_fragment_query() -> Vec<u8> {
         let decoded = [0x02u8, 0, 0, 0, 0, 0, 0, 0, 0xC3, 0, 0, 0, 0];
-        let prefix = super::base32::encode_lower(&decoded);
+        let prefix = super::base32::Encoding::default().encode(&decoded);
         assert_eq!(prefix.len(), 21, "13 字节 base32 无 padding = 21 字符");
         // 头：id / flags(标准查询) / qd=1 / an=ns=ar=0
         let mut q = vec![0x12u8, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];

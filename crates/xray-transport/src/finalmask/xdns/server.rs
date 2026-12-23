@@ -131,6 +131,7 @@ impl XdnsConnServer {
                 d.label_limit as usize,
                 types,
                 edns0,
+                &d.alphabet,
             )?);
         }
 
@@ -513,6 +514,7 @@ mod tests {
                 label_limit: 63,
                 types: Vec::new(),
                 edns0: 0,
+                alphabet: String::new(),
             }],
             ..Config::default()
         }
