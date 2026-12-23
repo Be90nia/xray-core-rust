@@ -8,7 +8,7 @@
 //! - 每个 worker 同步完成「写查询 → 读响应」后再取下一条（Go `do` 语义）； 响应经共享 channel
 //!   回投客户端解码环。
 //! - 关闭：Go `Close` 取消 `r.ctx` 并由 `AfterFunc` 关闭在途连接；本实现用 [`ComponentScope`] 托管
-//!   worker，resolver 随 client drop 即 abort 全组并关闭连接。
+//!   worker，生命周期随 scope 收口（ADR-0004：Drop 不作中止保证，显式停机走 close/drain）。
 //!
 //! ## 与 Go 的差异
 //!
@@ -17,8 +17,8 @@
 //!    `TcpStream::connect`。
 //! 2. **日志限频**：Go `errors.LogErrorInner` 每条失败都打；本实现按 xdns 既有 惯例限频 WARN（首条
 //!    + 每 32 条），失败仍可见。
-//! 3. **超时**：与 Go `resolver_tcp.go` 一致不设单查询超时（取消/关闭靠 drop abort 连接；`do`
-//!    阻塞读随任务 abort 关闭 fd）。
+//! 3. **超时**：与 Go `resolver_tcp.go` 一致不设单查询超时（取消/关闭靠 scope 收口；`do`
+//!    阻塞读随任务取消关闭 fd）。
 
 use std::{io, net::SocketAddr, sync::Arc};
 
@@ -42,7 +42,7 @@ pub(crate) struct TcpResolver {
     tx: async_channel::Sender<Vec<u8>>,
     /// 最近一次成功拨号的对端地址（Go `setaddr` / `Addr`）。
     remote: Arc<Mutex<SocketAddr>>,
-    /// worker 组托管口：drop 即 abort 全组并关闭 TCP 连接。
+    /// worker 组托管口：生命周期由 [`ComponentScope`] 管理（显式停机走 close/drain）。
     #[allow(dead_code)]
     fx: ComponentScope,
 }
@@ -388,7 +388,7 @@ mod tests {
         let _sock = srv.await.expect("server task");
     }
 
-    /// 取消/关闭：drop resolver ⇒ 在途读被 abort，连接关闭（对端观测 EOF，不悬挂）。
+    /// 取消/关闭：scope 收口 ⇒ 在途读被取消，连接关闭（对端观测 EOF，不悬挂）。
     #[tokio::test]
     async fn drop_cancels_inflight_read_and_closes_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

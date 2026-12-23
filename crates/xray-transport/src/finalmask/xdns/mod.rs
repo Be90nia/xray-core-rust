@@ -20,7 +20,7 @@
 //! 配置形态对齐 Go v26.10.17 `XDNS`（`infra/conf/transport_finalmask.go:815-911`）：
 //! `resolvers[]` 为 `{addrs[], worker, tlsConfig, quicConfig}`，`type` 由每个
 //! `addrs` 项的 URL scheme 决定（见 `build_resolver_configs`）：`udp` / `tcp` /
-//! `https`（DoH）。`tcp` 走 [`resolver_tcp`] 的 worker 组（各自懒拨并复用
+//! `https`（DoH）。`tcp` 走 `resolver_tcp` 的 worker 组（各自懒拨并复用
 //! DNS-over-TCP 连接）、`worker` = 并发 worker 数；`https` 走独立 TLS+h2 直连，
 //! `tlsConfig.alpn == ["h3"]` 时改走 HTTP/3 over QUIC（差异见 `doh` 与 `doh3`
 //! 模块头）。`udp`/`tcp` 均无 finalmask 拨号句柄（本栈只拿得到 `UdpIo`），TCP
