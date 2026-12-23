@@ -391,11 +391,16 @@ where
         TokioSslStream::new(ssl, rewrite_stream).map_err(|e| io::Error::other(e.to_string()))?;
 
     let mut pinned = Box::pin(tls_stream);
-    let connect_result = pinned.as_mut().connect().await;
+    // Go 881d5abd：reality.UClient 经 tls.UConn.HandshakeContext 同享 Chrome 30s 握手超时。
+    let connect_result = crate::btls_client::handshake_with_timeout(
+        pinned.as_mut(),
+        crate::btls_client::UTLS_HANDSHAKE_TIMEOUT,
+    )
+    .await;
     if let Err(e) = connect_result {
         drop(hooks_guard); // 提前返回时 SSL 随 pinned 释放，须先注销
         tracing::warn!(error = ?e, "REALITY SslStream::connect failed");
-        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()));
+        return Err(e);
     }
 
     // REALITY 证书验证（HMAC-SHA512；失败 = 真证书/MITM → 断连）
@@ -532,6 +537,29 @@ mod tests {
         drop(guard);
         assert_eq!(reality_server_hello_trampoline(ssl, sh.as_ptr(), sh.len()), 1);
         assert_eq!(probe.sh_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Go 881d5abd：REALITY 握手受 30s 超时约束（经 `tls.UConn.HandshakeContext`），
+    /// 黑洞对端在 30s 虚拟时间后回 `TimedOut` 且 hooks 已注销。
+    #[tokio::test(start_paused = true)]
+    async fn connect_reality_times_out_after_30s() {
+        use xray_transport::connection::DuplexConnection;
+
+        let (client, _peer) = tokio::io::duplex(64 * 1024);
+        let hooks: Arc<dyn RealityHooks> = Arc::new(ProbeHooks::default());
+        let err = match connect_reality(
+            DuplexConnection::new(client),
+            "example.com",
+            Fingerprint::Chrome,
+            Arc::clone(&hooks),
+        )
+        .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("黑洞对端必须在 30s 握手超时处失败"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got: {err}");
+        assert!(!registry_contains(&hooks));
     }
 
     /// connect_reality 提前失败（`?` 路径）后注册表不得残留该 hooks 实例。

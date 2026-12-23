@@ -1652,10 +1652,10 @@ pub struct BtlsConn<S> {
 /// Chrome 的 uTLS 握手超时（Go `UConn.HandshakeContext` 的 30s 常量；对齐
 /// chromium `net/socket/tls_stream_attempt.h:36-37`）。外层协议/拨号超时更短时
 /// 由外层先取消，不构成双重计时的行为冲突。
-const UTLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const UTLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 驱动 btls 异步握手并施加超时；超时回 `TimedOut`（不静默降级）。
-async fn handshake_with_timeout<S: Connection + Unpin>(
+pub(crate) async fn handshake_with_timeout<S: Connection + Unpin>(
     stream: Pin<&mut TokioSslStream<S>>,
     timeout: std::time::Duration,
 ) -> io::Result<()> {
@@ -2072,7 +2072,10 @@ impl<S: Connection + Unpin> AsyncWrite for BtlsConn<S> {
             std::task::ready!(self.poll_drive_replay(cx))?;
         }
         std::task::ready!(self.poll_drive_flush(cx))?;
-        self.stream.as_mut().poll_shutdown(cx)
+        // 排空 tokio-btls 写缓冲后直接半关底层传输（Go 881d5abd/Chrome：
+        // `UConn.Close()` 直关 `NetConn()`，不发 close_notify；跳过 `SSL_shutdown`）。
+        std::task::ready!(self.stream.as_mut().poll_flush(cx))?;
+        self.stream.as_mut().get_pin_mut().poll_shutdown(cx)
     }
 }
 
@@ -2364,6 +2367,120 @@ mod tests {
         .expect_err("blackhole peer must not complete handshake");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got: {err}");
         drop(listener);
+    }
+
+    /// Go 881d5abd/Chrome：uTLS 关闭直接半关底层传输、不发 close_notify。
+    ///
+    /// 记录客户端 wire 写：`flush` 后的关闭只应触发底层 shutdown，不得再产生
+    /// 任何 TLS record（旧实现走 `SSL_shutdown` 会追加 close_notify 记录）。
+    #[tokio::test]
+    async fn shutdown_flushes_without_close_notify() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use xray_transport::connection::DuplexConnection;
+
+        struct RecordingConn<S> {
+            inner: S,
+            written: Arc<Mutex<Vec<u8>>>,
+            shutdowns: Arc<AtomicUsize>,
+        }
+
+        impl<S: AsyncRead + Unpin> AsyncRead for RecordingConn<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl<S: AsyncWrite + Unpin> AsyncWrite for RecordingConn<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                    Poll::Ready(Ok(n)) => {
+                        self.written.lock().unwrap().extend_from_slice(&buf[..n]);
+                        Poll::Ready(Ok(n))
+                    },
+                    other => other,
+                }
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.shutdowns.fetch_add(1, Ordering::SeqCst);
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        impl<S: Connection + Unpin> Connection for RecordingConn<S> {
+            fn remote_addr(&self) -> io::Result<Option<SocketAddr>> {
+                self.inner.remote_addr()
+            }
+
+            fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+                self.inner.local_addr()
+            }
+        }
+
+        const SNI: &str = "close-notify-suppressed-reserved.test";
+        let params = rcgen::CertificateParams::new(vec![SNI.to_string()]).unwrap();
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().to_vec();
+        let key_der = key_pair.serialize_der();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+
+        let server = async move {
+            let mut tls = crate::btls_server::accept(server_io, &cert_der, &key_der).await?;
+            let mut buf = [0u8; 4];
+            tls.read_exact(&mut buf).await?;
+            tls.write_all(&buf).await?;
+            tls.flush().await?;
+            // 保持会话直到客户端关闭，避免服务端提前释放影响客户端收尾。
+            let _ = tls.read(&mut [0u8; 1]).await;
+            Ok::<_, io::Error>(())
+        };
+        let client = async {
+            let stream = RecordingConn {
+                inner: DuplexConnection::new(client_io),
+                written: Arc::clone(&written),
+                shutdowns: Arc::clone(&shutdowns),
+            };
+            let mut conn = BtlsConn::connect(stream, SNI, Fingerprint::Chrome, None, None)
+                .await
+                .expect("btls handshake");
+            conn.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            conn.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            conn.flush().await.unwrap();
+            let before = written.lock().unwrap().len();
+            conn.shutdown().await.unwrap();
+            let after = written.lock().unwrap().len();
+            assert_eq!(
+                after, before,
+                "关闭不得追加任何 TLS record（旧 SSL_shutdown 会发 close_notify）"
+            );
+            assert_eq!(shutdowns.load(Ordering::SeqCst), 1, "关闭必须落到裸传输 poll_shutdown");
+        };
+
+        let (server_res, ()) = tokio::join!(server, client);
+        server_res.expect("btls echo server");
     }
 
     /// TLS 1.3 0-RTT 三相回环：①首连 full handshake（无 0-RTT）②warm cache
