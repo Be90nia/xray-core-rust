@@ -740,7 +740,8 @@ fn host_local_offset(at: SystemTime) -> i32 {
 
 #[cfg(unix)]
 fn host_local_offset(at: SystemTime) -> i32 {
-    // `as _`：由 localtime_r 参数推断 time_t；直接写 libc::time_t 在 musl 1.2+ 触发 deprecated（deny(warnings)）。
+    // `as _`：由 localtime_r 参数推断 time_t；直接写 libc::time_t 在 musl 1.2+ 触发
+    // deprecated（deny(warnings)）。
     let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as _;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: localtime_r 为线程安全版 libc 换算（禁不可重入的 localtime）；
